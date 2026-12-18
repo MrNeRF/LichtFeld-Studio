@@ -3354,12 +3354,18 @@ TEST(GnssRtkTest, VerticalSpikeDoesNotDropNeighborsAndGeoRefCountsMatchedKeyfram
     ASSERT_TRUE(align.valid);
     bool has_6 = false, has_9 = false, has_11 = false, has_10 = false, has_5 = false, has_7 = false;
     for (const auto& f : priors) {
-        if (f.kf_id == 5u) has_5 = true;
-        if (f.kf_id == 6u) has_6 = true;
-        if (f.kf_id == 7u) has_7 = true;
-        if (f.kf_id == 9u) has_9 = true;
-        if (f.kf_id == 10u) has_10 = true;
-        if (f.kf_id == 11u) has_11 = true;
+        if (f.kf_id == 5u)
+            has_5 = true;
+        if (f.kf_id == 6u)
+            has_6 = true;
+        if (f.kf_id == 7u)
+            has_7 = true;
+        if (f.kf_id == 9u)
+            has_9 = true;
+        if (f.kf_id == 10u)
+            has_10 = true;
+        if (f.kf_id == 11u)
+            has_11 = true;
     }
     EXPECT_FALSE(has_10) << "Pure vertical spike must be rejected";
     EXPECT_TRUE(has_9 && has_11) << "Clean neighbors of vertical spike must survive";

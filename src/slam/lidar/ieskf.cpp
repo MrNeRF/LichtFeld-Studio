@@ -557,297 +557,323 @@ namespace lfs::slam::lidar {
                     res.imu_calm_gravity = false;
                     imu_calm_gravity = false;
                 } else {
-                const Eigen::Vector3d log_dR_gyro = engine::logSO3(dR_gyro_scan);
-                const double scan_dur_ns = scan_end_ns > scan_start_ns ? double(scan_end_ns - scan_start_ns) : 0.0;
+                    const Eigen::Vector3d log_dR_gyro = engine::logSO3(dR_gyro_scan);
+                    const double scan_dur_ns = scan_end_ns > scan_start_ns ? double(scan_end_ns - scan_start_ns) : 0.0;
 
-                // Extract rotation-only-deskewed body-frame points at scan_end (zero nav.v coupling).
-                auto collectRotDeskewed = [&](const size_t max_pts) {
-                    std::vector<Eigen::Vector3d> pts;
-                    if (scan.points.empty())
-                        return pts;
-                    const size_t stride = std::max<size_t>(1, scan.points.size() / max_pts);
-                    pts.reserve(std::min(scan.points.size(), max_pts + 64));
-                    for (size_t i = 0; i < scan.points.size(); i += stride) {
-                        if (!inlier_mask[i])
-                            continue;
-                        const auto& pt = scan.points[i];
-                        const Eigen::Vector3d pb = R_imu_lidar * Eigen::Vector3d(pt.x, pt.y, pt.z) + t_imu_lidar;
-                        const double r2 = pb.squaredNorm();
-                        if (r2 < 0.64 || r2 > 484.0)
-                            continue;
-                        const double alpha_pt =
-                            scan_dur_ns > 0.0 ? std::clamp(double(pt.offset_time_ns) / scan_dur_ns, 0.0, 1.0) : 1.0;
-                        const Eigen::Vector3d p_rot_end = pb - ((1.0 - alpha_pt) * log_dR_gyro).cross(pb);
-                        pts.push_back(p_rot_end);
-                    }
-                    return pts;
-                };
-
-                if (!nav.zupt_anchor || !nav.zupt_anchor->has_map) {
-                    auto anchor = std::make_shared<ZuptAnchorMap>();
-                    if (nav.zupt_anchor && nav.zupt_anchor->has_rest_ref) {
-                        anchor->has_rest_ref = true;
-                        anchor->rest_ref_t_ns = nav.zupt_anchor->rest_ref_t_ns;
-                        anchor->f_world_rest = nav.zupt_anchor->f_world_rest;
-                    }
-                    anchor->has_map = true;
-                    anchor->anchor_t_ns = scan_end_ns;
-                    anchor->pan_ref_t_ns = scan_end_ns;
-                    anchor->f_raw_anchor = scan_a_raw_mean;
-                    const auto anchor_pts = collectRotDeskewed(5000);
-                    if (!anchor_pts.empty()) {
-                        anchor->fine_map.insert(anchor_pts);
-                        anchor->fine_map.finalizePlanes();
-                        anchor->coarse_map.insert(anchor_pts);
-                        anchor->coarse_map.finalizePlanes();
-                    }
-                    nav.zupt_anchor = std::move(anchor);
-                    // On scan 0, allow streak 0->1 when speed is modest (< 0.55 m/s) so genuine stops
-                    // lock on scan 2 (0.2s) with zero latency; ZUPT only activates at streak >= 3 after
-                    // scans 1 and 2 pass the frozen-anchor motion veto.
-                    if (nav_start_v.norm() < 0.55)
-                        imu_physically_static = true;
-                } else {
-                    auto& anchor = *nav.zupt_anchor;
-                    anchor.R_gyro_cum = engine::orthonormalizeSO3(anchor.R_gyro_cum * dR_gyro_scan);
-                    const auto query_pts = collectRotDeskewed(900);
-
-                    // 1. Pure 3-DOF translation solve under pure gyro rotation (R = R_gyro_cum)
-                    // starting from t_ak = 0 with eigen-truncated updates along observed axes only:
-                    // eliminates both tilt-translation lever-arm jitter AND unconstrained-axis drift
-                    // when n_obs_t < 3 (e.g. open park ground + single facade).
-                    const Eigen::Matrix3d R_ak = anchor.R_gyro_cum;
-                    Eigen::Vector3d t_ak = Eigen::Vector3d::Zero();
-                    Eigen::Matrix3d Lam_t = Eigen::Matrix3d::Zero();
-                    size_t valid_anchor_obs = 0;
-                    constexpr double kObsLamT = 1.0 / (0.025 * 0.025);
-
-                    if (!query_pts.empty() &&
-                        (anchor.fine_map.voxelCount() > 0 || anchor.coarse_map.voxelCount() > 0)) {
-                        constexpr double kHuberAnchor = 0.06;
-                        for (int it = 0; it < 3; ++it) {
-                            Eigen::Matrix3d H3 = Eigen::Matrix3d::Zero();
-                            Eigen::Vector3d g3 = Eigen::Vector3d::Zero();
-                            size_t n_valid = 0;
-                            for (const auto& pk : query_pts) {
-                                const Eigen::Vector3d qa = R_ak * pk + t_ak;
-                                Eigen::Vector3d c_pln, n_pln;
-                                float w_surf = 1.0f;
-                                bool hit = anchor.fine_map.findNearestPlane(qa, 0.36, c_pln, n_pln, 1, &w_surf);
-                                if (!hit || w_surf < 0.25f) {
-                                    w_surf = 1.0f;
-                                    hit = anchor.coarse_map.findNearestPlane(qa, 0.64, c_pln, n_pln, 1, &w_surf);
-                                }
-                                if (!hit || w_surf < 0.25f)
-                                    continue;
-                                const double r = n_pln.dot(qa - c_pln);
-                                const double ar = std::abs(r);
-                                if (ar >= 0.25)
-                                    continue;
-                                const double hw = ar <= kHuberAnchor ? 1.0 : (kHuberAnchor / ar);
-                                const double sigma = 0.05 + 0.0025 * pk.norm();
-                                const double w = hw * double(w_surf) / (sigma * sigma);
-                                H3.noalias() += w * (n_pln * n_pln.transpose());
-                                g3.noalias() += (w * r) * n_pln;
-                                ++n_valid;
-                            }
-                            H3 = (0.5 * (H3 + H3.transpose())).eval();
-                            Lam_t = H3;
-                            valid_anchor_obs = n_valid;
-                            if (n_valid < 12)
-                                break;
-                            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_step(H3);
-                            if (eig_step.info() != Eigen::Success)
-                                break;
-                            const Eigen::Vector3d ev_s = eig_step.eigenvalues().cwiseMax(0.0);
-                            const Eigen::Matrix3d V_s = eig_step.eigenvectors();
-                            Eigen::Vector3d dt_step = Eigen::Vector3d::Zero();
-                            for (int j = 0; j < 3; ++j) {
-                                if (ev_s(j) >= kObsLamT) {
-                                    const Eigen::Vector3d q_j = V_s.col(j);
-                                    dt_step -= (q_j.dot(g3) / ev_s(j)) * q_j;
-                                }
-                            }
-                            if (!dt_step.allFinite())
-                                break;
-                            t_ak += dt_step;
-                            if (dt_step.norm() < 1e-4)
-                                break;
+                    // Extract rotation-only-deskewed body-frame points at scan_end (zero nav.v coupling).
+                    auto collectRotDeskewed = [&](const size_t max_pts) {
+                        std::vector<Eigen::Vector3d> pts;
+                        if (scan.points.empty())
+                            return pts;
+                        const size_t stride = std::max<size_t>(1, scan.points.size() / max_pts);
+                        pts.reserve(std::min(scan.points.size(), max_pts + 64));
+                        for (size_t i = 0; i < scan.points.size(); i += stride) {
+                            if (!inlier_mask[i])
+                                continue;
+                            const auto& pt = scan.points[i];
+                            const Eigen::Vector3d pb = R_imu_lidar * Eigen::Vector3d(pt.x, pt.y, pt.z) + t_imu_lidar;
+                            const double r2 = pb.squaredNorm();
+                            if (r2 < 0.64 || r2 > 484.0)
+                                continue;
+                            const double alpha_pt =
+                                scan_dur_ns > 0.0 ? std::clamp(double(pt.offset_time_ns) / scan_dur_ns, 0.0, 1.0) : 1.0;
+                            const Eigen::Vector3d p_rot_end = pb - ((1.0 - alpha_pt) * log_dR_gyro).cross(pb);
+                            pts.push_back(p_rot_end);
                         }
-                    }
+                        return pts;
+                    };
 
-                    // 2. Relative specific-force check in anchor body frame: cancels ba & global tilt
-                    // exactly and immediately breaks ZUPT on smooth horizontal acceleration (>= 0.30 m/s^2).
-                    const double rel_f_err = (anchor.R_gyro_cum * scan_a_raw_mean - anchor.f_raw_anchor).norm();
-                    const Eigen::Vector3d th_gyro = engine::logSO3(anchor.R_gyro_cum);
+                    if (!nav.zupt_anchor || !nav.zupt_anchor->has_map) {
+                        auto anchor = std::make_shared<ZuptAnchorMap>();
+                        if (nav.zupt_anchor && nav.zupt_anchor->has_rest_ref) {
+                            anchor->has_rest_ref = true;
+                            anchor->rest_ref_t_ns = nav.zupt_anchor->rest_ref_t_ns;
+                            anchor->f_world_rest = nav.zupt_anchor->f_world_rest;
+                        }
+                        anchor->has_map = true;
+                        anchor->anchor_t_ns = scan_end_ns;
+                        anchor->pan_ref_t_ns = scan_end_ns;
+                        anchor->f_raw_anchor = scan_a_raw_mean;
+                        const auto anchor_pts = collectRotDeskewed(5000);
+                        if (!anchor_pts.empty()) {
+                            anchor->fine_map.insert(anchor_pts);
+                            anchor->fine_map.finalizePlanes();
+                            anchor->coarse_map.insert(anchor_pts);
+                            anchor->coarse_map.finalizePlanes();
+                        }
+                        nav.zupt_anchor = std::move(anchor);
+                        // On scan 0, allow streak 0->1 when speed is modest (< 0.55 m/s) so genuine stops
+                        // lock on scan 2 (0.2s) with zero latency; ZUPT only activates at streak >= 3 after
+                        // scans 1 and 2 pass the frozen-anchor motion veto.
+                        if (nav_start_v.norm() < 0.55)
+                            imu_physically_static = true;
+                    } else {
+                        auto& anchor = *nav.zupt_anchor;
+                        anchor.R_gyro_cum = engine::orthonormalizeSO3(anchor.R_gyro_cum * dR_gyro_scan);
+                        const auto query_pts = collectRotDeskewed(900);
 
-                    const double v_norm = nav.v.norm();
-                    const Eigen::Vector3d v_dir_anchor =
-                        v_norm > 1e-6 ? (R_ak * (nav.R.transpose() * (nav.v / v_norm))).normalized()
-                                      : Eigen::Vector3d::Zero();
+                        // 1. Pure 3-DOF translation solve under pure gyro rotation (R = R_gyro_cum)
+                        // starting from t_ak = 0 with eigen-truncated updates along observed axes only:
+                        // eliminates both tilt-translation lever-arm jitter AND unconstrained-axis drift
+                        // when n_obs_t < 3 (e.g. open park ground + single facade).
+                        const Eigen::Matrix3d R_ak = anchor.R_gyro_cum;
+                        Eigen::Vector3d t_ak = Eigen::Vector3d::Zero();
+                        Eigen::Matrix3d Lam_t = Eigen::Matrix3d::Zero();
+                        size_t valid_anchor_obs = 0;
+                        constexpr double kObsLamT = 1.0 / (0.025 * 0.025);
 
-                    int n_obs_t = 0;
-                    double v_obs_proj2 = 0.0;
-                    bool fast_move_veto = false;
-                    bool mono_slow_veto = false;
-                    bool proven_still_recovery = true;
-                    if (valid_anchor_obs >= 12) {
-                        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(Lam_t);
-                        if (eig_t.info() == Eigen::Success) {
-                            const Eigen::Vector3d ev_t = eig_t.eigenvalues().cwiseMax(0.0);
-                            const Eigen::Matrix3d V_t = eig_t.eigenvectors();
-                            Eigen::Vector3d t_obs_cur = Eigen::Vector3d::Zero();
-                            Eigen::Vector3d t_obs_prev = Eigen::Vector3d::Zero();
-                            Eigen::Matrix3d cov_obs = Eigen::Matrix3d::Zero();
-                            double max_sig_obs = 0.0;
-                            for (int j = 0; j < 3; ++j) {
-                                const Eigen::Vector3d q_j = V_t.col(j);
-                                if (ev_t(j) >= kObsLamT) {
-                                    ++n_obs_t;
-                                    const double proj_v = q_j.dot(v_dir_anchor);
-                                    v_obs_proj2 += proj_v * proj_v;
-                                    const double sig_j = 1.0 / std::sqrt(ev_t(j));
-                                    const double cur_j = q_j.dot(t_ak);
-                                    const double prev_j = q_j.dot(anchor.t_ak_prev);
-                                    t_obs_cur += cur_j * q_j;
-                                    t_obs_prev += prev_j * q_j;
-                                    cov_obs.noalias() += (1.0 / ev_t(j)) * (q_j * q_j.transpose());
-                                    max_sig_obs = std::max(max_sig_obs, sig_j);
-                                    if (std::abs(cur_j) > 0.025 + 2.0 * sig_j)
-                                        proven_still_recovery = false;
+                        if (!query_pts.empty() &&
+                            (anchor.fine_map.voxelCount() > 0 || anchor.coarse_map.voxelCount() > 0)) {
+                            constexpr double kHuberAnchor = 0.06;
+                            for (int it = 0; it < 3; ++it) {
+                                Eigen::Matrix3d H3 = Eigen::Matrix3d::Zero();
+                                Eigen::Vector3d g3 = Eigen::Vector3d::Zero();
+                                size_t n_valid = 0;
+                                for (const auto& pk : query_pts) {
+                                    const Eigen::Vector3d qa = R_ak * pk + t_ak;
+                                    Eigen::Vector3d c_pln, n_pln;
+                                    float w_surf = 1.0f;
+                                    bool hit = anchor.fine_map.findNearestPlane(qa, 0.36, c_pln, n_pln, 1, &w_surf);
+                                    if (!hit || w_surf < 0.25f) {
+                                        w_surf = 1.0f;
+                                        hit = anchor.coarse_map.findNearestPlane(qa, 0.64, c_pln, n_pln, 1, &w_surf);
+                                    }
+                                    if (!hit || w_surf < 0.25f)
+                                        continue;
+                                    const double r = n_pln.dot(qa - c_pln);
+                                    const double ar = std::abs(r);
+                                    if (ar >= 0.25)
+                                        continue;
+                                    const double hw = ar <= kHuberAnchor ? 1.0 : (kHuberAnchor / ar);
+                                    const double sigma = 0.05 + 0.0025 * pk.norm();
+                                    const double w = hw * double(w_surf) / (sigma * sigma);
+                                    H3.noalias() += w * (n_pln * n_pln.transpose());
+                                    g3.noalias() += (w * r) * n_pln;
+                                    ++n_valid;
                                 }
+                                H3 = (0.5 * (H3 + H3.transpose())).eval();
+                                Lam_t = H3;
+                                valid_anchor_obs = n_valid;
+                                if (n_valid < 12)
+                                    break;
+                                Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_step(H3);
+                                if (eig_step.info() != Eigen::Success)
+                                    break;
+                                const Eigen::Vector3d ev_s = eig_step.eigenvalues().cwiseMax(0.0);
+                                const Eigen::Matrix3d V_s = eig_step.eigenvectors();
+                                Eigen::Vector3d dt_step = Eigen::Vector3d::Zero();
+                                for (int j = 0; j < 3; ++j) {
+                                    if (ev_s(j) >= kObsLamT) {
+                                        const Eigen::Vector3d q_j = V_s.col(j);
+                                        dt_step -= (q_j.dot(g3) / ev_s(j)) * q_j;
+                                    }
+                                }
+                                if (!dt_step.allFinite())
+                                    break;
+                                t_ak += dt_step;
+                                if (dt_step.norm() < 1e-4)
+                                    break;
                             }
-                            if (n_obs_t > 0) {
-                                // Evaluate displacement & constant-velocity progression in the full
-                                // observable translation subspace (rotation-invariant across azimuths).
-                                const double d_cur = t_obs_cur.norm();
-                                const double d_prev = t_obs_prev.norm();
-                                const double sig_dir =
-                                    d_cur > 1e-6
-                                        ? std::sqrt(std::max(0.0, (t_obs_cur / d_cur).dot(cov_obs * (t_obs_cur / d_cur))))
-                                        : max_sig_obs;
-                                if (anchor.has_t_prev && sig_dir <= 0.012 && d_cur > 0.014 + 1.5 * sig_dir &&
-                                    d_prev > 0.008 && d_cur >= 1.65 * d_prev && d_cur > d_prev + 0.008 &&
-                                    t_obs_cur.dot(t_obs_prev) > 0.5 * d_cur * d_prev) {
-                                    mono_slow_veto = true;
+                        }
+
+                        // 2. Relative specific-force check in anchor body frame: cancels ba & global tilt
+                        // exactly and immediately breaks ZUPT on smooth horizontal acceleration (>= 0.30 m/s^2).
+                        const double rel_f_err = (anchor.R_gyro_cum * scan_a_raw_mean - anchor.f_raw_anchor).norm();
+                        const Eigen::Vector3d th_gyro = engine::logSO3(anchor.R_gyro_cum);
+
+                        const double v_norm = nav.v.norm();
+                        const Eigen::Vector3d v_dir_anchor =
+                            v_norm > 1e-6 ? (R_ak * (nav.R.transpose() * (nav.v / v_norm))).normalized()
+                                          : Eigen::Vector3d::Zero();
+
+                        int n_obs_t = 0;
+                        double v_obs_proj2 = 0.0;
+                        bool fast_move_veto = false;
+                        bool mono_slow_veto = false;
+                        bool proven_still_recovery = true;
+                        if (valid_anchor_obs >= 12) {
+                            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(Lam_t);
+                            if (eig_t.info() == Eigen::Success) {
+                                const Eigen::Vector3d ev_t = eig_t.eigenvalues().cwiseMax(0.0);
+                                const Eigen::Matrix3d V_t = eig_t.eigenvectors();
+                                Eigen::Vector3d t_obs_cur = Eigen::Vector3d::Zero();
+                                Eigen::Vector3d t_obs_prev = Eigen::Vector3d::Zero();
+                                Eigen::Matrix3d cov_obs = Eigen::Matrix3d::Zero();
+                                double max_sig_obs = 0.0;
+                                for (int j = 0; j < 3; ++j) {
+                                    const Eigen::Vector3d q_j = V_t.col(j);
+                                    if (ev_t(j) >= kObsLamT) {
+                                        ++n_obs_t;
+                                        const double proj_v = q_j.dot(v_dir_anchor);
+                                        v_obs_proj2 += proj_v * proj_v;
+                                        const double sig_j = 1.0 / std::sqrt(ev_t(j));
+                                        const double cur_j = q_j.dot(t_ak);
+                                        const double prev_j = q_j.dot(anchor.t_ak_prev);
+                                        t_obs_cur += cur_j * q_j;
+                                        t_obs_prev += prev_j * q_j;
+                                        cov_obs.noalias() += (1.0 / ev_t(j)) * (q_j * q_j.transpose());
+                                        max_sig_obs = std::max(max_sig_obs, sig_j);
+                                        if (std::abs(cur_j) > 0.025 + 2.0 * sig_j)
+                                            proven_still_recovery = false;
+                                    }
                                 }
-                                if (d_cur > 0.12 + 3.0 * sig_dir)
-                                    fast_move_veto = true;
+                                if (n_obs_t > 0) {
+                                    // Evaluate displacement & constant-velocity progression in the full
+                                    // observable translation subspace (rotation-invariant across azimuths).
+                                    const double d_cur = t_obs_cur.norm();
+                                    const double d_prev = t_obs_prev.norm();
+                                    const double sig_dir =
+                                        d_cur > 1e-6
+                                            ? std::sqrt(std::max(0.0, (t_obs_cur / d_cur).dot(cov_obs * (t_obs_cur / d_cur))))
+                                            : max_sig_obs;
+                                    if (anchor.has_t_prev && sig_dir <= 0.012 && d_cur > 0.014 + 1.5 * sig_dir &&
+                                        d_prev > 0.008 && d_cur >= 1.65 * d_prev && d_cur > d_prev + 0.008 &&
+                                        t_obs_cur.dot(t_obs_prev) > 0.5 * d_cur * d_prev) {
+                                        mono_slow_veto = true;
+                                    }
+                                    if (d_cur > 0.12 + 3.0 * sig_dir)
+                                        fast_move_veto = true;
+                                }
+                            } else {
+                                proven_still_recovery = false;
                             }
                         } else {
                             proven_still_recovery = false;
                         }
-                    } else {
-                        proven_still_recovery = false;
-                    }
-                    // Recovering from a >= 0.55 m/s velocity state requires observability along the
-                    // current velocity direction itself (blocks false ZUPT in corridors/tunnels).
-                    if (n_obs_t < 2 || (v_norm >= 0.55 && v_obs_proj2 < 0.50))
-                        proven_still_recovery = false;
+                        // Recovering from a >= 0.55 m/s velocity state requires observability along the
+                        // current velocity direction itself (blocks false ZUPT in corridors/tunnels).
+                        if (n_obs_t < 2 || (v_norm >= 0.55 && v_obs_proj2 < 0.50))
+                            proven_still_recovery = false;
 
-                    // 3. Dual-confirmed angular-rate check for ZARU only: disable gyro-bias updates
-                    // when BOTH integrated gyro and LiDAR (solved from pure-LiDAR history, never gyro)
-                    // agree on a sustained physical angular rate >= 12 mrad/s in the same direction,
-                    // measured over both total dwell and rolling pan-onset windows so a slow tripod
-                    // pan starting after a long static dwell cannot be diluted below threshold.
-                    const double dwell_dt_s =
-                        (scan_end_ns > anchor.anchor_t_ns) ? (double(scan_end_ns - anchor.anchor_t_ns) * 1e-9) : 0.0;
-                    const double scan_dt_s =
-                        (last_scan_end_ns > 0 && scan_end_ns > last_scan_end_ns)
-                            ? (double(scan_end_ns - last_scan_end_ns) * 1e-9)
-                            : 0.1;
-                    const double scan_gyro_rate = scan_dt_s > 1e-3 ? (log_dR_gyro.norm() / scan_dt_s) : 0.0;
-                    if (scan_gyro_rate < 0.008) {
-                        anchor.pan_ref_t_ns = scan_end_ns;
-                        anchor.R_gyro_pan_ref = anchor.R_gyro_cum;
-                        anchor.R_lidar_pan_ref = anchor.R_rot_lidar_prev;
-                    }
-                    const double pan_dt_s =
-                        (scan_end_ns > anchor.pan_ref_t_ns) ? (double(scan_end_ns - anchor.pan_ref_t_ns) * 1e-9) : 0.0;
-                    const Eigen::Vector3d th_gyro_pan =
-                        engine::logSO3(anchor.R_gyro_pan_ref.transpose() * anchor.R_gyro_cum);
-                    const double gyro_rate = dwell_dt_s >= 0.14 ? (th_gyro.norm() / dwell_dt_s) : 0.0;
-                    const double gyro_rate_pan = pan_dt_s >= 0.14 ? (th_gyro_pan.norm() / pan_dt_s) : 0.0;
-                    if (valid_anchor_obs >= 12 &&
-                        ((gyro_rate >= 0.012 && th_gyro.norm() >= 0.0045) ||
-                         (gyro_rate_pan >= 0.012 && th_gyro_pan.norm() >= 0.0045))) {
-                        // Warm-start from previous pure-LiDAR rotation (never from gyro) so sustained
-                        // slow pans stay inside the fine/coarse surfel capture basin beyond 6 deg.
-                        Eigen::Matrix3d R_rot_lidar = anchor.R_rot_lidar_prev;
-                        Eigen::Matrix3d last_Hr = Eigen::Matrix3d::Zero();
-                        constexpr double kHuberRot = 0.06;
-                        for (int it = 0; it < 3; ++it) {
-                            Eigen::Matrix3d Hr = Eigen::Matrix3d::Zero();
-                            Eigen::Vector3d gr = Eigen::Vector3d::Zero();
-                            const Eigen::Matrix3d R_T = R_rot_lidar.transpose();
-                            for (const auto& pk : query_pts) {
-                                const Eigen::Vector3d qa = R_rot_lidar * pk + t_ak;
-                                Eigen::Vector3d c_pln, n_pln;
-                                float w_surf = 1.0f;
-                                bool hit = anchor.fine_map.findNearestPlane(qa, 0.36, c_pln, n_pln, 1, &w_surf);
-                                if (!hit || w_surf < 0.25f) {
-                                    w_surf = 1.0f;
-                                    hit = anchor.coarse_map.findNearestPlane(qa, 0.64, c_pln, n_pln, 1, &w_surf);
+                        // 3. Dual-confirmed angular-rate check for ZARU only: disable gyro-bias updates
+                        // when BOTH integrated gyro and LiDAR (solved from pure-LiDAR history, never gyro)
+                        // agree on a sustained physical angular rate >= 12 mrad/s in the same direction,
+                        // measured over both total dwell and rolling pan-onset windows so a slow tripod
+                        // pan starting after a long static dwell cannot be diluted below threshold.
+                        const double dwell_dt_s =
+                            (scan_end_ns > anchor.anchor_t_ns) ? (double(scan_end_ns - anchor.anchor_t_ns) * 1e-9) : 0.0;
+                        const double scan_dt_s =
+                            (last_scan_end_ns > 0 && scan_end_ns > last_scan_end_ns)
+                                ? (double(scan_end_ns - last_scan_end_ns) * 1e-9)
+                                : 0.1;
+                        const double scan_gyro_rate = scan_dt_s > 1e-3 ? (log_dR_gyro.norm() / scan_dt_s) : 0.0;
+                        if (scan_gyro_rate < 0.008) {
+                            anchor.pan_ref_t_ns = scan_end_ns;
+                            anchor.R_gyro_pan_ref = anchor.R_gyro_cum;
+                            anchor.R_lidar_pan_ref = anchor.R_rot_lidar_prev;
+                        }
+                        const double pan_dt_s =
+                            (scan_end_ns > anchor.pan_ref_t_ns) ? (double(scan_end_ns - anchor.pan_ref_t_ns) * 1e-9) : 0.0;
+                        const Eigen::Vector3d th_gyro_pan =
+                            engine::logSO3(anchor.R_gyro_pan_ref.transpose() * anchor.R_gyro_cum);
+                        const double gyro_rate = dwell_dt_s >= 0.14 ? (th_gyro.norm() / dwell_dt_s) : 0.0;
+                        const double gyro_rate_pan = pan_dt_s >= 0.14 ? (th_gyro_pan.norm() / pan_dt_s) : 0.0;
+                        if (valid_anchor_obs >= 12 &&
+                            ((gyro_rate >= 0.012 && th_gyro.norm() >= 0.0045) ||
+                             (gyro_rate_pan >= 0.012 && th_gyro_pan.norm() >= 0.0045))) {
+                            // Warm-start from previous pure-LiDAR rotation (never from gyro) so sustained
+                            // slow pans stay inside the fine/coarse surfel capture basin beyond 6 deg.
+                            Eigen::Matrix3d R_rot_lidar = anchor.R_rot_lidar_prev;
+                            Eigen::Matrix3d last_Hr = Eigen::Matrix3d::Zero();
+                            constexpr double kHuberRot = 0.06;
+                            for (int it = 0; it < 3; ++it) {
+                                Eigen::Matrix3d Hr = Eigen::Matrix3d::Zero();
+                                Eigen::Vector3d gr = Eigen::Vector3d::Zero();
+                                const Eigen::Matrix3d R_T = R_rot_lidar.transpose();
+                                for (const auto& pk : query_pts) {
+                                    const Eigen::Vector3d qa = R_rot_lidar * pk + t_ak;
+                                    Eigen::Vector3d c_pln, n_pln;
+                                    float w_surf = 1.0f;
+                                    bool hit = anchor.fine_map.findNearestPlane(qa, 0.36, c_pln, n_pln, 1, &w_surf);
+                                    if (!hit || w_surf < 0.25f) {
+                                        w_surf = 1.0f;
+                                        hit = anchor.coarse_map.findNearestPlane(qa, 0.64, c_pln, n_pln, 1, &w_surf);
+                                    }
+                                    if (!hit || w_surf < 0.25f)
+                                        continue;
+                                    const double r = n_pln.dot(qa - c_pln);
+                                    const double ar = std::abs(r);
+                                    if (ar >= 0.25)
+                                        continue;
+                                    const double hw = ar <= kHuberRot ? 1.0 : (kHuberRot / ar);
+                                    const double sigma = 0.05 + 0.0025 * pk.norm();
+                                    const double w = hw * double(w_surf) / (sigma * sigma);
+                                    const Eigen::Vector3d jr = pk.cross(R_T * n_pln);
+                                    Hr.noalias() += w * (jr * jr.transpose());
+                                    gr.noalias() += (w * r) * jr;
                                 }
-                                if (!hit || w_surf < 0.25f)
-                                    continue;
-                                const double r = n_pln.dot(qa - c_pln);
-                                const double ar = std::abs(r);
-                                if (ar >= 0.25)
-                                    continue;
-                                const double hw = ar <= kHuberRot ? 1.0 : (kHuberRot / ar);
-                                const double sigma = 0.05 + 0.0025 * pk.norm();
-                                const double w = hw * double(w_surf) / (sigma * sigma);
-                                const Eigen::Vector3d jr = pk.cross(R_T * n_pln);
-                                Hr.noalias() += w * (jr * jr.transpose());
-                                gr.noalias() += (w * r) * jr;
+                                Hr = (0.5 * (Hr + Hr.transpose())).eval();
+                                last_Hr = Hr;
+                                Eigen::Matrix3d Hr_reg = Hr;
+                                Hr_reg.diagonal().array() += 1.0 / (0.20 * 0.20);
+                                const Eigen::Vector3d dth = Hr_reg.ldlt().solve(-gr);
+                                if (!dth.allFinite())
+                                    break;
+                                R_rot_lidar = engine::orthonormalizeSO3(R_rot_lidar * engine::expSO3(dth));
+                                if (dth.norm() < 1e-4)
+                                    break;
                             }
-                            Hr = (0.5 * (Hr + Hr.transpose())).eval();
-                            last_Hr = Hr;
-                            Eigen::Matrix3d Hr_reg = Hr;
-                            Hr_reg.diagonal().array() += 1.0 / (0.20 * 0.20);
-                            const Eigen::Vector3d dth = Hr_reg.ldlt().solve(-gr);
-                            if (!dth.allFinite())
-                                break;
-                            R_rot_lidar = engine::orthonormalizeSO3(R_rot_lidar * engine::expSO3(dth));
-                            if (dth.norm() < 1e-4)
-                                break;
-                        }
-                        int n_obs_r = 0;
-                        {
-                            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_r(last_Hr);
-                            constexpr double kObsLamR = 1.0 / (0.005 * 0.005);
-                            if (eig_r.info() == Eigen::Success) {
-                                for (int j = 0; j < 3; ++j)
-                                    if (eig_r.eigenvalues()(j) >= kObsLamR)
-                                        ++n_obs_r;
+                            int n_obs_r = 0;
+                            {
+                                Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_r(last_Hr);
+                                constexpr double kObsLamR = 1.0 / (0.005 * 0.005);
+                                if (eig_r.info() == Eigen::Success) {
+                                    for (int j = 0; j < 3; ++j)
+                                        if (eig_r.eigenvalues()(j) >= kObsLamR)
+                                            ++n_obs_r;
+                                }
                             }
+                            if (n_obs_r >= 2)
+                                anchor.R_rot_lidar_prev = R_rot_lidar;
+                            const Eigen::Vector3d th_lidar = engine::logSO3(R_rot_lidar);
+                            const double lidar_rate = dwell_dt_s > 0.0 ? (th_lidar.norm() / dwell_dt_s) : 0.0;
+                            const Eigen::Vector3d th_lidar_pan =
+                                engine::logSO3(anchor.R_lidar_pan_ref.transpose() * R_rot_lidar);
+                            const double lidar_rate_pan = pan_dt_s > 0.0 ? (th_lidar_pan.norm() / pan_dt_s) : 0.0;
+                            if (n_obs_r >= 2 &&
+                                ((lidar_rate >= 0.012 && th_lidar.dot(th_gyro) > 0.0) ||
+                                 (pan_dt_s >= 0.14 && lidar_rate_pan >= 0.012 && th_lidar_pan.dot(th_gyro_pan) > 0.0)))
+                                zaru_allowed = false;
                         }
-                        if (n_obs_r >= 2)
-                            anchor.R_rot_lidar_prev = R_rot_lidar;
-                        const Eigen::Vector3d th_lidar = engine::logSO3(R_rot_lidar);
-                        const double lidar_rate = dwell_dt_s > 0.0 ? (th_lidar.norm() / dwell_dt_s) : 0.0;
-                        const Eigen::Vector3d th_lidar_pan =
-                            engine::logSO3(anchor.R_lidar_pan_ref.transpose() * R_rot_lidar);
-                        const double lidar_rate_pan = pan_dt_s > 0.0 ? (th_lidar_pan.norm() / pan_dt_s) : 0.0;
-                        if (n_obs_r >= 2 &&
-                            ((lidar_rate >= 0.012 && th_lidar.dot(th_gyro) > 0.0) ||
-                             (pan_dt_s >= 0.14 && lidar_rate_pan >= 0.012 && th_lidar_pan.dot(th_gyro_pan) > 0.0)))
-                            zaru_allowed = false;
-                    }
 
-                    if (rel_f_err > 0.30) {
-                        // Linear acceleration detected relative to the frozen anchor: veto ZUPT
-                        // without promoting an unverified anchor to f_world_rest or extending expiry.
-                        clearAnchorMap(nav.zupt_anchor);
-                        res.imu_calm_gravity = false;
-                        imu_calm_gravity = false;
-                    } else if (nav.static_imu_streak < 3u) {
-                        // Entry window (scans 1-2): reject proven smooth constant-velocity motion
-                        // (v >= 0.12 m/s); otherwise preserve fast handheld stop locking (< 0.55 m/s)
-                        // or recover from >= 0.55 m/s velocity slips after 3 consecutive verified still scans.
-                        if (v_norm >= 0.55) {
-                            if (!proven_still_recovery) {
+                        if (rel_f_err > 0.30) {
+                            // Linear acceleration detected relative to the frozen anchor: veto ZUPT
+                            // without promoting an unverified anchor to f_world_rest or extending expiry.
+                            clearAnchorMap(nav.zupt_anchor);
+                            res.imu_calm_gravity = false;
+                            imu_calm_gravity = false;
+                        } else if (nav.static_imu_streak < 3u) {
+                            // Entry window (scans 1-2): reject proven smooth constant-velocity motion
+                            // (v >= 0.12 m/s); otherwise preserve fast handheld stop locking (< 0.55 m/s)
+                            // or recover from >= 0.55 m/s velocity slips after 3 consecutive verified still scans.
+                            if (v_norm >= 0.55) {
+                                if (!proven_still_recovery) {
+                                    clearAnchorMap(nav.zupt_anchor);
+                                } else {
+                                    anchor.t_ak_prev = t_ak;
+                                    anchor.has_t_prev = (valid_anchor_obs >= 12 && n_obs_t > 0);
+                                    ++anchor.quiet_scans;
+                                    if (anchor.densify_scans < 4 && valid_anchor_obs >= 12 && t_ak.norm() < 0.020) {
+                                        auto dense_pts = collectRotDeskewed(3000);
+                                        for (auto& p : dense_pts)
+                                            p = R_ak * p + t_ak;
+                                        if (!dense_pts.empty()) {
+                                            anchor.fine_map.insert(dense_pts);
+                                            anchor.fine_map.finalizePlanes();
+                                            ++anchor.densify_scans;
+                                        }
+                                    }
+                                    if (anchor.quiet_scans >= 3u) {
+                                        imu_physically_static = true;
+                                        static_credit = 3u;
+                                        if ((f_world_now + nav.g).norm() < 0.35) {
+                                            anchor.has_rest_ref = true;
+                                            anchor.rest_ref_t_ns = scan_end_ns;
+                                            anchor.f_world_rest = f_world_now;
+                                        }
+                                    }
+                                }
+                            } else if (v_norm >= 0.12 && (fast_move_veto || mono_slow_veto)) {
                                 clearAnchorMap(nav.zupt_anchor);
                             } else {
                                 anchor.t_ak_prev = t_ak;
@@ -863,55 +889,29 @@ namespace lfs::slam::lidar {
                                         ++anchor.densify_scans;
                                     }
                                 }
-                                if (anchor.quiet_scans >= 3u) {
-                                    imu_physically_static = true;
-                                    static_credit = 3u;
-                                    if ((f_world_now + nav.g).norm() < 0.35) {
-                                        anchor.has_rest_ref = true;
-                                        anchor.rest_ref_t_ns = scan_end_ns;
-                                        anchor.f_world_rest = f_world_now;
-                                    }
+                                imu_physically_static = true;
+                                if (nav.static_imu_streak + static_credit >= 3u &&
+                                    (f_world_now + nav.g).norm() < 0.35) {
+                                    anchor.has_rest_ref = true;
+                                    anchor.rest_ref_t_ns = scan_end_ns;
+                                    anchor.f_world_rest = f_world_now;
                                 }
                             }
-                        } else if (v_norm >= 0.12 && (fast_move_veto || mono_slow_veto)) {
-                            clearAnchorMap(nav.zupt_anchor);
                         } else {
+                            // Active dwell (streak >= 3): stays locked cleanly without outdoor sway or
+                            // long-dwell gyro lever-arm drift chatter; exits immediately when IMU moves
+                            // or specific force shifts > 0.30 m/s^2.
                             anchor.t_ak_prev = t_ak;
                             anchor.has_t_prev = (valid_anchor_obs >= 12 && n_obs_t > 0);
                             ++anchor.quiet_scans;
-                            if (anchor.densify_scans < 4 && valid_anchor_obs >= 12 && t_ak.norm() < 0.020) {
-                                auto dense_pts = collectRotDeskewed(3000);
-                                for (auto& p : dense_pts)
-                                    p = R_ak * p + t_ak;
-                                if (!dense_pts.empty()) {
-                                    anchor.fine_map.insert(dense_pts);
-                                    anchor.fine_map.finalizePlanes();
-                                    ++anchor.densify_scans;
-                                }
-                            }
-                            imu_physically_static = true;
-                            if (nav.static_imu_streak + static_credit >= 3u &&
-                                (f_world_now + nav.g).norm() < 0.35) {
+                            if ((f_world_now + nav.g).norm() < 0.35) {
                                 anchor.has_rest_ref = true;
                                 anchor.rest_ref_t_ns = scan_end_ns;
                                 anchor.f_world_rest = f_world_now;
                             }
+                            imu_physically_static = true;
                         }
-                    } else {
-                        // Active dwell (streak >= 3): stays locked cleanly without outdoor sway or
-                        // long-dwell gyro lever-arm drift chatter; exits immediately when IMU moves
-                        // or specific force shifts > 0.30 m/s^2.
-                        anchor.t_ak_prev = t_ak;
-                        anchor.has_t_prev = (valid_anchor_obs >= 12 && n_obs_t > 0);
-                        ++anchor.quiet_scans;
-                        if ((f_world_now + nav.g).norm() < 0.35) {
-                            anchor.has_rest_ref = true;
-                            anchor.rest_ref_t_ns = scan_end_ns;
-                            anchor.f_world_rest = f_world_now;
-                        }
-                        imu_physically_static = true;
                     }
-                }
                 }
             }
         } else {
