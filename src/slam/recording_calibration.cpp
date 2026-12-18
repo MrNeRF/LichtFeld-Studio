@@ -269,12 +269,99 @@ namespace lfs::slam {
         }
     } // namespace
 
+    namespace {
+        std::shared_ptr<const RecordingPreviewCalibration> splitInsvPreviewCalibration(const InsvMakerMetadata& maker,
+                                                                                       const json& tracks) {
+            const bool x2 = maker.camera_type == "Insta360 ONE X2";
+            if ((!x2 && maker.camera_type != "Insta360 X3") || tracks.size() != 2 ||
+                !tracks[0].contains("source_path") || !tracks[1].contains("source_path") ||
+                tracks[0]["source_path"] == tracks[1]["source_path"])
+                return {};
+
+            const auto crop = [&](uint32_t key) {
+                const auto it = maker.window_crop_info.find(key);
+                return it != maker.window_crop_info.end() && it->second.size() == 1 ? it->second.front() : 0;
+            };
+            const auto sensor = crop(1);
+            const auto window = crop(3);
+            if (sensor == 0 || sensor > 65536 || sensor != crop(2) || window == 0 ||
+                window != crop(4) || window > sensor || crop(5) != 0 || crop(6) != 0)
+                return {};
+
+            const auto profile = std::ranges::find(maker.calibration_profiles, 54u,
+                                                   &InsvCalibrationProfile::protobuf_field);
+            if (profile == maker.calibration_profiles.end() || !profile->parse_error.empty() || profile->lenses.size() != 2)
+                return {};
+
+            constexpr double deg = std::numbers::pi_v<double> / 180.0;
+            const double crop_margin = (sensor - window) * 0.5;
+            const double axis_sign = x2 ? 1.0 : -1.0;
+            RecordingPreviewCalibration result{};
+            for (size_t i = 0; i < result.size(); ++i) {
+                const auto& lens = profile->lenses[i];
+                const auto& track = tracks[i];
+                const int width = track.value("width", 0);
+                if (width <= 0 || width != track.value("height", 0) || track.value("display_rotation", 0) != 0 ||
+                    static_cast<uint32_t>(width) * (x2 ? 1u : 2u) != window ||
+                    lens.width != 2 * static_cast<int>(sensor) || lens.height != static_cast<int>(sensor) ||
+                    lens.lens_type != (x2 ? 41 : 71) || lens.distortion_v6 || !(lens.xi > 1.0))
+                    return {};
+
+                // These split recordings already contain upright rasters. Apply
+                // only the offset from each layout's factory orientation.
+                const double factory_roll = x2 ? (i == 0 ? 180.0 : 0.0) : 90.0;
+                const double roll = std::remainder(lens.roll - factory_roll, 360.0);
+                if (!(std::abs(roll) < 5.0 && std::abs(lens.yaw) < 5.0 && std::abs(lens.pitch) < 5.0))
+                    return {};
+                const double sign = i == 0 ? 1.0 : -1.0;
+                const Eigen::Matrix3d axes = Eigen::Vector3d{sign, -1.0, -sign}.asDiagonal();
+                const Eigen::Matrix3d rotation =
+                    (Eigen::AngleAxisd(axis_sign * roll * deg, Eigen::Vector3d::UnitZ()) *
+                     Eigen::AngleAxisd(axis_sign * lens.yaw * deg, Eigen::Vector3d::UnitX()) *
+                     Eigen::AngleAxisd(axis_sign * lens.pitch * deg, Eigen::Vector3d::UnitY()))
+                        .toRotationMatrix() *
+                    axes;
+                auto& out = result[i];
+                for (int row = 0; row < 3; ++row)
+                    for (int col = 0; col < 3; ++col)
+                        out.lens_from_view[3 * row + col] = rotation(row, col);
+
+                // The normalized preview polynomial stores p2 before p1.
+                out.distortion = {lens.k1, lens.k2, lens.k3, 0.0, 0.0, lens.p2, lens.p1};
+                out.xi = lens.xi;
+                out.fx = lens.fx / window;
+                out.fy = lens.fy / window;
+                out.cx = (lens.cx - static_cast<double>(i) * sensor - crop_margin) / window;
+                out.cy = (lens.cy - crop_margin) / window;
+                if (!(out.cx > 0.4 && out.cx < 0.6 && out.cy > 0.4 && out.cy < 0.6 &&
+                      out.fx > 0.0 && out.fy > 0.0))
+                    return {};
+
+                // The renderer blends across this ring. Reject profiles whose
+                // decoded crop cannot cover it without clamping the texture.
+                constexpr float overlap = kRecordingPreviewLensOverlap;
+                const float radial = std::sqrt(1.0f - overlap * overlap);
+                for (int j = 0; j < 64; ++j) {
+                    const float angle = 2.0f * std::numbers::pi_v<float> * static_cast<float>(j) / 64.0f;
+                    const auto uv = out.project({radial * std::cos(angle), radial * std::sin(angle),
+                                                 i == 0 ? overlap : -overlap});
+                    if (!(uv[0] >= 0.0f && uv[0] <= 1.0f && uv[1] >= 0.0f && uv[1] <= 1.0f))
+                        return {};
+                }
+            }
+            return std::make_shared<const RecordingPreviewCalibration>(std::move(result));
+        }
+    } // namespace
+
     std::shared_ptr<const RecordingPreviewCalibration> recordingPreviewCalibration(const RecordingMetadata& metadata) {
         if (!metadata.dji_osmo.empty())
             return osmoPreviewCalibration(metadata);
         if (!metadata.insta360 || !metadata.insta360->maker)
             return {};
         const auto& maker = *metadata.insta360->maker;
+        if (const auto tracks = metadata.report.find("video_tracks"); tracks != metadata.report.end() && tracks->is_array())
+            if (auto split = splitInsvPreviewCalibration(maker, *tracks))
+                return split;
         // These V6 layouts share the same opposed-lens axes and centered crop.
         int lens_type;
         if (maker.camera_type == "Insta360 X6")
@@ -562,6 +649,8 @@ namespace lfs::slam {
                 throw std::invalid_argument("Two-lens tracking needs a valid rig calibration JSON for packed dual-fisheye video.");
             throw std::invalid_argument("Two-lens tracking needs a fixed rig calibration JSON. Lens intrinsics were imported from the video.");
         }
+        if (metadata.hasPairedSplitInsvTracks())
+            throw std::invalid_argument(LOC("capture.err_split_insv_calibration"));
         std::ifstream input(lfs::core::native_fs::native_path(path));
         const auto config = json::parse(input);
         if (config.at("schema") != "lichtfeld-rig-v1" || config.at("cameras").size() != 2 ||

@@ -569,20 +569,13 @@ namespace lfs::slam {
         const uint32_t directory_length = read_u32(footer, 2);
         const uint32_t trailer_length = read_u32(footer, 38);
         const uint32_t trailer_version = read_u32(footer, 42);
-        if (footer_id != 0)
+        const bool legacy_records = trailer_version == 3 && footer_id == 0x101;
+        if (footer_id != 0 && !legacy_records)
             fail(std::format("unexpected footer id {}", footer_id));
         if (trailer_length < footer_size || trailer_length > options.max_trailer_bytes || trailer_length > file_size)
             fail(std::format("invalid trailer length {}", trailer_length));
-        if (!directory_length || directory_length > options.max_directory_bytes || directory_length > trailer_length - footer_size ||
-            directory_length % 10)
-            fail(std::format("invalid directory length {}", directory_length));
         const uint64_t trailer_start = file_size - trailer_length;
-        const uint64_t directory_start = file_size - footer_size - directory_length;
-        if (directory_start < trailer_start)
-            fail("directory lies before trailer start");
-        const uint64_t payload_limit = trailer_length - footer_size - directory_length;
-        const auto directory = read_at(input, directory_start, directory_length, options, file_size,
-                                       options.max_directory_bytes);
+        const uint64_t payload_limit = trailer_length - footer_size;
 
         InsvMetadata result;
         result.input = path;
@@ -591,28 +584,60 @@ namespace lfs::slam {
         result.trailer_version = trailer_version;
         result.trailer_length = trailer_length;
         result.trailer_start = trailer_start;
-        result.directory_length = directory_length;
+        result.directory_length = legacy_records ? 0 : directory_length;
         struct Entry {
             uint16_t id;
             uint32_t size;
             uint32_t offset;
         };
         std::vector<Entry> entries;
-        uint64_t total_record_bytes = 0;
-        for (size_t pos = 0; pos < directory.size(); pos += 10) {
-            check_stop(options.stop);
-            const Entry entry{read_u16(directory, pos), read_u32(directory, pos + 2), read_u32(directory, pos + 6)};
-            if (!entry.id && !entry.size && !entry.offset)
-                continue;
-            if (uint64_t(entry.offset) + uint64_t(entry.size) > payload_limit)
-                fail(std::format("record 0x{:x} overlaps directory/footer or exceeds trailer payload", entry.id));
-            if (entry.size > options.max_record_bytes)
-                fail(std::format("record 0x{:x} size {} exceeds configured bound {}", entry.id, entry.size,
-                                 options.max_record_bytes));
-            if (total_record_bytes > payload_limit || entry.size > payload_limit - total_record_bytes)
-                fail("record directory total exceeds bounded trailer payload");
-            total_record_bytes += entry.size;
-            entries.push_back(entry);
+        if (legacy_records) {
+            // Version 3 places a six-byte record descriptor after each payload.
+            // The final descriptor occupies the first six bytes of the footer.
+            constexpr uint32_t descriptor_size = 6;
+            uint32_t end = uint32_t(payload_limit);
+            uint16_t id = footer_id;
+            uint32_t size = directory_length;
+            while (true) {
+                check_stop(options.stop);
+                if (!id || !size || size > end || size > options.max_record_bytes)
+                    fail("legacy record exceeds bounded trailer payload");
+                if (entries.size() >= options.max_directory_bytes / descriptor_size)
+                    fail("legacy record descriptors exceed configured bound");
+                const uint32_t start = end - size;
+                entries.push_back({id, size, start});
+                if (start == 0)
+                    break;
+                if (start < descriptor_size)
+                    fail("legacy record descriptor is truncated");
+                end = start - descriptor_size;
+                const auto descriptor = read_at(input, trailer_start + end, descriptor_size, options, file_size, descriptor_size);
+                id = read_u16(descriptor, 0);
+                size = read_u32(descriptor, 2);
+            }
+        } else {
+            if (!directory_length || directory_length > options.max_directory_bytes || directory_length > payload_limit ||
+                directory_length % 10)
+                fail(std::format("invalid directory length {}", directory_length));
+            const uint64_t record_limit = payload_limit - directory_length;
+            const auto directory = read_at(input, trailer_start + record_limit, directory_length, options, file_size,
+                                           options.max_directory_bytes);
+            uint64_t total_record_bytes = 0;
+            for (size_t pos = 0; pos < directory.size(); pos += 10) {
+                check_stop(options.stop);
+                const Entry entry{read_u16(directory, pos), read_u32(directory, pos + 2), read_u32(directory, pos + 6)};
+                if (!entry.id && !entry.size && !entry.offset)
+                    continue;
+                if (uint64_t(entry.offset) + uint64_t(entry.size) > record_limit)
+                    fail(std::format("record 0x{:x} overlaps directory/footer or exceeds trailer payload", entry.id));
+                if (entry.size > options.max_record_bytes)
+                    fail(std::format("record 0x{:x} size {} exceeds configured bound {}", entry.id, entry.size,
+                                     options.max_record_bytes));
+                if (entry.size > record_limit - total_record_bytes)
+                    fail("record directory total exceeds bounded trailer payload");
+                total_record_bytes += entry.size;
+                entries.push_back(entry);
+            }
         }
         auto ordered_entries = entries;
         std::sort(ordered_entries.begin(), ordered_entries.end(),
@@ -635,6 +660,8 @@ namespace lfs::slam {
                                          options.max_record_bytes);
             result.maker = parse_maker(payload);
         }
+        if (options.maker_only)
+            return result;
         for (const auto entry : entries) {
             check_stop(options.stop);
             InsvRecordDescriptor descriptor;

@@ -259,6 +259,14 @@ namespace lfs::slam {
             throw std::runtime_error("Rig video pairing previously failed; reopen the input before continuing");
         if (d.stop.stop_requested() || d.counters.finished)
             return false;
+        const auto past_end = [&](const double time) {
+            return d.options.common_end_time && time + 1e-8 >= *d.options.common_end_time;
+        };
+        if (d.options.common_end_time && past_end(d.camera_timestamp(0, minimum_timestamp)) &&
+            past_end(d.camera_timestamp(1, minimum_timestamp))) {
+            d.counters.finished = true;
+            return false;
+        }
         if (d.options.decoding.causal_replay && d.source_epoch.time_since_epoch().count() == 0)
             throw std::runtime_error("Set the common rig source epoch before causal decoding");
         try {
@@ -326,6 +334,9 @@ namespace lfs::slam {
                         return false;
                 }
             }
+            for (size_t i = 0; i < have_frame.size(); ++i)
+                if (have_frame[i] && past_end(candidate.cameras[i].timestamp))
+                    have_frame[i] = false;
             if (!have_frame[0] && !have_frame[1]) {
                 d.counters.finished = true;
                 return false;

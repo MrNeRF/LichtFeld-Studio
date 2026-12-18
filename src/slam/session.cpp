@@ -3478,6 +3478,8 @@ namespace lfs::slam {
     void Session::start(const Options& requested) {
         const bool explicit_learned = requested.depth_method == DepthMethod::Learned;
         Options options = requested;
+        if (options.capture_source)
+            options.capture_source->validateSplitVideoSources();
         options.resolveDepthDefaults();
         if (options.depth_calibration != "affine" && options.depth_calibration != "scale")
             throw std::invalid_argument("depth_calibration must be affine or scale");
@@ -3529,6 +3531,17 @@ namespace lfs::slam {
                         options.video = options.videos.front();
                     }
                 }
+            }
+        }
+        if (!options.packed_fisheye && !options.assume_equirectangular) {
+            if (!options.videos.empty()) {
+                const bool had_multiple_inputs = options.videos.size() > 1;
+                options.videos = resolveRecordingVideoPaths(options.videos, options.camera_vendor);
+                options.video = options.videos.front();
+                if (had_multiple_inputs && options.videos.size() == 1)
+                    options.videos.clear();
+            } else {
+                options.video = resolveRecordingVideoPaths({options.video}, options.camera_vendor).front();
             }
         }
         if (options.processing_width < 640 || options.processing_width > 2560 || !std::isfinite(options.target_fps) || options.target_fps < 1 || options.target_fps > 60)

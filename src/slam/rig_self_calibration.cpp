@@ -266,7 +266,6 @@ namespace lfs::slam {
         // Sample an active high-parallax sequential window of synchronized frames and extract masked RootSIFT.
         SampledWindow sampleCalibrationWindow(const Options& options,
                                               const RecordingMetadata& metadata,
-                                              const std::array<int, 2>& stream_indices,
                                               bool is_image_sequence,
                                               bool optimize_intrinsics,
                                               std::stop_token stop,
@@ -296,17 +295,10 @@ namespace lfs::slam {
                                                ? VideoColorMatrix::BT601
                                                : VideoColorMatrix::SoftwareDefault;
 
-            double duration = std::numeric_limits<double>::infinity();
-            for (unsigned lens = 0; lens < 2; ++lens) {
-                reader.cameras[lens].path = options.video;
-                reader.cameras[lens].video_stream_index = stream_indices[lens];
-                reader.cameras[lens].metadata_format = RigMetadataFormat::None;
-                for (const auto& track : metadata.report.at("video_tracks")) {
-                    if (track.at("stream_index") == stream_indices[lens]) {
-                        duration = std::min(duration, track.at("duration_seconds").get<double>());
-                    }
-                }
-            }
+            configureRecordingRigInputs(reader, metadata, options.video);
+            const auto& tracks = metadata.report.at("video_tracks");
+            const auto duration = std::min(tracks.at(0).at("duration_seconds").get<double>(),
+                                           tracks.at(1).at("duration_seconds").get<double>());
             if (!std::isfinite(duration) || duration <= 0.0)
                 throw std::runtime_error("Cannot determine duration for dual-fisheye self-calibration");
 
@@ -2587,7 +2579,7 @@ namespace lfs::slam {
         LOG_INFO("Running dual-fisheye self-calibration bootstrap ({})...", mode_name);
 
         const auto window =
-            sampleCalibrationWindow(options, metadata, stream_indices, is_dual_image_seq, optimize_intrinsics, stop, progress_cb);
+            sampleCalibrationWindow(options, metadata, is_dual_image_seq, optimize_intrinsics, stop, progress_cb);
         if (window.pairs.size() < 12)
             throw std::runtime_error("Dual-fisheye self-calibration needs at least 12 active image pairs");
 

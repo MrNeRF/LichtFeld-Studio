@@ -599,6 +599,36 @@ TEST(ImageSequenceAndMasks, DualSequenceDiscoveryAndStaticMaskReuse) {
     EXPECT_EQ(f0.cameras[0].mask.data_ptr(), f1.cameras[0].mask.data_ptr());
     EXPECT_EQ(f1.cameras[0].mask.data_ptr(), f2.cameras[0].mask.data_ptr());
     EXPECT_EQ(f0.cameras[1].mask.data_ptr(), f1.cameras[1].mask.data_ptr());
+
+    const auto calibration = base / "swapped.rig.json";
+    const auto lens_calibration = nlohmann::json{
+        {"model", "ThetaPolynomial4"},
+        {"width", W},
+        {"height", H},
+        {"theta_polynomial4", {0.0, 0.0, 0.0, 0.0}},
+        {"theta_max", 1.8},
+        {"camera_matrix", {{90., 0., W / 2.}, {0., 90., H / 2.}, {0., 0., 1.}}}};
+    nlohmann::json cameras = nlohmann::json::array();
+    for (const int lens : {0, 1}) {
+        cameras.push_back({{"profile_id", "inline"}, {"stream_index", 1 - lens}, {"lens_calibration", lens_calibration}, {"sensor_from_rig_rotation", {{1., 0., 0.}, {0., 1., 0.}, {0., 0., 1.}}}, {"sensor_from_rig_translation", {-0.06 * lens, 0., 0.}}});
+    }
+    {
+        std::ofstream file(lfs::core::native_fs::native_path(calibration));
+        file << nlohmann::json{{"schema", "lichtfeld-rig-v1"}, {"provenance", "synthetic fixture"}, {"cameras", cameras}};
+    }
+    const auto rig = loadRecordingRigConfiguration(meta, calibration, W);
+    const auto indices = recordingRigTrackIndices(
+        meta, {rig.cameras[0].video_stream_index, rig.cameras[1].video_stream_index});
+    EXPECT_EQ(indices, (std::array<size_t, 2>{1, 0}));
+    RigVideoOptions swapped_inputs = ropts;
+    configureRecordingRigInputs(swapped_inputs, meta, base, indices);
+    EXPECT_EQ(swapped_inputs.cameras[0].video_stream_index, 1);
+    EXPECT_EQ(swapped_inputs.cameras[1].video_stream_index, 0);
+    RigVideo swapped_reader(swapped_inputs);
+    RigVideoFrame swapped_pair;
+    ASSERT_TRUE(swapped_reader.next(swapped_pair, 0.0));
+    EXPECT_EQ(swapped_pair.cameras[0].source_image_path, f0.cameras[1].source_image_path);
+    EXPECT_EQ(swapped_pair.cameras[1].source_image_path, f0.cameras[0].source_image_path);
 }
 
 TEST(SlamImageWriter, PropagatesEncoderFailureAfterJoiningWorkers) {
@@ -11183,8 +11213,11 @@ namespace {
         appendProtoVarint(out, value);
     }
 
-    void writeMinimalInsvTrailer(const std::filesystem::path& path, const std::vector<uint8_t>& maker_pb) {
-        std::vector<uint8_t> buf = maker_pb;
+    void writeMinimalInsvTrailer(const std::filesystem::path& path, const std::vector<uint8_t>& maker_pb,
+                                 const bool legacy = false, const size_t extra_prefix = 0,
+                                 const uint32_t extra_record_size = 0) {
+        std::vector<uint8_t> buf(extra_prefix, 0);
+        buf.insert(buf.end(), maker_pb.begin(), maker_pb.end());
         auto push_u16 = [&](uint16_t v) {
             buf.push_back(uint8_t(v & 0xffu));
             buf.push_back(uint8_t((v >> 8) & 0xffu));
@@ -11194,17 +11227,23 @@ namespace {
                 buf.push_back(uint8_t((v >> s) & 0xffu));
         };
         // Directory: single 0x101 (MakerMetadataProtobuf) entry at offset 0.
-        push_u16(0x0101u);
-        push_u32(static_cast<uint32_t>(maker_pb.size()));
-        push_u32(0u);
+        if (!legacy) {
+            push_u16(0x0101u);
+            push_u32(static_cast<uint32_t>(maker_pb.size()));
+            push_u32(0u);
+        }
         // 78-byte terminal footer.
-        const uint32_t dir_len = 10u;
-        const uint32_t trailer_len = static_cast<uint32_t>(maker_pb.size()) + dir_len + 78u;
+        const uint32_t dir_len = legacy ? static_cast<uint32_t>(maker_pb.size()) + extra_record_size : 10u;
+        const uint32_t trailer_len = static_cast<uint32_t>(buf.size()) + 78u;
         std::array<uint8_t, 78> footer{};
         auto put_u32 = [&](size_t off, uint32_t v) {
             for (unsigned i = 0; i < 4; ++i)
                 footer[off + i] = uint8_t((v >> (8 * i)) & 0xffu);
         };
+        if (legacy) {
+            footer[0] = 1u;
+            footer[1] = 1u;
+        }
         put_u32(2, dir_len);
         put_u32(38, trailer_len);
         put_u32(42, 3u);
@@ -11259,6 +11298,164 @@ namespace {
         return opts;
     }
 } // namespace
+
+TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
+    const auto dir = lfs::core::native_fs::temp_directory_path() /
+                     ("lfs_insv_legacy_test_" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(dir, ec);
+        }
+    } cleanup{dir};
+
+    std::vector<uint8_t> maker;
+    appendProtoString(maker, 2, "Insta360 ONE X2");
+    const auto valid = dir / "legacy.insv";
+    const auto truncated = dir / "truncated.insv";
+    const auto oversized = dir / "oversized.insv";
+    writeMinimalInsvTrailer(valid, maker, true);
+    writeMinimalInsvTrailer(truncated, maker, true, 1);
+    writeMinimalInsvTrailer(oversized, maker, true, 0, 1);
+
+    const auto parsed = readInsvMetadata(valid);
+    ASSERT_TRUE(parsed.maker);
+    EXPECT_EQ(parsed.maker->camera_type, "Insta360 ONE X2");
+    EXPECT_EQ(parsed.records.size(), 1u);
+    const auto identity = readInsvMetadata(valid, {.maker_only = true});
+    ASSERT_TRUE(identity.maker);
+    EXPECT_EQ(identity.maker->camera_type, parsed.maker->camera_type);
+    EXPECT_TRUE(identity.records.empty());
+    EXPECT_THROW(readInsvMetadata(truncated), std::runtime_error);
+    EXPECT_THROW(readInsvMetadata(oversized), std::runtime_error);
+
+    const auto primary = dir / "VID_20200101_010101_00_001.insv";
+    const auto secondary = dir / "VID_20200101_010101_10_001.insv";
+    {
+        std::ofstream file(lfs::core::native_fs::native_path(secondary), std::ios::binary);
+        file.put('x');
+        ASSERT_TRUE(file);
+    }
+    writeMinimalInsvTrailer(primary, maker, true, 0, 1);
+    EXPECT_EQ(resolveRecordingVideoPaths({secondary}, CameraVendor::Auto), (std::vector{secondary}));
+    writeMinimalInsvTrailer(primary, maker, true);
+    EXPECT_EQ(resolveRecordingVideoPaths({secondary}, CameraVendor::Auto), (std::vector{primary}));
+}
+
+TEST(MultiBodyDualFisheye, SplitInsvExportsCommonTailAndRejectsRemovedLens) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA is required by VideoEncoder";
+
+    const auto dir = lfs::core::native_fs::temp_directory_path() /
+                     ("lfs_insv_pair_" + lfs::core::generate_uuid_v4().to_string());
+    lfs::core::native_fs::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(dir, ec);
+        }
+    } cleanup{dir};
+
+    const auto primary = dir / "VID_20200101_010101_00_001.insv";
+    const auto secondary = dir / "VID_20200101_010101_10_001.insv";
+    const auto encode = [&](const std::filesystem::path& path, const int count, const float intensity) {
+        const auto mp4 = dir / "fixture.mp4";
+        lfs::io::video::VideoEncoder encoder;
+        ASSERT_TRUE(encoder.open(mp4, {.preset = lfs::io::video::VideoPreset::CUSTOM,
+                                       .width = 64,
+                                       .height = 64,
+                                       .framerate = 4})
+                        .has_value());
+        const auto frame = lfs::core::Tensor::from_vector(
+            std::vector<float>(64 * 64 * 3, intensity), {64, 64, 3}, lfs::core::Device::CUDA);
+        for (int i = 0; i < count; ++i)
+            ASSERT_TRUE(encoder.writeFrameGpu(frame.ptr<float>(), 64, 64, frame.stream()).has_value());
+        ASSERT_TRUE(encoder.close().has_value());
+        lfs::core::native_fs::rename(mp4, path);
+    };
+    ASSERT_NO_FATAL_FAILURE(encode(primary, 5, 0.2f));
+    ASSERT_NO_FATAL_FAILURE(encode(secondary, 4, 0.8f));
+    std::vector<uint8_t> maker;
+    appendProtoString(maker, 2, "Insta360 ONE X2");
+    const auto trailer = dir / "trailer.bin";
+    writeMinimalInsvTrailer(trailer, maker, true);
+    {
+        std::ifstream input(lfs::core::native_fs::native_path(trailer), std::ios::binary);
+        std::ofstream output(lfs::core::native_fs::native_path(primary), std::ios::binary | std::ios::app);
+        output << input.rdbuf();
+        ASSERT_TRUE(output);
+    }
+
+    const auto source = CaptureSource::open(std::vector{secondary, primary});
+    ASSERT_EQ(source->clipCount(), 1u);
+    ASSERT_EQ(source->lensCount(), 2u);
+    EXPECT_EQ(source->frameTimes(0), (std::vector<double>{0.0, 0.25, 0.5, 0.75}));
+    EXPECT_EQ(source->frameTimes(0), source->frameTimes(1));
+    const auto metadata = readRecordingMetadata(primary, CameraVendor::Auto);
+    EXPECT_TRUE(metadata.hasPairedSplitInsvTracks());
+    const auto explicit_calibration = dir / "rig.json";
+    {
+        std::ofstream file(lfs::core::native_fs::native_path(explicit_calibration));
+        file << "{}";
+    }
+    EXPECT_THROW(loadRecordingRigConfiguration(metadata, explicit_calibration, 64), std::invalid_argument);
+    {
+        RigVideoOptions reader_options;
+        const auto indices = recordingRigTrackIndices(metadata, {0, 0});
+        EXPECT_EQ(indices, (std::array<size_t, 2>{0, 1}));
+        configureRecordingRigInputs(reader_options, metadata, primary, indices);
+        EXPECT_EQ(reader_options.cameras[0].path, primary);
+        EXPECT_EQ(reader_options.cameras[1].path, secondary);
+        RigVideo reader(reader_options);
+        RigVideoFrame pair;
+        for (size_t i = 0; i < 4; ++i)
+            ASSERT_TRUE(reader.next(pair));
+        EXPECT_FALSE(reader.next(pair));
+        EXPECT_FALSE(reader.diagnostics().unequal_end_of_stream);
+        reader.seek(0.5);
+        ASSERT_TRUE(reader.next(pair, 0.5));
+        EXPECT_NEAR(pair.timestamp, 0.5, 1e-8);
+        EXPECT_FALSE(reader.next(pair, 1.0));
+        EXPECT_FALSE(reader.diagnostics().failed);
+
+        reader_options.cameras[1].source_to_rig_offset_ns = 1'000'000;
+        RigVideo skewed(reader_options);
+        EXPECT_THROW(skewed.next(pair), std::runtime_error);
+        EXPECT_EQ(skewed.diagnostics().timestamp_mismatches, 1u);
+    }
+
+    lfs::io::CaptureRange tail;
+    tail.in_time = 0.75;
+    const auto output_dir = dir / "valid_export";
+    EXPECT_EQ(source->exportFrames(tail, output_dir, "png", 90).written_frames, 2u);
+    std::ifstream left(lfs::core::native_fs::native_path(output_dir / "frame_000003_lens1.png"), std::ios::binary);
+    std::ifstream right(lfs::core::native_fs::native_path(output_dir / "frame_000003_lens2.png"), std::ios::binary);
+    ASSERT_TRUE(left && right);
+    EXPECT_FALSE(std::equal(std::istreambuf_iterator<char>(left), {}, std::istreambuf_iterator<char>(right), {}));
+    ASSERT_TRUE(lfs::core::native_fs::remove(secondary));
+    EXPECT_THROW((void)source->exportFrames(tail, dir / "stale_export", "png", 90), std::runtime_error);
+    EXPECT_FALSE(lfs::core::native_fs::exists(dir / "stale_export"));
+    Options options;
+    options.video = primary;
+    options.capture_source = source;
+    Session session;
+    EXPECT_THROW(session.start(options), std::runtime_error);
+
+    const auto mono_source = CaptureSource::open(primary);
+    ASSERT_EQ(mono_source->lensCount(), 1u);
+    ASSERT_NO_FATAL_FAILURE(encode(secondary, 4, 0.8f));
+    options.capture_source = mono_source;
+    EXPECT_THROW(session.start(options), std::runtime_error);
+    EXPECT_THROW((void)mono_source->exportFrames(tail, dir / "new_lens_export", "png", 90), std::runtime_error);
+    EXPECT_FALSE(lfs::core::native_fs::exists(dir / "new_lens_export"));
+    ASSERT_TRUE(lfs::core::native_fs::remove(secondary));
+    ASSERT_NO_FATAL_FAILURE(encode(secondary, 2, 0.8f));
+    EXPECT_THROW((void)CaptureSource::open(primary), std::invalid_argument);
+}
 
 TEST(MultiBodyDualFisheye, InsvBodyFingerprintSeparatesBodiesAndHidesSerial) {
     const auto tmp_dir =

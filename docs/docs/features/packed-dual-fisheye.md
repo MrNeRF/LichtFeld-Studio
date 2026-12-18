@@ -8,6 +8,14 @@ Choose a `lichtfeld-rig-v1` JSON with two `cameras` entries in the order shown i
 
 This workflow accepts one unprojected video with unrotated frames. Videos already stitched into a panorama and files with rectangular lens views require a different source layout.
 
+## Insta360 360 recordings split across two files
+
+For compatible ONE X2 and X3 recordings with an original version 3 trailer, keep the matching `VID_…_00_….insv` and `VID_…_10_….insv` files in the same folder and open either file in Capture. Selecting both opens one clip. Capture checks both streams and opens compatible pairs as one recording. The native source images for each lens come from its own file.
+
+The 360 preview uses the embedded lens profile on compatible split ONE X2 and X3 recordings. It uses the nominal preview when the profile, decoded crop, or lens orientation falls outside the supported layouts.
+
+Start SLAM with automatic calibration for split INSV recordings. Explicit rig calibration JSON and automatic rig sidecars are unsupported for split INSV because the two streams belong to separate files. If Capture reports an incompatible pair, check that both files came from the same recording and reopen the source.
+
 ## Stitched equirectangular video
 
 Open a single unrotated 2:1 video tagged as a monoscopic equirectangular panorama. Capture keeps the panoramic image for timeline review, range selection, and mask editing. Start SLAM uses the projection declared by the video. A separate lens calibration is unnecessary.

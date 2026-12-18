@@ -329,13 +329,7 @@ namespace lfs::slam {
                                 options.packed_layout = input->packed->layout;
                                 options.reverse_packed_lenses = input->packed->reverse_lenses;
                             }
-                            for (size_t i = 0; i < 2; ++i) {
-                                options.cameras[i].path = playback_path;
-                                options.cameras[i].video_stream_index = current.stream_indices[i];
-                                // Metadata has already been inspected. Display only needs the
-                                // original container clocks; it never consumes IMU data.
-                                options.cameras[i].metadata_format = RigMetadataFormat::None;
-                            }
+                            configureRecordingRigInputs(options, metadata, playback_path);
                             rig = std::make_unique<RigVideo>(std::move(options), stop);
                             current.duration = std::min(tracks[0].value("duration_seconds", 0.0), tracks[1].value("duration_seconds", 0.0));
                         }
