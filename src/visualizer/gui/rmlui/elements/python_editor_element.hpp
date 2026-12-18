@@ -18,6 +18,7 @@ namespace lfs::vis::gui {
     class LFS_VIS_API PythonEditorElement final : public Rml::Element {
     public:
         explicit PythonEditorElement(const Rml::String& tag);
+        ~PythonEditorElement() override;
 
         void setEditor(editor::PythonEditor* editor);
         void setFontSizePx(float font_size_px);
@@ -29,9 +30,9 @@ namespace lfs::vis::gui {
         bool GetIntrinsicDimensions(Rml::Vector2f& dimensions, float& ratio) override;
 
     private:
-        class DragEndListener final : public Rml::EventListener {
+        class InputEventListener final : public Rml::EventListener {
         public:
-            explicit DragEndListener(PythonEditorElement& owner) : owner_(owner) {}
+            explicit InputEventListener(PythonEditorElement& owner) : owner_(owner) {}
             void ProcessEvent(Rml::Event& event) override;
 
         private:
@@ -40,7 +41,7 @@ namespace lfs::vis::gui {
 
         editor::PythonEditor* editor_ = nullptr;
         float font_size_px_ = 14.0f;
-        DragEndListener drag_end_listener_;
+        InputEventListener input_event_listener_;
     };
 
 } // namespace lfs::vis::gui

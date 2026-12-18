@@ -14,7 +14,7 @@ namespace lfs::vis::gui {
 
     PythonEditorElement::PythonEditorElement(const Rml::String& tag)
         : Rml::Element(tag),
-          drag_end_listener_(*this) {
+          input_event_listener_(*this) {
         SetProperty("display", "block");
         SetProperty("overflow", "hidden");
         SetProperty("width", "100%");
@@ -22,10 +22,16 @@ namespace lfs::vis::gui {
         SetProperty("drag", "drag");
         SetAttribute("tabindex", "0");
         SetAttribute("data-text-input", "true");
-        AddEventListener(Rml::EventId::Dragend, &drag_end_listener_);
+        AddEventListener(Rml::EventId::Dragend, &input_event_listener_);
+        AddEventListener(Rml::EventId::Mousescroll, &input_event_listener_);
     }
 
-    void PythonEditorElement::DragEndListener::ProcessEvent(Rml::Event& event) {
+    PythonEditorElement::~PythonEditorElement() {
+        RemoveEventListener(Rml::EventId::Mousescroll, &input_event_listener_);
+        RemoveEventListener(Rml::EventId::Dragend, &input_event_listener_);
+    }
+
+    void PythonEditorElement::InputEventListener::ProcessEvent(Rml::Event& event) {
         if (owner_.editor_) {
             owner_.editor_->processRmlEvent(owner_, event);
         }

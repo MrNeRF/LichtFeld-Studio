@@ -3311,13 +3311,15 @@ namespace lfs::vis::editor {
             return;
         }
 
-        if (type == "mousewheel") {
+        if (event.GetId() == Rml::EventId::Mousescroll) {
+            const float wheel = event.GetParameter("wheel_delta_y", 0.0f);
+            if (wheel == 0.0f)
+                return;
+
             const auto mouse = local_mouse();
             impl_->mouse_x = mouse.x;
             impl_->mouse_y = mouse.y;
             impl_->mouse_pos_valid = true;
-            const float wheel = event.GetParameter("wheel_delta_y",
-                                                   event.GetParameter("wheel_delta", 0.0f));
             impl_->editor->OnMouseWheel(mouse, -wheel);
             event.StopPropagation();
             return;
