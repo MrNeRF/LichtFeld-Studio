@@ -5,6 +5,7 @@
 #include "backward.h"
 #include "buffer_utils.h"
 #include "core/cuda/memory_arena.hpp"
+#include "core/logger.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "forward.h"
@@ -429,10 +430,13 @@ namespace fast_lfs::rasterization {
 
                 arena->end_frame(frame_id);
                 frame_started = false;
+                const int prev_cap = visible_cap;
                 const int needed = forward_result.n_visible;
                 visible_cap = (attempt == 0)
                                   ? std::min(n_primitives, std::max(needed + needed / 16, needed + 4096))
                                   : n_primitives;
+                LOG_DEBUG("FastGS forward visible_cap overflow (attempt=%d, visible=%d, cap=%d, n_primitives=%d), retrying with cap=%d",
+                          attempt + 1, needed, prev_cap, n_primitives, visible_cap);
                 tl_visible_cap_hint = visible_cap;
                 tl_visible_cap_n_prim = n_primitives;
                 tl_visible_low_streak = 0;

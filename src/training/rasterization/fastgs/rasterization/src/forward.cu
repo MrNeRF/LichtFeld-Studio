@@ -103,6 +103,37 @@ namespace {
         }
     };
 
+    // Persistent per-thread pinned host buffer for single-pass scan count readback.
+    struct PinnedScanHeaderCache {
+        raster::ScanHeader* ptr = nullptr;
+        bool init_attempted = false;
+
+        raster::ScanHeader* get() noexcept {
+            if (!init_attempted) {
+                init_attempted = true;
+                void* allocated = nullptr;
+                if (cudaHostAlloc(&allocated, sizeof(raster::ScanHeader), cudaHostAllocDefault) == cudaSuccess) {
+                    ptr = static_cast<raster::ScanHeader*>(allocated);
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+            return ptr;
+        }
+
+        ~PinnedScanHeaderCache() {
+            if (ptr) {
+                (void)cudaFreeHost(ptr);
+                ptr = nullptr;
+            }
+        }
+    };
+
+    raster::ScanHeader* pinned_scan_header() noexcept {
+        static thread_local PinnedScanHeaderCache cache;
+        return cache.get();
+    }
+
     // test hooks (host-side; passed as kernel args each launch).
     std::atomic<int> g_sort_mode{2};
     std::atomic<bool> g_touched_gating{true};
@@ -414,6 +445,18 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     check_cuda_with_fastgs_status(cudaGetLastError(), "preprocess", forward_status, "preprocess", static_cast<uint64_t>(n_primitives), n_tiles_u64);
     sync_fastgs_phase_if_requested("preprocess", forward_status, "preprocess", static_cast<uint64_t>(n_primitives), n_tiles_u64);
 
+    ScanHeader h_scan{};
+    ScanHeader* const h_scan_pinned = pinned_scan_header();
+    if (h_scan_pinned) {
+        check_cuda_with_fastgs_status(
+            cudaMemcpyAsync(
+                h_scan_pinned, per_primitive_buffers.scan_header, sizeof(h_scan), cudaMemcpyDeviceToHost, stream),
+            "cudaMemcpyAsync(FastGS single-pass counts)",
+            forward_status,
+            "preprocess",
+            static_cast<uint64_t>(n_primitives),
+            n_tiles_u64);
+    }
     check_cuda_with_fastgs_status(
         cudaStreamSynchronize(stream),
         "cudaStreamSynchronize(FastGS single-pass scan)",
@@ -422,14 +465,17 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
         static_cast<uint64_t>(n_primitives),
         n_tiles_u64);
     LFS_FASTGS_PHASE_CHECK("cudaStreamSynchronize(FastGS single-pass scan)");
-    ScanHeader h_scan{};
-    check_cuda_with_fastgs_status(
-        cudaMemcpy(&h_scan, per_primitive_buffers.scan_header, sizeof(h_scan), cudaMemcpyDeviceToHost),
-        "cudaMemcpy(FastGS single-pass counts)",
-        forward_status,
-        "preprocess",
-        static_cast<uint64_t>(n_primitives),
-        n_tiles_u64);
+    if (h_scan_pinned) {
+        h_scan = *h_scan_pinned;
+    } else {
+        check_cuda_with_fastgs_status(
+            cudaMemcpy(&h_scan, per_primitive_buffers.scan_header, sizeof(h_scan), cudaMemcpyDeviceToHost),
+            "cudaMemcpy(FastGS single-pass counts)",
+            forward_status,
+            "preprocess",
+            static_cast<uint64_t>(n_primitives),
+            n_tiles_u64);
+    }
     const int n_visible = checked_fastgs_visible_count(h_scan.n_visible, n_primitives);
     if (n_visible > visible_cap) {
         ForwardResult overflow;

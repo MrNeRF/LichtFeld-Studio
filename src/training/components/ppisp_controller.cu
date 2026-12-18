@@ -4,6 +4,7 @@
 #include "core/crash_handler.hpp"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_ops.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "lfs/kernels/ppisp.cuh"
@@ -235,12 +236,13 @@ namespace lfs::training {
         conv2_out.conv1x1_bias_out(conv3_w_, conv3_b_, conv3_out);
         conv3_out.adaptive_avg_pool2d_out(POOL2_SIZE, POOL2_SIZE, shared_buf_pool2_);
 
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         auto flat = shared_buf_pool2_.flatten(1);
         cudaMemcpyAsync(fc_input_buffer_.ptr<float>(), flat.ptr<float>(), CNN_FLAT_DIM * sizeof(float),
-                        cudaMemcpyDeviceToDevice, nullptr);
+                        cudaMemcpyDeviceToDevice, stream);
         if (exposure_prior != 1.0f) {
             cudaMemcpyAsync(fc_input_buffer_.ptr<float>() + CNN_FLAT_DIM, &exposure_prior, sizeof(float),
-                            cudaMemcpyHostToDevice, nullptr);
+                            cudaMemcpyHostToDevice, stream);
         }
         cached_flat_ = fc_input_buffer_;
 
@@ -257,7 +259,7 @@ namespace lfs::training {
         assert(grad_output.shape()[0] == 1 && grad_output.shape()[1] == FC_OUTPUT_DIM);
 
         const float* const grad_fc4 = grad_output.ptr<float>();
-        cudaStream_t stream = nullptr;
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
 
         launch_outer_product_accumulate(grad_fc4, buf_fc3_.ptr<float>(), fc4_w_grad_.ptr<float>(), FC_OUTPUT_DIM,
                                         FC_HIDDEN_DIM, 1.0f, stream);
