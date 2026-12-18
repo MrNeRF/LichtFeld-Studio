@@ -2,17 +2,22 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/crop_polygon.hpp"
+#include "core/mesh_data.hpp"
 #include "gui/bounds_gizmo.hpp"
+#include "gui/gizmo_ray_utils.hpp"
 #include "gui/line_renderer.hpp"
 #include "gui/scale_gizmo.hpp"
 #include "internal/viewport.hpp"
 #include "operator/ops/align_ops.hpp"
 #include "project/session_state.hpp"
 #include "rendering/coordinate_conventions.hpp"
+#include "rendering/passes/vulkan_viewport_pass.hpp"
 #include "rendering/render_constants.hpp"
 #include "rendering/render_pass.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/rendering_types.hpp"
+#include "scene/scene_manager.hpp"
+#include "tools/selection_tool.hpp"
 
 #include <cmath>
 #include <glm/gtc/matrix_transform.hpp>
@@ -72,24 +77,79 @@ namespace lfs::vis {
         EXPECT_TRUE(DepthSample::pendingSample().pending());
         EXPECT_FALSE(DepthSample::pendingSample().hit());
 
-        // A hit at the pending code of the float contract stays a hit.
-        const auto behind_eye = DepthSample::makeHit(DepthSample::LEGACY_PENDING);
+        // A signed hit never aliases a status code.
+        const auto behind_eye = DepthSample::makeHit(-2.0f);
         EXPECT_TRUE(behind_eye.hit());
         EXPECT_FALSE(behind_eye.pending());
         EXPECT_FLOAT_EQ(behind_eye.view_depth, -2.0f);
     }
 
-    // Dedicated point-cloud samplers still speak floats: positive depth, -2 while pending.
-    TEST(OrthographicDepthContract, FloatSamplerContractOnlyKnowsPositiveDepths) {
-        using lfs::rendering::DepthSample;
-        using lfs::rendering::DepthStatus;
-        EXPECT_TRUE(DepthSample::fromLegacy(DepthSample::LEGACY_PENDING).pending());
-        EXPECT_EQ(DepthSample::fromLegacy(-1.0f).status, DepthStatus::Background);
-        EXPECT_EQ(DepthSample::fromLegacy(0.0f).status, DepthStatus::Background);
-        EXPECT_EQ(DepthSample::fromLegacy(kNaN).status, DepthStatus::Background);
-        const auto hit = DepthSample::fromLegacy(4.0f);
-        EXPECT_TRUE(hit.hit());
-        EXPECT_FLOAT_EQ(hit.view_depth, 4.0f);
+    TEST(ArtifactPixelGeometryContract, MapsPixelCentersAtRequiredScales) {
+        using lfs::rendering::ArtifactPixelGeometry;
+        using lfs::rendering::mapPixelCenterToArtifact;
+
+        constexpr glm::ivec2 source_size{1600, 1000};
+        for (const float scale : {0.5f, 0.75f, 1.0f, 1.5f}) {
+            SCOPED_TRACE(scale);
+            const glm::ivec2 raster_size{
+                static_cast<int>(source_size.x * scale),
+                static_cast<int>(source_size.y * scale)};
+            const ArtifactPixelGeometry artifact{
+                .storage_size = raster_size,
+                .full_raster_size = raster_size,
+            };
+            const auto center = mapPixelCenterToArtifact({800, 500}, source_size, artifact);
+            ASSERT_TRUE(center);
+            EXPECT_EQ(*center, glm::ivec2(static_cast<int>(800 * scale),
+                                          static_cast<int>(500 * scale)));
+
+            const auto first = mapPixelCenterToArtifact({0, 0}, source_size, artifact);
+            const auto last = mapPixelCenterToArtifact(source_size - 1, source_size, artifact);
+            ASSERT_TRUE(first);
+            ASSERT_TRUE(last);
+            EXPECT_EQ(*first, glm::ivec2(0));
+            EXPECT_EQ(*last, raster_size - 1);
+        }
+
+        const ArtifactPixelGeometry half{
+            .storage_size = {800, 500},
+            .full_raster_size = {800, 500},
+        };
+        const auto audit_case = mapPixelCenterToArtifact({800, 500}, source_size, half);
+        ASSERT_TRUE(audit_case);
+        EXPECT_EQ(*audit_case, glm::ivec2(400, 250));
+    }
+
+    TEST(ArtifactPixelGeometryContract, AppliesStorageOriginAfterFullRasterMapping) {
+        using lfs::rendering::ArtifactPixelGeometry;
+        using lfs::rendering::mapPixelCenterToArtifact;
+
+        const ArtifactPixelGeometry right_crop{
+            .storage_size = {500, 500},
+            .full_raster_size = {800, 500},
+            .storage_origin = {300, 0},
+        };
+        EXPECT_FALSE(mapPixelCenterToArtifact({599, 500}, {1600, 1000}, right_crop));
+        const auto first = mapPixelCenterToArtifact({600, 500}, {1600, 1000}, right_crop);
+        ASSERT_TRUE(first);
+        EXPECT_EQ(*first, glm::ivec2(0, 250));
+        const auto last = mapPixelCenterToArtifact({1599, 999}, {1600, 1000}, right_crop);
+        ASSERT_TRUE(last);
+        EXPECT_EQ(*last, glm::ivec2(499, 499));
+    }
+
+    TEST(ArtifactPixelGeometryContract, RejectsInvalidSourceAndArtifactCoordinates) {
+        using lfs::rendering::ArtifactPixelGeometry;
+        using lfs::rendering::mapPixelCenterToArtifact;
+
+        const ArtifactPixelGeometry valid{
+            .storage_size = {800, 500},
+            .full_raster_size = {800, 500},
+        };
+        EXPECT_FALSE(mapPixelCenterToArtifact({0, 0}, {0, 1000}, valid));
+        EXPECT_FALSE(mapPixelCenterToArtifact({-1, 0}, {1600, 1000}, valid));
+        EXPECT_FALSE(mapPixelCenterToArtifact({1600, 999}, {1600, 1000}, valid));
+        EXPECT_FALSE(mapPixelCenterToArtifact({0, 0}, {1600, 1000}, ArtifactPixelGeometry{}));
     }
 
     // The stored zoom is on-screen pixels per world unit. A raster target of another
@@ -134,6 +194,34 @@ namespace lfs::vis {
         panel.render_width = 1600;
         panel.render_height = 1200;
         EXPECT_FLOAT_EQ(panel.renderOrthoScale(80.0f), 240.0f);
+        panel.raster_ortho_scale = 1.0e-5f;
+        EXPECT_FLOAT_EQ(panel.renderOrthoScale(80.0f), 1.0e-5f);
+    }
+
+    TEST(ArtifactPixelGeometryContract, FrameUnprojectionUsesRasterPixelCenters) {
+        lfs::rendering::FrameView perspective{
+            .translation = {0.0f, 0.0f, 5.0f},
+            .size = {100, 80},
+            .intrinsics_override = lfs::rendering::CameraIntrinsics{
+                .focal_x = 100.0f,
+                .focal_y = 120.0f,
+                .center_x = 25.0f,
+                .center_y = 30.0f,
+            },
+        };
+        EXPECT_EQ(
+            perspective.unprojectRasterPixel({24.5f, 29.5f}, 5.0f),
+            glm::vec3(0.0f));
+
+        lfs::rendering::FrameView orthographic{
+            .translation = {0.0f, 0.0f, 5.0f},
+            .size = {100, 80},
+            .orthographic = true,
+            .ortho_scale = 4.0f,
+        };
+        EXPECT_EQ(
+            orthographic.unprojectRasterPixel({49.5f, 39.5f}, 5.0f),
+            glm::vec3(0.0f));
     }
 
     // Render scale, upscaling and interactive resize change the raster size only. The
@@ -554,5 +642,331 @@ namespace lfs::vis {
         EXPECT_LT(glm::length(*vertex - glm::vec3(1.0f, 2.0f, 3.0f)), 1e-5f);
         // Rays parallel to the plane still have no intersection.
         EXPECT_FALSE(cp::intersect({.origin = eye, .direction = {1.0f, 0.0f, 0.0f}}, *ortho_plane, false).has_value());
+    }
+
+    // Shared signed orthographic clipping interval maps behind-eye, eye-plane, and
+    // front depths strictly inside [0, 1) in monotonic NDC order across projections.
+    TEST(OrthographicDepthContract, SharedSignedOrthoClippingMapsBehindEyeInsideNdc) {
+        const glm::mat4 proj = lfs::rendering::createProjectionMatrix({800, 600}, 60.0f, true, 50.0f);
+        lfs::rendering::ViewportData vp_data{
+            .rotation = glm::mat3(1.0f),
+            .translation = glm::vec3(0.0f),
+            .size = {800, 600},
+            .orthographic = true,
+            .ortho_scale = 50.0f,
+        };
+        EXPECT_EQ(proj, vp_data.getProjectionMatrix());
+
+        lfs::rendering::FrameView fv{
+            .size = {800, 600},
+            .orthographic = true,
+            .ortho_scale = 50.0f,
+        };
+        EXPECT_EQ(proj, fv.getProjectionMatrix());
+
+        float prev_ndc = -1.0f;
+        for (const float depth : {-1000.0f, -10.0f, -2.0f, -1.0f, 0.0f, 0.1f, 10.0f, 1000.0f}) {
+            const glm::vec4 clip = proj * glm::vec4(0.0f, 0.0f, -depth, 1.0f);
+            const float ndc = clip.z / clip.w;
+            EXPECT_GT(ndc, 0.0f) << depth;
+            EXPECT_LT(ndc, 1.0f) << depth;
+            EXPECT_GT(ndc, prev_ndc) << depth;
+            prev_ndc = ndc;
+        }
+    }
+
+    TEST(OrthographicScaleContract, PositiveRasterScaleBelowLogicalMinimumIsPreserved) {
+        const float logical = 2.0e-5f;
+        ASSERT_TRUE(lfs::rendering::isValidOrthoScale(logical));
+        const float raster = lfs::rendering::orthoScaleForRasterHeight(logical, 500, 1000);
+        EXPECT_FLOAT_EQ(raster, 1.0e-5f);
+        EXPECT_TRUE(lfs::rendering::isValidRasterOrthoScale(raster));
+
+        lfs::rendering::FrameView fv{
+            .size = {800, 500},
+            .orthographic = true,
+            .ortho_scale = raster,
+        };
+        const auto intr = fv.getCameraIntrinsics();
+        EXPECT_FLOAT_EQ(intr.focal_x, raster);
+        EXPECT_FLOAT_EQ(intr.focal_y, raster);
+        const glm::mat4 proj = fv.getProjectionMatrix();
+        EXPECT_NEAR(proj[0][0], 2.0f * raster / 800.0f, 1e-10f);
+    }
+
+    // Overlays use an explicit depth_test flag rather than ViewDepth != 0.0 so world-space
+    // primitives at genuine orthographic view_depth == 0.0 still depth-test against surfaces at -1.0.
+    TEST(OverlayDepthContract, ExplicitDepthTestFlagAllowsGenuineZeroOrthoDepth) {
+        VulkanViewportShapeOverlayVertex ui_vertex{};
+        EXPECT_FLOAT_EQ(ui_vertex.view_depth, 0.0f);
+        EXPECT_FLOAT_EQ(ui_vertex.depth_test, 0.0f);
+
+        VulkanViewportShapeOverlayVertex world_zero_vertex{};
+        world_zero_vertex.view_depth = 0.0f;
+        world_zero_vertex.depth_test = 1.0f;
+        EXPECT_FLOAT_EQ(world_zero_vertex.view_depth, 0.0f);
+        EXPECT_FLOAT_EQ(world_zero_vertex.depth_test, 1.0f);
+
+        VulkanViewportTexturedOverlayVertex tex_ui{};
+        EXPECT_FLOAT_EQ(tex_ui.depth_test, 0.0f);
+        VulkanViewportTexturedOverlayVertex tex_world_zero{.view_depth = 0.0f, .depth_test = 1.0f};
+        EXPECT_FLOAT_EQ(tex_world_zero.view_depth, 0.0f);
+        EXPECT_FLOAT_EQ(tex_world_zero.depth_test, 1.0f);
+    }
+
+    TEST(OrthographicDepthContract, DepthViewRangeAllowsSignedBoundsOnlyInOrthographic) {
+        RenderSettings ortho;
+        ortho.orthographic = true;
+        ortho.depth_view_min = -10.0f;
+        ortho.depth_view_max = -2.0f;
+        sanitizeDepthViewSettings(ortho);
+        EXPECT_FLOAT_EQ(ortho.depth_view_min, -10.0f);
+        EXPECT_FLOAT_EQ(ortho.depth_view_max, -2.0f);
+
+        RenderSettings persp = ortho;
+        persp.orthographic = false;
+        sanitizeDepthViewSettings(persp);
+        EXPECT_FLOAT_EQ(persp.depth_view_min, 0.0f);
+        EXPECT_GT(persp.depth_view_max, persp.depth_view_min);
+    }
+
+    TEST(DepthFilterContract, FilterPanelPersistsAndOwnsGuideIndependentlyOfCameraPose) {
+        project::SelectionToolProjectState saved{
+            .brush_radius = 32.0f,
+            .crop_filter = true,
+            .depth_filter = false,
+            .depth_near = -8.0f,
+            .depth_far = -1.5f,
+            .depth_box_half_width = 0.0f,
+            .filter_panel = SplitViewPanelId::Right,
+            .restrict_to_selected_nodes = false,
+        };
+        const auto json = project::selectionToolProjectStateToJson(saved);
+        ASSERT_EQ(json.at("filter_panel"), "right");
+        const auto parsed = project::selectionToolProjectStateFromJson(json);
+        EXPECT_EQ(parsed, saved);
+
+        // Two independent split panels with identical poses and different ortho zoom:
+        // explicit panel identity selects ONLY the owning panel.
+        const std::array<DepthFilterGuidePanel, 2> split_panels{{
+            {.panel = SplitViewPanelId::Left, .has_camera_override = false},
+            {.panel = SplitViewPanelId::Right, .has_camera_override = false},
+        }};
+        EXPECT_EQ(resolveDepthFilterGuideOwnerIndex(SplitViewPanelId::Right, split_panels), std::optional<std::size_t>{1});
+        EXPECT_EQ(resolveDepthFilterGuideOwnerIndex(SplitViewPanelId::Left, split_panels), std::optional<std::size_t>{0});
+
+        // Single-panel fallback when split view is exited while filter_panel was Right.
+        const std::array<DepthFilterGuidePanel, 1> single_panel{{
+            {.panel = SplitViewPanelId::Left, .has_camera_override = false},
+        }};
+        EXPECT_EQ(resolveDepthFilterGuideOwnerIndex(SplitViewPanelId::Right, single_panel), std::optional<std::size_t>{0});
+    }
+
+    TEST(DepthFilterContract, RestoringWhollyNegativeRangeInPerspectiveNormalizesBothEndpoints) {
+        project::SelectionToolProjectState tool_state{
+            .depth_filter = true,
+            .depth_near = -10.0f,
+            .depth_far = -2.0f,
+            .depth_box_half_width = 0.0f,
+            .filter_panel = SplitViewPanelId::Right,
+        };
+
+        RenderSettings saved_persp;
+        saved_persp.orthographic = false;
+        saved_persp.depth_filter_enabled = true;
+        const auto restored_persp =
+            project::restoreSelectionDepthFilterRenderSettings(RenderSettings{}, saved_persp, tool_state);
+        EXPECT_EQ(restored_persp.depth_filter_panel, SplitViewPanelId::Right);
+        EXPECT_LT(restored_persp.depth_filter_min.z, restored_persp.depth_filter_max.z);
+        const auto persp_range = depthFilterRangeOfBox(restored_persp.depth_filter_min, restored_persp.depth_filter_max);
+        EXPECT_FLOAT_EQ(persp_range.depth_near, 0.0f);
+        EXPECT_FLOAT_EQ(persp_range.depth_far, kDepthFilterMinRange);
+
+        RenderSettings saved_ortho;
+        saved_ortho.orthographic = true;
+        saved_ortho.depth_filter_enabled = true;
+        const auto restored_ortho =
+            project::restoreSelectionDepthFilterRenderSettings(RenderSettings{}, saved_ortho, tool_state);
+        EXPECT_EQ(restored_ortho.depth_filter_panel, SplitViewPanelId::Right);
+        const auto ortho_range = depthFilterRangeOfBox(restored_ortho.depth_filter_min, restored_ortho.depth_filter_max);
+        EXPECT_FLOAT_EQ(ortho_range.depth_near, -10.0f);
+        EXPECT_FLOAT_EQ(ortho_range.depth_far, -2.0f);
+    }
+
+    TEST(DepthFilterContract, CentralizedVolumeBuildsConsistentFiniteBoxAndUnboundedSlab) {
+        const auto slab = makeDepthFilterVolume(-3.0f, 5.0f, true, 0.0f, 1.6f, 0.5f);
+        EXPECT_TRUE(depthFilterSpansViewport(slab.box_min, slab.box_max));
+        EXPECT_FLOAT_EQ(slab.box_min.z, -5.0f);
+        EXPECT_FLOAT_EQ(slab.box_max.z, 3.0f);
+
+        const auto finite = makeDepthFilterVolume(-3.0f, 5.0f, false, 4.0f, 2.0f, 0.5f);
+        EXPECT_FALSE(depthFilterSpansViewport(finite.box_min, finite.box_max));
+        EXPECT_FLOAT_EQ(finite.box_max.x, 2.0f);
+        EXPECT_FLOAT_EQ(finite.box_max.y, 2.0f);
+        EXPECT_FLOAT_EQ(finite.box_min.z, -5.0f);
+        EXPECT_FLOAT_EQ(finite.box_max.z, 0.0f);
+    }
+
+    TEST(DepthFilterContract, SignedDepthScrollIsInvertibleAcrossNegativeZeroAndPositive) {
+        constexpr float kUp = 1.1f;
+        constexpr float kDown = 1.0f / kUp;
+        for (const float start : {-50.0f, -10.0f, -1.0f, -0.05f, 0.0f, 0.05f, 1.0f, 10.0f}) {
+            SCOPED_TRACE(start);
+            const float up = stepSignedDepth(start, kUp);
+            const float down = stepSignedDepth(start, kDown);
+            EXPECT_GT(up, start);
+            EXPECT_LT(down, start);
+            EXPECT_NEAR(stepSignedDepth(up, kDown), start, 1e-5f * std::max(1.0f, std::abs(start)));
+            EXPECT_NEAR(stepSignedDepth(down, kUp), start, 1e-5f * std::max(1.0f, std::abs(start)));
+        }
+
+        // Verify through SelectionTool::adjustDepthFar in orthographic mode as well.
+        RenderingManager rm;
+        auto settings = rm.getSettings();
+        settings.orthographic = true;
+        rm.updateSettings(settings);
+        Viewport vp(800, 600);
+        ToolContext ctx(&rm, nullptr, &vp, nullptr);
+        tools::SelectionTool tool;
+        ASSERT_TRUE(tool.initialize(ctx));
+        tool.restoreDepthFilterRange(-5.0f, -1.0f, 0.0f);
+        tool.adjustDepthFar(kUp);
+        const float stepped = tool.getDepthFar();
+        EXPECT_GT(stepped, -1.0f);
+        tool.adjustDepthFar(kDown);
+        EXPECT_NEAR(tool.getDepthFar(), -1.0f, 1e-5f);
+        tool.shutdown();
+    }
+
+    TEST(OrthographicTools, SharedGizmoUnprojectionPreservesPrecisionAtHighZoom) {
+        const glm::mat4 view = lfs::rendering::makeViewMatrix(tiltedRotation(), {3.0f, 2.0f, 5.0f});
+        const glm::mat4 proj = lfs::rendering::createProjectionMatrix({800, 600}, 60.0f, true, 5000.0f);
+        const glm::vec3 pivot{0.5f, -0.25f, 0.75f};
+        const glm::vec4 pivot_clip = proj * (view * glm::vec4(pivot, 1.0f));
+        const glm::vec2 pivot_screen{
+            (pivot_clip.x * 0.5f + 0.5f) * 800.0f,
+            (0.5f - pivot_clip.y * 0.5f) * 600.0f};
+
+        glm::vec3 origin(0.0f);
+        glm::vec3 dir(0.0f);
+        ASSERT_TRUE(gui::unprojectGizmoRay(view, proj, {0.0f, 0.0f}, {800.0f, 600.0f}, pivot, pivot_screen, origin, dir));
+        EXPECT_LT(glm::length(origin - pivot), 1e-5f);
+        EXPECT_LT(glm::length(dir - gui::gizmoCameraForward(view)), 1e-6f);
+
+        // 100 px right at 5000 px/unit = 0.02 world units.
+        glm::vec3 offset_origin(0.0f);
+        ASSERT_TRUE(gui::unprojectGizmoRay(
+            view, proj, {0.0f, 0.0f}, {800.0f, 600.0f}, pivot, pivot_screen + glm::vec2(100.0f, 0.0f),
+            offset_origin, dir));
+        EXPECT_NEAR(glm::dot(offset_origin - pivot, gui::gizmoCameraRight(view)), 0.02f, 1e-5f);
+    }
+
+    // Cached mesh BVH ray intersection must match brute-force Möller-Trumbore across
+    // axis-aligned orthographic rays, oblique rays, multi-layer hits, and misses.
+    TEST(MeshBvhContract, CachedMeshBvhMatchesBruteForceRayIntersection) {
+        constexpr int kGrid = 16; // 16x16x2 = 512 triangles per layer, 2 layers = 1024 triangles
+        std::vector<float> verts;
+        std::vector<int32_t> indices;
+        auto add_layer = [&](const float z_plane, const float tilt_x, const float y_offset) {
+            const int32_t base = static_cast<int32_t>(verts.size() / 3);
+            for (int iy = 0; iy <= kGrid; ++iy) {
+                for (int ix = 0; ix <= kGrid; ++ix) {
+                    const float x = -2.0f + 4.0f * static_cast<float>(ix) / kGrid;
+                    const float y = -2.0f + 4.0f * static_cast<float>(iy) / kGrid + y_offset;
+                    const float z = z_plane + tilt_x * x + 0.1f * std::sin(x * 2.0f) * std::cos(y * 2.0f);
+                    verts.insert(verts.end(), {x, y, z});
+                }
+            }
+            const int stride = kGrid + 1;
+            for (int iy = 0; iy < kGrid; ++iy) {
+                for (int ix = 0; ix < kGrid; ++ix) {
+                    const int32_t v00 = base + iy * stride + ix;
+                    const int32_t v10 = v00 + 1;
+                    const int32_t v01 = v00 + stride;
+                    const int32_t v11 = v01 + 1;
+                    indices.insert(indices.end(), {v00, v10, v11, v00, v11, v01});
+                }
+            }
+        };
+        add_layer(1.5f, 0.2f, 0.0f);
+        add_layer(-1.5f, -0.15f, 0.25f);
+
+        auto mesh = std::make_shared<core::MeshData>();
+        mesh->vertices = core::Tensor::from_vector(verts, {verts.size() / 3, std::size_t{3}}, core::Device::CPU);
+        mesh->indices = core::Tensor::from_vector(indices, {indices.size() / 3, std::size_t{3}}, core::Device::CPU);
+
+        SceneManager scene_manager;
+        ASSERT_NE(scene_manager.getScene().addMesh("BvhTestMesh", mesh), core::NULL_NODE);
+
+        glm::vec3 bounds_min(0.0f);
+        glm::vec3 bounds_max(0.0f);
+        ASSERT_TRUE(scene_manager.computeVisibleMeshWorldBounds(bounds_min, bounds_max, false));
+        EXPECT_LT(bounds_min.x, bounds_max.x);
+        EXPECT_LT(bounds_min.z, bounds_max.z);
+
+        // Reference brute-force Möller-Trumbore in visualizer world space (data -> vis flips Y and Z).
+        const auto brute_force = [&](const glm::vec3& origin, const glm::vec3& dir) -> std::optional<glm::vec3> {
+            const glm::vec3 ndir = glm::normalize(dir);
+            float closest = std::numeric_limits<float>::max();
+            const size_t nf = indices.size() / 3;
+            const auto v_world = [&](int32_t idx) {
+                return lfs::rendering::visualizerWorldPointFromDataWorld(
+                    {verts[idx * 3 + 0], verts[idx * 3 + 1], verts[idx * 3 + 2]});
+            };
+            for (size_t f = 0; f < nf; ++f) {
+                const glm::vec3 v0 = v_world(indices[f * 3 + 0]);
+                const glm::vec3 v1 = v_world(indices[f * 3 + 1]);
+                const glm::vec3 v2 = v_world(indices[f * 3 + 2]);
+                constexpr float kEps = 1e-7f;
+                const glm::vec3 e1 = v1 - v0;
+                const glm::vec3 e2 = v2 - v0;
+                const glm::vec3 h = glm::cross(ndir, e2);
+                const float a = glm::dot(e1, h);
+                if (std::abs(a) < kEps)
+                    continue;
+                const float inv_a = 1.0f / a;
+                const glm::vec3 s = origin - v0;
+                const float u = inv_a * glm::dot(s, h);
+                if (u < 0.0f || u > 1.0f)
+                    continue;
+                const glm::vec3 q = glm::cross(s, e1);
+                const float v = inv_a * glm::dot(ndir, q);
+                if (v < 0.0f || u + v > 1.0f)
+                    continue;
+                const float t = inv_a * glm::dot(e2, q);
+                if (t > kEps && t < closest) {
+                    closest = t;
+                }
+            }
+            if (closest < std::numeric_limits<float>::max()) {
+                return origin + ndir * closest;
+            }
+            return std::nullopt;
+        };
+
+        const std::vector<std::pair<glm::vec3, glm::vec3>> rays{
+            // Axis-aligned orthographic rays (zero X and Y direction components).
+            {{0.0f, 0.0f, 10.0f}, {0.0f, 0.0f, -1.0f}},
+            {{0.73f, -0.41f, 10.0f}, {0.0f, 0.0f, -1.0f}},
+            {{-1.2f, 1.1f, -10.0f}, {0.0f, 0.0f, 1.0f}},
+            // Oblique rays hitting both layers and misses.
+            {{3.0f, 2.0f, 5.0f}, glm::normalize(glm::vec3(-3.0f, -2.0f, -5.0f))},
+            {{-2.5f, -1.5f, 4.0f}, glm::normalize(glm::vec3(2.0f, 1.5f, -4.5f))},
+            {{5.0f, 5.0f, 10.0f}, {0.0f, 0.0f, -1.0f}}, // clean miss
+            {{0.0f, 0.0f, 10.0f}, {0.0f, 0.0f, 1.0f}},  // pointing away
+        };
+
+        int hit_count = 0;
+        for (const auto& [origin, dir] : rays) {
+            const auto expected = brute_force(origin, dir);
+            const auto actual = scene_manager.pickMeshPointByRay(origin, dir, false);
+            ASSERT_EQ(actual.has_value(), expected.has_value());
+            if (expected) {
+                ++hit_count;
+                EXPECT_LT(glm::length(*actual - *expected), 1e-4f);
+            }
+        }
+        EXPECT_GE(hit_count, 5);
+        ASSERT_TRUE(scene_manager.clear());
     }
 } // namespace lfs::vis

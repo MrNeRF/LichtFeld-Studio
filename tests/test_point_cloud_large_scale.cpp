@@ -1203,10 +1203,9 @@ TEST(PointCloudLargeScale, VulkanSpatialLinearTransitionsAndDescriptorReuse) {
         ASSERT_TRUE(renderer->render(*context, req).has_value());
 
         // Exercise async depth snapshot interleaved with continuous rendering.
-        lfs::vis::PointCloudVulkanRenderer::DepthSampleRequest dreq{};
-        dreq.pixel = {kW / 4, kH / 2};
-        dreq.source_size = {kW, kH};
-        dreq.nonblocking = true;
+        lfs::vis::PointCloudVulkanRenderer::DepthSampleRequest dreq(
+            {kW / 4, kH / 2}, {kW, kH},
+            lfs::vis::PointCloudVulkanRenderer::OutputSlot::Main, true);
         auto sample = renderer->sampleDepthAtPixel(*context, dreq);
         ASSERT_TRUE(sample.has_value()) << sample.error().detail();
     }

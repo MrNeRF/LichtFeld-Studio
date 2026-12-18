@@ -2,7 +2,7 @@
 layout(set = 0, binding = 0) uniform sampler2D overlayTexture;
 layout(set = 1, binding = 0) uniform sampler2D u_splat_depth;
 layout(location = 0) in vec2 TexCoord;
-layout(location = 1) in float ViewDepth;
+layout(location = 1) in vec2 ViewDepth; // x = view_depth, y = depth_test (> 0.5 enables occlusion)
 layout(location = 0) out vec4 FragColor;
 layout(push_constant) uniform TexturedOverlayPush {
     vec4 tint_opacity;
@@ -34,10 +34,11 @@ bool validSurfaceDepth(float depth, bool orthographic) {
 void main() {
     // Hard depth occlusion against the splat surface so the frustum thumbnail
     // hides behind dense splats. (The wireframe in shape_overlay soft-fades
-    // instead, to keep the outline readable through the scene.) ViewDepth = 0
-    // marks an overlay without scene depth.
+    // instead, to keep the outline readable through the scene.) ViewDepth.y
+    // explicitly enables depth testing so UI overlays skip occlusion while
+    // world-space quads at genuine orthographic ViewDepth.x == 0.0 are tested.
     bool orthographic = abs(u.depth_params.w - 1.0) < 0.5;
-    bool has_view_depth = orthographic ? ViewDepth != 0.0 : ViewDepth > 0.0;
+    bool has_view_depth = ViewDepth.y > 0.5 && (orthographic || ViewDepth.x > 0.0);
     if (u.depth_params.x > 0.5 && has_view_depth) {
         vec2 vp = max(u.viewport_rect.zw, vec2(1.0));
         vec2 uv = (gl_FragCoord.xy - u.viewport_rect.xy) / vp;
@@ -55,7 +56,7 @@ void main() {
                 splat_depth = (p.y - splat_depth * p.w) / (p.x - splat_depth * p.z);
             }
         }
-        if (validSurfaceDepth(splat_depth, orthographic) && ViewDepth > splat_depth + 0.01) {
+        if (validSurfaceDepth(splat_depth, orthographic) && ViewDepth.x > splat_depth + 0.01) {
             discard;
         }
     }

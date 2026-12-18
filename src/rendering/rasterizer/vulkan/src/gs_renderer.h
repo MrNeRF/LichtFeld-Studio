@@ -200,13 +200,11 @@ PACK_STRUCT(struct VulkanGSSelectionMaskUniforms {
     float ring_width;
     uint32_t mip_filter;
     uint32_t ring_pick_phase;
-    uint32_t pad2;
-    // View volume: three rows of the world-to-box transform, then box min and max (xyz).
-    float view_volume_rows[12];
-    float view_volume_min[4];
-    float view_volume_max[4];
+    // Byte offset into binding 2, or UINT32_MAX when no eligibility mask is bound.
+    uint32_t eligibility_offset_bytes;
 });
-static_assert(sizeof(VulkanGSSelectionMaskUniforms) == 256);
+static_assert(sizeof(VulkanGSSelectionMaskUniforms) == 176);
+static_assert(sizeof(VulkanGSSelectionMaskUniforms) <= sizeof(VulkanGSRendererUniforms));
 
 PACK_STRUCT(struct VulkanGSSelectionPolygonRasterizeUniforms {
     uint32_t vertex_count;

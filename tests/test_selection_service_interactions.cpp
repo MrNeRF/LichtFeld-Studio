@@ -349,7 +349,7 @@ TEST_F(SelectionServiceInteractionsTest, RevealAllowsRectangleSelectionForColorO
         }
         set_initial_selection({0, 1});
         const auto result = service_->selectRect(
-            0.0f, 0.0f, 50.0f, 50.0f, lfs::vis::SelectionMode::Replace);
+            0.0f, 0.0f, 50.0f, 50.0f, lfs::vis::SelectionMode::Replace, -1);
         ASSERT_TRUE(result.success) << result.error;
         EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 0}));
         ASSERT_TRUE(service_->beginInteractiveSelection(
@@ -651,28 +651,28 @@ TEST_F(SelectionServiceInteractionsTest, HiddenNodesStayOutOfInvertAndInteractiv
     };
 
     expect_selection([this] {
-        return service_->selectRect(0.0f, 0.0f, 50.0f, 50.0f, lfs::vis::SelectionMode::Replace, 0);
+        return service_->selectRect(0.0f, 0.0f, 50.0f, 50.0f, lfs::vis::SelectionMode::Replace, -1);
     },
                      visible_only);
     expect_selection([this] {
         return service_->selectLasso(
-            {{0.0f, 0.0f}, {50.0f, 0.0f}, {0.0f, 50.0f}}, lfs::vis::SelectionMode::Replace, 0);
+            {{0.0f, 0.0f}, {50.0f, 0.0f}, {0.0f, 50.0f}}, lfs::vis::SelectionMode::Replace, -1);
     },
                      visible_only);
     expect_selection([this] {
         return service_->selectPolygon(
-            {{0.0f, 0.0f}, {50.0f, 0.0f}, {0.0f, 50.0f}}, lfs::vis::SelectionMode::Replace, 0);
+            {{0.0f, 0.0f}, {50.0f, 0.0f}, {0.0f, 50.0f}}, lfs::vis::SelectionMode::Replace, -1);
     },
                      visible_only);
     expect_selection([this] {
-        return service_->selectBrush(10.0f, 10.0f, 20.0f, lfs::vis::SelectionMode::Replace, 0);
+        return service_->selectBrush(10.0f, 10.0f, 20.0f, lfs::vis::SelectionMode::Replace, -1);
     },
                      visible_only);
     service_->setTestingHoveredGaussianId(2);
     set_initial_selection({0, 0, 0, 0});
-    EXPECT_FALSE(service_->selectByColorAt(80.0f, 80.0f, lfs::vis::SelectionMode::Replace, {}, 0).success);
+    EXPECT_FALSE(service_->selectByColorAt(80.0f, 80.0f, lfs::vis::SelectionMode::Replace, {}, -1).success);
     EXPECT_FALSE(scene_manager_->getScene().hasSelection());
-    EXPECT_FALSE(service_->selectRing(80.0f, 80.0f, lfs::vis::SelectionMode::Replace, 0).success);
+    EXPECT_FALSE(service_->selectRing(80.0f, 80.0f, lfs::vis::SelectionMode::Replace, -1).success);
     EXPECT_FALSE(scene_manager_->getScene().hasSelection());
 
     const auto select_all = service_->selectAllFiltered();
@@ -987,7 +987,7 @@ TEST_F(SelectionServiceInteractionsTest, TestingScreenPositionsFallbackAppliesDe
     EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 0}));
 }
 
-TEST_F(SelectionServiceInteractionsTest, TestingScreenPositionsCommandFallbackWorksInPointCloudMode) {
+TEST_F(SelectionServiceInteractionsTest, InvalidIndexedCameraDoesNotFallBackToViewerPositions) {
     auto settings = rendering_manager_->getSettings();
     settings.point_cloud_mode = true;
     rendering_manager_->updateSettings(settings);
@@ -999,9 +999,14 @@ TEST_F(SelectionServiceInteractionsTest, TestingScreenPositionsCommandFallbackWo
         80.0f,
     }));
 
-    const auto result = service_->selectRect(
+    const auto invalid = service_->selectRect(
         0.0f, 0.0f, 50.0f, 50.0f, lfs::vis::SelectionMode::Replace, 0);
-    ASSERT_TRUE(result.success);
+    EXPECT_FALSE(invalid.success);
+    EXPECT_FALSE(scene_manager_->getScene().hasSelection());
+
+    const auto result = service_->selectRect(
+        0.0f, 0.0f, 50.0f, 50.0f, lfs::vis::SelectionMode::Replace, -1);
+    ASSERT_TRUE(result.success) << result.error;
     EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 0}));
 }
 
@@ -1199,13 +1204,86 @@ TEST_F(SelectionServiceInteractionsTest, DepthRangeChangedMidStrokeRebuildsTheBr
     EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{1, 1}));
 }
 
+TEST_F(SelectionServiceInteractionsTest, RingDepthRangeExpansionReplaysRetainedSamples) {
+    auto settings = rendering_manager_->getSettings();
+    settings.point_cloud_mode = true;
+    settings.depth_filter_enabled = true;
+    settings.depth_filter_min = {-0.25f, -0.25f, -6.0f};
+    settings.depth_filter_max = {0.25f, 0.25f, 0.0f};
+    settings.depth_filter_transform =
+        lfs::geometry::EuclideanTransform(
+            glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(0.0f, 0.0f, 3.0f));
+    rendering_manager_->updateSettings(settings);
+
+    service_->setTestingScreenPositions(make_screen_positions({
+        10.0f,
+        10.0f,
+        10.0f,
+        10.0f,
+    }));
+    lfs::vis::SelectionFilterState filters;
+    filters.depth_filter = true;
+    ASSERT_TRUE(service_->beginInteractiveSelection(
+        lfs::vis::SelectionShape::Rings,
+        lfs::vis::SelectionMode::Replace,
+        {10.0f, 10.0f},
+        0.0f,
+        filters));
+    const auto* preview = service_->interactivePreviewSelectionForTesting();
+    ASSERT_NE(preview, nullptr);
+    EXPECT_EQ(preview->cpu().to_vector_bool(), (std::vector<bool>{true, false}));
+
+    settings.depth_filter_min = lfs::vis::RenderSettings{}.depth_filter_min;
+    settings.depth_filter_max = lfs::vis::RenderSettings{}.depth_filter_max;
+    rendering_manager_->updateSettings(settings);
+    service_->refreshInteractivePreview();
+
+    preview = service_->interactivePreviewSelectionForTesting();
+    ASSERT_NE(preview, nullptr);
+    EXPECT_EQ(preview->cpu().to_vector_bool(), (std::vector<bool>{false, true}));
+    const auto result = service_->finishInteractiveSelection();
+    ASSERT_TRUE(result.success) << result.error;
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{0, 1}));
+}
+
 TEST_F(SelectionServiceInteractionsTest, CommandRingSelectionUsesHoveredGaussianOverride) {
     service_->setTestingHoveredGaussianId(1);
 
-    const auto result = service_->selectRing(50.0f, 50.0f, lfs::vis::SelectionMode::Replace, 0);
+    const auto result = service_->selectRing(50.0f, 50.0f, lfs::vis::SelectionMode::Replace, -1);
     ASSERT_TRUE(result.success);
     EXPECT_EQ(result.affected_count, 1u);
     EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{0, 1}));
+}
+
+TEST_F(SelectionServiceInteractionsTest, CommandRingUsesFocusedPanelLocalOrigin) {
+    service_->setTestingViewport({
+        .x = 70.0f,
+        .y = 0.0f,
+        .width = 100.0f,
+        .height = 100.0f,
+        .render_width = 100,
+        .render_height = 100,
+    });
+    service_->setTestingScreenPositions(make_screen_positions({
+        10.0f,
+        50.0f,
+        80.0f,
+        50.0f,
+    }));
+
+    const auto result = service_->selectRing(
+        80.0f, 50.0f, lfs::vis::SelectionMode::Replace, -1);
+    ASSERT_TRUE(result.success) << result.error;
+    EXPECT_EQ(selection_values(*scene_manager_), (std::vector<uint8_t>{0, 1}));
+}
+
+TEST_F(SelectionServiceInteractionsTest, InvalidIndexedCameraRingDoesNotUseViewerHover) {
+    service_->setTestingHoveredGaussianId(1);
+    const auto result = service_->selectRing(
+        50.0f, 50.0f, lfs::vis::SelectionMode::Replace, 42);
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.error, "No hovered gaussian");
+    EXPECT_FALSE(scene_manager_->getScene().hasSelection());
 }
 
 TEST_F(SelectionServiceInteractionsTest, IsolationReusesThePickingViewAndInvalidatesItOnSelectionChange) {
@@ -1494,6 +1572,26 @@ TEST_F(SelectionServiceInteractionsTest, RingsStrokeKeepsEveryHoveredGaussian) {
     EXPECT_EQ(result.affected_count, 2u);
 }
 
+TEST_F(SelectionServiceInteractionsTest, RingsStrokeRetainsEveryDistinctContextPixelWithoutCap) {
+    service_->setTestingHoveredGaussianId(0);
+    ASSERT_TRUE(service_->beginInteractiveSelection(
+        lfs::vis::SelectionShape::Rings, lfs::vis::SelectionMode::Replace,
+        {0.25f, 0.25f}, 0.0f));
+
+    constexpr size_t kDistinctSamples = 600;
+    for (size_t i = 0; i < kDistinctSamples; ++i) {
+        const float x = static_cast<float>(i % 30) + 0.25f;
+        const float y = static_cast<float>(i / 30) + 0.25f;
+        service_->updateInteractiveSelection({x, y});
+    }
+    EXPECT_EQ(service_->interactiveRingSampleCountForTesting(), kDistinctSamples);
+
+    service_->updateInteractiveSelection({0.75f, 0.75f});
+    service_->updateInteractiveSelection({29.75f, 19.75f});
+    EXPECT_EQ(service_->interactiveRingSampleCountForTesting(), kDistinctSamples);
+    service_->cancelInteractiveSelection();
+}
+
 TEST_F(SelectionServiceInteractionsTest, RingsStrokeCanRemoveSeveralGaussians) {
     set_initial_selection({1, 1});
     service_->setTestingHoveredGaussianId(0);
@@ -1544,8 +1642,8 @@ TEST_F(SelectionServiceInteractionsTest, ViewerSelectionShapesMatchProjectedCent
             for (size_t i = 0; i < xyz.size(); i += 3) {
                 const auto world = glm::vec3(1, -1, -1) * glm::vec3(transform * glm::vec4(xyz[i], xyz[i + 1], xyz[i + 2], 1.0f));
                 const auto view = glm::transpose(camera.camera.R) * (world - camera.camera.t);
-                const glm::vec2 pixel(size.x * 0.5f + fx * view.x / -view.z,
-                                      size.y * 0.5f - fy * view.y / -view.z);
+                const glm::vec2 pixel(size.x * 0.5f + fx * view.x / -view.z - 0.5f,
+                                      size.y * 0.5f - fy * view.y / -view.z - 0.5f);
                 const glm::vec2 local(pixel.x * 200.0f / size.x, pixel.y * 160.0f / size.y);
                 rect.push_back(local.x >= 73.0f && local.x <= 119.0f && local.y >= 59.0f && local.y <= 103.0f);
                 const glm::vec2 delta(pixel.x - 96.0f * size.x / 200.0f, pixel.y - 81.0f * size.y / 160.0f);

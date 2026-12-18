@@ -25,6 +25,9 @@ namespace lfs::rendering::pcraster {
         bool desaturate;
     };
 
+    // Empty depth sentinel matching lfs::rendering::EMPTY_VIEW_DEPTH (1e10 >= MAX_VALID_VIEW_DEPTH).
+    inline constexpr float kEmptyViewDepth = 1.0e10f;
+
     // Extruded polygon: the outline (x, y pairs) in local XY over |z| <= half_depth.
     inline constexpr int kMaxCropPolygonVertices = 64;
     struct CropPolygon {

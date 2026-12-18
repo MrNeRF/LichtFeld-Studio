@@ -11,7 +11,7 @@ layout(location = 1) out vec2 P0;
 layout(location = 2) out vec2 P1;
 layout(location = 3) out vec4 Color;
 layout(location = 4) out vec4 Params;
-layout(location = 5) out float ViewDepth;
+layout(location = 5) out vec2 ViewDepth;
 
 struct FrustumInstance {
     mat4 model;
@@ -267,7 +267,7 @@ void emitDegenerate() {
     P1 = vec2(0.0);
     Color = vec4(0.0);
     Params = vec4(0.0, 1.0, 0.0, 1.0);
-    ViewDepth = 0.0;
+    ViewDepth = vec2(0.0);
     gl_Position = vec4(0.0, 0.0, 2.0, 1.0);
 }
 
@@ -395,7 +395,7 @@ void main() {
     P1 = screen_b;
     Color = is_arrow ? vec4(0.15, 0.8, 1.0, inst.color.a) : inst.color;
     Params = vec4(0.0, thickness, 0.0, 1.0);
-    ViewDepth = (end_sel < 0.5) ? depth_a : depth_b;
+    ViewDepth = vec2((end_sel < 0.5) ? depth_a : depth_b, 1.0);
 
     vec2 ndc = vec2((screen.x - panel_pos.x) / panel_size.x,
                     (screen.y - panel_pos.y) / panel_size.y) * 2.0 - 1.0;

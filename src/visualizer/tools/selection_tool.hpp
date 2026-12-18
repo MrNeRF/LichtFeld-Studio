@@ -47,7 +47,9 @@ namespace lfs::vis::tools {
         void adjustDepthFar(float scale);
         void syncDepthFilterToCamera(const Viewport& viewport);
         // The split panel the user selects in owns the depth filter; camera navigation in the other panel does not.
+        [[nodiscard]] SplitViewPanelId getFilterPanel() const { return filter_panel_; }
         void setFilterPanel(SplitViewPanelId panel);
+        void restoreFilterPanel(SplitViewPanelId panel) { filter_panel_ = panel; }
 
         // Crop filter (use scene crop box/ellipsoid as selection filter)
         [[nodiscard]] bool isCropFilterEnabled() const { return crop_filter_enabled_; }
@@ -99,11 +101,6 @@ namespace lfs::vis::tools {
 
         static constexpr float DEPTH_MIN = kDepthFilterMinRange;
         static constexpr float DEPTH_MAX = kDepthFilterMaxDistance;
-
-        struct DepthFilterVolume {
-            glm::vec3 box_min{0.0f};
-            glm::vec3 box_max{0.0f};
-        };
 
         void storeDepthFilterRange(float depth_near, float depth_far, float frustum_half_width, bool signed_near);
         [[nodiscard]] bool orthographicView() const;

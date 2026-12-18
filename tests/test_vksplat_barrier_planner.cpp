@@ -113,6 +113,17 @@ namespace {
 
 } // namespace
 
+TEST(VksplatPipelineContract, PushConstantLimitValidatorReportsRequiredAndAvailableBytes) {
+    EXPECT_TRUE(validateVksplatPushConstantLimit(224, 224, "exact-limit-device"));
+
+    const auto rejected = validateVksplatPushConstantLimit(224, 128, "small-limit-device");
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code(), lfs::ErrorCode::Unsupported);
+    EXPECT_NE(rejected.error().detail().find("224"), std::string_view::npos);
+    EXPECT_NE(rejected.error().detail().find("128"), std::string_view::npos);
+    EXPECT_NE(rejected.error().detail().find("small-limit-device"), std::string_view::npos);
+}
+
 // ---------------------------------------------------------------------------
 // §2.3 hazard table rows
 // ---------------------------------------------------------------------------

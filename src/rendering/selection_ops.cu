@@ -175,6 +175,8 @@ namespace lfs::rendering {
             const float3 translation,
             const float pixel_focal_x,
             const float pixel_focal_y,
+            const float principal_x,
+            const float principal_y,
             const bool orthographic,
             const float ortho_scale,
             const float* __restrict__ model_transforms,
@@ -184,8 +186,6 @@ namespace lfs::rendering {
             const int node_visibility_count) {
             // The host launch caps the grid at kCountMaxBlocks. Stride across the
             // whole cloud so splats past the first 4096*256 still get a position.
-            const float cx = static_cast<float>(width) * 0.5f;
-            const float cy = static_cast<float>(height) * 0.5f;
             const int stride = blockDim.x * gridDim.x;
             for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < n; idx += stride) {
                 int transform_idx = transform_indices != nullptr ? transform_indices[idx] : 0;
@@ -200,7 +200,10 @@ namespace lfs::rendering {
 
                 float3 pos = means[idx];
                 if (model_transforms != nullptr && num_model_transforms > 0) {
-                    transform_idx = min(max(transform_idx, 0), num_model_transforms - 1);
+                    if (transform_idx < 0 || transform_idx >= num_model_transforms) {
+                        writeInvalidScreenPosition(output, idx);
+                        continue;
+                    }
                     const float* const m = model_transforms + transform_idx * 16;
                     pos = make_float3(
                         m[0] * pos.x + m[1] * pos.y + m[2] * pos.z + m[3],
@@ -226,7 +229,9 @@ namespace lfs::rendering {
                         writeInvalidScreenPosition(output, idx);
                         continue;
                     }
-                    output[idx] = make_float2(cx + view_x * ortho_scale, cy - view_y * ortho_scale);
+                    output[idx] = make_float2(
+                        principal_x + view_x * ortho_scale - 0.5f,
+                        principal_y - view_y * ortho_scale - 0.5f);
                     continue;
                 }
 
@@ -236,8 +241,8 @@ namespace lfs::rendering {
                 }
                 const float depth = -view_z;
                 output[idx] = make_float2(
-                    cx + view_x * pixel_focal_x / depth,
-                    cy - view_y * pixel_focal_y / depth);
+                    principal_x + view_x * pixel_focal_x / depth - 0.5f,
+                    principal_y - view_y * pixel_focal_y / depth - 0.5f);
             }
         }
 
@@ -658,8 +663,12 @@ namespace lfs::rendering {
             float3 pos = means[idx];
             if (model_transforms != nullptr && num_model_transforms > 0) {
                 const int transform_idx = transform_indices != nullptr
-                                              ? min(max(transform_indices[idx], 0), num_model_transforms - 1)
+                                              ? transform_indices[idx]
                                               : 0;
+                if (transform_idx < 0 || transform_idx >= num_model_transforms) {
+                    selection[idx] = false;
+                    return;
+                }
                 const float* const m = model_transforms + transform_idx * 16;
                 pos = make_float3(
                     m[0] * pos.x + m[1] * pos.y + m[2] * pos.z + m[3],
@@ -849,6 +858,27 @@ namespace lfs::rendering {
         const Tensor* const model_transforms,
         const Tensor* const transform_indices,
         const std::vector<bool>& node_visibility_mask) {
+        return project_screen_positions_tensor(
+            means, width, height, view_rotation_rows, translation,
+            pixel_focal_x, pixel_focal_y, orthographic, ortho_scale,
+            model_transforms, transform_indices, node_visibility_mask,
+            {static_cast<float>(width) * 0.5f, static_cast<float>(height) * 0.5f});
+    }
+
+    Tensor project_screen_positions_tensor(
+        const Tensor& means,
+        const int width,
+        const int height,
+        const std::array<float, 9>& view_rotation_rows,
+        const std::array<float, 3>& translation,
+        const float pixel_focal_x,
+        const float pixel_focal_y,
+        const bool orthographic,
+        const float ortho_scale,
+        const Tensor* const model_transforms,
+        const Tensor* const transform_indices,
+        const std::vector<bool>& node_visibility_mask,
+        const std::array<float, 2>& principal_point) {
         if (!means.is_valid() || means.size(0) == 0) {
             return {};
         }
@@ -927,6 +957,8 @@ namespace lfs::rendering {
             make_float3(translation[0], translation[1], translation[2]),
             pixel_focal_x,
             pixel_focal_y,
+            principal_point[0],
+            principal_point[1],
             orthographic,
             ortho_scale,
             prepared_transforms.ptr,

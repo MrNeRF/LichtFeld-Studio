@@ -92,9 +92,22 @@ namespace lfs::rendering {
 
     constexpr float DEFAULT_NEAR_PLANE = 0.1f;
     constexpr float DEFAULT_FAR_PLANE = 100000.0f;
+    // Orthographic projection renders geometry at and behind the eye plane; share one
+    // symmetric signed clipping interval across meshes, depth blitting, and point clouds.
+    constexpr float ORTHO_NEAR_PLANE = -DEFAULT_FAR_PLANE;
     constexpr float DEFAULT_DEPTH_VIEW_MIN = DEFAULT_NEAR_PLANE;
     constexpr float DEFAULT_DEPTH_VIEW_MAX = 100.0f;
     constexpr float MAX_DEPTH_VIEW_DISTANCE = 10000.0f;
+
+    [[nodiscard]] constexpr float defaultNearPlane(const bool orthographic) {
+        return orthographic ? ORTHO_NEAR_PLANE : DEFAULT_NEAR_PLANE;
+    }
+
+    // Expands the positive perspective default near plane to ORTHO_NEAR_PLANE when used
+    // with an orthographic frame, while preserving any explicit custom near plane.
+    [[nodiscard]] constexpr float effectiveNearPlane(const bool orthographic, const float near_plane) {
+        return orthographic && near_plane == DEFAULT_NEAR_PLANE ? ORTHO_NEAR_PLANE : near_plane;
+    }
     // 35mm full-frame sensor dimensions
     constexpr float SENSOR_WIDTH_35MM = 36.0f;
     constexpr float SENSOR_HEIGHT_35MM = 24.0f;
@@ -114,9 +127,19 @@ namespace lfs::rendering {
         return std::isfinite(scale) && scale > MIN_VALID_ORTHO_SCALE;
     }
 
-    // Every projection consumer resolves an unusable scale the same way.
+    // Every logical-zoom consumer resolves an unusable scale the same way.
     [[nodiscard]] inline float sanitizeOrthoScale(const float scale) {
         return isValidOrthoScale(scale) ? scale : DEFAULT_ORTHO_SCALE;
+    }
+
+    // Raster targets scaled below 1.0 can legally produce positive scales at or below
+    // MIN_VALID_ORTHO_SCALE from a valid logical zoom; preserve any finite positive scale.
+    [[nodiscard]] inline bool isValidRasterOrthoScale(const float scale) {
+        return std::isfinite(scale) && scale > 0.0f;
+    }
+
+    [[nodiscard]] inline float sanitizeRasterOrthoScale(const float scale) {
+        return isValidRasterOrthoScale(scale) ? scale : DEFAULT_ORTHO_SCALE;
     }
 
     // The stored zoom refers to the on-screen viewport height. A raster target of another
@@ -131,8 +154,9 @@ namespace lfs::rendering {
     }
 
     // View depth is the signed distance along the camera's forward axis. Renderers publish
-    // 1e9 and above for an empty pixel.
+    // 1e9 and above (canonically EMPTY_VIEW_DEPTH = 1e10) for an empty pixel.
     constexpr float MAX_VALID_VIEW_DEPTH = 1.0e9f;
+    constexpr float EMPTY_VIEW_DEPTH = 1.0e10f;
 
     // Perspective depth is positive. Orthographic depth is signed: the eye setback renders
     // geometry at and behind the eye plane, so -2, -1 and 0 are ordinary surface depths.
@@ -153,10 +177,6 @@ namespace lfs::rendering {
         DepthStatus status = DepthStatus::Unavailable;
         float view_depth = 0.0f;
 
-        // Float contract of dedicated depth samplers (point clouds): a positive depth,
-        // this value while the sample is still being produced, or any other value for none.
-        static constexpr float LEGACY_PENDING = -2.0f;
-
         [[nodiscard]] static DepthSample makeHit(const float depth) { return {DepthStatus::Hit, depth}; }
         [[nodiscard]] static DepthSample background() { return {DepthStatus::Background, 0.0f}; }
         [[nodiscard]] static DepthSample pendingSample() { return {DepthStatus::Pending, 0.0f}; }
@@ -165,13 +185,6 @@ namespace lfs::rendering {
         // Classifies a raw view depth read from a renderer output.
         [[nodiscard]] static DepthSample fromViewDepth(const float depth, const bool orthographic) {
             return isValidViewDepth(depth, orthographic) ? makeHit(depth) : background();
-        }
-
-        // Reads the float contract, which only knows positive depths.
-        [[nodiscard]] static DepthSample fromLegacy(const float depth) {
-            if (depth == LEGACY_PENDING)
-                return pendingSample();
-            return isValidViewDepth(depth, false) ? makeHit(depth) : background();
         }
 
         [[nodiscard]] bool hit() const { return status == DepthStatus::Hit; }
@@ -199,16 +212,22 @@ namespace lfs::rendering {
 
     inline glm::mat4 createProjectionMatrix(const glm::ivec2& viewport_size, const float fov_degrees,
                                             const bool orthographic, const float ortho_scale,
-                                            const float near_plane = DEFAULT_NEAR_PLANE,
+                                            const float near_plane,
                                             const float far_plane = DEFAULT_FAR_PLANE) {
         const float aspect = static_cast<float>(viewport_size.x) / viewport_size.y;
         if (orthographic) {
-            const float scale = sanitizeOrthoScale(ortho_scale);
+            const float scale = sanitizeRasterOrthoScale(ortho_scale);
             const float half_width = viewport_size.x / (2.0f * scale);
             const float half_height = viewport_size.y / (2.0f * scale);
             return glm::ortho(-half_width, half_width, -half_height, half_height, near_plane, far_plane);
         }
         return glm::perspective(glm::radians(fov_degrees), aspect, near_plane, far_plane);
+    }
+
+    inline glm::mat4 createProjectionMatrix(const glm::ivec2& viewport_size, const float fov_degrees,
+                                            const bool orthographic, const float ortho_scale) {
+        return createProjectionMatrix(viewport_size, fov_degrees, orthographic, ortho_scale,
+                                      defaultNearPlane(orthographic), DEFAULT_FAR_PLANE);
     }
 
     // True for an affine (parallel) projection matrix: w stays 1 and no row divides by depth.
@@ -222,10 +241,16 @@ namespace lfs::rendering {
 
     inline glm::mat4 createProjectionMatrixFromFocal(const glm::ivec2& viewport_size, const float focal_length_mm,
                                                      const bool orthographic, const float ortho_scale,
-                                                     const float near_plane = DEFAULT_NEAR_PLANE,
+                                                     const float near_plane,
                                                      const float far_plane = DEFAULT_FAR_PLANE) {
         const float vfov = focalLengthToVFov(focal_length_mm);
         return createProjectionMatrix(viewport_size, vfov, orthographic, ortho_scale, near_plane, far_plane);
+    }
+
+    inline glm::mat4 createProjectionMatrixFromFocal(const glm::ivec2& viewport_size, const float focal_length_mm,
+                                                     const bool orthographic, const float ortho_scale) {
+        return createProjectionMatrixFromFocal(viewport_size, focal_length_mm, orthographic, ortho_scale,
+                                               defaultNearPlane(orthographic), DEFAULT_FAR_PLANE);
     }
 
 } // namespace lfs::rendering

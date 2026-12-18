@@ -64,7 +64,7 @@ namespace lfs::vis::op {
         void resolvePendingPoint();
         [[nodiscard]] bool requestPoint(const PendingPick& pick);
         [[nodiscard]] bool applyPointSample(const PointSample& sample, std::optional<int> index);
-        [[nodiscard]] PointSample sampleScreenPoint(const PendingPick& pick) const;
+        [[nodiscard]] PointSample sampleScreenPoint(const PendingPick& pick, bool hover = false) const;
         [[nodiscard]] std::optional<int> hitTestPoint(double x, double y) const;
         void syncPickedPointsToServices();
         void removeLastPoint();

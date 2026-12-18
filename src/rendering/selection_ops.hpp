@@ -97,6 +97,20 @@ namespace lfs::rendering {
         const Tensor* model_transforms,
         const Tensor* transform_indices,
         const std::vector<bool>& node_visibility_mask);
+    [[nodiscard]] Tensor project_screen_positions_tensor(
+        const Tensor& means,
+        int width,
+        int height,
+        const std::array<float, 9>& view_rotation_rows,
+        const std::array<float, 3>& translation,
+        float pixel_focal_x,
+        float pixel_focal_y,
+        bool orthographic,
+        float ortho_scale,
+        const Tensor* model_transforms,
+        const Tensor* transform_indices,
+        const std::vector<bool>& node_visibility_mask,
+        const std::array<float, 2>& principal_point);
     [[nodiscard]] int pick_projected_gaussian_tensor(
         const Tensor& screen_positions,
         float x,

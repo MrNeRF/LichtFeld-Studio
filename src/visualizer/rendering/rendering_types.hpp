@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -43,10 +44,16 @@ namespace lfs::vis {
     // Smallest depth range and largest distance the filter accepts.
     inline constexpr float kDepthFilterMinRange = 0.01f;
     inline constexpr float kDepthFilterMaxDistance = 1000.0f;
+    inline constexpr float kDepthFilterMinBoxHalfExtent = 0.05f;
 
     struct DepthFilterRange {
         float depth_near = 0.0f;
         float depth_far = kDefaultDepthFilterFar;
+    };
+
+    struct DepthFilterVolume {
+        glm::vec3 box_min{0.0f};
+        glm::vec3 box_max{0.0f};
     };
 
     // Valid depth range closest to the requested one. Perspective depth starts at the eye.
@@ -61,6 +68,57 @@ namespace lfs::vis {
         range.depth_far = std::clamp(std::isfinite(depth_far) ? depth_far : kDefaultDepthFilterFar,
                                      range.depth_near + kDepthFilterMinRange, kDepthFilterMaxDistance);
         return range;
+    }
+
+    // Normalizes an explicit finite box half-width; returns 0.0f for an unbounded viewport slab.
+    [[nodiscard]] inline float sanitizeDepthFilterHalfWidth(const float frustum_half_width) {
+        const bool finite_box = std::isfinite(frustum_half_width) && frustum_half_width > 0.0f &&
+                                frustum_half_width < 0.5f * kDepthFilterUnboundedExtent;
+        return finite_box ? std::max(frustum_half_width, kDepthFilterMinBoxHalfExtent) : 0.0f;
+    }
+
+    // Lateral half-extents for a depth filter box. Half-width 0 spans the whole viewport.
+    // A positive half-width scales with panel_width_fraction horizontally and viewport_aspect vertically.
+    [[nodiscard]] inline glm::vec2 depthFilterBoxHalfExtents(const float frustum_half_width,
+                                                             const float viewport_aspect = 1.0f,
+                                                             const float panel_width_fraction = 1.0f) {
+        const float half_width = sanitizeDepthFilterHalfWidth(frustum_half_width);
+        if (half_width <= 0.0f) {
+            return glm::vec2(kDepthFilterUnboundedExtent);
+        }
+        const float safe_aspect =
+            (std::isfinite(viewport_aspect) && viewport_aspect > 0.0f) ? std::max(viewport_aspect, 0.1f) : 1.0f;
+        const float safe_fraction =
+            std::isfinite(panel_width_fraction) ? std::clamp(panel_width_fraction, 0.0f, 1.0f) : 1.0f;
+        return {std::max(half_width * safe_fraction, kDepthFilterMinBoxHalfExtent),
+                std::max(half_width / safe_aspect, kDepthFilterMinBoxHalfExtent)};
+    }
+
+    // Authoritative depth-filter volume construction in the camera/filter frame (-Z forward).
+    // Normalizes both near and far for the target projection, guaranteeing box_min.z < box_max.z.
+    [[nodiscard]] inline DepthFilterVolume makeDepthFilterVolume(const float depth_near,
+                                                                 const float depth_far,
+                                                                 const bool orthographic,
+                                                                 const float frustum_half_width = 0.0f,
+                                                                 const float viewport_aspect = 1.0f,
+                                                                 const float panel_width_fraction = 1.0f) {
+        const auto range = clampDepthFilterRange(depth_near, depth_far, orthographic);
+        const glm::vec2 half_extents =
+            depthFilterBoxHalfExtents(frustum_half_width, viewport_aspect, panel_width_fraction);
+        return {.box_min = glm::vec3(-half_extents, -range.depth_far),
+                .box_max = glm::vec3(half_extents, -range.depth_near)};
+    }
+
+    // Invertible signed zoom step for depth-filter bounds (including zero and negative
+    // orthographic depths). Stepping by `scale` then `1 / scale` returns to the exact start.
+    [[nodiscard]] inline float stepSignedDepth(const float depth, const float scale) {
+        if (!std::isfinite(depth) || !std::isfinite(scale) || scale <= 0.0f) {
+            return depth;
+        }
+        constexpr double kZeroTransitionScale = 0.1;
+        const double u = std::asinh(static_cast<double>(depth) / kZeroTransitionScale) +
+                         std::log(static_cast<double>(scale));
+        return static_cast<float>(kZeroTransitionScale * std::sinh(u));
     }
 
     // Depth range a filter box covers along its view axis.
@@ -110,6 +168,27 @@ namespace lfs::vis {
         Left = 0,
         Right = 1
     };
+
+    struct DepthFilterGuidePanel {
+        SplitViewPanelId panel = SplitViewPanelId::Left;
+        bool has_camera_override = false;
+    };
+
+    // Selects which displayed panel owns the depth-filter guide by explicit panel identity
+    // (never by pose matching, which breaks when independent panels share a pose with different zoom).
+    [[nodiscard]] inline std::optional<std::size_t> resolveDepthFilterGuideOwnerIndex(
+        const SplitViewPanelId filter_panel,
+        const std::span<const DepthFilterGuidePanel> panels) {
+        for (std::size_t i = 0; i < panels.size(); ++i) {
+            if (!panels[i].has_camera_override && panels[i].panel == filter_panel) {
+                return i;
+            }
+        }
+        if (panels.size() == 1 && !panels[0].has_camera_override) {
+            return std::size_t{0};
+        }
+        return std::nullopt;
+    }
 
     enum class EnvironmentBackgroundMode {
         SolidColor = 0,
@@ -525,6 +604,7 @@ namespace lfs::vis {
             glm::vec3(-kDepthFilterUnboundedExtent, -kDepthFilterUnboundedExtent, -kDefaultDepthFilterFar);
         glm::vec3 depth_filter_max = glm::vec3(kDepthFilterUnboundedExtent, kDepthFilterUnboundedExtent, 0.0f);
         lfs::geometry::EuclideanTransform depth_filter_transform;
+        SplitViewPanelId depth_filter_panel = SplitViewPanelId::Left;
 
         // ---- LOD (Spark-style) ----
         bool lod_enabled = false;                       // Master toggle
@@ -550,9 +630,11 @@ namespace lfs::vis {
         if (!std::isfinite(settings.depth_view_max)) {
             settings.depth_view_max = lfs::rendering::DEFAULT_DEPTH_VIEW_MAX;
         }
+        const float min_floor =
+            settings.orthographic ? -lfs::rendering::MAX_DEPTH_VIEW_DISTANCE : 0.0f;
         settings.depth_view_min = std::clamp(
             settings.depth_view_min,
-            0.0f,
+            min_floor,
             lfs::rendering::MAX_DEPTH_VIEW_DISTANCE - kMinGap);
         settings.depth_view_max = std::clamp(
             settings.depth_view_max,

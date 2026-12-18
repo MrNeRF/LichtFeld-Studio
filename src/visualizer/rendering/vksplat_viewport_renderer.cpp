@@ -94,6 +94,7 @@ namespace lfs::vis {
         constexpr std::uint32_t kRingPickPhaseNone = 0u;
         constexpr std::uint32_t kRingPickPhaseFindMin = 1u;
         constexpr std::uint32_t kRingPickPhaseWritePick = 2u;
+        constexpr std::uint32_t kRingPickPhaseMarkWinners = 3u;
         // Readback frames of deferred-wants-with-zero-admissions before the
         // pool counts as frozen: long enough to outlast the publish
         // protection window (3) and the eviction freshness window (12), so
@@ -7880,22 +7881,13 @@ namespace lfs::vis {
             return std::unexpected(
                 "VkSplat depth sample has no submitted image producer to wait on");
         }
-        int x = request.pixel.x;
-        int y = request.pixel.y;
-        if (request.source_size.x > 0 && request.source_size.y > 0) {
-            const auto scale_coord = [](const int value, const int source_extent, const int target_extent) {
-                const float target =
-                    (static_cast<float>(value) + 0.5f) *
-                        (static_cast<float>(target_extent) / static_cast<float>(source_extent)) -
-                    0.5f;
-                return std::clamp(static_cast<int>(std::lround(target)), 0, target_extent - 1);
-            };
-            x = scale_coord(x, request.source_size.x, output.size.x);
-            y = scale_coord(y, request.source_size.y, output.size.y);
-        }
-        if (x < 0 || y < 0 || x >= output.size.x || y >= output.size.y) {
+        const auto artifact_pixel = lfs::rendering::mapPixelCenterToArtifact(
+            request.pixel, request.source_size, output.pixel_geometry);
+        if (!artifact_pixel) {
             return lfs::rendering::DepthSample::unavailable();
         }
+        const int x = artifact_pixel->x;
+        const int y = artifact_pixel->y;
         if (request.require_exact_depth && !output.full_exact_depth)
             return lfs::rendering::DepthSample::pendingSample();
         // Wait until graphics submits that may still fragment-sample this depth
@@ -8005,7 +7997,7 @@ namespace lfs::vis {
                      std::chrono::steady_clock::now() - readback_t0)
                      .count());
         // An empty pixel holds the far sentinel. Orthographic depth keeps its sign.
-        return lfs::rendering::DepthSample::fromViewDepth(depth, request.orthographic);
+        return lfs::rendering::DepthSample::fromViewDepth(depth, output.orthographic);
     }
 
     float VksplatViewportRenderer::orthographicEyeSetback(const lfs::rendering::FrameView& frame_view,
@@ -8046,6 +8038,9 @@ namespace lfs::vis {
         }
         const bool polygon_mode = (request.shape == SelectionMaskShape::Polygon);
         const bool ring_mode = (request.shape == SelectionMaskShape::Ring);
+        if (ring_mode && request.picked_ring_id_out && request.primitives.size() != 1u) {
+            return std::unexpected("VkSplat exact-ring id readback requires exactly one primitive");
+        }
         if (request.picked_ring_id_out) {
             *request.picked_ring_id_out = kRingPickNoHit;
         }
@@ -8129,18 +8124,31 @@ namespace lfs::vis {
         auto& slot = cuda_selection_query_;
         const bool transform_indices_enabled = hasTransformIndices(request.scene.transform_indices, num_splats);
         const bool node_visibility_enabled = !request.scene.node_visibility_mask.empty();
+        const bool eligibility_enabled = request.eligibility_mask != nullptr;
+        if (eligibility_enabled &&
+            (!request.eligibility_mask->is_valid() || request.eligibility_mask->numel() != num_splats)) {
+            return std::unexpected(std::format(
+                "VkSplat selection eligibility mask has {} entries, expected {}",
+                request.eligibility_mask->is_valid() ? request.eligibility_mask->numel() : 0u,
+                num_splats));
+        }
 
         const std::size_t output_tensor_region_bytes = alignUp(std::max<std::size_t>(num_splats, 1), 4);
         const std::size_t transform_region_bytes =
             std::max<std::size_t>(transform_indices_enabled ? num_splats * sizeof(std::int32_t)
                                                             : sizeof(std::int32_t),
                                   sizeof(std::int32_t));
-        const std::size_t node_mask_region_bytes =
+        const std::size_t node_mask_prefix_bytes =
             alignUp(std::max<std::size_t>(request.scene.node_visibility_mask.size(), 1), 4);
+        const std::size_t eligibility_offset_bytes = eligibility_enabled
+                                                         ? node_mask_prefix_bytes
+                                                         : std::numeric_limits<std::uint32_t>::max();
+        const std::size_t node_mask_region_bytes =
+            node_mask_prefix_bytes + (eligibility_enabled ? alignUp(num_splats, 4) : 0u);
         const std::size_t primitive_count = std::max<std::size_t>(request.primitives.size(), 1u);
         const std::size_t primitive_region_bytes = primitive_count * 4 * sizeof(float);
         const std::size_t model_transforms_region_bytes =
-            modelTransformCount(request.scene.model_transforms) * 16 * sizeof(float);
+            (modelTransformCount(request.scene.model_transforms) * 16u + 20u) * sizeof(float);
         const std::size_t polygon_vertex_count =
             std::max<std::size_t>(polygon_mode ? request.polygon_vertices.size() : 0u, 1u);
         const std::size_t polygon_vertices_region_bytes = polygon_vertex_count * 2 * sizeof(float);
@@ -8149,7 +8157,7 @@ namespace lfs::vis {
                          : std::size_t{0};
         const std::size_t polygon_mask_region_bytes =
             alignUp(std::max<std::size_t>(polygon_mask_pixels, 1u), 4u);
-        const std::size_t ring_pick_region_bytes = 2u * sizeof(std::uint32_t);
+        const std::size_t ring_pick_region_bytes = primitive_count * 2u * sizeof(std::uint32_t);
         std::array<std::size_t, kSelectionQueryRegionCount> region_bytes{};
         region_bytes[SelectionQueryTransformIndices] = transform_region_bytes;
         region_bytes[SelectionQueryNodeMask] = node_mask_region_bytes;
@@ -8175,7 +8183,7 @@ namespace lfs::vis {
         const std::size_t viewport_polygon_mask_bytes =
             alignUp(static_cast<std::size_t>(size.x) * static_cast<std::size_t>(size.y), 4u);
         grow_dynamic(SelectionQueryPolygonMask, viewport_polygon_mask_bytes);
-        grow_fixed(SelectionQueryRingPick);
+        grow_dynamic(SelectionQueryRingPick, 256u * 2u * sizeof(std::uint32_t));
         std::array<std::size_t, kSelectionQueryRegionCount> region_offset{};
         const std::size_t total_bytes = layoutRegions(region_capacity_bytes, region_offset, kRegionAlignment);
         const bool query_buffer_reallocated =
@@ -8217,6 +8225,7 @@ namespace lfs::vis {
         }
         if (region_storage_changed(SelectionQueryNodeMask)) {
             slot.node_mask_uploaded = false;
+            slot.eligibility_uploaded = false;
         }
         if (region_storage_changed(SelectionQueryModelTransforms)) {
             slot.model_transforms_uploaded = false;
@@ -8290,9 +8299,33 @@ namespace lfs::vis {
             if (!node_mask_cache_hit) {
                 stageNodeMaskCpu(slot.node_mask_upload_cpu,
                                  request.scene.node_visibility_mask,
-                                 slot.region_bytes[SelectionQueryNodeMask]);
+                                 node_mask_prefix_bytes);
                 slot.cached_node_visibility_mask = request.scene.node_visibility_mask;
                 slot.node_mask_uploaded = false;
+            }
+
+            if (eligibility_enabled) {
+                auto eligibility = prepareOverlayMaskTensor(
+                    *request.eligibility_mask, num_splats, "selection eligibility");
+                if (!eligibility) {
+                    return std::unexpected(eligibility.error());
+                }
+                const bool eligibility_cache_hit =
+                    slot.eligibility_source.is_valid() &&
+                    slot.cached_eligibility_ptr == eligibility->data_ptr() &&
+                    slot.cached_eligibility_bytes == eligibility->bytes();
+                slot.eligibility_source = std::move(*eligibility);
+                if (!eligibility_cache_hit) {
+                    slot.cached_eligibility_ptr = slot.eligibility_source.data_ptr();
+                    slot.cached_eligibility_bytes = slot.eligibility_source.bytes();
+                    slot.eligibility_uploaded = false;
+                }
+            } else {
+                slot.eligibility_source = {};
+                slot.eligibility_copy_keep_alive = {};
+                slot.cached_eligibility_ptr = nullptr;
+                slot.cached_eligibility_bytes = 0;
+                slot.eligibility_uploaded = true;
             }
 
             stageSelectionPrimitivesCpu(slot.primitive_upload_cpu, request.primitives);
@@ -8301,6 +8334,23 @@ namespace lfs::vis {
                 buildModelTransformsCpuFloats(request.scene.model_transforms);
             if (!model_transforms_cpu) {
                 return std::unexpected(model_transforms_cpu.error());
+            }
+            const std::size_t volume_base = model_transforms_cpu->size();
+            model_transforms_cpu->resize(volume_base + 20u, 0.0f);
+            if (request.view_volume) {
+                const auto& volume = *request.view_volume;
+                for (int row = 0; row < 3; ++row) {
+                    for (int column = 0; column < 4; ++column) {
+                        (*model_transforms_cpu)[volume_base + static_cast<std::size_t>(row * 4 + column)] =
+                            volume.transform[column][row];
+                    }
+                }
+                for (int axis = 0; axis < 3; ++axis) {
+                    (*model_transforms_cpu)[volume_base + 12u + static_cast<std::size_t>(axis)] =
+                        volume.min[axis];
+                    (*model_transforms_cpu)[volume_base + 16u + static_cast<std::size_t>(axis)] =
+                        volume.max[axis];
+                }
             }
             const bool model_transforms_cache_hit =
                 slot.cached_model_transforms_cpu == *model_transforms_cpu;
@@ -8346,7 +8396,7 @@ namespace lfs::vis {
             if (!slot.node_mask_uploaded) {
                 if (auto ok = copyHostBytesToInteropRegion(slot.block,
                                                            slot.node_mask_upload_cpu,
-                                                           slot.region_bytes[SelectionQueryNodeMask],
+                                                           node_mask_prefix_bytes,
                                                            slot.region_offset[SelectionQueryNodeMask],
                                                            selection_query_stream,
                                                            "selection node mask");
@@ -8354,6 +8404,20 @@ namespace lfs::vis {
                     return std::unexpected(ok.error());
                 }
                 slot.node_mask_uploaded = true;
+            }
+            if (eligibility_enabled && !slot.eligibility_uploaded) {
+                if (auto ok = copyTensorToBlockRegion(
+                        slot.block,
+                        slot.eligibility_copy_keep_alive,
+                        slot.eligibility_source,
+                        num_splats,
+                        slot.region_offset[SelectionQueryNodeMask] + eligibility_offset_bytes,
+                        selection_query_stream,
+                        "selection eligibility");
+                    !ok) {
+                    return std::unexpected(ok.error());
+                }
+                slot.eligibility_uploaded = true;
             }
             if (!slot.primitive_upload_cpu.empty()) {
                 if (auto ok = copyHostFloatsToInteropRegion(slot.block,
@@ -8455,6 +8519,9 @@ namespace lfs::vis {
         selection_uniforms.ring_width = request.ring_width;
         selection_uniforms.mip_filter = request.mip_filter ? 1u : 0u;
         selection_uniforms.ring_pick_phase = kRingPickPhaseNone;
+        selection_uniforms.eligibility_offset_bytes = eligibility_enabled
+                                                          ? static_cast<std::uint32_t>(eligibility_offset_bytes)
+                                                          : std::numeric_limits<std::uint32_t>::max();
         selection_uniforms.fx = camera_uniforms.fx;
         selection_uniforms.fy = camera_uniforms.fy;
         selection_uniforms.cx = camera_uniforms.cx;
@@ -8469,17 +8536,8 @@ namespace lfs::vis {
         selection_uniforms.aabb_y0 = polygon_aabb.y0;
         selection_uniforms.aabb_w = polygon_aabb.w;
         selection_uniforms.aabb_h = polygon_aabb.h;
-        if (const auto& volume = request.view_volume) {
+        if (request.view_volume) {
             selection_uniforms.view_volume_enabled = 1u;
-            for (int row = 0; row < 3; ++row) {
-                for (int column = 0; column < 4; ++column) {
-                    selection_uniforms.view_volume_rows[row * 4 + column] = volume->transform[column][row];
-                }
-            }
-            for (int axis = 0; axis < 3; ++axis) {
-                selection_uniforms.view_volume_min[axis] = volume->min[axis];
-                selection_uniforms.view_volume_max[axis] = volume->max[axis];
-            }
         }
 
         if (renderer_.isCommandBatchInProgress()) {
@@ -8539,6 +8597,9 @@ namespace lfs::vis {
                     if (ring_mode) {
                         dispatch_selection_mask(kRingPickPhaseFindMin);
                         dispatch_selection_mask(kRingPickPhaseWritePick);
+                        if (!request.picked_ring_id_out) {
+                            dispatch_selection_mask(kRingPickPhaseMarkWinners);
+                        }
                     } else {
                         dispatch_selection_mask(kRingPickPhaseNone);
                     }
@@ -8559,7 +8620,7 @@ namespace lfs::vis {
             }
         }
 
-        if (ring_mode) {
+        if (ring_mode && request.picked_ring_id_out) {
             LOG_TIMER_THRESHOLD("VksplatViewportRenderer::buildSelectionMask.ring_pick", 1.0);
             std::array<std::uint32_t, 2> ring_pick{kRingPickNoHit, kRingPickNoHit};
             const auto* const ring_pick_src =
@@ -8867,6 +8928,12 @@ namespace lfs::vis {
         updated_output.completion_value = completion_value;
         updated_output.full_exact_depth = (request.depth_view || request.normal_view || request.require_exact_depth) &&
                                           request.exact_depth_sample_mask.empty();
+        updated_output.pixel_geometry = {
+            .storage_size = size,
+            .full_raster_size = request.frame_view.cameraSize(),
+            .storage_origin = request.frame_view.subregion_origin,
+        };
+        updated_output.orthographic = request.frame_view.orthographic;
         return RenderResult{
             .image = updated_output.image.image,
             .image_view = updated_output.image.view,
@@ -10110,6 +10177,12 @@ namespace lfs::vis {
         output.completion_value = completion_value;
         output.full_exact_depth = (request.depth_view || request.normal_view || request.require_exact_depth) &&
                                   request.exact_depth_sample_mask.empty();
+        output.pixel_geometry = {
+            .storage_size = size,
+            .full_raster_size = request.frame_view.cameraSize(),
+            .storage_origin = request.frame_view.subregion_origin,
+        };
+        output.orthographic = request.frame_view.orthographic;
         const std::uint64_t lod_page_generation =
             lod_request_active && lod_page_cache_.configured()
                 ? lod_page_cache_.snapshot().generation

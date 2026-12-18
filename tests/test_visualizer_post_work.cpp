@@ -10333,11 +10333,18 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
                                                         .scene_manager = scene_manager,
                                                         .vulkan_context = context}));
 
-        const RenderingManager::ExpectedDepthSampleRequest sample{
-            .scene_manager = scene_manager,
-            .viewport = &viewport,
-            .render_size = viewport.windowSize,
-            .pixel = viewport.windowSize / 2};
+        RenderingManager::ExpectedDepthSampleRequest sample(
+            viewport.windowSize / 2,
+            viewport.windowSize,
+            lfs::rendering::FrameView{
+                .rotation = viewport.camera.R,
+                .translation = viewport.camera.t,
+                .size = viewport.windowSize,
+                .focal_length_mm = settings.focal_length_mm,
+                .orthographic = settings.orthographic,
+                .ortho_scale = settings.ortho_scale,
+            });
+        sample.scene_manager = scene_manager;
         const auto full_sample = rendering->renderExpectedDepthSampleAt(sample);
         ASSERT_TRUE(full_sample.hit());
         const float full_depth = full_sample.view_depth;

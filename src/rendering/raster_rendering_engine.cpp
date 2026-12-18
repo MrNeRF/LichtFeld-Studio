@@ -302,12 +302,22 @@ namespace lfs::rendering {
         }
 
         [[nodiscard]] FrameMetadata makePointCloudFrameMetadata(
-            const RasterImageResult& result) {
+            const RasterImageResult& result,
+            const FrameView& frame_view) {
             return FrameMetadata{
                 .depth_panels = {FramePanelMetadata{
                     .depth = result.depth.is_valid() ? std::make_shared<Tensor>(result.depth) : nullptr,
                     .start_position = 0.0f,
                     .end_position = 1.0f,
+                    .pixel_geometry = {
+                        .storage_size = frame_view.size,
+                        .full_raster_size = frame_view.cameraSize(),
+                        .storage_origin = frame_view.subregion_origin,
+                    },
+                    .near_plane = effectiveNearPlane(frame_view.orthographic, frame_view.near_plane),
+                    .far_plane = frame_view.far_plane,
+                    .orthographic = frame_view.orthographic,
+                    .depth_is_ndc = false,
                 }},
                 .depth_panel_count = 1,
                 .valid = result.valid,
@@ -683,14 +693,17 @@ namespace lfs::rendering {
                     colors, {kSelectionColorTableCount, size_t{4}}, lfs::core::Device::CUDA);
             }
 
+            static_assert(pcraster::kEmptyViewDepth == EMPTY_VIEW_DEPTH);
             const glm::mat4 view = request.frame_view.getViewMatrix();
             const glm::ivec2 camera_size = request.frame_view.cameraSize();
+            const float near_plane =
+                effectiveNearPlane(request.frame_view.orthographic, request.frame_view.near_plane);
             const glm::mat4 projection = createProjectionMatrix(
                 camera_size,
                 focalLengthToVFov(request.frame_view.focal_length_mm),
                 request.frame_view.orthographic,
                 request.frame_view.ortho_scale,
-                request.frame_view.near_plane,
+                near_plane,
                 request.frame_view.far_plane);
             const glm::mat4 view_proj = projection * view;
 
@@ -1021,7 +1034,7 @@ namespace lfs::rendering {
 
             return PointCloudImageResult{
                 .image = std::make_shared<Tensor>(std::move(result->image)),
-                .metadata = makePointCloudFrameMetadata(*result)};
+                .metadata = makePointCloudFrameMetadata(*result, request.frame_view)};
         }
 
         Result<PointCloudImageResult> renderPointCloudImage(
@@ -1040,7 +1053,7 @@ namespace lfs::rendering {
 
             return PointCloudImageResult{
                 .image = std::make_shared<Tensor>(std::move(result->image)),
-                .metadata = makePointCloudFrameMetadata(*result)};
+                .metadata = makePointCloudFrameMetadata(*result, request.frame_view)};
         }
 
         Result<GpuFrame> renderPointCloudGpuFrame(

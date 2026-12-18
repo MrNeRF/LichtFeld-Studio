@@ -1594,6 +1594,15 @@ float3 selection_overlay_target_color(uint sel_status, StructuredBuffer<float4> 
 // show_rings / ring_width come from hoisted OverlayUniformState — no buffer
 // loads and no exp() until the cheap enable gates pass.
 [ForceInline]
+bool splat_ring_band_contains(float gaussian, float opacity, float ring_width)
+{
+    float boundary_gaussian = ALPHA_THRESHOLD / max(opacity, eps);
+    float ring_outer = boundary_gaussian * (1.0f + ring_width * 10.0f);
+    float ring_inner = boundary_gaussian * (1.0f - ring_width * 10.0f);
+    return gaussian < ring_outer && gaussian > ring_inner;
+}
+
+[ForceInline]
 float4 apply_ring_overlay(
     float4 gauss_rgba,
     Splat_2D_AlphaBlend g,
@@ -1612,10 +1621,7 @@ float4 apply_ring_overlay(
     float3 inv_cov = g.inv_cov_vs_opacity.xyz;
     float sigma_over_2 = 0.5f * (inv_cov.x * d.x * d.x + inv_cov.z * d.y * d.y) + inv_cov.y * d.x * d.y;
     float gaussian = exp(-sigma_over_2);
-    float boundary_gaussian = ALPHA_THRESHOLD / max(g.inv_cov_vs_opacity.w, eps);
-    float ring_outer = boundary_gaussian * (1.0f + ring_width * 10.0f);
-    float ring_inner = boundary_gaussian * (1.0f - ring_width * 10.0f);
-    if (gaussian < ring_outer && gaussian > ring_inner) {
+    if (splat_ring_band_contains(gaussian, g.inv_cov_vs_opacity.w, ring_width)) {
         float3 color = unpremultiplied_color(gauss_rgba);
         uint group_id = sel_status & SELECTION_GROUP_MASK;
         bool is_preview = (sel_status & SELECTION_PREVIEW_FLAG) != 0u;

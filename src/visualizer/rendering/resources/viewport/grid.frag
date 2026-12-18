@@ -44,14 +44,16 @@ const float kAxisAlpha = 1.0;
 // Lines closer than this many pixels are not drawn; each decade fades in above it.
 const float kMinSpacingPx = 8.0;
 
-bool intersectPlane(inout float t, vec3 pos, vec3 dir, vec4 plane) {
+bool intersectPlane(inout float t, vec3 pos, vec3 dir, vec4 plane, bool orthographic) {
     float d = dot(dir, plane.xyz);
     if (abs(d) < 1e-06) {
         return false;
     }
 
     float n = -(dot(pos, plane.xyz) + plane.w) / d;
-    if (n < 0.0) {
+    // Perspective rays only hit planes in front of the eye. Orthographic views
+    // render geometry at and behind the eye plane, so signed t is valid there.
+    if (!orthographic && n < 0.0) {
         return false;
     }
 
@@ -115,7 +117,7 @@ void main() {
     }
 
     float t;
-    if (!intersectPlane(t, p, v, planes[plane])) {
+    if (!intersectPlane(t, p, v, planes[plane], orthographic)) {
         discard;
     }
 
@@ -153,6 +155,10 @@ void main() {
     if (color.a < 1.0 / 255.0) {
         discard;
     }
+    float depth = calcDepth(worldPos);
+    if (depth < 0.0 || depth > 1.0) {
+        discard;
+    }
     FragColor = color;
-    gl_FragDepth = calcDepth(worldPos);
+    gl_FragDepth = depth;
 }

@@ -566,7 +566,8 @@ namespace lfs::vis::gui {
                                         const glm::vec2& p1,
                                         const glm::vec4& color,
                                         const glm::vec4& shape_params,
-                                        const float view_depth = 0.0f) {
+                                        const float view_depth = 0.0f,
+                                        const bool depth_test = false) {
             out.push_back({
                 .position = screenToViewportNdc(point, viewport_pos, viewport_size),
                 .screen_position = point,
@@ -575,6 +576,7 @@ namespace lfs::vis::gui {
                 .color = color,
                 .params = shape_params,
                 .view_depth = view_depth,
+                .depth_test = depth_test ? 1.0f : 0.0f,
             });
         }
 
@@ -619,16 +621,17 @@ namespace lfs::vis::gui {
                                     const float depth_a = 0.0f,
                                     const float depth_b = 0.0f,
                                     const float depth_c = 0.0f,
-                                    const float depth_d = 0.0f) {
+                                    const float depth_d = 0.0f,
+                                    const bool depth_test = false) {
             if (color.a <= 0.0f || viewport_size.x <= 0.0f || viewport_size.y <= 0.0f) {
                 return;
             }
-            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, a, p0, p1, color, shape_params, depth_a);
-            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, b, p0, p1, color, shape_params, depth_b);
-            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, c, p0, p1, color, shape_params, depth_c);
-            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, a, p0, p1, color, shape_params, depth_a);
-            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, c, p0, p1, color, shape_params, depth_c);
-            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, d, p0, p1, color, shape_params, depth_d);
+            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, a, p0, p1, color, shape_params, depth_a, depth_test);
+            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, b, p0, p1, color, shape_params, depth_b, depth_test);
+            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, c, p0, p1, color, shape_params, depth_c, depth_test);
+            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, a, p0, p1, color, shape_params, depth_a, depth_test);
+            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, c, p0, p1, color, shape_params, depth_c, depth_test);
+            appendShapeOverlayTriangle(out, viewport_pos, viewport_size, d, p0, p1, color, shape_params, depth_d, depth_test);
         }
 
         void appendShapeOverlayLine(std::vector<VulkanViewportShapeOverlayVertex>& out,
@@ -639,7 +642,8 @@ namespace lfs::vis::gui {
                                     const float thickness,
                                     const float view_depth_p0 = 0.0f,
                                     const float view_depth_p1 = 0.0f,
-                                    const std::optional<lfs::rendering::OverlayClipRect>& clip = std::nullopt) {
+                                    const std::optional<lfs::rendering::OverlayClipRect>& clip = std::nullopt,
+                                    const bool depth_test = false) {
             if (color.a <= 0.0f) {
                 return;
             }
@@ -673,7 +677,8 @@ namespace lfs::vis::gui {
                                        view_depth_p0,
                                        view_depth_p1,
                                        view_depth_p1,
-                                       view_depth_p0);
+                                       view_depth_p0,
+                                       depth_test);
                 return;
             }
 
@@ -685,7 +690,7 @@ namespace lfs::vis::gui {
             for (size_t i = 1; i + 1 < clipped.size(); ++i) {
                 for (const glm::vec2& point : {clipped[0], clipped[i], clipped[i + 1]}) {
                     appendShapeOverlayTriangle(out, params.viewport_pos, params.viewport_size,
-                                               point, p0, p1, color, shape_params, depth_at(point));
+                                               point, p0, p1, color, shape_params, depth_at(point), depth_test);
                 }
             }
         }
@@ -951,7 +956,8 @@ namespace lfs::vis::gui {
                                        const glm::vec2& uv_max,
                                        const glm::vec4& tint_opacity,
                                        const glm::vec4& effects,
-                                       const std::array<float, 4>& view_depths = {0.0f, 0.0f, 0.0f, 0.0f});
+                                       const std::array<float, 4>& view_depths = {0.0f, 0.0f, 0.0f, 0.0f},
+                                       bool depth_test = false);
 
         void appendScreenOverlayTexturedRect(
             const VulkanViewportPassParams& params,
@@ -1410,7 +1416,8 @@ namespace lfs::vis::gui {
                                        const glm::vec2& uv_max,
                                        const glm::vec4& tint_opacity,
                                        const glm::vec4& effects,
-                                       const std::array<float, 4>& view_depths) {
+                                       const std::array<float, 4>& view_depths,
+                                       const bool depth_test) {
             if (texture_id == 0 || tint_opacity.a <= 0.0f ||
                 params.viewport_size.x <= 0.0f || params.viewport_size.y <= 0.0f) {
                 return;
@@ -1419,18 +1426,19 @@ namespace lfs::vis::gui {
             const auto ndc = [&](const glm::vec2& screen) {
                 return screenToViewportNdc(screen, params.viewport_pos, params.viewport_size);
             };
+            const float depth_test_flag = depth_test ? 1.0f : 0.0f;
 
             VulkanViewportTexturedOverlay overlay{};
             overlay.texture_id = texture_id;
             overlay.tint_opacity = tint_opacity;
             overlay.effects = effects;
             overlay.vertices = {{
-                {.position = ndc(screen_points[0]), .uv = {uv_min.x, uv_min.y}, .view_depth = view_depths[0]},
-                {.position = ndc(screen_points[1]), .uv = {uv_max.x, uv_min.y}, .view_depth = view_depths[1]},
-                {.position = ndc(screen_points[2]), .uv = {uv_max.x, uv_max.y}, .view_depth = view_depths[2]},
-                {.position = ndc(screen_points[0]), .uv = {uv_min.x, uv_min.y}, .view_depth = view_depths[0]},
-                {.position = ndc(screen_points[2]), .uv = {uv_max.x, uv_max.y}, .view_depth = view_depths[2]},
-                {.position = ndc(screen_points[3]), .uv = {uv_min.x, uv_max.y}, .view_depth = view_depths[3]},
+                {.position = ndc(screen_points[0]), .uv = {uv_min.x, uv_min.y}, .view_depth = view_depths[0], .depth_test = depth_test_flag},
+                {.position = ndc(screen_points[1]), .uv = {uv_max.x, uv_min.y}, .view_depth = view_depths[1], .depth_test = depth_test_flag},
+                {.position = ndc(screen_points[2]), .uv = {uv_max.x, uv_max.y}, .view_depth = view_depths[2], .depth_test = depth_test_flag},
+                {.position = ndc(screen_points[0]), .uv = {uv_min.x, uv_min.y}, .view_depth = view_depths[0], .depth_test = depth_test_flag},
+                {.position = ndc(screen_points[2]), .uv = {uv_max.x, uv_max.y}, .view_depth = view_depths[2], .depth_test = depth_test_flag},
+                {.position = ndc(screen_points[3]), .uv = {uv_min.x, uv_max.y}, .view_depth = view_depths[3], .depth_test = depth_test_flag},
             }};
             out.push_back(overlay);
         }
@@ -1596,7 +1604,8 @@ namespace lfs::vis::gui {
                                        depth_aware ? projected->depth_a : 0.0f,
                                        depth_aware ? projected->depth_b : 0.0f,
                                        lfs::rendering::OverlayClipRect{.min = panel.pos,
-                                                                       .max = panel.pos + panel.size});
+                                                                       .max = panel.pos + panel.size},
+                                       depth_aware);
             }
         }
 
@@ -1680,7 +1689,8 @@ namespace lfs::vis::gui {
                                    p->screen,
                                    color,
                                    {1.0f, 0.0f, radius, 1.0f},
-                                   d, d, d, d);
+                                   d, d, d, d,
+                                   depth_aware);
         }
 
         void appendProjectedFilledTriangle(VulkanViewportPassParams& params,
@@ -1700,11 +1710,11 @@ namespace lfs::vis::gui {
                 return;
             const glm::vec4 sp{3.0f, 1.0f, 0.0f, 1.0f};
             appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
-                                       pa->screen, {}, {}, color_a, sp, depth_aware ? pa->depth : 0.0f);
+                                       pa->screen, {}, {}, color_a, sp, depth_aware ? pa->depth : 0.0f, depth_aware);
             appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
-                                       pb->screen, {}, {}, color_b, sp, depth_aware ? pb->depth : 0.0f);
+                                       pb->screen, {}, {}, color_b, sp, depth_aware ? pb->depth : 0.0f, depth_aware);
             appendShapeOverlayTriangle(params.shape_overlay_triangles, params.viewport_pos, params.viewport_size,
-                                       pc->screen, {}, {}, color_c, sp, depth_aware ? pc->depth : 0.0f);
+                                       pc->screen, {}, {}, color_c, sp, depth_aware ? pc->depth : 0.0f, depth_aware);
         }
 
         void appendSlamLiveOverlays(VulkanViewportPassParams& params,
@@ -3677,9 +3687,9 @@ namespace lfs::vis::gui {
                     smax.x - smin.x > panel_limit || smax.y - smin.y > panel_limit) {
                     return;
                 }
-                out_mesh_vertices.push_back({.position = a.ndc, .uv = a.uv, .view_depth = a.depth});
-                out_mesh_vertices.push_back({.position = b.ndc, .uv = b.uv, .view_depth = b.depth});
-                out_mesh_vertices.push_back({.position = c.ndc, .uv = c.uv, .view_depth = c.depth});
+                out_mesh_vertices.push_back({.position = a.ndc, .uv = a.uv, .view_depth = a.depth, .depth_test = 1.0f});
+                out_mesh_vertices.push_back({.position = b.ndc, .uv = b.uv, .view_depth = b.depth, .depth_test = 1.0f});
+                out_mesh_vertices.push_back({.position = c.ndc, .uv = c.uv, .view_depth = c.depth, .depth_test = 1.0f});
             };
 
             const std::uint32_t start_offset = static_cast<std::uint32_t>(out_mesh_vertices.size());
@@ -4101,7 +4111,8 @@ namespace lfs::vis::gui {
                         placement.uv_max,
                         tint_opacity,
                         effects,
-                        cache.projected_depths[projected_index]);
+                        cache.projected_depths[projected_index],
+                        /*depth_test=*/true);
                     cache.textured_camera_indices.push_back(static_cast<std::uint32_t>(projected_index));
                 }
             };
@@ -4321,6 +4332,7 @@ namespace lfs::vis::gui {
                                                         cache.data->frustum_instances.size()) -
                                                     first_instance;
                         cache.data->frustum_batches.push_back({
+                            .panel = panel.panel,
                             .view = view,
                             .viewport_pos = panel.pos,
                             .viewport_size = panel.size,
@@ -4525,24 +4537,6 @@ namespace lfs::vis::gui {
             }
         }
 
-        // The selection depth filter lives in the frame of the camera it follows.
-        [[nodiscard]] bool showsDepthFilterCamera(const VulkanGuidePanelTarget& panel, const RenderSettings& settings) {
-            if (panel.camera_override)
-                return false;
-            constexpr float kPoseTolerance = 1.0e-4f;
-            const glm::mat4 filter_to_world = settings.depth_filter_transform.toMat4();
-            const glm::mat3 rotation = panel.viewport->getRotationMatrix();
-            const glm::vec3 translation = panel.viewport->getTranslation();
-            const float scale = std::max(1.0f, glm::length(translation));
-            if (glm::length(glm::vec3(filter_to_world[3]) - translation) > kPoseTolerance * scale)
-                return false;
-            for (int axis = 0; axis < 3; ++axis) {
-                if (glm::length(glm::vec3(filter_to_world[axis]) - rotation[axis]) > kPoseTolerance)
-                    return false;
-            }
-            return true;
-        }
-
         void appendDepthFilterEdge(VulkanViewportPassParams& params,
                                    const VulkanGuidePanelTarget& panel,
                                    const RenderSettings& settings,
@@ -4573,7 +4567,7 @@ namespace lfs::vis::gui {
                 return;
             }
 
-            if (showsDepthFilterCamera(panel, settings)) {
+            if (owner == &panel) {
                 constexpr float kInsetPx = 2.0f;
                 const glm::vec2 lo = panel.pos + glm::vec2(kInsetPx);
                 const glm::vec2 hi = panel.pos + panel.size - glm::vec2(kInsetPx);
@@ -4861,14 +4855,27 @@ namespace lfs::vis::gui {
                 glm::vec3(0.0f, 0.0f, 1.0f),
             };
 
-            // The panel whose camera the selection depth filter follows.
+            // The panel that explicitly owns the selection depth filter. Using explicit
+            // panel identity avoids colliding when independent panels share a pose with
+            // different orthographic zoom.
             const VulkanGuidePanelTarget* depth_filter_owner = nullptr;
             if (settings.depth_filter_enabled) {
+                const auto* const selection_tool = viewer.getSelectionTool();
+                const SplitViewPanelId filter_panel =
+                    selection_tool ? selection_tool->getFilterPanel() : settings.depth_filter_panel;
+                std::vector<DepthFilterGuidePanel> guide_panels;
+                std::vector<const VulkanGuidePanelTarget*> valid_panels;
+                guide_panels.reserve(panels.size());
+                valid_panels.reserve(panels.size());
                 for (const auto& panel : panels) {
-                    if (panel.valid() && showsDepthFilterCamera(panel, settings)) {
-                        depth_filter_owner = &panel;
-                        break;
-                    }
+                    if (!panel.valid())
+                        continue;
+                    guide_panels.push_back({.panel = panel.panel,
+                                            .has_camera_override = panel.camera_override.has_value()});
+                    valid_panels.push_back(&panel);
+                }
+                if (const auto owner_idx = resolveDepthFilterGuideOwnerIndex(filter_panel, guide_panels)) {
+                    depth_filter_owner = valid_panels[*owner_idx];
                 }
             }
 
@@ -6923,7 +6930,7 @@ namespace lfs::vis::gui {
                         settings.focal_length_mm,
                         settings.orthographic,
                         panelRenderOrthoScale(panel, settings),
-                        lfs::rendering::DEFAULT_NEAR_PLANE,
+                        lfs::rendering::defaultNearPlane(settings.orthographic),
                         settings.depth_clip_enabled ? settings.depth_clip_far : lfs::rendering::DEFAULT_FAR_PLANE);
                     VulkanViewportGridOverlay grid{};
                     grid.viewport_pos = panel.pos;

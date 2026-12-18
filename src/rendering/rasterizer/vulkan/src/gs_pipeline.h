@@ -39,6 +39,9 @@ std::vector<uint32_t> loadSpirv(std::string spirv_path);
 
 // Error for compute program setup; `detail` names the program.
 [[nodiscard]] lfs::Error vksplatProgramError(lfs::ErrorCode code, std::string detail, lfs::core::SourceSite site);
+[[nodiscard]] lfs::Status validateVksplatPushConstantLimit(std::uint32_t required_bytes,
+                                                           std::uint32_t device_limit_bytes,
+                                                           std::string_view device_name);
 
 class VulkanGSPipeline {
 public:

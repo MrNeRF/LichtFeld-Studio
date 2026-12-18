@@ -1033,18 +1033,25 @@ namespace lfs::vis {
             const lfs::rendering::FrameMetadata& left,
             const lfs::rendering::FrameMetadata& right,
             const float split_position) {
+            const auto panel_metadata = [](const lfs::rendering::FrameMetadata& source,
+                                           const float start,
+                                           const float end) {
+                lfs::rendering::FramePanelMetadata panel;
+                if (source.depth_panel_count > 0) {
+                    panel = source.depth_panels[0];
+                }
+                panel.start_position = start;
+                panel.end_position = end;
+                panel.near_plane = source.depth_panel_count > 0 ? panel.near_plane : source.near_plane;
+                panel.far_plane = source.depth_panel_count > 0 ? panel.far_plane : source.far_plane;
+                panel.orthographic = source.depth_panel_count > 0 ? panel.orthographic : source.orthographic;
+                panel.depth_is_ndc = source.depth_panel_count > 0 ? panel.depth_is_ndc : source.depth_is_ndc;
+                return panel;
+            };
             lfs::rendering::FrameMetadata metadata{
                 .depth_panels =
-                    {lfs::rendering::FramePanelMetadata{
-                         .depth = left.depth_panel_count > 0 ? left.depth_panels[0].depth : nullptr,
-                         .start_position = 0.0f,
-                         .end_position = split_position,
-                     },
-                     lfs::rendering::FramePanelMetadata{
-                         .depth = right.depth_panel_count > 0 ? right.depth_panels[0].depth : nullptr,
-                         .start_position = split_position,
-                         .end_position = 1.0f,
-                     }},
+                    {panel_metadata(left, 0.0f, split_position),
+                     panel_metadata(right, split_position, 1.0f)},
                 .depth_panel_count = 2,
                 .valid = true,
                 .far_plane = left.valid ? left.far_plane : right.far_plane,
@@ -1099,12 +1106,12 @@ namespace lfs::vis {
                                           const float far_plane) {
             target.orthographic = orthographic;
             if (orthographic) {
-                target.near_plane = lfs::rendering::DEFAULT_NEAR_PLANE;
+                target.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
                 target.far_plane = lfs::rendering::DEFAULT_FAR_PLANE;
                 return;
             }
-            target.near_plane = near_plane > 0.0f ? near_plane : 0.1f;
-            target.far_plane = far_plane > 0.0f ? far_plane : 1000.0f;
+            target.near_plane = near_plane > 0.0f ? near_plane : lfs::rendering::DEFAULT_NEAR_PLANE;
+            target.far_plane = far_plane > 0.0f ? far_plane : lfs::rendering::DEFAULT_FAR_PLANE;
         }
 
         // Per-frame mesh-pass payload (without depth blit). The Vulkan splat path
@@ -1149,9 +1156,10 @@ namespace lfs::vis {
         const RenderSettings& frame_settings) {
         const auto& frame = pc_request.frame_view;
         const glm::mat4 view = frame.getViewMatrix();
+        const float near_plane = lfs::rendering::effectiveNearPlane(frame.orthographic, frame.near_plane);
         const glm::mat4 projection = lfs::rendering::createProjectionMatrix(
             frame.size, lfs::rendering::focalLengthToVFov(frame.focal_length_mm), frame.orthographic,
-            frame.ortho_scale, frame.near_plane, frame.far_plane);
+            frame.ortho_scale, near_plane, frame.far_plane);
         // OpenGL NDC is Y-up; Vulkan NDC is Y-down. Same clip flip as the mesh pass.
         glm::mat4 clip_y_flip(1.0f);
         clip_y_flip[1][1] = -1.0f;
@@ -1194,6 +1202,11 @@ namespace lfs::vis {
         vk_req.view = view;
         vk_req.view_projection = clip_y_flip * projection * view;
         vk_req.size = frame.size;
+        vk_req.pixel_geometry = {
+            .storage_size = frame.size,
+            .full_raster_size = frame.cameraSize(),
+            .storage_origin = frame.subregion_origin,
+        };
         vk_req.background_color = frame.background_color;
         vk_req.transparent_background = pc_request.transparent_background;
         vk_req.orthographic = frame.orthographic;
@@ -1757,7 +1770,8 @@ namespace lfs::vis {
         }
     }
 
-    std::expected<lfs::core::Tensor, std::string> RenderingManager::buildVksplatSelectionMask(
+    std::expected<RenderingManager::SelectionCandidateMask, std::string>
+    RenderingManager::buildVksplatSelectionMask(
         SceneManager& scene_manager,
         const lfs::rendering::FrameView& frame_view,
         const bool equirectangular,
@@ -1765,7 +1779,8 @@ namespace lfs::vis {
         const std::vector<glm::vec4>& primitives,
         const std::vector<glm::vec2>& polygon_vertices,
         std::uint32_t* const picked_ring_id_out,
-        const std::optional<lfs::rendering::BoundingBox>& view_volume) {
+        const std::optional<lfs::rendering::BoundingBox>& view_volume,
+        const lfs::core::Tensor* const eligibility_mask) {
         LOG_TIMER("RenderingManager::buildVksplatSelectionMask");
         const auto settings = getSettings();
         if (!lfs::rendering::isVkSplatBackend(settings.raster_backend)) {
@@ -1828,13 +1843,39 @@ namespace lfs::vis {
             .mip_filter = settings.mip_filter,
             .ring_width = settings.ring_width,
             .picked_ring_id_out = picked_ring_id_out,
+            .eligibility_mask = eligibility_mask,
             .view_volume = view_volume,
         };
 
         const bool force_input_upload =
             (dirty_mask_.load(std::memory_order_relaxed) & DirtyFlag::SPLATS) != 0;
-        return vksplat_viewport_renderer_->buildSelectionMask(
+        auto mask = vksplat_viewport_renderer_->buildSelectionMask(
             *last_vulkan_context_, *model, request, force_input_upload);
+        if (!mask) {
+            return std::unexpected(mask.error());
+        }
+        try {
+            const cudaStream_t consumer_stream = lfs::core::getCurrentCUDAStream();
+            mask->sync_to_stream(consumer_stream);
+            mask->set_stream(consumer_stream);
+        } catch (const std::exception& e) {
+            return std::unexpected(std::format(
+                "VkSplat selection query stream handoff failed: {}", e.what()));
+        }
+
+        ExactRingStatus exact_ring = ExactRingStatus::NotRequested;
+        if (shape == VksplatSelectionMaskShape::Ring && picked_ring_id_out) {
+            exact_ring = *picked_ring_id_out == std::numeric_limits<std::uint32_t>::max()
+                             ? ExactRingStatus::Miss
+                             : ExactRingStatus::Hit;
+        }
+        return SelectionCandidateMask{
+            .mask = std::move(*mask),
+            .eligibility = eligibility_mask || view_volume
+                               ? MaskEligibility::Eligible
+                               : MaskEligibility::Unfiltered,
+            .exact_ring = exact_ring,
+        };
     }
 
     // Camera and edit changes retry on the next frame. A passive training refresh
@@ -4800,14 +4841,21 @@ namespace lfs::vis {
                     metadata,
                     render_result->size);
                 viewport_artifact_service_.setDepthSampler(
-                    [this, size = render_result->size](
-                        int x, int y, std::optional<SplitViewPanelId>, bool nonblocking) {
-                        if (!point_cloud_vulkan_renderer_ || !last_vulkan_context_)
-                            return -1.0f;
-                        return point_cloud_vulkan_renderer_->sampleDepthAtPixel(
-                                                               *last_vulkan_context_,
-                                                               {.pixel = {x, y}, .source_size = size, .nonblocking = nonblocking})
-                            .value_or(-1.0f);
+                    [this](const glm::ivec2 pixel,
+                           const glm::ivec2 source_size,
+                           const std::optional<SplitViewPanelId> panel,
+                           const bool nonblocking) {
+                        if (!point_cloud_vulkan_renderer_ || !last_vulkan_context_) {
+                            return lfs::rendering::DepthSample::unavailable();
+                        }
+                        static_cast<void>(panel);
+                        auto depth = point_cloud_vulkan_renderer_->sampleDepthAtPixel(
+                            *last_vulkan_context_,
+                            PointCloudVulkanRenderer::DepthSampleRequest(
+                                pixel, source_size,
+                                PointCloudVulkanRenderer::OutputSlot::Main,
+                                nonblocking));
+                        return depth ? *depth : lfs::rendering::DepthSample::unavailable();
                     });
 
                 if (resize_result.completed) {
@@ -4982,7 +5030,7 @@ namespace lfs::vis {
                             // A node of world radius r covers r * ortho_scale pixels at any
                             // depth, so it refines while r > 1 / ortho_scale: zooming in
                             // lowers the limit and adds detail.
-                            const float ortho_scale = lfs::rendering::sanitizeOrthoScale(fv.ortho_scale);
+                            const float ortho_scale = lfs::rendering::sanitizeRasterOrthoScale(fv.ortho_scale);
                             params.pixel_scale_limit = 1.0f / ortho_scale;
                             params.ortho_half_width = static_cast<float>(fv.size.x) / (2.0f * ortho_scale);
                             params.ortho_half_height = static_cast<float>(fv.size.y) / (2.0f * ortho_scale);

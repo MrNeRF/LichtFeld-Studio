@@ -9,6 +9,7 @@ static const uint SELECTION_MODE_RING = 3;
 static const uint RING_PICK_PHASE_NONE = 0;
 static const uint RING_PICK_PHASE_FIND_MIN = 1;
 static const uint RING_PICK_PHASE_WRITE_PICK = 2;
+static const uint RING_PICK_PHASE_MARK_WINNERS = 3;
 
 struct SelectionUniforms
 {
@@ -37,13 +38,7 @@ struct SelectionUniforms
     float ring_width;
     uint mip_filter;
     uint ring_pick_phase;
-    uint pad2;
-    // Rows of the world-to-box transform and the box bounds (xyz) of the view volume.
-    float4 view_volume_row0;
-    float4 view_volume_row1;
-    float4 view_volume_row2;
-    float4 view_volume_min;
-    float4 view_volume_max;
+    uint eligibility_offset_bytes;
 }
 
 layout(binding=0) StructuredBuffer<float> xyz_ws;
@@ -66,6 +61,9 @@ bool node_visible(uint splat_idx, SelectionUniforms uniforms)
 {
     if (uniforms.deleted_mask_enabled != 0u && read_byte(deleted_mask, splat_idx) != 0u)
         return false;
+    if (uniforms.eligibility_offset_bytes != 0xFFFFFFFFu &&
+        read_byte(node_mask, uniforms.eligibility_offset_bytes + splat_idx) == 0u)
+        return false;
     if (uniforms.node_visibility_enabled == 0)
         return true;
 
@@ -84,23 +82,32 @@ bool inside_view_volume(float3 mean_ws, SelectionUniforms uniforms)
 {
     if (uniforms.view_volume_enabled == 0u)
         return true;
-    float3 local = float3(dot(uniforms.view_volume_row0.xyz, mean_ws) + uniforms.view_volume_row0.w,
-                          dot(uniforms.view_volume_row1.xyz, mean_ws) + uniforms.view_volume_row1.w,
-                          dot(uniforms.view_volume_row2.xyz, mean_ws) + uniforms.view_volume_row2.w);
-    return all(local >= uniforms.view_volume_min.xyz) && all(local <= uniforms.view_volume_max.xyz);
+    uint volume_base = uniforms.num_model_transforms * 4u;
+    float4 row0 = model_transforms[volume_base + 0u];
+    float4 row1 = model_transforms[volume_base + 1u];
+    float4 row2 = model_transforms[volume_base + 2u];
+    float4 volume_min = model_transforms[volume_base + 3u];
+    float4 volume_max = model_transforms[volume_base + 4u];
+    float3 local = float3(dot(row0.xyz, mean_ws) + row0.w,
+                          dot(row1.xyz, mean_ws) + row1.w,
+                          dot(row2.xyz, mean_ws) + row2.w);
+    return all(local >= volume_min.xyz) && all(local <= volume_max.xyz);
 }
 
 [ForceInline]
-uint model_transform_base(uint splat_idx, SelectionUniforms uniforms)
+bool model_transform_base(uint splat_idx, SelectionUniforms uniforms, out uint transform_base)
 {
-    if (uniforms.num_model_transforms == 0)
-        return 0u;
+    transform_base = 0u;
+    if (uniforms.num_model_transforms == 0u)
+        return true;
 
     int transform_idx = uniforms.transform_indices_enabled != 0
                             ? read_int32(transform_indices, splat_idx)
                             : 0;
-    transform_idx = clamp(transform_idx, 0, int(uniforms.num_model_transforms) - 1);
-    return uint(transform_idx) * 4u;
+    if (transform_idx < 0 || uint(transform_idx) >= uniforms.num_model_transforms)
+        return false;
+    transform_base = uint(transform_idx) * 4u;
+    return true;
 }
 
 [ForceInline]
@@ -317,7 +324,9 @@ bool project_splat(uint splat_idx, SelectionUniforms uniforms, out float2 positi
         int(base_camera_model(uniforms.camera_model)), uniforms.dist_coeffs,
         uniforms.image_height, uniforms.image_width);
     float3 mean = read_t3_float3(splat_idx, xyz_ws);
-    uint transform_base = model_transform_base(splat_idx, uniforms);
+    uint transform_base;
+    if (!model_transform_base(splat_idx, uniforms, transform_base))
+        return false;
     bool transform_enabled = uniforms.num_model_transforms > 0;
     if (transform_enabled) {
         mean = transform_point_rows(model_transforms, transform_base, mean);
@@ -360,7 +369,9 @@ bool project_ring_splat(
         int(base_camera_model(uniforms.camera_model)), uniforms.dist_coeffs,
         uniforms.image_height, uniforms.image_width);
     float3 mean = read_t3_float3(splat_idx, xyz_ws);
-    uint transform_base = model_transform_base(splat_idx, uniforms);
+    uint transform_base;
+    if (!model_transform_base(splat_idx, uniforms, transform_base))
+        return false;
     bool transform_enabled = uniforms.num_model_transforms > 0;
     if (transform_enabled) {
         mean = transform_point_rows(model_transforms, transform_base, mean);
@@ -475,10 +486,7 @@ float ring_sample_line_distance(
 
     float gaussian = exp(-sigma_over_2);
     float boundary_gaussian = ALPHA_THRESHOLD / max(opacity, eps);
-    float ring_band = max(uniforms.ring_width, 0.0f) * 10.0f;
-    float ring_outer = boundary_gaussian * (1.0f + ring_band);
-    float ring_inner = boundary_gaussian * max(0.0f, 1.0f - ring_band);
-    hit = gaussian < ring_outer && gaussian > ring_inner;
+    hit = splat_ring_band_contains(gaussian, opacity, uniforms.ring_width);
     return abs(sigma_over_2 + log(max(boundary_gaussian, eps)));
 }
 
@@ -530,7 +538,7 @@ uint ring_depth_pick_key(float depth)
 }
 
 [ForceInline]
-bool update_ring_pick(uint depth_key, uint splat_idx, SelectionUniforms uniforms)
+bool update_ring_pick(uint depth_key, uint splat_idx, uint primitive_idx, SelectionUniforms uniforms)
 {
     if (depth_key == RING_PICK_NO_HIT) {
         return false;
@@ -540,19 +548,25 @@ bool update_ring_pick(uint depth_key, uint splat_idx, SelectionUniforms uniforms
         return true;
     }
 
+    uint record_offset = primitive_idx * 8u;
+
     if (uniforms.ring_pick_phase == RING_PICK_PHASE_FIND_MIN) {
         uint old_key;
-        ring_pick_out.InterlockedMin(0u, depth_key, old_key);
+        ring_pick_out.InterlockedMin(record_offset, depth_key, old_key);
         return false;
     }
 
     if (uniforms.ring_pick_phase == RING_PICK_PHASE_WRITE_PICK) {
-        if (ring_pick_out.Load(0u) != depth_key) {
+        if (ring_pick_out.Load(record_offset) != depth_key) {
             return false;
         }
         uint old_id;
-        ring_pick_out.InterlockedMin(4u, splat_idx, old_id);
-        return true;
+        ring_pick_out.InterlockedMin(record_offset + 4u, splat_idx, old_id);
+        return uniforms.primitive_count == 1u;
+    }
+
+    if (uniforms.ring_pick_phase == RING_PICK_PHASE_MARK_WINNERS) {
+        return ring_pick_out.Load(record_offset + 4u) == splat_idx;
     }
 
     return false;
@@ -620,12 +634,10 @@ void main(
             if (project_ring_splat(splat_idx, uniforms, position, inv_cov_vs, opacity, depth)) {
                 for (uint primitive_idx = 0u; primitive_idx < uniforms.primitive_count; ++primitive_idx) {
                     if (ring_primitive_hit(position, inv_cov_vs, opacity, primitives[primitive_idx], uniforms)) {
-                        selected = true;
-                        break;
+                        selected = update_ring_pick(
+                                       ring_depth_pick_key(depth), splat_idx, primitive_idx, uniforms) ||
+                                   selected;
                     }
-                }
-                if (selected) {
-                    selected = update_ring_pick(ring_depth_pick_key(depth), splat_idx, uniforms);
                 }
             }
         } else {

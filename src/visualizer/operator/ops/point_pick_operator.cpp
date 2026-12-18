@@ -558,13 +558,14 @@ namespace lfs::vis::op {
         if (pointEditingBlocked() || press_active_ || pending_pick_ || picked_points_.size() >= max_points_ ||
             hitTestPoint(screen_position.x, screen_position.y))
             return std::nullopt;
-        const auto sample = sampleScreenPoint({glm::dvec2(screen_position), std::nullopt});
+        const auto sample = sampleScreenPoint({glm::dvec2(screen_position), std::nullopt}, /*hover=*/true);
         if (!Viewport::isValidWorldPosition(sample.world))
             return std::nullopt;
         return sample.world;
     }
 
-    PointPickOperator::PointSample PointPickOperator::sampleScreenPoint(const PendingPick& pick) const {
+    PointPickOperator::PointSample PointPickOperator::sampleScreenPoint(const PendingPick& pick,
+                                                                        const bool hover) const {
         auto* rm = services().renderingOrNull();
         auto* gm = services().guiOrNull();
         if (!rm || !gm || !gm->getViewer()) {
@@ -589,9 +590,10 @@ namespace lfs::vis::op {
         const float render_x = (static_cast<float>(position.x) - panel_info->x) * scale_x;
         const float render_y = (static_cast<float>(position.y) - panel_info->y) * scale_y;
 
-        Viewport projection_viewport = *panel_info->viewport;
-        projection_viewport.windowSize = {panel_info->render_width, panel_info->render_height};
-        const auto render_settings = rm->getSettings();
+        if (!panel_info->sampling_frame) {
+            return {};
+        }
+        const auto& sampling_frame = *panel_info->sampling_frame;
 
         const int depth_x = static_cast<int>(render_x);
         const int depth_y = static_cast<int>(render_y);
@@ -603,31 +605,52 @@ namespace lfs::vis::op {
         // The sample carries its own validity: an orthographic surface at or behind the eye
         // plane has a zero or negative depth and is still a hit.
         const auto depth = rm->sampleSurfaceDepthAt(
-            depth_x, depth_y, {panel_info->render_width, panel_info->render_height}, panel);
+            {depth_x, depth_y}, {panel_info->render_width, panel_info->render_height}, panel);
         if (depth.pending())
             return {.panel = panel, .pending = true};
 
-        const bool orthographic = render_settings.orthographic;
-        const float ortho_scale = panel_info->renderOrthoScale(render_settings.ortho_scale);
         glm::vec3 world(Viewport::INVALID_WORLD_POS);
         if (depth.hit()) {
-            world = projection_viewport.unprojectPixel(
-                render_x, render_y, depth, render_settings.focal_length_mm, orthographic, ortho_scale);
+            world = sampling_frame.unprojectRasterPixel(
+                glm::vec2(depth_x, depth_y), depth.view_depth);
         }
 
         // Meshes are surfaces as well. The nearer candidate along the view axis is the one
         // on screen, whichever projection draws it.
         if (auto* const scene = services().sceneOrNull(); scene && rm->hasVulkanMeshItems()) {
-            const auto& camera = projection_viewport.camera;
-            const auto [origin, direction] = lfs::rendering::computePickRay(
-                camera.R, camera.t, projection_viewport.windowSize, render_x, render_y,
-                render_settings.focal_length_mm, orthographic, ortho_scale);
-            if (const auto mesh = scene->pickMeshPointByRay(origin, direction)) {
+            const glm::vec3 pixel_point = sampling_frame.unprojectRasterPixel(
+                glm::vec2(depth_x, depth_y), sampling_frame.orthographic ? 0.0f : 1.0f);
+            glm::vec3 origin = sampling_frame.orthographic
+                                   ? pixel_point
+                                   : sampling_frame.translation;
+            const glm::vec3 direction = sampling_frame.orthographic
+                                            ? lfs::rendering::cameraForward(sampling_frame.rotation)
+                                            : glm::normalize(pixel_point - sampling_frame.translation);
+            const float near_clip =
+                lfs::rendering::effectiveNearPlane(sampling_frame.orthographic, sampling_frame.near_plane);
+            const float far_clip = sampling_frame.far_plane;
+            if (sampling_frame.orthographic) {
+                glm::vec3 mesh_min(0.0f);
+                glm::vec3 mesh_max(0.0f);
+                if (scene->computeVisibleMeshWorldBounds(
+                        mesh_min, mesh_max, /*allow_uncached_download=*/!hover)) {
+                    const float setback = lfs::rendering::orthographicEyeSetback(
+                        sampling_frame, mesh_min, mesh_max, nullptr);
+                    origin -= direction * setback;
+                }
+            }
+            if (const auto mesh = scene->pickMeshPointByRay(
+                    origin, direction, /*allow_uncached_download=*/!hover)) {
                 const auto view_depth = [&](const glm::vec3& point) {
-                    return lfs::rendering::axialViewDepth(camera.R, camera.t, point);
+                    return lfs::rendering::axialViewDepth(
+                        sampling_frame.rotation, sampling_frame.translation, point);
                 };
-                if (!Viewport::isValidWorldPosition(world) || view_depth(*mesh) < view_depth(world))
+                const float mesh_depth = view_depth(*mesh);
+                const bool in_clip_range = mesh_depth >= near_clip && mesh_depth <= far_clip;
+                if (in_clip_range &&
+                    (!Viewport::isValidWorldPosition(world) || mesh_depth < view_depth(world))) {
                     world = *mesh;
+                }
             }
         }
         return {.world = world, .panel = panel};

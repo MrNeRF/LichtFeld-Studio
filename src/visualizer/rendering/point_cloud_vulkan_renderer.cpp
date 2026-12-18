@@ -415,7 +415,7 @@ namespace lfs::vis {
 
             const float voxel = req.voxel_size * req.scaling_modifier;
             // ortho_scale is already pixels per world unit, resolved like the projection.
-            const float ortho_pixels_per_world = lfs::rendering::sanitizeOrthoScale(req.ortho_scale);
+            const float ortho_pixels_per_world = lfs::rendering::sanitizeRasterOrthoScale(req.ortho_scale);
             pc.voxel_focal_ortho[0] = voxel;
             pc.voxel_focal_ortho[1] = req.focal_y;
             pc.voxel_focal_ortho[2] = ortho_pixels_per_world;
@@ -619,7 +619,9 @@ namespace lfs::vis {
             std::string depth_vram_label;
 
             glm::ivec2 size{0, 0};
+            lfs::rendering::ArtifactPixelGeometry pixel_geometry;
             glm::mat4 clip_to_view{1.0f};
+            bool orthographic = false;
             std::uint64_t depth_identity = 0;
             VkImageLayout color_layout = VK_IMAGE_LAYOUT_UNDEFINED;
             VkImageLayout depth_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -647,31 +649,38 @@ namespace lfs::vis {
             std::uint64_t identity = 0;
             std::uint64_t resource = 0;
             glm::ivec2 size{0};
+            lfs::rendering::ArtifactPixelGeometry pixel_geometry;
             glm::mat4 clip_to_view{1.0f};
+            bool orthographic = false;
 
             bool matches(OutputSlot requested_target, const OutputSlotResources& slot) const {
                 return state == State::Ready && target == requested_target &&
                        identity == slot.depth_identity && resource == slot.image_generation && size == slot.size;
             }
 
-            float sample(glm::ivec2 pixel, glm::ivec2 source) const {
-                const glm::ivec2 p{pixel.x * size.x / source.x, pixel.y * size.y / source.y};
+            lfs::rendering::DepthSample sample(const glm::ivec2 pixel,
+                                               const glm::ivec2 source) const {
+                const auto mapped_pixel = lfs::rendering::mapPixelCenterToArtifact(
+                    pixel, source, pixel_geometry);
+                if (!mapped_pixel)
+                    return lfs::rendering::DepthSample::unavailable();
+                const glm::ivec2 p = *mapped_pixel;
                 const float ndc = static_cast<const float*>(mapped)[p.y * size.x + p.x];
                 if (!std::isfinite(ndc) || ndc >= 1.0f)
-                    return -1.0f;
+                    return lfs::rendering::DepthSample::background();
                 const float nx = 2.0f * (p.x + 0.5f) / size.x - 1.0f;
                 const float ny = 2.0f * (p.y + 0.5f) / size.y - 1.0f;
                 const glm::vec4 view = clip_to_view * glm::vec4(nx, ny, ndc, 1);
                 const float depth = -view.z / view.w;
-                return std::isfinite(depth) && depth > 0 ? depth : -1.0f;
+                return lfs::rendering::DepthSample::fromViewDepth(depth, orthographic);
             }
         } depth_snapshot;
 
-        float requestDepthRetry() {
+        lfs::rendering::DepthSample requestDepthRetry() {
             depth_snapshot.redraw = true;
             // Retry at display cadence instead of waking the idle loop every millisecond.
             lfs::python::request_redraw_after(1.0 / 60.0);
-            return PointCloudVulkanRenderer::kDepthSamplePending;
+            return lfs::rendering::DepthSample::pendingSample();
         }
 
         [[nodiscard]] static lfs::Error depthSampleError(std::string detail) {
@@ -684,7 +693,9 @@ namespace lfs::vis {
             });
         }
 
-        lfs::Result<float> sampleDepthAsync(VulkanContext& context_arg, const PointCloudVulkanRenderer::DepthSampleRequest& request) {
+        lfs::Result<lfs::rendering::DepthSample> sampleDepthAsync(
+            VulkanContext& context_arg,
+            const PointCloudVulkanRenderer::DepthSampleRequest& request) {
             std::lock_guard lock(command_mutex);
             const auto slot_index = static_cast<std::size_t>(request.output_slot);
             if (!initialized || &context_arg != context || slot_index >= slots.size() ||
@@ -695,7 +706,7 @@ namespace lfs::vis {
             const auto pixel = request.pixel;
             if (source.x <= 0 || source.y <= 0 || pixel.x < 0 || pixel.y < 0 ||
                 pixel.x >= source.x || pixel.y >= source.y)
-                return depthSampleError("Point-cloud depth pixel is outside the viewport");
+                return lfs::rendering::DepthSample::unavailable();
             if (depth_snapshot.state == DepthSnapshot::State::Pending) {
                 const auto status = vkGetFenceStatus(device, depth_snapshot.fence);
                 if (status == VK_NOT_READY) {
@@ -724,7 +735,9 @@ namespace lfs::vis {
             depth_snapshot.identity = slot.depth_identity;
             depth_snapshot.resource = slot.image_generation;
             depth_snapshot.size = slot.size;
+            depth_snapshot.pixel_geometry = slot.pixel_geometry;
             depth_snapshot.clip_to_view = slot.clip_to_view;
+            depth_snapshot.orthographic = slot.orthographic;
             return requestDepthRetry();
         }
 
@@ -3194,6 +3207,14 @@ namespace lfs::vis {
             slot.depth_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             ++slot.generation;
             slot.clip_to_view = req.view * glm::inverse(req.view_projection);
+            slot.pixel_geometry = req.pixel_geometry.valid()
+                                      ? req.pixel_geometry
+                                      : lfs::rendering::ArtifactPixelGeometry{
+                                            .storage_size = slot.size,
+                                            .full_raster_size = slot.size,
+                                            .storage_origin = {0, 0},
+                                        };
+            slot.orthographic = req.orthographic;
 
             RenderResult result{};
             result.image = slot.color_image;
@@ -3238,13 +3259,12 @@ namespace lfs::vis {
 
             glm::ivec2 depth_pixel{0, 0};
             if (depth_request) {
-                const auto source = depth_request->source_size;
-                const auto pixel = depth_request->pixel;
-                if (source.x <= 0 || source.y <= 0 || pixel.x < 0 || pixel.y < 0 ||
-                    pixel.x >= source.x || pixel.y >= source.y) {
+                const auto mapped = lfs::rendering::mapPixelCenterToArtifact(
+                    depth_request->pixel, depth_request->source_size, slot.pixel_geometry);
+                if (!mapped) {
                     return std::unexpected("Point-cloud depth pixel is outside the viewport");
                 }
-                depth_pixel = {pixel.x * slot.size.x / source.x, pixel.y * slot.size.y / source.y};
+                depth_pixel = *mapped;
             }
             const auto image = depth_request ? slot.depth_image : slot.color_image;
             const auto aspect = depth_request ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -3483,7 +3503,7 @@ namespace lfs::vis {
 
             if (depth_request) {
                 const float ndc = *static_cast<const float*>(staging.allocation_info.pMappedData);
-                float depth = -1.0f;
+                float depth = lfs::rendering::MAX_VALID_VIEW_DEPTH;
                 if (std::isfinite(ndc) && ndc < 1.0f) {
                     // Vulkan stores clip Z/W directly. Use the submitted projection,
                     // including orthographic mode, rather than current UI settings.
@@ -3491,8 +3511,8 @@ namespace lfs::vis {
                     const float ny = 2.0f * (depth_pixel.y + 0.5f) / slot.size.y - 1.0f;
                     const glm::vec4 view = slot.clip_to_view * glm::vec4(nx, ny, ndc, 1);
                     depth = -view.z / view.w;
-                    if (!std::isfinite(depth) || depth <= 0.0f)
-                        depth = -1.0f;
+                    if (!lfs::rendering::isValidViewDepth(depth, slot.orthographic))
+                        depth = lfs::rendering::MAX_VALID_VIEW_DEPTH;
                 }
                 return std::make_shared<lfs::core::Tensor>(lfs::core::Tensor::from_vector(
                     std::vector<float>{depth}, {std::size_t{1}}, lfs::core::Device::CPU));
@@ -3551,14 +3571,23 @@ namespace lfs::vis {
         return impl_->readOutputImage(context, output_slot, nullptr, uint8_rgba);
     }
 
-    lfs::Result<float> PointCloudVulkanRenderer::sampleDepthAtPixel(
+    lfs::Result<lfs::rendering::DepthSample> PointCloudVulkanRenderer::sampleDepthAtPixel(
         VulkanContext& context, const DepthSampleRequest& request) {
         if (request.nonblocking)
             return impl_->sampleDepthAsync(context, request);
+        if (request.source_size.x <= 0 || request.source_size.y <= 0 ||
+            request.pixel.x < 0 || request.pixel.y < 0 ||
+            request.pixel.x >= request.source_size.x || request.pixel.y >= request.source_size.y) {
+            return lfs::rendering::DepthSample::unavailable();
+        }
         auto result = impl_->readOutputImage(context, request.output_slot, &request);
         if (!result)
             return Impl::depthSampleError(std::move(result.error()));
-        return (*result)->ptr<float>()[0];
+        const std::size_t slot_index = static_cast<std::size_t>(request.output_slot);
+        if (slot_index >= impl_->slots.size())
+            return lfs::rendering::DepthSample::unavailable();
+        return lfs::rendering::DepthSample::fromViewDepth(
+            (*result)->ptr<float>()[0], impl_->slots[slot_index].orthographic);
     }
 
     bool PointCloudVulkanRenderer::takeRefinementRequest() {

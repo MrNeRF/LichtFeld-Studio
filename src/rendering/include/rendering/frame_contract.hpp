@@ -65,7 +65,7 @@ namespace lfs::rendering {
                 return *intrinsics_override;
             }
             if (orthographic) {
-                const float scale = sanitizeOrthoScale(ortho_scale);
+                const float scale = sanitizeRasterOrthoScale(ortho_scale);
                 return {.focal_x = scale,
                         .focal_y = scale,
                         .center_x = static_cast<float>(camera_size.x) * 0.5f,
@@ -78,15 +78,34 @@ namespace lfs::rendering {
                     .center_y = static_cast<float>(camera_size.y) * 0.5f};
         }
 
+        // Raster coordinates use pixel indices: (0, 0) names the cell whose
+        // continuous camera-space sample is (0.5, 0.5).
+        [[nodiscard]] glm::vec3 unprojectRasterPixel(const glm::vec2 pixel,
+                                                     const float view_depth) const {
+            const auto intrinsics = getCameraIntrinsics();
+            const glm::vec2 sample = pixel + glm::vec2(0.5f);
+            const float x = orthographic
+                                ? (sample.x - intrinsics.center_x) / intrinsics.focal_x
+                                : (sample.x - intrinsics.center_x) * view_depth / intrinsics.focal_x;
+            const float y = orthographic
+                                ? (intrinsics.center_y - sample.y) / intrinsics.focal_y
+                                : (intrinsics.center_y - sample.y) * view_depth / intrinsics.focal_y;
+            return rotation * glm::vec3{x, y, -view_depth} + translation;
+        }
+
+        [[nodiscard]] glm::mat4 getProjectionMatrix() const {
+            return getProjectionMatrix(effectiveNearPlane(orthographic, near_plane), far_plane);
+        }
+
         [[nodiscard]] glm::mat4 getProjectionMatrix(
-            const float near_plane_override = DEFAULT_NEAR_PLANE,
+            const float near_plane_override,
             const float far_plane_override = DEFAULT_FAR_PLANE) const {
             // Intrinsics and projection resolve an unusable scale identically.
             glm::mat4 projection = createProjectionMatrix(
                 cameraSize(),
                 focalLengthToVFov(focal_length_mm),
                 orthographic,
-                sanitizeOrthoScale(ortho_scale),
+                sanitizeRasterOrthoScale(ortho_scale),
                 near_plane_override,
                 far_plane_override);
             if (!orthographic && intrinsics_override) {

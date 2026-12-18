@@ -3946,11 +3946,6 @@ namespace lfs::vis {
 
         target_viewport.camera.updatePivotFromCamera(pivot_distance);
 
-        // Save as home position if this is the first camera view
-        if (!target_viewport.camera.home_saved) {
-            target_viewport.camera.saveHomePosition();
-        }
-
         // Get camera intrinsics using the proper method
         const float focal_y = std::get<1>(cam_data->get_intrinsics());
         const float height = static_cast<float>(cam_data->image_height());
@@ -3994,6 +3989,19 @@ namespace lfs::vis {
                                                     lfs::rendering::MAX_ORTHO_SCALE));
                 }
             }
+        }
+
+        // Save as home position after projection and orthographic zoom are applied so the
+        // first orthographic camera captures its world extent too.
+        if (!target_viewport.camera.home_saved) {
+            std::optional<float> ortho_extent_world;
+            if (const auto* const rm = services().renderingOrNull(); rm && viewport_.windowSize.y > 0) {
+                if (const auto projection = rm->getCameraProjectionSettings(); projection.orthographic) {
+                    ortho_extent_world = static_cast<float>(viewport_.windowSize.y) /
+                                         target_viewport.effectiveOrthoScale(projection.ortho_scale);
+                }
+            }
+            target_viewport.camera.saveHomePosition(ortho_extent_world);
         }
 
         // Force immediate camera update
@@ -4834,66 +4842,87 @@ namespace lfs::vis {
 
         const float local_x = static_cast<float>(x) - interaction->x;
         const float local_y = static_cast<float>(y) - interaction->y;
-        const auto render_settings = rendering->getSettings();
-        const float focal_length_mm = render_settings.focal_length_mm;
-        Viewport projection_viewport = *target_viewport;
-        projection_viewport.windowSize = glm::ivec2(
-            std::max(static_cast<int>(interaction->width), 1),
-            std::max(static_cast<int>(interaction->height), 1));
-        const float ortho_scale = panelOrthoScale(*target_viewport, viewport_, render_settings.ortho_scale,
-                                                  interaction->height);
+        if (!interaction->sampling_frame) {
+            const glm::vec3 forward = lfs::rendering::cameraForward(target_viewport->camera.R);
+            return target_viewport->camera.t + forward * fallback_distance;
+        }
+        const auto& sampling_frame = *interaction->sampling_frame;
 
         const int sample_x = static_cast<int>(local_x);
         const int sample_y = static_cast<int>(local_y);
+        const glm::ivec2 sample_source_size{
+            std::max(static_cast<int>(interaction->width), 1),
+            std::max(static_cast<int>(interaction->height), 1)};
         // The sample carries its own validity: an orthographic surface at or behind the
         // eye plane has a zero or negative depth and is still a hit.
         lfs::rendering::DepthSample depth;
         const bool wipe = rendering->isSplitWipeActive();
-        if (use_visible_depth) {
-            depth = rendering->sampleDepthAt(sample_x, sample_y, interaction->panel);
+        glm::ivec2 depth_pixel{sample_x, sample_y};
+        glm::ivec2 depth_source_size = sample_source_size;
+        if (interaction->depth_slot == RenderingManager::ViewerArtifactSlot::None) {
+            depth = lfs::rendering::DepthSample::unavailable();
+        } else if (use_visible_depth) {
+            depth = rendering->sampleDepthAt(
+                {sample_x, sample_y}, sample_source_size, interaction->panel);
         } else if (wipe) {
             // Wipe depth uses full viewport coordinates and one output slot per side.
             const glm::ivec2 rendered_size{interaction->render_width, interaction->render_height};
             const glm::ivec2 pixel{local_x * rendered_size.x / interaction->width,
                                    local_y * rendered_size.y / interaction->height};
-            depth = rendering->sampleSurfaceDepthAt(pixel.x, pixel.y, rendered_size, interaction->panel);
+            depth_pixel = pixel;
+            depth_source_size = rendered_size;
+            depth = rendering->sampleSurfaceDepthAt(pixel, rendered_size, interaction->panel);
         } else if (auto* const scene_manager = services().sceneOrNull()) {
+            RenderingManager::ExpectedDepthSampleRequest request(
+                {sample_x, sample_y}, sample_source_size, sampling_frame);
+            request.scene_manager = scene_manager;
+            request.equirectangular = interaction->equirectangular;
+            request.panel = interaction->panel;
             depth = rendering->renderExpectedDepthSampleAt(
-                RenderingManager::ExpectedDepthSampleRequest{
-                    .scene_manager = scene_manager,
-                    .viewport = &projection_viewport,
-                    .render_size = projection_viewport.windowSize,
-                    .pixel = {sample_x, sample_y},
-                    .focal_length_mm = focal_length_mm,
-                    .orthographic = render_settings.orthographic,
-                    .ortho_scale = ortho_scale,
-                    .panel = interaction->panel,
-                });
+                request);
         }
         if (!depth.hit() && !wipe && !use_visible_depth) {
-            depth = rendering->sampleDepthAt(sample_x, sample_y, interaction->panel);
+            depth = rendering->sampleDepthAt(
+                {sample_x, sample_y}, sample_source_size, interaction->panel);
         }
 
         if (depth.hit()) {
-            const glm::vec3 world = projection_viewport.unprojectPixel(
-                local_x, local_y, depth, focal_length_mm, render_settings.orthographic, ortho_scale);
-            if (Viewport::isValidWorldPosition(world)) {
-                return world;
+            const glm::ivec2 full_raster_size = sampling_frame.cameraSize();
+            const auto raster_pixel = lfs::rendering::mapPixelCenterToArtifact(
+                depth_pixel,
+                depth_source_size,
+                {.storage_size = full_raster_size,
+                 .full_raster_size = full_raster_size,
+                 .storage_origin = {0, 0}});
+            if (raster_pixel) {
+                const glm::vec3 world = sampling_frame.unprojectRasterPixel(
+                    glm::vec2(*raster_pixel), depth.view_depth);
+                if (Viewport::isValidWorldPosition(world)) {
+                    return world;
+                }
             }
         }
 
         if (!std::isfinite(fallback_distance))
             return glm::vec3(Viewport::INVALID_WORLD_POS);
 
-        const glm::vec3 fallback_world =
-            projection_viewport.unprojectPixel(
-                local_x, local_y, fallback_distance, focal_length_mm, render_settings.orthographic, ortho_scale);
+        const glm::ivec2 full_raster_size = sampling_frame.cameraSize();
+        const auto fallback_pixel = lfs::rendering::mapPixelCenterToArtifact(
+            {sample_x, sample_y},
+            sample_source_size,
+            {.storage_size = full_raster_size,
+             .full_raster_size = full_raster_size,
+             .storage_origin = {0, 0}});
+        const glm::vec3 fallback_world = fallback_pixel
+                                             ? sampling_frame.unprojectRasterPixel(
+                                                   glm::vec2(*fallback_pixel), fallback_distance)
+                                             : glm::vec3(Viewport::INVALID_WORLD_POS);
         if (Viewport::isValidWorldPosition(fallback_world)) {
             return fallback_world;
         }
 
-        const glm::vec3 forward = lfs::rendering::cameraForward(target_viewport->camera.R);
-        return target_viewport->camera.t + forward * fallback_distance;
+        const glm::vec3 forward = lfs::rendering::cameraForward(sampling_frame.rotation);
+        return sampling_frame.translation + forward * fallback_distance;
     }
 
     std::pair<glm::vec3, glm::vec3> InputController::computePickRay(double x, double y) const {

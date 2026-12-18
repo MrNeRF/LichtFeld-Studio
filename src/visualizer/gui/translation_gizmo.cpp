@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "gui/translation_gizmo.hpp"
+#include "gui/gizmo_ray_utils.hpp"
 #include "rendering/render_constants.hpp"
 
 #include <algorithm>
@@ -199,48 +200,14 @@ namespace lfs::vis::gui {
                                         const glm::vec2& mouse,
                                         glm::vec3& origin,
                                         glm::vec3& direction) {
-            if (config.viewport_size.x <= 0.0f || config.viewport_size.y <= 0.0f) {
-                return false;
-            }
-
-            const float ndc_x = ((mouse.x - config.viewport_pos.x) / config.viewport_size.x) * 2.0f - 1.0f;
-            const float ndc_y = 1.0f - ((mouse.y - config.viewport_pos.y) / config.viewport_size.y) * 2.0f;
-
-            if (lfs::rendering::isOrthographicProjection(config.projection)) {
-                // Orthographic rays are parallel, so the ray is the pivot moved by the mouse
-                // offset in the view plane. Unprojecting the near and far planes instead yields
-                // points up to the far distance away, where float32 no longer resolves one pixel
-                // at high zoom.
-                const float scale_x = config.projection[0][0];
-                const float scale_y = config.projection[1][1];
-                const glm::vec4 pivot_clip =
-                    config.projection * (config.view * glm::vec4(config.pivot_world, 1.0f));
-                if (std::abs(scale_x) <= std::numeric_limits<float>::epsilon() ||
-                    std::abs(scale_y) <= std::numeric_limits<float>::epsilon() ||
-                    !std::isfinite(pivot_clip.x) || !std::isfinite(pivot_clip.y)) {
-                    return false;
-                }
-                origin = config.pivot_world +
-                         cameraRight(config.view) * ((ndc_x - pivot_clip.x) / scale_x) +
-                         cameraUp(config.view) * ((ndc_y - pivot_clip.y) / scale_y);
-                direction = cameraForward(config.view);
-                return true;
-            }
-
-            // Clip-space depth runs over [0, 1] (GLM_FORCE_DEPTH_ZERO_TO_ONE).
-            const glm::mat4 inv_vp = glm::inverse(config.projection * config.view);
-            glm::vec4 near_point = inv_vp * glm::vec4(ndc_x, ndc_y, 0.0f, 1.0f);
-            glm::vec4 far_point = inv_vp * glm::vec4(ndc_x, ndc_y, 1.0f, 1.0f);
-            if (std::abs(near_point.w) <= std::numeric_limits<float>::epsilon() ||
-                std::abs(far_point.w) <= std::numeric_limits<float>::epsilon()) {
-                return false;
-            }
-
-            near_point /= near_point.w;
-            far_point /= far_point.w;
-            origin = glm::vec3(near_point);
-            direction = safeNormalize(glm::vec3(far_point - near_point), cameraForward(config.view));
-            return true;
+            return unprojectGizmoRay(config.view,
+                                     config.projection,
+                                     config.viewport_pos,
+                                     config.viewport_size,
+                                     config.pivot_world,
+                                     mouse,
+                                     origin,
+                                     direction);
         }
 
         [[nodiscard]] bool intersectPlane(const TranslationGizmoConfig& config,

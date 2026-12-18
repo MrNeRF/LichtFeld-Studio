@@ -19,6 +19,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace lfs::rendering {
@@ -176,6 +177,7 @@ namespace lfs::vis {
         void setTestingViewport(ViewportInfo viewport);
         void setTestingHoveredGaussianId(std::optional<int> hovered_gaussian_id);
         [[nodiscard]] const core::Tensor* interactivePreviewSelectionForTesting() const;
+        [[nodiscard]] size_t interactiveRingSampleCountForTesting() const;
         // Applies completed GPU count readbacks without waiting. The scene
         // manager calls this once per render-state build; selection commands
         // also poll before starting a new commit.
@@ -213,11 +215,44 @@ namespace lfs::vis {
             SplitViewPanelId panel = SplitViewPanelId::Left;
             ViewportInfo info;
             const Viewport* viewport = nullptr;
+            rendering::FrameView frame_view;
+            bool equirectangular = false;
 
-            [[nodiscard]] bool valid() const { return viewport != nullptr && info.valid(); }
+            [[nodiscard]] bool valid() const {
+                return viewport != nullptr && info.valid() &&
+                       frame_view.size.x > 0 && frame_view.size.y > 0;
+            }
         };
 
         struct InteractiveSelectionState {
+            struct RingQueryContext {
+                rendering::FrameView frame;
+                bool equirectangular = false;
+                std::size_t key = 0;
+            };
+            struct RingStrokeSample {
+                glm::vec2 render_position{0.0f};
+                glm::ivec2 render_pixel{0};
+                float padding = 0.0f;
+                std::uint32_t context_index = 0;
+
+                [[nodiscard]] friend bool operator==(const RingStrokeSample& a,
+                                                     const RingStrokeSample& b) {
+                    return a.context_index == b.context_index &&
+                           a.render_pixel == b.render_pixel;
+                }
+            };
+            struct RingStrokeSampleHash {
+                [[nodiscard]] std::size_t operator()(const RingStrokeSample& sample) const noexcept {
+                    std::size_t seed = std::hash<std::uint32_t>{}(sample.context_index);
+                    seed ^= std::hash<int>{}(sample.render_pixel.x) + 0x9e3779b9u +
+                            (seed << 6u) + (seed >> 2u);
+                    seed ^= std::hash<int>{}(sample.render_pixel.y) + 0x9e3779b9u +
+                            (seed << 6u) + (seed >> 2u);
+                    return seed;
+                }
+            };
+
             bool active = false;
             SelectionShape shape = SelectionShape::Brush;
             SelectionMode mode = SelectionMode::Replace;
@@ -235,9 +270,11 @@ namespace lfs::vis {
             std::optional<std::size_t> preview_view_key;
             core::Tensor working_selection;
             core::Tensor live_delta_selection;
-            // Every ring the stroke picked, before filtering. The filtered stroke is
-            // rebuilt from these when the filters change while it is drawn.
-            std::vector<int> ring_candidates;
+            // Every distinct query sample is retained. Filters or model revisions replay
+            // these immutable projection contexts instead of replaying previously picked ids.
+            std::vector<RingQueryContext> ring_query_contexts;
+            std::vector<RingStrokeSample> ring_samples;
+            std::unordered_set<RingStrokeSample, RingStrokeSampleHash> ring_sample_keys;
             bool ring_filters_stale = false;
             // The stroke holds at least one ring the filters accept.
             bool ring_has_hit = false;
@@ -269,7 +306,8 @@ namespace lfs::vis {
                                                       const std::vector<bool>& node_mask,
                                                       const SelectionFilterState& filters,
                                                       const char* undo_name,
-                                                      SelectionCommitOptions options = {});
+                                                      SelectionCommitOptions options = {},
+                                                      bool filters_preapplied = false);
         [[nodiscard]] static core::Tensor& resetBoolScratchBuffer(core::Tensor& buffer, size_t size);
         [[nodiscard]] std::optional<ViewerViewportContext> resolveCommandViewerContext(int camera_index) const;
         [[nodiscard]] std::optional<ViewerViewportContext> resolveViewerViewportContext(
@@ -288,9 +326,11 @@ namespace lfs::vis {
             const ViewerViewportContext& context,
             glm::vec2 cursor_pos,
             const SelectionFilterState& filters) const;
-        [[nodiscard]] std::optional<int> renderHoveredGaussianId(const rendering::ViewportData& viewport,
-                                                                 glm::vec2 cursor_pos,
-                                                                 const SelectionFilterState& filters) const;
+        [[nodiscard]] std::optional<int> renderHoveredGaussianId(
+            const rendering::FrameView& frame_view,
+            bool equirectangular,
+            glm::vec2 cursor_pos,
+            const SelectionFilterState& filters) const;
         [[nodiscard]] std::optional<int> pickHoveredGaussianIdFromScreenPositions(
             const core::Tensor& screen_positions,
             glm::vec2 cursor_pos,
@@ -311,8 +351,8 @@ namespace lfs::vis {
                                                  core::Tensor& selection_out, const ViewerViewportContext* context = nullptr) const;
         [[nodiscard]] bool buildWorldPolygonSelection(const std::vector<glm::vec3>& world_points,
                                                       core::Tensor& selection_out) const;
-        // Exact nearest-ring pick. The depth filter of the given filters decides
-        // eligibility before the reduction; the other filters run on the result.
+        // Exact nearest-ring pick. Every active restriction decides eligibility
+        // before the reduction.
         [[nodiscard]] std::optional<bool> buildRingSelectionForContext(const ViewerViewportContext& context,
                                                                        glm::vec2 cursor_pos,
                                                                        const SelectionFilterState& filters,
@@ -322,6 +362,8 @@ namespace lfs::vis {
                                               bool try_exact_ring_pick = true,
                                               bool require_exact_ring_hit = true,
                                               int* picked_ring_id_out = nullptr) const;
+        void rememberInteractiveRingSample(glm::vec2 cursor_pos);
+        [[nodiscard]] bool replayInteractiveRingSamples(core::Tensor& selection_out);
         [[nodiscard]] std::optional<InteractiveVolumeGeometry> buildInteractiveVolumeGeometry() const;
         [[nodiscard]] bool buildVolumeSelection(const InteractiveVolumeGeometry& geometry,
                                                 core::Tensor& selection_out) const;
@@ -337,6 +379,10 @@ namespace lfs::vis {
         // still hold rows the filter would have removed and must not be committed.
         [[nodiscard]] bool applyFilters(core::Tensor& selection, const SelectionFilterState& filters,
                                         const std::vector<bool>& node_mask) const;
+        [[nodiscard]] const core::Tensor* ringEligibilityMask(
+            const SelectionFilterState& filters,
+            const std::vector<bool>& node_mask,
+            std::size_t expected_size) const;
         void applyCropFilter(core::Tensor& selection,
                              const core::Tensor* crop_box_transform = nullptr,
                              const core::Tensor* crop_box_min = nullptr,
@@ -371,6 +417,14 @@ namespace lfs::vis {
         core::Tensor stroke_selection_;
         std::shared_ptr<core::Tensor> selection_before_stroke_;
         mutable core::Tensor command_selection_buffer_;
+        struct RingEligibilityCache {
+            std::uint64_t model_revision = 0;
+            std::size_t filter_key = 0;
+            std::size_t count = 0;
+            const core::SplatData* model = nullptr;
+            core::Tensor mask;
+        };
+        mutable RingEligibilityCache ring_eligibility_cache_;
         core::Tensor locked_groups_device_mask_;
         std::array<uint32_t, 8> locked_groups_host_mask_{};
         bool locked_groups_host_mask_valid_ = false;

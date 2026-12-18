@@ -2993,11 +2993,287 @@ namespace lfs::vis {
     namespace {
         constexpr size_t MESH_CPU_CACHE_BUDGET_BYTES = size_t{256} * 1024 * 1024;
 
+        struct MeshBvhNode {
+            glm::vec3 aabb_min{0.0f};
+            uint32_t left_or_first = 0; // internal: left child (right = left + 1); leaf: offset in prim_indices
+            glm::vec3 aabb_max{0.0f};
+            uint32_t count = 0; // 0 = internal node; > 0 = leaf triangle count
+        };
+
+        // NaN-free slab AABB ray intersection supporting axis-aligned orthographic rays
+        // (zero direction components) and upper bound pruning against current closest hit.
+        [[nodiscard]] bool rayAABBEntry(const glm::vec3& origin, const glm::vec3& dir,
+                                        const glm::vec3& aabb_min, const glm::vec3& aabb_max,
+                                        const float max_t, float& t_entry_out) {
+            float t_min = 0.0f;
+            float t_max = max_t;
+            for (int axis = 0; axis < 3; ++axis) {
+                const float d = dir[axis];
+                const float o = origin[axis];
+                const float lo = aabb_min[axis];
+                const float hi = aabb_max[axis];
+                if (std::abs(d) <= 1e-12f) {
+                    if (o < lo || o > hi) {
+                        return false;
+                    }
+                    continue;
+                }
+                const float inv_d = 1.0f / d;
+                float t0 = (lo - o) * inv_d;
+                float t1 = (hi - o) * inv_d;
+                if (t0 > t1) {
+                    std::swap(t0, t1);
+                }
+                t_min = std::max(t_min, t0);
+                t_max = std::min(t_max, t1);
+                if (t_min > t_max) {
+                    return false;
+                }
+            }
+            t_entry_out = t_min;
+            return true;
+        }
+
+        // Möller-Trumbore ray-triangle intersection, returns distance or -1
+        float rayTriangleIntersect(const glm::vec3& origin, const glm::vec3& dir,
+                                   const glm::vec3& v0, const glm::vec3& v1, const glm::vec3& v2) {
+            constexpr float EPS = 1e-7f;
+            const glm::vec3 e1 = v1 - v0;
+            const glm::vec3 e2 = v2 - v0;
+            const glm::vec3 h = glm::cross(dir, e2);
+            const float a = glm::dot(e1, h);
+            if (a > -EPS && a < EPS)
+                return -1.0f;
+
+            const float f = 1.0f / a;
+            const glm::vec3 s = origin - v0;
+            const float u = f * glm::dot(s, h);
+            if (u < 0.0f || u > 1.0f)
+                return -1.0f;
+
+            const glm::vec3 q = glm::cross(s, e1);
+            const float v = f * glm::dot(dir, q);
+            if (v < 0.0f || u + v > 1.0f)
+                return -1.0f;
+
+            const float t = f * glm::dot(e2, q);
+            return t > EPS ? t : -1.0f;
+        }
+
+        struct MeshBvh {
+            static constexpr uint32_t kLeafMaxTris = 4;
+            std::vector<MeshBvhNode> nodes;
+            std::vector<int32_t> prim_indices;
+
+            [[nodiscard]] size_t memoryBytes() const {
+                return nodes.size() * sizeof(MeshBvhNode) + prim_indices.size() * sizeof(int32_t);
+            }
+
+            [[nodiscard]] static std::shared_ptr<const MeshBvh> build(const core::Tensor& verts_cpu,
+                                                                      const core::Tensor& idx_cpu) {
+                if (!verts_cpu.is_valid() || !idx_cpu.is_valid() ||
+                    verts_cpu.size(0) == 0 || idx_cpu.size(0) == 0) {
+                    return nullptr;
+                }
+                const int64_t nv = verts_cpu.size(0);
+                const int64_t nf = idx_cpu.size(0);
+                const float* const vp = verts_cpu.ptr<float>();
+                const int32_t* const ip = idx_cpu.ptr<int32_t>();
+
+                struct PrimInfo {
+                    glm::vec3 bmin;
+                    glm::vec3 bmax;
+                    glm::vec3 centroid;
+                    int32_t face;
+                };
+                std::vector<PrimInfo> prims;
+                prims.reserve(static_cast<size_t>(nf));
+                for (int64_t f = 0; f < nf; ++f) {
+                    const int32_t i0 = ip[f * 3 + 0];
+                    const int32_t i1 = ip[f * 3 + 1];
+                    const int32_t i2 = ip[f * 3 + 2];
+                    if (i0 < 0 || i0 >= nv || i1 < 0 || i1 >= nv || i2 < 0 || i2 >= nv) {
+                        continue;
+                    }
+                    const glm::vec3 v0(vp[i0 * 3 + 0], vp[i0 * 3 + 1], vp[i0 * 3 + 2]);
+                    const glm::vec3 v1(vp[i1 * 3 + 0], vp[i1 * 3 + 1], vp[i1 * 3 + 2]);
+                    const glm::vec3 v2(vp[i2 * 3 + 0], vp[i2 * 3 + 1], vp[i2 * 3 + 2]);
+                    const glm::vec3 bmin = glm::min(v0, glm::min(v1, v2));
+                    const glm::vec3 bmax = glm::max(v0, glm::max(v1, v2));
+                    prims.push_back({bmin, bmax, (bmin + bmax) * 0.5f, static_cast<int32_t>(f)});
+                }
+                if (prims.empty()) {
+                    return nullptr;
+                }
+
+                auto bvh = std::make_shared<MeshBvh>();
+                bvh->nodes.reserve(std::min<size_t>(prims.size() * 2, prims.size() + 1024));
+                bvh->prim_indices.reserve(prims.size());
+                bvh->nodes.push_back({});
+
+                const auto build_node = [&](auto&& self, const uint32_t node_idx,
+                                            const size_t begin, const size_t end) -> void {
+                    glm::vec3 bmin(std::numeric_limits<float>::max());
+                    glm::vec3 bmax(std::numeric_limits<float>::lowest());
+                    glm::vec3 cmin(std::numeric_limits<float>::max());
+                    glm::vec3 cmax(std::numeric_limits<float>::lowest());
+                    for (size_t i = begin; i < end; ++i) {
+                        bmin = glm::min(bmin, prims[i].bmin);
+                        bmax = glm::max(bmax, prims[i].bmax);
+                        cmin = glm::min(cmin, prims[i].centroid);
+                        cmax = glm::max(cmax, prims[i].centroid);
+                    }
+                    bvh->nodes[node_idx].aabb_min = bmin;
+                    bvh->nodes[node_idx].aabb_max = bmax;
+
+                    const size_t count = end - begin;
+                    if (count <= kLeafMaxTris) {
+                        bvh->nodes[node_idx].left_or_first = static_cast<uint32_t>(bvh->prim_indices.size());
+                        bvh->nodes[node_idx].count = static_cast<uint32_t>(count);
+                        for (size_t i = begin; i < end; ++i) {
+                            bvh->prim_indices.push_back(prims[i].face);
+                        }
+                        return;
+                    }
+
+                    const glm::vec3 cextent = cmax - cmin;
+                    int axis = 0;
+                    if (cextent.y > cextent.x)
+                        axis = 1;
+                    if (cextent.z > cextent[axis])
+                        axis = 2;
+
+                    size_t mid = begin + count / 2;
+                    if (cextent[axis] > 1e-7f) {
+                        const float split = 0.5f * (cmin[axis] + cmax[axis]);
+                        const auto it = std::partition(
+                            prims.begin() + static_cast<ptrdiff_t>(begin),
+                            prims.begin() + static_cast<ptrdiff_t>(end),
+                            [axis, split](const PrimInfo& p) { return p.centroid[axis] < split; });
+                        mid = static_cast<size_t>(it - prims.begin());
+                    }
+                    if (mid == begin || mid == end) {
+                        mid = begin + count / 2;
+                        std::nth_element(
+                            prims.begin() + static_cast<ptrdiff_t>(begin),
+                            prims.begin() + static_cast<ptrdiff_t>(mid),
+                            prims.begin() + static_cast<ptrdiff_t>(end),
+                            [axis](const PrimInfo& a, const PrimInfo& b) {
+                                return a.centroid[axis] < b.centroid[axis];
+                            });
+                    }
+
+                    const uint32_t left_idx = static_cast<uint32_t>(bvh->nodes.size());
+                    bvh->nodes.push_back({});
+                    bvh->nodes.push_back({});
+                    bvh->nodes[node_idx].left_or_first = left_idx;
+                    bvh->nodes[node_idx].count = 0;
+
+                    self(self, left_idx, begin, mid);
+                    self(self, left_idx + 1, mid, end);
+                };
+
+                build_node(build_node, 0, 0, prims.size());
+                return bvh;
+            }
+
+            [[nodiscard]] float rayIntersect(const core::Tensor& verts_cpu,
+                                             const core::Tensor& idx_cpu,
+                                             const glm::vec3& origin,
+                                             const glm::vec3& dir) const {
+                if (nodes.empty() || !verts_cpu.is_valid() || !idx_cpu.is_valid()) {
+                    return -1.0f;
+                }
+                const float* const vp = verts_cpu.ptr<float>();
+                const int32_t* const ip = idx_cpu.ptr<int32_t>();
+
+                float closest = std::numeric_limits<float>::max();
+                float root_t = 0.0f;
+                if (!rayAABBEntry(origin, dir, nodes[0].aabb_min, nodes[0].aabb_max, closest, root_t)) {
+                    return -1.0f;
+                }
+
+                struct StackEntry {
+                    uint32_t node;
+                    float t_entry;
+                };
+                std::array<StackEntry, 64> fixed_stack{};
+                std::vector<StackEntry> overflow_stack;
+                size_t sp = 0;
+                const auto push_entry = [&](const StackEntry entry) {
+                    if (sp < fixed_stack.size()) {
+                        fixed_stack[sp++] = entry;
+                    } else {
+                        overflow_stack.push_back(entry);
+                    }
+                };
+                const auto pop_entry = [&]() -> StackEntry {
+                    if (!overflow_stack.empty()) {
+                        const StackEntry e = overflow_stack.back();
+                        overflow_stack.pop_back();
+                        return e;
+                    }
+                    return fixed_stack[--sp];
+                };
+
+                push_entry({0u, root_t});
+                while (sp > 0 || !overflow_stack.empty()) {
+                    const StackEntry current = pop_entry();
+                    if (current.t_entry >= closest) {
+                        continue;
+                    }
+                    const MeshBvhNode& node = nodes[current.node];
+                    if (node.count > 0) {
+                        const uint32_t first = node.left_or_first;
+                        const uint32_t last = first + node.count;
+                        for (uint32_t p = first; p < last; ++p) {
+                            const int32_t f = prim_indices[p];
+                            const int32_t i0 = ip[f * 3 + 0];
+                            const int32_t i1 = ip[f * 3 + 1];
+                            const int32_t i2 = ip[f * 3 + 2];
+                            const glm::vec3 v0(vp[i0 * 3 + 0], vp[i0 * 3 + 1], vp[i0 * 3 + 2]);
+                            const glm::vec3 v1(vp[i1 * 3 + 0], vp[i1 * 3 + 1], vp[i1 * 3 + 2]);
+                            const glm::vec3 v2(vp[i2 * 3 + 0], vp[i2 * 3 + 1], vp[i2 * 3 + 2]);
+                            const float t = rayTriangleIntersect(origin, dir, v0, v1, v2);
+                            if (t > 0.0f && t < closest) {
+                                closest = t;
+                            }
+                        }
+                        continue;
+                    }
+
+                    const uint32_t left = node.left_or_first;
+                    const uint32_t right = left + 1u;
+                    float t_left = 0.0f;
+                    float t_right = 0.0f;
+                    const bool hit_left =
+                        rayAABBEntry(origin, dir, nodes[left].aabb_min, nodes[left].aabb_max, closest, t_left);
+                    const bool hit_right =
+                        rayAABBEntry(origin, dir, nodes[right].aabb_min, nodes[right].aabb_max, closest, t_right);
+                    if (hit_left && hit_right) {
+                        if (t_left <= t_right) {
+                            push_entry({right, t_right});
+                            push_entry({left, t_left});
+                        } else {
+                            push_entry({left, t_left});
+                            push_entry({right, t_right});
+                        }
+                    } else if (hit_left) {
+                        push_entry({left, t_left});
+                    } else if (hit_right) {
+                        push_entry({right, t_right});
+                    }
+                }
+                return closest < std::numeric_limits<float>::max() ? closest : -1.0f;
+            }
+        };
+
         struct CachedMeshCpu {
             std::weak_ptr<const core::MeshData> source;
             uint32_t generation = 0;
             core::Tensor verts_cpu;
             core::Tensor idx_cpu;
+            std::shared_ptr<const MeshBvh> bvh;
             glm::vec3 aabb_min{0.0f};
             glm::vec3 aabb_max{0.0f};
             size_t bytes = 0;
@@ -3033,43 +3309,32 @@ namespace lfs::vis {
             }
         }
 
-        // Möller-Trumbore ray-triangle intersection, returns distance or -1
-        float rayTriangleIntersect(const glm::vec3& origin, const glm::vec3& dir,
-                                   const glm::vec3& v0, const glm::vec3& v1, const glm::vec3& v2) {
-            constexpr float EPS = 1e-7f;
-            const glm::vec3 e1 = v1 - v0;
-            const glm::vec3 e2 = v2 - v0;
-            const glm::vec3 h = glm::cross(dir, e2);
-            const float a = glm::dot(e1, h);
-            if (a > -EPS && a < EPS)
-                return -1.0f;
-
-            const float f = 1.0f / a;
-            const glm::vec3 s = origin - v0;
-            const float u = f * glm::dot(s, h);
-            if (u < 0.0f || u > 1.0f)
-                return -1.0f;
-
-            const glm::vec3 q = glm::cross(s, e1);
-            const float v = f * glm::dot(dir, q);
-            if (v < 0.0f || u + v > 1.0f)
-                return -1.0f;
-
-            const float t = f * glm::dot(e2, q);
-            return t > EPS ? t : -1.0f;
-        }
-
         bool rayAABBIntersect(const glm::vec3& origin, const glm::vec3& dir,
                               const glm::vec3& aabb_min, const glm::vec3& aabb_max,
                               float& t_hit_out) {
-            const glm::vec3 inv_dir = 1.0f / dir;
-            const glm::vec3 t1 = (aabb_min - origin) * inv_dir;
-            const glm::vec3 t2 = (aabb_max - origin) * inv_dir;
-            const glm::vec3 t_min_v = glm::min(t1, t2);
-            const glm::vec3 t_max_v = glm::max(t1, t2);
-            const float t_enter = std::max({t_min_v.x, t_min_v.y, t_min_v.z});
-            const float t_exit = std::min({t_max_v.x, t_max_v.y, t_max_v.z});
-            if (t_enter > t_exit || t_exit < 0.0f)
+            float t_enter = -std::numeric_limits<float>::infinity();
+            float t_exit = std::numeric_limits<float>::infinity();
+            for (int axis = 0; axis < 3; ++axis) {
+                const float d = dir[axis];
+                const float o = origin[axis];
+                const float lo = aabb_min[axis];
+                const float hi = aabb_max[axis];
+                if (std::abs(d) <= 1e-12f) {
+                    if (o < lo || o > hi)
+                        return false;
+                    continue;
+                }
+                const float inv_d = 1.0f / d;
+                float t0 = (lo - o) * inv_d;
+                float t1 = (hi - o) * inv_d;
+                if (t0 > t1)
+                    std::swap(t0, t1);
+                t_enter = std::max(t_enter, t0);
+                t_exit = std::min(t_exit, t1);
+                if (t_enter > t_exit)
+                    return false;
+            }
+            if (t_exit < 0.0f)
                 return false;
             t_hit_out = t_enter >= 0.0f ? t_enter : t_exit;
             return true;
@@ -3078,12 +3343,30 @@ namespace lfs::vis {
         struct CpuMeshAccessor {
             core::Tensor verts_cpu;
             core::Tensor idx_cpu;
+            std::shared_ptr<const MeshBvh> bvh;
             glm::vec3 aabb_min{0.0f};
             glm::vec3 aabb_max{0.0f};
 
+            [[nodiscard]] static size_t estimateCacheBytes(const core::MeshData& mesh) {
+                const size_t vertex_bytes = mesh.vertices.bytes();
+                const size_t index_bytes =
+                    (mesh.indices.is_valid() && mesh.face_count() > 0) ? mesh.indices.bytes() : 0;
+                const size_t faces =
+                    (mesh.indices.is_valid() && mesh.face_count() > 0) ? static_cast<size_t>(mesh.face_count()) : 0;
+                const size_t bvh_bytes = faces * (sizeof(MeshBvhNode) + sizeof(int32_t));
+                const size_t logical_bytes = index_bytes > std::numeric_limits<size_t>::max() - vertex_bytes
+                                                 ? std::numeric_limits<size_t>::max()
+                                                 : vertex_bytes + index_bytes;
+                if (logical_bytes > (std::numeric_limits<size_t>::max() - bvh_bytes) / 2) {
+                    return std::numeric_limits<size_t>::max();
+                }
+                return logical_bytes * 2 + bvh_bytes;
+            }
+
             static std::optional<CpuMeshAccessor> from(
                 const core::NodeId node_id,
-                const std::shared_ptr<const core::MeshData>& mesh) {
+                const std::shared_ptr<const core::MeshData>& mesh,
+                const bool allow_uncached_download = true) {
                 if (!mesh || !mesh->vertices.is_valid() || mesh->vertex_count() == 0)
                     return std::nullopt;
 
@@ -3100,12 +3383,18 @@ namespace lfs::vis {
                             CpuMeshAccessor accessor;
                             accessor.verts_cpu = it->second.verts_cpu;
                             accessor.idx_cpu = it->second.idx_cpu;
+                            accessor.bvh = it->second.bvh;
                             accessor.aabb_min = it->second.aabb_min;
                             accessor.aabb_max = it->second.aabb_max;
                             return accessor;
                         }
                         eraseMeshCpuCacheEntry(cache, it);
                     }
+                }
+
+                // Avoid re-downloading oversized meshes that cannot stay cached on every passive hover.
+                if (!allow_uncached_download && estimateCacheBytes(*mesh) > MESH_CPU_CACHE_BUDGET_BYTES) {
+                    return std::nullopt;
                 }
 
                 CpuMeshAccessor a;
@@ -3129,42 +3418,52 @@ namespace lfs::vis {
                 // Pinned size classes round each request to less than twice its
                 // logical size. Budget that conservative physical upper bound so
                 // allocator rounding cannot exceed the advertised cache ceiling.
-                const size_t cache_bytes = logical_bytes > std::numeric_limits<size_t>::max() / 2
-                                               ? std::numeric_limits<size_t>::max()
-                                               : logical_bytes * 2;
+                const size_t tensor_cache_bytes = logical_bytes > std::numeric_limits<size_t>::max() / 2
+                                                      ? std::numeric_limits<size_t>::max()
+                                                      : logical_bytes * 2;
 
-                // A generation change during the download means this is only a
-                // one-shot snapshot; do not retain it as the current geometry.
-                if (cache_bytes <= MESH_CPU_CACHE_BUDGET_BYTES &&
+                // Build and cache a BVH whenever the mesh fits inside the CPU cache budget
+                // so interactive hover and picking stay O(log F) instead of scanning all faces.
+                if (tensor_cache_bytes <= MESH_CPU_CACHE_BUDGET_BYTES &&
                     mesh->generation() == source_generation) {
-                    std::lock_guard lock(cache.mutex);
-                    if (mesh->generation() != source_generation) {
-                        return a;
-                    }
-                    if (const auto existing = cache.entries.find(node_id);
-                        existing != cache.entries.end()) {
-                        eraseMeshCpuCacheEntry(cache, existing);
-                    }
-                    while (!cache.entries.empty() &&
-                           cache_bytes > MESH_CPU_CACHE_BUDGET_BYTES - cache.cached_bytes) {
-                        const auto lru = std::min_element(
-                            cache.entries.begin(), cache.entries.end(), [](const auto& left, const auto& right) {
-                                return left.second.last_used < right.second.last_used;
-                            });
-                        eraseMeshCpuCacheEntry(cache, lru);
-                    }
+                    a.bvh = MeshBvh::build(a.verts_cpu, a.idx_cpu);
+                    const size_t bvh_bytes = a.bvh ? a.bvh->memoryBytes() : 0;
+                    const size_t cache_bytes =
+                        bvh_bytes > std::numeric_limits<size_t>::max() - tensor_cache_bytes
+                            ? std::numeric_limits<size_t>::max()
+                            : tensor_cache_bytes + bvh_bytes;
+                    if (cache_bytes <= MESH_CPU_CACHE_BUDGET_BYTES &&
+                        mesh->generation() == source_generation) {
+                        std::lock_guard lock(cache.mutex);
+                        if (mesh->generation() != source_generation) {
+                            return a;
+                        }
+                        if (const auto existing = cache.entries.find(node_id);
+                            existing != cache.entries.end()) {
+                            eraseMeshCpuCacheEntry(cache, existing);
+                        }
+                        while (!cache.entries.empty() &&
+                               cache_bytes > MESH_CPU_CACHE_BUDGET_BYTES - cache.cached_bytes) {
+                            const auto lru = std::min_element(
+                                cache.entries.begin(), cache.entries.end(), [](const auto& left, const auto& right) {
+                                    return left.second.last_used < right.second.last_used;
+                                });
+                            eraseMeshCpuCacheEntry(cache, lru);
+                        }
 
-                    CachedMeshCpu entry;
-                    entry.source = mesh;
-                    entry.generation = source_generation;
-                    entry.verts_cpu = a.verts_cpu;
-                    entry.idx_cpu = a.idx_cpu;
-                    entry.aabb_min = a.aabb_min;
-                    entry.aabb_max = a.aabb_max;
-                    entry.bytes = cache_bytes;
-                    entry.last_used = ++cache.clock;
-                    cache.cached_bytes += cache_bytes;
-                    cache.entries.emplace(node_id, std::move(entry));
+                        CachedMeshCpu entry;
+                        entry.source = mesh;
+                        entry.generation = source_generation;
+                        entry.verts_cpu = a.verts_cpu;
+                        entry.idx_cpu = a.idx_cpu;
+                        entry.bvh = a.bvh;
+                        entry.aabb_min = a.aabb_min;
+                        entry.aabb_max = a.aabb_max;
+                        entry.bytes = cache_bytes;
+                        entry.last_used = ++cache.clock;
+                        cache.cached_bytes += cache_bytes;
+                        cache.entries.emplace(node_id, std::move(entry));
+                    }
                 }
                 return a;
             }
@@ -3183,14 +3482,23 @@ namespace lfs::vis {
             float rayIntersect(const glm::vec3& origin, const glm::vec3& dir) {
                 if (!idx_cpu.is_valid())
                     return -1.0f;
+                if (bvh) {
+                    return bvh->rayIntersect(verts_cpu, idx_cpu, origin, dir);
+                }
                 auto va = verts_cpu.accessor<float, 2>();
                 auto ia = idx_cpu.accessor<int32_t, 2>();
+                const int64_t nv = verts_cpu.size(0);
                 const int64_t nf = idx_cpu.size(0);
                 float closest = std::numeric_limits<float>::max();
                 for (int64_t f = 0; f < nf; ++f) {
-                    const glm::vec3 v0(va(ia(f, 0), 0), va(ia(f, 0), 1), va(ia(f, 0), 2));
-                    const glm::vec3 v1(va(ia(f, 1), 0), va(ia(f, 1), 1), va(ia(f, 1), 2));
-                    const glm::vec3 v2(va(ia(f, 2), 0), va(ia(f, 2), 1), va(ia(f, 2), 2));
+                    const int32_t i0 = ia(f, 0);
+                    const int32_t i1 = ia(f, 1);
+                    const int32_t i2 = ia(f, 2);
+                    if (i0 < 0 || i0 >= nv || i1 < 0 || i1 >= nv || i2 < 0 || i2 >= nv)
+                        continue;
+                    const glm::vec3 v0(va(i0, 0), va(i0, 1), va(i0, 2));
+                    const glm::vec3 v1(va(i1, 0), va(i1, 1), va(i1, 2));
+                    const glm::vec3 v2(va(i2, 0), va(i2, 1), va(i2, 2));
                     const float t = rayTriangleIntersect(origin, dir, v0, v1, v2);
                     if (t > 0.0f && t < closest)
                         closest = t;
@@ -3205,17 +3513,56 @@ namespace lfs::vis {
     }
 
     std::optional<glm::vec3> SceneManager::pickMeshPointByRay(
-        const glm::vec3& ray_origin, const glm::vec3& ray_dir) const {
+        const glm::vec3& ray_origin, const glm::vec3& ray_dir,
+        const bool allow_uncached_download) const {
         if (glm::dot(ray_dir, ray_dir) == 0.0f)
             return std::nullopt;
-        const auto [name, distance] = closestNodeRayHit(ray_origin, ray_dir, true);
+        const auto [name, distance] = closestNodeRayHit(ray_origin, ray_dir, true, allow_uncached_download);
         if (name.empty())
             return std::nullopt;
         return ray_origin + glm::normalize(ray_dir) * distance;
     }
 
+    bool SceneManager::computeVisibleMeshWorldBounds(
+        glm::vec3& out_min, glm::vec3& out_max, const bool allow_uncached_download) const {
+        glm::vec3 total_min(std::numeric_limits<float>::max());
+        glm::vec3 total_max(std::numeric_limits<float>::lowest());
+        bool found = false;
+        for (const auto* node : scene_.getNodes()) {
+            if (!node || node->type != core::NodeType::MESH || !node->mesh ||
+                !scene_.isNodeEffectivelyVisible(node->id)) {
+                continue;
+            }
+            const auto accessor = CpuMeshAccessor::from(node->id, node->mesh, allow_uncached_download);
+            if (!accessor) {
+                continue;
+            }
+            glm::vec3 local_min(0.0f);
+            glm::vec3 local_max(0.0f);
+            accessor->getBounds(local_min, local_max);
+            const glm::mat4 local_to_world = scene_coords::nodeVisualizerWorldTransform(scene_, node->id);
+            for (int corner = 0; corner < 8; ++corner) {
+                const glm::vec3 local{
+                    (corner & 1) ? local_max.x : local_min.x,
+                    (corner & 2) ? local_max.y : local_min.y,
+                    (corner & 4) ? local_max.z : local_min.z};
+                const glm::vec3 world = glm::vec3(local_to_world * glm::vec4(local, 1.0f));
+                total_min = glm::min(total_min, world);
+                total_max = glm::max(total_max, world);
+            }
+            found = true;
+        }
+        if (!found) {
+            return false;
+        }
+        out_min = total_min;
+        out_max = total_max;
+        return true;
+    }
+
     std::pair<std::string, float> SceneManager::closestNodeRayHit(
-        const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only) const {
+        const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only,
+        const bool allow_uncached_download) const {
         float closest_world_dist = std::numeric_limits<float>::max();
         std::string closest_name;
 
@@ -3239,7 +3586,7 @@ namespace lfs::vis {
             };
 
             if (node->type == core::NodeType::MESH && node->mesh) {
-                auto accessor = CpuMeshAccessor::from(node->id, node->mesh);
+                auto accessor = CpuMeshAccessor::from(node->id, node->mesh, allow_uncached_download);
                 if (!accessor)
                     continue;
 

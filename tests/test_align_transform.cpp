@@ -232,14 +232,20 @@ namespace {
 
     TEST(AlignDepth, PointDepthSamplerFollowsPublishedOutput) {
         lfs::vis::ViewportArtifactService artifacts;
-        artifacts.setDepthSampler([](int x, int y, auto, bool) { return x == 2 && y == 3 ? 4.0f : -1.0f; });
-        const auto surface = artifacts.sampleLinearDepth(2, 3, {10, 10});
+        artifacts.setDepthSampler([](const glm::ivec2 pixel, const glm::ivec2, auto, bool) {
+            return pixel == glm::ivec2(2, 3)
+                       ? lfs::rendering::DepthSample::makeHit(4.0f)
+                       : lfs::rendering::DepthSample::background();
+        });
+        const auto surface = artifacts.sampleLinearDepth({2, 3}, {10, 10});
         ASSERT_TRUE(surface.hit());
         EXPECT_FLOAT_EQ(surface.view_depth, 4.0f);
-        EXPECT_FALSE(artifacts.sampleLinearDepth(0, 0, {10, 10}).hit());
+        EXPECT_FALSE(artifacts.sampleLinearDepth({0, 0}, {10, 10}).hit());
         artifacts.updateFromImageOutput({}, {}, {10, 10}, true);
         EXPECT_FALSE(artifacts.hasDepthSampler());
-        artifacts.setDepthSampler([](int, int, auto, bool) { return 5.0f; });
+        artifacts.setDepthSampler([](glm::ivec2, glm::ivec2, auto, bool) {
+            return lfs::rendering::DepthSample::makeHit(5.0f);
+        });
         artifacts.clearViewportOutput();
         EXPECT_FALSE(artifacts.hasDepthSampler());
     }
@@ -277,65 +283,69 @@ namespace {
                                           ? glm::ortho(-5.0f, 5.0f, -5.0f, 5.0f, 0.1f, 8.0f)
                                           : glm::perspective(glm::radians(90.0f), 1.0f, 0.1f, 100.0f);
             ASSERT_TRUE(renderer.render(context, request, target));
-            const auto depth = renderer.sampleDepthAtPixel(context, {.pixel = {32, 32}, .source_size = {64, 64}, .output_slot = target});
+            const auto depth = renderer.sampleDepthAtPixel(
+                context, lfs::vis::PointCloudVulkanRenderer::DepthSampleRequest({32, 32}, {64, 64}, target));
             ASSERT_TRUE(depth) << lfs::format_for_developer(depth.error());
-            EXPECT_NEAR(*depth, 5.0f, 1e-3f);
-            lfs::vis::PointCloudVulkanRenderer::DepthSampleRequest async_request{
-                .pixel = {32, 32},
-                .source_size = {64, 64},
-                .output_slot = target,
-                .nonblocking = true};
+            ASSERT_TRUE(depth->hit());
+            EXPECT_NEAR(depth->view_depth, 5.0f, 1e-3f);
+            lfs::vis::PointCloudVulkanRenderer::DepthSampleRequest async_request(
+                {32, 32}, {64, 64}, target, true);
             const auto pending = renderer.sampleDepthAtPixel(context, async_request);
             ASSERT_TRUE(pending);
-            EXPECT_EQ(*pending, lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending);
+            EXPECT_TRUE(pending->pending());
             EXPECT_TRUE(renderer.takeRefinementRequest());
             ASSERT_TRUE(context.deviceWaitIdle());
             const auto completed = renderer.sampleDepthAtPixel(context, async_request);
             ASSERT_TRUE(completed);
-            EXPECT_NEAR(*completed, 5.0f, 1e-3f);
+            ASSERT_TRUE(completed->hit());
+            EXPECT_NEAR(completed->view_depth, 5.0f, 1e-3f);
             for (int i = 0; i < 1000; ++i) {
                 async_request.pixel = i % 2 ? glm::ivec2(0, 0) : glm::ivec2(32, 32);
                 const auto sample = renderer.sampleDepthAtPixel(context, async_request);
                 ASSERT_TRUE(sample);
                 if (i % 2)
-                    EXPECT_LT(*sample, 0.0f);
+                    EXPECT_EQ(sample->status, lfs::rendering::DepthStatus::Background);
                 else
-                    EXPECT_NEAR(*sample, 5.0f, 1e-3f);
+                    EXPECT_NEAR(sample->view_depth, 5.0f, 1e-3f);
             }
             EXPECT_FALSE(renderer.takeRefinementRequest());
             // Overlay-only redraws must keep the completed snapshot usable.
             ASSERT_TRUE(renderer.render(context, request, target));
             async_request.pixel = {32, 32};
-            EXPECT_NEAR(renderer.sampleDepthAtPixel(context, async_request).value(), 5.0f, 1e-3f);
+            EXPECT_NEAR(renderer.sampleDepthAtPixel(context, async_request)->view_depth, 5.0f, 1e-3f);
             EXPECT_FALSE(renderer.takeRefinementRequest());
             // A changed camera must never reuse the old surface snapshot.
             request.view = glm::translate(glm::mat4(1.0f), glm::vec3(0, 0, -1));
             request.view_projection *= request.view;
             ASSERT_TRUE(renderer.render(context, request, target));
-            EXPECT_EQ(renderer.sampleDepthAtPixel(context, async_request).value(), lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending);
+            EXPECT_TRUE(renderer.sampleDepthAtPixel(context, async_request)->pending());
             ASSERT_TRUE(context.deviceWaitIdle());
-            EXPECT_NEAR(renderer.sampleDepthAtPixel(context, async_request).value(), 6.0f, 1e-3f);
+            EXPECT_NEAR(renderer.sampleDepthAtPixel(context, async_request)->view_depth, 6.0f, 1e-3f);
             (void)renderer.takeRefinementRequest();
-            const auto background = renderer.sampleDepthAtPixel(context, {.pixel = {0, 0}, .source_size = {64, 64}, .output_slot = target});
+            const auto background = renderer.sampleDepthAtPixel(
+                context, lfs::vis::PointCloudVulkanRenderer::DepthSampleRequest({0, 0}, {64, 64}, target));
             ASSERT_TRUE(background);
-            EXPECT_LT(*background, 0.0f);
-            EXPECT_FALSE(renderer.sampleDepthAtPixel(context, {.pixel = {64, 0}, .source_size = {64, 64}, .output_slot = target}));
+            EXPECT_EQ(background->status, lfs::rendering::DepthStatus::Background);
+            const auto invalid = renderer.sampleDepthAtPixel(
+                context, lfs::vis::PointCloudVulkanRenderer::DepthSampleRequest({64, 0}, {64, 64}, target));
+            ASSERT_TRUE(invalid);
+            EXPECT_EQ(invalid->status, lfs::rendering::DepthStatus::Unavailable);
             // Resize/replacement must not reuse the old mapped image or coordinates.
             request.size = {32, 32};
             request.focal_y = 16.0f;
             ASSERT_TRUE(renderer.render(context, request, target));
             async_request.pixel = {16, 16};
             async_request.source_size = {32, 32};
-            EXPECT_EQ(renderer.sampleDepthAtPixel(context, async_request).value(), lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending);
+            EXPECT_TRUE(renderer.sampleDepthAtPixel(context, async_request)->pending());
             ASSERT_TRUE(context.deviceWaitIdle());
-            EXPECT_NEAR(renderer.sampleDepthAtPixel(context, async_request).value(), 6.0f, 1e-3f);
+            EXPECT_NEAR(renderer.sampleDepthAtPixel(context, async_request)->view_depth, 6.0f, 1e-3f);
             (void)renderer.takeRefinementRequest();
 
             // Resetting with a queued copy must retire its images and staging storage.
             const auto temporary_target = lfs::vis::PointCloudVulkanRenderer::OutputSlot::SplitLeft;
             ASSERT_TRUE(renderer.render(context, request, temporary_target));
             async_request.output_slot = temporary_target;
-            EXPECT_EQ(renderer.sampleDepthAtPixel(context, async_request).value(), lfs::vis::PointCloudVulkanRenderer::kDepthSamplePending);
+            EXPECT_TRUE(renderer.sampleDepthAtPixel(context, async_request)->pending());
             renderer.reset();
             EXPECT_FALSE(renderer.sampleDepthAtPixel(context, async_request));
             ASSERT_TRUE(context.deviceWaitIdle());

@@ -14,6 +14,45 @@
 
 namespace lfs::rendering {
 
+    struct ArtifactPixelGeometry {
+        glm::ivec2 storage_size{0, 0};
+        glm::ivec2 full_raster_size{0, 0};
+        glm::ivec2 storage_origin{0, 0};
+
+        [[nodiscard]] bool valid() const {
+            return storage_size.x > 0 && storage_size.y > 0 &&
+                   full_raster_size.x > 0 && full_raster_size.y > 0;
+        }
+    };
+
+    [[nodiscard]] inline std::optional<glm::ivec2> mapPixelCenterToArtifact(
+        const glm::ivec2 source_pixel,
+        const glm::ivec2 source_size,
+        const ArtifactPixelGeometry& artifact) {
+        if (!artifact.valid() || source_size.x <= 0 || source_size.y <= 0 ||
+            source_pixel.x < 0 || source_pixel.y < 0 ||
+            source_pixel.x >= source_size.x || source_pixel.y >= source_size.y) {
+            return std::nullopt;
+        }
+
+        const auto map_axis = [](const int pixel, const int source_extent, const int raster_extent) {
+            const double center = static_cast<double>(pixel) + 0.5;
+            const double scaled = center * static_cast<double>(raster_extent) /
+                                  static_cast<double>(source_extent);
+            return std::clamp(static_cast<int>(std::floor(scaled)), 0, raster_extent - 1);
+        };
+        const glm::ivec2 full_pixel{
+            map_axis(source_pixel.x, source_size.x, artifact.full_raster_size.x),
+            map_axis(source_pixel.y, source_size.y, artifact.full_raster_size.y)};
+        const glm::ivec2 storage_pixel = full_pixel - artifact.storage_origin;
+        if (storage_pixel.x < 0 || storage_pixel.y < 0 ||
+            storage_pixel.x >= artifact.storage_size.x ||
+            storage_pixel.y >= artifact.storage_size.y) {
+            return std::nullopt;
+        }
+        return storage_pixel;
+    }
+
     struct CameraPose {
         glm::mat3 rotation{1.0f};
         glm::vec3 translation{0.0f};

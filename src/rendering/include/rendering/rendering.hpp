@@ -62,7 +62,11 @@ namespace lfs::rendering {
             return makeViewMatrix(rotation, translation);
         }
 
-        [[nodiscard]] glm::mat4 getProjectionMatrix(const float near_plane = DEFAULT_NEAR_PLANE,
+        [[nodiscard]] glm::mat4 getProjectionMatrix() const {
+            return getProjectionMatrix(defaultNearPlane(orthographic), DEFAULT_FAR_PLANE);
+        }
+
+        [[nodiscard]] glm::mat4 getProjectionMatrix(const float near_plane,
                                                     const float far_plane = DEFAULT_FAR_PLANE) const {
             const float vfov = focalLengthToVFov(focal_length_mm);
             return createProjectionMatrix(size, vfov, orthographic, ortho_scale, near_plane, far_plane);
@@ -357,6 +361,11 @@ namespace lfs::rendering {
         std::shared_ptr<lfs::core::Tensor> depth;
         float start_position = 0.0f;
         float end_position = 1.0f;
+        ArtifactPixelGeometry pixel_geometry;
+        float near_plane = DEFAULT_NEAR_PLANE;
+        float far_plane = DEFAULT_FAR_PLANE;
+        bool orthographic = false;
+        bool depth_is_ndc = false;
 
         [[nodiscard]] bool valid() const {
             return end_position > start_position;

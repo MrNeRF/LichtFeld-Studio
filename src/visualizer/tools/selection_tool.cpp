@@ -28,6 +28,7 @@ namespace lfs::vis::tools {
             return a.crop_filter_for_selection == b.crop_filter_for_selection &&
                    a.show_crop_box == b.show_crop_box && a.show_ellipsoid == b.show_ellipsoid &&
                    a.depth_filter_enabled == b.depth_filter_enabled &&
+                   a.depth_filter_panel == b.depth_filter_panel &&
                    a.depth_filter_transform.getRotation() == b.depth_filter_transform.getRotation() &&
                    a.depth_filter_transform.getTranslation() == b.depth_filter_transform.getTranslation() &&
                    a.depth_filter_min == b.depth_filter_min && a.depth_filter_max == b.depth_filter_max;
@@ -46,10 +47,9 @@ namespace lfs::vis::tools {
             return rm ? rm->getScreenOverlayRenderer() : nullptr;
         }
 
-        // Lateral extents of an explicitly requested finite box. Split panels keep the vertical
-        // FOV, so the box narrows with the panel to frame it like the full viewport.
-        [[nodiscard]] glm::vec2 depthBoxHalfExtents(const ToolContext& ctx, const float half_width,
-                                                    const SplitViewPanelId panel) {
+        // Aspect ratio and split-panel width fraction used when constructing a finite box.
+        [[nodiscard]] std::pair<float, float> depthFilterBoxLayout(const ToolContext& ctx,
+                                                                   const SplitViewPanelId panel) {
             const auto& bounds = ctx.getViewportBounds();
             const float aspect = (bounds.height > 0.0f)
                                      ? std::max(bounds.width / bounds.height, 0.1f)
@@ -63,8 +63,7 @@ namespace lfs::vis::tools {
                     panel_width_fraction = std::clamp(info->width / bounds.width, 0.0f, 1.0f);
                 }
             }
-            return {std::max(half_width * panel_width_fraction, 0.05f),
-                    std::max(half_width / aspect, 0.05f)};
+            return {aspect, panel_width_fraction};
         }
 
         [[nodiscard]] const Viewport& selectionFilterViewport(const ToolContext& ctx, const SplitViewPanelId panel) {
@@ -237,9 +236,7 @@ namespace lfs::vis::tools {
         const auto range = clampDepthFilterRange(depth_near, depth_far, signed_near);
         depth_near_ = range.depth_near;
         depth_far_ = range.depth_far;
-        const bool finite_box = std::isfinite(frustum_half_width) && frustum_half_width > 0.0f &&
-                                frustum_half_width < 0.5f * kDepthFilterUnboundedExtent;
-        depth_box_half_width_ = finite_box ? std::max(frustum_half_width, 0.05f) : 0.0f;
+        depth_box_half_width_ = sanitizeDepthFilterHalfWidth(frustum_half_width);
     }
 
     void SelectionTool::setDepthFilterRange(const bool enabled,
@@ -275,13 +272,10 @@ namespace lfs::vis::tools {
     }
 
     void SelectionTool::adjustDepthFar(const float scale) {
-        // Scales the distance like a zoom step. A signed orthographic far at or below zero
-        // has no ratio to scale, so the step is taken from its magnitude and moves the same way.
-        constexpr float MIN_STEP_BASE = 0.1f;
+        // Invertible signed zoom step so opposite Alt+scroll notches return to the exact
+        // starting depth across positive, zero, and negative orthographic depths.
         const float near_limit = orthographicView() ? depth_near_ : std::max(depth_near_, 0.0f);
-        const float stepped = depth_far_ > MIN_STEP_BASE
-                                  ? depth_far_ * scale
-                                  : depth_far_ + (scale - 1.0f) * std::max(std::abs(depth_far_), MIN_STEP_BASE);
+        const float stepped = stepSignedDepth(depth_far_, scale);
         depth_far_ = std::clamp(stepped, near_limit + DEPTH_MIN, DEPTH_MAX);
         if (tool_context_ && isEnabled() && depth_filter_enabled_) {
             applySelectionFilterSettings(*tool_context_);
@@ -316,17 +310,11 @@ namespace lfs::vis::tools {
         applySelectionFilterSettings(*tool_context_);
     }
 
-    SelectionTool::DepthFilterVolume SelectionTool::depthFilterVolume(const ToolContext& ctx,
-                                                                      const bool orthographic) const {
-        const float depth_near = orthographic ? depth_near_ : std::max(depth_near_, 0.0f);
-        const float depth_far = std::max(depth_far_, depth_near + DEPTH_MIN);
-        // The brush, rectangle or lasso bounds the selection on screen. The filter adds the
-        // depth range only, unless a caller asked for a finite box.
-        const glm::vec2 half_extents = depth_box_half_width_ > 0.0f
-                                           ? depthBoxHalfExtents(ctx, depth_box_half_width_, filter_panel_)
-                                           : glm::vec2(kDepthFilterUnboundedExtent);
-        return {.box_min = glm::vec3(-half_extents, -depth_far),
-                .box_max = glm::vec3(half_extents, -depth_near)};
+    DepthFilterVolume SelectionTool::depthFilterVolume(const ToolContext& ctx,
+                                                       const bool orthographic) const {
+        const auto [aspect, panel_width_fraction] = depthFilterBoxLayout(ctx, filter_panel_);
+        return makeDepthFilterVolume(depth_near_, depth_far_, orthographic,
+                                     depth_box_half_width_, aspect, panel_width_fraction);
     }
 
     void SelectionTool::applySelectionFilterSettings(const ToolContext& ctx) const {
@@ -347,6 +335,7 @@ namespace lfs::vis::tools {
             settings.show_ellipsoid = true;
         }
         settings.depth_filter_enabled = depth_filter_enabled_;
+        settings.depth_filter_panel = filter_panel_;
         if (depth_filter_enabled_) {
             const auto volume = depthFilterVolume(ctx, current.orthographic);
             settings.depth_filter_transform = lfs::geometry::EuclideanTransform(

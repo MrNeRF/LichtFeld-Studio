@@ -200,7 +200,22 @@ namespace lfs::vis {
             Polygon = 2,
             Ring = 3,
         };
-        [[nodiscard]] std::expected<lfs::core::Tensor, std::string> buildVksplatSelectionMask(
+        enum class MaskEligibility : std::uint8_t {
+            Unfiltered,
+            Eligible,
+        };
+        enum class ExactRingStatus : std::uint8_t {
+            NotRequested,
+            Unavailable,
+            Hit,
+            Miss,
+        };
+        struct SelectionCandidateMask {
+            lfs::core::Tensor mask;
+            MaskEligibility eligibility = MaskEligibility::Unfiltered;
+            ExactRingStatus exact_ring = ExactRingStatus::NotRequested;
+        };
+        [[nodiscard]] std::expected<SelectionCandidateMask, std::string> buildVksplatSelectionMask(
             SceneManager& scene_manager,
             const lfs::rendering::FrameView& frame_view,
             bool equirectangular,
@@ -208,7 +223,8 @@ namespace lfs::vis {
             const std::vector<glm::vec4>& primitives,
             const std::vector<glm::vec2>& polygon_vertices = {},
             std::uint32_t* picked_ring_id_out = nullptr,
-            const std::optional<lfs::rendering::BoundingBox>& view_volume = std::nullopt);
+            const std::optional<lfs::rendering::BoundingBox>& view_volume = std::nullopt,
+            const lfs::core::Tensor* eligibility_mask = nullptr);
 
         // Render preview image without touching the shared viewport presentation textures.
         // Custom effects see `scene_time`, the scene time by default.
@@ -504,8 +520,17 @@ namespace lfs::vis {
         [[nodiscard]] Viewport& resolveFocusedViewport(Viewport& primary_viewport);
         [[nodiscard]] const Viewport& resolveFocusedViewport(const Viewport& primary_viewport) const;
 
+        enum class ViewerArtifactSlot : std::uint8_t {
+            None,
+            Main,
+            SplitLeft,
+            SplitRight,
+        };
+
         struct ViewerPanelInfo {
+            // `panel` is the content panel under the point. The camera may be shared.
             SplitViewPanelId panel = SplitViewPanelId::Left;
+            SplitViewPanelId camera_panel = SplitViewPanelId::Left;
             const Viewport* viewport = nullptr;
             float x = 0.0f;
             float y = 0.0f;
@@ -513,6 +538,11 @@ namespace lfs::vis {
             float height = 0.0f;
             int render_width = 0;
             int render_height = 0;
+            float raster_ortho_scale = 0.0f;
+            ViewerArtifactSlot depth_slot = ViewerArtifactSlot::Main;
+            std::optional<int32_t> content_node_id;
+            bool equirectangular = false;
+            std::optional<lfs::rendering::FrameView> sampling_frame;
 
             [[nodiscard]] bool valid() const {
                 return viewport != nullptr &&
@@ -525,11 +555,14 @@ namespace lfs::vis {
             // Orthographic zoom of this panel for a projection sized to its render target.
             // A projection in on-screen pixels uses viewport->effectiveOrthoScale() as it is.
             [[nodiscard]] float renderOrthoScale(const float settings_ortho_scale) const {
+                if (std::isfinite(raster_ortho_scale) && raster_ortho_scale > 0.0f)
+                    return raster_ortho_scale;
                 return viewport->rasterOrthoScale(settings_ortho_scale, render_height, height);
             }
         };
         struct MutableViewerPanelInfo {
             SplitViewPanelId panel = SplitViewPanelId::Left;
+            SplitViewPanelId camera_panel = SplitViewPanelId::Left;
             Viewport* viewport = nullptr;
             float x = 0.0f;
             float y = 0.0f;
@@ -537,6 +570,11 @@ namespace lfs::vis {
             float height = 0.0f;
             int render_width = 0;
             int render_height = 0;
+            float raster_ortho_scale = 0.0f;
+            ViewerArtifactSlot depth_slot = ViewerArtifactSlot::Main;
+            std::optional<int32_t> content_node_id;
+            bool equirectangular = false;
+            std::optional<lfs::rendering::FrameView> sampling_frame;
 
             [[nodiscard]] bool valid() const {
                 return viewport != nullptr &&
@@ -549,6 +587,8 @@ namespace lfs::vis {
             // Orthographic zoom of this panel for a projection sized to its render target.
             // A projection in on-screen pixels uses viewport->effectiveOrthoScale() as it is.
             [[nodiscard]] float renderOrthoScale(const float settings_ortho_scale) const {
+                if (std::isfinite(raster_ortho_scale) && raster_ortho_scale > 0.0f)
+                    return raster_ortho_scale;
                 return viewport->rasterOrthoScale(settings_ortho_scale, render_height, height);
             }
         };
@@ -657,17 +697,27 @@ namespace lfs::vis {
         // sample carries its own validity, so a signed orthographic depth (the eye setback
         // draws geometry at and behind the eye plane, including depths of -2, -1 and 0)
         // never reads as a failed or pending query.
-        [[nodiscard]] lfs::rendering::DepthSample sampleDepthAt(int x, int y, std::optional<SplitViewPanelId> panel = std::nullopt, bool nonblocking = false) const;
+        [[nodiscard]] lfs::rendering::DepthSample sampleDepthAt(
+            glm::ivec2 pixel,
+            glm::ivec2 source_size,
+            std::optional<SplitViewPanelId> panel = std::nullopt,
+            bool nonblocking = false) const;
         // GUI-thread surface tools require exact published coverage or a pending retry.
-        [[nodiscard]] lfs::rendering::DepthSample sampleSurfaceDepthAt(int x, int y, glm::ivec2 source_size, std::optional<SplitViewPanelId> panel = std::nullopt);
+        [[nodiscard]] lfs::rendering::DepthSample sampleSurfaceDepthAt(
+            glm::ivec2 pixel,
+            glm::ivec2 source_size,
+            std::optional<SplitViewPanelId> panel = std::nullopt);
         struct ExpectedDepthSampleRequest {
+            ExpectedDepthSampleRequest(const glm::ivec2 sample_pixel,
+                                       const glm::ivec2 sample_source_size,
+                                       lfs::rendering::FrameView sample_frame)
+                : pixel(sample_pixel), source_size(sample_source_size), frame_view(std::move(sample_frame)) {}
+
             SceneManager* scene_manager = nullptr;
-            const Viewport* viewport = nullptr;
-            glm::ivec2 render_size{0, 0};
             glm::ivec2 pixel{0, 0};
-            float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
-            bool orthographic = false;
-            float ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
+            glm::ivec2 source_size;
+            lfs::rendering::FrameView frame_view;
+            bool equirectangular = false;
             std::optional<SplitViewPanelId> panel;
         };
         // Renders a fresh expected-depth preview for precise picking on sparse or low-opacity splats.
@@ -997,9 +1047,11 @@ namespace lfs::vis {
             int height,
             bool render_lock_held,
             bool expected_depth,
+            std::optional<lfs::rendering::CameraIntrinsics> intrinsics_override,
             std::optional<glm::vec3> background_color_override,
             std::optional<bool> orthographic_override,
-            std::optional<float> ortho_scale_override);
+            std::optional<float> ortho_scale_override,
+            bool equirectangular);
         std::shared_ptr<lfs::core::Tensor> renderPreviewImageTiledWithState(
             SceneManager* scene_manager,
             const lfs::core::SplatData& model,
@@ -1376,7 +1428,18 @@ namespace lfs::vis {
         ViewportOverlayService viewport_overlay_service_;
         bool gaussian_selection_visible_ = true;
         bool exact_surface_picking_ = false;
-        [[nodiscard]] lfs::rendering::DepthSample sampleDepthAtPixel(int x, int y, std::optional<SplitViewPanelId> panel, bool nonblocking, bool require_exact_depth, glm::ivec2 source_size = {0, 0}) const;
+        [[nodiscard]] std::optional<ViewerPanelInfo> resolveViewerPanelCore(
+            const Viewport& primary_viewport,
+            const glm::vec2& viewport_pos,
+            const glm::vec2& viewport_size,
+            std::optional<glm::vec2> screen_point,
+            std::optional<SplitViewPanelId> panel_override) const;
+        [[nodiscard]] lfs::rendering::DepthSample sampleDepthAtPixel(
+            glm::ivec2 pixel,
+            glm::ivec2 source_size,
+            std::optional<SplitViewPanelId> panel,
+            bool nonblocking,
+            bool require_exact_depth) const;
 
         lfs::event::ScopedHandler event_handlers_;
 

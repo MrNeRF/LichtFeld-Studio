@@ -85,5 +85,8 @@ void main() {
         }
         ndc = d;
     }
-    gl_FragDepth = clamp(ndc, 0.0, 1.0);
+    if (ndc < 0.0 || ndc >= 1.0) {
+        discard;
+    }
+    gl_FragDepth = ndc;
 }

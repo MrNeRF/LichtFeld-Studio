@@ -137,7 +137,7 @@ namespace lfs::vis {
                     .size = size,
                     .focal_length_mm = settings.focal_length_mm,
                     .intrinsics_override = std::nullopt,
-                    .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
+                    .near_plane = lfs::rendering::defaultNearPlane(settings.orthographic),
                     .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
                                                              : lfs::rendering::DEFAULT_FAR_PLANE,
                     .orthographic = settings.orthographic,
@@ -177,6 +177,11 @@ namespace lfs::vis {
         std::shared_ptr<lfs::core::Tensor> depth;
         float start_position = 0.0f;
         float end_position = 1.0f;
+        lfs::rendering::ArtifactPixelGeometry pixel_geometry;
+        float near_plane = lfs::rendering::DEFAULT_NEAR_PLANE;
+        float far_plane = lfs::rendering::DEFAULT_FAR_PLANE;
+        bool orthographic = false;
+        bool depth_is_ndc = false;
 
         [[nodiscard]] bool valid() const {
             return end_position > start_position;
@@ -211,6 +216,11 @@ namespace lfs::vis {
                 .depth = result.depth_panels[i].depth,
                 .start_position = result.depth_panels[i].start_position,
                 .end_position = result.depth_panels[i].end_position,
+                .pixel_geometry = result.depth_panels[i].pixel_geometry,
+                .near_plane = result.depth_panels[i].near_plane,
+                .far_plane = result.depth_panels[i].far_plane,
+                .orthographic = result.depth_panels[i].orthographic,
+                .depth_is_ndc = result.depth_panels[i].depth_is_ndc,
             };
         }
         return metadata;

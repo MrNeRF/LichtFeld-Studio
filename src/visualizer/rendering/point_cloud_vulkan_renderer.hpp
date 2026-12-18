@@ -124,6 +124,7 @@ namespace lfs::vis {
             glm::mat4 view{1.0f};
             glm::mat4 view_projection{1.0f};
             glm::ivec2 size{0, 0};
+            lfs::rendering::ArtifactPixelGeometry pixel_geometry;
             glm::vec3 background_color{0.0f};
             bool transparent_background = false;
             bool orthographic = false;
@@ -147,13 +148,20 @@ namespace lfs::vis {
             SplitRight = 2,
         };
 
-        // Nonblocking sampling returns this while the GPU snapshot is in flight.
-        static constexpr float kDepthSamplePending = -2.0f;
         struct DepthSampleRequest {
-            glm::ivec2 pixel{0, 0};
-            glm::ivec2 source_size{0, 0};
-            OutputSlot output_slot = OutputSlot::Main;
-            bool nonblocking = false;
+            glm::ivec2 pixel;
+            glm::ivec2 source_size;
+            OutputSlot output_slot;
+            bool nonblocking;
+
+            DepthSampleRequest(glm::ivec2 pixel_arg,
+                               glm::ivec2 source_size_arg,
+                               OutputSlot output_slot_arg = OutputSlot::Main,
+                               bool nonblocking_arg = false)
+                : pixel(pixel_arg),
+                  source_size(source_size_arg),
+                  output_slot(output_slot_arg),
+                  nonblocking(nonblocking_arg) {}
         };
 
         PointCloudVulkanRenderer();
@@ -172,7 +180,7 @@ namespace lfs::vis {
             OutputSlot output_slot = OutputSlot::Main,
             bool uint8_rgba = false);
 
-        [[nodiscard]] lfs::Result<float> sampleDepthAtPixel(
+        [[nodiscard]] lfs::Result<lfs::rendering::DepthSample> sampleDepthAtPixel(
             VulkanContext& context, const DepthSampleRequest& request);
         [[nodiscard]] bool takeRefinementRequest();
 

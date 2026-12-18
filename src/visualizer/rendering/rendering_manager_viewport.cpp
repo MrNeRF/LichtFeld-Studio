@@ -77,36 +77,6 @@ namespace lfs::vis {
                             height / kPreviewTileHeightAlignment * kPreviewTileHeightAlignment);
         }
 
-        // Reads one pixel of a linear view-depth tensor. An orthographic render keeps the
-        // sign of its depth; only the far sentinel marks an empty pixel there.
-        [[nodiscard]] lfs::rendering::DepthSample sampleDepthTensorAt(
-            const lfs::core::Tensor& depth,
-            const glm::ivec2& pixel,
-            const bool orthographic) {
-            using lfs::rendering::DepthSample;
-            if (!depth.is_valid() ||
-                depth.device() != lfs::core::Device::CPU ||
-                depth.dtype() != lfs::core::DataType::Float32 ||
-                depth.ndim() != 2 ||
-                !depth.is_contiguous()) {
-                return DepthSample::unavailable();
-            }
-            const int width = static_cast<int>(depth.size(1));
-            const int height = static_cast<int>(depth.size(0));
-            if (width <= 0 || height <= 0 ||
-                pixel.x < 0 || pixel.y < 0 ||
-                pixel.x >= width || pixel.y >= height) {
-                return DepthSample::unavailable();
-            }
-            const float* const values = depth.ptr<float>();
-            if (!values) {
-                return DepthSample::unavailable();
-            }
-            const float value = values[static_cast<std::size_t>(pixel.y) * static_cast<std::size_t>(width) +
-                                       static_cast<std::size_t>(pixel.x)];
-            return DepthSample::fromViewDepth(value, orthographic);
-        }
-
         [[nodiscard]] lfs::rendering::CameraIntrinsics previewTileIntrinsics(
             const int full_width,
             const int full_height,
@@ -278,72 +248,21 @@ namespace lfs::vis {
         return {0.0f, 0.0f, float(std::max(viewport_size.x, 0)), float(std::max(viewport_size.y, 0)), false};
     }
 
-    std::optional<RenderingManager::MutableViewerPanelInfo> RenderingManager::resolveViewerPanel(
-        Viewport& primary_viewport,
-        const glm::vec2& viewport_pos,
-        const glm::vec2& viewport_size,
-        const std::optional<glm::vec2> screen_point,
-        const std::optional<SplitViewPanelId> panel_override) {
-        const glm::ivec2 rendered_size = getRenderedSize();
-        const int full_render_width =
-            rendered_size.x > 0 ? rendered_size.x : std::max(static_cast<int>(viewport_size.x), 1);
-        const int full_render_height =
-            rendered_size.y > 0 ? rendered_size.y : std::max(static_cast<int>(viewport_size.y), 1);
-
-        MutableViewerPanelInfo info{
-            .panel = SplitViewPanelId::Left,
-            .viewport = &primary_viewport,
-            .x = viewport_pos.x,
-            .y = viewport_pos.y,
-            .width = viewport_size.x,
-            .height = viewport_size.y,
-            .render_width = full_render_width,
-            .render_height = full_render_height,
-        };
-
-        const auto screen_layouts = split_view_service_.panelLayouts(
-            settings_,
-            std::max(static_cast<int>(viewport_size.x), 1));
-        if (!screen_layouts || viewport_size.x <= 1.0f) {
-            return info.valid() ? std::optional<MutableViewerPanelInfo>(info) : std::nullopt;
-        }
-
-        SplitViewPanelId panel = panel_override.value_or(split_view_service_.focusedPanel());
-        if (screen_point && !panel_override) {
-            const float divider_x = viewport_pos.x + (*screen_layouts)[0].width;
-            panel = screen_point->x >= divider_x ? SplitViewPanelId::Right : SplitViewPanelId::Left;
-        }
-
-        if (isSplitWipeActive()) {
-            info.panel = panel;
-            return info.valid() ? std::optional{info} : std::nullopt;
-        }
-
-        const auto render_layouts = split_view_service_.panelLayouts(settings_, full_render_width);
-        if (!render_layouts) {
-            return info.valid() ? std::optional<MutableViewerPanelInfo>(info) : std::nullopt;
-        }
-
-        const size_t index = splitViewPanelIndex(panel);
-        info.panel = panel;
-        info.viewport = (panel == SplitViewPanelId::Right)
-                            ? &split_view_service_.secondaryViewport()
-                            : &primary_viewport;
-        info.x = viewport_pos.x + static_cast<float>((*screen_layouts)[index].x);
-        info.y = viewport_pos.y;
-        info.width = static_cast<float>((*screen_layouts)[index].width);
-        info.height = viewport_size.y;
-        info.render_width = std::max((*render_layouts)[index].width, 1);
-        info.render_height = full_render_height;
-        return info.valid() ? std::optional<MutableViewerPanelInfo>(info) : std::nullopt;
-    }
-
-    std::optional<RenderingManager::ViewerPanelInfo> RenderingManager::resolveViewerPanel(
+    std::optional<RenderingManager::ViewerPanelInfo> RenderingManager::resolveViewerPanelCore(
         const Viewport& primary_viewport,
         const glm::vec2& viewport_pos,
         const glm::vec2& viewport_size,
         const std::optional<glm::vec2> screen_point,
         const std::optional<SplitViewPanelId> panel_override) const {
+        if (viewport_size.x <= 0.0f || viewport_size.y <= 0.0f)
+            return std::nullopt;
+        if (screen_point &&
+            (screen_point->x < viewport_pos.x || screen_point->y < viewport_pos.y ||
+             screen_point->x >= viewport_pos.x + viewport_size.x ||
+             screen_point->y >= viewport_pos.y + viewport_size.y)) {
+            return std::nullopt;
+        }
+
         const glm::ivec2 rendered_size = getRenderedSize();
         const int full_render_width =
             rendered_size.x > 0 ? rendered_size.x : std::max(static_cast<int>(viewport_size.x), 1);
@@ -352,6 +271,7 @@ namespace lfs::vis {
 
         ViewerPanelInfo info{
             .panel = SplitViewPanelId::Left,
+            .camera_panel = SplitViewPanelId::Left,
             .viewport = &primary_viewport,
             .x = viewport_pos.x,
             .y = viewport_pos.y,
@@ -359,33 +279,118 @@ namespace lfs::vis {
             .height = viewport_size.y,
             .render_width = full_render_width,
             .render_height = full_render_height,
+            .depth_slot = ViewerArtifactSlot::Main,
+            .equirectangular = settings_.equirectangular,
+        };
+        const auto finish = [&](ViewerPanelInfo resolved) -> std::optional<ViewerPanelInfo> {
+            if (!resolved.valid())
+                return std::nullopt;
+            resolved.raster_ortho_scale = resolved.viewport->rasterOrthoScale(
+                settings_.ortho_scale, resolved.render_height, resolved.height);
+            if (!resolved.sampling_frame) {
+                resolved.sampling_frame = lfs::rendering::FrameView{
+                    .rotation = resolved.viewport->getRotationMatrix(),
+                    .translation = resolved.viewport->getTranslation(),
+                    .size = {resolved.render_width, resolved.render_height},
+                    .focal_length_mm = settings_.focal_length_mm,
+                    .near_plane = lfs::rendering::defaultNearPlane(settings_.orthographic),
+                    .far_plane = settings_.depth_clip_enabled
+                                     ? settings_.depth_clip_far
+                                     : lfs::rendering::DEFAULT_FAR_PLANE,
+                    .orthographic = settings_.orthographic,
+                    .ortho_scale = resolved.raster_ortho_scale,
+                    .background_color = settings_.background_color,
+                };
+            }
+            return resolved;
         };
 
-        const auto screen_layouts = split_view_service_.panelLayouts(
-            settings_,
-            std::max(static_cast<int>(viewport_size.x), 1));
-        if (!screen_layouts || viewport_size.x <= 1.0f) {
-            return info.valid() ? std::optional<ViewerPanelInfo>(info) : std::nullopt;
+        if (!split_view_service_.isActive(settings_)) {
+            return finish(info);
         }
 
         SplitViewPanelId panel = panel_override.value_or(split_view_service_.focusedPanel());
+
+        if (splitViewUsesGTComparison(settings_.split_view_mode)) {
+            const auto bounds = getContentBounds(glm::ivec2(viewport_size));
+            info.x = viewport_pos.x + bounds.x;
+            info.y = viewport_pos.y + bounds.y;
+            info.width = bounds.width;
+            info.height = bounds.height;
+            if (screen_point &&
+                (screen_point->x < info.x || screen_point->y < info.y ||
+                 screen_point->x >= info.x + info.width ||
+                 screen_point->y >= info.y + info.height)) {
+                return std::nullopt;
+            }
+            if (gtComparisonShowsLoss(settings_.gt_comparison_mode)) {
+                panel = SplitViewPanelId::Right;
+            } else if (screen_point && !panel_override) {
+                const int divider = splitViewDividerPixel(
+                    std::max(static_cast<int>(std::lround(info.width)), 1),
+                    settings_.split_position);
+                panel = screen_point->x >= info.x + static_cast<float>(divider)
+                            ? SplitViewPanelId::Right
+                            : SplitViewPanelId::Left;
+            }
+            info.panel = panel;
+            info.depth_slot = panel == SplitViewPanelId::Right
+                                  ? ViewerArtifactSlot::SplitRight
+                                  : ViewerArtifactSlot::None;
+            if (const auto gt_camera = getGTComparisonGuideCamera()) {
+                info.render_width = gt_camera->render_size.x;
+                info.render_height = gt_camera->render_size.y;
+                info.equirectangular = gt_camera->camera.equirectangular;
+                info.sampling_frame = lfs::rendering::FrameView{
+                    .rotation = gt_camera->camera.rotation,
+                    .translation = gt_camera->camera.translation,
+                    .size = gt_camera->render_size,
+                    .focal_length_mm = settings_.focal_length_mm,
+                    .intrinsics_override = gt_camera->camera.intrinsics,
+                    .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
+                    .far_plane = lfs::rendering::DEFAULT_FAR_PLANE,
+                    .orthographic = false,
+                    .ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE,
+                    .background_color = settings_.background_color,
+                };
+            }
+            return finish(info);
+        }
+
+        if (isSplitWipeActive() || splitViewUsesNodeComparison(settings_.split_view_mode)) {
+            if (screen_point && !panel_override) {
+                const int divider = splitViewDividerPixel(
+                    std::max(static_cast<int>(std::lround(viewport_size.x)), 1),
+                    settings_.split_position);
+                panel = screen_point->x >= viewport_pos.x + static_cast<float>(divider)
+                            ? SplitViewPanelId::Right
+                            : SplitViewPanelId::Left;
+            }
+            info.panel = panel;
+            info.depth_slot = panel == SplitViewPanelId::Right
+                                  ? ViewerArtifactSlot::SplitRight
+                                  : ViewerArtifactSlot::SplitLeft;
+            if (splitViewUsesNodeComparison(settings_.split_view_mode)) {
+                info.content_node_id = panel == SplitViewPanelId::Right
+                                           ? settings_.split_view_right_node_id
+                                           : settings_.split_view_left_node_id;
+            }
+            return finish(info);
+        }
+
+        const auto screen_layouts = split_view_service_.panelLayouts(
+            settings_, std::max(static_cast<int>(viewport_size.x), 1));
+        const auto render_layouts = split_view_service_.panelLayouts(settings_, full_render_width);
+        if (!screen_layouts || !render_layouts)
+            return finish(info);
         if (screen_point && !panel_override) {
             const float divider_x = viewport_pos.x + (*screen_layouts)[0].width;
             panel = screen_point->x >= divider_x ? SplitViewPanelId::Right : SplitViewPanelId::Left;
         }
 
-        if (isSplitWipeActive()) {
-            info.panel = panel;
-            return info.valid() ? std::optional{info} : std::nullopt;
-        }
-
-        const auto render_layouts = split_view_service_.panelLayouts(settings_, full_render_width);
-        if (!render_layouts) {
-            return info.valid() ? std::optional<ViewerPanelInfo>(info) : std::nullopt;
-        }
-
         const size_t index = splitViewPanelIndex(panel);
         info.panel = panel;
+        info.camera_panel = panel;
         info.viewport = (panel == SplitViewPanelId::Right)
                             ? &split_view_service_.secondaryViewport()
                             : &primary_viewport;
@@ -395,7 +400,51 @@ namespace lfs::vis {
         info.height = viewport_size.y;
         info.render_width = std::max((*render_layouts)[index].width, 1);
         info.render_height = full_render_height;
-        return info.valid() ? std::optional<ViewerPanelInfo>(info) : std::nullopt;
+        info.depth_slot = panel == SplitViewPanelId::Right
+                              ? ViewerArtifactSlot::SplitRight
+                              : ViewerArtifactSlot::SplitLeft;
+        return finish(info);
+    }
+
+    std::optional<RenderingManager::MutableViewerPanelInfo> RenderingManager::resolveViewerPanel(
+        Viewport& primary_viewport,
+        const glm::vec2& viewport_pos,
+        const glm::vec2& viewport_size,
+        const std::optional<glm::vec2> screen_point,
+        const std::optional<SplitViewPanelId> panel_override) {
+        const auto resolved = resolveViewerPanelCore(
+            std::as_const(primary_viewport), viewport_pos, viewport_size, screen_point, panel_override);
+        if (!resolved)
+            return std::nullopt;
+        MutableViewerPanelInfo mutable_info{
+            .panel = resolved->panel,
+            .camera_panel = resolved->camera_panel,
+            .viewport = resolved->camera_panel == SplitViewPanelId::Right
+                            ? &split_view_service_.secondaryViewport()
+                            : &primary_viewport,
+            .x = resolved->x,
+            .y = resolved->y,
+            .width = resolved->width,
+            .height = resolved->height,
+            .render_width = resolved->render_width,
+            .render_height = resolved->render_height,
+            .raster_ortho_scale = resolved->raster_ortho_scale,
+            .depth_slot = resolved->depth_slot,
+            .content_node_id = resolved->content_node_id,
+            .equirectangular = resolved->equirectangular,
+            .sampling_frame = resolved->sampling_frame,
+        };
+        return mutable_info.valid() ? std::optional{std::move(mutable_info)} : std::nullopt;
+    }
+
+    std::optional<RenderingManager::ViewerPanelInfo> RenderingManager::resolveViewerPanel(
+        const Viewport& primary_viewport,
+        const glm::vec2& viewport_pos,
+        const glm::vec2& viewport_size,
+        const std::optional<glm::vec2> screen_point,
+        const std::optional<SplitViewPanelId> panel_override) const {
+        return resolveViewerPanelCore(
+            primary_viewport, viewport_pos, viewport_size, screen_point, panel_override);
     }
 
     lfs::rendering::RenderingEngine* RenderingManager::getRenderingEngine() {
@@ -559,9 +608,11 @@ namespace lfs::vis {
         const int height,
         const bool render_lock_held,
         const bool expected_depth,
+        std::optional<lfs::rendering::CameraIntrinsics> intrinsics_override,
         std::optional<glm::vec3> background_color_override,
         std::optional<bool> orthographic_override,
-        std::optional<float> ortho_scale_override) {
+        std::optional<float> ortho_scale_override,
+        const bool equirectangular) {
         if (width <= 0 || height <= 0) {
             return std::unexpected("invalid preview depth render dimensions");
         }
@@ -602,13 +653,16 @@ namespace lfs::vis {
             width,
             height,
             render_lock_held,
-            std::nullopt,
+            std::move(intrinsics_override),
             {},
             {},
             orthographic_override,
             ortho_scale_override,
             background_color_override,
-            std::nullopt);
+            std::nullopt,
+            1.0f,
+            false,
+            equirectangular);
         return rendered;
     }
 
@@ -645,9 +699,11 @@ namespace lfs::vis {
             height,
             render_lock.has_value(),
             expected_depth,
+            std::nullopt,
             background_color_override,
             std::nullopt,
-            std::nullopt);
+            std::nullopt,
+            false);
         if (!rendered) {
             LOG_ERROR("Gaussian preview rgbd render failed: {}", rendered.error());
             return result;
@@ -1964,18 +2020,18 @@ namespace lfs::vis {
         return std::make_shared<lfs::core::Tensor>(std::move(output));
     }
 
-    lfs::rendering::DepthSample RenderingManager::sampleDepthAt(const int x, const int y,
+    lfs::rendering::DepthSample RenderingManager::sampleDepthAt(const glm::ivec2 pixel,
+                                                                const glm::ivec2 source_size,
                                                                 const std::optional<SplitViewPanelId> panel,
                                                                 const bool nonblocking) const {
-        return sampleDepthAtPixel(x, y, panel, nonblocking, false);
+        return sampleDepthAtPixel(pixel, source_size, panel, nonblocking, false);
     }
 
-    lfs::rendering::DepthSample RenderingManager::sampleSurfaceDepthAt(const int x, const int y,
+    lfs::rendering::DepthSample RenderingManager::sampleSurfaceDepthAt(const glm::ivec2 pixel,
                                                                        const glm::ivec2 source_size,
                                                                        const std::optional<SplitViewPanelId> panel) {
-        if (x < 0 || y < 0 || x >= source_size.x || y >= source_size.y)
-            return lfs::rendering::DepthSample::unavailable();
-        const auto depth = sampleDepthAtPixel(x, y, panel, true, exactSurfacePicking(), source_size);
+        const auto depth = sampleDepthAtPixel(
+            pixel, source_size, panel, true, exactSurfacePicking());
         // Point-cloud readback already schedules its own GUI-only retry.
         if (depth.pending() && !viewport_artifact_service_.hasDepthSampler()) {
             markDirty(DirtyFlag::VIEWPORT, FrameReason::Overlay);
@@ -1986,21 +2042,34 @@ namespace lfs::vis {
         return depth;
     }
 
-    lfs::rendering::DepthSample RenderingManager::sampleDepthAtPixel(const int x, const int y,
+    lfs::rendering::DepthSample RenderingManager::sampleDepthAtPixel(const glm::ivec2 pixel,
+                                                                     const glm::ivec2 source_size,
                                                                      const std::optional<SplitViewPanelId> panel,
                                                                      const bool nonblocking,
-                                                                     const bool require_exact_depth,
-                                                                     glm::ivec2 source_size) const {
+                                                                     const bool require_exact_depth) const {
         using lfs::rendering::DepthSample;
-        const bool wipe = isSplitWipeActive();
+        if (source_size.x <= 0 || source_size.y <= 0 ||
+            pixel.x < 0 || pixel.y < 0 ||
+            pixel.x >= source_size.x || pixel.y >= source_size.y) {
+            return DepthSample::unavailable();
+        }
+
+        const bool split = split_view_service_.isActive(settings_);
+        if (split && !panel)
+            return DepthSample::unavailable();
+        if (splitViewUsesGTComparison(settings_.split_view_mode) &&
+            panel != SplitViewPanelId::Right) {
+            return DepthSample::unavailable();
+        }
+
         const DepthSample cached_depth =
-            wipe ? DepthSample::unavailable()
-                 : viewport_artifact_service_.sampleLinearDepth(x, y, frame_lifecycle_service_.lastViewportSize(), panel, nonblocking);
+            viewport_artifact_service_.sampleLinearDepth(pixel, source_size, panel, nonblocking);
         // Captured Gaussian tensors do not carry the published exact-depth coverage.
         // Dedicated samplers (point clouds / GT) retain their own depth contract.
         const bool full_frame_depth = !require_exact_depth || splitViewUsesGTComparison(settings_.split_view_mode) ||
                                       splitViewUsesNodeComparison(settings_.split_view_mode);
-        if (!wipe && (viewport_artifact_service_.hasDepthSampler() || (full_frame_depth && cached_depth.hit()))) {
+        if (viewport_artifact_service_.hasDepthSampler() ||
+            (full_frame_depth && cached_depth.status != lfs::rendering::DepthStatus::Unavailable)) {
             return cached_depth;
         }
 
@@ -2009,33 +2078,15 @@ namespace lfs::vis {
         }
 
         VksplatViewportRenderer::OutputSlot output_slot = VksplatViewportRenderer::OutputSlot::Main;
-        if (panel && (wipe || isIndependentSplitViewActive())) {
+        if (split && panel) {
             output_slot = *panel == SplitViewPanelId::Right
                               ? VksplatViewportRenderer::OutputSlot::SplitRight
                               : VksplatViewportRenderer::OutputSlot::SplitLeft;
         }
-
-        if (source_size.x <= 0 || source_size.y <= 0) {
-            source_size = frame_lifecycle_service_.lastViewportSize();
-            if (source_size.x > 0 && source_size.y > 0 && panel && isIndependentSplitViewActive()) {
-                if (const auto layouts = split_view_service_.panelLayouts(settings_, source_size.x)) {
-                    const auto& layout = (*layouts)[splitViewPanelIndex(*panel)];
-                    source_size.x = std::max(layout.width, 1);
-                }
-            }
-        }
-
-        // GT comparison renders the source camera, which is never orthographic.
-        const bool orthographic = settings_.orthographic && !splitViewUsesGTComparison(settings_.split_view_mode);
         const auto depth = vksplat_viewport_renderer_->sampleDepth(
             *last_vulkan_context_,
-            VksplatViewportRenderer::DepthSampleRequest{
-                .pixel = {x, y},
-                .source_size = source_size,
-                .output_slot = output_slot,
-                .require_exact_depth = require_exact_depth,
-                .orthographic = orthographic,
-            });
+            VksplatViewportRenderer::DepthSampleRequest(
+                pixel, source_size, output_slot, require_exact_depth));
         if (!depth) {
             LOG_TRACE("VkSplat depth sample failed: {}", depth.error());
             return DepthSample::unavailable();
@@ -2046,13 +2097,14 @@ namespace lfs::vis {
     lfs::rendering::DepthSample RenderingManager::renderExpectedDepthSampleAt(const ExpectedDepthSampleRequest& request) {
         using lfs::rendering::DepthSample;
         if (!request.scene_manager ||
-            !request.viewport ||
-            request.render_size.x <= 0 ||
-            request.render_size.y <= 0 ||
+            request.frame_view.size.x <= 0 ||
+            request.frame_view.size.y <= 0 ||
+            request.source_size.x <= 0 ||
+            request.source_size.y <= 0 ||
             request.pixel.x < 0 ||
             request.pixel.y < 0 ||
-            request.pixel.x >= request.render_size.x ||
-            request.pixel.y >= request.render_size.y) {
+            request.pixel.x >= request.source_size.x ||
+            request.pixel.y >= request.source_size.y) {
             return DepthSample::unavailable();
         }
 
@@ -2105,30 +2157,35 @@ namespace lfs::vis {
             request.scene_manager,
             *model,
             std::move(scene_state),
-            request.viewport->camera.R,
-            request.viewport->camera.t,
-            request.focal_length_mm,
-            request.render_size.x,
-            request.render_size.y,
+            request.frame_view.rotation,
+            request.frame_view.translation,
+            request.frame_view.focal_length_mm,
+            request.frame_view.size.x,
+            request.frame_view.size.y,
             render_lock.has_value(),
             true,
+            request.frame_view.intrinsics_override,
             std::nullopt,
-            request.orthographic,
-            request.ortho_scale);
+            request.frame_view.orthographic,
+            request.frame_view.ortho_scale,
+            request.equirectangular);
         if (!rendered) {
             LOG_TRACE("Expected-depth pixel render failed: {}", rendered.error());
             return DepthSample::unavailable();
         }
 
-        auto depth = vksplat_viewport_renderer_->readPreviewDepth(
+        auto depth = vksplat_viewport_renderer_->sampleDepth(
             *last_vulkan_context_,
-            VksplatViewportRenderer::OutputSlot::Preview);
+            VksplatViewportRenderer::DepthSampleRequest(
+                request.pixel,
+                request.source_size,
+                VksplatViewportRenderer::OutputSlot::Preview,
+                true));
         if (!depth) {
             LOG_TRACE("Expected-depth pixel readback failed: {}", depth.error());
             return DepthSample::unavailable();
         }
-
-        return sampleDepthTensorAt(**depth, request.pixel, request.orthographic);
+        return *depth;
     }
 
 } // namespace lfs::vis

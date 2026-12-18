@@ -73,6 +73,33 @@ namespace lfs::vis {
                 const CameraBookmarkProjectState&) = default;
         };
 
+        struct SelectionToolProjectState {
+            float brush_radius = 20.0f;
+            bool crop_filter = false;
+            bool depth_filter = false;
+            float depth_near = 0.0f;
+            float depth_far = kDefaultDepthFilterFar;
+            float depth_box_half_width = 0.0f;
+            SplitViewPanelId filter_panel = SplitViewPanelId::Left;
+            bool restrict_to_selected_nodes = true;
+
+            friend bool operator==(
+                const SelectionToolProjectState&,
+                const SelectionToolProjectState&) = default;
+        };
+
+        [[nodiscard]] LFS_VIS_API SessionJson
+        selectionToolProjectStateToJson(
+            const SelectionToolProjectState& state);
+        [[nodiscard]] LFS_VIS_API SelectionToolProjectState
+        selectionToolProjectStateFromJson(
+            const SessionJson& selection_json);
+        [[nodiscard]] LFS_VIS_API RenderSettings
+        restoreSelectionDepthFilterRenderSettings(
+            const RenderSettings& current_settings,
+            const RenderSettings& saved_settings,
+            const SelectionToolProjectState& tool_state);
+
         [[nodiscard]] LFS_VIS_API SessionJson
         renderSettingsToProjectJson(
             const RenderSettings& settings);

@@ -28,13 +28,15 @@ def test_depth_filter_api_defaults_to_the_whole_viewport():
 
 def test_python_depth_filter_fallback_builds_a_negative_z_box():
     binding = _read("src/python/lfs/py_selection.cpp")
+    types = _read("src/visualizer/rendering/rendering_types.hpp")
 
-    # The filter frame looks down -Z like the camera: a depth range runs from -far to -near.
-    assert "settings.depth_filter_min = glm::vec3(-half_extents, -range.depth_far);" in binding
-    assert "settings.depth_filter_max = glm::vec3(half_extents, -range.depth_near);" in binding
-    assert "glm::vec2(vis::kDepthFilterUnboundedExtent)" in binding
-    assert "vis::clampDepthFilterRange(depth_near, depth_far, settings.orthographic)" in binding
+    # Python, SelectionTool, and session restore all derive the -Z filter volume from one helper.
+    assert "vis::makeDepthFilterVolume(" in binding
     assert "vis::depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max)" in binding
+    assert ".box_min = glm::vec3(-half_extents, -range.depth_far)" in types
+    assert ".box_max = glm::vec3(half_extents, -range.depth_near)" in types
+    assert "glm::vec2(kDepthFilterUnboundedExtent)" in types
+    assert "clampDepthFilterRange(depth_near, depth_far, orthographic)" in types
 
 
 def test_session_default_depth_filter_matches_the_render_settings_default():
@@ -66,11 +68,14 @@ def test_ring_pick_only_sees_splats_inside_the_depth_filter():
     # Both the shape mask and the nearest-ring reduction reject splats outside the volume.
     assert shader.count("inside_view_volume(") == 3
     assert "uint view_volume_enabled;" in shader
-    for field in ("view_volume_row0", "view_volume_row1", "view_volume_row2", "view_volume_min", "view_volume_max"):
-        assert f"float4 {field};" in shader
+    assert "layout(binding=4) StructuredBuffer<float4> model_transforms;" in shader
+    assert "uint volume_base = uniforms.num_model_transforms * 4u;" in shader
+    for offset, field in ((0, "row0"), (1, "row1"), (2, "row2"), (3, "volume_min"), (4, "volume_max")):
+        assert f"float4 {field} = model_transforms[volume_base + {offset}u];" in shader
     assert "uint32_t view_volume_enabled;" in uniforms
-    assert "static_assert(sizeof(VulkanGSSelectionMaskUniforms) == 256);" in uniforms
-    assert "sizeof(VulkanGSSelectionMaskUniforms)" in pipeline
+    assert "static_assert(sizeof(VulkanGSSelectionMaskUniforms) == 176);" in uniforms
+    assert "static_assert(sizeof(VulkanGSSelectionMaskUniforms) <= sizeof(VulkanGSRendererUniforms));" in uniforms
+    assert "validateVksplatPushConstantLimit(" in pipeline
     assert "request.view_volume" in renderer
     # Passive hover, the stroke and the command pick all pass the filter of their caller.
     assert service.count("depthFilterVolume(filters, settings)") >= 2
@@ -97,9 +102,13 @@ def test_raster_sized_orthographic_projections_rescale_the_stored_zoom():
     for rel_path in (
         "src/visualizer/tools/point_pick_overlay.cpp",
         "src/visualizer/operator/ops/crop_polygon_ops.cpp",
-        "src/python/lfs/py_selection.cpp",
     ):
         assert "renderOrthoScale(settings.ortho_scale)" in _read(rel_path), rel_path
+    # Surface picking consumes the exact frame metadata resolved with the sampled
+    # artifact, so it must not reconstruct the raster scale from live settings.
+    python_selection = _read("src/python/lfs/py_selection.cpp")
+    assert "panel->sampling_frame->unprojectRasterPixel(" in python_selection
+    assert "renderOrthoScale(settings.ortho_scale)" not in python_selection
     for rel_path in (
         "src/visualizer/gui/gui_manager.cpp",
         "src/visualizer/gui/sequencer_ui_manager.cpp",
@@ -128,3 +137,24 @@ def test_home_view_persists_its_orthographic_extent():
     assert "std::optional<float> home_ortho_extent_world;" in header
     assert '"home_ortho_extent_world"' in source
     assert "kHomeOrthoExtentKey" not in source
+
+
+def test_overlays_and_depth_shaders_do_not_use_zero_sentinels_or_negative_ndc_clamp():
+    shape_frag = _read("src/visualizer/rendering/resources/viewport/shape_overlay.frag")
+    tex_frag = _read("src/visualizer/rendering/resources/viewport/textured_overlay.frag")
+    depth_blit = _read("src/visualizer/rendering/resources/viewport/depth_blit.frag")
+    compose = _read("src/visualizer/rendering/resources/viewport/vksplat_compose.comp")
+    grid_frag = _read("src/visualizer/rendering/resources/viewport/grid.frag")
+    gui_manager = _read("src/visualizer/gui/gui_manager.cpp")
+    depth_controls = _read("src/python/lfs_plugins/depth_view_controls.py")
+
+    assert "ViewDepth != 0.0" not in shape_frag
+    assert "ViewDepth.y > 0.5" in shape_frag
+    assert "ViewDepth != 0.0" not in tex_frag
+    assert "ViewDepth.y > 0.5" in tex_frag
+    assert "clamp(ndc, 0.0, 1.0)" not in depth_blit
+    assert "normalizedDepth(float depth, float lo, float hi, bool orthographic)" in compose
+    assert "if (!orthographic && n < 0.0)" in grid_frag
+    assert "showsDepthFilterCamera(" not in gui_manager
+    assert "resolveDepthFilterGuideOwnerIndex(" in gui_manager
+    assert "def _depth_near_floor():" in depth_controls
