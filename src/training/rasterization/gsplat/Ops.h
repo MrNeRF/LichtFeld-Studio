@@ -225,7 +225,7 @@ namespace gsplat_lfs {
         float* renders,    // [C, image_height, image_width, channels]
         float* alphas,     // [C, image_height, image_width, 1]
         int32_t* last_ids, // [C, image_height, image_width]
-        cudaStream_t stream = nullptr, TileRange tiles = {});
+        cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false);
 
     //=========================================================================
     // Rasterization - Backward
@@ -282,7 +282,7 @@ namespace gsplat_lfs {
         const float* densification_error_map, // [H, W] or nullptr
         const float* edge_weight_map,         // [H, W] or nullptr
         float* edge_score_out,                // [N] or nullptr
-        cudaStream_t stream = nullptr, TileRange tiles = {},
+        cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false,
         bool value_only_geometry_grad = false);
 
     //=========================================================================
@@ -353,7 +353,8 @@ namespace gsplat_lfs {
         // outputs (result struct with pre-allocated buffers)
         RasterizeWithSHResult& result,
         cudaStream_t stream = nullptr,
-        const float* sh_value_bounds = nullptr);
+        const float* sh_value_bounds = nullptr,
+        bool surface_depth = false);
 
     void rasterize_from_world_with_sh_bwd(
         // Gaussian parameters
@@ -424,6 +425,7 @@ namespace gsplat_lfs {
         const std::vector<TileBatch>& batches = {}, int32_t* tiles_per_gauss = nullptr,
         const float* sh_value_bounds = nullptr,
         const ShGradientTarget& sh_grads = {},
+        bool surface_depth = false,
         bool value_only_geometry_grad = false);
 
 } // namespace gsplat_lfs

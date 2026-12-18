@@ -28,7 +28,7 @@ namespace fast_lfs::rasterization::detail {
         const float* image;
         float2* grad_mean2d_helper;
         float3* grad_conic_helper;
-        float* grad_depth_helper;
+        float3* grad_depth_plane_helper;
         float3* grad_normal_helper;
         float* grad_opacity_helper;
         float3* grad_color_helper;
@@ -70,6 +70,7 @@ namespace fast_lfs::rasterization::detail {
         const float2* grad_mean2d_helper;
         const float3* grad_conic_helper;
         const float* grad_depth_helper;
+        const float3* grad_depth_plane_helper;
         const float3* grad_normal_helper;
         const float* grad_normal;
         const float* grad_opacity_helper;
@@ -96,6 +97,7 @@ namespace fast_lfs::rasterization::detail {
         float clip_bottom;
         float dilation_scale;
         bool mip_filter;
+        bool surface_depth;
         int n_primitives;
         int n_active_blocks;
         int active_sh_bases;
@@ -118,6 +120,7 @@ namespace fast_lfs::rasterization::detail {
         const float2* grad_mean2d_helper;
         const float3* grad_conic_helper;
         const float* grad_depth_helper;
+        const float3* grad_depth_plane_helper;
         const float3* grad_normal_helper;
         const float* grad_normal;
         float* grad_opacity_helper;
@@ -143,6 +146,7 @@ namespace fast_lfs::rasterization::detail {
         float dilation_scale;
         uint sh_layout_slots;
         bool mip_filter;
+        bool surface_depth;
         FusedAdamSettings fused_adam;
         const float2* shN_value_bounds;
         uint shN_value_n_cells;

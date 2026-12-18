@@ -40,11 +40,16 @@ namespace fast_lfs::rasterization {
         // primitives, while the full-N backward preprocess uses the
         // original->workset map to apply Adam/momentum to invisible rows.
         // Phase allocations start on 256-byte boundaries.
-        size_t backward_helper_bytes(const int n_visible, const int n_primitives) {
+        size_t backward_helper_bytes(const int n_visible, const int n_primitives,
+                                     const bool has_depth_plane, const bool has_normal) {
             const size_t n = static_cast<size_t>(std::max(n_visible, 0));
             const auto aligned = [n](const size_t element_bytes) { return (n * element_bytes + 255) & ~size_t{255}; };
             size_t bytes = aligned(sizeof(float2)) + aligned(sizeof(float3)) + 2 * aligned(sizeof(float)) +
-                           2 * aligned(3 * sizeof(float));
+                           aligned(3 * sizeof(float)) + aligned(sizeof(float3));
+            if (has_depth_plane)
+                bytes += aligned(sizeof(float3));
+            if (has_normal)
+                bytes += aligned(sizeof(float3));
             if (n > 0 && n_primitives > 0) {
                 bytes += SparseReboundState::required_bytes(n_primitives);
             }
@@ -251,7 +256,8 @@ namespace fast_lfs::rasterization {
         unsigned int sh_value_n_cells,
         unsigned int sh_value_bits,
         float* max_screen_share_ptr,
-        float dilation_scale) {
+        float dilation_scale,
+        bool surface_depth) {
 
         if (stream == nullptr) {
             stream = lfs::core::getCurrentCUDAStream();
@@ -401,7 +407,8 @@ namespace fast_lfs::rasterization {
                     stream,
                     max_screen_share_ptr,
                     dilation_scale,
-                    visible_cap);
+                    visible_cap,
+                    surface_depth);
 
                 if (!forward_result.visible_capacity_overflow) {
                     if (n_primitives > kSmallPrimitiveExactCap) {
@@ -443,7 +450,8 @@ namespace fast_lfs::rasterization {
             // retryable forward failure. backward_raw allocates them inside it, so
             // the loss phase in between can use the whole slice above the prefix.
             phase_arena->begin_phase(FastGSPhaseArena::Phase::Backward,
-                                     backward_helper_bytes(forward_result.n_visible, n_primitives));
+                                     backward_helper_bytes(forward_result.n_visible, n_primitives,
+                                                           depth_ptr != nullptr, normal_ptr != nullptr));
             // Create and return context
             ForwardContext ctx;
             ctx.per_primitive_buffers = forward_result.per_primitive_buffers;
@@ -465,8 +473,10 @@ namespace fast_lfs::rasterization {
             ctx.visible_capacity = forward_result.visible_capacity;
             ctx.sh_layout_bases = sh_layout_bases;
             ctx.dilation_scale = dilation_scale;
+            ctx.surface_depth = surface_depth;
             ctx.frame_id = frame_id;
             ctx.stream = stream;
+            ctx.depth_planes = forward_result.depth_planes;
             ctx.primitive_normals = forward_result.primitive_normals;
             ctx.primitive_work_indices = forward_result.primitive_work_indices;
             ctx.visible_indices = forward_result.visible_indices;
@@ -691,6 +701,7 @@ namespace fast_lfs::rasterization {
         float* grad_mean2d_helper = nullptr;
         float3* grad_conic_helper = nullptr;
         float* grad_depth_helper = nullptr;
+        float3* grad_depth_plane_helper = nullptr;
         float* grad_opacity_helper = nullptr;
         float* grad_color_helper = nullptr;
         float3* grad_color_mean_helper = nullptr;
@@ -699,10 +710,15 @@ namespace fast_lfs::rasterization {
         const float3* primitive_normals = nullptr;
         const size_t visible_count = static_cast<size_t>(forward_ctx.n_visible);
         try {
+            if (grad_depth_ptr != nullptr && visible_count > 0 && !forward_ctx.depth_planes) {
+                throw std::runtime_error("Missing depth plane buffer in forward context");
+            }
             // The forward reserved this room; the loss scratch above the prefix is dead now.
             if (visible_count > 0) {
-                forward_ctx.phase_arena->begin_phase(FastGSPhaseArena::Phase::Backward,
-                                                     backward_helper_bytes(forward_ctx.n_visible, n_primitives));
+                forward_ctx.phase_arena->begin_phase(
+                    FastGSPhaseArena::Phase::Backward,
+                    backward_helper_bytes(forward_ctx.n_visible, n_primitives,
+                                          grad_depth_ptr != nullptr, grad_normal_ptr != nullptr));
                 const auto take = [&](const size_t element_bytes) {
                     char* const helper = forward_ctx.phase_allocator(visible_count * element_bytes);
                     if (!helper)
@@ -711,12 +727,13 @@ namespace fast_lfs::rasterization {
                 };
                 grad_mean2d_helper = reinterpret_cast<float*>(take(sizeof(float2)));
                 grad_conic_helper = reinterpret_cast<float3*>(take(sizeof(float3)));
-                if (grad_depth_ptr != nullptr ||
-                    (depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr) ||
+                if ((depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr) ||
                     (depth_coherence.lidar_los_weight > 0.0f && depth_coherence.lidar_depth_map != nullptr) ||
                     (depth_coherence.lidar_solid_weight > 0.0f && depth_coherence.lidar_solid_depth_map != nullptr) ||
                     (depth_coherence.lidar_band_weight > 0.0f && depth_coherence.lidar_band_depth_map != nullptr))
                     grad_depth_helper = reinterpret_cast<float*>(take(sizeof(float)));
+                if (grad_depth_ptr != nullptr)
+                    grad_depth_plane_helper = reinterpret_cast<float3*>(take(sizeof(float3)));
                 grad_opacity_helper = reinterpret_cast<float*>(take(sizeof(float)));
                 grad_color_helper = reinterpret_cast<float*>(take(3 * sizeof(float)));
                 grad_color_mean_helper = reinterpret_cast<float3*>(take(sizeof(float3)));
@@ -760,6 +777,10 @@ namespace fast_lfs::rasterization {
                     LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_depth_helper, 0, grad_depth_size, stream),
                                          "cudaMemsetAsync(grad_depth_helper)");
                 }
+                if (grad_depth_plane_helper != nullptr) {
+                    LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_depth_plane_helper, 0, visible_count * sizeof(float3), stream),
+                                         "cudaMemsetAsync(grad_depth_plane_helper)");
+                }
                 LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_opacity_helper, 0, visible_count * sizeof(float), stream),
                                      "cudaMemsetAsync(grad_opacity_helper)");
                 LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_color_helper, 0, visible_count * 3 * sizeof(float), stream),
@@ -789,6 +810,7 @@ namespace fast_lfs::rasterization {
                 reinterpret_cast<const float4*>(sh_coefficients_rest_ptr),
                 reinterpret_cast<const float4*>(w2c_ptr),
                 reinterpret_cast<const float3*>(cam_position_ptr),
+                static_cast<const float3*>(forward_ctx.depth_planes),
                 primitive_normals,
                 static_cast<char*>(forward_ctx.per_primitive_buffers),
                 static_cast<char*>(forward_ctx.per_tile_buffers),
@@ -808,6 +830,7 @@ namespace fast_lfs::rasterization {
                 reinterpret_cast<float2*>(grad_mean2d_helper),
                 grad_conic_helper,
                 grad_depth_helper,
+                grad_depth_plane_helper,
                 grad_normal_helper,
                 reinterpret_cast<float4*>(grad_w2c_ptr),
                 reinterpret_cast<float3*>(grad_cam_position_ptr),
@@ -836,7 +859,8 @@ namespace fast_lfs::rasterization {
                 edge_score_out,
                 stream,
                 color_variance,
-                depth_coherence);
+                depth_coherence,
+                forward_ctx.surface_depth);
 
             if (post_backward_hook.fn != nullptr) {
                 post_backward_hook.fn(

@@ -421,6 +421,25 @@ namespace lfs::core::param {
             .locale("training_params.depth_auto_generate")
             .tooltip("training.tooltip.depth_auto_generate")
             .all_strategies()
+            .bool_prop(&OptimizationParameters::surface_consistent_depth,
+                       "surface_consistent_depth", "Surface-Consistent Depth", d.surface_consistent_depth,
+                       "Evaluate per-fragment surface depth instead of Gaussian center depth (exact ray density in GUT, first-order conjugate plane in FastGS)")
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::lidar_depth_weight,
+                        "lidar_depth_weight", "LiDAR Metric Depth Weight", d.lidar_depth_weight, 0.0f, 1.0f,
+                        "Calibrated metric Huber depth loss weight for LiDAR priors (0 falls back to legacy Geman-McClure)")
+            .precision(5)
+            .ui_step(0.0001)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::lidar_depth_late_floor,
+                        "lidar_depth_late_floor", "LiDAR Depth Late Floor", d.lidar_depth_late_floor, 0.0f, 1.0f,
+                        "Post-45% C1 cosine anchor floor for measured LiDAR depth (0 disables late anchors)")
+            .precision(3)
+            .ui_step(0.05)
+            .flags(PROP_ADVANCED)
+            .all_strategies()
             .bool_prop(&OptimizationParameters::use_normal_loss,
                        "use_normal_loss", "Use Normal Loss", d.use_normal_loss,
                        "Use dataset normal maps for normal supervision")
@@ -440,6 +459,13 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.normal_loss_weight")
             .precision(3)
             .ui_step(0.01)
+            .all_strategies()
+            .float_prop(&OptimizationParameters::normal_prior_depth_weight,
+                        "normal_prior_depth_weight", "Normal Prior Depth Weight", d.normal_prior_depth_weight, -1.0f, 100.0f,
+                        "Weight for depth-derived normal prior loss (-1 auto: 0 when metric Huber LiDAR depth is active, else normal_loss_weight; 0 disables)")
+            .precision(4)
+            .ui_step(0.005)
+            .flags(PROP_ADVANCED)
             .all_strategies()
             .float_prop(&OptimizationParameters::normal_consistency_weight,
                         "normal_consistency_weight", "Normal Consistency Weight", d.normal_consistency_weight, 0.0f, 100.0f,

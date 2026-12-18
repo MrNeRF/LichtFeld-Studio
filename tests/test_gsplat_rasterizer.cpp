@@ -2922,26 +2922,286 @@ TEST_F(GsplatRasterizerTest, NonMipGutDoesNotCullSubpixelGaussianWithOpacity) {
     EXPECT_NEAR(alpha_cpu[16 * width + 16], 0.5f, 0.05f);
 }
 
-TEST_F(GsplatRasterizerTest, GUTValueOnlyGeometryGradAndFastGSGradDepthValidation) {
-    constexpr int w = 32;
-    constexpr int h = 32;
-    auto camera = make_camera(w, h);
-    auto bg = Tensor::zeros({3}, Device::CUDA);
+TEST_F(GsplatRasterizerTest, SurfaceDepthInclinedPlaneMatchesAnalyticAndParity) {
+    constexpr size_t w = 64, h = 48;
+    const float fx = 80.0f, fy = 80.0f, cx = w * 0.5f, cy = h * 0.5f;
+    auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CUDA);
+    auto T = Tensor::zeros({3}, Device::CUDA);
+    Camera camera(R, T, fx, fy, cx, cy, Tensor::zeros({3}, Device::CPU), Tensor::zeros({2}, Device::CPU),
+                  lfs::core::CameraModelType::PINHOLE, "inclined_plane", "", {}, w, h, 0);
 
+    // 60-degree tilted flat Gaussian (local Z rotated around Y by 60 deg):
+    // n = (sin 60, 0, cos 60), s_t = exp(-1.1) ~= 0.333m at z = 3.0m -> rho ~= 0.32 < 0.5 (no limiter clamp).
+    const float angle = 60.0f * 3.14159265f / 180.0f;
+    const float half = 0.5f * angle;
+    const float nx = std::sin(angle), nz = std::cos(angle);
     auto means = Tensor::from_vector({0.0f, 0.0f, 3.0f}, {1, 3}, Device::CUDA);
-    auto rotation = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::CUDA);
-    auto scales = Tensor::from_vector({std::log(0.4f), std::log(0.4f), std::log(0.1f)}, {1, 3}, Device::CUDA);
+    auto rotation = Tensor::from_vector({std::cos(half), 0.0f, std::sin(half), 0.0f}, {1, 4}, Device::CUDA);
+    auto scales = Tensor::from_vector({-1.1f, -1.1f, -5.0f}, {1, 3}, Device::CUDA);
     SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::CUDA),
                     Tensor::zeros({1, 0, 3}, Device::CUDA), scales, rotation,
-                    Tensor::full({1}, 1.0f, Device::CUDA), 1.f);
+                    Tensor::full({1}, 2.0f, Device::CUDA), 1.0f);
+    auto bg = Tensor::full({3}, 0.2f, Device::CUDA);
 
-    // 1. GUT RGB_D_N and RGB_ED with value_only_geometry_grad=true must keep zero opacity grad
-    // from depth/normal gradients while preserving non-zero mean/scale/rotation geometry grads.
-    for (const auto mode : {GsplatRenderMode::RGB_D_N, GsplatRenderMode::RGB_ED}) {
-        auto fwd = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, false, mode, true);
+    auto gut_surf = gsplat_rasterize(camera, splat, bg, 1.f, false, GsplatRenderMode::RGB_D, true, {}, true);
+    const auto gut_d = gut_surf.depth.cpu().to_vector();
+    const auto gut_a = gut_surf.alpha.cpu().to_vector();
+    auto gut_center = gsplat_rasterize(camera, splat, bg, 1.f, false, GsplatRenderMode::RGB_D, true, {}, false);
+    const auto gut_cd = gut_center.depth.cpu().to_vector();
+    auto fast_surf = fast_rasterize(camera, splat, bg, false, {}, false, 1.0f, true);
+    const auto fast_d = fast_surf.depth.cpu().to_vector();
+    const auto fast_a = fast_surf.alpha.cpu().to_vector();
+    auto fast_center = fast_rasterize(camera, splat, bg, false, {}, false, 1.0f, false);
+    const auto fast_cd = fast_center.depth.cpu().to_vector();
+
+    int covered = 0;
+    float max_plane_swing = 0.0f;
+    for (size_t y = 0; y < h; ++y) {
+        for (size_t x = 0; x < w; ++x) {
+            const size_t i = y * w + x;
+            if (gut_a[i] <= 0.25f || fast_a[i] <= 0.25f)
+                continue;
+            ++covered;
+            const float rx = (static_cast<float>(x) + 0.5f - cx) / fx;
+            const float z_plane = (3.0f * nz) / (nx * rx + nz);
+            const float z_gut = gut_d[i] / gut_a[i];
+            const float z_fast = fast_d[i] / fast_a[i];
+            const float z_gut_c = gut_cd[i] / gut_a[i];
+            const float z_fast_c = fast_cd[i] / fast_a[i];
+            max_plane_swing = std::max(max_plane_swing, std::abs(z_plane - 3.0f));
+            EXPECT_NEAR(z_gut, z_plane, 0.01f) << "GUT surface depth at (" << x << "," << y << ")";
+            EXPECT_NEAR(z_fast, z_plane, 0.015f) << "FastGS surface depth at (" << x << "," << y << ")";
+            EXPECT_NEAR(z_gut, z_fast, 0.015f) << "GUT vs FastGS parity at (" << x << "," << y << ")";
+            EXPECT_NEAR(z_gut_c, 3.0f, 1e-4f);
+            EXPECT_NEAR(z_fast_c, 3.0f, 1e-4f);
+        }
+    }
+    EXPECT_GT(covered, 50);
+    EXPECT_GT(max_plane_swing, 0.25f) << "inclined plane must span meaningful depth variation";
+}
+
+TEST_F(GsplatRasterizerTest, GutSurfaceDepthGradientsMatchFiniteDifferences) {
+    for (const auto model : {lfs::core::CameraModelType::PINHOLE, lfs::core::CameraModelType::FISHEYE,
+                             lfs::core::CameraModelType::EQUIRECTANGULAR, lfs::core::CameraModelType::THIN_PRISM_FISHEYE}) {
+        SCOPED_TRACE(static_cast<int>(model));
+        constexpr size_t w = 64, h = 48;
+        auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CUDA);
+        auto T = Tensor::zeros({3}, Device::CUDA);
+        const bool pinhole = model == lfs::core::CameraModelType::PINHOLE;
+        Camera camera(R, T, 32.f, 32.f, w / 2.f, h / 2.f,
+                      Tensor::zeros({pinhole ? 3UL : 4UL}, Device::CPU),
+                      Tensor::zeros({pinhole ? 2UL : 4UL}, Device::CPU),
+                      model, "gut_surface_fd", "", {}, w, h, 0);
+        auto means = Tensor::from_vector({0.25f, -0.15f, 3.0f}, {1, 3}, Device::CUDA);
+        auto rotation = Tensor::from_vector({0.90f, 0.15f, 0.38f, -0.12f}, {1, 4}, Device::CUDA);
+        auto scales = Tensor::from_vector({-0.6f, -0.8f, -2.0f}, {1, 3}, Device::CUDA);
+        SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::CUDA),
+                        Tensor::zeros({1, 0, 3}, Device::CUDA), scales, rotation,
+                        Tensor::full({1}, 1.5f, Device::CUDA), 1.0f);
+        auto bg = Tensor::full({3}, 0.25f, Device::CUDA);
+
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        auto fwd = gsplat_rasterize_forward(
+            camera, splat, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB_D, true, {}, nullptr, true);
         ASSERT_TRUE(fwd.has_value()) << fwd.error();
-        auto gd = Tensor::full({h, w}, 0.05f, Device::CUDA);
-        auto gn = (mode == GsplatRenderMode::RGB_D_N) ? Tensor::full({3, h, w}, 0.02f, Device::CUDA) : Tensor{};
+        const auto alpha_cpu = fwd->first.alpha.cpu().to_vector();
+        std::vector<float> dw(w * h, 0.0f);
+        int active_px = 0;
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < w; ++x) {
+                const size_t i = y * w + x;
+                if (alpha_cpu[i] > 0.2f) {
+                    ++active_px;
+                    dw[i] = (static_cast<float>(x) - w * 0.5f) * 0.02f + (static_cast<float>(y) - h * 0.5f) * 0.015f + 0.1f;
+                }
+            }
+        }
+        ASSERT_GT(active_px, 10);
+        auto gd = Tensor::from_vector(dw, {h, w}, Device::CUDA);
+        gsplat_rasterize_backward(fwd->second, Tensor::zeros_like(fwd->first.image),
+                                  Tensor::zeros_like(fwd->first.alpha), splat, opt, {}, {}, {}, gd);
+        const auto gm = opt.get_grad(ParamType::Means).cpu().to_vector();
+        const auto gs = opt.get_grad(ParamType::Scaling).cpu().to_vector();
+        const auto gq = opt.get_grad(ParamType::Rotation).cpu().to_vector();
+
+        auto objective = [&]() {
+            auto out = gsplat_rasterize(camera, splat, bg, 1.f, false, GsplatRenderMode::RGB_D, true, {}, true);
+            const auto d = out.depth.cpu().to_vector();
+            double sum = 0.0;
+            for (size_t i = 0; i < w * h; ++i)
+                sum += static_cast<double>(dw[i]) * static_cast<double>(d[i]);
+            return sum;
+        };
+        auto check = [&](Tensor& param, const std::vector<float>& grad, const char* label) {
+            const auto host = param.cpu().to_vector();
+            for (size_t j = 0; j < host.size(); ++j) {
+                const float orig = host[j], eps = 1e-3f;
+                float v = orig + eps;
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double plus = objective();
+                v = orig - eps;
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double minus = objective();
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &orig, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double num = (plus - minus) / (2.0 * eps);
+                EXPECT_NEAR(grad[j], num, 2e-3 + 0.03 * std::abs(num)) << label << "[" << j << "]";
+            }
+        };
+        check(means, gm, "means");
+        check(scales, gs, "scales");
+        check(rotation, gq, "rotation");
+    }
+}
+
+TEST_F(GsplatRasterizerTest, FastGSSurfaceDepthGradientsMatchFiniteDifferences) {
+    constexpr size_t w = 64, h = 48;
+    auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CUDA);
+    auto T = Tensor::zeros({3}, Device::CUDA);
+    Camera camera(R, T, 70.f, 70.f, w / 2.f, h / 2.f, Tensor(), Tensor(),
+                  lfs::core::CameraModelType::PINHOLE, "fastgs_surface_fd", "", {}, w, h, 0);
+
+    // Tilted anisotropic surfel well inside rho < 0.5 (no limiter clamp).
+    auto means = Tensor::from_vector({0.15f, -0.10f, 3.2f}, {1, 3}, Device::CUDA);
+    auto rotation = Tensor::from_vector({0.90f, 0.14f, 0.38f, -0.15f}, {1, 4}, Device::CUDA);
+    auto scales = Tensor::from_vector({-1.15f, -1.35f, -3.2f}, {1, 3}, Device::CUDA);
+    SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::CUDA),
+                    Tensor::zeros({1, 0, 3}, Device::CUDA), scales, rotation,
+                    Tensor::full({1}, 1.5f, Device::CUDA), 1.0f);
+    auto bg = Tensor::full({3}, 0.25f, Device::CUDA);
+
+    auto fwd0 = fast_rasterize(camera, splat, bg, false, {}, false, 1.0f, true);
+    const auto alpha_cpu = fwd0.alpha.cpu().to_vector();
+    std::vector<float> dw(w * h, 0.0f);
+    int active_px = 0;
+    for (size_t y = 0; y < h; ++y) {
+        for (size_t x = 0; x < w; ++x) {
+            const size_t i = y * w + x;
+            if (alpha_cpu[i] > 0.2f) {
+                ++active_px;
+                dw[i] = (static_cast<float>(x) - w * 0.5f) * 0.03f + (static_cast<float>(y) - h * 0.5f) * 0.02f + 0.1f;
+            }
+        }
+    }
+    ASSERT_GT(active_px, 10);
+    auto gd = Tensor::from_vector(dw, {h, w}, Device::CUDA);
+
+    // 1. Full analytical backward vs central finite differences (means, scales, rotation).
+    {
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        opt.zero_grad(0);
+        auto fwd = fast_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, false, {}, false, true, 1.0f, false, nullptr, true);
+        ASSERT_TRUE(fwd.has_value()) << lfs::format_for_developer(fwd.error());
+        FastGSFusedExtraGradients extra;
+        extra.value_only_geometry_grad = false;
+        fast_rasterize_backward(fwd->second, Tensor::zeros_like(fwd->first.image), splat, opt, {}, {},
+                                DensificationType::None, 1, extra, gd, {}, /*defer_optimizer_step=*/true);
+        const auto gm = opt.get_grad(ParamType::Means).cpu().to_vector();
+        const auto gs = opt.get_grad(ParamType::Scaling).cpu().to_vector();
+        const auto gq = opt.get_grad(ParamType::Rotation).cpu().to_vector();
+
+        auto objective = [&]() {
+            auto out = fast_rasterize(camera, splat, bg, false, {}, false, 1.0f, true);
+            const auto d = out.depth.cpu().to_vector();
+            double sum = 0.0;
+            for (size_t i = 0; i < w * h; ++i)
+                sum += static_cast<double>(dw[i]) * static_cast<double>(d[i]);
+            return sum;
+        };
+        auto check = [&](Tensor& param, const std::vector<float>& grad, const char* label) {
+            const auto host = param.cpu().to_vector();
+            for (size_t j = 0; j < host.size(); ++j) {
+                const float orig = host[j], eps = 1e-3f;
+                float v = orig + eps;
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double plus = objective();
+                v = orig - eps;
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double minus = objective();
+                ASSERT_EQ(cudaMemcpy(param.ptr<float>() + j, &orig, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+                const double num = (plus - minus) / (2.0 * eps);
+                EXPECT_NEAR(grad[j], num, 2e-3 + 0.03 * std::abs(num)) << label << "[" << j << "]";
+            }
+        };
+        check(means, gm, "means");
+        check(scales, gs, "scales");
+        check(rotation, gq, "rotation");
+    }
+
+    // 2. value_only_geometry_grad=true (LiDAR FastGS path): depth loss still drives rotation,
+    // scale, and mean gradients via the conjugate plane while keeping opacity gradient exact 0.
+    {
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        opt.zero_grad(0);
+        auto fwd = fast_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, false, {}, false, true, 1.0f, false, nullptr, true);
+        ASSERT_TRUE(fwd.has_value()) << lfs::format_for_developer(fwd.error());
+        FastGSFusedExtraGradients extra;
+        extra.value_only_geometry_grad = true;
+        fast_rasterize_backward(fwd->second, Tensor::zeros_like(fwd->first.image), splat, opt, {}, {},
+                                DensificationType::None, 1, extra, gd, {}, /*defer_optimizer_step=*/true);
+        const auto gm = opt.get_grad(ParamType::Means).cpu().to_vector();
+        const auto gs = opt.get_grad(ParamType::Scaling).cpu().to_vector();
+        const auto gq = opt.get_grad(ParamType::Rotation).cpu().to_vector();
+        const auto go = opt.get_grad(ParamType::Opacity).cpu().to_vector();
+        EXPECT_FLOAT_EQ(go[0], 0.0f);
+        EXPECT_GT(std::abs(gm[0]) + std::abs(gm[1]) + std::abs(gm[2]), 1e-3f);
+        EXPECT_GT(std::abs(gs[0]) + std::abs(gs[1]) + std::abs(gs[2]), 1e-3f);
+        EXPECT_GT(std::abs(gq[0]) + std::abs(gq[1]) + std::abs(gq[2]) + std::abs(gq[3]), 1e-3f);
+        // Scale gradient from the conjugate plane q alone is invariant to uniform scaling (sum ~ 0 modulo dilation).
+        for (float v : gm)
+            EXPECT_TRUE(std::isfinite(v));
+        for (float v : gs)
+            EXPECT_TRUE(std::isfinite(v));
+        for (float v : gq)
+            EXPECT_TRUE(std::isfinite(v));
+    }
+}
+
+TEST_F(GsplatRasterizerTest, GUTSurfaceDepthValueOnlyAndClampBehavior) {
+    constexpr size_t w = 64, h = 48;
+    auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CUDA);
+    auto T = Tensor::zeros({3}, Device::CUDA);
+    Camera camera(R, T, 48.f, 48.f, w * 0.5f, h * 0.5f,
+                  Tensor::zeros({3}, Device::CPU), Tensor::zeros({2}, Device::CPU),
+                  lfs::core::CameraModelType::PINHOLE, "gut_vo", "", {}, w, h, 0);
+    auto bg = Tensor::zeros({3}, Device::CUDA);
+
+    // 1. value_only_geometry_grad=true on RGB_D_N keeps opacity gradient exact 0 under pure depth+normal
+    // loss while still driving non-zero finite means/scales/rotation gradients through surface depth & normal.
+    {
+        const float half_a = 0.5f * (60.f * 3.14159265f / 180.f);
+        auto means = Tensor::from_vector({0.0f, 0.0f, 3.0f}, {1, 3}, Device::CUDA);
+        auto rotation = Tensor::from_vector({std::cos(half_a), 0.f, std::sin(half_a), 0.f}, {1, 4}, Device::CUDA);
+        auto scales = Tensor::from_vector({std::log(0.9f), std::log(0.9f), std::log(0.03f)}, {1, 3}, Device::CUDA);
+        SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::CUDA),
+                        Tensor::zeros({1, 0, 3}, Device::CUDA), scales, rotation,
+                        Tensor::full({1}, 1.2f, Device::CUDA), 1.f);
+        auto fwd = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, false,
+                                            GsplatRenderMode::RGB_D_N, true, {}, nullptr, true);
+        ASSERT_TRUE(fwd.has_value());
+        const auto alpha_cpu = fwd->first.alpha.cpu().to_vector();
+        std::vector<float> dw(w * h, 0.f), nw(3 * w * h, 0.f);
+        int active_px = 0;
+        for (size_t i = 0; i < w * h; ++i) {
+            if (alpha_cpu[i] > 0.2f) {
+                ++active_px;
+                dw[i] = 0.05f;
+                nw[i] = 0.02f;
+                nw[w * h + i] = -0.01f;
+                nw[2 * w * h + i] = 0.015f;
+            }
+        }
+        ASSERT_GT(active_px, 10);
+        auto gd = Tensor::from_vector(dw, {h, w}, Device::CUDA);
+        auto gn = Tensor::from_vector(nw, {3, h, w}, Device::CUDA);
         AdamConfig cfg;
         cfg.initial_capacity = 1;
         AdamOptimizer opt(splat, cfg);
@@ -2950,21 +3210,149 @@ TEST_F(GsplatRasterizerTest, GUTValueOnlyGeometryGradAndFastGSGradDepthValidatio
         gsplat_rasterize_backward(fwd->second, Tensor::zeros_like(fwd->first.image),
                                   Tensor::zeros_like(fwd->first.alpha), splat, opt,
                                   {}, {}, {}, gd, gn, 0.f, nullptr, /*value_only_geometry_grad=*/true);
-        EXPECT_FLOAT_EQ(opt.get_grad(ParamType::Opacity).cpu().to_vector()[0], 0.0f);
-        EXPECT_GT(opt.get_grad(ParamType::Means).abs().max().item<float>(), 1.0e-5f);
+        const auto gm = opt.get_grad(ParamType::Means).cpu().to_vector();
+        const auto gs = opt.get_grad(ParamType::Scaling).cpu().to_vector();
+        const auto gq = opt.get_grad(ParamType::Rotation).cpu().to_vector();
+        const auto go = opt.get_grad(ParamType::Opacity).cpu().to_vector();
+        EXPECT_FLOAT_EQ(go[0], 0.0f);
+        EXPECT_GT(std::abs(gm[0]) + std::abs(gm[1]) + std::abs(gm[2]), 1e-3f);
+        EXPECT_GT(std::abs(gs[0]) + std::abs(gs[1]) + std::abs(gs[2]), 1e-3f);
+        EXPECT_GT(std::abs(gq[0]) + std::abs(gq[1]) + std::abs(gq[2]) + std::abs(gq[3]), 1e-3f);
+        for (float v : gm)
+            EXPECT_TRUE(std::isfinite(v));
+        for (float v : gs)
+            EXPECT_TRUE(std::isfinite(v));
+        for (float v : gq)
+            EXPECT_TRUE(std::isfinite(v));
     }
 
-    // 2. FastGS RGB-only forward must throw cleanly if backward supplies grad_depth.
-    auto fwd_rgb = fast_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, false, {}, false, false, 1.0f, false);
-    ASSERT_TRUE(fwd_rgb.has_value());
-    auto gd = Tensor::full({h, w}, 0.05f, Device::CUDA);
-    AdamConfig cfg;
-    cfg.initial_capacity = 1;
-    AdamOptimizer opt(splat, cfg);
-    opt.allocate_gradients(1);
-    opt.zero_grad(0);
-    EXPECT_THROW(
-        fast_rasterize_backward(fwd_rgb->second, Tensor::zeros_like(fwd_rgb->first.image), splat, opt, {}, {},
-                                DensificationType::None, 1, {}, gd, {}, /*defer_optimizer_step=*/true),
-        std::runtime_error);
+    // 2. Grazing elongated surfel: t_star must stay clamped within [0.67 * t_c, 2.0 * t_c]
+    // (no extreme depth spikes) and backward must stay finite.
+    {
+        const float half_a = 0.5f * (84.f * 3.14159265f / 180.f);
+        auto means = Tensor::from_vector({0.0f, 0.0f, 2.0f}, {1, 3}, Device::CUDA);
+        auto rotation = Tensor::from_vector({std::cos(half_a), 0.f, std::sin(half_a), 0.f}, {1, 4}, Device::CUDA);
+        auto scales = Tensor::from_vector({std::log(2.5f), std::log(1.5f), std::log(0.01f)}, {1, 3}, Device::CUDA);
+        SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::CUDA),
+                        Tensor::zeros({1, 0, 3}, Device::CUDA), scales, rotation,
+                        Tensor::full({1}, 1.5f, Device::CUDA), 1.f);
+        auto fwd = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, false,
+                                            GsplatRenderMode::RGB_D, true, {}, nullptr, true);
+        ASSERT_TRUE(fwd.has_value());
+        const auto depth_cpu = fwd->first.depth.cpu().to_vector();
+        const auto alpha_cpu = fwd->first.alpha.cpu().to_vector();
+        int checked = 0;
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < w; ++x) {
+                const size_t i = y * w + x;
+                if (alpha_cpu[i] <= 0.1f)
+                    continue;
+                const float z_norm = depth_cpu[i] / alpha_cpu[i];
+                const float rx = (static_cast<float>(x) + 0.5f - w * 0.5f) / 48.f;
+                const float ry = (static_cast<float>(y) + 0.5f - h * 0.5f) / 48.f;
+                const float z_tc = 2.0f / (1.0f + rx * rx + ry * ry);
+                EXPECT_GE(z_norm, 0.67f * z_tc - 1e-3f);
+                EXPECT_LE(z_norm, 2.00f * z_tc + 1e-3f);
+                ++checked;
+            }
+        }
+        EXPECT_GT(checked, 20);
+        auto gd = Tensor::full({h, w}, 0.05f, Device::CUDA);
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        opt.zero_grad(0);
+        gsplat_rasterize_backward(fwd->second, Tensor::zeros_like(fwd->first.image),
+                                  Tensor::zeros_like(fwd->first.alpha), splat, opt,
+                                  {}, {}, {}, gd, {}, 0.f, nullptr, /*value_only_geometry_grad=*/true);
+        for (const auto p : {ParamType::Means, ParamType::Scaling, ParamType::Rotation, ParamType::Opacity}) {
+            for (float v : opt.get_grad(p).cpu().to_vector()) {
+                EXPECT_TRUE(std::isfinite(v));
+            }
+        }
+        EXPECT_FLOAT_EQ(opt.get_grad(ParamType::Opacity).cpu().to_vector()[0], 0.0f);
+
+        // Verify clamped t* mean gradient matches central finite differences on pixels where t* is clamped.
+        std::vector<float> clamp_w(w * h, 0.f);
+        int clamped_px = 0;
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < w; ++x) {
+                const size_t i = y * w + x;
+                if (alpha_cpu[i] <= 0.1f)
+                    continue;
+                const float z_norm = depth_cpu[i] / alpha_cpu[i];
+                const float rx = (static_cast<float>(x) + 0.5f - w * 0.5f) / 48.f;
+                const float ry = (static_cast<float>(y) + 0.5f - h * 0.5f) / 48.f;
+                const float z_tc = 2.0f / (1.0f + rx * rx + ry * ry);
+                if (std::abs(z_norm - 0.67f * z_tc) < 2e-3f || std::abs(z_norm - 2.0f * z_tc) < 2e-3f) {
+                    clamp_w[i] = 0.05f;
+                    ++clamped_px;
+                }
+            }
+        }
+        EXPECT_GT(clamped_px, 5);
+        auto gd_clamp = Tensor::from_vector(clamp_w, {h, w}, Device::CUDA);
+        opt.zero_grad(0);
+        auto fwd2 = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, false,
+                                             GsplatRenderMode::RGB_D, true, {}, nullptr, true);
+        ASSERT_TRUE(fwd2.has_value());
+        gsplat_rasterize_backward(fwd2->second, Tensor::zeros_like(fwd2->first.image),
+                                  Tensor::zeros_like(fwd2->first.alpha), splat, opt,
+                                  {}, {}, {}, gd_clamp, {}, 0.f, nullptr, /*value_only_geometry_grad=*/false);
+        const auto gm_clamp = opt.get_grad(ParamType::Means).cpu().to_vector();
+        auto obj_clamp = [&]() {
+            auto out = gsplat_rasterize(camera, splat, bg, 1.f, false, GsplatRenderMode::RGB_D, true, {}, true);
+            const auto d = out.depth.cpu().to_vector();
+            double sum = 0.0;
+            for (size_t i = 0; i < w * h; ++i)
+                sum += static_cast<double>(clamp_w[i]) * static_cast<double>(d[i]);
+            return sum;
+        };
+        const auto m_host = means.cpu().to_vector();
+        for (size_t j = 0; j < 3; ++j) {
+            const float orig = m_host[j], eps = 1e-3f;
+            float v = orig + eps;
+            ASSERT_EQ(cudaMemcpy(means.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+            const double plus = obj_clamp();
+            v = orig - eps;
+            ASSERT_EQ(cudaMemcpy(means.ptr<float>() + j, &v, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+            const double minus = obj_clamp();
+            ASSERT_EQ(cudaMemcpy(means.ptr<float>() + j, &orig, sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+            const double num = (plus - minus) / (2.0 * eps);
+            EXPECT_NEAR(gm_clamp[j], num, 2e-3 + 0.03 * std::abs(num)) << "clamped mean[" << j << "]";
+        }
+    }
+
+    // 3. GUT RGB_ED with value_only_geometry_grad=true must NOT leak expected-depth alpha
+    // denominator gradients into opacity, and FastGS RGB-only forward must reject grad_depth.
+    {
+        auto means = Tensor::from_vector({0.0f, 0.0f, 3.0f}, {1, 3}, Device::CUDA);
+        auto rotation = Tensor::from_vector({1.f, 0.f, 0.f, 0.f}, {1, 4}, Device::CUDA);
+        auto scales = Tensor::from_vector({std::log(0.4f), std::log(0.4f), std::log(0.1f)}, {1, 3}, Device::CUDA);
+        SplatData splat(0, means, Tensor::full({1, 1, 3}, 0.5f, Device::CUDA),
+                        Tensor::zeros({1, 0, 3}, Device::CUDA), scales, rotation,
+                        Tensor::full({1}, 1.0f, Device::CUDA), 1.f);
+        auto fwd_ed = gsplat_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, 1.f, false,
+                                               GsplatRenderMode::RGB_ED, true, {}, nullptr, true);
+        ASSERT_TRUE(fwd_ed.has_value());
+        auto gd = Tensor::full({h, w}, 0.05f, Device::CUDA);
+        AdamConfig cfg;
+        cfg.initial_capacity = 1;
+        AdamOptimizer opt(splat, cfg);
+        opt.allocate_gradients(1);
+        opt.zero_grad(0);
+        gsplat_rasterize_backward(fwd_ed->second, Tensor::zeros_like(fwd_ed->first.image),
+                                  Tensor::zeros_like(fwd_ed->first.alpha), splat, opt,
+                                  {}, {}, {}, gd, {}, 0.f, nullptr, /*value_only_geometry_grad=*/true);
+        EXPECT_FLOAT_EQ(opt.get_grad(ParamType::Opacity).cpu().to_vector()[0], 0.0f);
+
+        // FastGS RGB-only forward must throw cleanly if backward supplies grad_depth.
+        auto fwd_rgb = fast_rasterize_forward(camera, splat, bg, 0, 0, 0, 0, false, {}, false, false, 1.0f, false, nullptr, true);
+        ASSERT_TRUE(fwd_rgb.has_value());
+        EXPECT_THROW(
+            fast_rasterize_backward(fwd_rgb->second, Tensor::zeros_like(fwd_rgb->first.image), splat, opt, {}, {},
+                                    DensificationType::None, 1, {}, gd, {}, /*defer_optimizer_step=*/true),
+            std::runtime_error);
+    }
 }

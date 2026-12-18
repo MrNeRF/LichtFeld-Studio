@@ -23,6 +23,7 @@ namespace fast_lfs::rasterization {
         std::uint8_t* active_block_flag = nullptr;
         uint* active_block_ids = nullptr;
         int n_active_blocks = 0;
+        float3* depth_planes = nullptr;
         float3* primitive_normals = nullptr;
         uint* sorted_primitive_indices = nullptr;
         size_t sorted_primitive_indices_size = 0;
@@ -114,6 +115,7 @@ namespace fast_lfs::rasterization {
         cudaStream_t stream,
         float* max_screen_share = nullptr,
         float dilation_scale = 1.0f,
-        int visible_capacity_hint = 0);
+        int visible_capacity_hint = 0,
+        bool surface_depth = false);
 
 } // namespace fast_lfs::rasterization

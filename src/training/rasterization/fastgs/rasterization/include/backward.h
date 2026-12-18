@@ -31,6 +31,7 @@ namespace fast_lfs::rasterization {
         const float4* sh_coefficients_rest, // compact float4-packed swizzled layout
         const float4* w2c,
         const float3* cam_position,
+        const float3* depth_planes,      // [N_vis] or nullptr, required when grad_depth != nullptr
         const float3* primitive_normals, // [N] or nullptr, required when grad_normal != nullptr
         char* per_primitive_buffers_blob,
         char* per_tile_buffers_blob,
@@ -50,6 +51,7 @@ namespace fast_lfs::rasterization {
         float2* grad_mean2d_helper,
         float3* grad_conic_helper,
         float* grad_depth_helper,
+        float3* grad_depth_plane_helper,
         float3* grad_normal_helper,  // [N] or nullptr, required when grad_normal != nullptr
         float4* grad_w2c,            // [4] rows or nullptr; dL/d(w2c) rows 0-2 are added
         float3* grad_cam_position,   // [1] or nullptr, required with grad_w2c; dL/d(cam_position) is added
@@ -80,7 +82,8 @@ namespace fast_lfs::rasterization {
         float* edge_score_out,
         cudaStream_t stream,
         const ColorVarianceLoss& color_variance = {},
-        const DepthCoherenceLoss& depth_coherence = {});
+        const DepthCoherenceLoss& depth_coherence = {},
+        bool surface_depth = false);
 
     void flush_lazy_adam(
         const FusedAdamSettings& fused_adam,

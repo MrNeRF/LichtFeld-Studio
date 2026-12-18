@@ -4286,3 +4286,82 @@ TEST(ArgumentParserTest, RejectsCameraImportCombinedWithResume) {
     ASSERT_FALSE(parsed);
     EXPECT_EQ(parsed.error(), "--import-cameras cannot be used together with --resume");
 }
+
+TEST(ArgumentParserTest, SurfaceDepthAndMetricLidarParamsCliJsonAndResumeOverrides) {
+    const auto data_path = make_test_path("lfs_surface_depth_params_data");
+    const auto output_path = make_test_path("lfs_surface_depth_params_output");
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "--headless",
+            "--data-path",
+            data_path.c_str(),
+            "--output-path",
+            output_path.c_str(),
+            "--surface-depth",
+            "--lidar-depth-weight",
+            "0.0012",
+            "--lidar-depth-late-floor",
+            "0.15",
+            "--normal-prior-depth-weight",
+            "0.0",
+        };
+        const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        const auto& opt = (*parsed)->optimization;
+        EXPECT_TRUE(opt.surface_consistent_depth);
+        EXPECT_FLOAT_EQ(opt.lidar_depth_weight, 0.0012f);
+        EXPECT_FLOAT_EQ(opt.lidar_depth_late_floor, 0.15f);
+        EXPECT_FLOAT_EQ(opt.normal_prior_depth_weight, 0.0f);
+
+        // Resume overrides JSON captures all 4 flags.
+        const auto ov = nlohmann::json::parse((*parsed)->overrides.optimization_json);
+        EXPECT_TRUE(ov.at("surface_consistent_depth").get<bool>());
+        EXPECT_FLOAT_EQ(ov.at("lidar_depth_weight").get<float>(), 0.0012f);
+        EXPECT_FLOAT_EQ(ov.at("lidar_depth_late_floor").get<float>(), 0.15f);
+        EXPECT_FLOAT_EQ(ov.at("normal_prior_depth_weight").get<float>(), 0.0f);
+
+        // JSON roundtrip preserves values.
+        const auto cfg_path = std::filesystem::path(output_path) / "surface_depth_roundtrip.json";
+        std::filesystem::create_directories(cfg_path.parent_path());
+        std::ofstream(cfg_path) << opt.to_json().dump(2);
+        const auto reloaded = lfs::core::param::read_optim_params_from_json(cfg_path);
+        ASSERT_TRUE(reloaded.has_value()) << reloaded.error();
+        EXPECT_TRUE(reloaded->surface_consistent_depth);
+        EXPECT_FLOAT_EQ(reloaded->lidar_depth_weight, 0.0012f);
+        EXPECT_FLOAT_EQ(reloaded->lidar_depth_late_floor, 0.15f);
+        EXPECT_FLOAT_EQ(reloaded->normal_prior_depth_weight, 0.0f);
+    }
+
+    // Profile defaults: SfM leaves surface_consistent_depth off and lidar_depth_weight at 0;
+    // LiDAR enables surface_consistent_depth and calibrated metric Huber depth (4e-4, 0.15 floor).
+    {
+        auto sfm_opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        EXPECT_FALSE(sfm_opt.surface_consistent_depth);
+        EXPECT_FLOAT_EQ(sfm_opt.lidar_depth_weight, 0.0f);
+        EXPECT_FLOAT_EQ(sfm_opt.lidar_depth_late_floor, 0.0f);
+        EXPECT_FLOAT_EQ(sfm_opt.normal_prior_depth_weight, -1.0f);
+
+        auto lidar_opt = sfm_opt;
+        lidar_opt.apply_training_profile(lfs::core::param::kTrainingProfileLidar);
+        EXPECT_TRUE(lidar_opt.surface_consistent_depth);
+        EXPECT_FLOAT_EQ(lidar_opt.lidar_depth_weight, 4.0e-4f);
+        EXPECT_FLOAT_EQ(lidar_opt.lidar_depth_late_floor, 0.15f);
+        EXPECT_FLOAT_EQ(lidar_opt.normal_prior_depth_weight, -1.0f);
+    }
+
+    // Validation rejects out-of-range values while accepting -1 sentinel on normal_prior_depth_weight.
+    {
+        auto opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        opt.normal_prior_depth_weight = -1.0f;
+        EXPECT_TRUE(opt.validate().empty());
+        opt.normal_prior_depth_weight = -0.5f;
+        EXPECT_FALSE(opt.validate().empty());
+        opt.normal_prior_depth_weight = 0.0f;
+        opt.lidar_depth_late_floor = 1.5f;
+        EXPECT_FALSE(opt.validate().empty());
+        opt.lidar_depth_late_floor = 0.0f;
+        opt.lidar_depth_weight = -1e-4f;
+        EXPECT_FALSE(opt.validate().empty());
+    }
+}

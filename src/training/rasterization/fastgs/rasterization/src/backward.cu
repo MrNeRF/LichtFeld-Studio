@@ -42,6 +42,7 @@ bool fast_lfs::rasterization::backward(
     const float4* sh_coefficients_rest,
     const float4* w2c,
     const float3* cam_position,
+    const float3* depth_planes,
     const float3* primitive_normals,
     char* per_primitive_buffers_blob,
     char* per_tile_buffers_blob,
@@ -61,6 +62,7 @@ bool fast_lfs::rasterization::backward(
     float2* grad_mean2d_helper,
     float3* grad_conic_helper,
     float* grad_depth_helper,
+    float3* grad_depth_plane_helper,
     float3* grad_normal_helper,
     float4* grad_w2c,
     float3* grad_cam_position,
@@ -91,7 +93,8 @@ bool fast_lfs::rasterization::backward(
     float* edge_score_out,
     cudaStream_t stream,
     const ColorVarianceLoss& color_variance,
-    const DepthCoherenceLoss& depth_coherence) {
+    const DepthCoherenceLoss& depth_coherence,
+    const bool surface_depth) {
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const uint64_t n_tiles_u64 = static_cast<uint64_t>(grid.x) * static_cast<uint64_t>(grid.y);
     const int n_tiles = checked_to_int(n_tiles_u64, "n_tiles exceeds int range");
@@ -102,6 +105,7 @@ bool fast_lfs::rasterization::backward(
         PerPrimitiveBuffers::from_persistent_blob(
             per_primitive_buffers_blob,
             visible_capacity > 0 ? visible_capacity : std::max(n_visible, 1));
+    per_primitive_buffers.depth_planes = const_cast<float3*>(depth_planes);
     PerTileBuffers per_tile_buffers = PerTileBuffers::from_blob(per_tile_buffers_blob, n_tiles);
     auto* fastgs_status = per_primitive_buffers.forward_status;
 
@@ -121,7 +125,7 @@ bool fast_lfs::rasterization::backward(
             .image = image,
             .grad_mean2d_helper = grad_mean2d_helper,
             .grad_conic_helper = grad_conic_helper,
-            .grad_depth_helper = grad_depth_helper,
+            .grad_depth_plane_helper = grad_depth_plane_helper,
             .grad_normal_helper = grad_normal_helper,
             .grad_opacity_helper = grad_opacity_helper,
             .grad_color_helper = grad_color_helper,
@@ -258,6 +262,7 @@ bool fast_lfs::rasterization::backward(
                 .grad_mean2d_helper = grad_mean2d_helper,
                 .grad_conic_helper = grad_conic_helper,
                 .grad_depth_helper = grad_depth_helper,
+                .grad_depth_plane_helper = grad_depth_plane_helper,
                 .grad_normal_helper = grad_normal_helper,
                 .grad_normal = grad_normal,
                 .grad_opacity_helper = grad_opacity_helper,
@@ -284,6 +289,7 @@ bool fast_lfs::rasterization::backward(
                 .clip_bottom = clip_bottom,
                 .dilation_scale = dilation_scale,
                 .mip_filter = mip_filter,
+                .surface_depth = surface_depth,
                 .n_primitives = n_primitives,
                 .n_active_blocks = n_active_blocks,
                 .active_sh_bases = active_sh_bases,
@@ -311,6 +317,7 @@ bool fast_lfs::rasterization::backward(
             .grad_mean2d_helper = grad_mean2d_helper,
             .grad_conic_helper = grad_conic_helper,
             .grad_depth_helper = grad_depth_helper,
+            .grad_depth_plane_helper = grad_depth_plane_helper,
             .grad_normal_helper = grad_normal_helper,
             .grad_normal = grad_normal,
             .grad_opacity_helper = grad_opacity_helper,
@@ -336,6 +343,7 @@ bool fast_lfs::rasterization::backward(
             .dilation_scale = dilation_scale,
             .sh_layout_slots = sh_layout_slots,
             .mip_filter = mip_filter,
+            .surface_depth = surface_depth,
             .fused_adam = fused_adam,
             .shN_value_bounds = shN_value_bounds,
             .shN_value_n_cells = shN_value_n_cells,

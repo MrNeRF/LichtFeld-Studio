@@ -851,6 +851,7 @@ namespace lfs::training {
         [[nodiscard]] bool lidar_surface_clamp_active(int iter) const;
         [[nodiscard]] bool lidar_depth_prior_active(int iter) const;
         [[nodiscard]] bool lidar_prior_step_due(int iter) const;
+        [[nodiscard]] bool lidar_depth_anchor_due(int iter) const;
         [[nodiscard]] float effective_lidar_flatness_ratio(int iter, float configured_ratio) const;
         size_t enforce_lidar_support_shell(
             const lfs::core::param::OptimizationParameters& step_params,

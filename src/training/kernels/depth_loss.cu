@@ -1250,4 +1250,395 @@ namespace lfs::training::kernels {
             launch(rendered_depth_accum);
     }
 
+    namespace {
+        struct MetricPixelSample {
+            bool ok;
+            float alpha;
+            float weighted_alpha;
+            float e;
+            float z;
+            float sigma;
+        };
+
+        __device__ __forceinline__ float redescending_huber_rho(
+            const float x, const float k, const float c_lo, const float c_hi) {
+            const float ax = fabsf(x);
+            if (ax <= k)
+                return 0.5f * x * x;
+            if (c_lo <= k || c_hi <= c_lo || ax <= c_lo)
+                return k * (ax - 0.5f * k);
+            const float base = k * (c_lo - 0.5f * k);
+            const float w = c_hi - c_lo;
+            if (ax >= c_hi)
+                return base + 0.5f * k * w;
+            const float u = (ax - c_lo) / w;
+            constexpr float kPi = 3.14159265358979323846f;
+            return base + k * w * (0.5f * u + (0.5f / kPi) * sinf(kPi * u));
+        }
+
+        __device__ __forceinline__ float redescending_huber_psi(
+            const float x, const float k, const float c_lo, const float c_hi) {
+            const float ax = fabsf(x);
+            if (ax <= k)
+                return x;
+            const float s = (x > 0.0f) ? 1.0f : -1.0f;
+            if (c_lo <= k || c_hi <= c_lo || ax <= c_lo)
+                return s * k;
+            if (ax >= c_hi)
+                return 0.0f;
+            const float u = (ax - c_lo) / (c_hi - c_lo);
+            constexpr float kPi = 3.14159265358979323846f;
+            return s * k * 0.5f * (1.0f + cosf(kPi * u));
+        }
+
+        template <bool Weighted, bool HasConfidence, typename Depth>
+        __device__ __forceinline__ MetricPixelSample load_metric_sample(
+            const size_t idx,
+            const Depth rendered_depth_accum,
+            const float* __restrict__ rendered_alpha_accum,
+            const float* __restrict__ target_depth,
+            const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
+            const std::uint8_t* __restrict__ mono_source_mask,
+            const float sigma_abs_m,
+            const float sigma_rel,
+            const float mono_sigma_abs_m,
+            const float mono_sigma_rel,
+            const float mono_conf_thresh) {
+            MetricPixelSample s{};
+            const float z = target_depth[idx];
+            const float d_raw = rendered_depth_accum[idx];
+            const float alpha = rendered_alpha_accum[idx];
+            if (!pixel_active(z, d_raw, alpha)) {
+                return s;
+            }
+            const float w = load_pixel_weight<Weighted>(pixel_weight, idx);
+            if (w == 0.0f) {
+                return s;
+            }
+            float conf = 1.0f;
+            if constexpr (HasConfidence) {
+                const float c = confidence[idx];
+                if (!isfinite(c) || c <= 0.0f) {
+                    return s;
+                }
+                conf = c;
+            }
+            const bool is_mono = (mono_source_mask != nullptr)
+                                     ? (mono_source_mask[idx] != 0u)
+                                     : (HasConfidence && conf < mono_conf_thresh);
+            const float sigma_raw = is_mono
+                                        ? (mono_sigma_abs_m + mono_sigma_rel * z)
+                                        : (sigma_abs_m + sigma_rel * z);
+            s.alpha = alpha;
+            s.weighted_alpha = alpha * w * conf;
+            s.e = fmaxf(d_raw, 0.0f) / alpha;
+            s.z = z;
+            s.sigma = fmaxf(sigma_raw, 1.0e-4f);
+            s.ok = true;
+            return s;
+        }
+
+        template <bool Weighted, bool HasConfidence, typename Depth>
+        __global__ void metric_depth_loss_stats_kernel(
+            const Depth rendered_depth_accum,
+            const float* __restrict__ rendered_alpha_accum,
+            const float* __restrict__ target_depth,
+            const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
+            double* __restrict__ block_partials,
+            const size_t num_pixels,
+            const int num_blocks) {
+            double sums[kInverseStatCount] = {};
+            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                 idx < num_pixels;
+                 idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
+                const float z = target_depth[idx];
+                const float d_raw = rendered_depth_accum[idx];
+                const float alpha = rendered_alpha_accum[idx];
+                if (!pixel_active(z, d_raw, alpha)) {
+                    continue;
+                }
+                const float w = load_pixel_weight<Weighted>(pixel_weight, idx);
+                if (w == 0.0f) {
+                    continue;
+                }
+                float conf = 1.0f;
+                if constexpr (HasConfidence) {
+                    const float c = confidence[idx];
+                    if (!isfinite(c) || c <= 0.0f) {
+                        continue;
+                    }
+                    conf = c;
+                }
+                sums[0] += static_cast<double>(alpha * w * fmaxf(conf, 1.0f));
+                sums[1] += static_cast<double>(alpha * w * conf);
+                sums[2] += 1.0;
+            }
+            reduce_and_store(sums, block_partials, num_blocks);
+        }
+
+        __global__ void metric_depth_loss_finalize_norm_kernel(
+            const double* __restrict__ block_partials,
+            float* __restrict__ finals,
+            const int num_blocks) {
+            double sums[kInverseStatCount] = {};
+            reduce_block_partials(block_partials, sums, num_blocks);
+            if (threadIdx.x != 0) {
+                return;
+            }
+            const bool valid = sums[0] > 0.0 && sums[1] > 0.0;
+            finals[slots::kValid] = valid ? 1.0f : 0.0f;
+            finals[slots::kModel] = 1.0f;
+            finals[slots::kScale] = 1.0f;
+            finals[slots::kShift] = 0.0f;
+            finals[slots::kFloor] = 0.0f;
+            finals[slots::kInvNorm] = valid ? static_cast<float>(1.0 / sums[0]) : 0.0f;
+            finals[slots::kSumAlpha] = static_cast<float>(sums[1]);
+            finals[slots::kCount] = static_cast<float>(sums[2]);
+        }
+
+        template <bool Weighted, bool HasConfidence, typename Depth>
+        __global__ void metric_depth_loss_grad_kernel(
+            const Depth rendered_depth_accum,
+            const float* __restrict__ rendered_alpha_accum,
+            const float* __restrict__ target_depth,
+            const float* __restrict__ pixel_weight,
+            const float* __restrict__ confidence,
+            const std::uint8_t* __restrict__ mono_source_mask,
+            float* __restrict__ grad_depth,
+            float* __restrict__ grad_alpha,
+            const float* __restrict__ finals,
+            double* __restrict__ block_partials,
+            const int width,
+            const int height,
+            const float weight,
+            const float deadband_m,
+            const float sigma_abs_m,
+            const float sigma_rel,
+            const float mono_sigma_abs_m,
+            const float mono_sigma_rel,
+            const float mono_conf_thresh,
+            const float huber_k,
+            const float outlier_taper_start,
+            const float outlier_taper_end,
+            const float lambda_grad,
+            const float grad_jump_rel,
+            const int num_blocks,
+            const bool wrap_x) {
+            const bool valid = finals[slots::kValid] > 0.5f && weight > 0.0f;
+            const float inv_norm = valid ? finals[slots::kInvNorm] : 0.0f;
+            const size_t num_pixels = static_cast<size_t>(width) * height;
+            const bool wrap = wrap_x && width > 2;
+            const bool do_grad = lambda_grad > 0.0f;
+            const float k = fmaxf(huber_k, 1.0e-4f);
+            const float db = fmaxf(deadband_m, 0.0f);
+
+            double sums[kLossStatCount] = {};
+            for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+                 idx < num_pixels;
+                 idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
+                if (!valid) {
+                    grad_depth[idx] = 0.0f;
+                    grad_alpha[idx] = 0.0f;
+                    continue;
+                }
+                const int x = static_cast<int>(idx % width);
+                const int y = static_cast<int>(idx / width);
+                const size_t row = static_cast<size_t>(y) * width;
+                const MetricPixelSample c = load_metric_sample<Weighted, HasConfidence>(
+                    idx, rendered_depth_accum, rendered_alpha_accum, target_depth,
+                    pixel_weight, confidence, mono_source_mask,
+                    sigma_abs_m, sigma_rel, mono_sigma_abs_m, mono_sigma_rel, mono_conf_thresh);
+
+                float ge = 0.0f;
+                if (c.ok) {
+                    const float r_db = deadband_signed_residual(c.e - c.z, db);
+                    if (r_db != 0.0f) {
+                        const float inv_sig = 1.0f / c.sigma;
+                        const float xr = r_db * inv_sig;
+                        sums[0] += static_cast<double>(c.weighted_alpha) *
+                                   redescending_huber_rho(xr, k, outlier_taper_start, outlier_taper_end);
+                        ge += c.weighted_alpha *
+                              redescending_huber_psi(xr, k, outlier_taper_start, outlier_taper_end) * inv_sig;
+                    }
+
+                    if (do_grad) {
+                        const auto accum_pair = [&](const size_t n_idx, const bool forward_edge) {
+                            const MetricPixelSample n = load_metric_sample<Weighted, HasConfidence>(
+                                n_idx, rendered_depth_accum, rendered_alpha_accum, target_depth,
+                                pixel_weight, confidence, mono_source_mask,
+                                sigma_abs_m, sigma_rel, mono_sigma_abs_m, mono_sigma_rel, mono_conf_thresh);
+                            if (!n.ok) {
+                                return;
+                            }
+                            const float z_bar = 0.5f * (c.z + n.z);
+                            if (fabsf(n.z - c.z) > grad_jump_rel * z_bar) {
+                                return;
+                            }
+                            const float inv_sig_pair = 2.0f / (c.sigma + n.sigma);
+                            const float w2 = fminf(c.weighted_alpha, n.weighted_alpha);
+                            if (forward_edge) {
+                                const float h = (n.e - c.e) - (n.z - c.z);
+                                const float xh = h * inv_sig_pair;
+                                sums[1] += static_cast<double>(w2) *
+                                           redescending_huber_rho(xh, k, outlier_taper_start, outlier_taper_end);
+                                ge -= lambda_grad * w2 *
+                                      redescending_huber_psi(xh, k, outlier_taper_start, outlier_taper_end) * inv_sig_pair;
+                            } else {
+                                const float h = (c.e - n.e) - (c.z - n.z);
+                                const float xh = h * inv_sig_pair;
+                                ge += lambda_grad * w2 *
+                                      redescending_huber_psi(xh, k, outlier_taper_start, outlier_taper_end) * inv_sig_pair;
+                            }
+                        };
+                        if (x + 1 < width || wrap) {
+                            accum_pair(row + static_cast<size_t>((x + 1) % width), true);
+                        }
+                        if (y + 1 < height) {
+                            accum_pair(idx + width, true);
+                        }
+                        if (x > 0 || wrap) {
+                            accum_pair(row + static_cast<size_t>((x + width - 1) % width), false);
+                        }
+                        if (y > 0) {
+                            accum_pair(idx - width, false);
+                        }
+                    }
+                }
+
+                if (c.ok && ge != 0.0f) {
+                    const float g = weight * inv_norm * ge;
+                    float dz = g / c.alpha;
+                    if constexpr (std::is_same_v<Depth, RayDistanceDepth>) {
+                        dz = rendered_depth_accum.scale_for_ray(dz, idx);
+                    }
+                    grad_depth[idx] = dz;
+                    grad_alpha[idx] = -g * c.e / c.alpha;
+                } else {
+                    grad_depth[idx] = 0.0f;
+                    grad_alpha[idx] = 0.0f;
+                }
+            }
+            reduce_and_store(sums, block_partials, num_blocks);
+        }
+
+        template <bool Weighted, bool HasConfidence, typename Depth>
+        void launch_metric_depth_loss_impl(
+            const Depth rendered_depth_accum,
+            const float* rendered_alpha_accum,
+            const float* target_depth,
+            float* grad_depth,
+            float* grad_alpha,
+            float* loss_out,
+            float* partial_sums,
+            const int width,
+            const int height,
+            const float weight,
+            const MetricDepthLossOptions& options,
+            const float* pixel_weight,
+            const float* confidence,
+            const cudaStream_t stream) {
+            const size_t num_pixels = static_cast<size_t>(width) * height;
+            const int num_blocks = static_cast<int>(depth_loss_block_count(num_pixels));
+            float* finals = partial_sums;
+            double* block_partials = reinterpret_cast<double*>(partial_sums + slots::kSlotCount);
+            const float lambda_grad = fmaxf(options.gradient_term_weight, 0.0f);
+
+            metric_depth_loss_stats_kernel<Weighted, HasConfidence><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+                rendered_depth_accum,
+                rendered_alpha_accum,
+                target_depth,
+                pixel_weight,
+                confidence,
+                block_partials,
+                num_pixels,
+                num_blocks);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.depth.metric_stats");
+            metric_depth_loss_finalize_norm_kernel<<<1, kThreadsPerBlock, 0, stream>>>(
+                block_partials,
+                finals,
+                num_blocks);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.depth.metric_finalize_norm");
+            metric_depth_loss_grad_kernel<Weighted, HasConfidence><<<num_blocks, kThreadsPerBlock, 0, stream>>>(
+                rendered_depth_accum,
+                rendered_alpha_accum,
+                target_depth,
+                pixel_weight,
+                confidence,
+                options.mono_source_mask,
+                grad_depth,
+                grad_alpha,
+                finals,
+                block_partials,
+                width,
+                height,
+                weight,
+                options.deadband_m,
+                options.sigma_abs_m,
+                options.sigma_rel,
+                options.mono_sigma_abs_m,
+                options.mono_sigma_rel,
+                options.mono_confidence_threshold,
+                options.huber_k,
+                options.outlier_taper_start,
+                options.outlier_taper_end,
+                lambda_grad,
+                options.grad_jump_rel,
+                num_blocks,
+                options.wrap_horizontal);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.depth.metric_grad");
+            depth_loss_finalize_loss_kernel<<<1, kThreadsPerBlock, 0, stream>>>(
+                block_partials,
+                finals,
+                loss_out,
+                num_blocks,
+                weight,
+                lambda_grad);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.depth.metric_finalize_loss");
+        }
+    } // namespace
+
+    void launch_metric_depth_loss(
+        const float* rendered_depth_accum,
+        const float* rendered_alpha_accum,
+        const float* target_depth,
+        float* grad_depth,
+        float* grad_alpha,
+        float* loss_out,
+        float* partial_sums,
+        const int width,
+        const int height,
+        const float weight,
+        const MetricDepthLossOptions& options,
+        cudaStream_t stream,
+        const float* pixel_weight,
+        const DepthRayGrid* ray_grid,
+        const float* confidence) {
+        stream = resolve_stream(stream);
+        const auto launch = [&](const auto depth) {
+            if (pixel_weight && confidence) {
+                launch_metric_depth_loss_impl<true, true>(
+                    depth, rendered_alpha_accum, target_depth, grad_depth, grad_alpha, loss_out,
+                    partial_sums, width, height, weight, options, pixel_weight, confidence, stream);
+            } else if (pixel_weight) {
+                launch_metric_depth_loss_impl<true, false>(
+                    depth, rendered_alpha_accum, target_depth, grad_depth, grad_alpha, loss_out,
+                    partial_sums, width, height, weight, options, pixel_weight, nullptr, stream);
+            } else if (confidence) {
+                launch_metric_depth_loss_impl<false, true>(
+                    depth, rendered_alpha_accum, target_depth, grad_depth, grad_alpha, loss_out,
+                    partial_sums, width, height, weight, options, nullptr, confidence, stream);
+            } else {
+                launch_metric_depth_loss_impl<false, false>(
+                    depth, rendered_alpha_accum, target_depth, grad_depth, grad_alpha, loss_out,
+                    partial_sums, width, height, weight, options, nullptr, nullptr, stream);
+            }
+        };
+        if (ray_grid)
+            launch(RayDistanceDepth{rendered_depth_accum, *ray_grid, width});
+        else
+            launch(rendered_depth_accum);
+    }
+
 } // namespace lfs::training::kernels

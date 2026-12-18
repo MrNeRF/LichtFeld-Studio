@@ -252,7 +252,8 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     cudaStream_t stream,
     float* max_screen_share,
     float dilation_scale,
-    int visible_capacity_hint) {
+    int visible_capacity_hint,
+    bool surface_depth) {
 
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const uint64_t n_tiles_u64 = static_cast<uint64_t>(grid.x) * static_cast<uint64_t>(grid.y);
@@ -309,6 +310,15 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     PerPrimitiveBuffers per_primitive_buffers =
         PerPrimitiveBuffers::from_persistent_blob(per_primitive_buffers_blob, alloc_visible_cap);
 
+    float3* depth_planes = nullptr;
+    if (depth != nullptr) {
+        depth_planes = reinterpret_cast<float3*>(
+            per_primitive_buffers_func(static_cast<size_t>(alloc_visible_cap) * sizeof(float3)));
+        if (!depth_planes)
+            throw std::runtime_error("OUT_OF_MEMORY: Failed to allocate FastGS depth plane buffer");
+    }
+    per_primitive_buffers.depth_planes = depth_planes;
+
     float3* primitive_normals = nullptr;
     if (normal != nullptr) {
         primitive_normals = reinterpret_cast<float3*>(
@@ -337,6 +347,8 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                          "cudaMemsetAsync(FastGS active block flags)");
 
     const bool sh_is_q16 = (sh_value_bounds != nullptr && sh_value_n_cells > 0u);
+    const bool render_depth_planes = (depth != nullptr);
+    const bool compute_surface_depth = surface_depth && render_depth_planes;
     auto launch_preprocess = [&]<int ACTIVE_SH_BASES, bool SH_Q16>() {
         kernels::forward::preprocess_single_pass_cu<ACTIVE_SH_BASES, SH_Q16><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
             means,
@@ -358,6 +370,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             visible_indices,
             per_primitive_buffers.depth_keys,
             per_primitive_buffers.depths,
+            render_depth_planes ? per_primitive_buffers.depth_planes : nullptr,
             per_primitive_buffers.n_touched_tiles,
             per_primitive_buffers.screen_bounds,
             per_primitive_buffers.projected,
@@ -380,6 +393,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             far_,
             mip_filter,
             dilation_scale,
+            compute_surface_depth,
             max_screen_share);
         LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.preprocess_single_pass");
     };
@@ -718,7 +732,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             contributor_positions,
             primitive_work_indices,
             per_primitive_buffers.projected,
-            per_primitive_buffers.depths,
+            per_primitive_buffers.depth_planes,
             primitive_normals,
             image,
             alpha,
@@ -787,6 +801,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     result.active_block_flag = active_block_flag;
     result.active_block_ids = active_block_ids;
     result.n_active_blocks = static_cast<int>(h_scan.n_active_blocks);
+    result.depth_planes = depth_planes;
     result.primitive_normals = primitive_normals;
     result.sorted_primitive_indices = sorted_primitive_indices;
     result.contributor_masks = contributor_masks;

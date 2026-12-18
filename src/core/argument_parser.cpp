@@ -87,9 +87,14 @@ namespace lfs::core::args {
             OptimizationCliBinding{"--depth-loss-weight", "depth_loss_weight", Float},
             OptimizationCliBinding{"--depth-loss-mode", "depth_loss_mode", String},
             OptimizationCliBinding{"--no-depth-auto-generate", "depth_auto_generate", Bool, true},
+            OptimizationCliBinding{"--surface-depth", "surface_consistent_depth", Bool},
+            OptimizationCliBinding{"--no-surface-depth", "surface_consistent_depth", Bool, true},
+            OptimizationCliBinding{"--lidar-depth-weight", "lidar_depth_weight", Float},
+            OptimizationCliBinding{"--lidar-depth-late-floor", "lidar_depth_late_floor", Float},
             OptimizationCliBinding{"--use-normal-loss", "use_normal_loss", Bool},
             OptimizationCliBinding{"--no-normal-auto-generate", "normal_auto_generate", Bool, true},
             OptimizationCliBinding{"--normal-loss-weight", "normal_loss_weight", Float},
+            OptimizationCliBinding{"--normal-prior-depth-weight", "normal_prior_depth_weight", Float},
             OptimizationCliBinding{"--normal-consistency-weight", "normal_consistency_weight", Float},
             OptimizationCliBinding{"--normal-flatten-weight", "normal_flatten_weight", Float},
             OptimizationCliBinding{"--normal-start-fraction", "normal_start_fraction", Float},
@@ -967,9 +972,14 @@ namespace {
             ::args::ValueFlag<float> depth_loss_weight(mask_group, "depth_loss_weight", lfs::core::args::optimization_cli_help("--depth-loss-weight"), {"depth-loss-weight"});
             ::args::ValueFlag<std::string> depth_loss_mode(mask_group, "depth_loss_mode", lfs::core::args::optimization_cli_help("--depth-loss-mode"), {"depth-loss-mode"});
             ::args::Flag no_depth_auto_generate(mask_group, "no_depth_auto_generate", lfs::core::args::optimization_cli_help("--no-depth-auto-generate"), {"no-depth-auto-generate"});
+            ::args::Flag surface_depth(mask_group, "surface_depth", lfs::core::args::optimization_cli_help("--surface-depth"), {"surface-depth"});
+            ::args::Flag no_surface_depth(mask_group, "no_surface_depth", lfs::core::args::optimization_cli_help("--no-surface-depth"), {"no-surface-depth"});
+            ::args::ValueFlag<float> lidar_depth_weight(mask_group, "lidar_depth_weight", lfs::core::args::optimization_cli_help("--lidar-depth-weight"), {"lidar-depth-weight"});
+            ::args::ValueFlag<float> lidar_depth_late_floor(mask_group, "lidar_depth_late_floor", lfs::core::args::optimization_cli_help("--lidar-depth-late-floor"), {"lidar-depth-late-floor"});
             ::args::Flag use_normal_loss(mask_group, "use_normal_loss", lfs::core::args::optimization_cli_help("--use-normal-loss"), {"use-normal-loss"});
             ::args::Flag no_normal_auto_generate(mask_group, "no_normal_auto_generate", lfs::core::args::optimization_cli_help("--no-normal-auto-generate"), {"no-normal-auto-generate"});
             ::args::ValueFlag<float> normal_loss_weight(mask_group, "normal_loss_weight", lfs::core::args::optimization_cli_help("--normal-loss-weight"), {"normal-loss-weight"});
+            ::args::ValueFlag<float> normal_prior_depth_weight(mask_group, "normal_prior_depth_weight", lfs::core::args::optimization_cli_help("--normal-prior-depth-weight"), {"normal-prior-depth-weight"});
             ::args::ValueFlag<float> normal_consistency_weight(mask_group, "normal_consistency_weight", lfs::core::args::optimization_cli_help("--normal-consistency-weight"), {"normal-consistency-weight"});
             ::args::ValueFlag<float> normal_flatten_weight(mask_group, "normal_flatten_weight", lfs::core::args::optimization_cli_help("--normal-flatten-weight"), {"normal-flatten-weight"});
             ::args::ValueFlag<float> normal_start_fraction(mask_group, "normal_start_fraction", lfs::core::args::optimization_cli_help("--normal-start-fraction"), {"normal-start-fraction"});
@@ -1913,7 +1923,12 @@ namespace {
                                         mask_mode_val = cli_option_present({"--mask-mode"}) ? std::optional<lfs::core::param::MaskMode>(::args::get(mask_mode)) : std::optional<lfs::core::param::MaskMode>(),
                                         depth_loss_weight_val = cli_option_present({"--depth-loss-weight"}) ? std::optional<float>(::args::get(depth_loss_weight)) : std::optional<float>(),
                                         depth_loss_mode_val = cli_option_present({"--depth-loss-mode"}) ? std::optional<std::string>(::args::get(depth_loss_mode)) : std::optional<std::string>(),
+                                        surface_depth_flag = bool(surface_depth),
+                                        no_surface_depth_flag = bool(no_surface_depth),
+                                        lidar_depth_weight_val = cli_option_present({"--lidar-depth-weight"}) ? std::optional<float>(::args::get(lidar_depth_weight)) : std::optional<float>(),
+                                        lidar_depth_late_floor_val = cli_option_present({"--lidar-depth-late-floor"}) ? std::optional<float>(::args::get(lidar_depth_late_floor)) : std::optional<float>(),
                                         normal_loss_weight_val = cli_option_present({"--normal-loss-weight"}) ? std::optional<float>(::args::get(normal_loss_weight)) : std::optional<float>(),
+                                        normal_prior_depth_weight_val = cli_option_present({"--normal-prior-depth-weight"}) ? std::optional<float>(::args::get(normal_prior_depth_weight)) : std::optional<float>(),
                                         normal_consistency_weight_val = cli_option_present({"--normal-consistency-weight"}) ? std::optional<float>(::args::get(normal_consistency_weight)) : std::optional<float>(),
                                         normal_flatten_weight_val = cli_option_present({"--normal-flatten-weight"}) ? std::optional<float>(::args::get(normal_flatten_weight)) : std::optional<float>(),
                                         normal_start_fraction_val = cli_option_present({"--normal-start-fraction"}) ? std::optional<float>(::args::get(normal_start_fraction)) : std::optional<float>(),
@@ -2237,10 +2252,16 @@ namespace {
                 }
                 if (no_depth_auto_generate_flag)
                     opt.depth_auto_generate = false;
+                setFlag(surface_depth_flag, opt.surface_consistent_depth);
+                if (no_surface_depth_flag)
+                    opt.surface_consistent_depth = false;
+                setVal(lidar_depth_weight_val, opt.lidar_depth_weight);
+                setVal(lidar_depth_late_floor_val, opt.lidar_depth_late_floor);
                 setFlag(use_normal_loss_flag, opt.use_normal_loss);
                 if (no_normal_auto_generate_flag)
                     opt.normal_auto_generate = false;
                 setVal(normal_loss_weight_val, opt.normal_loss_weight);
+                setVal(normal_prior_depth_weight_val, opt.normal_prior_depth_weight);
                 setVal(normal_consistency_weight_val, opt.normal_consistency_weight);
                 setVal(normal_flatten_weight_val, opt.normal_flatten_weight);
                 setVal(normal_start_fraction_val, opt.normal_start_fraction);
@@ -2353,9 +2374,13 @@ namespace {
                 note_opt("depth_loss_mode", depth_loss_mode_val.has_value());
                 note_opt("depth_loss_mode_v2", depth_loss_mode_val.has_value());
                 note_opt("depth_auto_generate", no_depth_auto_generate_flag);
+                note_opt("surface_consistent_depth", surface_depth_flag || no_surface_depth_flag);
+                note_opt("lidar_depth_weight", lidar_depth_weight_val.has_value());
+                note_opt("lidar_depth_late_floor", lidar_depth_late_floor_val.has_value());
                 note_opt("use_normal_loss", use_normal_loss_flag);
                 note_opt("normal_auto_generate", no_normal_auto_generate_flag);
                 note_opt("normal_loss_weight", normal_loss_weight_val.has_value());
+                note_opt("normal_prior_depth_weight", normal_prior_depth_weight_val.has_value());
                 note_opt("normal_consistency_weight", normal_consistency_weight_val.has_value());
                 note_opt("normal_flatten_weight", normal_flatten_weight_val.has_value());
                 note_opt("normal_start_fraction", normal_start_fraction_val.has_value());

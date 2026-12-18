@@ -1187,6 +1187,7 @@ namespace lfs::core {
                 std::pair{"lidar_solid_opacity", lidar_solid_opacity},
                 std::pair{"mask_opacity_penalty_weight", mask_opacity_penalty_weight},
                 std::pair{"depth_loss_weight", depth_loss_weight},
+                std::pair{"lidar_depth_weight", lidar_depth_weight},
                 std::pair{"bilateral_grid_lr", bilateral_grid_lr},
                 std::pair{"tv_loss_weight", tv_loss_weight},
                 std::pair{"ppisp_lr", ppisp_lr},
@@ -1217,6 +1218,7 @@ namespace lfs::core {
                 std::pair{"bounds_percentile", bounds_percentile},
                 std::pair{"normal_start_fraction", normal_start_fraction},
                 std::pair{"normal_end_fraction", normal_end_fraction},
+                std::pair{"lidar_depth_late_floor", lidar_depth_late_floor},
             };
             for (const auto& [name, value] : probability_fields) {
                 const bool automatic_mrnf_value = is_mrnf_strategy(strategy) && value == -1.0f &&
@@ -1278,6 +1280,11 @@ namespace lfs::core {
                 return std::format(
                     "normal_start_fraction must not exceed normal_end_fraction ({} > {})",
                     normal_start_fraction, normal_end_fraction);
+            if (!std::isfinite(normal_prior_depth_weight) ||
+                (normal_prior_depth_weight < 0.0f && normal_prior_depth_weight != -1.0f))
+                return std::format(
+                    "normal_prior_depth_weight must be -1 (profile auto) or nonnegative (got {})",
+                    normal_prior_depth_weight);
             return {};
         }
 
@@ -1662,9 +1669,13 @@ namespace lfs::core {
                 depth_loss_mode = "metric";
                 depth_loss_weight = 0.08f;
                 depth_auto_generate = false;
+                surface_consistent_depth = true;
+                lidar_depth_weight = 4.0e-4f;
+                lidar_depth_late_floor = 0.15f;
                 use_normal_loss = true;
                 normal_auto_generate = false;
                 normal_loss_weight = 0.012f;
+                normal_prior_depth_weight = -1.0f;
                 normal_consistency_weight = 0.002f;
                 normal_flatten_weight = 0.0f;
                 normal_start_fraction = 0.05f;
@@ -1706,9 +1717,13 @@ namespace lfs::core {
                 depth_loss_mode = base.depth_loss_mode;
                 depth_loss_weight = base.depth_loss_weight;
                 depth_auto_generate = base.depth_auto_generate;
+                surface_consistent_depth = base.surface_consistent_depth;
+                lidar_depth_weight = base.lidar_depth_weight;
+                lidar_depth_late_floor = base.lidar_depth_late_floor;
                 use_normal_loss = base.use_normal_loss;
                 normal_auto_generate = base.normal_auto_generate;
                 normal_loss_weight = base.normal_loss_weight;
+                normal_prior_depth_weight = base.normal_prior_depth_weight;
                 normal_consistency_weight = base.normal_consistency_weight;
                 normal_flatten_weight = base.normal_flatten_weight;
                 normal_start_fraction = base.normal_start_fraction;

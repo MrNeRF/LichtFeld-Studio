@@ -2671,7 +2671,9 @@ namespace lfs::training {
              mode == param::MaskMode::SegmentAndIgnore);
 
         const bool normal_terms_on =
-            (opt_params.use_depth_loss && opt_params.depth_loss_weight > 0.0f) ||
+            (opt_params.use_depth_loss &&
+             (opt_params.depth_loss_weight > 0.0f ||
+              (opt_params.use_lidar_priors && opt_params.lidar_depth_weight > 0.0f))) ||
             (opt_params.use_normal_loss && opt_params.normal_loss_weight > 0.0f) ||
             opt_params.normal_consistency_weight > 0.0f;
 
@@ -3403,6 +3405,15 @@ namespace lfs::training {
         if (pipelined_prior_step_hint_.has_value())
             return *pipelined_prior_step_hint_;
         return (iter % kLidarPriorStride == 0);
+    }
+
+    bool Trainer::lidar_depth_anchor_due(const int iter) const {
+        if (!lidar_priors_active_ || params_.optimization.lidar_depth_late_floor <= 0.0f)
+            return false;
+        if (lidar_depth_prior_active(iter))
+            return false;
+        constexpr int kLidarLateAnchorStride = 8;
+        return (iter % kLidarLateAnchorStride) == 0;
     }
 
     float Trainer::effective_lidar_flatness_ratio(const int iter, const float configured_ratio) const {
@@ -5725,11 +5736,11 @@ namespace lfs::training {
                             lfs::core::param::is_eval_mask_depth(params.optimization.eval_mask)
                                 ? GsplatRenderMode::RGB_D
                                 : GsplatRenderMode::RGB,
-                            true, metric_bg_image);
+                            true, metric_bg_image, params.optimization.surface_consistent_depth);
                     } else {
                         output = fast_rasterize(
                             render_camera, model, background, params.optimization.mip_filter,
-                            metric_bg_image, false, dilation_scale);
+                            metric_bg_image, false, dilation_scale, params.optimization.surface_consistent_depth);
                     }
 
                     raw_image = output.image;
@@ -10110,6 +10121,12 @@ namespace lfs::training {
                             normal_supervision_started &&
                             ((step_params.normal_loss_weight > 0.0f && normal_target_available) ||
                              step_params.normal_consistency_weight > 0.0f);
+                        const bool depth_loss_enabled =
+                            step_params.use_depth_loss &&
+                            (step_params.depth_loss_weight > 0.0f ||
+                             (lidar_priors_active_ && step_params.lidar_depth_weight > 0.0f));
+                        const bool lidar_depth_any_due =
+                            !lidar_priors_active_ || lidar_prior_step_due(iter) || lidar_depth_anchor_due(iter);
                         if (step_params.gut) {
                             const MutationStamp forward_stamp{
                                 static_cast<std::uint64_t>(iter), mutation_epoch_,
@@ -10124,11 +10141,12 @@ namespace lfs::training {
                                         1.0f, step_params.mip_filter,
                                         render_normal
                                             ? GsplatRenderMode::RGB_D_N
-                                        : ((step_params.use_depth_loss && step_params.depth_loss_weight > 0.f) ||
+                                        : ((depth_loss_enabled && lidar_depth_any_due) ||
                                            roi_surface_weights || eligible_sfm_sky_vote)
                                             ? GsplatRenderMode::RGB_D
                                             : GsplatRenderMode::RGB,
-                                        true, bg_tile, temporal_sample ? &*temporal_sample : nullptr);
+                                        true, bg_tile, temporal_sample ? &*temporal_sample : nullptr,
+                                        step_params.surface_consistent_depth);
                                     if (!rasterize_result) {
                                         auto typed = lfs::from_legacy_expected<
                                             std::pair<RenderOutput, GsplatRasterizeContext>>(
@@ -10176,9 +10194,7 @@ namespace lfs::training {
                             const bool render_depth =
                                 render_normal || roi_surface_weights || eligible_sfm_sky_vote ||
                                 (fused_extra_gradients.depth_coherence_reg_weight > 0.0f) ||
-                                (step_params.use_depth_loss &&
-                                 step_params.depth_loss_weight > 0.0f &&
-                                 (!lidar_priors_active_ || lidar_prior_step_due(iter)));
+                                (depth_loss_enabled && lidar_depth_any_due);
                             const MutationStamp forward_stamp{
                                 static_cast<std::uint64_t>(iter), mutation_epoch_,
                                 StepPhase::Forward, fastgs_strategy_hooks_at_start};
@@ -10189,7 +10205,8 @@ namespace lfs::training {
                                     *cam, strategy_->get_model(), bg,
                                     0, 0, 0, 0,
                                     step_params.mip_filter, bg_tile,
-                                    render_normal, render_depth, 1.f, true, temporal_sample ? &*temporal_sample : nullptr);
+                                    render_normal, render_depth, 1.f, true, temporal_sample ? &*temporal_sample : nullptr,
+                                    step_params.surface_consistent_depth);
                                 if (rasterize_result) {
                                     output = std::move(rasterize_result->first);
                                     fast_ctx.emplace(std::move(rasterize_result->second));
@@ -11080,12 +11097,16 @@ namespace lfs::training {
                                 depth_grad_buffers_active = true;
                             };
 
+                        const bool gut_value_only_geom =
+                            gsplat_ctx.has_value() &&
+                            (step_params.surface_consistent_depth ||
+                             (lidar_priors_active_ && step_params.lidar_depth_weight > 0.0f));
                         const bool value_only_geom =
-                            fast_ctx.has_value() &&
+                            (fast_ctx.has_value() || gut_value_only_geom) &&
                             (lidar_priors_active_ ||
                              (step_params.max_flatness_ratio > 0.0f &&
                               step_params.max_flatness_ratio < 1.0f));
-                        if (value_only_geom) {
+                        if (value_only_geom && fast_ctx.has_value()) {
                             fused_extra_gradients.value_only_geometry_grad = true;
                         }
                         const auto merge_depth_grad_buffers = [&]() {
@@ -11180,10 +11201,16 @@ namespace lfs::training {
                         lfs::core::Tensor lidar_solid_depth_tile;
                         lfs::core::Tensor lidar_band_depth_tile;
                         lfs::core::Tensor zconc_valid_mask_tile;
-                        const bool lidar_depth_due = lidar_prior_step_due(iter);
+                        const bool depth_loss_enabled =
+                            step_params.use_depth_loss &&
+                            (step_params.depth_loss_weight > 0.0f ||
+                             (lidar_priors_active_ && step_params.lidar_depth_weight > 0.0f));
+                        const bool lidar_prior_due = lidar_prior_step_due(iter);
+                        const bool lidar_late_anchor_due = lidar_depth_anchor_due(iter);
+                        const bool lidar_depth_due = lidar_prior_due || lidar_late_anchor_due;
                         if ((run_fastgs_gaussian_backward || run_gut_gaussian_backward) &&
                             lidar_priors_active_ && lidar_prior_projector_ &&
-                            ((lidar_depth_due && step_params.use_depth_loss && step_params.depth_loss_weight > 0.0f &&
+                            ((lidar_depth_due && depth_loss_enabled &&
                               output.depth.is_valid() && output.depth.numel() > 0) ||
                              (normal_supervision_started && step_params.normal_loss_weight > 0.0f &&
                               output.normal.is_valid() && output.normal.numel() > 0))) {
@@ -11202,7 +11229,7 @@ namespace lfs::training {
                                 *cam, proj_w, proj_h, lidar_depth_buffer_, lidar_normal_buffer_,
                                 proj_stream, tx, ty, cam->image_width(), cam->image_height(),
                                 &lidar_normal_conf_buffer_);
-                            if (lidar_priors_projected && step_params.lidar_solid_field &&
+                            if (lidar_priors_projected && lidar_prior_due && step_params.lidar_solid_field &&
                                 lidar_prior_projector_->has_solid_field() &&
                                 skybox_ && !skybox_->is_closed_black() && skybox_->values().is_valid() &&
                                 iter >= 1500 && iter <= 6000 && gt_tile.is_valid()) {
@@ -11225,7 +11252,7 @@ namespace lfs::training {
                                     lidar_solid_depth_buffer_.numel() == output.depth.numel();
                                 const auto& los_depth_buf =
                                     los_using_solid_depth ? lidar_solid_depth_buffer_ : lidar_depth_buffer_;
-                                if (lidar_priors_projected &&
+                                if (lidar_priors_projected && lidar_prior_due &&
                                     fused_extra_gradients.depth_coherence_reg_weight > 0.0f &&
                                     los_depth_buf.is_valid() && output.depth.is_valid() &&
                                     los_depth_buf.numel() == output.depth.numel()) {
@@ -11254,7 +11281,7 @@ namespace lfs::training {
                                     lidar_seal_depth_buffer_.is_valid() ? lidar_seal_depth_buffer_ : lidar_solid_depth_buffer_;
                                 if (lidar_solid_labels_valid && step_params.lidar_solid_field &&
                                     step_params.lidar_solid_opacity > 0.0f &&
-                                    iter >= kSolidStartIter && lidar_depth_due &&
+                                    iter >= kSolidStartIter && lidar_prior_due &&
                                     active_solid_depth.is_valid() && output.alpha.is_valid()) {
                                     const float solid_ramp = std::clamp(
                                         static_cast<float>(iter - kSolidStartIter) /
@@ -11569,8 +11596,7 @@ namespace lfs::training {
                         };
 
                         if ((run_fastgs_gaussian_backward || run_gut_gaussian_backward) &&
-                            step_params.use_depth_loss &&
-                            step_params.depth_loss_weight > 0.0f &&
+                            depth_loss_enabled &&
                             (!lidar_priors_active_ || lidar_depth_due) &&
                             output.depth.is_valid() &&
                             output.depth.numel() > 0 &&
@@ -11664,15 +11690,27 @@ namespace lfs::training {
                                         std::max(1, step_params.resolved_total_iterations());
                                     const float depth_progress =
                                         std::min(static_cast<float>(iter) / static_cast<float>(total_iterations), 1.0f);
+                                    const bool late_anchor_only =
+                                        depth_from_lidar && !lidar_depth_prior_active(iter);
+                                    const bool use_metric_huber =
+                                        depth_from_lidar && step_params.lidar_depth_weight > 0.0f;
                                     float depth_weight_now = 0.0f;
                                     if (depth_from_lidar) {
-                                        const int lidar_prior_end = std::max(1, (total_iterations * 45) / 100);
+                                        const int lidar_total = std::max(1, get_total_iterations());
+                                        const int lidar_prior_end = std::max(1, (lidar_total * 45) / 100);
+                                        const float floor_frac = std::clamp(params_.optimization.lidar_depth_late_floor, 0.0f, 1.0f);
+                                        const float base_w = use_metric_huber ? step_params.lidar_depth_weight
+                                                                              : step_params.depth_loss_weight;
                                         if (iter < lidar_prior_end) {
                                             const float t = static_cast<float>(iter) / static_cast<float>(lidar_prior_end);
+                                            const float env =
+                                                floor_frac + (1.0f - floor_frac) * 0.5f * (1.0f + std::cos(3.14159265f * t));
                                             // Stride-4 active steps use 2x weight (gentle step-averaged anchor).
-                                            depth_weight_now =
-                                                step_params.depth_loss_weight * 2.0f *
-                                                0.5f * (1.0f + std::cos(3.14159265f * t));
+                                            depth_weight_now = base_w * 2.0f * env;
+                                        } else if (floor_frac > 0.0f) {
+                                            // Stride-8 post-45% late anchor uses 4x weight so the step-averaged
+                                            // schedule (4/8 * base_w * f == 2/4 * base_w * f) is C1-continuous at 45%.
+                                            depth_weight_now = base_w * 4.0f * floor_frac;
                                         }
                                     } else {
                                         depth_weight_now =
@@ -11714,7 +11752,8 @@ namespace lfs::training {
                                             depth_anchor = &anchor_it->second;
                                         }
                                     }
-                                    if (depth_anchor != nullptr && depth_anchor->valid) {
+                                    if (depth_weight_now > 0.0f &&
+                                        (use_metric_huber || (depth_anchor != nullptr && depth_anchor->valid))) {
                                         ensure_depth_grad_buffers(rendered_depth, depth_stream, false);
                                         const int depth_width = static_cast<int>(rendered_depth.shape()[1]);
                                         const int depth_height = static_cast<int>(rendered_depth.shape()[0]);
@@ -11728,7 +11767,7 @@ namespace lfs::training {
                                         const float* depth_confidence = nullptr;
                                         const int x0 = fast_ctx ? fast_ctx->tile_x_offset : gsplat_ctx->render_tile_x_offset;
                                         const int y0 = fast_ctx ? fast_ctx->tile_y_offset : gsplat_ctx->render_tile_y_offset;
-                                        if (depth_from_lidar) {
+                                        if (depth_from_lidar && !late_anchor_only) {
                                             const auto& mono_depth_tile = get_mono_depth_tile(
                                                 depth_height, depth_width, x0, y0, depth_stream);
                                             if (mono_depth_tile.is_valid()) {
@@ -11790,25 +11829,46 @@ namespace lfs::training {
                                             gsplat_ctx &&
                                             gsplat_ctx->camera_model == ::CameraModelType::EQUIRECTANGULAR &&
                                             x0 == 0 && depth_width == cam->image_width();
-                                        lfs::training::kernels::launch_depth_loss(
-                                            rendered_depth.ptr<float>(),
-                                            rendered_alpha.ptr<float>(),
-                                            target_depth.ptr<float>(),
-                                            depth_loss_grad_.ptr<float>(),
-                                            depth_loss_grad_alpha_.ptr<float>(),
-                                            depth_loss_scalar_.ptr<float>(),
-                                            depth_loss_partials_.ptr<float>(),
-                                            depth_width,
-                                            depth_height,
-                                            depth_weight_now,
-                                            kDepthLossGradientTermWeight,
-                                            depth_prior_qstep,
-                                            depth_anchor,
-                                            depth_stream,
-                                            depth_pixel_weight,
-                                            ray_grid ? &*ray_grid : nullptr,
-                                            depth_confidence,
-                                            depth_wrap_x);
+                                        if (use_metric_huber) {
+                                            lfs::training::kernels::MetricDepthLossOptions metric_opts{};
+                                            metric_opts.wrap_horizontal = depth_wrap_x;
+                                            lfs::training::kernels::launch_metric_depth_loss(
+                                                rendered_depth.ptr<float>(),
+                                                rendered_alpha.ptr<float>(),
+                                                target_depth.ptr<float>(),
+                                                depth_loss_grad_.ptr<float>(),
+                                                depth_loss_grad_alpha_.ptr<float>(),
+                                                depth_loss_scalar_.ptr<float>(),
+                                                depth_loss_partials_.ptr<float>(),
+                                                depth_width,
+                                                depth_height,
+                                                depth_weight_now,
+                                                metric_opts,
+                                                depth_stream,
+                                                depth_pixel_weight,
+                                                ray_grid ? &*ray_grid : nullptr,
+                                                depth_confidence);
+                                        } else {
+                                            lfs::training::kernels::launch_depth_loss(
+                                                rendered_depth.ptr<float>(),
+                                                rendered_alpha.ptr<float>(),
+                                                target_depth.ptr<float>(),
+                                                depth_loss_grad_.ptr<float>(),
+                                                depth_loss_grad_alpha_.ptr<float>(),
+                                                depth_loss_scalar_.ptr<float>(),
+                                                depth_loss_partials_.ptr<float>(),
+                                                depth_width,
+                                                depth_height,
+                                                depth_weight_now,
+                                                late_anchor_only ? 0.0f : kDepthLossGradientTermWeight,
+                                                depth_prior_qstep,
+                                                depth_anchor,
+                                                depth_stream,
+                                                depth_pixel_weight,
+                                                ray_grid ? &*ray_grid : nullptr,
+                                                depth_confidence,
+                                                depth_wrap_x);
+                                        }
 
                                         tile_loss = tile_loss + depth_loss_scalar_;
                                         // Rendered against an external depth target, the loss changes along the
@@ -12034,7 +12094,27 @@ namespace lfs::training {
                                         normal_pixel_weight,
                                         normal_confidence);
 
-                                    if (output.depth.is_valid() &&
+                                    const float normal_prior_depth_weight_now = [&]() {
+                                        if (step_params.normal_prior_depth_weight < 0.0f) {
+                                            // When calibrated metric Huber LiDAR depth supervision is active,
+                                            // direct metric depth already anchors depth geometry without
+                                            // finite-difference normal-to-depth kicks that conflict with fine RGB.
+                                            // For SfM and legacy LiDAR, follow full normal_weight_now.
+                                            return (lidar_priors_active_ && step_params.lidar_depth_weight > 0.0f)
+                                                       ? 0.0f
+                                                       : normal_weight_now;
+                                        }
+                                        if (step_params.normal_prior_depth_weight == 0.0f)
+                                            return 0.0f;
+                                        if (!lidar_priors_active_)
+                                            return step_params.normal_prior_depth_weight;
+                                        if (step_params.normal_loss_weight <= 0.0f)
+                                            return 0.0f;
+                                        return normal_weight_now *
+                                               (step_params.normal_prior_depth_weight / step_params.normal_loss_weight);
+                                    }();
+                                    if (normal_prior_depth_weight_now > 0.0f &&
+                                        output.depth.is_valid() &&
                                         output.depth.numel() > 0 &&
                                         cam->camera_width() > 0 && cam->camera_height() > 0 &&
                                         (gsplat_ctx || (cam->focal_x() > 0.0f && cam->focal_y() > 0.0f))) {
@@ -12097,14 +12177,14 @@ namespace lfs::training {
                                                 fy,
                                                 cx,
                                                 cy,
-                                                normal_weight_now,
+                                                normal_prior_depth_weight_now,
                                                 normal_stream,
                                                 normal_pixel_weight,
                                                 gsplat_ctx ? gsplat_ctx->camera_rays.ptr<float>() : nullptr,
                                                 normal_wrap_x,
                                                 normal_confidence);
                                             tile_loss = tile_loss + normal_prior_depth_scalar_;
-                                            if (normal_weight_now > 0.0f)
+                                            if (normal_prior_depth_weight_now > 0.0f)
                                                 strategy_->get_optimizer().skip_ray_depth_step();
                                         }
                                     }

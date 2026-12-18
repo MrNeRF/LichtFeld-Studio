@@ -279,6 +279,141 @@ namespace fast_lfs::rasterization::kernels::backward {
         return zone_w * sky_px_w * compute_sky_nullspace_match(sky_coeffs, sky_degree, mean3d, cam_pos, sky_up, raw_color);
     }
 
+    struct DepthPlaneBackwardOut {
+        float dL_ddepth = 0.0f;
+        float2 dL_dmean2d = make_float2(0.0f, 0.0f);
+        float3 dL_dconic = make_float3(0.0f, 0.0f, 0.0f);
+        float3 dL_dmean3d = make_float3(0.0f, 0.0f, 0.0f);
+        float3 dL_draw_scale = make_float3(0.0f, 0.0f, 0.0f);
+        mat3x3 dL_drotation = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float3 dL_dW0 = make_float3(0.0f, 0.0f, 0.0f);
+        float3 dL_dW1 = make_float3(0.0f, 0.0f, 0.0f);
+    };
+
+    // Shared VJP for the FastGS first-order conjugate-plane inverse-depth estimator.
+    // grad_plane stores omega^2-scaled (S0, S1, S2), where omega = 1 / depth_safe.
+    __device__ __forceinline__ DepthPlaneBackwardOut accumulate_depth_plane_backward(
+        const float3 grad_plane,
+        const bool surface_depth,
+        const float depth_safe,
+        const float3 mean3d,
+        const float3 cam_pos,
+        const float4 w2c_r1,
+        const float4 w2c_r2,
+        const float fx,
+        const float fy,
+        const mat3x3& rotation,
+        const float3 raw_scale,
+        const float3 variance,
+        const float3 cov2d,
+        const float4 conic_opacity,
+        const float kernel_size) {
+        DepthPlaneBackwardOut out{};
+        if (grad_plane.x == 0.0f && grad_plane.y == 0.0f && grad_plane.z == 0.0f) {
+            return out;
+        }
+        out.dL_ddepth = grad_plane.x;
+        if (!surface_depth) {
+            return out;
+        }
+        const float3 d_world = mean3d - cam_pos;
+        const float3 d_local = make_float3(
+            rotation.m11 * d_world.x + rotation.m21 * d_world.y + rotation.m31 * d_world.z,
+            rotation.m12 * d_world.x + rotation.m22 * d_world.y + rotation.m32 * d_world.z,
+            rotation.m13 * d_world.x + rotation.m23 * d_world.y + rotation.m33 * d_world.z);
+        const float3 inv_var = make_float3(
+            1.0f / fmaxf(variance.x, 1e-12f),
+            1.0f / fmaxf(variance.y, 1e-12f),
+            1.0f / fmaxf(variance.z, 1e-12f));
+        const float3 m_local = make_float3(
+            inv_var.x * d_local.x,
+            inv_var.y * d_local.y,
+            inv_var.z * d_local.z);
+        const float kappa = dot(d_local, m_local);
+        if (!isfinite(kappa) || kappa <= 1e-20f) {
+            return out;
+        }
+        const float inv_kappa = 1.0f / kappa;
+        const float3 q = make_float3(
+            (rotation.m11 * m_local.x + rotation.m12 * m_local.y + rotation.m13 * m_local.z) * inv_kappa,
+            (rotation.m21 * m_local.x + rotation.m22 * m_local.y + rotation.m23 * m_local.z) * inv_kappa,
+            (rotation.m31 * m_local.x + rotation.m32 * m_local.y + rotation.m33 * m_local.z) * inv_kappa);
+        const float2 a_raw = make_float2(
+            (w2c_r1.x * q.x + w2c_r1.y * q.y + w2c_r1.z * q.z) / fx,
+            (w2c_r2.x * q.x + w2c_r2.y * q.y + w2c_r2.z * q.z) / fy);
+        const float3 conic = make_float3(conic_opacity);
+        const float2 a_sh = make_float2(
+            a_raw.x - kernel_size * (conic.x * a_raw.x + conic.y * a_raw.y),
+            a_raw.y - kernel_size * (conic.y * a_raw.x + conic.z * a_raw.y));
+        const float quad = cov2d.x * a_sh.x * a_sh.x +
+                           2.0f * cov2d.y * a_sh.x * a_sh.y +
+                           cov2d.z * a_sh.y * a_sh.y;
+        const float output_opacity = fmaxf(conic_opacity.w, config::min_alpha_threshold);
+        const float power_threshold = fmaxf(logf(output_opacity * config::min_alpha_threshold_rcp), 0.0f);
+        const float power_threshold_factor = sqrtf(2.0f * power_threshold);
+        const float rho = power_threshold_factor * depth_safe * sqrtf(fmaxf(quad, 0.0f));
+        const float lim = (isfinite(rho) && rho > 0.5f) ? (0.5f / rho) : 1.0f;
+        const float2 a_lim = make_float2(lim * a_sh.x, lim * a_sh.y);
+        if (!isfinite(a_lim.x) || !isfinite(a_lim.y)) {
+            return out;
+        }
+
+        // Note: the Cauchy-Schwarz positivity limiter `lim` is intentionally stop-gradient;
+        // it only fires on grazing/near-camera splats whose depth extent is comparable to depth.
+        const float depth2 = depth_safe * depth_safe;
+        const float s0 = depth2 * grad_plane.x;
+        out.dL_dmean2d = make_float2(a_lim.x * s0, a_lim.y * s0);
+
+        const float2 G = make_float2(-lim * depth2 * grad_plane.y, -lim * depth2 * grad_plane.z);
+        // FastGS dL_dconic.y stores 0.5 * (dL/dC_xy).
+        out.dL_dconic = make_float3(
+            -kernel_size * G.x * a_raw.x,
+            -0.5f * kernel_size * (G.x * a_raw.y + G.y * a_raw.x),
+            -kernel_size * G.y * a_raw.y);
+        const float2 G_bar = make_float2(
+            G.x - kernel_size * (conic.x * G.x + conic.y * G.y),
+            G.y - kernel_size * (conic.y * G.x + conic.z * G.y));
+        const float gu_inv_fx = G_bar.x / fx;
+        const float gv_inv_fy = G_bar.y / fy;
+        out.dL_dW0 = gu_inv_fx * q;
+        out.dL_dW1 = gv_inv_fy * q;
+
+        const float3 G_bar_w = make_float3(
+            gu_inv_fx * w2c_r1.x + gv_inv_fy * w2c_r2.x,
+            gu_inv_fx * w2c_r1.y + gv_inv_fy * w2c_r2.y,
+            gu_inv_fx * w2c_r1.z + gv_inv_fy * w2c_r2.z);
+        const float dot_gq = dot(G_bar_w, q);
+        const float3 m_bar = (G_bar_w - dot_gq * d_world) * inv_kappa;
+        const float3 m_bar_local = make_float3(
+            rotation.m11 * m_bar.x + rotation.m21 * m_bar.y + rotation.m31 * m_bar.z,
+            rotation.m12 * m_bar.x + rotation.m22 * m_bar.y + rotation.m32 * m_bar.z,
+            rotation.m13 * m_bar.x + rotation.m23 * m_bar.y + rotation.m33 * m_bar.z);
+        const float3 inv_var_mbar_local = make_float3(
+            inv_var.x * m_bar_local.x,
+            inv_var.y * m_bar_local.y,
+            inv_var.z * m_bar_local.z);
+        const float3 sigma_inv_mbar = make_float3(
+            rotation.m11 * inv_var_mbar_local.x + rotation.m12 * inv_var_mbar_local.y + rotation.m13 * inv_var_mbar_local.z,
+            rotation.m21 * inv_var_mbar_local.x + rotation.m22 * inv_var_mbar_local.y + rotation.m23 * inv_var_mbar_local.z,
+            rotation.m31 * inv_var_mbar_local.x + rotation.m32 * inv_var_mbar_local.y + rotation.m33 * inv_var_mbar_local.z);
+        out.dL_dmean3d = sigma_inv_mbar - dot_gq * q;
+        out.dL_draw_scale = make_float3(
+            (raw_scale.x < config::max_raw_scale && variance.x > 1e-12f) ? (-2.0f * m_bar_local.x * m_local.x) : 0.0f,
+            (raw_scale.y < config::max_raw_scale && variance.y > 1e-12f) ? (-2.0f * m_bar_local.y * m_local.y) : 0.0f,
+            (raw_scale.z < config::max_raw_scale && variance.z > 1e-12f) ? (-2.0f * m_bar_local.z * m_local.z) : 0.0f);
+        out.dL_drotation = {
+            m_bar.x * m_local.x + d_world.x * inv_var_mbar_local.x,
+            m_bar.x * m_local.y + d_world.x * inv_var_mbar_local.y,
+            m_bar.x * m_local.z + d_world.x * inv_var_mbar_local.z,
+            m_bar.y * m_local.x + d_world.y * inv_var_mbar_local.x,
+            m_bar.y * m_local.y + d_world.y * inv_var_mbar_local.y,
+            m_bar.y * m_local.z + d_world.y * inv_var_mbar_local.z,
+            m_bar.z * m_local.x + d_world.z * inv_var_mbar_local.x,
+            m_bar.z * m_local.y + d_world.z * inv_var_mbar_local.y,
+            m_bar.z * m_local.z + d_world.z * inv_var_mbar_local.z};
+        return out;
+    }
+
     // minBlocks=3 budgets registers so shN Adam no longer lives across
     // the geometry backward (sweep 2..4; 3 is the measured default).
     // CAMERA_GRAD: adds the camera gradient to grad_w2c and grad_cam_position (FastGSFusedExtraGradients).
@@ -299,6 +434,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float2* __restrict__ grad_mean2d,
         const float3* __restrict__ grad_conic,
         const float* __restrict__ grad_depth,
+        const float3* __restrict__ grad_depth_plane,
         const float3* __restrict__ grad_normal,
         float* __restrict__ grad_opacity_helper,
         float3* __restrict__ grad_color_helper,
@@ -318,6 +454,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float clip_top,
         const float clip_bottom,
         const float dilation_scale,
+        const bool surface_depth,
         const uint sh_layout_slots,
         FusedAdamSettings fused_adam,
         // model-truth shN-rest decode binds. fused_adam.shN.sh_value_*
@@ -650,7 +787,14 @@ namespace fast_lfs::rasterization::kernels::backward {
             const float determinant_safe = fmaxf(determinant, config::min_cov2d_determinant);
             const float determinant_rcp = 1.0f / determinant_safe;
             const float determinant_rcp_sq = determinant_rcp * determinant_rcp;
-            const float3 dL_dconic = grad_conic[work_idx];
+            const DepthPlaneBackwardOut depth_plane_bwd =
+                (grad_depth_plane != nullptr)
+                    ? accumulate_depth_plane_backward(
+                          grad_depth_plane[work_idx], surface_depth, depth_safe, mean3d, cam_position[0],
+                          w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
+                          projected[work_idx].conic_opacity, kernel_size)
+                    : DepthPlaneBackwardOut{};
+            const float3 dL_dconic = grad_conic[work_idx] + depth_plane_bwd.dL_dconic;
             float3 dL_dcov2d = determinant_rcp_sq * make_float3(
                                                         2.0f * bc * dL_dconic.y - cc * dL_dconic.x - bb * dL_dconic.z,
                                                         bc * dL_dconic.x - (ac + bb) * dL_dconic.y + ab * dL_dconic.z,
@@ -744,8 +888,8 @@ namespace fast_lfs::rasterization::kernels::backward {
             const float dL_dj23 = w2c_r3.x * dL_djw_r2.x + w2c_r3.y * dL_djw_r2.y + w2c_r3.z * dL_djw_r2.z;
 
             // mean3d camera space gradient from J and mean2d (accounts for tx/ty clipping)
-            const float2 dL_dmean2d = grad_mean2d[work_idx];
-            const float dL_ddepth = grad_depth ? grad_depth[work_idx] : 0.0f;
+            const float2 dL_dmean2d = grad_mean2d[work_idx] + depth_plane_bwd.dL_dmean2d;
+            const float dL_ddepth = (grad_depth ? grad_depth[work_idx] : 0.0f) + depth_plane_bwd.dL_ddepth;
             float3 dL_dmean3d_cam = make_float3(
                 j11 * dL_dmean2d.x,
                 j22 * dL_dmean2d.y,
@@ -766,7 +910,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 w2c_r1.y * dL_dmean3d_cam.x + w2c_r2.y * dL_dmean3d_cam.y + w2c_r3.y * dL_dmean3d_cam.z,
                 w2c_r1.z * dL_dmean3d_cam.x + w2c_r2.z * dL_dmean3d_cam.y + w2c_r3.z * dL_dmean3d_cam.z);
 
-            const float3 dL_dmean3d = dL_dmean3d_from_splatting + dL_dmean3d_from_color;
+            const float3 dL_dmean3d = dL_dmean3d_from_splatting + dL_dmean3d_from_color + depth_plane_bwd.dL_dmean3d;
             const float3 clamped_mean = clamp_grad3(dL_dmean3d);
             mean_grads[0] = clamped_mean.x;
             mean_grads[1] = clamped_mean.y;
@@ -780,9 +924,10 @@ namespace fast_lfs::rasterization::kernels::backward {
             const float dL_dvariance_z = rotation.m13 * rotation.m13 * dL_dcov3d.m11 + rotation.m23 * rotation.m23 * dL_dcov3d.m22 + rotation.m33 * rotation.m33 * dL_dcov3d.m33 +
                                          2.0f * (rotation.m13 * rotation.m23 * dL_dcov3d.m12 + rotation.m13 * rotation.m33 * dL_dcov3d.m13 + rotation.m23 * rotation.m33 * dL_dcov3d.m23);
             const float3 dL_draw_scale = make_float3(
-                (raw_scale.x < config::max_raw_scale) ? 2.0f * variance.x * dL_dvariance_x : 0.0f,
-                (raw_scale.y < config::max_raw_scale) ? 2.0f * variance.y * dL_dvariance_y : 0.0f,
-                (raw_scale.z < config::max_raw_scale) ? 2.0f * variance.z * dL_dvariance_z : 0.0f);
+                                             (raw_scale.x < config::max_raw_scale) ? 2.0f * variance.x * dL_dvariance_x : 0.0f,
+                                             (raw_scale.y < config::max_raw_scale) ? 2.0f * variance.y * dL_dvariance_y : 0.0f,
+                                             (raw_scale.z < config::max_raw_scale) ? 2.0f * variance.z * dL_dvariance_z : 0.0f) +
+                                         depth_plane_bwd.dL_draw_scale;
             const float3 clamped_scale_grad = clamp_grad3(dL_draw_scale);
             const uint scale_base = primitive_idx * 3;
             scale_grads[0] = clamped_scale_grad.x + scale_regularization_grad<!DISABLED_FEATURES>(fused_adam, fused_adam.scaling, scale_base) + erank_grads[0];
@@ -793,15 +938,15 @@ namespace fast_lfs::rasterization::kernels::backward {
 
             // raw rotation gradient
             mat3x3 dL_drotation = {
-                2.0f * (rotation_scaled.m11 * dL_dcov3d.m11 + rotation_scaled.m21 * dL_dcov3d.m12 + rotation_scaled.m31 * dL_dcov3d.m13),
-                2.0f * (rotation_scaled.m12 * dL_dcov3d.m11 + rotation_scaled.m22 * dL_dcov3d.m12 + rotation_scaled.m32 * dL_dcov3d.m13),
-                2.0f * (rotation_scaled.m13 * dL_dcov3d.m11 + rotation_scaled.m23 * dL_dcov3d.m12 + rotation_scaled.m33 * dL_dcov3d.m13),
-                2.0f * (rotation_scaled.m11 * dL_dcov3d.m12 + rotation_scaled.m21 * dL_dcov3d.m22 + rotation_scaled.m31 * dL_dcov3d.m23),
-                2.0f * (rotation_scaled.m12 * dL_dcov3d.m12 + rotation_scaled.m22 * dL_dcov3d.m22 + rotation_scaled.m32 * dL_dcov3d.m23),
-                2.0f * (rotation_scaled.m13 * dL_dcov3d.m12 + rotation_scaled.m23 * dL_dcov3d.m22 + rotation_scaled.m33 * dL_dcov3d.m23),
-                2.0f * (rotation_scaled.m11 * dL_dcov3d.m13 + rotation_scaled.m21 * dL_dcov3d.m23 + rotation_scaled.m31 * dL_dcov3d.m33),
-                2.0f * (rotation_scaled.m12 * dL_dcov3d.m13 + rotation_scaled.m22 * dL_dcov3d.m23 + rotation_scaled.m32 * dL_dcov3d.m33),
-                2.0f * (rotation_scaled.m13 * dL_dcov3d.m13 + rotation_scaled.m23 * dL_dcov3d.m23 + rotation_scaled.m33 * dL_dcov3d.m33)};
+                2.0f * (rotation_scaled.m11 * dL_dcov3d.m11 + rotation_scaled.m21 * dL_dcov3d.m12 + rotation_scaled.m31 * dL_dcov3d.m13) + depth_plane_bwd.dL_drotation.m11,
+                2.0f * (rotation_scaled.m12 * dL_dcov3d.m11 + rotation_scaled.m22 * dL_dcov3d.m12 + rotation_scaled.m32 * dL_dcov3d.m13) + depth_plane_bwd.dL_drotation.m12,
+                2.0f * (rotation_scaled.m13 * dL_dcov3d.m11 + rotation_scaled.m23 * dL_dcov3d.m12 + rotation_scaled.m33 * dL_dcov3d.m13) + depth_plane_bwd.dL_drotation.m13,
+                2.0f * (rotation_scaled.m11 * dL_dcov3d.m12 + rotation_scaled.m21 * dL_dcov3d.m22 + rotation_scaled.m31 * dL_dcov3d.m23) + depth_plane_bwd.dL_drotation.m21,
+                2.0f * (rotation_scaled.m12 * dL_dcov3d.m12 + rotation_scaled.m22 * dL_dcov3d.m22 + rotation_scaled.m32 * dL_dcov3d.m23) + depth_plane_bwd.dL_drotation.m22,
+                2.0f * (rotation_scaled.m13 * dL_dcov3d.m12 + rotation_scaled.m23 * dL_dcov3d.m22 + rotation_scaled.m33 * dL_dcov3d.m23) + depth_plane_bwd.dL_drotation.m23,
+                2.0f * (rotation_scaled.m11 * dL_dcov3d.m13 + rotation_scaled.m21 * dL_dcov3d.m23 + rotation_scaled.m31 * dL_dcov3d.m33) + depth_plane_bwd.dL_drotation.m31,
+                2.0f * (rotation_scaled.m12 * dL_dcov3d.m13 + rotation_scaled.m22 * dL_dcov3d.m23 + rotation_scaled.m32 * dL_dcov3d.m33) + depth_plane_bwd.dL_drotation.m32,
+                2.0f * (rotation_scaled.m13 * dL_dcov3d.m13 + rotation_scaled.m23 * dL_dcov3d.m23 + rotation_scaled.m33 * dL_dcov3d.m33) + depth_plane_bwd.dL_drotation.m33};
 
             // Camera-space normal W n: n is the axis of least variance, turned to face the camera.
             float3 dL_dnormal_cam = make_float3(0.0f);
@@ -839,20 +984,54 @@ namespace fast_lfs::rasterization::kernels::backward {
             if constexpr (CAMERA_GRAD) {
                 // Through the camera-space centre W x + b, the covariance (J W) Sigma (J W)^T with J held (its
                 // dependence on the centre is in dL_dmean3d_cam) and the normal; the position only enters the colour.
-                // Under value_only_geometry_grad, keep external depth/normal gradients off the camera pose.
-                const float3 dL_dmean3d_cam_pose = fused_adam.value_only_geometry_grad
-                                                       ? make_float3(dL_dmean3d_cam.x, dL_dmean3d_cam.y, dL_dmean3d_cam.z - dL_ddepth)
-                                                       : dL_dmean3d_cam;
-                const float3 dL_dn_pose = fused_adam.value_only_geometry_grad ? make_float3(0.0f) : dL_dnormal_cam;
-                const float3 dL_dW0 = dL_dmean3d_cam_pose.x * mean3d + j11 * dL_djw_r1 + dL_dn_pose.x * normal_world;
-                const float3 dL_dW1 = dL_dmean3d_cam_pose.y * mean3d + j22 * dL_djw_r2 + dL_dn_pose.y * normal_world;
-                const float3 dL_dW2 = dL_dmean3d_cam_pose.z * mean3d + j13 * dL_djw_r1 + j23 * dL_djw_r2 +
+                // Under value_only_geometry_grad, keep external depth/normal/depth-plane gradients off the camera pose.
+                float3 dL_dmean3d_cam_pose = dL_dmean3d_cam;
+                float3 dL_djw_r1_pose = dL_djw_r1;
+                float3 dL_djw_r2_pose = dL_djw_r2;
+                float3 dL_dn_pose = dL_dnormal_cam;
+                float3 dL_dW0_plane = depth_plane_bwd.dL_dW0;
+                float3 dL_dW1_plane = depth_plane_bwd.dL_dW1;
+                float3 dL_dcam_plane = depth_plane_bwd.dL_dmean3d;
+                if (fused_adam.value_only_geometry_grad) {
+                    const float3 conic_pose = grad_conic[work_idx];
+                    const float3 cov2d_pose = determinant_rcp_sq * make_float3(
+                                                                       2.0f * bc * conic_pose.y - cc * conic_pose.x - bb * conic_pose.z,
+                                                                       bc * conic_pose.x - (ac + bb) * conic_pose.y + ab * conic_pose.z,
+                                                                       2.0f * ab * conic_pose.y - bb * conic_pose.x - aa * conic_pose.z);
+                    dL_djw_r1_pose = 2.0f * make_float3(
+                                                jwc_r1.x * cov2d_pose.x + jwc_r2.x * cov2d_pose.y,
+                                                jwc_r1.y * cov2d_pose.x + jwc_r2.y * cov2d_pose.y,
+                                                jwc_r1.z * cov2d_pose.x + jwc_r2.z * cov2d_pose.y);
+                    dL_djw_r2_pose = 2.0f * make_float3(
+                                                jwc_r1.x * cov2d_pose.y + jwc_r2.x * cov2d_pose.z,
+                                                jwc_r1.y * cov2d_pose.y + jwc_r2.y * cov2d_pose.z,
+                                                jwc_r1.z * cov2d_pose.y + jwc_r2.z * cov2d_pose.z);
+                    const float dj11_p = w2c_r1.x * dL_djw_r1_pose.x + w2c_r1.y * dL_djw_r1_pose.y + w2c_r1.z * dL_djw_r1_pose.z;
+                    const float dj22_p = w2c_r2.x * dL_djw_r2_pose.x + w2c_r2.y * dL_djw_r2_pose.y + w2c_r2.z * dL_djw_r2_pose.z;
+                    const float dj13_p = w2c_r3.x * dL_djw_r1_pose.x + w2c_r3.y * dL_djw_r1_pose.y + w2c_r3.z * dL_djw_r1_pose.z;
+                    const float dj23_p = w2c_r3.x * dL_djw_r2_pose.x + w2c_r3.y * dL_djw_r2_pose.y + w2c_r3.z * dL_djw_r2_pose.z;
+                    const float2 mean2d_pose = grad_mean2d[work_idx];
+                    dL_dmean3d_cam_pose = make_float3(
+                        j11 * mean2d_pose.x - (valid_x ? j11 * dj13_p * inv_depth : 0.0f),
+                        j22 * mean2d_pose.y - (valid_y ? j22 * dj23_p * inv_depth : 0.0f),
+                        -j11 * x * mean2d_pose.x - j22 * y * mean2d_pose.y +
+                            (j11 * (factor_x * tx * dj13_p - dj11_p) + j22 * (factor_y * ty * dj23_p - dj22_p)) * inv_depth);
+                    dL_dn_pose = make_float3(0.0f);
+                    dL_dW0_plane = make_float3(0.0f);
+                    dL_dW1_plane = make_float3(0.0f);
+                    dL_dcam_plane = make_float3(0.0f);
+                }
+                const float3 dL_dW0 = dL_dmean3d_cam_pose.x * mean3d + j11 * dL_djw_r1_pose + dL_dn_pose.x * normal_world + dL_dW0_plane;
+                const float3 dL_dW1 = dL_dmean3d_cam_pose.y * mean3d + j22 * dL_djw_r2_pose + dL_dn_pose.y * normal_world + dL_dW1_plane;
+                const float3 dL_dW2 = dL_dmean3d_cam_pose.z * mean3d + j13 * dL_djw_r1_pose + j23 * dL_djw_r2_pose +
                                       dL_dn_pose.z * normal_world;
+                const float3 dL_dcam_sum = dL_dmean3d_from_color + dL_dcam_plane;
+                const float3 dL_dcam_total = make_float3(-dL_dcam_sum.x, -dL_dcam_sum.y, -dL_dcam_sum.z);
                 const float values[15] = {
                     dL_dW0.x, dL_dW0.y, dL_dW0.z, dL_dmean3d_cam_pose.x,
                     dL_dW1.x, dL_dW1.y, dL_dW1.z, dL_dmean3d_cam_pose.y,
                     dL_dW2.x, dL_dW2.y, dL_dW2.z, dL_dmean3d_cam_pose.z,
-                    -dL_dmean3d_from_color.x, -dL_dmean3d_from_color.y, -dL_dmean3d_from_color.z};
+                    dL_dcam_total.x, dL_dcam_total.y, dL_dcam_total.z};
 #pragma unroll
                 for (int i = 0; i < 15; ++i)
                     camera_grad[i] = values[i];
@@ -1669,6 +1848,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float2* __restrict__ grad_mean2d,
         const float3* __restrict__ grad_conic,
         const float* __restrict__ grad_depth,
+        const float3* __restrict__ grad_depth_plane,
         const float3* __restrict__ grad_normal,
         const float* __restrict__ grad_opacity_helper,
         const float3* __restrict__ grad_color_helper,
@@ -1685,6 +1865,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float clip_top,
         const float clip_bottom,
         const float dilation_scale,
+        const bool surface_depth,
         const SparseGeomAdamArgs geom_adam,
         const SparseReboundState rebound) {
         const uint bidx = (active_block_ids != nullptr) ? active_block_ids[blockIdx.x] : blockIdx.x;
@@ -1893,7 +2074,15 @@ namespace fast_lfs::rasterization::kernels::backward {
             const float determinant_safe = fmaxf(determinant, config::min_cov2d_determinant);
             const float determinant_rcp = 1.0f / determinant_safe;
             const float determinant_rcp_sq = determinant_rcp * determinant_rcp;
-            const float3 dL_dconic = grad_conic[work_idx];
+            const float3 cam_pos = cam_position[0];
+            const DepthPlaneBackwardOut depth_plane_bwd =
+                (grad_depth_plane != nullptr)
+                    ? accumulate_depth_plane_backward(
+                          grad_depth_plane[work_idx], surface_depth, depth_safe, mean3d, cam_pos,
+                          w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
+                          projected[work_idx].conic_opacity, kernel_size)
+                    : DepthPlaneBackwardOut{};
+            const float3 dL_dconic = grad_conic[work_idx] + depth_plane_bwd.dL_dconic;
             const float3 dL_dcov2d = determinant_rcp_sq * make_float3(
                                                               2.0f * bc * dL_dconic.y - cc * dL_dconic.x - bb * dL_dconic.z,
                                                               bc * dL_dconic.x - (ac + bb) * dL_dconic.y + ab * dL_dconic.z,
@@ -1961,8 +2150,8 @@ namespace fast_lfs::rasterization::kernels::backward {
             const float dL_dj13 = w2c_r3.x * dL_djw_r1.x + w2c_r3.y * dL_djw_r1.y + w2c_r3.z * dL_djw_r1.z;
             const float dL_dj23 = w2c_r3.x * dL_djw_r2.x + w2c_r3.y * dL_djw_r2.y + w2c_r3.z * dL_djw_r2.z;
 
-            const float2 dL_dmean2d = grad_mean2d[work_idx];
-            const float dL_ddepth = grad_depth ? grad_depth[work_idx] : 0.0f;
+            const float2 dL_dmean2d = grad_mean2d[work_idx] + depth_plane_bwd.dL_dmean2d;
+            const float dL_ddepth = (grad_depth ? grad_depth[work_idx] : 0.0f) + depth_plane_bwd.dL_ddepth;
             float3 dL_dmean3d_cam = make_float3(
                 j11 * dL_dmean2d.x,
                 j22 * dL_dmean2d.y,
@@ -1984,7 +2173,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 w2c_r1.z * dL_dmean3d_cam.x + w2c_r2.z * dL_dmean3d_cam.y + w2c_r3.z * dL_dmean3d_cam.z);
             const float3 dL_dmean3d_from_color =
                 HAS_COLOR_MEAN_GRAD ? grad_mean3d_from_color_in[work_idx] : make_float3(0.0f, 0.0f, 0.0f);
-            const float3 clamped_mean = clamp_grad3(dL_dmean3d_from_splatting + dL_dmean3d_from_color);
+            const float3 clamped_mean = clamp_grad3(dL_dmean3d_from_splatting + dL_dmean3d_from_color + depth_plane_bwd.dL_dmean3d);
             float mean_grads[3] = {clamped_mean.x, clamped_mean.y, clamped_mean.z};
 
             const float dL_dvariance_x =
@@ -2003,9 +2192,10 @@ namespace fast_lfs::rasterization::kernels::backward {
                 2.0f * (rotation.m13 * rotation.m23 * dL_dcov3d.m12 + rotation.m13 * rotation.m33 * dL_dcov3d.m13 +
                         rotation.m23 * rotation.m33 * dL_dcov3d.m23);
             const float3 dL_draw_scale = make_float3(
-                (raw_scale.x < config::max_raw_scale) ? 2.0f * variance.x * dL_dvariance_x : 0.0f,
-                (raw_scale.y < config::max_raw_scale) ? 2.0f * variance.y * dL_dvariance_y : 0.0f,
-                (raw_scale.z < config::max_raw_scale) ? 2.0f * variance.z * dL_dvariance_z : 0.0f);
+                                             (raw_scale.x < config::max_raw_scale) ? 2.0f * variance.x * dL_dvariance_x : 0.0f,
+                                             (raw_scale.y < config::max_raw_scale) ? 2.0f * variance.y * dL_dvariance_y : 0.0f,
+                                             (raw_scale.z < config::max_raw_scale) ? 2.0f * variance.z * dL_dvariance_z : 0.0f) +
+                                         depth_plane_bwd.dL_draw_scale;
             const float3 clamped_scale_grad = clamp_grad3(dL_draw_scale);
             float scale_grads[3] = {clamped_scale_grad.x, clamped_scale_grad.y, clamped_scale_grad.z};
 
@@ -2062,17 +2252,16 @@ namespace fast_lfs::rasterization::kernels::backward {
             }
 
             mat3x3 dL_drotation = {
-                2.0f * (rotation_scaled.m11 * dL_dcov3d.m11 + rotation_scaled.m21 * dL_dcov3d.m12 + rotation_scaled.m31 * dL_dcov3d.m13),
-                2.0f * (rotation_scaled.m12 * dL_dcov3d.m11 + rotation_scaled.m22 * dL_dcov3d.m12 + rotation_scaled.m32 * dL_dcov3d.m13),
-                2.0f * (rotation_scaled.m13 * dL_dcov3d.m11 + rotation_scaled.m23 * dL_dcov3d.m12 + rotation_scaled.m33 * dL_dcov3d.m13),
-                2.0f * (rotation_scaled.m11 * dL_dcov3d.m12 + rotation_scaled.m21 * dL_dcov3d.m22 + rotation_scaled.m31 * dL_dcov3d.m23),
-                2.0f * (rotation_scaled.m12 * dL_dcov3d.m12 + rotation_scaled.m22 * dL_dcov3d.m22 + rotation_scaled.m32 * dL_dcov3d.m23),
-                2.0f * (rotation_scaled.m13 * dL_dcov3d.m12 + rotation_scaled.m23 * dL_dcov3d.m22 + rotation_scaled.m33 * dL_dcov3d.m23),
-                2.0f * (rotation_scaled.m11 * dL_dcov3d.m13 + rotation_scaled.m21 * dL_dcov3d.m23 + rotation_scaled.m31 * dL_dcov3d.m33),
-                2.0f * (rotation_scaled.m12 * dL_dcov3d.m13 + rotation_scaled.m22 * dL_dcov3d.m23 + rotation_scaled.m32 * dL_dcov3d.m33),
-                2.0f * (rotation_scaled.m13 * dL_dcov3d.m13 + rotation_scaled.m23 * dL_dcov3d.m23 + rotation_scaled.m33 * dL_dcov3d.m33)};
+                2.0f * (rotation_scaled.m11 * dL_dcov3d.m11 + rotation_scaled.m21 * dL_dcov3d.m12 + rotation_scaled.m31 * dL_dcov3d.m13) + depth_plane_bwd.dL_drotation.m11,
+                2.0f * (rotation_scaled.m12 * dL_dcov3d.m11 + rotation_scaled.m22 * dL_dcov3d.m12 + rotation_scaled.m32 * dL_dcov3d.m13) + depth_plane_bwd.dL_drotation.m12,
+                2.0f * (rotation_scaled.m13 * dL_dcov3d.m11 + rotation_scaled.m23 * dL_dcov3d.m12 + rotation_scaled.m33 * dL_dcov3d.m13) + depth_plane_bwd.dL_drotation.m13,
+                2.0f * (rotation_scaled.m11 * dL_dcov3d.m12 + rotation_scaled.m21 * dL_dcov3d.m22 + rotation_scaled.m31 * dL_dcov3d.m23) + depth_plane_bwd.dL_drotation.m21,
+                2.0f * (rotation_scaled.m12 * dL_dcov3d.m12 + rotation_scaled.m22 * dL_dcov3d.m22 + rotation_scaled.m32 * dL_dcov3d.m23) + depth_plane_bwd.dL_drotation.m22,
+                2.0f * (rotation_scaled.m13 * dL_dcov3d.m12 + rotation_scaled.m23 * dL_dcov3d.m22 + rotation_scaled.m33 * dL_dcov3d.m23) + depth_plane_bwd.dL_drotation.m23,
+                2.0f * (rotation_scaled.m11 * dL_dcov3d.m13 + rotation_scaled.m21 * dL_dcov3d.m23 + rotation_scaled.m31 * dL_dcov3d.m33) + depth_plane_bwd.dL_drotation.m31,
+                2.0f * (rotation_scaled.m12 * dL_dcov3d.m13 + rotation_scaled.m22 * dL_dcov3d.m23 + rotation_scaled.m32 * dL_dcov3d.m33) + depth_plane_bwd.dL_drotation.m32,
+                2.0f * (rotation_scaled.m13 * dL_dcov3d.m13 + rotation_scaled.m23 * dL_dcov3d.m23 + rotation_scaled.m33 * dL_dcov3d.m33) + depth_plane_bwd.dL_drotation.m33};
 
-            const float3 cam_pos = cam_position[0];
             if (grad_normal != nullptr) {
                 const float3 dL_dnormal_cam = grad_normal[work_idx];
                 const float3 g_world = make_float3(
@@ -2572,7 +2761,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint* __restrict__ contributor_positions,
         const uint* __restrict__ primitive_work_indices,
         const ProjectedRecord* __restrict__ projected,
-        const float* __restrict__ primitive_depths,
+        const float3* __restrict__ primitive_depth_planes,
         const float3* __restrict__ primitive_normals,
         const float* __restrict__ grad_image,
         const BackgroundAlphaGradient background_grad,
@@ -2583,7 +2772,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float* __restrict__ tile_final_transmittance,
         float2* __restrict__ grad_mean2d,
         float3* __restrict__ grad_conic,
-        float* __restrict__ grad_depth,
+        float3* __restrict__ grad_depth_plane,
         float3* __restrict__ grad_normal,
         float* __restrict__ grad_compensated_opacity,
         float3* __restrict__ grad_color,
@@ -2731,8 +2920,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         // order of the `kU*` indices below.
         constexpr int kUConicZ = 0;
         constexpr int kUColor = 1;
-        constexpr int kUDepth = 4;
-        constexpr int kUNormal = kUDepth + (DEPTH_CHANNEL ? 1 : 0);
+        constexpr int kUNormal = 4;
         // MRNF sums weight and error; MCMC reads the error row alone.
         constexpr int kDensificationFields = DENSIFICATION_TYPE == DensificationType::MRNF   ? 2
                                              : DENSIFICATION_TYPE == DensificationType::MCMC ? 1
@@ -2742,18 +2930,15 @@ namespace fast_lfs::rasterization::kernels::backward {
         constexpr int kU = kUEdge + (EDGE_CHANNEL ? 1 : 0);
         // Output field ids of the accumulation targets.
         constexpr int kFieldMeanX = 0, kFieldMeanY = 1, kFieldConicX = 2, kFieldConicY = 3, kFieldConicZ = 4;
-        constexpr int kFieldDepth = 5, kFieldOpacity = 6, kFieldColor = 7, kFieldNormal = 10;
+        constexpr int kFieldDepthS0 = 5, kFieldDepthS1 = 6, kFieldDepthS2 = 7;
+        constexpr int kFieldOpacity = 8, kFieldColor = 9, kFieldNormal = 12;
         constexpr int kFieldDensification = kFieldNormal + (NORMAL_CHANNEL ? 3 : 0);
         constexpr int kFieldEdge = kFieldDensification + kDensificationFields;
         auto u_field = [](const int u) {
             if (u == kUConicZ)
                 return kFieldConicZ;
-            if (u < kUDepth)
+            if (u < kUNormal)
                 return kFieldColor + u - kUColor;
-            if constexpr (DEPTH_CHANNEL) {
-                if (u == kUDepth)
-                    return kFieldDepth;
-            }
             if constexpr (NORMAL_CHANNEL) {
                 if (u >= kUNormal && u < kUDensification)
                     return kFieldNormal + u - kUNormal;
@@ -2769,11 +2954,13 @@ namespace fast_lfs::rasterization::kernels::backward {
             float* target_ptr = nullptr;
             if (field < kFieldConicX)
                 target_ptr = reinterpret_cast<float*>(grad_mean2d) + 2 * row + field;
-            else if (field < kFieldDepth)
+            else if (field < kFieldDepthS0)
                 target_ptr = reinterpret_cast<float*>(grad_conic) + 3 * row + field - kFieldConicX;
-            else if (field == kFieldDepth) {
+            else if (field < kFieldOpacity) {
                 if constexpr (DEPTH_CHANNEL)
-                    target_ptr = grad_depth + work;
+                    target_ptr = grad_depth_plane != nullptr
+                                     ? reinterpret_cast<float*>(grad_depth_plane) + 3 * row + field - kFieldDepthS0
+                                     : nullptr;
             } else if (field == kFieldOpacity)
                 target_ptr = grad_compensated_opacity + work;
             else if (field < kFieldNormal)
@@ -2788,8 +2975,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                              primitive;
             else if constexpr (EDGE_CHANNEL)
                 target_ptr = edge_score_out != nullptr ? edge_score_out + primitive : nullptr;
+            const bool should_clamp = (field < kFieldDensification) && (field < kFieldDepthS0 || field >= kFieldOpacity);
             if (target_ptr != nullptr)
-                atomicAdd(target_ptr, field < kFieldDensification ? clamp_grad(value) : value);
+                atomicAdd(target_ptr, should_clamp ? clamp_grad(value) : value);
         };
 
         __shared__ uint s_position[config::block_size_blend_backward];
@@ -2800,14 +2988,17 @@ namespace fast_lfs::rasterization::kernels::backward {
         __shared__ float3 s_conic_base2[config::block_size_blend_backward];
         __shared__ float2 s_opacity[config::block_size_blend_backward];
         __shared__ float4 s_color[config::block_size_blend_backward];
-        __shared__ float s_depth[DEPTH_CHANNEL ? config::block_size_blend_backward : 1];
+        __shared__ float3 s_depth_plane[DEPTH_CHANNEL ? config::block_size_blend_backward : 1];
         __shared__ float3 s_normal[NORMAL_CHANNEL ? config::block_size_blend_backward : 1];
-        const bool stage_depth = DEPTH_CHANNEL && grad_depth_map != nullptr;
+        const bool stage_depth = DEPTH_CHANNEL && grad_depth_map != nullptr &&
+                                 primitive_depth_planes != nullptr && grad_depth_plane != nullptr;
         const uint warp_base = warp * 32u;
 
         struct SplatSums {
             float h;
             float h_dy;
+            float e;
+            float e_dv;
             float u[kU];
             float peak;
             bool contributed;
@@ -2823,21 +3014,25 @@ namespace fast_lfs::rasterization::kernels::backward {
             const float3 color_grad_factor = make_float3((factor_bits & 1u) ? 1.0f : 0.0f,
                                                          (factor_bits & 2u) ? 1.0f : 0.0f,
                                                          (factor_bits & 4u) ? 1.0f : 0.0f);
-            float depth = 0.0f;
+            float3 depth_plane = make_float3(0.0f, 0.0f, 0.0f);
             if constexpr (DEPTH_CHANNEL)
-                depth = stage_depth ? s_depth[slot] : 0.0f;
+                depth_plane = stage_depth ? s_depth_plane[slot] : make_float3(0.0f, 0.0f, 0.0f);
             float3 normal = make_float3(0.0f);
             if constexpr (NORMAL_CHANNEL)
                 normal = s_normal[slot];
-            const AlphaColumn column = AlphaColumn::at(conic_base2, s_opacity[slot].x, mean2d.x - center_x);
+            const float dx = mean2d.x - center_x;
+            const float du = -dx;
+            const AlphaColumn column = AlphaColumn::at(conic_base2, s_opacity[slot].x, dx);
             const float dy0 = mean2d.y - center_y0;
 
             SplatSums sums{};
             float h[2];
+            float e[2] = {0.0f, 0.0f};
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
                 const bool eligible = inside[k] && position < last[k];
-                const float unclamped = eligible ? column.alpha(conic_base2.z, dy0 - static_cast<float>(k)) : 0.0f;
+                const float dy_k = dy0 - static_cast<float>(k);
+                const float unclamped = eligible ? column.alpha(conic_base2.z, dy_k) : 0.0f;
                 const bool accepted = eligible && alpha_accepted(unclamped);
                 const float alpha = accepted ? clamped_alpha(unclamped) : 0.0f;
                 const bool saturated = unclamped >= config::max_fragment_alpha;
@@ -2847,8 +3042,16 @@ namespace fast_lfs::rasterization::kernels::backward {
                     sums.peak = fmaxf(sums.peak, w);
                 const float3 pixel_grad_color = accepted ? grad_c[k] : make_float3(0.0f);
                 float pixel_grad_depth = 0.0f;
-                if constexpr (DEPTH_CHANNEL)
+                float depth_k = 0.0f;
+                if constexpr (DEPTH_CHANNEL) {
                     pixel_grad_depth = accepted ? grad_d[k] : 0.0f;
+                    if (stage_depth && accepted) {
+                        const float inv_z_k = depth_plane.x + depth_plane.y * du + depth_plane.z * (-dy_k);
+                        depth_k = 1.0f / fmaxf(inv_z_k, 0.25f * depth_plane.x);
+                        const float r_k = depth_k * depth_plane.x;
+                        e[k] = w * pixel_grad_depth * (r_k * r_k);
+                    }
+                }
                 const float normal_dot_grad = NORMAL_CHANNEL && accepted ? dot(normal, grad_n[k]) : 0.0f;
                 float3 dL_dcolor = w * pixel_grad_color * color_grad_factor;
                 float variance_cost = 0.0f;
@@ -2867,7 +3070,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 float contrib_dot = dot(color, pixel_grad_color);
                 if constexpr (DEPTH_CHANNEL) {
                     if (!value_only_geometry_grad)
-                        contrib_dot += depth * pixel_grad_depth;
+                        contrib_dot += depth_k * pixel_grad_depth;
                 }
                 if constexpr (NORMAL_CHANNEL) {
                     if (!value_only_geometry_grad)
@@ -2880,8 +3083,6 @@ namespace fast_lfs::rasterization::kernels::backward {
                 sums.u[kUColor] += dL_dcolor.x;
                 sums.u[kUColor + 1] += dL_dcolor.y;
                 sums.u[kUColor + 2] += dL_dcolor.z;
-                if constexpr (DEPTH_CHANNEL)
-                    sums.u[kUDepth] += w * pixel_grad_depth;
                 if constexpr (NORMAL_CHANNEL) {
                     const float3 pixel_grad_normal = accepted ? grad_n[k] : make_float3(0.0f);
                     sums.u[kUNormal] += w * pixel_grad_normal.x;
@@ -2899,7 +3100,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 float next_grad_T = dot(pixel_grad_color, alpha * color) + grad_T_after * (1.0f - alpha);
                 if constexpr (DEPTH_CHANNEL) {
                     if (!value_only_geometry_grad)
-                        next_grad_T += alpha * depth * pixel_grad_depth;
+                        next_grad_T += alpha * depth_k * pixel_grad_depth;
                 }
                 if constexpr (NORMAL_CHANNEL) {
                     if (!value_only_geometry_grad)
@@ -2916,6 +3117,11 @@ namespace fast_lfs::rasterization::kernels::backward {
             sums.h = h[0] + h[1];
             sums.h_dy = __fmaf_rn(dy0, sums.h, -h[1]);
             sums.u[kUConicZ] = 0.5f * __fmaf_rn(dy0, sums.h_dy - h[1], h[1]);
+            if constexpr (DEPTH_CHANNEL) {
+                // dv_0 = -dy0, dv_1 = 1 - dy0 => sum e dv = -dy0 * (e0 + e1) + e1.
+                sums.e = e[0] + e[1];
+                sums.e_dv = __fmaf_rn(-dy0, sums.e, e[1]);
+            }
             return sums;
         };
         // Mean, conic and opacity terms of one column from its reduced sums.
@@ -2947,16 +3153,24 @@ namespace fast_lfs::rasterization::kernels::backward {
                 field = row_pair == 0 ? kFieldMeanX : row_pair == 1 ? kFieldMeanY
                                                   : row_pair == 2   ? kFieldConicX
                                                                     : kFieldConicY;
-            else if (index == 1)
-                field = row_pair == 0 ? kFieldOpacity : -1;
-            else if (index > 1) {
+            else if (index == 1) {
+                if constexpr (DEPTH_CHANNEL) {
+                    field = row_pair == 0   ? kFieldOpacity
+                            : row_pair == 1 ? kFieldDepthS0
+                            : row_pair == 2 ? kFieldDepthS1
+                                            : kFieldDepthS2;
+                } else {
+                    field = row_pair == 0 ? kFieldOpacity : -1;
+                }
+            } else if (index > 1) {
                 const int u = halving_index<kU, 16u, 2>(lane, index - 2);
                 field = u >= 0 ? u_field(u) : -1;
             }
             single_fields[f] = field;
         }
         constexpr int kUFolded = (kU + 1) / 2;
-        constexpr int kPair = 3 + kUFolded;
+        constexpr int kPairPrefix = DEPTH_CHANNEL ? 4 : 3;
+        constexpr int kPair = kPairPrefix + kUFolded;
         constexpr int kPairOut = (kPair + 7) / 8;
         const bool second_row_pair = (lane & 8u) != 0;
         int pair_fields[kPairOut];
@@ -2969,9 +3183,11 @@ namespace fast_lfs::rasterization::kernels::backward {
             else if (index == 1)
                 field = second_row_pair ? kFieldConicY : kFieldConicX;
             else if (index == 2)
-                field = second_row_pair ? -1 : kFieldOpacity;
-            else if (index >= 3) {
-                const int u = halving_index<kU, 8u, 1>(lane, index - 3);
+                field = second_row_pair ? (DEPTH_CHANNEL ? kFieldDepthS0 : -1) : kFieldOpacity;
+            else if (DEPTH_CHANNEL && index == 3)
+                field = second_row_pair ? kFieldDepthS2 : kFieldDepthS1;
+            else if (index >= kPairPrefix) {
+                const int u = halving_index<kU, 8u, 1>(lane, index - kPairPrefix);
                 field = u >= 0 ? u_field(u) : -1;
             }
             pair_fields[f] = field;
@@ -3028,7 +3244,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                         s_color[slot] = make_float4(color_clamped.x, color_clamped.y, color_clamped.z, __uint_as_float(factor_bits));
                         if constexpr (DEPTH_CHANNEL) {
                             if (stage_depth)
-                                s_depth[slot] = primitive_depths[work_idx];
+                                s_depth_plane[slot] = primitive_depth_planes[work_idx];
                         }
                         if constexpr (NORMAL_CHANNEL)
                             s_normal[slot] = primitive_normals[work_idx];
@@ -3058,6 +3274,12 @@ namespace fast_lfs::rasterization::kernels::backward {
                     if (__any_sync(0xffffffffu, sums.contributed)) {
                         float h = sums.h;
                         float h_dy = sums.h_dy;
+                        float e_col = 0.0f;
+                        float e_dv_col = 0.0f;
+                        if constexpr (DEPTH_CHANNEL) {
+                            e_col = sums.e;
+                            e_dv_col = sums.e_dv;
+                        }
                         float vertical[kU];
 #pragma unroll
                         for (int u = 0; u < kU; ++u)
@@ -3068,13 +3290,25 @@ namespace fast_lfs::rasterization::kernels::backward {
                         for (int offset = 16; offset >= 8; offset /= 2) {
                             h += __shfl_xor_sync(0xffffffffu, h, offset);
                             h_dy += __shfl_xor_sync(0xffffffffu, h_dy, offset);
+                            if constexpr (DEPTH_CHANNEL) {
+                                e_col += __shfl_xor_sync(0xffffffffu, e_col, offset);
+                                e_dv_col += __shfl_xor_sync(0xffffffffu, e_dv_col, offset);
+                            }
                         }
                         const auto terms = column_terms(slot, h, h_dy);
                         float values[kSingle];
                         values[0] = row_pair == 0 ? terms.mean_x : row_pair == 1 ? terms.mean_y
                                                                : row_pair == 2   ? terms.conic_x
                                                                                  : terms.conic_y;
-                        values[1] = row_pair == 0 ? terms.opacity : 0.0f;
+                        if constexpr (DEPTH_CHANNEL) {
+                            const float du_col = center_x - s_mean2d[slot].x;
+                            values[1] = row_pair == 0   ? terms.opacity
+                                        : row_pair == 1 ? e_col
+                                        : row_pair == 2 ? (du_col * e_col)
+                                                        : e_dv_col;
+                        } else {
+                            values[1] = row_pair == 0 ? terms.opacity : 0.0f;
+                        }
 #pragma unroll
                         for (int u = 0; u < kUVertical; ++u)
                             values[2 + u] = vertical[u];
@@ -3105,6 +3339,12 @@ namespace fast_lfs::rasterization::kernels::backward {
                         const bool my_half_contrib = (contrib_ballot & (upper ? 0xffff0000u : 0x0000ffffu)) != 0u;
                         float h = sums.h;
                         float h_dy = sums.h_dy;
+                        float e_col = 0.0f;
+                        float e_dv_col = 0.0f;
+                        if constexpr (DEPTH_CHANNEL) {
+                            e_col = sums.e;
+                            e_dv_col = sums.e_dv;
+                        }
                         float folded[kU];
 #pragma unroll
                         for (int u = 0; u < kU; ++u)
@@ -3112,20 +3352,32 @@ namespace fast_lfs::rasterization::kernels::backward {
                         halving_step<kU, 8>(folded, lane);
                         h += __shfl_xor_sync(0xffffffffu, h, 8);
                         h_dy += __shfl_xor_sync(0xffffffffu, h_dy, 8);
+                        if constexpr (DEPTH_CHANNEL) {
+                            e_col += __shfl_xor_sync(0xffffffffu, e_col, 8);
+                            e_dv_col += __shfl_xor_sync(0xffffffffu, e_dv_col, 8);
+                        }
                         float values[kPair];
                         if (my_half_contrib) {
                             const auto terms = column_terms(my_slot, h, h_dy);
                             values[0] = second_row_pair ? terms.mean_y : terms.mean_x;
                             values[1] = second_row_pair ? terms.conic_y : terms.conic_x;
-                            values[2] = second_row_pair ? 0.0f : terms.opacity;
+                            if constexpr (DEPTH_CHANNEL) {
+                                const float du_col = center_x - s_mean2d[my_slot].x;
+                                values[2] = second_row_pair ? e_col : terms.opacity;
+                                values[3] = second_row_pair ? e_dv_col : (du_col * e_col);
+                            } else {
+                                values[2] = second_row_pair ? 0.0f : terms.opacity;
+                            }
                         } else {
                             values[0] = 0.0f;
                             values[1] = 0.0f;
                             values[2] = 0.0f;
+                            if constexpr (DEPTH_CHANNEL)
+                                values[3] = 0.0f;
                         }
 #pragma unroll
                         for (int u = 0; u < kUFolded; ++u)
-                            values[3 + u] = folded[u];
+                            values[kPairPrefix + u] = folded[u];
                         halving_step<kPair, 4>(values, lane);
                         halving_step<(kPair + 1) / 2, 2>(values, lane);
                         halving_step<((kPair + 1) / 2 + 1) / 2, 1>(values, lane);

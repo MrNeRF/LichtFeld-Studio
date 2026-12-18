@@ -358,7 +358,7 @@ namespace gsplat_lfs {
         float* __restrict__ densification_error,
         const scalar_t* __restrict__ densification_error_map,
         const float* __restrict__ edge_weight_map,
-        float* __restrict__ edge_score_out, const TileRange tiles,
+        float* __restrict__ edge_score_out, const TileRange tiles, const bool /*surface_depth*/,
         const bool /*value_only_geometry_grad*/) {
         auto block = cg::this_thread_block();
         const uint32_t cid = block.group_index().x;
@@ -618,7 +618,7 @@ namespace gsplat_lfs {
         float* __restrict__ densification_error,              // [N] or nullptr
         const scalar_t* __restrict__ densification_error_map, // [H, W] or nullptr
         const float* __restrict__ edge_weight_map,
-        float* __restrict__ edge_score_out, const TileRange tiles,
+        float* __restrict__ edge_score_out, const TileRange tiles, const bool surface_depth,
         const bool value_only_geometry_grad) {
         auto block = cg::this_thread_block();
         uint32_t cid = block.group_index().x;
@@ -668,6 +668,14 @@ namespace gsplat_lfs {
             radial_coeffs, tangential_coeffs, thin_prism_coeffs);
         const vec3 ray_d = ray.ray_dir;
         const vec3 ray_o = ray.ray_org;
+        constexpr uint32_t kDepthCh = (CDIM == 1u) ? 0u : 3u;
+        float sigma_px = 1.0f;
+        if constexpr (CDIM != 3u) {
+            if (camera_model_type == CameraModelType::PINHOLE) {
+                const scalar_t* v = viewmats0 + cid * 16;
+                sigma_px = v[8] * ray_d.x + v[9] * ray_d.y + v[10] * ray_d.z;
+            }
+        }
 
         // keep not rasterizing threads around for reading data
         const bool active = (i < image_height && j < image_width) && ray.valid_flag;
@@ -837,8 +845,51 @@ namespace gsplat_lfs {
                     if (valid) {
                         T *= ra;
                         const float fac = alpha * T;
+                        bool use_surface_val = false;
+                        bool use_surface_grad = false;
+                        float clamp_tc_scale = 0.0f;
+                        float clamp_inv_rd_sq = 0.0f;
+                        float b_sq = 0.0f;
+                        float t_star = 0.0f;
+                        float depth_val = 0.0f;
+                        if constexpr (CDIM != 3u) {
+                            depth_val = rgbs_batch[t * CDIM + kDepthCh];
+                            if (surface_depth) {
+                                b_sq = glm::dot(grd, grd);
+                                if (b_sq > 1e-20f) {
+                                    const float raw_t = -glm::dot(grd, gro) / b_sq;
+                                    const float rd_sq = glm::dot(ray_d, ray_d);
+                                    const float t_c =
+                                        (rd_sq > 1e-20f) ? (-glm::dot(o_minus_mu, ray_d) / rd_sq) : 0.0f;
+                                    if (isfinite(raw_t) && t_c > 1e-4f) {
+                                        const float t_lo = 0.67f * t_c;
+                                        const float t_hi = 2.0f * t_c;
+                                        use_surface_val = true;
+                                        if (raw_t > t_lo && raw_t < t_hi) {
+                                            t_star = raw_t;
+                                            use_surface_grad = true;
+                                        } else if (raw_t <= t_lo) {
+                                            t_star = t_lo;
+                                            clamp_tc_scale = 0.67f;
+                                            clamp_inv_rd_sq = 1.0f / rd_sq;
+                                        } else {
+                                            t_star = t_hi;
+                                            clamp_tc_scale = 2.0f;
+                                            clamp_inv_rd_sq = 1.0f / rd_sq;
+                                        }
+                                        depth_val = sigma_px * t_star;
+                                    }
+                                }
+                            }
+                        }
 #pragma unroll
                         for (uint32_t k = 0; k < CDIM; ++k) {
+                            if constexpr (CDIM != 3u) {
+                                if (k == kDepthCh && use_surface_val) {
+                                    v_rgb_local[k] = 0.f;
+                                    continue;
+                                }
+                            }
                             v_rgb_local[k] = fac * v_render_c[k];
                         }
                         if (do_dens) {
@@ -860,21 +911,36 @@ namespace gsplat_lfs {
                                     continue;
                                 }
                             }
-                            v_alpha += (rgbs_batch[t * CDIM + k] * T - buffer[k] * ra) *
-                                       v_render_c[k];
+                            const float ck = (CDIM != 3u && k == kDepthCh) ? depth_val : rgbs_batch[t * CDIM + k];
+                            v_alpha += (ck * T - buffer[k] * ra) * v_render_c[k];
                         }
                         v_alpha += T_final * ra * v_render_a;
                         if (have_bg) {
                             v_alpha += -T_final * ra * bg_accum;
                         }
 
-                        if (opac * vis <= 0.999f) {
-                            const float v_vis = opac * v_alpha;
-                            const float v_gradDist = -0.5f * vis * v_vis;
-                            const vec3 v_gcrod = 2.0f * v_gradDist * gcrod;
-                            const vec3 v_grd_n = -glm::cross(v_gcrod, gro);
-                            const vec3 v_gro = glm::cross(v_gcrod, grd_n);
-                            const vec3 v_grd = safe_normalize_bw(grd, v_grd_n);
+                        const bool vis_unclamped = (opac * vis <= 0.999f);
+                        const float s_surf =
+                            (CDIM != 3u && use_surface_grad) ? (fac * v_render_c[kDepthCh] * sigma_px) : 0.f;
+                        if (vis_unclamped || s_surf != 0.f) {
+                            vec3 v_gro = {0.f, 0.f, 0.f};
+                            vec3 v_grd = {0.f, 0.f, 0.f};
+                            if (vis_unclamped) {
+                                const float v_vis = opac * v_alpha;
+                                const float v_gradDist = -0.5f * vis * v_vis;
+                                const vec3 v_gcrod = 2.0f * v_gradDist * gcrod;
+                                const vec3 v_grd_n = -glm::cross(v_gcrod, gro);
+                                v_gro = glm::cross(v_gcrod, grd_n);
+                                v_grd = safe_normalize_bw(grd, v_grd_n);
+                                v_opacity_local = vis * v_alpha;
+                            }
+                            if constexpr (CDIM != 3u) {
+                                if (s_surf != 0.f) {
+                                    const float inv_b = 1.0f / b_sq;
+                                    v_gro += (-s_surf * inv_b) * grd;
+                                    v_grd += (-s_surf * inv_b) * (gro + (2.0f * t_star) * grd);
+                                }
+                            }
                             const mat3 v_Mt = glm::outerProduct(v_grd, ray_d) +
                                               glm::outerProduct(v_gro, o_minus_mu);
                             const vec3 v_o_minus_mu = glm::transpose(Mt) * v_gro;
@@ -884,12 +950,20 @@ namespace gsplat_lfs {
                             const mat3 R = quat_to_rotmat(quat);
                             quat_scale_to_preci_half_vjp(
                                 quat, scale_act, R, glm::transpose(v_Mt), v_quat_local, v_scale_local);
-                            v_opacity_local = vis * v_alpha;
+                        }
+
+                        if constexpr (CDIM != 3u) {
+                            if (clamp_tc_scale > 0.0f) {
+                                const float s_clamp =
+                                    clamp_tc_scale * fac * v_render_c[kDepthCh] * sigma_px * clamp_inv_rd_sq;
+                                v_mean_local += s_clamp * ray_d;
+                            }
                         }
 
 #pragma unroll
                         for (uint32_t k = 0; k < CDIM; ++k) {
-                            buffer[k] += rgbs_batch[t * CDIM + k] * fac;
+                            const float ck = (CDIM != 3u && k == kDepthCh) ? depth_val : rgbs_batch[t * CDIM + k];
+                            buffer[k] += ck * fac;
                         }
                     }
                     warpSum<CDIM>(v_rgb_local, warp);
@@ -999,7 +1073,7 @@ namespace gsplat_lfs {
         const float* densification_error_map,
         const float* edge_weight_map,
         float* edge_score_out,
-        cudaStream_t stream, TileRange tiles, bool value_only_geometry_grad) {
+        cudaStream_t stream, TileRange tiles, bool surface_depth, bool value_only_geometry_grad) {
         const bool packed = false; // Only support non-packed for now
         const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
         const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
@@ -1060,7 +1134,7 @@ namespace gsplat_lfs {
                 densification_error,
                 densification_error_map,
                 edge_weight_map,
-                edge_score_out, tiles, value_only_geometry_grad);
+                edge_score_out, tiles, surface_depth, value_only_geometry_grad);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd");
         };
 
@@ -1202,7 +1276,7 @@ namespace gsplat_lfs {
         const float* densification_error_map,                                  \
         const float* edge_weight_map,                                          \
         float* edge_score_out,                                                 \
-        cudaStream_t stream, TileRange tiles, bool value_only_geometry_grad);
+        cudaStream_t stream, TileRange tiles, bool surface_depth, bool value_only_geometry_grad);
 
     __INS__(1)
     __INS__(3)

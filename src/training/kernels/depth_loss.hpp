@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cuda_runtime.h>
 #include <vector>
 
@@ -182,5 +183,41 @@ namespace lfs::training::kernels {
         const DepthRayGrid* ray_grid = nullptr,
         const float* confidence = nullptr,
         bool wrap_horizontal = false);
+
+    struct MetricDepthLossOptions {
+        float deadband_m = 0.02f;
+        float sigma_abs_m = 0.02f;
+        float sigma_rel = 0.015f;
+        float mono_sigma_abs_m = 0.05f;
+        float mono_sigma_rel = 0.05f;
+        float mono_confidence_threshold = 0.99f;
+        float huber_k = 1.345f;
+        float outlier_taper_start = 0.0f; // Optional C1 cosine redescending taper start (in sigma units; <= huber_k disables -> pure Huber)
+        float outlier_taper_end = 0.0f;   // Optional C1 cosine redescending taper end where gradient reaches 0
+        float gradient_term_weight = 0.0f;
+        float grad_jump_rel = 0.05f;
+        bool wrap_horizontal = false;
+        const std::uint8_t* mono_source_mask = nullptr;
+    };
+
+    // Physically calibrated metric Huber depth supervision in linear depth (meters)
+    // with per-pixel noise scale sigma(Z) = sigma_abs + sigma_rel * Z and deadband.
+    // Reuses depth_loss_partial_count(num_pixels) for `partial_sums`.
+    void launch_metric_depth_loss(
+        const float* rendered_depth_accum,
+        const float* rendered_alpha_accum,
+        const float* target_depth,
+        float* grad_depth,
+        float* grad_alpha,
+        float* loss_out,
+        float* partial_sums,
+        int width,
+        int height,
+        float weight,
+        const MetricDepthLossOptions& options = {},
+        cudaStream_t stream = nullptr,
+        const float* pixel_weight = nullptr,
+        const DepthRayGrid* ray_grid = nullptr,
+        const float* confidence = nullptr);
 
 } // namespace lfs::training::kernels
