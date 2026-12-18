@@ -3542,7 +3542,7 @@ TEST(DepthFusionConsolidation, SkyMaskCarvesFloatingGhostPreservingSolidSurfaceA
     mask_holders.reserve(cameras.size());
     for (size_t c = 0; c < cameras.size(); ++c) {
         std::vector<float> depth_buf(kW * kH, 0.f);
-        std::vector<float> mask_buf(kW * kH, 0.f); // default open sky
+        std::vector<float> sky_buf(kW * kH, 1.f); // default confirmed open sky
         const bool ghost_view = c < 2;
         for (int y = 0; y < kH; ++y) {
             for (int x = 0; x < kW; ++x) {
@@ -3551,7 +3551,7 @@ TEST(DepthFusionConsolidation, SkyMaskCarvesFloatingGhostPreservingSolidSurfaceA
                 const float wy_solid = (float(y) - kCy) * 2.00f / kF;
                 if (wx_solid >= -0.58f && wx_solid <= -0.22f && std::abs(wy_solid) <= 0.18f) {
                     depth_buf[size_t(y) * kW + x] = 2.00f;
-                    mask_buf[size_t(y) * kW + x] = 1.f;
+                    sky_buf[size_t(y) * kW + x] = 0.f;
                     continue;
                 }
                 if (ghost_view) {
@@ -3559,16 +3559,16 @@ TEST(DepthFusionConsolidation, SkyMaskCarvesFloatingGhostPreservingSolidSurfaceA
                     const float wy_ghost = (float(y) - kCy) * 1.40f / kF;
                     if (wx_ghost >= 0.20f && wx_ghost <= 0.60f && std::abs(wy_ghost) <= 0.20f) {
                         depth_buf[size_t(y) * kW + x] = 1.40f;
-                        mask_buf[size_t(y) * kW + x] = 1.f;
+                        sky_buf[size_t(y) * kW + x] = 0.f;
                     }
                 }
             }
         }
-        mask_holders.push_back(lfs::core::Tensor::from_vector(mask_buf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU));
+        mask_holders.push_back(lfs::core::Tensor::from_vector(sky_buf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU));
         const auto mask_tensor = mask_holders.back();
         DepthFusionInput v;
         v.depth = lfs::core::Tensor::from_vector(depth_buf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
-        v.materialize_mask = [mask_tensor] { return mask_tensor; };
+        v.materialize_sky_mask = [mask_tensor] { return mask_tensor; };
         v.width = kW;
         v.height = kH;
         v.fx = kF;
@@ -3711,14 +3711,14 @@ TEST(DepthFusionConsolidation, ProjectiveSurfelsRunsConsolidationCarving) {
     for (int i = 0; i < 6; ++i) {
         cameras.push_back({float(i) * 0.10f, 0.f, 0.f});
         std::vector<float> depth(kW * kH, 2.0f);
-        std::vector<float> mask(kW * kH, 1.f);
-        masks.push_back(lfs::core::Tensor::from_vector(mask, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU));
+        std::vector<float> sky(kW * kH, 0.f);
+        masks.push_back(lfs::core::Tensor::from_vector(sky, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU));
         const auto m = masks.back();
         DepthFusionInput v;
         v.depth = lfs::core::Tensor::from_vector(depth, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
         v.normal = nrm;
         v.rgb = rgb;
-        v.materialize_mask = [m] { return m; };
+        v.materialize_sky_mask = [m] { return m; };
         v.width = kW;
         v.height = kH;
         v.fx = kF;
@@ -3770,27 +3770,27 @@ TEST(DepthFusionConsolidation, VoxelRebuildRejectsSkyContradictedGhost) {
     // while 4 neighboring views see confirmed open sky on the right half and solid wall on the left half.
     for (int i = 0; i < 6; ++i) {
         std::vector<float> depth(kW * kH, 0.f);
-        std::vector<float> mask(kW * kH, 0.f);
+        std::vector<float> sky(kW * kH, 1.f);
         const bool ghost_view = i < 2;
         for (int y = 0; y < kH; ++y) {
             for (int x = 0; x < kW; ++x) {
                 const float wx = float(i) * 0.08f + (float(x) - kCx) * 2.0f / kF;
                 if (wx <= -0.08f) {
                     depth[size_t(y) * kW + x] = 2.0f;
-                    mask[size_t(y) * kW + x] = 1.f;
+                    sky[size_t(y) * kW + x] = 0.f;
                 } else if (ghost_view && wx >= 0.25f && wx <= 0.75f && y >= 8 && y < kH - 8) {
                     depth[size_t(y) * kW + x] = 2.0f;
-                    mask[size_t(y) * kW + x] = 1.f;
+                    sky[size_t(y) * kW + x] = 0.f;
                 }
             }
         }
-        masks.push_back(lfs::core::Tensor::from_vector(mask, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU));
+        masks.push_back(lfs::core::Tensor::from_vector(sky, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU));
         const auto m = masks.back();
         DepthFusionInput v;
         v.depth = lfs::core::Tensor::from_vector(depth, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
         v.normal = nrm;
         v.rgb = rgb;
-        v.materialize_mask = [m] { return m; };
+        v.materialize_sky_mask = [m] { return m; };
         v.width = kW;
         v.height = kH;
         v.fx = kF;
@@ -3820,6 +3820,256 @@ TEST(DepthFusionConsolidation, VoxelRebuildRejectsSkyContradictedGhost) {
     }
     EXPECT_GT(solid, 50u);
     EXPECT_EQ(ghost, 0u);
+}
+
+TEST(DepthFusionConsolidation, ExcludedInvalidAndEdgeSuppressedViewsDoNotCarveSolidSurface) {
+    using namespace lfs::slam;
+    constexpr int kW = 128, kH = 128;
+    constexpr float kF = 120.f, kCx = 64.f, kCy = 64.f;
+
+    std::vector<glm::vec3> cameras;
+    for (int i = 0; i < 16; ++i)
+        cameras.push_back({(float(i) - 7.5f) * 0.02f, 0.f, 0.f});
+
+    std::vector<float> pts, nrms, cols;
+    for (int iy = -6; iy <= 6; ++iy) {
+        for (int ix = -6; ix <= 6; ++ix) {
+            pts.insert(pts.end(), {float(ix) * 0.025f, float(iy) * 0.025f, 2.00f});
+            nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+            cols.insert(cols.end(), {0.5f, 0.5f, 0.5f});
+        }
+    }
+
+    // 10 views see the solid surface at z = 2.00; 6 views have depth = 0 (simulating excluded
+    // camera regions, invalid depth, or depth-edge suppression) with sky_mask = 0 (not sky).
+    auto d_solid = lfs::core::Tensor::from_vector(std::vector<float>(kW * kH, 2.00f),
+                                                  {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+    auto d_zero = lfs::core::Tensor::from_vector(std::vector<float>(kW * kH, 0.f),
+                                                 {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+    auto sky_zero_u8 = lfs::core::Tensor::empty({size_t(kH), size_t(kW)}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(sky_zero_u8.data_ptr(), 0, sky_zero_u8.bytes());
+    auto rgb = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(rgb.data_ptr(), 130, rgb.bytes());
+    std::vector<float> nrm_vec(kW * kH * 3, 0.f);
+    for (int i = 0; i < kW * kH; ++i)
+        nrm_vec[3 * i + 2] = -1.f;
+    auto nrm = lfs::core::Tensor::from_vector(nrm_vec, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+
+    std::vector<DepthFusionInput> views;
+    for (size_t c = 0; c < cameras.size(); ++c) {
+        DepthFusionInput v;
+        v.depth = c < 10 ? d_solid : d_zero;
+        v.normal = nrm;
+        v.rgb = rgb;
+        // Mix views with all-zero UInt8 sky mask and views without a sky mask.
+        if (c % 2 == 0)
+            v.materialize_sky_mask = [sky_zero_u8] { return sky_zero_u8; };
+        v.width = kW;
+        v.height = kH;
+        v.fx = kF;
+        v.fy = kF;
+        v.cx = kCx;
+        v.cy = kCy;
+        v.rotation = glm::mat3(1.f);
+        v.center = cameras[c];
+        v.keyframe_id = uint32_t(c);
+        v.timestamp = double(c);
+        v.monocular = true;
+        views.push_back(std::move(v));
+    }
+
+    const size_t total = pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = true;
+    params.carve_photometric = false;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params, views);
+
+    EXPECT_EQ(fused.surface_consolidation.carving_see_through_removed, 0u);
+    EXPECT_EQ(fused.points.shape()[0], total);
+
+    // Also verify voxel rebuild preserves the solid wall when non-sky views have depth == 0.
+    DepthFusionAccumulator acc(DepthFusionConsistency{SurfacePolicy::Balanced});
+    const auto rebuilt = acc.rebuild(views, /*scene_span=*/2.0f, stop.get_token(), {});
+    ASSERT_TRUE(rebuilt.points.is_valid());
+    EXPECT_GT(rebuilt.points.shape()[0], 200u);
+}
+
+TEST(DepthFusionConsolidation, BuildConfirmedSkyMaskRejectsEdgeSuppressedExcludedAndInvalidPixels) {
+    using namespace lfs::slam;
+    constexpr int kW = 64, kH = 64;
+    constexpr float kSkyThreshold = 0.30f;
+
+    std::vector<float> sky_prob(size_t(kW) * kH, 0.99f);
+    std::vector<float> raw_depth(size_t(kW) * kH, 20.0f);
+    std::vector<uint8_t> domain(size_t(kW) * kH, 1u);
+
+    // Foreground block at x in [20..40], y in [20..40] with z = 2.0m creates a sharp depth
+    // discontinuity (rel = 9.0 >> 0.06) along its entire 1-pixel outer boundary even when the
+    // sky head predicts 0.99 on the adjacent sky pixel.
+    for (int y = 20; y <= 40; ++y) {
+        for (int x = 20; x <= 40; ++x) {
+            raw_depth[size_t(y) * kW + size_t(x)] = 2.0f;
+            sky_prob[size_t(y) * kW + size_t(x)] = 0.01f;
+        }
+    }
+    // Excluded camera domain pixel inside interior sky.
+    domain[size_t(5) * kW + size_t(5)] = 0u;
+    // Invalid zero and NaN depths inside interior sky.
+    raw_depth[size_t(5) * kW + size_t(10)] = 0.0f;
+    raw_depth[size_t(5) * kW + size_t(15)] = std::numeric_limits<float>::quiet_NaN();
+    // Below confirmed-sky cutoff (sky_threshold + 0.045 = 0.345).
+    sky_prob[size_t(5) * kW + size_t(20)] = kSkyThreshold;
+
+    const auto mask = buildConfirmedSkyMask(
+        sky_prob.data(), raw_depth.data(), domain.data(), kW, kH, kSkyThreshold);
+    ASSERT_TRUE(mask != nullptr);
+    ASSERT_EQ(mask->size(), size_t(kW) * kH);
+
+    // Interior uniform-depth sky pixel passes.
+    EXPECT_EQ((*mask)[size_t(10) * kW + size_t(10)], 1u);
+    // Depth-edge-suppressed sky pixels directly bordering the foreground jump are rejected!
+    EXPECT_EQ((*mask)[size_t(19) * kW + size_t(30)], 0u);
+    EXPECT_EQ((*mask)[size_t(41) * kW + size_t(30)], 0u);
+    EXPECT_EQ((*mask)[size_t(30) * kW + size_t(19)], 0u);
+    EXPECT_EQ((*mask)[size_t(30) * kW + size_t(41)], 0u);
+    // Excluded domain, invalid/NaN depth, and below-cutoff sky pixels are rejected!
+    EXPECT_EQ((*mask)[size_t(5) * kW + size_t(5)], 0u);
+    EXPECT_EQ((*mask)[size_t(5) * kW + size_t(10)], 0u);
+    EXPECT_EQ((*mask)[size_t(5) * kW + size_t(15)], 0u);
+    EXPECT_EQ((*mask)[size_t(5) * kW + size_t(20)], 0u);
+    // Foreground interior is rejected.
+    EXPECT_EQ((*mask)[size_t(30) * kW + size_t(30)], 0u);
+
+    // When every sky pixel is edge-suppressed (checkerboard depth jump), producer returns nullptr.
+    std::vector<float> edge_everywhere(size_t(kW) * kH, 20.0f);
+    for (int y = 0; y < kH; ++y)
+        for (int x = 0; x < kW; ++x)
+            if ((x + y) & 1)
+                edge_everywhere[size_t(y) * kW + size_t(x)] = 2.0f;
+    std::vector<float> all_sky(size_t(kW) * kH, 0.99f);
+    EXPECT_EQ(buildConfirmedSkyMask(all_sky.data(), edge_everywhere.data(), domain.data(), kW, kH, kSkyThreshold),
+              nullptr);
+}
+
+TEST(DepthFusionConsolidation, SkyMaskUInt8BinaryAndProbabilityNormalization) {
+    using namespace lfs::slam;
+    constexpr int kW = 160, kH = 160;
+    constexpr float kF = 120.f, kCx = 80.f, kCy = 80.f;
+
+    auto run_case = [&](uint8_t solid_missing_val, uint8_t ghost_sky_val) {
+        std::vector<glm::vec3> cameras;
+        for (int i = 0; i < 8; ++i)
+            cameras.push_back({(float(i) - 3.5f) * 0.05f, 0.f, 0.f});
+
+        std::vector<float> pts, nrms, cols;
+        auto push_pt = [&](float x, float y, float z) {
+            pts.insert(pts.end(), {x, y, z});
+            nrms.insert(nrms.end(), {0.f, 0.f, -1.f});
+            cols.insert(cols.end(), {0.5f, 0.5f, 0.5f});
+        };
+        for (int iy = -6; iy <= 6; ++iy)
+            for (int ix = -6; ix <= 6; ++ix)
+                push_pt(-0.40f + float(ix) * 0.025f, float(iy) * 0.025f, 2.00f);
+        for (int iy = -6; iy <= 6; ++iy)
+            for (int ix = -6; ix <= 6; ++ix)
+                push_pt(0.40f + float(ix) * 0.025f, float(iy) * 0.025f, 1.40f);
+
+        std::vector<DepthFusionInput> views;
+        std::vector<lfs::core::Tensor> sky_holders;
+        sky_holders.reserve(cameras.size());
+        for (size_t c = 0; c < cameras.size(); ++c) {
+            std::vector<float> depth_buf(kW * kH, 0.f);
+            auto sky_u8 = lfs::core::Tensor::empty({size_t(kH), size_t(kW)}, lfs::core::Device::CPU,
+                                                   lfs::core::DataType::UInt8);
+            auto* sptr = sky_u8.ptr<uint8_t>();
+            std::memset(sptr, ghost_sky_val, sky_u8.bytes());
+            const bool keep_solid_depth = c < 2;
+            const bool ghost_view = c < 2;
+            for (int y = 0; y < kH; ++y) {
+                for (int x = 0; x < kW; ++x) {
+                    const float wx_solid = cameras[c].x + (float(x) - kCx) * 2.00f / kF;
+                    const float wy_solid = (float(y) - kCy) * 2.00f / kF;
+                    if (wx_solid >= -0.58f && wx_solid <= -0.22f && std::abs(wy_solid) <= 0.18f) {
+                        // In 6 views, depth is missing (0) over the solid region, but the sky
+                        // mask marks it non-sky (solid_missing_val: 0 in binary 0/1 or 1 in 0..255).
+                        depth_buf[size_t(y) * kW + x] = keep_solid_depth ? 2.00f : 0.f;
+                        sptr[size_t(y) * kW + x] = keep_solid_depth ? uint8_t{0} : solid_missing_val;
+                        continue;
+                    }
+                    if (ghost_view) {
+                        const float wx_ghost = cameras[c].x + (float(x) - kCx) * 1.40f / kF;
+                        const float wy_ghost = (float(y) - kCy) * 1.40f / kF;
+                        if (wx_ghost >= 0.20f && wx_ghost <= 0.60f && std::abs(wy_ghost) <= 0.20f) {
+                            depth_buf[size_t(y) * kW + x] = 1.40f;
+                            sptr[size_t(y) * kW + x] = 0u;
+                        }
+                    }
+                }
+            }
+            sky_holders.push_back(sky_u8);
+            DepthFusionInput v;
+            v.depth = lfs::core::Tensor::from_vector(depth_buf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+            v.materialize_sky_mask = [sky_u8] { return sky_u8; };
+            v.width = kW;
+            v.height = kH;
+            v.fx = kF;
+            v.fy = kF;
+            v.cx = kCx;
+            v.cy = kCy;
+            v.rotation = glm::mat3(1.f);
+            v.center = cameras[c];
+            v.keyframe_id = uint32_t(c);
+            v.timestamp = double(c);
+            views.push_back(std::move(v));
+        }
+
+        const size_t total = pts.size() / 3;
+        DepthFusionResult fused;
+        fused.points = lfs::core::Tensor::from_vector(pts, {total, 3}, lfs::core::Device::CUDA);
+        fused.normals = lfs::core::Tensor::from_vector(nrms, {total, 3}, lfs::core::Device::CUDA);
+        fused.colors = lfs::core::Tensor::from_vector(cols, {total, 3}, lfs::core::Device::CUDA);
+
+        SurfaceConsolidationParameters params;
+        params.remove_outliers = true;
+        params.carve_visibility = true;
+        params.carve_photometric = false;
+        params.tube_height_fraction = 0.f;
+
+        std::stop_source stop;
+        consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params, views);
+
+        const auto out_pts = fused.points.cpu().contiguous();
+        const float* p = out_pts.ptr<float>();
+        size_t solid_kept = 0, ghost_kept = 0;
+        for (size_t i = 0; i < out_pts.shape()[0]; ++i) {
+            if (p[3 * i + 0] < 0.f)
+                ++solid_kept;
+            else
+                ++ghost_kept;
+        }
+        return std::pair{solid_kept, ghost_kept};
+    };
+
+    constexpr size_t kPatch = 13 * 13;
+    // Binary 0/1 UInt8 sky mask: 0 over missing-depth solid region never carves; 1 carves ghost.
+    const auto [bin_solid, bin_ghost] = run_case(/*solid_missing_val=*/0u, /*ghost_sky_val=*/1u);
+    EXPECT_GT(bin_solid, (kPatch * 85) / 100);
+    EXPECT_LT(bin_ghost, (kPatch * 15) / 100);
+
+    // Probability 0..255 UInt8 sky mask: low value 1 over missing-depth solid region is NOT
+    // misclassified as sky, while 255 carves the floating ghost.
+    const auto [prob_solid, prob_ghost] = run_case(/*solid_missing_val=*/1u, /*ghost_sky_val=*/255u);
+    EXPECT_GT(prob_solid, (kPatch * 85) / 100);
+    EXPECT_LT(prob_ghost, (kPatch * 15) / 100);
 }
 
 TEST(SharedGpuService, ConcurrentWorkersShareOnePopSiftWithoutDuplication) {

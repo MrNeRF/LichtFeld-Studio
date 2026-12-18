@@ -68,7 +68,7 @@ namespace lfs::slam {
             const float* normal;
             const unsigned char* rgb;
             const float* confidence;
-            const unsigned char* mask;
+            const unsigned char* sky_mask;
             int width, height;
             float fx, fy, cx, cy;
             float median_depth;
@@ -123,23 +123,22 @@ namespace lfs::slam {
             const auto* r = v.rotation;
             return make_float3(r[0] * p.x + r[1] * p.y + r[2] * p.z, r[3] * p.x + r[4] * p.y + r[5] * p.z, r[6] * p.x + r[7] * p.y + r[8] * p.z);
         }
-        __device__ bool carve_confirmed_sky(const uint8_t* mask, int width, int height, int x, int y, int pad) {
-            if (!mask || pad < 1 || x < pad || y < pad || x >= width - pad || y >= height - pad)
+        __device__ bool carve_confirmed_sky(const uint8_t* sky_mask, int width, int height, int x, int y, int pad) {
+            if (!sky_mask || pad < 1 || x < pad || y < pad || x >= width - pad || y >= height - pad)
                 return false;
-            constexpr uint8_t kSkyMax = 13u; // <= ~0.05 non-sky confidence
             const int half = pad > 1 ? (pad / 2) : 1;
             const int row = y * width + x;
-            if (mask[row] > kSkyMax)
+            if (!sky_mask[row])
                 return false;
-            if (mask[row - half] > kSkyMax || mask[row + half] > kSkyMax ||
-                mask[row - half * width] > kSkyMax || mask[row + half * width] > kSkyMax)
+            if (!sky_mask[row - half] || !sky_mask[row + half] ||
+                !sky_mask[row - half * width] || !sky_mask[row + half * width])
                 return false;
-            return mask[row - pad] <= kSkyMax && mask[row + pad] <= kSkyMax &&
-                   mask[row - pad * width] <= kSkyMax && mask[row + pad * width] <= kSkyMax &&
-                   mask[(y - pad) * width + (x - pad)] <= kSkyMax &&
-                   mask[(y - pad) * width + (x + pad)] <= kSkyMax &&
-                   mask[(y + pad) * width + (x - pad)] <= kSkyMax &&
-                   mask[(y + pad) * width + (x + pad)] <= kSkyMax;
+            return sky_mask[row - pad] && sky_mask[row + pad] &&
+                   sky_mask[row - pad * width] && sky_mask[row + pad * width] &&
+                   sky_mask[(y - pad) * width + (x - pad)] &&
+                   sky_mask[(y - pad) * width + (x + pad)] &&
+                   sky_mask[(y + pad) * width + (x - pad)] &&
+                   sky_mask[(y + pad) * width + (x + pad)];
         }
         __device__ void record_consensus_displacement(float* consensus_displacements,
                                                       unsigned long long* displacement_count,
@@ -326,7 +325,7 @@ namespace lfs::slam {
                     if (!(d > 0)) {
                         if (has_surface_guards(checks.surface_policy) &&
                             other.physical_image != v.physical_image &&
-                            carve_confirmed_sky(other.mask, other.width, other.height, u, w, 3)) {
+                            carve_confirmed_sky(other.sky_mask, other.width, other.height, u, w, 3)) {
                             fill_blocked = true;
                             disagreement_rejected = true;
                             bool dup_st = false;
@@ -791,7 +790,7 @@ namespace lfs::slam {
                      !v.confidence.is_contiguous() || v.confidence.numel() != pixels))
                     throw std::runtime_error("Invalid depth fusion confidence Tensor layout");
                 h.confidence = v.confidence.is_valid() ? v.confidence.ptr<float>() : nullptr;
-                h.mask = nullptr;
+                h.sky_mask = nullptr;
                 h.monocular = v.monocular;
                 h.width = v.width;
                 h.height = v.height;
@@ -2572,29 +2571,45 @@ namespace lfs::slam {
             return rgb;
         }
 
-        Tensor carve_cpu_mask(const DepthFusionInput& view) {
+        Tensor carve_cpu_sky_mask(const DepthFusionInput& view) {
             const size_t pixels = size_t(std::max(0, view.width)) * size_t(std::max(0, view.height));
-            if (!pixels || !view.materialize_mask)
+            if (!pixels || !view.materialize_sky_mask)
                 return {};
-            Tensor mask = view.materialize_mask();
+            Tensor mask = view.materialize_sky_mask();
             if (!mask.is_valid() || mask.numel() != pixels)
                 return {};
             if (mask.device() != Device::CPU)
                 mask = mask.to(Device::CPU);
             if (!mask.is_contiguous())
                 mask = mask.contiguous();
-            if (mask.dtype() == DataType::UInt8)
-                return mask;
-            if (mask.dtype() != DataType::Float32)
+            auto binary = Tensor::empty_unpinned({size_t(view.height), size_t(view.width)}, DataType::UInt8);
+            uint8_t* dst = binary.ptr<uint8_t>();
+            size_t sky_pixels = 0;
+            if (mask.dtype() == DataType::UInt8) {
+                const uint8_t* src = mask.ptr<uint8_t>();
+                uint8_t max_val = 0;
+                for (size_t i = 0; i < pixels; ++i)
+                    max_val = std::max(max_val, src[i]);
+                if (max_val == 0)
+                    return {};
+                const uint8_t threshold = max_val <= 1u ? uint8_t{1} : uint8_t{242};
+                for (size_t i = 0; i < pixels; ++i) {
+                    const uint8_t is_sky = src[i] >= threshold ? uint8_t{1} : uint8_t{0};
+                    dst[i] = is_sky;
+                    sky_pixels += is_sky;
+                }
+            } else if (mask.dtype() == DataType::Float32) {
+                const float* src = mask.ptr<float>();
+                for (size_t i = 0; i < pixels; ++i) {
+                    const float v = src[i];
+                    const uint8_t is_sky = (std::isfinite(v) && v >= 0.95f) ? uint8_t{1} : uint8_t{0};
+                    dst[i] = is_sky;
+                    sky_pixels += is_sky;
+                }
+            } else {
                 return {};
-            auto quantized = Tensor::empty_unpinned({size_t(view.height), size_t(view.width)}, DataType::UInt8);
-            const float* src = mask.ptr<float>();
-            uint8_t* dst = quantized.ptr<uint8_t>();
-            for (size_t i = 0; i < pixels; ++i) {
-                const float v = src[i];
-                dst[i] = std::isfinite(v) ? uint8_t(std::clamp(int(v * 255.f + 0.5f), 0, 255)) : uint8_t{255};
             }
-            return quantized;
+            return sky_pixels > 0 ? binary : Tensor{};
         }
 
 #include "projective_surfels.inl"
@@ -2968,7 +2983,7 @@ namespace lfs::slam {
                 const bool use_photo_carve = parameters.carve_photometric && result.colors.is_valid();
                 const bool use_sky_carve =
                     parameters.carve_sky_min_see_through > 0 &&
-                    std::any_of(views.begin(), views.end(), [](const DepthFusionInput& v) { return bool(v.materialize_mask); });
+                    std::any_of(views.begin(), views.end(), [](const DepthFusionInput& v) { return bool(v.materialize_sky_mask); });
                 if (use_photo_carve) {
                     photo_agree = Tensor::zeros({count}, Device::CUDA, DataType::UInt32);
                     photo_contra = Tensor::zeros({count}, Device::CUDA, DataType::UInt32);
@@ -3033,7 +3048,7 @@ namespace lfs::slam {
                         }
                         unsigned long long mask_addr = 0;
                         if (use_sky_carve) {
-                            Tensor cpu_mask = carve_cpu_mask(view);
+                            Tensor cpu_mask = carve_cpu_sky_mask(view);
                             if (cpu_mask.is_valid()) {
                                 cpu_keep.push_back(cpu_mask);
                                 Tensor gpu_mask = cpu_mask.to(Device::CUDA, stream);
@@ -3852,7 +3867,7 @@ namespace lfs::slam {
         // Predictions remain on the CPU. Only a small set of source views and
         // their verification neighbors is resident during streaming fusion.
         struct Resident {
-            Tensor depth, normal, rgb, confidence, mask;
+            Tensor depth, normal, rgb, confidence, sky_mask;
             float median_depth = 1.f;
             size_t bytes = 0;
             size_t used = 0;
@@ -3933,7 +3948,8 @@ namespace lfs::slam {
                     if (it == resident.end()) {
                         const size_t pixels = size_t(std::max(0, views[i].width)) * size_t(std::max(0, views[i].height));
                         const size_t incoming_bytes =
-                            pixels * (sizeof(float) * 4 + 3 + (views[i].confidence.is_valid() ? sizeof(float) : 0));
+                            pixels * (sizeof(float) * 4 + 3 + (views[i].confidence.is_valid() ? sizeof(float) : 0) +
+                                      (views[i].materialize_sky_mask ? size_t(1) : size_t(0)));
                         while (resident.size() >= 32 || resident_bytes + incoming_bytes > kResidentViewByteBudget) {
                             auto oldest = resident.end();
                             for (auto candidate = resident.begin(); candidate != resident.end(); ++candidate)
@@ -3973,30 +3989,30 @@ namespace lfs::slam {
                         r.rgb = rgb.to(Device::CUDA, stream);
                         if (views[i].confidence.is_valid())
                             r.confidence = views[i].confidence.to(Device::CUDA, stream);
-                        Tensor cpu_mask = carve_cpu_mask(views[i]);
-                        if (cpu_mask.is_valid()) {
-                            transfers.emplace_back(cpu_mask, Tensor{});
-                            r.mask = cpu_mask.to(Device::CUDA, stream);
+                        Tensor cpu_sky_mask = carve_cpu_sky_mask(views[i]);
+                        if (cpu_sky_mask.is_valid()) {
+                            transfers.emplace_back(cpu_sky_mask, Tensor{});
+                            r.sky_mask = cpu_sky_mask.to(Device::CUDA, stream);
                         }
                         home_cuda(r.depth, stream);
                         home_cuda(r.normal, stream);
                         home_cuda(r.rgb, stream);
                         home_cuda(r.confidence, stream);
-                        home_cuda(r.mask, stream);
+                        home_cuda(r.sky_mask, stream);
                         r.bytes = r.depth.bytes() + r.normal.bytes() + r.rgb.bytes() +
                                   (r.confidence.is_valid() ? r.confidence.bytes() : 0) +
-                                  (r.mask.is_valid() ? r.mask.bytes() : 0);
+                                  (r.sky_mask.is_valid() ? r.sky_mask.bytes() : 0);
                         resident_bytes += r.bytes;
                         it = resident.emplace(i, std::move(r)).first;
                     }
                     auto& r = it->second;
                     r.used = ++clock;
-                    if (r.confidence.is_valid() && r.mask.is_valid())
-                        core::prepare_inputs_for_stream({&r.depth, &r.normal, &r.rgb, &r.confidence, &r.mask}, stream);
+                    if (r.confidence.is_valid() && r.sky_mask.is_valid())
+                        core::prepare_inputs_for_stream({&r.depth, &r.normal, &r.rgb, &r.confidence, &r.sky_mask}, stream);
                     else if (r.confidence.is_valid())
                         core::prepare_inputs_for_stream({&r.depth, &r.normal, &r.rgb, &r.confidence}, stream);
-                    else if (r.mask.is_valid())
-                        core::prepare_inputs_for_stream({&r.depth, &r.normal, &r.rgb, &r.mask}, stream);
+                    else if (r.sky_mask.is_valid())
+                        core::prepare_inputs_for_stream({&r.depth, &r.normal, &r.rgb, &r.sky_mask}, stream);
                     else
                         core::prepare_inputs_for_stream({&r.depth, &r.normal, &r.rgb}, stream);
                     auto v = host[i];
@@ -4004,7 +4020,7 @@ namespace lfs::slam {
                     v.normal = r.normal.ptr<float>();
                     v.rgb = r.rgb.ptr<uint8_t>();
                     v.confidence = r.confidence.is_valid() ? r.confidence.ptr<float>() : nullptr;
-                    v.mask = r.mask.is_valid() ? r.mask.ptr<uint8_t>() : nullptr;
+                    v.sky_mask = r.sky_mask.is_valid() ? r.sky_mask.ptr<uint8_t>() : nullptr;
                     v.median_depth = r.median_depth;
                     compact.push_back(v);
                 }

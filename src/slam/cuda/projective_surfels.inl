@@ -62,7 +62,7 @@ __global__ void projective_surfels(const View* views, int src, int stride, int c
         const int op = w * o.width + u;
         const float d = o.depth[op];
         if (!(d > 0 && isfinite(d))) {
-            if (carve_confirmed_sky(o.mask, o.width, o.height, u, w, 3))
+            if (carve_confirmed_sky(o.sky_mask, o.width, o.height, u, w, 3))
                 ++free_space;
             continue;
         }
@@ -162,14 +162,14 @@ bool build_projective_surface(DepthFusionResult& result, std::span<const DepthFu
         uploads.push_back(rgb.to(Device::CUDA, stream));
         home_cuda(uploads.back(), stream);
         v.rgb = uploads.back().ptr<uint8_t>();
-        auto mask = carve_cpu_mask(inputs[i]);
-        if (mask.is_valid()) {
-            cpu_keep.push_back(mask);
-            uploads.push_back(mask.to(Device::CUDA, stream));
+        auto sky_mask = carve_cpu_sky_mask(inputs[i]);
+        if (sky_mask.is_valid()) {
+            cpu_keep.push_back(sky_mask);
+            uploads.push_back(sky_mask.to(Device::CUDA, stream));
             home_cuda(uploads.back(), stream);
-            v.mask = uploads.back().ptr<uint8_t>();
+            v.sky_mask = uploads.back().ptr<uint8_t>();
         } else {
-            v.mask = nullptr;
+            v.sky_mask = nullptr;
         }
         if (inputs[i].confidence.is_valid()) {
             uploads.push_back(inputs[i].confidence.to(Device::CUDA, stream));

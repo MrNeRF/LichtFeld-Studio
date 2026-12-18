@@ -1227,9 +1227,12 @@ namespace lfs::slam {
                         DepthInferResult res;
                         res.depth_cpu = output->depth.contiguous().to(core::Device::CPU, depth_stream);
                         res.mask_cpu = output->mask.contiguous().to(core::Device::CPU, depth_stream);
+                        if (output->sky.is_valid())
+                            res.sky_cpu = output->sky.contiguous().to(core::Device::CPU, depth_stream);
                         if (output->normal.is_valid())
                             res.normal_cpu = output->normal.contiguous().to(core::Device::CPU, depth_stream);
                         res.metric_scale = output->canonical_to_metric_scale;
+                        res.sky_threshold = depth_model->config().sky_threshold;
                         checkedCuda(cudaStreamSynchronize(depth_stream));
                         ++infer_count;
                         job.infer_promise.set_value(std::move(res));

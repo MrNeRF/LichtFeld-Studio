@@ -1004,6 +1004,7 @@ namespace lfs::slam {
             int width = 0, height = 0;
             double fx = 0, fy = 0, cx = 0, cy = 0;
             std::vector<float> raw_depth, mask;
+            std::shared_ptr<const std::vector<uint8_t>> sky_mask;
             mutable std::vector<float> affine_depth;
             std::vector<float> accepted_depth;
             std::shared_ptr<const CompressedDepthPlanes> learned_raw_payload;
@@ -2132,22 +2133,13 @@ namespace lfs::slam {
         DepthFusionInput make_fusion_input(const CachedView& v) {
             DepthFusionInput in;
             in.input_revision = v.input_revision;
-            if (v.accepted_payload || v.learned_raw_payload) {
-                const auto payload = v.accepted_payload ? v.accepted_payload : v.learned_raw_payload;
+            if (v.sky_mask && v.sky_mask->size() == size_t(v.width) * size_t(v.height)) {
+                const auto sky_mask = v.sky_mask;
                 const int width = v.width, height = v.height;
-                in.materialize_mask = [payload, width, height] {
-                    auto lease = payload->acquire();
-                    if (!lease.owner)
-                        throw std::runtime_error("accepted depth mask decode failed");
-                    return Tensor::from_external_owner(lease.owner->mask_data(),
-                                                       {size_t(height), size_t(width)}, Device::CPU, DataType::Float32,
-                                                       std::static_pointer_cast<void>(lease.owner));
-                };
-            } else if (!v.mask.empty()) {
-                const auto* mask = &v.mask;
-                const int width = v.width, height = v.height;
-                in.materialize_mask = [mask, width, height] {
-                    return Tensor::from_vector(*mask, {size_t(height), size_t(width)}, Device::CPU);
+                in.materialize_sky_mask = [sky_mask, width, height] {
+                    auto* data = const_cast<uint8_t*>(sky_mask->data());
+                    return Tensor::from_external_owner(data, {size_t(height), size_t(width)}, Device::CPU,
+                                                       DataType::UInt8, std::shared_ptr<void>(sky_mask, data));
                 };
             }
             if (v.input_revision) {
@@ -3989,6 +3981,7 @@ namespace lfs::slam {
                 DepthInferRequest{weights, std::move(model_input), effective_tokens, rot_k.fx, rot_k.fy, rot_k.cx, rot_k.cy, /*compute_normal=*/true, {}, {}});
             auto depth_head = std::move(depth_res.depth_cpu);
             auto mask = std::move(depth_res.mask_cpu);
+            auto sky_head = std::move(depth_res.sky_cpu);
             view.normal = std::move(depth_res.normal_cpu);
             const size_t count = size_t(view.width) * view.height;
             view.raw_depth.resize(count);
@@ -4028,6 +4021,8 @@ namespace lfs::slam {
             if (quarter) {
                 depth_head = restore_depth_head(depth_head, view.width, view.height, quarter, false);
                 mask = restore_depth_head(mask, view.width, view.height, quarter, false);
+                if (sky_head.is_valid())
+                    sky_head = restore_depth_head(sky_head, view.width, view.height, quarter, false);
                 view.normal = restore_depth_head(view.normal, view.width, view.height, quarter, true);
             }
             const auto* depth_ptr = depth_head.ptr<float>();
@@ -4057,6 +4052,13 @@ namespace lfs::slam {
                 view.raw_depth[i] = std::isfinite(z) && z > 0.0f ? z : 0.0f;
                 if (!view.raw_depth[i])
                     view.mask[i] = 0.0f;
+            }
+            view.sky_mask.reset();
+            if (sky_head.is_valid() && sky_head.dtype() == DataType::Float32 && sky_head.numel() == count &&
+                (!camera.depth_valid_mask.is_valid() || domain != nullptr)) {
+                view.sky_mask = buildConfirmedSkyMask(
+                    sky_head.ptr<float>(), view.raw_depth.data(), domain,
+                    view.width, view.height, depth_res.sky_threshold);
             }
             view.inference_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
         }
@@ -4241,6 +4243,8 @@ namespace lfs::slam {
             for (const auto& [id, view] : cache) {
                 ++result.cached_views;
                 result.raw_depth_bytes += (view.raw_depth.capacity() + view.mask.capacity()) * sizeof(float);
+                if (view.sky_mask)
+                    result.raw_depth_bytes += view.sky_mask->capacity();
                 result.accepted_depth_bytes += (view.affine_depth.capacity() + view.accepted_depth.capacity()) * sizeof(float);
                 result.accepted_depth_bytes += view.normal.is_valid() ? view.normal.bytes() : 0;
                 result.accepted_depth_bytes += view.fusion_depth_cpu.is_valid() ? view.fusion_depth_cpu.bytes() : 0;
@@ -6546,6 +6550,66 @@ namespace lfs::slam {
         flush_ping();
         p.last = diag;
         return diag;
+    }
+
+    std::shared_ptr<std::vector<uint8_t>> buildConfirmedSkyMask(
+        const float* sky_prob,
+        const float* raw_depth,
+        const uint8_t* domain_mask,
+        const int width,
+        const int height,
+        const float sky_threshold,
+        const float edge_rel_lo) {
+        if (!sky_prob || !raw_depth || width <= 0 || height <= 0 ||
+            !std::isfinite(sky_threshold) || sky_threshold <= 0.0f ||
+            !std::isfinite(edge_rel_lo) || edge_rel_lo < 0.0f) {
+            return {};
+        }
+        // Match Da3Metric non-sky transition [sky_threshold - 0.05, sky_threshold + 0.05] -> [1, 0]:
+        // confirmed sky corresponds to non-sky <= 0.05 (sky >= sky_threshold + 0.045), restricted
+        // strictly to valid non-excluded camera pixels that are NOT depth-edge-suppressed
+        // (matching suppress_depth_edges 4-neighbor relative jump gate rel_lo = 0.06f).
+        const float sky_cutoff = sky_threshold + 0.045f;
+        const size_t w = static_cast<size_t>(width);
+        const size_t h = static_cast<size_t>(height);
+        const size_t count = w * h;
+        auto sky_buf = std::make_shared<std::vector<uint8_t>>(count, uint8_t{0});
+        size_t sky_pixels = 0;
+        for (size_t y = 0; y < h; ++y) {
+            const size_t row = y * w;
+            for (size_t x = 0; x < w; ++x) {
+                const size_t i = row + x;
+                if (domain_mask && domain_mask[i] == 0)
+                    continue;
+                const float zc = raw_depth[i];
+                if (!std::isfinite(zc) || !(zc > 0.0f))
+                    continue;
+                const float s = sky_prob[i];
+                if (!std::isfinite(s) || s < sky_cutoff)
+                    continue;
+                float max_rel = 0.0f;
+                const auto check_nbr = [&](const size_t nidx) {
+                    const float zn = raw_depth[nidx];
+                    if (std::isfinite(zn) && zn > 0.0f) {
+                        const float denom = std::max(std::min(zc, zn), 1e-6f);
+                        max_rel = std::max(max_rel, std::abs(zn - zc) / denom);
+                    }
+                };
+                if (x > 0)
+                    check_nbr(i - 1);
+                if (x + 1 < w)
+                    check_nbr(i + 1);
+                if (y > 0)
+                    check_nbr(i - w);
+                if (y + 1 < h)
+                    check_nbr(i + w);
+                if (max_rel > edge_rel_lo)
+                    continue;
+                (*sky_buf)[i] = 1u;
+                ++sky_pixels;
+            }
+        }
+        return sky_pixels > 0 ? std::move(sky_buf) : std::shared_ptr<std::vector<uint8_t>>{};
     }
 
     void addDepthDetail(Snapshot& state, const std::filesystem::path& weights,
