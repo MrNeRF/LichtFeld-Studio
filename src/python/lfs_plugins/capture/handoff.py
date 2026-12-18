@@ -988,7 +988,8 @@ class SlamHandoffMixin:
     def _apply_range_to_cameras(self, names: list[str]) -> None:
         times = getattr(self, "frame_times", ()) or ()
         rng = getattr(self, "capture_range", None)
-        disabled = []
+        to_disable = []
+        seen = set()
         for name in names:
             base = os.path.splitext(os.path.basename(name))[0]
             pair = None
@@ -1003,12 +1004,31 @@ class SlamHandoffMixin:
                 except (IndexError, ValueError):
                     pair = None
             if (pair is not None and 0 <= pair < len(times)
-                    and rng is not None and not rng.is_time_kept(float(times[pair]), 0.05)):
+                    and rng is not None and not rng.is_time_kept(float(times[pair]), 0.05)
+                    and name not in seen):
+                seen.add(name)
+                to_disable.append(name)
+        disabled = []
+        if to_disable:
+            batch = getattr(lf, "set_camera_training_flags", None)
+            if callable(batch):
                 try:
-                    lf.set_camera_training_enabled(name, False)
-                    disabled.append(name)
+                    batch([(name, False) for name in to_disable])
+                    disabled = list(to_disable)
                 except Exception:
-                    pass
+                    for name in to_disable:
+                        try:
+                            lf.set_camera_training_enabled(name, False)
+                            disabled.append(name)
+                        except Exception:
+                            pass
+            else:
+                for name in to_disable:
+                    try:
+                        lf.set_camera_training_enabled(name, False)
+                        disabled.append(name)
+                    except Exception:
+                        pass
         self.disabled_cameras = disabled
         self.handoff_counts["cameras"] = len(names)
         self.handoff_counts["disabled"] = len(disabled)

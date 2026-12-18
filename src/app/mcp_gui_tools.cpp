@@ -2752,7 +2752,7 @@ namespace lfs::app {
             McpTool{
                 .name = "camera_selection.start",
                 .description = "Start a cancellable camera-group selection job. Blurry visually selects enabled cameras below the sharpness threshold; it does not change training flags.",
-                .input_schema = {.type = "object", .properties = json{{"operation", {{"type", "string"}, {"enum", json::array({"enable_all", "disable_all", "invert", "random", "every_n", "distinct", "cropbox_visibility", "blurry"})}}}, {"camera_group", {{"type", "string"}}}, {"percentage", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}, {"every_n", {{"type", "integer"}, {"minimum", 1}}}, {"overlap", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}, {"coverage", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}, {"cropbox", {{"type", "string"}}}, {"sharpness_threshold", {{"type", "number"}, {"minimum", 0}, {"maximum", 100}}}}, .required = {"operation", "camera_group"}},
+                .input_schema = camera_selection_start_input_schema(),
                 .metadata = {.category = "scene", .kind = "mutation", .runtime = "gui", .thread_affinity = "gui_thread", .long_running = true, .user_visible = true}},
             [viewer_impl](const json& args) -> json {
                 return post_and_wait(viewer_impl, [viewer_impl, args]() -> json {
@@ -2779,6 +2779,17 @@ namespace lfs::app {
                     const auto* group = scene.getNodeById(group_id);
                     if (!group || group->type != core::NodeType::CAMERA_GROUP)
                         return mcp::invalid_argument_result(LOC("scene.camera_selection_group_required"), "camera_group");
+                    int every_n = 2;
+                    if (const auto it = args.find("every_n"); it != args.end()) {
+                        if (!it->is_number_integer())
+                            return mcp::invalid_argument_result(
+                                LOC("scene.camera_every_n_invalid"), "every_n");
+                        const auto value = it->get<std::int64_t>();
+                        if (value < 1 || value > 1'000'000)
+                            return mcp::invalid_argument_result(
+                                LOC("scene.camera_every_n_invalid"), "every_n");
+                        every_n = static_cast<int>(value);
+                    }
                     core::NodeId cropbox_id = core::NULL_NODE;
                     if (type == Selection::CameraSelectionOperation::CropBoxVisibility) {
                         cropbox_id = scene.getNodeIdByName(args.value("cropbox", ""));
@@ -2788,7 +2799,7 @@ namespace lfs::app {
                     }
                     const auto handle = gui->asyncTasks().startCameraSelection({.operation = type,
                                                                                 .percentage = args.value("percentage", 25.0F),
-                                                                                .every_n = args.value("every_n", 2),
+                                                                                .every_n = every_n,
                                                                                 .overlap = args.value("overlap", 65.0F),
                                                                                 .coverage = args.value("coverage", 40.0F),
                                                                                 .sharpness_threshold = args.value("sharpness_threshold", 10.0),

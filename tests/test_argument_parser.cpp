@@ -4365,3 +4365,38 @@ TEST(ArgumentParserTest, SurfaceDepthAndMetricLidarParamsCliJsonAndResumeOverrid
         EXPECT_FALSE(opt.validate().empty());
     }
 }
+
+TEST(ArgumentParserTest, PpispAutomaticActivationSentinelSurvivesParsing) {
+    const char* argv[] = {
+        "lichtfeld-studio", "--ppisp-controller", "--no-exposure-correction",
+        "--steps-scaler", "2"};
+    const auto parsed = lfs::core::args::parse_args_and_params(
+        static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed) << parsed.error();
+    const auto& optimization = (*parsed)->optimization;
+    EXPECT_TRUE(optimization.ppisp_use_controller);
+    EXPECT_EQ(optimization.ppisp_controller_activation_step, -1);
+    EXPECT_EQ(optimization.iterations, 60'000u);
+    EXPECT_EQ(optimization.resolved_ppisp_controller_activation_step(
+                  optimization.resolved_total_iterations()),
+              50'000);
+}
+
+TEST(ArgumentParserTest, PpispExplicitActivationRemainsAbsolute) {
+    auto optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+    optimization.use_exposure_correction = false;
+    optimization.ppisp_use_controller = true;
+    optimization.ppisp_controller_activation_step = 1'234;
+    const auto path = std::filesystem::temp_directory_path() /
+                      "lfs_ppisp_explicit_activation.json";
+    std::ofstream(path) << optimization.to_json().dump();
+    const auto path_text = path.string();
+    const char* argv[] = {"lichtfeld-studio", "--config", path_text.c_str()};
+    const auto parsed = lfs::core::args::parse_args_and_params(
+        static_cast<int>(std::size(argv)), argv);
+    std::filesystem::remove(path);
+    ASSERT_TRUE(parsed) << parsed.error();
+    EXPECT_EQ((*parsed)->optimization.ppisp_controller_activation_step, 1'234);
+    EXPECT_EQ((*parsed)->optimization.resolved_ppisp_controller_activation_step(90'000),
+              1'234);
+}

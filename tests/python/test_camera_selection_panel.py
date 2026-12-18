@@ -2,7 +2,41 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Camera Selection popup control regressions."""
 
+from importlib import import_module
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
+import sys
+
+import pytest
+
+
+@pytest.fixture
+def camera_selection_module(monkeypatch):
+    root = Path(__file__).parents[2]
+    source_python = root / "src/python"
+    if str(source_python) not in sys.path:
+        sys.path.insert(0, str(source_python))
+    sys.modules.pop("lfs_plugins.camera_selection_panel", None)
+
+    lf_stub = ModuleType("lichtfeld")
+    lf_stub.ui = SimpleNamespace(
+        Panel=object,
+        PanelSpace=SimpleNamespace(FLOATING="FLOATING"),
+        PanelHeightMode=SimpleNamespace(CONTENT="CONTENT"),
+        PanelOption=SimpleNamespace(DEFAULT_CLOSED="DEFAULT_CLOSED"),
+        tr=lambda key: key,
+        store=None,
+        get_camera_selection_operation=lambda: "random",
+        get_camera_selection_group_id=lambda: 0,
+        set_panel_enabled=lambda *_args: None,
+    )
+    lf_stub.scene = SimpleNamespace(NodeType=SimpleNamespace(CROPBOX="CROPBOX"))
+    lf_stub.get_scene = lambda: None
+    lf_stub.camera_selection_status = lambda: {}
+    lf_stub.camera_selection_start = lambda *_args: {"handle": 1}
+    lf_stub.camera_selection_cancel = lambda: None
+    monkeypatch.setitem(sys.modules, "lichtfeld", lf_stub)
+    return import_module("lfs_plugins.camera_selection_panel")
 
 
 def test_distinct_and_cropbox_controls_use_editable_scrub_fields():
@@ -99,6 +133,150 @@ def test_camera_selection_is_group_scoped_and_reports_validation_errors():
     assert '"enum", json::array' in mcp
     assert "set_camera_selection_group_id" in graph
     assert '"select_cameras"' not in module
+
+
+@pytest.mark.parametrize(
+    ("draft", "expected"),
+    [("1", 1), ("1000000", 1_000_000), (" 42 ", 42)],
+)
+def test_every_n_valid_draft_starts_with_exact_integer(
+    camera_selection_module, monkeypatch, draft, expected
+):
+    module = camera_selection_module
+    calls = []
+    monkeypatch.setattr(
+        module.lf,
+        "camera_selection_start",
+        lambda *args: calls.append(args) or {"handle": 17},
+    )
+    panel = module.CameraSelectionPanel()
+    panel._operation = "every_n"
+    panel._camera_group_id = 9
+    panel._every_n_draft = draft
+    monkeypatch.setattr(panel, "_sync_task_state", lambda force=False: False)
+
+    panel._apply()
+
+    assert len(calls) == 1
+    assert calls[0][0:2] == ("every_n", 9)
+    assert calls[0][3] == expected
+    assert panel._task_handle == 17
+    assert panel._local_error == ""
+
+
+@pytest.mark.parametrize(
+    "draft",
+    ["", "letters", "2.9", "1,5", "1e309", "0", "-1", "1000001", "٢"],
+)
+def test_every_n_invalid_draft_does_not_start(
+    camera_selection_module, monkeypatch, draft
+):
+    module = camera_selection_module
+    calls = []
+    monkeypatch.setattr(
+        module.lf,
+        "camera_selection_start",
+        lambda *args: calls.append(args) or {"handle": 1},
+    )
+    panel = module.CameraSelectionPanel()
+    panel._operation = "every_n"
+    panel._every_n_draft = draft
+
+    panel._apply()
+
+    assert calls == []
+    assert panel._local_error == "scene.camera_every_n_invalid"
+
+
+def test_numeric_setter_ignores_overflow(camera_selection_module):
+    panel = camera_selection_module.CameraSelectionPanel()
+    panel._percentage = 25
+
+    panel._set_int("_percentage", "1e309", 0, 100)
+
+    assert panel._percentage == 25
+
+
+def test_task_state_is_associated_with_own_handle(
+    camera_selection_module, monkeypatch
+):
+    panel = camera_selection_module.CameraSelectionPanel()
+    panel._task_handle = 7
+    state = {
+        "handle": 8,
+        "active": False,
+        "status": "failed",
+        "error": "another request failed",
+        "progress": 1.0,
+    }
+    monkeypatch.setattr(panel, "_task_state", lambda: state)
+
+    panel._sync_task_state(force=True)
+    assert panel._task_error == ""
+
+    state["handle"] = 7
+    state["error"] = "own request failed"
+    panel._sync_task_state(force=True)
+    assert panel._task_error == "own request failed"
+
+
+def test_operation_and_target_changes_clear_stale_task_state(
+    camera_selection_module, monkeypatch
+):
+    module = camera_selection_module
+    context = {"operation": "random", "group": 3}
+    monkeypatch.setattr(
+        module.lf.ui,
+        "get_camera_selection_operation",
+        lambda: context["operation"],
+    )
+    monkeypatch.setattr(
+        module.lf.ui,
+        "get_camera_selection_group_id",
+        lambda: context["group"],
+    )
+    panel = module.CameraSelectionPanel()
+    panel._camera_group_id = 3
+    panel._task_error = "stale"
+    panel._task_handle = 11
+
+    context["operation"] = "every_n"
+    assert panel._refresh()
+    assert panel._task_error == ""
+    assert panel._task_handle == 0
+
+    panel._task_error = "stale again"
+    panel._task_handle = 12
+    context["group"] = 4
+    assert panel._refresh()
+    assert panel._task_error == ""
+    assert panel._task_handle == 0
+
+
+def test_popup_title_includes_target_camera_group_name(
+    camera_selection_module, monkeypatch
+):
+    module = camera_selection_module
+    nodes = [
+        SimpleNamespace(id=3, name="Training"),
+        SimpleNamespace(id=4, name="Validation"),
+    ]
+    scene = SimpleNamespace(
+        get_node_by_id=lambda node_id: next((n for n in nodes if n.id == node_id), None),
+        get_nodes=lambda: nodes,
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+    panel = module.CameraSelectionPanel()
+    panel._operation = "every_n"
+
+    panel._camera_group_id = 3
+    assert panel._panel_label() == "scene.select_every_n_cameras (Training)"
+
+    panel._camera_group_id = 4
+    assert panel._panel_label() == "scene.select_every_n_cameras (Validation)"
+
+    panel._camera_group_id = 999
+    assert panel._panel_label() == "scene.select_every_n_cameras"
 
 
 if __name__ == "__main__":

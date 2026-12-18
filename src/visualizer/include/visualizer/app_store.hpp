@@ -193,6 +193,7 @@ namespace lfs::vis {
         };
 
         struct LFS_VIS_API TaskProgressState {
+            std::uint64_t handle = 0;
             bool active = false;
             float progress = 0.0f;
             std::string stage;
@@ -201,7 +202,8 @@ namespace lfs::vis {
             std::string output_name;
 
             [[nodiscard]] bool operator==(const TaskProgressState& other) const noexcept {
-                return active == other.active &&
+                return handle == other.handle &&
+                       active == other.active &&
                        std::abs(progress - other.progress) <= 0.0005f &&
                        stage == other.stage &&
                        error == other.error &&

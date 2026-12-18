@@ -14,6 +14,7 @@
 #include "core/event_bridge/control_boundary.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
+#include "core/property_registry.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "gui/line_renderer.hpp"
@@ -27,11 +28,15 @@
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/screen_overlay_renderer.hpp"
 #include "training/control/command_api.hpp"
+#include "training/trainer.hpp"
+#include "visualizer/core/parameter_manager.hpp"
+#include "visualizer/core/services.hpp"
 #include "visualizer/ipc/view_context.hpp"
 #include "visualizer/operation/undo_history.hpp"
 #include "visualizer/scene/external_preview.hpp"
 #include "visualizer/scene/scene_manager.hpp"
 #include "visualizer/training/camera_training_notice.hpp"
+#include "visualizer/training/training_manager.hpp"
 #include "visualizer/visualizer.hpp"
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -273,6 +278,9 @@ namespace {
         [[nodiscard]] bool acceptsPostedWork() const override { return accepts_posted_work; }
         void setShutdownRequestedCallback(std::function<void()>) override {}
         std::expected<void, std::string> startTraining() override {
+            ++start_training_calls;
+            if (start_training_handler)
+                return start_training_handler();
             return std::unexpected("not implemented");
         }
         lfs::Result<void> projectSave(bool) override {
@@ -367,6 +375,8 @@ namespace {
         bool accepts_posted_work = true;
         bool queue_posted_work = false;
         int post_work_calls = 0;
+        int start_training_calls = 0;
+        std::function<std::expected<void, std::string>()> start_training_handler;
         lfs::vis::ProjectOpenOutcome
             project_open_outcome =
                 lfs::vis::ProjectOpenOutcome::Opened;
@@ -1452,6 +1462,234 @@ TEST_F(PythonIntegrationTest, StrategyMutationRunsOnViewerThread) {
         ASSERT_EQ(result.values.size(), 1u);
         EXPECT_FLOAT_EQ(result.values[0], 1.0F);
     }
+}
+
+TEST_F(PythonIntegrationTest, ScaledIterationsAcquiresGilForPropertySubscribersOnViewerThread) {
+    using namespace std::chrono_literals;
+
+    lfs::vis::ParameterManager param_manager;
+    ASSERT_TRUE(param_manager.ensureLoaded());
+    lfs::core::param::TrainingParameters defaults;
+    defaults.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+    param_manager.setSessionDefaults(defaults);
+
+    lfs::vis::TrainerManager trainer_manager;
+    TestVisualizer viewer;
+    viewer.queue_posted_work = true;
+
+    struct ScopedManagers {
+        lfs::vis::ParameterManager* prev_params = lfs::vis::services().paramsOrNull();
+        lfs::vis::TrainerManager* prev_trainer = lfs::python::get_trainer_manager();
+        lfs::vis::Visualizer* prev_viewer = lfs::python::get_visualizer();
+        ScopedManagers(lfs::vis::ParameterManager* pm,
+                       lfs::vis::TrainerManager* tm,
+                       lfs::vis::Visualizer* v) {
+            lfs::vis::services().set(pm);
+            lfs::python::set_parameter_manager(pm);
+            lfs::python::set_trainer_manager(tm);
+            lfs::python::set_visualizer(v);
+        }
+        ~ScopedManagers() {
+            lfs::python::set_visualizer(prev_viewer);
+            lfs::python::set_trainer_manager(prev_trainer);
+            lfs::python::set_parameter_manager(prev_params);
+            lfs::vis::services().set(prev_params);
+        }
+    } scoped(&param_manager, &trainer_manager, &viewer);
+
+    std::atomic<bool> cpp_subscriber_called{false};
+    std::atomic<bool> gil_held_during_notify{false};
+    std::atomic<size_t> observed_new_iterations{0};
+    const auto sub_id = lfs::core::prop::PropertyRegistry::instance().subscribe(
+        "optimization", "iterations",
+        [&](const std::string&, const std::string&, const std::any&, const std::any& new_val) {
+            gil_held_during_notify.store(PyGILState_Check() != 0, std::memory_order_release);
+            if (new_val.type() == typeid(size_t))
+                observed_new_iterations.store(std::any_cast<size_t>(new_val), std::memory_order_release);
+            cpp_subscriber_called.store(true, std::memory_order_release);
+        });
+    struct UnsubscribeGuard {
+        size_t id;
+        ~UnsubscribeGuard() { lfs::core::prop::PropertyRegistry::instance().unsubscribe(id); }
+    } unsub_guard{sub_id};
+
+    bool work_ran = false;
+    bool worker_started_without_gil = false;
+    std::jthread viewer_worker([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (viewer.waitForQueuedWork(100ms)) {
+                worker_started_without_gil = (PyGILState_Check() == 0);
+                viewer.on_viewer_thread = true;
+                work_ran = viewer.runNextQueuedWork();
+                break;
+            }
+        }
+    });
+
+    const auto result = runPythonTensorSnippet(R"PY(
+import lichtfeld as lf
+seen = []
+sub = lf.on_property_change("optimization.iterations", lambda old, new, seen=seen: seen.append((old, new)))
+try:
+    p = lf.optimization_params()
+    p.set_scaled_iterations(45000, manual_override=True)
+finally:
+    lf.unsubscribe_property_change(sub)
+result_shape = (3,)
+result_values = [
+    float(p.iterations),
+    float(len(seen)),
+    float(seen[0][1] if seen else 0),
+]
+)PY");
+    viewer_worker.request_stop();
+    viewer_worker.join();
+
+    EXPECT_TRUE(worker_started_without_gil);
+    EXPECT_TRUE(work_ran);
+    EXPECT_EQ(viewer.post_work_calls, 1);
+    EXPECT_TRUE(cpp_subscriber_called.load(std::memory_order_acquire));
+    EXPECT_TRUE(gil_held_during_notify.load(std::memory_order_acquire));
+    EXPECT_EQ(observed_new_iterations.load(std::memory_order_acquire), 45'000u);
+    EXPECT_TRUE(trainer_manager.autoScheduleStaticManualOverride());
+    ASSERT_EQ(result.values.size(), 3u);
+    EXPECT_FLOAT_EQ(result.values[0], 45'000.0F);
+    EXPECT_FLOAT_EQ(result.values[1], 1.0F);
+    EXPECT_FLOAT_EQ(result.values[2], 45'000.0F);
+}
+
+TEST_F(PythonIntegrationTest, OffThreadStartTrainingPropagatesPreflightRejection) {
+    using namespace std::chrono_literals;
+
+    lfs::vis::ParameterManager param_manager;
+    ASSERT_TRUE(param_manager.ensureLoaded());
+    lfs::core::param::TrainingParameters params;
+    params.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+    params.optimization.enable_eval = true;
+    params.optimization.eval_all = false;
+    params.dataset.test_every = 2;
+    param_manager.setSessionDefaults(params);
+
+    TestVisualizer viewer;
+    viewer.queue_posted_work = true;
+    auto& scene = viewer.getScene();
+
+    auto splat = std::make_unique<lfs::core::SplatData>(
+        0,
+        lfs::core::Tensor::zeros({1, 3}, lfs::core::Device::CUDA),
+        lfs::core::Tensor::zeros({1, 1, 3}, lfs::core::Device::CUDA),
+        lfs::core::Tensor::zeros({1, 0, 3}, lfs::core::Device::CUDA),
+        lfs::core::Tensor::zeros({1, 3}, lfs::core::Device::CUDA),
+        lfs::core::Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f}, {1, 4}, lfs::core::Device::CUDA),
+        lfs::core::Tensor::zeros({1, 1}, lfs::core::Device::CUDA),
+        1.0f);
+    const auto model_id = scene.addSplat("Model", std::move(splat));
+    ASSERT_NE(model_id, lfs::core::NULL_NODE);
+    scene.setTrainingModelNode(model_id);
+
+    const auto train_group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 2);
+    const auto val_group = scene.addCameraGroup("Validation", lfs::core::NULL_NODE, 1);
+    const auto train_cam_0 = scene.addCamera("train_0.png", train_group, make_test_camera("train_0.png", 0));
+    const auto train_cam_1 = scene.addCamera("train_1.png", train_group, make_test_camera("train_1.png", 1));
+    auto eval_cam = make_test_camera("val_0.png", 2);
+    eval_cam->set_split(lfs::core::CameraSplit::Eval);
+    ASSERT_NE(scene.addCamera("val_0.png", val_group, std::move(eval_cam)), lfs::core::NULL_NODE);
+
+    // Disable all Training cameras while leaving Validation enabled.
+    scene.setCameraTrainingEnabled(train_cam_0, false);
+    scene.setCameraTrainingEnabled(train_cam_1, false);
+
+    auto trainer = std::make_unique<lfs::training::Trainer>(scene);
+    trainer->setParams(params);
+    lfs::vis::TrainerManager trainer_manager;
+    trainer_manager.setScene(&scene);
+    trainer_manager.setTrainer(std::move(trainer));
+    ASSERT_EQ(trainer_manager.getState(), lfs::vis::TrainingState::Ready);
+
+    viewer.start_training_handler = [&trainer_manager]() -> std::expected<void, std::string> {
+        if (auto preflight = trainer_manager.preflightFreshStart(); !preflight)
+            return std::unexpected(std::string(preflight.error().user_message()));
+        if (!trainer_manager.startTraining())
+            return std::unexpected("Failed to start training");
+        return {};
+    };
+
+    struct ScopedManagers {
+        lfs::vis::ParameterManager* prev_params = lfs::vis::services().paramsOrNull();
+        lfs::vis::TrainerManager* prev_trainer = lfs::python::get_trainer_manager();
+        lfs::vis::Visualizer* prev_viewer = lfs::python::get_visualizer();
+        ScopedManagers(lfs::vis::ParameterManager* pm,
+                       lfs::vis::TrainerManager* tm,
+                       lfs::vis::Visualizer* v) {
+            lfs::vis::services().set(pm);
+            lfs::python::set_parameter_manager(pm);
+            lfs::python::set_trainer_manager(tm);
+            lfs::python::set_visualizer(v);
+        }
+        ~ScopedManagers() {
+            lfs::python::set_visualizer(prev_viewer);
+            lfs::python::set_trainer_manager(prev_trainer);
+            lfs::python::set_parameter_manager(prev_params);
+            lfs::vis::services().set(prev_params);
+        }
+    } scoped(&param_manager, &trainer_manager, &viewer);
+
+    bool work_ran = false;
+    std::jthread viewer_worker([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (viewer.waitForQueuedWork(100ms)) {
+                viewer.on_viewer_thread = true;
+                work_ran = viewer.runNextQueuedWork();
+                break;
+            }
+        }
+    });
+
+    const auto result = runPythonTensorSnippet(R"PY(
+import lichtfeld as lf
+raised = False
+has_msg = False
+try:
+    lf.start_training()
+except RuntimeError as exc:
+    raised = True
+    has_msg = "no training images" in str(exc).lower()
+result_shape = (2,)
+result_values = [float(raised), float(has_msg)]
+)PY");
+    viewer_worker.request_stop();
+    viewer_worker.join();
+
+    EXPECT_TRUE(work_ran);
+    EXPECT_EQ(viewer.post_work_calls, 1);
+    EXPECT_EQ(viewer.start_training_calls, 1);
+    EXPECT_EQ(trainer_manager.getState(), lfs::vis::TrainingState::Ready);
+    ASSERT_EQ(result.values.size(), 2u);
+    EXPECT_FLOAT_EQ(result.values[0], 1.0F);
+    EXPECT_FLOAT_EQ(result.values[1], 1.0F);
+
+    // Viewer-thread calls remain nonblocking and dispatch via cmd::StartTraining.
+    std::atomic<int> start_cmd_count{0};
+    const auto cmd_handler = lfs::core::events::cmd::StartTraining::when(
+        [&](const auto&) { start_cmd_count.fetch_add(1, std::memory_order_acq_rel); });
+    struct CmdUnsub {
+        lfs::event::HandlerId id;
+        ~CmdUnsub() {
+            lfs::event::EventBridge::instance().unsubscribe(
+                typeid(lfs::core::events::cmd::StartTraining), id);
+        }
+    } cmd_guard{cmd_handler};
+    viewer.on_viewer_thread = true;
+    const auto viewer_thread_result = runPythonTensorSnippet(R"PY(
+import lichtfeld as lf
+lf.start_training()
+result_shape = (1,)
+result_values = [1.0]
+)PY");
+    EXPECT_EQ(viewer.post_work_calls, 1);
+    EXPECT_EQ(start_cmd_count.load(std::memory_order_acquire), 1);
+    ASSERT_EQ(viewer_thread_result.values.size(), 1u);
+    EXPECT_FLOAT_EQ(viewer_thread_result.values[0], 1.0F);
 }
 
 TEST_F(PythonIntegrationTest, ProjectWritePollRunsOnViewerThread) {

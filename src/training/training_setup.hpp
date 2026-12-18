@@ -47,8 +47,6 @@ namespace lfs::training {
         bool images_have_alpha;
     };
 
-    [[nodiscard]] std::expected<double, lfs::Error> temporalObservationTime(const core::Camera* camera);
-
     struct TemporalTrainingInput {
         std::unique_ptr<core::Scene> scene;
         std::vector<TemporalMotion> motion;

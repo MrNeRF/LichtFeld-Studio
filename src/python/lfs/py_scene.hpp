@@ -647,6 +647,7 @@ namespace lfs::python {
 
         // Camera training control
         void set_camera_training_enabled(const std::string& name, bool enabled);
+        void set_camera_training_flags(const std::vector<std::pair<std::string, bool>>& flags);
         size_t active_camera_count() const { return scene_->getActiveCameraCount(); }
         size_t active_training_view_count(bool undistort) const {
             return scene_->getActiveTrainingViewCount(undistort);

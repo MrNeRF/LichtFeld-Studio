@@ -2200,11 +2200,11 @@ namespace lfs::vis {
                         resolved.model_type,
                         image_name, pose.image_path, std::filesystem::path{}, width, height, uid);
                     camera->set_has_image(!pose.image_path.empty());
-                    const auto id = scene->addCamera(camera_name, group->id, std::move(camera));
+                    const auto id = scene->addCamera(
+                        camera_name, group->id, std::move(camera), false);
                     camera_node = scene->getNodeById(id);
                     if (!camera_node)
                         continue;
-                    camera_node->training_enabled = false;
                     camera_nodes_[pose.id] = camera_node->uuid;
                     const auto color = pose.lens_index == 0 ? glm::vec4(1.0f, 0.78f, 0.22f, 1.0f)
                                                             : glm::vec4(0.14f, 0.90f, 1.0f, 1.0f);
@@ -2214,8 +2214,9 @@ namespace lfs::vis {
                 }
                 if (camera_node->camera->image_path() != pose.image_path) {
                     camera_node->camera->set_image_path(pose.image_path);
-                    camera_node->camera->set_has_image(!pose.image_path.empty());
                     camera_node->image_path = core::path_to_utf8(pose.image_path);
+                    static_cast<void>(scene->setCameraImageAvailable(
+                        camera_node->id, !pose.image_path.empty()));
                 }
                 glm::mat4 world(1.0f);
                 for (int j = 0; j < 3; ++j) {
@@ -2452,7 +2453,10 @@ namespace lfs::vis {
                         group = scene->getNodeByUuid(cameras_);
                         if (!group)
                             return 0;
-                        const auto id = scene->addCamera(camera_name, group->id, std::move(camera));
+                        const bool selected =
+                            !selected_ids.has_value() || selected_set.contains(pose.id);
+                        const auto id = scene->addCamera(
+                            camera_name, group->id, std::move(camera), selected);
                         cam_node = scene->getNodeById(id);
                         if (!cam_node)
                             continue;
@@ -2460,8 +2464,9 @@ namespace lfs::vis {
                         geometry_changed = true;
                     } else if (cam_node->camera && cam_node->camera->image_path() != img_path) {
                         cam_node->camera->set_image_path(img_path);
-                        cam_node->camera->set_has_image(!img_path.empty());
                         cam_node->image_path = core::path_to_utf8(img_path);
+                        static_cast<void>(scene->setCameraImageAvailable(
+                            cam_node->id, !img_path.empty()));
                     }
                     glm::mat4 world(1.0f);
                     for (int j = 0; j < 3; ++j) {
@@ -2475,13 +2480,14 @@ namespace lfs::vis {
             }
 
             size_t visible_count = 0;
+            std::vector<core::Scene::CameraTrainingFlag> training_flags;
             for (const auto& [cam_id, cam_uuid] : proposed_camera_nodes_) {
                 auto* cam_node = scene->getNodeByUuid(cam_uuid);
                 if (!cam_node)
                     continue;
                 const bool selected = !selected_ids.has_value() || selected_set.contains(cam_id);
                 if (cam_node->training_enabled != selected) {
-                    cam_node->training_enabled = selected;
+                    training_flags.push_back({.camera_id = cam_node->id, .enabled = selected});
                     visibility_changed = true;
                 }
                 if (cam_node->visible != selected) {
@@ -2491,6 +2497,8 @@ namespace lfs::vis {
                 if (selected)
                     ++visible_count;
             }
+            if (!training_flags.empty())
+                static_cast<void>(scene->setCameraTrainingFlags(training_flags));
 
             if (auto* updated_group = scene->getNodeByUuid(cameras_))
                 updated_group->gaussian_count = visible_count;

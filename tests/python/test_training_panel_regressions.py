@@ -188,6 +188,17 @@ class _ParamsStub:
         self.undistort = False
         self.gut = False
         self.strategy = "mrnf"
+        self.auto_schedule_locked = True
+        self.auto_schedule_static_manual_override = False
+        self.auto_schedule_unresolved_error = ""
+        self.auto_schedule_generation = 0
+        self.reconcile_calls = 0
+        self.reconcile_result = False
+        self.reconcile_error = ""
+        self.lock_calls = []
+        self.restore_lock_calls = []
+        self.clear_manual_calls = 0
+        self.scaled_iteration_calls = []
 
     def has_params(self):
         return True
@@ -195,18 +206,58 @@ class _ParamsStub:
     def validate(self):
         return ""
 
-    def set_scaled_iterations(self, target):
+    @property
+    def resolved_ppisp_activation_step(self):
+        if self.ppisp_controller_activation_step >= 0:
+            return self.ppisp_controller_activation_step
+        tail = round(5000 * max(self.steps_scaler, 1.0))
+        return max(0, self.iterations - tail)
+
+    def set_scaled_iterations(self, target, manual_override=False):
+        self.scaled_iteration_calls.append((target, manual_override))
         scale = target / self.iterations
         self.steps_scaler *= scale
         self.iterations = target
         self.start_refine = int(self.start_refine * scale)
         self.stop_refine = int(self.stop_refine * scale)
         self.grow_until_iter = int(self.grow_until_iter * scale)
+        if manual_override:
+            self.auto_schedule_static_manual_override = True
 
     def auto_scale_steps(self, camera_count, resume_manual=False):
         self.auto_scaled_for = camera_count
         if resume_manual:
             self.temporal_auto_manual = False
+
+    def reconcile_auto_schedule(self):
+        self.reconcile_calls += 1
+        if self.reconcile_error:
+            raise ValueError(self.reconcile_error)
+        return self.reconcile_result
+
+    def set_auto_schedule_locked(self, locked, resume_manual=False):
+        self.lock_calls.append((bool(locked), bool(resume_manual)))
+        previous_manual = self.temporal_auto_manual
+        if self.reconcile_error:
+            raise ValueError(self.reconcile_error)
+        self.auto_schedule_locked = bool(locked)
+        if resume_manual:
+            self.temporal_auto_manual = False
+            self.auto_schedule_static_manual_override = False
+        return self.reconcile_result or previous_manual != self.temporal_auto_manual
+
+    def restore_auto_schedule_locked(self, locked):
+        self.restore_lock_calls.append(bool(locked))
+        changed = self.auto_schedule_locked != bool(locked)
+        self.auto_schedule_locked = bool(locked)
+        return changed
+
+    def clear_auto_schedule_manual_override_and_reconcile(self):
+        self.clear_manual_calls += 1
+        self.auto_schedule_static_manual_override = False
+        if self.reconcile_error:
+            raise ValueError(self.reconcile_error)
+        return self.reconcile_result
 
     def set(self, prop, value):
         setattr(self, prop, value)
@@ -261,6 +312,10 @@ class _StrategyParamsStub:
 
     def set_strategy(self, strategy):
         self._strategy = strategy
+
+    @property
+    def resolved_ppisp_activation_step(self):
+        return self._slots[self._strategy]["ppisp_controller_activation_step"]
 
     def get(self, prop):
         return self._slots[self._strategy][prop]
@@ -380,221 +435,240 @@ def test_strategy_switch_resyncs_generated_rows_and_requests_panel_update(
     assert panel._handle.request_update_count == 1
 
 
-def test_auto_scale_marker_survives_reset_but_not_dataset_change(
+def test_temporal_relock_resumes_manual_schedule_atomically(
     training_panel_module, monkeypatch
 ):
-    dataset = _DatasetStub()
-    scene = SimpleNamespace(active_camera_count=600)
-    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: dataset)
-    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
-    panel = training_panel_module.TrainingPanel()
-    params = _ParamsStub()
-
-    assert panel._try_auto_scale_steps(params) is True
-    assert params.auto_scaled_for == 600
-
-    # Reset re-enters with the same dataset path.
-    params.auto_scaled_for = None
-    assert panel._try_auto_scale_steps(params) is False
-    assert params.auto_scaled_for is None
-
-    dataset.data_path = "/data/scene_b"
-    assert panel._try_auto_scale_steps(params) is True
-    assert params.auto_scaled_for == 600
-
-
-def test_temporal_manual_iteration_override_survives_panel_restore(training_panel_module, monkeypatch):
-    dataset = _DatasetStub()
-    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=1,
-                            camera_training_generation=1)
-    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: dataset)
-    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
     params = _ParamsStub()
     params.temporal_training = True
     params.temporal_auto_manual = True
-    params.iterations = 8000
+    params.reconcile_result = True
+    monkeypatch.setattr(
+        training_panel_module.lf, "optimization_params", lambda: params
+    )
     panel = training_panel_module.TrainingPanel()
-
-    assert panel._try_auto_scale_steps(params) is False
-    assert params.iterations == 8000
-
-    dataset.data_path = "/data/scene_b"
-    params.temporal_auto_manual = False
-    assert panel._try_auto_scale_steps(params) is True
-    assert params.auto_scaled_for == 144
-
-
-def test_temporal_auto_uses_training_camera_generation_not_viewport_render_generation(training_panel_module, monkeypatch):
-    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=10,
-                            camera_training_generation=2, render_generation=1)
-    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
-    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
-    params = _ParamsStub()
-    params.temporal_training = True
-    panel = training_panel_module.TrainingPanel()
-    assert panel._try_auto_scale_steps(params)
-    assert not panel._try_auto_scale_steps(params)
-
-    scene.render_generation += 1
-    assert not panel._try_auto_scale_steps(params)
-    scene.camera_training_generation += 1
-    assert panel._try_auto_scale_steps(params)
-    scene.camera_list_generation += 1
-    assert panel._try_auto_scale_steps(params)
-    scene.generation += 1
-    assert not panel._try_auto_scale_steps(params)
-
-
-def test_temporal_manual_override_is_per_strategy(training_panel_module, monkeypatch):
-    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=1,
-                            camera_training_generation=1)
-    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
-    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
-    params = _ParamsStub()
-    params.temporal_training = True
-    params.temporal_auto_manual = True
-    params.iterations = 8000
-    panel = training_panel_module.TrainingPanel()
-
-    assert not panel._try_auto_scale_steps(params)
-    assert params.iterations == 8000
-    params.strategy = "mcmc"
-    params.temporal_auto_manual = False
-    assert panel._try_auto_scale_steps(params)
-    params.strategy = "mrnf"
-    params.temporal_auto_manual = True
-    assert not panel._try_auto_scale_steps(params)
-    assert params.iterations == 8000
-
-
-def test_temporal_auto_rechecks_changed_observations_at_equal_camera_count(training_panel_module, monkeypatch):
-    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=2,
-                            camera_training_generation=3, render_generation=1)
-    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
-    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
-    params = _ParamsStub()
-    params.temporal_training = True
-    panel = training_panel_module.TrainingPanel()
-    assert panel._try_auto_scale_steps(params)
-    assert not panel._try_auto_scale_steps(params)
-    scene.render_generation += 1
-    assert not panel._try_auto_scale_steps(params)
-    scene.camera_training_generation += 1
-    assert panel._try_auto_scale_steps(params)
-
-
-def test_temporal_auto_does_not_rescan_camera_count_without_invalidation(
-    training_panel_module, monkeypatch
-):
-    reads = 0
-
-    class Scene:
-        generation = 1
-        camera_list_generation = 2
-        camera_training_generation = 3
-
-        @property
-        def active_camera_count(self):
-            nonlocal reads
-            reads += 1
-            return 144
-
-    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
-    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: Scene())
-    params = _ParamsStub()
-    params.temporal_training = True
-    panel = training_panel_module.TrainingPanel()
-
-    assert panel._try_auto_scale_steps(params)
-    assert reads == 1
-    assert not panel._try_auto_scale_steps(params)
-    assert reads == 1
-
-
-def test_temporal_relock_resumes_manual_schedule_atomically(training_panel_module, monkeypatch):
-    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=2,
-                            camera_training_generation=3)
-    params = _ParamsStub()
-    params.temporal_training = True
-    params.temporal_auto_manual = True
-    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
-    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
-    monkeypatch.setattr(training_panel_module.lf, "optimization_params", lambda: params)
-    panel = training_panel_module.TrainingPanel()
+    panel._handle = _HandleStub()
 
     assert not panel._step_scaling_auto_effective()
     panel._set_auto_scale_steps_locked(True)
-    assert params.auto_scaled_for == 144
+
+    assert params.lock_calls == [(True, True)]
     assert not params.temporal_auto_manual
     assert panel._step_scaling_auto_effective()
-    assert panel._auto_scale_steps_locked
+    assert panel._handle.dirty_all_count == 1
 
 
-def test_failed_temporal_relock_keeps_manual_schedule(training_panel_module, monkeypatch):
-    scene = SimpleNamespace(active_camera_count=144, generation=1, camera_list_generation=2,
-                            camera_training_generation=3)
+def test_temporal_manual_chrome_restore_only_restores_lock(
+    training_panel_module, monkeypatch
+):
     params = _ParamsStub()
     params.temporal_training = True
     params.temporal_auto_manual = True
-    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
-    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
-    monkeypatch.setattr(training_panel_module.lf, "optimization_params", lambda: params)
-    monkeypatch.setattr(training_panel_module.lf.ui, "message_dialog", lambda *args, **kwargs: None, raising=False)
-
-    def reject(_camera_count, resume_manual=False):
-        raise ValueError("bad schedule")
-
-    monkeypatch.setattr(params, "auto_scale_steps", reject)
+    params.auto_schedule_locked = False
+    monkeypatch.setattr(
+        training_panel_module.lf, "optimization_params", lambda: params
+    )
     panel = training_panel_module.TrainingPanel()
-    panel._set_auto_scale_steps_locked(True)
+
+    panel.apply_chrome({"steps_scaling_lock": True})
+
+    assert params.restore_lock_calls == [True]
+    assert params.lock_calls == []
     assert params.temporal_auto_manual
+    assert params.reconcile_calls == 0
+
+
+def test_chrome_restores_lock_before_parameters_are_loaded(
+    training_panel_module, monkeypatch
+):
+    params = _ParamsStub()
+    params.has_params = lambda: False
+    monkeypatch.setattr(
+        training_panel_module.lf, "optimization_params", lambda: params
+    )
+    panel = training_panel_module.TrainingPanel()
+
+    panel.apply_chrome({"steps_scaling_lock": False})
+
+    assert params.restore_lock_calls == [False]
+
+
+def test_failed_temporal_relock_shows_native_error_and_keeps_manual_state(
+    training_panel_module, monkeypatch
+):
+    params = _ParamsStub()
+    params.temporal_training = True
+    params.temporal_auto_manual = True
+    params.reconcile_error = "bad schedule"
+    notices = []
+    monkeypatch.setattr(
+        training_panel_module.lf, "optimization_params", lambda: params
+    )
+    monkeypatch.setattr(
+        training_panel_module.lf.ui,
+        "message_dialog",
+        lambda title, message, style: notices.append((message, style)),
+        raising=False,
+    )
+    panel = training_panel_module.TrainingPanel()
+
+    panel._set_auto_scale_steps_locked(True)
+
+    assert params.lock_calls == [(True, True)]
+    assert params.temporal_auto_manual
+    assert notices == [("bad schedule", "error")]
     assert not panel._step_scaling_auto_effective()
 
 
-def test_failed_auto_scale_retries_same_camera_count(training_panel_module, monkeypatch):
-    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: _DatasetStub())
-    scene = SimpleNamespace(active_camera_count=480)
-    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
-    panel = training_panel_module.TrainingPanel()
-    params = _ParamsStub()
-    assert panel._try_auto_scale_steps(params)
-    scene.active_camera_count = 560
-    with monkeypatch.context() as patch:
-        def reject(count):
-            raise ValueError("iterations out of range")
-        patch.setattr(params, "auto_scale_steps", reject)
-        with pytest.raises(ValueError, match="iterations"):
-            panel._try_auto_scale_steps(params)
-    assert panel._auto_scaled_for_cameras == 480
-    assert panel._try_auto_scale_steps(params)
-    assert params.auto_scaled_for == 560
-
-
-def test_auto_scale_user_override_survives_camera_change_until_relocked(
+def test_manual_iteration_edit_marks_native_static_override(
     training_panel_module, monkeypatch
 ):
-    dataset = _DatasetStub()
-    scene = SimpleNamespace(active_camera_count=900)
-    monkeypatch.setattr(training_panel_module.lf, "dataset_params", lambda: dataset)
-    monkeypatch.setattr(training_panel_module.lf, "get_scene", lambda: scene)
     params = _ParamsStub()
-    monkeypatch.setattr(training_panel_module.lf, "optimization_params", lambda: params)
+    monkeypatch.setattr(
+        training_panel_module.lf, "optimization_params", lambda: params
+    )
     panel = training_panel_module.TrainingPanel()
 
-    assert panel._try_auto_scale_steps(params) is True
-    assert params.auto_scaled_for == 900
+    assert panel._step_scaling_auto_effective()
+    assert panel._set_iterations(params, 50_000)
+    assert params.scaled_iteration_calls == [(50_000, True)]
+    assert params.auto_schedule_static_manual_override
+    assert not panel._step_scaling_auto_effective()
+    assert panel._step_scaling_lock_icon().endswith("/unlocked.png")
 
-    assert panel._set_iterations(params, 50000) is True
-    assert params.iterations == 50000
+    panel._on_step_scaling_lock_toggle()
+    assert params.lock_calls == [(True, True)]
+    assert not params.auto_schedule_static_manual_override
+    assert panel._step_scaling_auto_effective()
+    assert panel._step_scaling_lock_icon().endswith("/locked.png")
 
-    scene.active_camera_count = 800
-    assert panel._try_auto_scale_steps(params) is False
-    assert params.auto_scaled_for == 900
-    assert params.iterations == 50000
 
-    panel._set_auto_scale_steps_locked(False)
-    panel._set_auto_scale_steps_locked(True)
-    assert params.auto_scaled_for == 800
+def test_ppisp_auto_preserved_on_unchanged_blur_and_supports_zero_and_restore(
+    training_panel_module, monkeypatch
+):
+    params = _ParamsStub()
+    params.iterations = 60_000
+    params.steps_scaler = 2.0
+    params.ppisp_controller_activation_step = -1
+    monkeypatch.setattr(
+        training_panel_module.lf, "optimization_params", lambda: params
+    )
+    monkeypatch.setattr(
+        training_panel_module.lf, "dataset_params", lambda: _DatasetStub()
+    )
+    panel = training_panel_module.TrainingPanel()
+    panel._handle = _HandleStub()
+    model = _ModelStub()
+    panel._bind_bespoke_num_props(model, lambda: params, lambda: None)
+    getter, setter = model.bindings["ppisp_activation_step_str"]
+
+    assert getter() == "50,000"
+    assert params.ppisp_controller_activation_step == -1
+
+    # Simulate focus + blur without editing: -1 Auto sentinel MUST be preserved.
+    panel._capture_number_input_snapshot("ppisp_activation_step_str")
+    setter("50,000")
+    panel._commit_number_input_key("ppisp_activation_step_str")
+    assert params.ppisp_controller_activation_step == -1
+    assert params.resolved_ppisp_activation_step == 50_000
+
+    # Reduce schedule to 30k / scaler 1.0: Auto still tracks to 25,000.
+    params.iterations = 30_000
+    params.steps_scaler = 1.0
+    panel._sync_text_bufs(changed={"optimization.iterations", "optimization.steps_scaler"})
+    assert params.ppisp_controller_activation_step == -1
+    assert params.resolved_ppisp_activation_step == 25_000
+    assert getter() == "25,000"
+
+    # Explicit nonnegative 0 is preserved without clamping to 1.
+    panel._capture_number_input_snapshot("ppisp_activation_step_str")
+    setter("0")
+    panel._commit_number_input_key("ppisp_activation_step_str")
+    assert params.ppisp_controller_activation_step == 0
+    assert getter() == "0"
+
+    # Unchanged blur on explicit 0 preserves 0.
+    panel._capture_number_input_snapshot("ppisp_activation_step_str")
+    panel._commit_number_input_key("ppisp_activation_step_str")
+    assert params.ppisp_controller_activation_step == 0
+
+    # Explicit restore to Auto (-1) works via "Auto", "-1", and label reset.
+    for auto_text in ("Auto", "-1"):
+        params.ppisp_controller_activation_step = 12_000
+        panel._sync_text_bufs()
+        panel._capture_number_input_snapshot("ppisp_activation_step_str")
+        setter(auto_text)
+        panel._commit_number_input_key("ppisp_activation_step_str")
+        assert params.ppisp_controller_activation_step == -1
+        assert getter() == "25,000"
+
+    # Label reset restores Auto (-1) as well.
+    params.ppisp_controller_activation_step = 12_000
+    params.builtin_default = lambda prop: -1 if prop == "ppisp_controller_activation_step" else None
+    params.prop_info = lambda prop: {"readonly": False}
+    params.get = lambda prop: getattr(params, prop)
+    params.set = lambda prop, value: setattr(params, prop, value)
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: True)
+    assert panel._apply_reset("ppisp_controller_activation_step", -1) is True
+    assert params.ppisp_controller_activation_step == -1
+    assert getter() == "25,000"
+
+
+def test_iterations_reset_reports_true_when_reconcile_changes_target_and_false_on_error(
+    training_panel_module, monkeypatch
+):
+    params = _ParamsStub()
+    params.iterations = 40_000
+    params.auto_schedule_static_manual_override = True
+
+    def builtin_default(prop):
+        assert prop == "iterations"
+        return 60_000
+
+    def prop_info(prop):
+        return {"readonly": False}
+
+    def get_prop(prop):
+        return getattr(params, prop)
+
+    def clear_and_reconcile():
+        params.clear_manual_calls += 1
+        params.auto_schedule_static_manual_override = False
+        if params.reconcile_error:
+            raise ValueError(params.reconcile_error)
+        params.iterations = 30_000
+        return True
+
+    params.builtin_default = builtin_default
+    params.prop_info = prop_info
+    params.get = get_prop
+    params.clear_auto_schedule_manual_override_and_reconcile = clear_and_reconcile
+    notices = []
+    monkeypatch.setattr(
+        training_panel_module.lf, "optimization_params", lambda: params
+    )
+    monkeypatch.setattr(
+        training_panel_module.lf, "dataset_params", lambda: _DatasetStub()
+    )
+    monkeypatch.setattr(
+        training_panel_module.lf.ui,
+        "message_dialog",
+        lambda title, message, style: notices.append((message, style)),
+        raising=False,
+    )
+    panel = training_panel_module.TrainingPanel()
+    panel._handle = _HandleStub()
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: True)
+
+    assert panel._apply_reset("iterations", 60_000) is True
+    assert params.iterations == 30_000
+    assert params.scaled_iteration_calls == [(60_000, True)]
+    assert params.clear_manual_calls == 1
+    assert notices == []
+
+    params.iterations = 40_000
+    params.reconcile_error = "reconcile failed"
+    assert panel._apply_reset("iterations", 60_000) is False
+    assert notices == [("reconcile failed", "error")]
 
 
 def test_paused_iteration_limit_rejects_current_step_without_scaling(
@@ -2135,7 +2209,7 @@ def test_late_restore_failure_notifies_panel_and_keeps_resume_disabled(
         SimpleNamespace(monotonic=lambda: elapsed[0], time=lambda: elapsed[0]),
     )
     monkeypatch.setattr(panel, "_schedule_deferred_update", scheduled.append)
-    for name in "_sync_auto_scale_markers _sync_text_bufs _update_step_repeat " \
+    for name in "_sync_text_bufs _update_step_repeat " \
                 "_update_progress _update_save_steps _update_color_swatch " \
                 "_update_loss_graph _update_psnr_graph".split():
         monkeypatch.setattr(panel, name, lambda *_args: False)
@@ -2804,14 +2878,39 @@ def test_external_change_refreshes_derived_activation_step(ready_panel_settings,
     assert panel._text_bufs["ppisp_activation_step_str"] == expected
 
 
+def test_on_update_does_not_reconcile_or_report_native_schedule_errors(
+    ready_panel_settings, training_panel_module, monkeypatch
+):
+    panel, params, _, _, _, _ = ready_panel_settings
+    params.reconcile_error = "invalid automatic schedule"
+    notices = []
+    monkeypatch.setattr(
+        training_panel_module.lf.ui,
+        "message_dialog",
+        lambda title, message, style: notices.append((message, style)),
+        raising=False,
+    )
+
+    panel.on_update(None)
+    panel.on_update(None)
+
+    assert notices == []
+    assert params.reconcile_calls == 0
+
+
 @pytest.mark.parametrize("locked", [False, True])
 def test_label_reset_respects_coupled_step_lock(training_panel_module, monkeypatch, locked):
     module = training_panel_module
     panel = module.TrainingPanel()
-    panel._auto_scale_steps_locked = locked
     monkeypatch.setattr(panel, "_can_edit_configuration", lambda: True)
-    params = SimpleNamespace(has_params=lambda: True, strategy="mrnf",
-        prop_info=lambda prop: {"readonly": False}, builtin_default=lambda prop: 100)
+    params = SimpleNamespace(
+        has_params=lambda: True,
+        strategy="mrnf",
+        temporal_training=False,
+        auto_schedule_locked=locked,
+        prop_info=lambda prop: {"readonly": False},
+        builtin_default=lambda prop: 100,
+    )
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
     prop = next(run.prop_ids[0] for run in module.property_view.RUNS
                 if run.disabled_condition_id == "step_scaling_params_locked")
@@ -2834,6 +2933,7 @@ def test_configuration_editability_follows_run_state(
     monkeypatch.setattr(module, "RuntimeState", SimpleNamespace(
         trainer_state=_make_signal(state), iteration=_make_signal(iteration)))
     params = SimpleNamespace(has_params=lambda: True, strategy="mrnf",
+        temporal_training=False, auto_schedule_locked=True,
         prop_info=lambda prop: {"readonly": False}, builtin_default=lambda prop: 100)
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
     panel = module.TrainingPanel()
@@ -2850,6 +2950,7 @@ def test_label_reset_rejects_training_runtime_and_forced_method_fields(training_
     module = training_panel_module
     panel = module.TrainingPanel()
     params = SimpleNamespace(has_params=lambda: True, strategy="igs+",
+        temporal_training=False, auto_schedule_locked=True,
         prop_info=lambda prop: {"readonly": False}, builtin_default=lambda prop: False)
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
     monkeypatch.setattr(panel, "_can_edit_configuration", lambda: False)
@@ -2863,21 +2964,32 @@ def test_label_reset_rejects_training_runtime_and_forced_method_fields(training_
 def test_label_reset_uses_iterations_scaling_path(training_panel_module, monkeypatch):
     module = training_panel_module
     panel = module.TrainingPanel()
-    panel._auto_scale_steps_locked = True
     calls = []
-    params = SimpleNamespace(temporal_training=False, has_params=lambda: True, strategy="mrnf", iterations=60000, steps_scaler=2.)
+    cleared = []
+    params = SimpleNamespace(
+        temporal_training=False,
+        auto_schedule_locked=True,
+        has_params=lambda: True,
+        strategy="mrnf",
+        iterations=60000,
+        steps_scaler=2.0,
+    )
 
-    def set_scaled_iterations(target):
-        calls.append(target)
+    def set_scaled_iterations(target, manual_override=False):
+        calls.append((target, manual_override))
         params.iterations = target
 
     params.set_scaled_iterations = set_scaled_iterations
+    params.clear_auto_schedule_manual_override_and_reconcile = (
+        lambda: cleared.append(True) or False
+    )
     params.get = lambda prop: getattr(params, prop)
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
     monkeypatch.setattr(panel, "_reset_default", lambda prop: 30000)
     monkeypatch.setattr(panel, "_sync_text_bufs", lambda: None)
     assert panel._apply_reset("iterations", 30000)
-    assert calls == [30000] and params.iterations == 30000
+    assert calls == [(30000, True)] and params.iterations == 30000
+    assert cleared == [True]
 
 
 def test_distorted_images_shows_prompt_and_handles_undistort(training_panel_module, monkeypatch):
@@ -2913,8 +3025,54 @@ def test_distorted_images_shows_prompt_and_handles_undistort(training_panel_modu
     assert len(started) == 0
     callback(btn_undistort)
     assert params.undistort is True
+    assert params.reconcile_calls == 1
     assert panel._handle.dirty_all_count == 1
     assert len(started) == 1
+
+
+def test_distorted_undistort_reconcile_failure_does_not_start(
+    training_panel_module, monkeypatch
+):
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+    params = _ParamsStub()
+    params.reconcile_error = "invalid automatic schedule"
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    monkeypatch.setattr(
+        module.lf,
+        "get_scene",
+        lambda: SimpleNamespace(
+            has_active_distorted_cameras=lambda: True,
+            can_undistort_active_cameras=lambda: True,
+        ),
+    )
+    started = []
+    notices = []
+    dialog = []
+    monkeypatch.setattr(module.lf, "start_training", lambda: started.append(True))
+    monkeypatch.setattr(
+        module.lf.ui,
+        "message_dialog",
+        lambda title, message, style: notices.append((message, style)),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        module.lf.ui,
+        "confirm_dialog",
+        lambda title, message, buttons, callback, style="info": dialog.append(
+            (buttons, callback)
+        ),
+    )
+
+    panel._check_distortion_and_start()
+    buttons, callback = dialog[0]
+    callback(buttons[0])
+
+    assert params.undistort
+    assert params.reconcile_calls == 1
+    assert notices == [("invalid automatic schedule", "error")]
+    assert started == []
 
 
 def test_distorted_images_shows_prompt_and_handles_gut(training_panel_module, monkeypatch):
@@ -3127,37 +3285,18 @@ def test_mask_mode_control_refreshes_scene_sidecars(training_panel_module, monke
     assert panel._set_mask_mode("1") is True
 
 
-def test_auto_scale_uses_expanded_training_views_for_undistort(
+def test_undistort_property_write_relies_on_native_reconciliation(
     training_panel_module, monkeypatch
 ):
     module = training_panel_module
-    dataset = _DatasetStub()
-    scene = SimpleNamespace(
-        active_camera_count=582,
-        active_training_view_count=lambda undistort=False: 2910 if undistort else 582,
-    )
-    monkeypatch.setattr(module.lf, "dataset_params", lambda: dataset)
-    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
-
     params = _ParamsStub()
-    params.undistort = True
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
-
     panel = module.TrainingPanel()
     panel._handle = _HandleStub()
 
-    assert panel._try_auto_scale_steps(params) is True
-    assert params.auto_scaled_for == 2910
-
-    # Toggling undistort off rescales back to the unexpanded active camera count.
-    monkeypatch.setattr(module.RuntimeState.trainer_state, "value", "ready")
-    monkeypatch.setattr(module.RuntimeState.iteration, "value", 0)
-    assert panel._set_bool_prop("undistort", False) is True
-    assert params.auto_scaled_for == 582
-
-    # Toggling undistort back on rescales back to the expanded pinhole view count.
     assert panel._set_bool_prop("undistort", True) is True
-    assert params.auto_scaled_for == 2910
+    assert params.undistort is True
+    assert params.reconcile_calls == 0
 
 
 def test_training_profile_selector_switches_sfm_and_lidar_and_refreshes_ui(

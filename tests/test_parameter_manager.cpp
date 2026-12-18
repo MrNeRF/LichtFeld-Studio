@@ -6,22 +6,64 @@
 #include "core/argument_parser.hpp"
 #include "core/parameter_manager.hpp"
 #include "core/parameters.hpp"
+#include "core/scene.hpp"
 #include "core/services.hpp"
 #include "io/project_chapters.hpp"
 #include "python/lfs/py_params.hpp"
+#include "training/auto_schedule_policy.hpp"
 #include "training/training_manager.hpp"
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <random>
+#include <span>
 #include <string_view>
+#include <tuple>
 
 namespace {
+
+    std::shared_ptr<lfs::core::Camera> make_auto_schedule_camera(
+        const int uid, const std::optional<double> capture_seconds = std::nullopt,
+        const bool has_image = true,
+        const lfs::core::CameraModelType model = lfs::core::CameraModelType::PINHOLE) {
+        auto camera = std::make_shared<lfs::core::Camera>(
+            lfs::core::Tensor::eye(3, lfs::core::Device::CPU),
+            lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU),
+            100.0f, 100.0f, 32.0f, 32.0f,
+            lfs::core::Tensor(), lfs::core::Tensor(),
+            model,
+            std::format("camera_{}.png", uid), std::filesystem::path{},
+            std::filesystem::path{}, 64, 64, uid);
+        if (capture_seconds)
+            camera->set_capture_seconds(*capture_seconds);
+        camera->set_has_image(has_image);
+        return camera;
+    }
+
+    lfs::vis::AutoSchedulePolicy::Result apply_auto_schedule(
+        lfs::vis::AutoSchedulePolicy& policy,
+        lfs::vis::ParameterManager& parameters, const lfs::core::Scene& scene,
+        const bool temporal = false,
+        const std::span<const lfs::core::Scene::CameraTrainingFlag> mask = {},
+        const bool mask_will_change = false) {
+        auto prepared = policy.prepare(
+            parameters, scene,
+            {.eligible = true,
+             .temporal = temporal,
+             .mask_will_change = mask_will_change,
+             .mask_overrides = mask});
+        if (prepared.outcome() == lfs::vis::AutoSchedulePolicy::Outcome::Failed)
+            return policy.recordFailure(std::move(prepared));
+        return policy.commit(parameters, std::move(prepared));
+    }
 
     std::filesystem::path unique_temp_config_path() {
         const auto* test = ::testing::UnitTest::GetInstance()->current_test_info();
@@ -661,6 +703,24 @@ namespace {
         EXPECT_EQ(params.resolved_ppisp_controller_activation_step(params.resolved_total_iterations()), 20'000);
     }
 
+    TEST(ParameterManagerTest, PpispAutoControllerTracksImageScaledSchedule) {
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        for (const auto [camera_count, expected_iterations, expected_activation] : {
+                 std::tuple{size_t{300}, size_t{30'000}, 25'000},
+                 std::tuple{size_t{600}, size_t{60'000}, 50'000},
+                 std::tuple{size_t{900}, size_t{90'000}, 75'000},
+             }) {
+            manager.autoScaleSteps(camera_count);
+            const auto params = manager.copyActiveParams();
+            EXPECT_EQ(params.iterations, expected_iterations);
+            EXPECT_EQ(params.ppisp_controller_activation_step, -1);
+            EXPECT_EQ(params.resolved_ppisp_controller_activation_step(
+                          params.resolved_total_iterations()),
+                      expected_activation);
+        }
+    }
+
     TEST(ParameterManagerTest,
          PendingProjectRestoreChangesOnlyRoleQualifiedManagerState) {
         lfs::vis::ParameterManager source;
@@ -834,7 +894,7 @@ namespace {
             const float ratio = enabled ? scaler / params.image_count_scaler : scaler;
             params.image_count_scaler = scaler;
             params.steps_scaler = user_scaler * scaler;
-            if (std::abs(ratio - 1.0f) >= 0.001f)
+            if (ratio != 1.0f)
                 params.scale_steps(ratio);
         };
         for (const auto strategy : {"mcmc", "mrnf", "igs+"}) {
@@ -858,6 +918,571 @@ namespace {
                 }
             }
         }
+    }
+
+    TEST(ParameterManagerTest, IncrementalCameraReductionsDoNotAccumulateScalingDrift) {
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        manager.autoScaleSteps(1200);
+
+        const auto& params = manager.getActiveParams();
+        const float user_scaler = params.steps_scaler / params.image_count_scaler;
+        for (size_t count = 1199; count >= 1000; --count) {
+            manager.autoScaleSteps(count);
+            EXPECT_EQ(params.iterations, 100 * count) << count;
+        }
+
+        manager.autoScaleSteps(500);
+        EXPECT_EQ(params.iterations, 50'000u);
+        EXPECT_FLOAT_EQ(params.image_count_scaler, 500.0f / 300.0f);
+        EXPECT_FLOAT_EQ(params.steps_scaler, user_scaler * params.image_count_scaler);
+    }
+
+    TEST(AutoSchedulePolicyTest, ProspectiveEveryThirdCameraUsesSingleScalingPath) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 900);
+        std::vector<lfs::core::NodeId> camera_ids;
+        camera_ids.reserve(900);
+        for (int index = 0; index < 900; ++index) {
+            camera_ids.push_back(scene.addCamera(
+                std::format("Camera {}", index), group,
+                make_auto_schedule_camera(index)));
+        }
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::AutoSchedulePolicy policy;
+        ASSERT_TRUE(apply_auto_schedule(policy, parameters, scene).applied());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 90'000u);
+        EXPECT_EQ(parameters.copyActiveParams().ppisp_controller_activation_step, -1);
+        EXPECT_EQ(parameters.copyActiveParams().resolved_ppisp_controller_activation_step(
+                      parameters.copyActiveParams().resolved_total_iterations()),
+                  75'000);
+
+        std::vector<lfs::core::Scene::CameraTrainingFlag> every_third;
+        every_third.reserve(camera_ids.size());
+        for (size_t index = 0; index < camera_ids.size(); ++index) {
+            every_third.push_back({
+                .camera_id = camera_ids[index],
+                .enabled = index % 3 == 0,
+            });
+        }
+        const auto scheduled = apply_auto_schedule(
+            policy, parameters, scene, false, every_third, true);
+        ASSERT_TRUE(scheduled.applied());
+        ASSERT_TRUE(scene.setCameraTrainingFlags(every_third));
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 300u);
+
+        lfs::vis::ParameterManager reference;
+        ASSERT_TRUE(reference.ensureLoaded());
+        reference.autoScaleSteps(300);
+        for (const auto role : {"mcmc", "mrnf", "igs+"}) {
+            const auto& actual = parameters.getCurrentParams(role);
+            const auto& expected = reference.getCurrentParams(role);
+            for (const auto& field : lfs::core::param::step_counts)
+                EXPECT_EQ(actual.*field.member, expected.*field.member) << role << ':' << field.name;
+            for (const auto& field : lfs::core::param::step_lists)
+                EXPECT_EQ(actual.*field.member, expected.*field.member) << role << ':' << field.name;
+        }
+        const auto active = parameters.copyActiveParams();
+        EXPECT_EQ(active.iterations, 30'000u);
+        EXPECT_EQ(active.ppisp_controller_activation_step, -1);
+        EXPECT_EQ(active.resolved_ppisp_controller_activation_step(active.resolved_total_iterations()), 25'000);
+    }
+
+    TEST(AutoSchedulePolicyTest, ProspectiveMaskComposesWithUserScaler) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 600);
+        std::vector<lfs::core::Scene::CameraTrainingFlag> every_second;
+        every_second.reserve(600);
+        for (int index = 0; index < 600; ++index) {
+            const auto id = scene.addCamera(
+                std::format("Camera {}", index), group,
+                make_auto_schedule_camera(index));
+            every_second.push_back({.camera_id = id, .enabled = index % 2 == 0});
+        }
+
+        for (const auto [user_scaler, expected_iterations] :
+             {std::pair{0.5f, size_t{15'000}}, std::pair{2.0f, size_t{60'000}}}) {
+            SCOPED_TRACE(user_scaler);
+            lfs::core::param::TrainingParameters source;
+            source.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            source.optimization.steps_scaler = user_scaler;
+            source.optimization.apply_step_scaling();
+            lfs::vis::ParameterManager parameters;
+            parameters.setSessionDefaults(source);
+            lfs::vis::AutoSchedulePolicy policy;
+            ASSERT_TRUE(apply_auto_schedule(policy, parameters, scene).applied());
+            ASSERT_TRUE(apply_auto_schedule(
+                            policy, parameters, scene, false, every_second, true)
+                            .applied());
+            const auto active = parameters.copyActiveParams();
+            EXPECT_EQ(active.iterations, expected_iterations);
+            EXPECT_FLOAT_EQ(active.steps_scaler, user_scaler);
+            EXPECT_FLOAT_EQ(active.image_count_scaler, 1.0f);
+        }
+    }
+
+    TEST(AutoSchedulePolicyTest, UndistortedPanoramaViewsDriveTheEffectiveCount) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 100);
+        for (int index = 0; index < 100; ++index) {
+            scene.addCamera(
+                std::format("Panorama {}", index), group,
+                make_auto_schedule_camera(
+                    index, std::nullopt, true,
+                    lfs::core::CameraModelType::EQUIRECTANGULAR));
+        }
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::AutoSchedulePolicy policy;
+
+        ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 100u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+
+        parameters.modifyActiveParams([](auto& params) { params.undistort = true; });
+        ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
+        EXPECT_EQ(scene.getActiveTrainingViewCount(true), 600u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+    }
+
+    TEST(AutoSchedulePolicyTest, FailedProspectiveCommitIsAtomicAndSingleFailureResolvesLater) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 600);
+        std::vector<lfs::core::Scene::CameraTrainingFlag> all_enabled;
+        all_enabled.reserve(600);
+        for (int index = 0; index < 600; ++index) {
+            const auto id = scene.addCamera(
+                std::format("Camera {}", index), group,
+                make_auto_schedule_camera(index), index < 300);
+            all_enabled.push_back({.camera_id = id, .enabled = true});
+        }
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::AutoSchedulePolicy policy;
+        ASSERT_EQ(scene.getActiveTrainingViewCount(false), 300u);
+        ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
+        parameters.getCurrentParams("mrnf").iterations =
+            static_cast<size_t>(std::numeric_limits<int>::max());
+        const auto before = parameters.getCurrentParams("mrnf").to_json();
+        const auto policy_generation = policy.generation();
+
+        auto failed = policy.prepare(
+            parameters, scene,
+            {.eligible = true,
+             .mask_will_change = true,
+             .mask_overrides = all_enabled});
+        ASSERT_EQ(failed.outcome(), lfs::vis::AutoSchedulePolicy::Outcome::Failed);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 300u);
+        EXPECT_EQ(parameters.getCurrentParams("mrnf").to_json(), before);
+        EXPECT_EQ(policy.generation(), policy_generation);
+        EXPECT_TRUE(policy.unresolvedError().empty());
+
+        ASSERT_TRUE(scene.setCameraTrainingFlags(all_enabled));
+        auto unresolved = policy.recordFailure(std::move(failed));
+        EXPECT_TRUE(unresolved.failed());
+        EXPECT_FALSE(policy.unresolvedError().empty());
+        parameters.getCurrentParams("mrnf").iterations = 30'000;
+        const auto repaired = apply_auto_schedule(policy, parameters, scene);
+        EXPECT_FALSE(repaired.failed()) << repaired.error;
+        EXPECT_TRUE(policy.unresolvedError().empty());
+        EXPECT_EQ(parameters.getCurrentParams("mrnf").iterations, 60'000u);
+    }
+
+    TEST(AutoSchedulePolicyTest, EligibilityLocksPreserveTheSchedule) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 600);
+        for (int index = 0; index < 600; ++index)
+            scene.addCamera(std::format("Camera {}", index), group,
+                            make_auto_schedule_camera(index));
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::AutoSchedulePolicy policy;
+
+        ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+        const auto eligible_params = parameters.copyActiveParams().to_json();
+        const auto eligible_generation = policy.generation();
+        // TrainerManager maps Running, Paused, and Finished to eligible=false.
+        for (const auto state : {"running", "paused", "finished"}) {
+            SCOPED_TRACE(state);
+            const auto ineligible = policy.prepare(
+                parameters, scene,
+                {.eligible = false});
+            EXPECT_EQ(ineligible.outcome(),
+                      lfs::vis::AutoSchedulePolicy::Outcome::Skipped);
+            EXPECT_EQ(parameters.copyActiveParams().to_json(), eligible_params);
+            EXPECT_EQ(policy.generation(), eligible_generation);
+        }
+
+        policy.setLocked(false);
+        EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
+                  lfs::vis::AutoSchedulePolicy::Outcome::Skipped);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+
+        policy.setLocked(true);
+        policy.setStaticManualOverride(true);
+        EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
+                  lfs::vis::AutoSchedulePolicy::Outcome::Skipped);
+        policy.setStaticManualOverride(false);
+        auto ineligible = policy.prepare(
+            parameters, scene,
+            {.eligible = false});
+        EXPECT_EQ(ineligible.outcome(), lfs::vis::AutoSchedulePolicy::Outcome::Skipped);
+
+        lfs::core::param::DatasetConfig dataset;
+        dataset.data_path = "/tmp/temporal-auto";
+        parameters.bindTrainingDataset(dataset, true);
+        parameters.modifyActiveParams(
+            [](auto& params) { params.iterations = 12'345; },
+            std::string_view(parameters.getActiveStrategy()));
+        auto temporal_camera = make_auto_schedule_camera(1000, 1.0);
+        scene.addCamera("Temporal", group, std::move(temporal_camera));
+        auto temporal = policy.prepare(
+            parameters, scene,
+            {.eligible = true,
+             .temporal = true});
+        EXPECT_EQ(temporal.outcome(), lfs::vis::AutoSchedulePolicy::Outcome::Skipped);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 12'345u);
+    }
+
+    TEST(AutoSchedulePolicyTest, MarkerAndStaticOverrideFollowDatasetIdentity) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 600);
+        for (int index = 0; index < 600; ++index)
+            scene.addCamera(std::format("Camera {}", index), group,
+                            make_auto_schedule_camera(index));
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::AutoSchedulePolicy policy;
+        policy.bindDataset("/tmp/dataset-a");
+        ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+
+        policy.setStaticManualOverride(true);
+        const auto same_dataset_generation = policy.generation();
+        policy.bindDataset("/tmp/dataset-a");
+        EXPECT_EQ(policy.generation(), same_dataset_generation);
+        EXPECT_TRUE(policy.staticManualOverride());
+        EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
+                  lfs::vis::AutoSchedulePolicy::Outcome::Skipped);
+
+        policy.setStaticManualOverride(false);
+        EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
+                  lfs::vis::AutoSchedulePolicy::Outcome::Unchanged);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+
+        // Replacing presets at the same camera count invalidates the cached marker.
+        parameters.resetToDefaults();
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+        ASSERT_TRUE(apply_auto_schedule(policy, parameters, scene).applied());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+
+        policy.setStaticManualOverride(true);
+        const auto before_dataset_change = policy.generation();
+        policy.bindDataset("/tmp/dataset-b");
+        EXPECT_GT(policy.generation(), before_dataset_change);
+        EXPECT_FALSE(policy.staticManualOverride());
+        ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+
+        parameters.resetToDefaults();
+        policy.setStaticManualOverride(true);
+        policy.clearSession();
+        EXPECT_FALSE(policy.staticManualOverride());
+        ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+    }
+
+    TEST(AutoSchedulePolicyTest, ConfigImportAndPresetReplacementInvalidateCachedMarker) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 900);
+        for (int index = 0; index < 900; ++index)
+            scene.addCamera(std::format("Camera {}", index), group,
+                            make_auto_schedule_camera(index));
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::AutoSchedulePolicy policy;
+        ASSERT_TRUE(apply_auto_schedule(policy, parameters, scene).applied());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 90'000u);
+        EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
+                  lfs::vis::AutoSchedulePolicy::Outcome::Unchanged);
+
+        const auto temp_dir = std::filesystem::temp_directory_path() /
+                              std::format("lfs-auto-schedule-config-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::create_directories(temp_dir);
+        const auto config_path = temp_dir / "config.json";
+        {
+            auto fresh = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            fresh.iterations = 30'000;
+            fresh.steps_scaler = 1.0f;
+            fresh.image_count_scaler = 1.0f;
+            std::ofstream out(config_path);
+            out << fresh.to_json().dump(2);
+        }
+        const auto imported = parameters.importConfigFile(config_path, false, false);
+        std::filesystem::remove_all(temp_dir);
+        ASSERT_TRUE(imported) << imported.error().detail();
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+
+        const auto after_import = apply_auto_schedule(policy, parameters, scene);
+        EXPECT_TRUE(after_import.applied());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 90'000u);
+        EXPECT_FLOAT_EQ(parameters.copyActiveParams().image_count_scaler, 3.0f);
+
+        auto fresh_mcmc = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        parameters.importParams(fresh_mcmc);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+        const auto after_import_params = apply_auto_schedule(policy, parameters, scene);
+        EXPECT_TRUE(after_import_params.applied());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 90'000u);
+    }
+
+    TEST(ParameterManagerTest, StrategySwitchWithDifferentUndistortTriggersReconcileCallback) {
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        parameters.setActiveStrategy("mrnf");
+        parameters.getCurrentParams("mrnf").undistort = false;
+        parameters.getCurrentParams("mcmc").undistort = true;
+
+        int callback_count = 0;
+        parameters.setAutoScheduleReconcileCallback([&] { ++callback_count; });
+        const auto before_rev = parameters.scheduleRevision();
+
+        parameters.modifyActiveParams([&](auto&) {
+            parameters.setActiveStrategy("mcmc");
+        });
+
+        EXPECT_EQ(parameters.getActiveStrategy(), "mcmc");
+        EXPECT_GT(parameters.scheduleRevision(), before_rev);
+        EXPECT_EQ(callback_count, 1);
+    }
+
+    TEST(AutoSchedulePolicyTest, UnlockingAutoClearsObsoleteAutomaticValidationError) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 600);
+        for (int index = 0; index < 600; ++index)
+            scene.addCamera(std::format("Camera {}", index), group,
+                            make_auto_schedule_camera(index));
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        parameters.getCurrentParams("mrnf").iterations =
+            static_cast<size_t>(std::numeric_limits<int>::max());
+        lfs::vis::AutoSchedulePolicy policy;
+        const auto failed = apply_auto_schedule(policy, parameters, scene);
+        ASSERT_TRUE(failed.failed());
+        ASSERT_FALSE(policy.unresolvedError().empty());
+
+        policy.setLocked(false);
+        EXPECT_FALSE(policy.clearUnresolvedErrorIfObsolete(true, false));
+        EXPECT_FALSE(policy.unresolvedError().empty());
+
+        EXPECT_TRUE(policy.clearUnresolvedErrorIfObsolete(true, true));
+        EXPECT_TRUE(policy.unresolvedError().empty());
+    }
+
+    TEST(AutoSchedulePolicyTest, StaticManualOverrideBlocksCountChangesUntilRelock) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 600);
+        for (int index = 0; index < 300; ++index)
+            scene.addCamera(std::format("Camera {}", index), group,
+                            make_auto_schedule_camera(index));
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::AutoSchedulePolicy policy;
+        ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+
+        policy.setStaticManualOverride(true);
+        for (int index = 300; index < 600; ++index)
+            scene.addCamera(std::format("Camera {}", index), group,
+                            make_auto_schedule_camera(index));
+        EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
+                  lfs::vis::AutoSchedulePolicy::Outcome::Skipped);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+
+        auto relock = policy.prepare(
+            parameters, scene,
+            {.eligible = true,
+             .force = true});
+        ASSERT_EQ(relock.outcome(), lfs::vis::AutoSchedulePolicy::Outcome::Applied);
+        const auto committed = policy.commit(parameters, std::move(relock));
+        ASSERT_FALSE(committed.failed());
+        policy.finishRelock();
+        EXPECT_TRUE(policy.locked());
+        EXPECT_FALSE(policy.staticManualOverride());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+    }
+
+    TEST(AutoSchedulePolicyTest, TemporalManualStateIsPerStrategyAndRelockIsAtomic) {
+        lfs::core::Scene scene;
+        const auto dataset_id = scene.addDataset("Temporal");
+        const auto group = scene.addCameraGroup("Training", dataset_id, 100);
+        for (int index = 0; index < 100; ++index) {
+            scene.addCamera(
+                std::format("Observation {}", index), group,
+                make_auto_schedule_camera(index, static_cast<double>(index)));
+        }
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::core::param::DatasetConfig dataset;
+        dataset.data_path = "/tmp/temporal-strategies";
+        parameters.bindTrainingDataset(dataset, true);
+        lfs::vis::AutoSchedulePolicy policy;
+        policy.bindDataset(dataset.data_path);
+        ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene, true).failed());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 10'000u);
+
+        parameters.modifyActiveParams(
+            [](auto& params) { params.iterations = 12'345; },
+            std::string_view("mrnf"));
+        EXPECT_TRUE(parameters.temporalAutoManual());
+        parameters.setActiveStrategy("mcmc");
+        EXPECT_FALSE(parameters.temporalAutoManual());
+        parameters.modifyActiveParams(
+            [](auto& params) { params.iterations = 7'777; },
+            std::string_view("mcmc"));
+        EXPECT_TRUE(parameters.temporalAutoManual());
+        parameters.setActiveStrategy("mrnf");
+        EXPECT_TRUE(parameters.temporalAutoManual());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 12'345u);
+
+        policy.setLocked(false);
+        parameters.modifyActiveParams([](auto& params) { params.max_cap = -1; });
+        auto failed = policy.prepare(
+            parameters, scene,
+            {.eligible = true,
+             .temporal = true,
+             .resume_manual = true,
+             .force = true});
+        ASSERT_EQ(failed.outcome(), lfs::vis::AutoSchedulePolicy::Outcome::Failed);
+        ASSERT_TRUE(policy.recordFailure(std::move(failed)).failed());
+        EXPECT_FALSE(policy.locked());
+        EXPECT_TRUE(parameters.temporalAutoManual());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 12'345u);
+
+        parameters.modifyActiveParams(
+            [](auto& params) { params.max_cap = 1'000'000; });
+        auto relock = policy.prepare(
+            parameters, scene,
+            {.eligible = true,
+             .temporal = true,
+             .resume_manual = true,
+             .force = true});
+        ASSERT_EQ(relock.outcome(), lfs::vis::AutoSchedulePolicy::Outcome::Applied);
+        ASSERT_FALSE(policy.commit(parameters, std::move(relock)).failed());
+        policy.finishRelock();
+        EXPECT_TRUE(policy.locked());
+        EXPECT_FALSE(parameters.temporalAutoManual());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 10'000u);
+
+        parameters.setActiveStrategy("mcmc");
+        EXPECT_TRUE(parameters.temporalAutoManual());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 7'777u);
+    }
+
+    TEST(AutoSchedulePolicyTest, TemporalMarkerUsesTrainingGenerationAtEqualCameraCount) {
+        lfs::core::Scene scene;
+        const auto dataset = scene.addDataset("Temporal");
+        const auto group = scene.addCameraGroup("Training", dataset, 101);
+        std::vector<lfs::core::NodeId> camera_ids;
+        camera_ids.reserve(101);
+        for (int index = 0; index < 101; ++index) {
+            const double capture_time = index == 100 ? 0.0 : static_cast<double>(index);
+            camera_ids.push_back(scene.addCamera(
+                std::format("Observation {}", index), group,
+                make_auto_schedule_camera(index, capture_time), index != 99));
+        }
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::AutoSchedulePolicy policy;
+        ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene, true).failed());
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 100u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 9'900u);
+
+        const auto marker_generation = policy.generation();
+        const auto training_generation = scene.cameraTrainingGeneration();
+        scene.syncTrainingModelTopology(17);
+        EXPECT_EQ(scene.cameraTrainingGeneration(), training_generation);
+        EXPECT_EQ(apply_auto_schedule(policy, parameters, scene, true).outcome,
+                  lfs::vis::AutoSchedulePolicy::Outcome::Unchanged);
+        EXPECT_EQ(policy.generation(), marker_generation);
+
+        const std::array swapped{
+            lfs::core::Scene::CameraTrainingFlag{
+                .camera_id = camera_ids[99],
+                .enabled = true},
+            lfs::core::Scene::CameraTrainingFlag{
+                .camera_id = camera_ids[100],
+                .enabled = false},
+        };
+        ASSERT_FALSE(apply_auto_schedule(
+                         policy, parameters, scene, true, swapped, true)
+                         .failed());
+        ASSERT_TRUE(scene.setCameraTrainingFlags(swapped));
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 100u);
+        EXPECT_EQ(scene.cameraTrainingGeneration(), training_generation + 1);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 10'000u);
+    }
+
+    TEST(AutoSchedulePolicyTest, CliAbsoluteStepLockSurvivesPolicyReconciliation) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 600);
+        for (int index = 0; index < 600; ++index)
+            scene.addCamera(std::format("Camera {}", index), group,
+                            make_auto_schedule_camera(index));
+
+        lfs::core::param::TrainingParameters cli;
+        cli.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+        cli.optimization.iterations = 12'345;
+        cli.cli_step_values_set = true;
+        lfs::vis::ParameterManager parameters;
+        parameters.setSessionDefaults(cli);
+        const auto before = parameters.copyActiveParams().to_json();
+        lfs::vis::AutoSchedulePolicy policy;
+
+        ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
+        EXPECT_EQ(parameters.copyActiveParams().to_json(), before);
+    }
+
+    TEST(AutoSchedulePolicyTest, TemporalPartialMaskUsesRemainingDistinctCaptureTimes) {
+        lfs::core::Scene scene;
+        const auto dataset = scene.addDataset("Temporal");
+        const auto group = scene.addCameraGroup("Training", dataset, 100);
+        std::vector<lfs::core::Scene::CameraTrainingFlag> first_half;
+        first_half.reserve(100);
+        for (int index = 0; index < 100; ++index) {
+            const auto id = scene.addCamera(
+                std::format("Observation {}", index), group,
+                make_auto_schedule_camera(index, static_cast<double>(index)));
+            first_half.push_back({.camera_id = id, .enabled = index < 50});
+        }
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::AutoSchedulePolicy policy;
+        auto initial = apply_auto_schedule(policy, parameters, scene, true);
+        ASSERT_FALSE(initial.failed()) << initial.error;
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 10'000u);
+
+        auto reduced = apply_auto_schedule(
+            policy, parameters, scene, true, first_half, true);
+        ASSERT_FALSE(reduced.failed()) << reduced.error;
+        ASSERT_TRUE(scene.setCameraTrainingFlags(first_half));
+        const auto times = scene.getProspectiveTrainingCaptureTimes();
+        ASSERT_TRUE(times);
+        EXPECT_EQ(times->size(), 50u);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 6'000u);
     }
 
     TEST(ParameterManagerTest, RestoredImageScalingKeepsCleanBaselineAndRealChangesDirty) {

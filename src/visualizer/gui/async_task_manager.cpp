@@ -3313,6 +3313,7 @@ namespace lfs::vis::gui {
     void AsyncTaskManager::publishCameraSelectionState() {
         lfs::vis::AppStore::TaskProgressState state;
         const auto job = jobs_.peek(camera_selection_state_.job);
+        state.handle = job ? job->handle.id : 0;
         state.active = job && job->running();
         state.progress = job ? job->progress : 0.0F;
         state.stage = job && (state.active || job->status == JobStatus::Completed) ? job->stage : std::string{};
@@ -4973,10 +4974,76 @@ namespace lfs::vis::gui {
         }
     } // namespace
 
+    AsyncTaskManager::CameraSelectionState::CameraGeometry
+    AsyncTaskManager::snapshotCameraSelectionGeometry(
+        const core::Scene& scene, const core::SceneNode& node) {
+        CameraSelectionState::CameraGeometry geometry{};
+        if (!node.camera || !node.camera->has_image())
+            return geometry;
+
+        const auto rotation = node.camera->R().cpu().contiguous().to_vector();
+        const auto translation = node.camera->T().cpu().contiguous().to_vector();
+        geometry.focal_x = node.camera->focal_x();
+        geometry.focal_y = node.camera->focal_y();
+        geometry.center_x = node.camera->center_x();
+        geometry.center_y = node.camera->center_y();
+        geometry.width = static_cast<float>(node.camera->camera_width());
+        geometry.height = static_cast<float>(node.camera->camera_height());
+        geometry.model = node.camera->camera_model_type();
+        if (rotation.size() < 9 || translation.size() < 3 ||
+            geometry.focal_x <= 0.0F || geometry.focal_y <= 0.0F ||
+            geometry.width <= 0.0F || geometry.height <= 0.0F) {
+            return geometry;
+        }
+
+        glm::mat4 local_world_to_camera(1.0F);
+        for (int row = 0; row < 3; ++row) {
+            for (int column = 0; column < 3; ++column)
+                local_world_to_camera[column][row] = rotation[row * 3 + column];
+            local_world_to_camera[3][row] = translation[row];
+        }
+        const glm::mat4 camera_to_world =
+            scene.getWorldTransform(node.id) * glm::inverse(local_world_to_camera);
+        geometry.world_to_camera = glm::inverse(camera_to_world);
+        geometry.center = glm::vec3(camera_to_world[3]);
+        geometry.forward = glm::normalize(
+            glm::vec3(camera_to_world * glm::vec4{0.0F, 0.0F, 1.0F, 0.0F}));
+        geometry.fov = std::max({
+            std::atan(geometry.width / (2.0F * geometry.focal_x)),
+            std::atan(geometry.height / (2.0F * geometry.focal_y)),
+            glm::radians(1.0F),
+        });
+        geometry.pose_valid =
+            std::isfinite(geometry.center.x) && std::isfinite(geometry.center.y) &&
+            std::isfinite(geometry.center.z) && std::isfinite(geometry.forward.x) &&
+            std::isfinite(geometry.forward.y) && std::isfinite(geometry.forward.z);
+        return geometry;
+    }
+
+    bool AsyncTaskManager::sameCameraSelectionGeometry(
+        const CameraSelectionState::CameraGeometry& first,
+        const CameraSelectionState::CameraGeometry& second) {
+        if (first.focal_x != second.focal_x || first.focal_y != second.focal_y ||
+            first.center_x != second.center_x || first.center_y != second.center_y ||
+            first.width != second.width || first.height != second.height ||
+            first.model != second.model || first.pose_valid != second.pose_valid ||
+            first.fov != second.fov) {
+            return false;
+        }
+        for (glm::length_t column = 0; column < 4; ++column) {
+            for (glm::length_t row = 0; row < 4; ++row) {
+                if (first.world_to_camera[column][row] != second.world_to_camera[column][row])
+                    return false;
+            }
+        }
+        return true;
+    }
+
     std::expected<JobHandle, lfs::Error> AsyncTaskManager::startCameraSelection(const CameraSelectionOptions options) {
-        const auto selection_error = [](const std::string& message) {
+        const auto selection_error = [](const std::string& message,
+                                        const lfs::ErrorCode code = lfs::ErrorCode::FailedPrecondition) {
             return std::unexpected(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::FailedPrecondition,
+                .code = code,
                 .domain = lfs::ErrorDomain::App,
                 .user_message = message,
                 .detection = LFS_SOURCE_SITE_CURRENT()}));
@@ -4990,6 +5057,17 @@ namespace lfs::vis::gui {
         if (options.operation == CameraSelectionOperation::Blurry &&
             (!std::isfinite(options.sharpness_threshold) || options.sharpness_threshold < 0.0 || options.sharpness_threshold > 100.0))
             return selection_error(LOC("scene.camera_sharpness_threshold_invalid"));
+        if (options.operation == CameraSelectionOperation::EveryN &&
+            (options.every_n < 1 || options.every_n > 1'000'000)) {
+            return selection_error(
+                LOC("scene.camera_every_n_invalid"), lfs::ErrorCode::InvalidArgument);
+        }
+        if (!cameraSelectionSelectsNodes(options.operation)) {
+            if (const auto* const trainer = viewer_->getTrainerManager();
+                trainer && trainer->getState() == TrainingState::Starting) {
+                return selection_error(LOC("scene.camera_training_starting_blocked"));
+            }
+        }
         auto* const manager = viewer_->getSceneManager();
         if (!manager || !viewer_->project_lifecycle_)
             return selection_error(LOC(lichtfeld::Strings::Runtime::SCENE_MANAGER_NOT_INITIALIZED));
@@ -4997,60 +5075,46 @@ namespace lfs::vis::gui {
         const auto* group = scene.getNodeById(options.camera_group_id);
         if (!group || group->type != core::NodeType::CAMERA_GROUP)
             return selection_error(LOC("scene.camera_selection_group_required"));
-        std::vector<core::Uuid> uuids;
-        std::vector<bool> enabled;
-        std::vector<CameraSelectionState::CameraSnapshot> cameras;
+
+        auto built = std::make_shared<CameraSelectionState::SelectionSnapshot>();
+        built->document_epoch = viewer_->project_lifecycle_->documentEpoch();
+        built->operation = options.operation;
+        built->camera_group_uuid = group->uuid;
+        const bool needs_geometry =
+            options.operation == CameraSelectionOperation::Distinct ||
+            options.operation == CameraSelectionOperation::CropBoxVisibility;
+        const bool needs_image_path = options.operation == CameraSelectionOperation::Blurry;
+        built->records.reserve(group->children.size());
+        if (needs_image_path)
+            built->image_paths.reserve(group->children.size());
+        if (needs_geometry)
+            built->geometries.reserve(group->children.size());
         for (const core::NodeId child_id : group->children) {
             if (const auto* node = scene.getNodeById(child_id); node && node->type == core::NodeType::CAMERA && node->camera) {
-                uuids.push_back(node->uuid);
-                enabled.push_back(node->training_enabled);
-                CameraSelectionState::CameraSnapshot snapshot{};
-                snapshot.uuid = node->uuid;
-                if (options.operation == CameraSelectionOperation::Blurry) {
-                    snapshot.image_path = node->camera->image_path();
-                    snapshot.has_image = node->camera->has_image();
-                    snapshot.training_enabled = node->training_enabled;
-                    cameras.push_back(std::move(snapshot));
-                    continue;
-                }
-                const auto rotation = node->camera->R().cpu().contiguous().to_vector();
-                const auto translation = node->camera->T().cpu().contiguous().to_vector();
-                snapshot.focal_x = node->camera->focal_x();
-                snapshot.focal_y = node->camera->focal_y();
-                snapshot.center_x = node->camera->center_x();
-                snapshot.center_y = node->camera->center_y();
-                snapshot.width = static_cast<float>(node->camera->camera_width());
-                snapshot.height = static_cast<float>(node->camera->camera_height());
-                snapshot.model = node->camera->camera_model_type();
-                if (rotation.size() >= 9 && translation.size() >= 3 && snapshot.focal_x > 0.0F && snapshot.focal_y > 0.0F && snapshot.width > 0.0F && snapshot.height > 0.0F) {
-                    glm::mat4 local_world_to_camera(1.0F);
-                    for (int row = 0; row < 3; ++row) {
-                        for (int column = 0; column < 3; ++column)
-                            local_world_to_camera[column][row] = rotation[row * 3 + column];
-                        local_world_to_camera[3][row] = translation[row];
-                    }
-                    const glm::mat4 camera_to_world = scene.getWorldTransform(node->id) * glm::inverse(local_world_to_camera);
-                    snapshot.world_to_camera = glm::inverse(camera_to_world);
-                    snapshot.center = glm::vec3(camera_to_world[3]);
-                    snapshot.forward = glm::normalize(glm::vec3(camera_to_world * glm::vec4{0.0F, 0.0F, 1.0F, 0.0F}));
-                    snapshot.fov = std::max({std::atan(snapshot.width / (2.0F * snapshot.focal_x)),
-                                             std::atan(snapshot.height / (2.0F * snapshot.focal_y)), glm::radians(1.0F)});
-                    snapshot.pose_valid = std::isfinite(snapshot.center.x) && std::isfinite(snapshot.center.y) && std::isfinite(snapshot.center.z) &&
-                                          std::isfinite(snapshot.forward.x) && std::isfinite(snapshot.forward.y) && std::isfinite(snapshot.forward.z);
-                }
-                cameras.push_back(snapshot);
+                built->records.push_back({
+                    .uuid = node->uuid,
+                    .has_image = node->camera->has_image(),
+                    .training_enabled = node->training_enabled,
+                });
+                if (needs_image_path)
+                    built->image_paths.push_back(node->camera->image_path());
+                if (needs_geometry)
+                    built->geometries.push_back(snapshotCameraSelectionGeometry(scene, *node));
             }
         }
-        std::vector<glm::vec3> cropbox_points;
-        core::Uuid cropbox_uuid;
-        bool has_cropbox = false;
         const auto* cropbox = scene.getNodeById(options.cropbox_id);
         if (options.operation == CameraSelectionOperation::CropBoxVisibility) {
             if (!cropbox || !cropbox->cropbox)
                 return selection_error(LOC("scene.camera_selection_cropbox_required"));
-            if (std::ranges::any_of(cameras, [](const auto& camera) {
-                    return camera.model != core::CameraModelType::PINHOLE;
-                })) {
+            bool non_pinhole = false;
+            for (size_t index = 0; index < built->records.size(); ++index) {
+                if (built->records[index].has_image &&
+                    built->geometries[index].model != core::CameraModelType::PINHOLE) {
+                    non_pinhole = true;
+                    break;
+                }
+            }
+            if (non_pinhole) {
                 if (!beginJob(camera_selection_state_.job, JobType::CameraSelection,
                               LOC(lichtfeld::Strings::Runtime::TASK_STARTING_ELLIPSIS)))
                     return selection_error(LOC("scene.camera_selection_already_running"));
@@ -5060,58 +5124,57 @@ namespace lfs::vis::gui {
                 publishCameraSelectionState();
                 return camera_selection_state_.job;
             }
-            cropbox_points = cropbox_world_points(scene, *cropbox);
-            cropbox_uuid = cropbox->uuid;
-            has_cropbox = true;
+            built->cropbox_points = cropbox_world_points(scene, *cropbox);
+            built->cropbox_uuid = cropbox->uuid;
+            built->cropbox_world_to_local = glm::inverse(scene.getWorldTransform(cropbox->id));
+            built->cropbox_min = cropbox->cropbox->min;
+            built->cropbox_max = cropbox->cropbox->max;
+            built->has_cropbox = true;
         }
         if (!beginJob(camera_selection_state_.job, JobType::CameraSelection,
                       LOC(lichtfeld::Strings::Runtime::TASK_STARTING_ELLIPSIS)))
             return selection_error(LOC("scene.camera_selection_already_running"));
-        publishCameraSelectionState();
+        const std::shared_ptr<const CameraSelectionState::SelectionSnapshot> snapshot = std::move(built);
         camera_selection_state_.completion.store(CameraSelectionState::Completion::Idle, std::memory_order_release);
         {
             const std::lock_guard lock(camera_selection_state_.mutex);
-            camera_selection_state_.document_epoch = viewer_->project_lifecycle_->documentEpoch();
-            if (camera_selection_state_.sharpness_epoch != camera_selection_state_.document_epoch) {
+            if (camera_selection_state_.sharpness_epoch != snapshot->document_epoch) {
                 camera_selection_state_.sharpness_scores.clear();
-                camera_selection_state_.sharpness_epoch = camera_selection_state_.document_epoch;
+                camera_selection_state_.sharpness_epoch = snapshot->document_epoch;
             }
-            camera_selection_state_.scene_generation = scene.renderGeneration();
-            camera_selection_state_.camera_uuids = std::move(uuids);
-            camera_selection_state_.cameras = std::move(cameras);
-            camera_selection_state_.camera_group_uuid = group->uuid;
-            camera_selection_state_.cropbox_uuid = cropbox_uuid;
-            camera_selection_state_.cropbox_points = std::move(cropbox_points);
-            if (has_cropbox) {
-                camera_selection_state_.cropbox_world_to_local = glm::inverse(scene.getWorldTransform(cropbox->id));
-                camera_selection_state_.cropbox_min = cropbox->cropbox->min;
-                camera_selection_state_.cropbox_max = cropbox->cropbox->max;
-            }
-            camera_selection_state_.has_cropbox = has_cropbox;
-            camera_selection_state_.select_nodes = options.operation == CameraSelectionOperation::Blurry;
+            camera_selection_state_.snapshot = snapshot;
             camera_selection_state_.selected_indices.clear();
         }
+        publishCameraSelectionState();
         const auto job = camera_selection_state_.job;
-        std::vector<bool> snapshot_enabled = std::move(enabled);
-        std::vector<CameraSelectionState::CameraSnapshot> snapshot_cameras;
-        std::vector<glm::vec3> snapshot_cropbox_points;
-        glm::mat4 snapshot_cropbox_world_to_local(1.0F);
-        glm::vec3 snapshot_cropbox_min(0.0F), snapshot_cropbox_max(0.0F);
-        {
-            const std::lock_guard lock(camera_selection_state_.mutex);
-            snapshot_cameras = camera_selection_state_.cameras;
-            snapshot_cropbox_points = camera_selection_state_.cropbox_points;
-            snapshot_cropbox_world_to_local = camera_selection_state_.cropbox_world_to_local;
-            snapshot_cropbox_min = camera_selection_state_.cropbox_min;
-            snapshot_cropbox_max = camera_selection_state_.cropbox_max;
-        }
-        camera_selection_state_.thread.emplace([this, job, options, snapshot_enabled = std::move(snapshot_enabled), cameras = std::move(snapshot_cameras), cropbox_points = std::move(snapshot_cropbox_points), snapshot_cropbox_world_to_local, snapshot_cropbox_min, snapshot_cropbox_max](std::stop_token stop) mutable {
+        camera_selection_state_.thread.emplace([this, job, options, snapshot](std::stop_token stop) mutable {
             jobs_.work(job);
             std::vector<size_t> selected;
             std::string error;
-            const auto count = snapshot_enabled.size();
+            const auto count = snapshot->records.size();
             size_t scored = 0;
             size_t skipped = 0;
+            const bool filters_missing_images =
+                options.operation == CameraSelectionOperation::Random ||
+                options.operation == CameraSelectionOperation::EveryN ||
+                options.operation == CameraSelectionOperation::Distinct ||
+                options.operation == CameraSelectionOperation::CropBoxVisibility;
+            std::vector<size_t> candidate_indices;
+            if (filters_missing_images) {
+                candidate_indices.reserve(count);
+                for (size_t index = 0; index < count; ++index) {
+                    if (snapshot->records[index].has_image)
+                        candidate_indices.push_back(index);
+                    else
+                        ++skipped;
+                }
+            }
+            const auto append_candidates = [&](const std::vector<size_t>& candidate_selection) {
+                for (const auto candidate_index : candidate_selection) {
+                    if (candidate_index < candidate_indices.size())
+                        selected.push_back(candidate_indices[candidate_index]);
+                }
+            };
             const auto score_image = [](const std::filesystem::path& path) -> std::optional<double> {
                 try {
                     const auto [data, width, height, channels] = core::load_image(path);
@@ -5133,14 +5196,14 @@ namespace lfs::vis::gui {
                     for (size_t index = 0; index < count; ++index) {
                         if (cancelled())
                             break;
-                        if (!snapshot_enabled[index])
+                        if (!snapshot->records[index].training_enabled)
                             selected.push_back(index);
                     }
                 } else if (options.operation == CameraSelectionOperation::Blurry) {
                     std::vector<size_t> eligible;
                     for (size_t index = 0; index < count; ++index)
-                        if (snapshot_enabled[index]) {
-                            if (cameras[index].has_image)
+                        if (snapshot->records[index].training_enabled) {
+                            if (snapshot->records[index].has_image)
                                 eligible.push_back(index);
                             else
                                 ++skipped;
@@ -5163,19 +5226,21 @@ namespace lfs::vis::gui {
                     const auto analyze = [&](const size_t item) {
                         if (cancelled())
                             return;
-                        const auto& camera = cameras[eligible[item]];
-                        const auto stamp = read_stamp(camera.image_path);
-                        const auto cached = std::as_const(scores).find(camera.uuid);
+                        const size_t camera_index = eligible[item];
+                        const auto& uuid = snapshot->records[camera_index].uuid;
+                        const auto& image_path = snapshot->image_paths[camera_index];
+                        const auto stamp = read_stamp(image_path);
+                        const auto cached = std::as_const(scores).find(uuid);
                         std::optional<double> score;
                         if (stamp && cached != scores.cend() &&
-                            cached->second.image_path == camera.image_path && cached->second.stamp == *stamp) {
+                            cached->second.image_path == image_path && cached->second.stamp == *stamp) {
                             score = cached->second.score;
                         } else {
-                            score = score_image(camera.image_path);
+                            score = score_image(image_path);
                             if (score && stamp) {
-                                if (read_stamp(camera.image_path) != stamp)
+                                if (read_stamp(image_path) != stamp)
                                     throw std::runtime_error(LOC("scene.camera_selection_stale"));
-                                fresh[item].emplace(camera.image_path, *stamp, *score);
+                                fresh[item].emplace(image_path, *stamp, *score);
                             }
                         }
                         matches[item] = score && *score < options.sharpness_threshold;
@@ -5203,41 +5268,50 @@ namespace lfs::vis::gui {
                     }
                     for (size_t item = 0; item < eligible.size(); ++item) {
                         if (fresh[item])
-                            scores.insert_or_assign(cameras[eligible[item]].uuid, std::move(*fresh[item]));
+                            scores.insert_or_assign(snapshot->records[eligible[item]].uuid, std::move(*fresh[item]));
                         if (matches[item])
                             selected.push_back(eligible[item]);
                     }
                 } else if (options.operation == CameraSelectionOperation::Random) {
                     std::mt19937 generator{std::random_device{}()};
-                    selected = camera_selection::random(count, options.percentage, generator);
+                    append_candidates(camera_selection::random(
+                        candidate_indices.size(), options.percentage, generator));
                 } else if (options.operation == CameraSelectionOperation::EveryN) {
-                    selected = camera_selection::every_n(count, options.every_n, cancelled);
+                    append_candidates(camera_selection::every_n(
+                        candidate_indices.size(), options.every_n, cancelled));
                 } else if (options.operation == CameraSelectionOperation::Distinct) {
-                    selected = camera_selection::distinct(cameras, options.overlap, cancelled, [&](const float progress) {
-                        jobs_.report(job, progress, LOC(lichtfeld::Strings::Runtime::TASK_STARTING));
-                    });
+                    selected = camera_selection::distinct_ordered(
+                        snapshot->geometries, candidate_indices, options.overlap, cancelled,
+                        [&](const float progress) {
+                            jobs_.report(job, progress, LOC(lichtfeld::Strings::Runtime::TASK_STARTING));
+                        });
                 } else if (options.operation == CameraSelectionOperation::CropBoxVisibility) {
-                    if (cropbox_points.empty())
+                    if (snapshot->cropbox_points.empty())
                         error = LOC("scene.camera_selection_cropbox_required");
                     else
-                        for (size_t index = 0; index < count; ++index) {
+                        for (size_t candidate_index = 0;
+                             candidate_index < candidate_indices.size(); ++candidate_index) {
                             if (cancelled())
                                 break;
-                            if (camera_selection::crop_coverage(cameras[index], cropbox_points, snapshot_cropbox_world_to_local, snapshot_cropbox_min, snapshot_cropbox_max) >= std::clamp(options.coverage, 0.0F, 100.0F))
+                            const auto index = candidate_indices[candidate_index];
+                            if (camera_selection::crop_coverage(
+                                    snapshot->geometries[index], snapshot->cropbox_points,
+                                    snapshot->cropbox_world_to_local, snapshot->cropbox_min,
+                                    snapshot->cropbox_max) >= std::clamp(options.coverage, 0.0F, 100.0F))
                                 selected.push_back(index);
-                            if ((index & 63U) == 0U)
-                                jobs_.report(job, 0.9F * static_cast<float>(index) / std::max<size_t>(count, 1), LOC(lichtfeld::Strings::Runtime::TASK_STARTING));
+                            if ((candidate_index & 63U) == 0U)
+                                jobs_.report(job, 0.9F * static_cast<float>(candidate_index) / std::max<size_t>(candidate_indices.size(), 1), LOC(lichtfeld::Strings::Runtime::TASK_STARTING));
                         }
                 }
             } catch (const std::exception& exception) {
                 const auto failure = lfs::make_error(lfs::ErrorInit{
                     .code = lfs::ErrorCode::Internal,
                     .domain = lfs::ErrorDomain::App,
-                    .user_message = "Camera selection failed",
+                    .user_message = LOC("selection.operation_failed_generic"),
                     .detail = exception.what(),
                     .detection = LFS_SOURCE_SITE_CURRENT()});
-                error = lfs::format_for_developer(failure);
-                LOG_ERROR("{}", error);
+                error = std::string(failure.user_message());
+                LOG_ERROR("{}", lfs::format_for_developer(failure));
             }
             const bool was_cancelled = cancelled();
             const bool has_results = options.operation != CameraSelectionOperation::Blurry || scored != 0;
@@ -5267,72 +5341,97 @@ namespace lfs::vis::gui {
             camera_selection_state_.thread->join();
             camera_selection_state_.thread.reset();
         }
+        const auto worker_state = jobs_.update(camera_selection_state_.job);
+        const std::string worker_stage = worker_state ? worker_state->stage : std::string{};
         if (completion == CameraSelectionState::Completion::Apply) {
-            std::vector<core::Uuid> uuids;
-            std::vector<CameraSelectionState::CameraSnapshot> blurry_inputs;
+            std::shared_ptr<const CameraSelectionState::SelectionSnapshot> snapshot;
             std::vector<size_t> selected_indices;
-            uint64_t epoch = 0;
-            uint64_t scene_generation = 0;
-            core::Uuid camera_group_uuid;
-            core::Uuid cropbox_uuid;
-            std::vector<glm::vec3> cropbox_points;
-            bool has_cropbox = false;
-            bool select_nodes = false;
             {
                 const std::lock_guard lock(camera_selection_state_.mutex);
-                uuids = camera_selection_state_.camera_uuids;
+                snapshot = camera_selection_state_.snapshot;
                 selected_indices = camera_selection_state_.selected_indices;
-                epoch = camera_selection_state_.document_epoch;
-                scene_generation = camera_selection_state_.scene_generation;
-                camera_group_uuid = camera_selection_state_.camera_group_uuid;
-                cropbox_uuid = camera_selection_state_.cropbox_uuid;
-                cropbox_points = camera_selection_state_.cropbox_points;
-                has_cropbox = camera_selection_state_.has_cropbox;
-                select_nodes = camera_selection_state_.select_nodes;
-                if (select_nodes)
-                    blurry_inputs = std::move(camera_selection_state_.cameras);
             }
             auto* const manager = viewer_->getSceneManager();
             const bool cancel_requested = jobs_.cancelRequested(camera_selection_state_.job);
-            bool valid = manager && viewer_->project_lifecycle_ &&
-                         viewer_->project_lifecycle_->documentEpoch() == epoch &&
-                         (select_nodes || manager->getScene().renderGeneration() == scene_generation) &&
+            bool valid = snapshot && manager && viewer_->project_lifecycle_ &&
+                         viewer_->project_lifecycle_->documentEpoch() == snapshot->document_epoch &&
                          !cancel_requested;
             std::unordered_set<core::NodeId> selected;
+            const bool select_nodes = snapshot && cameraSelectionSelectsNodes(snapshot->operation);
             if (valid) {
-                const auto* group = manager->getScene().getNodeByUuid(camera_group_uuid);
-                std::unordered_set<core::Uuid> current;
+                const auto& scene = manager->getScene();
+                const auto* group = scene.getNodeByUuid(snapshot->camera_group_uuid);
+                std::vector<core::Uuid> current;
                 if (!group || group->type != core::NodeType::CAMERA_GROUP)
                     valid = false;
-                else
+                else {
+                    current.reserve(group->children.size());
                     for (const core::NodeId child_id : group->children)
-                        if (const auto* node = manager->getScene().getNodeById(child_id); node && node->type == core::NodeType::CAMERA && node->camera)
-                            current.insert(node->uuid);
-                valid = valid && current.size() == uuids.size() &&
-                        std::ranges::all_of(uuids, [&current](const auto& uuid) { return current.contains(uuid); });
-                if (valid && select_nodes) {
-                    // Training can change Gaussian topology without changing any image inputs.
-                    valid = std::ranges::all_of(blurry_inputs, [&](const auto& input) {
-                        const auto* node = manager->getScene().getNodeByUuid(input.uuid);
-                        return node && node->camera &&
-                               node->training_enabled == input.training_enabled &&
-                               node->camera->has_image() == input.has_image &&
-                               node->camera->image_path() == input.image_path;
-                    });
+                        if (const auto* node = scene.getNodeById(child_id);
+                            node && node->type == core::NodeType::CAMERA && node->camera) {
+                            current.push_back(node->uuid);
+                        }
+                }
+                if (snapshot->operation == CameraSelectionOperation::Blurry) {
+                    const std::unordered_set<core::Uuid> current_set(
+                        current.begin(), current.end());
+                    valid = valid && current.size() == snapshot->records.size() &&
+                            std::ranges::all_of(snapshot->records, [&](const auto& record) {
+                                return current_set.contains(record.uuid);
+                            });
+                } else {
+                    valid = valid && current.size() == snapshot->records.size();
+                    for (size_t index = 0; valid && index < current.size(); ++index) {
+                        if (current[index] != snapshot->records[index].uuid)
+                            valid = false;
+                    }
+                }
+
+                const bool compare_geometry =
+                    snapshot->operation == CameraSelectionOperation::Distinct ||
+                    snapshot->operation == CameraSelectionOperation::CropBoxVisibility;
+                if (valid) {
+                    for (size_t index = 0; index < snapshot->records.size(); ++index) {
+                        const auto& record = snapshot->records[index];
+                        const auto* const node = scene.getNodeByUuid(record.uuid);
+                        if (!node || !node->camera) {
+                            valid = false;
+                            break;
+                        }
+                        if (node->training_enabled != record.training_enabled ||
+                            node->camera->has_image() != record.has_image) {
+                            valid = false;
+                            break;
+                        }
+                        if (snapshot->operation == CameraSelectionOperation::Blurry &&
+                            node->camera->image_path() != snapshot->image_paths[index]) {
+                            valid = false;
+                            break;
+                        }
+                        if (compare_geometry && record.has_image) {
+                            const auto current_geometry = snapshotCameraSelectionGeometry(scene, *node);
+                            if (!sameCameraSelectionGeometry(snapshot->geometries[index], current_geometry)) {
+                                valid = false;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
-            if (valid && has_cropbox) {
-                const auto* cropbox = manager->getScene().getNodeByUuid(cropbox_uuid);
+            if (valid && snapshot->has_cropbox) {
+                const auto* cropbox = manager->getScene().getNodeByUuid(snapshot->cropbox_uuid);
                 valid = cropbox && cropbox->cropbox &&
-                        same_cropbox_points(cropbox_points, cropbox_world_points(manager->getScene(), *cropbox));
+                        same_cropbox_points(snapshot->cropbox_points, cropbox_world_points(manager->getScene(), *cropbox));
             }
             if (valid) {
                 for (const size_t index : selected_indices) {
-                    if (index >= uuids.size())
-                        continue;
-                    const auto* node = manager->getScene().getNodeByUuid(uuids[index]);
+                    if (index >= snapshot->records.size()) {
+                        valid = false;
+                        break;
+                    }
+                    const auto* node = manager->getScene().getNodeByUuid(snapshot->records[index].uuid);
                     if (!node || node->type != core::NodeType::CAMERA) {
-                        selected.clear();
+                        valid = false;
                         break;
                     }
                     selected.insert(node->id);
@@ -5340,16 +5439,33 @@ namespace lfs::vis::gui {
             }
             if (cancel_requested) {
                 jobs_.canceled(camera_selection_state_.job);
-            } else if (!valid || (selected.empty() && !selected_indices.empty())) {
+            } else if (!valid) {
                 jobs_.failed(camera_selection_state_.job, LOC("scene.camera_selection_stale"),
                              std::string{});
             } else {
-                const auto* group = manager->getScene().getNodeByUuid(camera_group_uuid);
-                if (select_nodes)
+                const auto* group = manager->getScene().getNodeByUuid(snapshot->camera_group_uuid);
+                if (select_nodes) {
                     manager->selectNodesById(std::vector<core::NodeId>(selected.begin(), selected.end()));
-                else
-                    static_cast<void>(manager->getScene().setCameraGroupTrainingSelection(group->id, selected));
-                jobs_.completed(camera_selection_state_.job);
+                    jobs_.completed(camera_selection_state_.job);
+                } else {
+                    const auto result = manager->setCameraGroupTrainingSelectionWithHistory(
+                        group->id, selected);
+                    if (!result) {
+                        jobs_.failed(
+                            camera_selection_state_.job,
+                            std::string(result.error().user_message()), std::string{});
+                    } else {
+                        if (*result == SceneManager::CameraTrainingCommitOutcome::NoChange) {
+                            const auto no_change = LOC("scene.camera_selection_no_change");
+                            jobs_.report(
+                                camera_selection_state_.job, 1.0F,
+                                worker_stage.empty()
+                                    ? no_change
+                                    : std::format("{} {}", worker_stage, no_change));
+                        }
+                        jobs_.completed(camera_selection_state_.job);
+                    }
+                }
             }
             publishCameraSelectionState();
             return;
@@ -5363,6 +5479,15 @@ namespace lfs::vis::gui {
                 jobs_.completed(camera_selection_state_.job);
         }
         publishCameraSelectionState();
+    }
+
+    bool AsyncTaskManager::activeCameraSelectionMutatesTrainingMask() const {
+        const auto state = jobs_.peek(camera_selection_state_.job);
+        if (!state || !state->running())
+            return false;
+        const std::lock_guard lock(camera_selection_state_.mutex);
+        return camera_selection_state_.snapshot &&
+               !cameraSelectionSelectsNodes(camera_selection_state_.snapshot->operation);
     }
 
     void AsyncTaskManager::cancelCameraSelection() {

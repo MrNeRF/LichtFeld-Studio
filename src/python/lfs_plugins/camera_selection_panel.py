@@ -30,11 +30,13 @@ class CameraSelectionPanel(Panel):
         self._operation = "random"
         self._camera_group_id = 0
         self._percentage, self._every_n = 25, 2
+        self._every_n_draft = "2"
         self._sharpness_threshold = 10
         self._progress = 0
         self._overlap, self._coverage, self._cropbox_id = 65, 40, ""
         self._local_error = ""
         self._task_error = ""
+        self._task_handle = 0
         self._running = False
         self._cropbox_records = []
         self._scrub_fields = ScrubFieldController(
@@ -51,7 +53,7 @@ class CameraSelectionPanel(Panel):
                                 ("is_distinct", "distinct"), ("is_cropbox", "cropbox_visibility"), ("is_blurry", "blurry")):
             model.bind_func(name, lambda operation=operation: self._operation == operation)
         model.bind("percentage", lambda: str(self._percentage), lambda value: self._set_int("_percentage", value, 0, 100))
-        model.bind("every_n", lambda: str(self._every_n), lambda value: self._set_int("_every_n", value, 1, 1000000))
+        model.bind("every_n", lambda: self._every_n_draft, self._set_every_n_draft)
         model.bind("overlap", lambda: str(self._overlap), lambda value: self._set_int("_overlap", value, 0, 100))
         model.bind("coverage", lambda: str(self._coverage), lambda value: self._set_int("_coverage", value, 0, 100))
         model.bind("sharpness_threshold", lambda: str(self._sharpness_threshold), lambda value: self._set_int("_sharpness_threshold", value, 0, 100))
@@ -92,8 +94,28 @@ class CameraSelectionPanel(Panel):
             for name in names:
                 self._handle.dirty(name)
 
+    def _camera_group_name(self):
+        if not self._camera_group_id:
+            return ""
+        scene = self._scene()
+        if scene is None:
+            return ""
+        get_by_id = getattr(scene, "get_node_by_id", None)
+        if callable(get_by_id):
+            node = get_by_id(self._camera_group_id)
+            if node is not None and getattr(node, "name", ""):
+                return str(node.name)
+        get_nodes = getattr(scene, "get_nodes", None)
+        if callable(get_nodes):
+            for node in get_nodes():
+                if getattr(node, "id", None) == self._camera_group_id and getattr(node, "name", ""):
+                    return str(node.name)
+        return ""
+
     def _panel_label(self):
-        return lf.ui.tr(OPERATION_LABEL_KEYS.get(self._operation, "scene.camera_selection"))
+        label = lf.ui.tr(OPERATION_LABEL_KEYS.get(self._operation, "scene.camera_selection"))
+        group_name = self._camera_group_name()
+        return f"{label} ({group_name})" if group_name else label
 
     def _refresh(self):
         operation = lf.ui.get_camera_selection_operation() or "random"
@@ -101,15 +123,29 @@ class CameraSelectionPanel(Panel):
         if operation == self._operation and group_id == self._camera_group_id:
             return False
         self._operation, self._camera_group_id, self._local_error = operation, group_id, ""
-        self._dirty("panel_label", "is_random", "is_every_n", "is_distinct", "is_cropbox", "is_blurry", "cropboxes", "message")
+        self._task_error, self._task_handle, self._running, self._progress = "", 0, False, 0
+        self._dirty("panel_label", "is_random", "is_every_n", "is_distinct", "is_cropbox", "is_blurry", "cropboxes", "message", "running", "progress")
         return True
 
     def _set_int(self, attribute, value, minimum, maximum):
         try:
             setattr(self, attribute, max(minimum, min(maximum, int(float(str(value).replace(",", "").strip())))))
             self._dirty(attribute[1:])
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             pass
+
+    def _set_every_n_draft(self, value):
+        self._every_n_draft = str(value)
+        self._dirty("every_n")
+
+    def _validated_every_n(self):
+        draft = self._every_n_draft.strip()
+        if not draft or not draft.isascii() or not all("0" <= char <= "9" for char in draft):
+            raise ValueError(lf.ui.tr("scene.camera_every_n_invalid"))
+        value = int(draft)
+        if not 1 <= value <= 1_000_000:
+            raise ValueError(lf.ui.tr("scene.camera_every_n_invalid"))
+        return value
 
     def _get_scrub_value(self, prop):
         return float(getattr(self, f"_{prop}"))
@@ -149,6 +185,14 @@ class CameraSelectionPanel(Panel):
 
     def _sync_task_state(self, force=False):
         state = self._task_state()
+        state_handle = int(state.get("handle") or 0)
+        if not self._task_handle or state_handle != self._task_handle:
+            running, error, progress = False, "", 0
+            if not force and running == self._running and error == self._task_error and progress == self._progress:
+                return False
+            self._running, self._task_error, self._progress = running, error, progress
+            self._dirty("running", "message", "progress")
+            return True
         running = bool(state.get("active", False))
         notice = state.get("stage") if not running and state.get("status", "completed") == "completed" else ""
         error = str(state.get("error") or notice or "")
@@ -163,17 +207,23 @@ class CameraSelectionPanel(Panel):
         try:
             if self._operation == "cropbox_visibility" and not self._cropbox_id:
                 raise RuntimeError(lf.ui.tr("scene.camera_selection_cropbox_required"))
-            lf.camera_selection_start(self._operation, self._camera_group_id, self._percentage, self._every_n,
-                                      self._overlap, self._coverage, int(self._cropbox_id or 0), self._sharpness_threshold)
+            if self._operation == "every_n":
+                self._every_n = self._validated_every_n()
+            result = lf.camera_selection_start(self._operation, self._camera_group_id, self._percentage, self._every_n,
+                                               self._overlap, self._coverage, int(self._cropbox_id or 0), self._sharpness_threshold)
         except Exception as error:
             self._local_error = str(error)
             self._dirty("message")
             return
         self._local_error = ""
+        self._task_error = ""
+        self._task_handle = int(result["handle"])
         self._sync_task_state(force=True)
 
     def _cancel(self, *_):
-        if self._task_state().get("active", False):
+        state = self._task_state()
+        if (state.get("active", False) and
+                int(state.get("handle") or 0) == self._task_handle):
             lf.camera_selection_cancel()
             return
         lf.ui.set_panel_enabled(self.id, False)

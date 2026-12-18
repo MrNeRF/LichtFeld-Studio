@@ -894,6 +894,14 @@ namespace lfs::python {
         scene.setTrainingModelNode(model_id);
         const auto cameras = scene.addGroup("Cameras");
         ASSERT_NE(scene.addCamera("camera.png", cameras, make_test_camera()), core::NULL_NODE);
+        auto second_camera = std::make_shared<core::Camera>(
+            core::Tensor::eye(3, core::Device::CPU),
+            core::Tensor::zeros({3}, core::Device::CPU),
+            100.0f, 100.0f, 32.0f, 32.0f,
+            core::Tensor(), core::Tensor(), core::CameraModelType::PINHOLE,
+            "camera_2.png", std::filesystem::path{}, std::filesystem::path{},
+            64, 64, 1);
+        ASSERT_NE(scene.addCamera("camera_2.png", cameras, std::move(second_camera)), core::NULL_NODE);
 
         auto trainer = std::make_unique<training::Trainer>(scene);
         auto params = trainer->getParams();
@@ -2309,6 +2317,91 @@ namespace lfs::python {
         const auto non_camera_group_counts = scene.getCameraTrainingCounts(cameras);
         EXPECT_EQ(non_camera_group_counts.enabled, 0u);
         EXPECT_EQ(non_camera_group_counts.total, 0u);
+    }
+
+    TEST_F(SceneValidityTest, TrainingImageEligibilityExcludesUnavailableCameraRecords) {
+        core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 3);
+        const auto available = scene.addCamera("Available", group, make_test_camera());
+        auto missing_camera = make_test_camera();
+        missing_camera->set_has_image(false);
+        const auto missing = scene.addCamera("Missing", group, std::move(missing_camera));
+        const auto also_available = scene.addCamera("Also available", group, make_test_camera());
+        ASSERT_TRUE(scene.getNodeById(available)->camera->has_image());
+        ASSERT_TRUE(scene.getNodeById(also_available)->camera->has_image());
+        ASSERT_FALSE(scene.getNodeById(missing)->camera->has_image());
+
+        const auto record_counts = scene.getCameraTrainingCounts(group);
+        EXPECT_EQ(record_counts.enabled, 3u);
+        EXPECT_EQ(record_counts.total, 3u);
+        EXPECT_EQ(scene.getActiveCameraCount(), 3u);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 2u);
+
+        const std::array overrides{
+            core::Scene::CameraTrainingFlag{.camera_id = available, .enabled = false},
+            core::Scene::CameraTrainingFlag{.camera_id = missing, .enabled = true},
+        };
+        EXPECT_EQ(scene.getProspectiveTrainingViewCount(false, overrides), 1u);
+        EXPECT_TRUE(core::Scene::contributesTrainingImage(*scene.getNodeById(also_available)));
+        EXPECT_FALSE(core::Scene::contributesTrainingImage(*scene.getNodeById(missing)));
+    }
+
+    TEST_F(SceneValidityTest, CameraImageAvailabilityIsOneTransientTrainingMutation) {
+        core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 1);
+        const auto camera = scene.addCamera("Camera", group, make_test_camera());
+        const auto initial_generation = scene.cameraTrainingGeneration();
+        std::vector<core::events::state::SceneChanged> changes;
+        auto handler = core::events::state::SceneChanged::when(
+            [&](const auto& event) { changes.push_back(event); });
+        (void)handler;
+
+        EXPECT_TRUE(scene.setCameraImageAvailable(camera, false));
+        ASSERT_EQ(changes.size(), 1u);
+        EXPECT_EQ(changes.front().mutation_flags,
+                  static_cast<std::uint32_t>(
+                      core::Scene::MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED));
+        EXPECT_FALSE(changes.front().document_changed);
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation + 1);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 0u);
+        EXPECT_FALSE(scene.setCameraImageAvailable(camera, false));
+        EXPECT_EQ(changes.size(), 1u);
+    }
+
+    TEST_F(SceneValidityTest, ExactCameraTrainingFlagsValidateBeforeOneMutation) {
+        core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 3);
+        const auto first = scene.addCamera("First", group, make_test_camera());
+        const auto second = scene.addCamera("Second", group, make_test_camera());
+        const auto third = scene.addCamera("Third", group, make_test_camera());
+        const auto initial_generation = scene.cameraTrainingGeneration();
+        size_t change_count = 0;
+        auto handler = core::events::state::SceneChanged::when(
+            [&](const auto&) { ++change_count; });
+        (void)handler;
+
+        const std::array duplicate{
+            core::Scene::CameraTrainingFlag{.camera_id = first, .enabled = false},
+            core::Scene::CameraTrainingFlag{.camera_id = first, .enabled = true},
+        };
+        const auto rejected = scene.setCameraTrainingFlags(duplicate);
+        ASSERT_FALSE(rejected);
+        EXPECT_EQ(rejected.error(), core::Scene::CameraTrainingMaskError::DuplicateCamera);
+        EXPECT_EQ(change_count, 0u);
+
+        const std::array flags{
+            core::Scene::CameraTrainingFlag{.camera_id = first, .enabled = false},
+            core::Scene::CameraTrainingFlag{.camera_id = second, .enabled = true},
+            core::Scene::CameraTrainingFlag{.camera_id = third, .enabled = false},
+        };
+        const auto changed = scene.setCameraTrainingFlags(flags);
+        ASSERT_TRUE(changed);
+        EXPECT_TRUE(*changed);
+        EXPECT_EQ(change_count, 1u);
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation + 1);
+        EXPECT_FALSE(scene.getNodeById(first)->training_enabled);
+        EXPECT_TRUE(scene.getNodeById(second)->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(third)->training_enabled);
     }
 
     TEST_F(SceneValidityTest, TemporalViewTrainingSelectionAndViewportTimeAreIndependent) {

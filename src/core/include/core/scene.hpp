@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <expected>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <memory>
@@ -347,6 +348,19 @@ namespace lfs::core {
             size_t total_views = 0;
         };
 
+        struct CameraTrainingFlag {
+            NodeId camera_id = NULL_NODE;
+            bool enabled = false;
+
+            friend bool operator==(const CameraTrainingFlag&, const CameraTrainingFlag&) = default;
+        };
+
+        enum class CameraTrainingMaskError : uint8_t {
+            InvalidCamera,
+            ExternalPreview,
+            DuplicateCamera,
+        };
+
         enum class MutationType : uint32_t {
             NODE_ADDED = 1 << 0,
             NODE_REMOVED = 1 << 1,
@@ -359,6 +373,7 @@ namespace lfs::core {
             CLEARED = 1 << 8,
             CAMERA_TRAINING_CHANGED = 1 << 9,
             CAMERA_MASK_CHANGED = 1 << 10,
+            CAMERA_IMAGE_AVAILABILITY_CHANGED = 1 << 11,
         };
 
         void notifyMutation(MutationType type, bool transient = false);
@@ -454,7 +469,9 @@ namespace lfs::core {
                               const glm::mat4& local_transform = glm::mat4(1.0f));
         NodeId addDataset(const std::string& name);
         NodeId addCameraGroup(const std::string& name, NodeId parent, size_t camera_count);
-        NodeId addCamera(const std::string& name, NodeId parent, std::shared_ptr<lfs::core::Camera> camera);
+        NodeId addCamera(const std::string& name, NodeId parent,
+                         std::shared_ptr<lfs::core::Camera> camera,
+                         bool training_enabled = true);
         NodeId addKeyframeGroup(const std::string& name, NodeId parent = NULL_NODE);
         NodeId addKeyframe(const std::string& name, NodeId parent, std::unique_ptr<KeyframeData> data);
         // Identity-preserving insert for history and future SCNG hydration only.
@@ -819,6 +836,11 @@ namespace lfs::core {
             return camera_training_generation_;
         }
         [[nodiscard]] std::vector<std::shared_ptr<lfs::core::Camera>> getActiveCameras() const;
+        [[nodiscard]] static bool contributesTrainingImage(const SceneNode& node,
+                                                           bool training_enabled) noexcept;
+        [[nodiscard]] static bool contributesTrainingImage(const SceneNode& node) noexcept {
+            return contributesTrainingImage(node, node.training_enabled);
+        }
         // Rebases every camera node's asset paths from old_root to new_root and
         // refreshes the SceneNode mirror strings. Returns the number of cameras
         // touched.
@@ -831,17 +853,28 @@ namespace lfs::core {
         // file. Empty image_path is left unchanged (dummy/test cameras). Returns
         // the image names of cameras whose files are currently missing.
         std::vector<std::string> revalidateCameraImagePresence();
+        [[nodiscard]] bool setCameraImageAvailable(NodeId camera_id, bool available);
         [[nodiscard]] size_t getActiveCameraCount() const;
         [[nodiscard]] size_t getActiveTrainingViewCount(bool undistort) const;
+        [[nodiscard]] size_t getProspectiveTrainingViewCount(
+            bool undistort, std::span<const CameraTrainingFlag> overrides) const;
+        [[nodiscard]] lfs::Result<std::unordered_set<double>>
+        getProspectiveTrainingCaptureTimes(std::span<const CameraTrainingFlag> overrides = {}) const;
         [[nodiscard]] CameraTrainingCounts getCameraTrainingCounts(NodeId camera_group_id, bool undistort = false) const;
         void setCameraTrainingEnabled(const std::string& name, bool enabled);
         void setCameraTrainingEnabled(NodeId id, bool enabled);
+        [[nodiscard]] std::vector<CameraTrainingFlag>
+        getCameraTrainingToggleFlags(NodeId camera_id, bool enabled) const;
         // Sets the global training selection in one scene mutation.  A camera
         // is enabled exactly when its id occurs in enabled_camera_ids.
         [[nodiscard]] bool setCameraTrainingSelection(const std::unordered_set<NodeId>& enabled_camera_ids);
         // Sets the direct camera children of a camera group in one scene mutation.
         [[nodiscard]] bool setCameraGroupTrainingSelection(NodeId camera_group_id,
                                                            const std::unordered_set<NodeId>& enabled_camera_ids);
+        [[nodiscard]] std::expected<void, CameraTrainingMaskError>
+        validateCameraTrainingFlags(std::span<const CameraTrainingFlag> flags) const;
+        [[nodiscard]] std::expected<bool, CameraTrainingMaskError>
+        setCameraTrainingFlags(std::span<const CameraTrainingFlag> flags);
         void setAllCameraTrainingEnabled(bool enabled);
         void invertAllCameraTrainingEnabled();
 

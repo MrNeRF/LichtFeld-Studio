@@ -31,6 +31,7 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <limits>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <stdexcept>
 #include <type_traits>
@@ -1125,22 +1126,79 @@ namespace lfs::python {
         return has_any;
     }
 
+    namespace {
+        lfs::Error standalone_camera_mask_error(const core::Scene::CameraTrainingMaskError error) {
+            switch (error) {
+            case core::Scene::CameraTrainingMaskError::DuplicateCamera:
+                return lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::InvalidArgument,
+                    .domain = lfs::ErrorDomain::Python,
+                    .user_message = LOC("scene.camera_training_duplicate_camera"),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            case core::Scene::CameraTrainingMaskError::InvalidCamera:
+                return lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::NotFound,
+                    .domain = lfs::ErrorDomain::Python,
+                    .user_message = LOC("scene.camera_training_invalid_camera"),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            case core::Scene::CameraTrainingMaskError::ExternalPreview:
+                return lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::FailedPrecondition,
+                    .domain = lfs::ErrorDomain::Python,
+                    .user_message = LOC("scene.camera_training_external_camera"),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                });
+            }
+            return lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::Python,
+                .user_message = LOC("scene.camera_training_invalid_camera"),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+    } // namespace
+
     void PyScene::set_camera_training_enabled(const std::string& name, bool enabled) {
-        if (auto* const scene_manager = get_scene_manager()) {
-            const auto* node = scene_->getNode(name);
-            if (!node || node->training_enabled == enabled) {
+        scene_access(scene_, "python.scene.set_camera_training_enabled", [&] {
+            if (auto* const scene_manager = get_scene_manager();
+                scene_manager && &scene_manager->getScene() == scene_) {
+                const auto camera_id = scene_->getNodeIdByName(name);
+                auto result = scene_manager->setCameraTrainingEnabledWithHistory(camera_id, enabled);
+                if (!result)
+                    throw lfs::Exception(std::move(result).error());
                 return;
             }
-            const auto before = vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {name});
             scene_->setCameraTrainingEnabled(name, enabled);
-            push_scene_graph_metadata_history(
-                *scene_manager,
-                "Set Camera Training",
-                before,
-                vis::op::SceneGraphMetadataEntry::captureNodes(*scene_manager, {name}));
+        });
+    }
+
+    void PyScene::set_camera_training_flags(
+        const std::vector<std::pair<std::string, bool>>& flags) {
+        if (flags.empty())
             return;
-        }
-        scene_->setCameraTrainingEnabled(name, enabled);
+        scene_access(scene_, "python.scene.set_camera_training_flags", [&] {
+            std::vector<core::Scene::CameraTrainingFlag> resolved;
+            resolved.reserve(flags.size());
+            for (const auto& [name, enabled] : flags) {
+                resolved.push_back({
+                    .camera_id = scene_->getNodeIdByName(name),
+                    .enabled = enabled,
+                });
+            }
+            if (auto* const scene_manager = get_scene_manager();
+                scene_manager && &scene_manager->getScene() == scene_) {
+                auto result = scene_manager->setCameraTrainingFlagsWithHistory(resolved);
+                if (!result)
+                    throw lfs::Exception(std::move(result).error());
+                return;
+            }
+            core::Scene::Transaction transaction(*scene_);
+            auto result = scene_->setCameraTrainingFlags(resolved);
+            if (!result)
+                throw lfs::Exception(standalone_camera_mask_error(result.error()));
+        });
     }
 
     nb::tuple PyScene::get_world_transform(int32_t node_id) const {
@@ -2238,6 +2296,7 @@ Returns:
             .def("reset_selection_state", &PyScene::reset_selection_state, "Reset all selection state to defaults")
             // Camera training control
             .def("set_camera_training_enabled", &PyScene::set_camera_training_enabled, nb::arg("name"), nb::arg("enabled"), "Enable or disable a camera for training by name")
+            .def("set_camera_training_flags", &PyScene::set_camera_training_flags, nb::arg("flags"), "Enable or disable multiple cameras for training in a single batch")
             .def_prop_ro("active_camera_count", &PyScene::active_camera_count, "Number of cameras enabled for training")
             .def("active_training_view_count", &PyScene::active_training_view_count, nb::arg("undistort") = false, "Effective number of training views after optional undistort pinhole expansion")
             .def("get_active_cameras", &PyScene::get_active_cameras, "Get camera nodes enabled for training")

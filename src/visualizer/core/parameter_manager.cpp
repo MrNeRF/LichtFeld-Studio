@@ -8,14 +8,12 @@
 #include "core/optimization_step_schedule.hpp"
 #include "core/scene.hpp"
 #include "io/project_chapters.hpp"
-#include "training/training_setup.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <limits>
-#include <unordered_set>
 
 namespace lfs::vis {
 
@@ -44,7 +42,7 @@ namespace lfs::vis {
             const float ratio = enabled ? new_scaler / p.image_count_scaler : new_scaler;
             const float steps_scaler = user_scaler * new_scaler;
             const bool changed = p.image_count_scaler != new_scaler || p.steps_scaler != steps_scaler;
-            const bool rescale = std::abs(ratio - 1.0f) >= 0.001f;
+            const bool rescale = ratio != 1.0f;
             if (rescale)
                 p.scale_steps(ratio);
             p.image_count_scaler = new_scaler;
@@ -222,6 +220,7 @@ namespace lfs::vis {
         dataset_config_ = snapshot.dataset;
         loaded_ = true;
         dirty_.store(false, std::memory_order_release);
+        bumpScheduleRevision();
     }
 
     lfs::Result<void> ParameterManager::restorePendingProjectState(
@@ -292,6 +291,7 @@ namespace lfs::vis {
             igs_current_references_ =
                 igs_session_references_;
         }
+        bumpScheduleRevision();
     }
 
     void ParameterManager::restoreActiveParamsIfUnchanged(const std::uint64_t serial, const lfs::core::param::OptimizationParameters& accepted) {
@@ -304,6 +304,7 @@ namespace lfs::vis {
         for (const auto& property : core::param::temporal_calibration_properties())
             restored.*property.field = current.*property.field;
         current = std::move(restored);
+        bumpScheduleRevision();
         markDirty();
     }
 
@@ -336,6 +337,7 @@ namespace lfs::vis {
         server_config_ = lfs::core::param::ServerConfig{};
         export_formats_.clear();
         dirty_.store(false, std::memory_order_release);
+        bumpScheduleRevision();
     }
 
     void ParameterManager::setSessionDefaults(const lfs::core::param::TrainingParameters& params) {
@@ -402,6 +404,7 @@ namespace lfs::vis {
             dataset_config_.output_path = ds.output_path;
         }
         export_formats_ = params.export_formats;
+        bumpScheduleRevision();
     }
 
     void ParameterManager::importParams(const lfs::core::param::OptimizationParameters& params) {
@@ -427,6 +430,7 @@ namespace lfs::vis {
             igs_session_references_ = {};
             igs_current_references_ = {};
         }
+        bumpScheduleRevision();
         LOG_INFO("Imported params: strategy={}, iter={}, sh={}", params.strategy, params.iterations, params.sh_degree);
     }
 
@@ -497,6 +501,7 @@ namespace lfs::vis {
         server_config_ = params.server;
         export_formats_ = params.export_formats;
         dirty_.store(false, std::memory_order_release);
+        bumpScheduleRevision();
 
         LOG_INFO("Imported training params: strategy={}, iter={}, images={}, resize={}",
                  params.optimization.strategy,
@@ -507,8 +512,9 @@ namespace lfs::vis {
 
     void ParameterManager::setActiveStrategy(const std::string_view strategy) {
         if (const auto canonical_strategy = lfs::core::param::canonical_strategy_name(strategy);
-            !canonical_strategy.empty()) {
+            !canonical_strategy.empty() && active_strategy_ != canonical_strategy) {
             active_strategy_ = std::string(canonical_strategy);
+            bumpScheduleRevision();
         }
     }
 
@@ -520,19 +526,132 @@ namespace lfs::vis {
         return getCurrentParams(active_strategy_);
     }
 
+    float ParameterManager::imageCountScaler(const size_t image_count) noexcept {
+        return (image_count <= BASE_IMAGE_COUNT)
+                   ? 1.0f
+                   : static_cast<float>(image_count) / static_cast<float>(BASE_IMAGE_COUNT);
+    }
+
+    size_t ParameterManager::temporalTargetIterations(const size_t distinct_times) {
+        constexpr size_t steps_per_time = 100;
+        constexpr size_t minimum_steps = 6000;
+        if (distinct_times > std::numeric_limits<int>::max() / steps_per_time)
+            throw std::invalid_argument("Temporal iteration count exceeds the trainer limit");
+        return std::max(minimum_steps, distinct_times * steps_per_time);
+    }
+
+    bool ParameterManager::isCliStepLocked(const std::string_view strategy) const {
+        std::lock_guard lock(params_mutex_);
+        return cli_step_locked_strategy_ &&
+               lfs::core::param::canonical_strategy_name(strategy) == *cli_step_locked_strategy_;
+    }
+
+    namespace {
+        size_t estimateJsonDynamicBytes(const nlohmann::json& value) {
+            if (value.is_string())
+                return value.get_ref<const std::string&>().capacity();
+            if (value.is_array()) {
+                size_t bytes = value.size() * sizeof(nlohmann::json);
+                for (const auto& element : value)
+                    bytes += estimateJsonDynamicBytes(element);
+                return bytes;
+            }
+            if (value.is_object()) {
+                size_t bytes = value.size() * (sizeof(std::string) + sizeof(nlohmann::json));
+                for (const auto& [key, child] : value.items())
+                    bytes += key.capacity() + estimateJsonDynamicBytes(child);
+                return bytes;
+            }
+            return 0;
+        }
+    } // namespace
+
+    size_t ParameterManager::StepScheduleState::estimatedDynamicBytes() const {
+        size_t bytes = 0;
+        for (const auto& schedule : schedules)
+            bytes += estimateJsonDynamicBytes(schedule);
+        for (const auto& entry : temporal_auto) {
+            if (entry.source)
+                bytes += estimateJsonDynamicBytes(*entry.source);
+        }
+        return bytes;
+    }
+
+    ParameterManager::StepScheduleState ParameterManager::captureStepScheduleStateLocked() const {
+        return StepScheduleState{
+            .schedules = {
+                core::param::capture_step_schedule(mcmc_current_),
+                core::param::capture_step_schedule(mrnf_current_),
+                core::param::capture_step_schedule(igs_current_),
+            },
+            .temporal_auto = temporal_auto_,
+        };
+    }
+
+    ParameterManager::StepScheduleState ParameterManager::captureStepScheduleState() const {
+        std::lock_guard lock(params_mutex_);
+        return captureStepScheduleStateLocked();
+    }
+
+    std::optional<std::array<lfs::core::param::OptimizationParameters, 3>>
+    ParameterManager::buildRestoredStepScheduleCandidatesLocked(
+        const StepScheduleState& expected_current,
+        const StepScheduleState& target) const {
+        if (captureStepScheduleStateLocked() != expected_current)
+            return std::nullopt;
+        std::array<lfs::core::param::OptimizationParameters, 3> candidates = {
+            mcmc_current_, mrnf_current_, igs_current_};
+        try {
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                core::param::restore_step_schedule(candidates[i], target.schedules[i]);
+                if (!candidates[i].validate().empty())
+                    return std::nullopt;
+            }
+        } catch (const nlohmann::json::exception&) {
+            return std::nullopt;
+        }
+        return candidates;
+    }
+
+    bool ParameterManager::canRestoreStepScheduleState(
+        const StepScheduleState& expected_current,
+        const StepScheduleState& target) const {
+        std::lock_guard lock(params_mutex_);
+        return buildRestoredStepScheduleCandidatesLocked(expected_current, target).has_value();
+    }
+
+    bool ParameterManager::restoreStepScheduleStateIfMatching(
+        const StepScheduleState& expected_current,
+        const StepScheduleState& target) {
+        std::lock_guard lock(params_mutex_);
+        auto candidates = buildRestoredStepScheduleCandidatesLocked(expected_current, target);
+        if (!candidates)
+            return false;
+        temporal_auto_ = target.temporal_auto;
+        mcmc_current_ = std::move((*candidates)[0]);
+        mrnf_current_ = std::move((*candidates)[1]);
+        igs_current_ = std::move((*candidates)[2]);
+        markDirty();
+        return true;
+    }
+
     void ParameterManager::bindTrainingDataset(const core::param::DatasetConfig& dataset, const bool temporal, const bool restoring_project) {
         std::lock_guard lock(params_mutex_);
         // Project hydration binds its restored presets to the relocated dataset on first use.
         // Resetting the same trainer retains its manual choices.
         if ((!temporal || temporal_auto_dataset_ != dataset.data_path) &&
             !(restoring_project && temporal && temporal_auto_dataset_.empty())) {
+            bool restored_any = false;
             for (size_t i = 0; i < temporal_auto_.size(); ++i) {
                 if (const auto& source = temporal_auto_[i].source) {
                     restore_step_schedule(getCurrentParams(io::project::temporal_auto_roles[i]), *source);
+                    restored_any = true;
                 }
             }
             if (!restoring_project && temporal_auto_ != io::project::TemporalAutoStates{})
                 markDirty();
+            if (restored_any)
+                bumpScheduleRevision();
             temporal_auto_ = {};
         }
         temporal_auto_dataset_ = temporal ? dataset.data_path : std::filesystem::path{};
@@ -553,41 +672,28 @@ namespace lfs::vis {
         return static_cast<size_t>(it - roles.begin());
     }
 
-    void ParameterManager::autoScaleSteps(const size_t image_count, const core::Scene* temporal_scene, const bool resume_manual) {
+    ParameterManager::PreparedAutoScale ParameterManager::prepareAutoScaleSteps(
+        const size_t image_count, const std::optional<size_t> temporal_distinct_times,
+        const bool resume_manual) const {
+        assert(temporal_distinct_times || image_count > 0);
         std::optional<size_t> temporal_target;
-        if (temporal_scene) {
-            std::unordered_set<double> times;
-            for (const auto& camera : temporal_scene->getActiveCameras()) {
-                const auto time = training::temporalObservationTime(camera.get());
-                if (!time)
-                    throw std::invalid_argument(lfs::format_for_developer(time.error()));
-                times.insert(*time);
-            }
-            if (times.empty())
-                return;
-            constexpr size_t steps_per_time = 100;
-            constexpr size_t minimum_steps = 6000;
-            if (times.size() > std::numeric_limits<int>::max() / steps_per_time)
-                throw std::invalid_argument("Temporal iteration count exceeds the trainer limit");
-            temporal_target = std::max(minimum_steps, times.size() * steps_per_time);
-        }
-        assert(temporal_scene || image_count > 0);
-        const float new_scaler = (image_count <= BASE_IMAGE_COUNT)
-                                     ? 1.0f
-                                     : static_cast<float>(image_count) / static_cast<float>(BASE_IMAGE_COUNT);
+        if (temporal_distinct_times)
+            temporal_target = temporalTargetIterations(*temporal_distinct_times);
+        const float new_scaler = imageCountScaler(image_count);
 
         std::lock_guard lock(params_mutex_);
-        std::array candidates{mcmc_current_, mrnf_current_, igs_current_};
-        auto schedules = temporal_auto_;
-        bool changed = false;
-        for (size_t i = 0; i < candidates.size(); ++i) {
-            auto& params = candidates[i];
+        PreparedAutoScale prepared;
+        prepared.candidates_ = {mcmc_current_, mrnf_current_, igs_current_};
+        prepared.temporal_auto_ = temporal_auto_;
+        prepared.source_serial_ = dirtySerial();
+        for (size_t i = 0; i < prepared.candidates_.size(); ++i) {
+            auto& params = prepared.candidates_[i];
             if (cli_step_locked_strategy_ &&
                 lfs::core::param::canonical_strategy_name(params.strategy) == *cli_step_locked_strategy_) {
                 LOG_INFO("Auto-scale skipped for {}: step values set on the command line", *cli_step_locked_strategy_);
                 continue;
             }
-            auto& state = schedules[i];
+            auto& state = prepared.temporal_auto_[i];
             if (temporal_target) {
                 const bool resume = state.manual && resume_manual && io::project::temporal_auto_roles[i] == active_strategy_;
                 if (state.manual && !resume)
@@ -615,23 +721,55 @@ namespace lfs::vis {
             }
             if (const auto error = params.validate(); !error.empty())
                 throw std::invalid_argument(params.strategy + ": " + error);
-            changed = true;
+            prepared.changed_ = true;
         }
-        // The panel reapplies image scaling when a restored session becomes Ready.
-        // Preserve the clean baseline when all parameter values already match.
-        if (changed) {
-            temporal_auto_ = std::move(schedules);
-            mcmc_current_ = std::move(candidates[0]);
-            mrnf_current_ = std::move(candidates[1]);
-            igs_current_ = std::move(candidates[2]);
-            markDirty();
+        return prepared;
+    }
+
+    ParameterManager::AutoScaleCommitResult ParameterManager::commitAutoScaleSteps(
+        PreparedAutoScale prepared) {
+        std::lock_guard lock(params_mutex_);
+        if (dirtySerial() != prepared.source_serial_)
+            return AutoScaleCommitResult::Stale;
+        if (!prepared.changed_)
+            return AutoScaleCommitResult::Unchanged;
+        temporal_auto_ = std::move(prepared.temporal_auto_);
+        mcmc_current_ = std::move(prepared.candidates_[0]);
+        mrnf_current_ = std::move(prepared.candidates_[1]);
+        igs_current_ = std::move(prepared.candidates_[2]);
+        markDirty();
+        return AutoScaleCommitResult::Applied;
+    }
+
+    void ParameterManager::autoScaleSteps(const size_t image_count, const core::Scene* temporal_scene,
+                                          const bool resume_manual) {
+        std::optional<size_t> temporal_distinct_times;
+        if (temporal_scene) {
+            auto times = temporal_scene->getProspectiveTrainingCaptureTimes();
+            if (!times)
+                throw std::invalid_argument(std::string(times.error().user_message()));
+            if (times->empty())
+                return;
+            temporal_distinct_times = times->size();
         }
-        if (temporal_target && !changed)
+        constexpr int kMaxStaleAttempts = 3;
+        AutoScaleCommitResult committed = AutoScaleCommitResult::Stale;
+        for (int attempt = 0; attempt < kMaxStaleAttempts && committed == AutoScaleCommitResult::Stale; ++attempt) {
+            auto prepared = prepareAutoScaleSteps(
+                image_count, temporal_distinct_times, resume_manual);
+            committed = commitAutoScaleSteps(std::move(prepared));
+        }
+        if (committed == AutoScaleCommitResult::Stale)
+            throw std::runtime_error("Training schedule changed while scaling parameters");
+        if (temporal_distinct_times && committed == AutoScaleCommitResult::Unchanged)
             return;
-        if (temporal_target)
-            LOG_INFO("Auto-scaled temporal schedule to {} iterations", *temporal_target);
-        else
-            LOG_INFO("Auto-scaled steps for {} images: scaler={:.2f}", image_count, new_scaler);
+        if (temporal_distinct_times) {
+            LOG_INFO("Auto-scaled temporal schedule to {} iterations",
+                     temporalTargetIterations(*temporal_distinct_times));
+        } else {
+            LOG_INFO("Auto-scaled steps for {} images: scaler={:.2f}",
+                     image_count, imageCountScaler(image_count));
+        }
     }
 
     lfs::core::param::TrainingParameters ParameterManager::createForDataset(

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/camera.hpp"
+#include "core/camera_training.hpp"
 #include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/mask_normalization.hpp"
 #include "core/cuda/undistort/undistort.hpp"
@@ -24,6 +25,25 @@
 #include <stdexcept>
 
 namespace lfs::core {
+    std::expected<double, lfs::Error> temporalObservationTime(const Camera* camera) {
+        const auto failure = [](std::string message) {
+            return std::unexpected(lfs::make_error({
+                .code = lfs::ErrorCode::FailedPrecondition,
+                .domain = lfs::ErrorDomain::Core,
+                .user_message = std::move(message),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        };
+        if (!camera)
+            return failure("Temporal capture contains a null camera");
+        const auto seconds = camera->capture_seconds();
+        if (!seconds || !std::isfinite(*seconds) || *seconds < 0.0) {
+            return failure(std::format(
+                "Invalid capture time for camera '{}'", path_to_utf8(camera->image_path())));
+        }
+        return *seconds;
+    }
+
     static Tensor world_to_view(const Tensor& R, const Tensor& t) {
         // Create 4x4 identity matrix
         auto w2c = Tensor::eye(4, R.device());

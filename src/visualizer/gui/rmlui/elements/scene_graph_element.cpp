@@ -2386,7 +2386,13 @@ namespace lfs::vis::gui {
             requestDeleteNodes({node_id});
         } else if (action == "toggle-training") {
             if (node->type == core::NodeType::CAMERA) {
-                scene->setCameraTrainingEnabled(node_id, !node->training_enabled);
+                const auto result = scene_manager->setCameraTrainingEnabledWithHistory(
+                    node_id, !node->training_enabled);
+                if (!result) {
+                    if (auto* gui = services().guiOrNull())
+                        gui->enqueueToast({.title = tr("scene.camera_selection"),
+                                           .message = std::string(result.error().user_message())});
+                }
             } else if (node->type == core::NodeType::CAMERA_GROUP) {
                 const auto counts = scene->getCameraTrainingCounts(node_id);
                 toggleChildrenTraining(node_id, counts.enabled != counts.total);
@@ -3472,10 +3478,17 @@ namespace lfs::vis::gui {
         const auto* group = scene->getNodeById(group_id);
         if (!group)
             return;
+        std::unordered_set<core::NodeId> selected;
         for (const core::NodeId child_id : group->children) {
             const auto* child = scene->getNodeById(child_id);
-            if (child && child->type == core::NodeType::CAMERA && child->training_enabled != enabled)
-                scene->setCameraTrainingEnabled(child_id, enabled);
+            if (enabled && child && child->type == core::NodeType::CAMERA)
+                selected.insert(child_id);
+        }
+        if (const auto result = scene_manager->setCameraGroupTrainingSelectionWithHistory(group_id, selected);
+            !result) {
+            if (auto* gui = services().guiOrNull())
+                gui->enqueueToast({.title = tr("scene.camera_selection"),
+                                   .message = std::string(result.error().user_message())});
         }
     }
 
@@ -3484,15 +3497,42 @@ namespace lfs::vis::gui {
         auto* scene = scene_manager ? &scene_manager->getScene() : nullptr;
         if (!scene)
             return;
+        std::unordered_map<core::NodeId, bool> desired;
+        bool includes_group = false;
         for (const core::NodeId id : selected_ids_) {
             const auto* node = scene->getNodeById(id);
             if (!node)
                 continue;
             if (node->type == core::NodeType::CAMERA) {
-                scene->setCameraTrainingEnabled(id, enabled);
+                desired.insert_or_assign(id, enabled);
             } else if (node->type == core::NodeType::CAMERA_GROUP) {
-                toggleChildrenTraining(id, enabled);
+                includes_group = true;
+                for (const auto child_id : node->children) {
+                    const auto* const child = scene->getNodeById(child_id);
+                    if (child && child->type == core::NodeType::CAMERA)
+                        desired.insert_or_assign(child_id, enabled);
+                }
             }
+        }
+        if (desired.empty())
+            return;
+
+        SceneManager::CameraTrainingCommitResult result =
+            SceneManager::CameraTrainingCommitOutcome::NoChange;
+        if (!includes_group && desired.size() == 1) {
+            const auto& [camera_id, desired_enabled] = *desired.begin();
+            result = scene_manager->setCameraTrainingEnabledWithHistory(camera_id, desired_enabled);
+        } else {
+            std::vector<core::Scene::CameraTrainingFlag> flags;
+            flags.reserve(desired.size());
+            for (const auto& [camera_id, desired_enabled] : desired)
+                flags.push_back({.camera_id = camera_id, .enabled = desired_enabled});
+            result = scene_manager->setCameraTrainingFlagsWithHistory(flags);
+        }
+        if (!result) {
+            if (auto* gui = services().guiOrNull())
+                gui->enqueueToast({.title = tr("scene.camera_selection"),
+                                   .message = std::string(result.error().user_message())});
         }
     }
 
@@ -3538,6 +3578,43 @@ namespace lfs::vis::gui {
                        const auto* child = scene->getNodeById(id);
                        return child && child->type == core::NodeType::CAMERA;
                    });
+        };
+
+        const auto append_camera_group_items = [&](const core::NodeId camera_group_id,
+                                                   const bool include_selected_actions) {
+            if (include_selected_actions) {
+                items.push_back(makeAction(tr(string_keys::Scene::ENABLE_ALL_TRAINING),
+                                           prefixedAction("enable_all_selected_train")));
+                items.push_back(makeAction(tr(string_keys::Scene::DISABLE_ALL_TRAINING),
+                                           prefixedAction("disable_all_selected_train")));
+            }
+            items.push_back(makeAction(tr("scene.invert_camera_selection"),
+                                       prefixedAction(std::format("invert_group_train:{}", camera_group_id)), true));
+            items.push_back(makeAction(tr("scene.enable_all_cameras"),
+                                       prefixedAction(std::format("enable_group_train:{}", camera_group_id))));
+            items.push_back(makeAction(tr("scene.disable_all_cameras"),
+                                       prefixedAction(std::format("disable_group_train:{}", camera_group_id))));
+            const auto counts = scene->getCameraTrainingCounts(camera_group_id);
+            const auto* const camera_group = scene->getNodeById(camera_group_id);
+            const bool temporal_group = camera_group &&
+                                        std::ranges::any_of(camera_group->children, [scene](const core::NodeId id) {
+                                            const auto* child = scene->getNodeById(id);
+                                            return child && child->camera && child->camera->capture_seconds();
+                                        });
+            items.push_back(makeAction(
+                tr(string_keys::Scene::REMOVE_DISABLED_CAMERAS),
+                prefixedAction(std::format("remove_disabled_cameras:{}", camera_group_id)),
+                true, false, false, temporal_group || counts.enabled == counts.total));
+            items.push_back(makeAction(tr("scene.select_random_cameras") + "...",
+                                       prefixedAction(std::format("camera_selection:random:{}", camera_group_id)), true));
+            items.push_back(makeAction(tr("scene.select_every_n_cameras") + "...",
+                                       prefixedAction(std::format("camera_selection:every_n:{}", camera_group_id))));
+            items.push_back(makeAction(tr("scene.select_distinct_cameras") + "...",
+                                       prefixedAction(std::format("camera_selection:distinct:{}", camera_group_id))));
+            items.push_back(makeAction(tr("scene.select_blurry_cameras") + "...",
+                                       prefixedAction(std::format("camera_selection:blurry:{}", camera_group_id))));
+            items.push_back(makeAction(tr("scene.select_cropbox_cameras") + "...",
+                                       prefixedAction(std::format("camera_selection:cropbox_visibility:{}", camera_group_id))));
         };
 
         if (node->collision)
@@ -3662,33 +3739,7 @@ namespace lfs::vis::gui {
                 break;
             case core::NodeType::CAMERA_GROUP:
                 if (has_camera_target(*node)) {
-                    if (selected_cameras_in_group) {
-                        items.push_back(makeAction(tr(string_keys::Scene::ENABLE_ALL_TRAINING),
-                                                   prefixedAction("enable_all_selected_train")));
-                        items.push_back(makeAction(tr(string_keys::Scene::DISABLE_ALL_TRAINING),
-                                                   prefixedAction("disable_all_selected_train")));
-                    }
-                    items.push_back(makeAction(tr("scene.invert_camera_selection"),
-                                               prefixedAction(std::format("invert_group_train:{}", node_id)), true));
-                    items.push_back(makeAction(tr("scene.enable_all_cameras"),
-                                               prefixedAction(std::format("enable_group_train:{}", node_id))));
-                    items.push_back(makeAction(tr("scene.disable_all_cameras"),
-                                               prefixedAction(std::format("disable_group_train:{}", node_id))));
-                    const auto counts = scene->getCameraTrainingCounts(node_id);
-                    items.push_back(makeAction(
-                        tr(string_keys::Scene::REMOVE_DISABLED_CAMERAS),
-                        prefixedAction(std::format("remove_disabled_cameras:{}", node_id)),
-                        true, false, false, counts.enabled == counts.total));
-                    items.push_back(makeAction(tr("scene.select_random_cameras") + "...",
-                                               prefixedAction(std::format("camera_selection:random:{}", node_id)), true));
-                    items.push_back(makeAction(tr("scene.select_every_n_cameras") + "...",
-                                               prefixedAction(std::format("camera_selection:every_n:{}", node_id))));
-                    items.push_back(makeAction(tr("scene.select_distinct_cameras") + "...",
-                                               prefixedAction(std::format("camera_selection:distinct:{}", node_id))));
-                    items.push_back(makeAction(tr("scene.select_blurry_cameras") + "...",
-                                               prefixedAction(std::format("camera_selection:blurry:{}", node_id))));
-                    items.push_back(makeAction(tr("scene.select_cropbox_cameras") + "...",
-                                               prefixedAction(std::format("camera_selection:cropbox_visibility:{}", node_id))));
+                    append_camera_group_items(node_id, selected_cameras_in_group);
                 }
                 break;
             case core::NodeType::DATASET:
@@ -3703,6 +3754,13 @@ namespace lfs::vis::gui {
             }
 
             if (node->type == core::NodeType::GROUP) {
+                for (const core::NodeId child_id : node->children) {
+                    const auto* const child = scene->getNodeById(child_id);
+                    if (!child || child->type != core::NodeType::CAMERA_GROUP || !has_camera_target(*child))
+                        continue;
+                    items.push_back(makeLabel(child->name, true));
+                    append_camera_group_items(child_id, false);
+                }
                 items.push_back(makeAction(
                     tr("scene.add_group_ellipsis"),
                     prefixedAction(std::format("add_group:{}", node_id)),
@@ -3942,8 +4000,18 @@ namespace lfs::vis::gui {
             }
         } else if ((kind == "enable_train" || kind == "disable_train") && parts.size() >= 2) {
             core::NodeId node_id = core::NULL_NODE;
-            if (parseNodeId(parts[1], node_id))
-                scene->setCameraTrainingEnabled(node_id, kind == "enable_train");
+            if (parseNodeId(parts[1], node_id)) {
+                const auto result = scene_manager->setCameraTrainingEnabledWithHistory(
+                    node_id, kind == "enable_train");
+                if (!result) {
+                    if (auto* const gui = services().guiOrNull()) {
+                        gui->enqueueToast({
+                            .title = tr("scene.camera_selection"),
+                            .message = std::string(result.error().user_message()),
+                        });
+                    }
+                }
+            }
         } else if (kind == "go_to_kf" && parts.size() >= 2) {
             cmd::SequencerGoToKeyframe{.keyframe_index = static_cast<size_t>(std::stoul(parts[1]))}.emit();
         } else if (kind == "update_kf" && parts.size() >= 2) {

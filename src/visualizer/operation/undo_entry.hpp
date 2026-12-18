@@ -8,6 +8,7 @@
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
 #include "rendering/dirty_flags.hpp"
+#include "visualizer/core/parameter_manager.hpp"
 #include <any>
 #include <chrono>
 #include <cstdint>
@@ -629,6 +630,42 @@ namespace lfs::vis::op {
         std::vector<SceneGraphNodeMetadataDiff> diffs_;
         std::chrono::steady_clock::time_point updated_at_;
         SceneTopologyProof expected_topology_;
+    };
+
+    struct CameraTrainingFlagDiff {
+        lfs::core::Uuid camera_uuid;
+        bool before = true;
+        bool after = true;
+    };
+
+    struct CameraTrainingScheduleDiff {
+        ParameterManager::StepScheduleState before;
+        ParameterManager::StepScheduleState after;
+        ParameterManager::StepScheduleEligibility before_eligibility;
+        ParameterManager::StepScheduleEligibility after_eligibility;
+    };
+
+    class LFS_VIS_API CameraTrainingMaskEntry : public UndoEntry {
+    public:
+        CameraTrainingMaskEntry(SceneManager& scene,
+                                std::string name,
+                                std::vector<CameraTrainingFlagDiff> diffs,
+                                std::optional<CameraTrainingScheduleDiff> schedule_diff = std::nullopt);
+
+        void undo() override;
+        void redo() override;
+        [[nodiscard]] std::string name() const override { return name_; }
+        [[nodiscard]] UndoMetadata metadata() const override;
+        [[nodiscard]] size_t estimatedBytes() const override;
+        [[nodiscard]] DirtyMask dirtyFlags() const override;
+
+    private:
+        void apply(bool use_after_state);
+
+        SceneManager& scene_;
+        std::string name_;
+        std::vector<CameraTrainingFlagDiff> diffs_;
+        std::optional<CameraTrainingScheduleDiff> schedule_diff_;
     };
 
     class LFS_VIS_API SceneGraphPatchEntry : public UndoEntry {

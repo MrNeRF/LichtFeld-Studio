@@ -8,6 +8,7 @@
 #include <cmath>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
@@ -1223,22 +1224,64 @@ NB_MODULE(lichtfeld, m) {
         "start_training", []() {
             nb::gil_scoped_release release;
             auto* const viewer = lfs::python::get_visualizer();
+            auto* const trainer_manager = lfs::python::get_trainer_manager();
             // Capture the caller's thread before marshalling the command. UI
             // callbacks must return so initialization can post work back to
             // the viewer; off-thread scripts retain the synchronous contract.
-            const bool called_on_viewer = viewer && viewer->isOnViewerThread();
-            auto* const trainer_manager = lfs::python::get_trainer_manager();
-            emit_project_cmd_marshaled(
-                "python.start_training", [] {
-                    lfs::core::events::cmd::StartTraining{}
-                        .emit();
-                });
-            if (trainer_manager && !called_on_viewer) {
+            if (viewer) {
+                if (viewer->isOnViewerThread()) {
+                    lfs::core::events::cmd::StartTraining{}.emit();
+                    return;
+                }
+                const lfs::core::TaskContext context{
+                    .name = "python.start_training",
+                    .domain = lfs::ErrorDomain::Python,
+                    .operation_id = lfs::OperationId::generate(),
+                    .site = LFS_SOURCE_SITE_CURRENT(),
+                };
+                if (auto started = lfs::vis::post_guarded_and_wait<void>(
+                        *viewer, context,
+                        [viewer]() -> lfs::Result<void> {
+                            if (auto result = viewer->startTraining(); !result) {
+                                return lfs::Result<void>::failure(lfs::make_error({
+                                    .code = lfs::ErrorCode::FailedPrecondition,
+                                    .domain = lfs::ErrorDomain::Training,
+                                    .user_message = result.error(),
+                                    .detail = result.error(),
+                                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                                }));
+                            }
+                            return {};
+                        },
+                        python_viewer_shutdown_error());
+                    !started) {
+                    throw std::runtime_error(lfs::format_for_developer(started.error()));
+                }
+                if (trainer_manager) {
+                    if (auto initialized = trainer_manager->waitForInitialization();
+                        !initialized) {
+                        throw std::runtime_error(lfs::format_for_developer(initialized.error()));
+                    }
+                }
+                return;
+            }
+            if (trainer_manager) {
+                if (!trainer_manager->startTraining()) {
+                    auto message = trainer_manager->getLastError();
+                    if (message.empty()) {
+                        message = trainer_manager->getActionBlockedReason(
+                            lfs::vis::TrainingAction::Start);
+                    }
+                    throw std::runtime_error(
+                        message.empty() ? "Cannot start training" : message);
+                }
                 if (auto initialized = trainer_manager->waitForInitialization();
                     !initialized) {
                     throw std::runtime_error(lfs::format_for_developer(initialized.error()));
                 }
+                return;
             }
+            lfs::core::events::cmd::StartTraining{}.emit();
         },
         "Start training with current parameters. Returns after dispatch on the viewer thread; "
         "other callers wait for initialization. Asynchronous failures are reported through training state.");
@@ -2599,32 +2642,124 @@ NB_MODULE(lichtfeld, m) {
 
     m.def(
         "set_camera_training_enabled", [](const std::string& name, bool enabled) {
-            auto* scene = get_scene_internal();
-            if (!scene)
-                return;
-            if (auto* sm = lfs::python::get_scene_manager()) {
-                const auto* node = scene->getNode(name);
-                if (!node || node->training_enabled == enabled)
-                    return;
-
-                const auto before = lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*sm, {name});
-                scene->setCameraTrainingEnabled(name, enabled);
-                std::vector<lfs::vis::op::SceneGraphNodeMetadataDiff> diffs;
-                const auto after = lfs::vis::op::SceneGraphMetadataEntry::captureNodes(*sm, {name});
-                if (!before.empty() && !after.empty()) {
-                    diffs.push_back(lfs::vis::op::SceneGraphNodeMetadataDiff{
-                        .before = before.front(),
-                        .after = after.front(),
-                    });
-                    lfs::vis::op::undoHistory().push(
-                        std::make_unique<lfs::vis::op::SceneGraphMetadataEntry>(
-                            *sm, "Set Camera Training", std::move(diffs)));
+            auto* const viewer = lfs::python::get_visualizer();
+            const auto apply = [name, enabled]() -> lfs::Status {
+                if (auto* const scene_manager = lfs::python::get_scene_manager()) {
+                    const auto camera_id = scene_manager->getScene().getNodeIdByName(name);
+                    auto result = scene_manager->setCameraTrainingEnabledWithHistory(camera_id, enabled);
+                    if (!result)
+                        return lfs::Status::failure(std::move(result).error());
+                    return {};
                 }
-                return;
+                if (auto* const scene = get_scene_internal()) {
+                    scene->setCameraTrainingEnabled(name, enabled);
+                    return {};
+                }
+                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::Unavailable,
+                    .domain = lfs::ErrorDomain::Python,
+                    .user_message = LOC("scene.camera_selection_no_scene"),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
+
+            lfs::Status result;
+            if (!viewer || viewer->isOnViewerThread()) {
+                result = apply();
+            } else {
+                nb::gil_scoped_release release;
+                const lfs::core::TaskContext context{
+                    .name = "python.set_camera_training_enabled",
+                    .domain = lfs::ErrorDomain::Python,
+                    .operation_id = lfs::OperationId::generate(),
+                    .site = LFS_SOURCE_SITE_CURRENT(),
+                };
+                result = lfs::vis::post_guarded_and_wait<void>(
+                    *viewer, context, apply, python_viewer_shutdown_error());
             }
-            scene->setCameraTrainingEnabled(name, enabled);
+            lfs::python::unwrap(std::move(result));
         },
         nb::arg("name"), nb::arg("enabled"), "Enable or disable a camera for training by name");
+
+    m.def(
+        "set_camera_training_flags", [](const std::vector<std::pair<std::string, bool>>& flags) {
+            if (flags.empty())
+                return;
+            auto* const viewer = lfs::python::get_visualizer();
+            const auto apply = [flags]() -> lfs::Status {
+                auto resolve_flags = [&flags](const lfs::core::Scene& scene) {
+                    std::vector<lfs::core::Scene::CameraTrainingFlag> resolved;
+                    resolved.reserve(flags.size());
+                    for (const auto& [name, enabled] : flags) {
+                        resolved.push_back({
+                            .camera_id = scene.getNodeIdByName(name),
+                            .enabled = enabled,
+                        });
+                    }
+                    return resolved;
+                };
+                if (auto* const scene_manager = lfs::python::get_scene_manager()) {
+                    const auto resolved = resolve_flags(scene_manager->getScene());
+                    auto result = scene_manager->setCameraTrainingFlagsWithHistory(resolved);
+                    if (!result)
+                        return lfs::Status::failure(std::move(result).error());
+                    return {};
+                }
+                if (auto* const scene = get_scene_internal()) {
+                    const auto resolved = resolve_flags(*scene);
+                    lfs::core::Scene::Transaction transaction(*scene);
+                    auto result = scene->setCameraTrainingFlags(resolved);
+                    if (!result) {
+                        auto code = lfs::ErrorCode::InvalidArgument;
+                        std::string message = LOC("scene.camera_training_invalid_camera");
+                        switch (result.error()) {
+                        case lfs::core::Scene::CameraTrainingMaskError::DuplicateCamera:
+                            code = lfs::ErrorCode::InvalidArgument;
+                            message = LOC("scene.camera_training_duplicate_camera");
+                            break;
+                        case lfs::core::Scene::CameraTrainingMaskError::InvalidCamera:
+                            code = lfs::ErrorCode::NotFound;
+                            message = LOC("scene.camera_training_invalid_camera");
+                            break;
+                        case lfs::core::Scene::CameraTrainingMaskError::ExternalPreview:
+                            code = lfs::ErrorCode::FailedPrecondition;
+                            message = LOC("scene.camera_training_external_camera");
+                            break;
+                        }
+                        return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                            .code = code,
+                            .domain = lfs::ErrorDomain::Python,
+                            .user_message = std::move(message),
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        }));
+                    }
+                    return {};
+                }
+                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::Unavailable,
+                    .domain = lfs::ErrorDomain::Python,
+                    .user_message = LOC("scene.camera_selection_no_scene"),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
+
+            lfs::Status result;
+            if (!viewer || viewer->isOnViewerThread()) {
+                result = apply();
+            } else {
+                nb::gil_scoped_release release;
+                const lfs::core::TaskContext context{
+                    .name = "python.set_camera_training_flags",
+                    .domain = lfs::ErrorDomain::Python,
+                    .operation_id = lfs::OperationId::generate(),
+                    .site = LFS_SOURCE_SITE_CURRENT(),
+                };
+                result = lfs::vis::post_guarded_and_wait<void>(
+                    *viewer, context, apply, python_viewer_shutdown_error());
+            }
+            lfs::python::unwrap(std::move(result));
+        },
+        nb::arg("flags"), "Enable or disable multiple cameras for training in a single batch");
 
     m.def(
         "remove_disabled_cameras", [](const int camera_group_id) -> size_t {
@@ -2709,7 +2844,7 @@ NB_MODULE(lichtfeld, m) {
                 handle = *result;
             }
             if (!*handle)
-                throw std::runtime_error(lfs::format_for_developer(handle->error()));
+                throw lfs::Exception(std::move(handle->error()));
             nb::dict result;
             result["job_id"] = "camera.selection";
             result["handle"] = handle->value().id;

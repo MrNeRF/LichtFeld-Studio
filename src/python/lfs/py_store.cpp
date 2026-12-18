@@ -300,6 +300,7 @@ namespace lfs::python {
 
         nb::dict task_progress_state_to_dict(const lfs::vis::AppStore::TaskProgressState& value) {
             nb::dict state;
+            state["handle"] = value.handle;
             state["active"] = value.active;
             state["progress"] = value.progress;
             state["stage"] = value.stage;
@@ -317,6 +318,7 @@ namespace lfs::python {
 
             const nb::dict dict = nb::cast<nb::dict>(value);
             lfs::vis::AppStore::TaskProgressState state;
+            state.handle = dict_value(dict, "handle", std::uint64_t{0});
             state.active = dict_value(dict, "active", false);
             state.progress = dict_value(dict, "progress", 0.0f);
             state.stage = dict_value(dict, "stage", std::string{});

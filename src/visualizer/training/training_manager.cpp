@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "training/training_manager.hpp"
+#include "core/camera_training.hpp"
 #include "core/cuda/memory_arena.hpp"
 #include "core/error.hpp"
 #include "core/error_bus.hpp"
@@ -60,6 +61,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 #ifdef __GLIBC__
@@ -157,16 +159,16 @@ namespace lfs::vis {
     using namespace lfs::core::events;
 
     namespace {
-        const core::param::OptimizationParameters* ready_presentation_params(const TrainerManager& manager) {
+        std::optional<core::param::OptimizationParameters> ready_presentation_params(const TrainerManager& manager) {
             const auto* trainer = manager.getTrainer();
             if (!trainer || trainer->isInitialized() || manager.getState() != TrainingState::Ready)
-                return nullptr;
+                return std::nullopt;
 
             // Before Start, the editable configuration is authoritative; the
             // placeholder trainer receives these parameters in applyPendingParams.
             if (const auto* params = services().paramsOrNull(); params && params->isLoaded())
-                return &params->getActiveParams();
-            return &manager.getEditableOptParams();
+                return params->copyActiveParams();
+            return manager.getEditableOptParams();
         }
 
         [[nodiscard]] std::vector<size_t> normalize_save_steps(std::vector<size_t> steps) {
@@ -183,9 +185,9 @@ namespace lfs::vis {
                 params.eval_steps = steps;
         }
 
-        [[nodiscard]] lfs::Error training_initialization_error(std::string message) {
+        [[nodiscard]] lfs::Error training_start_error(std::string message, const lfs::ErrorCode code) {
             return lfs::make_legacy_error(std::move(message), lfs::LegacyErrorContext{
-                                                                  .code = lfs::ErrorCode::FailedPrecondition,
+                                                                  .code = code,
                                                                   .domain = lfs::ErrorDomain::Training,
                                                                   .operation = "training.start",
                                                                   .source = LFS_SOURCE_SITE_CURRENT(),
@@ -193,11 +195,14 @@ namespace lfs::vis {
                                                               });
         }
 
+        [[nodiscard]] lfs::Error training_initialization_error(std::string message) {
+            return training_start_error(std::move(message), lfs::ErrorCode::FailedPrecondition);
+        }
+
         void refreshCameraEvaluationSplit(
-            lfs::core::Scene& scene,
+            std::vector<std::shared_ptr<lfs::core::Camera>> cameras,
             const bool hold_out,
             const int test_every) {
-            auto cameras = scene.getActiveCameras();
             std::erase_if(cameras, [](const auto& camera) {
                 return !camera || !camera->has_image();
             });
@@ -221,6 +226,83 @@ namespace lfs::vis {
                 "Refreshed camera evaluation split: {} train, {} val images",
                 cameras.size() - eval_count,
                 eval_count);
+        }
+
+        void refreshCameraEvaluationSplit(
+            lfs::core::Scene& scene,
+            const bool hold_out,
+            const int test_every) {
+            refreshCameraEvaluationSplit(scene.getActiveCameras(), hold_out, test_every);
+        }
+
+        [[nodiscard]] lfs::Result<void> validateFreshStartCameras(
+            const core::Scene* const scene,
+            const core::param::TrainingParameters& start_params,
+            const std::vector<std::shared_ptr<core::Camera>>& eligible_cameras,
+            const bool evaluation_split_changed) {
+            if (eligible_cameras.empty()) {
+                return lfs::Result<void>::failure(training_start_error(
+                    LOC("training.no_usable_cameras"),
+                    lfs::ErrorCode::FailedPrecondition));
+            }
+            if (start_params.temporal_training) {
+                std::unordered_set<double> capture_times;
+                for (const auto& camera : eligible_cameras) {
+                    const auto seconds = core::temporalObservationTime(camera.get());
+                    if (!seconds) {
+                        return lfs::Result<void>::failure(training_start_error(
+                            std::string(seconds.error().user_message()),
+                            lfs::ErrorCode::InvalidArgument));
+                    }
+                    capture_times.insert(*seconds);
+                }
+                if (capture_times.size() < 2) {
+                    return lfs::Result<void>::failure(training_start_error(
+                        LOC("training.temporal_two_capture_times"),
+                        lfs::ErrorCode::FailedPrecondition));
+                }
+            }
+            if (start_params.optimization.holds_out_eval_images()) {
+                const bool keep_project_split =
+                    start_params.resume_project && scene &&
+                    std::ranges::any_of(scene->getAllCameras(), [](const auto& camera) {
+                        return camera && camera->split() == lfs::core::CameraSplit::Eval;
+                    });
+                const bool recompute_split =
+                    evaluation_split_changed ||
+                    start_params.overrides.has_dataset_key("test_every") ||
+                    (!keep_project_split &&
+                     (start_params.overrides.has_optimization_key("enable_eval") ||
+                      start_params.overrides.has_optimization_key("eval_all")));
+
+                size_t train_count = 0;
+                size_t eval_count = 0;
+                if (recompute_split) {
+                    const auto split_interval = static_cast<size_t>(std::max(1, start_params.dataset.test_every));
+                    eval_count = (eligible_cameras.size() + split_interval - 1) / split_interval;
+                    train_count = eligible_cameras.size() - eval_count;
+                } else {
+                    for (const auto& camera : eligible_cameras) {
+                        if (!camera)
+                            continue;
+                        if (camera->split() == lfs::core::CameraSplit::Eval)
+                            ++eval_count;
+                        else
+                            ++train_count;
+                    }
+                }
+                if (train_count == 0) {
+                    return lfs::Result<void>::failure(training_start_error(
+                        "Evaluation split leaves no training images. Increase Test Every or disable evaluation.",
+                        lfs::ErrorCode::FailedPrecondition));
+                }
+                if (eval_count == 0) {
+                    return lfs::Result<void>::failure(training_start_error(
+                        "Evaluation is enabled but the validation split is empty. Decrease Test Every or disable evaluation.",
+                        lfs::ErrorCode::FailedPrecondition));
+                }
+            }
+            return {};
         }
 
         [[nodiscard]] lfs::io::project::TrainingFinishReason
@@ -550,6 +632,347 @@ namespace lfs::vis {
             completionReaperLoop(stop_token);
         });
         LOG_DEBUG("TrainerManager created");
+    }
+
+    TrainerManager::AutoScheduleSuspension::AutoScheduleSuspension(
+        TrainerManager& manager, const bool defer_ready_publication)
+        : manager_(&manager), defer_ready_publication_(defer_ready_publication) {
+        manager_->auto_schedule_policy_.suspend();
+        if (defer_ready_publication_)
+            ++manager_->ready_publication_defer_depth_;
+    }
+
+    TrainerManager::AutoScheduleSuspension::AutoScheduleSuspension(
+        AutoScheduleSuspension&& other) noexcept
+        : manager_(std::exchange(other.manager_, nullptr)),
+          defer_ready_publication_(std::exchange(other.defer_ready_publication_, false)) {}
+
+    TrainerManager::AutoScheduleSuspension& TrainerManager::AutoScheduleSuspension::operator=(
+        AutoScheduleSuspension&& other) noexcept {
+        if (this == &other)
+            return *this;
+        if (manager_)
+            manager_->finishAutoScheduleSuspension(defer_ready_publication_);
+        manager_ = std::exchange(other.manager_, nullptr);
+        defer_ready_publication_ = std::exchange(other.defer_ready_publication_, false);
+        return *this;
+    }
+
+    TrainerManager::AutoScheduleSuspension::~AutoScheduleSuspension() {
+        if (manager_)
+            manager_->finishAutoScheduleSuspension(defer_ready_publication_);
+    }
+
+    TrainerManager::AutoScheduleSuspension TrainerManager::suspendAutoScheduleReconciliation(
+        const bool defer_ready_publication) {
+        return AutoScheduleSuspension(*this, defer_ready_publication);
+    }
+
+    void TrainerManager::finishAutoScheduleSuspension(const bool defer_ready_publication) {
+        const bool resumed_pending = auto_schedule_policy_.resume();
+        bool publish_ready = false;
+        if (defer_ready_publication && ready_publication_defer_depth_ > 0) {
+            --ready_publication_defer_depth_;
+            if (ready_publication_defer_depth_ == 0 && deferred_ready_publication_) {
+                deferred_ready_publication_ = false;
+                publish_ready = trainer_ != nullptr;
+            }
+        }
+        if (publish_ready) {
+            finalizeReadyPublication();
+        } else if (resumed_pending) {
+            requestAutoScheduleReconciliation();
+        }
+    }
+
+    void TrainerManager::finalizeReadyPublication() {
+        if (!trainer_)
+            return;
+        auto_schedule_policy_.bindDataset(trainer_->getParams().dataset.data_path);
+        {
+            finalizing_ready_publication_ = true;
+            ScopeExit clear_flag([this] { finalizing_ready_publication_ = false; });
+            static_cast<void>(reconcileTrainingSchedule(true));
+        }
+        if (!state_machine_.transitionTo(TrainingState::Ready)) {
+            LOG_WARN("Failed to transition to Ready");
+        }
+        internal::TrainerReady{}.emit();
+    }
+
+    void TrainerManager::publishReadySchedulePresentation() {
+        if (!trainer_ || trainer_->isInitialized() || getState() != TrainingState::Ready)
+            return;
+        const int total = getTotalIterations();
+        app_store().total_iterations.set(total);
+        python::update_trainer_loaded(true, total, getCurrentIteration());
+    }
+
+    bool TrainerManager::currentManualScheduleValid() const {
+        const auto* const parameters = services().paramsOrNull();
+        if (!parameters || !parameters->isLoaded())
+            return true;
+        const auto active = parameters->copyActiveParams();
+        if (!active.validate().empty())
+            return false;
+        if (!validateTemporalOptimizationEdit(active).empty())
+            return false;
+        return true;
+    }
+
+    bool TrainerManager::revalidateObsoleteAutoScheduleError() {
+        const auto* const parameters = services().paramsOrNull();
+        const bool temporal = trainer_ && trainer_->isTemporalTraining();
+        const bool manual_mode =
+            !auto_schedule_policy_.locked() ||
+            (temporal ? (parameters && parameters->temporalAutoManual())
+                      : auto_schedule_policy_.staticManualOverride());
+        if (!manual_mode)
+            return false;
+        const bool cleared = auto_schedule_policy_.clearUnresolvedErrorIfObsolete(
+            manual_mode, currentManualScheduleValid());
+        if (cleared && viewer_)
+            python::bump_scene_generation();
+        return cleared;
+    }
+
+    std::string TrainerManager::autoScheduleUnresolvedError() const {
+        auto error = auto_schedule_policy_.unresolvedError();
+        if (error.empty())
+            return error;
+        const auto* const parameters = services().paramsOrNull();
+        const bool temporal = trainer_ && trainer_->isTemporalTraining();
+        const bool manual_mode =
+            !auto_schedule_policy_.locked() ||
+            (temporal ? (parameters && parameters->temporalAutoManual())
+                      : auto_schedule_policy_.staticManualOverride());
+        if (manual_mode && currentManualScheduleValid())
+            return {};
+        return error;
+    }
+
+    AutoSchedulePolicy::PrepareOptions TrainerManager::autoSchedulePrepareOptions(
+        const std::span<const core::Scene::CameraTrainingFlag> mask,
+        const bool mask_will_change, const bool resume_manual, const bool force) const {
+        AutoSchedulePolicy::PrepareOptions options{
+            .eligible = trainer_ &&
+                        (getState() == TrainingState::Ready || finalizing_ready_publication_) &&
+                        getCurrentIteration() == 0,
+            .temporal = trainer_ && trainer_->getParams().temporal_training,
+            .resume_manual = resume_manual,
+            .force = force,
+            .mask_will_change = mask_will_change,
+            .mask_overrides = mask,
+        };
+        return options;
+    }
+
+    TrainerManager::PreparedAutoSchedule TrainerManager::prepareTrainingScheduleForMask(
+        const std::span<const core::Scene::CameraTrainingFlag> mask,
+        const bool mask_will_change) {
+        auto* const parameters = services().paramsOrNull();
+        if (!parameters || !scene_)
+            return {};
+        return auto_schedule_policy_.prepare(
+            *parameters, *scene_, autoSchedulePrepareOptions(mask, mask_will_change));
+    }
+
+    TrainerManager::AutoScheduleResult TrainerManager::commitPreparedTrainingSchedule(
+        PreparedAutoSchedule prepared) {
+        auto* const parameters = services().paramsOrNull();
+        if (!parameters)
+            return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
+        auto result = auto_schedule_policy_.commit(*parameters, std::move(prepared));
+        publishAutoScheduleResult(result, false);
+        return result;
+    }
+
+    TrainerManager::AutoScheduleResult TrainerManager::reconcileTrainingSchedule(
+        const bool surface_failure) {
+        auto* const parameters = services().paramsOrNull();
+        if (!parameters || !scene_)
+            return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
+        auto_schedule_policy_.bindDataset(parameters->getDatasetConfig().data_path);
+
+        auto result = executeAutoSchedule(
+            *parameters, autoSchedulePrepareOptions({}, false));
+        if (result.outcome == AutoSchedulePolicy::Outcome::Skipped &&
+            revalidateObsoleteAutoScheduleError()) {
+            result.observable_state_changed = true;
+        }
+        publishAutoScheduleResult(result, surface_failure);
+        return result;
+    }
+
+    TrainerManager::AutoScheduleResult TrainerManager::executeAutoSchedule(
+        ParameterManager& parameters,
+        const AutoSchedulePolicy::PrepareOptions& options) {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            auto prepared = auto_schedule_policy_.prepare(parameters, *scene_, options);
+            AutoScheduleResult result;
+            if (prepared.outcome() == AutoSchedulePolicy::Outcome::Failed)
+                result = auto_schedule_policy_.recordFailure(std::move(prepared));
+            else if (prepared.outcome() == AutoSchedulePolicy::Outcome::Applied)
+                result = auto_schedule_policy_.commit(parameters, std::move(prepared));
+            else
+                result = {.outcome = prepared.outcome(), .error = prepared.error()};
+            if (result.outcome == AutoSchedulePolicy::Outcome::Stale)
+                continue;
+            return result;
+        }
+        return {.outcome = AutoSchedulePolicy::Outcome::Stale, .error = {}};
+    }
+
+    void TrainerManager::publishAutoScheduleResult(const AutoScheduleResult& result,
+                                                   const bool surface_failure) {
+        if (result.applied() || result.observable_state_changed) {
+            publishReadySchedulePresentation();
+            if (viewer_)
+                python::bump_scene_generation();
+        }
+        if (!surface_failure || !result.failed() || !result.observable_state_changed || !viewer_)
+            return;
+        if (auto* const gui = viewer_->getGuiManager()) {
+            gui->enqueueToast({
+                .title = LOC("window.training"),
+                .message = result.error,
+                .level = gui::ErrorNoticeLevel::Error,
+                .fingerprint = 0x4c46534155544f00ULL ^ std::hash<std::string>{}(result.error),
+            });
+        }
+    }
+
+    void TrainerManager::requestAutoScheduleReconciliation(const bool defer) {
+        if (viewer_ && (defer || !viewer_->isOnViewerThread())) {
+            static_cast<void>(viewer_->postWork({
+                .run = [this] { static_cast<void>(reconcileTrainingSchedule(true)); },
+                .cancel = {},
+            }));
+            return;
+        }
+        static_cast<void>(reconcileTrainingSchedule(true));
+    }
+
+    TrainerManager::AutoScheduleResult TrainerManager::setAutoScheduleLocked(
+        const bool locked, const bool resume_manual) {
+        auto* const parameters = services().paramsOrNull();
+        if (parameters)
+            auto_schedule_policy_.bindDataset(parameters->getDatasetConfig().data_path);
+        const bool temporal_manual = parameters && parameters->temporalAutoManual();
+        if (!auto_schedule_policy_.shouldRelock(locked, temporal_manual))
+            return {.outcome = AutoSchedulePolicy::Outcome::Unchanged, .error = {}};
+        if (!locked) {
+            auto_schedule_policy_.setLocked(false);
+            static_cast<void>(revalidateObsoleteAutoScheduleError());
+            if (viewer_)
+                python::bump_scene_generation();
+            return {.outcome = AutoSchedulePolicy::Outcome::Unchanged,
+                    .error = {},
+                    .observable_state_changed = true};
+        }
+        if (!parameters || !scene_)
+            return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
+
+        auto result = executeAutoSchedule(
+            *parameters,
+            autoSchedulePrepareOptions({}, false, resume_manual, true));
+        if (!result.failed() && result.outcome != AutoSchedulePolicy::Outcome::Stale) {
+            auto_schedule_policy_.finishRelock();
+            result.observable_state_changed = true;
+        }
+        publishAutoScheduleResult(result, false);
+        return result;
+    }
+
+    bool TrainerManager::restoreAutoScheduleLocked(const bool locked) {
+        if (auto_schedule_policy_.locked() == locked)
+            return false;
+        auto_schedule_policy_.setLocked(locked);
+        if (!locked)
+            static_cast<void>(revalidateObsoleteAutoScheduleError());
+        if (viewer_)
+            python::bump_scene_generation();
+        return true;
+    }
+
+    TrainerManager::AutoScheduleResult
+    TrainerManager::clearAutoScheduleManualOverrideAndReconcile() {
+        auto_schedule_policy_.clearStaticManualOverrideAndMarker();
+        auto* const parameters = services().paramsOrNull();
+        if (!parameters || !scene_)
+            return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
+        auto_schedule_policy_.bindDataset(parameters->getDatasetConfig().data_path);
+        auto result = executeAutoSchedule(
+            *parameters, autoSchedulePrepareOptions({}, false));
+        publishAutoScheduleResult(result, false);
+        return result;
+    }
+
+    TrainerManager::AutoScheduleResult TrainerManager::applyLegacyAutoScaleSteps(
+        const size_t image_count, const bool resume_manual) {
+        auto* const parameters = services().paramsOrNull();
+        if (!parameters)
+            return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
+        auto_schedule_policy_.bindDataset(parameters->getDatasetConfig().data_path);
+        const bool temporal = trainer_ && trainer_->getParams().temporal_training;
+        const bool eligible = !trainer_ ||
+                              ((getState() == TrainingState::Ready || finalizing_ready_publication_) &&
+                               getCurrentIteration() == 0);
+
+        AutoScheduleResult result{.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
+        if (temporal && scene_) {
+            result = executeAutoSchedule(
+                *parameters,
+                AutoSchedulePolicy::PrepareOptions{
+                    .eligible = eligible,
+                    .temporal = true,
+                    .resume_manual = resume_manual,
+                    .force = false,
+                });
+        } else {
+            const AutoSchedulePolicy::PrepareOptions options{
+                .eligible = eligible,
+                .temporal = false,
+                .resume_manual = resume_manual,
+                .force = false,
+            };
+            result.outcome = AutoSchedulePolicy::Outcome::Stale;
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                auto prepared = auto_schedule_policy_.prepareForCount(
+                    *parameters, image_count, options);
+                if (prepared.outcome() == AutoSchedulePolicy::Outcome::Applied) {
+                    result = auto_schedule_policy_.commit(*parameters, std::move(prepared));
+                } else {
+                    result = {.outcome = prepared.outcome(), .error = prepared.error()};
+                }
+                if (result.outcome != AutoSchedulePolicy::Outcome::Stale)
+                    break;
+            }
+        }
+        publishAutoScheduleResult(result, false);
+        return result;
+    }
+
+    void TrainerManager::syncAutoScheduleMarkerToCurrentScene() {
+        const auto* const parameters = services().paramsOrNull();
+        if (!parameters || !scene_)
+            return;
+        const bool temporal = trainer_ && trainer_->getParams().temporal_training;
+        auto_schedule_policy_.syncMarkerToRestoredSchedule(*parameters, *scene_, temporal);
+        publishReadySchedulePresentation();
+        if (viewer_)
+            python::bump_scene_generation();
+    }
+
+    void TrainerManager::markAutoScheduleStaticManualOverride() {
+        auto_schedule_policy_.setStaticManualOverride(true);
+        static_cast<void>(revalidateObsoleteAutoScheduleError());
+        if (viewer_)
+            python::bump_scene_generation();
+    }
+
+    void TrainerManager::clearAutoScheduleSession() {
+        auto_schedule_policy_.clearSession();
     }
 
     lfs::Result<lfs::core::SplatTensorAllocator>
@@ -912,19 +1335,21 @@ namespace lfs::vis {
                 std::chrono::steady_clock::duration{0};
             checkpoint_baseline_iteration_.reset();
 
-            std::lock_guard<std::mutex> lock(trainer_lifetime_mutex_);
-            trainer_ = std::move(trainer);
-            // One-lock: Scene live-model readers (cache rebuild, status) share the
-            // trainer step-boundary mutex with densify commit/trim and preview draw.
-            if (scene_ && trainer_) {
-                scene_->setLiveModelMutex(&trainer_->getRenderMutex());
+            {
+                std::lock_guard<std::mutex> lock(trainer_lifetime_mutex_);
+                trainer_ = std::move(trainer);
+                // One-lock: Scene live-model readers (cache rebuild, status) share the
+                // trainer step-boundary mutex with densify commit/trim and preview draw.
+                if (scene_ && trainer_) {
+                    scene_->setLiveModelMutex(&trainer_->getRenderMutex());
+                }
+                trainer_->prewarm_image_decoders();
             }
-            if (!state_machine_.transitionTo(TrainingState::Ready)) {
-                LOG_WARN("Failed to transition to Ready");
+            if (ready_publication_defer_depth_ > 0) {
+                deferred_ready_publication_ = true;
+            } else {
+                finalizeReadyPublication();
             }
-            trainer_->prewarm_image_decoders();
-
-            internal::TrainerReady{}.emit();
         }
         if (viewer_) {
             viewer_->bindTrainerProjectSnapshotTarget();
@@ -987,15 +1412,22 @@ namespace lfs::vis {
         return trainer_ != nullptr;
     }
 
-    std::string_view TrainerManager::getResourceBlockedReason() const {
-        if (viewer_ && viewer_->jobs().anyRunning(JobType::AssistedMask))
+    std::string_view TrainerManager::getResourceBlockedReason(const TrainingAction action) const {
+        if ((action == TrainingAction::Start || action == TrainingAction::Resume) &&
+            viewer_ && viewer_->jobs().anyRunning(JobType::AssistedMask))
             return LOC("image_preview.sam_training_blocked");
+        if (action == TrainingAction::Start && trainer_ && !trainer_->isInitialized() && viewer_) {
+            if (const auto* const gui = viewer_->getGuiManager();
+                gui && gui->asyncTasks().activeCameraSelectionMutatesTrainingMask()) {
+                return LOC("scene.camera_selection_already_running");
+            }
+        }
         return {};
     }
 
     std::string_view TrainerManager::getActionBlockedReason(const TrainingAction action) const {
         if (action == TrainingAction::Start || action == TrainingAction::Resume)
-            if (const auto blocked = getResourceBlockedReason(); !blocked.empty())
+            if (const auto blocked = getResourceBlockedReason(action); !blocked.empty())
                 return blocked;
         if (action == TrainingAction::Resume && !trainer_ && viewer_ && getState() == TrainingState::Paused) {
             const auto session = viewer_->projectTrainingSessionState();
@@ -1254,6 +1686,11 @@ namespace lfs::vis {
             splat_storage_.reset();
         }
         checkpoint_baseline_iteration_.reset();
+        deferred_ready_publication_ = false;
+        {
+            std::lock_guard lock(pending_fresh_start_mutex_);
+            pending_fresh_start_.reset();
+        }
         // Trainer::shutdown() trims before Tensor-valued members are destroyed.
         // Trim again after destruction so those returned blocks do not survive clear.
         lfs::core::Tensor::trim_memory_pool();
@@ -1341,6 +1778,92 @@ namespace lfs::vis {
         });
     }
 
+    std::optional<int> TrainerManager::pendingFreshStartTotalIterations() const {
+        std::lock_guard lock(pending_fresh_start_mutex_);
+        if (!pending_fresh_start_)
+            return std::nullopt;
+        return pending_fresh_start_->params.optimization.resolved_total_iterations();
+    }
+
+    lfs::Result<void> TrainerManager::validateFreshStartSnapshot(
+        const PendingFreshStartSnapshot& snapshot) const {
+        if (auto error = snapshot.params.validate(); !error.empty()) {
+            return lfs::Result<void>::failure(
+                training_start_error(std::move(error), lfs::ErrorCode::InvalidArgument));
+        }
+        if (scene_) {
+            return validateFreshStartCameras(
+                scene_, snapshot.params, snapshot.eligible_cameras, false);
+        }
+        return {};
+    }
+
+    lfs::Result<TrainerManager::PendingFreshStartSnapshot>
+    TrainerManager::validateAndCaptureFreshStart() {
+        if (!trainer_) {
+            return training_start_error(
+                "Cannot start training - no trainer available",
+                lfs::ErrorCode::FailedPrecondition);
+        }
+        const auto reconciliation = reconcileTrainingSchedule(false);
+        if (reconciliation.failed()) {
+            return training_start_error(reconciliation.error, lfs::ErrorCode::InvalidArgument);
+        }
+        if (reconciliation.outcome == AutoSchedulePolicy::Outcome::Stale) {
+            return training_start_error(
+                LOC("scene.camera_training_schedule_changed"),
+                lfs::ErrorCode::FailedPrecondition);
+        }
+        static_cast<void>(revalidateObsoleteAutoScheduleError());
+        if (auto unresolved = autoScheduleUnresolvedError(); !unresolved.empty()) {
+            return training_start_error(std::move(unresolved), lfs::ErrorCode::InvalidArgument);
+        }
+
+        const auto previous_params = trainer_->getParams();
+        auto start_params = pendingTrainingParams(previous_params);
+        if (auto error = start_params.validate(); !error.empty()) {
+            return training_start_error(std::move(error), lfs::ErrorCode::InvalidArgument);
+        }
+
+        if (scene_ && !scene_->hasTrainingData(start_params.temporal_training)) {
+            return training_start_error(
+                "Scene has no cameras", lfs::ErrorCode::FailedPrecondition);
+        }
+
+        std::vector<std::shared_ptr<core::Camera>> eligible_cameras;
+        const bool evaluation_split_changed =
+            previous_params.optimization.holds_out_eval_images() !=
+                start_params.optimization.holds_out_eval_images() ||
+            previous_params.dataset.test_every != start_params.dataset.test_every;
+        if (scene_) {
+            for (const auto* node : scene_->getNodes()) {
+                if (node && core::Scene::contributesTrainingImage(*node)) {
+                    eligible_cameras.push_back(node->camera);
+                }
+            }
+            if (auto valid = validateFreshStartCameras(
+                    scene_, start_params, eligible_cameras, evaluation_split_changed);
+                !valid) {
+                return std::move(valid.error());
+            }
+        }
+
+        return PendingFreshStartSnapshot{
+            .params = std::move(start_params),
+            .eligible_cameras = std::move(eligible_cameras),
+            .refresh_evaluation_split = evaluation_split_changed,
+        };
+    }
+
+    lfs::Result<void> TrainerManager::preflightFreshStart() {
+        if (!trainer_ || trainer_->isInitialized())
+            return {};
+        auto validated = validateAndCaptureFreshStart();
+        if (!validated)
+            return lfs::Result<void>::failure(std::move(validated.error()));
+        return {};
+    }
+
     bool TrainerManager::startTraining() {
         LOG_TIMER("TrainerManager::startTraining");
 
@@ -1359,13 +1882,7 @@ namespace lfs::vis {
         const auto reject_start = [this](std::string message, const lfs::ErrorCode code) {
             LOG_ERROR("Cannot start training: {}", message);
             last_error_ = std::move(message);
-            lfs::Error typed = lfs::make_legacy_error(last_error_, lfs::LegacyErrorContext{
-                                                                       .code = code,
-                                                                       .domain = lfs::ErrorDomain::Training,
-                                                                       .operation = "training.start",
-                                                                       .source = LFS_SOURCE_SITE_CURRENT(),
-                                                                       .operation_id = lfs::OperationId::generate(),
-                                                                   });
+            lfs::Error typed = training_start_error(last_error_, code);
             state::TrainingCompleted{
                 .iteration = 0,
                 .final_loss = 0.0f,
@@ -1379,20 +1896,44 @@ namespace lfs::vis {
             return false;
         };
 
-        // Parameter validation is deliberately synchronous: callers get an
-        // immediate rejection without starting a worker or touching the scene.
-        auto start_params = trainer_->getParams();
-        if (start_params.temporal_training && !trainer_->isInitialized())
-            start_params = pendingTrainingParams(start_params);
-        if (auto error = start_params.validate(); !error.empty()) {
-            return reject_start(std::move(error), lfs::ErrorCode::InvalidArgument);
-        }
-
-        if (scene_ && !scene_->hasTrainingData(start_params.temporal_training)) {
-            return reject_start("Scene has no cameras", lfs::ErrorCode::FailedPrecondition);
+        const bool fresh_start = !trainer_->isInitialized();
+        if (fresh_start) {
+            auto validated = validateAndCaptureFreshStart();
+            if (!validated) {
+                return reject_start(
+                    std::string(validated.error().user_message()),
+                    validated.error().code());
+            }
+            if (scene_ && validated->refresh_evaluation_split) {
+                refreshCameraEvaluationSplit(
+                    validated->eligible_cameras,
+                    validated->params.optimization.holds_out_eval_images(),
+                    validated->params.dataset.test_every);
+                validated->refresh_evaluation_split = false;
+            }
+            {
+                std::lock_guard lock(pending_fresh_start_mutex_);
+                pending_fresh_start_.emplace(std::move(*validated));
+            }
+        } else {
+            // Parameter validation is deliberately synchronous: callers get an
+            // immediate rejection without starting a worker or touching the scene.
+            const auto start_params = trainer_->getParams();
+            if (auto error = start_params.validate(); !error.empty()) {
+                return reject_start(std::move(error), lfs::ErrorCode::InvalidArgument);
+            }
+            if (scene_ && !scene_->hasTrainingData(start_params.temporal_training)) {
+                return reject_start("Scene has no cameras", lfs::ErrorCode::FailedPrecondition);
+            }
+            std::lock_guard lock(pending_fresh_start_mutex_);
+            pending_fresh_start_.reset();
         }
 
         if (!state_machine_.transitionTo(TrainingState::Starting)) {
+            {
+                std::lock_guard lock(pending_fresh_start_mutex_);
+                pending_fresh_start_.reset();
+            }
             LOG_WARN("Failed to transition to Starting");
             return false;
         }
@@ -1459,12 +2000,39 @@ namespace lfs::vis {
                 "Trainer disappeared during training initialization"));
         }
 
+        std::optional<PendingFreshStartSnapshot> frozen_start;
+        {
+            std::lock_guard lock(pending_fresh_start_mutex_);
+            if (pending_fresh_start_) {
+                frozen_start.emplace(PendingFreshStartSnapshot{
+                    .params = pending_fresh_start_->params,
+                    .eligible_cameras = std::move(pending_fresh_start_->eligible_cameras),
+                    .refresh_evaluation_split = pending_fresh_start_->refresh_evaluation_split,
+                });
+            }
+        }
+        const auto clear_pending_fresh_start = [this] {
+            std::lock_guard lock(pending_fresh_start_mutex_);
+            pending_fresh_start_.reset();
+        };
+        struct PendingFreshStartReset {
+            decltype(clear_pending_fresh_start)& clear;
+            ~PendingFreshStartReset() { clear(); }
+        } pending_fresh_start_reset{clear_pending_fresh_start};
+
         // Applying parameters can call Trainer::apply_param_side_effects(),
         // which takes render_mutex_ exclusively. Keep it off the caller thread
         // so startTraining() can acknowledge Starting while that mutex is used
         // to gate initialization.
-        if (auto error = applyPendingParams(); !error.empty())
-            return lfs::Result<void>::failure(training_initialization_error(std::move(error)));
+        if (!trainer_->isInitialized() && frozen_start) {
+            if (auto valid = validateFreshStartSnapshot(*frozen_start); !valid)
+                return lfs::Result<void>::failure(std::move(valid.error()));
+            trainer_->setParams(frozen_start->params);
+        } else {
+            if (auto error = applyPendingParams(); !error.empty())
+                return lfs::Result<void>::failure(training_initialization_error(std::move(error)));
+        }
+        clear_pending_fresh_start();
         const auto& params = trainer_->getParams();
 
         if (evaluation_weights_preparer_ && trainer_->getParams().optimization.enable_eval)
@@ -1472,7 +2040,9 @@ namespace lfs::vis {
 
         std::optional<TrainingSceneInitializationRollback> scene_rollback;
         std::optional<lfs::training::TrainingModelGraphCapture> graph_capture;
-        std::vector<std::shared_ptr<core::Camera>> active_observations;
+        std::vector<std::shared_ptr<core::Camera>> frozen_cameras;
+        if (frozen_start)
+            frozen_cameras = std::move(frozen_start->eligible_cameras);
         if (scene_) {
             if (stop_token.stop_requested()) {
                 return lfs::Result<void>::failure(training_initialization_error(
@@ -1487,8 +2057,13 @@ namespace lfs::vis {
                         });
                     });
                     graph_capture = lfs::training::captureTrainingModelGraph(*scene_);
-                    if (params.temporal_training && !trainer_->isInitialized())
-                        active_observations = scene_->getActiveCameras();
+                    if (!trainer_->isInitialized() && !frozen_start) {
+                        for (const auto* node : scene_->getNodes()) {
+                            if (node && core::Scene::contributesTrainingImage(*node)) {
+                                frozen_cameras.push_back(node->camera);
+                            }
+                        }
+                    }
                 },
                 [&] {
                     snapshot_cancel =
@@ -1548,7 +2123,7 @@ namespace lfs::vis {
             std::vector<std::shared_ptr<core::Camera>> capture_cameras;
             if (params.temporal_training) {
                 auto captures = lfs::training::loadSelectedTemporalTrainingCapture(
-                    params, active_observations, true, stop_token);
+                    params, frozen_cameras, true, stop_token);
                 if (!captures)
                     return lfs::Result<void>::failure(std::move(captures.error()));
                 auto prepared = lfs::training::prepareTemporalTrainingInput(params, std::move(*captures), stop_token);
@@ -1561,6 +2136,8 @@ namespace lfs::vis {
                 pending_install->model = temporal_input->scene->swapNodeModel(model_name, nullptr);
                 if (!pending_install->model)
                     return lfs::Result<void>::failure(training_initialization_error("The prepared temporal scene has no training model"));
+            } else {
+                capture_cameras = std::move(frozen_cameras);
             }
             if (scene_) {
                 // The shared tensor storage is sized from the assembled model: splats appended with
@@ -2160,6 +2737,10 @@ namespace lfs::vis {
     }
 
     int TrainerManager::getTotalIterations() const {
+        if (const auto params = ready_presentation_params(*this))
+            return params->resolved_total_iterations();
+        if (const auto frozen = pendingFreshStartTotalIterations())
+            return *frozen;
         if (trainer_) {
             return trainer_->get_total_iterations();
         }
@@ -2203,7 +2784,7 @@ namespace lfs::vis {
     }
 
     int TrainerManager::getMaxGaussians() const {
-        if (const auto* params = ready_presentation_params(*this))
+        if (const auto params = ready_presentation_params(*this))
             return params->max_cap;
         if (!trainer_) {
             if (stored_session_presentation_active_)
@@ -2251,7 +2832,7 @@ namespace lfs::vis {
     }
 
     const char* TrainerManager::getStrategyType() const {
-        if (const auto* params = ready_presentation_params(*this)) {
+        if (const auto params = ready_presentation_params(*this)) {
             // Return a static name: other threads (TCP, MCP, Python) read this
             // while the panel may replace the editable strategy string.
             const auto name = core::param::canonical_strategy_name(params->strategy);
@@ -2268,7 +2849,7 @@ namespace lfs::vis {
     }
 
     bool TrainerManager::isGutEnabled() const {
-        if (const auto* params = ready_presentation_params(*this))
+        if (const auto params = ready_presentation_params(*this))
             return params->gut;
         if (!trainer_) {
             if (stored_session_presentation_active_)
@@ -2925,20 +3506,27 @@ namespace lfs::vis {
              }));
 
         keep(typeid(state::SceneChanged), state::SceneChanged::when([this](const auto& event) {
-                 if (!viewer_)
-                     return;
-                 auto* const gui_manager = viewer_->getGuiManager();
-                 if (!gui_manager)
-                     return;
-                 const bool training_active = hasLiveTrainingThread() && (isRunning() || isPaused());
-                 detail::dispatch_camera_training_notice(event.mutation_flags, training_active, [gui_manager] {
-                     gui_manager->enqueueToast({
-                         .title = LOC("window.training"),
-                         .message = LOC("toast.camera_training_next_run"),
-                         .level = gui::ErrorNoticeLevel::Info,
-                         .fingerprint = 0x4c465343414d0001ULL,
+                 constexpr std::uint32_t reconcile_flags =
+                     static_cast<std::uint32_t>(core::Scene::MutationType::CAMERA_TRAINING_CHANGED) |
+                     static_cast<std::uint32_t>(core::Scene::MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED) |
+                     static_cast<std::uint32_t>(core::Scene::MutationType::NODE_ADDED) |
+                     static_cast<std::uint32_t>(core::Scene::MutationType::NODE_REMOVED) |
+                     static_cast<std::uint32_t>(core::Scene::MutationType::CLEARED);
+                 if (event.mutation_flags & reconcile_flags)
+                     requestAutoScheduleReconciliation();
+
+                 auto* const gui_manager = viewer_ ? viewer_->getGuiManager() : nullptr;
+                 if (gui_manager) {
+                     const bool training_active = hasLiveTrainingThread() && (isRunning() || isPaused());
+                     detail::dispatch_camera_training_notice(event.mutation_flags, training_active, [gui_manager] {
+                         gui_manager->enqueueToast({
+                             .title = LOC("window.training"),
+                             .message = LOC("toast.camera_training_next_run"),
+                             .level = gui::ErrorNoticeLevel::Info,
+                             .fingerprint = 0x4c465343414d0001ULL,
+                         });
                      });
-                 });
+                 }
              }));
 
         // Listen for training progress events - update loss buffer

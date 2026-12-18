@@ -22,6 +22,7 @@
 #include "selection/selection_service.hpp"
 #include "training/components/ppisp.hpp"
 #include "training/components/ppisp_controller_pool.hpp"
+#include "visualizer/core/parameter_manager.hpp"
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -177,6 +178,23 @@ namespace lfs::vis {
                                                                         bool keep_children = false);
         using DisabledCameraRemovalResult = lfs::Result<size_t>;
         [[nodiscard]] DisabledCameraRemovalResult removeDisabledCamerasWithResult(core::NodeId camera_group_id);
+        enum class CameraTrainingCommitOutcome : uint8_t {
+            Changed,
+            NoChange,
+        };
+        using CameraTrainingCommitResult = lfs::Result<CameraTrainingCommitOutcome>;
+        [[nodiscard]] CameraTrainingCommitResult setCameraTrainingEnabledWithHistory(
+            core::NodeId camera_id, bool enabled);
+        [[nodiscard]] CameraTrainingCommitResult setCameraGroupTrainingSelectionWithHistory(
+            core::NodeId camera_group_id,
+            const std::unordered_set<core::NodeId>& enabled_camera_ids);
+        [[nodiscard]] CameraTrainingCommitResult setCameraTrainingFlagsWithHistory(
+            std::span<const core::Scene::CameraTrainingFlag> flags);
+        [[nodiscard]] CameraTrainingCommitResult restoreCameraTrainingFlagsFromHistory(
+            std::span<const core::Scene::CameraTrainingFlag> flags,
+            const ParameterManager::StepScheduleState* expected_schedule = nullptr,
+            const ParameterManager::StepScheduleState* target_schedule = nullptr,
+            const ParameterManager::StepScheduleEligibility* target_eligibility = nullptr);
         size_t publishLiveCameraCount();
         void removePLY(std::string name, bool keep_children = false);
         void setPLYVisibility(std::string name, bool visible);
@@ -453,6 +471,9 @@ namespace lfs::vis {
                                                                       HistoryMode history_mode,
                                                                       TrainingRemovalImpact impact, bool internal_import = false);
         void setupEventHandlers();
+        [[nodiscard]] CameraTrainingCommitResult commitCameraTrainingFlags(
+            std::span<const core::Scene::CameraTrainingFlag> flags,
+            bool prepare_schedule, bool record_history);
         void finalizeDatasetSceneLoad(const std::filesystem::path& dataset_path,
                                       const std::filesystem::path& scene_path,
                                       lfs::core::events::state::SceneLoaded::Type type,

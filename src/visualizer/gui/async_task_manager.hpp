@@ -332,6 +332,7 @@ namespace lfs::vis {
             void pollCameraSelectionCompletion();
             void cancelCameraSelection();
             [[nodiscard]] std::optional<JobSnapshot> cameraSelectionStatus() const { return jobs_.peek(camera_selection_state_.job); }
+            [[nodiscard]] bool activeCameraSelectionMutatesTrainingMask() const;
 
         private:
             bool startExternalPreviewWorker(std::shared_ptr<ExternalPreviewUpdate> update);
@@ -557,11 +558,12 @@ namespace lfs::vis {
                     Apply,
                     Settle,
                 };
-                struct CameraSnapshot {
+                struct CameraRecord {
                     core::Uuid uuid;
-                    std::filesystem::path image_path;
                     bool has_image = true;
                     bool training_enabled = false;
+                };
+                struct CameraGeometry {
                     glm::vec3 center{0.0f};
                     glm::vec3 forward{0.0f, 0.0f, 1.0f};
                     float fov = 0.0f;
@@ -574,6 +576,20 @@ namespace lfs::vis {
                     core::CameraModelType model = core::CameraModelType::PINHOLE;
                     glm::mat4 world_to_camera{1.0f};
                     bool pose_valid = false;
+                };
+                struct SelectionSnapshot {
+                    uint64_t document_epoch = 0;
+                    CameraSelectionOperation operation = CameraSelectionOperation::Random;
+                    core::Uuid camera_group_uuid;
+                    core::Uuid cropbox_uuid;
+                    bool has_cropbox = false;
+                    std::vector<glm::vec3> cropbox_points;
+                    glm::mat4 cropbox_world_to_local{1.0F};
+                    glm::vec3 cropbox_min{0.0F};
+                    glm::vec3 cropbox_max{0.0F};
+                    std::vector<CameraRecord> records;
+                    std::vector<std::filesystem::path> image_paths;
+                    std::vector<CameraGeometry> geometries;
                 };
                 struct SharpnessStamp {
                     std::uintmax_t size;
@@ -591,22 +607,20 @@ namespace lfs::vis {
                 JobHandle job;
                 std::atomic<Completion> completion{Completion::Idle};
                 mutable std::mutex mutex;
-                uint64_t document_epoch = 0;
-                uint64_t scene_generation = 0;
-                std::vector<core::Uuid> camera_uuids;
-                std::vector<CameraSnapshot> cameras;
-                core::Uuid camera_group_uuid;
-                core::Uuid cropbox_uuid;
-                std::vector<glm::vec3> cropbox_points;
-                glm::mat4 cropbox_world_to_local{1.0F};
-                glm::vec3 cropbox_min{0.0F};
-                glm::vec3 cropbox_max{0.0F};
-                bool has_cropbox = false;
-                bool select_nodes = false;
+                std::shared_ptr<const SelectionSnapshot> snapshot;
                 std::vector<size_t> selected_indices;
                 std::optional<std::jthread> thread;
             };
             CameraSelectionState camera_selection_state_;
+            [[nodiscard]] static constexpr bool cameraSelectionSelectsNodes(
+                const CameraSelectionOperation operation) noexcept {
+                return operation == CameraSelectionOperation::Blurry;
+            }
+            [[nodiscard]] static CameraSelectionState::CameraGeometry snapshotCameraSelectionGeometry(
+                const core::Scene& scene, const core::SceneNode& node);
+            [[nodiscard]] static bool sameCameraSelectionGeometry(
+                const CameraSelectionState::CameraGeometry& first,
+                const CameraSelectionState::CameraGeometry& second);
         };
 
     } // namespace gui

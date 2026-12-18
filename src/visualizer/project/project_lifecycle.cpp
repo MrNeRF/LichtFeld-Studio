@@ -1623,7 +1623,8 @@ namespace lfs::vis::project {
         const bool then_reset) {
         if (!training_session_hydrated_.load(std::memory_order_acquire) && stored_training_kind_ != StoredTrainingKind::None) {
             if (const auto* trainer = viewer_.getTrainerManager()) {
-                if (const auto blocked = trainer->getResourceBlockedReason(); !blocked.empty())
+                if (const auto blocked = trainer->getResourceBlockedReason(TrainingAction::Resume);
+                    !blocked.empty())
                     return fail<void>(lfs::ErrorCode::FailedPrecondition, std::string(blocked),
                                       "Stored trainer restoration refused before resource allocation", "training.restore");
             }

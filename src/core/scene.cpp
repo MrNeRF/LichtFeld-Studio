@@ -4,6 +4,7 @@
 
 #include "core/scene.hpp"
 #include "core/camera.hpp"
+#include "core/camera_training.hpp"
 #include "core/camera_views.hpp"
 #include "core/collision.hpp"
 #include "core/cuda/memory_arena.hpp"
@@ -321,6 +322,8 @@ namespace lfs::core {
             break;
         case MutationType::SELECTION_CHANGED:
             ++selection_generation_;
+            break;
+        case MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED:
             break;
         default:
             invalidateCache();
@@ -4849,7 +4852,9 @@ namespace lfs::core {
         return id;
     }
 
-    NodeId Scene::addCamera(const std::string& name, const NodeId parent, std::shared_ptr<lfs::core::Camera> camera) {
+    NodeId Scene::addCamera(const std::string& name, const NodeId parent,
+                            std::shared_ptr<lfs::core::Camera> camera,
+                            const bool training_enabled) {
         assert(camera && "Camera object cannot be null");
 
         const std::string unique_name = makeUniqueNodeName(name_to_id_, name);
@@ -4860,6 +4865,7 @@ namespace lfs::core {
         node->name = unique_name;
         node->camera = std::move(camera);
         node->camera_uid = node->camera->uid();
+        node->training_enabled = training_enabled;
         syncCameraNodeAssetPaths(*node);
 
         const NodeId id = insertNode(std::move(node));
@@ -7182,6 +7188,10 @@ namespace lfs::core {
         return result;
     }
 
+    bool Scene::contributesTrainingImage(const SceneNode& node, const bool training_enabled) noexcept {
+        return node.type == NodeType::CAMERA && node.camera && training_enabled && node.camera->has_image();
+    }
+
     size_t Scene::rebaseCameraAssetPaths(const std::filesystem::path& old_root,
                                          const std::filesystem::path& new_root) {
         size_t touched = 0;
@@ -7214,6 +7224,7 @@ namespace lfs::core {
 
     std::vector<std::string> Scene::revalidateCameraImagePresence() {
         std::vector<std::string> missing;
+        bool availability_changed = false;
         for (const auto& node : nodes_) {
             if (node->type != NodeType::CAMERA || !node->camera) {
                 continue;
@@ -7225,14 +7236,33 @@ namespace lfs::core {
             }
             std::error_code exists_error;
             const bool exists = lfs::core::native_fs::is_regular_file(image_path, exists_error);
-            camera.set_has_image(exists);
+            if (camera.has_image() != exists) {
+                camera.set_has_image(exists);
+                availability_changed = true;
+            }
             if (!exists) {
                 missing.push_back(camera.image_name().empty()
                                       ? path_to_utf8(image_path.filename())
                                       : camera.image_name());
             }
         }
+        if (availability_changed) {
+            ++camera_training_generation_;
+            notifyMutation(MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED, true);
+        }
         return missing;
+    }
+
+    bool Scene::setCameraImageAvailable(const NodeId camera_id, const bool available) {
+        auto* const node = getNodeById(camera_id);
+        if (!node || node->type != NodeType::CAMERA || !node->camera ||
+            node->camera->has_image() == available) {
+            return false;
+        }
+        node->camera->set_has_image(available);
+        ++camera_training_generation_;
+        notifyMutation(MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED, true);
+        return true;
     }
 
     size_t Scene::getActiveCameraCount() const {
@@ -7308,16 +7338,55 @@ namespace lfs::core {
         }
     } // namespace
 
+    namespace {
+        std::unordered_map<NodeId, bool> camera_training_overrides(
+            const std::span<const Scene::CameraTrainingFlag> overrides) {
+            std::unordered_map<NodeId, bool> result;
+            result.reserve(overrides.size());
+            for (const auto& override : overrides)
+                result.insert_or_assign(override.camera_id, override.enabled);
+            return result;
+        }
+
+        bool prospective_training_enabled(const SceneNode& node,
+                                          const std::unordered_map<NodeId, bool>& overrides) {
+            const auto it = overrides.find(node.id);
+            return it == overrides.end() ? node.training_enabled : it->second;
+        }
+    } // namespace
+
     size_t Scene::getActiveTrainingViewCount(const bool undistort) const {
+        return getProspectiveTrainingViewCount(undistort, {});
+    }
+
+    size_t Scene::getProspectiveTrainingViewCount(
+        const bool undistort, const std::span<const CameraTrainingFlag> overrides) const {
+        const auto mask = camera_training_overrides(overrides);
         std::vector<std::pair<CameraLensViewSignature, size_t>> lens_cache;
         size_t total_views = 0;
         for (const auto& node : nodes_) {
-            if (node->type != NodeType::CAMERA || !node->camera || !node->training_enabled) {
+            if (!contributesTrainingImage(*node, prospective_training_enabled(*node, mask))) {
                 continue;
             }
             total_views += cachedCameraViewCount(*node->camera, undistort, lens_cache);
         }
         return total_views;
+    }
+
+    lfs::Result<std::unordered_set<double>>
+    Scene::getProspectiveTrainingCaptureTimes(
+        const std::span<const CameraTrainingFlag> overrides) const {
+        const auto mask = camera_training_overrides(overrides);
+        std::unordered_set<double> times;
+        for (const auto& node : nodes_) {
+            if (!contributesTrainingImage(*node, prospective_training_enabled(*node, mask)))
+                continue;
+            const auto seconds = temporalObservationTime(node->camera.get());
+            if (!seconds)
+                return seconds.error();
+            times.insert(*seconds);
+        }
+        return times;
     }
 
     Scene::CameraTrainingCounts Scene::getCameraTrainingCounts(const NodeId camera_group_id, const bool undistort) const {
@@ -7351,26 +7420,32 @@ namespace lfs::core {
     }
 
     void Scene::setCameraTrainingEnabled(const NodeId id, const bool enabled) {
-        auto* node = getNodeById(id);
-        if (!node || node->type != NodeType::CAMERA || node->isExternalPreview())
-            return;
-        if (node->camera && node->camera->capture_seconds()) {
-            if (const auto* group = getNodeById(node->parent_id); group && group->type == NodeType::CAMERA_GROUP &&
-                                                                  getNodeById(group->parent_id) && getNodeById(group->parent_id)->type == NodeType::DATASET) {
-                std::unordered_set<NodeId> selected;
-                if (enabled)
-                    selected.insert(group->children.begin(), group->children.end());
-                (void)setCameraGroupTrainingSelection(group->id, selected);
-                return;
-            }
+        const auto flags = getCameraTrainingToggleFlags(id, enabled);
+        if (!flags.empty())
+            static_cast<void>(setCameraTrainingFlags(flags));
+    }
+
+    std::vector<Scene::CameraTrainingFlag>
+    Scene::getCameraTrainingToggleFlags(const NodeId camera_id, const bool enabled) const {
+        const auto* const camera = getNodeById(camera_id);
+        if (!camera || camera->type != NodeType::CAMERA || camera->isExternalPreview())
+            return {};
+        const auto* const group = getNodeById(camera->parent_id);
+        const auto* const dataset = group ? getNodeById(group->parent_id) : nullptr;
+        if (!camera->camera || !camera->camera->capture_seconds() || !group ||
+            group->type != NodeType::CAMERA_GROUP || !dataset ||
+            dataset->type != NodeType::DATASET) {
+            return {{.camera_id = camera_id, .enabled = enabled}};
         }
-        if (node->training_enabled != enabled) {
-            node->training_enabled = enabled;
-            ++camera_training_generation_;
-            if (!restore_staging_)
-                pending_mutations_ |= static_cast<uint32_t>(MutationType::CAMERA_TRAINING_CHANGED);
-            notifyMutation(MutationType::VISIBILITY_CHANGED);
+
+        std::vector<CameraTrainingFlag> flags;
+        flags.reserve(group->children.size());
+        for (const auto child_id : group->children) {
+            const auto* const child = getNodeById(child_id);
+            if (child && child->type == NodeType::CAMERA)
+                flags.push_back({.camera_id = child_id, .enabled = enabled});
         }
+        return flags;
     }
 
     bool Scene::setCameraTrainingSelection(const std::unordered_set<NodeId>& enabled_camera_ids) {
@@ -7405,6 +7480,44 @@ namespace lfs::core {
             if (!child || child->type != NodeType::CAMERA || child->training_enabled == enabled_camera_ids.contains(child_id))
                 continue;
             child->training_enabled = enabled_camera_ids.contains(child_id);
+            changed = true;
+        }
+        if (!changed)
+            return false;
+        ++camera_training_generation_;
+        if (!restore_staging_)
+            pending_mutations_ |= static_cast<uint32_t>(MutationType::CAMERA_TRAINING_CHANGED);
+        notifyMutation(MutationType::VISIBILITY_CHANGED);
+        return true;
+    }
+
+    std::expected<void, Scene::CameraTrainingMaskError>
+    Scene::validateCameraTrainingFlags(const std::span<const CameraTrainingFlag> flags) const {
+        std::unordered_set<NodeId> seen;
+        seen.reserve(flags.size());
+        for (const auto& flag : flags) {
+            if (!seen.insert(flag.camera_id).second)
+                return std::unexpected(CameraTrainingMaskError::DuplicateCamera);
+            const auto* const node = getNodeById(flag.camera_id);
+            if (!node || node->type != NodeType::CAMERA)
+                return std::unexpected(CameraTrainingMaskError::InvalidCamera);
+            if (node->isExternalPreview())
+                return std::unexpected(CameraTrainingMaskError::ExternalPreview);
+        }
+        return {};
+    }
+
+    std::expected<bool, Scene::CameraTrainingMaskError>
+    Scene::setCameraTrainingFlags(const std::span<const CameraTrainingFlag> flags) {
+        if (auto valid = validateCameraTrainingFlags(flags); !valid)
+            return std::unexpected(valid.error());
+
+        bool changed = false;
+        for (const auto& flag : flags) {
+            auto* const node = getNodeById(flag.camera_id);
+            if (node->training_enabled == flag.enabled)
+                continue;
+            node->training_enabled = flag.enabled;
             changed = true;
         }
         if (!changed)
