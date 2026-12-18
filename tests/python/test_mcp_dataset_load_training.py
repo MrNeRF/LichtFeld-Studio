@@ -300,3 +300,29 @@ def test_reset_training_preserves_dataset_edits(tmp_path, state, endpoint):
         assert nodes() == restored
     start()
     _stop_training(tool)
+
+
+def test_reset_reloads_changed_colmap_track_filter(tmp_path, endpoint):
+    dataset = Path(_dataset(tmp_path / "source", 60))
+    points = dataset / "sparse" / "0" / "points3D.txt"
+    points.write_text("".join(
+        f"{line}{' 1 0 2 0' if index % 2 == 0 else ' 1 0'}\n"
+        for index, line in enumerate(points.read_text().splitlines())
+    ))
+
+    def tool(name, **arguments):
+        return _tool(endpoint, name, arguments)
+
+    def point_count():
+        return next((n["gaussian_count"] for n in tool("scene_list_nodes")["nodes"]
+                     if n["name"] == "PointCloud"), None)
+
+    assert tool("scene_load_dataset", path=str(dataset), min_track_length=0,
+                output_path=str(tmp_path / "output"))["success"]
+    tool("runtime_job_wait", job_id="import.dataset", until="inactive", timeout_ms=90000)
+    assert point_count() == 400
+    result = tool("editor_run", code="import lichtfeld as lf\n"
+                  "lf.dataset_params().min_track_length = 2\nlf.reset_training()",
+                  wait_for_completion=True, show_console=False)
+    assert result["success"] and "Traceback" not in result["output"]["text"], result
+    assert point_count() == 200
