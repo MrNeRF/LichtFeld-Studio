@@ -53,9 +53,12 @@ float signed_circle(float q) {
     return pc.optics.y * (pc.optics.x - q);
 }
 
-void accumulate_local(ivec2 p, float center_coc, float fraction,
+void accumulate_local(ivec2 p, float center_coc, float limit, float fraction,
                       inout vec3 sum, inout float weights) {
-    float delta = signed_circle(reciprocal_depth(p)) - center_coc;
+    // Compare the circles actually rendered, so surfaces with the same
+    // capped blur do not form a sharp depth boundary.
+    float sample_coc = clamp(signed_circle(reciprocal_depth(p)), -limit, limit);
+    float delta = sample_coc - center_coc;
     // Far blur excludes nearer surfaces. Near blur also excludes farther
     // surfaces, whose colour would otherwise leak into the foreground rim.
     float separation = center_coc < 0.0 ? abs(delta) : -delta;
@@ -178,8 +181,7 @@ void main() {
     // Express the optics and transition thresholds in final output pixels.
     float limit = clamp(float(pc.extent.y) / pc.render_scale * 0.035, 8.0, 64.0);
     float q = reciprocal_depth(p);
-    float center_coc = signed_circle(q);
-    float coc = clamp(center_coc, -limit, limit);
+    float coc = clamp(signed_circle(q), -limit, limit);
     vec3 base = to_light(center.rgb);
     vec3 far_sum = base;
     float far_weight = 1.0;
@@ -212,20 +214,20 @@ void main() {
             ivec2 sample_p = p + (horizontal ? ivec2(int(floor(axis)), int(round(offset.y)))
                                              : ivec2(int(round(offset.x)), int(floor(axis))));
             float fraction = fract(axis);
-            accumulate_local(sample_p, center_coc, 1.0 - fraction, far_sum, far_weight);
-            accumulate_local(sample_p + step_axis, center_coc, fraction, far_sum, far_weight);
+            accumulate_local(sample_p, coc, limit, 1.0 - fraction, far_sum, far_weight);
+            accumulate_local(sample_p + step_axis, coc, limit, fraction, far_sum, far_weight);
         }
 
         if (near_limit <= 0.5)
             continue;
         vec2 offset = disk * (near_limit * pc.render_scale);
         ivec2 source = valid_pixel(p + ivec2(round(offset)));
-        float source_coc = signed_circle(reciprocal_depth(source));
-        float radius = clamp(-source_coc, 0.0, limit);
+        float source_coc = clamp(signed_circle(reciprocal_depth(source)), -limit, limit);
+        float radius = max(-source_coc, 0.0);
         float distance_px = length(vec2(source - p)) / pc.render_scale;
         float coverage = smoothstep(distance_px - footprint, distance_px + footprint, radius) *
                          smoothstep(0.5, 2.0, radius) *
-                         smoothstep(0.5, 2.5, center_coc - source_coc);
+                         smoothstep(0.5, 2.5, coc - source_coc);
         if (coverage > 0.0) {
             float weight = coverage * min(4.0, near_limit * near_limit / max(radius * radius, 1.0));
             near_sum += weight * to_light(texelFetch(scene_color, source, 0).rgb);
