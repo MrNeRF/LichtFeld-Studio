@@ -1786,6 +1786,7 @@ namespace lfs::vis {
         EXPECT_TRUE(std::ranges::any_of(*nodes, [&](const auto& n) { return n.camera && n.camera->mask_asset_uuid == asset; }));
     }
 
+#if LFS_GRAPHICS_VULKAN
     TEST_F(CameraMaskApplyTest, UnsavedMaskSurvivesTrainingCompletionAndReopen) {
         const auto dataset = temporary_.path / "training-mask-dataset";
         const auto init = temporary_.path / "init.ply";
@@ -1870,6 +1871,7 @@ namespace lfs::vis {
             return item.camera && item.camera->mask_asset_uuid == asset;
         }));
     }
+#endif
 
     TEST_F(CameraMaskApplyTest, DeletedCameraMaskIsPrunedButRetainedBySharedUndo) {
         const auto image = temporary_.path / "deleted-camera.png";
