@@ -12004,20 +12004,20 @@ TEST(NativeSlamPlaceDb, NeuralQueryAndRemoval) {
         return sig;
     };
     const auto base = make_unit(101);
-    auto near = base;
+    auto near_signature = base;
     const auto noise = make_unit(202);
     double n2 = 0.0;
-    for (size_t i = 0; i < near.size(); ++i) {
-        near[i] = 0.92f * base[i] + 0.39f * noise[i];
-        n2 += double(near[i]) * double(near[i]);
+    for (size_t i = 0; i < near_signature.size(); ++i) {
+        near_signature[i] = 0.92f * base[i] + 0.39f * noise[i];
+        n2 += double(near_signature[i]) * double(near_signature[i]);
     }
-    for (float& v : near)
+    for (float& v : near_signature)
         v /= float(std::sqrt(n2));
-    const auto far = make_unit(303);
+    const auto far_signature = make_unit(303);
 
     db.addNeural(10, base);
-    db.addNeural(20, near);
-    db.addNeural(30, far);
+    db.addNeural(20, near_signature);
+    db.addNeural(30, far_signature);
     EXPECT_EQ(db.neuralSize(), 3u);
 
     std::unordered_set<uint32_t> excl{10};
