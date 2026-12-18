@@ -7,9 +7,12 @@
 
 #include <Eigen/Core>
 #include <deque>
+#include <memory>
 #include <vector>
 
 namespace lfs::slam::lidar {
+
+    struct ZuptAnchorMap;
 
     // 18-DOF Error-State IMU/LiDAR navigation state:
     // [d_theta(0..2), d_p(3..5), d_v(6..8), d_bg(9..11), d_ba(12..14), d_g(15..17)].
@@ -23,6 +26,8 @@ namespace lfs::slam::lidar {
         Eigen::Matrix<double, 18, 18> P = Eigen::Matrix<double, 18, 18>::Identity() * 1e-4;
         bool gravity_locked = false;
         uint32_t static_imu_streak = 0;
+        // Frozen body-frame scan-to-anchor stillness & rotation veto state (independent of nav.v).
+        std::shared_ptr<ZuptAnchorMap> zupt_anchor;
     };
 
     struct ImuInitResult {

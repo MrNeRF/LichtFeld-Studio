@@ -64,26 +64,127 @@ namespace lfs::slam::lidar {
             double tilt_rad = 6.5 * (std::numbers::pi / 180.0);
         };
 
-        std::vector<double> computeCumulativePathLengths(const std::vector<LidarKeyframe>& lidar_kfs) {
-            std::vector<double> cum(lidar_kfs.size(), 0.0);
-            for (size_t i = 1; i < lidar_kfs.size(); ++i)
-                cum[i] = cum[i - 1] + (lidar_kfs[i].p_WI - lidar_kfs[i - 1].p_WI).norm();
-            return cum;
+        struct CumulativePathLengths {
+            std::vector<double> total;
+            std::vector<double> horiz;
+        };
+
+        CumulativePathLengths computeCumulativePathLengths(const std::vector<LidarKeyframe>& lidar_kfs) {
+            CumulativePathLengths out;
+            out.total.assign(lidar_kfs.size(), 0.0);
+            out.horiz.assign(lidar_kfs.size(), 0.0);
+            for (size_t i = 1; i < lidar_kfs.size(); ++i) {
+                const Eigen::Vector3d d = lidar_kfs[i].p_WI - lidar_kfs[i - 1].p_WI;
+                out.total[i] = out.total[i - 1] + d.norm();
+                out.horiz[i] = out.horiz[i - 1] + d.head<2>().norm();
+            }
+            return out;
         }
 
-        LoopPathGate loopGateForPathLength(const double path_len_m) noexcept {
+        LoopPathGate loopGateForPathLength(const double path_len_m, const double horiz_len_m) noexcept {
             constexpr double kDeg = std::numbers::pi / 180.0;
             const double L = std::max(0.0, path_len_m);
+            const double Lh = std::max(0.0, horiz_len_m);
             return {
                 std::clamp(0.8 + 0.012 * L, 1.2, 15.0),
-                std::clamp(0.5 + 0.005 * L, 1.0, 6.0),
+                std::clamp(0.5 + 0.0025 * Lh, 0.9, 4.0),
                 kDeg * std::clamp(2.5 + 0.35 * std::sqrt(L), 5.0, 18.0),
                 kDeg * 6.5,
             };
         }
 
+        // Detects a flat indoor overhead ceiling slab within 12 m XY around the local sensor origin.
+        // Returns true with median clearance H_c (m) when >= 40% of ground cells have an overhead
+        // surface >= 1.8 m above ground with tight IQR (< 0.35 m). Open sky and irregular tree
+        // canopy fail both tests; indoors, |dz| >= H_c - 0.30 m guarantees a floor-crossing snap.
+        bool estimateOverheadSlabClearance(const std::vector<Eigen::Vector3d>& pts_local,
+                                           const Eigen::Matrix3d& R_world_from_local,
+                                           double& clearance_out) {
+            if (pts_local.size() < 200 || !R_world_from_local.allFinite())
+                return false;
+            constexpr float kRad = 12.0f;
+            constexpr float kRad2 = kRad * kRad;
+            constexpr float kRes = 0.8f;
+            constexpr float kInvRes = 1.25f;
+            constexpr int kGrid = 32; // 25.6 m span covering +/-12 m
+            constexpr float kHalf = 0.5f * float(kGrid) * kRes;
+            struct CellZ {
+                std::vector<float> zs;
+            };
+            std::vector<CellZ> cells(size_t(kGrid * kGrid));
+            for (const auto& pt : pts_local) {
+                if (!pt.allFinite())
+                    continue;
+                const Eigen::Vector3d pw = R_world_from_local * pt;
+                const float x = float(pw.x());
+                const float y = float(pw.y());
+                if (!(x * x + y * y <= kRad2))
+                    continue;
+                const int gx = int(std::floor((x + kHalf) * kInvRes));
+                const int gy = int(std::floor((y + kHalf) * kInvRes));
+                if (unsigned(gx) < kGrid && unsigned(gy) < kGrid)
+                    cells[size_t(gy * kGrid + gx)].zs.push_back(float(pw.z()));
+            }
+            size_t n_ground = 0;
+            std::vector<float> clearances;
+            clearances.reserve(256);
+            int min_gx = kGrid, max_gx = -1, min_gy = kGrid, max_gy = -1;
+            for (int gy = 0; gy < kGrid; ++gy) {
+                for (int gx = 0; gx < kGrid; ++gx) {
+                    auto& c = cells[size_t(gy * kGrid + gx)];
+                    if (c.zs.size() < 2)
+                        continue;
+                    const size_t p5 = c.zs.size() / 20;
+                    std::nth_element(c.zs.begin(), c.zs.begin() + ptrdiff_t(p5), c.zs.end());
+                    const float gz = c.zs[p5];
+                    ++n_ground;
+                    float min_over = 1e9f;
+                    float max_over = -1e9f;
+                    for (const float z : c.zs) {
+                        if (z >= gz + 1.8f) {
+                            min_over = std::min(min_over, z);
+                            max_over = std::max(max_over, z);
+                        }
+                    }
+                    if (!(min_over < 1e8f))
+                        continue;
+                    // Reject vertically continuous wall columns: a horizontal ceiling slab is thin
+                    // (<= 0.55 m vertical span) and separated from the floor by open air below it.
+                    if ((max_over - min_over) > 0.55f)
+                        continue;
+                    size_t mid_cnt = 0;
+                    for (const float z : c.zs) {
+                        if (z > gz + 0.50f && z < min_over - 0.35f)
+                            ++mid_cnt;
+                    }
+                    if (mid_cnt >= 2)
+                        continue;
+                    clearances.push_back(min_over - gz);
+                    min_gx = std::min(min_gx, gx);
+                    max_gx = std::max(max_gx, gx);
+                    min_gy = std::min(min_gy, gy);
+                    max_gy = std::max(max_gy, gy);
+                }
+            }
+            if (n_ground < 12 || clearances.size() * 5 < n_ground * 2)
+                return false;
+            const float span_x = float(max_gx - min_gx) * kRes;
+            const float span_y = float(max_gy - min_gy) * kRes;
+            if (std::max(span_x, span_y) < 2.0f || std::min(span_x, span_y) < 1.5f)
+                return false;
+            std::sort(clearances.begin(), clearances.end());
+            const float p25 = clearances[clearances.size() / 4];
+            const float p50 = clearances[clearances.size() / 2];
+            const float p75 = clearances[(clearances.size() * 3) / 4];
+            if ((p75 - p25) < 0.35f && p50 >= 1.8f && p50 <= 8.0f) {
+                clearance_out = double(p50);
+                return true;
+            }
+            return false;
+        }
+
         // Exact world-Z twist angle of relative rotation E = R_cur * R_ref^T (in [-pi, pi]).
-        // Returns false if near the 180-deg flip singularity.
+        // Returns false if near the 180-deg tilt singularity.
         bool worldYawResidualAndJacobian(const Eigen::Matrix3d& R_cur,
                                          const Eigen::Matrix3d& R_ref,
                                          double& r_yaw_out,
@@ -303,7 +404,10 @@ namespace lfs::slam::lidar {
             const Eigen::Vector3d& p_t,
             const Eigen::Matrix3d& R_s,
             const Eigen::Vector3d& p_s,
-            const LoopPathGate& gate) {
+            const LoopPathGate& gate,
+            bool* rejected_ambiguous_out = nullptr) {
+            if (rejected_ambiguous_out)
+                *rejected_ambiguous_out = false;
             if (tgt_pts_t.size() < 200 || src_pts_s.size() < 200 ||
                 !R_t.allFinite() || !p_t.allFinite() || !R_s.allFinite() || !p_s.allFinite())
                 return {};
@@ -493,6 +597,7 @@ namespace lfs::slam::lidar {
             const Eigen::Matrix3d Rt_T = R_t.transpose();
             const Eigen::Vector3d t_init = Rt_T * c_w;
             std::vector<CoarseBevSeed> seeds;
+            bool any_bimodal_rejected = false;
             const size_t n_emit = std::min<size_t>(2, unique_ref.size());
             for (size_t pi = 0; pi < n_emit; ++pi) {
                 const auto& pk = unique_ref[pi];
@@ -550,8 +655,9 @@ namespace lfs::slam::lidar {
                             dz_vals.push_back(dz);
                     }
                 }
-                double dz_est = std::clamp(double(tgt_bev.fallback_ground_z - src_bev.fallback_ground_z),
-                                           -gate.z_m, gate.z_m);
+                const double fallback_dz = double(tgt_bev.fallback_ground_z - src_bev.fallback_ground_z);
+                bool have_dz = false;
+                double dz_est = 0.0;
                 if (dz_vals.size() >= 15) {
                     const float z_max = float(gate.z_m);
                     constexpr float kBinW = 0.10f;
@@ -561,6 +667,7 @@ namespace lfs::slam::lidar {
                         const int bi = std::clamp(int(std::floor((dz + z_max) / kBinW)), 0, n_bins - 1);
                         hist[size_t(bi)] += 1.0f;
                     }
+                    std::vector<float> smooth(size_t(n_bins), 0.0f);
                     int best_bin = 0;
                     float best_h = -1.0f;
                     for (int bi = 0; bi < n_bins; ++bi) {
@@ -569,11 +676,25 @@ namespace lfs::slam::lidar {
                             sm += 0.5f * hist[size_t(bi - 1)];
                         if (bi + 1 < n_bins)
                             sm += 0.5f * hist[size_t(bi + 1)];
+                        smooth[size_t(bi)] = sm;
                         if (sm > best_h) {
                             best_h = sm;
                             best_bin = bi;
                         }
                     }
+                    // Reject strongly bimodal vertical distributions (e.g. stacked identical decks
+                    // >= 1.5 m apart with comparable support).
+                    constexpr int kMinModeSepBins = 15; // 1.5 m
+                    float second_h = 0.0f;
+                    for (int bi = 0; bi < n_bins; ++bi) {
+                        if (std::abs(bi - best_bin) >= kMinModeSepBins)
+                            second_h = std::max(second_h, smooth[size_t(bi)]);
+                    }
+                    if (best_h > 0.0f && second_h >= 0.70f * best_h) {
+                        any_bimodal_rejected = true;
+                        continue;
+                    }
+
                     const float mode_z = -z_max + (float(best_bin) + 0.5f) * kBinW;
                     std::vector<float> in_mode;
                     in_mode.reserve(dz_vals.size());
@@ -586,6 +707,16 @@ namespace lfs::slam::lidar {
                                          in_mode.begin() + ptrdiff_t(in_mode.size() / 2),
                                          in_mode.end());
                         dz_est = double(in_mode[in_mode.size() / 2]);
+                        have_dz = true;
+                    }
+                }
+                if (!have_dz) {
+                    // Never clamp an out-of-gate fallback to the boundary; drop ambiguous seeds.
+                    if (std::abs(fallback_dz) <= gate.z_m) {
+                        dz_est = fallback_dz;
+                        have_dz = true;
+                    } else {
+                        continue;
                     }
                 }
 
@@ -602,6 +733,8 @@ namespace lfs::slam::lidar {
                 seed.dyaw = double(pk.yaw);
                 seeds.push_back(seed);
             }
+            if (seeds.empty() && any_bimodal_rejected && rejected_ambiguous_out)
+                *rejected_ambiguous_out = true;
             return seeds;
         }
     } // namespace
@@ -621,7 +754,9 @@ namespace lfs::slam::lidar {
             return out;
 
         const bool has_src_refl =
-            (src_reflectivity != nullptr && src_reflectivity->size() == src_pts.size());
+            (src_reflectivity != nullptr && src_reflectivity->size() == src_pts.size() &&
+             std::any_of(src_reflectivity->begin(), src_reflectivity->end(),
+                         [](const uint8_t r) { return r > 0u; }));
         constexpr double kIcpReflSigma = 40.0;
 
         std::vector<double> stages;
@@ -774,7 +909,7 @@ namespace lfs::slam::lidar {
         const Eigen::Matrix3d H_tt = H_verify.bottomRightCorner<3, 3>();
         Eigen::Matrix3d Lambda_t =
             H_tt - H_Rt.transpose() * (H_RR + Eigen::Matrix3d::Identity() * 1e-3).ldlt().solve(H_Rt);
-        Lambda_t = 0.5 * (Lambda_t + Lambda_t.transpose());
+        Lambda_t = (0.5 * (Lambda_t + Lambda_t.transpose())).eval();
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(Lambda_t);
         Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_r(H_RR);
         const double min_t_eig = eig_t.info() == Eigen::Success ? eig_t.eigenvalues()(0) : 0.0;
@@ -916,20 +1051,20 @@ namespace lfs::slam::lidar {
         std::optional<PoseGraphEdge> best_edge;
         IcpResult best_icp;
         IcpResult last_icp;
-        const std::vector<double> cum_path = computeCumulativePathLengths(lidar_kfs);
+        const auto cum_path = computeCumulativePathLengths(lidar_kfs);
         for (const size_t cand_j : cand_js) {
-            const double path_len_m = cum_path[cur_id] - cum_path[cand_j];
-            const LoopPathGate gate = loopGateForPathLength(path_len_m);
+            const double path_len_m = cum_path.total[cur_id] - cum_path.total[cand_j];
+            const double horiz_len_m = cum_path.horiz[cur_id] - cum_path.horiz[cand_j];
+            const LoopPathGate gate = loopGateForPathLength(path_len_m, horiz_len_m);
             const double eff_max_trans = std::min(max_trans_corr_m, gate.trans_m);
-            const double eff_max_dz = std::min(max_dz_m, gate.z_m);
+            double eff_max_dz = std::min(max_dz_m, gate.z_m);
             const double rot_gate = std::min(max_trans_corr_m > 4.0 ? 0.35 : 0.28, gate.yaw_rad + 0.08);
 
-            // Build local fine (0.25 m) and optional coarse (1.0 m) target submaps in cand_j's IMU frame.
+            // Build local fine (0.25 m) target submap in cand_j's IMU frame; coarse (1.0 m)
+            // submap is built lazily only if BEV finds no vertical-structure seeds.
             VoxelSurfelMap submap(0.25, 20, 0.08, 120'000);
             const bool can_use_bev = (path_len_m >= 60.0 && eff_max_trans > 2.2);
             std::optional<VoxelSurfelMap> coarse_submap;
-            if (!can_use_bev && eff_max_trans > 4.0)
-                coarse_submap.emplace(1.0, 40, 0.15, 30'000);
             const Eigen::Matrix3d& Rj = lidar_kfs[cand_j].R_WI;
             const Eigen::Matrix3d Rj_T = Rj.transpose();
             const Eigen::Vector3d& pj = lidar_kfs[cand_j].p_WI;
@@ -938,7 +1073,9 @@ namespace lfs::slam::lidar {
             double submap_z_sum = 0.0;
             size_t submap_z_cnt = 0;
             std::vector<Eigen::Vector3d> tgt_pts_all;
-            if (can_use_bev)
+            std::vector<uint8_t> tgt_refl_all;
+            const bool keep_tgt_pts = can_use_bev || (eff_max_dz > 1.5);
+            if (keep_tgt_pts)
                 tgt_pts_all.reserve(24'000);
             for (size_t k = j0; k <= j1; ++k) {
                 const Eigen::Matrix3d R_jk = Rj_T * lidar_kfs[k].R_WI;
@@ -957,14 +1094,13 @@ namespace lfs::slam::lidar {
                         ? &lidar_kfs[k].scan_imu_icp_refl
                         : nullptr;
                 submap.insert(pts_j, kf_refl);
-                if (coarse_submap)
-                    coarse_submap->insert(pts_j, kf_refl);
-                if (can_use_bev)
+                if (keep_tgt_pts) {
                     tgt_pts_all.insert(tgt_pts_all.end(), pts_j.begin(), pts_j.end());
+                    if (kf_refl != nullptr)
+                        tgt_refl_all.insert(tgt_refl_all.end(), kf_refl->begin(), kf_refl->end());
+                }
             }
             submap.finalizePlanes();
-            if (coarse_submap)
-                coarse_submap->finalizePlanes();
 
             const std::vector<uint8_t>* cur_refl =
                 (query_reflectivity != nullptr &&
@@ -979,6 +1115,17 @@ namespace lfs::slam::lidar {
             const Eigen::Vector3d& p_cur = lidar_kfs[cur_id].p_WI;
             const Eigen::Matrix3d init_R = Rj_T * R_cur;
             const Eigen::Vector3d init_t = Rj_T * (p_cur - pj);
+
+            // Overhead ceiling-slab veto (independent of path length L): indoors with a flat ceiling
+            // clearance H_c, any |dz| >= H_c - 0.30 m crosses a floor slab and is rejected.
+            if (eff_max_dz > 1.5) {
+                double hc = 0.0;
+                if (!tgt_pts_all.empty() && estimateOverheadSlabClearance(tgt_pts_all, Rj, hc))
+                    eff_max_dz = std::min(eff_max_dz, std::max(0.8, hc - 0.30));
+                if (estimateOverheadSlabClearance(lidar_kfs[cur_id].scan_imu_icp, R_cur, hc))
+                    eff_max_dz = std::min(eff_max_dz, std::max(0.8, hc - 0.30));
+            }
+            const LoopPathGate eff_gate{eff_max_trans, eff_max_dz, gate.yaw_rad, gate.tilt_rad};
 
             auto checkPathAndOrientationGates = [&](IcpResult& res) {
                 if (!res.accepted)
@@ -1043,6 +1190,7 @@ namespace lfs::slam::lidar {
             // For long-range revisits, run global 4-DOF BEV vertical-structure alignment + Z-mode
             // whenever direct tight ICP failed OR had moderate inlier ratio (< 0.75) so a flat-ground
             // local minimum can never shadow the true vertical-structure global alignment.
+            bool bev_aliased = false;
             if (can_use_bev && !tgt_pts_all.empty() && (!icp.accepted || icp.inlier_ratio < 0.75)) {
                 std::vector<Eigen::Vector3d> src_pts_local;
                 const size_t c0 = cur_id > 2 ? cur_id - 2 : 0;
@@ -1055,31 +1203,95 @@ namespace lfs::slam::lidar {
                     for (const auto& pt : lidar_kfs[k].scan_imu_icp)
                         src_pts_local.push_back(R_ck * pt + t_ck);
                 }
-                const auto bev_seeds =
-                    coarseAlignBev4Dof(tgt_pts_all, src_pts_local, Rj, pj, R_cur, p_cur, gate);
-                for (const auto& seed : bev_seeds) {
-                    const auto retry = attemptIcpFrom(seed.R_target_from_src, seed.t_target_from_src, true);
-                    if (retry.accepted &&
-                        (!icp.accepted || retry.inlier_ratio > icp.inlier_ratio + 1e-4 ||
-                         (std::abs(retry.inlier_ratio - icp.inlier_ratio) <= 1e-4 &&
-                          retry.median_res < icp.median_res))) {
-                        icp = retry;
+                bool bev_ambiguous = false;
+                const auto bev_seeds = coarseAlignBev4Dof(
+                    tgt_pts_all, src_pts_local, Rj, pj, R_cur, p_cur, eff_gate, &bev_ambiguous);
+                if (bev_ambiguous) {
+                    bev_aliased = true;
+                    icp.accepted = false;
+                } else if (!bev_seeds.empty()) {
+                    std::vector<IcpResult> bev_verified;
+                    bev_verified.reserve(bev_seeds.size());
+                    for (const auto& seed : bev_seeds) {
+                        const auto retry = attemptIcpFrom(seed.R_target_from_src, seed.t_target_from_src, true);
+                        if (retry.accepted)
+                            bev_verified.push_back(retry);
                     }
+                    // If two distinct BEV peaks both verify at substantially different poses,
+                    // geometric aliasing (periodic architecture) is proven -> reject candidate.
+                    for (size_t a = 0; a < bev_verified.size() && !bev_aliased; ++a) {
+                        for (size_t b = a + 1; b < bev_verified.size(); ++b) {
+                            const double dp =
+                                (bev_verified[a].t_target_from_src - bev_verified[b].t_target_from_src).norm();
+                            const double dr = engine::logSO3(bev_verified[a].R_target_from_src.transpose() *
+                                                             bev_verified[b].R_target_from_src)
+                                                  .norm();
+                            if (dp > 0.50 || dr > 0.05) {
+                                bev_aliased = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (bev_aliased) {
+                        icp.accepted = false;
+                    } else if (!bev_verified.empty()) {
+                        // Pick the best verified BEV candidate, then check for near-tied
+                        // geometric disagreement against direct ICP (rejects ambiguous periodic
+                        // ties while allowing a clearly superior BEV wall+ground peak to rescue
+                        // a weak ground-only local minimum).
+                        IcpResult best_bev = bev_verified.front();
+                        for (size_t b = 1; b < bev_verified.size(); ++b) {
+                            const auto& retry = bev_verified[b];
+                            if (retry.inlier_ratio > best_bev.inlier_ratio + 1e-4 ||
+                                (std::abs(retry.inlier_ratio - best_bev.inlier_ratio) <= 1e-4 &&
+                                 retry.median_res < best_bev.median_res)) {
+                                best_bev = retry;
+                            }
+                        }
+                        if (icp.accepted) {
+                            const double dp = (best_bev.t_target_from_src - icp.t_target_from_src).norm();
+                            const double dr = engine::logSO3(best_bev.R_target_from_src.transpose() *
+                                                             icp.R_target_from_src)
+                                                  .norm();
+                            if ((dp > 0.50 || dr > 0.05) &&
+                                std::abs(best_bev.inlier_ratio - icp.inlier_ratio) < 0.10) {
+                                bev_aliased = true;
+                                icp.accepted = false;
+                            }
+                        }
+                        if (!bev_aliased &&
+                            (!icp.accepted || best_bev.inlier_ratio > icp.inlier_ratio + 1e-4 ||
+                             (std::abs(best_bev.inlier_ratio - icp.inlier_ratio) <= 1e-4 &&
+                              best_bev.median_res < icp.median_res))) {
+                            icp = best_bev;
+                        }
+                    }
+                } else if (!icp.accepted && eff_max_trans > 4.0) {
+                    // Structure-poor long loop (< 60 vertical BEV cells): fall back lazily to 1.0 m
+                    // coarse-to-fine ICP so terrain/tunnel revisits without walls still work.
+                    coarse_submap.emplace(1.0, 40, 0.15, 30'000);
+                    const std::vector<uint8_t>* refl_ptr =
+                        (tgt_refl_all.size() == tgt_pts_all.size()) ? &tgt_refl_all : nullptr;
+                    coarse_submap->insert(tgt_pts_all, refl_ptr);
+                    coarse_submap->finalizePlanes();
+                    const auto retry = attemptIcpFrom(init_R, init_t, false);
+                    if (retry.accepted)
+                        icp = retry;
                 }
             }
 
             // If vertical drift still exceeds coarse capture radius, retry once with a Z-centroid
-            // seed while strictly enforcing total path-length and verification gates.
-            if (!icp.accepted && eff_max_trans > 4.0 && submap_z_cnt > 100 &&
+            // seed while strictly enforcing total path-length, slab-crossing, and verification gates.
+            if (!bev_aliased && !icp.accepted && eff_max_trans > 4.0 && submap_z_cnt > 100 &&
                 !lidar_kfs[cur_id].scan_imu_icp.empty()) {
                 double src_z_sum = 0.0;
                 for (const auto& pt : lidar_kfs[cur_id].scan_imu_icp)
                     src_z_sum += (R_cur * pt + p_cur).z();
                 const double submap_z_mean = submap_z_sum / double(submap_z_cnt);
                 const double src_z_mean = src_z_sum / double(lidar_kfs[cur_id].scan_imu_icp.size());
-                const double dz_world = std::clamp(submap_z_mean - src_z_mean, -eff_max_dz, eff_max_dz);
-                if (std::abs(dz_world) > 1.2) {
-                    const Eigen::Vector3d shifted_t = init_t + Rj_T * Eigen::Vector3d(0.0, 0.0, dz_world);
+                const double dz_raw = submap_z_mean - src_z_mean;
+                if (std::abs(dz_raw) > 1.2 && std::abs(dz_raw) <= eff_max_dz) {
+                    const Eigen::Vector3d shifted_t = init_t + Rj_T * Eigen::Vector3d(0.0, 0.0, dz_raw);
                     const auto retry = attemptIcpFrom(init_R, shifted_t, false);
                     if (retry.accepted)
                         icp = retry;
@@ -1141,11 +1353,11 @@ namespace lfs::slam::lidar {
             Sigma_total.block<3, 3>(0, 0) = Eigen::Matrix3d::Identity() * (sigma_r * sigma_r);
             Sigma_total.block<3, 3>(3, 3) = Eigen::Matrix3d::Identity() * (sigma_t * sigma_t);
             Sigma_total += kIeskfCovScale * 0.5 * (cur.rel_cov_6x6 + cur.rel_cov_6x6.transpose());
-            Sigma_total = 0.5 * (Sigma_total + Sigma_total.transpose());
+            Sigma_total = (0.5 * (Sigma_total + Sigma_total.transpose())).eval();
             const Eigen::Matrix<double, 6, 6> I6 = Eigen::Matrix<double, 6, 6>::Identity();
             const Eigen::Matrix<double, 6, 6> info = Sigma_total.ldlt().solve(I6);
             if (info.allFinite()) {
-                oe.info_6x6 = 0.5 * (info + info.transpose());
+                oe.info_6x6 = (0.5 * (info + info.transpose())).eval();
                 oe.use_info_6x6 = true;
             }
         }
@@ -2118,10 +2330,12 @@ namespace lfs::slam::lidar {
                     (anchor_p_WI_ - last_emitted_p_WI_).norm() < 0.50 &&
                     sm.start_t_ns <= submaps_.back().end_t_ns + 10'000'000'000ULL;
                 if (is_micro_split) {
+                    const uint64_t merged_end_t = std::max(submaps_.back().end_t_ns, sm.end_t_ns);
                     if (sm.points_kf.size() > submaps_.back().points_kf.size()) {
                         submaps_.back() = std::move(sm);
                         last_emitted_p_WI_ = anchor_p_WI_;
                     }
+                    submaps_.back().end_t_ns = merged_end_t;
                 } else {
                     submaps_.push_back(std::move(sm));
                     last_emitted_p_WI_ = anchor_p_WI_;
@@ -2159,12 +2373,13 @@ namespace lfs::slam::lidar {
             }
         });
 
-        const std::vector<double> cum_path = computeCumulativePathLengths(lidar_kfs);
+        const auto cum_path = computeCumulativePathLengths(lidar_kfs);
         struct CandPair {
             size_t a = 0;
             size_t b = 0;
             double d_odom = 0.0;
             double path_len_m = 0.0;
+            double horiz_len_m = 0.0;
             bool near_seq = false;
         };
         std::vector<CandPair> cands;
@@ -2179,24 +2394,23 @@ namespace lfs::slam::lidar {
                 if (kf_a == kf_b)
                     continue;
                 const double d_odom = (lidar_kfs[kf_b].p_WI - lidar_kfs[kf_a].p_WI).norm();
-                const double path_len_m =
-                    cum_path[std::max(kf_a, kf_b)] - cum_path[std::min(kf_a, kf_b)];
+                const size_t kf_hi = std::max(kf_a, kf_b);
+                const size_t kf_lo = std::min(kf_a, kf_b);
+                const double path_len_m = cum_path.total[kf_hi] - cum_path.total[kf_lo];
+                const double horiz_len_m = cum_path.horiz[kf_hi] - cum_path.horiz[kf_lo];
                 const bool near_seq = (b <= a + 2);
                 const bool is_long_revisit = (path_len_m >= 25.0);
                 // Never skip a grand loop revisit whose drifted pose happens to land within 2 m!
                 if (!is_long_revisit && d_odom < 2.0)
                     continue;
-                const LoopPathGate gate = loopGateForPathLength(path_len_m);
-                const double max_cand_dist = near_seq ? 28.0 : std::max(20.0, gate.trans_m + 5.0);
+                const double max_cand_dist = near_seq ? 28.0 : 20.0;
                 if (d_odom > max_cand_dist)
                     continue;
                 if (existing_loops != nullptr) {
                     bool dup = false;
                     for (const auto& [ef, et] : *existing_loops) {
-                        const size_t lo = std::min(kf_a, kf_b);
-                        const size_t hi = std::max(kf_a, kf_b);
-                        if (std::abs(int64_t(ef) - int64_t(lo)) <= 2 &&
-                            std::abs(int64_t(et) - int64_t(hi)) <= 2) {
+                        if (std::abs(int64_t(ef) - int64_t(kf_lo)) <= 2 &&
+                            std::abs(int64_t(et) - int64_t(kf_hi)) <= 2) {
                             dup = true;
                             break;
                         }
@@ -2204,7 +2418,7 @@ namespace lfs::slam::lidar {
                     if (dup)
                         continue;
                 }
-                cands.push_back({a, b, d_odom, path_len_m, near_seq});
+                cands.push_back({a, b, d_odom, path_len_m, horiz_len_m, near_seq});
             }
         }
         if (cands.empty())
@@ -2304,7 +2518,7 @@ namespace lfs::slam::lidar {
                 }
 
                 // Mild LM damping preserving conditioning on weak corridor modes.
-                H = 0.5 * (H + H.transpose());
+                H = (0.5 * (H + H.transpose())).eval();
                 for (int k = 0; k < 6; ++k)
                     H(k, k) += std::max(1.0, 1e-3 * H(k, k));
                 const Eigen::Matrix<double, 6, 1> dx = H.ldlt().solve(-g);
@@ -2337,7 +2551,14 @@ namespace lfs::slam::lidar {
                 const Eigen::Matrix3d R_init = kf_a.R_WI.transpose() * kf_b.R_WI;
                 const Eigen::Vector3d t_init = kf_a.R_WI.transpose() * (kf_b.p_WI - kf_a.p_WI);
                 const bool both_grav = sm_a.has_gravity && sm_b.has_gravity;
-                const LoopPathGate gate = loopGateForPathLength(c.path_len_m);
+                LoopPathGate gate = loopGateForPathLength(c.path_len_m, c.horiz_len_m);
+                if (gate.z_m > 1.5) {
+                    double hc = 0.0;
+                    if (estimateOverheadSlabClearance(sm_a.points_kf, kf_a.R_WI, hc))
+                        gate.z_m = std::min(gate.z_m, std::max(0.8, hc - 0.30));
+                    if (estimateOverheadSlabClearance(sm_b.points_kf, kf_b.R_WI, hc))
+                        gate.z_m = std::min(gate.z_m, std::max(0.8, hc - 0.30));
+                }
                 const double max_dt_corr = std::max(gate.trans_m, c.near_seq ? (0.15 * c.d_odom) : 0.0);
                 const double max_dr_corr = std::max(0.15, gate.yaw_rad + 0.05);
 
@@ -2470,7 +2691,7 @@ namespace lfs::slam::lidar {
                     if (!H_RR_inv_Rt.allFinite())
                         return std::nullopt;
                     Eigen::Matrix3d Lambda_t = H_ver.block<3, 3>(3, 3) - H_tR * H_RR_inv_Rt;
-                    Lambda_t = 0.5 * (Lambda_t + Lambda_t.transpose());
+                    Lambda_t = (0.5 * (Lambda_t + Lambda_t.transpose())).eval();
                     Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig_t(Lambda_t);
                     if (eig_t.info() != Eigen::Success)
                         return std::nullopt;
@@ -2507,7 +2728,7 @@ namespace lfs::slam::lidar {
                     info_clean.block<3, 3>(0, 3) = H_RR_c * L_tr.transpose();
                     info_clean.block<3, 3>(3, 0) = L_tr * H_RR_c;
                     info_clean.block<3, 3>(3, 3) = L_tr * H_RR_c * L_tr.transpose() + Lambda_t_c;
-                    info_clean = 0.5 * (info_clean + info_clean.transpose());
+                    info_clean = (0.5 * (info_clean + info_clean.transpose())).eval();
                     if (!info_clean.allFinite())
                         return std::nullopt;
 
@@ -2528,13 +2749,32 @@ namespace lfs::slam::lidar {
                 if (!edge && c.path_len_m >= 60.0) {
                     // Long-range stationary revisit exceeded local capture radius (~0.9 m): run
                     // 4-DOF BEV vertical-structure alignment + Z-mode to seed symmetric fine ICP.
+                    bool bev_ambiguous = false;
                     const auto bev_seeds = coarseAlignBev4Dof(
-                        sm_a.points_kf, sm_b.points_kf, kf_a.R_WI, kf_a.p_WI, kf_b.R_WI, kf_b.p_WI, gate);
+                        sm_a.points_kf, sm_b.points_kf, kf_a.R_WI, kf_a.p_WI, kf_b.R_WI, kf_b.p_WI,
+                        gate, &bev_ambiguous);
+                    if (bev_ambiguous)
+                        continue;
+                    std::vector<PoseGraphEdge> bev_edges;
+                    bev_edges.reserve(bev_seeds.size());
                     for (const auto& seed : bev_seeds) {
-                        edge = tryVerifyCandidate(seed.R_target_from_src, seed.t_target_from_src);
-                        if (edge)
-                            break;
+                        if (auto cand = tryVerifyCandidate(seed.R_target_from_src, seed.t_target_from_src))
+                            bev_edges.push_back(std::move(*cand));
                     }
+                    bool aliased = false;
+                    for (size_t i = 0; i < bev_edges.size() && !aliased; ++i) {
+                        for (size_t j = i + 1; j < bev_edges.size(); ++j) {
+                            const double dp = (bev_edges[i].t_from_to - bev_edges[j].t_from_to).norm();
+                            const double dr =
+                                engine::logSO3(bev_edges[i].R_from_to.transpose() * bev_edges[j].R_from_to).norm();
+                            if (dp > 0.50 || dr > 0.05) {
+                                aliased = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!aliased && !bev_edges.empty())
+                        edge = std::move(bev_edges.front());
                 }
                 if (edge)
                     out_edges[ci] = std::move(edge);

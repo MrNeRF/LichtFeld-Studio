@@ -3627,3 +3627,472 @@ TEST(LoopClosureAndGravityTest, YawOnlyGaugeUnbendsTiltedKeyframeZeroWhilePreser
     }
     EXPECT_LT(std::abs(p_opt.back().z() - p_opt.front().z()), 0.25);
 }
+
+TEST(IeskfGravityAndDegeneracyTest, FrozenAnchorVetoesSlowConstantVelocitySmoothAccelAndSlowTripodPan) {
+    // Structured room with floor, side walls, end walls, and staggered alcoves so all 3
+    // translational and rotational axes are observable in LiDAR.
+    std::vector<Eigen::Vector3d> room;
+    for (double x = -5.0; x <= 35.0; x += 0.25)
+        for (double y = -6.0; y <= 6.0; y += 0.25)
+            room.emplace_back(x, y, -1.5);
+    for (double x = -5.0; x <= 35.0; x += 0.25) {
+        for (double z = -1.5; z <= 3.0; z += 0.25) {
+            room.emplace_back(x, -6.0, z);
+            room.emplace_back(x, 6.0, z);
+        }
+    }
+    for (double y = -6.0; y <= 6.0; y += 0.25) {
+        for (double z = -1.5; z <= 3.0; z += 0.25) {
+            room.emplace_back(-5.0, y, z);
+            room.emplace_back(35.0, y, z);
+        }
+    }
+    for (double bx = 4.0; bx <= 30.0; bx += 5.0) {
+        for (double y = 2.0; y <= 6.0; y += 0.20)
+            for (double z = -1.5; z <= 3.0; z += 0.20)
+                room.emplace_back(bx, y, z);
+        for (double y = -6.0; y <= -2.0; y += 0.20)
+            for (double z = -1.5; z <= 3.0; z += 0.20)
+                room.emplace_back(bx + 2.5, y, z);
+    }
+    VoxelSurfelMap map(0.40, 20, 0.08, 120'000);
+    map.insert(room);
+    map.finalizePlanes();
+
+    LioParams params;
+    auto initClean = [&](NavState& nav_out, uint64_t& last_end_out) {
+        const uint64_t t0 = 10'000'000'000ULL;
+        std::vector<Ros1ImuSample> init_samples;
+        for (int i = 0; i < 80; ++i) {
+            Ros1ImuSample s;
+            s.timestamp_ns = t0 + uint64_t(i) * 5'000'000ULL;
+            s.accel = {0.0, 0.0, params.gravity_mag};
+            s.gyro = {0.0, 0.0, 0.0};
+            init_samples.push_back(s);
+        }
+        const auto init = initImuFromStatic(init_samples, params, nav_out, false);
+        EXPECT_TRUE(init.initialized);
+        EXPECT_TRUE(init.static_verified);
+        last_end_out = t0 + 400'000'000ULL;
+        return init.accel_scale;
+    };
+
+    // 1. Smooth slow constant velocity (0.35 m/s and 0.18 m/s) with zero IMU vibration must NEVER trigger ZUPT.
+    for (const double v_true : {0.35, 0.18}) {
+        NavState nav;
+        uint64_t last_end = 0;
+        const double accel_scale = initClean(nav, last_end);
+        nav.v = Eigen::Vector3d(v_true, 0.0, 0.0);
+        nav.p.setZero();
+        nav.R.setIdentity();
+        std::deque<Ros1ImuSample> imu_q;
+        uint32_t zupt_triggers = 0;
+        for (int s_idx = 0; s_idx < 40; ++s_idx) {
+            const uint64_t scan_start = last_end;
+            const double t_s = double(s_idx) * 0.1;
+            for (int k = 1; k <= 20; ++k) {
+                Ros1ImuSample im;
+                im.timestamp_ns = scan_start + uint64_t(k) * 5'000'000ULL;
+                im.accel = {0.0, 0.0, params.gravity_mag};
+                im.gyro = {0.0, 0.0, 0.0};
+                imu_q.push_back(im);
+            }
+            LivoxLidarScan scan;
+            scan.timebase_ns = scan_start;
+            for (size_t i = 0; i < room.size(); ++i) {
+                const double dt_pt = (double(i) / double(room.size())) * 0.095;
+                const Eigen::Vector3d lp = room[i] - Eigen::Vector3d(v_true * (t_s + dt_pt), 0.0, 0.0);
+                if (lp.squaredNorm() > 25.0 * 25.0 || lp.squaredNorm() < 1.5 * 1.5)
+                    continue;
+                scan.points.push_back({static_cast<uint32_t>(dt_pt * 1e9),
+                                       float(lp.x()), float(lp.y()), float(lp.z()), 80u, 0u, 0u});
+            }
+            const auto upd = propagateDeskewAndUpdateIeskf(
+                scan, imu_q, last_end, accel_scale,
+                Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav);
+            ASSERT_TRUE(upd.accepted);
+            if (nav.static_imu_streak >= 3u)
+                ++zupt_triggers;
+        }
+        EXPECT_EQ(zupt_triggers, 0u) << "Slow CV (" << v_true << " m/s) must not latch ZUPT";
+        EXPECT_NEAR(nav.p.x(), v_true * 4.0, 0.15);
+        EXPECT_GT(nav.v.x(), 0.70 * v_true);
+    }
+
+    // 2. Smooth 0.5 m/s^2 acceleration from rest after a locked dwell must exit ZUPT cleanly without re-latching.
+    {
+        NavState nav;
+        uint64_t last_end = 0;
+        const double accel_scale = initClean(nav, last_end);
+        std::deque<Ros1ImuSample> imu_q;
+        for (int s_idx = 0; s_idx < 25; ++s_idx) {
+            const uint64_t scan_start = last_end;
+            const bool accel_phase = (s_idx >= 5);
+            const double t_a0 = accel_phase ? double(s_idx - 5) * 0.1 : 0.0;
+            for (int k = 1; k <= 20; ++k) {
+                Ros1ImuSample im;
+                im.timestamp_ns = scan_start + uint64_t(k) * 5'000'000ULL;
+                im.accel = {accel_phase ? 0.5 : 0.0, 0.0, params.gravity_mag};
+                im.gyro = {0.0, 0.0, 0.0};
+                imu_q.push_back(im);
+            }
+            LivoxLidarScan scan;
+            scan.timebase_ns = scan_start;
+            for (size_t i = 0; i < room.size(); ++i) {
+                const double dt_pt = (double(i) / double(room.size())) * 0.095;
+                const double ta = accel_phase ? (t_a0 + dt_pt) : 0.0;
+                const Eigen::Vector3d lp = room[i] - Eigen::Vector3d(0.25 * ta * ta, 0.0, 0.0);
+                if (lp.squaredNorm() > 25.0 * 25.0 || lp.squaredNorm() < 1.5 * 1.5)
+                    continue;
+                scan.points.push_back({static_cast<uint32_t>(dt_pt * 1e9),
+                                       float(lp.x()), float(lp.y()), float(lp.z()), 80u, 0u, 0u});
+            }
+            const auto upd = propagateDeskewAndUpdateIeskf(
+                scan, imu_q, last_end, accel_scale,
+                Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav);
+            ASSERT_TRUE(upd.accepted);
+        }
+        EXPECT_NEAR(nav.p.x(), 1.0, 0.15);
+        EXPECT_GT(nav.v.x(), 0.85);
+        EXPECT_EQ(nav.static_imu_streak, 0u);
+    }
+
+    // 3. Slow 0.025 rad/s tripod pan (below raw 0.035 rad/s IMU gate) must not absorb true rotation into bg.
+    {
+        NavState nav;
+        uint64_t last_end = 0;
+        const double accel_scale = initClean(nav, last_end);
+        nav.P.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * (3e-3 * 3e-3);
+        std::deque<Ros1ImuSample> imu_q;
+        constexpr double kWz = 0.025;
+        for (int s_idx = 0; s_idx < 80; ++s_idx) {
+            const uint64_t scan_start = last_end;
+            const double t_s = double(s_idx) * 0.1;
+            for (int k = 1; k <= 20; ++k) {
+                Ros1ImuSample im;
+                im.timestamp_ns = scan_start + uint64_t(k) * 5'000'000ULL;
+                im.accel = {0.0, 0.0, params.gravity_mag};
+                im.gyro = {0.0, 0.0, kWz};
+                imu_q.push_back(im);
+            }
+            LivoxLidarScan scan;
+            scan.timebase_ns = scan_start;
+            for (size_t i = 0; i < room.size(); i += 2) {
+                const double dt_pt = (double(i) / double(room.size())) * 0.095;
+                const Eigen::Matrix3d R_true = engine::expSO3(Eigen::Vector3d(0.0, 0.0, kWz * (t_s + dt_pt)));
+                const Eigen::Vector3d lp = R_true.transpose() * room[i];
+                if (lp.squaredNorm() > 25.0 * 25.0 || lp.squaredNorm() < 1.5 * 1.5)
+                    continue;
+                scan.points.push_back({static_cast<uint32_t>(dt_pt * 1e9),
+                                       float(lp.x()), float(lp.y()), float(lp.z()), 80u, 0u, 0u});
+            }
+            const auto upd = propagateDeskewAndUpdateIeskf(
+                scan, imu_q, last_end, accel_scale,
+                Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav);
+            ASSERT_TRUE(upd.accepted);
+        }
+        EXPECT_LT(std::abs(nav.bg.z()), 0.001) << "Slow tripod pan must not corrupt gyro bias even over 8 s";
+    }
+
+    // 4. Physically stationary sensor with an injected 0.80 m/s velocity slip must recover ZUPT in <= 6 scans
+    //    (including exempting zupt_active from the 0.30 m/s per-scan dv clamp).
+    {
+        NavState nav;
+        uint64_t last_end = 0;
+        const double accel_scale = initClean(nav, last_end);
+        nav.v = Eigen::Vector3d(0.80, 0.0, 0.0);
+        std::deque<Ros1ImuSample> imu_q;
+        for (int s_idx = 0; s_idx < 8; ++s_idx) {
+            const uint64_t scan_start = last_end;
+            for (int k = 1; k <= 20; ++k) {
+                Ros1ImuSample im;
+                im.timestamp_ns = scan_start + uint64_t(k) * 5'000'000ULL;
+                im.accel = {0.0, 0.0, params.gravity_mag};
+                im.gyro = {0.0, 0.0, 0.0};
+                imu_q.push_back(im);
+            }
+            LivoxLidarScan scan;
+            scan.timebase_ns = scan_start;
+            for (size_t i = 0; i < room.size(); i += 2) {
+                const Eigen::Vector3d& lp = room[i];
+                if (lp.squaredNorm() > 25.0 * 25.0 || lp.squaredNorm() < 1.5 * 1.5)
+                    continue;
+                scan.points.push_back({static_cast<uint32_t>((i * 95'000'000ULL) / room.size()),
+                                       float(lp.x()), float(lp.y()), float(lp.z()), 80u, 0u, 0u});
+            }
+            const auto upd = propagateDeskewAndUpdateIeskf(
+                scan, imu_q, last_end, accel_scale,
+                Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav);
+            ASSERT_TRUE(upd.accepted);
+        }
+        EXPECT_GE(nav.static_imu_streak, 3u);
+        EXPECT_LT(nav.v.norm(), 0.08);
+    }
+
+    // 5. Featureless infinite corridor at 1.0 m/s (floor + parallel walls only, zero X observability)
+    //    must NEVER falsely declare proven_still_recovery.
+    {
+        std::vector<Eigen::Vector3d> tube;
+        for (double x = -10.0; x <= 40.0; x += 0.25) {
+            for (double y = -3.0; y <= 3.0; y += 0.25) {
+                tube.emplace_back(x, y, -1.5);
+                tube.emplace_back(x, y, 2.5);
+            }
+            for (double z = -1.5; z <= 2.5; z += 0.25) {
+                tube.emplace_back(x, -3.0, z);
+                tube.emplace_back(x, 3.0, z);
+            }
+        }
+        VoxelSurfelMap tube_map(0.40, 20, 0.08, 120'000);
+        tube_map.insert(tube);
+        tube_map.finalizePlanes();
+
+        NavState nav;
+        uint64_t last_end = 0;
+        const double accel_scale = initClean(nav, last_end);
+        nav.v = Eigen::Vector3d(1.0, 0.0, 0.0);
+        std::deque<Ros1ImuSample> imu_q;
+        for (int s_idx = 0; s_idx < 10; ++s_idx) {
+            const uint64_t scan_start = last_end;
+            const double t_s = double(s_idx) * 0.1;
+            for (int k = 1; k <= 20; ++k) {
+                Ros1ImuSample im;
+                im.timestamp_ns = scan_start + uint64_t(k) * 5'000'000ULL;
+                im.accel = {0.0, 0.0, params.gravity_mag};
+                im.gyro = {0.0, 0.0, 0.0};
+                imu_q.push_back(im);
+            }
+            LivoxLidarScan scan;
+            scan.timebase_ns = scan_start;
+            for (size_t i = 0; i < tube.size(); i += 2) {
+                const double dt_pt = (double(i) / double(tube.size())) * 0.095;
+                const Eigen::Vector3d lp = tube[i] - Eigen::Vector3d(1.0 * (t_s + dt_pt), 0.0, 0.0);
+                if (lp.squaredNorm() > 15.0 * 15.0 || lp.squaredNorm() < 1.2 * 1.2)
+                    continue;
+                scan.points.push_back({static_cast<uint32_t>(dt_pt * 1e9),
+                                       float(lp.x()), float(lp.y()), float(lp.z()), 80u, 0u, 0u});
+            }
+            const auto upd = propagateDeskewAndUpdateIeskf(
+                scan, imu_q, last_end, accel_scale,
+                Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, tube_map, nav);
+            ASSERT_TRUE(upd.accepted);
+            EXPECT_EQ(nav.static_imu_streak, 0u) << "Corridor 1.0 m/s cruise must not falsely trigger ZUPT";
+        }
+        EXPECT_GT(nav.v.x(), 0.85);
+    }
+
+    // 6. Diagonal 45-deg slow constant velocity (0.15 m/s): subspace displacement veto must stay
+    //    rotation-invariant and block ZUPT even when each individual axis moves < 12 mm per scan.
+    {
+        NavState nav;
+        uint64_t last_end = 0;
+        const double accel_scale = initClean(nav, last_end);
+        const Eigen::Vector3d v_diag(0.15 * std::sqrt(0.5), 0.15 * std::sqrt(0.5), 0.0);
+        nav.v = v_diag;
+        std::deque<Ros1ImuSample> imu_q;
+        uint32_t zupt_triggers = 0;
+        for (int s_idx = 0; s_idx < 30; ++s_idx) {
+            const uint64_t scan_start = last_end;
+            const double t_s = double(s_idx) * 0.1;
+            for (int k = 1; k <= 20; ++k) {
+                Ros1ImuSample im;
+                im.timestamp_ns = scan_start + uint64_t(k) * 5'000'000ULL;
+                im.accel = {0.0, 0.0, params.gravity_mag};
+                im.gyro = {0.0, 0.0, 0.0};
+                imu_q.push_back(im);
+            }
+            LivoxLidarScan scan;
+            scan.timebase_ns = scan_start;
+            for (size_t i = 0; i < room.size(); i += 2) {
+                const double dt_pt = (double(i) / double(room.size())) * 0.095;
+                const Eigen::Vector3d lp = room[i] - v_diag * (t_s + dt_pt);
+                if (lp.squaredNorm() > 25.0 * 25.0 || lp.squaredNorm() < 1.5 * 1.5)
+                    continue;
+                scan.points.push_back({static_cast<uint32_t>(dt_pt * 1e9),
+                                       float(lp.x()), float(lp.y()), float(lp.z()), 80u, 0u, 0u});
+            }
+            const auto upd = propagateDeskewAndUpdateIeskf(
+                scan, imu_q, last_end, accel_scale,
+                Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav);
+            ASSERT_TRUE(upd.accepted);
+            if (nav.static_imu_streak >= 3u)
+                ++zupt_triggers;
+        }
+        EXPECT_EQ(zupt_triggers, 0u);
+        EXPECT_NEAR(nav.p.head<2>().norm(), 0.45, 0.06);
+    }
+
+    // 7. Smooth 0.5 m/s^2 deceleration followed by genuine stationary dwell must NOT permanently
+    //    suppress ZUPT recovery (an unverified decelerating anchor must never poison f_world_rest).
+    {
+        NavState nav;
+        uint64_t last_end = 0;
+        const double accel_scale = initClean(nav, last_end);
+        nav.v = Eigen::Vector3d(0.45, 0.0, 0.0);
+        std::deque<Ros1ImuSample> imu_q;
+        double x_cur = 0.0;
+        double v_cur = 0.45;
+        for (int s_idx = 0; s_idx < 25; ++s_idx) {
+            const uint64_t scan_start = last_end;
+            const bool decel = (s_idx < 9); // 0.9 s at -0.5 m/s^2 brings v from 0.45 -> 0.0
+            const double ax = decel ? -0.5 : 0.0;
+            for (int k = 1; k <= 20; ++k) {
+                Ros1ImuSample im;
+                im.timestamp_ns = scan_start + uint64_t(k) * 5'000'000ULL;
+                im.accel = {ax, 0.0, params.gravity_mag};
+                im.gyro = {0.0, 0.0, 0.0};
+                imu_q.push_back(im);
+            }
+            LivoxLidarScan scan;
+            scan.timebase_ns = scan_start;
+            for (size_t i = 0; i < room.size(); i += 2) {
+                const double dt_pt = (double(i) / double(room.size())) * 0.095;
+                const double xp = x_cur + v_cur * dt_pt + 0.5 * ax * dt_pt * dt_pt;
+                const Eigen::Vector3d lp = room[i] - Eigen::Vector3d(xp, 0.0, 0.0);
+                if (lp.squaredNorm() > 25.0 * 25.0 || lp.squaredNorm() < 1.5 * 1.5)
+                    continue;
+                scan.points.push_back({static_cast<uint32_t>(dt_pt * 1e9),
+                                       float(lp.x()), float(lp.y()), float(lp.z()), 80u, 0u, 0u});
+            }
+            const auto upd = propagateDeskewAndUpdateIeskf(
+                scan, imu_q, last_end, accel_scale,
+                Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav);
+            ASSERT_TRUE(upd.accepted);
+            x_cur += v_cur * 0.1 + 0.5 * ax * 0.01;
+            v_cur = std::max(0.0, v_cur + ax * 0.1);
+        }
+        EXPECT_GE(nav.static_imu_streak, 5u) << "Genuine rest after smooth deceleration must re-lock ZUPT";
+        EXPECT_LT(nav.v.norm(), 0.05);
+    }
+
+    // 8. 20-second static dwell followed immediately by an 8-second slow tripod pan (0.025 rad/s):
+    //    rolling pan-onset reference must prevent ZARU from corrupting bg_z.
+    {
+        NavState nav;
+        uint64_t last_end = 0;
+        const double accel_scale = initClean(nav, last_end);
+        nav.P.block<3, 3>(9, 9) = Eigen::Matrix3d::Identity() * (3e-3 * 3e-3);
+        std::deque<Ros1ImuSample> imu_q;
+        constexpr double kPanRate = 0.025;
+        for (int s_idx = 0; s_idx < 280; ++s_idx) {
+            const uint64_t scan_start = last_end;
+            const bool panning = (s_idx >= 200);
+            const double t_pan0 = panning ? double(s_idx - 200) * 0.1 : 0.0;
+            const double wz = panning ? kPanRate : 0.0;
+            for (int k = 1; k <= 20; ++k) {
+                Ros1ImuSample im;
+                im.timestamp_ns = scan_start + uint64_t(k) * 5'000'000ULL;
+                im.accel = {0.0, 0.0, params.gravity_mag};
+                im.gyro = {0.0, 0.0, wz};
+                imu_q.push_back(im);
+            }
+            LivoxLidarScan scan;
+            scan.timebase_ns = scan_start;
+            for (size_t i = 0; i < room.size(); i += 3) {
+                const double dt_pt = (double(i) / double(room.size())) * 0.095;
+                const double yaw = panning ? (kPanRate * (t_pan0 + dt_pt)) : 0.0;
+                const Eigen::Matrix3d R_true = engine::expSO3(Eigen::Vector3d(0.0, 0.0, yaw));
+                const Eigen::Vector3d lp = R_true.transpose() * room[i];
+                if (lp.squaredNorm() > 25.0 * 25.0 || lp.squaredNorm() < 1.5 * 1.5)
+                    continue;
+                scan.points.push_back({static_cast<uint32_t>(dt_pt * 1e9),
+                                       float(lp.x()), float(lp.y()), float(lp.z()), 80u, 0u, 0u});
+            }
+            const auto upd = propagateDeskewAndUpdateIeskf(
+                scan, imu_q, last_end, accel_scale,
+                Eigen::Matrix3d::Identity(), Eigen::Vector3d::Zero(), params, map, nav);
+            ASSERT_TRUE(upd.accepted);
+        }
+        EXPECT_LT(std::abs(nav.bg.z()), 0.002)
+            << "Slow tripod pan after 20 s static dwell must not corrupt bg_z via ZARU";
+    }
+}
+
+TEST(LoopClosureAndGravityTest, MultiFloorSlabClearanceAndMicroSplitFlush) {
+    // 1. Multi-floor identical floor plans separated by dz = 3.5 m must NEVER falsely snap
+    //    either at moderate path length (L = 800 m, horizontal Z budget) or at very long path
+    //    length (L = 2000 m) when an indoor flat overhead ceiling slab (H_c = 3.0 m) is present.
+    auto runMultiFloor = [](const double radius_m, const bool with_ceiling) {
+        std::vector<Eigen::Vector3d> floor_plan;
+        for (double x = -12.0; x <= 12.0; x += 0.18) {
+            for (double y = -12.0; y <= 12.0; y += 0.18) {
+                floor_plan.emplace_back(x, y, -1.5);
+                if (with_ceiling)
+                    floor_plan.emplace_back(x, y, 1.5);
+            }
+        }
+        auto addWallBox = [&](double x0, double x1, double y0, double y1, double z0, double z1, double step) {
+            for (double z = z0; z <= z1; z += step) {
+                for (double x = x0; x <= x1; x += step) {
+                    floor_plan.emplace_back(x, y0, z);
+                    floor_plan.emplace_back(x, y1, z);
+                }
+                for (double y = y0; y <= y1; y += step) {
+                    floor_plan.emplace_back(x0, y, z);
+                    floor_plan.emplace_back(x1, y, z);
+                }
+            }
+        };
+        addWallBox(6.0, 12.0, -8.0, 5.0, -1.5, 1.4, 0.15);
+        addWallBox(-11.0, -3.0, 6.0, 11.0, -1.5, 1.4, 0.15);
+        addWallBox(-9.0, -6.5, -9.5, -7.0, -1.5, 1.4, 0.15);
+        const auto plan_ds = voxelDownsample(floor_plan, 0.12);
+
+        constexpr size_t kN = 86;
+        std::vector<LidarKeyframe> kfs(kN);
+        for (size_t i = 0; i < kN; ++i) {
+            kfs[i].id = i;
+            kfs[i].t_ns = uint64_t(i) * 1'000'000'000ULL;
+            kfs[i].end_t_ns = kfs[i].t_ns;
+            const double ang = 2.0 * std::numbers::pi * double(i) / double(kN - 1);
+            kfs[i].R_WI = Eigen::Matrix3d::Identity();
+            kfs[i].p_WI = Eigen::Vector3d(radius_m * (1.0 - std::cos(ang)),
+                                          radius_m * std::sin(ang),
+                                          3.5 * double(i) / double(kN - 1));
+        }
+        for (size_t k = 0; k <= 6; ++k)
+            for (const auto& pw : plan_ds)
+                kfs[k].scan_imu_icp.push_back(pw - kfs[k].p_WI);
+        for (size_t k = kN - 5; k < kN; ++k)
+            for (const auto& pw : plan_ds)
+                kfs[k].scan_imu_icp.push_back((pw + Eigen::Vector3d(0.0, 0.0, 3.5)) - kfs[k].p_WI);
+
+        bool had_cand = false;
+        const auto edge = tryLoopClosure(kfs, kN - 1, 20, 20.0, nullptr, &had_cand, 15.0, 12.0);
+        EXPECT_TRUE(had_cand);
+        EXPECT_FALSE(edge.has_value());
+    };
+    runMultiFloor(128.0, false); // L ~= 800 m: rejected by horizontal Z gate
+    runMultiFloor(320.0, true);  // L ~= 2000 m with 3.0 m ceiling slab: rejected by overhead slab clearance veto
+
+    // 2. StationarySubmapBuilder::flush() must extend end_t_ns across micro-splits within 10 s,
+    //    while preserving a separate submap on a genuine return > 10 s later.
+    std::vector<Eigen::Vector3d> dense_scan;
+    for (double x = -4.0; x <= 4.0; x += 0.20)
+        for (double y = -4.0; y <= 4.0; y += 0.20)
+            dense_scan.emplace_back(x, y, -1.0);
+    LidarKeyframe kf0;
+    kf0.id = 0;
+    kf0.R_WI = Eigen::Matrix3d::Identity();
+    kf0.p_WI = Eigen::Vector3d::Zero();
+    StationarySubmapBuilder builder;
+    const Eigen::Vector3d calm_up(0.0, 0.0, 98.0);
+    // Dwell A: 24 scans (t = 0..2.3 s)
+    for (int i = 0; i < 24; ++i)
+        builder.feedScan(uint64_t(i) * 100'000'000ULL, dense_scan, kf0.R_WI, kf0.p_WI, uint32_t(i + 6), 10, calm_up, kf0);
+    builder.flush();
+    ASSERT_EQ(builder.submaps().size(), 1u);
+    const uint64_t end_a = builder.submaps().front().end_t_ns;
+    // Micro-split B (smaller, 14 scans) 6 s later (t = 8.0..9.3 s): must merge and extend end_t_ns!
+    for (int i = 0; i < 14; ++i)
+        builder.feedScan(8'000'000'000ULL + uint64_t(i) * 100'000'000ULL, dense_scan, kf0.R_WI, kf0.p_WI, uint32_t(i + 6), 10, calm_up, kf0);
+    builder.flush();
+    ASSERT_EQ(builder.submaps().size(), 1u);
+    EXPECT_GT(builder.submaps().front().end_t_ns, end_a);
+    EXPECT_EQ(builder.submaps().front().end_t_ns, 9'300'000'000ULL);
+    // Genuine revisit C 30 s later (t = 40.0..41.9 s): must create a 2nd distinct submap!
+    for (int i = 0; i < 20; ++i)
+        builder.feedScan(40'000'000'000ULL + uint64_t(i) * 100'000'000ULL, dense_scan, kf0.R_WI, kf0.p_WI, uint32_t(i + 6), 10, calm_up, kf0);
+    builder.flush();
+    EXPECT_EQ(builder.submaps().size(), 2u);
+}

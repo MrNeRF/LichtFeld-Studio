@@ -1197,18 +1197,34 @@ namespace lfs::slam {
 
             if (scan_reliable_for_map) {
                 const double surfel_max_r2 = params.surfel_max_range_m * params.surfel_max_range_m;
-                const bool has_reg_refl = (upd.scan_reg_reflectivity.size() == upd.scan_reg.size());
+                // On a moving start (first scan not kinematically static), 0.25 m registration voxels
+                // yield <= 2.6 pts per 0.40 m planar surfel (< 5 needed), forcing scan 1 to run blind
+                // and smearing perpendicular walls across consecutive scans. Seed scan 0 at
+                // 0.375 * surfel_voxel_m (~0.15 m) ONLY when starting in motion so single-scan planes
+                // form immediately while static starts retain multi-sweep averaging.
+                DownsampledCloud seed_ds;
+                const bool use_fine_seed = (seeded_map_scans == 0 && nav.static_imu_streak == 0 &&
+                                            !upd.deskewed_imu.empty());
+                if (use_fine_seed) {
+                    const double seed_leaf = std::min(params.reg_voxel_m, 0.375 * params.surfel_voxel_m);
+                    seed_ds = voxelDownsampleWithReflectivity(
+                        upd.deskewed_imu, upd.deskewed_reflectivity, seed_leaf);
+                }
+                const auto& insert_pts = (use_fine_seed && !seed_ds.points.empty()) ? seed_ds.points : upd.scan_reg;
+                const auto& insert_refl =
+                    (use_fine_seed && !seed_ds.points.empty()) ? seed_ds.reflectivity : upd.scan_reg_reflectivity;
+                const bool has_reg_refl = (insert_refl.size() == insert_pts.size());
                 std::vector<Eigen::Vector3d> world_reg;
                 std::vector<uint8_t> world_refl;
-                world_reg.reserve(upd.scan_reg.size());
+                world_reg.reserve(insert_pts.size());
                 if (has_reg_refl)
-                    world_refl.reserve(upd.scan_reg.size());
-                for (size_t i = 0; i < upd.scan_reg.size(); ++i) {
-                    const auto& pb = upd.scan_reg[i];
+                    world_refl.reserve(insert_pts.size());
+                for (size_t i = 0; i < insert_pts.size(); ++i) {
+                    const auto& pb = insert_pts[i];
                     if (pb.squaredNorm() <= surfel_max_r2) {
                         world_reg.push_back(nav.R * pb + nav.p);
                         if (has_reg_refl)
-                            world_refl.push_back(upd.scan_reg_reflectivity[i]);
+                            world_refl.push_back(insert_refl[i]);
                     }
                 }
                 if (!world_reg.empty())
@@ -1646,6 +1662,8 @@ namespace lfs::slam {
                 }
             });
 
+            if (stop.stop_requested())
+                return 0;
             size_t added = 0;
             for (size_t i = 0; i < cand_ids.size(); ++i) {
                 if (results[i].had_cand) {
