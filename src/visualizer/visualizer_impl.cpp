@@ -5096,14 +5096,30 @@ namespace lfs::vis {
             trainer_manager_->resumeTraining();
             return {};
         }
+        if (trainer_manager_->hasTrainer() && !trainer_manager_->hasInitializedTrainer()) {
+            if (auto preflight = trainer_manager_->preflightFreshStart(); !preflight) {
+                const std::string message(preflight.error().user_message());
+                lfs::ErrorBus::instance().publish(makeFrameNotification(
+                    preflight.error().code(),
+                    lfs::ErrorDomain::Training,
+                    lfs::Severity::Error,
+                    lfs::ErrorSurface::Modal,
+                    message, message, {}, LFS_SOURCE_SITE_CURRENT(), "training.start"));
+                return std::unexpected(message);
+            }
+        }
         if (project_lifecycle_) {
             if (auto prepared =
                     project_lifecycle_
                         ->prepareTrainingStartProjectAsync([this]() -> lfs::Result<void> {
                             if (!trainer_manager_->startTraining()) {
+                                const std::string reason =
+                                    trainer_manager_->getLastError().empty()
+                                        ? "The training manager rejected the start request."
+                                        : trainer_manager_->getLastError();
                                 return visualizerFailure<void>(
                                     lfs::ErrorCode::FailedPrecondition,
-                                    "The training manager rejected the start request.",
+                                    reason,
                                     "Training start rejected after project preparation", "training.start");
                             }
                             return {};
@@ -5115,8 +5131,12 @@ namespace lfs::vis {
             }
             return {};
         }
-        if (!trainer_manager_->startTraining())
-            return std::unexpected("The training manager rejected the start request");
+        if (!trainer_manager_->startTraining()) {
+            return std::unexpected(
+                trainer_manager_->getLastError().empty()
+                    ? "The training manager rejected the start request"
+                    : trainer_manager_->getLastError());
+        }
         return {};
     }
 
@@ -5597,6 +5617,7 @@ namespace lfs::vis {
             std::filesystem::path image_path;
             std::string image_name;
             std::optional<double> capture_seconds;
+            int camera_id = 0;
 
             auto operator<=>(const CameraTrainingBaseIdentity&) const = default;
         };
@@ -5608,7 +5629,7 @@ namespace lfs::vis {
         };
         std::map<CameraTrainingIdentity, bool> preserved_training_flags;
         std::map<CameraTrainingBaseIdentity, size_t> training_occurrences;
-        bool has_disabled_camera = false;
+        size_t preserved_disabled_count = 0;
         for (const auto* node : scene_manager_->getScene().getNodes()) {
             if (!node || node->type != core::NodeType::CAMERA || !node->camera ||
                 node->isExternalPreview())
@@ -5617,12 +5638,14 @@ namespace lfs::vis {
                 .image_path = node->camera->image_path().lexically_normal(),
                 .image_name = node->camera->image_name(),
                 .capture_seconds = node->camera->capture_seconds(),
+                .camera_id = node->camera->camera_id(),
             };
             const auto occurrence = training_occurrences[base]++;
             preserved_training_flags.insert_or_assign(
                 CameraTrainingIdentity{.base = std::move(base), .occurrence = occurrence},
                 node->training_enabled);
-            has_disabled_camera = has_disabled_camera || !node->training_enabled;
+            if (!node->training_enabled)
+                ++preserved_disabled_count;
         }
         // Reloading the source dataset reconstructs cameras, but project-only
         // masks belong to those images, not to the newly generated node UUIDs.
@@ -5679,7 +5702,7 @@ namespace lfs::vis {
         std::optional<TrainerManager::AutoScheduleSuspension> schedule_suspension;
         if (trainer_manager_)
             schedule_suspension.emplace(
-                trainer_manager_->suspendAutoScheduleReconciliation());
+                trainer_manager_->suspendAutoScheduleReconciliation(/*defer_ready_publication=*/true));
 
         auto result = data_loader_->loadDataset(path);
         if (!result && reset_params && init_path && !init_path->empty()) {
@@ -5727,10 +5750,11 @@ namespace lfs::vis {
                 scene.notifyMutation(core::Scene::MutationType::CAMERA_MASK_CHANGED);
         }
 
-        if (has_disabled_camera) {
+        if (preserved_disabled_count > 0) {
             auto& scene = scene_manager_->getScene();
             std::map<CameraTrainingBaseIdentity, size_t> restored_occurrences;
             std::vector<core::Scene::CameraTrainingFlag> restored_flags;
+            size_t matched_disabled_count = 0;
             for (const auto* node : scene.getNodes()) {
                 if (!node || node->type != core::NodeType::CAMERA || !node->camera ||
                     node->isExternalPreview())
@@ -5739,17 +5763,25 @@ namespace lfs::vis {
                     .image_path = node->camera->image_path().lexically_normal(),
                     .image_name = node->camera->image_name(),
                     .capture_seconds = node->camera->capture_seconds(),
+                    .camera_id = node->camera->camera_id(),
                 };
                 const auto occurrence = restored_occurrences[base]++;
                 const auto found = preserved_training_flags.find(
                     CameraTrainingIdentity{.base = std::move(base), .occurrence = occurrence});
-                if (found != preserved_training_flags.end() &&
-                    node->training_enabled != found->second) {
-                    restored_flags.push_back({
-                        .camera_id = node->id,
-                        .enabled = found->second,
-                    });
+                if (found != preserved_training_flags.end()) {
+                    if (!found->second)
+                        ++matched_disabled_count;
+                    if (node->training_enabled != found->second) {
+                        restored_flags.push_back({
+                            .camera_id = node->id,
+                            .enabled = found->second,
+                        });
+                    }
                 }
+            }
+            if (matched_disabled_count < preserved_disabled_count) {
+                LOG_WARN("Reset could not match {} disabled camera(s) after reload",
+                         preserved_disabled_count - matched_disabled_count);
             }
             if (!restored_flags.empty()) {
                 core::Scene::Transaction transaction(scene);
@@ -5762,6 +5794,7 @@ namespace lfs::vis {
             }
         }
 
+        schedule_suspension.reset();
         restore_camera();
     }
 

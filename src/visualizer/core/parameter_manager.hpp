@@ -29,17 +29,19 @@ namespace lfs::vis {
     class LFS_VIS_API ParameterManager {
     public:
         class PreparedAutoScale {
-        public:
-            [[nodiscard]] bool changesParameters() const noexcept { return changed_; }
-
         private:
             friend class ParameterManager;
             std::array<lfs::core::param::OptimizationParameters, 3> candidates_;
             lfs::io::project::TemporalAutoStates temporal_auto_;
             std::uint64_t source_serial_ = 0;
-            std::optional<size_t> temporal_target_;
-            size_t image_count_ = 0;
             bool changed_ = false;
+        };
+
+        struct StepScheduleState {
+            std::array<nlohmann::json, 3> schedules;
+            lfs::io::project::TemporalAutoStates temporal_auto;
+
+            friend bool operator==(const StepScheduleState&, const StepScheduleState&) = default;
         };
 
         enum class AutoScaleCommitResult : uint8_t {
@@ -84,6 +86,17 @@ namespace lfs::vis {
         [[nodiscard]] lfs::core::param::OptimizationParameters& getActiveParams();
         [[nodiscard]] const lfs::core::param::OptimizationParameters& getActiveParams() const;
 
+        [[nodiscard]] static float imageCountScaler(size_t image_count) noexcept;
+        [[nodiscard]] static size_t temporalTargetIterations(size_t distinct_times);
+        [[nodiscard]] bool isCliStepLocked(std::string_view strategy) const;
+        [[nodiscard]] StepScheduleState captureStepScheduleState() const;
+        [[nodiscard]] bool canRestoreStepScheduleState(
+            const StepScheduleState& expected_current,
+            const StepScheduleState& target) const;
+        [[nodiscard]] bool restoreStepScheduleStateIfMatching(
+            const StepScheduleState& expected_current,
+            const StepScheduleState& target);
+
         void bindTrainingDataset(const core::param::DatasetConfig& dataset, bool temporal, bool restoring_project = false);
         [[nodiscard]] bool temporalAutoManual() const;
         [[nodiscard]] PreparedAutoScale prepareAutoScaleSteps(
@@ -122,6 +135,12 @@ namespace lfs::vis {
         [[nodiscard]] std::uint64_t dirtySerial() const {
             return dirty_serial_.load(std::memory_order_acquire);
         }
+        [[nodiscard]] std::uint64_t scheduleRevision() const noexcept {
+            return schedule_revision_.load(std::memory_order_acquire);
+        }
+        void bumpScheduleRevision() noexcept {
+            schedule_revision_.fetch_add(1, std::memory_order_acq_rel);
+        }
         void clearDirtyIfUnchanged(const std::uint64_t serial) {
             if (dirty_serial_.load(std::memory_order_acquire) == serial)
                 dirty_.store(false, std::memory_order_release);
@@ -134,7 +153,7 @@ namespace lfs::vis {
 
         template <typename F>
         void modifyActiveParams(F&& fn, std::optional<std::string_view> manual_temporal_strategy = std::nullopt) {
-            bool undistort_changed = false;
+            bool reconcile_needed = false;
             {
                 std::lock_guard lock(params_mutex_);
                 lfs::io::project::TemporalAutoState* state = nullptr;
@@ -144,10 +163,21 @@ namespace lfs::vis {
                     if (!state->source)
                         source = core::param::capture_step_schedule(getCurrentParams(*manual_temporal_strategy));
                 }
+                const std::string previous_strategy = active_strategy_;
                 auto& active = getActiveParams();
                 const bool previous_undistort = active.undistort;
+                const float previous_image_scaler = active.image_count_scaler;
+                const bool previous_scaler_enabled = active.steps_scaler > 0.0f;
                 fn(active);
-                undistort_changed = active.undistort != previous_undistort;
+                const auto& updated_active = getActiveParams();
+                const bool strategy_changed = active_strategy_ != previous_strategy;
+                const bool undistort_changed = updated_active.undistort != previous_undistort;
+                const bool baseline_changed = strategy_changed ||
+                                              updated_active.image_count_scaler != previous_image_scaler ||
+                                              (updated_active.steps_scaler > 0.0f) != previous_scaler_enabled;
+                if (baseline_changed)
+                    bumpScheduleRevision();
+                reconcile_needed = undistort_changed || strategy_changed;
                 if (state) {
                     if (source)
                         state->source = std::move(source);
@@ -155,7 +185,7 @@ namespace lfs::vis {
                 }
                 markDirty();
             }
-            if (undistort_changed) {
+            if (reconcile_needed) {
                 std::function<void()> callback;
                 {
                     std::lock_guard lock(auto_schedule_callback_mutex_);
@@ -172,6 +202,11 @@ namespace lfs::vis {
         }
 
     private:
+        [[nodiscard]] StepScheduleState captureStepScheduleStateLocked() const;
+        [[nodiscard]] std::optional<std::array<lfs::core::param::OptimizationParameters, 3>>
+        buildRestoredStepScheduleCandidatesLocked(
+            const StepScheduleState& expected_current,
+            const StepScheduleState& target) const;
         static size_t temporalRoleIndex(std::string_view strategy);
         lfs::io::project::TemporalAutoStates temporal_auto_;
         std::filesystem::path temporal_auto_dataset_;
@@ -216,6 +251,7 @@ namespace lfs::vis {
         std::function<void()> auto_schedule_reconcile_callback_;
         std::atomic<bool> dirty_{false};
         std::atomic<std::uint64_t> dirty_serial_{0};
+        std::atomic<std::uint64_t> schedule_revision_{0};
     };
 
 } // namespace lfs::vis

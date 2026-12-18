@@ -42,6 +42,7 @@ namespace lfs::python {
         [[nodiscard]] bool has_params() const;
 
     private:
+        void set_scaled_iterations_cpp(size_t target, bool manual_override);
         void set_impl(const std::string& prop_id, nb::object value, bool scale_schedule);
     };
 

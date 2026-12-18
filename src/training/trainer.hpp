@@ -353,6 +353,7 @@ namespace lfs::training {
             return is_running() ? project_snapshot_iteration() : get_current_iteration();
         }
         int get_total_iterations() const;
+        [[nodiscard]] size_t get_train_dataset_size() const noexcept { return train_dataset_size_; }
         std::filesystem::path get_output_path() const { return getParams().dataset.output_path; }
         float get_current_loss() const { return current_loss_.load(); }
         bool fillCameraLossColors(const std::vector<std::shared_ptr<const lfs::core::Camera>>& cameras,

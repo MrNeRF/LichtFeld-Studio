@@ -1082,6 +1082,7 @@
     "camera_selection_stale": "Scena zmieniła się podczas wyboru kamer.",
     "camera_selection_no_change": "Wybór kamer nie uległ zmianie.",
     "camera_training_viewer_thread": "Wybór kamer do treningu można zmieniać tylko w wątku podglądu.",
+    "camera_training_starting_blocked": "Nie można zmieniać wyboru kamer do treningu podczas inicjalizacji treningu.",
     "camera_training_duplicate_camera": "Tę samą kamerę wskazano więcej niż raz.",
     "camera_training_invalid_camera": "Wybór zawiera nieprawidłową kamerę.",
     "camera_training_external_camera": "Nie można zmieniać kamer z zewnętrznego podglądu.",

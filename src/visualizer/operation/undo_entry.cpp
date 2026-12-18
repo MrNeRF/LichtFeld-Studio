@@ -3812,8 +3812,12 @@ namespace lfs::vis::op {
     }
 
     CameraTrainingMaskEntry::CameraTrainingMaskEntry(
-        SceneManager& scene, std::string name, std::vector<CameraTrainingFlagDiff> diffs)
-        : scene_(scene), name_(std::move(name)), diffs_(std::move(diffs)) {}
+        SceneManager& scene, std::string name, std::vector<CameraTrainingFlagDiff> diffs,
+        std::optional<CameraTrainingScheduleDiff> schedule_diff)
+        : scene_(scene),
+          name_(std::move(name)),
+          diffs_(std::move(diffs)),
+          schedule_diff_(std::move(schedule_diff)) {}
 
     void CameraTrainingMaskEntry::apply(const bool use_after_state) {
         std::vector<lfs::core::Scene::CameraTrainingFlag> flags;
@@ -3821,7 +3825,7 @@ namespace lfs::vis::op {
         for (const auto& diff : diffs_) {
             const auto id = scene_.getScene().getNodeIdByUuid(diff.camera_uuid);
             const auto* const node = scene_.getScene().getNodeById(id);
-            if (!node || node->type != lfs::core::NodeType::CAMERA) {
+            if (!node || node->type != lfs::core::NodeType::CAMERA || node->isExternalPreview()) {
                 throw HistoryStaleEntryError(LOC("scene.camera_training_history_stale"));
             }
             flags.push_back({
@@ -3830,9 +3834,19 @@ namespace lfs::vis::op {
             });
         }
 
-        auto result = scene_.restoreCameraTrainingFlagsFromHistory(flags);
+        const ParameterManager::StepScheduleState* expected_schedule = nullptr;
+        const ParameterManager::StepScheduleState* target_schedule = nullptr;
+        if (schedule_diff_) {
+            expected_schedule = use_after_state ? &schedule_diff_->before : &schedule_diff_->after;
+            target_schedule = use_after_state ? &schedule_diff_->after : &schedule_diff_->before;
+        }
+        auto result = scene_.restoreCameraTrainingFlagsFromHistory(
+            flags, expected_schedule, target_schedule);
         if (!result) {
-            throw HistoryStaleEntryError(std::string(result.error().user_message()));
+            if (result.error().code() == lfs::ErrorCode::NotFound) {
+                throw HistoryStaleEntryError(std::string(result.error().user_message()));
+            }
+            throw std::runtime_error(std::string(result.error().user_message()));
         }
     }
 
@@ -3855,7 +3869,8 @@ namespace lfs::vis::op {
 
     size_t CameraTrainingMaskEntry::estimatedBytes() const {
         return sizeof(*this) + name_.capacity() +
-               diffs_.capacity() * sizeof(CameraTrainingFlagDiff);
+               diffs_.capacity() * sizeof(CameraTrainingFlagDiff) +
+               (schedule_diff_ ? sizeof(CameraTrainingScheduleDiff) : 0);
     }
 
     DirtyMask CameraTrainingMaskEntry::dirtyFlags() const {

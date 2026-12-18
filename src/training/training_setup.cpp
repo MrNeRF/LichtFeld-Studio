@@ -1298,6 +1298,8 @@ namespace lfs::training {
 
         std::map<double, std::map<std::filesystem::path, const core::Camera*>> observations;
         for (const auto& camera : active) {
+            if (!camera || !camera->has_image())
+                continue;
             const auto seconds = core::temporalObservationTime(camera.get());
             if (!seconds)
                 return std::unexpected(seconds.error());

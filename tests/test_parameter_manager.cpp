@@ -14,6 +14,7 @@
 #include "training/training_manager.hpp"
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <format>
@@ -1165,7 +1166,6 @@ namespace {
 
         policy.setStaticManualOverride(true);
         const auto same_dataset_generation = policy.generation();
-        parameters.resetToDefaults();
         policy.bindDataset("/tmp/dataset-a");
         EXPECT_EQ(policy.generation(), same_dataset_generation);
         EXPECT_TRUE(policy.staticManualOverride());
@@ -1175,7 +1175,13 @@ namespace {
         policy.setStaticManualOverride(false);
         EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
                   lfs::vis::AutoSchedulePolicy::Outcome::Unchanged);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+
+        // Replacing presets at the same camera count invalidates the cached marker.
+        parameters.resetToDefaults();
         EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+        ASSERT_TRUE(apply_auto_schedule(policy, parameters, scene).applied());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
 
         policy.setStaticManualOverride(true);
         const auto before_dataset_change = policy.generation();
@@ -1191,6 +1197,95 @@ namespace {
         EXPECT_FALSE(policy.staticManualOverride());
         ASSERT_FALSE(apply_auto_schedule(policy, parameters, scene).failed());
         EXPECT_EQ(parameters.copyActiveParams().iterations, 60'000u);
+    }
+
+    TEST(AutoSchedulePolicyTest, ConfigImportAndPresetReplacementInvalidateCachedMarker) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 900);
+        for (int index = 0; index < 900; ++index)
+            scene.addCamera(std::format("Camera {}", index), group,
+                            make_auto_schedule_camera(index));
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::AutoSchedulePolicy policy;
+        ASSERT_TRUE(apply_auto_schedule(policy, parameters, scene).applied());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 90'000u);
+        EXPECT_EQ(apply_auto_schedule(policy, parameters, scene).outcome,
+                  lfs::vis::AutoSchedulePolicy::Outcome::Unchanged);
+
+        const auto temp_dir = std::filesystem::temp_directory_path() /
+                              std::format("lfs-auto-schedule-config-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::create_directories(temp_dir);
+        const auto config_path = temp_dir / "config.json";
+        {
+            auto fresh = lfs::core::param::OptimizationParameters::mrnf_defaults();
+            fresh.iterations = 30'000;
+            fresh.steps_scaler = 1.0f;
+            fresh.image_count_scaler = 1.0f;
+            std::ofstream out(config_path);
+            out << fresh.to_json().dump(2);
+        }
+        const auto imported = parameters.importConfigFile(config_path, false, false);
+        std::filesystem::remove_all(temp_dir);
+        ASSERT_TRUE(imported) << imported.error().detail();
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+
+        const auto after_import = apply_auto_schedule(policy, parameters, scene);
+        EXPECT_TRUE(after_import.applied());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 90'000u);
+        EXPECT_FLOAT_EQ(parameters.copyActiveParams().image_count_scaler, 3.0f);
+
+        auto fresh_mcmc = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        parameters.importParams(fresh_mcmc);
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 30'000u);
+        const auto after_import_params = apply_auto_schedule(policy, parameters, scene);
+        EXPECT_TRUE(after_import_params.applied());
+        EXPECT_EQ(parameters.copyActiveParams().iterations, 90'000u);
+    }
+
+    TEST(ParameterManagerTest, StrategySwitchWithDifferentUndistortTriggersReconcileCallback) {
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        parameters.setActiveStrategy("mrnf");
+        parameters.getCurrentParams("mrnf").undistort = false;
+        parameters.getCurrentParams("mcmc").undistort = true;
+
+        int callback_count = 0;
+        parameters.setAutoScheduleReconcileCallback([&] { ++callback_count; });
+        const auto before_rev = parameters.scheduleRevision();
+
+        parameters.modifyActiveParams([&](auto&) {
+            parameters.setActiveStrategy("mcmc");
+        });
+
+        EXPECT_EQ(parameters.getActiveStrategy(), "mcmc");
+        EXPECT_GT(parameters.scheduleRevision(), before_rev);
+        EXPECT_EQ(callback_count, 1);
+    }
+
+    TEST(AutoSchedulePolicyTest, UnlockingAutoClearsObsoleteAutomaticValidationError) {
+        lfs::core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", lfs::core::NULL_NODE, 600);
+        for (int index = 0; index < 600; ++index)
+            scene.addCamera(std::format("Camera {}", index), group,
+                            make_auto_schedule_camera(index));
+
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        parameters.getCurrentParams("mrnf").iterations =
+            static_cast<size_t>(std::numeric_limits<int>::max());
+        lfs::vis::AutoSchedulePolicy policy;
+        const auto failed = apply_auto_schedule(policy, parameters, scene);
+        ASSERT_TRUE(failed.failed());
+        ASSERT_FALSE(policy.unresolvedError().empty());
+
+        policy.setLocked(false);
+        EXPECT_FALSE(policy.clearUnresolvedErrorIfObsolete(true, false));
+        EXPECT_FALSE(policy.unresolvedError().empty());
+
+        EXPECT_TRUE(policy.clearUnresolvedErrorIfObsolete(true, true));
+        EXPECT_TRUE(policy.unresolvedError().empty());
     }
 
     TEST(AutoSchedulePolicyTest, StaticManualOverrideBlocksCountChangesUntilRelock) {

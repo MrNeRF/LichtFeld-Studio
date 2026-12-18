@@ -253,6 +253,32 @@ def test_operation_and_target_changes_clear_stale_task_state(
     assert panel._task_handle == 0
 
 
+def test_popup_title_includes_target_camera_group_name(
+    camera_selection_module, monkeypatch
+):
+    module = camera_selection_module
+    nodes = [
+        SimpleNamespace(id=3, name="Training"),
+        SimpleNamespace(id=4, name="Validation"),
+    ]
+    scene = SimpleNamespace(
+        get_node_by_id=lambda node_id: next((n for n in nodes if n.id == node_id), None),
+        get_nodes=lambda: nodes,
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+    panel = module.CameraSelectionPanel()
+    panel._operation = "every_n"
+
+    panel._camera_group_id = 3
+    assert panel._panel_label() == "scene.select_every_n_cameras (Training)"
+
+    panel._camera_group_id = 4
+    assert panel._panel_label() == "scene.select_every_n_cameras (Validation)"
+
+    panel._camera_group_id = 999
+    assert panel._panel_label() == "scene.select_every_n_cameras"
+
+
 if __name__ == "__main__":
     test_distinct_and_cropbox_controls_use_editable_scrub_fields()
     test_cropbox_popup_registers_its_record_list_and_keeps_coverage_retained()

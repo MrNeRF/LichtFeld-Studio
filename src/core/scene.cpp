@@ -7491,8 +7491,8 @@ namespace lfs::core {
         return true;
     }
 
-    std::expected<bool, Scene::CameraTrainingMaskError>
-    Scene::setCameraTrainingFlags(const std::span<const CameraTrainingFlag> flags) {
+    std::expected<void, Scene::CameraTrainingMaskError>
+    Scene::validateCameraTrainingFlags(const std::span<const CameraTrainingFlag> flags) const {
         std::unordered_set<NodeId> seen;
         seen.reserve(flags.size());
         for (const auto& flag : flags) {
@@ -7504,6 +7504,13 @@ namespace lfs::core {
             if (node->isExternalPreview())
                 return std::unexpected(CameraTrainingMaskError::ExternalPreview);
         }
+        return {};
+    }
+
+    std::expected<bool, Scene::CameraTrainingMaskError>
+    Scene::setCameraTrainingFlags(const std::span<const CameraTrainingFlag> flags) {
+        if (auto valid = validateCameraTrainingFlags(flags); !valid)
+            return std::unexpected(valid.error());
 
         bool changed = false;
         for (const auto& flag : flags) {

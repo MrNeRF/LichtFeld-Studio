@@ -1855,7 +1855,30 @@ namespace lfs::vis {
         EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations,
                   30'000u);
 
+        int trainer_ready_events = 0;
+        size_t views_at_ready = 0;
+        size_t iterations_at_ready = 0;
+        int total_at_ready = 0;
+        const auto ready_handler = core::events::internal::TrainerReady::when(
+            [&](const auto&) {
+                ++trainer_ready_events;
+                views_at_ready = viewer.getScene().getActiveTrainingViewCount(false);
+                iterations_at_ready =
+                    viewer.getParameterManager()->copyActiveParams().iterations;
+                total_at_ready = viewer.getTrainerManager()->getTotalIterations();
+            });
+        const auto remove_ready_handler = [&] {
+            lfs::event::EventBridge::instance().unsubscribe(
+                typeid(core::events::internal::TrainerReady), ready_handler);
+        };
+
         core::events::cmd::ResetTraining{}.emit();
+        remove_ready_handler();
+
+        EXPECT_EQ(trainer_ready_events, 1);
+        EXPECT_EQ(views_at_ready, 101u);
+        EXPECT_EQ(iterations_at_ready, 30'000u);
+        EXPECT_EQ(total_at_ready, 30'000);
 
         group = find_training_group();
         ASSERT_NE(group, nullptr);
@@ -1868,6 +1891,136 @@ namespace lfs::vis {
         EXPECT_EQ(scene.getActiveTrainingViewCount(false), 101u);
         EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations,
                   30'000u);
+        EXPECT_EQ(viewer.getTrainerManager()->getTotalIterations(), 30'000);
+    }
+
+    TEST_F(CameraMaskApplyTest, EveryNCompletionReconcilesAndFreezesActualTrainerInitialization) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        const auto dataset = temporary_.path / "every-n-init-dataset";
+        const auto init_ply = temporary_.path / "every-n-init.ply";
+        write_transforms_dataset_with_cameras(dataset, 302);
+        const std::array<std::uint8_t, 3> rgb{128, 128, 128};
+        for (int index = 1; index <= 302; ++index) {
+            ASSERT_TRUE(core::save_png(
+                dataset / std::format("frame_{:04}.png", index), rgb.data(), 1, 1, 3, 8, 1));
+        }
+        auto splat = lfs::test::licht::make_splat(16);
+        ASSERT_TRUE(io::save_ply(*splat, {.output_path = init_ply, .binary = true, .async = false}));
+
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        core::param::TrainingParameters params;
+        params.optimization = core::param::OptimizationParameters::mrnf_defaults();
+        params.dataset.data_path = dataset;
+        params.init_path = core::path_to_utf8(init_ply);
+        viewer.getDataLoader()->setParameters(params);
+        ASSERT_TRUE(viewer.getDataLoader()->loadDataset(dataset));
+
+        auto& scene = viewer.getScene();
+        auto* const trainer_manager = viewer.getTrainerManager();
+        ASSERT_NE(trainer_manager, nullptr);
+        ASSERT_EQ(trainer_manager->getState(), TrainingState::Ready);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 302u);
+        EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations, 30'200u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 30'200);
+
+        const core::SceneNode* group = nullptr;
+        for (const auto* node : scene.getNodes()) {
+            if (node && node->type == core::NodeType::CAMERA_GROUP &&
+                node->name == "Training") {
+                group = node;
+                break;
+            }
+        }
+        ASSERT_NE(group, nullptr);
+        ASSERT_EQ(group->children.size(), 302u);
+        const core::NodeId group_id = group->id;
+        const core::NodeId first_camera_id = group->children.front();
+
+        auto& tasks = viewer.getGuiManager()->asyncTasks();
+        op::undoHistory().clear();
+        const auto started_selection = tasks.startCameraSelection({
+            .operation = gui::AsyncTaskManager::CameraSelectionOperation::EveryN,
+            .every_n = 2,
+            .camera_group_id = group_id,
+        });
+        ASSERT_TRUE(started_selection) << started_selection.error().user_message();
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        auto selection_state = tasks.cameraSelectionStatus();
+        while (selection_state && selection_state->running() &&
+               std::chrono::steady_clock::now() < deadline) {
+            tasks.pollCameraSelectionCompletion();
+            std::this_thread::yield();
+            selection_state = tasks.cameraSelectionStatus();
+        }
+        ASSERT_TRUE(selection_state);
+        ASSERT_EQ(selection_state->status, JobStatus::Completed) << selection_state->error;
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 151u);
+        EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations, 30'000u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 30'000);
+
+        // Hold render_mutex_ briefly so initialization remains in Starting while we verify
+        // that mask mutations, undo/redo, and parameter edits cannot race initialization.
+        auto* const trainer = trainer_manager->getTrainer();
+        ASSERT_NE(trainer, nullptr);
+        std::unique_lock init_gate(trainer->getRenderMutex());
+        ASSERT_TRUE(trainer_manager->startTraining());
+        ASSERT_EQ(trainer_manager->getState(), TrainingState::Starting);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 30'000);
+
+        const auto blocked_toggle =
+            viewer.getSceneManager()->setCameraTrainingEnabledWithHistory(first_camera_id, false);
+        EXPECT_FALSE(blocked_toggle);
+        const auto blocked_group =
+            viewer.getSceneManager()->setCameraGroupTrainingSelectionWithHistory(group_id, {});
+        EXPECT_FALSE(blocked_group);
+        const auto blocked_selection = tasks.startCameraSelection({
+            .operation = gui::AsyncTaskManager::CameraSelectionOperation::EnableAll,
+            .camera_group_id = group_id,
+        });
+        EXPECT_FALSE(blocked_selection);
+        const auto blocked_undo = op::undoHistory().undo();
+        EXPECT_FALSE(blocked_undo.success);
+        EXPECT_TRUE(op::undoHistory().canUndo());
+
+        // Mutating editable parameters while Starting must not leak into the frozen start snapshot.
+        viewer.getParameterManager()->modifyActiveParams([](auto& opt) {
+            opt.iterations = 12'345;
+        });
+
+        auto wait_future = std::async(std::launch::async, [&] {
+            return trainer_manager->waitForInitialization();
+        });
+        init_gate.unlock();
+
+        const auto init_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (wait_future.wait_for(std::chrono::milliseconds(2)) != std::future_status::ready &&
+               std::chrono::steady_clock::now() < init_deadline) {
+            viewer.pumpPostedWorkForProjectWrite();
+        }
+        ASSERT_EQ(wait_future.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+        const auto init_result = wait_future.get();
+        ASSERT_TRUE(init_result) << lfs::format_for_developer(init_result.error());
+
+        EXPECT_TRUE(trainer->isInitialized());
+        EXPECT_EQ(trainer->getParams().optimization.iterations, 30'000u);
+        EXPECT_EQ(trainer->get_total_iterations(), 30'000);
+        EXPECT_EQ(trainer->get_train_dataset_size(), 151u);
+
+        trainer_manager->stopTraining();
+        auto stop_future = std::async(std::launch::async, [&] {
+            return trainer_manager->waitForCompletion();
+        });
+        const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+        while (stop_future.wait_for(std::chrono::milliseconds(2)) != std::future_status::ready &&
+               std::chrono::steady_clock::now() < stop_deadline) {
+            viewer.pumpPostedWorkForProjectWrite();
+        }
+        ASSERT_EQ(stop_future.wait_for(std::chrono::milliseconds(0)), std::future_status::ready);
+        EXPECT_TRUE(stop_future.get());
     }
 
     TEST_F(CameraMaskApplyTest, UnsavedMaskSurvivesTrainingCompletionAndReopen) {

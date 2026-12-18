@@ -94,8 +94,28 @@ class CameraSelectionPanel(Panel):
             for name in names:
                 self._handle.dirty(name)
 
+    def _camera_group_name(self):
+        if not self._camera_group_id:
+            return ""
+        scene = self._scene()
+        if scene is None:
+            return ""
+        get_by_id = getattr(scene, "get_node_by_id", None)
+        if callable(get_by_id):
+            node = get_by_id(self._camera_group_id)
+            if node is not None and getattr(node, "name", ""):
+                return str(node.name)
+        get_nodes = getattr(scene, "get_nodes", None)
+        if callable(get_nodes):
+            for node in get_nodes():
+                if getattr(node, "id", None) == self._camera_group_id and getattr(node, "name", ""):
+                    return str(node.name)
+        return ""
+
     def _panel_label(self):
-        return lf.ui.tr(OPERATION_LABEL_KEYS.get(self._operation, "scene.camera_selection"))
+        label = lf.ui.tr(OPERATION_LABEL_KEYS.get(self._operation, "scene.camera_selection"))
+        group_name = self._camera_group_name()
+        return f"{label} ({group_name})" if group_name else label
 
     def _refresh(self):
         operation = lf.ui.get_camera_selection_operation() or "random"

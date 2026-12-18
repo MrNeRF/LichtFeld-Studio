@@ -1082,6 +1082,7 @@
     "camera_selection_stale": "相机选择期间场景已更改。",
     "camera_selection_no_change": "相机选择未发生变化。",
     "camera_training_viewer_thread": "只能在查看器线程中更改训练相机选择。",
+    "camera_training_starting_blocked": "训练初始化期间无法更改训练相机选择。",
     "camera_training_duplicate_camera": "同一相机被指定了多次。",
     "camera_training_invalid_camera": "选择中包含无效相机。",
     "camera_training_external_camera": "无法更改外部预览中的相机。",

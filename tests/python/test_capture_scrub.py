@@ -1540,6 +1540,41 @@ def test_capture_handoff_range_filter_does_not_double_thin_density(capture_timel
     assert disabled_calls == [("rig_000000000005_lens1.jpg", False)]
 
 
+def test_capture_handoff_range_filter_commits_out_of_range_cameras_in_single_batch(capture_timeline):
+    module = capture_timeline.controller_mod
+    batch_calls = []
+    single_calls = []
+    module.lf.set_camera_training_flags = lambda flags: batch_calls.append(list(flags))
+    module.lf.set_camera_training_enabled = lambda name, enabled: single_calls.append((name, enabled))
+
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.frame_count = 6
+    studio.frame_times = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    studio.capture_range = SimpleNamespace(
+        is_time_kept=lambda t, tol=0.0: 1.0 - tol <= t <= 3.0 + tol,
+    )
+    studio.handoff_counts = {}
+    studio.touch = Mock()
+
+    studio._apply_range_to_cameras([
+        "rig_000000000000_lens0.jpg",
+        "rig_000000000001_lens0.jpg",
+        "rig_000000000004_lens0.jpg",
+        "rig_000000000005_lens0.jpg",
+    ])
+    assert batch_calls == [[
+        ("rig_000000000000_lens0.jpg", False),
+        ("rig_000000000004_lens0.jpg", False),
+        ("rig_000000000005_lens0.jpg", False),
+    ]]
+    assert single_calls == []
+    assert studio.disabled_cameras == [
+        "rig_000000000000_lens0.jpg",
+        "rig_000000000004_lens0.jpg",
+        "rig_000000000005_lens0.jpg",
+    ]
+
+
 def test_capture_expanded_preview_compacts_and_restores_bottom_dock_height(capture_timeline):
     dock_h = [480.0]
     calls = []

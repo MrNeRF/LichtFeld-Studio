@@ -549,6 +549,9 @@ def set_node_visibility(name: str, visible: bool) -> None:
 def set_camera_training_enabled(name: str, enabled: bool) -> None:
     """Enable or disable a camera for training by name"""
 
+def set_camera_training_flags(flags: Sequence[tuple[str, bool]]) -> None:
+    """Enable or disable multiple cameras for training in a single batch"""
+
 def remove_disabled_cameras(camera_group_id: int) -> int:
     """Remove disabled direct camera children and return their count"""
 
@@ -2818,6 +2821,31 @@ class OptimizationParams:
     def depth_auto_generate(self, arg: bool, /) -> None: ...
 
     @property
+    def surface_consistent_depth(self) -> bool:
+        """Evaluate per-fragment surface depth instead of Gaussian center depth"""
+
+    @surface_consistent_depth.setter
+    def surface_consistent_depth(self, arg: bool, /) -> None: ...
+
+    @property
+    def lidar_depth_weight(self) -> float:
+        """
+        Calibrated metric Huber depth loss weight for LiDAR priors (0 falls back to legacy Geman-McClure)
+        """
+
+    @lidar_depth_weight.setter
+    def lidar_depth_weight(self, arg: float, /) -> None: ...
+
+    @property
+    def lidar_depth_late_floor(self) -> float:
+        """
+        Post-45% C1 cosine anchor floor for measured LiDAR depth (0 disables late anchors)
+        """
+
+    @lidar_depth_late_floor.setter
+    def lidar_depth_late_floor(self, arg: float, /) -> None: ...
+
+    @property
     def training_profile(self) -> str:
         """
         Training profile preset: 'sfm' or 'lidar' (flat surface Gaussians with LiDAR depth + normal supervision)
@@ -2921,6 +2949,15 @@ class OptimizationParams:
 
     @normal_loss_weight.setter
     def normal_loss_weight(self, arg: float, /) -> None: ...
+
+    @property
+    def normal_prior_depth_weight(self) -> float:
+        """
+        Weight for depth-derived normal prior loss (-1 auto: 0 when metric Huber LiDAR depth is active, else normal_loss_weight; 0 disables)
+        """
+
+    @normal_prior_depth_weight.setter
+    def normal_prior_depth_weight(self, arg: float, /) -> None: ...
 
     @property
     def normal_consistency_weight(self) -> float:

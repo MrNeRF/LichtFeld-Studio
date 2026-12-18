@@ -1082,6 +1082,7 @@
     "camera_selection_stale": "La escena cambió durante la selección de cámaras.",
     "camera_selection_no_change": "La selección de cámaras no cambió.",
     "camera_training_viewer_thread": "La selección de cámaras de entrenamiento solo puede cambiarse en el hilo del visor.",
+    "camera_training_starting_blocked": "La selección de cámaras de entrenamiento no se puede cambiar mientras se inicializa el entrenamiento.",
     "camera_training_duplicate_camera": "Se especificó una cámara más de una vez.",
     "camera_training_invalid_camera": "La selección contiene una cámara no válida.",
     "camera_training_external_camera": "No se pueden cambiar las cámaras de una vista previa externa.",

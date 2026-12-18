@@ -1095,6 +1095,7 @@
     "camera_selection_stale": "La scena è cambiata durante la selezione delle fotocamere.",
     "camera_selection_no_change": "La selezione delle fotocamere non è cambiata.",
     "camera_training_viewer_thread": "La selezione delle fotocamere di training può essere modificata solo nel thread del visualizzatore.",
+    "camera_training_starting_blocked": "La selezione delle fotocamere di training non può essere modificata durante l'inizializzazione del training.",
     "camera_training_duplicate_camera": "Una fotocamera è stata specificata più volte.",
     "camera_training_invalid_camera": "La selezione contiene una fotocamera non valida.",
     "camera_training_external_camera": "Le fotocamere di un’anteprima esterna non possono essere modificate.",

@@ -1082,6 +1082,7 @@
     "camera_selection_stale": "Die Szene hat sich während der Kameraselektion geändert.",
     "camera_selection_no_change": "Die Kameraauswahl wurde nicht geändert.",
     "camera_training_viewer_thread": "Die Kameraauswahl für das Training kann nur im Viewer-Thread geändert werden.",
+    "camera_training_starting_blocked": "Die Kameraauswahl für das Training kann während der Initialisierung des Trainings nicht geändert werden.",
     "camera_training_duplicate_camera": "Eine Kamera wurde mehrfach angegeben.",
     "camera_training_invalid_camera": "Die Auswahl enthält eine ungültige Kamera.",
     "camera_training_external_camera": "Kameras aus einer externen Vorschau können nicht geändert werden.",

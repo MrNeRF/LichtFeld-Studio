@@ -1082,6 +1082,7 @@
     "camera_selection_stale": "카메라 선택 중 장면이 변경되었습니다.",
     "camera_selection_no_change": "카메라 선택이 변경되지 않았습니다.",
     "camera_training_viewer_thread": "학습 카메라 선택은 뷰어 스레드에서만 변경할 수 있습니다.",
+    "camera_training_starting_blocked": "학습을 초기화하는 동안에는 학습 카메라 선택을 변경할 수 없습니다.",
     "camera_training_duplicate_camera": "같은 카메라가 두 번 이상 지정되었습니다.",
     "camera_training_invalid_camera": "선택 항목에 잘못된 카메라가 있습니다.",
     "camera_training_external_camera": "외부 미리 보기 카메라는 변경할 수 없습니다.",

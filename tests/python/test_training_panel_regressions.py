@@ -243,6 +243,7 @@ class _ParamsStub:
         self.auto_schedule_locked = bool(locked)
         if resume_manual:
             self.temporal_auto_manual = False
+            self.auto_schedule_static_manual_override = False
         return self.reconcile_result or previous_manual != self.temporal_auto_manual
 
     def restore_auto_schedule_locked(self, locked):
@@ -527,9 +528,147 @@ def test_manual_iteration_edit_marks_native_static_override(
     )
     panel = training_panel_module.TrainingPanel()
 
+    assert panel._step_scaling_auto_effective()
     assert panel._set_iterations(params, 50_000)
     assert params.scaled_iteration_calls == [(50_000, True)]
     assert params.auto_schedule_static_manual_override
+    assert not panel._step_scaling_auto_effective()
+    assert panel._step_scaling_lock_icon().endswith("/unlocked.png")
+
+    panel._on_step_scaling_lock_toggle()
+    assert params.lock_calls == [(True, True)]
+    assert not params.auto_schedule_static_manual_override
+    assert panel._step_scaling_auto_effective()
+    assert panel._step_scaling_lock_icon().endswith("/locked.png")
+
+
+def test_ppisp_auto_preserved_on_unchanged_blur_and_supports_zero_and_restore(
+    training_panel_module, monkeypatch
+):
+    params = _ParamsStub()
+    params.iterations = 60_000
+    params.steps_scaler = 2.0
+    params.ppisp_controller_activation_step = -1
+    monkeypatch.setattr(
+        training_panel_module.lf, "optimization_params", lambda: params
+    )
+    monkeypatch.setattr(
+        training_panel_module.lf, "dataset_params", lambda: _DatasetStub()
+    )
+    panel = training_panel_module.TrainingPanel()
+    panel._handle = _HandleStub()
+    model = _ModelStub()
+    panel._bind_bespoke_num_props(model, lambda: params, lambda: None)
+    getter, setter = model.bindings["ppisp_activation_step_str"]
+
+    assert getter() == "50,000"
+    assert params.ppisp_controller_activation_step == -1
+
+    # Simulate focus + blur without editing: -1 Auto sentinel MUST be preserved.
+    panel._capture_number_input_snapshot("ppisp_activation_step_str")
+    setter("50,000")
+    panel._commit_number_input_key("ppisp_activation_step_str")
+    assert params.ppisp_controller_activation_step == -1
+    assert params.resolved_ppisp_activation_step == 50_000
+
+    # Reduce schedule to 30k / scaler 1.0: Auto still tracks to 25,000.
+    params.iterations = 30_000
+    params.steps_scaler = 1.0
+    panel._sync_text_bufs(changed={"optimization.iterations", "optimization.steps_scaler"})
+    assert params.ppisp_controller_activation_step == -1
+    assert params.resolved_ppisp_activation_step == 25_000
+    assert getter() == "25,000"
+
+    # Explicit nonnegative 0 is preserved without clamping to 1.
+    panel._capture_number_input_snapshot("ppisp_activation_step_str")
+    setter("0")
+    panel._commit_number_input_key("ppisp_activation_step_str")
+    assert params.ppisp_controller_activation_step == 0
+    assert getter() == "0"
+
+    # Unchanged blur on explicit 0 preserves 0.
+    panel._capture_number_input_snapshot("ppisp_activation_step_str")
+    panel._commit_number_input_key("ppisp_activation_step_str")
+    assert params.ppisp_controller_activation_step == 0
+
+    # Explicit restore to Auto (-1) works via "Auto", "-1", and label reset.
+    for auto_text in ("Auto", "-1"):
+        params.ppisp_controller_activation_step = 12_000
+        panel._sync_text_bufs()
+        panel._capture_number_input_snapshot("ppisp_activation_step_str")
+        setter(auto_text)
+        panel._commit_number_input_key("ppisp_activation_step_str")
+        assert params.ppisp_controller_activation_step == -1
+        assert getter() == "25,000"
+
+    # Label reset restores Auto (-1) as well.
+    params.ppisp_controller_activation_step = 12_000
+    params.builtin_default = lambda prop: -1 if prop == "ppisp_controller_activation_step" else None
+    params.prop_info = lambda prop: {"readonly": False}
+    params.get = lambda prop: getattr(params, prop)
+    params.set = lambda prop, value: setattr(params, prop, value)
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: True)
+    assert panel._apply_reset("ppisp_controller_activation_step", -1) is True
+    assert params.ppisp_controller_activation_step == -1
+    assert getter() == "25,000"
+
+
+def test_iterations_reset_reports_true_when_reconcile_changes_target_and_false_on_error(
+    training_panel_module, monkeypatch
+):
+    params = _ParamsStub()
+    params.iterations = 40_000
+    params.auto_schedule_static_manual_override = True
+
+    def builtin_default(prop):
+        assert prop == "iterations"
+        return 60_000
+
+    def prop_info(prop):
+        return {"readonly": False}
+
+    def get_prop(prop):
+        return getattr(params, prop)
+
+    def clear_and_reconcile():
+        params.clear_manual_calls += 1
+        params.auto_schedule_static_manual_override = False
+        if params.reconcile_error:
+            raise ValueError(params.reconcile_error)
+        params.iterations = 30_000
+        return True
+
+    params.builtin_default = builtin_default
+    params.prop_info = prop_info
+    params.get = get_prop
+    params.clear_auto_schedule_manual_override_and_reconcile = clear_and_reconcile
+    notices = []
+    monkeypatch.setattr(
+        training_panel_module.lf, "optimization_params", lambda: params
+    )
+    monkeypatch.setattr(
+        training_panel_module.lf, "dataset_params", lambda: _DatasetStub()
+    )
+    monkeypatch.setattr(
+        training_panel_module.lf.ui,
+        "message_dialog",
+        lambda title, message, style: notices.append((message, style)),
+        raising=False,
+    )
+    panel = training_panel_module.TrainingPanel()
+    panel._handle = _HandleStub()
+    monkeypatch.setattr(panel, "_can_edit_configuration", lambda: True)
+
+    assert panel._apply_reset("iterations", 60_000) is True
+    assert params.iterations == 30_000
+    assert params.scaled_iteration_calls == [(60_000, True)]
+    assert params.clear_manual_calls == 1
+    assert notices == []
+
+    params.iterations = 40_000
+    params.reconcile_error = "reconcile failed"
+    assert panel._apply_reset("iterations", 60_000) is False
+    assert notices == [("reconcile failed", "error")]
 
 
 def test_paused_iteration_limit_rejects_current_step_without_scaling(

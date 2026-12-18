@@ -8,6 +8,7 @@
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
 #include "rendering/dirty_flags.hpp"
+#include "visualizer/core/parameter_manager.hpp"
 #include <any>
 #include <chrono>
 #include <cstdint>
@@ -637,11 +638,17 @@ namespace lfs::vis::op {
         bool after = true;
     };
 
+    struct CameraTrainingScheduleDiff {
+        ParameterManager::StepScheduleState before;
+        ParameterManager::StepScheduleState after;
+    };
+
     class LFS_VIS_API CameraTrainingMaskEntry : public UndoEntry {
     public:
         CameraTrainingMaskEntry(SceneManager& scene,
                                 std::string name,
-                                std::vector<CameraTrainingFlagDiff> diffs);
+                                std::vector<CameraTrainingFlagDiff> diffs,
+                                std::optional<CameraTrainingScheduleDiff> schedule_diff = std::nullopt);
 
         void undo() override;
         void redo() override;
@@ -656,6 +663,7 @@ namespace lfs::vis::op {
         SceneManager& scene_;
         std::string name_;
         std::vector<CameraTrainingFlagDiff> diffs_;
+        std::optional<CameraTrainingScheduleDiff> schedule_diff_;
     };
 
     class LFS_VIS_API SceneGraphPatchEntry : public UndoEntry {

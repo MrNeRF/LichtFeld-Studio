@@ -22,6 +22,7 @@
 #include "selection/selection_service.hpp"
 #include "training/components/ppisp.hpp"
 #include "training/components/ppisp_controller_pool.hpp"
+#include "visualizer/core/parameter_manager.hpp"
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -190,7 +191,9 @@ namespace lfs::vis {
         [[nodiscard]] CameraTrainingCommitResult setCameraTrainingFlagsWithHistory(
             std::span<const core::Scene::CameraTrainingFlag> flags);
         [[nodiscard]] CameraTrainingCommitResult restoreCameraTrainingFlagsFromHistory(
-            std::span<const core::Scene::CameraTrainingFlag> flags);
+            std::span<const core::Scene::CameraTrainingFlag> flags,
+            const ParameterManager::StepScheduleState* expected_schedule = nullptr,
+            const ParameterManager::StepScheduleState* target_schedule = nullptr);
         size_t publishLiveCameraCount();
         void removePLY(std::string name, bool keep_children = false);
         void setPLYVisibility(std::string name, bool visible);

@@ -1109,47 +1109,121 @@ def test_iteration_edit_through_the_training_panel(lf, monkeypatch, case):
 def test_rejected_relock_preserves_panel_and_shows_warmup_error(lf, monkeypatch):
     from lfs_plugins.training_panel import TrainingPanel
 
-    fields = {
-        "iterations": 60_000,
-        "steps_scaler": 2.0,
-        "color_variance_warmup_iters": 59_999,
-        "color_variance_weight": 1.0,
-    }
-    params = SimpleNamespace(
-        has_params=lambda: True,
-        temporal_training=False,
-        temporal_auto_manual=False,
-        auto_schedule_locked=False,
+    params = lf.optimization_params()
+    original = (
+        params.iterations,
+        params.steps_scaler,
+        params.color_variance_warmup_iters,
+        params.color_variance_weight,
+        params.eval_steps,
+        params.save_steps,
     )
-
-    def reject_relock(locked, resume_manual=False):
-        assert locked is True
-        assert resume_manual is False
-        raise ValueError(
-            "color_variance_warmup_iters must be less than iterations"
+    try:
+        params.apply_step_scaling(2.0)
+        params.color_variance_weight = 1.0
+        params.color_variance_warmup_iters = params.iterations - 1
+        before = (
+            params.iterations,
+            params.steps_scaler,
+            params.color_variance_warmup_iters,
+            params.color_variance_weight,
         )
 
-    params.set_auto_schedule_locked = reject_relock
-    notices = []
-    monkeypatch.setattr(lf, "optimization_params", lambda: params)
-    monkeypatch.setattr(lf.ui, "message_dialog", lambda title, message, style: notices.append((message, style)))
-    panel = TrainingPanel()
+        class _RejectingRelockProxy:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+                self.auto_schedule_locked = False
+                self.auto_schedule_static_manual_override = False
+                self.temporal_training = False
+                self.temporal_auto_manual = False
 
-    panel._on_step_scaling_lock_toggle()
+            def has_params(self):
+                return True
 
-    assert not params.auto_schedule_locked
-    assert fields == {
-        "iterations": 60_000,
-        "steps_scaler": 2.0,
-        "color_variance_warmup_iters": 59_999,
-        "color_variance_weight": 1.0,
-    }
-    assert notices == [
-        (
-            "color_variance_warmup_iters must be less than iterations",
-            "error",
+            def set_auto_schedule_locked(self, locked, resume_manual=False):
+                assert locked is True
+                assert resume_manual is False
+                # Verify real native scaling rejects the warmup constraint without mutating params.
+                with pytest.raises(ValueError, match="color_variance_warmup_iters"):
+                    self._wrapped.apply_step_scaling(1.0)
+                raise ValueError(
+                    "color_variance_warmup_iters must be less than iterations"
+                )
+
+        proxy = _RejectingRelockProxy(params)
+        notices = []
+        monkeypatch.setattr(lf, "optimization_params", lambda: proxy)
+        monkeypatch.setattr(
+            lf.ui,
+            "message_dialog",
+            lambda title, message, style: notices.append((message, style)),
         )
-    ]
+        panel = TrainingPanel()
+
+        panel._on_step_scaling_lock_toggle()
+
+        assert not proxy.auto_schedule_locked
+        assert (
+            params.iterations,
+            params.steps_scaler,
+            params.color_variance_warmup_iters,
+            params.color_variance_weight,
+        ) == before
+        assert notices == [
+            (
+                "color_variance_warmup_iters must be less than iterations",
+                "error",
+            )
+        ]
+    finally:
+        params.color_variance_weight = original[3]
+        params.color_variance_warmup_iters = original[2]
+        if params.steps_scaler != original[1]:
+            params.apply_step_scaling(1.0)
+            if original[1] != 1.0:
+                params.apply_step_scaling(original[1])
+        params.iterations = original[0]
+        params.clear_eval_steps()
+        for step in original[4]:
+            params.add_eval_step(step)
+        params.clear_save_steps()
+        for step in original[5]:
+            params.add_save_step(step)
+
+
+def test_background_thread_set_scaled_iterations_manual_override_gil_safe(lf):
+    import threading
+
+    params = lf.optimization_params()
+    original = (
+        params.iterations,
+        params.steps_scaler,
+        params.eval_steps,
+        params.save_steps,
+    )
+    errors = []
+    try:
+        def worker():
+            try:
+                params.set_scaled_iterations(45_000, manual_override=True)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                errors.append(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join(timeout=10.0)
+        assert not thread.is_alive()
+        assert errors == []
+        assert params.iterations == 45_000
+    finally:
+        params.set_scaled_iterations(original[0], manual_override=False)
+        params.steps_scaler = original[1]
+        params.clear_eval_steps()
+        for step in original[2]:
+            params.add_eval_step(step)
+        params.clear_save_steps()
+        for step in original[3]:
+            params.add_save_step(step)
 
 
 def test_direct_step_scaling_preserves_parameters_on_rejection(lf):

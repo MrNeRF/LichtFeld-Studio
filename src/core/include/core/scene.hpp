@@ -871,6 +871,8 @@ namespace lfs::core {
         // Sets the direct camera children of a camera group in one scene mutation.
         [[nodiscard]] bool setCameraGroupTrainingSelection(NodeId camera_group_id,
                                                            const std::unordered_set<NodeId>& enabled_camera_ids);
+        [[nodiscard]] std::expected<void, CameraTrainingMaskError>
+        validateCameraTrainingFlags(std::span<const CameraTrainingFlag> flags) const;
         [[nodiscard]] std::expected<bool, CameraTrainingMaskError>
         setCameraTrainingFlags(std::span<const CameraTrainingFlag> flags);
         void setAllCameraTrainingEnabled(bool enabled);

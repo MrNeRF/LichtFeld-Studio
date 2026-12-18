@@ -1082,6 +1082,7 @@
     "camera_selection_stale": "De scène is gewijzigd tijdens de cameraselectie.",
     "camera_selection_no_change": "De cameraselectie is niet gewijzigd.",
     "camera_training_viewer_thread": "De cameraselectie voor training kan alleen in de viewerthread worden gewijzigd.",
+    "camera_training_starting_blocked": "De cameraselectie voor training kan niet worden gewijzigd terwijl de training wordt geïnitialiseerd.",
     "camera_training_duplicate_camera": "Een camera is meer dan één keer opgegeven.",
     "camera_training_invalid_camera": "De selectie bevat een ongeldige camera.",
     "camera_training_external_camera": "Camera's uit een externe voorvertoning kunnen niet worden gewijzigd.",

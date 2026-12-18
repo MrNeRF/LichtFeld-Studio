@@ -279,6 +279,8 @@ class TrainingPanel(Panel):
         self._step_repeat_start = 0.0
         self._step_repeat_last = 0.0
         self._text_bufs = {}
+        self._ppisp_activation_step_edited = False
+        self._ppisp_activation_step_focus_text = None
         self._last_project_saved_visible = False
         self._last_loss_signature = None
         self._psnr_graph_el = None
@@ -1011,6 +1013,8 @@ class TrainingPanel(Panel):
 
     def _bind_bespoke_num_props(self, model, p, d):
         self._text_bufs["ppisp_activation_step_str"] = None
+        self._ppisp_activation_step_edited = False
+        self._ppisp_activation_step_focus_text = None
 
         def ppisp_activation_step_getter():
             if self._text_bufs["ppisp_activation_step_str"] is None:
@@ -1019,10 +1023,14 @@ class TrainingPanel(Panel):
                     if p() and p().has_params()
                     else ""
                 )
+                self._ppisp_activation_step_edited = False
             return self._text_bufs["ppisp_activation_step_str"]
 
         def ppisp_activation_step_setter(v):
-            self._text_bufs["ppisp_activation_step_str"] = str(v)
+            text = str(v)
+            if text != self._text_bufs.get("ppisp_activation_step_str"):
+                self._text_bufs["ppisp_activation_step_str"] = text
+                self._ppisp_activation_step_edited = True
 
         model.bind(
             "ppisp_activation_step_str",
@@ -1125,12 +1133,21 @@ class TrainingPanel(Panel):
 
     def _capture_number_input_snapshot(self, key):
         canonical = self._canonical_text_buf_value(key)
-        if canonical is not None:
-            return canonical
-        return str(self._text_bufs.get(key, "") or "")
+        snapshot = canonical if canonical is not None else str(self._text_bufs.get(key, "") or "")
+        if key == "ppisp_activation_step_str":
+            self._ppisp_activation_step_focus_text = (
+                self._text_bufs.get(key)
+                if self._text_bufs.get(key) is not None
+                else snapshot
+            )
+            self._ppisp_activation_step_edited = False
+        return snapshot
 
     def _restore_number_input_snapshot(self, key, snapshot):
         self._text_bufs[key] = str(snapshot or "")
+        if key == "ppisp_activation_step_str":
+            self._ppisp_activation_step_edited = False
+            self._ppisp_activation_step_focus_text = None
         self._mark_text_buf_dirty(key)
 
     def _capture_ppisp_sidecar_path_snapshot(self):
@@ -1205,11 +1222,25 @@ class TrainingPanel(Panel):
     def _commit_number_input_key(self, key):
         original = self._text_bufs.get(key)
         buf_val = self._text_bufs.get(key)
-        if buf_val is not None and buf_val.strip() and key.endswith("_str"):
-            prop = key[:-4]
-            if prop == "ppisp_activation_step":
+        if key == "ppisp_activation_step_str":
+            canonical_before = self._canonical_text_buf_value(key)
+            focus_text = self._ppisp_activation_step_focus_text
+            edited = self._ppisp_activation_step_edited
+            self._ppisp_activation_step_edited = False
+            self._ppisp_activation_step_focus_text = None
+            unchanged_from_focus = (
+                not edited and focus_text is not None and buf_val == focus_text
+            )
+            if (
+                buf_val is not None
+                and buf_val.strip()
+                and not unchanged_from_focus
+                and (edited or buf_val != canonical_before)
+            ):
                 self._set_ppisp_activation_step(buf_val)
-            elif prop == "max_width":
+        elif buf_val is not None and buf_val.strip() and key.endswith("_str"):
+            prop = key[:-4]
+            if prop == "max_width":
                 self._set_max_width(buf_val)
             elif prop == "dataloader_seed":
                 self._set_dataloader_seed(buf_val)
@@ -1272,6 +1303,8 @@ class TrainingPanel(Panel):
                 })
             if affected and not (preserve_active and self._escape_revert.is_editing(key)):
                 self._text_bufs[key] = self._canonical_text_buf_value(key)
+                if key == "ppisp_activation_step_str":
+                    self._ppisp_activation_step_edited = False
         if changed is None or strategy_changed or "optimization.bg_color" in changed:
             self._sync_bg_color_text_bufs(preserve_active=preserve_active)
         properties = None if changed is None or strategy_changed else {
@@ -1563,10 +1596,11 @@ class TrainingPanel(Panel):
         params = lf.optimization_params()
         if not params or not params.has_params():
             return True
-        return bool(params.auto_schedule_locked) and not (
-            getattr(params, "temporal_training", False)
-            and getattr(params, "temporal_auto_manual", False)
-        )
+        if not bool(params.auto_schedule_locked):
+            return False
+        if getattr(params, "temporal_training", False):
+            return not bool(getattr(params, "temporal_auto_manual", False))
+        return not bool(getattr(params, "auto_schedule_static_manual_override", False))
 
     def _step_scaling_lock_tooltip(self):
         if self._step_scaling_auto_effective():
@@ -2287,20 +2321,46 @@ class TrainingPanel(Panel):
         params = lf.optimization_params()
         committed = (-1.0 if property_view.canonical_strategy_name(params.strategy) == "mrnf"
                      and prop in ("grow_fraction", "shs_lr") else value)
-        accepted = (self._set_training_bg_color(value) if prop == "bg_color"
-                    else self._set_property_view_value(prop, committed))
+        if prop == "bg_color":
+            accepted = self._set_training_bg_color(value)
+        elif (
+            prop == "iterations"
+            and not params.temporal_training
+            and bool(getattr(params, "auto_schedule_locked", False))
+        ):
+            target = int(committed)
+            current = max(1, int(getattr(params, "iterations", 0)))
+            if target <= 0 or (
+                RuntimeState.training_state.value == "paused"
+                and target <= RuntimeState.iteration.value
+            ):
+                accepted = False
+            elif target == current:
+                accepted = True
+            else:
+                try:
+                    params.set_scaled_iterations(target, manual_override=True)
+                    accepted = True
+                except (ValueError, TypeError, OverflowError, RuntimeError):
+                    accepted = False
+        else:
+            accepted = self._set_property_view_value(prop, committed)
         if not accepted:
             return False
         binding = self._pv_binding_by_prop.get(prop)
         if binding is not None:
             binding.finish_edit(prop)
+        reconciled_iterations = False
         if prop == "iterations" and not params.temporal_training:
             try:
-                params.clear_auto_schedule_manual_override_and_reconcile()
+                reconciled_iterations = bool(
+                    params.clear_auto_schedule_manual_override_and_reconcile()
+                )
             except ValueError as error:
                 lf.ui.message_dialog(
                     tr("status.error"), str(error), style="error"
                 )
+                return False
         self._sync_text_bufs()
         if self._handle:
             self._handle.dirty_all()
@@ -2308,6 +2368,8 @@ class TrainingPanel(Panel):
         if prop == "bg_color":
             self._escape_revert.rebase([BG_COLOR_HEX_KEY] + [key for key, _ in BG_COLOR_CHANNELS])
             return values_match(params.bg_color, value)
+        if reconciled_iterations:
+            return True
         return values_match(params.get(prop), value)
 
     def _set_property_view_value(self, prop, value):
@@ -2352,10 +2414,15 @@ class TrainingPanel(Panel):
         params = lf.optimization_params()
         if not params or not params.has_params():
             return False
+        text = str(val_str).strip()
+        if not text:
+            return False
+        if text.lower() == "auto":
+            params.ppisp_controller_activation_step = -1
+            return True
         try:
-            params.ppisp_controller_activation_step = max(
-                1, int(_parse_num(str(val_str), int))
-            )
+            parsed = int(_parse_num(text, int))
+            params.ppisp_controller_activation_step = -1 if parsed < 0 else parsed
         except (ValueError, TypeError):
             return False
         return True
@@ -2721,9 +2788,10 @@ class TrainingPanel(Panel):
             if not params or not params.has_params():
                 return
             current = _display_ppisp_activation_step(params)
-            new_val = max(1, current + 100 * direction)
+            new_val = max(0, current + 100 * direction)
             params.ppisp_controller_activation_step = new_val
             self._text_bufs["ppisp_activation_step_str"] = f"{new_val:,}"
+            self._ppisp_activation_step_edited = False
             if self._handle:
                 self._handle.dirty("ppisp_activation_step_str")
         elif prop == "max_width":
@@ -3282,11 +3350,16 @@ class TrainingPanel(Panel):
         temporal_manual = bool(
             locked and params.temporal_training and params.temporal_auto_manual
         )
-        if params.auto_schedule_locked == locked and not temporal_manual:
+        static_manual = bool(
+            locked
+            and not params.temporal_training
+            and getattr(params, "auto_schedule_static_manual_override", False)
+        )
+        if params.auto_schedule_locked == locked and not temporal_manual and not static_manual:
             return
         try:
             changed = params.set_auto_schedule_locked(
-                locked, resume_manual=temporal_manual
+                locked, resume_manual=temporal_manual or static_manual
             )
         except ValueError as error:
             lf.ui.message_dialog(tr("status.error"), str(error), style="error")

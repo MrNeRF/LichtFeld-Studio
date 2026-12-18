@@ -1082,6 +1082,7 @@
     "camera_selection_stale": "カメラ選択中にシーンが変更されました。",
     "camera_selection_no_change": "カメラ選択は変更されませんでした。",
     "camera_training_viewer_thread": "トレーニング用カメラ選択はビューワースレッドでのみ変更できます。",
+    "camera_training_starting_blocked": "トレーニングの初期化中はトレーニング用カメラ選択を変更できません。",
     "camera_training_duplicate_camera": "同じカメラが複数回指定されています。",
     "camera_training_invalid_camera": "選択に無効なカメラが含まれています。",
     "camera_training_external_camera": "外部プレビューのカメラは変更できません。",

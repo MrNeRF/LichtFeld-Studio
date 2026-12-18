@@ -857,6 +857,9 @@ class Scene:
     def set_camera_training_enabled(self, name: str, enabled: bool) -> None:
         """Enable or disable a camera for training by name"""
 
+    def set_camera_training_flags(self, flags: Sequence[tuple[str, bool]]) -> None:
+        """Enable or disable multiple cameras for training in a single batch"""
+
     @property
     def active_camera_count(self) -> int:
         """Number of cameras enabled for training"""

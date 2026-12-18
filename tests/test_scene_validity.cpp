@@ -894,6 +894,14 @@ namespace lfs::python {
         scene.setTrainingModelNode(model_id);
         const auto cameras = scene.addGroup("Cameras");
         ASSERT_NE(scene.addCamera("camera.png", cameras, make_test_camera()), core::NULL_NODE);
+        auto second_camera = std::make_shared<core::Camera>(
+            core::Tensor::eye(3, core::Device::CPU),
+            core::Tensor::zeros({3}, core::Device::CPU),
+            100.0f, 100.0f, 32.0f, 32.0f,
+            core::Tensor(), core::Tensor(), core::CameraModelType::PINHOLE,
+            "camera_2.png", std::filesystem::path{}, std::filesystem::path{},
+            64, 64, 1);
+        ASSERT_NE(scene.addCamera("camera_2.png", cameras, std::move(second_camera)), core::NULL_NODE);
 
         auto trainer = std::make_unique<training::Trainer>(scene);
         auto params = trainer->getParams();

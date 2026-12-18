@@ -2463,27 +2463,35 @@ namespace lfs::vis {
         std::optional<lfs::Error> validateCameraTrainingFlags(
             const core::Scene& scene,
             const std::span<const core::Scene::CameraTrainingFlag> flags) {
-            std::unordered_set<core::NodeId> seen;
-            seen.reserve(flags.size());
-            for (const auto& flag : flags) {
-                if (!seen.insert(flag.camera_id).second) {
-                    return cameraTrainingMaskError(
-                        lfs::ErrorCode::InvalidArgument,
-                        LOC("scene.camera_training_duplicate_camera"));
-                }
-                const auto* const node = scene.getNodeById(flag.camera_id);
-                if (!node || node->type != core::NodeType::CAMERA) {
-                    return cameraTrainingMaskError(
-                        lfs::ErrorCode::NotFound,
-                        LOC("scene.camera_training_invalid_camera"));
-                }
-                if (node->isExternalPreview()) {
-                    return cameraTrainingMaskError(
-                        lfs::ErrorCode::FailedPrecondition,
-                        LOC("scene.camera_training_external_camera"));
-                }
+            const auto valid = scene.validateCameraTrainingFlags(flags);
+            if (valid)
+                return std::nullopt;
+            switch (valid.error()) {
+            case core::Scene::CameraTrainingMaskError::DuplicateCamera:
+                return cameraTrainingMaskError(
+                    lfs::ErrorCode::InvalidArgument,
+                    LOC("scene.camera_training_duplicate_camera"));
+            case core::Scene::CameraTrainingMaskError::InvalidCamera:
+                return cameraTrainingMaskError(
+                    lfs::ErrorCode::NotFound,
+                    LOC("scene.camera_training_invalid_camera"));
+            case core::Scene::CameraTrainingMaskError::ExternalPreview:
+                return cameraTrainingMaskError(
+                    lfs::ErrorCode::FailedPrecondition,
+                    LOC("scene.camera_training_external_camera"));
             }
-            return std::nullopt;
+            return cameraTrainingMaskError(
+                lfs::ErrorCode::InvalidArgument,
+                LOC("scene.camera_training_invalid_camera"));
+        }
+
+        std::optional<lfs::Error> cameraTrainingStartingError(const SceneManager& manager) {
+            const auto* const trainer = manager.getTrainerManager();
+            if (!trainer || trainer->getState() != TrainingState::Starting)
+                return std::nullopt;
+            return cameraTrainingMaskError(
+                lfs::ErrorCode::FailedPrecondition,
+                LOC("scene.camera_training_starting_blocked"));
         }
 
         std::vector<op::CameraTrainingFlagDiff> captureCameraTrainingDiffs(
@@ -2515,12 +2523,19 @@ namespace lfs::vis {
         const bool prepare_schedule, const bool record_history) {
         if (auto error = cameraTrainingMaskThreadError(*this))
             return std::move(*error);
+        if (auto error = cameraTrainingStartingError(*this))
+            return std::move(*error);
         if (auto error = validateCameraTrainingFlags(scene_, flags))
             return std::move(*error);
 
         auto diffs = captureCameraTrainingDiffs(scene_, flags);
         if (diffs.empty())
             return CameraTrainingCommitOutcome::NoChange;
+
+        auto* const parameters = services().paramsOrNull();
+        std::optional<ParameterManager::StepScheduleState> before_schedule;
+        if (record_history && parameters && parameters->isLoaded())
+            before_schedule = parameters->captureStepScheduleState();
 
         if (prepare_schedule) {
             auto* const trainer = getTrainerManager();
@@ -2567,8 +2582,19 @@ namespace lfs::vis {
         }
 
         if (record_history) {
+            std::optional<op::CameraTrainingScheduleDiff> schedule_diff;
+            if (before_schedule && parameters && parameters->isLoaded()) {
+                auto after_schedule = parameters->captureStepScheduleState();
+                if (after_schedule != *before_schedule) {
+                    schedule_diff.emplace(op::CameraTrainingScheduleDiff{
+                        .before = std::move(*before_schedule),
+                        .after = std::move(after_schedule),
+                    });
+                }
+            }
             op::undoHistory().push(std::make_unique<op::CameraTrainingMaskEntry>(
-                *this, LOC("scene.camera_selection"), std::move(diffs)));
+                *this, LOC("scene.camera_selection"), std::move(diffs),
+                std::move(schedule_diff)));
         }
         return CameraTrainingCommitOutcome::Changed;
     }
@@ -2577,6 +2603,8 @@ namespace lfs::vis {
         const core::NodeId camera_group_id,
         const std::unordered_set<core::NodeId>& enabled_camera_ids) {
         if (auto error = cameraTrainingMaskThreadError(*this))
+            return std::move(*error);
+        if (auto error = cameraTrainingStartingError(*this))
             return std::move(*error);
         const auto* const group = scene_.getNodeById(camera_group_id);
         if (!group || group->type != core::NodeType::CAMERA_GROUP) {
@@ -2608,6 +2636,8 @@ namespace lfs::vis {
         const core::NodeId camera_id, const bool enabled) {
         if (auto error = cameraTrainingMaskThreadError(*this))
             return std::move(*error);
+        if (auto error = cameraTrainingStartingError(*this))
+            return std::move(*error);
         const auto* const camera = scene_.getNodeById(camera_id);
         if (!camera || camera->type != core::NodeType::CAMERA) {
             return cameraTrainingMaskError(
@@ -2625,7 +2655,50 @@ namespace lfs::vis {
     }
 
     SceneManager::CameraTrainingCommitResult SceneManager::restoreCameraTrainingFlagsFromHistory(
-        const std::span<const core::Scene::CameraTrainingFlag> flags) {
+        const std::span<const core::Scene::CameraTrainingFlag> flags,
+        const ParameterManager::StepScheduleState* const expected_schedule,
+        const ParameterManager::StepScheduleState* const target_schedule) {
+        if (auto error = cameraTrainingMaskThreadError(*this))
+            return std::move(*error);
+        if (auto error = cameraTrainingStartingError(*this))
+            return std::move(*error);
+        if (auto error = validateCameraTrainingFlags(scene_, flags))
+            return std::move(*error);
+
+        const auto diffs = captureCameraTrainingDiffs(scene_, flags);
+        if (diffs.empty())
+            return CameraTrainingCommitOutcome::NoChange;
+
+        auto* const trainer = getTrainerManager();
+        auto* const parameters = services().paramsOrNull();
+        const bool temporal = trainer && trainer->getTrainer() &&
+                              trainer->getTrainer()->isTemporalTraining();
+        const bool exact_schedule_restore =
+            expected_schedule && target_schedule &&
+            *expected_schedule != *target_schedule &&
+            trainer && trainer->isDatasetEditable() &&
+            trainer->autoScheduleLocked() &&
+            parameters && parameters->isLoaded() &&
+            (temporal ? !parameters->temporalAutoManual()
+                      : !trainer->autoScheduleStaticManualOverride()) &&
+            parameters->canRestoreStepScheduleState(*expected_schedule, *target_schedule);
+
+        if (exact_schedule_restore) {
+            auto suspension = trainer->suspendAutoScheduleReconciliation();
+            {
+                core::Scene::Transaction transaction(scene_);
+                const auto changed = scene_.setCameraTrainingFlags(flags);
+                if (!changed) {
+                    return cameraTrainingMaskError(
+                        lfs::ErrorCode::FailedPrecondition,
+                        LOC("scene.camera_training_commit_failed"));
+                }
+            }
+            if (parameters->restoreStepScheduleStateIfMatching(*expected_schedule, *target_schedule)) {
+                trainer->syncAutoScheduleMarkerToCurrentScene();
+            }
+            return CameraTrainingCommitOutcome::Changed;
+        }
         return commitCameraTrainingFlags(flags, false, false);
     }
 

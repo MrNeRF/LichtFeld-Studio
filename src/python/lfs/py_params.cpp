@@ -85,7 +85,86 @@ namespace lfs::python {
         bool auto_schedule_changed(const vis::TrainerManager::AutoScheduleResult& result) {
             if (result.failed())
                 throw std::invalid_argument(result.error);
+            if (result.outcome == vis::AutoSchedulePolicy::Outcome::Stale)
+                throw std::runtime_error(LOC("scene.camera_training_schedule_changed"));
             return result.applied();
+        }
+
+        bool get_auto_schedule_locked() {
+            if (const auto* const manager = get_trainer_manager())
+                return manager->autoScheduleLocked();
+            return true;
+        }
+
+        void set_auto_schedule_locked_prop(const bool locked) {
+            on_viewer_thread([locked] {
+                if (auto* const manager = get_trainer_manager())
+                    auto_schedule_changed(manager->setAutoScheduleLocked(locked));
+            });
+        }
+
+        bool get_auto_schedule_static_manual_override() {
+            if (const auto* const manager = get_trainer_manager())
+                return manager->autoScheduleStaticManualOverride();
+            return false;
+        }
+
+        std::string get_auto_schedule_unresolved_error() {
+            if (const auto* const manager = get_trainer_manager())
+                return manager->autoScheduleUnresolvedError();
+            return {};
+        }
+
+        std::uint64_t get_auto_schedule_generation() {
+            if (const auto* const manager = get_trainer_manager())
+                return manager->autoScheduleGeneration();
+            return 0;
+        }
+
+        bool reconcile_auto_schedule() {
+            return on_viewer_thread([] {
+                if (auto* const manager = get_trainer_manager())
+                    return auto_schedule_changed(manager->reconcileTrainingSchedule(false));
+                return false;
+            });
+        }
+
+        bool set_auto_schedule_locked_method(const bool locked, const bool resume_manual) {
+            return on_viewer_thread([locked, resume_manual] {
+                if (auto* const manager = get_trainer_manager())
+                    return auto_schedule_changed(
+                        manager->setAutoScheduleLocked(locked, resume_manual));
+                return false;
+            });
+        }
+
+        bool restore_auto_schedule_locked_method(const bool locked) {
+            return on_viewer_thread([locked] {
+                if (auto* const manager = get_trainer_manager())
+                    return manager->restoreAutoScheduleLocked(locked);
+                return false;
+            });
+        }
+
+        bool clear_auto_schedule_manual_override_and_reconcile() {
+            return on_viewer_thread([] {
+                if (auto* const manager = get_trainer_manager())
+                    return auto_schedule_changed(
+                        manager->clearAutoScheduleManualOverrideAndReconcile());
+                return false;
+            });
+        }
+
+        void auto_scale_steps_legacy(const size_t image_count, const bool resume_manual) {
+            on_viewer_thread([image_count, resume_manual] {
+                if (auto* const manager = get_trainer_manager()) {
+                    static_cast<void>(auto_schedule_changed(
+                        manager->applyLegacyAutoScaleSteps(image_count, resume_manual)));
+                    return;
+                }
+                if (auto* const pm = get_parameter_manager())
+                    pm->autoScaleSteps(image_count, temporal_training_scene(), resume_manual);
+            });
         }
 
     } // namespace
@@ -551,24 +630,62 @@ namespace lfs::python {
         }
     }
 
-    void PyOptimizationParams::set_scaled_iterations(
+    void PyOptimizationParams::set_scaled_iterations_cpp(
         const size_t target, const bool manual_override) {
-        if (manual_override) {
-            if (auto* const viewer = get_visualizer();
-                viewer && !viewer->isOnViewerThread()) {
-                on_viewer_thread([this, target] {
-                    set_scaled_iterations(target, true);
-                });
-                return;
+        auto meta = PropertyRegistry::instance().get_property("optimization", "iterations");
+        if (!meta)
+            throw std::runtime_error("Unknown property: iterations");
+        if (meta->is_readonly())
+            throw std::runtime_error("Property is read-only: iterations");
+
+        const std::any new_value = target;
+        if (meta->needs_restart()) {
+            if (const auto* tm = get_trainer_manager()) {
+                auto current_ref = PropertyObjectRef::cpp(&params());
+                auto current_val = meta->getter(current_ref);
+                if (!tm->canChangeProperty(*meta, current_val, new_value)) {
+                    throw std::invalid_argument(LOCF(
+                        "training.reset_before_param_change",
+                        core::prop::property_display_name(*meta)));
+                }
             }
         }
-        set_impl("iterations", nb::cast(target), true);
+        if (const auto* tm = get_trainer_manager(); tm && tm->rejectsIterationLimit(target)) {
+            throw std::invalid_argument(LOC("training.iterations_must_exceed_current"));
+        }
+
+        std::optional<std::string_view> manual_temporal_strategy;
+        if (temporal_training_scene()) {
+            if (const auto* const manager = get_parameter_manager())
+                manual_temporal_strategy = manager->getActiveStrategy();
+        }
+        modify_params([&](auto& p) {
+            auto candidate = p.scaled_to_iterations(target);
+            auto candidate_ref = PropertyObjectRef::cpp(&candidate);
+            meta->setter(candidate_ref, new_value);
+            if (const auto error = candidate.validate(); !error.empty())
+                throw std::invalid_argument(error);
+            if (const auto* tm = get_trainer_manager()) {
+                if (auto error = tm->validateTemporalOptimizationEdit(candidate); !error.empty())
+                    throw std::invalid_argument(error);
+            }
+            p = std::move(candidate);
+        },
+                      manual_temporal_strategy);
+
         if (manual_override) {
             if (auto* const manager = get_trainer_manager();
                 manager && !temporal_training_scene()) {
                 manager->markAutoScheduleStaticManualOverride();
             }
         }
+    }
+
+    void PyOptimizationParams::set_scaled_iterations(
+        const size_t target, const bool manual_override) {
+        on_viewer_thread([this, target, manual_override] {
+            set_scaled_iterations_cpp(target, manual_override);
+        });
     }
 
     void PyOptimizationParams::set(const std::string& prop_id, nb::object value) {
@@ -1378,51 +1495,15 @@ namespace lfs::python {
                     return false;
                 },
                 "Whether the temporal iteration schedule was set manually")
-            .def_prop_rw("auto_schedule_locked", [](PyOptimizationParams&) {
-                    if (const auto* const manager = get_trainer_manager())
-                        return manager->autoScheduleLocked();
-                    return true; }, [](PyOptimizationParams&, const bool locked) { on_viewer_thread([locked] {
-                                                                                                                                   if (auto* const manager = get_trainer_manager())
-                                                                                                                                       auto_schedule_changed(manager->setAutoScheduleLocked(locked));
-                                                                                                                               }); }, "Whether automatic training schedule reconciliation is locked")
-            .def_prop_ro("auto_schedule_static_manual_override", [](PyOptimizationParams&) {
-                    if (const auto* const manager = get_trainer_manager())
-                        return manager->autoScheduleStaticManualOverride();
-                    return false; }, "Whether static iterations have a manual override")
-            .def_prop_ro("auto_schedule_unresolved_error", [](PyOptimizationParams&) {
-                    if (const auto* const manager = get_trainer_manager())
-                        return manager->autoScheduleUnresolvedError();
-                    return std::string{}; }, "Last unresolved automatic schedule validation error")
-            .def_prop_ro("auto_schedule_generation", [](PyOptimizationParams&) {
-                    if (const auto* const manager = get_trainer_manager())
-                        return manager->autoScheduleGeneration();
-                    return std::uint64_t{0}; }, "Automatic schedule policy generation")
-            .def("reconcile_auto_schedule", [](PyOptimizationParams&) { return on_viewer_thread([] {
-                                                                            if (auto* const manager = get_trainer_manager())
-                                                                                return auto_schedule_changed(
-                                                                                    manager->reconcileTrainingSchedule(false));
-                                                                            return false;
-                                                                        }); }, "Reconcile the training schedule with the active camera mask")
-            .def("set_auto_schedule_locked", [](PyOptimizationParams&, const bool locked, const bool resume_manual) { return on_viewer_thread([locked, resume_manual] {
-                                                                                                                          if (auto* const manager = get_trainer_manager())
-                                                                                                                              return auto_schedule_changed(
-                                                                                                                                  manager->setAutoScheduleLocked(locked, resume_manual));
-                                                                                                                          return false;
-                                                                                                                      }); }, nb::arg("locked"), nb::arg("resume_manual") = false, "Set the automatic schedule lock and optionally resume a temporal manual schedule")
-            .def("restore_auto_schedule_locked", [](PyOptimizationParams&, const bool locked) { return on_viewer_thread([locked] {
-                                                                                                    if (auto* const manager = get_trainer_manager())
-                                                                                                        return manager->restoreAutoScheduleLocked(locked);
-                                                                                                    return false;
-                                                                                                }); }, nb::arg("locked"), "Restore the automatic schedule lock without reconciling parameters")
-            .def("clear_auto_schedule_manual_override_and_reconcile", [](PyOptimizationParams&) { return on_viewer_thread([] {
-                                                                                                      if (auto* const manager = get_trainer_manager())
-                                                                                                          return auto_schedule_changed(
-                                                                                                              manager->clearAutoScheduleManualOverrideAndReconcile());
-                                                                                                      return false;
-                                                                                                  }); }, "Clear the static manual override and reconcile the current camera count")
-            .def("auto_scale_steps", [](PyOptimizationParams&, const size_t image_count, const bool resume_manual) {
-                    if (auto* pm = get_parameter_manager())
-                        pm->autoScaleSteps(image_count, temporal_training_scene(), resume_manual); }, nb::arg("image_count"), nb::arg("resume_manual") = false, "Auto-scale schedules using active capture times for temporal training or image count for static training")
+            .def_prop_rw("auto_schedule_locked", [](PyOptimizationParams&) { return get_auto_schedule_locked(); }, [](PyOptimizationParams&, const bool locked) { set_auto_schedule_locked_prop(locked); }, "Whether automatic training schedule reconciliation is locked")
+            .def_prop_ro("auto_schedule_static_manual_override", [](PyOptimizationParams&) { return get_auto_schedule_static_manual_override(); }, "Whether static iterations have a manual override")
+            .def_prop_ro("auto_schedule_unresolved_error", [](PyOptimizationParams&) { return get_auto_schedule_unresolved_error(); }, "Last unresolved automatic schedule validation error")
+            .def_prop_ro("auto_schedule_generation", [](PyOptimizationParams&) { return get_auto_schedule_generation(); }, "Automatic schedule policy generation")
+            .def("reconcile_auto_schedule", [](PyOptimizationParams&) { return reconcile_auto_schedule(); }, "Reconcile the training schedule with the active camera mask")
+            .def("set_auto_schedule_locked", [](PyOptimizationParams&, const bool locked, const bool resume_manual) { return set_auto_schedule_locked_method(locked, resume_manual); }, nb::arg("locked"), nb::arg("resume_manual") = false, "Set the automatic schedule lock and optionally resume a temporal manual schedule")
+            .def("restore_auto_schedule_locked", [](PyOptimizationParams&, const bool locked) { return restore_auto_schedule_locked_method(locked); }, nb::arg("locked"), "Restore the automatic schedule lock without reconciling parameters")
+            .def("clear_auto_schedule_manual_override_and_reconcile", [](PyOptimizationParams&) { return clear_auto_schedule_manual_override_and_reconcile(); }, "Clear the static manual override and reconcile the current camera count")
+            .def("auto_scale_steps", [](PyOptimizationParams&, const size_t image_count, const bool resume_manual) { auto_scale_steps_legacy(image_count, resume_manual); }, nb::arg("image_count"), nb::arg("resume_manual") = false, "Auto-scale schedules using active capture times for temporal training or image count for static training")
             .def_prop_rw("gut", [](PyOptimizationParams& self) { return self.params().gut; }, [](PyOptimizationParams&, bool v) { modify_params([v](auto& p) { p.gut = v; }); }, "Enable Gaussian Unscented Transform")
             .def_prop_rw("use_exposure_correction", [](PyOptimizationParams& self) { return self.params().use_exposure_correction; }, [](PyOptimizationParams& self, bool v) { self.set("use_exposure_correction", nb::cast(v)); }, "Enable combined per-photo exposure correction")
             .def_prop_rw("exposure_correction_grid_start_iter", [](PyOptimizationParams& self) { return self.params().exposure_correction_grid_start_iter; }, [](PyOptimizationParams& self, int v) { self.set("exposure_correction_grid_start_iter", nb::cast(v)); }, "Iteration at which the local residual grid starts training")

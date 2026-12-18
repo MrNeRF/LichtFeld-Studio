@@ -4737,6 +4737,290 @@ namespace lfs::vis {
                   LOC("training.temporal_two_capture_times"));
     }
 
+    TEST_F(ScenePanelRefreshTest, LossyUndoRedoRestoresExactScheduleAndGuardsManualEdits) {
+        auto& scene_manager = *viewer_->getSceneManager();
+        auto& scene = scene_manager.getScene();
+        auto* const parameters = viewer_->getParameterManager();
+        ASSERT_NE(parameters, nullptr);
+        ASSERT_TRUE(parameters->ensureLoaded());
+        lfs::core::param::TrainingParameters defaults;
+        defaults.optimization =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        ASSERT_EQ(defaults.optimization.refine_every, 163u);
+        parameters->setSessionDefaults(defaults);
+
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 602);
+        std::vector<core::NodeId> cameras;
+        std::unordered_set<core::NodeId> every_second;
+        cameras.reserve(602);
+        for (int index = 0; index < 602; ++index) {
+            const auto camera = addCamera(
+                scene, std::format("Camera {}", index), group, {}, 3'000 + index);
+            cameras.push_back(camera);
+            if (index % 2 == 0)
+                every_second.insert(camera);
+        }
+
+        auto* const trainer_manager = viewer_->getTrainerManager();
+        trainer_manager->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 60'200u);
+        ASSERT_EQ(parameters->copyActiveParams().refine_every, 327u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 60'200);
+        op::undoHistory().clear();
+
+        const auto applied =
+            scene_manager.setCameraGroupTrainingSelectionWithHistory(group, every_second);
+        ASSERT_TRUE(applied) << applied.error().user_message();
+        ASSERT_EQ(scene.getActiveTrainingViewCount(false), 301u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'100u);
+        EXPECT_EQ(parameters->copyActiveParams().refine_every, 164u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 30'100);
+
+        // Unrelated non-schedule edits between apply and undo must survive exact schedule restore.
+        parameters->modifyActiveParams([](auto& params) { params.lambda_dssim = 0.42f; });
+
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 602u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 60'200u);
+        EXPECT_EQ(parameters->copyActiveParams().refine_every, 327u);
+        EXPECT_FLOAT_EQ(parameters->copyActiveParams().lambda_dssim, 0.42f);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 60'200);
+
+        // Subsequent reconciliation must keep the exact restored schedule.
+        const auto after_reconcile = trainer_manager->reconcileTrainingSchedule(false);
+        EXPECT_EQ(after_reconcile.outcome, AutoSchedulePolicy::Outcome::Unchanged);
+        EXPECT_EQ(parameters->copyActiveParams().refine_every, 327u);
+
+        ASSERT_TRUE(op::undoHistory().redo().success);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 301u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'100u);
+        EXPECT_EQ(parameters->copyActiveParams().refine_every, 164u);
+
+        // An independent manual schedule edit must not be overwritten by undo.
+        parameters->modifyActiveParams([](auto& params) { params.refine_every = 200; });
+        ASSERT_TRUE(trainer_manager->setAutoScheduleLocked(false).outcome ==
+                    AutoSchedulePolicy::Outcome::Unchanged);
+        ASSERT_TRUE(op::undoHistory().undo().success);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 602u);
+        EXPECT_EQ(parameters->copyActiveParams().refine_every, 200u);
+    }
+
+    TEST_F(ScenePanelRefreshTest, IncrementalSceneMutationsThenEveryNReconcilesWithoutDrift) {
+        auto& scene_manager = *viewer_->getSceneManager();
+        auto& scene = scene_manager.getScene();
+        auto* const parameters = viewer_->getParameterManager();
+        ASSERT_NE(parameters, nullptr);
+        ASSERT_TRUE(parameters->ensureLoaded());
+        lfs::core::param::TrainingParameters defaults;
+        defaults.optimization =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        parameters->setSessionDefaults(defaults);
+
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 1200);
+        std::vector<core::NodeId> cameras;
+        cameras.reserve(1200);
+        for (int index = 0; index < 1200; ++index) {
+            cameras.push_back(addCamera(
+                scene, std::format("Camera {}", index), group, {}, 4'000 + index));
+        }
+
+        auto* const trainer_manager = viewer_->getTrainerManager();
+        trainer_manager->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 120'000u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 120'000);
+
+        for (int index = 1199; index >= 1000; --index) {
+            const auto disabled =
+                scene_manager.setCameraTrainingEnabledWithHistory(cameras[index], false);
+            ASSERT_TRUE(disabled) << disabled.error().user_message();
+            EXPECT_EQ(parameters->copyActiveParams().iterations,
+                      static_cast<size_t>(index) * 100u);
+        }
+        ASSERT_EQ(scene.getActiveTrainingViewCount(false), 1000u);
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 100'000u);
+
+        // Now run Every 2 on the remaining 1000 enabled cameras via a batch selection.
+        std::unordered_set<core::NodeId> half_of_thousand;
+        for (int index = 0; index < 1000; index += 2)
+            half_of_thousand.insert(cameras[index]);
+        const auto selected =
+            scene_manager.setCameraGroupTrainingSelectionWithHistory(group, half_of_thousand);
+        ASSERT_TRUE(selected) << selected.error().user_message();
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 500u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 50'000u);
+        EXPECT_EQ(trainer_manager->getTotalIterations(), 50'000);
+    }
+
+    TEST_F(ScenePanelRefreshTest, PublicStartPreflightRejectsEmptyTrainingSplitBeforeProjectPrep) {
+        auto& scene_manager = *viewer_->getSceneManager();
+        auto& scene = scene_manager.getScene();
+        auto* const parameters = viewer_->getParameterManager();
+        ASSERT_NE(parameters, nullptr);
+        ASSERT_TRUE(parameters->ensureLoaded());
+
+        lfs::core::param::TrainingParameters defaults;
+        defaults.optimization =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        defaults.optimization.enable_eval = true;
+        defaults.optimization.eval_all = false;
+        parameters->setSessionDefaults(defaults);
+
+        const auto cameras_root = scene.addGroup("Cameras");
+        const auto train_group = scene.addCameraGroup("Training", cameras_root, 300);
+        const auto val_group = scene.addCameraGroup("Validation", cameras_root, 300);
+        for (int index = 0; index < 300; ++index) {
+            const auto train_id = addCamera(
+                scene, std::format("Train {}", index), train_group, {}, 6'000 + index);
+            scene.getNodeById(train_id)->camera->set_split(core::CameraSplit::Train);
+            const auto val_id = addCamera(
+                scene, std::format("Val {}", index), val_group, {}, 6'500 + index);
+            scene.getNodeById(val_id)->camera->set_split(core::CameraSplit::Eval);
+        }
+
+        auto trainer = std::make_unique<lfs::training::Trainer>(scene);
+        trainer->setParams(defaults);
+        auto* const trainer_manager = viewer_->getTrainerManager();
+        trainer_manager->setTrainer(std::move(trainer));
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 60'000u);
+
+        // Disable all Training cameras while leaving all 300 Validation cameras enabled.
+        const auto disabled =
+            scene_manager.setCameraGroupTrainingSelectionWithHistory(train_group, {});
+        ASSERT_TRUE(disabled) << disabled.error().user_message();
+        // Auto schedule continues counting the enabled Validation cameras.
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 300u);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+
+        // Public Viewer::startTraining rejects synchronously before project preparation starts.
+        const auto started = viewer_->startTraining();
+        EXPECT_FALSE(started);
+        EXPECT_FALSE(viewer_->isTrainingStartPending());
+        EXPECT_EQ(trainer_manager->getState(), TrainingState::Ready);
+        EXPECT_NE(started.error().find("no training images"), std::string::npos);
+    }
+
+    TEST_F(ScenePanelRefreshTest, UnlockingAutoClearsObsoleteErrorAndUnblocksStart) {
+        auto& scene_manager = *viewer_->getSceneManager();
+        auto& scene = scene_manager.getScene();
+        auto* const parameters = viewer_->getParameterManager();
+        ASSERT_NE(parameters, nullptr);
+        ASSERT_TRUE(parameters->ensureLoaded());
+        lfs::core::param::TrainingParameters defaults;
+        defaults.optimization =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        parameters->setSessionDefaults(defaults);
+
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 600);
+        std::vector<core::NodeId> cameras;
+        cameras.reserve(600);
+        for (int index = 0; index < 600; ++index) {
+            cameras.push_back(scene.addCamera(
+                std::format("Camera {}", index), group,
+                std::make_shared<core::Camera>(
+                    core::Tensor::eye(3, core::Device::CPU),
+                    core::Tensor::zeros({3}, core::Device::CPU), 100.f, 110.f,
+                    32.f, 24.f, core::Tensor{}, core::Tensor{},
+                    core::CameraModelType::PINHOLE, std::format("Camera {}", index),
+                    std::filesystem::path{}, std::filesystem::path{}, 64, 48,
+                    7'000 + index),
+                index < 300));
+        }
+
+        auto* const trainer_manager = viewer_->getTrainerManager();
+        trainer_manager->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
+        parameters->modifyActiveParams([](auto& params) {
+            params.iterations = static_cast<size_t>(std::numeric_limits<int>::max());
+        });
+
+        const auto toggled = scene_manager.setCameraTrainingEnabledWithHistory(cameras[300], true);
+        ASSERT_TRUE(toggled) << toggled.error().user_message();
+        ASSERT_FALSE(trainer_manager->autoScheduleUnresolvedError().empty());
+        EXPECT_FALSE(trainer_manager->preflightFreshStart());
+
+        // Switching to Manual with a valid manual schedule clears the obsolete automatic error.
+        ASSERT_FALSE(trainer_manager->setAutoScheduleLocked(false).failed());
+        parameters->modifyActiveParams([](auto& params) { params.iterations = 25'000; });
+        EXPECT_TRUE(trainer_manager->autoScheduleUnresolvedError().empty());
+        const auto preflight = trainer_manager->preflightFreshStart();
+        EXPECT_TRUE(preflight) << preflight.error().user_message();
+    }
+
+    TEST_F(ScenePanelRefreshTest, EnableAllRejectsInterveningFlagEditsAsStale) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 4);
+        std::vector<core::NodeId> cameras;
+        for (int index = 0; index < 4; ++index) {
+            cameras.push_back(addCamera(
+                scene, std::format("Camera {}", index), group, {}, 8'000 + index));
+            scene.setCameraTrainingEnabled(cameras.back(), false);
+        }
+
+        auto& tasks = viewer_->getGuiManager()->asyncTasks();
+        const auto started = tasks.startCameraSelection({
+            .operation = gui::AsyncTaskManager::CameraSelectionOperation::EnableAll,
+            .camera_group_id = group,
+        });
+        ASSERT_TRUE(started) << started.error().user_message();
+
+        const auto pending_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        auto state = tasks.cameraSelectionStatus();
+        while (state && state->status != JobStatus::CompletionPending &&
+               std::chrono::steady_clock::now() < pending_deadline) {
+            std::this_thread::yield();
+            state = tasks.cameraSelectionStatus();
+        }
+        ASSERT_TRUE(state);
+        ASSERT_EQ(state->status, JobStatus::CompletionPending);
+
+        // Intervening flag edit before completion invalidates EnableAll as stale.
+        scene.setCameraTrainingEnabled(cameras[0], true);
+        tasks.pollCameraSelectionCompletion();
+        state = tasks.cameraSelectionStatus();
+        ASSERT_TRUE(state);
+        EXPECT_EQ(state->status, JobStatus::Failed);
+        EXPECT_EQ(state->error, LOC("scene.camera_selection_stale"));
+        EXPECT_TRUE(scene.getNodeById(cameras[0])->training_enabled);
+        EXPECT_FALSE(scene.getNodeById(cameras[1])->training_enabled);
+    }
+
+    TEST_F(ScenePanelRefreshTest, LegacyAutoScaleStepsRespectsNativePolicyLockAndOverride) {
+        auto& scene = viewer_->getSceneManager()->getScene();
+        auto* const parameters = viewer_->getParameterManager();
+        ASSERT_NE(parameters, nullptr);
+        ASSERT_TRUE(parameters->ensureLoaded());
+        lfs::core::param::TrainingParameters defaults;
+        defaults.optimization =
+            lfs::core::param::OptimizationParameters::mrnf_defaults();
+        parameters->setSessionDefaults(defaults);
+
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 300);
+        for (int index = 0; index < 300; ++index)
+            addCamera(scene, std::format("Camera {}", index), group, {}, 8'500 + index);
+
+        auto* const trainer_manager = viewer_->getTrainerManager();
+        trainer_manager->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
+        ASSERT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+
+        // Unlocked Auto blocks legacy auto_scale_steps.
+        ASSERT_FALSE(trainer_manager->setAutoScheduleLocked(false).failed());
+        EXPECT_EQ(trainer_manager->applyLegacyAutoScaleSteps(600).outcome,
+                  AutoSchedulePolicy::Outcome::Skipped);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+
+        // Re-lock and set static manual override: legacy call without resume_manual skips.
+        ASSERT_FALSE(trainer_manager->setAutoScheduleLocked(true).failed());
+        trainer_manager->markAutoScheduleStaticManualOverride();
+        EXPECT_EQ(trainer_manager->applyLegacyAutoScaleSteps(600, false).outcome,
+                  AutoSchedulePolicy::Outcome::Skipped);
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 30'000u);
+
+        // With resume_manual=true, legacy call clears static override and applies cleanly.
+        EXPECT_EQ(trainer_manager->applyLegacyAutoScaleSteps(600, true).outcome,
+                  AutoSchedulePolicy::Outcome::Applied);
+        EXPECT_FALSE(trainer_manager->autoScheduleStaticManualOverride());
+        EXPECT_EQ(parameters->copyActiveParams().iterations, 60'000u);
+    }
+
     TEST_F(ScenePanelRefreshTest, CameraMenuRemovesDisabledCameras) {
         auto& scene_manager = *viewer_->getSceneManager();
         auto& scene = scene_manager.getScene();

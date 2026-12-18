@@ -118,6 +118,7 @@ namespace lfs::vis {
         }
 
         bool startTraining();
+        [[nodiscard]] lfs::Result<void> preflightFreshStart();
         // Wait for the off-thread initialization phase. Callers must not be the
         // viewer thread; the GUI start path intentionally returns in Starting.
         [[nodiscard]] lfs::Result<void> waitForInitialization();
@@ -152,22 +153,22 @@ namespace lfs::vis {
         [[nodiscard]] bool autoScheduleStaticManualOverride() const {
             return auto_schedule_policy_.staticManualOverride();
         }
-        [[nodiscard]] std::string autoScheduleUnresolvedError() const {
-            return auto_schedule_policy_.unresolvedError();
-        }
+        [[nodiscard]] std::string autoScheduleUnresolvedError() const;
         [[nodiscard]] std::uint64_t autoScheduleGeneration() const {
             return auto_schedule_policy_.generation();
         }
         [[nodiscard]] AutoScheduleResult setAutoScheduleLocked(bool locked, bool resume_manual = false);
         [[nodiscard]] bool restoreAutoScheduleLocked(bool locked);
         [[nodiscard]] AutoScheduleResult clearAutoScheduleManualOverrideAndReconcile();
+        [[nodiscard]] AutoScheduleResult applyLegacyAutoScaleSteps(size_t image_count, bool resume_manual = false);
+        void syncAutoScheduleMarkerToCurrentScene();
         void markAutoScheduleStaticManualOverride();
         void clearAutoScheduleSession();
 
         class AutoScheduleSuspension {
         public:
             AutoScheduleSuspension() = default;
-            explicit AutoScheduleSuspension(TrainerManager& manager);
+            explicit AutoScheduleSuspension(TrainerManager& manager, bool defer_ready_publication = false);
             AutoScheduleSuspension(const AutoScheduleSuspension&) = delete;
             AutoScheduleSuspension& operator=(const AutoScheduleSuspension&) = delete;
             AutoScheduleSuspension(AutoScheduleSuspension&& other) noexcept;
@@ -176,9 +177,11 @@ namespace lfs::vis {
 
         private:
             TrainerManager* manager_ = nullptr;
+            bool defer_ready_publication_ = false;
         };
 
-        [[nodiscard]] AutoScheduleSuspension suspendAutoScheduleReconciliation();
+        [[nodiscard]] AutoScheduleSuspension suspendAutoScheduleReconciliation(
+            bool defer_ready_publication = false);
 
         // State queries (delegate to the state machine). getState() overlays
         // a stored, not-yet-hydrated project session as Paused or Finished.
@@ -342,8 +345,22 @@ namespace lfs::vis {
         [[nodiscard]] AutoSchedulePolicy::PrepareOptions autoSchedulePrepareOptions(
             std::span<const core::Scene::CameraTrainingFlag> mask, bool mask_will_change,
             bool resume_manual = false, bool force = false) const;
-        void finishAutoScheduleSuspension();
+        void finishAutoScheduleSuspension(bool defer_ready_publication);
+        void finalizeReadyPublication();
+        void publishReadySchedulePresentation();
         void publishAutoScheduleResult(const AutoScheduleResult& result, bool surface_failure);
+        [[nodiscard]] bool currentManualScheduleValid() const;
+        bool revalidateObsoleteAutoScheduleError();
+
+        struct PendingFreshStartSnapshot {
+            lfs::core::param::TrainingParameters params;
+            std::vector<std::shared_ptr<core::Camera>> eligible_cameras;
+            bool refresh_evaluation_split = false;
+        };
+        [[nodiscard]] lfs::Result<PendingFreshStartSnapshot> validateAndCaptureFreshStart();
+        [[nodiscard]] lfs::Result<void> validateFreshStartSnapshot(
+            const PendingFreshStartSnapshot& snapshot) const;
+        [[nodiscard]] std::optional<int> pendingFreshStartTotalIterations() const;
 
         [[nodiscard]] lfs::Result<lfs::core::SplatTensorAllocator> createTrainingSplatTensorAllocator(
             const lfs::core::param::TrainingParameters& params,
@@ -395,6 +412,11 @@ namespace lfs::vis {
         // State machine (single source of truth for state)
         TrainingStateMachine state_machine_;
         AutoSchedulePolicy auto_schedule_policy_;
+        std::uint32_t ready_publication_defer_depth_ = 0;
+        bool deferred_ready_publication_ = false;
+        bool finalizing_ready_publication_ = false;
+        mutable std::mutex pending_fresh_start_mutex_;
+        std::optional<PendingFreshStartSnapshot> pending_fresh_start_;
         std::string last_error_;
         core::ErrorLatch last_training_error_;
         mutable std::mutex state_mutex_;
