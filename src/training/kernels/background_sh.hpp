@@ -158,8 +158,8 @@ namespace lfs::training::kernels {
     inline constexpr int kSupportPatch = 16;
 
     struct SfmThumbCamera {
-        float r[9];          // row-major R_w2c
-        float c[3];          // camera center C_world
+        float r[9]; // row-major R_w2c
+        float c[3]; // camera center C_world
         float fx, fy, cx, cy;
         int width, height;
         uint32_t rgb_offset; // byte offset into uint8_t HWC buffer
@@ -178,12 +178,12 @@ namespace lfs::training::kernels {
     // multi-view plane consistency to separate solid walls from open apertures (lattices/arches),
     // self-calibrated per-photo sky gain, and topological open-sky flood O from verified anchors.
     struct SfmSupportGeometry {
-        int sup_scale = 1;           // support cell size = kSupportPatch * sup_scale
-        int scols = 0;               // ceil(cols / sup_scale)
-        int srows = 0;               // ceil(rows / sup_scale)
-        int off_x = 0;               // scols / 2
-        int off_y = 0;               // srows / 2
-        float max_finite_depth = 0.f;// <= 0 disables distance cap for F / overhead support
+        int sup_scale = 1;                 // support cell size = kSupportPatch * sup_scale
+        int scols = 0;                     // ceil(cols / sup_scale)
+        int srows = 0;                     // ceil(rows / sup_scale)
+        int off_x = 0;                     // scols / 2
+        int off_y = 0;                     // srows / 2
+        float max_finite_depth = 0.f;      // <= 0 disables distance cap for F / overhead support
         uint32_t* sup_count = nullptr;     // [srows_ex * scols_ex]
         uint32_t* sup_zmin_bits = nullptr; // [srows_ex * scols_ex]
         uint32_t* edge_hits = nullptr;     // [2 * scols]: [0..scols) top off-frame, [scols..2*scols) bottom off-frame

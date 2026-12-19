@@ -1065,7 +1065,7 @@ namespace lfs::training {
         std::unordered_map<uint64_t, BackgroundImageCacheEntry> bg_image_cache_;
         size_t bg_image_cache_bytes_ = 0;
         uint64_t bg_image_cache_clock_ = 0;
-        lfs::core::Tensor random_bg_buffer_{}; // Reusable buffer for random background
+        lfs::core::Tensor random_bg_buffer_{};         // Reusable buffer for random background
         lfs::core::Tensor solid_penalty_grad_alpha_{}; // Reusable [H, W] buffer for SolidColor penalty
         // --bg-mode skybox: the learned sky and its reusable [3, H, W] renders for training and evaluation.
         std::unique_ptr<BackgroundSH> skybox_;

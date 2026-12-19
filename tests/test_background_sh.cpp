@@ -1660,8 +1660,7 @@ TEST(BackgroundShTest, SfmGeometryFiniteFieldDeduplicatesNotchSurvivesOutliersAn
     // 2) 12-cell ring with 2 severe depth outliers at indices 4 and 10 MUST still fit F at z=10m
     //    AND must suppress crossing_alpha gap carving on a pale plaster pillar between dark windows!
     {
-        constexpr int ring[12][2] = {{3, 0}, {3, 1}, {2, 2}, {1, 3}, {0, 3}, {-1, 3},
-                                     {-2, 2}, {-3, 1}, {-3, 0}, {-3, -1}, {-2, -2}, {-1, -3}};
+        constexpr int ring[12][2] = {{3, 0}, {3, 1}, {2, 2}, {1, 3}, {0, 3}, {-1, 3}, {-2, 2}, {-3, 1}, {-3, 0}, {-3, -1}, {-2, -2}, {-1, -3}};
         std::vector<float> pts;
         for (int k = 0; k < 12; ++k)
             add_support_cell_pts(pts, cam, 8 + ring[k][0], 8 + ring[k][1], (k == 4 || k == 10) ? 2.0f : 10.0f);
