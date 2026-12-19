@@ -8,7 +8,7 @@ LichtFeld Studio uses native SAM2.1 image and video inference to mask subjects i
 
 ## Frame Extractor
 
-Choose **File > Extract Frames from Video**, open a source, and set the intervals to keep in **Range**. In **Masks**, use **Find People** to review a proposal for the current frame. Apply it to that frame or track it across the kept range. For compatible fisheye sources, the Masks stage also offers lens masks.
+Choose **File > Extract Frames from Video**, open a source, and set the intervals to keep in **Range**. In **Masks**, use **Find people** to review a proposal for the current frame. Apply it to that frame or track it across the kept range. For compatible fisheye sources, the Masks stage also offers lens masks.
 
 In **Export**, enable **Export available camera masks** to include reviewed masks. For regular single-lens videos, the extractor writes every selected image and a mask sidecar for each exported frame that has a reviewed mask. A single-frame mask can be exported without tracking it. If no masks are enabled, frames are written directly to the destination.
 
