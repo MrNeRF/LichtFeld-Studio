@@ -272,11 +272,12 @@ namespace lfs::training {
                                                                  static_cast<uint64_t>(std::numeric_limits<int>::max()));
                     auto& bg = background_for_step(background_step);
                     core::Tensor image_bg;
-                    if (params_.optimization.bg_mode == core::param::BackgroundMode::Image)
+                    const auto eff_bg_mode = effective_bg_mode(params_.optimization);
+                    if (eff_bg_mode == core::param::BackgroundMode::Image)
                         image_bg = get_background_image_for_camera(cam->image_width(), cam->image_height());
-                    else if (params_.optimization.bg_mode == core::param::BackgroundMode::Random)
+                    else if (eff_bg_mode == core::param::BackgroundMode::Random)
                         image_bg = get_random_background_for_camera(cam->image_width(), cam->image_height(), background_step);
-                    else if (params_.optimization.bg_mode == core::param::BackgroundMode::Skysphere)
+                    else if (eff_bg_mode == core::param::BackgroundMode::Skysphere && skybox_active())
                         image_bg = get_skybox_background_for_camera(*cam, background_step, nullptr);
                     if (params_.optimization.gut) {
                         auto rendered = gsplat_rasterize_forward(*cam, model, bg, 0, 0, 0, 0,

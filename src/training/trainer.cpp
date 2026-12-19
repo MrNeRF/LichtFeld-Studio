@@ -1510,6 +1510,10 @@ namespace lfs::training {
         skybox_.reset();
         skybox_state_.store(SkyboxState::Off, std::memory_order_release);
         skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
+        lidar_enclosed_random_bg_.store(false, std::memory_order_release);
+        lidar_scene_enclosed_ = false;
+        cached_lidar_up_axis_.reset();
+        user_edited_bg_ = false;
         skybox_disable_nullspace_reg_ = false;
         sky_capture_center_ = {0.0f, 0.0f, 0.0f};
         sky_capture_radius_ = 0.0f;
@@ -3440,7 +3444,9 @@ namespace lfs::training {
         const bool allow_distant_sky =
             !skybox_active() || !skybox_ || skybox_->is_closed_black();
         const std::array<float, 3> sky_up =
-            skybox_ ? skybox_->up_axis() : std::array<float, 3>{0.0f, -1.0f, 0.0f};
+            skybox_ ? skybox_->up_axis()
+                    : (cached_lidar_up_axis_ ? *cached_lidar_up_axis_
+                                             : std::array<float, 3>{0.0f, -1.0f, 0.0f});
         const bool surface_clamp = lidar_surface_clamp_active(iter);
         const bool floater_only = !surface_clamp;
         const float active_flatness = effective_lidar_flatness_ratio(iter, step_params.max_flatness_ratio);
@@ -5201,6 +5207,9 @@ namespace lfs::training {
 
             compute_sky_capture_volume();
             skybox_disable_nullspace_reg_ = false;
+            lidar_enclosed_random_bg_.store(false, std::memory_order_release);
+            lidar_scene_enclosed_ = false;
+            cached_lidar_up_axis_.reset();
             skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
             if (params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere) {
                 skybox_state_.store(SkyboxState::Off, std::memory_order_release);
@@ -5981,6 +5990,10 @@ namespace lfs::training {
         skybox_.reset();
         skybox_state_.store(SkyboxState::Off, std::memory_order_release);
         skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
+        lidar_enclosed_random_bg_.store(false, std::memory_order_release);
+        lidar_scene_enclosed_ = false;
+        cached_lidar_up_axis_.reset();
+        user_edited_bg_ = false;
         skybox_disable_nullspace_reg_ = false;
         sky_capture_center_ = {0.0f, 0.0f, 0.0f};
         sky_capture_radius_ = 0.0f;
@@ -6065,6 +6078,7 @@ namespace lfs::training {
         accepted.optimization.bg_modulation =
             (accepted.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
         bool bg_image_path_changed = false;
+        bool bg_setting_changed = false;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             const auto& current = pending_params_ ? *pending_params_ : params_;
@@ -6075,10 +6089,13 @@ namespace lfs::training {
             preserve_active_popspa_parameters(accepted);
             bg_image_path_changed =
                 accepted.optimization.bg_image_path != current.optimization.bg_image_path;
+            bg_setting_changed =
+                accepted.optimization.bg_mode != current.optimization.bg_mode ||
+                accepted.optimization.bg_color != current.optimization.bg_color;
             params_ = accepted;
             pending_params_.reset();
         }
-        apply_param_side_effects(accepted, bg_image_path_changed);
+        apply_param_side_effects(accepted, bg_image_path_changed, bg_setting_changed);
     }
 
     void Trainer::set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer) {
@@ -6090,6 +6107,7 @@ namespace lfs::training {
     void Trainer::apply_pending_params_at_safe_point() {
         std::optional<lfs::core::param::TrainingParameters> update;
         bool bg_image_path_changed = false;
+        bool bg_setting_changed = false;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             if (!pending_params_) {
@@ -6100,95 +6118,131 @@ namespace lfs::training {
             preserve_active_popspa_parameters(*update);
             bg_image_path_changed =
                 update->optimization.bg_image_path != params_.optimization.bg_image_path;
+            bg_setting_changed =
+                update->optimization.bg_mode != params_.optimization.bg_mode ||
+                update->optimization.bg_color != params_.optimization.bg_color;
             params_ = *update;
         }
-        apply_param_side_effects(*update, bg_image_path_changed);
+        apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed);
     }
 
     void Trainer::apply_param_side_effects(
         const lfs::core::param::TrainingParameters& params,
-        const bool bg_image_path_changed) {
-        // Metrics render under render_mutex_ shared and read background_ directly.
-        // Publish the parameter-dependent tensors as one exclusive update.
-        const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
-        if (!params.optimization.calibration_correction)
-            calibration_correction_.reset();
-        else if (initialized_ && !calibration_correction_) {
-            if (auto result = initialize_calibration_correction(); !result)
-                LOG_ERROR("{}", result.error().user_message());
-        }
-        // A skysphere learned earlier in the run is kept when the mode switches away and back.
-        if (initialized_) {
-            if (params.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere) {
-                skybox_state_.store(SkyboxState::Off, std::memory_order_release);
-                skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
-                skybox_bg_buffer_ = {};
-                eval_skybox_bg_buffer_ = {};
-                sky_vote_views_ = 0;
-                sky_vote_vis_ = {};
-                sky_vote_sky_ = {};
-                sky_vote_fg_ = {};
-                clear_skybox_snapshot();
-            } else {
-                auto& sky = ensure_skybox();
-                if (sky.is_closed_black() && !has_skybox_segment_masks()) {
-                    sky.initialize_neutral_learnable();
-                    skybox_disable_nullspace_reg_ = true;
-                    skybox_notice_.store(SkyboxNotice::WeakDetectionNeutral, std::memory_order_release);
-                }
-                skybox_state_.store(SkyboxState::Active, std::memory_order_release);
-                publish_skybox_snapshot();
+        const bool bg_image_path_changed,
+        const bool bg_setting_changed) {
+        {
+            // Metrics render under render_mutex_ shared and read background_ directly.
+            // Publish the parameter-dependent tensors as one exclusive update.
+            const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+            if (!params.optimization.calibration_correction)
+                calibration_correction_.reset();
+            else if (initialized_ && !calibration_correction_) {
+                if (auto result = initialize_calibration_correction(); !result)
+                    LOG_ERROR("{}", result.error().user_message());
             }
-        }
-        const bool bg_mode_is_image =
-            params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image;
-
-        // Load/reload background image if needed
-        if (bg_mode_is_image && bg_image_path_changed &&
-            !params.optimization.bg_image_path.empty() &&
-            lfs::core::native_fs::exists(params.optimization.bg_image_path)) {
-            try {
-                auto& loader = lfs::io::CacheLoader::getInstance();
-                lfs::io::LoadParams load_params{
-                    .resize_factor = 1,
-                    .max_width = 0,
-                    .cuda_stream = nullptr};
-                bg_image_base_ = loader.load_cached_image(params.optimization.bg_image_path, load_params);
-                if (bg_image_base_.device() != lfs::core::Device::CUDA) {
-                    bg_image_base_ = bg_image_base_.to(lfs::core::Device::CUDA);
+            // A skysphere learned earlier in the run is kept when the mode switches away and back.
+            if (initialized_) {
+                if (params.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere) {
+                    lidar_enclosed_random_bg_.store(false, std::memory_order_release);
+                    skybox_state_.store(SkyboxState::Off, std::memory_order_release);
+                    skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
+                    skybox_bg_buffer_ = {};
+                    eval_skybox_bg_buffer_ = {};
+                    sky_vote_views_ = 0;
+                    sky_vote_vis_ = {};
+                    sky_vote_sky_ = {};
+                    sky_vote_fg_ = {};
+                    clear_skybox_snapshot();
+                } else if (lidar_scene_enclosed_ && !has_skybox_segment_masks()) {
+                    lidar_enclosed_random_bg_.store(true, std::memory_order_release);
+                    skybox_state_.store(SkyboxState::Off, std::memory_order_release);
+                    skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
+                    skybox_disable_nullspace_reg_ = false;
+                    skybox_bg_buffer_ = {};
+                    eval_skybox_bg_buffer_ = {};
+                    sky_vote_views_ = 0;
+                    sky_vote_vis_ = {};
+                    sky_vote_sky_ = {};
+                    sky_vote_fg_ = {};
+                    clear_skybox_snapshot();
+                    skybox_.reset();
+                } else {
+                    lidar_enclosed_random_bg_.store(false, std::memory_order_release);
+                    const bool freshly_created = !skybox_;
+                    auto& sky = ensure_skybox();
+                    if (freshly_created && params.optimization.use_lidar_priors && train_dataset_) {
+                        const auto summary = sky.fit_parallax_prior(
+                            train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false);
+                        skybox_disable_nullspace_reg_ = summary.narrow_sky;
+                    }
+                    if (sky.is_closed_black() && !has_skybox_segment_masks()) {
+                        sky.initialize_neutral_learnable();
+                        skybox_disable_nullspace_reg_ = true;
+                        skybox_notice_.store(SkyboxNotice::WeakDetectionNeutral, std::memory_order_release);
+                    } else if (freshly_created) {
+                        skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
+                    }
+                    if (freshly_created && params.optimization.use_lidar_priors && !sky.is_closed_black()) {
+                        sky.enable_residual_map(/*use_prior_gate=*/false, /*width=*/1024, /*height=*/256,
+                                                /*warmup_start_step=*/400, /*warmup_ramp_steps=*/600);
+                    }
+                    skybox_state_.store(SkyboxState::Active, std::memory_order_release);
+                    publish_skybox_snapshot();
                 }
-                clearBackgroundImageCache();
-                if (bg_image_base_.shape()[0] != 3) {
-                    LOG_WARN("Background image has {} channels, expected 3 (RGB)", bg_image_base_.shape()[0]);
-                    bg_image_base_ = {};
+            }
+            const bool bg_mode_is_image =
+                params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image;
+
+            // Load/reload background image if needed
+            if (bg_mode_is_image && bg_image_path_changed &&
+                !params.optimization.bg_image_path.empty() &&
+                lfs::core::native_fs::exists(params.optimization.bg_image_path)) {
+                try {
+                    auto& loader = lfs::io::CacheLoader::getInstance();
+                    lfs::io::LoadParams load_params{
+                        .resize_factor = 1,
+                        .max_width = 0,
+                        .cuda_stream = nullptr};
+                    bg_image_base_ = loader.load_cached_image(params.optimization.bg_image_path, load_params);
+                    if (bg_image_base_.device() != lfs::core::Device::CUDA) {
+                        bg_image_base_ = bg_image_base_.to(lfs::core::Device::CUDA);
+                    }
+                    clearBackgroundImageCache();
+                    if (bg_image_base_.shape()[0] != 3) {
+                        LOG_WARN("Background image has {} channels, expected 3 (RGB)", bg_image_base_.shape()[0]);
+                        bg_image_base_ = {};
+                        std::lock_guard<std::mutex> lock(params_mutex_);
+                        params_.optimization.bg_mode = lfs::core::param::BackgroundMode::SolidColor;
+                    } else {
+                        LOG_INFO("Background image: {} [{}x{}]",
+                                 lfs::core::path_to_utf8(params.optimization.bg_image_path),
+                                 bg_image_base_.shape()[2], bg_image_base_.shape()[1]);
+                    }
+                } catch (const std::exception& e) {
+                    LOG_WARN("Failed to load background image: {}", e.what());
                     std::lock_guard<std::mutex> lock(params_mutex_);
                     params_.optimization.bg_mode = lfs::core::param::BackgroundMode::SolidColor;
-                } else {
-                    LOG_INFO("Background image: {} [{}x{}]",
-                             lfs::core::path_to_utf8(params.optimization.bg_image_path),
-                             bg_image_base_.shape()[2], bg_image_base_.shape()[1]);
                 }
-            } catch (const std::exception& e) {
-                LOG_WARN("Failed to load background image: {}", e.what());
-                std::lock_guard<std::mutex> lock(params_mutex_);
-                params_.optimization.bg_mode = lfs::core::param::BackgroundMode::SolidColor;
+            }
+
+            if (!bg_mode_is_image && (bg_image_base_.is_valid() || !bg_image_cache_.empty())) {
+                clearBackgroundImageCache();
+                bg_image_base_ = {};
+            }
+
+            // Update background color tensor if changed
+            const auto& bg_color = params.optimization.bg_color;
+            if (background_.is_valid()) {
+                auto bg_cpu = lfs::core::Tensor::empty({3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+                auto* bg_ptr = bg_cpu.ptr<float>();
+                bg_ptr[0] = bg_color[0];
+                bg_ptr[1] = bg_color[1];
+                bg_ptr[2] = bg_color[2];
+                background_ = bg_cpu.to(lfs::core::Device::CUDA);
             }
         }
-
-        if (!bg_mode_is_image && (bg_image_base_.is_valid() || !bg_image_cache_.empty())) {
-            clearBackgroundImageCache();
-            bg_image_base_ = {};
-        }
-
-        // Update background color tensor if changed
-        const auto& bg_color = params.optimization.bg_color;
-        if (background_.is_valid()) {
-            auto bg_cpu = lfs::core::Tensor::empty({3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
-            auto* bg_ptr = bg_cpu.ptr<float>();
-            bg_ptr[0] = bg_color[0];
-            bg_ptr[1] = bg_color[1];
-            bg_ptr[2] = bg_color[2];
-            background_ = bg_cpu.to(lfs::core::Device::CUDA);
+        if (bg_setting_changed) {
+            user_edited_bg_ = user_edited_bg_ || initialized_;
         }
     }
 
@@ -8861,11 +8915,13 @@ namespace lfs::training {
         sky_capture_radius_ = std::max(dists[p90_idx], valid_scale);
     }
 
-    void Trainer::resolve_skybox_state_after_load() {
+    void Trainer::resolve_skybox_state_after_load(const bool saved_enclosed, const bool had_skybox_block) {
         params_.optimization.bg_modulation =
             (params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
         compute_sky_capture_volume();
+        lidar_scene_enclosed_ = params_.optimization.use_lidar_priors && saved_enclosed;
         if (params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere) {
+            lidar_enclosed_random_bg_.store(false, std::memory_order_release);
             skybox_state_.store(SkyboxState::Off, std::memory_order_release);
             skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
             skybox_disable_nullspace_reg_ = false;
@@ -8877,7 +8933,30 @@ namespace lfs::training {
             }
             return;
         }
+        if (lidar_scene_enclosed_ && !has_skybox_segment_masks()) {
+            if (train_dataset_) {
+                auto& sky = ensure_skybox();
+                (void)sky.fit_parallax_prior(train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false);
+                cached_lidar_up_axis_ = sky.up_axis();
+            }
+            const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+            lidar_enclosed_random_bg_.store(true, std::memory_order_release);
+            skybox_state_.store(SkyboxState::Off, std::memory_order_release);
+            skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
+            skybox_disable_nullspace_reg_ = false;
+            skybox_bg_buffer_ = {};
+            eval_skybox_bg_buffer_ = {};
+            clear_skybox_snapshot();
+            skybox_.reset();
+            return;
+        }
+        lidar_enclosed_random_bg_.store(false, std::memory_order_release);
         auto& sky = ensure_skybox();
+        if (params_.optimization.use_lidar_priors && !had_skybox_block && train_dataset_) {
+            const auto summary = sky.fit_parallax_prior(
+                train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false);
+            skybox_disable_nullspace_reg_ = summary.narrow_sky;
+        }
         if (sky.is_closed_black() && !has_skybox_segment_masks()) {
             sky.initialize_neutral_learnable();
             skybox_disable_nullspace_reg_ = true;
@@ -8886,8 +8965,114 @@ namespace lfs::training {
         } else {
             skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
         }
+        if (params_.optimization.use_lidar_priors && !had_skybox_block && !sky.is_closed_black()) {
+            sky.enable_residual_map(/*use_prior_gate=*/false, /*width=*/1024, /*height=*/256,
+                                    /*warmup_start_step=*/400, /*warmup_ramp_steps=*/600);
+        }
         skybox_state_.store(SkyboxState::Active, std::memory_order_release);
         publish_skybox_snapshot();
+    }
+
+    void Trainer::evaluate_lidar_enclosure_switch() {
+        if (!lidar_priors_active_ || !lidar_prior_projector_ || !train_dataset_ ||
+            params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere ||
+            has_skybox_segment_masks()) {
+            return;
+        }
+        // Preserve a resumed checkpoint whose skysphere has already been trained.
+        if (skybox_ && skybox_->step_count() > 0) {
+            return;
+        }
+        const bool use_ignore_masks =
+            params_.optimization.mask_mode == lfs::core::param::MaskMode::Ignore ||
+            params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
+        std::array<float, 3> up_hint{};
+        const std::array<float, 3>* up_ptr = nullptr;
+        if (skybox_) {
+            up_hint = skybox_->up_axis();
+            up_ptr = &up_hint;
+        } else if (cached_lidar_up_axis_) {
+            up_hint = *cached_lidar_up_axis_;
+            up_ptr = &up_hint;
+        }
+        const auto enc = lidar_prior_projector_->measure_no_return_fraction(
+            train_dataset_->get_cameras(),
+            use_ignore_masks,
+            params_.dataset.resize_factor,
+            params_.dataset.max_width,
+            params_.optimization.invert_masks,
+            params_.optimization.mask_threshold,
+            training_stream_,
+            48,
+            480,
+            up_ptr);
+        constexpr size_t kMinEnclosurePoints = 10000;
+        constexpr size_t kMinEnclosureViews = 4;
+        constexpr size_t kMinEnclosureValidPixels = 100000;
+        constexpr float kMaxEnclosedNoReturnFraction = 0.005f;
+        constexpr float kMaxEnclosedSingleViewNoReturn = 0.02f;
+        const bool enclosed =
+            lidar_prior_projector_->point_count() >= kMinEnclosurePoints &&
+            enc.views_sampled >= kMinEnclosureViews &&
+            enc.total_valid_pixels >= kMinEnclosureValidPixels &&
+            enc.no_return_fraction < kMaxEnclosedNoReturnFraction &&
+            enc.max_view_no_return_fraction < kMaxEnclosedSingleViewNoReturn;
+        if (enclosed && (user_edited_bg_ || params_.overrides.has_optimization_key("bg_mode"))) {
+            LOG_WARN("LiDAR enclosure check: no_return={:.4f} max_view={:.4f} ({} views, {} valid px) -> "
+                     "ENCLOSED; overriding requested --bg-mode skysphere with random background to prevent wall holes",
+                     enc.no_return_fraction, enc.max_view_no_return_fraction,
+                     enc.views_sampled, enc.total_valid_pixels);
+        } else {
+            LOG_INFO("LiDAR enclosure check: no_return={:.4f} max_view={:.4f} ({} views, {} valid px) -> {}",
+                     enc.no_return_fraction, enc.max_view_no_return_fraction,
+                     enc.views_sampled, enc.total_valid_pixels,
+                     enclosed ? "ENCLOSED (disabling skysphere, using random background)" : "OPEN (keeping skysphere)");
+        }
+        if (!enclosed) {
+            const bool was_restored_enclosed = lidar_scene_enclosed_ ||
+                                               lidar_enclosed_random_bg_.load(std::memory_order_acquire);
+            lidar_scene_enclosed_ = false;
+            lidar_enclosed_random_bg_.store(false, std::memory_order_release);
+            if (was_restored_enclosed && !skybox_) {
+                auto new_sky = std::make_unique<BackgroundSH>();
+                const auto summary = new_sky->fit_parallax_prior(
+                    train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false);
+                bool disable_nullspace_reg = summary.narrow_sky;
+                SkyboxNotice notice = SkyboxNotice::None;
+                if (new_sky->is_closed_black() && !has_skybox_segment_masks()) {
+                    new_sky->initialize_neutral_learnable();
+                    disable_nullspace_reg = true;
+                    notice = SkyboxNotice::WeakDetectionNeutral;
+                }
+                if (!new_sky->is_closed_black()) {
+                    new_sky->enable_residual_map(/*use_prior_gate=*/false, /*width=*/1024, /*height=*/256,
+                                                 /*warmup_start_step=*/400, /*warmup_ramp_steps=*/600);
+                }
+                {
+                    const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+                    skybox_ = std::move(new_sky);
+                    skybox_disable_nullspace_reg_ = disable_nullspace_reg;
+                    skybox_notice_.store(notice, std::memory_order_release);
+                    skybox_state_.store(SkyboxState::Active, std::memory_order_release);
+                    publish_skybox_snapshot();
+                }
+                LOG_INFO("LiDAR enclosure check re-evaluated restored checkpoint as OPEN; enabling skysphere");
+            }
+            return;
+        }
+        const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+        if (skybox_) {
+            cached_lidar_up_axis_ = skybox_->up_axis();
+        }
+        lidar_scene_enclosed_ = true;
+        lidar_enclosed_random_bg_.store(true, std::memory_order_release);
+        skybox_state_.store(SkyboxState::Off, std::memory_order_release);
+        skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
+        skybox_disable_nullspace_reg_ = false;
+        skybox_bg_buffer_ = {};
+        eval_skybox_bg_buffer_ = {};
+        clear_skybox_snapshot();
+        skybox_.reset();
     }
 
     std::optional<BackgroundSHMask> Trainer::skybox_segment_mask(
@@ -9396,7 +9581,8 @@ namespace lfs::training {
                                     if (const auto ignore_mask = load_ignore_mask_for_sky(); ignore_mask.is_valid()) {
                                         LidarPriorProjector::apply_ignore_mask_to_sky_and_seal_maps(
                                             ignore_mask, /*segment_and_ignore=*/false,
-                                            &sfm_fg_bwd_mask_, &sfm_seal_depth_buffer_, nullptr, training_stream_);
+                                            &sfm_fg_bwd_mask_, &sfm_seal_depth_buffer_,
+                                            nullptr, training_stream_);
                                     }
                                     if (sealing_bg_active) {
                                         skybox_mask = BackgroundSHMask{
@@ -9413,11 +9599,12 @@ namespace lfs::training {
                                 *cam, iter, skybox_mask ? &*skybox_mask : nullptr);
                         }
                     }
-                } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::Image) {
+                } else if (const auto eff_bg_mode = effective_bg_mode(step_params);
+                           eff_bg_mode == lfs::core::param::BackgroundMode::Image) {
                     LFS_VRAM_SCOPE("train.background_image");
                     LOG_VRAM_DIFF("train.background_image");
                     bg_image = get_background_image_for_camera(cam->image_width(), cam->image_height());
-                } else if (step_params.bg_mode == lfs::core::param::BackgroundMode::Random) {
+                } else if (eff_bg_mode == lfs::core::param::BackgroundMode::Random) {
                     LFS_VRAM_SCOPE("train.random_background");
                     LOG_VRAM_DIFF("train.random_background");
                     bg_image = get_random_background_for_camera(cam->image_width(), cam->image_height(), iter);
@@ -9656,7 +9843,9 @@ namespace lfs::training {
                                                                  model.opacity_raw().device());
                                 }
                                 const std::array<float, 3> sky_up =
-                                    skybox_ ? skybox_->up_axis() : std::array<float, 3>{0.0f, -1.0f, 0.0f};
+                                    skybox_ ? skybox_->up_axis()
+                                            : (cached_lidar_up_axis_ ? *cached_lidar_up_axis_
+                                                                     : std::array<float, 3>{0.0f, -1.0f, 0.0f});
                                 const bool clamp_phase = lidar_surface_clamp_active(iter);
                                 const bool trim_lobes = (iter <= mid_sweep_end);
                                 const float max_logit =
@@ -14064,6 +14253,9 @@ namespace lfs::training {
             const bool want_depth_priors = training_depth_priors_enabled(params_.optimization);
             const bool want_normal_priors = training_normal_priors_enabled(params_.optimization);
             initialize_lidar_priors(want_depth_priors, want_normal_priors);
+            evaluate_lidar_enclosure_switch();
+            assert(params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere ||
+                   skybox_active() || lidar_enclosed_random_bg_.load(std::memory_order_acquire));
 
             using CameraSpan = std::span<const std::shared_ptr<lfs::core::Camera>>;
             std::vector<std::shared_ptr<lfs::core::Camera>> training_photographs_vec;
@@ -15667,6 +15859,14 @@ namespace lfs::training {
         const bool restore_popspa = popspa_enabled() ||
                                     core::has_flag(saved_header->flags, core::CheckpointFlags::HAS_POPSPA);
         const bool has_skybox_block = checkpoint_has_skybox(source, source_bytes, *saved_header);
+        bool saved_enclosed = false;
+        if (!has_skybox_block) {
+            source.clear();
+            source.seekg(0, std::ios::beg);
+            const auto saved = core::load_checkpoint_params(source, source_bytes);
+            saved_enclosed = saved && saved->optimization.use_lidar_priors &&
+                             saved->optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere;
+        }
         source.clear();
         source.seekg(0, std::ios::beg);
         if (restore_popspa && !popspa_optimizer_)
@@ -15696,7 +15896,11 @@ namespace lfs::training {
         adopt_legacy_view_uids();
         if (!params_.optimization.calibration_correction)
             calibration_correction_.reset();
-        resolve_skybox_state_after_load();
+        const bool skybox_restored =
+            has_skybox_block && skybox_ &&
+            (skybox_->step_count() > 0 || skybox_->has_sky_prior() ||
+             skybox_->has_residual_map() || skybox_->is_closed_black());
+        resolve_skybox_state_after_load(saved_enclosed, skybox_restored);
         if (ppisp_) {
             const bool lidar_exposure =
                 params_.optimization.use_exposure_correction && params_.optimization.use_lidar_priors;

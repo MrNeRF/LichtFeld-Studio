@@ -38,6 +38,7 @@
 #include "core/event_bridge/control_boundary.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
+#include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/parameters.hpp"
@@ -156,6 +157,43 @@ namespace lfs::training {
             auto result = trainer.recover_from_oom(cause);
             trainer.recovery_sync_for_testing_ = {};
             return result;
+        }
+    };
+
+    struct TrainerBackgroundTestAccess {
+        static bool user_edited_bg(const Trainer& trainer) {
+            return trainer.user_edited_bg_;
+        }
+        static bool lidar_enclosed_random_bg(const Trainer& trainer) {
+            return trainer.lidar_enclosed_random_bg_.load(std::memory_order_acquire);
+        }
+        static bool lidar_priors_active(const Trainer& trainer) {
+            return trainer.lidar_priors_active_;
+        }
+        static const IStrategy& strategy(const Trainer& trainer) {
+            return *trainer.strategy_;
+        }
+        static std::expected<void, std::string> write_checkpoint(
+            const Trainer& trainer,
+            const std::filesystem::path& path,
+            const int iteration) {
+            std::ofstream out(path, std::ios::binary | std::ios::trunc);
+            if (!out)
+                return std::unexpected("failed to open checkpoint for write");
+            auto res = serialize_checkpoint(
+                out, iteration, *trainer.strategy_, trainer.params_,
+                trainer.bilateral_grid_.get(), trainer.ppisp_.get(),
+                trainer.ppisp_controller_pool_.get(),
+                trainer.popspa_controller_.is_initialized() ? &trainer.popspa_controller_ : nullptr,
+                trainer.popspa_optimizer_.get(),
+                trainer.calibration_correction_.get(),
+                trainer.skybox_.get());
+            if (!res)
+                return std::unexpected(lfs::format_for_developer(res.error()));
+            out.close();
+            if (!out)
+                return std::unexpected("failed to finalize checkpoint write");
+            return {};
         }
     };
 } // namespace lfs::training
@@ -6169,6 +6207,509 @@ namespace {
             EXPECT_EQ(snap->res_width, 1024);
             EXPECT_EQ(snap->res_height, 256);
         }
+    }
+
+    namespace {
+        struct SyntheticLidarBoxFixture {
+            lfs::test::licht::TemporaryDirectory temp_dir;
+            std::vector<std::filesystem::path> image_paths;
+
+            explicit SyntheticLidarBoxFixture(const std::string& label, const bool include_ceiling)
+                : temp_dir(label) {
+                constexpr int kW = 128;
+                constexpr int kH = 128;
+                image_paths.reserve(8);
+                for (int i = 0; i < 8; ++i) {
+                    std::vector<float> pixels(3 * kW * kH);
+                    const bool upward_view = (i % 2 == 1);
+                    for (int y = 0; y < kH; ++y) {
+                        for (int x = 0; x < kW; ++x) {
+                            const size_t p = static_cast<size_t>(y) * kW + x;
+                            const bool sky_px = !include_ceiling && (upward_view || y < kH / 2);
+                            const float tex = 0.06f * (((x / 4 + y / 4 + i) & 1) ? 1.0f : -1.0f);
+                            const float r = sky_px ? 0.62f : std::clamp(0.45f + tex, 0.05f, 0.95f);
+                            const float g = sky_px ? 0.78f : std::clamp(0.42f + tex, 0.05f, 0.95f);
+                            const float b = sky_px ? 0.96f : std::clamp(0.38f + tex, 0.05f, 0.95f);
+                            pixels[0 * kW * kH + p] = r;
+                            pixels[1 * kW * kH + p] = g;
+                            pixels[2 * kW * kH + p] = b;
+                        }
+                    }
+                    const auto path = temp_dir.path / std::format("view_{:02d}.png", i);
+                    lfs::core::save_image(path, lfs::core::Tensor::from_vector(pixels, {3, kH, kW}, lfs::core::Device::CPU));
+                    image_paths.push_back(path);
+                }
+            }
+
+            void populate_scene(lfs::core::Scene& scene,
+                                const bool include_ceiling,
+                                const bool include_lidar_cloud) const {
+                constexpr int kW = 128;
+                constexpr int kH = 128;
+                // 8 cameras inside the [-1.4, +1.4]^3 box: 4 horizontal walls + 4 upward views
+                // (total 8 * 128 * 128 = 131,072 >= 100,000 valid pixels).
+                const std::vector<std::array<float, 9>> rots = {
+                    {1, 0, 0, 0, 1, 0, 0, 0, 1},
+                    {1, 0, 0, 0, 0, 1, 0, -1, 0},
+                    {-1, 0, 0, 0, 1, 0, 0, 0, -1},
+                    {-1, 0, 0, 0, 0, -1, 0, -1, 0},
+                    {0, 0, 1, 0, 1, 0, -1, 0, 0},
+                    {0, 0, 1, -1, 0, 0, 0, -1, 0},
+                    {0, 0, -1, 0, 1, 0, 1, 0, 0},
+                    {0, 0, -1, 1, 0, 0, 0, -1, 0},
+                };
+                const auto cam_group = scene.addGroup("Cameras");
+                for (size_t i = 0; i < rots.size(); ++i) {
+                    const float offset = (static_cast<float>(i) - 3.5f) * 0.05f;
+                    auto R = lfs::core::Tensor::from_vector(
+                        std::vector<float>(rots[i].begin(), rots[i].end()), {3, 3}, lfs::core::Device::CPU);
+                    auto T = lfs::core::Tensor::from_vector(
+                        std::vector<float>{offset, 0.0f, -offset}, {3}, lfs::core::Device::CPU);
+                    auto cam = std::make_shared<lfs::core::Camera>(
+                        R, T, 90.0f, 90.0f, 64.0f, 64.0f,
+                        lfs::core::Tensor(), lfs::core::Tensor(),
+                        lfs::core::CameraModelType::PINHOLE,
+                        image_paths[i].filename().string(), image_paths[i], std::filesystem::path{},
+                        kW, kH, static_cast<int>(i), 1);
+                    const std::string cam_name = cam->image_name();
+                    scene.addCamera(cam_name, cam_group, std::move(cam));
+                }
+
+                if (include_lidar_cloud) {
+                    std::vector<float> pts;
+                    std::vector<float> nrms;
+                    constexpr float kStep = 0.04f;
+                    auto add_face = [&](int fixed_axis, float fixed_val, float normal_sign) {
+                        for (int a = -35; a <= 35; ++a) {
+                            for (int b = -35; b <= 35; ++b) {
+                                float p[3] = {0.0f, 0.0f, 0.0f};
+                                float n[3] = {0.0f, 0.0f, 0.0f};
+                                p[fixed_axis] = fixed_val;
+                                p[(fixed_axis + 1) % 3] = static_cast<float>(a) * kStep;
+                                p[(fixed_axis + 2) % 3] = static_cast<float>(b) * kStep;
+                                n[fixed_axis] = normal_sign;
+                                pts.insert(pts.end(), {p[0], p[1], p[2]});
+                                nrms.insert(nrms.end(), {n[0], n[1], n[2]});
+                            }
+                        }
+                    };
+                    add_face(0, -1.4f, +1.0f);
+                    add_face(0, +1.4f, -1.0f);
+                    add_face(2, -1.4f, +1.0f);
+                    add_face(2, +1.4f, -1.0f);
+                    add_face(1, +1.4f, -1.0f); // floor (+Y down)
+                    if (include_ceiling) {
+                        add_face(1, -1.4f, +1.0f); // ceiling (-Y up)
+                    }
+                    const size_t n_pts = pts.size() / 3;
+                    auto pc = std::make_shared<lfs::core::PointCloud>();
+                    pc->means = lfs::core::Tensor::from_vector(pts, {n_pts, 3}, lfs::core::Device::CUDA);
+                    pc->normals = lfs::core::Tensor::from_vector(nrms, {n_pts, 3}, lfs::core::Device::CUDA);
+                    pc->colors = lfs::core::Tensor::full({n_pts, 3}, 0.5f, lfs::core::Device::CUDA);
+                    scene.setInitialPointCloud(std::move(pc));
+                }
+
+                constexpr size_t kSplats = 256;
+                std::vector<float> means(kSplats * 3);
+                std::vector<float> rotations(kSplats * 4, 0.0f);
+                for (size_t i = 0; i < kSplats; ++i) {
+                    const float ang = 2.0f * 3.14159265f * static_cast<float>(i) / static_cast<float>(kSplats);
+                    means[i * 3 + 0] = 1.25f * std::cos(ang);
+                    means[i * 3 + 1] = ((static_cast<float>(i % 16) / 15.0f) - 0.5f) * 2.0f;
+                    means[i * 3 + 2] = 1.25f * std::sin(ang);
+                    rotations[i * 4 + 0] = 1.0f;
+                }
+                auto model = std::make_unique<lfs::core::SplatData>(
+                    0,
+                    lfs::core::Tensor::from_vector(means, {kSplats, 3}, lfs::core::Device::CUDA),
+                    lfs::core::Tensor::full({kSplats, 1, 3}, 0.2f, lfs::core::Device::CUDA),
+                    lfs::core::Tensor::empty({kSplats, 0, 3}, lfs::core::Device::CUDA),
+                    lfs::core::Tensor::full({kSplats, 3}, -2.0f, lfs::core::Device::CUDA),
+                    lfs::core::Tensor::from_vector(rotations, {kSplats, 4}, lfs::core::Device::CUDA),
+                    lfs::core::Tensor::full({kSplats, 1}, 0.0f, lfs::core::Device::CUDA),
+                    1.0f);
+                scene.setTrainingModelNode(scene.addSplat("Model", std::move(model)));
+            }
+
+            lfs::core::param::TrainingParameters make_params(const int iterations,
+                                                             const bool lidar,
+                                                             const lfs::core::param::BackgroundMode bg_mode) const {
+                lfs::core::param::TrainingParameters params;
+                params.dataset.data_path = temp_dir.path;
+                params.dataset.output_path = temp_dir.path / "out";
+                params.no_download = true;
+                auto& opt = params.optimization;
+                opt = lfs::core::param::OptimizationParameters::mrnf_defaults();
+                opt.iterations = iterations;
+                opt.start_refine = 1000;
+                opt.stop_refine = 1000;
+                opt.refine_every = 100;
+                opt.max_cap = 2000;
+                opt.sh_degree = 0;
+                opt.headless = true;
+                opt.enable_eval = false;
+                opt.save_steps.clear();
+                opt.use_exposure_correction = false;
+                opt.use_ppisp = false;
+                opt.use_bilateral_grid = false;
+                opt.bg_mode = bg_mode;
+                opt.use_lidar_priors = lidar;
+                if (lidar) {
+                    opt.use_depth_loss = true;
+                    opt.depth_auto_generate = false;
+                    opt.normal_auto_generate = false;
+                    opt.lidar_depth_weight = 0.05f;
+                    opt.lidar_solid_field = true;
+                }
+                return params;
+            }
+        };
+
+        bool file_has_skybox_block(const std::filesystem::path& path) {
+            std::ifstream in(path, std::ios::binary | std::ios::ate);
+            if (!in)
+                return false;
+            const auto bytes = static_cast<std::uint64_t>(in.tellg());
+            in.seekg(0, std::ios::beg);
+            const auto hdr = lfs::core::load_checkpoint_header(in, bytes);
+            if (!hdr)
+                return false;
+            return lfs::training::checkpoint_has_skybox(in, bytes, *hdr);
+        }
+    } // namespace
+
+    TEST(TrainerBackgroundEnclosureTest, PreInitProfileBackgroundIsNotAUserEdit) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+
+        SyntheticLidarBoxFixture fixture("bg-preinit-profile", /*include_ceiling=*/true);
+        lfs::core::Scene scene;
+        fixture.populate_scene(scene, /*include_ceiling=*/true, /*include_lidar_cloud=*/true);
+
+        auto params = fixture.make_params(2, /*lidar=*/true, BackgroundMode::Skysphere);
+        lfs::training::Trainer trainer(scene);
+        // Simulate GUI/TCP applying a LiDAR profile before initialize().
+        trainer.setParams(params);
+        EXPECT_FALSE(Access::user_edited_bg(trainer));
+        ASSERT_TRUE(trainer.initialize(params));
+        EXPECT_FALSE(Access::user_edited_bg(trainer));
+
+        // Post-init background edit must mark user_edited_bg_.
+        auto edited = params;
+        edited.optimization.bg_color = {0.1f, 0.2f, 0.3f};
+        trainer.setParams(edited);
+        EXPECT_TRUE(Access::user_edited_bg(trainer));
+        trainer.shutdown();
+    }
+
+    TEST(TrainerBackgroundEnclosureTest, EnclosedScanUsesRandomEvenWithExplicitSkysphere) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+
+        SyntheticLidarBoxFixture fixture("bg-enclosed-explicit-sky", /*include_ceiling=*/true);
+        lfs::core::Scene scene;
+        fixture.populate_scene(scene, /*include_ceiling=*/true, /*include_lidar_cloud=*/true);
+
+        auto params = fixture.make_params(2, /*lidar=*/true, BackgroundMode::Skysphere);
+        params.overrides.optimization_json = R"({"bg_mode":"skysphere"})";
+        lfs::training::Trainer trainer(scene);
+        trainer.setParams(params);
+        ASSERT_TRUE(trainer.initialize(params));
+        auto res = trainer.train();
+        ASSERT_TRUE(res) << lfs::format_for_developer(res.error());
+        EXPECT_TRUE(Access::lidar_priors_active(trainer));
+        EXPECT_TRUE(Access::lidar_enclosed_random_bg(trainer));
+        EXPECT_FALSE(trainer.skybox_active());
+        EXPECT_EQ(trainer.getSkybox(), nullptr);
+        EXPECT_EQ(trainer.effective_bg_mode(params.optimization), BackgroundMode::Random);
+        trainer.shutdown();
+    }
+
+    TEST(TrainerBackgroundEnclosureTest, OpenScanKeepsExplicitSkysphere) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+
+        SyntheticLidarBoxFixture fixture("bg-open-explicit-sky", /*include_ceiling=*/false);
+        lfs::core::Scene scene;
+        fixture.populate_scene(scene, /*include_ceiling=*/false, /*include_lidar_cloud=*/true);
+
+        auto params = fixture.make_params(3, /*lidar=*/true, BackgroundMode::Skysphere);
+        params.overrides.optimization_json = R"({"bg_mode":"skysphere"})";
+        lfs::training::Trainer trainer(scene);
+        trainer.setParams(params);
+        ASSERT_TRUE(trainer.initialize(params));
+        auto res = trainer.train();
+        ASSERT_TRUE(res) << lfs::format_for_developer(res.error());
+        EXPECT_TRUE(Access::lidar_priors_active(trainer));
+        EXPECT_FALSE(Access::lidar_enclosed_random_bg(trainer));
+        EXPECT_TRUE(trainer.skybox_active());
+        ASSERT_NE(trainer.getSkybox(), nullptr);
+        EXPECT_GT(trainer.getSkybox()->step_count(), 0);
+        EXPECT_EQ(trainer.effective_bg_mode(params.optimization), BackgroundMode::Skysphere);
+        trainer.shutdown();
+    }
+
+    TEST(TrainerBackgroundEnclosureTest, EnclosedResumeStaysEnclosed) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+
+        SyntheticLidarBoxFixture fixture("bg-enclosed-resume", /*include_ceiling=*/true);
+        const auto ckpt_path = fixture.temp_dir.path / "enclosed.resume";
+        {
+            lfs::core::Scene scene;
+            fixture.populate_scene(scene, /*include_ceiling=*/true, /*include_lidar_cloud=*/true);
+            auto params = fixture.make_params(2, /*lidar=*/true, BackgroundMode::Skysphere);
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            ASSERT_TRUE(trainer.train());
+            ASSERT_TRUE(Access::lidar_enclosed_random_bg(trainer));
+            ASSERT_EQ(trainer.getSkybox(), nullptr);
+            auto wrote = Access::write_checkpoint(trainer, ckpt_path, 2);
+            ASSERT_TRUE(wrote) << wrote.error();
+            trainer.shutdown();
+        }
+        ASSERT_FALSE(file_has_skybox_block(ckpt_path));
+
+        for (const int mode_idx : {0, 1, 2}) {
+            SCOPED_TRACE(mode_idx == 0 ? "default_resume"
+                                       : (mode_idx == 1 ? "explicit_skysphere_resume" : "lidar_init_fails_resume"));
+            const bool include_cloud = (mode_idx != 2);
+            lfs::core::Scene scene;
+            fixture.populate_scene(scene, /*include_ceiling=*/true, include_cloud);
+            auto params = fixture.make_params(4, /*lidar=*/true, BackgroundMode::Skysphere);
+            params.resume_checkpoint = ckpt_path;
+            params.cli_iterations_set = true;
+            if (mode_idx == 1) {
+                params.overrides.optimization_json = R"({"bg_mode":"skysphere"})";
+            }
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            EXPECT_EQ(trainer.get_current_iteration(), 2);
+            EXPECT_TRUE(Access::lidar_enclosed_random_bg(trainer));
+            EXPECT_FALSE(trainer.skybox_active());
+            EXPECT_EQ(trainer.getSkybox(), nullptr);
+
+            auto res = trainer.train();
+            ASSERT_TRUE(res) << lfs::format_for_developer(res.error());
+            EXPECT_EQ(Access::lidar_priors_active(trainer), include_cloud);
+            EXPECT_TRUE(Access::lidar_enclosed_random_bg(trainer));
+            EXPECT_FALSE(trainer.skybox_active());
+            EXPECT_EQ(trainer.getSkybox(), nullptr);
+            trainer.shutdown();
+        }
+    }
+
+    TEST(TrainerBackgroundEnclosureTest, OpenSolidResumeIntoSkysphereTrainsAndExports) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+
+        SyntheticLidarBoxFixture fixture("bg-open-solid-resume-sky", /*include_ceiling=*/false);
+        const auto solid_ckpt = fixture.temp_dir.path / "open_solid.resume";
+        const auto sky_ckpt = fixture.temp_dir.path / "open_resumed_sky.resume";
+        {
+            lfs::core::Scene scene;
+            fixture.populate_scene(scene, /*include_ceiling=*/false, /*include_lidar_cloud=*/true);
+            auto params = fixture.make_params(2, /*lidar=*/true, BackgroundMode::SolidColor);
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            ASSERT_TRUE(trainer.train());
+            auto wrote = Access::write_checkpoint(trainer, solid_ckpt, 2);
+            ASSERT_TRUE(wrote) << wrote.error();
+            trainer.shutdown();
+        }
+        ASSERT_FALSE(file_has_skybox_block(solid_ckpt));
+
+        {
+            lfs::core::Scene scene;
+            fixture.populate_scene(scene, /*include_ceiling=*/false, /*include_lidar_cloud=*/true);
+            auto params = fixture.make_params(6, /*lidar=*/true, BackgroundMode::Skysphere);
+            params.resume_checkpoint = solid_ckpt;
+            params.cli_iterations_set = true;
+            params.overrides.optimization_json = R"({"bg_mode":"skysphere"})";
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            EXPECT_EQ(trainer.get_current_iteration(), 2);
+            EXPECT_FALSE(Access::lidar_enclosed_random_bg(trainer));
+            EXPECT_TRUE(trainer.skybox_active());
+            ASSERT_NE(trainer.getSkybox(), nullptr);
+            EXPECT_TRUE(trainer.getSkybox()->has_residual_map());
+
+            auto res = trainer.train();
+            ASSERT_TRUE(res) << lfs::format_for_developer(res.error());
+            EXPECT_FALSE(Access::lidar_enclosed_random_bg(trainer));
+            EXPECT_TRUE(trainer.skybox_active());
+            ASSERT_NE(trainer.getSkybox(), nullptr);
+            EXPECT_GT(trainer.getSkybox()->step_count(), 0);
+
+            auto wrote = Access::write_checkpoint(trainer, sky_ckpt, 6);
+            ASSERT_TRUE(wrote) << wrote.error();
+            EXPECT_TRUE(file_has_skybox_block(sky_ckpt));
+
+            const auto snap = trainer.skybox_snapshot();
+            ASSERT_NE(snap, nullptr);
+            EXPECT_TRUE(lfs::core::skybox_snapshot_is_non_black(*snap));
+            auto shell = lfs::core::build_skybox_shell_splat_data(
+                *snap, &Access::strategy(trainer).get_model(), trainer.export_shell_options());
+            ASSERT_NE(shell, nullptr);
+            EXPECT_GT(shell->size(), 0u);
+            trainer.shutdown();
+        }
+    }
+
+    TEST(TrainerBackgroundEnclosureTest, LidarInitFailureKeepsSkybox) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+
+        SyntheticLidarBoxFixture fixture("bg-lidar-fail-keeps-sky", /*include_ceiling=*/false);
+        const auto solid_ckpt = fixture.temp_dir.path / "open_solid.resume";
+        {
+            lfs::core::Scene scene;
+            fixture.populate_scene(scene, /*include_ceiling=*/false, /*include_lidar_cloud=*/true);
+            auto params = fixture.make_params(2, /*lidar=*/true, BackgroundMode::SolidColor);
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            ASSERT_TRUE(trainer.train());
+            auto wrote = Access::write_checkpoint(trainer, solid_ckpt, 2);
+            ASSERT_TRUE(wrote) << wrote.error();
+            trainer.shutdown();
+        }
+        ASSERT_FALSE(file_has_skybox_block(solid_ckpt));
+
+        {
+            lfs::core::Scene scene;
+            fixture.populate_scene(scene, /*include_ceiling=*/false, /*include_lidar_cloud=*/false);
+            auto params = fixture.make_params(5, /*lidar=*/true, BackgroundMode::Skysphere);
+            params.resume_checkpoint = solid_ckpt;
+            params.cli_iterations_set = true;
+            params.overrides.optimization_json = R"({"bg_mode":"skysphere"})";
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            EXPECT_EQ(trainer.get_current_iteration(), 2);
+            auto res = trainer.train();
+            ASSERT_TRUE(res) << lfs::format_for_developer(res.error());
+            EXPECT_FALSE(Access::lidar_priors_active(trainer));
+            EXPECT_FALSE(Access::lidar_enclosed_random_bg(trainer));
+            EXPECT_TRUE(trainer.skybox_active());
+            ASSERT_NE(trainer.getSkybox(), nullptr);
+            EXPECT_GT(trainer.getSkybox()->step_count(), 0);
+            trainer.shutdown();
+        }
+    }
+
+    TEST(TrainerBackgroundEnclosureTest, SolidRoundTripKeepsEnclosure) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+
+        SyntheticLidarBoxFixture fixture("bg-solid-roundtrip", /*include_ceiling=*/true);
+        lfs::core::Scene scene;
+        fixture.populate_scene(scene, /*include_ceiling=*/true, /*include_lidar_cloud=*/true);
+
+        auto params = fixture.make_params(2, /*lidar=*/true, BackgroundMode::Skysphere);
+        lfs::training::Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        ASSERT_TRUE(trainer.train());
+        ASSERT_TRUE(Access::lidar_enclosed_random_bg(trainer));
+        ASSERT_FALSE(trainer.skybox_active());
+        ASSERT_EQ(trainer.getSkybox(), nullptr);
+
+        auto solid_params = params;
+        solid_params.optimization.bg_mode = BackgroundMode::SolidColor;
+        trainer.setParams(solid_params);
+        EXPECT_EQ(trainer.effective_bg_mode(solid_params.optimization), BackgroundMode::SolidColor);
+        EXPECT_FALSE(trainer.skybox_active());
+
+        trainer.setParams(params);
+        EXPECT_TRUE(Access::lidar_enclosed_random_bg(trainer));
+        EXPECT_FALSE(trainer.skybox_active());
+        EXPECT_EQ(trainer.getSkybox(), nullptr);
+        EXPECT_EQ(trainer.effective_bg_mode(params.optimization), BackgroundMode::Random);
+        trainer.shutdown();
+    }
+
+    TEST(TrainerBackgroundEnclosureTest, LegacyOpenLidarCheckpointWithoutSkyboxBlockRecoversSkysphere) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+
+        SyntheticLidarBoxFixture fixture("bg-legacy-open-no-skybox", /*include_ceiling=*/false);
+        const auto legacy_ckpt = fixture.temp_dir.path / "legacy_open.resume";
+        {
+            // Save a checkpoint with use_lidar_priors=true, bg_mode=Skysphere, and no skybox block
+            // (by saving from an enclosed scene, then resuming on an open scene without ceiling).
+            lfs::core::Scene enclosed_scene;
+            fixture.populate_scene(enclosed_scene, /*include_ceiling=*/true, /*include_lidar_cloud=*/true);
+            auto params = fixture.make_params(2, /*lidar=*/true, BackgroundMode::Skysphere);
+            lfs::training::Trainer trainer(enclosed_scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            ASSERT_TRUE(trainer.train());
+            ASSERT_EQ(trainer.getSkybox(), nullptr);
+            auto wrote = Access::write_checkpoint(trainer, legacy_ckpt, 2);
+            ASSERT_TRUE(wrote) << wrote.error();
+            trainer.shutdown();
+        }
+        ASSERT_FALSE(file_has_skybox_block(legacy_ckpt));
+
+        {
+            lfs::core::Scene open_scene;
+            fixture.populate_scene(open_scene, /*include_ceiling=*/false, /*include_lidar_cloud=*/true);
+            auto params = fixture.make_params(5, /*lidar=*/true, BackgroundMode::Skysphere);
+            params.resume_checkpoint = legacy_ckpt;
+            params.cli_iterations_set = true;
+            lfs::training::Trainer trainer(open_scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            auto res = trainer.train();
+            ASSERT_TRUE(res) << lfs::format_for_developer(res.error());
+            EXPECT_FALSE(Access::lidar_enclosed_random_bg(trainer));
+            EXPECT_TRUE(trainer.skybox_active());
+            ASSERT_NE(trainer.getSkybox(), nullptr);
+            EXPECT_GT(trainer.getSkybox()->step_count(), 0);
+            trainer.shutdown();
+        }
+    }
+
+    TEST(TrainerBackgroundEnclosureTest, SegmentMaskEnabledWhileInSolidColorActivatesSkyboxOnReturn) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+        using lfs::core::param::MaskMode;
+
+        SyntheticLidarBoxFixture fixture("bg-segmask-solid-return", /*include_ceiling=*/true);
+        lfs::core::Scene scene;
+        fixture.populate_scene(scene, /*include_ceiling=*/true, /*include_lidar_cloud=*/true);
+        // Attach a mask tensor to one camera so has_skybox_segment_masks() becomes true in Segment mode.
+        const auto cams = scene.getAllCameras();
+        ASSERT_FALSE(cams.empty());
+        cams[0]->set_mask_tensor(lfs::core::Tensor::full({128, 128}, 1.0f, lfs::core::Device::CPU));
+
+        auto params = fixture.make_params(2, /*lidar=*/true, BackgroundMode::Skysphere);
+        lfs::training::Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        ASSERT_TRUE(trainer.train());
+        ASSERT_TRUE(Access::lidar_enclosed_random_bg(trainer));
+        ASSERT_FALSE(trainer.skybox_active());
+
+        // Step 1: switch away to SolidColor, then enable Segment masks while still in SolidColor.
+        auto solid_params = params;
+        solid_params.optimization.bg_mode = BackgroundMode::SolidColor;
+        trainer.setParams(solid_params);
+        auto solid_seg_params = solid_params;
+        solid_seg_params.optimization.mask_mode = MaskMode::Segment;
+        trainer.setParams(solid_seg_params);
+
+        // Step 2: switch back to Skysphere (mask_setting_changed is false on this call).
+        auto sky_seg_params = solid_seg_params;
+        sky_seg_params.optimization.bg_mode = BackgroundMode::Skysphere;
+        trainer.setParams(sky_seg_params);
+        EXPECT_FALSE(Access::lidar_enclosed_random_bg(trainer));
+        EXPECT_TRUE(trainer.skybox_active());
+        EXPECT_NE(trainer.getSkybox(), nullptr);
+
+        // Step 3: disable Segment masks while in Skysphere -> enclosed verdict restores Random bg.
+        auto sky_noseg_params = sky_seg_params;
+        sky_noseg_params.optimization.mask_mode = MaskMode::None;
+        trainer.setParams(sky_noseg_params);
+        EXPECT_TRUE(Access::lidar_enclosed_random_bg(trainer));
+        EXPECT_FALSE(trainer.skybox_active());
+        EXPECT_EQ(trainer.getSkybox(), nullptr);
+        trainer.shutdown();
     }
 
 } // namespace
