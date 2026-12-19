@@ -2072,4 +2072,262 @@ namespace lfs::training {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.apply_ignore_mask");
     }
 
+    namespace {
+        __global__ void count_valid_and_no_return_kernel(
+            const ProjectorCameraParams cp,
+            const float* __restrict__ depth_map,
+            const float* __restrict__ mask_f32,
+            const uint8_t* __restrict__ mask_u8,
+            const bool* __restrict__ mask_bool,
+            const int mask_w,
+            const int mask_h,
+            unsigned long long* __restrict__ counts_out) {
+            const size_t num_pixels = static_cast<size_t>(cp.width) * static_cast<size_t>(cp.height);
+            const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+            unsigned int local_valid = 0u;
+            unsigned int local_noret = 0u;
+            if (idx < num_pixels) {
+                const int px = static_cast<int>(idx % static_cast<size_t>(cp.width));
+                const int py = static_cast<int>(idx / static_cast<size_t>(cp.width));
+                const float4 ray = compute_unit_camera_ray(cp, px, py);
+                if (ray.w >= 0.5f) {
+                    bool kept = true;
+                    if (mask_w > 0 && mask_h > 0 && (mask_f32 != nullptr || mask_u8 != nullptr || mask_bool != nullptr)) {
+                        const int mx = min(mask_w - 1, max(0, (px * mask_w) / max(cp.width, 1)));
+                        const int my = min(mask_h - 1, max(0, (py * mask_h) / max(cp.height, 1)));
+                        const size_t midx = static_cast<size_t>(my) * static_cast<size_t>(mask_w) + static_cast<size_t>(mx);
+                        if (mask_f32 != nullptr) {
+                            kept = (mask_f32[midx] >= 0.5f);
+                        } else if (mask_u8 != nullptr) {
+                            kept = (mask_u8[midx] != 0u);
+                        } else if (mask_bool != nullptr) {
+                            kept = mask_bool[midx];
+                        }
+                    }
+                    if (kept) {
+                        local_valid = 1u;
+                        const float d = depth_map[idx];
+                        if (!isfinite(d) || !(d > 0.25f)) {
+                            local_noret = 1u;
+                        }
+                    }
+                }
+            }
+
+            __shared__ unsigned int s_valid[kThreads];
+            __shared__ unsigned int s_noret[kThreads];
+            s_valid[threadIdx.x] = local_valid;
+            s_noret[threadIdx.x] = local_noret;
+            __syncthreads();
+            for (int stride = kThreads / 2; stride > 0; stride >>= 1) {
+                if (threadIdx.x < stride) {
+                    s_valid[threadIdx.x] += s_valid[threadIdx.x + stride];
+                    s_noret[threadIdx.x] += s_noret[threadIdx.x + stride];
+                }
+                __syncthreads();
+            }
+            if (threadIdx.x == 0) {
+                if (s_valid[0] > 0u)
+                    atomicAdd(&counts_out[0], static_cast<unsigned long long>(s_valid[0]));
+                if (s_noret[0] > 0u)
+                    atomicAdd(&counts_out[1], static_cast<unsigned long long>(s_noret[0]));
+            }
+        }
+    } // namespace
+
+    LidarPriorProjector::EnclosureStats LidarPriorProjector::measure_no_return_fraction(
+        std::span<const std::shared_ptr<core::Camera>> cameras,
+        const bool apply_ignore_masks,
+        const int resize_factor,
+        const int max_width,
+        const bool invert_masks,
+        const float mask_threshold,
+        cudaStream_t stream,
+        const int max_views,
+        const int max_dim,
+        const std::array<float, 3>* up_axis) {
+        EnclosureStats stats{};
+        if (count_ == 0 || cameras.empty() || max_views <= 0 || max_dim < 32)
+            return stats;
+
+        stream = stream ? stream : core::getCurrentCUDAStream();
+        const size_t total_cams = cameras.size();
+        const size_t n_select = std::min(total_cams, static_cast<size_t>(max_views));
+
+        // Build non-aliasing sample index list:
+        // 1) When up_axis is provided, reserve up to 1/4 of slots for the most upward-tilted cameras
+        //    so sky-facing views in multi-camera rigs or expanded fisheye sets are never missed.
+        // 2) Fill remaining slots with a golden-ratio low-discrepancy permutation across all cameras
+        //    so periodic rig cadences (2, 3, 4, 5, 6, ... views per capture) cannot alias.
+        std::vector<size_t> selected;
+        selected.reserve(n_select);
+        std::vector<uint8_t> chosen(total_cams, 0u);
+        if (n_select == total_cams) {
+            for (size_t i = 0; i < total_cams; ++i)
+                selected.push_back(i);
+        } else {
+            if (up_axis != nullptr) {
+                const float ux = (*up_axis)[0], uy = (*up_axis)[1], uz = (*up_axis)[2];
+                const float un = std::sqrt(ux * ux + uy * uy + uz * uz);
+                if (std::isfinite(un) && un > 1e-6f) {
+                    const float inv_un = 1.0f / un;
+                    const float ax = ux * inv_un, ay = uy * inv_un, az = uz * inv_un;
+                    std::vector<std::pair<float, size_t>> up_scores;
+                    up_scores.reserve(total_cams);
+                    for (size_t i = 0; i < total_cams; ++i) {
+                        const auto& c = cameras[i];
+                        if (!c || !c->R().is_valid() || c->R().numel() < 9)
+                            continue;
+                        const auto rv = c->R().cpu().contiguous().to_vector();
+                        // Row 2 of world-to-camera R is camera forward (+Z_cam) in world space.
+                        const float dot = rv[6] * ax + rv[7] * ay + rv[8] * az;
+                        if (std::isfinite(dot))
+                            up_scores.emplace_back(dot, i);
+                    }
+                    const size_t n_up = std::min(up_scores.size(), std::max<size_t>(1, n_select / 4));
+                    if (n_up > 0 && up_scores.size() > n_up) {
+                        std::nth_element(
+                            up_scores.begin(), up_scores.begin() + static_cast<std::ptrdiff_t>(n_up),
+                            up_scores.end(),
+                            [](const auto& a, const auto& b) { return a.first > b.first; });
+                    }
+                    for (size_t i = 0; i < n_up; ++i) {
+                        const size_t idx = up_scores[i].second;
+                        if (!chosen[idx]) {
+                            chosen[idx] = 1u;
+                            selected.push_back(idx);
+                        }
+                    }
+                }
+            }
+            constexpr double kPhiConj = 0.6180339887498948482;
+            for (size_t k = 0; selected.size() < n_select && k < total_cams * 2; ++k) {
+                const double u = std::fmod((static_cast<double>(k) + 0.5) * kPhiConj, 1.0);
+                size_t idx = std::min(total_cams - 1, static_cast<size_t>(std::floor(u * static_cast<double>(total_cams))));
+                while (chosen[idx]) {
+                    idx = (idx + 1) % total_cams;
+                }
+                chosen[idx] = 1u;
+                selected.push_back(idx);
+            }
+        }
+
+        core::Tensor counts_dev =
+            core::Tensor::zeros({selected.size(), 2}, core::Device::CUDA, core::DataType::Int64);
+        counts_dev.set_stream(stream);
+        auto* counts_base = reinterpret_cast<unsigned long long*>(counts_dev.data_ptr());
+
+        size_t slot_idx = 0;
+        for (const size_t idx : selected) {
+            const auto& cam = cameras[idx];
+            if (!cam || cam->world_view_transform_ptr() == nullptr)
+                continue;
+            const int src_w = cam->image_width();
+            const int src_h = cam->image_height();
+            if (src_w <= 0 || src_h <= 0)
+                continue;
+            const int max_src = std::max(src_w, src_h);
+            const float scale = (max_src > max_dim)
+                                    ? (static_cast<float>(max_dim) / static_cast<float>(max_src))
+                                    : 1.0f;
+            const int sw = std::max(32, static_cast<int>(std::lround(static_cast<float>(src_w) * scale)));
+            const int sh = std::max(32, static_cast<int>(std::lround(static_cast<float>(src_h) * scale)));
+            if (!project_depth_only(*cam, sw, sh, sweep_depth_, stream, 0, 0,
+                                    0.0f, 0.0f, nullptr, /*radius_mult=*/1.0f)) {
+                continue;
+            }
+
+            core::Tensor mask_t;
+            const float* mf = nullptr;
+            const uint8_t* mu = nullptr;
+            const bool* mb = nullptr;
+            int mw = 0, mh = 0;
+            bool skip_view = false;
+            if (apply_ignore_masks && cam->has_mask()) {
+                const bool had_cached_mask = cam->has_cached_mask();
+                try {
+                    core::Tensor loaded = cam->load_and_get_mask(
+                        resize_factor, max_width, invert_masks, mask_threshold, /*binarize=*/true);
+                    if (loaded.is_valid() && loaded.numel() > 0) {
+                        if (loaded.ndim() == 3 && loaded.shape()[0] == 1)
+                            loaded = loaded.squeeze(0);
+                        if (loaded.ndim() == 2) {
+                            const core::CUDAStreamGuard guard(stream);
+                            if (loaded.device() != core::Device::CUDA)
+                                loaded = loaded.cuda();
+                            if (!loaded.is_contiguous())
+                                loaded = loaded.contiguous();
+                            loaded.sync_to_stream(stream);
+                            loaded.set_stream(stream);
+                            mask_t = std::move(loaded);
+                            mh = static_cast<int>(mask_t.shape()[0]);
+                            mw = static_cast<int>(mask_t.shape()[1]);
+                            if (mask_t.dtype() == core::DataType::Float32)
+                                mf = mask_t.ptr<float>();
+                            else if (mask_t.dtype() == core::DataType::UInt8)
+                                mu = mask_t.ptr<uint8_t>();
+                            else if (mask_t.dtype() == core::DataType::Bool)
+                                mb = mask_t.ptr<bool>();
+                        } else {
+                            skip_view = true;
+                        }
+                    } else {
+                        skip_view = true;
+                    }
+                } catch (...) {
+                    // Exclude views whose ignore mask could not be decoded rather than measuring unmasked.
+                    skip_view = true;
+                }
+                if (!had_cached_mask) {
+                    cam->release_cached_mask();
+                }
+            }
+            if (skip_view)
+                continue;
+
+            const ProjectorCameraParams cp = build_camera_params(
+                *cam, sw, sh, 0, 0, config_, /*oriented_normals=*/false);
+            const size_t num_pixels = static_cast<size_t>(sw) * static_cast<size_t>(sh);
+            const int blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
+            count_valid_and_no_return_kernel<<<blocks, kThreads, 0, stream>>>(
+                cp, sweep_depth_.ptr<float>(), mf, mu, mb, mw, mh,
+                counts_base + slot_idx * 2);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.enclosure_count");
+            ++slot_idx;
+        }
+
+        if (slot_idx == 0)
+            return stats;
+        std::vector<uint64_t> counts_host(slot_idx * 2, 0);
+        LFS_CUDA_CHECK(cudaMemcpyAsync(counts_host.data(), counts_dev.data_ptr(),
+                                       counts_host.size() * sizeof(uint64_t),
+                                       cudaMemcpyDeviceToHost, stream));
+        LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+        uint64_t total_valid = 0;
+        uint64_t total_noret = 0;
+        float max_view_frac = 0.0f;
+        size_t informative_views = 0;
+        for (size_t i = 0; i < slot_idx; ++i) {
+            const uint64_t v = counts_host[i * 2 + 0];
+            const uint64_t nr = counts_host[i * 2 + 1];
+            total_valid += v;
+            total_noret += nr;
+            if (v >= 1000) {
+                ++informative_views;
+                const float f = static_cast<float>(static_cast<double>(nr) / static_cast<double>(v));
+                if (f > max_view_frac)
+                    max_view_frac = f;
+            }
+        }
+        stats.views_sampled = informative_views;
+        stats.total_valid_pixels = static_cast<size_t>(total_valid);
+        stats.no_return_fraction =
+            (total_valid > 0)
+                ? static_cast<float>(static_cast<double>(total_noret) / static_cast<double>(total_valid))
+                : 1.0f;
+        stats.max_view_no_return_fraction = (informative_views > 0) ? max_view_frac : 1.0f;
+        return stats;
+    }
+
 } // namespace lfs::training

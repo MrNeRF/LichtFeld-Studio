@@ -5490,4 +5490,124 @@ namespace {
         EXPECT_TRUE(opt.geometry_frozen());
     }
 
+    TEST(LidarFlatProfileTest, EnclosureNoReturnFractionDistinguishesClosedBoxFromOpenBox) {
+        auto build_box = [](const bool include_ceiling) {
+            std::vector<float> pts;
+            constexpr float step = 0.04f;
+            auto add_face = [&](int fixed_axis, float fixed_val) {
+                for (int a = -35; a <= 35; ++a) {
+                    for (int b = -35; b <= 35; ++b) {
+                        float p[3] = {0.0f, 0.0f, 0.0f};
+                        p[fixed_axis] = fixed_val;
+                        p[(fixed_axis + 1) % 3] = static_cast<float>(a) * step;
+                        p[(fixed_axis + 2) % 3] = static_cast<float>(b) * step;
+                        pts.push_back(p[0]);
+                        pts.push_back(p[1]);
+                        pts.push_back(p[2]);
+                    }
+                }
+            };
+            add_face(0, -1.4f);
+            add_face(0, +1.4f);
+            add_face(2, -1.4f);
+            add_face(2, +1.4f);
+            add_face(1, +1.4f); // floor (+Y down)
+            if (include_ceiling) {
+                add_face(1, -1.4f); // ceiling (-Y up)
+            }
+            return pts;
+        };
+
+        // Cameras inside the box looking horizontally & slightly upward.
+        std::vector<std::shared_ptr<Camera>> cams;
+        const std::vector<std::array<float, 9>> rots = {
+            {1, 0, 0, 0, 1, 0, 0, 0, 1},
+            {-1, 0, 0, 0, 1, 0, 0, 0, -1},
+            {1, 0, 0, 0, 0, 1, 0, -1, 0}, // looking straight up at ceiling (-Y)
+            {0, 0, 1, 0, 1, 0, -1, 0, 0},
+        };
+        for (size_t i = 0; i < rots.size(); ++i) {
+            Tensor R = Tensor::from_vector(std::vector<float>(rots[i].begin(), rots[i].end()), {3, 3}, Device::CPU);
+            Tensor T = Tensor::zeros({3}, Device::CPU);
+            auto cam = std::make_shared<Camera>(
+                R, T, 90.0f, 90.0f, 64.0f, 64.0f,
+                Tensor(), Tensor(), CameraModelType::PINHOLE,
+                "cam.png", "", "", 128, 128, static_cast<int>(i), 1);
+            (void)cam->world_view_transform();
+            cams.push_back(std::move(cam));
+        }
+
+        const auto closed_pts = build_box(true);
+        LidarPriorProjector closed_proj;
+        ASSERT_TRUE(closed_proj.initialize(
+            Tensor::from_vector(closed_pts, {closed_pts.size() / 3, 3}, Device::CUDA), Tensor()));
+        const auto closed_stats = closed_proj.measure_no_return_fraction(cams, false, 1, 128, false, 0.5f, nullptr, 16, 128);
+        EXPECT_EQ(closed_stats.views_sampled, 4u);
+        EXPECT_EQ(closed_stats.total_valid_pixels, 4u * 128u * 128u);
+        EXPECT_LT(closed_stats.no_return_fraction, 0.01f);
+        EXPECT_LT(closed_stats.max_view_no_return_fraction, 0.01f);
+
+        const auto open_pts = build_box(false);
+        LidarPriorProjector open_proj;
+        ASSERT_TRUE(open_proj.initialize(
+            Tensor::from_vector(open_pts, {open_pts.size() / 3, 3}, Device::CUDA), Tensor()));
+        const auto open_stats = open_proj.measure_no_return_fraction(cams, false, 1, 128, false, 0.5f, nullptr, 16, 128);
+        EXPECT_EQ(open_stats.views_sampled, 4u);
+        EXPECT_GT(open_stats.no_return_fraction, 0.15f);
+        EXPECT_GT(open_stats.max_view_no_return_fraction, 0.50f);
+
+        // 1 open view diluted among 120 views (max_views=128): pooled no-return falls below 0.01,
+        // proving max_view_no_return_fraction (> 0.50) independently catches the aperture.
+        std::vector<std::shared_ptr<Camera>> diluted_cams;
+        for (int i = 0; i < 119; ++i)
+            diluted_cams.push_back(cams[0]); // looking horizontally at closed wall
+        diluted_cams.push_back(cams[2]);     // looking straight up through open ceiling
+        const auto diluted_stats = open_proj.measure_no_return_fraction(diluted_cams, false, 1, 128, false, 0.5f, nullptr, 128, 128);
+        EXPECT_EQ(diluted_stats.views_sampled, 120u);
+        EXPECT_LT(diluted_stats.no_return_fraction, 0.01f);
+        EXPECT_GT(diluted_stats.max_view_no_return_fraction, 0.50f);
+
+        // Alternating 96-camera multi-camera rig (even=wall, odd=sky) with max_views=48:
+        // fixed stride would select only even views; golden-ratio sampling must catch odd sky views.
+        std::vector<std::shared_ptr<Camera>> rig_cams;
+        rig_cams.reserve(96);
+        for (int i = 0; i < 96; ++i)
+            rig_cams.push_back((i % 2 == 0) ? cams[0] : cams[2]);
+        const std::array<float, 3> up_neg_y = {0.0f, -1.0f, 0.0f};
+        const auto rig_stats = open_proj.measure_no_return_fraction(
+            rig_cams, false, 1, 128, false, 0.5f, nullptr, 48, 128, &up_neg_y);
+        EXPECT_EQ(rig_stats.views_sampled, 48u);
+        EXPECT_GT(rig_stats.no_return_fraction, 0.15f);
+        EXPECT_GT(rig_stats.max_view_no_return_fraction, 0.50f);
+
+        // Masked cameras (binarized UInt8 {0, 1} ignore mask): must count exact retained pixels
+        // (4 * 96 * 128 = 49152), exclude fully masked cameras from views_sampled, and not leak cache.
+        std::vector<uint8_t> mask_h(128 * 128, 255u);
+        for (int y = 0; y < 32; ++y) {
+            for (int x = 0; x < 128; ++x)
+                mask_h[y * 128 + x] = 0u;
+        }
+        for (auto& c : cams) {
+            c->set_mask_tensor(make_u8_cuda_tensor(mask_h, {128, 128}).cpu());
+        }
+        const auto masked_closed = closed_proj.measure_no_return_fraction(
+            cams, /*apply_ignore_masks=*/true, 1, 128, false, 0.5f, nullptr, 16, 128);
+        EXPECT_EQ(masked_closed.views_sampled, 4u);
+        EXPECT_EQ(masked_closed.total_valid_pixels, 4u * 96u * 128u);
+        EXPECT_LT(masked_closed.no_return_fraction, 0.01f);
+        for (const auto& c : cams) {
+            EXPECT_FALSE(c->has_cached_mask());
+        }
+
+        // 1 informative camera + 3 fully ignored cameras must report views_sampled == 1 (< 4).
+        std::vector<uint8_t> zero_mask_h(128 * 128, 0u);
+        for (size_t i = 1; i < cams.size(); ++i) {
+            cams[i]->set_mask_tensor(make_u8_cuda_tensor(zero_mask_h, {128, 128}).cpu());
+        }
+        const auto sparse_masked = closed_proj.measure_no_return_fraction(
+            cams, /*apply_ignore_masks=*/true, 1, 128, false, 0.5f, nullptr, 16, 128);
+        EXPECT_EQ(sparse_masked.views_sampled, 1u);
+        EXPECT_EQ(sparse_masked.total_valid_pixels, 96u * 128u);
+    }
+
 } // namespace

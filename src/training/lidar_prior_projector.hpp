@@ -231,6 +231,28 @@ namespace lfs::training {
                                                core::Tensor& out_seal_depth,
                                                cudaStream_t stream = nullptr);
 
+        struct EnclosureStats {
+            float no_return_fraction = 1.0f;
+            float max_view_no_return_fraction = 1.0f;
+            size_t total_valid_pixels = 0;
+            size_t views_sampled = 0; // Informative views (>= 1000 valid pixels)
+        };
+
+        // Measures pooled and worst-view fractions of valid (in-FOV, unmasked) pixels lacking any
+        // LiDAR return across up to `max_views` cameras (sampled via golden-ratio low-discrepancy
+        // order plus the most upward-tilted cameras when `up_axis` is provided) scaled to at most
+        // `max_dim` on the longer side.
+        EnclosureStats measure_no_return_fraction(std::span<const std::shared_ptr<core::Camera>> cameras,
+                                                  bool apply_ignore_masks = false,
+                                                  int resize_factor = 1,
+                                                  int max_width = 3840,
+                                                  bool invert_masks = false,
+                                                  float mask_threshold = 0.5f,
+                                                  cudaStream_t stream = nullptr,
+                                                  int max_views = 48,
+                                                  int max_dim = 480,
+                                                  const std::array<float, 3>* up_axis = nullptr);
+
         // Gates per-view sky backward masks and seal/solid depth maps against an ignored-pixel
         // user mask: on ignored pixels, sets fg_bwd_mask to 255 (blocks skybox backward, sky
         // nullspace carving, and sky-floater votes) and zeroes seal_depth / solid_depth so
