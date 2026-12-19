@@ -5612,6 +5612,64 @@ namespace lfs::vis {
         }
 
         const auto preserved_camera = viewport_.camera;
+        const auto init_path = previous_params.init_path;
+        std::optional<lfs::core::param::TrainingParameters> reset_params;
+        if (auto* const param_mgr = services().paramsOrNull(); param_mgr && param_mgr->ensureLoaded()) {
+            reset_params = param_mgr->createForDataset(path, {});
+            reset_params->temporal_training = temporal;
+            if (trainer_manager_) {
+                reset_params->dataset = trainer_manager_->getEditableDatasetParams();
+                reset_params->dataset.data_path = path;
+                reset_params->init_path = init_path;
+                reset_params->add_splat_paths = previous_params.add_splat_paths;
+                reset_params->add_splat_freeze = previous_params.add_splat_freeze;
+                reset_params->freeze_lr_scale = previous_params.freeze_lr_scale;
+                reset_params->exclude_frozen_add_splats_from_export = previous_params.exclude_frozen_add_splats_from_export;
+            }
+        }
+
+        const auto restore_camera = [this, &preserved_camera]() {
+            viewport_.camera = preserved_camera;
+            if (selection_tool_ && selection_tool_->isEnabled()) {
+                selection_tool_->syncDepthFilterToCamera(viewport_);
+            }
+            if (rendering_manager_) {
+                rendering_manager_->markCameraPoseChanged();
+            }
+            ui::CameraMove{
+                .rotation = viewport_.getRotationMatrix(),
+                .translation = viewport_.getTranslation()}
+                .emit();
+            wakeMainLoop();
+        };
+
+        std::optional<TrainerManager::AutoScheduleSuspension> schedule_suspension;
+        if (trainer_manager_)
+            schedule_suspension.emplace(
+                trainer_manager_->suspendAutoScheduleReconciliation(/*defer_ready_publication=*/true));
+
+        // A changed COLMAP track filter needs the source tracks, which the retained seed does not store.
+        const bool reload_for_track_filter =
+            !temporal && reset_params && reset_params->dataset.min_track_length != previous_params.dataset.min_track_length;
+        if (trainer_manager_ && reset_params && !reload_for_track_filter) {
+            if (const auto reset = trainer_manager_->resetFromCurrentDataset(*reset_params)) {
+                if (*reset) {
+                    // Undo entries from the old training graph cannot be replayed after reset.
+                    op::undoHistory().clear();
+                    data_loader_->setParameters(*reset_params);
+                    restore_camera();
+                } else {
+                    LOG_ERROR("Reset could not restore the training source while preserving the scene");
+                    lfs::ErrorBus::instance().publish(makeFrameNotification(
+                        lfs::ErrorCode::Unavailable, lfs::ErrorDomain::App, lfs::Severity::Warning,
+                        lfs::ErrorSurface::Toast, LOC("selection.operation_failed_generic"),
+                        "Reset could not restore the training source while preserving the scene", {},
+                        LFS_SOURCE_SITE_CURRENT(), "training.reset"));
+                }
+                return;
+            }
+        }
+
         const auto preserved_transforms = collectResetTransforms(scene_manager_->getScene());
         struct CameraTrainingBaseIdentity {
             std::filesystem::path image_path;
@@ -5667,42 +5725,8 @@ namespace lfs::vis {
             preserved_masks.insert_or_assign(node->camera->image_path().lexically_normal(), CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
         }
 
-        const auto init_path = previous_params.init_path;
-        std::optional<lfs::core::param::TrainingParameters> reset_params;
-        if (auto* const param_mgr = services().paramsOrNull(); param_mgr && param_mgr->ensureLoaded()) {
-            reset_params = param_mgr->createForDataset(path, {});
-            reset_params->temporal_training = temporal;
-            if (trainer_manager_) {
-                reset_params->dataset = trainer_manager_->getEditableDatasetParams();
-                reset_params->dataset.data_path = path;
-                reset_params->init_path = init_path;
-                reset_params->add_splat_paths = previous_params.add_splat_paths;
-                reset_params->add_splat_freeze = previous_params.add_splat_freeze;
-                reset_params->freeze_lr_scale = previous_params.freeze_lr_scale;
-                reset_params->exclude_frozen_add_splats_from_export = previous_params.exclude_frozen_add_splats_from_export;
-            }
+        if (reset_params)
             data_loader_->setParameters(*reset_params);
-        }
-
-        const auto restore_camera = [this, &preserved_camera]() {
-            viewport_.camera = preserved_camera;
-            if (selection_tool_ && selection_tool_->isEnabled()) {
-                selection_tool_->syncDepthFilterToCamera(viewport_);
-            }
-            if (rendering_manager_) {
-                rendering_manager_->markCameraPoseChanged();
-            }
-            ui::CameraMove{
-                .rotation = viewport_.getRotationMatrix(),
-                .translation = viewport_.getTranslation()}
-                .emit();
-            wakeMainLoop();
-        };
-
-        std::optional<TrainerManager::AutoScheduleSuspension> schedule_suspension;
-        if (trainer_manager_)
-            schedule_suspension.emplace(
-                trainer_manager_->suspendAutoScheduleReconciliation(/*defer_ready_publication=*/true));
 
         auto result = data_loader_->loadDataset(path);
         if (!result && reset_params && init_path && !init_path->empty()) {

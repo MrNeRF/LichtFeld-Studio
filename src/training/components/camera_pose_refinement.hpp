@@ -141,6 +141,7 @@ namespace lfs::training {
         // After the backward of `camera`; `stream` is the backward's.
         void step(const lfs::core::Camera& camera, int iteration, cudaStream_t stream);
         void commit() { offsets_.commit(); }
+        void restore() { offsets_.restore_start_poses(); }
 
         [[nodiscard]] bool is_rig_coupled() const { return offsets_.is_rig_coupled(); }
         [[nodiscard]] std::array<float, 3> shared_rho() const { return offsets_.shared_rho(); }

@@ -6135,6 +6135,10 @@ namespace lfs::core {
     }
 
     bool Scene::reparent(const NodeId node_id, const NodeId new_parent) {
+        return reparent(node_id, new_parent, ReparentLockPolicy::Respect);
+    }
+
+    bool Scene::reparent(const NodeId node_id, const NodeId new_parent, const ReparentLockPolicy lock_policy) {
         if (hasExternalPreview(node_id))
             return false;
         if (const auto* parent = getNodeById(new_parent); parent && parent->isExternalPreview())
@@ -6142,7 +6146,7 @@ namespace lfs::core {
         auto* node = getNodeById(node_id);
         if (!node)
             return false;
-        if (static_cast<bool>(node->locked)) {
+        if (lock_policy == ReparentLockPolicy::Respect && static_cast<bool>(node->locked)) {
             LOG_WARN("Cannot reparent '{}': node is locked", node->name);
             return false;
         }
@@ -6181,6 +6185,10 @@ namespace lfs::core {
             return false;
         }
 
+        // Grow the destination list before changing the current parent.
+        if (auto* parent = getNodeById(new_parent))
+            parent->children.push_back(node_id);
+
         if (node->parent_id != NULL_NODE) {
             if (auto* old_parent = getNodeById(node->parent_id)) {
                 auto& children = old_parent->children;
@@ -6189,11 +6197,6 @@ namespace lfs::core {
         }
 
         node->parent_id = new_parent;
-        if (new_parent != NULL_NODE) {
-            if (auto* p = getNodeById(new_parent)) {
-                p->children.push_back(node_id);
-            }
-        }
 
         // Keep the node visually in place: re-express its world pose in the new parent's frame.
         node->local_transform.set(*new_local, false);
