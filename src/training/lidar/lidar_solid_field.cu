@@ -2275,8 +2275,12 @@ namespace lfs::training {
                     } else {
                         skip_view = true;
                     }
-                } catch (...) {
+                } catch (const std::exception& e) {
                     // Exclude views whose ignore mask could not be decoded rather than measuring unmasked.
+                    LOG_WARN("measure_no_return_fraction: skipping view with unreadable ignore mask: %s", e.what());
+                    skip_view = true;
+                } catch (...) {
+                    LOG_WARN("measure_no_return_fraction: skipping view with unreadable ignore mask");
                     skip_view = true;
                 }
                 if (!had_cached_mask) {

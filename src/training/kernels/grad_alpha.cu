@@ -4,6 +4,7 @@
 #include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
 #include "grad_alpha.hpp"
+#include <cmath>
 #include <cstdint>
 
 #include "kernel_stream.hpp"
@@ -483,6 +484,24 @@ namespace lfs::training::kernels {
         }
     }
 
+    namespace {
+        template <bool GtU8, bool Accumulate>
+        void dispatch_solid_color_transmittance_penalty(
+            const void* gt_chw,
+            const float* alpha,
+            const float* support,
+            float* grad_alpha,
+            const size_t n_pixels,
+            const float bg_r, const float bg_g, const float bg_b,
+            const float weight,
+            const unsigned int blocks,
+            cudaStream_t stream) {
+            solid_color_transmittance_penalty_kernel<GtU8, Accumulate><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                gt_chw, alpha, support, grad_alpha, n_pixels, bg_r, bg_g, bg_b, weight);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.solid_color_transmittance_penalty");
+        }
+    } // namespace
+
     void launch_solid_color_transmittance_penalty(
         const void* gt_chw,
         const bool gt_is_u8,
@@ -495,27 +514,26 @@ namespace lfs::training::kernels {
         const bool accumulate,
         cudaStream_t stream) {
         if (gt_chw == nullptr || alpha == nullptr || grad_alpha == nullptr ||
-            n_pixels == 0 || !(weight > 0.0f) || !isfinite(weight)) {
+            n_pixels == 0 || !(weight > 0.0f) || !std::isfinite(weight)) {
             return;
         }
         stream = resolve_stream(stream);
         const unsigned int blocks = static_cast<unsigned int>((n_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock);
-        const auto launch = [&]<bool GtU8, bool Accumulate>() {
-            solid_color_transmittance_penalty_kernel<GtU8, Accumulate><<<blocks, kThreadsPerBlock, 0, stream>>>(
-                gt_chw, alpha, support, grad_alpha, n_pixels, bg_r, bg_g, bg_b, weight);
-        };
         if (gt_is_u8) {
             if (accumulate)
-                launch.template operator()<true, true>();
+                dispatch_solid_color_transmittance_penalty<true, true>(
+                    gt_chw, alpha, support, grad_alpha, n_pixels, bg_r, bg_g, bg_b, weight, blocks, stream);
             else
-                launch.template operator()<true, false>();
+                dispatch_solid_color_transmittance_penalty<true, false>(
+                    gt_chw, alpha, support, grad_alpha, n_pixels, bg_r, bg_g, bg_b, weight, blocks, stream);
         } else {
             if (accumulate)
-                launch.template operator()<false, true>();
+                dispatch_solid_color_transmittance_penalty<false, true>(
+                    gt_chw, alpha, support, grad_alpha, n_pixels, bg_r, bg_g, bg_b, weight, blocks, stream);
             else
-                launch.template operator()<false, false>();
+                dispatch_solid_color_transmittance_penalty<false, false>(
+                    gt_chw, alpha, support, grad_alpha, n_pixels, bg_r, bg_g, bg_b, weight, blocks, stream);
         }
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.solid_color_transmittance_penalty");
     }
 
 } // namespace lfs::training::kernels

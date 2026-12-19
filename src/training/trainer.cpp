@@ -9220,8 +9220,10 @@ namespace lfs::training {
                     sum_left += fl;
                     sum_right += fr;
                 }
+            } catch (const std::exception& e) {
+                LOG_WARN("SolidColor border check skipped unreadable preview image: {}", e.what());
             } catch (...) {
-                // Skip unreadable preview image.
+                LOG_WARN("SolidColor border check skipped unreadable preview image");
             }
         }
         if (border_fracs.empty()) {
