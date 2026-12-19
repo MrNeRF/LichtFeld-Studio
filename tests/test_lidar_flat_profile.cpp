@@ -11,6 +11,7 @@
 #include "lfs/training/joint_adam_codec.hpp"
 #include "losses/mask_loss.hpp"
 #include "training/kernels/densification_kernels.hpp"
+#include "training/kernels/grad_alpha.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
 #include "training/lidar/lidar_mono_fusion.hpp"
 #include "training/lidar_prior_projector.hpp"
@@ -5608,6 +5609,74 @@ namespace {
             cams, /*apply_ignore_masks=*/true, 1, 128, false, 0.5f, nullptr, 16, 128);
         EXPECT_EQ(sparse_masked.views_sampled, 1u);
         EXPECT_EQ(sparse_masked.total_valid_pixels, 96u * 128u);
+    }
+
+    TEST(LidarFlatProfileTest, MatchedTransmittancePenalty) {
+        // 5 pixels:
+        //   0: near-black (d=0.04 -> s=1.0), T=0.03 (alpha=0.97) -> zero penalty
+        //   1: near-black (d=0.04 -> s=1.0), T=0.125 (alpha=0.875 -> u=0.5, g_t=0.5) -> -0.5*w*sup
+        //   2: transition (d=0.11 -> s=0.5), T=0.35 (alpha=0.65 -> g_t=1.0) -> -0.5*w*sup
+        //   3: mid-gray   (d=0.50 -> s=0.0), T=0.80 (alpha=0.20 -> g_t=1.0) -> zero penalty
+        //   4: NaN channel (r=NaN, g=0, b=0), T=0.80 -> must NOT pass < 0.14 gate -> zero penalty
+        constexpr size_t kN = 5;
+        std::vector<float> gt_f(3 * kN, 0.50f);
+        auto set_rgb = [&](size_t i, float r, float g, float b) {
+            gt_f[0 * kN + i] = r;
+            gt_f[1 * kN + i] = g;
+            gt_f[2 * kN + i] = b;
+        };
+        set_rgb(0, 0.03f, 0.02f, 0.04f);
+        set_rgb(1, 0.01f, 0.03f, 0.02f);
+        set_rgb(2, 0.11f, 0.05f, 0.05f);
+        set_rgb(3, 0.50f, 0.40f, 0.30f);
+        set_rgb(4, std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f);
+
+        const std::vector<float> alpha_v = {0.97f, 0.875f, 0.65f, 0.20f, 0.20f};
+        const std::vector<float> support_v = {1.0f, 0.5f, 0.8f, 1.0f, 1.0f};
+        const std::vector<float> base_grad = {0.10f, 0.20f, -0.30f, 0.40f, 0.50f};
+        constexpr float kWeight = 0.25f;
+
+        Tensor gt = Tensor::from_vector(gt_f, {3, 1, kN}, Device::CUDA);
+        Tensor alpha = Tensor::from_vector(alpha_v, {1, kN}, Device::CUDA);
+        Tensor support = Tensor::from_vector(support_v, {1, kN}, Device::CUDA);
+        Tensor grad_alpha = Tensor::from_vector(base_grad, {1, kN}, Device::CUDA);
+
+        kernels::launch_solid_color_transmittance_penalty(
+            gt.data_ptr(), /*gt_is_u8=*/false, alpha.ptr<float>(), support.ptr<float>(),
+            grad_alpha.ptr<float>(), kN, 0.0f, 0.0f, 0.0f, kWeight);
+        cudaDeviceSynchronize();
+        auto ga = grad_alpha.cpu().to_vector();
+        EXPECT_NEAR(ga[0], base_grad[0], 1e-6f);                                // T=0.03 <= 0.05 -> untouched
+        EXPECT_NEAR(ga[1], base_grad[1] - kWeight * 0.5f * 1.0f * 0.5f, 1e-5f); // T=0.125, s=1, sup=0.5
+        EXPECT_NEAR(ga[2], base_grad[2] - kWeight * 0.8f * 0.5f * 1.0f, 1e-4f); // T=0.35, s=0.5, sup=0.8
+        EXPECT_NEAR(ga[3], base_grad[3], 1e-6f);                                // unmatched color -> untouched
+        EXPECT_NEAR(ga[4], base_grad[4], 1e-6f);                                // NaN channel -> untouched
+
+        // UInt8 path over white background (bg=[1,1,1]), null support, overwrite mode (accumulate=false)
+        // starting from non-zero garbage values to verify every pixel is written cleanly:
+        std::vector<uint8_t> gt_u8_v(3 * 4, 0u);
+        auto set_u8 = [&](int x, uint8_t r, uint8_t g, uint8_t b) {
+            gt_u8_v[0 * 4 + x] = r;
+            gt_u8_v[1 * 4 + x] = g;
+            gt_u8_v[2 * 4 + x] = b;
+        };
+        set_u8(0, 250, 248, 252);
+        set_u8(1, 250, 248, 252);
+        set_u8(2, 10, 12, 8);
+        set_u8(3, 255, 255, 255);
+        Tensor gt_u8 = make_u8_cuda_tensor(gt_u8_v, {3, 1, 4});
+        Tensor alpha_u8 = Tensor::from_vector({0.97f, 0.75f, 0.20f, 0.80f}, {1, 4}, Device::CUDA);
+        Tensor grad_u8 = Tensor::full({1, 4}, 99.0f, Device::CUDA);
+
+        kernels::launch_solid_color_transmittance_penalty(
+            gt_u8.data_ptr(), /*gt_is_u8=*/true, alpha_u8.ptr<float>(), /*support=*/nullptr,
+            grad_u8.ptr<float>(), 4u, 1.0f, 1.0f, 1.0f, kWeight, /*accumulate=*/false);
+        cudaDeviceSynchronize();
+        auto gu = grad_u8.cpu().to_vector();
+        EXPECT_NEAR(gu[0], 0.0f, 1e-6f);     // T=0.03 <= 0.05 -> overwritten to 0
+        EXPECT_NEAR(gu[1], -kWeight, 1e-5f); // T=0.25, full weight
+        EXPECT_NEAR(gu[2], 0.0f, 1e-6f);     // unmatched dark pixel on white bg -> overwritten to 0
+        EXPECT_NEAR(gu[3], -kWeight, 1e-5f); // T=0.20 boundary -> u=1, full weight
     }
 
 } // namespace

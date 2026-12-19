@@ -190,12 +190,12 @@ namespace lfs::training {
         }
 
         template <bool Mapped>
-        __global__ void clear_outside_tile(Tile t, const float2* row, float* grad) {
+        __global__ void clear_outside_tile(Tile t, const float2* row, float* grad, int channels) {
             const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
             Source s{};
             if (a >= n || source(locate<Mapped>(t, a % t.w + t.x, a / t.w + t.y, row), t, s))
                 return;
-            for (int c = 0; c < 3; ++c)
+            for (int c = 0; c < channels; ++c)
                 grad[c * n + a] = 0;
         }
 
@@ -661,11 +661,13 @@ namespace lfs::training {
     void CalibrationCorrection::clear_outside(Tensor& gradient) const {
         const auto stream = getCurrentCUDAStream();
         const int points = tile_.side * tile_.side, n = tile_.w * tile_.h;
-        LFS_ASSERT(gradient.is_contiguous() && gradient.dtype() == DataType::Float32 && gradient.numel() == size_t(3 * n));
+        const int channels = (gradient.numel() == size_t(n)) ? 1 : 3;
+        LFS_ASSERT(gradient.is_contiguous() && gradient.dtype() == DataType::Float32 &&
+                   gradient.numel() == size_t(channels * n));
         gradient.sync_to_stream(stream);
         const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + slot_ * points;
         const auto launch = [&]<bool Mapped>() {
-            clear_outside_tile<Mapped><<<(n + 255) / 256, 256, 0, stream>>>(tile_, row, gradient.ptr<float>());
+            clear_outside_tile<Mapped><<<(n + 255) / 256, 256, 0, stream>>>(tile_, row, gradient.ptr<float>(), channels);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.clear_outside");
         };
         if (tile_.view.view)

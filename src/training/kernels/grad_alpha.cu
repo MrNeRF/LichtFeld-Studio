@@ -432,4 +432,90 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.solid_color_background");
     }
 
+    template <bool GtU8, bool Accumulate>
+    __global__ void solid_color_transmittance_penalty_kernel(
+        const void* __restrict__ gt_chw,
+        const float* __restrict__ alpha,
+        const float* __restrict__ support,
+        float* __restrict__ grad_alpha,
+        const size_t n_pixels,
+        const float bg_r, const float bg_g, const float bg_b,
+        const float weight) {
+        const size_t idx = static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) +
+                           static_cast<size_t>(threadIdx.x);
+        if (idx >= n_pixels)
+            return;
+        float delta = 0.0f;
+        const float sup = support ? support[idx] : 1.0f;
+        const float a = alpha[idx];
+        const float T = 1.0f - a;
+        if ((sup > 0.0f) && isfinite(sup) && isfinite(a) && T > 0.05f) {
+            float gr = 0.0f, gg = 0.0f, gb = 0.0f;
+            if constexpr (GtU8) {
+                const auto* p = static_cast<const uint8_t*>(gt_chw);
+                constexpr float kInv255 = 1.0f / 255.0f;
+                gr = static_cast<float>(p[idx]) * kInv255;
+                gg = static_cast<float>(p[n_pixels + idx]) * kInv255;
+                gb = static_cast<float>(p[2 * n_pixels + idx]) * kInv255;
+            } else {
+                const auto* p = static_cast<const float*>(gt_chw);
+                gr = p[idx];
+                gg = p[n_pixels + idx];
+                gb = p[2 * n_pixels + idx];
+            }
+            const float dr = fabsf(gr - bg_r);
+            const float dg = fabsf(gg - bg_g);
+            const float db = fabsf(gb - bg_b);
+            if ((dr < 0.14f) && (dg < 0.14f) && (db < 0.14f)) {
+                const float d = fmaxf(fmaxf(dr, dg), db);
+                const float ts = fminf(fmaxf((0.14f - d) / 0.06f, 0.0f), 1.0f);
+                const float s = ts * ts * (3.0f - 2.0f * ts);
+                const float u = fminf(fmaxf((T - 0.05f) / 0.15f, 0.0f), 1.0f);
+                const float g_t = u * u * (3.0f - 2.0f * u);
+                delta = -weight * sup * s * g_t;
+            }
+        }
+        if constexpr (Accumulate) {
+            if (delta != 0.0f)
+                grad_alpha[idx] += delta;
+        } else {
+            grad_alpha[idx] = delta;
+        }
+    }
+
+    void launch_solid_color_transmittance_penalty(
+        const void* gt_chw,
+        const bool gt_is_u8,
+        const float* alpha,
+        const float* support,
+        float* grad_alpha,
+        const size_t n_pixels,
+        const float bg_r, const float bg_g, const float bg_b,
+        const float weight,
+        const bool accumulate,
+        cudaStream_t stream) {
+        if (gt_chw == nullptr || alpha == nullptr || grad_alpha == nullptr ||
+            n_pixels == 0 || !(weight > 0.0f) || !isfinite(weight)) {
+            return;
+        }
+        stream = resolve_stream(stream);
+        const unsigned int blocks = static_cast<unsigned int>((n_pixels + kThreadsPerBlock - 1) / kThreadsPerBlock);
+        const auto launch = [&]<bool GtU8, bool Accumulate>() {
+            solid_color_transmittance_penalty_kernel<GtU8, Accumulate><<<blocks, kThreadsPerBlock, 0, stream>>>(
+                gt_chw, alpha, support, grad_alpha, n_pixels, bg_r, bg_g, bg_b, weight);
+        };
+        if (gt_is_u8) {
+            if (accumulate)
+                launch.template operator()<true, true>();
+            else
+                launch.template operator()<true, false>();
+        } else {
+            if (accumulate)
+                launch.template operator()<false, true>();
+            else
+                launch.template operator()<false, false>();
+        }
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.solid_color_transmittance_penalty");
+    }
+
 } // namespace lfs::training::kernels

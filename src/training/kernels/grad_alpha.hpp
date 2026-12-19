@@ -131,4 +131,20 @@ namespace lfs::training::kernels {
         float r, float g, float b,
         cudaStream_t stream = nullptr);
 
+    // Write or accumulate a transmittance-gated alpha-closing gradient on pixels whose GT color
+    // matches the SolidColor background (max-channel diff < 0.14) and whose rendered transmittance
+    // T = 1 - alpha exceeds 0.05 (ramping smoothly across [0.05, 0.20]). When `accumulate` is false,
+    // writes every pixel (0.0f outside the active window) so callers can reuse an unzeroed buffer.
+    void launch_solid_color_transmittance_penalty(
+        const void* gt_chw,
+        bool gt_is_u8,
+        const float* alpha,
+        const float* support,
+        float* grad_alpha,
+        size_t n_pixels,
+        float bg_r, float bg_g, float bg_b,
+        float weight,
+        bool accumulate = true,
+        cudaStream_t stream = nullptr);
+
 } // namespace lfs::training::kernels
