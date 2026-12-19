@@ -37,6 +37,7 @@
 #include "gui/video_export_utils.hpp"
 #include "io/cache_image_loader.hpp"
 #include "training/components/temporal_motion_state.hpp"
+#include "visualizer_cuda_test_utils.hpp"
 // Python's Windows headers define PLATFORM, also used as a localization key.
 #pragma push_macro("PLATFORM")
 #undef PLATFORM
@@ -692,12 +693,7 @@ TEST_F(VisualizerImplResetTest, CameraSelectionMcpRejectsInvalidEveryNBeforeDisp
 
 namespace {
 
-    bool cuda_device_available() {
-        int count = 0;
-        return cudaGetDeviceCount(&count) ==
-                   cudaSuccess &&
-               count > 0;
-    }
+    using lfs::vis::test::cuda_device_available;
 
     std::shared_ptr<lfs::core::Camera>
     make_project_request_test_camera(
@@ -1876,6 +1872,9 @@ namespace lfs::vis {
     }
 
     TEST_F(CameraMaskApplyTest, ResetPreservesExactCameraTrainingMaskAndSchedule) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+
         const auto dataset = temporary_.path / "reset-training-mask-dataset";
         write_transforms_dataset_with_cameras(dataset, 301);
         VisualizerImpl viewer(projectOptions());

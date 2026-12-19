@@ -24,6 +24,7 @@
 #include "rendering/vksplat_viewport_renderer.hpp"
 #include "scene/scene_manager.hpp"
 #include "tools/selection_tool.hpp"
+#include "visualizer_cuda_test_utils.hpp"
 
 #include <cmath>
 #include <glm/gtc/matrix_transform.hpp>
@@ -1007,6 +1008,9 @@ namespace lfs::vis {
     } // namespace
 
     TEST(OrthographicDepthContract, ComparisonSelectionScopeRestrictsRenderStateAndMeshPicking) {
+        if (!lfs::vis::test::cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+
         SceneManager scene_manager;
         RenderingManager rendering_manager;
         auto& scene = scene_manager.getScene();
@@ -1062,6 +1066,9 @@ namespace lfs::vis {
     }
 
     TEST(OrthographicDepthContract, SparseComparisonSlotsKeepHigherVisibleSlotsSelectable) {
+        if (!lfs::vis::test::cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+
         SceneManager scene_manager;
         RenderingManager rendering_manager;
         auto& scene = scene_manager.getScene();
@@ -1150,6 +1157,9 @@ namespace lfs::vis {
     }
 
     TEST(OrthographicDepthContract, SplitPointCloudExactDepthPreservesRightGtAndIndependentOwnership) {
+        if (!lfs::vis::test::cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+
         ViewportArtifactService artifacts;
         auto right_depth = core::Tensor::full({size_t{1}, size_t{1}, size_t{4}}, -3.5f, core::Device::CUDA, core::DataType::Float32);
         auto left_depth = core::Tensor::full({size_t{1}, size_t{1}, size_t{4}}, 7.25f, core::Device::CUDA, core::DataType::Float32);
@@ -1212,6 +1222,9 @@ namespace lfs::vis {
     }
 
     TEST(OrthographicDepthContract, MissingTransformIndicesFailClosedForMultiNodeSelection) {
+        if (!lfs::vis::test::cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+
         auto splat = makeMinimalTestSplat({0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f});
         SceneRenderState state{};
         state.combined_model = splat.get();
@@ -1253,7 +1266,7 @@ namespace lfs::vis {
         EXPECT_FALSE(filtered_cpu.ptr<bool>()[1]);
     }
 
-    TEST(OrthographicDepthContract, GaussianOverlayParamsAndScreenProjectionPropagateClipInterval) {
+    TEST(OrthographicDepthContract, GaussianOverlayParamsPropagateClipInterval) {
         lfs::rendering::ViewportRenderRequest req{};
         req.frame_view.orthographic = true;
         req.frame_view.near_plane = lfs::rendering::DEFAULT_NEAR_PLANE;
@@ -1275,6 +1288,11 @@ namespace lfs::vis {
         EXPECT_FLOAT_EQ(persp_params[vis_offset + 1u], 0.25f);
         EXPECT_FLOAT_EQ(persp_params[vis_offset + 2u], 42.0f);
         EXPECT_FLOAT_EQ(persp_params[vis_offset + 3u], 1.0f);
+    }
+
+    TEST(OrthographicDepthContract, ScreenProjectionPropagatesClipInterval) {
+        if (!lfs::vis::test::cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
 
         // CUDA screen-position projection rejects splats outside [near_clip, far_clip]
         // while keeping behind-eye orthographic splats inside the signed clip interval.
