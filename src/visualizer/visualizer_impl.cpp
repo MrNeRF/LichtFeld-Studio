@@ -5653,9 +5653,45 @@ namespace lfs::vis {
                                                 (reset_params->dataset.min_track_length != previous_params.dataset.min_track_length ||
                                                  reset_params->dataset.images != previous_params.dataset.images ||
                                                  reset_params->dataset.centralize_dataset != previous_params.dataset.centralize_dataset);
+        struct CameraMask {
+            core::Uuid asset;
+            std::filesystem::path path;
+            std::shared_ptr<const void> owner;
+        };
+        const auto bind_mask = [](core::SceneNode& node, const CameraMask& mask) {
+            node.camera->set_mask_path(mask.path, mask.asset, mask.owner);
+            node.mask_path = core::path_to_utf8(mask.path);
+        };
         if (trainer_manager_ && reset_params && !reload_for_dataset_options) {
+            auto& scene = scene_manager_->getScene();
+            std::vector<std::pair<core::Uuid, CameraMask>> missing_masks;
+            for (const auto* node : scene.getNodes()) {
+                if (!node || !node->camera || !node->camera->mask_asset_uuid())
+                    continue;
+                std::error_code error;
+                if (lfs::core::native_fs::is_regular_file(node->camera->mask_path(), error))
+                    continue;
+                const auto asset = *node->camera->mask_asset_uuid();
+                auto materialized = project_lifecycle_->materializeCameraMask(asset);
+                if (!materialized) {
+                    LOG_ERROR("Reset could not preserve camera mask: {}", lfs::format_for_developer(materialized.error()));
+                    return;
+                }
+                missing_masks.emplace_back(node->uuid, CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
+            }
             if (const auto reset = trainer_manager_->resetFromCurrentDataset(*reset_params)) {
                 if (*reset) {
+                    if (!missing_masks.empty()) {
+                        core::Scene::Transaction transaction(scene);
+                        for (const auto& [uuid, mask] : missing_masks) {
+                            if (auto* node = scene.getNodeByUuid(uuid); node && node->camera)
+                                bind_mask(*node, mask);
+                        }
+                        scene.notifyMutation(core::Scene::MutationType::CAMERA_MASK_CHANGED);
+                    }
+                    scene_manager_->clearSelection();
+                    scene_manager_->syncLearnedSkyboxNode();
+                    scene_manager_->showDatasetPointCloud();
                     // Undo entries from the old training graph cannot be replayed after reset.
                     op::undoHistory().clear();
                     data_loader_->setParameters(*reset_params);
@@ -5709,11 +5745,6 @@ namespace lfs::vis {
         }
         // Reloading the source dataset reconstructs cameras, but project-only
         // masks belong to those images, not to the newly generated node UUIDs.
-        struct CameraMask {
-            core::Uuid asset;
-            std::filesystem::path path;
-            std::shared_ptr<const void> owner;
-        };
         std::map<std::filesystem::path, CameraMask> preserved_masks;
         for (const auto* node : scene_manager_->getScene().getNodes()) {
             if (!node || !node->camera || !node->camera->mask_asset_uuid())
@@ -5768,8 +5799,7 @@ namespace lfs::vis {
                 const auto found = preserved_masks.find(node->camera->image_path().lexically_normal());
                 if (found == preserved_masks.end())
                     continue;
-                node->camera->set_mask_path(found->second.path, found->second.asset, found->second.owner);
-                scene.getNodeByUuid(node->uuid)->mask_path = core::path_to_utf8(found->second.path);
+                bind_mask(*scene.getNodeByUuid(node->uuid), found->second);
                 restored = true;
             }
             if (restored)

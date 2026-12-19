@@ -1369,7 +1369,16 @@ namespace lfs::vis {
         auto active_cameras = scene.getActiveCameras();
         const bool refresh_split = evaluationSplitNeedsRefresh(trainer_->getParams(), params, active_cameras);
 
+        // A temporary Trainer binds its render mutex in the constructor and clears it on destruction.
+        // Keep the installed trainer's binding until the reset commits, including on early returns.
+        auto* const previous_trainer = trainer_.get();
+        auto* const previous_mutex = scene.liveModelMutex();
+        ScopeExit restore_live_model_mutex([&] {
+            if (trainer_.get() == previous_trainer)
+                scene.setLiveModelMutex(previous_mutex);
+        });
         auto replacement = std::make_unique<lfs::training::Trainer>(scene);
+        scene.setLiveModelMutex(previous_mutex);
         replacement->setParams(params);
         if (trainer_->isInitialized()) {
             const auto* model = scene.getNodeById(model_id);
@@ -1399,7 +1408,12 @@ namespace lfs::vis {
             const auto children = model->children;
             const auto model_parent = model->parent_id;
             constexpr auto lock_policy = core::Scene::ReparentLockPolicy::PreserveForReplacement;
-            std::vector<std::pair<core::NodeId, glm::mat4>> moved;
+            struct MovedChild {
+                core::NodeId id;
+                glm::mat4 transform;
+                size_t index;
+            };
+            std::vector<MovedChild> moved;
             moved.reserve(children.size());
             core::Scene::Transaction transaction(scene);
             std::optional<core::Scene::Transaction> staging(std::in_place, scene, true);
@@ -1425,9 +1439,9 @@ namespace lfs::vis {
 
             ScopeExit rollback([&] {
                 try {
-                    for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
-                        if (scene.reparent(it->first, model_id, lock_policy))
-                            scene.setNodeTransform(it->first, it->second);
+                    for (const auto& child : moved) {
+                        if (scene.reparent(child.id, model_id, lock_policy, child.index))
+                            scene.setNodeTransform(child.id, child.transform);
                     }
                     // If restoration fails, keep any children still attached to the seed.
                     if (const auto* restored = scene.getNodeById(seed_id); restored && restored->children.empty())
@@ -1438,14 +1452,15 @@ namespace lfs::vis {
                     LOG_ERROR("Training reset rollback failed: {}", error.what());
                 }
             });
-            for (const auto id : children) {
+            for (size_t index = 0; index < children.size(); ++index) {
+                const auto id = children[index];
                 const auto* child = scene.getNodeById(id);
                 if (!child)
                     continue;
                 const auto transform = child->transform();
                 if (!scene.reparent(id, child->cropRole() ? seed_id : model_parent, lock_policy))
                     return false;
-                moved.emplace_back(id, transform);
+                moved.push_back({id, transform, index});
             }
 
             const auto points = seed.point_cloud;
@@ -1461,12 +1476,16 @@ namespace lfs::vis {
             return false;
         }
         for (const auto& camera : *cameras) {
-            if (camera)
-                camera->restore_image_dimensions(camera->camera_width(), camera->camera_height(), false);
+            if (!camera)
+                continue;
+            camera->restore_image_dimensions(camera->camera_width(), camera->camera_height(), false);
+            camera->release_depth_cache();
+            camera->release_normal_cache();
         }
         if (refresh_split)
             refreshCameraEvaluationSplit(std::move(active_cameras), params);
         installTrainer(std::move(replacement));
+        restore_live_model_mutex.release();
         return true;
     }
 

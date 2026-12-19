@@ -6138,7 +6138,7 @@ namespace lfs::core {
         return reparent(node_id, new_parent, ReparentLockPolicy::Respect);
     }
 
-    bool Scene::reparent(const NodeId node_id, const NodeId new_parent, const ReparentLockPolicy lock_policy) {
+    bool Scene::reparent(const NodeId node_id, const NodeId new_parent, const ReparentLockPolicy lock_policy, const size_t index) {
         if (hasExternalPreview(node_id))
             return false;
         if (const auto* parent = getNodeById(new_parent); parent && parent->isExternalPreview())
@@ -6186,8 +6186,11 @@ namespace lfs::core {
         }
 
         // Grow the destination list before changing the current parent.
-        if (auto* parent = getNodeById(new_parent))
-            parent->children.push_back(node_id);
+        if (auto* parent = getNodeById(new_parent)) {
+            auto& destination = parent->children;
+            const auto position = std::min(index, destination.size());
+            destination.insert(destination.begin() + static_cast<ptrdiff_t>(position), node_id);
+        }
 
         if (node->parent_id != NULL_NODE) {
             if (auto* old_parent = getNodeById(node->parent_id)) {

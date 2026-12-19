@@ -181,7 +181,7 @@ def test_dataset_load_preserves_active_training(tmp_path, paused, endpoint):
     assert not state()["is_running"]
 
 
-@pytest.mark.parametrize("state", ["stopped", "running", "paused"])
+@pytest.mark.parametrize("state", ["stopped", "running", "paused", "stopping"])
 def test_reset_training_preserves_dataset_edits(tmp_path, state, endpoint):
     dataset = Path(_dataset(tmp_path / "source", 60, camera_count=4))
 
@@ -276,6 +276,9 @@ def test_reset_training_preserves_dataset_edits(tmp_path, state, endpoint):
         edit("lf.set_node_transform('Model', lf.compose_transform([1, 2, 3], [0, 0, 0], [1, 1, 1]))")
         expected_model_pose = edit("print(lf.get_scene().get_node('Model').world_transform)")
         expected_roi_pose = edit("print(lf.get_scene().get_node('PointCloud_ROI').world_transform)")
+    if state == "stopping":
+        tool("runtime_job_control", job_id="training.main", action="cancel")
+        tool("runtime_job_wait", job_id="training.main", until="inactive", timeout_ms=90000)
     edit("lf.reset_training()")
     _wait(lambda: tool("training_get_state")["iteration"] == 0)
     restored = nodes()
