@@ -353,6 +353,22 @@ def test_empty_state_hint_follows_the_scene_and_dirties_only_on_change(overlays_
     assert funcs["show_empty_state"]() is False
 
 
+def test_empty_state_hint_stays_hidden_while_capture_tracks(overlays_module, monkeypatch):
+    from types import SimpleNamespace
+    import sys
+
+    module, *_ = overlays_module
+    monkeypatch.setattr(module.lf.ui, "is_scene_empty", lambda: True)
+    monkeypatch.setattr(module.lf.ui, "is_drag_hovering", lambda: False)
+    monkeypatch.setattr(module.lf.ui, "is_startup_visible", lambda: False)
+    controller = SimpleNamespace(slam_phase="ready")
+    monkeypatch.setitem(sys.modules, "lfs_plugins.capture.controller", SimpleNamespace(_CONTROLLER=controller))
+    assert module._empty_state_visible(False)
+    for phase in ("starting", "running", "finishing"):
+        controller.slam_phase = phase
+        assert not module._empty_state_visible(False)
+
+
 @pytest.mark.parametrize("import_overlay", [
     {"active": True},
     {"active": False, "show_completion": True},

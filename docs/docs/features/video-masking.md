@@ -6,11 +6,15 @@ title: Mask video frames
 
 LichtFeld Studio uses native SAM2.1 image and video inference to mask subjects in extracted video frames. Choose a subject interactively or use automatic detection for a camera operator. It runs with the project's C++/CUDA tensor library and requires a CUDA GPU.
 
-## Video Extractor
+## Frame Extractor
 
-Open **Video Extractor** and enable **Mask operator / person (SAM2.1)** in the **Masking** section after **Resolution**. Masking is off by default. With masking off, extraction writes frames directly into the selected output folder.
+Choose **File > Extract Frames from Video**, open a source, and set the intervals to keep in **Range**. In **Masks**, use **Find People** to review a proposal for the current frame. Apply it to that frame or track it across the kept range. For compatible fisheye sources, the Masks stage also offers lens masks.
 
-With masking enabled, the selected folder becomes a dataset root:
+In **Export**, enable **Export available camera masks** to include reviewed masks. For regular single-lens videos, the extractor writes every selected image and a mask sidecar for each exported frame that has a reviewed mask. A single-frame mask can be exported without tracking it. If no masks are enabled, frames are written directly to the destination.
+
+For a regular video, **Advanced options** also offers **Mask operator / person (SAM2.1)** when reviewed people masks are not selected for export. The automatic-operator settings below apply to this option.
+
+When exporting masks, the selected folder becomes a dataset root:
 
 ```text
 dataset/
@@ -34,7 +38,7 @@ Seed boxes, background points, multiple foreground points, and off-center or ell
 
 ## Assisted frame preview
 
-After extracting a single video, choose **Mask frames · SAM** to open the frames written by that extraction in Image Preview. The action also remains available for successfully written frames after stopping extraction. Image Preview offers the same tools through its **Mask · SAM2.1** button when opened on dataset images.
+After a supported export, choose **Mask frames · SAM** to open the exported sequence in Image Preview. Image Preview offers the same tools through its **Mask · SAM2.1** button when opened on dataset images.
 
 In an extracted sequence, the side panel has two sections: **Frame** for points, boxes and proposal generation, and **Sequence** for tracking and approval. Switching sections preserves your edits and the selected frame range. The save actions and status remain visible below the controls.
 
