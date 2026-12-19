@@ -2854,8 +2854,7 @@ namespace lfs::python {
             "Get display work area size as (width, height)");
     }
 
-    // Register UI classes with nanobind module
-    void register_ui(nb::module_& m) {
+    static void register_ui_core_and_layout(nb::module_& m) {
         m.def("model_cache_snapshot", [] {
             require_ui_texture_creation_thread();
             nb::dict result;
@@ -3449,7 +3448,9 @@ namespace lfs::python {
             .def("crf_curve_preview", &PyUILayout::crf_curve_preview, nb::arg("label"), nb::arg("gamma"), nb::arg("toe"), nb::arg("shoulder"), nb::arg("gamma_r") = 0.0f, nb::arg("gamma_g") = 0.0f, nb::arg("gamma_b") = 0.0f, "Unsupported in layout APIs; use the retained RmlUi <crf-curve> custom element.")
             .def("chromaticity_diagram", &PyUILayout::chromaticity_diagram, nb::arg("label"), nb::arg("red_x"), nb::arg("red_y"), nb::arg("green_x"), nb::arg("green_y"), nb::arg("blue_x"), nb::arg("blue_y"), nb::arg("neutral_x"), nb::arg("neutral_y"), nb::arg("range") = 0.5f, "Unsupported in layout APIs; use the retained RmlUi <chromaticity-diagram> custom element.");
         add_template_methods_to_uilayout(layout_class);
+    }
 
+    static void register_ui_dialogs_and_input(nb::module_& m) {
         // File dialogs
         m.def(
             "open_image_dialog",
@@ -4002,7 +4003,9 @@ namespace lfs::python {
                     controller->endValueDrag();
             },
             "Release the value drag pointer lock and return the pointer to where the drag started.");
+    }
 
+    static void register_ui_localization_and_view_tools(nb::module_& m) {
         // Localization
         m.def(
             "tr",
@@ -4572,7 +4575,9 @@ namespace lfs::python {
                 }
             },
             nb::arg("axis"), "Execute mirror on axis (x, y, z)");
+    }
 
+    static void register_ui_scene_actions(nb::module_& m) {
         // Scene panel context menu actions
         m.def(
             "go_to_camera_view",
@@ -5301,7 +5306,9 @@ namespace lfs::python {
             },
             nb::arg("node_name"),
             "Save a SPLAT or POINTCLOUD node to disk as a PLY file. Opens a file dialog; does nothing if cancelled.");
+    }
 
+    static void register_ui_images_and_overlays(nb::module_& m) {
         // Image texture APIs for Python image preview
         m.def(
             "load_image_texture",
@@ -5799,7 +5806,9 @@ namespace lfs::python {
 
         m.def("cancel_video_export", &cancel_video_export,
               "Cancel an ongoing video export operation");
+    }
 
+    static void register_ui_sequencer_and_panels(nb::module_& m) {
         // Sequencer UI state for Python access
         nb::class_<SequencerUIStateData>(m, "SequencerUIState")
             .def_rw("show_camera_path", &SequencerUIStateData::show_camera_path, "Whether camera path is displayed in viewport")
@@ -6126,7 +6135,9 @@ namespace lfs::python {
                 return texture.rml_src_url(0, 0);
             })
             .def_prop_ro("uv1", &PyDynamicTexture::uv1);
+    }
 
+    static void register_ui_view_preferences(nb::module_& m) {
         // Scene panel state for Python scene panel
         m.def(
             "get_selected_camera_uid",
@@ -6961,7 +6972,9 @@ namespace lfs::python {
             "set_mouse_cursor_hand",
             []() {},
             "Set mouse cursor to hand pointer for this frame");
+    }
 
+    static void register_ui_language_and_events(nb::module_& m) {
         // Language control (for Python-driven Edit menu)
         m.def(
             "set_language",
@@ -7320,7 +7333,9 @@ namespace lfs::python {
                 return ec && ec->forcePointCloudMode();
             },
             "Check if point cloud mode is forced (pre-training mode)");
+    }
 
+    static void register_ui_status_and_hooks(nb::module_& m) {
         // Status bar bindings
         m.def(
             "get_fps", []() -> float {
@@ -7463,6 +7478,19 @@ namespace lfs::python {
                 LEGACY_POPUP_SECTION_STR,
                 PyHookPosition::Append);
         });
+    }
+
+    // Register groups in the order expected by the Python UI and stub generator.
+    void register_ui(nb::module_& m) {
+        register_ui_core_and_layout(m);
+        register_ui_dialogs_and_input(m);
+        register_ui_localization_and_view_tools(m);
+        register_ui_scene_actions(m);
+        register_ui_images_and_overlays(m);
+        register_ui_sequencer_and_panels(m);
+        register_ui_view_preferences(m);
+        register_ui_language_and_events(m);
+        register_ui_status_and_hooks(m);
     }
 
     void register_class_api(nb::module_& m) {
