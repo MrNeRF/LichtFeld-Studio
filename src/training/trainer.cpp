@@ -4719,6 +4719,30 @@ namespace lfs::training {
         // The angular spacing of the surface samples is proportional to spacing/z.
         // If spacing exceeds the capture radius, a typical center-to-view
         // displacement is smaller than one reconstructed neighborhood.
+        // Computes a synthetic opacity tensor marking isolated SfM points whose mean kNN spacing
+        // exceeds `radius` as suppressed (-10.0f) so checkpoint resume reproduces fresh-start pruning.
+        lfs::core::Tensor unresolved_seed_opacities(const lfs::core::Tensor& means, const float radius,
+                                                    size_t& rejected_out) {
+            rejected_out = 0;
+            if (!(radius > 0.0f) || !means.is_valid() || means.ndim() != 2 || means.shape()[0] == 0)
+                return {};
+            const auto pts = means.contiguous();
+            const size_t n = pts.shape()[0];
+            auto spacing = lfs::core::Tensor::empty({n}, lfs::core::Device::CUDA);
+            lfs::core::cuda::mean_knn_distances(pts, spacing);
+            const auto distances = spacing.cpu().contiguous();
+            auto logits = lfs::core::Tensor::zeros({n, 1}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+            const float* distance = distances.ptr<float>();
+            float* opacity = logits.ptr<float>();
+            for (size_t i = 0; i < n; ++i) {
+                if (distance[i] > radius) {
+                    opacity[i] = -10.f;
+                    ++rejected_out;
+                }
+            }
+            return rejected_out > 0 ? logits.cuda() : lfs::core::Tensor{};
+        }
+
         size_t suppress_unresolved_seeds(lfs::core::SplatData& model, float radius) {
             if (!(radius > 0) || model.has_frozen_ranges())
                 return 0;
@@ -5183,7 +5207,9 @@ namespace lfs::training {
             } else {
                 auto& sky = ensure_skybox();
                 if (!params_.resume_checkpoint.has_value() && !params_.resume_project.has_value() && train_dataset_) {
-                    const auto summary = sky.fit_parallax_prior(train_dataset_->get_cameras());
+                    const auto summary = sky.fit_parallax_prior(
+                        train_dataset_->get_cameras(),
+                        /*retain_mv_thumbs=*/!params_.optimization.use_lidar_priors);
                     const bool sky_masks = has_skybox_segment_masks();
                     if (sky.is_closed_black() && !sky_masks) {
                         // Skysphere was explicitly selected: never lock to dead black.
@@ -5199,24 +5225,30 @@ namespace lfs::training {
                         if (!params_.optimization.use_lidar_priors && !sky_masks && strategy_ &&
                             !params_.optimization.random && !params_.init_path) {
                             sky.set_sfm_support(train_dataset_->get_cameras(), strategy_->get_model().means());
-                            if (sky.has_sfm_support())
-                                skybox_disable_nullspace_reg_ = true;
+                            if (sky.has_sfm_support()) {
+                                const auto rejected = suppress_unresolved_seeds(strategy_->get_model(), sky_capture_radius_);
+                                if (rejected > 0)
+                                    sky.prune_sfm_support_by_opacity(strategy_->get_model().opacity_raw(),
+                                                                     &train_dataset_->get_cameras());
+                                skybox_disable_nullspace_reg_ = summary.narrow_sky || sky.has_sfm_support();
+                                LOG_INFO("SfM parallax support rejected {} isolated seeds", rejected);
+                            }
                         }
                         const bool use_prior_gate = !sky.has_sfm_support() &&
                                                     !params_.optimization.use_lidar_priors && sky.has_sky_prior();
                         sky.enable_residual_map(use_prior_gate, /*width=*/1024, sky.has_sfm_support() ? 512 : 256,
                                                 /*warmup_start_step=*/400, /*warmup_ramp_steps=*/600);
-                        if (sky.has_sfm_support()) {
-                            const auto rejected = suppress_unresolved_seeds(strategy_->get_model(), sky_capture_radius_);
-                            LOG_INFO("SfM parallax support rejected {} isolated seeds", rejected);
-                        } else if (!params_.optimization.use_lidar_priors && sky.has_sky_prior() && strategy_) {
-                            auto& model = strategy_->get_model();
-                            const size_t suppressed = sky.filter_sfm_sky_init_points(
-                                model.means(), model.sh0(), model.opacity_raw(),
-                                sky_capture_center_, sky_capture_radius_);
-                            if (suppressed > 0) {
-                                LOG_INFO("Sky init filter: suppressed {} / {} far sky-triangulated COLMAP points",
-                                         suppressed, model.size());
+                        if (!sky.has_sfm_support()) {
+                            sky.clear_multiview_thumbs();
+                            if (!params_.optimization.use_lidar_priors && sky.has_sky_prior() && strategy_) {
+                                auto& model = strategy_->get_model();
+                                const size_t suppressed = sky.filter_sfm_sky_init_points(
+                                    model.means(), model.sh0(), model.opacity_raw(),
+                                    sky_capture_center_, sky_capture_radius_);
+                                if (suppressed > 0) {
+                                    LOG_INFO("Sky init filter: suppressed {} / {} far sky-triangulated COLMAP points",
+                                             suppressed, model.size());
+                                }
                             }
                         }
                     }
@@ -10100,6 +10132,7 @@ namespace lfs::training {
                         sfm_seal_labels_valid &&
                         !in_popspa && !in_sparsification &&
                         skybox_ && !skybox_->is_closed_black() && !skybox_->is_sfm_enclosed() &&
+                        skybox_->has_sky_prior() &&
                         (cam->is_undistort_prepared() ||
                          cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE);
                     {
@@ -12648,10 +12681,12 @@ namespace lfs::training {
                             auto* error = tile_error_map.is_valid() && tile_error_map.numel() == output.alpha.numel()
                                               ? tile_error_map.ptr<float>()
                                               : nullptr;
+                            const float carve_weight = skybox_->has_sky_prior() ? 1.0f : 0.0f;
                             kernels::launch_sfm_ray_gradients(
                                 sfm_seal_depth_buffer_.ptr<float>(), output.alpha.ptr<float>(), raster_grad.ptr<float>(),
                                 tile_grad_alpha.ptr<float>(), error, static_cast<int>(output.alpha.numel()), skybox_->refinement_weight(),
-                                lfs::core::getCurrentCUDAStream(), view_lens ? owned_support.ptr<float>() : nullptr);
+                                lfs::core::getCurrentCUDAStream(), view_lens ? owned_support.ptr<float>() : nullptr,
+                                carve_weight);
                         }
 
                         current_phase = StepPhase::Backward;
@@ -13877,10 +13912,22 @@ namespace lfs::training {
                     cloud = *loaded;
             }
             if (cloud && cloud->means.is_valid()) {
-                skybox_->set_sfm_support(train_dataset_->get_cameras(),
-                                         cloud->means.to(lfs::core::Device::CUDA).to(lfs::core::DataType::Float32));
-                if (skybox_->has_sfm_support())
+                const auto sfm_means = cloud->means.to(lfs::core::Device::CUDA).to(lfs::core::DataType::Float32);
+                skybox_->set_sfm_support(train_dataset_->get_cameras(), sfm_means);
+                if (skybox_->has_sfm_support()) {
+                    size_t rejected = 0;
+                    const auto prune_op = unresolved_seed_opacities(sfm_means, sky_capture_radius_, rejected);
+                    if (rejected > 0 && prune_op.is_valid()) {
+                        skybox_->prune_sfm_support_by_opacity(prune_op, &train_dataset_->get_cameras());
+                        LOG_INFO("Resume SfM parallax support rejected {} isolated seeds", rejected);
+                    }
+                }
+                if (skybox_->has_sfm_support()) {
                     skybox_disable_nullspace_reg_ = true;
+                    skybox_->build_multiview_thumbs(train_dataset_->get_cameras());
+                } else {
+                    skybox_->clear_multiview_thumbs();
+                }
             } else {
                 LOG_WARN("Original SfM support unavailable on resume, retaining the saved directional prior");
             }
