@@ -6138,7 +6138,8 @@ namespace lfs::core {
         return reparent(node_id, new_parent, ReparentLockPolicy::Respect);
     }
 
-    bool Scene::reparent(const NodeId node_id, const NodeId new_parent, const ReparentLockPolicy lock_policy, const size_t index) {
+    bool Scene::reparent(const NodeId node_id, const NodeId new_parent, const ReparentLockPolicy lock_policy, const size_t index,
+                         const std::optional<glm::mat4> replacement_local_transform) {
         if (hasExternalPreview(node_id))
             return false;
         if (const auto* parent = getNodeById(new_parent); parent && parent->isExternalPreview())
@@ -6175,10 +6176,14 @@ namespace lfs::core {
         if (node->parent_id == new_parent)
             return false;
 
-        const glm::mat4 old_world = getWorldTransform(node_id);
-        const glm::mat4 new_parent_world =
-            new_parent == NULL_NODE ? glm::mat4(1.0f) : getWorldTransform(new_parent);
-        const auto new_local = finiteLocalTransform(new_parent_world, old_world);
+        auto new_local = lock_policy == ReparentLockPolicy::PreserveForReplacement
+                             ? replacement_local_transform
+                             : std::nullopt;
+        if (!new_local) {
+            const glm::mat4 new_parent_world =
+                new_parent == NULL_NODE ? glm::mat4(1.0f) : getWorldTransform(new_parent);
+            new_local = finiteLocalTransform(new_parent_world, getWorldTransform(node_id));
+        }
         if (!new_local) {
             LOG_WARN("Cannot reparent '{}': destination transform cannot preserve a finite world transform",
                      node->name);

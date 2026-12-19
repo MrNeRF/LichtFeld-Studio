@@ -2214,21 +2214,7 @@ namespace lfs::training {
 
                 auto cameras = data.cameras;
                 const bool hold_out = params.optimization.holds_out_eval_images();
-                int test_every = std::max(1, params.dataset.test_every);
-                if (hold_out && !params.overrides.has_dataset_key("test_every") &&
-                    cameras.size() > 512) {
-                    constexpr size_t kDefaultMaxAutoEvalImages = 64;
-                    const int auto_stride = static_cast<int>(
-                        (cameras.size() + kDefaultMaxAutoEvalImages - 1) /
-                        kDefaultMaxAutoEvalImages);
-                    if (auto_stride > test_every) {
-                        LOG_INFO("Large dataset ({} photos): auto-scaling default test_every {} -> {} (~{} eval images; pass --test-every to override)",
-                                 cameras.size(), test_every, auto_stride,
-                                 (cameras.size() + static_cast<size_t>(auto_stride) - 1) /
-                                     static_cast<size_t>(auto_stride));
-                        test_every = auto_stride;
-                    }
-                }
+                const int test_every = effectiveEvaluationStride(params, cameras.size());
                 if (hold_out && !params.resume_checkpoint) {
                     std::sort(cameras.begin(), cameras.end(), [](const auto& lhs, const auto& rhs) {
                         if (lhs->image_name() != rhs->image_name())

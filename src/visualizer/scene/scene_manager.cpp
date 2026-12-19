@@ -4463,7 +4463,6 @@ namespace lfs::vis {
             }
 
             const size_t num_gaussians = scene_.getTrainingModelGaussianCount();
-            const size_t num_points = visiblePointCloudPointCount(scene_);
 
             finalizeDatasetSceneLoad(dataset_params.temporal_training ? path.parent_path() : path,
                                      path, state::SceneLoaded::Type::Dataset, num_gaussians, 0,

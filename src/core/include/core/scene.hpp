@@ -500,7 +500,8 @@ namespace lfs::core {
         [[nodiscard]] bool reparent(NodeId node, NodeId new_parent);
         enum class ReparentLockPolicy { Respect,
                                         PreserveForReplacement };
-        [[nodiscard]] bool reparent(NodeId node, NodeId new_parent, ReparentLockPolicy lock_policy, size_t index = SIZE_MAX);
+        [[nodiscard]] bool reparent(NodeId node, NodeId new_parent, ReparentLockPolicy lock_policy, size_t index = SIZE_MAX,
+                                    std::optional<glm::mat4> replacement_local_transform = std::nullopt);
         [[nodiscard]] bool moveNode(NodeId node, NodeId new_parent, int index);
         // Numbered sequences require the caller's node map to attach their playback source.
         [[nodiscard]] std::string duplicateNode(const std::string& name,

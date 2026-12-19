@@ -1842,6 +1842,39 @@ namespace lfs::vis {
         EXPECT_TRUE(std::ranges::any_of(*nodes, [&](const auto& n) { return n.camera && n.camera->mask_asset_uuid == asset; }));
     }
 
+    TEST_F(CameraMaskApplyTest, ResetHonorsExplicitEvaluationStrideAboveAutomaticThreshold) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        const auto dataset = temporary_.path / "large-eval-split";
+        write_transforms_dataset_with_cameras(dataset, 513);
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        core::param::TrainingParameters params;
+        params.dataset.data_path = dataset;
+        params.optimization.enable_eval = true;
+        viewer.getDataLoader()->setParameters(params);
+        ASSERT_TRUE(viewer.getDataLoader()->loadDataset(dataset));
+
+        const auto eval_count = [&] {
+            return std::ranges::count_if(viewer.getScene().getAllCameras(), [](const auto& camera) {
+                return camera->split() == core::CameraSplit::Eval;
+            });
+        };
+        ASSERT_EQ(eval_count(), 57); // Import uses an automatic stride of nine.
+        viewer.getParameterManager()->getActiveParams().enable_eval = true;
+        auto& editable = viewer.getParameterManager()->getDatasetConfig();
+        editable.test_every = 1;
+        EXPECT_FALSE(viewer.getTrainerManager()->preflightFreshStart());
+        editable.test_every = 3;
+        ASSERT_TRUE(viewer.getTrainerManager()->preflightFreshStart());
+        core::events::cmd::ResetTraining{}.emit();
+        EXPECT_EQ(eval_count(), 171);
+        ASSERT_TRUE(viewer.getTrainerManager()->preflightFreshStart());
+        core::events::cmd::ResetTraining{}.emit();
+        EXPECT_EQ(eval_count(), 171);
+    }
+
     TEST_F(CameraMaskApplyTest, ResetPreservesExactCameraTrainingMaskAndSchedule) {
         const auto dataset = temporary_.path / "reset-training-mask-dataset";
         write_transforms_dataset_with_cameras(dataset, 301);

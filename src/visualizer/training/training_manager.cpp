@@ -215,7 +215,7 @@ namespace lfs::vis {
                     return lhs->uid() < rhs->uid();
                 });
 
-            const auto split_interval = static_cast<size_t>(training::effectiveEvaluationStride(params, cameras.size()));
+            const auto split_interval = static_cast<size_t>(std::max(1, params.dataset.test_every));
             size_t eval_count = 0;
             for (size_t i = 0; i < cameras.size(); ++i) {
                 const bool is_eval = hold_out && (i % split_interval) == 0;
@@ -286,7 +286,7 @@ namespace lfs::vis {
                 size_t train_count = 0;
                 size_t eval_count = 0;
                 if (recompute_split) {
-                    const auto split_interval = static_cast<size_t>(training::effectiveEvaluationStride(start_params, eligible_cameras.size()));
+                    const auto split_interval = static_cast<size_t>(std::max(1, start_params.dataset.test_every));
                     eval_count = (eligible_cameras.size() + split_interval - 1) / split_interval;
                     train_count = eligible_cameras.size() - eval_count;
                 } else {
@@ -1440,8 +1440,8 @@ namespace lfs::vis {
             ScopeExit rollback([&] {
                 try {
                     for (const auto& child : moved) {
-                        if (scene.reparent(child.id, model_id, lock_policy, child.index))
-                            scene.setNodeTransform(child.id, child.transform);
+                        if (!scene.reparent(child.id, model_id, lock_policy, child.index, child.transform))
+                            LOG_ERROR("Training reset could not restore child {}", child.id);
                     }
                     // If restoration fails, keep any children still attached to the seed.
                     if (const auto* restored = scene.getNodeById(seed_id); restored && restored->children.empty())
