@@ -840,6 +840,1018 @@ namespace lfs::training::kernels {
             }
         }
 
+        constexpr uint8_t kCellSupport = 1u;
+        constexpr uint8_t kCellOverhead = 2u;
+        constexpr uint8_t kCellFiniteF = 4u;
+        constexpr uint8_t kCellOpenAperture = 8u;
+
+        // Project frozen SfM landmarks into a resolution-scaled 2x-extent depth-buffered support grid,
+        // plus near-top / near-bottom off-frame edge bins so close-up walls still see their roofline.
+        __global__ void __launch_bounds__(kThreads) project_support_field_kernel(
+            BackgroundShCamera cam,
+            const float* __restrict__ points,
+            const int count,
+            const int sup_px,
+            const int scols,
+            const int srows,
+            const int off_x,
+            const int off_y,
+            const float max_finite_depth,
+            uint32_t* __restrict__ sup_count,
+            uint32_t* __restrict__ sup_zmin_bits,
+            uint32_t* __restrict__ edge_hits) {
+            __shared__ float m[12];
+            if (threadIdx.x < 12)
+                m[threadIdx.x] = cam.world_to_camera[threadIdx.x];
+            __syncthreads();
+
+            const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (i >= count)
+                return;
+            const float x = points[3 * i];
+            const float y = points[3 * i + 1];
+            const float z = points[3 * i + 2];
+            const float min_depth = (max_finite_depth > 0.0f) ? fminf(0.2f, 1e-3f * max_finite_depth) : 1e-3f;
+            const float depth = m[8] * x + m[9] * y + m[10] * z + m[11];
+            if (!(depth > min_depth) || !isfinite(depth))
+                return;
+            const float inv_d = 1.0f / depth;
+            const float u = cam.fx * (m[0] * x + m[1] * y + m[2] * z + m[3]) * inv_d + cam.cx;
+            const float v = cam.fy * (m[4] * x + m[5] * y + m[6] * z + m[7]) * inv_d + cam.cy;
+            const float inv_sup = 1.0f / static_cast<float>(sup_px);
+            const int scols_ex = scols + 2 * off_x;
+            const int srows_ex = srows + 2 * off_y;
+            const float gx_f = floorf(u * inv_sup) + static_cast<float>(off_x);
+            const float gy_f = floorf(v * inv_sup) + static_cast<float>(off_y);
+            if (gx_f >= 0.0f && gx_f < static_cast<float>(scols_ex) &&
+                gy_f >= 0.0f && gy_f < static_cast<float>(srows_ex)) {
+                const int gx = static_cast<int>(gx_f);
+                const int gy = static_cast<int>(gy_f);
+                const int gidx = gy * scols_ex + gx;
+                atomicAdd(&sup_count[gidx], 1u);
+                atomicMin(&sup_zmin_bits[gidx], __float_as_uint(depth));
+            }
+            if ((max_finite_depth <= 0.0f || depth <= max_finite_depth) &&
+                u >= 0.0f && u < static_cast<float>(cam.width)) {
+                const int sx = min(scols - 1, max(0, static_cast<int>(u * inv_sup)));
+                const float h_f = static_cast<float>(cam.height);
+                if (v >= -0.35f * h_f && v < 0.0f) {
+                    atomicAdd(&edge_hits[sx], 1u);
+                } else if (v >= h_f && v < 1.35f * h_f) {
+                    atomicAdd(&edge_hits[scols + sx], 1u);
+                }
+            }
+        }
+
+        // Per support cell: compute direct support, overhead support (along gravity up in the column),
+        // and planar finite-surface interior F via 16-ray inverse-depth plane fitting on the 2x grid.
+        __global__ void __launch_bounds__(kThreads) compute_finite_field_kernel(
+            BackgroundShCamera cam,
+            float3 up,
+            const int sup_px,
+            const int scols,
+            const int srows,
+            const int off_x,
+            const int off_y,
+            const float max_finite_depth,
+            const uint32_t* __restrict__ sup_count,
+            const uint32_t* __restrict__ sup_zmin_bits,
+            const uint32_t* __restrict__ edge_hits,
+            uint8_t* __restrict__ cell_flags,
+            float* __restrict__ cell_plane_z) {
+            __shared__ float m[12];
+            if (threadIdx.x < 12)
+                m[threadIdx.x] = cam.world_to_camera[threadIdx.x];
+            __syncthreads();
+
+            const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (idx >= scols * srows)
+                return;
+            const int sx = idx % scols;
+            const int sy = idx / scols;
+            const int scols_ex = scols + 2 * off_x;
+            const int srows_ex = srows + 2 * off_y;
+            const int gx = sx + off_x;
+            const int gy = sy + off_y;
+
+            const bool has_sup = sup_count[gy * scols_ex + gx] > 0u;
+            uint8_t flags = has_sup ? kCellSupport : 0u;
+
+            auto is_finite_cell = [&](const int cx_g, const int cy_g) -> bool {
+                const int gidx = cy_g * scols_ex + cx_g;
+                if (sup_count[gidx] < 2u)
+                    return false;
+                if (max_finite_depth > 0.0f) {
+                    const float z = __uint_as_float(sup_zmin_bits[gidx]);
+                    if (!(z > 0.0f) || z > max_finite_depth)
+                        return false;
+                }
+                return true;
+            };
+
+            auto cell_elev = [&](const int px_cell, const int py_cell) -> float {
+                const float px_f = (static_cast<float>(px_cell) + 0.5f) * static_cast<float>(sup_px);
+                const float py_f = (static_cast<float>(py_cell) + 0.5f) * static_cast<float>(sup_px);
+                const float u = (px_f - cam.cx) / cam.fx;
+                const float v = (py_f - cam.cy) / cam.fy;
+                const float rx = u * m[0] + v * m[4] + m[8];
+                const float ry = u * m[1] + v * m[5] + m[9];
+                const float rz = u * m[2] + v * m[6] + m[10];
+                return (up.x * rx + up.y * ry + up.z * rz) * rsqrtf(fmaxf(rx * rx + ry * ry + rz * rz, 1e-20f));
+            };
+
+            // Check overhead support along dominant gravity-up image axis (supports both upright/inverted
+            // landscape shots and 90-degree rolled portrait cameras). A connected roofline cell (>=1
+            // adjacent perpendicular finite cell) counts as a solid roof eave (2 votes), while isolated
+            // 1-cell SfM outliers require >=2 cells.
+            const float de_y = cell_elev(sx, 0) - cell_elev(sx, srows - 1);
+            const float de_x = cell_elev(0, sy) - cell_elev(scols - 1, sy);
+            int above_cnt = 0;
+            if (fabsf(de_y) >= fabsf(de_x)) {
+                auto has_horiz_finite_neighbor = [&](const int cy_g) -> bool {
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const int ny = cy_g + dy;
+                        if (ny < 0 || ny >= srows_ex)
+                            continue;
+                        if (gx > 0 && is_finite_cell(gx - 1, ny))
+                            return true;
+                        if (gx + 1 < scols_ex && is_finite_cell(gx + 1, ny))
+                            return true;
+                    }
+                    return false;
+                };
+                const bool top_down = (de_y >= 0.0f);
+                above_cnt = ((top_down ? edge_hits[sx] : edge_hits[scols + sx]) >= 3u) ? 3 : 0;
+                if (top_down) {
+                    for (int ry = 0; ry < sy && above_cnt < 2; ++ry) {
+                        const int cy_g = ry + off_y;
+                        if (is_finite_cell(gx, cy_g))
+                            above_cnt += has_horiz_finite_neighbor(cy_g) ? 2 : 1;
+                    }
+                } else {
+                    for (int ry = srows - 1; ry > sy && above_cnt < 2; --ry) {
+                        const int cy_g = ry + off_y;
+                        if (is_finite_cell(gx, cy_g))
+                            above_cnt += has_horiz_finite_neighbor(cy_g) ? 2 : 1;
+                    }
+                }
+            } else {
+                auto has_vert_finite_neighbor = [&](const int cx_g) -> bool {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        const int nx = cx_g + dx;
+                        if (nx < 0 || nx >= scols_ex)
+                            continue;
+                        if (gy > 0 && is_finite_cell(nx, gy - 1))
+                            return true;
+                        if (gy + 1 < srows_ex && is_finite_cell(nx, gy + 1))
+                            return true;
+                    }
+                    return false;
+                };
+                const bool left_to_right = (de_x >= 0.0f);
+                if (left_to_right) {
+                    for (int rx = 0; rx < sx && above_cnt < 2; ++rx) {
+                        const int cx_g = rx + off_x;
+                        if (is_finite_cell(cx_g, gy))
+                            above_cnt += has_vert_finite_neighbor(cx_g) ? 2 : 1;
+                    }
+                } else {
+                    for (int rx = scols - 1; rx > sx && above_cnt < 2; --rx) {
+                        const int cx_g = rx + off_x;
+                        if (is_finite_cell(cx_g, gy))
+                            above_cnt += has_vert_finite_neighbor(cx_g) ? 2 : 1;
+                    }
+                }
+            }
+            if (above_cnt >= 2)
+                flags |= kCellOverhead;
+
+            // Planar finite-surface interior F (unsupported cells only).
+            float plane_z = 0.0f;
+            if (!has_sup) {
+                constexpr float kRayDx[16] = {
+                    1.0000000f, 0.9238795f, 0.7071068f, 0.3826834f,
+                    0.0000000f, -0.3826834f, -0.7071068f, -0.9238795f,
+                    -1.0000000f, -0.9238795f, -0.7071068f, -0.3826834f,
+                    0.0000000f, 0.3826834f, 0.7071068f, 0.9238795f};
+                constexpr float kRayDy[16] = {
+                    0.0000000f, 0.3826834f, 0.7071068f, 0.9238795f,
+                    1.0000000f, 0.9238795f, 0.7071068f, 0.3826834f,
+                    0.0000000f, -0.3826834f, -0.7071068f, -0.9238795f,
+                    -1.0000000f, -0.9238795f, -0.7071068f, -0.3826834f};
+                int hit_cell[16];
+                uint32_t hit_k_mask[16];
+                float hit_u[16], hit_v[16], hit_w[16];
+                int nh = 0;
+                for (int k = 0; k < 16; ++k) {
+                    const float dx = kRayDx[k];
+                    const float dy = kRayDy[k];
+                    for (int s = 1; s <= 24; ++s) {
+                        const int nx = gx + __float2int_rn(dx * static_cast<float>(s));
+                        const int ny = gy + __float2int_rn(dy * static_cast<float>(s));
+                        if (nx < 0 || nx >= scols_ex || ny < 0 || ny >= srows_ex)
+                            break;
+                        if (is_finite_cell(nx, ny)) {
+                            const int cid = ny * scols_ex + nx;
+                            const float z = __uint_as_float(sup_zmin_bits[cid]);
+                            if (z > 0.0f) {
+                                int dup = -1;
+                                for (int h = 0; h < nh; ++h) {
+                                    if (hit_cell[h] == cid) {
+                                        dup = h;
+                                        break;
+                                    }
+                                }
+                                if (dup >= 0) {
+                                    hit_k_mask[dup] |= (1u << k);
+                                } else {
+                                    hit_cell[nh] = cid;
+                                    hit_k_mask[nh] = (1u << k);
+                                    hit_u[nh] = static_cast<float>(nx - gx);
+                                    hit_v[nh] = static_cast<float>(ny - gy);
+                                    hit_w[nh] = 1.0f / z;
+                                    ++nh;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (nh >= 5) {
+                    constexpr float kRelTol = 0.06f;
+                    uint32_t best_mask = 0u;
+                    int best_cnt = 0;
+                    for (int t = 0; t < 24; ++t) {
+                        const int i0 = t % nh;
+                        const int pass = t / nh;
+                        const int i1 = (i0 + max(1, nh / 3) + pass) % nh;
+                        const int i2 = (i0 + max(2, (2 * nh) / 3) + 2 * pass) % nh;
+                        if (i0 == i1 || i1 == i2 || i0 == i2)
+                            continue;
+                        const float u0 = hit_u[i0], v0 = hit_v[i0], w0 = hit_w[i0];
+                        const float du1 = hit_u[i1] - u0, dv1 = hit_v[i1] - v0, dw1 = hit_w[i1] - w0;
+                        const float du2 = hit_u[i2] - u0, dv2 = hit_v[i2] - v0, dw2 = hit_w[i2] - w0;
+                        const float det = du1 * dv2 - du2 * dv1;
+                        if (fabsf(det) < 1e-3f)
+                            continue;
+                        const float inv_det = 1.0f / det;
+                        const float a = (dw1 * dv2 - dw2 * dv1) * inv_det;
+                        const float b = (du1 * dw2 - du2 * dw1) * inv_det;
+                        const float c = w0 - a * u0 - b * v0;
+                        if (!(c > 0.0f) || (max_finite_depth > 0.0f && c * max_finite_depth < 1.0f))
+                            continue;
+                        uint32_t mask = 0u;
+                        int cnt = 0;
+                        for (int h = 0; h < nh; ++h) {
+                            const float pred = a * hit_u[h] + b * hit_v[h] + c;
+                            if (pred > 0.0f && fabsf(pred - hit_w[h]) <= kRelTol * fmaxf(hit_w[h], pred)) {
+                                mask |= (1u << h);
+                                ++cnt;
+                            }
+                        }
+                        if (cnt > best_cnt) {
+                            best_cnt = cnt;
+                            best_mask = mask;
+                        }
+                    }
+                    if (best_cnt >= 5 && best_cnt * 10 >= 6 * nh) {
+                        // Least-squares refit of 1/z = a*u + b*v + c on unique inlier cells.
+                        double s00 = 0.0, s01 = 0.0, s02 = 0.0, s11 = 0.0, s12 = 0.0, s22 = 0.0;
+                        double r0 = 0.0, r1 = 0.0, r2 = 0.0;
+                        for (int h = 0; h < nh; ++h) {
+                            if ((best_mask & (1u << h)) == 0u)
+                                continue;
+                            const double hu = hit_u[h], hv = hit_v[h], hw = hit_w[h];
+                            s00 += hu * hu;
+                            s01 += hu * hv;
+                            s02 += hu;
+                            s11 += hv * hv;
+                            s12 += hv;
+                            s22 += 1.0;
+                            r0 += hu * hw;
+                            r1 += hv * hw;
+                            r2 += hw;
+                        }
+                        const double c00 = s11 * s22 - s12 * s12;
+                        const double c01 = -(s01 * s22 - s12 * s02);
+                        const double c02 = s01 * s12 - s11 * s02;
+                        const double c11 = s00 * s22 - s02 * s02;
+                        const double c12 = -(s00 * s12 - s01 * s02);
+                        const double c22 = s00 * s11 - s01 * s01;
+                        const double det = s00 * c00 + s01 * c01 + s02 * c02;
+                        if (fabs(det) > 1e-12) {
+                            const double inv_d = 1.0 / det;
+                            const float a = static_cast<float>((c00 * r0 + c01 * r1 + c02 * r2) * inv_d);
+                            const float b = static_cast<float>((c01 * r0 + c11 * r1 + c12 * r2) * inv_d);
+                            const float c = static_cast<float>((c02 * r0 + c12 * r1 + c22 * r2) * inv_d);
+                            if (c > 0.0f && (max_finite_depth <= 0.0f || c * max_finite_depth >= 1.0f)) {
+                                uint32_t k_mask = 0u;
+                                int good_cnt = 0;
+                                for (int h = 0; h < nh; ++h) {
+                                    const float pred = a * hit_u[h] + b * hit_v[h] + c;
+                                    if (pred > 0.0f && fabsf(pred - hit_w[h]) <= kRelTol * fmaxf(hit_w[h], pred)) {
+                                        k_mask |= hit_k_mask[h];
+                                        ++good_cnt;
+                                    }
+                                }
+                                if (good_cnt >= 5 && good_cnt * 10 >= 6 * nh) {
+                                    int first_k = -1, prev_k = -1, max_gap = 0;
+                                    for (int k = 0; k < 16; ++k) {
+                                        if ((k_mask & (1u << k)) != 0u) {
+                                            if (first_k < 0)
+                                                first_k = k;
+                                            else
+                                                max_gap = max(max_gap, k - prev_k);
+                                            prev_k = k;
+                                        }
+                                    }
+                                    if (first_k >= 0) {
+                                        max_gap = max(max_gap, 16 + first_k - prev_k);
+                                        if (max_gap <= 6) { // <= 135 degrees angular gap
+                                            flags |= kCellFiniteF;
+                                            plane_z = 1.0f / c;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cell_flags[idx] = flags;
+            if (cell_plane_z != nullptr)
+                cell_plane_z[idx] = plane_z;
+        }
+
+        // Multi-view plane-consistency verification on kCellFiniteF cells: reprojects each fitted 3D
+        // plane point X into compact same-side training thumbnails (cos_ang in [0.45, 0.995]). Solid
+        // walls (including clipped white plaster) are photo-consistent across views and stay
+        // kCellFiniteF; empty apertures in coplanar frames (e.g. lattice frames, arches)
+        // strongly disagree across >=1/3 of views and flip to kCellOpenAperture.
+        __global__ void __launch_bounds__(kThreads) verify_finite_apertures_kernel(
+            BackgroundShCamera cam,
+            const int sup_px,
+            const int sup_scale,
+            const int cols,
+            const int rows,
+            const int scols,
+            const int srows,
+            const float max_finite_depth,
+            const float4* __restrict__ patch_info,
+            const float* __restrict__ cell_plane_z,
+            const SfmMultiViewThumbs mv,
+            uint8_t* __restrict__ cell_flags) {
+            __shared__ float m[12];
+            if (threadIdx.x < 12)
+                m[threadIdx.x] = cam.world_to_camera[threadIdx.x];
+            __syncthreads();
+
+            const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (idx >= scols * srows)
+                return;
+            const uint8_t flags = cell_flags[idx];
+            if ((flags & kCellFiniteF) == 0u)
+                return;
+            const float min_depth = (max_finite_depth > 0.0f) ? fminf(0.2f, 1e-3f * max_finite_depth) : 1e-3f;
+            const float min_dist2 = min_depth * min_depth;
+            const float z_p = cell_plane_z[idx];
+            if (!(z_p > min_depth) || !isfinite(z_p))
+                return;
+
+            const int sx = idx % scols;
+            const int sy = idx / scols;
+            const int bx0 = sx * sup_scale;
+            const int by0 = sy * sup_scale;
+            const int bx1 = min(cols, bx0 + sup_scale);
+            const int by1 = min(rows, by0 + sup_scale);
+            float mn_r = 0.0f, mn_g = 0.0f, mn_b = 0.0f;
+            int cnt = 0;
+            for (int by = by0; by < by1; ++by) {
+                for (int bx = bx0; bx < bx1; ++bx) {
+                    const float4 p = patch_info[by * cols + bx];
+                    if (p.x + p.y + p.z > 0.0f) {
+                        mn_r += p.x;
+                        mn_g += p.y;
+                        mn_b += p.z;
+                        ++cnt;
+                    }
+                }
+            }
+            if (cnt == 0)
+                return;
+            const float inv_c = 1.0f / static_cast<float>(cnt);
+            mn_r *= inv_c;
+            mn_g *= inv_c;
+            mn_b *= inv_c;
+            if (fmaxf(mn_r, fmaxf(mn_g, mn_b)) < 0.50f)
+                return;
+
+            const float x0_c = static_cast<float>(sx * sup_px);
+            const float y0_c = static_cast<float>(sy * sup_px);
+            const float x1_c = fminf(static_cast<float>((sx + 1) * sup_px), static_cast<float>(cam.width));
+            const float y1_c = fminf(static_cast<float>((sy + 1) * sup_px), static_cast<float>(cam.height));
+            const float px = 0.5f * (x0_c + x1_c);
+            const float py = 0.5f * (y0_c + y1_c);
+            const float xc = (px - cam.cx) / cam.fx * z_p;
+            const float yc = (py - cam.cy) / cam.fy * z_p;
+            const float zc = z_p;
+            const float dxt = xc - m[3];
+            const float dyt = yc - m[7];
+            const float dzt = zc - m[11];
+            const float Xx = m[0] * dxt + m[4] * dyt + m[8] * dzt;
+            const float Xy = m[1] * dxt + m[5] * dyt + m[9] * dzt;
+            const float Xz = m[2] * dxt + m[6] * dyt + m[10] * dzt;
+            const float rix = m[0] * xc + m[4] * yc + m[8] * zc;
+            const float riy = m[1] * xc + m[5] * yc + m[9] * zc;
+            const float riz = m[2] * xc + m[6] * yc + m[10] * zc;
+            const float inv_ri = rsqrtf(fmaxf(rix * rix + riy * riy + riz * riz, 1e-12f));
+            const float dix = rix * inv_ri;
+            const float diy = riy * inv_ri;
+            const float diz = riz * inv_ri;
+
+            const float max_dist = 3.5f * z_p;
+            const float max_dist2 = max_dist * max_dist;
+            constexpr float kInv255 = 1.0f / 255.0f;
+            int n_same = 0;
+            int n_match = 0;
+            int n_dis = 0;
+            for (int j = 0; j < mv.count; ++j) {
+                const SfmThumbCamera tc = mv.cams[j];
+                const float djx = Xx - tc.c[0];
+                const float djy = Xy - tc.c[1];
+                const float djz = Xz - tc.c[2];
+                const float dist2 = djx * djx + djy * djy + djz * djz;
+                if (!(dist2 > min_dist2) || dist2 > max_dist2)
+                    continue;
+                const float cos_ang = (dix * djx + diy * djy + diz * djz) * rsqrtf(dist2);
+                if (cos_ang < 0.45f || cos_ang > 0.995f)
+                    continue;
+                const float pz = tc.r[6] * djx + tc.r[7] * djy + tc.r[8] * djz;
+                if (!(pz > min_depth))
+                    continue;
+                const float inv_pz = 1.0f / pz;
+                const float u_tex =
+                    tc.fx * (tc.r[0] * djx + tc.r[1] * djy + tc.r[2] * djz) * inv_pz + tc.cx - 0.5f;
+                const float v_tex =
+                    tc.fy * (tc.r[3] * djx + tc.r[4] * djy + tc.r[5] * djz) * inv_pz + tc.cy - 0.5f;
+                if (u_tex < 0.5f || u_tex >= static_cast<float>(tc.width) - 1.5f ||
+                    v_tex < 0.5f || v_tex >= static_cast<float>(tc.height) - 1.5f)
+                    continue;
+                const int x0 = static_cast<int>(floorf(u_tex));
+                const int y0 = static_cast<int>(floorf(v_tex));
+                const float fx_b = u_tex - static_cast<float>(x0);
+                const float fy_b = v_tex - static_cast<float>(y0);
+                const uint8_t* base = mv.rgb + tc.rgb_offset;
+                const int row_stride = tc.width * 3;
+                const int o00 = y0 * row_stride + x0 * 3;
+                const int o10 = o00 + 3;
+                const int o01 = o00 + row_stride;
+                const int o11 = o01 + 3;
+                const float w00 = (1.0f - fx_b) * (1.0f - fy_b) * kInv255;
+                const float w10 = fx_b * (1.0f - fy_b) * kInv255;
+                const float w01 = (1.0f - fx_b) * fy_b * kInv255;
+                const float w11 = fx_b * fy_b * kInv255;
+                const float sr = w00 * base[o00] + w10 * base[o10] + w01 * base[o01] + w11 * base[o11];
+                const float sg = w00 * base[o00 + 1] + w10 * base[o10 + 1] + w01 * base[o01 + 1] + w11 * base[o11 + 1];
+                const float sb = w00 * base[o00 + 2] + w10 * base[o10 + 2] + w01 * base[o01 + 2] + w11 * base[o11 + 2];
+
+                const float dr = sr - mn_r;
+                const float dg = sg - mn_g;
+                const float db = sb - mn_b;
+                const float raw_d2 = (dr * dr + dg * dg + db * db) * (1.0f / 3.0f);
+                const float s_sq = fmaxf(sr * sr + sg * sg + sb * sb, 1e-6f);
+                const float k_g = fminf(1.35f, fmaxf(0.75f, (sr * mn_r + sg * mn_g + sb * mn_b) / s_sq));
+                const float er = k_g * sr - mn_r;
+                const float eg = k_g * sg - mn_g;
+                const float eb = k_g * sb - mn_b;
+                const float exp_d2 = (er * er + eg * eg + eb * eb) * (1.0f / 3.0f);
+
+                ++n_same;
+                if (exp_d2 < 0.10f * 0.10f || raw_d2 < 0.14f * 0.14f)
+                    ++n_match;
+                if (raw_d2 > 0.22f * 0.22f && exp_d2 > 0.12f * 0.12f)
+                    ++n_dis;
+            }
+            // Require strict majority disagreement (>50%, at least 3 views) and <50% matching so
+            // foreground occluders in up to half of views cannot falsely flip a solid wall into an open aperture.
+            if (n_same >= 4 && n_dis >= 3 && n_dis * 2 > n_same && n_match * 2 < n_same)
+                cell_flags[idx] = static_cast<uint8_t>((flags & ~kCellFiniteF) | kCellOpenAperture);
+        }
+
+        // Candidate sky patches (16x16 smoothness + 8x8 quadrant uniformity) + dome comparison +
+        // unobstructed exposure-gain histogram for self-calibrated per-photo sky scaling.
+        __global__ void __launch_bounds__(256) candidate_patches_and_gain_kernel(
+            BackgroundShCamera cam,
+            float3 up,
+            const uint8_t* __restrict__ cell_flags,
+            const int sup_scale,
+            const int scols,
+            const int srows,
+            const float* __restrict__ photo,
+            float4* __restrict__ patch_info,
+            float4* __restrict__ patch_dome,
+            uint32_t* __restrict__ gain_hist,
+            const float* __restrict__ sh_coeffs,
+            const int sh_degree,
+            const SfmSkyPriorGrid prior) {
+            constexpr int side = kSupportPatch;
+            const int bx = static_cast<int>(blockIdx.x);
+            const int by = static_cast<int>(blockIdx.y);
+            const int t = static_cast<int>(threadIdx.x);
+            const int cell = by * static_cast<int>(gridDim.x) + bx;
+            const int lx = t % side;
+            const int ly = t / side;
+            const int x = bx * side + lx;
+            const int y = by * side + ly;
+            const int n = cam.width * cam.height;
+            const int sx = min(bx / sup_scale, scols - 1);
+            const int sy = min(by / sup_scale, srows - 1);
+            const uint8_t flags = cell_flags[sy * scols + sx];
+
+            const float* m = cam.world_to_camera;
+            const float u = (static_cast<float>(bx * side) + 0.5f * static_cast<float>(side) - cam.cx) / cam.fx;
+            const float v = (static_cast<float>(by * side) + 0.5f * static_cast<float>(side) - cam.cy) / cam.fy;
+            const float rx = u * m[0] + v * m[4] + m[8];
+            const float ry = u * m[1] + v * m[5] + m[9];
+            const float rz = u * m[2] + v * m[6] + m[10];
+            const float inv_r = rsqrtf(fmaxf(rx * rx + ry * ry + rz * rz, 1e-20f));
+            const float wx = rx * inv_r, wy = ry * inv_r, wz = rz * inv_r;
+            const float el_sin = up.x * wx + up.y * wy + up.z * wz;
+
+            if ((flags & kCellSupport) != 0u || el_sin <= 0.04f) {
+                if (t == 0) {
+                    patch_info[cell] = {};
+                    patch_dome[cell] = {};
+                }
+                return;
+            }
+
+            __shared__ float4 pix_vals[side * side];
+            __shared__ float4 red_vals[side * side];
+            float4 a{};
+            if (x < cam.width && y < cam.height) {
+                const int i = y * cam.width + x;
+                const float r = photo[i], g = photo[i + n], b = photo[i + 2 * n];
+                a = make_float4(r, g, b, r * r + g * g + b * b);
+            }
+            pix_vals[t] = a;
+            red_vals[t] = a;
+            __syncthreads();
+
+            for (int k = side * side / 2; k > 0; k >>= 1) {
+                if (t < k) {
+                    const float4 b = red_vals[t + k];
+                    a.x += b.x;
+                    a.y += b.y;
+                    a.z += b.z;
+                    a.w += b.w;
+                    red_vals[t] = a;
+                }
+                __syncthreads();
+            }
+
+            // Compute 4 quadrant means in parallel with threads 0..3 (64 reads each, zero atomics).
+            __shared__ float4 q_mean[4];
+            if (t < 4) {
+                const int qx0 = (t & 1) ? (side / 2) : 0;
+                const int qx1 = (t & 1) ? side : (side / 2);
+                const int qy0 = (t & 2) ? (side / 2) : 0;
+                const int qy1 = (t & 2) ? side : (side / 2);
+                float qr = 0.f, qg = 0.f, qb = 0.f;
+                int qn = 0;
+                for (int py = qy0; py < qy1; ++py) {
+                    if (by * side + py >= cam.height)
+                        break;
+                    for (int px = qx0; px < qx1; ++px) {
+                        if (bx * side + px >= cam.width)
+                            break;
+                        const float4 pv = pix_vals[py * side + px];
+                        qr += pv.x;
+                        qg += pv.y;
+                        qb += pv.z;
+                        ++qn;
+                    }
+                }
+                const float inv_q = qn > 0 ? (1.0f / static_cast<float>(qn)) : 0.0f;
+                q_mean[t] = make_float4(qr * inv_q, qg * inv_q, qb * inv_q, static_cast<float>(qn));
+            }
+            __syncthreads();
+
+            if (t == 0) {
+                const int pw = min(side, cam.width - bx * side);
+                const int ph = min(side, cam.height - by * side);
+                const int size = pw * ph;
+                const float inv = size > 0 ? (1.0f / static_cast<float>(size)) : 0.0f;
+                float4 mean = red_vals[0];
+                mean.x *= inv;
+                mean.y *= inv;
+                mean.z *= inv;
+                const float energy = mean.x * mean.x + mean.y * mean.y + mean.z * mean.z;
+                const float variance = fmaxf(0.0f, mean.w * inv - energy);
+                bool ok = (size >= side * side / 2) && (variance < 0.0009f * energy);
+                // Restrict the 2.5% quadrant step-edge check to cells under overhead/finite structure
+                // so unobstructed smooth sky gradients and soft cloud transitions match master.
+                if (ok && (flags & (kCellOverhead | kCellFiniteF)) != 0u) {
+                    const float q_thresh_sq = 0.025f * 0.025f * fmaxf(energy, 1e-6f);
+                    for (int q = 0; q < 4; ++q) {
+                        if (q_mean[q].w >= 8.0f) {
+                            const float dr = q_mean[q].x - mean.x;
+                            const float dg = q_mean[q].y - mean.y;
+                            const float db = q_mean[q].z - mean.z;
+                            if (dr * dr + dg * dg + db * db > q_thresh_sq) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+                uint32_t packed = 0u;
+                if (ok) {
+                    float p_max = 0.0f;
+                    const bool has_prior = prior.p_sky != nullptr && prior.az_bins > 0 && prior.el_bins > 0;
+                    if (has_prior) {
+                        const float e1_proj = wx * prior.e1[0] + wy * prior.e1[1] + wz * prior.e1[2];
+                        const float e2_proj = wx * prior.e2[0] + wy * prior.e2[1] + wz * prior.e2[2];
+                        const float el = asinf(fminf(fmaxf(el_sin, -1.0f), 1.0f));
+                        const float az = atan2f(e2_proj, e1_proj);
+                        const int iel = max(0, min(prior.el_bins - 1,
+                                                   static_cast<int>(floorf((el + 0.5f * kPiF) / kPiF * static_cast<float>(prior.el_bins)))));
+                        const int iaz = max(0, min(prior.az_bins - 1,
+                                                   static_cast<int>(floorf((az + kPiF) / (2.0f * kPiF) * static_cast<float>(prior.az_bins)))));
+                        for (int da = -1; da <= 1; ++da) {
+                            const int na = (iaz + da + prior.az_bins) % prior.az_bins;
+                            p_max = fmaxf(p_max, prior.p_sky[iel * prior.az_bins + na]);
+                        }
+                    }
+                    const uint32_t p_bits = static_cast<uint32_t>(fminf(fmaxf(p_max, 0.0f), 1.0f) * 65535.0f + 0.5f);
+                    packed = p_bits & 0xffffu;
+                    const bool prior_gate_ok = !has_prior || p_max > 0.01f || el_sin > 0.15f;
+                    if (prior_gate_ok)
+                        packed |= (1u << 29);
+
+                    if (sh_coeffs != nullptr && sh_degree >= 0 && sh_degree <= sky::kMaxDegree) {
+                        float basis[sky::kMaxCoeffs]{};
+                        int k_cnt = 1;
+                        if (sh_degree == 0) {
+                            sky::eval_basis<0, float>(wx, wy, wz, basis);
+                            k_cnt = 1;
+                        } else if (sh_degree == 1) {
+                            sky::eval_basis<1, float>(wx, wy, wz, basis);
+                            k_cnt = 4;
+                        } else if (sh_degree == 2) {
+                            sky::eval_basis<2, float>(wx, wy, wz, basis);
+                            k_cnt = 9;
+                        } else {
+                            sky::eval_basis<3, float>(wx, wy, wz, basis);
+                            k_cnt = 16;
+                        }
+                        sr = sg = sb = sky::kColorOffset;
+                        for (int k = 0; k < k_cnt; ++k) {
+                            sr += sh_coeffs[k * 3 + 0] * basis[k];
+                            sg += sh_coeffs[k * 3 + 1] * basis[k];
+                            sb += sh_coeffs[k * 3 + 2] * basis[k];
+                        }
+                        sr = fmaxf(sr, 0.0f);
+                        sg = fmaxf(sg, 0.0f);
+                        sb = fmaxf(sb, 0.0f);
+                        const float s_sq = sr * sr + sg * sg + sb * sb;
+                        const float p_sum = mean.x + mean.y + mean.z;
+                        const float s_sum = sr + sg + sb;
+                        if (s_sq > 1e-4f && p_sum > 1e-4f && s_sum > 1e-4f) {
+                            const float ratio = (mean.x * sr + mean.y * sg + mean.z * sb) / s_sq;
+                            const float k_exp = fminf(1.55f, fmaxf(0.65f, ratio));
+                            const float dr = mean.x - k_exp * sr;
+                            const float dg = mean.y - k_exp * sg;
+                            const float db = mean.z - k_exp * sb;
+                            const float mse = (dr * dr + dg * dg + db * db) * (1.0f / 3.0f);
+                            const float inv_ps = 1.0f / p_sum;
+                            const float inv_ss = 1.0f / s_sum;
+                            const float dcr = mean.x * inv_ps - sr * inv_ss;
+                            const float dcg = mean.y * inv_ps - sg * inv_ss;
+                            const float dcb = mean.z * inv_ps - sb * inv_ss;
+                            const float d_ch2 = dcr * dcr + dcg * dcg + dcb * dcb;
+                            const float min_mean = fminf(mean.x, fminf(mean.y, mean.z));
+                            // Match master's clipped sunlit sky rule on unobstructed sky (secondary/overhead
+                            // anchors explicitly pass allow_clipped=false so sunlit white walls never seed,
+                            // and safe_sky_bwd suppresses R_sky learning on globally overexposed frames).
+                            const bool clipped_sunlit =
+                                (!has_prior || p_max > 0.05f) && min_mean >= 0.85f;
+                            const bool ratio_in_range = (ratio >= 0.65f && ratio <= 1.55f);
+                            // Per-patch exposure-tolerant dome match (matches master on Rayleigh blue skies
+                            // and multi-tone overcast clouds without biasing R_sky bright).
+                            const bool sky_color_ok = clipped_sunlit || (mse <= 0.020f);
+                            // Strict chromaticity match used for secondary anchors under kCellOverhead and
+                            // multi-view verified open apertures.
+                            const bool ch_strict = ratio_in_range && d_ch2 <= 0.025f * 0.025f;
+                            if (clipped_sunlit)
+                                packed |= (1u << 28);
+                            if (sky_color_ok) {
+                                packed |= (1u << 31);
+                                if (prior_gate_ok &&
+                                    (flags & (kCellOverhead | kCellFiniteF)) == 0u) {
+                                    const int bin = max(0, min(63, static_cast<int>((ratio - 0.65f) / 0.90f * 64.0f)));
+                                    // Keep sun-clipped white glare (mse > 0.020) out of the primary gain histogram
+                                    // so partial glare cannot skew k80/k50; fall back to [64..127] only when the
+                                    // whole frame's sky is clipped (globally overexposed).
+                                    const int hist_off = (mse <= 0.020f) ? 0 : 64;
+                                    atomicAdd(&gain_hist[hist_off + bin], 1u);
+                                }
+                            }
+                            if (ch_strict)
+                                packed |= (1u << 30);
+                        }
+                    } else {
+                        packed |= (1u << 31) | (1u << 30);
+                    }
+                }
+                patch_info[cell] = make_float4(mean.x, mean.y, mean.z, ok ? energy : 0.0f);
+                patch_dome[cell] = make_float4(sr, sg, sb, __uint_as_float(packed));
+            }
+        }
+
+        __global__ void __launch_bounds__(64) compute_photo_gain_kernel(
+            const uint32_t* __restrict__ gain_hist,
+            float* __restrict__ photo_gain_out) {
+            __shared__ uint32_t hist_u[64];
+            __shared__ uint32_t hist_c[64];
+            const int t = static_cast<int>(threadIdx.x);
+            hist_u[t] = gain_hist[t];
+            hist_c[t] = gain_hist[64 + t];
+            __syncthreads();
+            if (t == 0) {
+                uint32_t total_u = 0u;
+                uint32_t total_c = 0u;
+                for (int b = 0; b < 64; ++b) {
+                    total_u += hist_u[b];
+                    total_c += hist_c[b];
+                }
+                const uint32_t* active = (total_u >= 4u) ? hist_u : hist_c;
+                const uint32_t total = (total_u >= 4u) ? total_u : total_c;
+                if (total >= 4u) {
+                    auto pct_ratio = [&](const uint32_t target) -> float {
+                        uint32_t acc = 0u;
+                        int chosen = 31;
+                        for (int b = 0; b < 64; ++b) {
+                            acc += active[b];
+                            if (acc >= target) {
+                                chosen = b;
+                                break;
+                            }
+                        }
+                        const float ratio = 0.65f + (static_cast<float>(chosen) + 0.5f) / 64.0f * 0.90f;
+                        return fminf(1.45f, fmaxf(0.70f, ratio));
+                    };
+                    // photo_gain_out[0]: 80th percentile locks onto bright sky over shaded walls under kCellOverhead.
+                    // photo_gain_out[1]: 50th percentile (median, >=0.70 when valid) tracks unbiased frame exposure.
+                    photo_gain_out[0] = pct_ratio((total * 4u + 4u) / 5u);
+                    photo_gain_out[1] = pct_ratio((total + 1u) / 2u);
+                } else {
+                    photo_gain_out[0] = 1.0f;
+                    photo_gain_out[1] = 0.0f;
+                }
+            }
+        }
+
+        __global__ void __launch_bounds__(kThreads) mark_anchors_and_links_kernel(
+            const float4* __restrict__ patch_info,
+            const float4* __restrict__ patch_dome,
+            const uint8_t* __restrict__ cell_flags,
+            const float* __restrict__ photo_gain,
+            const int cols,
+            const int rows,
+            const int sup_scale,
+            const int scols,
+            const int srows,
+            const bool has_sh,
+            const bool has_prior,
+            uint16_t* __restrict__ flood_links,
+            uint8_t* __restrict__ flood_a,
+            uint8_t* __restrict__ flood_b) {
+            const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+            if (i >= cols * rows)
+                return;
+            const int x = i % cols;
+            const int y = i / cols;
+            const float4 a = patch_info[i];
+            const auto flags_at = [&](const int px, const int py) -> uint8_t {
+                const int sx = min(px / sup_scale, scols - 1);
+                const int sy = min(py / sup_scale, srows - 1);
+                return cell_flags[sy * scols + sx];
+            };
+            const uint8_t fl = flags_at(x, y);
+            if (!(a.w > 0.0f)) {
+                flood_links[i] = 0u;
+                flood_a[i] = 0u;
+                flood_b[i] = 0u;
+                return;
+            }
+
+            const float k_photo = photo_gain[0];
+            const float k_med = photo_gain[1];
+            const bool has_primary_gain = k_med > 0.5f;
+            auto dome_ok = [&](const int idx, const bool tight, const float lim_override = -1.0f,
+                               const bool allow_clipped = true, const bool use_median_gain = false) -> bool {
+                const float4 p = patch_info[idx];
+                if (!(p.w > 0.0f))
+                    return false;
+                if (!has_sh)
+                    return true;
+                const float4 d = patch_dome[idx];
+                const uint32_t packed = __float_as_uint(d.w);
+                if (allow_clipped && ((packed & (1u << 28)) != 0u))
+                    return true;
+                if (tight ? ((packed & (1u << 30)) == 0u) : ((packed & (1u << 31)) == 0u))
+                    return false;
+                const float gain = use_median_gain ? k_med : k_photo;
+                const float sr = gain * d.x;
+                const float sg = gain * d.y;
+                const float sb = gain * d.z;
+                const float s_sq = sr * sr + sg * sg + sb * sb;
+                if (!(s_sq > 1e-4f))
+                    return false;
+                const float dr = p.x - sr, dg = p.y - sg, db = p.z - sb;
+                const float rel_sq = (dr * dr + dg * dg + db * db) / s_sq;
+                const float lim = lim_override > 0.0f ? lim_override : (tight ? (0.07f * 0.07f) : (0.12f * 0.12f));
+                return rel_sq <= lim;
+            };
+
+            const uint32_t packed_i = __float_as_uint(patch_dome[i].w);
+            const bool prior_ok_i = !has_prior || ((packed_i & (1u << 29)) != 0u);
+            const bool sky_ok_i = !has_sh || ((packed_i & (1u << 31)) != 0u);
+            const bool ok07_strict = dome_ok(i, true, -1.0f, false);
+            const bool ok14_strict = dome_ok(i, true, 0.14f * 0.14f, false);
+            const bool is_open_ap = (fl & kCellOpenAperture) != 0u;
+            // Any cell that remains kCellFiniteF strictly blocks open-sky carving regardless of
+            // whether multi-view thumbnails are loaded; verified empty apertures clear kCellFiniteF
+            // and set kCellOpenAperture so they can seed isolated pockets and bridge 1-cell bars.
+            const bool f_blocks = (fl & kCellFiniteF) != 0u;
+            if (f_blocks) {
+                flood_links[i] = 0u;
+                flood_a[i] = 0u;
+                flood_b[i] = 0u;
+                return;
+            }
+
+            // Primary unobstructed sky anchors: when a calibrated median frame sky gain is available,
+            // seed from the median +/-15% exposure band (clipped sunlit sky >=0.85 passes via allow_clipped,
+            // and smooth gradients outside +/-15% still flood via sky_ok_i) so disconnected shaded walls
+            // whose roofline is far off-frame cannot self-seed; fall back to sky_ok_i on step-0 cold dome.
+            const bool primary_match = sky_ok_i && (!has_primary_gain || dome_ok(i, false, 0.15f * 0.15f, true, true));
+            const bool primary_ok = (fl & (kCellOverhead | kCellFiniteF)) == 0u && prior_ok_i && primary_match;
+            // Secondary anchor recovers sky pockets separated by towers/blades/lattices (never via
+            // clipped-white bypass) when k_photo was calibrated from primary sky and match <= 7%.
+            const bool secondary_ok = !primary_ok && prior_ok_i && has_primary_gain && ok07_strict;
+            bool is_anchor = false;
+            if (is_open_ap && has_primary_gain && dome_ok(i, true, 0.145f * 0.145f, false)) {
+                // Multi-view parallax already proved this coplanar aperture is empty air, not a solid wall.
+                // Allow even isolated 1x2 aperture pockets matching calibrated sky chroma within 14.5% to seed.
+                is_anchor = true;
+            } else if (primary_ok || secondary_ok) {
+                int votes = 0;
+                for (int py = max(0, y - 1); py <= min(rows - 1, y + 1); ++py) {
+                    for (int px = max(0, x - 1); px <= min(cols - 1, x + 1); ++px) {
+                        const int nidx = py * cols + px;
+                        const float4 b = patch_info[nidx];
+                        if (!(b.w > 0.0f))
+                            continue;
+                        if (primary_ok) {
+                            const uint32_t n_pk = __float_as_uint(patch_dome[nidx].w);
+                            if (has_sh && ((n_pk & (1u << 31)) == 0u))
+                                continue;
+                            if (has_primary_gain && !dome_ok(nidx, false, 0.15f * 0.15f, true, true))
+                                continue;
+                        } else if (!dome_ok(nidx, false, 0.12f * 0.12f, false)) {
+                            continue;
+                        }
+                        const float dr = a.x - b.x, dg = a.y - b.y, db = a.z - b.z;
+                        if (dr * dr + dg * dg + db * db < 0.01f * a.w)
+                            ++votes;
+                    }
+                }
+                is_anchor = (votes >= 4);
+            }
+
+            // Precompute 4-connected flood links (6% color step). Flood requires exposure-tolerant sky dome
+            // agreement (sky_color_ok) and parallax prior support on both endpoints; beneath an overhead
+            // overhang (e.g. lattice beams, tree branches) continuous step-1 open sky may continue within
+            // 14% calibrated sky chroma (no clipped-white bypass), while disconnected pockets under roofs
+            // still require strict 7% secondary_ok. Crossing a 1-support-cell bar requires kCellOpenAperture.
+            uint16_t links = 0u;
+            const bool overhead_blocks_flood = ((fl & kCellOverhead) != 0u) && !is_open_ap && !ok14_strict;
+            const int max_step = min(15, max(1, sup_scale + 1));
+            if (!overhead_blocks_flood && (prior_ok_i || is_open_ap) && sky_ok_i) {
+                constexpr int kDx[4] = {-1, 1, 0, 0};
+                constexpr int kDy[4] = {0, 0, -1, 1};
+                for (int dir = 0; dir < 4; ++dir) {
+                    uint16_t chosen_step = 0u;
+                    bool crossed_sup = false;
+                    int sup_sx = -1, sup_sy = -1;
+                    for (int step = 1; step <= max_step; ++step) {
+                        const int nx = x + kDx[dir] * step;
+                        const int ny = y + kDy[dir] * step;
+                        if (nx < 0 || nx >= cols || ny < 0 || ny >= rows)
+                            break;
+                        if (step > 1) {
+                            const int ix = x + kDx[dir] * (step - 1);
+                            const int iy = y + kDy[dir] * (step - 1);
+                            const int isx = min(ix / sup_scale, scols - 1);
+                            const int isy = min(iy / sup_scale, srows - 1);
+                            if ((cell_flags[isy * scols + isx] & kCellSupport) != 0u) {
+                                if (!crossed_sup) {
+                                    crossed_sup = true;
+                                    sup_sx = isx;
+                                    sup_sy = isy;
+                                } else if (isx != sup_sx || isy != sup_sy) {
+                                    break;
+                                }
+                            }
+                        }
+                        const int nb = ny * cols + nx;
+                        const float4 b = patch_info[nb];
+                        if (b.w > 0.0f) {
+                            const uint8_t nb_fl = flags_at(nx, ny);
+                            const bool nb_open_ap = (nb_fl & kCellOpenAperture) != 0u;
+                            if (step > 1 && !(is_open_ap || nb_open_ap))
+                                break;
+                            const uint32_t nb_packed = __float_as_uint(patch_dome[nb].w);
+                            const bool nb_prior_ok = !has_prior || ((nb_packed & (1u << 29)) != 0u);
+                            const bool nb_sky_ok = !has_sh || ((nb_packed & (1u << 31)) != 0u);
+                            const bool nb_f_blocks = (nb_fl & kCellFiniteF) != 0u;
+                            if (!nb_f_blocks && (nb_prior_ok || nb_open_ap) && nb_sky_ok) {
+                                const float dr = a.x - b.x, dg = a.y - b.y, db = a.z - b.z;
+                                const float max_en = fmaxf(fmaxf(a.w, b.w), 1e-6f);
+                                if (dr * dr + dg * dg + db * db <= 0.06f * 0.06f * max_en)
+                                    chosen_step = static_cast<uint16_t>(step);
+                            }
+                            break;
+                        }
+                    }
+                    links |= static_cast<uint16_t>(chosen_step << (4 * dir));
+                }
+            }
+            flood_links[i] = links;
+            flood_a[i] = is_anchor ? 1u : 0u;
+            flood_b[i] = is_anchor ? 1u : 0u;
+        }
+
+        // Single-block race-free ping-pong open-sky flood from verified anchors, then emit verified seeds.
+        __global__ void __launch_bounds__(1024) flood_open_sky_kernel(
+            const uint16_t* __restrict__ flood_links,
+            const float4* __restrict__ patch_info,
+            uint8_t* __restrict__ flood_a,
+            uint8_t* __restrict__ flood_b,
+            float4* __restrict__ seeds_out,
+            const int cols,
+            const int rows,
+            const int max_iters) {
+            __shared__ uint32_t s_changed;
+            const int tid = static_cast<int>(threadIdx.x);
+            const int n_cells = cols * rows;
+            const uint8_t* final_src = flood_a;
+
+            for (int it = 0; it < max_iters; ++it) {
+                const uint8_t* src = (it & 1) ? flood_b : flood_a;
+                uint8_t* dst = (it & 1) ? flood_a : flood_b;
+                if (tid == 0)
+                    s_changed = 0u;
+                __syncthreads();
+
+                uint32_t local_changed = 0u;
+                for (int i = tid; i < n_cells; i += 1024) {
+                    uint8_t v = src[i];
+                    if (v == 0u) {
+                        const uint16_t links = flood_links[i];
+                        if (links != 0u) {
+                            const int x = i % cols;
+                            const int y = i / cols;
+                            const int sl = links & 15;
+                            const int sr = (links >> 4) & 15;
+                            const int su = (links >> 8) & 15;
+                            const int sd = (links >> 12) & 15;
+                            if ((sl && src[i - sl]) || (sr && src[i + sr]) ||
+                                (su && src[(y - su) * cols + x]) || (sd && src[(y + sd) * cols + x])) {
+                                v = 1u;
+                                local_changed = 1u;
+                            }
+                        }
+                    }
+                    dst[i] = v;
+                }
+                if (local_changed != 0u)
+                    atomicOr(&s_changed, 1u);
+                __syncthreads();
+                final_src = dst;
+                const bool done = (s_changed == 0u);
+                __syncthreads();
+                if (done)
+                    break;
+            }
+            for (int i = tid; i < n_cells; i += 1024)
+                seeds_out[i] = final_src[i] ? patch_info[i] : float4{};
+        }
+
         // Project the frozen landmarks, never the current fit. An opaque floater must
         // not be able to turn its own ray into evidence for a finite surface.
         __global__ void project_support(BackgroundShCamera cam, const float* points, int count,
@@ -1031,10 +2043,12 @@ namespace lfs::training::kernels {
                 lo = fminf(lo, v);
                 hi = fmaxf(hi, v);
                 dark |= (v < 0.55f * background) << (j + Radius);
-                light |= (v > 0.82f * background) << (j + Radius);
+                light |= (v > 0.88f * background) << (j + Radius);
             }
-            // At least two distinct dark runs separated by a light interval.
-            if (!dark || !light || hi > 1.2f * background)
+            // At least two distinct dark runs separated by a verified sky-bright interval
+            // (prevents dark window | pale plaster | dark window from triggering gap carving,
+            // while keeping dark lattice | overcast sky | dark lattice responsive).
+            if (!dark || !light || hi > 1.15f * background)
                 return -1.f;
             const int first = __ffs(dark) - 1, last = 31 - __clz(dark);
             if (!(light & (((1 << last) - 1) & ~((1 << first) - 1))))
@@ -1043,18 +2057,49 @@ namespace lfs::training::kernels {
         }
 
         // Local color propagation informs neutral uncertainty near boundaries.
-        // Only directly observed, zero-support consensus patches may emit clear sky,
-        // and gap carving is restricted to zero-support rays above the horizon.
+        // Only directly observed, zero-support, non-finite-interior open-sky patches may emit clear sky,
+        // and gap carving is restricted to zero-support rays above the horizon matching verified sky.
         __global__ void label_rays(BackgroundShCamera cam, float3 up, const float* hits, const float* photo,
                                    const float4* seeds, const float4* nearby, int cols, int rows, uint8_t* raw,
-                                   uint8_t* clear, bool refine) {
+                                   uint8_t* clear, bool refine,
+                                   const uint8_t* cell_flags, int sup_scale, int scols, int srows,
+                                   const float* photo_gain) {
             const int i = blockIdx.x * blockDim.x + threadIdx.x;
             const int w = cam.width, h = cam.height, n = w * h;
             if (i >= n)
                 return;
             const int x = i % w, y = i / w, bx = x / kSupportPatch, by = y / kSupportPatch;
             const int cell = by * cols + bx;
-            const bool has_sfm_support = hits != nullptr && hits[cell] > 0.f;
+            bool has_sfm_support = false;
+            bool finite_interior = false;
+            bool open_aperture = false;
+            bool near_open_aperture = false;
+            if (cell_flags != nullptr) {
+                const int sx = min(bx / sup_scale, scols - 1);
+                const int sy = min(by / sup_scale, srows - 1);
+                const uint8_t fl = cell_flags[sy * scols + sx];
+                has_sfm_support = (fl & kCellSupport) != 0u;
+                finite_interior = (fl & kCellFiniteF) != 0u;
+                open_aperture = (fl & kCellOpenAperture) != 0u;
+                if (open_aperture) {
+                    near_open_aperture = true;
+                } else if (has_sfm_support) {
+                    for (int dy = -1; dy <= 1 && !near_open_aperture; ++dy) {
+                        const int nsy = sy + dy;
+                        if (nsy < 0 || nsy >= srows)
+                            continue;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            const int nsx = sx + dx;
+                            if (nsx >= 0 && nsx < scols && (cell_flags[nsy * scols + nsx] & kCellOpenAperture) != 0u) {
+                                near_open_aperture = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                has_sfm_support = hits != nullptr && hits[cell] > 0.f;
+            }
             const float* m = cam.world_to_camera;
             const float ux = (static_cast<float>(x) + 0.5f - cam.cx) / cam.fx;
             const float vy = (static_cast<float>(y) + 0.5f - cam.cy) / cam.fy;
@@ -1077,7 +2122,9 @@ namespace lfs::training::kernels {
                         cost = fminf(cost, distance(seeds[py * cols + px]));
             }
             const auto sky = nearby[cell];
-            if (sky.w > 0.f && x >= 6 && y >= 6 && x + 6 < w && y + 6 < h) {
+            // Never trigger gap-carving crossings inside a verified planar finite interior F (e.g.
+            // narrow white plaster pillar between two dark windows); open coplanar apertures clear F.
+            if (!finite_interior && sky.w > 0.f && x >= 6 && y >= 6 && x + 6 < w && y + 6 < h) {
                 const float background = sky.x + sky.y + sky.z;
                 const float value = r + g + b;
                 float coverage = crossing_alpha<6>(photo, n, i, 1, value, background);
@@ -1086,17 +2133,16 @@ namespace lfs::training::kernels {
                 // Once initial visibility has been fitted, also check
                 // intervals as wide as a support patch. Missing the second
                 // transition at the fine scale is not evidence of a surface.
-                if (refine && coverage < 0.f && distance(sky) < 0.04f &&
+                if (refine && coverage < 0.f && distance(sky) < 0.0225f &&
                     x >= 15 && y >= 15 && x + 15 < w && y + 15 < h) {
                     coverage = crossing_alpha<15>(photo, n, i, 1, value, background);
                     if (coverage < 0.f)
                         coverage = crossing_alpha<15>(photo, n, i, w, value, background);
                 }
                 if (coverage >= 0.f) {
-                    // Only an above-horizon, zero-support near-background peak backed by local
-                    // consensus seeds (never wide propagated nearby seeds alone) may request a gap.
-                    // Pixels with local SfM support or below-horizon rays stay neutral (128).
-                    const bool gap = !has_sfm_support && above_horizon && coverage < 0.2f && cost < 0.04f;
+                    // Only an above-horizon, zero-support near-sky peak backed by nearby
+                    // verified open-sky seeds may request a gap (12% RMS tolerance).
+                    const bool gap = !has_sfm_support && above_horizon && coverage < 0.2f && cost < 0.0144f;
                     raw[i] = gap ? 64 : (coverage > 0.8f ? 192 : 128);
                     clear[i] = 0;
                     return;
@@ -1115,15 +2161,25 @@ namespace lfs::training::kernels {
             const bool low_contrast_match = cost < 0.01f && low_contrast;
             const bool direct_sky_seed = (seeds[cell].w > 0.f) && !has_sfm_support;
             const bool open = direct_sky_seed && above_horizon && direct_cost < 0.01f && low_contrast;
-            // Propagated matches and supported patches never emit destructive open-sky labels.
-            const bool uncertain = (!open && low_contrast_match) || cost < 0.0225f ||
-                                   (refine && distance(sky) < 0.0225f);
+            // Inside supported cells or planar finite interiors F (that are not verified open sky),
+            // tighten the neutral band from 15% to 12% so smooth white/cream plaster walls exit the
+            // 128 photometric nullspace and seal as foreground (255), while real clouds/sky stay neutral.
+            const bool finite_protected = has_sfm_support || (finite_interior && seeds[cell].w == 0.f);
+            const float ref_cost = (refine || cell_flags != nullptr) ? fminf(cost, distance(sky)) : cost;
+            const float neutral_thresh =
+                (near_open_aperture && above_horizon) ? 0.04f : (finite_protected ? 0.0144f : 0.0225f);
+            const bool uncertain = (!open && !finite_protected && low_contrast_match) || (ref_cost < neutral_thresh);
+            // Block sky residual learning only on strongly overexposed frames (median gain > 1.22) so
+            // auto-exposure blowouts cannot bake white blotches into R_sky, while keeping darker
+            // overcast clouds (median gain < 1.0) and normal sun-side sky free to learn.
+            const bool safe_sky_bwd = (photo_gain == nullptr) || (photo_gain[1] <= 1.22f);
             raw[i] = open ? 0 : (uncertain ? 128 : 255);
-            clear[i] = open ? 2 : 0;
+            clear[i] = open ? (safe_sky_bwd ? 3u : 2u) : 0u;
         }
 
         __global__ void route_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
-                                            float* alpha_grad, float* error, int n, float repeat, const float* support) {
+                                            float* alpha_grad, float* error, int n, float repeat,
+                                            const float* support, float carve_weight) {
             const int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= n)
                 return;
@@ -1133,16 +2189,19 @@ namespace lfs::training::kernels {
             // Penalize coverage defects in optical depth. At a silhouette
             // use both the color and occupancy residual for adaptive sampling.
             const float a = alpha[i];
+            const float carve = fminf(fmaxf(carve_weight, 0.0f), 1.0f);
+            const float lam = 0.75f * carve;
             const bool mixed = labels[i] == -1.25f || labels[i] == -0.25f;
             if (mixed) {
                 const float gap = labels[i] == -0.25f ? 1.f : 0.f;
                 const float defect = gap > 0.f ? a : 1.f - a;
-                if (defect > 0.05f)
-                    alpha_grad[i] += weight * (2.f * gap - 1.f) / (n * fmaxf(1.f - defect, 0.05f));
+                const float scale = gap > 0.f ? carve : 1.f;
+                if (defect > 0.05f && scale > 0.f)
+                    alpha_grad[i] += scale * weight * (2.f * gap - 1.f) / (n * fmaxf(1.f - defect, 0.05f));
                 // Preserve the photometric edge derivative on both sides.
-                // A gap should not attract new finite samples.
+                // A gap should not attract new finite samples when carving is enabled.
                 if (error)
-                    error[i] = (1.f - gap * repeat) * (error[i] + weight * 4.f * defect);
+                    error[i] = (1.f - gap * repeat * carve) * (error[i] + weight * 4.f * defect);
             } else if (labels[i] == -1.f && a < 0.995f) {
                 // Bootstrap with the hit likelihood. After one pass also
                 // minimize the remaining optical depth deficit. Unlike the
@@ -1155,12 +2214,23 @@ namespace lfs::training::kernels {
             }
             if (labels[i] >= -1.5f)
                 return;
-            // The atmosphere and camera have already received their photometric
-            // derivatives. Only optical thickness -log(1-A) belongs to the scene.
-            rgb_grad[i] = rgb_grad[n + i] = rgb_grad[2 * n + i] = 0.f;
-            alpha_grad[i] += weight / (n * fmaxf(1.f - alpha[i], 0.01f));
-            if (error)
-                error[i] = 0.f;
+            // Suppress sky-floater densification/RGB updates and carve open-sky optical depth at 0.75*carve
+            // (gentler than 1.0 so once repeat approaches 1.0, one sealed view (-0.25/a - 0.75*repeat/(1-a))
+            // beats one stray open view while still keeping sky and thin lattices free of floaters from step 1).
+            const float keep_photo = 1.f - carve;
+            if (keep_photo == 0.f) {
+                rgb_grad[i] = rgb_grad[n + i] = rgb_grad[2 * n + i] = 0.f;
+                if (error)
+                    error[i] = 0.f;
+            } else {
+                rgb_grad[i] *= keep_photo;
+                rgb_grad[n + i] *= keep_photo;
+                rgb_grad[2 * n + i] *= keep_photo;
+                if (error)
+                    error[i] *= keep_photo;
+            }
+            if (lam > 0.f)
+                alpha_grad[i] += lam * weight / (n * fmaxf(1.f - a, 0.01f));
         }
 
         __global__ void __launch_bounds__(kThreads) finalize_sfm_sky_masks_kernel(
@@ -1216,9 +2286,10 @@ namespace lfs::training::kernels {
                     fg_bwd_out[idx] = 255u;
                 if (interior) {
                     seal_depth_out[idx] = supervise_edges && !fg_eroded ? -1.25f : -1.f;
-                } else if (!any_non_sky && (supervise_edges ? clear_sky[idx] == 2u : clear_sky[idx] != 0u)) {
+                } else if (!any_non_sky && (supervise_edges ? clear_sky[idx] >= 2u : clear_sky[idx] != 0u)) {
                     const uint8_t min_clear = supervise_edges ? 2u : 1u;
                     bool clear_eroded = true;
+                    bool bwd_eroded = supervise_edges;
                     const int cy0 = max(0, y - 3);
                     const int cy1 = min(H - 1, y + 3);
                     const int cx0 = max(0, x - 3);
@@ -1226,14 +2297,18 @@ namespace lfs::training::kernels {
                     for (int ny = cy0; ny <= cy1 && clear_eroded; ++ny) {
                         const size_t row = static_cast<size_t>(ny) * static_cast<size_t>(W);
                         for (int nx = cx0; nx <= cx1; ++nx) {
-                            if (clear_sky[row + static_cast<size_t>(nx)] < min_clear) {
+                            const uint8_t cv = clear_sky[row + static_cast<size_t>(nx)];
+                            if (cv < min_clear) {
                                 clear_eroded = false;
+                                bwd_eroded = false;
                                 break;
                             }
+                            if (cv < 3u)
+                                bwd_eroded = false;
                         }
                     }
                     seal_depth_out[idx] = clear_eroded ? -2.0f : 0.0f;
-                    if (supervise_edges && clear_eroded)
+                    if (supervise_edges && bwd_eroded)
                         fg_bwd_out[idx] = 0u;
                 } else {
                     seal_depth_out[idx] = 0.0f;
@@ -1889,12 +2964,85 @@ namespace lfs::training::kernels {
                                int count, bool enclosed, float* scratch, const float* photo,
                                uint8_t* raw, uint8_t* clear, uint8_t* seal, uint8_t* blocked,
                                float* labels, cudaStream_t stream, bool refine,
-                               const float* sh_coeffs, int sh_degree, const SfmSkyPriorGrid* prior) {
+                               const float* sh_coeffs, int sh_degree, const SfmSkyPriorGrid* prior,
+                               const SfmSupportGeometry* geom) {
         const int w = camera.width, h = camera.height;
         const int cols = (w + kSupportPatch - 1) / kSupportPatch, rows = (h + kSupportPatch - 1) / kSupportPatch;
         if (enclosed) {
             LFS_CUDA_CHECK(cudaMemsetAsync(raw, 255, w * h, stream));
             LFS_CUDA_CHECK(cudaMemsetAsync(clear, 0, w * h, stream));
+        } else if (geom != nullptr && geom->sup_count != nullptr && geom->sup_zmin_bits != nullptr &&
+                   geom->edge_hits != nullptr && geom->cell_flags != nullptr && geom->patch_dome != nullptr &&
+                   geom->gain_hist != nullptr && geom->photo_gain != nullptr && geom->flood_links != nullptr &&
+                   geom->flood_a != nullptr && geom->flood_b != nullptr &&
+                   geom->sup_scale >= 1 && geom->scols > 0 && geom->srows > 0) {
+            auto* patch_info = reinterpret_cast<float4*>(scratch);
+            auto* seeds = patch_info + cols * rows;
+            auto* nearby = seeds + cols * rows;
+            const int scols_ex = geom->scols + 2 * geom->off_x;
+            const int srows_ex = geom->srows + 2 * geom->off_y;
+            const size_t ex_cells = static_cast<size_t>(scols_ex) * static_cast<size_t>(srows_ex);
+            LFS_CUDA_CHECK(cudaMemsetAsync(geom->sup_count, 0, ex_cells * sizeof(uint32_t), stream));
+            // Fill sup_zmin_bits with +inf bit pattern (0x7f800000 -> byte-wise memset isn't uniform,
+            // so fill with 0x7f which gives ~3.39e38, strictly greater than any valid finite depth!).
+            LFS_CUDA_CHECK(cudaMemsetAsync(geom->sup_zmin_bits, 0x7f, ex_cells * sizeof(uint32_t), stream));
+            LFS_CUDA_CHECK(cudaMemsetAsync(geom->edge_hits, 0, static_cast<size_t>(2 * geom->scols) * sizeof(uint32_t), stream));
+            LFS_CUDA_CHECK(cudaMemsetAsync(geom->gain_hist, 0, 128u * sizeof(uint32_t), stream));
+            if (count > 0 && points != nullptr) {
+                project_support_field_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
+                    camera, points, count, kSupportPatch * geom->sup_scale,
+                    geom->scols, geom->srows, geom->off_x, geom->off_y, geom->max_finite_depth,
+                    geom->sup_count, geom->sup_zmin_bits, geom->edge_hits);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.project_field");
+            }
+            const int scells = geom->scols * geom->srows;
+            compute_finite_field_kernel<<<(scells + 255) / 256, 256, 0, stream>>>(
+                camera, up, kSupportPatch * geom->sup_scale,
+                geom->scols, geom->srows, geom->off_x, geom->off_y, geom->max_finite_depth,
+                geom->sup_count, geom->sup_zmin_bits, geom->edge_hits, geom->cell_flags, geom->cell_plane_z);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.finite_field");
+
+            const SfmSkyPriorGrid prior_val = prior ? *prior : SfmSkyPriorGrid{};
+            const bool has_sh = (sh_coeffs != nullptr && sh_degree >= 0 && sh_degree <= sky::kMaxDegree);
+            const bool has_prior = (prior_val.p_sky != nullptr && prior_val.az_bins > 0 && prior_val.el_bins > 0);
+            candidate_patches_and_gain_kernel<<<dim3(cols, rows), kSupportPatch * kSupportPatch, 0, stream>>>(
+                camera, up, geom->cell_flags, geom->sup_scale, geom->scols, geom->srows,
+                photo, patch_info, geom->patch_dome, geom->gain_hist, sh_coeffs, sh_degree, prior_val);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.candidates");
+
+            compute_photo_gain_kernel<<<1, 64, 0, stream>>>(geom->gain_hist, geom->photo_gain);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.photo_gain");
+
+            const bool has_mv_thumbs = (geom->cell_plane_z != nullptr && geom->mv_thumbs.cams != nullptr &&
+                                        geom->mv_thumbs.rgb != nullptr && geom->mv_thumbs.count >= 3);
+            if (has_mv_thumbs) {
+                verify_finite_apertures_kernel<<<(scells + 255) / 256, 256, 0, stream>>>(
+                    camera, kSupportPatch * geom->sup_scale, geom->sup_scale, cols, rows,
+                    geom->scols, geom->srows, geom->max_finite_depth,
+                    patch_info, geom->cell_plane_z, geom->mv_thumbs, geom->cell_flags);
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.verify_apertures");
+            }
+
+            mark_anchors_and_links_kernel<<<(cols * rows + 255) / 256, 256, 0, stream>>>(
+                patch_info, geom->patch_dome, geom->cell_flags, geom->photo_gain,
+                cols, rows, geom->sup_scale, geom->scols, geom->srows, has_sh, has_prior,
+                geom->flood_links, geom->flood_a, geom->flood_b);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.anchors");
+
+            const int max_flood_iters = std::max(2, std::min(cols + rows, 512) & ~1);
+            flood_open_sky_kernel<<<1, 1024, 0, stream>>>(
+                geom->flood_links, patch_info, geom->flood_a, geom->flood_b, seeds,
+                cols, rows, max_flood_iters);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.flood");
+
+            extend_seeds<<<(cols * rows + 255) / 256, 256, 0, stream>>>(
+                seeds, nearby, cols, rows, std::max(4, std::min(cols, rows) / 3));
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.extend");
+
+            label_rays<<<(w * h + 255) / 256, 256, 0, stream>>>(
+                camera, up, nullptr, photo, seeds, nearby, cols, rows, raw, clear, refine,
+                geom->cell_flags, geom->sup_scale, geom->scols, geom->srows, geom->photo_gain);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.label");
         } else {
             auto* seeds = reinterpret_cast<float4*>(scratch);
             auto* nearby = seeds + cols * rows;
@@ -1913,7 +3061,8 @@ namespace lfs::training::kernels {
                 seeds, nearby, cols, rows, std::max(4, std::min(cols, rows) / 3));
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.extend");
             label_rays<<<(w * h + 255) / 256, 256, 0, stream>>>(
-                camera, up, hits, photo, seeds, nearby, cols, rows, raw, clear, refine);
+                camera, up, hits, photo, seeds, nearby, cols, rows, raw, clear, refine,
+                nullptr, 1, 0, 0, nullptr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.label");
         }
         finalize_sfm_sky_masks_kernel<<<blocks_for(camera, kMaxForwardBlocks), kThreads, 0, stream>>>(
@@ -1922,9 +3071,10 @@ namespace lfs::training::kernels {
     }
 
     void launch_sfm_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
-                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream, const float* support) {
+                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream,
+                                  const float* support, float carve_weight) {
         route_ray_gradients<<<(pixels + 255) / 256, 256, 0, stream>>>(
-            labels, alpha, rgb_grad, alpha_grad, error, pixels, repeat, support);
+            labels, alpha, rgb_grad, alpha_grad, error, pixels, repeat, support, carve_weight);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_gradients");
     }
 

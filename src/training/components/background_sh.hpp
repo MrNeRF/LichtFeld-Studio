@@ -48,6 +48,7 @@ namespace lfs::training {
         double cx = 0.0;
         double cy = 0.0;
         int model = 0; // lfs::core::CameraModelType
+        bool has_distortion = false;
         int width = 0;
         int height = 0;
         std::vector<float> rgb_hwc; // [height * width * 3] float32 in [0, 1]
@@ -121,8 +122,12 @@ namespace lfs::training {
 
         explicit BackgroundSH(int degree = kMaxDegree, BackgroundSHConfig config = {});
 
-        ParallaxFitSummary fit_parallax_prior(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
-        ParallaxFitSummary fit_parallax_prior_from_views(const std::vector<ParallaxViewInput>& views);
+        ParallaxFitSummary fit_parallax_prior(
+            const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+            bool retain_mv_thumbs = true);
+        ParallaxFitSummary fit_parallax_prior_from_views(
+            const std::vector<ParallaxViewInput>& views,
+            bool retain_mv_thumbs = true);
 
         void render(const lfs::core::Camera& camera, lfs::core::Tensor& out,
                     const BackgroundSHMask* mask = nullptr,
@@ -182,6 +187,17 @@ namespace lfs::training {
 
         void set_sfm_support(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
                              const lfs::core::Tensor& means);
+        // Removes landmarks whose raw opacity was suppressed (e.g. isolated sky seeds) so they never
+        // contribute false support or distort planar finite-surface enclosure.
+        void prune_sfm_support_by_opacity(
+            const lfs::core::Tensor& opacity_raw,
+            const std::vector<std::shared_ptr<lfs::core::Camera>>* cameras = nullptr);
+        void build_multiview_thumbs(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
+        void clear_multiview_thumbs() noexcept {
+            mv_thumb_cams_ = {};
+            mv_thumb_rgb_ = {};
+            mv_thumb_count_ = 0;
+        }
         // Bootstrap from visibility before refining occupancy. A repeat
         // observation must not count as another independent point of view.
         [[nodiscard]] float refinement_weight() const noexcept {
@@ -271,6 +287,7 @@ namespace lfs::training {
         void adopt(State&& state) noexcept;
 
     private:
+        void populate_multiview_thumbs(const std::vector<ParallaxViewInput>& views);
         int degree_ = kMaxDegree;
         std::int64_t step_ = 0;
         BackgroundSHConfig config_{};
@@ -285,8 +302,17 @@ namespace lfs::training {
         // Immutable SfM evidence, independent of the opacity and position optimizer.
         size_t sfm_view_count_ = 0;
         lfs::core::Tensor sfm_points_;
+        float sfm_capture_radius_ = 0.0f;
         bool sfm_enclosed_ = false;
         mutable lfs::core::Tensor sfm_patch_scratch_;
+        mutable lfs::core::Tensor sfm_geom_u32_;
+        mutable lfs::core::Tensor sfm_geom_u8_;
+        mutable lfs::core::Tensor sfm_geom_plane_z_;
+        mutable lfs::core::Tensor sfm_geom_dome_;
+        mutable lfs::core::Tensor sfm_geom_gain_;
+        lfs::core::Tensor mv_thumb_cams_;
+        lfs::core::Tensor mv_thumb_rgb_;
+        int mv_thumb_count_ = 0;
         mutable lfs::core::Tensor sfm_raw_scratch_;
         mutable lfs::core::Tensor sfm_clear_scratch_;
         std::array<float, 3> sky_frame_e1_{1.0f, 0.0f, 0.0f};

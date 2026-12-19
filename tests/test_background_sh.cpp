@@ -1491,3 +1491,636 @@ TEST(BackgroundShTest, SfmRayLabelsVetoSupportedPaleWallAndDownwardStripes) {
     EXPECT_GE(labels2_cpu[corner_idx], -1.5f);
     EXPECT_EQ(blocked2_cpu[corner_idx], 255u);
 }
+
+namespace {
+
+    struct SfmGeomTestRun {
+        int cols = 0, rows = 0, scols = 0, srows = 0;
+        Tensor flags, plane_z, scratch, labels, blocked, gain;
+
+        bool has_flag(int sx, int sy, uint8_t bit) const {
+            return (flags.ptr<uint8_t>()[sy * scols + sx] & bit) != 0u;
+        }
+        bool seeded(int bx, int by) const {
+            return scratch.ptr<float>()[4 * (cols * rows + by * cols + bx) + 3] > 0.0f;
+        }
+    };
+
+    lfs::training::kernels::BackgroundShCamera make_upward_geom_cam(const Tensor& w2c, int w, int h) {
+        lfs::training::kernels::BackgroundShCamera cam{};
+        cam.world_to_camera = w2c.ptr<float>();
+        cam.fx = cam.fy = static_cast<float>(w);
+        cam.cx = 0.5f * static_cast<float>(w);
+        cam.cy = static_cast<float>(h) + 0.25f * static_cast<float>(w);
+        cam.width = w;
+        cam.height = h;
+        cam.model = sky::kModelPinhole;
+        return cam;
+    }
+
+    void add_support_cell_pts(std::vector<float>& pts, const lfs::training::kernels::BackgroundShCamera& cam,
+                              int sx, int sy, float z, int sup_scale = 1) {
+        const float sup_px = static_cast<float>(lfs::training::kernels::kSupportPatch * sup_scale);
+        const float x = ((static_cast<float>(sx) + 0.5f) * sup_px - cam.cx) / cam.fx * z;
+        const float y = ((static_cast<float>(sy) + 0.5f) * sup_px - cam.cy) / cam.fy * z;
+        for (int i = 0; i < 2; ++i)
+            pts.insert(pts.end(), {x, y, z});
+    }
+
+    template <class Fn>
+    std::vector<float> make_patch_rgb_photo(int w, int h, Fn color_fn) {
+        std::vector<float> p(static_cast<size_t>(3 * w * h));
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const auto rgb = color_fn(x, y);
+                const size_t idx = static_cast<size_t>(y * w + x);
+                p[0u * static_cast<size_t>(w * h) + idx] = rgb[0];
+                p[1u * static_cast<size_t>(w * h) + idx] = rgb[1];
+                p[2u * static_cast<size_t>(w * h) + idx] = rgb[2];
+            }
+        }
+        return p;
+    }
+
+    SfmGeomTestRun run_sfm_geom_labels(
+        const lfs::training::kernels::BackgroundShCamera& cam,
+        const std::vector<float>& pts,
+        const std::vector<float>& photo,
+        const std::array<float, 3>& dome_rgb,
+        const int sup_scale = 1,
+        const bool refine = true,
+        const lfs::training::kernels::SfmMultiViewThumbs* mv_thumbs = nullptr,
+        const float prior_p_val = -1.0f) {
+        namespace bsh_kernels = lfs::training::kernels;
+        const size_t w = static_cast<size_t>(cam.width);
+        const size_t h = static_cast<size_t>(cam.height);
+        const size_t side = bsh_kernels::kSupportPatch;
+        const size_t cols = (w + side - 1) / side;
+        const size_t rows = (h + side - 1) / side;
+        const size_t patches = cols * rows;
+        const size_t scols = (cols + static_cast<size_t>(sup_scale) - 1) / static_cast<size_t>(sup_scale);
+        const size_t srows = (rows + static_cast<size_t>(sup_scale) - 1) / static_cast<size_t>(sup_scale);
+        const size_t scells = scols * srows;
+        const size_t ox = scols / 2;
+        const size_t oy = srows / 2;
+        const size_t ex = (scols + 2 * ox) * (srows + 2 * oy);
+
+        const auto make = [](size_t count, DataType t) { return Tensor::empty({count}, Device::CUDA, t); };
+        Tensor points = Tensor::from_vector(pts, {pts.size() / 3, size_t{3}}, Device::CUDA);
+        Tensor image = Tensor::from_vector(photo, {size_t{3}, h, w}, Device::CUDA);
+        constexpr float kC0 = 0.28209479177387814f;
+        Tensor sh = Tensor::from_vector(
+            std::vector<float>{(dome_rgb[0] - sky::kColorOffset) / kC0,
+                               (dome_rgb[1] - sky::kColorOffset) / kC0,
+                               (dome_rgb[2] - sky::kColorOffset) / kC0},
+            {size_t{3}}, Device::CUDA);
+        Tensor scratch = make(12 * patches, DataType::Float32);
+        const size_t links_u32 = (patches + 1u) / 2u;
+        Tensor u32 = make(2 * ex + 2 * scols + 128 + links_u32, DataType::Int32);
+        Tensor flags = make(scells, DataType::UInt8);
+        Tensor flood = make(2 * patches, DataType::UInt8);
+        Tensor plane = make(scells, DataType::Float32);
+        Tensor domes = make(4 * patches, DataType::Float32);
+        Tensor gain = make(2, DataType::Float32);
+        Tensor labels = make(w * h, DataType::Float32);
+        Tensor raw = make(w * h, DataType::UInt8);
+        Tensor clear = make(w * h, DataType::UInt8);
+        Tensor seal = make(w * h, DataType::UInt8);
+        Tensor blocked = make(w * h, DataType::UInt8);
+
+        Tensor prior_p, prior_rgb;
+        bsh_kernels::SfmSkyPriorGrid prior_grid{};
+        const bsh_kernels::SfmSkyPriorGrid* prior_ptr = nullptr;
+        if (prior_p_val >= 0.0f) {
+            prior_p = Tensor::full({32, 64}, prior_p_val, Device::CUDA, DataType::Float32);
+            std::vector<float> prgb(32u * 64u * 3u);
+            for (size_t i = 0; i < 32u * 64u; ++i) {
+                prgb[3u * i + 0u] = dome_rgb[0];
+                prgb[3u * i + 1u] = dome_rgb[1];
+                prgb[3u * i + 2u] = dome_rgb[2];
+            }
+            prior_rgb = Tensor::from_vector(prgb, {32, 64, 3}, Device::CUDA);
+            prior_grid.p_sky = prior_p.ptr<float>();
+            prior_grid.rgb_sky = prior_rgb.ptr<float>();
+            prior_grid.az_bins = 64;
+            prior_grid.el_bins = 32;
+            prior_ptr = &prior_grid;
+        }
+
+        auto* u = reinterpret_cast<uint32_t*>(u32.ptr<int32_t>());
+        bsh_kernels::SfmSupportGeometry g{};
+        g.sup_scale = sup_scale;
+        g.scols = static_cast<int>(scols);
+        g.srows = static_cast<int>(srows);
+        g.off_x = static_cast<int>(ox);
+        g.off_y = static_cast<int>(oy);
+        g.sup_count = u;
+        g.sup_zmin_bits = u + ex;
+        g.edge_hits = u + 2 * ex;
+        g.gain_hist = u + 2 * ex + 2 * scols;
+        g.cell_flags = flags.ptr<uint8_t>();
+        g.cell_plane_z = plane.ptr<float>();
+        g.patch_dome = reinterpret_cast<float4*>(domes.ptr<float>());
+        g.photo_gain = gain.ptr<float>();
+        g.flood_links = reinterpret_cast<uint16_t*>(g.gain_hist + 128);
+        g.flood_a = flood.ptr<uint8_t>();
+        g.flood_b = g.flood_a + patches;
+        if (mv_thumbs != nullptr)
+            g.mv_thumbs = *mv_thumbs;
+
+        const auto stream = lfs::core::getCurrentCUDAStream();
+        bsh_kernels::launch_sfm_ray_labels(
+            cam, make_float3(0.0f, -1.0f, 0.0f), points.ptr<float>(), static_cast<int>(pts.size() / 3),
+            /*enclosed=*/false, scratch.ptr<float>(), image.ptr<float>(), raw.ptr<uint8_t>(),
+            clear.ptr<uint8_t>(), seal.ptr<uint8_t>(), blocked.ptr<uint8_t>(), labels.ptr<float>(),
+            stream, refine, sh.ptr<float>(), 0, prior_ptr, &g);
+        EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        return {static_cast<int>(cols), static_cast<int>(rows), static_cast<int>(scols), static_cast<int>(srows),
+                flags.cpu(), plane.cpu(), scratch.cpu(), labels.cpu(), blocked.cpu(), gain.cpu()};
+    }
+
+} // namespace
+
+TEST(BackgroundShTest, SfmGeometryFiniteFieldDeduplicatesNotchSurvivesOutliersAndBlocksGapCarving) {
+    const Tensor w2c = Tensor::from_vector(
+        std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
+    const auto cam = make_upward_geom_cam(w2c, 256, 256);
+
+    // 1) Open 3-cell notch must NOT form finite interior F (requires >= 5 unique hit cells).
+    {
+        std::vector<float> pts;
+        add_support_cell_pts(pts, cam, 7, 8, 2.0f);
+        add_support_cell_pts(pts, cam, 9, 8, 30.0f);
+        add_support_cell_pts(pts, cam, 8, 9, 7.0f);
+        const auto photo = make_patch_rgb_photo(256, 256, [](int, int) { return std::array<float, 3>{0.8f, 0.8f, 0.8f}; });
+        const auto run = run_sfm_geom_labels(cam, pts, photo, {0.8f, 0.8f, 0.8f});
+        EXPECT_FALSE(run.has_flag(8, 8, 4u));
+    }
+
+    // 2) 12-cell ring with 2 severe depth outliers at indices 4 and 10 MUST still fit F at z=10m
+    //    AND must suppress crossing_alpha gap carving on a pale plaster pillar between dark windows!
+    {
+        constexpr int ring[12][2] = {{3, 0}, {3, 1}, {2, 2}, {1, 3}, {0, 3}, {-1, 3},
+                                     {-2, 2}, {-3, 1}, {-3, 0}, {-3, -1}, {-2, -2}, {-1, -3}};
+        std::vector<float> pts;
+        for (int k = 0; k < 12; ++k)
+            add_support_cell_pts(pts, cam, 8 + ring[k][0], 8 + ring[k][1], (k == 4 || k == 10) ? 2.0f : 10.0f);
+        // Bright sky everywhere except two dark vertical windows flanking cell (8, 8) (x in [128, 144)):
+        // dark window left x in [120, 128), bright white plaster pillar x in [128, 140), dark window right x in [140, 148).
+        const auto photo = make_patch_rgb_photo(256, 256, [](int x, int y) {
+            const bool dark_win = (y >= 112 && y < 160) && ((x >= 120 && x < 128) || (x >= 140 && x < 148));
+            return dark_win ? std::array<float, 3>{0.10f, 0.10f, 0.10f}
+                            : std::array<float, 3>{0.82f, 0.84f, 0.86f};
+        });
+        const auto run = run_sfm_geom_labels(cam, pts, photo, {0.82f, 0.84f, 0.86f});
+        EXPECT_TRUE(run.has_flag(8, 8, 4u));
+        EXPECT_NEAR(run.plane_z.ptr<float>()[8 * run.scols + 8], 10.0f, 0.25f);
+        const auto* lbl = run.labels.ptr<float>();
+        const auto* blk = run.blocked.ptr<uint8_t>();
+        for (int y = 130; y < 142; ++y) {
+            for (int x = 129; x < 139; ++x) {
+                const size_t idx = static_cast<size_t>(y * 256 + x);
+                EXPECT_NE(lbl[idx], -0.25f) << "plaster pillar inside F gap-carved at (" << x << "," << y << ")";
+                EXPECT_GE(lbl[idx], -1.5f) << "plaster pillar inside F open-carved at (" << x << "," << y << ")";
+                EXPECT_EQ(blk[idx], 255u) << "plaster pillar inside F leaked fg_bwd at (" << x << "," << y << ")";
+            }
+        }
+    }
+}
+
+TEST(BackgroundShTest, SfmGeometryFloodRaceFreeStopsUnderRoofAndRejectsClippedBlueSky) {
+    const Tensor w2c = Tensor::from_vector(
+        std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
+
+    // 1) Flood completeness & race-freedom across 64x16 grid with gradual overcast sky gradient
+    //    spanning [0.95*dome .. 0.68*dome] (stays inside sky chromaticity and ratio_in_range).
+    {
+        const auto cam = make_upward_geom_cam(w2c, 1024, 256);
+        const auto photo = make_patch_rgb_photo(1024, 256, [](int x, int) {
+            const float v = 0.76f * std::pow(0.9945f, static_cast<float>(x / 16));
+            return std::array<float, 3>{v, v, v};
+        });
+        for (int iter = 0; iter < 16; ++iter) {
+            const auto run = run_sfm_geom_labels(cam, {0.0f, 0.0f, -1.0f}, photo, {0.80f, 0.80f, 0.80f});
+            int seeds = 0;
+            for (int by = 0; by < 16; ++by)
+                for (int bx = 0; bx < 64; ++bx)
+                    seeds += run.seeded(bx, by) ? 1 : 0;
+            ASSERT_EQ(seeds, 1024) << "flood incomplete on iter " << iter;
+        }
+    }
+
+    // 2) Flood must NEVER drift from overcast sky into pale wall beneath overhead roofline (kCellOverhead).
+    {
+        const auto cam = make_upward_geom_cam(w2c, 256, 256);
+        std::vector<float> pts;
+        for (int sx = 8; sx < 16; ++sx)
+            for (int sy : {2, 3})
+                add_support_cell_pts(pts, cam, sx, sy, 10.0f);
+        const auto photo = make_patch_rgb_photo(256, 256, [](int x, int y) {
+            const int bx = x / 16, by = y / 16;
+            const float v = (bx >= 8 && by >= 2) ? 0.80f * std::pow(0.96f, static_cast<float>(bx - 7)) : 0.80f;
+            return std::array<float, 3>{v, v, v};
+        });
+        const auto run = run_sfm_geom_labels(cam, pts, photo, {0.80f, 0.80f, 0.80f});
+        EXPECT_TRUE(run.seeded(3, 8));
+        for (int by = 5; by < 16; ++by)
+            for (int bx = 11; bx < 16; ++bx)
+                EXPECT_FALSE(run.seeded(bx, by)) << "wall under roofline flooded at (" << bx << "," << by << ")";
+    }
+
+    // 3) Globally auto-overexposed clipped sky (0.98, 0.99, 1.00) over a clear blue dome (0.42, 0.62, 0.90)
+    //    carves foreground floaters (-2.0f) so roof corners never grow white spikes, while photo_gain[1] > 1.22
+    //    keeps fg_bwd blocked (255) so blown-out white never bakes blotches into R_sky.
+    {
+        const auto cam = make_upward_geom_cam(w2c, 256, 256);
+        const auto photo = make_patch_rgb_photo(256, 256, [](int, int) {
+            return std::array<float, 3>{0.98f, 0.99f, 1.00f};
+        });
+        const auto run = run_sfm_geom_labels(cam, {0.0f, 0.0f, -1.0f}, photo, {0.42f, 0.62f, 0.90f}, 1, true, nullptr, 0.5f);
+        EXPECT_GT(run.gain.ptr<float>()[1], 1.22f);
+        const auto* lbl = run.labels.ptr<float>();
+        const auto* blk = run.blocked.ptr<uint8_t>();
+        for (int y = 32; y < 224; y += 16) {
+            for (int x = 32; x < 224; x += 16) {
+                const size_t idx = static_cast<size_t>(y * 256 + x);
+                EXPECT_FLOAT_EQ(lbl[idx], -2.0f);
+                EXPECT_EQ(blk[idx], 255u);
+            }
+        }
+    }
+
+    // 4) Clipped overcast sky under overhead roofline must NEVER trigger secondary_ok bypass.
+    {
+        const auto cam = make_upward_geom_cam(w2c, 256, 256);
+        std::vector<float> pts;
+        for (int sx = 8; sx < 16; ++sx)
+            for (int sy : {1, 2})
+                add_support_cell_pts(pts, cam, sx, sy, 10.0f);
+        const auto photo = make_patch_rgb_photo(256, 256, [](int x, int y) {
+            // Left half: regular overcast sky (0.82); Right half under roof: sunlit white plaster (0.96).
+            return (x >= 128 && y >= 48) ? std::array<float, 3>{0.96f, 0.96f, 0.96f}
+                                         : std::array<float, 3>{0.82f, 0.82f, 0.82f};
+        });
+        const auto run = run_sfm_geom_labels(cam, pts, photo, {0.82f, 0.82f, 0.82f}, 1, true, nullptr, 0.5f);
+        EXPECT_TRUE(run.seeded(3, 8));
+        EXPECT_FALSE(run.seeded(12, 8));
+    }
+
+    // 5) Unobstructed steep sky gradient (deep blue zenith to sunlit cyan-white horizon) MUST seed and
+    //    carve cleanly across the whole sky, AND partial clipped white glare must NOT skew k80 to 1.4!
+    {
+        const auto cam = make_upward_geom_cam(w2c, 512, 256);
+        const auto photo = make_patch_rgb_photo(512, 256, [](int x, int) {
+            // Left 60%: unclipped blue dome (0.42, 0.62, 0.90); Right 40%: sun-clipped glare (0.95, 0.98, 1.00).
+            return (x < 307) ? std::array<float, 3>{0.42f, 0.62f, 0.90f}
+                             : std::array<float, 3>{0.95f, 0.98f, 1.00f};
+        });
+        const auto run = run_sfm_geom_labels(cam, {0.0f, 0.0f, -1.0f}, photo, {0.42f, 0.62f, 0.90f}, 1, true, nullptr, 0.5f);
+        EXPECT_TRUE(run.seeded(2, 8));
+        EXPECT_TRUE(run.seeded(28, 8));
+        EXPECT_NEAR(run.gain.ptr<float>()[0], 1.0f, 0.05f); // k80 stays unskewed by clipped glare
+        EXPECT_NEAR(run.gain.ptr<float>()[1], 1.0f, 0.05f); // k50 stays unskewed by clipped glare
+    }
+
+    // 6) Unsupported 1-patch-wide dark gutter/eave (no SfM support at bx=8!) MUST stop flood from sky to
+    //    a wall under overhead roofline (step=2 jump is only allowed when an endpoint is kCellOpenAperture).
+    {
+        const auto cam = make_upward_geom_cam(w2c, 256, 256);
+        std::vector<float> pts;
+        for (int sx = 9; sx < 16; ++sx)
+            for (int sy : {1, 2})
+                add_support_cell_pts(pts, cam, sx, sy, 10.0f);
+        const auto photo = make_patch_rgb_photo(256, 256, [](int x, int y) {
+            const int bx = x / 16;
+            if (bx == 8) {
+                // Textured dark gutter with no SfM landmarks -> patch rejected (w == 0).
+                const float v = ((x ^ y) & 1) ? 0.10f : 0.45f;
+                return std::array<float, 3>{v, v, v};
+            }
+            // Left: open overcast sky (0.80, stepping gently to 0.76 at bx=7);
+            // Right (under roofline): shaded wall (0.72, 10% below k80 so secondary_ok fails, yet only 5.2%
+            // from bx=7 and inside 14% overhead flood tolerance so a buggy step=2 jump across bx=8 would flood!).
+            const float v = (bx < 7) ? 0.80f : (bx == 7 ? 0.76f : 0.72f);
+            return std::array<float, 3>{v, v, v};
+        });
+        const auto run = run_sfm_geom_labels(cam, pts, photo, {0.80f, 0.80f, 0.80f});
+        EXPECT_TRUE(run.seeded(3, 8));
+        EXPECT_TRUE(run.seeded(7, 8));
+        EXPECT_FALSE(run.seeded(9, 8));
+        EXPECT_FALSE(run.seeded(10, 8));
+    }
+
+    // 7) 90-degree rolled portrait camera (world up along -X in camera frame): roofline at left columns
+    //    must set kCellOverhead (bit 1) on wall cells to its right along the rolled gravity-down axis.
+    {
+        // Camera rolled 90 deg: camera +X points toward world -Y (up), camera +Y points toward world +X.
+        // R_w2c maps world (0, -1, 0) -> cam (-1, 0, 0), so image x=0 is highest elevation (gravity-up).
+        const Tensor w2c_roll = Tensor::from_vector(
+            std::vector<float>{0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
+        lfs::training::kernels::BackgroundShCamera rcam{};
+        rcam.world_to_camera = w2c_roll.ptr<float>();
+        rcam.fx = rcam.fy = 256.0f;
+        rcam.cx = 320.0f;
+        rcam.cy = 128.0f;
+        rcam.width = 256;
+        rcam.height = 256;
+        rcam.model = sky::kModelPinhole;
+        std::vector<float> pts;
+        for (int sy = 4; sy < 12; ++sy) {
+            // Place finite roofline along sx=4 (x_cam < 0 -> y_world < 0 -> above horizon along -Y up).
+            const float x_cam = ((4.5f) * 16.0f - rcam.cx) / rcam.fx * 10.0f;
+            const float y_cam = ((static_cast<float>(sy) + 0.5f) * 16.0f - rcam.cy) / rcam.fy * 10.0f;
+            // Inverse of R_w2c = [[0,1,0],[-1,0,0],[0,0,1]]: world = (-y_cam, x_cam, z_cam).
+            for (int k = 0; k < 2; ++k)
+                pts.insert(pts.end(), {-y_cam, x_cam, 10.0f});
+        }
+        const auto photo = make_patch_rgb_photo(256, 256, [](int, int) {
+            return std::array<float, 3>{0.80f, 0.80f, 0.80f};
+        });
+        const auto run = run_sfm_geom_labels(rcam, pts, photo, {0.80f, 0.80f, 0.80f});
+        EXPECT_FALSE(run.has_flag(2, 8, 2u)); // above roofline (toward x=0): NOT overhead
+        EXPECT_TRUE(run.has_flag(8, 8, 2u));  // below roofline (toward x=255): MUST be kCellOverhead
+    }
+}
+
+TEST(BackgroundShTest, SfmMultiViewApertureVerificationAnd4KLatticeCrossing) {
+    namespace bsh_kernels = lfs::training::kernels;
+    const Tensor w2c = Tensor::from_vector(
+        std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
+
+    // Build a 6-camera multi-view thumbnail bank orbiting on the same side of the plane z=10m
+    // (cos_ang in [0.7, 0.95]), parameterized by constant RGB seen at X.
+    auto make_mv_bank = [](int n_cams, const std::vector<std::array<uint8_t, 3>>& cam_colors,
+                           Tensor& out_cams, Tensor& out_rgb) -> bsh_kernels::SfmMultiViewThumbs {
+        constexpr int tw = 32, th = 32;
+        std::vector<bsh_kernels::SfmThumbCamera> metas;
+        std::vector<uint8_t> rgb;
+        for (int j = 0; j < n_cams; ++j) {
+            const float ang = 0.25f + 0.12f * static_cast<float>(j);
+            const float cx_pos = 4.0f * std::sin(ang) * ((j & 1) ? 1.0f : -1.0f);
+            const float cy_pos = -6.0f + 0.5f * static_cast<float>(j);
+            const float cz_pos = 1.0f;
+            const auto R = look_at_w2c(glm::dvec3(cx_pos, cy_pos, cz_pos), glm::dvec3(0.0, -7.0, 10.0));
+            bsh_kernels::SfmThumbCamera tc{};
+            for (int r = 0; r < 9; ++r)
+                tc.r[r] = static_cast<float>(R[static_cast<size_t>(r)]);
+            tc.c[0] = cx_pos;
+            tc.c[1] = cy_pos;
+            tc.c[2] = cz_pos;
+            tc.fx = tc.fy = 24.0f;
+            tc.cx = 16.0f;
+            tc.cy = 16.0f;
+            tc.width = tw;
+            tc.height = th;
+            tc.rgb_offset = static_cast<uint32_t>(rgb.size());
+            metas.push_back(tc);
+            const auto col = cam_colors[static_cast<size_t>(j)];
+            // Paint contrasting dark background outside a 9x9 patch around the exact projection of X
+            // (0, -7, 10) into view j so reprojection pose/intrinsics errors would fail the test.
+            const glm::dvec3 rel = glm::dvec3(0.0, -7.0, 10.0) - glm::dvec3(cx_pos, cy_pos, cz_pos);
+            const double px_c = R[0] * rel.x + R[1] * rel.y + R[2] * rel.z;
+            const double py_c = R[3] * rel.x + R[4] * rel.y + R[5] * rel.z;
+            const double pz_c = R[6] * rel.x + R[7] * rel.y + R[8] * rel.z;
+            const double u_proj = tc.fx * (px_c / pz_c) + tc.cx;
+            const double v_proj = tc.fy * (py_c / pz_c) + tc.cy;
+            for (int ty = 0; ty < th; ++ty) {
+                for (int tx = 0; tx < tw; ++tx) {
+                    const bool near_proj = (std::abs(tx + 0.5 - u_proj) <= 4.5 && std::abs(ty + 0.5 - v_proj) <= 4.5);
+                    if (near_proj)
+                        rgb.insert(rgb.end(), {col[0], col[1], col[2]});
+                    else
+                        rgb.insert(rgb.end(), {uint8_t{10}, uint8_t{10}, uint8_t{10}});
+                }
+            }
+        }
+        std::vector<int32_t> words(metas.size() * (sizeof(bsh_kernels::SfmThumbCamera) / sizeof(int32_t)));
+        std::memcpy(words.data(), metas.data(), metas.size() * sizeof(bsh_kernels::SfmThumbCamera));
+        out_cams = Tensor::from_vector(words, {words.size()}, Device::CUDA).contiguous();
+        Tensor rgb_cpu = Tensor::empty({rgb.size()}, Device::CPU, DataType::UInt8);
+        std::memcpy(rgb_cpu.ptr<uint8_t>(), rgb.data(), rgb.size());
+        out_rgb = rgb_cpu.cuda().contiguous();
+        return {.cams = reinterpret_cast<const bsh_kernels::SfmThumbCamera*>(out_cams.ptr<int32_t>()),
+                .rgb = out_rgb.ptr<uint8_t>(),
+                .count = static_cast<int>(metas.size())};
+    };
+
+    // Ring of coplanar landmarks at z=10m around support cell (8, 8) across sup_scale={1, 2, 3}
+    // (1080p, 4K 3840x2160, and 4000x3000 4-patch lattice-crossing regime).
+    for (const int sup_scale : {1, 2, 3}) {
+        const int sz = 256 * sup_scale;
+        const auto cam = make_upward_geom_cam(w2c, sz, sz);
+        std::vector<float> pts;
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                if (std::abs(dx) == 2 || std::abs(dy) == 2)
+                    add_support_cell_pts(pts, cam, 8 + dx, 8 + dy, 10.0f, sup_scale);
+            }
+        }
+        // Also place a 1-support-cell-wide vertical bar at sx=10 separating cell (9,8) from open sky at sx=11.
+        const auto photo = make_patch_rgb_photo(sz, sz, [](int, int) {
+            return std::array<float, 3>{0.82f, 0.84f, 0.86f};
+        });
+
+        // A) Solid wall: all 6 views agree (210, 214, 220) -> stays kCellFiniteF (bit 2), never open aperture (bit 3).
+        {
+            Tensor mv_c, mv_r;
+            const auto mv = make_mv_bank(
+                6, {{210, 214, 220}, {208, 212, 218}, {212, 216, 222}, {209, 213, 219}, {211, 215, 221}, {210, 214, 220}},
+                mv_c, mv_r);
+            const auto run = run_sfm_geom_labels(cam, pts, photo, {0.82f, 0.84f, 0.86f}, sup_scale, true, &mv);
+            EXPECT_TRUE(run.has_flag(8, 8, 4u)) << "sup_scale=" << sup_scale;
+            EXPECT_FALSE(run.has_flag(8, 8, 8u)) << "sup_scale=" << sup_scale;
+            EXPECT_FALSE(run.seeded(8 * sup_scale, 8 * sup_scale)) << "sup_scale=" << sup_scale;
+        }
+
+        // B) Open coplanar aperture (lattice frame): 4/6 views see dark foliage/ground (30, 50, 30) -> flips to kCellOpenAperture
+        //    AND floods across the 1-support-cell-wide bar at sx=10 at BOTH sup_scale=1 AND sup_scale=2!
+        {
+            Tensor mv_c, mv_r;
+            const auto mv = make_mv_bank(
+                6, {{30, 50, 30}, {25, 45, 25}, {210, 214, 220}, {35, 55, 35}, {28, 48, 28}, {208, 212, 218}},
+                mv_c, mv_r);
+            const auto run = run_sfm_geom_labels(cam, pts, photo, {0.82f, 0.84f, 0.86f}, sup_scale, true, &mv);
+            EXPECT_FALSE(run.has_flag(8, 8, 4u)) << "sup_scale=" << sup_scale;
+            EXPECT_TRUE(run.has_flag(8, 8, 8u)) << "sup_scale=" << sup_scale;
+            EXPECT_TRUE(run.seeded(8 * sup_scale, 8 * sup_scale)) << "sup_scale=" << sup_scale;
+        }
+
+        // C) Only 3 same-side views (2 occluded) -> conservative n_same >= 4 guard keeps solid wall kCellFiniteF.
+        // D) 3/6 occluded views (50% tie: 2 matching, 1 ambiguous, 3 dark occluders) -> strict majority (>50%)
+        //    guard keeps solid wall kCellFiniteF.
+        if (sup_scale == 1) {
+            Tensor mv_c, mv_r;
+            const auto mv = make_mv_bank(3, {{30, 50, 30}, {25, 45, 25}, {210, 214, 220}}, mv_c, mv_r);
+            const auto run = run_sfm_geom_labels(cam, pts, photo, {0.82f, 0.84f, 0.86f}, 1, true, &mv);
+            EXPECT_TRUE(run.has_flag(8, 8, 4u));
+            EXPECT_FALSE(run.has_flag(8, 8, 8u));
+
+            Tensor mv_c2, mv_r2;
+            const auto mv2 = make_mv_bank(
+                6, {{30, 50, 30}, {25, 45, 25}, {28, 48, 28}, {175, 178, 182}, {211, 215, 221}, {208, 212, 218}},
+                mv_c2, mv_r2);
+            const auto run2 = run_sfm_geom_labels(cam, pts, photo, {0.82f, 0.84f, 0.86f}, 1, true, &mv2);
+            EXPECT_TRUE(run2.has_flag(8, 8, 4u));
+            EXPECT_FALSE(run2.has_flag(8, 8, 8u));
+        }
+
+        // E) True lattice-bar crossing without self-seeding at sup_scale=3 (step=4 across 48px bar at sx=10):
+        //    Open sky at sx>=14 is (0.82, 0.84, 0.86) (sets k80=1.0), gently ramping <=5%/cell down to
+        //    (0.695, 0.712, 0.729) at sx=11. Inside the aperture (sx=7..9), color is also (0.695, 0.712, 0.729)
+        //    (15.2% below k80*dome -> cannot self-seed via 14.5% aperture rule), so sx=7..9 can ONLY become
+        //    seeded by flooding across the 3-patch-wide (step=4) support bar at sx=10!
+        if (sup_scale == 3) {
+            const auto ramp_photo = make_patch_rgb_photo(sz, sz, [&](int x, int) {
+                const int sx_i = x / (16 * sup_scale);
+                float scale = 1.0f;
+                if (sx_i == 13)
+                    scale = 0.95f;
+                else if (sx_i == 12)
+                    scale = 0.90f;
+                else if (sx_i <= 11 && sx_i >= 7)
+                    scale = 0.848f; // 15.2% darker than dome -> cannot self-seed, 5.8% step from sx=12
+                return std::array<float, 3>{0.82f * scale, 0.84f * scale, 0.86f * scale};
+            });
+            Tensor mv_c, mv_r;
+            const auto mv = make_mv_bank(
+                6, {{30, 50, 30}, {25, 45, 25}, {210, 214, 220}, {35, 55, 35}, {28, 48, 28}, {208, 212, 218}},
+                mv_c, mv_r);
+            const auto run = run_sfm_geom_labels(cam, pts, ramp_photo, {0.82f, 0.84f, 0.86f}, 3, true, &mv);
+            EXPECT_TRUE(run.has_flag(8, 8, 8u));
+            EXPECT_TRUE(run.seeded(8 * 3, 8 * 3));
+            EXPECT_TRUE(run.seeded(7 * 3, 8 * 3));
+        }
+    }
+}
+
+TEST(BackgroundShTest, SfmRayGradientsSealStrictlyBeatsCarveAndPreservesNoPrior) {
+    namespace bsh_kernels = lfs::training::kernels;
+    for (const float carve : {0.0f, 1.0f}) {
+        for (const float repeat : {0.0f, 0.25f, 0.5f, 0.9f, 0.98f}) {
+            for (const float a : {0.05f, 0.3f, 0.5f, 0.75f, 0.9f, 0.99f}) {
+                Tensor labels = Tensor::from_vector(std::vector<float>{-1.0f, -2.0f}, {size_t{2}}, Device::CUDA);
+                Tensor alpha = Tensor::from_vector(std::vector<float>{a, a}, {size_t{2}}, Device::CUDA);
+                Tensor rgb = Tensor::from_vector(std::vector<float>{1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, {size_t{6}}, Device::CUDA);
+                Tensor grad = Tensor::zeros({size_t{2}}, Device::CUDA, DataType::Float32);
+                Tensor err = Tensor::from_vector(std::vector<float>{1.0f, 2.0f}, {size_t{2}}, Device::CUDA);
+                const auto stream = lfs::core::getCurrentCUDAStream();
+                bsh_kernels::launch_sfm_ray_gradients(
+                    labels.ptr<float>(), alpha.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(),
+                    err.ptr<float>(), 2, repeat, stream, nullptr, carve);
+                ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+                const auto g = grad.cpu().to_vector();
+                const auto r = rgb.cpu().to_vector();
+                const auto e = err.cpu().to_vector();
+                if (carve == 0.0f) {
+                    EXPECT_GT(-g[0], g[1]) << "alpha=" << a << " repeat=" << repeat;
+                    EXPECT_FLOAT_EQ(r[1], 2.0f);
+                    EXPECT_FLOAT_EQ(e[1], 2.0f);
+                    EXPECT_FLOAT_EQ(g[1], 0.0f);
+                } else {
+                    EXPECT_FLOAT_EQ(r[1], 0.0f);
+                    EXPECT_FLOAT_EQ(e[1], 0.0f);
+                    EXPECT_GT(g[1], 0.0f);
+                    // Exact dominance condition: 0.25/a > 0.75*(1-repeat)/(1-a) <=> (1-a)/a > 3*(1-repeat).
+                    if ((1.0f - a) / a > 3.0f * (1.0f - repeat) + 0.05f)
+                        EXPECT_GT(-g[0], g[1]) << "alpha=" << a << " repeat=" << repeat;
+                }
+            }
+        }
+    }
+    // Verify NaN/Inf gradients and error are explicitly cleared to 0.0f when carve == 1.0f.
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        Tensor labels = Tensor::from_vector(std::vector<float>{-2.0f}, {size_t{1}}, Device::CUDA);
+        Tensor alpha = Tensor::from_vector(std::vector<float>{0.5f}, {size_t{1}}, Device::CUDA);
+        Tensor rgb = Tensor::from_vector(std::vector<float>{qnan, qnan, qnan}, {size_t{3}}, Device::CUDA);
+        Tensor grad = Tensor::zeros({size_t{1}}, Device::CUDA, DataType::Float32);
+        Tensor err = Tensor::from_vector(std::vector<float>{qnan}, {size_t{1}}, Device::CUDA);
+        const auto stream = lfs::core::getCurrentCUDAStream();
+        bsh_kernels::launch_sfm_ray_gradients(
+            labels.ptr<float>(), alpha.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(),
+            err.ptr<float>(), 1, 0.5f, stream, nullptr, 1.0f);
+        ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+        const auto r = rgb.cpu().to_vector();
+        const auto e = err.cpu().to_vector();
+        EXPECT_FLOAT_EQ(r[0], 0.0f);
+        EXPECT_FLOAT_EQ(r[1], 0.0f);
+        EXPECT_FLOAT_EQ(r[2], 0.0f);
+        EXPECT_FLOAT_EQ(e[0], 0.0f);
+    }
+}
+
+TEST(BackgroundShTest, SfmSupportPruneRecomputesEnclosureAndSmallCaptureRadiusFloor) {
+    // 1) Near-rotational cameras (0.04m spread) surrounded by 3000 landmarks at r=5m -> capture radius floored > 1m.
+    //    Upper-hemisphere landmarks initially mark scene enclosed; suppressing upper points via
+    //    prune_sfm_support_by_opacity(..., &cams) MUST flip sfm_enclosed back to false!
+    std::vector<std::shared_ptr<Camera>> cams;
+    for (int i = 0; i < 8; ++i) {
+        const float ang = static_cast<float>(2.0 * kPi * i / 8.0);
+        auto rot = Tensor::from_vector(std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0, 1}, {3, 3}, Device::CPU);
+        auto t = Tensor::from_vector(std::vector<float>{-0.02f * std::cos(ang), 0.0f, -0.02f * std::sin(ang)}, {3}, Device::CPU);
+        cams.push_back(std::make_shared<Camera>(
+            rot, t, 48.0f, 48.0f, 32.0f, 32.0f, Tensor{}, Tensor{},
+            CameraModelType::PINHOLE, "c" + std::to_string(i), std::filesystem::path{},
+            std::filesystem::path{}, 64, 64, i));
+    }
+    constexpr int kNLower = 2500;
+    constexpr int kNUpper = 2500;
+    std::vector<float> pts;
+    pts.reserve(static_cast<size_t>((kNLower + kNUpper) * 3));
+    std::vector<float> op(static_cast<size_t>(kNLower + kNUpper), 2.0f);
+    for (int i = 0; i < kNLower + kNUpper; ++i) {
+        const bool upper = (i >= kNLower);
+        const int idx = upper ? (i - kNLower) : i;
+        const double z_el = upper ? (0.05 + 0.90 * (idx + 0.5) / kNUpper) : -(0.05 + 0.90 * (idx + 0.5) / kNLower);
+        const double rad = std::sqrt(std::max(0.0, 1.0 - z_el * z_el));
+        const double phi = static_cast<double>(idx) * kPi * (3.0 - std::sqrt(5.0));
+        // up_axis default is (0, -1, 0), so upper hemisphere has y < 0.
+        pts.push_back(static_cast<float>(5.0 * rad * std::cos(phi)));
+        pts.push_back(static_cast<float>(-5.0 * z_el));
+        pts.push_back(static_cast<float>(5.0 * rad * std::sin(phi)));
+        if (upper)
+            op[static_cast<size_t>(i)] = -10.0f; // suppressed isolated upper sky seeds
+    }
+    BackgroundSH sky(3);
+    constexpr float kC0 = 0.28209479177387814f;
+    std::vector<float> c_sky(3u * static_cast<size_t>(sky.num_coeffs()), 0.0f);
+    c_sky[0] = c_sky[1] = c_sky[2] = (0.85f - sky::kColorOffset) / kC0;
+    sky.set_coefficient_values(c_sky);
+    sky.set_sfm_support(cams, Tensor::from_vector(pts, {static_cast<size_t>(kNLower + kNUpper), 3}, Device::CUDA));
+    ASSERT_TRUE(sky.has_sfm_support());
+
+    // Before pruning: enclosed. After pruning upper seeds with cameras passed: NO longer enclosed!
+    // Enabling residual map AFTER pruning must initialize confidence_ so refinement_weight() ramps > 0.
+    EXPECT_TRUE(sky.is_sfm_enclosed());
+    sky.prune_sfm_support_by_opacity(
+        Tensor::from_vector(op, {static_cast<size_t>(kNLower + kNUpper)}, Device::CUDA), &cams);
+    EXPECT_TRUE(sky.has_sfm_support());
+    EXPECT_FALSE(sky.is_sfm_enclosed());
+    sky.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/32, /*warmup_start_step=*/0,
+                            /*warmup_ramp_steps=*/1);
+    for (int s = 0; s < 16; ++s) {
+        sky.zero_grad();
+        sky.step();
+    }
+    EXPECT_GT(sky.refinement_weight(), 0.4f);
+
+    // Build sky masks looking upward at bright smooth sky -> must emit open sky (-2.0f) now that enclosure cleared!
+    const auto R_up = look_at_w2c(glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(0.0, -1.0, 0.2));
+    std::array<float, 9> r_f{};
+    for (int i = 0; i < 9; ++i)
+        r_f[i] = static_cast<float>(R_up[i]);
+    auto up_cam = std::make_unique<Camera>(
+        Tensor::from_vector(std::vector<float>(r_f.begin(), r_f.end()), {3, 3}, Device::CPU),
+        Tensor::zeros({3}, Device::CPU), 60.0f, 60.0f, 32.0f, 32.0f, Tensor{}, Tensor{},
+        CameraModelType::PINHOLE, "up", std::filesystem::path{}, std::filesystem::path{}, 64, 64, 99);
+    const Tensor bright_sky = Tensor::full({3, 64, 64}, 0.85f, Device::CUDA, DataType::Float32);
+    Tensor fg_seal, fg_bwd, seal_depth;
+    ASSERT_TRUE(sky.build_sfm_sky_masks(*up_cam, bright_sky, fg_seal, fg_bwd, seal_depth));
+    const auto sd = seal_depth.cpu().to_vector();
+    int open_px = 0;
+    for (const float v : sd)
+        open_px += (v < -1.5f) ? 1 : 0;
+    EXPECT_GT(open_px, 256);
+}

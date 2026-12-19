@@ -157,15 +157,58 @@ namespace lfs::training::kernels {
 
     inline constexpr int kSupportPatch = 16;
 
+    struct SfmThumbCamera {
+        float r[9];          // row-major R_w2c
+        float c[3];          // camera center C_world
+        float fx, fy, cx, cy;
+        int width, height;
+        uint32_t rgb_offset; // byte offset into uint8_t HWC buffer
+        uint32_t pad;
+    };
+    static_assert(sizeof(SfmThumbCamera) == 80, "SfmThumbCamera must be 80 bytes");
+
+    struct SfmMultiViewThumbs {
+        const SfmThumbCamera* cams = nullptr;
+        const uint8_t* rgb = nullptr;
+        int count = 0;
+    };
+
+    // Optional geometry-aware workspace for launch_sfm_ray_labels. When provided, enables
+    // resolution-scaled 2x-frustum depth-buffered support, planar finite-interior detection F,
+    // multi-view plane consistency to separate solid walls from open apertures (lattices/arches),
+    // self-calibrated per-photo sky gain, and topological open-sky flood O from verified anchors.
+    struct SfmSupportGeometry {
+        int sup_scale = 1;           // support cell size = kSupportPatch * sup_scale
+        int scols = 0;               // ceil(cols / sup_scale)
+        int srows = 0;               // ceil(rows / sup_scale)
+        int off_x = 0;               // scols / 2
+        int off_y = 0;               // srows / 2
+        float max_finite_depth = 0.f;// <= 0 disables distance cap for F / overhead support
+        uint32_t* sup_count = nullptr;     // [srows_ex * scols_ex]
+        uint32_t* sup_zmin_bits = nullptr; // [srows_ex * scols_ex]
+        uint32_t* edge_hits = nullptr;     // [2 * scols]: [0..scols) top off-frame, [scols..2*scols) bottom off-frame
+        uint8_t* cell_flags = nullptr;     // [srows * scols]: bit0=sup, bit1=overhead, bit2=F, bit3=open_aperture
+        float* cell_plane_z = nullptr;     // [srows * scols]: fitted plane depth (>0 where bit2=F)
+        float4* patch_dome = nullptr;      // [rows * cols]: (sr, sg, sb, packed p_max / chroma_ok)
+        uint32_t* gain_hist = nullptr;     // [128]: [0..63] unclipped dome-matching, [64..127] clipped fallback
+        float* photo_gain = nullptr;       // [2]: [0]=k80 (80th pct), [1]=k50 median (>=0.70 when valid, else 0)
+        uint16_t* flood_links = nullptr;   // [rows * cols]: 4 bits/dir (L,R,U,D) step in [0..15]
+        uint8_t* flood_a = nullptr;        // [rows * cols]
+        uint8_t* flood_b = nullptr;        // [rows * cols]
+        SfmMultiViewThumbs mv_thumbs{};    // optional compact multi-view thumbnail bank for F verification
+    };
+
     void launch_sfm_ray_labels(const BackgroundShCamera& camera, float3 up,
                                const float* points, int count, bool enclosed, float* scratch,
                                const float* photo, uint8_t* raw, uint8_t* clear,
                                uint8_t* seal, uint8_t* blocked, float* labels, cudaStream_t stream,
                                bool refine = false, const float* sh_coeffs = nullptr, int sh_degree = 0,
-                               const SfmSkyPriorGrid* prior = nullptr);
+                               const SfmSkyPriorGrid* prior = nullptr,
+                               const SfmSupportGeometry* geom = nullptr);
 
     void launch_sfm_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
-                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream, const float* support = nullptr);
+                                  float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream,
+                                  const float* support = nullptr, float carve_weight = 1.0f);
 
     // Builds 3-state per-pixel SfM foreground/sky masks directly on GPU using the multi-view
     // parallax sky prior + SH3 (+ optional R_sky) radiance + smoothness + mountain-occlusion column scan.
