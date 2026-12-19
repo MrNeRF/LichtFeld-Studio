@@ -1384,6 +1384,7 @@ namespace lfs::training {
         // optimizer, evaluator, and source background image for resume.
         bg_mix_buffer_ = {};
         random_bg_buffer_ = {};
+        solid_penalty_grad_alpha_ = {};
         skybox_bg_buffer_ = {};
         eval_skybox_bg_buffer_ = {};
         skybox_black_bg_ = {};
@@ -1513,6 +1514,7 @@ namespace lfs::training {
         lidar_enclosed_random_bg_.store(false, std::memory_order_release);
         lidar_scene_enclosed_ = false;
         cached_lidar_up_axis_.reset();
+        solid_bg_hole_sealing_enabled_.store(false, std::memory_order_release);
         user_edited_bg_ = false;
         skybox_disable_nullspace_reg_ = false;
         sky_capture_center_ = {0.0f, 0.0f, 0.0f};
@@ -5210,6 +5212,7 @@ namespace lfs::training {
             lidar_enclosed_random_bg_.store(false, std::memory_order_release);
             lidar_scene_enclosed_ = false;
             cached_lidar_up_axis_.reset();
+            solid_bg_hole_sealing_enabled_.store(false, std::memory_order_release);
             skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
             if (params_.optimization.bg_mode != lfs::core::param::BackgroundMode::Skysphere) {
                 skybox_state_.store(SkyboxState::Off, std::memory_order_release);
@@ -5953,6 +5956,7 @@ namespace lfs::training {
         bg_image_base_ = {};
         bg_image_cache_.clear();
         random_bg_buffer_ = {};
+        solid_penalty_grad_alpha_ = {};
         pipelined_mask_ = {};
         pipelined_depth_ = {};
         pipelined_normal_ = {};
@@ -5993,6 +5997,7 @@ namespace lfs::training {
         lidar_enclosed_random_bg_.store(false, std::memory_order_release);
         lidar_scene_enclosed_ = false;
         cached_lidar_up_axis_.reset();
+        solid_bg_hole_sealing_enabled_.store(false, std::memory_order_release);
         user_edited_bg_ = false;
         skybox_disable_nullspace_reg_ = false;
         sky_capture_center_ = {0.0f, 0.0f, 0.0f};
@@ -6079,6 +6084,7 @@ namespace lfs::training {
             (accepted.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
         bool bg_image_path_changed = false;
         bool bg_setting_changed = false;
+        bool mask_setting_changed = false;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             const auto& current = pending_params_ ? *pending_params_ : params_;
@@ -6092,10 +6098,15 @@ namespace lfs::training {
             bg_setting_changed =
                 accepted.optimization.bg_mode != current.optimization.bg_mode ||
                 accepted.optimization.bg_color != current.optimization.bg_color;
+            mask_setting_changed =
+                accepted.optimization.mask_mode != current.optimization.mask_mode ||
+                accepted.optimization.invert_masks != current.optimization.invert_masks ||
+                accepted.optimization.mask_threshold != current.optimization.mask_threshold ||
+                accepted.optimization.use_alpha_as_mask != current.optimization.use_alpha_as_mask;
             params_ = accepted;
             pending_params_.reset();
         }
-        apply_param_side_effects(accepted, bg_image_path_changed, bg_setting_changed);
+        apply_param_side_effects(accepted, bg_image_path_changed, bg_setting_changed, mask_setting_changed);
     }
 
     void Trainer::set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer) {
@@ -6108,6 +6119,7 @@ namespace lfs::training {
         std::optional<lfs::core::param::TrainingParameters> update;
         bool bg_image_path_changed = false;
         bool bg_setting_changed = false;
+        bool mask_setting_changed = false;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
             if (!pending_params_) {
@@ -6121,15 +6133,21 @@ namespace lfs::training {
             bg_setting_changed =
                 update->optimization.bg_mode != params_.optimization.bg_mode ||
                 update->optimization.bg_color != params_.optimization.bg_color;
+            mask_setting_changed =
+                update->optimization.mask_mode != params_.optimization.mask_mode ||
+                update->optimization.invert_masks != params_.optimization.invert_masks ||
+                update->optimization.mask_threshold != params_.optimization.mask_threshold ||
+                update->optimization.use_alpha_as_mask != params_.optimization.use_alpha_as_mask;
             params_ = *update;
         }
-        apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed);
+        apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed, mask_setting_changed);
     }
 
     void Trainer::apply_param_side_effects(
         const lfs::core::param::TrainingParameters& params,
         const bool bg_image_path_changed,
-        const bool bg_setting_changed) {
+        const bool bg_setting_changed,
+        const bool mask_setting_changed) {
         {
             // Metrics render under render_mutex_ shared and read background_ directly.
             // Publish the parameter-dependent tensors as one exclusive update.
@@ -6243,6 +6261,9 @@ namespace lfs::training {
         }
         if (bg_setting_changed) {
             user_edited_bg_ = user_edited_bg_ || initialized_;
+            solid_bg_hole_sealing_enabled_.store(false, std::memory_order_release);
+        } else if (initialized_ && mask_setting_changed) {
+            evaluate_solid_bg_hole_sealing();
         }
     }
 
@@ -9068,11 +9089,171 @@ namespace lfs::training {
         lidar_enclosed_random_bg_.store(true, std::memory_order_release);
         skybox_state_.store(SkyboxState::Off, std::memory_order_release);
         skybox_notice_.store(SkyboxNotice::None, std::memory_order_release);
+        solid_bg_hole_sealing_enabled_.store(false, std::memory_order_release);
         skybox_disable_nullspace_reg_ = false;
         skybox_bg_buffer_ = {};
         eval_skybox_bg_buffer_ = {};
         clear_skybox_snapshot();
         skybox_.reset();
+    }
+
+    void Trainer::evaluate_solid_bg_hole_sealing() {
+        solid_bg_hole_sealing_enabled_.store(false, std::memory_order_release);
+        if (!train_dataset_ || lidar_priors_active_ || params_.optimization.use_lidar_priors) {
+            return;
+        }
+        const auto& opt = params_.optimization;
+        if (effective_bg_mode(opt) != lfs::core::param::BackgroundMode::SolidColor ||
+            opt.mask_mode != lfs::core::param::MaskMode::None ||
+            composite_target_alpha_ ||
+            (scene_ && scene_->imagesHaveAlpha()) ||
+            user_edited_bg_ ||
+            params_.cli_bg_color_set ||
+            opt.bg_color != lfs::core::param::OptimizationParameters{}.bg_color ||
+            params_.overrides.has_optimization_key("bg_mode") ||
+            params_.overrides.has_optimization_key("bg_color")) {
+            return;
+        }
+        const auto& cams = train_dataset_->get_cameras();
+        if (cams.empty()) {
+            return;
+        }
+        for (const auto& cam : cams) {
+            if (cam && (cam->has_mask() || cam->has_alpha())) {
+                return;
+            }
+        }
+
+        // Per-edge and pooled smoothstep border-response gate aligned with the sealing kernel's
+        // [0.08, 0.14] color window: disables sealing on RGB-only studio/turntable backdrops
+        // (including dark-gray backdrops), unmasked circular fisheye corners, or sky edges.
+        constexpr size_t kMaxSamples = 16;
+        constexpr int kPreviewWidth = 96;
+        constexpr float kMaxBorderResponse = 0.25f;
+        constexpr float kMaxP90ViewEdge = 0.65f;
+        constexpr double kPhiConj = 0.6180339887498948482;
+        const size_t n_cams = cams.size();
+        std::vector<size_t> selected;
+        selected.reserve(std::min(n_cams, kMaxSamples));
+        if (n_cams <= kMaxSamples) {
+            for (size_t i = 0; i < n_cams; ++i)
+                selected.push_back(i);
+        } else {
+            std::vector<uint8_t> used(n_cams, 0u);
+            double frac = 0.5;
+            for (size_t k = 0; k < n_cams * 2 && selected.size() < kMaxSamples; ++k) {
+                const size_t idx = std::min(n_cams - 1, static_cast<size_t>(frac * static_cast<double>(n_cams)));
+                frac += kPhiConj;
+                if (frac >= 1.0)
+                    frac -= 1.0;
+                if (!used[idx]) {
+                    used[idx] = 1u;
+                    selected.push_back(idx);
+                }
+            }
+        }
+        const float bg_r = opt.bg_color[0];
+        const float bg_g = opt.bg_color[1];
+        const float bg_b = opt.bg_color[2];
+
+        std::vector<float> border_fracs;
+        std::vector<float> view_max_edges;
+        border_fracs.reserve(selected.size());
+        view_max_edges.reserve(selected.size());
+        double sum_top = 0.0, sum_bot = 0.0, sum_left = 0.0, sum_right = 0.0;
+        for (const size_t idx : selected) {
+            const auto& cam = cams[idx];
+            if (!cam || !cam->has_image() || cam->image_path().empty() ||
+                !lfs::core::native_fs::exists(cam->image_path())) {
+                continue;
+            }
+            try {
+                auto [raw_u8, w, h, ch] = lfs::core::load_image_dct_preview(cam->image_path(), kPreviewWidth);
+                if (!raw_u8 || w < 6 || h < 6 || ch < 3) {
+                    if (raw_u8)
+                        lfs::core::free_image(raw_u8);
+                    continue;
+                }
+                constexpr float kInv255 = 1.0f / 255.0f;
+                size_t top_n = 0, bot_n = 0, left_n = 0, right_n = 0;
+                double top_w = 0.0, bot_w = 0.0, left_w = 0.0, right_w = 0.0;
+                const auto bg_seal_weight = [&](const int px, const int py) -> double {
+                    const size_t off = (static_cast<size_t>(py) * static_cast<size_t>(w) + static_cast<size_t>(px)) *
+                                       static_cast<size_t>(ch);
+                    const float r = static_cast<float>(raw_u8[off + 0]) * kInv255;
+                    const float g = static_cast<float>(raw_u8[off + 1]) * kInv255;
+                    const float b = static_cast<float>(raw_u8[off + 2]) * kInv255;
+                    const float d = std::max({std::fabs(r - bg_r), std::fabs(g - bg_g), std::fabs(b - bg_b)});
+                    if (!(d < 0.14f))
+                        return 0.0;
+                    const float t = std::clamp((0.14f - d) / 0.06f, 0.0f, 1.0f);
+                    return static_cast<double>(t * t * (3.0f - 2.0f * t));
+                };
+                for (int py = 0; py < 2; ++py) {
+                    for (int px = 0; px < w; ++px) {
+                        ++top_n;
+                        top_w += bg_seal_weight(px, py);
+                        ++bot_n;
+                        bot_w += bg_seal_weight(px, h - 1 - py);
+                    }
+                }
+                for (int py = 2; py < h - 2; ++py) {
+                    for (int px = 0; px < 2; ++px) {
+                        ++left_n;
+                        left_w += bg_seal_weight(px, py);
+                        ++right_n;
+                        right_w += bg_seal_weight(w - 1 - px, py);
+                    }
+                }
+                lfs::core::free_image(raw_u8);
+                const size_t rim_total = top_n + bot_n + left_n + right_n;
+                if (rim_total > 0 && top_n > 0 && bot_n > 0 && left_n > 0 && right_n > 0) {
+                    const double rim_w = top_w + bot_w + left_w + right_w;
+                    const double ft = top_w / static_cast<double>(top_n);
+                    const double fb = bot_w / static_cast<double>(bot_n);
+                    const double fl = left_w / static_cast<double>(left_n);
+                    const double fr = right_w / static_cast<double>(right_n);
+                    border_fracs.push_back(static_cast<float>(rim_w / static_cast<double>(rim_total)));
+                    view_max_edges.push_back(static_cast<float>(std::max({ft, fb, fl, fr})));
+                    sum_top += ft;
+                    sum_bot += fb;
+                    sum_left += fl;
+                    sum_right += fr;
+                }
+            } catch (...) {
+                // Skip unreadable preview image.
+            }
+        }
+        if (border_fracs.empty()) {
+            return;
+        }
+        const double inv_views = 1.0 / static_cast<double>(border_fracs.size());
+        double sum = 0.0;
+        for (float f : border_fracs)
+            sum += static_cast<double>(f);
+        const float mean_match = static_cast<float>(sum * inv_views);
+        const float mean_top = static_cast<float>(sum_top * inv_views);
+        const float mean_bot = static_cast<float>(sum_bot * inv_views);
+        const float mean_left = static_cast<float>(sum_left * inv_views);
+        const float mean_right = static_cast<float>(sum_right * inv_views);
+        const float max_edge = std::max({mean_top, mean_bot, mean_left, mean_right});
+        std::nth_element(border_fracs.begin(), border_fracs.begin() + border_fracs.size() / 2, border_fracs.end());
+        const float med_match = border_fracs[border_fracs.size() / 2];
+        const size_t p90_idx = std::min(
+            view_max_edges.size() - 1,
+            static_cast<size_t>(std::floor(0.90 * static_cast<double>(view_max_edges.size() - 1))));
+        std::nth_element(view_max_edges.begin(), view_max_edges.begin() + static_cast<std::ptrdiff_t>(p90_idx),
+                         view_max_edges.end());
+        const float p90_view_edge = view_max_edges[p90_idx];
+        const bool enable_sealing =
+            (mean_match < kMaxBorderResponse &&
+             med_match < kMaxBorderResponse &&
+             max_edge < kMaxBorderResponse &&
+             p90_view_edge < kMaxP90ViewEdge);
+        solid_bg_hole_sealing_enabled_.store(enable_sealing, std::memory_order_release);
+        LOG_INFO("SolidColor matched-pixel sealing {} (border_resp mean={:.3f}, median={:.3f}, max_edge={:.3f}, p90_edge={:.3f}, views={})",
+                 enable_sealing ? "enabled" : "disabled",
+                 mean_match, med_match, max_edge, p90_view_edge, border_fracs.size());
     }
 
     std::optional<BackgroundSHMask> Trainer::skybox_segment_mask(
@@ -12878,6 +13059,93 @@ namespace lfs::training {
                                 carve_weight);
                         }
 
+                        constexpr int kSolidPenaltyStride = 4;
+                        if (effective_bg_mode(step_params) == lfs::core::param::BackgroundMode::SolidColor &&
+                            solid_bg_hole_sealing_enabled_.load(std::memory_order_acquire) &&
+                            ((iter - 1) % kSolidPenaltyStride == 0) &&
+                            step_params.mask_mode == lfs::core::param::MaskMode::None &&
+                            step_params.bg_color == lfs::core::param::OptimizationParameters{}.bg_color &&
+                            !rgba_solid_composite && !in_popspa && !in_sparsification &&
+                            iter < static_cast<int>(step_params.stop_refine) &&
+                            output.alpha.is_valid() && output.alpha.device() == lfs::core::Device::CUDA &&
+                            output.alpha.dtype() == lfs::core::DataType::Float32 &&
+                            gt_tile.is_valid() && gt_tile.device() == lfs::core::Device::CUDA &&
+                            gt_tile.ndim() == 3 && gt_tile.shape()[0] == 3 &&
+                            (gt_tile.dtype() == lfs::core::DataType::Float32 ||
+                             gt_tile.dtype() == lfs::core::DataType::UInt8) &&
+                            gt_tile.shape()[1] * gt_tile.shape()[2] == output.alpha.numel() &&
+                            (!tile_grad_alpha.is_valid() ||
+                             (tile_grad_alpha.device() == lfs::core::Device::CUDA &&
+                              tile_grad_alpha.dtype() == lfs::core::DataType::Float32 &&
+                              tile_grad_alpha.numel() == output.alpha.numel()))) {
+                            const size_t n_pixels = output.alpha.numel();
+                            const size_t norm_pixels =
+                                (source_gt.is_valid() && source_gt.ndim() == 3)
+                                    ? source_gt.shape()[1] * source_gt.shape()[2]
+                                    : n_pixels;
+                            const float weight =
+                                norm_pixels > 0
+                                    ? 0.5f * static_cast<float>(kSolidPenaltyStride) *
+                                          std::max(0.0f, 1.0f - step_params.lambda_dssim) /
+                                          static_cast<float>(norm_pixels)
+                                    : 0.0f;
+                            const lfs::core::Tensor& raw_support = view_lens ? owned_support : roi_weight;
+                            const bool support_ok =
+                                !raw_support.is_valid() ||
+                                (raw_support.device() == lfs::core::Device::CUDA &&
+                                 raw_support.dtype() == lfs::core::DataType::Float32 &&
+                                 raw_support.numel() == n_pixels);
+                            if (support_ok && weight > 0.0f) {
+                                const cudaStream_t penalty_stream = lfs::core::getCurrentCUDAStream();
+                                const bool grad_alpha_was_valid = tile_grad_alpha.is_valid();
+                                if (!grad_alpha_was_valid) {
+                                    if (!solid_penalty_grad_alpha_.is_valid() ||
+                                        solid_penalty_grad_alpha_.shape() != output.alpha.shape() ||
+                                        solid_penalty_grad_alpha_.device() != lfs::core::Device::CUDA ||
+                                        solid_penalty_grad_alpha_.dtype() != lfs::core::DataType::Float32 ||
+                                        !solid_penalty_grad_alpha_.is_contiguous()) {
+                                        solid_penalty_grad_alpha_ = lfs::core::Tensor::empty(
+                                            output.alpha.shape(), lfs::core::Device::CUDA, lfs::core::DataType::Float32);
+                                    }
+                                    tile_grad_alpha = solid_penalty_grad_alpha_;
+                                } else if (!tile_grad_alpha.is_contiguous()) {
+                                    tile_grad_alpha = tile_grad_alpha.contiguous();
+                                }
+                                const lfs::core::Tensor gt_c =
+                                    gt_tile.is_contiguous() ? gt_tile : gt_tile.contiguous();
+                                const lfs::core::Tensor alpha_c =
+                                    output.alpha.is_contiguous() ? output.alpha : output.alpha.contiguous();
+                                lfs::core::Tensor support_c;
+                                const float* support_ptr = nullptr;
+                                if (fit && grad_alpha_was_valid) {
+                                    // Preserve pre-existing tile_grad_alpha terms outside the warped photo.
+                                    support_c = raw_support.is_valid()
+                                                    ? raw_support.contiguous().clone()
+                                                    : lfs::core::Tensor::ones_like(output.alpha);
+                                    fit->clear_outside(support_c);
+                                    support_c.sync_to_stream(penalty_stream);
+                                    support_ptr = support_c.ptr<float>();
+                                } else if (raw_support.is_valid()) {
+                                    support_c = raw_support.is_contiguous() ? raw_support : raw_support.contiguous();
+                                    support_c.sync_to_stream(penalty_stream);
+                                    support_ptr = support_c.ptr<float>();
+                                }
+                                tile_grad_alpha.sync_to_stream(penalty_stream);
+                                tile_grad_alpha.set_stream(penalty_stream);
+                                gt_c.sync_to_stream(penalty_stream);
+                                alpha_c.sync_to_stream(penalty_stream);
+                                const auto& bg_c = step_params.bg_color;
+                                kernels::launch_solid_color_transmittance_penalty(
+                                    gt_c.data_ptr(), gt_c.dtype() == lfs::core::DataType::UInt8,
+                                    alpha_c.ptr<float>(), support_ptr, tile_grad_alpha.ptr<float>(),
+                                    n_pixels, bg_c[0], bg_c[1], bg_c[2], weight,
+                                    /*accumulate=*/grad_alpha_was_valid, penalty_stream);
+                                if (fit && !grad_alpha_was_valid) {
+                                    fit->clear_outside(tile_grad_alpha);
+                                }
+                            }
+                        }
+
                         current_phase = StepPhase::Backward;
                         nvtxRangePush("rasterize_backward");
                         PerfBenchCollector::phase_mark(PerfBenchCollector::PhaseBoundary::BwdBegin, iter);
@@ -14432,6 +14700,7 @@ namespace lfs::training {
                 aux_pipeline_config.mask_threshold = 0.0f;
                 LOG_INFO("Images carry alpha: targets are composited over the training background");
             }
+            evaluate_solid_bg_hole_sealing();
 
             if (lidar_priors_active_ && (aux_pipeline_config.load_depths || aux_pipeline_config.load_normals)) {
                 const size_t total_iters = static_cast<size_t>(std::max(1, get_total_iterations()));

@@ -167,6 +167,9 @@ namespace lfs::training {
         static bool lidar_enclosed_random_bg(const Trainer& trainer) {
             return trainer.lidar_enclosed_random_bg_.load(std::memory_order_acquire);
         }
+        static bool solid_bg_hole_sealing_enabled(const Trainer& trainer) {
+            return trainer.solid_bg_hole_sealing_enabled_.load(std::memory_order_acquire);
+        }
         static bool lidar_priors_active(const Trainer& trainer) {
             return trainer.lidar_priors_active_;
         }
@@ -6402,6 +6405,40 @@ namespace {
         trainer.shutdown();
     }
 
+    TEST(TrainerBackgroundEnclosureTest, PreInitCustomColorDisablesSealing) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+
+        SyntheticLidarBoxFixture fixture("bg-preinit-color", /*include_ceiling=*/true);
+
+        {
+            lfs::core::Scene scene;
+            fixture.populate_scene(scene, /*include_ceiling=*/true, /*include_lidar_cloud=*/false);
+            auto params = fixture.make_params(1, /*lidar=*/false, BackgroundMode::SolidColor);
+            lfs::training::Trainer trainer(scene);
+            trainer.setParams(params);
+            ASSERT_TRUE(trainer.initialize(params));
+            auto res = trainer.train();
+            ASSERT_TRUE(res) << lfs::format_for_developer(res.error());
+            EXPECT_FALSE(Access::user_edited_bg(trainer));
+            EXPECT_TRUE(Access::solid_bg_hole_sealing_enabled(trainer));
+            trainer.shutdown();
+        }
+        {
+            lfs::core::Scene scene;
+            fixture.populate_scene(scene, /*include_ceiling=*/true, /*include_lidar_cloud=*/false);
+            auto params = fixture.make_params(1, /*lidar=*/false, BackgroundMode::SolidColor);
+            params.optimization.bg_color = {0.2f, 0.3f, 0.4f}; // GUI-picked pre-init color (not in overrides)
+            lfs::training::Trainer trainer(scene);
+            trainer.setParams(params);
+            ASSERT_TRUE(trainer.initialize(params));
+            auto res = trainer.train();
+            ASSERT_TRUE(res) << lfs::format_for_developer(res.error());
+            EXPECT_FALSE(Access::solid_bg_hole_sealing_enabled(trainer));
+            trainer.shutdown();
+        }
+    }
+
     TEST(TrainerBackgroundEnclosureTest, EnclosedScanUsesRandomEvenWithExplicitSkysphere) {
         using Access = lfs::training::TrainerBackgroundTestAccess;
         using lfs::core::param::BackgroundMode;
@@ -6623,6 +6660,39 @@ namespace {
         EXPECT_FALSE(trainer.skybox_active());
         EXPECT_EQ(trainer.getSkybox(), nullptr);
         EXPECT_EQ(trainer.effective_bg_mode(params.optimization), BackgroundMode::Random);
+        trainer.shutdown();
+    }
+
+    TEST(TrainerBackgroundEnclosureTest, DarkGrayTurntableDisablesSolidColorSealing) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+
+        SyntheticLidarBoxFixture fixture("bg-darkgray-turntable", /*include_ceiling=*/true);
+        // Overwrite images with a dark-gray studio backdrop (~26/255 = 0.102, inside [0.08, 0.14])
+        // around a bright central object, with no alpha channel.
+        constexpr int kW = 128;
+        constexpr int kH = 128;
+        for (const auto& path : fixture.image_paths) {
+            std::vector<float> pixels(3 * kW * kH, 26.0f / 255.0f);
+            for (int y = 40; y < 88; ++y) {
+                for (int x = 40; x < 88; ++x) {
+                    const size_t p = static_cast<size_t>(y) * kW + x;
+                    pixels[0 * kW * kH + p] = 0.75f;
+                    pixels[1 * kW * kH + p] = 0.65f;
+                    pixels[2 * kW * kH + p] = 0.55f;
+                }
+            }
+            lfs::core::save_image(path, lfs::core::Tensor::from_vector(pixels, {3, kH, kW}, lfs::core::Device::CPU));
+        }
+
+        lfs::core::Scene scene;
+        fixture.populate_scene(scene, /*include_ceiling=*/true, /*include_lidar_cloud=*/false);
+        auto params = fixture.make_params(1, /*lidar=*/false, BackgroundMode::SolidColor);
+        lfs::training::Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        auto res = trainer.train();
+        ASSERT_TRUE(res) << lfs::format_for_developer(res.error());
+        EXPECT_FALSE(Access::solid_bg_hole_sealing_enabled(trainer));
         trainer.shutdown();
     }
 
