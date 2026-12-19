@@ -15,6 +15,7 @@
 #include "sift_matcher.hpp"
 #include "sparse_point_buffer.hpp"
 #include "tensor_sift.hpp"
+#include "video.hpp"
 
 #include <algorithm>
 #include <array>
@@ -39,6 +40,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <tbb/parallel_for.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -187,6 +189,7 @@ namespace lfs::slam {
 
         std::stop_token stop_token;
         std::filesystem::path camera_image_directory;
+        VideoColorMatrix source_color_matrix = VideoColorMatrix::SoftwareDefault;
         double bulk_publish_interval = 0.2;
         double final_sparse_ba_budget_seconds = 10.0;
 
@@ -226,6 +229,26 @@ namespace lfs::slam {
         std::vector<uint32_t> newly_saved_camera_image_ids;
         bool jpeg_stop = false;
         std::jthread jpeg_thread;
+
+        // Compressed high-resolution grayscale keyframe cache (Q95 1-channel JPEG, ~300 KB/KF)
+        // populated asynchronously on keyframes from NVDEC GPU luma so Stage 3E avoids a second decode.
+        struct HrLumaJob {
+            double timestamp = 0.0;
+            core::Tensor luma_cpu;
+            size_t raw_bytes = 0;
+        };
+        static constexpr size_t kMaxHrLumaCacheBytes = 512ULL * 1024ULL * 1024ULL;
+        static constexpr size_t kMaxHrLumaPending = 12;
+        std::mutex hr_luma_mutex;
+        std::condition_variable hr_luma_cv;
+        std::deque<HrLumaJob> hr_luma_queue;
+        std::map<double, std::vector<uint8_t>> hr_luma_cache;
+        size_t hr_luma_cache_bytes = 0;
+        size_t hr_luma_pending_bytes = 0;
+        size_t hr_luma_init_bytes = 0;
+        bool hr_luma_stop = false;
+        std::jthread hr_luma_thread;
+        std::map<double, core::Tensor> pending_init_hr_luma;
 
         // Live preview & receipts.
         std::vector<DisplayPoint> image_points;
@@ -297,6 +320,9 @@ namespace lfs::slam {
               motion(options.use_orientation, metadata, rig_options ? &*rig_options : nullptr),
               stop_token(stop),
               camera_image_directory(options.camera_image_directory),
+              source_color_matrix(options.color_matrix == "bt709"   ? VideoColorMatrix::BT709
+                                  : options.color_matrix == "bt601" ? VideoColorMatrix::BT601
+                                                                    : VideoColorMatrix::SoftwareDefault),
               bulk_publish_interval(options.bulk_publish_interval),
               final_sparse_ba_budget_seconds(options.final_sparse_ba_budget_seconds),
               active_rig_body_index(
@@ -415,6 +441,7 @@ namespace lfs::slam {
             if (engine)
                 engine->stopWorkers();
             drainJpeg();
+            drainHrLuma();
         }
 
         void jpegLoop() {
@@ -463,6 +490,122 @@ namespace lfs::slam {
             jpeg_cv.notify_all();
             if (jpeg_thread.joinable())
                 jpeg_thread.join();
+        }
+
+        bool canAcceptHrLuma(const size_t raw_bytes) {
+            std::lock_guard lock(hr_luma_mutex);
+            return !hr_luma_stop &&
+                   hr_luma_queue.size() < kMaxHrLumaPending &&
+                   hr_luma_cache_bytes + hr_luma_pending_bytes + hr_luma_init_bytes + raw_bytes <= kMaxHrLumaCacheBytes;
+        }
+
+        void clearPendingInitHrLuma() {
+            pending_init_hr_luma.clear();
+            std::lock_guard lock(hr_luma_mutex);
+            hr_luma_init_bytes = 0;
+        }
+
+        void clearHrLumaCache() {
+            drainHrLuma();
+            clearPendingInitHrLuma();
+            std::lock_guard lock(hr_luma_mutex);
+            hr_luma_cache.clear();
+            hr_luma_cache_bytes = 0;
+            hr_luma_pending_bytes = 0;
+        }
+
+        void hrLumaLoop() {
+            for (;;) {
+                HrLumaJob job;
+                {
+                    std::unique_lock lock(hr_luma_mutex);
+                    hr_luma_cv.wait(lock, [&] { return hr_luma_stop || !hr_luma_queue.empty(); });
+                    if (hr_luma_queue.empty())
+                        break;
+                    job = std::move(hr_luma_queue.front());
+                    hr_luma_queue.pop_front();
+                }
+                struct PendingBytesGuard {
+                    Impl& self;
+                    size_t bytes;
+                    ~PendingBytesGuard() {
+                        std::lock_guard lock(self.hr_luma_mutex);
+                        self.hr_luma_pending_bytes =
+                            (self.hr_luma_pending_bytes >= bytes) ? (self.hr_luma_pending_bytes - bytes) : 0;
+                    }
+                } pending_guard{*this, job.raw_bytes};
+                try {
+                    if (!job.luma_cpu.is_valid() || job.luma_cpu.ndim() != 2 ||
+                        job.luma_cpu.dtype() != core::DataType::UInt8) {
+                        continue;
+                    }
+                    const int h = int(job.luma_cpu.shape()[0]);
+                    const int w = int(job.luma_cpu.shape()[1]);
+                    if (w <= 0 || h <= 0)
+                        continue;
+                    std::vector<uint8_t> encoded;
+                    if (core::encode_jpeg_memory(job.luma_cpu.ptr<uint8_t>(), w, h, 1, 95, encoded) &&
+                        !encoded.empty()) {
+                        std::lock_guard lock(hr_luma_mutex);
+                        const auto it = hr_luma_cache.find(job.timestamp);
+                        const size_t prev_bytes = (it != hr_luma_cache.end()) ? it->second.size() : 0;
+                        const size_t base_bytes =
+                            (hr_luma_cache_bytes >= prev_bytes) ? (hr_luma_cache_bytes - prev_bytes) : 0;
+                        const size_t other_pending =
+                            (hr_luma_pending_bytes >= job.raw_bytes) ? (hr_luma_pending_bytes - job.raw_bytes) : 0;
+                        const size_t encoded_bytes = encoded.size();
+                        if (base_bytes + other_pending + hr_luma_init_bytes + encoded_bytes <= kMaxHrLumaCacheBytes) {
+                            // Mutate hr_luma_cache_bytes ONLY AFTER map insertion/assignment succeeds.
+                            if (it != hr_luma_cache.end()) {
+                                it->second = std::move(encoded);
+                            } else {
+                                hr_luma_cache.emplace(job.timestamp, std::move(encoded));
+                            }
+                            hr_luma_cache_bytes = base_bytes + encoded_bytes;
+                        }
+                    }
+                } catch (const std::exception& error) {
+                    LOG_WARN("Failed to encode high-res SLAM luma cache frame at t={:.3f}s: {}",
+                             job.timestamp, error.what());
+                } catch (...) {
+                    LOG_WARN("Failed to encode high-res SLAM luma cache frame at t={:.3f}s (unknown error)",
+                             job.timestamp);
+                }
+            }
+        }
+
+        void enqueueHrLuma(const double timestamp, core::Tensor luma) {
+            if (!luma.is_valid() || luma.ndim() != 2 || luma.dtype() != core::DataType::UInt8)
+                return;
+            const size_t raw_bytes = luma.shape()[0] * luma.shape()[1];
+            if (raw_bytes == 0 || !canAcceptHrLuma(raw_bytes))
+                return;
+            core::Tensor cpu = luma.device() == core::Device::CPU ? luma.contiguous()
+                                                                  : luma.to(core::Device::CPU).contiguous();
+            {
+                std::lock_guard lock(hr_luma_mutex);
+                if (hr_luma_stop || hr_luma_queue.size() >= kMaxHrLumaPending ||
+                    hr_luma_cache_bytes + hr_luma_pending_bytes + hr_luma_init_bytes + raw_bytes >
+                        kMaxHrLumaCacheBytes) {
+                    return;
+                }
+                if (!hr_luma_thread.joinable())
+                    hr_luma_thread = std::jthread([this] { hrLumaLoop(); });
+                // Mutate hr_luma_pending_bytes ONLY AFTER queue insertion succeeds.
+                hr_luma_queue.push_back({timestamp, std::move(cpu), raw_bytes});
+                hr_luma_pending_bytes += raw_bytes;
+            }
+            hr_luma_cv.notify_one();
+        }
+
+        void drainHrLuma() {
+            {
+                std::lock_guard lock(hr_luma_mutex);
+                hr_luma_stop = true;
+            }
+            hr_luma_cv.notify_all();
+            if (hr_luma_thread.joinable())
+                hr_luma_thread.join();
         }
 
         void publishMonoSnapshot(Snapshot& state, bool force_bulk) {
@@ -1429,6 +1572,36 @@ namespace lfs::slam {
         }
 
         const auto metrics = p.engine->processFrame(fdata);
+        if (frame.highres_luma.is_valid()) {
+            if (metrics.inserted_keyframe) {
+                core::Tensor promoted_init;
+                if (pre_init_ref_ts >= 0.0) {
+                    if (auto hit = p.pending_init_hr_luma.find(pre_init_ref_ts);
+                        hit != p.pending_init_hr_luma.end() && hit->second.is_valid()) {
+                        promoted_init = std::move(hit->second);
+                    }
+                    p.clearPendingInitHrLuma();
+                }
+                p.enqueueHrLuma(frame.timestamp, frame.highres_luma);
+                if (promoted_init.is_valid())
+                    p.enqueueHrLuma(pre_init_ref_ts, std::move(promoted_init));
+            } else if (metrics.status == engine::TrackingStatus::Initializing) {
+                if (p.engine->needsInitializerImage(fdata.frame_id)) {
+                    const size_t raw_bytes = frame.highres_luma.ndim() == 2
+                                                 ? frame.highres_luma.shape()[0] * frame.highres_luma.shape()[1]
+                                                 : 0;
+                    p.clearPendingInitHrLuma();
+                    if (raw_bytes > 0 && p.canAcceptHrLuma(raw_bytes)) {
+                        core::Tensor init_cpu = frame.highres_luma.to(core::Device::CPU).contiguous();
+                        p.pending_init_hr_luma.emplace(frame.timestamp, std::move(init_cpu));
+                        std::lock_guard lock(p.hr_luma_mutex);
+                        p.hr_luma_init_bytes = raw_bytes;
+                    }
+                }
+            } else if (!p.pending_init_hr_luma.empty()) {
+                p.clearPendingInitHrLuma();
+            }
+        }
         if (!p.camera_image_directory.empty() && metrics.inserted_keyframe) {
             if (auto it = p.full_frames.find(frame.timestamp); it != p.full_frames.end() && it->second.is_valid()) {
                 p.pending_kf_full_frames[frame.timestamp] = std::move(it->second);
@@ -2143,6 +2316,475 @@ namespace lfs::slam {
         publish();
         p.place_rgb_ring.clear();
         p.neural_place_lease = {};
+        p.drainHrLuma();
+        p.clearPendingInitHrLuma();
+        bool has_highres_sources = false;
+        if (!p.rig_options && p.camera.monoCameraCount() == 1) {
+            const Calibration trk_cal = p.engine->camera().monoCalibration(0);
+            const int trk_max = std::max(trk_cal.width, trk_cal.height);
+            if (trk_max > 0) {
+                size_t active_kfs = 0;
+                size_t usable_hr_kfs = 0;
+                std::unordered_map<std::string, bool> file_exists_cache;
+                auto has_readable_file = [&](const std::filesystem::path& path) -> bool {
+                    if (path.empty())
+                        return false;
+                    const std::string key = core::path_to_utf8(path);
+                    if (const auto it = file_exists_cache.find(key); it != file_exists_cache.end())
+                        return it->second;
+                    std::error_code ec;
+                    bool ok = core::native_fs::is_regular_file(path, ec) && !ec;
+                    if (ok) {
+                        std::ifstream probe(path, std::ios::binary);
+                        ok = probe.good();
+                    }
+                    file_exists_cache.emplace(key, ok);
+                    return ok;
+                };
+                const auto& map = p.engine->map();
+                std::lock_guard lock(map.mutex);
+                for (const uint32_t id : map.keyframe_order) {
+                    const auto kf = map.getKeyframe(id);
+                    if (!kf || kf->erased)
+                        continue;
+                    ++active_kfs;
+                    const int nat_max = std::max(kf->source_image_width, kf->source_image_height);
+                    if (nat_max <= 0 || nat_max * 4 < trk_max * 5)
+                        continue;
+                    const auto cit = p.hr_luma_cache.find(kf->timestamp);
+                    const bool has_cache = (cit != p.hr_luma_cache.end() && !cit->second.empty());
+                    if (has_cache || has_readable_file(kf->source_image_path) ||
+                        has_readable_file(kf->source_video_path)) {
+                        ++usable_hr_kfs;
+                    }
+                }
+                has_highres_sources = (active_kfs >= 8 && usable_hr_kfs * 100 >= active_kfs * 85);
+            }
+        }
+        engine::SlamEngine::HighResExtractFn on_extract_highres;
+        if (!p.rig_options && p.camera.monoCameraCount() == 1 && has_highres_sources) {
+            on_extract_highres = [&p](const std::vector<engine::SlamEngine::HighResKeyframeRequest>& requests,
+                                      std::vector<engine::SlamEngine::HighResKeyframeFeatures>& out_features,
+                                      const std::chrono::steady_clock::time_point deadline) -> bool {
+                using OwnedImageData = std::unique_ptr<unsigned char, decltype(&core::free_image)>;
+                const auto deadline_reached = [&]() {
+                    return p.stop_token.stop_requested() ||
+                           (deadline != std::chrono::steady_clock::time_point::max() &&
+                            std::chrono::steady_clock::now() >= deadline);
+                };
+                if (requests.size() < 8 || deadline_reached())
+                    return false;
+                const Calibration trk_cal = p.engine->camera().monoCalibration(0);
+                if (trk_cal.width <= 0 || trk_cal.height <= 0)
+                    return false;
+                const int trk_max = std::max(trk_cal.width, trk_cal.height);
+
+                // Activate when >= 85% of keyframes have native source dimensions exceeding tracking resolution.
+                int ref_src_w = 0;
+                int ref_src_h = 0;
+                size_t eligible_res_kfs = 0;
+                for (const auto& r : requests) {
+                    if (r.source_width <= 0 || r.source_height <= 0)
+                        continue;
+                    const int r_max = std::max(r.source_width, r.source_height);
+                    if (r_max * 4 >= trk_max * 5) {
+                        ++eligible_res_kfs;
+                        if (ref_src_w == 0) {
+                            ref_src_w = r.source_width;
+                            ref_src_h = r.source_height;
+                        }
+                    }
+                }
+                if (ref_src_w <= 0 || ref_src_h <= 0 || eligible_res_kfs * 100 < requests.size() * 85)
+                    return false;
+                const int nat_max = std::max(ref_src_w, ref_src_h);
+
+                constexpr int kMaxHrDim = 3200;
+                int target_w = ref_src_w;
+                if (nat_max > kMaxHrDim) {
+                    target_w = (ref_src_w >= ref_src_h)
+                                   ? kMaxHrDim
+                                   : std::max(2, (ref_src_w * kMaxHrDim / ref_src_h) & ~1);
+                }
+                TrackingExtractConfig hr_cfg = trackingExtractConfig();
+                hr_cfg.feature_extract_width = target_w;
+                hr_cfg.sift_octaves = 4;
+                hr_cfg.sift_levels = 3;
+                hr_cfg.sift_filter_max_extrema = 5000;
+                hr_cfg.sift_filter_grid_size = 8;
+                hr_cfg.sift_dog_threshold = 0.005f;
+                hr_cfg.sift_pipeline_overlap = true;
+
+                out_features.assign(requests.size(), {});
+                std::atomic<size_t> extracted_ok{0};
+
+                auto pack_result = [&](size_t idx, int src_w, int src_h, const SiftExtractResult& res) {
+                    if (idx >= requests.size() || src_w <= 0 || src_h <= 0 || res.keypoints.empty())
+                        return;
+                    const auto& req = requests[idx];
+                    const int ext_w = res.fingerprint.extract_width > 0 ? res.fingerprint.extract_width : src_w;
+                    const int ext_h = res.fingerprint.extract_height > 0 ? res.fingerprint.extract_height : src_h;
+                    const double sx = double(trk_cal.width) / double(src_w);
+                    const double sy = double(trk_cal.height) / double(src_h);
+                    const double res_scale =
+                        (ext_w > 0) ? std::clamp(double(trk_cal.width) / double(ext_w), 0.25, 1.0) : 1.0;
+
+                    const uint8_t* aperture_ptr = nullptr;
+                    int aperture_w = 0, aperture_h = 0;
+                    if (const auto ait = p.clip_tracking_aperture_masks.find(req.clip_id);
+                        ait != p.clip_tracking_aperture_masks.end() && ait->second.is_valid() &&
+                        ait->second.device() == core::Device::CPU && ait->second.dtype() == core::DataType::UInt8 &&
+                        ait->second.ndim() == 2 && ait->second.shape()[0] > 0 && ait->second.shape()[1] > 0) {
+                        aperture_ptr = ait->second.ptr<uint8_t>();
+                        aperture_h = int(ait->second.shape()[0]);
+                        aperture_w = int(ait->second.shape()[1]);
+                    }
+                    const uint8_t* mask_ptr = nullptr;
+                    int mask_w = 0, mask_h = 0;
+                    if (const auto mit = p.full_masks.find(req.timestamp);
+                        mit != p.full_masks.end() && mit->second.is_valid() &&
+                        mit->second.device() == core::Device::CPU && mit->second.dtype() == core::DataType::UInt8 &&
+                        mit->second.ndim() == 2 && mit->second.shape()[0] > 0 && mit->second.shape()[1] > 0) {
+                        mask_ptr = mit->second.ptr<uint8_t>();
+                        mask_h = int(mit->second.shape()[0]);
+                        mask_w = int(mit->second.shape()[1]);
+                    }
+
+                    auto& dst = out_features[idx];
+                    dst.kf_id = req.kf_id;
+                    dst.extract_width = ext_w;
+                    dst.extract_height = ext_h;
+                    dst.pixels.clear();
+                    dst.sigmas.clear();
+                    dst.descriptors.clear();
+                    dst.pixels.reserve(res.keypoints.size());
+                    dst.sigmas.reserve(res.keypoints.size());
+                    dst.descriptors.reserve(res.keypoints.size() * kRootSiftDim);
+                    for (size_t k = 0; k < res.keypoints.size(); ++k) {
+                        const auto& kp = res.keypoints[k];
+                        const double tx = (double(kp.pt.x) + 0.5) * sx - 0.5;
+                        const double ty = (double(kp.pt.y) + 0.5) * sy - 0.5;
+                        if (!std::isfinite(tx) || !std::isfinite(ty))
+                            continue;
+                        if (aperture_ptr) {
+                            const int ax = int(std::lround((tx + 0.5) * double(aperture_w) / double(trk_cal.width) - 0.5));
+                            const int ay = int(std::lround((ty + 0.5) * double(aperture_h) / double(trk_cal.height) - 0.5));
+                            if (!maskSquareClear(aperture_ptr, aperture_w, aperture_h, ax, ay, 7))
+                                continue;
+                        }
+                        if (mask_ptr) {
+                            const int mx = int(std::lround((tx + 0.5) * double(mask_w) / double(trk_cal.width) - 0.5));
+                            const int my = int(std::lround((ty + 0.5) * double(mask_h) / double(trk_cal.height) - 0.5));
+                            if (!maskSquareClear(mask_ptr, mask_w, mask_h, mx, my, 7))
+                                continue;
+                        }
+                        dst.pixels.emplace_back(tx, ty);
+                        const float sig = static_cast<float>(
+                            res_scale * (1.0 + 0.06 * double(std::clamp(kp.octave, 0, 9))));
+                        dst.sigmas.push_back(sig);
+                        const uint8_t* row = res.descriptors.uint8Row(k);
+                        dst.descriptors.insert(dst.descriptors.end(), row, row + kRootSiftDim);
+                    }
+                    if (dst.pixels.size() >= 60)
+                        extracted_ok.fetch_add(1, std::memory_order_relaxed);
+                };
+
+                // Partition requests: (0) cached in-memory grayscale JPEGs, (1) image-sequence files,
+                // (2) native video fallback for any uncached, unreadable, or low-feature cached keyframes.
+                std::vector<size_t> cached_indices;
+                std::vector<size_t> img_indices;
+                std::map<std::string, std::pair<std::filesystem::path, std::vector<size_t>>> video_groups;
+                std::unordered_map<std::string, bool> fallback_readable_cache;
+                auto fallback_file_readable = [&](const std::filesystem::path& path) -> bool {
+                    if (path.empty())
+                        return false;
+                    const std::string key = core::path_to_utf8(path);
+                    if (const auto it = fallback_readable_cache.find(key); it != fallback_readable_cache.end())
+                        return it->second;
+                    std::error_code ec;
+                    bool ok = core::native_fs::is_regular_file(path, ec) && !ec;
+                    if (ok) {
+                        std::ifstream probe(path, std::ios::binary);
+                        ok = probe.good();
+                    }
+                    fallback_readable_cache.emplace(key, ok);
+                    return ok;
+                };
+                auto enqueue_native_fallback = [&](const size_t i) {
+                    const auto& r = requests[i];
+                    if (fallback_file_readable(r.source_image_path)) {
+                        img_indices.push_back(i);
+                    } else if (fallback_file_readable(r.source_video_path)) {
+                        const std::string key = core::path_to_utf8(r.source_video_path);
+                        auto& g = video_groups[key];
+                        if (g.first.empty())
+                            g.first = r.source_video_path;
+                        g.second.push_back(i);
+                    }
+                };
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    if (p.hr_luma_cache.contains(requests[i].timestamp)) {
+                        cached_indices.push_back(i);
+                        continue;
+                    }
+                    enqueue_native_fallback(i);
+                }
+
+                // 0. Fast zero-redecode cached high-res luma path: double-buffered TBB grayscale JPEG decode
+                // overlapped with batched GPU PopSIFT + parallel result packing.
+                std::vector<size_t> failed_cache_indices;
+                if (!cached_indices.empty() && !deadline_reached()) {
+                    constexpr size_t kCacheChunk = 8;
+                    struct DecodedChunk {
+                        std::vector<SiftExtractRequest> batch;
+                        std::vector<std::tuple<size_t, int, int>> meta;
+                        std::vector<size_t> failed_indices;
+                    };
+                    auto decode_chunk = [&](size_t base) -> DecodedChunk {
+                        DecodedChunk out;
+                        const size_t end = std::min(cached_indices.size(), base + kCacheChunk);
+                        const size_t cnt = end - base;
+                        std::vector<core::Tensor> decoded(cnt);
+                        tbb::parallel_for(size_t(0), cnt, [&](size_t j) {
+                            if (deadline_reached())
+                                return;
+                            const auto it = p.hr_luma_cache.find(requests[cached_indices[base + j]].timestamp);
+                            if (it == p.hr_luma_cache.end() || it->second.empty())
+                                return;
+                            try {
+                                auto [raw_data, w, h] = core::load_image_grayscale_from_memory(
+                                    it->second.data(), it->second.size());
+                                OwnedImageData data(raw_data, &core::free_image);
+                                if (data && w > 0 && h > 0) {
+                                    auto gray = core::Tensor::empty({size_t(h), size_t(w)},
+                                                                    core::Device::CPU, core::DataType::UInt8);
+                                    std::memcpy(gray.ptr<uint8_t>(), data.get(), size_t(w) * size_t(h));
+                                    decoded[j] = std::move(gray);
+                                }
+                            } catch (...) {
+                                // Route unreadable cached frame to native fallback below.
+                            }
+                        });
+                        out.batch.reserve(cnt);
+                        out.meta.reserve(cnt);
+                        for (size_t j = 0; j < cnt; ++j) {
+                            const size_t req_idx = cached_indices[base + j];
+                            if (!decoded[j].is_valid()) {
+                                out.failed_indices.push_back(req_idx);
+                                continue;
+                            }
+                            SiftExtractRequest sreq;
+                            sreq.rgb = std::move(decoded[j]);
+                            sreq.canonical_order = true;
+                            sreq.allow_low_texture_boost = false;
+                            sreq.skip_physical_groups = true;
+                            sreq.config_override = hr_cfg;
+                            out.meta.emplace_back(req_idx, int(sreq.rgb.shape()[1]), int(sreq.rgb.shape()[0]));
+                            out.batch.push_back(std::move(sreq));
+                        }
+                        return out;
+                    };
+                    DecodedChunk cur = decode_chunk(0);
+                    for (size_t base = 0; base < cached_indices.size() && !deadline_reached(); base += kCacheChunk) {
+                        const size_t next_base = base + kCacheChunk;
+                        std::future<DecodedChunk> next_fut;
+                        if (next_base < cached_indices.size()) {
+                            next_fut = std::async(std::launch::async, decode_chunk, next_base);
+                        }
+                        failed_cache_indices.insert(failed_cache_indices.end(),
+                                                    cur.failed_indices.begin(), cur.failed_indices.end());
+                        if (!cur.batch.empty()) {
+                            try {
+                                auto results = SlamGpuService::instance().extractSiftBatch(std::move(cur.batch));
+                                tbb::parallel_for(size_t(0), results.size(), [&](size_t j) {
+                                    pack_result(std::get<0>(cur.meta[j]), std::get<1>(cur.meta[j]),
+                                                std::get<2>(cur.meta[j]), results[j]);
+                                });
+                                // Retry via native fallback if cached JPEG yielded insufficient features.
+                                for (const auto& m : cur.meta) {
+                                    const size_t req_idx = std::get<0>(m);
+                                    if (out_features[req_idx].pixels.size() < 60)
+                                        failed_cache_indices.push_back(req_idx);
+                                }
+                            } catch (const std::exception& e) {
+                                LOG_WARN("High-res cached luma SIFT batch skipped: {}", e.what());
+                                for (const auto& m : cur.meta)
+                                    failed_cache_indices.push_back(std::get<0>(m));
+                            }
+                        }
+                        if (next_fut.valid())
+                            cur = next_fut.get();
+                    }
+                    p.clearHrLumaCache();
+                }
+                if (!failed_cache_indices.empty() && !deadline_reached()) {
+                    for (const size_t fi : failed_cache_indices)
+                        enqueue_native_fallback(fi);
+                }
+
+                // 1. Image-sequence path: parallel CPU load + batched GPU PopSIFT.
+                if (!img_indices.empty() && !deadline_reached()) {
+                    constexpr size_t kImgChunk = 4;
+                    for (size_t base = 0; base < img_indices.size() && !deadline_reached(); base += kImgChunk) {
+                        const size_t end = std::min(img_indices.size(), base + kImgChunk);
+                        const size_t cnt = end - base;
+                        std::vector<core::Tensor> loaded(cnt);
+                        tbb::parallel_for(size_t(0), cnt, [&](size_t j) {
+                            if (deadline_reached())
+                                return;
+                            try {
+                                auto [raw_data, w, h, c] =
+                                    core::load_image(requests[img_indices[base + j]].source_image_path);
+                                OwnedImageData data(raw_data, &core::free_image);
+                                if (data && w > 0 && h > 0 && c >= 3) {
+                                    auto rgb = core::Tensor::empty({size_t(h), size_t(w), 3},
+                                                                   core::Device::CPU, core::DataType::UInt8);
+                                    uint8_t* dst = rgb.ptr<uint8_t>();
+                                    if (c == 3) {
+                                        std::memcpy(dst, data.get(), size_t(w) * size_t(h) * 3u);
+                                    } else {
+                                        const uint8_t* src = data.get();
+                                        for (size_t px = 0; px < size_t(w) * size_t(h); ++px) {
+                                            dst[px * 3 + 0] = src[px * size_t(c) + 0];
+                                            dst[px * 3 + 1] = src[px * size_t(c) + 1];
+                                            dst[px * 3 + 2] = src[px * size_t(c) + 2];
+                                        }
+                                    }
+                                    loaded[j] = std::move(rgb);
+                                }
+                            } catch (...) {
+                                // Skip unreadable image cleanly.
+                            }
+                        });
+                        std::vector<SiftExtractRequest> batch;
+                        std::vector<std::tuple<size_t, int, int>> meta;
+                        for (size_t j = 0; j < cnt; ++j) {
+                            if (!loaded[j].is_valid())
+                                continue;
+                            SiftExtractRequest sreq;
+                            sreq.rgb = std::move(loaded[j]);
+                            sreq.canonical_order = true;
+                            sreq.allow_low_texture_boost = false;
+                            sreq.skip_physical_groups = true;
+                            sreq.config_override = hr_cfg;
+                            meta.emplace_back(img_indices[base + j], int(sreq.rgb.shape()[1]), int(sreq.rgb.shape()[0]));
+                            batch.push_back(std::move(sreq));
+                        }
+                        if (!batch.empty() && !deadline_reached()) {
+                            try {
+                                auto results = SlamGpuService::instance().extractSiftBatch(std::move(batch));
+                                tbb::parallel_for(size_t(0), results.size(), [&](size_t j) {
+                                    pack_result(std::get<0>(meta[j]), std::get<1>(meta[j]), std::get<2>(meta[j]), results[j]);
+                                });
+                            } catch (const std::exception& e) {
+                                LOG_WARN("High-res image-sequence SIFT batch skipped: {}", e.what());
+                            }
+                        }
+                    }
+                }
+
+                // 2. Native video fallback: parallel NVDEC GPU-resident decoding for any uncached keyframes.
+                for (auto& [vkey, vgroup] : video_groups) {
+                    (void)vkey;
+                    if (deadline_reached())
+                        break;
+                    auto& idxs = vgroup.second;
+                    std::sort(idxs.begin(), idxs.end(), [&](size_t a, size_t b) {
+                        const double ta = requests[a].source_local_timestamp >= 0.0 ? requests[a].source_local_timestamp
+                                                                                    : requests[a].timestamp;
+                        const double tb = requests[b].source_local_timestamp >= 0.0 ? requests[b].source_local_timestamp
+                                                                                    : requests[b].timestamp;
+                        if (ta != tb)
+                            return ta < tb;
+                        if (requests[a].source_pts != requests[b].source_pts)
+                            return requests[a].source_pts < requests[b].source_pts;
+                        return a < b;
+                    });
+                    const size_t num_workers = std::min<size_t>(3, std::max<size_t>(1, idxs.size() / 24));
+                    std::vector<std::jthread> workers;
+                    workers.reserve(num_workers);
+                    for (size_t wi = 0; wi < num_workers; ++wi) {
+                        const size_t lo = (wi * idxs.size()) / num_workers;
+                        const size_t hi = ((wi + 1) * idxs.size()) / num_workers;
+                        if (lo >= hi)
+                            continue;
+                        workers.emplace_back([&, lo, hi]() {
+                            try {
+                                std::stop_source worker_stop;
+                                std::stop_callback forward_stop(p.stop_token, [&] { worker_stop.request_stop(); });
+                                std::vector<NativeFrameRequest> nreqs;
+                                nreqs.reserve(hi - lo);
+                                for (size_t k = lo; k < hi; ++k) {
+                                    const size_t ri = idxs[k];
+                                    const double t = requests[ri].source_local_timestamp >= 0.0
+                                                         ? requests[ri].source_local_timestamp
+                                                         : requests[ri].timestamp;
+                                    // Enforce exact source PTS / timestamp correspondence on native video fallback.
+                                    nreqs.push_back(
+                                        {uint64_t(ri), t, requests[ri].source_pts, /*exact_timestamp=*/true});
+                                }
+                                std::vector<SiftExtractRequest> pending_sift;
+                                std::vector<std::tuple<size_t, int, int>> pending_meta;
+                                pending_sift.reserve(4);
+                                pending_meta.reserve(4);
+                                auto flush_sift = [&]() {
+                                    if (pending_sift.empty())
+                                        return;
+                                    if (!deadline_reached()) {
+                                        try {
+                                            auto results =
+                                                SlamGpuService::instance().extractSiftBatch(std::move(pending_sift));
+                                            for (size_t j = 0; j < results.size(); ++j) {
+                                                pack_result(std::get<0>(pending_meta[j]),
+                                                            std::get<1>(pending_meta[j]),
+                                                            std::get<2>(pending_meta[j]),
+                                                            results[j]);
+                                            }
+                                        } catch (const std::exception& e) {
+                                            LOG_WARN("High-res video SIFT batch skipped: {}", e.what());
+                                        }
+                                    }
+                                    pending_sift.clear();
+                                    pending_meta.clear();
+                                };
+                                extractNativeVideoFrames(
+                                    vgroup.first, std::nullopt, p.source_color_matrix, std::move(nreqs),
+                                    [&](uint64_t user_id, const core::Tensor& rgb) {
+                                        if (deadline_reached()) {
+                                            worker_stop.request_stop();
+                                            return;
+                                        }
+                                        if (!rgb.is_valid() || rgb.ndim() != 3)
+                                            return;
+                                        SiftExtractRequest sreq;
+                                        sreq.rgb = rgb;
+                                        sreq.canonical_order = true;
+                                        sreq.allow_low_texture_boost = false;
+                                        sreq.skip_physical_groups = true;
+                                        sreq.config_override = hr_cfg;
+                                        pending_meta.emplace_back(size_t(user_id), int(rgb.shape()[1]),
+                                                                  int(rgb.shape()[0]));
+                                        pending_sift.push_back(std::move(sreq));
+                                        if (pending_sift.size() >= 4)
+                                            flush_sift();
+                                    },
+                                    worker_stop.get_token(),
+                                    /*reuse_identical_requests=*/false, /*keep_decoded_device=*/true);
+                                flush_sift();
+                            } catch (const std::exception& e) {
+                                LOG_WARN("High-res native video decode worker skipped: {}", e.what());
+                            } catch (...) {
+                                LOG_WARN("High-res native video decode worker skipped (unknown error)");
+                            }
+                        });
+                    }
+                    workers.clear(); // join all decode workers
+                }
+
+                return !deadline_reached() && extracted_ok.load(std::memory_order_relaxed) >= 8;
+            };
+        }
+
         const auto ba_start = std::chrono::steady_clock::now();
         const auto ba = p.engine->finish(
             [&] {
@@ -2165,7 +2807,8 @@ namespace lfs::slam {
                     }
                 }
                 return changed;
-            });
+            },
+            on_extract_highres);
         state.final_ba_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - ba_start).count();
         state.final_ba_attempted = p.final_sparse_ba_budget_seconds > 0.0;
         state.final_ba_applied = ba.applied;
@@ -2241,6 +2884,7 @@ namespace lfs::slam {
             p.publishMonoSnapshot(state, true);
         }
         p.drainJpeg();
+        p.clearHrLumaCache();
         if (!p.camera_image_directory.empty() && !p.rig_options) {
             state.camera_images_written = p.camera_images_written.load(std::memory_order_relaxed);
             state.jpeg_encodes = p.jpeg_encodes.load(std::memory_order_relaxed);

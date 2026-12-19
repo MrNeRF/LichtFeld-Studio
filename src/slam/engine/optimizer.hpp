@@ -7,6 +7,7 @@
 
 #include <Eigen/Core>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <stop_token>
 #include <vector>
@@ -84,7 +85,7 @@ namespace lfs::slam::engine {
 
     double frozenReprojectionCost(const CameraModel& camera, const std::vector<BaPose>& poses,
                                   const std::vector<BaPoint>& points, const std::vector<BaEdge>& observations,
-                                  double cutoff_sq);
+                                  double cutoff_sq, const std::function<bool()>& should_abort = {});
 
     struct BaRelRotPrior {
         int pose_i = 0;                                          // previous KF
@@ -144,6 +145,7 @@ namespace lfs::slam::engine {
         double outlier_chi2 = 5.991;
         double budget_seconds = 0.0; // 0 = unbounded
         double initial_lambda = 1e-3;
+        double relative_gain_tol = 1e-5; // Early-stop relative cost-gain threshold
         bool reject_outliers = true;
         bool optimize_mono_intrinsics = false;              // Jointly refine monocular (f, k1, k2[, cx, cy]) in Schur LM.
         unsigned optimize_mono_camera_index = 0;            // Single camera slot when optimize_mono_camera_indices is empty.

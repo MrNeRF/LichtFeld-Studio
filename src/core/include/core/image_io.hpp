@@ -46,6 +46,10 @@ namespace lfs::core {
     LFS_CORE_API std::tuple<unsigned char*, int, int>
     load_image_grayscale_from_memory(const uint8_t* data, size_t size);
 
+    LFS_CORE_API bool
+    encode_jpeg_memory(const uint8_t* data, int width, int height, int channels,
+                       int quality, std::vector<uint8_t>& out);
+
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
     load_image(std::filesystem::path p, int res_div = -1, int max_width = 0);
 

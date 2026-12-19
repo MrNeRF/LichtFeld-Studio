@@ -76,6 +76,8 @@ namespace lfs::core::image_codecs {
                                  int width, int height, int channels, int quality,
                                  const std::optional<std::string>& comment, std::string& error,
                                  bool full_chroma);
+    LFS_CORE_API bool encode_jpeg_memory(const std::uint8_t* data, int width, int height, int channels,
+                                         int quality, std::vector<std::uint8_t>& out, std::string& error);
     LFS_CORE_API bool write_png(const std::filesystem::path& path, const void* data,
                                 int width, int height, int channels, int bit_depth,
                                 int compression_level, const std::optional<std::string>& comment,

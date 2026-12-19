@@ -470,11 +470,14 @@ namespace lfs::slam::engine {
 
     double frozenReprojectionCost(const CameraModel& camera, const std::vector<BaPose>& poses,
                                   const std::vector<BaPoint>& points, const std::vector<BaEdge>& observations,
-                                  double cutoff_sq) {
+                                  double cutoff_sq, const std::function<bool()>& should_abort) {
         // Compare hypotheses on exactly the original support. A failed projection
         // incurs the saturated loss, never an improvement by dropping an edge.
         double sum = 0.0;
-        for (const auto& e : observations) {
+        for (size_t ei = 0; ei < observations.size(); ++ei) {
+            if (should_abort && (ei & 1023u) == 0 && should_abort())
+                return std::numeric_limits<double>::quiet_NaN();
+            const auto& e = observations[ei];
             if (e.outlier)
                 continue;
             Eigen::Vector2d pixel;
@@ -2576,16 +2579,21 @@ namespace lfs::slam::engine {
                         ++stats.iterations;
                         stats.applied = true;
                         accepted = true;
+                        const bool tight_mono_tol = options.relative_gain_tol < 1e-5;
+                        const double f_move_tol = tight_mono_tol ? 0.02 : 0.05;
+                        const double c_move_tol = tight_mono_tol ? 0.02 : 0.05;
+                        const double k_move_tol = tight_mono_tol ? 5e-5 : 1e-4;
                         const bool intr_moving = opt_mono && [&]() {
                             for (size_t slot = 0; slot < opt_specs.size(); ++slot) {
                                 const auto di = delta_i.segment<kIntrDim>(kIntrDim * int(slot));
-                                if (std::abs(di[0]) > 0.05 || std::hypot(di[1], di[2]) > 0.05 ||
-                                    std::hypot(di[3], di[4]) > 1e-4)
+                                if (std::abs(di[0]) > f_move_tol || std::hypot(di[1], di[2]) > c_move_tol ||
+                                    std::hypot(di[3], di[4]) > k_move_tol)
                                     return true;
                             }
                             return false;
                         }();
-                        if (rel_gain < 1e-5 && !intr_moving) {
+                        const double small_gain_thresh = options.relative_gain_tol;
+                        if (rel_gain < small_gain_thresh && !intr_moving) {
                             ++small_gain_streak;
                         } else {
                             small_gain_streak = 0;

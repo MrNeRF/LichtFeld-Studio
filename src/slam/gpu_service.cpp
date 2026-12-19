@@ -20,6 +20,7 @@
 #include <popsift/popsift.h>
 #include <popsift/sift_extremum.h>
 #include <preprocessing/preprocess.hpp>
+#include <tbb/parallel_for.h>
 
 #include <algorithm>
 #include <array>
@@ -114,7 +115,8 @@ namespace lfs::slam {
                                std::vector<Keypoint>& points,
                                DescriptorMatrix& descriptors,
                                const bool canonical_order,
-                               SiftFingerprint* fingerprint) {
+                               SiftFingerprint* fingerprint,
+                               const bool skip_physical_groups = false) {
             if (features.getDroppedExtremaCount() != 0)
                 throw std::runtime_error("SIFT detector capacity exceeded");
             points.clear();
@@ -269,13 +271,15 @@ namespace lfs::slam {
                 descriptors.compactToQuantized();
             }
 
-            std::vector<PhysicalObservationPixel> pixels;
-            pixels.reserve(points.size());
-            for (size_t i = 0; i < points.size(); ++i)
-                pixels.push_back({uint32_t(i), 0, points[i].pt.x, points[i].pt.y});
-            const auto groups = physicalObservationGroups(pixels);
-            for (size_t i = 0; i < points.size(); ++i)
-                points[i].class_id = int(groups[i]);
+            if (!skip_physical_groups) {
+                std::vector<PhysicalObservationPixel> pixels;
+                pixels.reserve(points.size());
+                for (size_t i = 0; i < points.size(); ++i)
+                    pixels.push_back({uint32_t(i), 0, points[i].pt.x, points[i].pt.y});
+                const auto groups = physicalObservationGroups(pixels);
+                for (size_t i = 0; i < points.size(); ++i)
+                    points[i].class_id = int(groups[i]);
+            }
         }
 
         std::filesystem::path canonicalWeightsPath(const std::filesystem::path& weights) {
@@ -424,7 +428,7 @@ namespace lfs::slam {
             c.setThreshold(cfg.sift_dog_threshold);
             c.setEdgeLimit(10);
             c.setMaxOrientations(2);
-            c.setMaxExtrema(200000);
+            c.setMaxExtrema(cfg.sift_filter_max_extrema > 4000 ? 400000 : 200000);
             c.setFilterMaxExtrema(cfg.sift_filter_max_extrema);
             c.setFilterGridSize(cfg.sift_filter_grid_size);
             c.setFilterSorting(popsift::Config::StrongestResponseFirst);
@@ -436,6 +440,15 @@ namespace lfs::slam {
         }
 
         PendingExtract beginSift(const core::Tensor& rgb, const TrackingExtractConfig& cfg, unsigned stream_index) {
+            if (!rgb.is_valid())
+                throw std::invalid_argument("SIFT input tensor is invalid");
+            const size_t rank = rgb.ndim();
+            if (rank != 2 && rank != 3)
+                throw std::invalid_argument("SIFT input tensor must be 2D grayscale or 3D HWC image");
+            if (rank == 2 && rgb.dtype() != core::DataType::UInt8)
+                throw std::invalid_argument("2D SIFT grayscale input must be uint8");
+            if (rank == 3 && rgb.shape()[2] != 1 && rgb.shape()[2] != 3)
+                throw std::invalid_argument("3D SIFT input must have 1 or 3 trailing channels (HWC)");
             const auto preprocess_start = std::chrono::steady_clock::now();
             const cudaStream_t dedicated = sift_streams[stream_index % sift_streams.size()];
             const cudaStream_t stream = dedicated ? dedicated : rgb.stream();
@@ -443,11 +456,10 @@ namespace lfs::slam {
             if (dedicated && rgb.device() == core::Device::CUDA)
                 rgb.sync_to_stream(stream);
             const auto gpu_rgb = (rgb.device() == core::Device::CUDA ? rgb : rgb.to(core::Device::CUDA, stream));
-            const bool direct_hwc_u8 =
-                gpu_rgb.ndim() == 3 && gpu_rgb.shape()[2] == 3 &&
-                gpu_rgb.dtype() == core::DataType::UInt8 && gpu_rgb.is_contiguous();
             const int source_height = int(gpu_rgb.shape()[0]);
             const int source_width = int(gpu_rgb.shape()[1]);
+            if (source_height <= 0 || source_width <= 0)
+                throw std::invalid_argument("SIFT input image must have positive dimensions");
             int extract_width = source_width;
             int extract_height = source_height;
             if (cfg.feature_extract_width > 0 && cfg.feature_extract_width < source_width) {
@@ -455,7 +467,15 @@ namespace lfs::slam {
                 extract_height = std::max(2, (source_height * extract_width / source_width) & ~1);
             }
             core::Tensor gray;
-            if (direct_hwc_u8) {
+            if (rank == 2) {
+                const auto gpu_gray = gpu_rgb.is_contiguous() ? gpu_rgb : gpu_rgb.contiguous();
+                auto chw1 = gpu_gray.unsqueeze(0);
+                if (extract_width != source_width || extract_height != source_height)
+                    gray = sfm::cuda::lanczos3_resize_chw_grayscale(chw1, extract_height, extract_width, stream);
+                else
+                    gray = sfm::cuda::grayscale_from_chw(chw1, stream);
+            } else if (gpu_rgb.shape()[2] == 3 &&
+                       gpu_rgb.dtype() == core::DataType::UInt8 && gpu_rgb.is_contiguous()) {
                 if (extract_width != source_width || extract_height != source_height)
                     gray = sfm::cuda::lanczos3_resize_hwc_grayscale(gpu_rgb, extract_height, extract_width, stream);
                 else
@@ -528,7 +548,7 @@ namespace lfs::slam {
             out.fingerprint.compute_hashes = req.compute_hashes;
             buildHostFeatures(features, pending.source_width, pending.source_height, pending.extract_width,
                               pending.extract_height, out.keypoints, out.descriptors, req.canonical_order,
-                              &out.fingerprint);
+                              &out.fingerprint, req.skip_physical_groups);
             out.fingerprint.preprocess_seconds = pending.preprocess_seconds;
             out.fingerprint.detect_seconds = detect_seconds;
             return out;
@@ -549,6 +569,7 @@ namespace lfs::slam {
         void siftLoop() {
             for (;;) {
                 std::vector<SiftJobItem> batch;
+                TrackingExtractConfig cfg{};
                 bool do_release = false;
                 {
                     std::unique_lock lock(sift_mutex);
@@ -564,9 +585,17 @@ namespace lfs::slam {
                             break;
                         }
                     } else {
-                        const size_t take = std::min(sift_queue.size(), kMaxSiftBatch);
-                        batch.reserve(take);
-                        for (size_t i = 0; i < take; ++i) {
+                        const TrackingExtractConfig default_cfg = trackingExtractConfig();
+                        const TrackingExtractConfig first_cfg =
+                            sift_queue.front().req.config_override.value_or(default_cfg);
+                        cfg = first_cfg;
+                        const size_t limit = std::min(sift_queue.size(), kMaxSiftBatch);
+                        batch.reserve(limit);
+                        for (size_t i = 0; i < limit; ++i) {
+                            const TrackingExtractConfig item_cfg =
+                                sift_queue.front().req.config_override.value_or(default_cfg);
+                            if (i > 0 && !extractConfigEqual(item_cfg, first_cfg))
+                                break;
                             batch.push_back(std::move(sift_queue.front()));
                             sift_queue.pop_front();
                         }
@@ -579,7 +608,6 @@ namespace lfs::slam {
                 if (batch.empty())
                     continue;
 
-                const TrackingExtractConfig cfg = trackingExtractConfig();
                 const bool overlap = cfg.sift_pipeline_overlap || batch.size() > 1;
                 std::vector<std::optional<PendingExtract>> pending(batch.size());
                 std::vector<std::exception_ptr> errors(batch.size());
@@ -627,18 +655,30 @@ namespace lfs::slam {
                             pending[i].reset();
                         }
                     }
+                    // Run any rare low-texture GPU boosts sequentially on the PopSIFT context,
+                    // then pack host keypoints & descriptors across the batch in parallel.
                     for (size_t i = 0; i < batch.size(); ++i) {
-                        if (errors[i]) {
-                            batch[i].promise.set_exception(errors[i]);
-                            continue;
-                        }
-                        if (!pending[i] || !hosts[i])
+                        if (errors[i] || !pending[i] || !hosts[i])
                             continue;
                         try {
                             if (batch[i].req.allow_low_texture_boost && hosts[i]->getFeatureCount() < 260 &&
                                 cfg.sift_dog_threshold > 0.0035f) {
                                 boostLowTextureSift(*pending[i], hosts[i], cfg, detect_secs[i]);
                             }
+                        } catch (...) {
+                            LOG_DEBUG("SlamGpuService: forwarding SIFT low-texture boost exception to caller");
+                            pending[i].reset();
+                            errors[i] = std::current_exception();
+                        }
+                    }
+                    tbb::parallel_for(size_t(0), batch.size(), [&](size_t i) {
+                        if (errors[i]) {
+                            batch[i].promise.set_exception(errors[i]);
+                            return;
+                        }
+                        if (!pending[i] || !hosts[i])
+                            return;
+                        try {
                             auto res = finalizeSiftResult(*hosts[i], *pending[i], batch[i].req, detect_secs[i]);
                             pending[i].reset();
                             batch[i].promise.set_value(std::move(res));
@@ -647,7 +687,7 @@ namespace lfs::slam {
                             pending[i].reset();
                             batch[i].promise.set_exception(std::current_exception());
                         }
-                    }
+                    });
                 }
                 {
                     std::lock_guard lock(sift_mutex);

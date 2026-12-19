@@ -706,6 +706,12 @@ namespace lfs::core {
         return {out, decoded.width, decoded.height, 3};
     }
 
+    bool encode_jpeg_memory(const uint8_t* data, const int width, const int height,
+                            const int channels, const int quality, std::vector<uint8_t>& out) {
+        std::string error;
+        return image_codecs::encode_jpeg_memory(data, width, height, channels, quality, out, error);
+    }
+
     std::tuple<unsigned char*, int, int>
     load_image_grayscale_from_memory(const uint8_t* const data, const size_t size) {
         image_codecs::DecodeTarget target{1, image_codecs::SampleType::UInt8, nullptr, allocate_image_buffer, nullptr};
