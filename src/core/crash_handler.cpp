@@ -133,6 +133,12 @@ namespace lfs::core {
 
     [[noreturn]] void flush_and_exit(const int code) noexcept {
         flush_diagnostics_noexcept();
+#ifdef _WIN32
+        // The Windows CRT's _Exit still sends DLL_PROCESS_DETACH. Extension
+        // destructors can then re-enter Python after its runtime has shut down.
+        // Explicit teardown and diagnostic flushing have already completed.
+        (void)TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
         std::_Exit(code);
     }
 
