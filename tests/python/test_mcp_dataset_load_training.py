@@ -417,12 +417,22 @@ def test_reset_refreshes_evaluation_split_before_start(tmp_path, endpoint):
         edit("lf.reset_training()")
         _wait(lambda: tool("training_get_state")["iteration"] == 0)
 
-    def run():
+    def run(step, expected_eval, width):
+        edit(f"p=lf.optimization_params(); p.clear_eval_steps(); p.add_eval_step({step})")
+        directory = tmp_path / "output" / f"eval_step_{step}"
         tool("training_start")
         try:
-            _wait(lambda: tool("training_get_state")["iteration"] > 3, timeout=20)
+            def saved_eval():
+                return {image.stem for image in directory.glob("*.png")
+                        if not image.stem.endswith("_normals")}
+
+            _wait(lambda: len(saved_eval()) >= len(expected_eval), timeout=45)
         finally:
             _stop_training(tool)
+        assert saved_eval() == expected_eval
+        cameras = tool("camera_list")["cameras"]
+        assert {(c["image_width"], c["image_height"]) for c in cameras
+                if c["training_enabled"] and Path(c["image_name"]).stem not in expected_eval} == {(width, width)}
 
     source = _dataset(tmp_path / "source", 60, camera_count=6)
     assert tool("scene_load_dataset", path=source, min_track_length=0,
@@ -432,12 +442,46 @@ def test_reset_refreshes_evaluation_split_before_start(tmp_path, endpoint):
                                        "enable_eval": True})
     edit("d=lf.dataset_params(); d.test_every=3; d.resize_factor=4")
     reset()
-    run()
+    run(8, {"0", "3"}, 16)
 
     reset()
     edit("d=lf.dataset_params(); d.test_every=2; d.resize_factor=1")
     reset()
-    run()
-    log = (tmp_path / "app.log").read_text(encoding="utf-8", errors="replace")
-    assert "Refreshed camera evaluation split: 4 train, 2 val images" in log
-    assert "Refreshed camera evaluation split: 3 train, 3 val images" in log
+    run(9, {"0", "2", "4"}, 64)
+
+    edit("s=lf.get_scene(); s.set_camera_training_flags([(name, False) for name in ('0.png', '2.png', '4.png')])")
+    reset()
+    run(10, {"1", "5"}, 64)
+
+    reset()
+    edit("lf.dataset_params().test_every=3")
+    run(11, {"1"}, 64)
+
+@pytest.mark.parametrize("option", ["images", "centralize_dataset"])
+def test_reset_reloads_dataset_after_config_import(tmp_path, endpoint, option):
+    def tool(name, **arguments):
+        return _tool(endpoint, name, arguments)
+
+    source = Path(_dataset(tmp_path / "source", 60))
+    alternate = source / "alternate"
+    alternate.mkdir()
+    for image in (source / "images").glob("*.png"):
+        (alternate / image.name).write_bytes(image.read_bytes())
+    assert tool("scene_load_dataset", path=str(source), min_track_length=0,
+                output_path=str(tmp_path / "output"))["success"]
+    tool("runtime_job_wait", job_id="import.dataset", until="inactive", timeout_ms=90000)
+    before = {c["name"]: c for c in tool("camera_list")["cameras"]}
+    config = tmp_path / "training.json"
+    changed = "alternate" if option == "images" else "by_cameras"
+    config.write_text(json.dumps({"dataset": {option: changed}}), encoding="utf-8")
+    response = tool("editor_run", code="import lichtfeld as lf\n"
+                    f"lf.load_config_file({str(config)!r})\nlf.reset_training()",
+                    wait_for_completion=True, show_console=False)
+    assert response["success"] and "Traceback" not in response["output"]["text"], response
+    after = {c["name"]: c for c in tool("camera_list")["cameras"]}
+    assert after.keys() == before.keys()
+    assert all(c["uuid"] != before[name]["uuid"] for name, c in after.items())
+    if option == "images":
+        assert all(Path(c["image_path"]).parent == alternate for c in after.values())
+    else:
+        assert any(c["position"] != before[name]["position"] for name, c in after.items())

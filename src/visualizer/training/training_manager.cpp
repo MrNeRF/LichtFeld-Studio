@@ -202,18 +202,20 @@ namespace lfs::vis {
 
         void refreshCameraEvaluationSplit(
             std::vector<std::shared_ptr<lfs::core::Camera>> cameras,
-            const bool hold_out,
-            const int test_every) {
+            const core::param::TrainingParameters& params) {
+            const bool hold_out = params.optimization.holds_out_eval_images();
             std::erase_if(cameras, [](const auto& camera) {
                 return !camera || !camera->has_image();
             });
             std::sort(
                 cameras.begin(), cameras.end(),
                 [](const auto& lhs, const auto& rhs) {
+                    if (lhs->image_name() != rhs->image_name())
+                        return lhs->image_name() < rhs->image_name();
                     return lhs->uid() < rhs->uid();
                 });
 
-            const auto split_interval = static_cast<size_t>(std::max(1, test_every));
+            const auto split_interval = static_cast<size_t>(training::effectiveEvaluationStride(params, cameras.size()));
             size_t eval_count = 0;
             for (size_t i = 0; i < cameras.size(); ++i) {
                 const bool is_eval = hold_out && (i % split_interval) == 0;
@@ -229,11 +231,16 @@ namespace lfs::vis {
                 eval_count);
         }
 
-        void refreshCameraEvaluationSplit(
-            lfs::core::Scene& scene,
-            const bool hold_out,
-            const int test_every) {
-            refreshCameraEvaluationSplit(scene.getActiveCameras(), hold_out, test_every);
+        [[nodiscard]] bool evaluationSplitNeedsRefresh(
+            const core::param::TrainingParameters& previous,
+            const core::param::TrainingParameters& next,
+            const std::vector<std::shared_ptr<core::Camera>>& cameras) {
+            const bool hold_out = next.optimization.holds_out_eval_images();
+            return previous.optimization.holds_out_eval_images() != hold_out ||
+                   previous.dataset.test_every != next.dataset.test_every ||
+                   (hold_out && std::ranges::none_of(cameras, [](const auto& camera) {
+                        return camera && camera->has_image() && camera->split() == core::CameraSplit::Eval;
+                    }));
         }
 
         [[nodiscard]] lfs::Result<void> validateFreshStartCameras(
@@ -279,7 +286,7 @@ namespace lfs::vis {
                 size_t train_count = 0;
                 size_t eval_count = 0;
                 if (recompute_split) {
-                    const auto split_interval = static_cast<size_t>(std::max(1, start_params.dataset.test_every));
+                    const auto split_interval = static_cast<size_t>(training::effectiveEvaluationStride(start_params, eligible_cameras.size()));
                     eval_count = (eligible_cameras.size() + split_interval - 1) / split_interval;
                     train_count = eligible_cameras.size() - eval_count;
                 } else {
@@ -1359,14 +1366,8 @@ namespace lfs::vis {
         if (!scene.hasTrainingData(false))
             return false;
 
-        const auto& previous = trainer_->getParams();
-        const bool hold_out = params.optimization.holds_out_eval_images();
-        const bool refresh_split =
-            previous.optimization.holds_out_eval_images() != hold_out ||
-            previous.dataset.test_every != params.dataset.test_every ||
-            (hold_out && std::ranges::none_of(scene.getActiveCameras(), [](const auto& camera) {
-                 return camera && camera->has_image() && camera->split() == core::CameraSplit::Eval;
-             }));
+        auto active_cameras = scene.getActiveCameras();
+        const bool refresh_split = evaluationSplitNeedsRefresh(trainer_->getParams(), params, active_cameras);
 
         auto replacement = std::make_unique<lfs::training::Trainer>(scene);
         replacement->setParams(params);
@@ -1463,12 +1464,8 @@ namespace lfs::vis {
             if (camera)
                 camera->restore_image_dimensions(camera->camera_width(), camera->camera_height(), false);
         }
-        if (refresh_split) {
-            auto active_cameras = scene.getActiveCameras();
-            std::erase_if(active_cameras, [](const auto& camera) { return !camera || !camera->has_image(); });
-            const int stride = training::effectiveEvaluationStride(params, active_cameras.size());
-            refreshCameraEvaluationSplit(std::move(active_cameras), hold_out, stride);
-        }
+        if (refresh_split)
+            refreshCameraEvaluationSplit(std::move(active_cameras), params);
         installTrainer(std::move(replacement));
         return true;
     }
@@ -2008,16 +2005,14 @@ namespace lfs::vis {
         }
 
         std::vector<std::shared_ptr<core::Camera>> eligible_cameras;
-        const bool evaluation_split_changed =
-            previous_params.optimization.holds_out_eval_images() !=
-                start_params.optimization.holds_out_eval_images() ||
-            previous_params.dataset.test_every != start_params.dataset.test_every;
+        bool evaluation_split_changed = false;
         if (scene_) {
             for (const auto* node : scene_->getNodes()) {
                 if (node && core::Scene::contributesTrainingImage(*node)) {
                     eligible_cameras.push_back(node->camera);
                 }
             }
+            evaluation_split_changed = evaluationSplitNeedsRefresh(previous_params, start_params, eligible_cameras);
             if (auto valid = validateFreshStartCameras(
                     scene_, start_params, eligible_cameras, evaluation_split_changed);
                 !valid) {
@@ -2083,9 +2078,7 @@ namespace lfs::vis {
             }
             if (scene_ && validated->refresh_evaluation_split) {
                 refreshCameraEvaluationSplit(
-                    validated->eligible_cameras,
-                    validated->params.optimization.holds_out_eval_images(),
-                    validated->params.dataset.test_every);
+                    validated->eligible_cameras, validated->params);
                 validated->refresh_evaluation_split = false;
             }
             {
@@ -3897,14 +3890,10 @@ namespace lfs::vis {
         if (!first_start && !canChangeStrategy(params.optimization.strategy))
             return {};
 
-        const bool evaluation_split_changed =
-            previous_params.optimization.holds_out_eval_images() != params.optimization.holds_out_eval_images() ||
-            previous_params.dataset.test_every != params.dataset.test_every;
-        if (!trainer_->isInitialized() && scene_ && evaluation_split_changed) {
-            refreshCameraEvaluationSplit(
-                *scene_,
-                params.optimization.holds_out_eval_images(),
-                params.dataset.test_every);
+        if (!trainer_->isInitialized() && scene_) {
+            auto cameras = scene_->getActiveCameras();
+            if (evaluationSplitNeedsRefresh(previous_params, params, cameras))
+                refreshCameraEvaluationSplit(std::move(cameras), params);
         }
         trainer_->setParams(params);
         return {};
