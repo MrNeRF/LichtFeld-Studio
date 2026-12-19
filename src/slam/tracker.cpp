@@ -2335,7 +2335,7 @@ namespace lfs::slam {
                     std::error_code ec;
                     bool ok = core::native_fs::is_regular_file(path, ec) && !ec;
                     if (ok) {
-                        std::ifstream probe(path, std::ios::binary);
+                        std::ifstream probe(lfs::core::native_fs::native_path(path), std::ios::binary);
                         ok = probe.good();
                     }
                     file_exists_cache.emplace(key, ok);
@@ -2504,7 +2504,7 @@ namespace lfs::slam {
                     std::error_code ec;
                     bool ok = core::native_fs::is_regular_file(path, ec) && !ec;
                     if (ok) {
-                        std::ifstream probe(path, std::ios::binary);
+                        std::ifstream probe(lfs::core::native_fs::native_path(path), std::ios::binary);
                         ok = probe.good();
                     }
                     fallback_readable_cache.emplace(key, ok);
@@ -2548,7 +2548,8 @@ namespace lfs::slam {
                         tbb::parallel_for(size_t(0), cnt, [&](size_t j) {
                             if (deadline_reached())
                                 return;
-                            const auto it = p.hr_luma_cache.find(requests[cached_indices[base + j]].timestamp);
+                            const auto& request = requests[cached_indices[base + j]];
+                            const auto it = p.hr_luma_cache.find(request.timestamp);
                             if (it == p.hr_luma_cache.end() || it->second.empty())
                                 return;
                             try {
@@ -2561,8 +2562,12 @@ namespace lfs::slam {
                                     std::memcpy(gray.ptr<uint8_t>(), data.get(), size_t(w) * size_t(h));
                                     decoded[j] = std::move(gray);
                                 }
+                            } catch (const std::exception& error) {
+                                LOG_DEBUG("High-res cached luma frame {} could not be decoded: {}",
+                                          request.kf_id, error.what());
                             } catch (...) {
-                                // Route unreadable cached frame to native fallback below.
+                                LOG_DEBUG("High-res cached luma frame {} could not be decoded (unknown error)",
+                                          request.kf_id);
                             }
                         });
                         out.batch.reserve(cnt);
@@ -2632,9 +2637,9 @@ namespace lfs::slam {
                         tbb::parallel_for(size_t(0), cnt, [&](size_t j) {
                             if (deadline_reached())
                                 return;
+                            const auto& path = requests[img_indices[base + j]].source_image_path;
                             try {
-                                auto [raw_data, w, h, c] =
-                                    core::load_image(requests[img_indices[base + j]].source_image_path);
+                                auto [raw_data, w, h, c] = core::load_image(path);
                                 OwnedImageData data(raw_data, &core::free_image);
                                 if (data && w > 0 && h > 0 && c >= 3) {
                                     auto rgb = core::Tensor::empty({size_t(h), size_t(w), 3},
@@ -2652,8 +2657,10 @@ namespace lfs::slam {
                                     }
                                     loaded[j] = std::move(rgb);
                                 }
+                            } catch (const std::exception& error) {
+                                LOG_DEBUG("High-res image '{}' could not be loaded: {}", core::path_to_utf8(path), error.what());
                             } catch (...) {
-                                // Skip unreadable image cleanly.
+                                LOG_DEBUG("High-res image '{}' could not be loaded (unknown error)", core::path_to_utf8(path));
                             }
                         });
                         std::vector<SiftExtractRequest> batch;
