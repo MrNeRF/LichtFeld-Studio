@@ -5648,10 +5648,12 @@ namespace lfs::vis {
             schedule_suspension.emplace(
                 trainer_manager_->suspendAutoScheduleReconciliation(/*defer_ready_publication=*/true));
 
-        // A changed COLMAP track filter needs the source tracks, which the retained seed does not store.
-        const bool reload_for_track_filter =
-            !temporal && reset_params && reset_params->dataset.min_track_length != previous_params.dataset.min_track_length;
-        if (trainer_manager_ && reset_params && !reload_for_track_filter) {
+        // These options change the loaded dataset rather than the next training run.
+        const bool reload_for_dataset_options = !temporal && reset_params &&
+                                                (reset_params->dataset.min_track_length != previous_params.dataset.min_track_length ||
+                                                 reset_params->dataset.images != previous_params.dataset.images ||
+                                                 reset_params->dataset.centralize_dataset != previous_params.dataset.centralize_dataset);
+        if (trainer_manager_ && reset_params && !reload_for_dataset_options) {
             if (const auto reset = trainer_manager_->resetFromCurrentDataset(*reset_params)) {
                 if (*reset) {
                     // Undo entries from the old training graph cannot be replayed after reset.

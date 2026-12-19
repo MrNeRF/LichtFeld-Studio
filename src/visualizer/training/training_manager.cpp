@@ -1339,7 +1339,8 @@ namespace lfs::vis {
         auto& scene = *scene_;
         // The prepared grid replaces the source calibration on the live camera.
         // Reload through the existing dataset path to recover the original grid.
-        if (std::ranges::any_of(*scene.getAllCamerasCached(), [](const auto& camera) {
+        const auto cameras = scene.getAllCamerasCached();
+        if (std::ranges::any_of(*cameras, [](const auto& camera) {
                 return camera && camera->is_undistort_prepared();
             }))
             return std::nullopt;
@@ -1357,6 +1358,15 @@ namespace lfs::vis {
         }
         if (!scene.hasTrainingData(false))
             return false;
+
+        const auto& previous = trainer_->getParams();
+        const bool hold_out = params.optimization.holds_out_eval_images();
+        const bool refresh_split =
+            previous.optimization.holds_out_eval_images() != hold_out ||
+            previous.dataset.test_every != params.dataset.test_every ||
+            (hold_out && std::ranges::none_of(scene.getActiveCameras(), [](const auto& camera) {
+                 return camera && camera->has_image() && camera->split() == core::CameraSplit::Eval;
+             }));
 
         auto replacement = std::make_unique<lfs::training::Trainer>(scene);
         replacement->setParams(params);
@@ -1448,6 +1458,16 @@ namespace lfs::vis {
             scene.setPointCloudModified(point_cloud_modified);
         } else if (!clearTrainer()) {
             return false;
+        }
+        for (const auto& camera : *cameras) {
+            if (camera)
+                camera->restore_image_dimensions(camera->camera_width(), camera->camera_height(), false);
+        }
+        if (refresh_split) {
+            auto active_cameras = scene.getActiveCameras();
+            std::erase_if(active_cameras, [](const auto& camera) { return !camera || !camera->has_image(); });
+            const int stride = training::effectiveEvaluationStride(params, active_cameras.size());
+            refreshCameraEvaluationSplit(std::move(active_cameras), hold_out, stride);
         }
         installTrainer(std::move(replacement));
         return true;

@@ -64,6 +64,21 @@
 
 namespace lfs::training {
 
+    int effectiveEvaluationStride(const core::param::TrainingParameters& params, const size_t camera_count) {
+        const int requested = std::max(1, params.dataset.test_every);
+        if (!params.optimization.holds_out_eval_images() || params.overrides.has_dataset_key("test_every") ||
+            camera_count <= 512)
+            return requested;
+
+        constexpr size_t max_auto_eval_images = 64;
+        const int stride = static_cast<int>((camera_count + max_auto_eval_images - 1) / max_auto_eval_images);
+        if (stride <= requested)
+            return requested;
+        LOG_INFO("Large dataset ({} photos): auto-scaling default test_every {} -> {} (~{} eval images; pass --test-every to override)",
+                 camera_count, requested, stride, (camera_count + static_cast<size_t>(stride) - 1) / static_cast<size_t>(stride));
+        return stride;
+    }
+
     namespace {
         // The model local training continues from. A transient training model
         // is only a preview (e.g. a model trained elsewhere) that is never
@@ -1635,21 +1650,7 @@ namespace lfs::training {
 
                 auto cameras = data.cameras;
                 const bool hold_out = params.optimization.holds_out_eval_images();
-                int test_every = std::max(1, params.dataset.test_every);
-                if (hold_out && !params.overrides.has_dataset_key("test_every") &&
-                    cameras.size() > 512) {
-                    constexpr size_t kDefaultMaxAutoEvalImages = 64;
-                    const int auto_stride = static_cast<int>(
-                        (cameras.size() + kDefaultMaxAutoEvalImages - 1) /
-                        kDefaultMaxAutoEvalImages);
-                    if (auto_stride > test_every) {
-                        LOG_INFO("Large dataset ({} photos): auto-scaling default test_every {} -> {} (~{} eval images; pass --test-every to override)",
-                                 cameras.size(), test_every, auto_stride,
-                                 (cameras.size() + static_cast<size_t>(auto_stride) - 1) /
-                                     static_cast<size_t>(auto_stride));
-                        test_every = auto_stride;
-                    }
-                }
+                const int test_every = effectiveEvaluationStride(params, cameras.size());
                 if (hold_out && !params.resume_checkpoint) {
                     std::sort(cameras.begin(), cameras.end(), [](const auto& lhs, const auto& rhs) {
                         if (lhs->image_name() != rhs->image_name())

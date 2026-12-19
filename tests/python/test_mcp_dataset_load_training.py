@@ -403,3 +403,41 @@ def test_reset_preserves_seed_identity_when_name_is_taken(tmp_path, endpoint):
     point_cloud = next(node for node in restored if node["uuid"] == seed["uuid"])
     assert point_cloud["name"] == "PointCloud_3"
     assert point_cloud["gaussian_count"] == seed["gaussian_count"]
+
+def test_reset_refreshes_evaluation_split_before_start(tmp_path, endpoint):
+    def tool(name, **arguments):
+        return _tool(endpoint, name, arguments)
+
+    def edit(code):
+        response = tool("editor_run", code="import lichtfeld as lf\n" + code,
+                        wait_for_completion=True, show_console=False)
+        assert response["success"] and "Traceback" not in response["output"]["text"], response
+
+    def reset():
+        edit("lf.reset_training()")
+        _wait(lambda: tool("training_get_state")["iteration"] == 0)
+
+    def run():
+        tool("training_start")
+        try:
+            _wait(lambda: tool("training_get_state")["iteration"] > 3, timeout=20)
+        finally:
+            _stop_training(tool)
+
+    source = _dataset(tmp_path / "source", 60, camera_count=6)
+    assert tool("scene_load_dataset", path=source, min_track_length=0,
+                output_path=str(tmp_path / "output"))["success"]
+    tool("runtime_job_wait", job_id="import.dataset", until="inactive", timeout_ms=90000)
+    tool("training_params_set", values={"strategy": "mrnf", "iterations": 1200, "max_cap": 2000,
+                                       "enable_eval": True})
+    edit("d=lf.dataset_params(); d.test_every=3; d.resize_factor=4")
+    reset()
+    run()
+
+    reset()
+    edit("d=lf.dataset_params(); d.test_every=2; d.resize_factor=1")
+    reset()
+    run()
+    log = (tmp_path / "app.log").read_text(encoding="utf-8", errors="replace")
+    assert "Refreshed camera evaluation split: 4 train, 2 val images" in log
+    assert "Refreshed camera evaluation split: 3 train, 3 val images" in log
