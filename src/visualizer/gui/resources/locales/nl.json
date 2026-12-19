@@ -4342,7 +4342,6 @@
   "external_training.result_best": "Beste beoordeling: stap {step} · {count} Gaussianen · SH{degree}",
   "external_training.result_last": "Laatst opgeslagen: stap {step} · {count} Gaussianen · SH{degree}",
   "slam": {
-    "starting_camera_tracking": "Cameratracking wordt gestart",
     "panel_title": "Camera Tracking",
     "pause": "Pauzeren",
     "resume": "Hervatten",
