@@ -6744,7 +6744,6 @@ namespace lfs::vis::gui {
         if (auto* const window_manager = viewer_ ? viewer_->getWindowManager() : nullptr)
             saveWindowState(window_manager->persistentWindowState());
 
-
         rmlui_manager_.setPreviewMemoryProvider({});
         rmlui_manager_.setPreviewCameraUndistortResolver({});
         async_tasks_.shutdown();

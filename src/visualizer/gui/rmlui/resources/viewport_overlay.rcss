@@ -1424,14 +1424,6 @@ body {
     justify-content: center;
 }
 
-.viewport-status-overlay--passive {
-    pointer-events: none;
-}
-
-.viewport-status-overlay--passive .viewport-status-panel {
-    pointer-events: auto;
-}
-
 .viewport-metrics-overlay {
     position: absolute;
     pointer-events: none;

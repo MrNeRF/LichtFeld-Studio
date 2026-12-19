@@ -28,7 +28,6 @@
 #include <memory>
 #include <thread>
 
-
 namespace {
     using namespace lfs::vis;
     using namespace lfs::vis::gui;

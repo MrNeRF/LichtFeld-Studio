@@ -53,7 +53,6 @@ extern "C" {
 #include <sys/stat.h>
 #endif
 
-#include "core/event_bridge/localization_manager.hpp"
 #include "core/image_io.hpp"
 
 namespace {

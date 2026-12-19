@@ -1011,12 +1011,6 @@ namespace lfs::vis::gui {
         return result;
     }
 
-    std::vector<std::filesystem::path> OpenVideoFilesDialog(const std::filesystem::path& defaultPath) {
-        std::vector<std::filesystem::path> result;
-        runMultiOpenDialog(makeOpenFileRequest(videoFilters(), defaultPath), result);
-        return result;
-    }
-
     std::filesystem::path OpenPythonFileDialog(const std::filesystem::path& defaultPath) {
         return OpenPythonFileDialog(defaultPath, editor::DocumentKind::Python);
     }

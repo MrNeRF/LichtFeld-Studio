@@ -464,12 +464,6 @@ namespace lfs::core {
             return is_clean_slam_drop() && !videos.empty() && mcap_paths.empty() &&
                    image_sequence_dirs.empty() && !has_auxiliary_slam_inputs();
         }
-        [[nodiscard]] bool is_plain_video_only() const noexcept {
-            return is_video_only() && std::ranges::all_of(videos, [](const std::filesystem::path& path) {
-                       return detail::is_plain_video_extension(
-                           detail::to_lower_ascii(path_to_utf8(path.extension())));
-                   });
-        }
     };
 
     // Classifies an arbitrary dropped batch of files and folders into videos, MCAPs,

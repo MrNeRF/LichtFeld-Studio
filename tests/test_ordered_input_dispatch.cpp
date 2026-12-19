@@ -1495,13 +1495,13 @@ namespace lfs::vis {
         EXPECT_EQ(attempts, 0);
         EXPECT_TRUE(gui::RmlUIManager::validatedExternalPanel("lfs.preferences"));
         EXPECT_TRUE(gui::RmlUIManager::validatedExternalPanel("lfs.plugin_marketplace"));
-        EXPECT_TRUE(gui::RmlUIManager::validatedExternalPanel("video_extractor"));
+        EXPECT_FALSE(gui::RmlUIManager::validatedExternalPanel("video_extractor"));
     }
 
     TEST_F(WindowInputDispatchTest, FailedExternalHostDisablesFurtherAttemptsForTheSession) {
         int attempts = 0;
         failExternalGraphics(attempts);
-        auto* first = manager().createContext("video_extractor", 400, 300, true);
+        auto* first = manager().createContext("lfs.plugin_marketplace", 400, 300, true);
         ASSERT_NE(first, nullptr);
         EXPECT_FALSE(hasDesktopHost(first));
         EXPECT_FALSE(manager().externalWindowsAllowed());
@@ -1514,7 +1514,7 @@ namespace lfs::vis {
             manager().destroyContext(name);
         }
         EXPECT_EQ(attempts, 1);
-        manager().destroyContext("video_extractor");
+        manager().destroyContext("lfs.plugin_marketplace");
     }
 
     TEST_F(WindowInputDispatchTest, SecondaryWindowMouseDoesNotReachMainWindowContext) {

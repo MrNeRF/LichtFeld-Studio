@@ -2583,7 +2583,10 @@ def _lfs_format_code(code, comment_preamble):
                 return accepted;
             }
             Py_XDECREF(open_fn);
-            PyErr_Clear();
+            if (PyErr_Occurred())
+                PyErr_Print();
+            else
+                LOG_ERROR("Capture open_capture is not callable");
         } else {
             PyErr_Print();
         }

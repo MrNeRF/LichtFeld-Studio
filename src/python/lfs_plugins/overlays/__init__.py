@@ -1,6 +1,7 @@
 """Viewport overlay controllers for retained status dialogs and custom drawing."""
 
 import math
+import sys
 
 import lichtfeld as lf
 
@@ -65,8 +66,11 @@ def _viewport_bottom_inset(layout, base_inset):
 
 
 def _empty_state_visible(import_visible):
+    capture = sys.modules.get("lfs_plugins.capture.controller")
+    tracking = getattr(getattr(capture, "_CONTROLLER", None), "slam_phase", "")
     return (
-        not import_visible
+        tracking not in ("starting", "running", "finishing")
+        and not import_visible
         and lf.ui.is_scene_empty()
         and not lf.ui.is_drag_hovering()
         and not lf.ui.is_startup_visible()

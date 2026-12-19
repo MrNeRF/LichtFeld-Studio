@@ -556,7 +556,7 @@ namespace lfs::vis {
         std::filesystem::remove_all(base, ec);
     }
 
-    TEST_F(InputControllerDatasetLoadTest, DroppedPlainVideoFoldersOfferChoiceAndRespectSlamPanel) {
+    TEST_F(InputControllerDatasetLoadTest, DroppedVideoFoldersOfferChoiceUnlessCaptureHasAuxiliaryInputs) {
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
 

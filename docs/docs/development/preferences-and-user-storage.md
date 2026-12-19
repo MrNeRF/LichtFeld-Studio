@@ -42,7 +42,7 @@ self-managed windows do not acquire these controls.
 
 External floating panels are opt-in and disabled by default. Enable the
 experimental setting in Preferences > Interface and restart to allow dragging
-Preferences, Plugin Marketplace, or Video Extractor outside the main application
+Preferences or Plugin Marketplace outside the main application
 window. An explicit allowlist keeps other floating panels, including Asset
 Manager, Histogram, and third-party plugin panels, embedded until arbitrary
 panel-owned textures can migrate safely between Vulkan devices. Opening or
@@ -91,9 +91,8 @@ the Linux and macOS paths still require platform testing.
 Main-window focus loss preserves the focused text field and its uncommitted
 value, including when external windows are disabled. Focus cleanup for an
 auxiliary window affects only that window.
-The shared host updates monitor DPI before drawing both Python and C++ panels,
-including Video Extractor. Runtime checks compared its rendered title with
-Preferences on Windows monitors at 96 and 144 DPI.
+The shared host updates monitor DPI before drawing supported panels.
+Frame Extractor opens as a tab in the main window.
 
 `render.capture_window` accepts an optional `panel_id` to capture a visible native
 panel. Opt-in Windows regression checks live in
