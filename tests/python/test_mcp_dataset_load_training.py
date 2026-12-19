@@ -488,3 +488,27 @@ def test_reset_reloads_dataset_after_config_import(tmp_path, endpoint, option):
         assert all(Path(c["image_path"]).parent == alternate for c in after.values())
     else:
         assert any(c["position"] != before[name]["position"] for name, c in after.items())
+
+def test_large_dataset_start_honors_interactive_eval_stride(tmp_path, endpoint):
+    def tool(name, **arguments):
+        return _tool(endpoint, name, arguments)
+
+    source = _dataset(tmp_path / "source", 60, camera_count=513)
+    output = tmp_path / "output"
+    assert tool("scene_load_dataset", path=source, min_track_length=0,
+                output_path=str(output))["success"]
+    tool("runtime_job_wait", job_id="import.dataset", until="inactive", timeout_ms=90000)
+    tool("training_params_set", values={"strategy": "mrnf", "iterations": 1200, "max_cap": 2000,
+                                       "enable_eval": True})
+    response = tool("editor_run", code="import lichtfeld as lf\n"
+                    "lf.dataset_params().test_every = 4",
+                    wait_for_completion=True, show_console=False)
+    assert response["success"] and "Traceback" not in response["output"]["text"], response
+    tool("training_start")
+    try:
+        _wait(lambda: tool("training_get_state")["iteration"] > 8, timeout=60)
+    finally:
+        _stop_training(tool)
+    log = (tmp_path / "app.log").read_text(encoding="utf-8", errors="replace")
+    assert "Refreshed camera evaluation split: 384 train, 129 val images" in log
+    assert "for 513 camera slots (384 train images)" in log
