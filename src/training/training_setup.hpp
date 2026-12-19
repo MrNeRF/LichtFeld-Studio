@@ -31,6 +31,10 @@ namespace lfs::io::project {
 } // namespace lfs::io::project
 
 namespace lfs::training {
+
+    [[nodiscard]] int effectiveEvaluationStride(
+        const core::param::TrainingParameters& params, size_t camera_count);
+
     class Trainer;
 
     struct PreservedRoiIdentity {

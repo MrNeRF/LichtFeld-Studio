@@ -4463,19 +4463,12 @@ namespace lfs::vis {
             }
 
             const size_t num_gaussians = scene_.getTrainingModelGaussianCount();
-            const size_t num_points = visiblePointCloudPointCount(scene_);
 
             finalizeDatasetSceneLoad(dataset_params.temporal_training ? path.parent_path() : path,
                                      path, state::SceneLoaded::Type::Dataset, num_gaussians, 0,
                                      dataset_params.dataset.colmap_from_scene);
 
-            if ((num_gaussians > 0 || num_points > 0) && services().trainerOrNull() && services().trainerOrNull()->getTrainer()) {
-                const size_t pc_count = num_points > 0 ? num_points : num_gaussians;
-                ui::PointCloudModeChanged{
-                    .enabled = true,
-                    .voxel_size = computeDatasetPointCloudVoxelSize(scene_, pc_count)}
-                    .emit();
-            }
+            showDatasetPointCloud();
 
             return {};
 
@@ -4694,14 +4687,7 @@ namespace lfs::vis {
                 .emit();
 
             // Switch to point cloud rendering mode by default for datasets
-            if ((num_gaussians > 0 || num_points > 0) && services().trainerOrNull() && services().trainerOrNull()->getTrainer()) {
-                const size_t pc_count = num_points > 0 ? num_points : num_gaussians;
-                ui::PointCloudModeChanged{
-                    .enabled = true,
-                    .voxel_size = computeDatasetPointCloudVoxelSize(scene_, pc_count)}
-                    .emit();
-                LOG_INFO("Switched to point cloud mode ({} points)", num_gaussians > 0 ? num_gaussians : num_points);
-            }
+            showDatasetPointCloud();
 
             return {};
 
@@ -5437,6 +5423,20 @@ namespace lfs::vis {
 
         op::undoHistory().clear();
         LOG_INFO("Switched to Edit Mode: {} gaussians", num_gaussians);
+    }
+
+    void SceneManager::showDatasetPointCloud() {
+        const auto* trainer_manager = services().trainerOrNull();
+        if (!trainer_manager || !trainer_manager->getTrainer())
+            return;
+        const auto num_points = visiblePointCloudPointCount(scene_);
+        const auto count = num_points > 0 ? num_points : scene_.getTrainingModelGaussianCount();
+        if (count > 0) {
+            ui::PointCloudModeChanged{
+                .enabled = true,
+                .voxel_size = computeDatasetPointCloudVoxelSize(scene_, count)}
+                .emit();
+        }
     }
 
     void SceneManager::syncLearnedSkyboxNode() {

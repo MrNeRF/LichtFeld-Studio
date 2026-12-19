@@ -1780,6 +1780,14 @@ namespace lfs::vis {
             GTEST_SKIP() << "CUDA device unavailable";
         const auto dataset = temporary_.path / "reset-mask-dataset";
         write_minimal_transforms_dataset(dataset);
+        const auto depth = temporary_.path / "depth.png";
+        const auto normal = temporary_.path / "normal.png";
+        const auto rgb = core::image_codecs::encode_png(std::vector<std::uint8_t>(64 * 64 * 3, 200), 64, 64, 3);
+        lfs::test::licht::write_file_bytes(dataset / "frame_0001.png", rgb);
+        const std::vector<std::uint16_t> depth_pixels(64 * 64, 49151);
+        const std::vector<std::uint16_t> normal_pixels(64 * 64 * 3, 49151);
+        ASSERT_TRUE(core::save_png(depth, depth_pixels.data(), 64, 64, 1, 16, 6));
+        ASSERT_TRUE(core::save_png(normal, normal_pixels.data(), 64, 64, 3, 16, 6));
         VisualizerImpl viewer(projectOptions());
         installSessionTestInputController(viewer);
         ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
@@ -1794,14 +1802,30 @@ namespace lfs::vis {
         const auto* node = *found;
         const auto original_uuid = node->uuid;
         const auto image = node->camera->image_path();
-        auto png = std::make_shared<const std::vector<std::byte>>(core::image_codecs::encode_png(std::vector<std::uint8_t>{255}, 1, 1, 1));
-        ASSERT_TRUE(viewer.applyCameraMask(original_uuid, image, png, 1, 1));
+        node->camera->set_depth_path(depth);
+        node->camera->set_normal_path(normal);
+        node->camera->load_image_size(1, 32);
+        ASSERT_EQ(node->camera->load_and_get_depth(1, 32).shape(), core::TensorShape({32, 32}));
+        ASSERT_EQ(node->camera->load_and_get_normal(1, 32, {}).shape(), core::TensorShape({3, 32, 32}));
+        auto png = std::make_shared<const std::vector<std::byte>>(core::image_codecs::encode_png(std::vector<std::uint8_t>(64 * 64, 255), 64, 64, 1));
+        ASSERT_TRUE(viewer.applyCameraMask(original_uuid, image, png, 64, 64));
         const auto asset = node->camera->mask_asset_uuid();
         ASSERT_TRUE(asset);
         ASSERT_TRUE(core::native_fs::remove(node->camera->mask_path()));
+        auto* const manager = viewer.getSceneManager();
+        manager->selectNode(node->id);
+        ASSERT_FALSE(manager->getSelectedNodeNames().empty());
+        (void)manager->getSelectedNodeMask();
         core::events::cmd::ResetTraining{}.emit();
         const auto cameras = scene.getAllCameras();
         ASSERT_EQ(cameras.size(), 1u);
+        ASSERT_NE(scene.getNodeByUuid(original_uuid), nullptr);
+        ASSERT_EQ(cameras.front(), scene.getNodeByUuid(original_uuid)->camera);
+        EXPECT_TRUE(manager->getSelectedNodeNames().empty());
+        EXPECT_FALSE(cameras.front()->image_size_loaded());
+        cameras.front()->load_image_size(1, 64);
+        EXPECT_EQ(cameras.front()->load_and_get_depth(1, 64).shape(), core::TensorShape({64, 64}));
+        EXPECT_EQ(cameras.front()->load_and_get_normal(1, 64, {}).shape(), core::TensorShape({3, 64, 64}));
         EXPECT_EQ(cameras.front()->image_path(), image);
         EXPECT_EQ(cameras.front()->mask_asset_uuid(), asset);
         EXPECT_TRUE(core::native_fs::is_regular_file(cameras.front()->mask_path()));
@@ -1816,6 +1840,39 @@ namespace lfs::vis {
         const auto nodes = saved->scene_graph().nodes();
         ASSERT_TRUE(nodes);
         EXPECT_TRUE(std::ranges::any_of(*nodes, [&](const auto& n) { return n.camera && n.camera->mask_asset_uuid == asset; }));
+    }
+
+    TEST_F(CameraMaskApplyTest, ResetHonorsExplicitEvaluationStrideAboveAutomaticThreshold) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        const auto dataset = temporary_.path / "large-eval-split";
+        write_transforms_dataset_with_cameras(dataset, 513);
+        VisualizerImpl viewer(projectOptions());
+        installSessionTestInputController(viewer);
+        ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        core::param::TrainingParameters params;
+        params.dataset.data_path = dataset;
+        params.optimization.enable_eval = true;
+        viewer.getDataLoader()->setParameters(params);
+        ASSERT_TRUE(viewer.getDataLoader()->loadDataset(dataset));
+
+        const auto eval_count = [&] {
+            return std::ranges::count_if(viewer.getScene().getAllCameras(), [](const auto& camera) {
+                return camera->split() == core::CameraSplit::Eval;
+            });
+        };
+        ASSERT_EQ(eval_count(), 57); // Import uses an automatic stride of nine.
+        viewer.getParameterManager()->getActiveParams().enable_eval = true;
+        auto& editable = viewer.getParameterManager()->getDatasetConfig();
+        editable.test_every = 1;
+        EXPECT_FALSE(viewer.getTrainerManager()->preflightFreshStart());
+        editable.test_every = 3;
+        ASSERT_TRUE(viewer.getTrainerManager()->preflightFreshStart());
+        core::events::cmd::ResetTraining{}.emit();
+        EXPECT_EQ(eval_count(), 171);
+        ASSERT_TRUE(viewer.getTrainerManager()->preflightFreshStart());
+        core::events::cmd::ResetTraining{}.emit();
+        EXPECT_EQ(eval_count(), 171);
     }
 
     TEST_F(CameraMaskApplyTest, ResetPreservesExactCameraTrainingMaskAndSchedule) {

@@ -84,6 +84,8 @@ namespace lfs::vis {
         void setTrainer(std::unique_ptr<lfs::training::Trainer> trainer);
         void setTrainerFromCheckpoint(std::unique_ptr<lfs::training::Trainer> trainer, int checkpoint_iteration);
         [[nodiscard]] bool clearTrainer();
+        // No value when the current trainer has no scene source it can reset in place.
+        [[nodiscard]] std::optional<bool> resetFromCurrentDataset(const core::param::TrainingParameters& params);
         bool hasTrainer() const;
         [[nodiscard]] std::uint64_t trainerGeneration() const {
             return trainer_generation_.load(std::memory_order_acquire);
@@ -300,6 +302,8 @@ namespace lfs::vis {
         [[nodiscard]] AutoScheduleResult executeAutoSchedule(
             ParameterManager& parameters,
             const AutoSchedulePolicy::PrepareOptions& options);
+        [[nodiscard]] bool clearTrainer(bool restore_training_poses);
+        void installTrainer(std::unique_ptr<lfs::training::Trainer> trainer);
         void notifyUnusedCameraMasks();
         void notifySkysphereNotice();
 
@@ -380,6 +384,8 @@ namespace lfs::vis {
 
         // Member variables
         std::unique_ptr<lfs::training::Trainer> trainer_;
+        struct ResetSeed;
+        std::unique_ptr<ResetSeed> reset_seed_;
         EvaluationWeightsPreparer evaluation_weights_preparer_;
         std::unique_ptr<std::jthread> initialization_thread_;
         std::unique_ptr<std::jthread> training_thread_;

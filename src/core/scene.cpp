@@ -6135,6 +6135,11 @@ namespace lfs::core {
     }
 
     bool Scene::reparent(const NodeId node_id, const NodeId new_parent) {
+        return reparent(node_id, new_parent, ReparentLockPolicy::Respect);
+    }
+
+    bool Scene::reparent(const NodeId node_id, const NodeId new_parent, const ReparentLockPolicy lock_policy, const size_t index,
+                         const std::optional<glm::mat4> replacement_local_transform) {
         if (hasExternalPreview(node_id))
             return false;
         if (const auto* parent = getNodeById(new_parent); parent && parent->isExternalPreview())
@@ -6142,7 +6147,7 @@ namespace lfs::core {
         auto* node = getNodeById(node_id);
         if (!node)
             return false;
-        if (static_cast<bool>(node->locked)) {
+        if (lock_policy == ReparentLockPolicy::Respect && static_cast<bool>(node->locked)) {
             LOG_WARN("Cannot reparent '{}': node is locked", node->name);
             return false;
         }
@@ -6171,14 +6176,25 @@ namespace lfs::core {
         if (node->parent_id == new_parent)
             return false;
 
-        const glm::mat4 old_world = getWorldTransform(node_id);
-        const glm::mat4 new_parent_world =
-            new_parent == NULL_NODE ? glm::mat4(1.0f) : getWorldTransform(new_parent);
-        const auto new_local = finiteLocalTransform(new_parent_world, old_world);
+        auto new_local = lock_policy == ReparentLockPolicy::PreserveForReplacement
+                             ? replacement_local_transform
+                             : std::nullopt;
+        if (!new_local) {
+            const glm::mat4 new_parent_world =
+                new_parent == NULL_NODE ? glm::mat4(1.0f) : getWorldTransform(new_parent);
+            new_local = finiteLocalTransform(new_parent_world, getWorldTransform(node_id));
+        }
         if (!new_local) {
             LOG_WARN("Cannot reparent '{}': destination transform cannot preserve a finite world transform",
                      node->name);
             return false;
+        }
+
+        // Grow the destination list before changing the current parent.
+        if (auto* parent = getNodeById(new_parent)) {
+            auto& destination = parent->children;
+            const auto position = std::min(index, destination.size());
+            destination.insert(destination.begin() + static_cast<ptrdiff_t>(position), node_id);
         }
 
         if (node->parent_id != NULL_NODE) {
@@ -6189,11 +6205,6 @@ namespace lfs::core {
         }
 
         node->parent_id = new_parent;
-        if (new_parent != NULL_NODE) {
-            if (auto* p = getNodeById(new_parent)) {
-                p->children.push_back(node_id);
-            }
-        }
 
         // Keep the node visually in place: re-express its world pose in the new parent's frame.
         node->local_transform.set(*new_local, false);

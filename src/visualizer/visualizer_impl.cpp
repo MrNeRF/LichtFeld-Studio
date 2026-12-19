@@ -5612,6 +5612,102 @@ namespace lfs::vis {
         }
 
         const auto preserved_camera = viewport_.camera;
+        const auto init_path = previous_params.init_path;
+        std::optional<lfs::core::param::TrainingParameters> reset_params;
+        if (auto* const param_mgr = services().paramsOrNull(); param_mgr && param_mgr->ensureLoaded()) {
+            reset_params = param_mgr->createForDataset(path, {});
+            reset_params->temporal_training = temporal;
+            if (trainer_manager_) {
+                reset_params->dataset = trainer_manager_->getEditableDatasetParams();
+                reset_params->dataset.data_path = path;
+                reset_params->init_path = init_path;
+                reset_params->add_splat_paths = previous_params.add_splat_paths;
+                reset_params->add_splat_freeze = previous_params.add_splat_freeze;
+                reset_params->freeze_lr_scale = previous_params.freeze_lr_scale;
+                reset_params->exclude_frozen_add_splats_from_export = previous_params.exclude_frozen_add_splats_from_export;
+            }
+        }
+
+        const auto restore_camera = [this, &preserved_camera]() {
+            viewport_.camera = preserved_camera;
+            if (selection_tool_ && selection_tool_->isEnabled()) {
+                selection_tool_->syncDepthFilterToCamera(viewport_);
+            }
+            if (rendering_manager_) {
+                rendering_manager_->markCameraPoseChanged();
+            }
+            ui::CameraMove{
+                .rotation = viewport_.getRotationMatrix(),
+                .translation = viewport_.getTranslation()}
+                .emit();
+            wakeMainLoop();
+        };
+
+        std::optional<TrainerManager::AutoScheduleSuspension> schedule_suspension;
+        if (trainer_manager_)
+            schedule_suspension.emplace(
+                trainer_manager_->suspendAutoScheduleReconciliation(/*defer_ready_publication=*/true));
+
+        // These options change the loaded dataset rather than the next training run.
+        const bool reload_for_dataset_options = !temporal && reset_params &&
+                                                (reset_params->dataset.min_track_length != previous_params.dataset.min_track_length ||
+                                                 reset_params->dataset.images != previous_params.dataset.images ||
+                                                 reset_params->dataset.centralize_dataset != previous_params.dataset.centralize_dataset);
+        struct CameraMask {
+            core::Uuid asset;
+            std::filesystem::path path;
+            std::shared_ptr<const void> owner;
+        };
+        const auto bind_mask = [](core::SceneNode& node, const CameraMask& mask) {
+            node.camera->set_mask_path(mask.path, mask.asset, mask.owner);
+            node.mask_path = core::path_to_utf8(mask.path);
+        };
+        if (trainer_manager_ && reset_params && !reload_for_dataset_options) {
+            auto& scene = scene_manager_->getScene();
+            std::vector<std::pair<core::Uuid, CameraMask>> missing_masks;
+            for (const auto* node : scene.getNodes()) {
+                if (!node || !node->camera || !node->camera->mask_asset_uuid())
+                    continue;
+                std::error_code error;
+                if (lfs::core::native_fs::is_regular_file(node->camera->mask_path(), error))
+                    continue;
+                const auto asset = *node->camera->mask_asset_uuid();
+                auto materialized = project_lifecycle_->materializeCameraMask(asset);
+                if (!materialized) {
+                    LOG_ERROR("Reset could not preserve camera mask: {}", lfs::format_for_developer(materialized.error()));
+                    return;
+                }
+                missing_masks.emplace_back(node->uuid, CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
+            }
+            if (const auto reset = trainer_manager_->resetFromCurrentDataset(*reset_params)) {
+                if (*reset) {
+                    if (!missing_masks.empty()) {
+                        core::Scene::Transaction transaction(scene);
+                        for (const auto& [uuid, mask] : missing_masks) {
+                            if (auto* node = scene.getNodeByUuid(uuid); node && node->camera)
+                                bind_mask(*node, mask);
+                        }
+                        scene.notifyMutation(core::Scene::MutationType::CAMERA_MASK_CHANGED);
+                    }
+                    scene_manager_->clearSelection();
+                    scene_manager_->syncLearnedSkyboxNode();
+                    scene_manager_->showDatasetPointCloud();
+                    // Undo entries from the old training graph cannot be replayed after reset.
+                    op::undoHistory().clear();
+                    data_loader_->setParameters(*reset_params);
+                    restore_camera();
+                } else {
+                    LOG_ERROR("Reset could not restore the training source while preserving the scene");
+                    lfs::ErrorBus::instance().publish(makeFrameNotification(
+                        lfs::ErrorCode::Unavailable, lfs::ErrorDomain::App, lfs::Severity::Warning,
+                        lfs::ErrorSurface::Toast, LOC("selection.operation_failed_generic"),
+                        "Reset could not restore the training source while preserving the scene", {},
+                        LFS_SOURCE_SITE_CURRENT(), "training.reset"));
+                }
+                return;
+            }
+        }
+
         const auto preserved_transforms = collectResetTransforms(scene_manager_->getScene());
         struct CameraTrainingBaseIdentity {
             std::filesystem::path image_path;
@@ -5649,11 +5745,6 @@ namespace lfs::vis {
         }
         // Reloading the source dataset reconstructs cameras, but project-only
         // masks belong to those images, not to the newly generated node UUIDs.
-        struct CameraMask {
-            core::Uuid asset;
-            std::filesystem::path path;
-            std::shared_ptr<const void> owner;
-        };
         std::map<std::filesystem::path, CameraMask> preserved_masks;
         for (const auto* node : scene_manager_->getScene().getNodes()) {
             if (!node || !node->camera || !node->camera->mask_asset_uuid())
@@ -5667,42 +5758,8 @@ namespace lfs::vis {
             preserved_masks.insert_or_assign(node->camera->image_path().lexically_normal(), CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
         }
 
-        const auto init_path = previous_params.init_path;
-        std::optional<lfs::core::param::TrainingParameters> reset_params;
-        if (auto* const param_mgr = services().paramsOrNull(); param_mgr && param_mgr->ensureLoaded()) {
-            reset_params = param_mgr->createForDataset(path, {});
-            reset_params->temporal_training = temporal;
-            if (trainer_manager_) {
-                reset_params->dataset = trainer_manager_->getEditableDatasetParams();
-                reset_params->dataset.data_path = path;
-                reset_params->init_path = init_path;
-                reset_params->add_splat_paths = previous_params.add_splat_paths;
-                reset_params->add_splat_freeze = previous_params.add_splat_freeze;
-                reset_params->freeze_lr_scale = previous_params.freeze_lr_scale;
-                reset_params->exclude_frozen_add_splats_from_export = previous_params.exclude_frozen_add_splats_from_export;
-            }
+        if (reset_params)
             data_loader_->setParameters(*reset_params);
-        }
-
-        const auto restore_camera = [this, &preserved_camera]() {
-            viewport_.camera = preserved_camera;
-            if (selection_tool_ && selection_tool_->isEnabled()) {
-                selection_tool_->syncDepthFilterToCamera(viewport_);
-            }
-            if (rendering_manager_) {
-                rendering_manager_->markCameraPoseChanged();
-            }
-            ui::CameraMove{
-                .rotation = viewport_.getRotationMatrix(),
-                .translation = viewport_.getTranslation()}
-                .emit();
-            wakeMainLoop();
-        };
-
-        std::optional<TrainerManager::AutoScheduleSuspension> schedule_suspension;
-        if (trainer_manager_)
-            schedule_suspension.emplace(
-                trainer_manager_->suspendAutoScheduleReconciliation(/*defer_ready_publication=*/true));
 
         auto result = data_loader_->loadDataset(path);
         if (!result && reset_params && init_path && !init_path->empty()) {
@@ -5742,8 +5799,7 @@ namespace lfs::vis {
                 const auto found = preserved_masks.find(node->camera->image_path().lexically_normal());
                 if (found == preserved_masks.end())
                     continue;
-                node->camera->set_mask_path(found->second.path, found->second.asset, found->second.owner);
-                scene.getNodeByUuid(node->uuid)->mask_path = core::path_to_utf8(found->second.path);
+                bind_mask(*scene.getNodeByUuid(node->uuid), found->second);
                 restored = true;
             }
             if (restored)

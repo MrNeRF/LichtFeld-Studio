@@ -4942,21 +4942,7 @@ namespace lfs::training {
                                 return lhs->image_name() < rhs->image_name();
                             return lhs->uid() < rhs->uid();
                         });
-                    int test_every = std::max(1, params.dataset.test_every);
-                    if (hold_out && !params.overrides.has_dataset_key("test_every") &&
-                        source_cameras.size() > 512) {
-                        constexpr size_t kDefaultMaxAutoEvalImages = 64;
-                        const int auto_stride = static_cast<int>(
-                            (source_cameras.size() + kDefaultMaxAutoEvalImages - 1) /
-                            kDefaultMaxAutoEvalImages);
-                        if (auto_stride > test_every) {
-                            LOG_INFO("Large dataset ({} photos): auto-scaling default test_every {} -> {} (~{} eval images; pass --test-every to override)",
-                                     source_cameras.size(), test_every, auto_stride,
-                                     (source_cameras.size() + static_cast<size_t>(auto_stride) - 1) /
-                                         static_cast<size_t>(auto_stride));
-                            test_every = auto_stride;
-                        }
-                    }
+                    const int test_every = effectiveEvaluationStride(params, source_cameras.size());
                     for (size_t i = 0; i < source_cameras.size(); ++i) {
                         const bool is_val =
                             hold_out &&
@@ -5573,6 +5559,13 @@ namespace lfs::training {
         if (!staged_initialization_)
             lfs::core::set_measured_frame_headroom_bytes(0);
         releaseInitializationGlobals();
+    }
+
+    void Trainer::restore_camera_poses_before_reset() {
+        if (pose_refinement_) {
+            std::unique_lock lock(render_mutex_);
+            pose_refinement_->restore();
+        }
     }
 
     void Trainer::prewarm_image_decoders() {

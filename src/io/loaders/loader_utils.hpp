@@ -253,7 +253,7 @@ namespace lfs::io {
                 auto center_dev = center.device() == point_cloud->means.device()
                                       ? center
                                       : center.to(point_cloud->means.device());
-                point_cloud->means.sub_(center_dev);
+                point_cloud->means = point_cloud->means - center_dev;
             }
 
             auto neg_center = center.neg();

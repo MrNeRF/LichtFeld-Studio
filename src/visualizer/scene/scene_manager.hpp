@@ -330,6 +330,7 @@ namespace lfs::vis {
         [[nodiscard]] bool canDetachTrainingMotion() const;
         void switchToEditMode(); // Keep trained model, discard dataset
         void syncLearnedSkyboxNode();
+        void showDatasetPointCloud();
         [[nodiscard]] bool learnedSkyboxVisible() const;
 
         // For rendering - gets appropriate model
