@@ -4,6 +4,7 @@
 
 #include "core/tensor.hpp"
 #include "rendering/point_cloud_vulkan_renderer.hpp"
+#include "visualizer_cuda_test_utils.hpp"
 
 #include <SDL3/SDL.h>
 #include <array>
@@ -312,6 +313,9 @@ namespace {
     }
 
     TEST_F(PointCloudVulkanProjectionTest, InPlaceEditUploadsOnNewRevisionAndBoolMaskHidesPoints) {
+        if (!lfs::vis::test::cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+
         points({0, 0, -4, 2, 0, -4}, {1, 0, 0, 0, 1, 0});
         positions = positions.to(Device::CUDA);
         colors = colors.to(Device::CUDA);
