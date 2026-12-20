@@ -9,6 +9,7 @@
 
 set(LFS_CORE_CUDA_SOURCES
     collision_voxelization.cu
+    voxel_surface.cu
     memory_arena.cu
     exportable_storage.cpp
     lanczos_resize/lanczos_resize.cu

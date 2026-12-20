@@ -159,6 +159,15 @@ if(WIN32)
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
 endif()
 
+add_executable(lichtfeld_schematic_tests test_schematic.cpp)
+target_compile_features(lichtfeld_schematic_tests PRIVATE cxx_std_23)
+target_link_libraries(lichtfeld_schematic_tests PRIVATE lfs_io lfs_core GTest::gtest_main CUDA::cudart CUDA::cuda_driver ZLIB::ZLIB)
+add_test(NAME lichtfeld.schematic COMMAND lichtfeld_schematic_tests)
+if(WIN32)
+    set_tests_properties(lichtfeld.schematic PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:lfs_core>")
+endif()
+
 add_executable(lichtfeld_collision_tests test_collision.cpp
     ../src/app/converter.cpp ../src/app/converter_overwrite.cpp ../src/app/converter_output_paths.cpp)
 target_compile_features(lichtfeld_collision_tests PRIVATE cxx_std_23)
