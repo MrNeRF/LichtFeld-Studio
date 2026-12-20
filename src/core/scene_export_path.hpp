@@ -34,6 +34,7 @@ namespace lfs::core {
         SceneExporterInfo{ExportFormat::GLB, {".glb"}, false},
         SceneExporterInfo{ExportFormat::TRIGSBIN, {".trigsbin"}, true},
         SceneExporterInfo{ExportFormat::ASOG, {".asog"}, true},
+        SceneExporterInfo{ExportFormat::SCHEMATIC, {".schem"}, true},
     };
 
     static_assert([] {
@@ -51,6 +52,7 @@ namespace lfs::core {
         case ExportFormat::PLY:
         case ExportFormat::TRIGSBIN:
         case ExportFormat::ASOG:
+        case ExportFormat::SCHEMATIC:
         case ExportFormat::SOG:
         case ExportFormat::SPZ:
             return kSceneExporterRegistry[static_cast<std::size_t>(format)].extensions[0];
@@ -83,6 +85,7 @@ namespace lfs::core {
         case ExportFormat::PLY: return "PLY";
         case ExportFormat::TRIGSBIN: return "TRiGS";
         case ExportFormat::ASOG: return "ASOG";
+        case ExportFormat::SCHEMATIC: return "Voxel Schematic";
         case ExportFormat::SOG: return "SOG";
         case ExportFormat::SPZ: return "SPZ";
         default: return {};

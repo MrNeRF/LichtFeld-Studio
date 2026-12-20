@@ -43,7 +43,8 @@ namespace lfs::core {
                               GLB = 13,
                               TRIGSBIN = 14,
                               ASOG = 15,
-                              COUNT = 16 }; // Keep last; the scene exporter registry must cover every format.
+                              SCHEMATIC = 16,
+                              COUNT = 17 }; // Keep last; the scene exporter registry must cover every format.
 
 // Event macro using shared event bridge (solves singleton duplication between exe and Python module)
 #define EVENT(Name, ...)                                   \

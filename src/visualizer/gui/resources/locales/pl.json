@@ -1138,6 +1138,7 @@
     "format.ssog": "SSOG (strumieniowanie PlayCanvas)",
     "format.sog_supersplat": "SOG (SuperSplat)",
     "format.spz_niantic": "SPZ (Niantic)",
+    "format.schematic": "Voxel Schematic (.schem)",
     "format.asog": "ASOG (.asog)",
     "format.trigsbin": "TRiGS (.trigsbin)",
     "format.glb_gltf": "GLB (glTF)",
@@ -1964,6 +1965,7 @@
     "new_project_action": "Nowy projekt...",
     "format_description": {
       "trigsbin": "Animowane splaty w czasie ciągłym",
+      "schematic": "Skompresowany blokowy schemat wokseli (.schem)",
       "asog": "Animowane splaty z kwantyzowanym ruchem",
       "ply": "Edycja i wymiana danych",
       "sog": "Skompresowany format SuperSplat",

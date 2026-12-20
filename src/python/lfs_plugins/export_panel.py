@@ -33,6 +33,7 @@ class ExportFormat(IntEnum):
     GLB = 13
     TRIGSBIN = 14
     ASOG = 15
+    SCHEMATIC = 16
 
 
 FORMAT_INFO = (
@@ -47,6 +48,7 @@ FORMAT_INFO = (
     (ExportFormat.USD, "export.format.usd_openusd", "export_dialog.format_description.usd"),
     (ExportFormat.NUREC_USDZ, "export.format.usdz_nurec", "export_dialog.format_description.nurec_usdz"),
     (ExportFormat.HTML_VIEWER, "export.format.html_viewer", "export_dialog.format_description.html_viewer"),
+    (ExportFormat.SCHEMATIC, "export.format.schematic", "export_dialog.format_description.schematic"),
     (ExportFormat.COLMAP, "export.format.colmap_sparse", "export_dialog.format_description.colmap"),
 )
 
@@ -61,6 +63,7 @@ EXPORT_PROGRESS_FORMAT_NAMES = {
     ExportFormat.GLB: "GLB",
     ExportFormat.TRIGSBIN: "TRiGS",
     ExportFormat.ASOG: "ASOG",
+    ExportFormat.SCHEMATIC: "Voxel Schematic",
     ExportFormat.HTML_VIEWER: "HTML",
     ExportFormat.USD: "USD",
     ExportFormat.NUREC_USDZ: "USDZ",
@@ -178,7 +181,7 @@ class ExportPanel(Panel):
         model.bind_func("show_no_models", lambda: not self._has_models)
         model.bind_func("show_new_project", lambda: self._show_new_project)
         model.bind_func("show_model_selection", lambda: self._format != ExportFormat.COLMAP)
-        model.bind_func("show_sh_degree", lambda: self._format != ExportFormat.COLMAP)
+        model.bind_func("show_sh_degree", lambda: self._format not in (ExportFormat.COLMAP, ExportFormat.SCHEMATIC))
         model.bind_func("show_ssog_settings", lambda: self._format == ExportFormat.SSOG)
         model.bind_func("ssog_bundle", lambda: self._ssog_bundle)
         model.bind_event("toggle_ssog_bundle", self._on_toggle_ssog_bundle)
@@ -332,7 +335,7 @@ class ExportPanel(Panel):
         self._dirty_model("rad_flip_y")
 
     def _show_include_provenance(self):
-        if self._format == ExportFormat.COLMAP:
+        if self._format in (ExportFormat.COLMAP, ExportFormat.SCHEMATIC):
             return False
         if self._format == ExportFormat.GLB or (self._format == ExportFormat.SPZ and self._spz_version == 3):
             return False
@@ -1037,6 +1040,8 @@ class ExportPanel(Panel):
             return lf.ui.save_sog_file_dialog(default_name)
         if self._format == ExportFormat.SPZ:
             return lf.ui.save_spz_file_dialog(default_name)
+        if self._format == ExportFormat.SCHEMATIC:
+            return lf.ui.save_schematic_file_dialog(default_name)
         if self._format == ExportFormat.ASOG:
             return lf.ui.save_asog_file_dialog(default_name)
         if self._format == ExportFormat.TRIGSBIN:
@@ -1146,7 +1151,7 @@ class ExportPanel(Panel):
                     int(self._format),
                     path,
                     selected_nodes,
-                    self._export_sh_degree,
+                    0 if self._format == ExportFormat.SCHEMATIC else self._export_sh_degree,
                     rad_flip_y=self._rad_flip_y,
                     rad_streamable=self._rad_streamable,
                     spz_version=self._spz_version,

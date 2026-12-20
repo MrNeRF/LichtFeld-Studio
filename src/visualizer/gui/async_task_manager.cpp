@@ -32,9 +32,11 @@
 #include "gui/utils/native_file_dialog.hpp"
 #include "gui/video_export_utils.hpp"
 #include "internal/resource_paths.hpp"
+#include "io/atomic_output.hpp"
 #include "io/collision_export.hpp"
 #include "io/exporter.hpp"
 #include "io/formats/colmap.hpp"
+#include "io/schematic.hpp"
 #include "io/temporal_export.hpp"
 #include "io/video/video_export_schedule.hpp"
 #include "io/video_frame_extractor.hpp"
@@ -153,6 +155,7 @@ namespace lfs::vis::gui {
         case ExportFormat::SPZ: return "SPZ";
         case ExportFormat::TRIGSBIN: return "TRiGS";
         case ExportFormat::ASOG: return "ASOG";
+        case ExportFormat::SCHEMATIC: return "Voxel Schematic";
         case ExportFormat::GLB: return "GLB";
         case ExportFormat::HTML_VIEWER: return "HTML";
         case ExportFormat::USD: return "USD";
@@ -2248,6 +2251,7 @@ namespace lfs::vis::gui {
         case ExportFormat::HTML_VIEWER:
         case ExportFormat::USD:
         case ExportFormat::RAD:
+        case ExportFormat::SCHEMATIC:
             return true;
         default:
             return false;
@@ -2998,6 +3002,20 @@ namespace lfs::vis::gui {
                             } else {
                                 error_msg = result.error().message;
                                 cancelled = result.error().code == lfs::io::ErrorCode::CANCELLED;
+                            }
+                            break;
+                        }
+                        case ExportFormat::SCHEMATIC: {
+                            const core::CollisionSettings settings{.opacity = .25f, .auto_resolution = true};
+                            const core::SurfaceOptions options{.reject_white = true};
+                            try {
+                                const auto volume = core::voxelizeColors(*splat_data, settings, glm::mat4(1), stop_token,
+                                                                         io::scale_export_progress(update_progress, 0, .65f), options);
+                                io::writeSchematic(volume, path, settings, stop_token, io::scale_export_progress(update_progress, .65f, 1), options);
+                                success = true;
+                            } catch (const core::OperationCancelled&) {
+                                cancelled = true;
+                                error_msg = LOC(lichtfeld::Strings::Runtime::EXPORT_CANCELLED);
                             }
                             break;
                         }

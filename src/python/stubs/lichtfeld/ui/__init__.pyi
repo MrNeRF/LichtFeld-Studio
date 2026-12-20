@@ -2114,6 +2114,8 @@ def save_spz_file_dialog(default_name: str = 'export') -> str:
     Open a save file dialog for SPZ files. Returns empty string if cancelled.
     """
 
+def save_schematic_file_dialog(default_name: str = "scene.schem") -> str: ...
+
 def save_asog_file_dialog(default_name: str = 'export') -> str:
     """
     Open a save file dialog for an ASOG file. Returns empty string if cancelled.

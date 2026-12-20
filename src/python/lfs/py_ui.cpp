@@ -3715,6 +3715,14 @@ namespace lfs::python {
             "Open a save file dialog for SPZ files. Returns empty string if cancelled.");
 
         m.def(
+            "save_schematic_file_dialog",
+            [](const std::string& default_name) {
+                return lfs::core::path_to_utf8(lfs::vis::gui::SaveSchematicFileDialog(default_name));
+            },
+            nb::arg("default_name") = "scene.schem",
+            "Choose a Voxel Schematic path. Returns empty string if cancelled.");
+
+        m.def(
             "save_asog_file_dialog",
             [](const std::string& default_name) {
                 return lfs::core::path_to_utf8(lfs::vis::gui::SaveAsogFileDialog(default_name));

@@ -1138,6 +1138,7 @@
     "format.ssog": "SSOG（PlayCanvas 流式传输）",
     "format.sog_supersplat": "SOG（SuperSplat）",
     "format.spz_niantic": "SPZ（Niantic）",
+    "format.schematic": "Voxel Schematic (.schem)",
     "format.asog": "ASOG (.asog)",
     "format.trigsbin": "TRiGS (.trigsbin)",
     "format.glb_gltf": "GLB (glTF)",
@@ -1964,6 +1965,7 @@
     "new_project_action": "新建项目...",
     "format_description": {
       "trigsbin": "连续时间动画飞溅",
+      "schematic": "压缩块状体素结构文件 (.schem)",
       "asog": "运动经过量化的动画高斯泼溅",
       "ply": "编辑与数据交换",
       "sog": "压缩的 SuperSplat 格式",

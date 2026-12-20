@@ -1138,6 +1138,7 @@
     "format.ssog": "SSOG (PlayCanvas 스트리밍)",
     "format.sog_supersplat": "SOG (SuperSplat)",
     "format.spz_niantic": "SPZ (Niantic)",
+    "format.schematic": "Voxel Schematic (.schem)",
     "format.asog": "ASOG (.asog)",
     "format.trigsbin": "TRiGS (.trigsbin)",
     "format.glb_gltf": "GLB (glTF)",
@@ -1964,6 +1965,7 @@
     "new_project_action": "새 프로젝트...",
     "format_description": {
       "trigsbin": "연속 시간 애니메이션 스플랫",
+      "schematic": "압축된 블록 기반 복셀 스키매틱 (.schem)",
       "asog": "움직임을 양자화한 애니메이션 스플랫",
       "ply": "편집 및 데이터 교환",
       "sog": "압축된 SuperSplat 형식",

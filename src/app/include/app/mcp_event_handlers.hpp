@@ -112,6 +112,8 @@ namespace lfs::app {
             return "colmap";
         case core::ExportFormat::TRIGSBIN:
             return "trigsbin";
+        case core::ExportFormat::SCHEMATIC:
+            return "schematic";
         case core::ExportFormat::ASOG:
             return "asog";
         case core::ExportFormat::GLB:

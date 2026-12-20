@@ -1138,6 +1138,7 @@
     "format.ssog": "SSOG (PlayCanvas-Streaming)",
     "format.sog_supersplat": "SOG (SuperSplat)",
     "format.spz_niantic": "SPZ (Niantic)",
+    "format.schematic": "Voxel Schematic (.schem)",
     "format.asog": "ASOG (.asog)",
     "format.trigsbin": "TRiGS (.trigsbin)",
     "format.glb_gltf": "GLB (glTF)",
@@ -1964,6 +1965,7 @@
     "new_project_action": "Neues Projekt...",
     "format_description": {
       "trigsbin": "Animierte Splats mit kontinuierlicher Zeit",
+      "schematic": "Komprimiertes blockbasiertes Voxel-Schema (.schem)",
       "asog": "Animierte Splats mit quantisierter Bewegung",
       "ply": "Bearbeitung und Austausch",
       "sog": "Komprimiertes SuperSplat-Format",

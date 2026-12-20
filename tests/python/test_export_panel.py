@@ -189,6 +189,7 @@ def test_export_panel_builds_format_and_model_records(export_panel_module):
         {"index": "4", "label": "export.format.usd_openusd", "description": "export_dialog.format_description.usd", "selected": False},
         {"index": "5", "label": "export.format.usdz_nurec", "description": "export_dialog.format_description.nurec_usdz", "selected": False},
         {"index": "3", "label": "export.format.html_viewer", "description": "export_dialog.format_description.html_viewer", "selected": False},
+        {"index": "16", "label": "export.format.schematic", "description": "export_dialog.format_description.schematic", "selected": False},
         {"index": "7", "label": "export.format.colmap_sparse", "description": "export_dialog.format_description.colmap", "selected": False},
     ]
     assert panel._handle.records["models"] == [

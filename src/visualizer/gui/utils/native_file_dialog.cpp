@@ -965,6 +965,12 @@ namespace lfs::vis::gui {
         return result;
     }
 
+    std::filesystem::path SaveSchematicFileDialog(const std::string& defaultName) {
+        std::filesystem::path result;
+        runDialog(makeSaveFileRequest(singleExtensionFilter("Voxel Schematic", ".schem"), {}, defaultName, ".schem"), result);
+        return result;
+    }
+
     std::filesystem::path SaveAsogFileDialog(const std::string& defaultName) {
         std::filesystem::path result;
         runDialog(makeSaveFileRequest(singleExtensionFilter("ASOG", ".asog"),

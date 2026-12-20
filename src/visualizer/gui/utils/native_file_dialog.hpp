@@ -83,6 +83,7 @@ namespace lfs::vis::gui {
     LFS_VIS_API std::filesystem::path SaveSsogFileDialog(const std::string& defaultName);
     LFS_VIS_API std::filesystem::path SaveSpzFileDialog(const std::string& defaultName,
                                                         const std::filesystem::path& defaultPath = {});
+    LFS_VIS_API std::filesystem::path SaveSchematicFileDialog(const std::string& defaultName);
     LFS_VIS_API std::filesystem::path SaveAsogFileDialog(const std::string& defaultName);
     LFS_VIS_API std::filesystem::path SaveTrigsbinFileDialog(const std::string& defaultName);
     LFS_VIS_API std::filesystem::path SaveGlbFileDialog(const std::string& defaultName,
