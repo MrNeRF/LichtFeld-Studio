@@ -27,6 +27,7 @@
 #include "io/ply_to_rad_lod.hpp"
 #include "io/project_document.hpp"
 #include "io/project_operations.hpp"
+#include "io/schematic.hpp"
 #include "io/temporal_export.hpp"
 #include "rendering/mesh2splat.hpp"
 #include "training/components/temporal_motion_state.hpp"
@@ -786,7 +787,11 @@ namespace lfs::app {
             options.settings.validate();
             const auto binary = std::filesystem::path(options.output_path).replace_extension(".bin");
             std::filesystem::path existing;
-            for (const auto& target : {options.output_path, binary}) {
+            const bool schematic = lfs::core::has_extension(options.output_path, ".schem");
+            std::vector<std::filesystem::path> targets{options.output_path};
+            if (!schematic)
+                targets.push_back(binary);
+            for (const auto& target : targets) {
                 std::error_code ec;
                 if (target == options.input_path || core::native_fs::equivalent(target, options.input_path, ec))
                     throw std::invalid_argument("Voxel output must not replace the input splat file");
@@ -797,14 +802,22 @@ namespace lfs::app {
                 }
             }
             if (!options.overwrite && !existing.empty()) {
-                std::println("Both {} and {} will be replaced.", core::path_to_utf8(options.output_path),
-                             core::path_to_utf8(binary));
+                if (!schematic)
+                    std::println("Both {} and {} will be replaced.", core::path_to_utf8(options.output_path),
+                                 core::path_to_utf8(binary));
                 if (ask_overwrite(existing, std::cin, std::cout) == OverwriteChoice::NO)
                     return 0;
             }
             TerminalProgressBar bar("Voxelize");
             const auto stop = run.stop_token();
             const auto progress = std::bind_front(&TerminalProgressBar::report, &bar);
+            if (schematic) {
+                auto result = io::exportSchematic(options.input_path, options.output_path, options.settings, stop, progress, options.surface);
+                bar.complete();
+                std::println("Saved {} x {} x {}, {} non-air blocks, {} materials, cell size {} scene units: {}",
+                             result.dimensions.x, result.dimensions.y, result.dimensions.z, result.occupied, result.materials, result.voxel_size, core::path_to_utf8(options.output_path));
+                return 0;
+            }
             auto source = io::loadCollisionSource(options.input_path, stop, io::scale_export_progress(progress, 0, .2f));
             auto volume = core::generateCollision(source, options.settings, stop, io::scale_export_progress(progress, .2f, .8f), {}, io::checkCollisionExportMixedBlocks);
             source = {};

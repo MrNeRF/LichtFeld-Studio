@@ -5,6 +5,7 @@
 #include "core/argument_parser.hpp"
 #include "core/environment.hpp"
 #include "core/error.hpp"
+#include "core/file_extensions.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/optimization_properties.hpp"
@@ -753,7 +754,7 @@ namespace {
                 "LichtFeld Studio: High-performance CUDA implementation of 3D Gaussian Splatting algorithm.\n",
                 "\nSUBCOMMANDS:\n"
                 "convert -- Convert between .ply, .sog, .ssog, .spz, .usd/.usda/.usdc, .html\n"
-                "voxelize -- Generate a .voxel.json/.voxel.bin collision pair\n"
+                "voxelize -- Generate a .voxel.json/.voxel.bin collision pair or a Voxel Schematic (.schem)\n"
                 "compare -- Score test images against reference images\n"
                 "eval -- Score a finished model or splat file against its images\n"
                 "mesh2splat -- Convert a mesh file to Gaussian splats\n"
@@ -3694,20 +3695,23 @@ lfs::core::args::parse_args(const int argc, const char* const argv[]) {
         }
 
         if (arg1 == "voxelize") {
-            ::args::ArgumentParser parser("Generate a .voxel.json/.voxel.bin collision pair.",
-                                          "Scene-unit distances, squared scene-unit areas. Connected filtering, fill/carve and surfaces are deferred.");
+            ::args::ArgumentParser parser("Generate a .voxel.json/.voxel.bin collision pair or a Voxel Schematic (.schem).",
+                                          "Scene-unit distances, squared scene-unit areas. Use --auto for roughly 360 blocks across a schematic.");
             parser.Prog(std::string(argv[0]) + " voxelize");
             ::args::HelpFlag help(parser, "help", "Display help", {'h', "help"});
             ::args::Positional<std::string> input(parser, "input", "Gaussian splat file or SOG/SSOG folder");
-            ::args::Positional<std::string> output(parser, "output", "Output .voxel.json");
-            ::args::ValueFlag<std::string> out(parser, "path", "Output .voxel.json", {'o', "output"});
+            ::args::Positional<std::string> output(parser, "output", "Output .voxel.json or .schem");
+            ::args::ValueFlag<std::string> out(parser, "path", "Output .voxel.json or .schem", {'o', "output"});
             VoxelizeMode mode;
-            ::args::ValueFlag<float> size(parser, "size", "Cell edge (default 0.05)", {"voxel-size"}, mode.settings.voxel_size);
+            ::args::ValueFlag<std::string> crop(parser, "bounds", "Schematic bounds in source axes xmin,ymin,zmin,xmax,ymax,zmax", {"crop"});
+            ::args::Flag white(parser, "white", "Discard weak, unsupported bright haze while retaining solid white surfaces", {"reject-white"});
+            ::args::Flag largest(parser, "largest", "Keep only the largest connected surface", {"largest-component"});
+            ::args::ValueFlag<float> size(parser, "size", "Cell edge (0.05 for collision, 0.25 for schematic)", {"voxel-size"}, mode.settings.voxel_size);
             ::args::ValueFlag<float> opacity(parser, "opacity", "Accumulated opacity threshold [0,1)", {"voxel-opacity"}, mode.settings.opacity);
-            ::args::ValueFlag<float> area(parser, "area", "Maximum Gaussian area; 0 automatic", {"max-gaussian-area"}, mode.settings.max_gaussian_area);
+            ::args::ValueFlag<float> area(parser, "area", "Maximum Gaussian area (0 disables the explicit limit)", {"max-gaussian-area"}, mode.settings.max_gaussian_area);
             ::args::ValueFlag<std::string> filter(parser, "filter", "cleanup (default) or none", {"filter"});
             ::args::Flag automatic(parser, "auto", "Scale-relative automatic resolution", {"auto"});
-            ::args::Flag overwrite(parser, "overwrite", "Replace BOTH output files", {'y', "overwrite"});
+            ::args::Flag overwrite(parser, "overwrite", "Replace output file(s)", {'y', "overwrite"});
             LogLevelFlag log_level(parser);
             try {
                 parser.ParseArgs(std::vector<std::string>(argv + 2, argv + argc));
@@ -3719,13 +3723,33 @@ lfs::core::args::parse_args(const int argc, const char* const argv[]) {
                 mode.output_path = absolute_input_path(out ? ::args::get(out) : ::args::get(output));
                 if (!native_fs::exists(mode.input_path))
                     return std::unexpected("Input not found: " + path_to_utf8(mode.input_path));
-                if (!path_to_utf8(mode.output_path.filename()).ends_with(".voxel.json"))
-                    return std::unexpected("Output must end in .voxel.json");
+                const bool schematic = lfs::core::has_extension(mode.output_path, ".schem");
+                if ((white || largest || crop) && !schematic)
+                    return std::unexpected("Surface options require .schem output");
+                mode.surface.reject_white = white;
+                mode.surface.largest_component = largest;
+                auto parse_box = [](const std::string& value, glm::vec3& low, glm::vec3& high) {
+                    const char* p = value.data();
+                    const auto end = p + value.size();
+                    for (int a = 0; a < 6; ++a) {
+                        auto& v = a < 3 ? low[a] : high[a - 3];
+                        auto [next, ec] = std::from_chars(p, end, v);
+                        if (ec != std::errc{} || !std::isfinite(v) || (a == 5 ? next != end : next == end || *next != ','))
+                            return false;
+                        if (a < 5)
+                            p = next + 1;
+                    }
+                    return glm::all(glm::lessThan(low, high));
+                };
+                if (crop && !parse_box(::args::get(crop), mode.surface.low, mode.surface.high))
+                    return std::unexpected("Bounds require six comma-separated coordinates with minimum below maximum");
+                if (!schematic && !path_to_utf8(mode.output_path.filename()).ends_with(".voxel.json"))
+                    return std::unexpected("Output must end in .voxel.json or .schem");
                 if (filter && ::args::get(filter) != "cleanup" && ::args::get(filter) != "none")
-                    return std::unexpected("--filter supports cleanup or none; connected filtering is deferred");
+                    return std::unexpected("--filter supports cleanup or none");
                 mode.settings.cleanup = !filter || ::args::get(filter) == "cleanup";
                 mode.settings.auto_resolution = automatic;
-                mode.settings.voxel_size = ::args::get(size);
+                mode.settings.voxel_size = schematic && !size ? .25f : ::args::get(size);
                 mode.settings.opacity = ::args::get(opacity);
                 mode.settings.max_gaussian_area = ::args::get(area);
                 mode.settings.validate();

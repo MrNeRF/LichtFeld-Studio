@@ -35,6 +35,7 @@
 #include "io/project_inspector.hpp"
 #include "io/project_operations.hpp"
 #include "io/project_recovery.hpp"
+#include "io/schematic.hpp"
 #include "io/splat_path.hpp"
 #include "training/dataset.hpp"
 
@@ -335,6 +336,19 @@ namespace lfs::python {
         nb::class_<core::CollisionVolume>(m, "VoxelVolume")
             .def_prop_ro("occupied_count", [](const core::CollisionVolume& v) { return v.occupied_count; })
             .def_prop_ro("voxel_size", [](const core::CollisionVolume& v) { return v.settings.voxel_size; });
+        m.def(
+            "export_schematic",
+            [](const LogicalPath& input, const LogicalPath& output, core::CollisionSettings settings, bool overwrite, nb::object progress) {
+                if (!overwrite && core::native_fs::exists(output))
+                    throw core::collisionError("collision.replace_required", "Schematic already exists", ErrorCode::InvalidArgument, core::path_to_utf8(output));
+                PyExportProgressCallback report{progress.is_none() ? nb::object{} : progress};
+                nb::gil_scoped_release release;
+                return io::exportSchematic(input, output, settings, {}, report).occupied;
+            },
+            nb::arg("input"), nb::arg("output"), nb::arg("settings") = core::CollisionSettings{.voxel_size = .25f},
+            nb::arg("overwrite") = false, nb::arg("progress") = nb::none(),
+            "Write a compressed voxel schematic (.schem) and return the non-air count. Returning False from progress cancels.");
+
         m.def(
             "generate_voxels",
             [](const LogicalPath& path, core::CollisionSettings settings, nb::object progress) {

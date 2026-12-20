@@ -7,6 +7,7 @@
 #include "core/export.hpp"
 
 #include "core/collision.hpp"
+#include "core/colored_voxels.hpp"
 #include "core/parameters.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +65,7 @@ namespace lfs::core::args {
         std::filesystem::path input_path, output_path;
         CollisionSettings settings;
         bool overwrite = false;
+        SurfaceOptions surface;
     };
     struct Mesh2SplatMode {
         param::Mesh2SplatParameters params;
