@@ -812,6 +812,8 @@ class SlamHandoffMixin:
             session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
             if cancel is not None and cancel.is_set():
                 raise CancelledError()
+            if progress is not None:
+                progress(5, 0, 0)
             if overwrite and requested.exists():
                 if not requested.is_dir():
                     raise FileExistsError(f"Output path exists and is not a directory: {requested}")
@@ -891,6 +893,7 @@ class SlamHandoffMixin:
         self.dataset_export_cancel = cancel
         self.dataset_export_progress = progress_state
         self._shown_export_progress = None
+        self._export_phase_timing = None
         self._export_has_undistort = bool(undistort)
         self.dataset_export_only = export_only
         self.handoff_phase = "exporting"
@@ -1005,6 +1008,7 @@ class SlamHandoffMixin:
             self.dataset_export_cancel = None
         self.export_future = None
         self.dataset_export_progress = self._shown_export_progress = None
+        self._export_phase_timing = None
         self._export_has_undistort = False
         self._handoff_frame_selection = None
         self._handoff_scene_generation = None
@@ -1016,9 +1020,21 @@ class SlamHandoffMixin:
             self._discard_stale_handoff()
             return
         if self.dataset_export_progress is not None:
+            now = time.monotonic()
             current_progress = self.dataset_export_progress[0]
             if current_progress != self._shown_export_progress:
+                prev_timing = getattr(self, "_export_phase_timing", None)
+                if current_progress is not None:
+                    cur_phase, cur_done, _cur_total = current_progress
+                    if prev_timing is None or prev_timing[0] != cur_phase:
+                        self._export_phase_timing = (cur_phase, now, cur_done)
+                else:
+                    self._export_phase_timing = None
                 self._shown_export_progress = current_progress
+                self._export_ui_tick = now
+                self.touch()
+            elif now - float(getattr(self, "_export_ui_tick", 0.0) or 0.0) >= 1.0:
+                self._export_ui_tick = now
                 self.touch()
         if self.handoff_future is not None:
             if not self.handoff_future.done():
@@ -1026,6 +1042,7 @@ class SlamHandoffMixin:
             future, self.handoff_future = self.handoff_future, None
             frame_sel, self._handoff_frame_selection = self._handoff_frame_selection, None
             self.dataset_export_progress = self._shown_export_progress = None
+            self._export_phase_timing = None
             try:
                 apply_dataset = future.result()
                 self._configure_training_params_for_handoff(has_masks=False)

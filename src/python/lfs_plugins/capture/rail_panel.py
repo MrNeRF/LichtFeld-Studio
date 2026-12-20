@@ -7,6 +7,7 @@ from __future__ import annotations
 import html as html_lib
 import os
 import re
+import time
 from pathlib import PurePath
 from urllib.parse import quote
 
@@ -913,7 +914,9 @@ class CaptureRailPanel(Panel):
     def _sum5(cls) -> str:
         s = controller_mod.get()
         if s.dataset_export_only and s.handoff_phase == "exporting":
-            label = lf.ui.tr("capture.dataset_exporting")
+            shown = getattr(s, "_shown_export_progress", None)
+            phase, _done, total = shown or (0, 0, 0)
+            label = cls._export_phase_label(int(phase), int(total))
             pct = cls._handoff_progress_pct()
             return f"{label} · {pct}" if pct else label
         if s.handoff_phase == "handed_off":
@@ -985,6 +988,29 @@ class CaptureRailPanel(Panel):
         return f"Proposed: {prop:,} / {tot:,} {unit}{suffix}"
 
     @staticmethod
+    def _export_phase_label(phase: int, total: int) -> str:
+        if phase == 0:
+            key = "capture.export_scoring_sharpness" if total > 0 else "runtime.export_preparing_data"
+            return lf.ui.tr(key)
+        phases = (
+            "runtime.export_preparing_data",
+            "capture.export_extracting_images",
+            "capture.export_writing_masks",
+            "capture.dataset_export_undistort",
+            "runtime.export_writing_colmap",
+            "capture.export_finalizing",
+        )
+        return lf.ui.tr(phases[phase] if 0 <= phase < len(phases) else phases[0])
+
+    @staticmethod
+    def _format_eta(seconds: float) -> str:
+        secs = max(1, int(round(seconds)))
+        if secs < 60:
+            return f"~{secs}s"
+        mins, rem = divmod(secs, 60)
+        return f"~{mins}m {rem:02d}s"
+
+    @staticmethod
     def _export_phase_fraction(phase: int, completed: int, total: int, *, undistort: bool = False) -> float:
         sub = min(1.0, max(0.0, float(completed) / float(total))) if total > 0 else 0.0
         if undistort:
@@ -994,6 +1020,7 @@ class CaptureRailPanel(Panel):
                 (0.58, 0.68),  # 2: masks
                 (0.68, 0.92),  # 3: undistort
                 (0.94, 0.98),  # 4: writing sparse model
+                (0.98, 0.99),  # 5: finalizing output folder
             )
         else:
             ranges = (
@@ -1002,6 +1029,7 @@ class CaptureRailPanel(Panel):
                 (0.80, 0.90),  # 2: masks
                 (0.90, 0.94),  # 3: undistort (unused when off)
                 (0.94, 0.98),  # 4: writing sparse model
+                (0.98, 0.99),  # 5: finalizing output folder
             )
         if 0 <= phase < len(ranges):
             lo, hi = ranges[phase]
@@ -1043,23 +1071,30 @@ class CaptureRailPanel(Panel):
         val = cls._handoff_progress_value()
         return f"{int(round(min(1.0, max(0.0, val)) * 100))}%"
 
-    @staticmethod
-    def _handoff_text() -> str:
+    @classmethod
+    def _handoff_text(cls) -> str:
         s = controller_mod.get()
         shown = getattr(s, "_shown_export_progress", None)
         if s.handoff_phase == "exporting" or (s.handoff_phase == "loading" and shown is not None):
             phase, completed, total = shown or (0, 0, 0)
-            if s.handoff_phase == "loading" and phase == 4:
+            phase_i, done_i, total_i = int(phase), int(completed), int(total)
+            if s.handoff_phase == "loading" and phase_i == 4:
                 return "Loading dataset & enabling Mask Mode…"
-            phases = (
-                "runtime.export_preparing_data",
-                "capture.dataset_exporting",
-                "capture.stage_mask",
-                "capture.dataset_export_undistort",
-                "runtime.export_writing_colmap",
-            )
-            label = lf.ui.tr(phases[phase] if 0 <= phase < len(phases) else phases[0])
-            return f"{label} · {completed:,} / {total:,}" if total else label
+            label = cls._export_phase_label(phase_i, total_i)
+            timing = getattr(s, "_export_phase_timing", None)
+            elapsed = (time.monotonic() - float(timing[1])) if (timing is not None and timing[0] == phase_i) else 0.0
+            if total_i <= 0:
+                return f"{label} · {int(elapsed)}s" if elapsed >= 2.0 else label
+            text = f"{label} · {done_i:,} / {total_i:,}"
+            if timing is not None and timing[0] == phase_i and 0 < done_i < total_i:
+                delta = done_i - int(timing[2])
+                if elapsed >= 1.5 and delta > 0:
+                    rate = delta / elapsed
+                    eta = (total_i - done_i) / rate
+                    text = f"{text} · {rate:.0f}/s · {cls._format_eta(eta)}"
+            elif timing is not None and timing[0] == phase_i and done_i == 0 and elapsed >= 2.0:
+                text = f"{text} · {int(elapsed)}s"
+            return text
         if s.handoff_phase == "loading":
             return "Loading dataset & enabling Mask Mode…"
         if s.handoff_phase == "settling":

@@ -543,15 +543,19 @@ namespace lfs::python {
                     const auto sel = parseFrameSelection(frame_selection);
                     slam::DatasetExportOptions options{.binary = binary, .undistort = undistort};
                     if (progress) {
-                        options.progress = [&, last_phase = std::optional<slam::DatasetExportPhase>{},
+                        auto cb_mutex = std::make_shared<std::mutex>();
+                        options.progress = [&, cb_mutex, last_phase = std::optional<slam::DatasetExportPhase>{},
                                             last_update = std::chrono::steady_clock::time_point{}](
                                                slam::DatasetExportPhase phase, size_t done, size_t total) mutable {
-                            const auto now = std::chrono::steady_clock::now();
-                            if (phase == last_phase && done != total &&
-                                now - last_update < std::chrono::milliseconds(100))
-                                return;
-                            last_phase = phase;
-                            last_update = now;
+                            {
+                                std::lock_guard lock(*cb_mutex);
+                                const auto now = std::chrono::steady_clock::now();
+                                if (phase == last_phase && done != total &&
+                                    now - last_update < std::chrono::milliseconds(100))
+                                    return;
+                                last_phase = phase;
+                                last_update = now;
+                            }
                             nb::gil_scoped_acquire acquire;
                             (*progress)(static_cast<int>(phase), done, total);
                         };
@@ -577,15 +581,19 @@ namespace lfs::python {
                     auto prepared = std::make_shared<PreparedSlamHandoff>();
                     slam::DatasetExportProgress progress_cb;
                     if (progress) {
-                        progress_cb = [&, last_phase = std::optional<slam::DatasetExportPhase>{},
+                        auto cb_mutex = std::make_shared<std::mutex>();
+                        progress_cb = [&, cb_mutex, last_phase = std::optional<slam::DatasetExportPhase>{},
                                        last_update = std::chrono::steady_clock::time_point{}](
                                           slam::DatasetExportPhase phase, size_t done, size_t total) mutable {
-                            const auto now = std::chrono::steady_clock::now();
-                            if (phase == last_phase && done != total &&
-                                now - last_update < std::chrono::milliseconds(100))
-                                return;
-                            last_phase = phase;
-                            last_update = now;
+                            {
+                                std::lock_guard lock(*cb_mutex);
+                                const auto now = std::chrono::steady_clock::now();
+                                if (phase == last_phase && done != total &&
+                                    now - last_update < std::chrono::milliseconds(100))
+                                    return;
+                                last_phase = phase;
+                                last_update = now;
+                            }
                             nb::gil_scoped_acquire acquire;
                             (*progress)(static_cast<int>(phase), done, total);
                         };

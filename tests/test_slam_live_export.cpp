@@ -4529,3 +4529,45 @@ TEST(SlamColmapExport, OpticalSharpnessCudaMatchesCpuBitExactlyAndReportsPrepari
     EXPECT_EQ(std::get<1>(events.back()), 4u);
     EXPECT_EQ(std::get<2>(events.back()), 4u);
 }
+
+TEST(SlamVideoSeek, ExtractNativeVideoBatchesExtractsAllChunkedFramesWithoutLoss) {
+    if (!hasCudaDeviceForVideoTests())
+        GTEST_SKIP() << "CUDA device required to encode synthetic MP4 fixture";
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_batch_extract";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(p, e);
+        }
+    } cleanup{root};
+
+    const auto video_path = root / "clip.mp4";
+    constexpr int kW = 64;
+    constexpr int kH = 48;
+    constexpr int kFrames = 120;
+    writeSyntheticColorMp4(video_path, kW, kH, 30, kFrames, 0);
+
+    lfs::slam::NativeVideoExtractBatch batch;
+    batch.source = video_path;
+    for (int f = 0; f < kFrames; f += 2) {
+        batch.requests.push_back({static_cast<uint64_t>(f), double(f) / 30.0});
+    }
+    const size_t expected_count = batch.requests.size();
+    std::mutex seen_mutex;
+    std::unordered_set<uint64_t> seen;
+    lfs::slam::extractNativeVideoBatches(
+        {std::move(batch)}, lfs::slam::VideoColorMatrix::SoftwareDefault,
+        [&](uint64_t user_id, const lfs::core::Tensor& rgb) {
+            EXPECT_TRUE(rgb.is_valid());
+            EXPECT_EQ(rgb.shape()[0], size_t(kH));
+            EXPECT_EQ(rgb.shape()[1], size_t(kW));
+            std::lock_guard lock(seen_mutex);
+            seen.insert(user_id);
+        });
+    EXPECT_EQ(seen.size(), expected_count);
+}

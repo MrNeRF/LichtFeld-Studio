@@ -1388,16 +1388,15 @@ namespace lfs::slam {
                     g.indices.push_back(idx);
                 }
                 const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
-                std::vector<const VideoExtractGroup*> group_list;
-                group_list.reserve(groups.size());
+                std::vector<NativeVideoExtractBatch> batches;
+                batches.reserve(groups.size());
                 for (const auto& [gk, g] : groups) {
                     (void)gk;
-                    group_list.push_back(&g);
-                }
-                runParallelExtractJobs(group_list.size(), 3, [&](const size_t gi, const std::stop_token stop) {
-                    const auto& g = *group_list[gi];
-                    std::vector<NativeFrameRequest> reqs;
-                    reqs.reserve(g.indices.size());
+                    NativeVideoExtractBatch batch;
+                    batch.source = g.video_path;
+                    batch.video_stream_index =
+                        g.stream_index >= 0 ? std::optional<int>(g.stream_index) : std::nullopt;
+                    batch.requests.reserve(g.indices.size());
                     for (const size_t idx : g.indices) {
                         const auto* s = candidates[idx];
                         const auto [vp, is_per_clip] = resolveSampleVideo(state, *s);
@@ -1405,30 +1404,28 @@ namespace lfs::slam {
                         const double ts = (is_per_clip && s->source_local_timestamp >= 0.0)
                                               ? s->source_local_timestamp
                                               : s->timestamp;
-                        reqs.push_back({uint64_t(idx), ts, s->source_pts});
+                        batch.requests.push_back({uint64_t(idx), ts, s->source_pts});
                     }
-                    const std::optional<int> stream_opt =
-                        g.stream_index >= 0 ? std::optional<int>(g.stream_index) : std::nullopt;
-                    try {
-                        extractNativeVideoFrames(
-                            g.video_path, stream_opt, cm, std::move(reqs),
-                            [&](uint64_t user_id, const core::Tensor& rgb_frame) {
-                                const size_t idx = size_t(user_id);
-                                if (idx < sample_scores.size()) {
-                                    sample_scores[idx] = computeTensorSharpness(
-                                        nativeLensView(rgb_frame, state, candidates[idx]->lens_index));
-                                }
-                                if (progress) {
-                                    std::lock_guard lock(progress_mutex);
-                                    report_prep(++scored_count);
-                                }
-                            },
-                            stop, state.packed_fisheye.has_value(), /*keep_decoded_device=*/true);
-                    } catch (const std::exception& e) {
-                        LOG_WARN("Frame sharpness fallback extraction failed for '{}': {}",
-                                 core::path_to_utf8(g.video_path), e.what());
-                    }
-                });
+                    batches.push_back(std::move(batch));
+                }
+                try {
+                    extractNativeVideoBatches(
+                        std::move(batches), cm,
+                        [&](uint64_t user_id, const core::Tensor& rgb_frame) {
+                            const size_t idx = size_t(user_id);
+                            if (idx < sample_scores.size()) {
+                                sample_scores[idx] = computeTensorSharpness(
+                                    nativeLensView(rgb_frame, state, candidates[idx]->lens_index));
+                            }
+                            if (progress) {
+                                std::lock_guard lock(progress_mutex);
+                                report_prep(++scored_count);
+                            }
+                        },
+                        {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/true);
+                } catch (const std::exception& e) {
+                    LOG_WARN("Frame sharpness fallback extraction failed: {}", e.what());
+                }
             }
             report_prep(total_uncached);
 
@@ -2358,43 +2355,42 @@ namespace lfs::slam {
 
         if (!video_extract_groups.empty()) {
             const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
-            BoundedImageWriter writer(4, 10, 95);
-            std::vector<const VideoExtractGroup*> group_list;
-            group_list.reserve(video_extract_groups.size());
+            const size_t writer_workers =
+                std::clamp<size_t>(std::thread::hardware_concurrency() / 4, 4, 8);
+            BoundedImageWriter writer(writer_workers, writer_workers * 2, 95);
+            std::vector<NativeVideoExtractBatch> batches;
+            batches.reserve(video_extract_groups.size());
             for (const auto& [group_key, group] : video_extract_groups) {
                 (void)group_key;
-                group_list.push_back(&group);
+                NativeVideoExtractBatch batch;
+                batch.source = group.video_path;
+                batch.video_stream_index =
+                    group.stream_index >= 0 ? std::optional<int>(group.stream_index) : std::nullopt;
+                batch.requests.reserve(group.indices.size());
+                for (const size_t idx : group.indices)
+                    batch.requests.push_back({uint64_t(idx), images[idx].timestamp, images[idx].source_pts});
+                LOG_INFO("COLMAP export: extracting {} native-resolution frame(s) from stream {} of '{}'",
+                         batch.requests.size(), group.stream_index, core::path_to_utf8(group.video_path.filename()));
+                batches.push_back(std::move(batch));
             }
             std::mutex progress_mutex;
-            runParallelExtractJobs(group_list.size(), 3, [&](const size_t gi, const std::stop_token stop) {
-                const auto& group = *group_list[gi];
-                std::vector<NativeFrameRequest> reqs;
-                reqs.reserve(group.indices.size());
-                for (const size_t idx : group.indices) {
-                    reqs.push_back({uint64_t(idx), images[idx].timestamp, images[idx].source_pts});
-                }
-                const std::optional<int> stream_opt =
-                    group.stream_index >= 0 ? std::optional<int>(group.stream_index) : std::nullopt;
-                LOG_INFO("COLMAP export: extracting {} native-resolution frame(s) from stream {} of '{}'",
-                         reqs.size(), group.stream_index, core::path_to_utf8(group.video_path.filename()));
-                extractNativeVideoFrames(
-                    group.video_path, stream_opt, cm, std::move(reqs),
-                    [&](uint64_t user_id, const core::Tensor& rgb_cpu) {
-                        const size_t idx = size_t(user_id);
-                        if (idx >= images.size() || !rgb_cpu.is_valid())
-                            return;
-                        image_materialized[idx] = 1;
-                        const auto lens_rgb = nativeLensView(rgb_cpu, state, images[idx].lens_index);
-                        const auto oriented = images[idx].rotate_cw_turns
-                                                  ? rotateImageU8Clockwise(lens_rgb, images[idx].rotate_cw_turns)
-                                                  : lens_rgb;
-                        writer.push(images_dir / core::utf8_to_path(images[idx].name), oriented);
-                        std::lock_guard lock(progress_mutex);
-                        ++materialized;
-                        report(DatasetExportPhase::Images, materialized, images.size());
-                    },
-                    stop, state.packed_fisheye.has_value());
-            });
+            extractNativeVideoBatches(
+                std::move(batches), cm,
+                [&](uint64_t user_id, const core::Tensor& rgb_cpu) {
+                    const size_t idx = size_t(user_id);
+                    if (idx >= images.size() || !rgb_cpu.is_valid())
+                        return;
+                    image_materialized[idx] = 1;
+                    const auto lens_rgb = nativeLensView(rgb_cpu, state, images[idx].lens_index);
+                    const auto oriented = images[idx].rotate_cw_turns
+                                              ? rotateImageU8Clockwise(lens_rgb, images[idx].rotate_cw_turns)
+                                              : lens_rgb;
+                    writer.push(images_dir / core::utf8_to_path(images[idx].name), oriented);
+                    std::lock_guard lock(progress_mutex);
+                    ++materialized;
+                    report(DatasetExportPhase::Images, materialized, images.size());
+                },
+                {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/false, writer_workers);
             writer.finish();
             writer.rethrowIfError();
             report(DatasetExportPhase::Images, materialized, images.size());
@@ -3750,45 +3746,45 @@ namespace lfs::slam {
             const auto images_dir = ensure_cache_dir() / "images";
             lfs::core::native_fs::create_directories(images_dir);
             const VideoColorMatrix cm = parseColorMatrix(state.source_color_matrix);
-            BoundedImageWriter writer(4, 10, 95);
-            std::vector<const VideoExtractGroup*> group_list;
-            group_list.reserve(video_extract_groups.size());
+            const size_t writer_workers =
+                std::clamp<size_t>(std::thread::hardware_concurrency() / 4, 4, 8);
+            BoundedImageWriter writer(writer_workers, writer_workers * 2, 95);
+            std::vector<NativeVideoExtractBatch> batches;
+            batches.reserve(video_extract_groups.size());
             for (const auto& [group_key, group] : video_extract_groups) {
                 (void)group_key;
-                group_list.push_back(&group);
+                NativeVideoExtractBatch batch;
+                batch.source = group.video_path;
+                batch.video_stream_index =
+                    group.stream_index >= 0 ? std::optional<int>(group.stream_index) : std::nullopt;
+                batch.requests.reserve(group.indices.size());
+                for (const size_t idx : group.indices)
+                    batch.requests.push_back({uint64_t(idx), images[idx].timestamp, images[idx].source_pts});
+                LOG_INFO("In-memory handoff: extracting {} native-resolution frame(s) from stream {} of '{}'",
+                         batch.requests.size(), group.stream_index, core::path_to_utf8(group.video_path.filename()));
+                batches.push_back(std::move(batch));
             }
             std::mutex progress_mutex;
-            runParallelExtractJobs(group_list.size(), 3, [&](const size_t gi, const std::stop_token stop) {
-                const auto& group = *group_list[gi];
-                std::vector<NativeFrameRequest> reqs;
-                reqs.reserve(group.indices.size());
-                for (const size_t idx : group.indices)
-                    reqs.push_back({uint64_t(idx), images[idx].timestamp, images[idx].source_pts});
-                const std::optional<int> stream_opt =
-                    group.stream_index >= 0 ? std::optional<int>(group.stream_index) : std::nullopt;
-                LOG_INFO("In-memory handoff: extracting {} native-resolution frame(s) from stream {} of '{}'",
-                         reqs.size(), group.stream_index, core::path_to_utf8(group.video_path.filename()));
-                extractNativeVideoFrames(
-                    group.video_path, stream_opt, cm, std::move(reqs),
-                    [&](uint64_t user_id, const core::Tensor& rgb_cpu) {
-                        const size_t idx = size_t(user_id);
-                        if (idx >= images.size() || !rgb_cpu.is_valid())
-                            return;
-                        const auto lens_rgb = nativeLensView(rgb_cpu, state, images[idx].lens_index);
-                        const auto oriented = images[idx].rotate_cw_turns
-                                                  ? rotateImageU8Clockwise(lens_rgb, images[idx].rotate_cw_turns)
-                                                  : lens_rgb;
-                        const auto dest = images_dir / core::utf8_to_path(images[idx].name);
-                        resolved_image_paths[idx] = dest;
-                        resolved_heights[idx] = static_cast<int>(oriented.shape()[0]);
-                        resolved_widths[idx] = static_cast<int>(oriented.shape()[1]);
-                        writer.push(dest, oriented);
-                        std::lock_guard lock(progress_mutex);
-                        ++materialized;
-                        report(DatasetExportPhase::Images, materialized, images.size());
-                    },
-                    stop, state.packed_fisheye.has_value());
-            });
+            extractNativeVideoBatches(
+                std::move(batches), cm,
+                [&](uint64_t user_id, const core::Tensor& rgb_cpu) {
+                    const size_t idx = size_t(user_id);
+                    if (idx >= images.size() || !rgb_cpu.is_valid())
+                        return;
+                    const auto lens_rgb = nativeLensView(rgb_cpu, state, images[idx].lens_index);
+                    const auto oriented = images[idx].rotate_cw_turns
+                                              ? rotateImageU8Clockwise(lens_rgb, images[idx].rotate_cw_turns)
+                                              : lens_rgb;
+                    const auto dest = images_dir / core::utf8_to_path(images[idx].name);
+                    resolved_image_paths[idx] = dest;
+                    resolved_heights[idx] = static_cast<int>(oriented.shape()[0]);
+                    resolved_widths[idx] = static_cast<int>(oriented.shape()[1]);
+                    writer.push(dest, oriented);
+                    std::lock_guard lock(progress_mutex);
+                    ++materialized;
+                    report(DatasetExportPhase::Images, materialized, images.size());
+                },
+                {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/false, writer_workers);
             writer.finish();
             writer.rethrowIfError();
             report(DatasetExportPhase::Images, materialized, images.size());

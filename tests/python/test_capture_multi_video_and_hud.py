@@ -616,7 +616,7 @@ def test_dataset_export_shows_current_phase_and_completed_count(capture_modules,
     monkeypatch.setattr(capture_modules.controller, "get", lambda: state)
     panel = capture_modules.rail.CaptureRailPanel
 
-    # Monotonic progress across Preparing -> Images -> Masks -> Writing (no undistort).
+    # Monotonic progress across Preparing -> Images -> Masks -> Writing -> Finalizing (no undistort).
     samples = [
         (0, 0, 0),
         (0, 10, 20),
@@ -626,6 +626,7 @@ def test_dataset_export_shows_current_phase_and_completed_count(capture_modules,
         (2, 15, 20),
         (2, 20, 20),
         (4, 0, 0),
+        (5, 0, 0),
     ]
     values = []
     for sample in samples:
@@ -635,14 +636,23 @@ def test_dataset_export_shows_current_phase_and_completed_count(capture_modules,
         assert 0.0 < val < 1.0
         assert panel._handoff_progress_pct().endswith("%")
     assert values == sorted(values)
-    assert values[0] < values[1] < values[3] < values[5] < values[-1]
+    assert values[0] < values[1] < values[3] < values[5] < values[7] < values[-1]
 
+    state._shown_export_progress = (0, 10, 20)
+    assert panel._handoff_text() == "capture.export_scoring_sharpness · 10 / 20"
+    state._shown_export_progress = (1, 10, 20)
+    assert panel._handoff_text() == "capture.export_extracting_images · 10 / 20"
+    state._export_phase_timing = (1, capture_modules.rail.time.monotonic() - 2.0, 0)
+    assert "5/s" in panel._handoff_text() and "~2s" in panel._handoff_text()
+    state._export_phase_timing = None
     state._shown_export_progress = (2, 15, 20)
-    assert panel._handoff_text().startswith("capture.stage_mask")
+    assert panel._handoff_text().startswith("capture.export_writing_masks")
     assert panel._handoff_text().endswith("15 / 20")
     assert panel._sum5().endswith(panel._handoff_progress_pct())
     state._shown_export_progress = (4, 0, 0)
     assert panel._handoff_text() == "runtime.export_writing_colmap"
+    state._shown_export_progress = (5, 0, 0)
+    assert panel._handoff_text() == "capture.export_finalizing"
 
     # With undistort enabled, phase 3 advances monotonically between Masks and Writing.
     state._export_has_undistort = True

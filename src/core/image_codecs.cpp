@@ -1588,9 +1588,16 @@ namespace lfs::core::image_codecs {
                 jpeg_write_marker(&state->codec, JPEG_COM, reinterpret_cast<const JOCTET*>(comment),
                                   static_cast<unsigned int>(std::min<std::size_t>(comment_size, 65533)));
             }
+            std::array<JSAMPROW, 16> rows{};
+            const std::size_t row_stride = static_cast<std::size_t>(width) * static_cast<std::size_t>(channels);
             while (state->codec.next_scanline < state->codec.image_height) {
-                JSAMPROW row = const_cast<JSAMPROW>(data + static_cast<std::size_t>(state->codec.next_scanline) * static_cast<std::size_t>(width) * static_cast<std::size_t>(channels));
-                jpeg_write_scanlines(&state->codec, &row, 1);
+                const JDIMENSION remaining = state->codec.image_height - state->codec.next_scanline;
+                const JDIMENSION batch = std::min<JDIMENSION>(remaining, static_cast<JDIMENSION>(rows.size()));
+                for (JDIMENSION i = 0; i < batch; ++i) {
+                    rows[i] = const_cast<JSAMPROW>(
+                        data + static_cast<std::size_t>(state->codec.next_scanline + i) * row_stride);
+                }
+                jpeg_write_scanlines(&state->codec, rows.data(), batch);
             }
             jpeg_finish_compress(&state->codec);
             return true;
@@ -1617,6 +1624,7 @@ namespace lfs::core::image_codecs {
             error = "Could not open JPEG output " + path_to_utf8(path);
             return false;
         }
+        std::setvbuf(state->file, nullptr, _IOFBF, 256 * 1024);
         if (!encode_jpeg(state.get(), data, width, height, channels, quality,
                          comment ? comment->data() : nullptr, comment ? comment->size() : 0, full_chroma)) {
             set_error(error, "JPEG encode failed", state->error.message);

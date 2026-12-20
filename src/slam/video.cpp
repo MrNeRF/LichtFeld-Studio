@@ -763,7 +763,7 @@ namespace lfs::slam {
                 d.codec->hw_device_ctx = av_buffer_ref(d.hw_device);
                 d.codec->get_format = choose_cuda_format;
             } else {
-                d.codec->thread_count = 4;
+                d.codec->thread_count = options.software_decode_threads > 0 ? options.software_decode_threads : 4;
             }
             if (avcodec_open2(d.codec, candidate, nullptr) < 0) {
                 avcodec_free_context(&d.codec);
@@ -894,7 +894,7 @@ namespace lfs::slam {
         auto* stream = d.format->streams[d.stream];
         const bool preserve_hevc_leading_pictures =
             d.options.use_demux_timeline && stream->codecpar->codec_id == AV_CODEC_ID_HEVC;
-        const double search_ts = std::max(0.0, target_timestamp - (preserve_hevc_leading_pictures ? 0.0 : 0.05));
+        const double search_ts = std::max(0.0, target_timestamp - (preserve_hevc_leading_pictures ? 0.0 : 0.002));
         const int64_t search_pts = static_cast<int64_t>(std::llround((search_ts + d.start) / d.time_base));
         const int idx = av_index_search_timestamp(stream, search_pts, AVSEEK_FLAG_BACKWARD);
         if (idx >= 0) {
@@ -1534,6 +1534,256 @@ namespace lfs::slam {
                 on_frame(req.user_id, rgb);
             }
         }
+    }
+
+    void extractNativeVideoBatches(
+        std::vector<NativeVideoExtractBatch> batches,
+        const VideoColorMatrix color_matrix,
+        const std::function<void(uint64_t user_id, const core::Tensor& rgb)>& on_frame,
+        std::stop_token stop,
+        const bool reuse_identical_requests,
+        const bool keep_decoded_device,
+        const size_t reserved_cpu_threads) {
+        if (batches.empty() || !on_frame || stop.stop_requested())
+            return;
+
+        // Remove empty batches and check whether any batch requires special handling.
+        batches.erase(std::remove_if(batches.begin(), batches.end(),
+                                     [](const NativeVideoExtractBatch& b) { return b.requests.empty(); }),
+                      batches.end());
+        if (batches.empty())
+            return;
+
+        size_t total_requests = 0;
+        bool has_mcap = false;
+        bool has_exact_ts = false;
+        for (const auto& b : batches) {
+            total_requests += b.requests.size();
+            if (isViMcapCapture(b.source))
+                has_mcap = true;
+            if (!has_exact_ts && std::ranges::any_of(b.requests, &NativeFrameRequest::exact_timestamp))
+                has_exact_ts = true;
+        }
+
+        // Small batches or VI-MCAP / exact-timestamp streams use direct per-batch extraction.
+        if (has_mcap || has_exact_ts || total_requests < 48) {
+            std::mutex err_mutex;
+            std::exception_ptr first_error;
+            std::stop_source local_stop;
+            std::stop_callback forward_stop(stop, [&] { local_stop.request_stop(); });
+            const size_t num_workers = std::min<size_t>(batches.size(), 3);
+            std::atomic<size_t> next_batch{0};
+            std::vector<std::jthread> workers;
+            workers.reserve(num_workers);
+            for (size_t w = 0; w < num_workers; ++w) {
+                workers.emplace_back([&] {
+                    while (!local_stop.stop_requested()) {
+                        const size_t bi = next_batch.fetch_add(1, std::memory_order_relaxed);
+                        if (bi >= batches.size())
+                            break;
+                        try {
+                            auto& b = batches[bi];
+                            extractNativeVideoFrames(
+                                b.source, b.video_stream_index, color_matrix, std::move(b.requests),
+                                on_frame, local_stop.get_token(), reuse_identical_requests, keep_decoded_device);
+                        } catch (...) {
+                            // LFS-CENSUS-OK(empty-catch): Captured via std::current_exception() and rethrown after join.
+                            {
+                                std::lock_guard lock(err_mutex);
+                                if (!first_error)
+                                    first_error = std::current_exception();
+                            }
+                            local_stop.request_stop();
+                            break;
+                        }
+                    }
+                });
+            }
+            workers.clear();
+            if (first_error)
+                std::rethrow_exception(first_error);
+            return;
+        }
+
+        // Partition each stream's sorted requests into sequential chunks (~32 frames each)
+        // without splitting identical (timestamp, source_pts) pairs (packed dual-fisheye).
+        struct GroupQueue {
+            std::filesystem::path source;
+            std::optional<int> stream_index;
+            std::vector<std::vector<NativeFrameRequest>> chunks;
+            std::atomic<size_t> next_chunk{0};
+        };
+
+        std::vector<std::unique_ptr<GroupQueue>> queues;
+        queues.reserve(batches.size());
+        constexpr size_t kChunkTarget = 32;
+        size_t total_chunks = 0;
+        for (auto& b : batches) {
+            std::sort(b.requests.begin(), b.requests.end(),
+                      [](const NativeFrameRequest& a, const NativeFrameRequest& c) {
+                          return a.timestamp != c.timestamp ? a.timestamp < c.timestamp : a.source_pts < c.source_pts;
+                      });
+            auto q = std::make_unique<GroupQueue>();
+            q->source = std::move(b.source);
+            q->stream_index = b.video_stream_index;
+            size_t pos = 0;
+            while (pos < b.requests.size()) {
+                size_t end = std::min(b.requests.size(), pos + kChunkTarget);
+                if (reuse_identical_requests) {
+                    while (end < b.requests.size() &&
+                           b.requests[end].timestamp == b.requests[end - 1].timestamp &&
+                           b.requests[end].source_pts == b.requests[end - 1].source_pts) {
+                        ++end;
+                    }
+                }
+                std::vector<NativeFrameRequest> chunk;
+                chunk.reserve(end - pos);
+                for (size_t i = pos; i < end; ++i)
+                    chunk.push_back(b.requests[i]);
+                q->chunks.push_back(std::move(chunk));
+                pos = end;
+            }
+            total_chunks += q->chunks.size();
+            queues.push_back(std::move(q));
+        }
+
+        const size_t num_groups = queues.size();
+        const size_t num_hw_workers = std::min<size_t>(std::max<size_t>(num_groups, size_t(2)), total_chunks);
+        const size_t hw_cores = std::max<size_t>(1, std::thread::hardware_concurrency());
+        const size_t avail_cpu = hw_cores > reserved_cpu_threads + num_hw_workers + 2
+                                     ? (hw_cores - reserved_cpu_threads - num_hw_workers - 2)
+                                     : 0;
+        size_t num_cpu_helpers = 0;
+        int cpu_threads_each = 4;
+        if (total_requests >= 96 && total_chunks > num_hw_workers && avail_cpu >= 6) {
+            num_cpu_helpers = (avail_cpu >= 16 && total_chunks >= num_hw_workers + 4) ? 2 : 1;
+            cpu_threads_each = std::clamp<int>(static_cast<int>(avail_cpu / num_cpu_helpers), 4, 12);
+        }
+
+        std::mutex err_mutex;
+        std::exception_ptr first_error;
+        std::stop_source local_stop;
+        std::stop_callback forward_stop(stop, [&] { local_stop.request_stop(); });
+
+        // Track whether the Auto decoder actually activated hardware NVDEC so CPU helper
+        // workers only engage alongside hardware decode and never oversubscribe software-only runs.
+        std::mutex hw_state_mutex;
+        std::condition_variable hw_state_cv;
+        int hw_state = 0; // 0 = probing, 1 = hardware NVDEC active, -1 = software only / aborted
+
+        auto signal_hw_state = [&](const int state_val) {
+            {
+                std::lock_guard lock(hw_state_mutex);
+                if (hw_state == 0)
+                    hw_state = state_val;
+            }
+            hw_state_cv.notify_all();
+        };
+
+        auto run_worker = [&](const size_t pref_group, const VideoDecoder decoder_mode, const int sw_threads) {
+            try {
+                if (decoder_mode == VideoDecoder::Software) {
+                    std::unique_lock lock(hw_state_mutex);
+                    hw_state_cv.wait(lock, [&] { return hw_state != 0 || local_stop.stop_requested(); });
+                    if (hw_state != 1 || local_stop.stop_requested())
+                        return;
+                }
+
+                size_t open_group = SIZE_MAX;
+                std::unique_ptr<Video> video;
+                double current_ts = -1.0;
+
+                auto claim_chunk = [&]() -> std::pair<size_t, size_t> {
+                    for (size_t offset = 0; offset < num_groups; ++offset) {
+                        const size_t gi = (pref_group + offset) % num_groups;
+                        const size_t ci = queues[gi]->next_chunk.fetch_add(1, std::memory_order_relaxed);
+                        if (ci < queues[gi]->chunks.size())
+                            return {gi, ci};
+                    }
+                    return {SIZE_MAX, SIZE_MAX};
+                };
+
+                while (!local_stop.stop_requested()) {
+                    const auto [gi, ci] = claim_chunk();
+                    if (gi == SIZE_MAX)
+                        break;
+
+                    if (gi != open_group || !video) {
+                        video.reset();
+                        VideoOptions vopts;
+                        vopts.decoder = decoder_mode;
+                        vopts.color_matrix = color_matrix;
+                        vopts.allow_cpu_fallback = (decoder_mode != VideoDecoder::NVDEC);
+                        vopts.retain_cpu_preview = false;
+                        vopts.read_motion_metadata = false;
+                        vopts.video_stream_index = queues[gi]->stream_index;
+                        vopts.software_decode_threads = sw_threads;
+                        video = std::make_unique<Video>(queues[gi]->source, /*max_width=*/0,
+                                                        local_stop.get_token(), vopts);
+                        open_group = gi;
+                        current_ts = -1.0;
+                        if (decoder_mode == VideoDecoder::Auto) {
+                            signal_hw_state(video->diagnostics().hardware_active ? 1 : -1);
+                        }
+                    }
+
+                    const auto& chunk = queues[gi]->chunks[ci];
+                    VideoFrame frame;
+                    std::optional<NativeFrameRequest> previous;
+                    core::Tensor previous_rgb;
+                    for (const auto& req : chunk) {
+                        if (local_stop.stop_requested())
+                            break;
+                        if (previous && req.timestamp == previous->timestamp && req.source_pts == previous->source_pts) {
+                            on_frame(req.user_id, previous_rgb);
+                            continue;
+                        }
+                        previous.reset();
+                        try {
+                            video->seekForTarget(current_ts, req.timestamp);
+                        } catch (const std::exception& e) {
+                            LOG_DEBUG("Native frame seek fallback to linear decode at t={:.3f}s: {}",
+                                      req.timestamp, e.what());
+                        }
+                        const double min_ts = std::max(0.0, req.timestamp - 0.002);
+                        if (!video->next(frame, min_ts))
+                            break;
+                        current_ts = frame.timestamp;
+                        if (frame.rgb.is_valid()) {
+                            auto rgb = keep_decoded_device || frame.rgb.device() == core::Device::CPU
+                                           ? frame.rgb.contiguous()
+                                           : frame.rgb.to(core::Device::CPU).contiguous();
+                            if (reuse_identical_requests) {
+                                previous = req;
+                                previous_rgb = rgb;
+                            }
+                            on_frame(req.user_id, rgb);
+                        }
+                    }
+                }
+                if (decoder_mode == VideoDecoder::Auto)
+                    signal_hw_state(-1);
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): Captured via std::current_exception() and rethrown after join.
+                signal_hw_state(-1);
+                {
+                    std::lock_guard lock(err_mutex);
+                    if (!first_error)
+                        first_error = std::current_exception();
+                }
+                local_stop.request_stop();
+            }
+        };
+
+        std::vector<std::jthread> workers;
+        workers.reserve(num_hw_workers + num_cpu_helpers);
+        for (size_t w = 0; w < num_hw_workers; ++w)
+            workers.emplace_back(run_worker, w % num_groups, VideoDecoder::Auto, 0);
+        for (size_t w = 0; w < num_cpu_helpers; ++w)
+            workers.emplace_back(run_worker, w % num_groups, VideoDecoder::Software, cpu_threads_each);
+        workers.clear();
+        if (first_error)
+            std::rethrow_exception(first_error);
     }
 
     std::optional<AutoCircularFisheyeProbeResult> probeVideoAutoCircularFisheye(

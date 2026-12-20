@@ -54,6 +54,8 @@ namespace lfs::slam {
         bool retain_cpu_preview = true;
         bool tonemap_preview = false;
         int preview_max_width = 640;
+        // Software FFmpeg decoder thread count (0 uses the default of 4).
+        int software_decode_threads = 0;
         // Optional high-resolution luma plane extraction width for post-capture
         // keyframe-only SIFT refinement (0 disables; only triggers when native > 1.25x tracking width).
         int native_luma_max_width = 0;
@@ -256,6 +258,25 @@ namespace lfs::slam {
         std::stop_token stop = {},
         bool reuse_identical_requests = false,
         bool keep_decoded_device = false);
+
+    struct NativeVideoExtractBatch {
+        std::filesystem::path source;
+        std::optional<int> video_stream_index;
+        std::vector<NativeFrameRequest> requests;
+    };
+
+    // High-throughput multi-stream native frame extraction using chunked work-stealing
+    // across NVDEC hardware workers plus software CPU helper workers when spare cores
+    // and large frame counts are present. `on_frame` may be invoked concurrently from
+    // multiple worker threads.
+    void extractNativeVideoBatches(
+        std::vector<NativeVideoExtractBatch> batches,
+        VideoColorMatrix color_matrix,
+        const std::function<void(uint64_t user_id, const core::Tensor& rgb)>& on_frame,
+        std::stop_token stop = {},
+        bool reuse_identical_requests = false,
+        bool keep_decoded_device = false,
+        size_t reserved_cpu_threads = 0);
 
     struct AutoCircularFisheyeProbeResult {
         CircularFisheyeDetection detection;
