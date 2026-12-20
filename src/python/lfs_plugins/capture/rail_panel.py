@@ -182,12 +182,13 @@ class CaptureRailPanel(Panel):
         b("slam_work_directory_overridden", lambda: bool(st().slam_work_directory_override))
         b("can_start_slam", lambda: st().can_start_slam())
         for i in range(4):
-            b(f"step{i}_on", lambda i=i: st().slam_phase not in ("done", "ready") and (
-                st().slam_step_index() == i
-                or (i == 1 and st().slam_step_index() == 0 and int(st().snap.get("loop_closures", 0) or 0) > 0)
-            ))
-            b(f"step{i}_done", lambda i=i: st().slam_step_index() > i)
+            b(f"step{i}_on", lambda i=i: st().slam_step_active(i))
+            b(f"step{i}_done", lambda i=i: st().slam_step_done(i))
             b(f"step{i}_v", lambda i=i: self._step_value(i))
+        b("step3_has_progress", lambda: (
+            st().slam_step_active(3)
+            and str(st().snap.get("state", "")).lower() in ("draining depth", "adding depth")
+        ))
         b("track_progress", self._track_progress)
         b("slam_msg", self._slam_msg)
         b("show_mask_audit", lambda: int(st().snap.get("masked_keypoints_rejected", 0) or 0) > 0)
@@ -988,17 +989,17 @@ class CaptureRailPanel(Panel):
         sub = min(1.0, max(0.0, float(completed) / float(total))) if total > 0 else 0.0
         if undistort:
             ranges = (
-                (0.02, 0.04),  # 0: preparing
-                (0.04, 0.56),  # 1: images
-                (0.56, 0.66),  # 2: masks
-                (0.66, 0.90),  # 3: undistort
+                (0.02, 0.12),  # 0: preparing / sharpness analysis
+                (0.12, 0.58),  # 1: images
+                (0.58, 0.68),  # 2: masks
+                (0.68, 0.92),  # 3: undistort
                 (0.94, 0.98),  # 4: writing sparse model
             )
         else:
             ranges = (
-                (0.02, 0.04),  # 0: preparing
-                (0.04, 0.78),  # 1: images
-                (0.78, 0.90),  # 2: masks
+                (0.02, 0.12),  # 0: preparing / sharpness analysis
+                (0.12, 0.80),  # 1: images
+                (0.80, 0.90),  # 2: masks
                 (0.90, 0.94),  # 3: undistort (unused when off)
                 (0.94, 0.98),  # 4: writing sparse model
             )

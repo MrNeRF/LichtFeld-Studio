@@ -1490,21 +1490,16 @@ namespace lfs::slam {
         const int tw = have_thumb ? int(thumb.shape()[1]) : 0;
         const int th = have_thumb ? int(thumb.shape()[0]) : 0;
         const uint8_t* tptr = have_thumb ? thumb.ptr<uint8_t>() : nullptr;
-        // Compute unsaturated optical Laplacian sharpness at working/full resolution (never on the tiny
-        // downsampled preview thumbnail, where 6-10 px motion blur disappears to ~1 px).
-        core::Tensor sharp_cpu;
+        // Compute unsaturated optical Laplacian sharpness at working/full resolution directly on
+        // GPU or CPU (never on the tiny downsampled preview thumbnail unless full frame is absent).
         if (frame.rgb.is_valid() && frame.rgb.ndim() == 3 && frame.rgb.shape()[2] == 3 &&
-            frame.rgb.dtype() == core::DataType::UInt8) {
-            if (frame.rgb.device() == core::Device::CPU) {
-                sharp_cpu = frame.rgb.is_contiguous() ? frame.rgb : frame.rgb.contiguous();
-            } else if (const auto it = p.full_frames.find(frame.timestamp);
-                       it != p.full_frames.end() && it->second.is_valid()) {
-                sharp_cpu = it->second;
-            }
-        }
-        if (sharp_cpu.is_valid() && sharp_cpu.shape()[1] >= 3 && sharp_cpu.shape()[0] >= 3) {
-            fdata.sharpness = computeOpticalSharpness(
-                sharp_cpu.ptr<uint8_t>(), int(sharp_cpu.shape()[1]), int(sharp_cpu.shape()[0]));
+            frame.rgb.dtype() == core::DataType::UInt8 &&
+            frame.rgb.shape()[1] >= 3 && frame.rgb.shape()[0] >= 3) {
+            fdata.sharpness = computeOpticalSharpness(frame.rgb);
+        } else if (const auto it = p.full_frames.find(frame.timestamp);
+                   it != p.full_frames.end() && it->second.is_valid() &&
+                   it->second.shape()[1] >= 3 && it->second.shape()[0] >= 3) {
+            fdata.sharpness = computeOpticalSharpness(it->second);
         } else if (have_thumb && tw >= 3 && th >= 3) {
             fdata.sharpness = computeOpticalSharpness(tptr, tw, th);
         }
@@ -2312,6 +2307,8 @@ namespace lfs::slam {
     void Tracker::finish(Snapshot& state, const std::function<void()>& publish,
                          const std::function<bool(engine::SlamMap&, engine::CameraModel&)>& on_refine_camera) {
         auto& p = *impl_;
+        state.phase = SlamPhase::Refining;
+        state.state = "Refining";
         state.message = "Finishing map optimization";
         publish();
         p.place_rgb_ring.clear();

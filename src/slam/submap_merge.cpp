@@ -2855,17 +2855,9 @@ namespace lfs::slam {
                             if (sharp_src.is_valid() && sharp_src.ndim() == 3 && sharp_src.shape()[2] == 3 &&
                                 sharp_src.dtype() == core::DataType::UInt8 &&
                                 sharp_src.shape()[1] >= 3 && sharp_src.shape()[0] >= 3) {
-                                const core::Tensor sharp_cpu =
-                                    (sharp_src.device() == core::Device::CPU && sharp_src.is_contiguous())
-                                        ? sharp_src
-                                        : sharp_src.cpu().contiguous();
-                                const uint8_t* sptr = sharp_cpu.is_valid() ? sharp_cpu.ptr<uint8_t>() : nullptr;
-                                if (sptr) {
-                                    const float score = computeOpticalSharpness(
-                                        sptr, int(sharp_cpu.shape()[1]), int(sharp_cpu.shape()[0]));
-                                    if (std::isfinite(score) && score >= 0.0f)
-                                        fd.sharpness = score;
-                                }
+                                const float score = computeOpticalSharpness(sharp_src);
+                                if (std::isfinite(score) && score >= 0.0f)
+                                    fd.sharpness = score;
                             }
                         }
                         const bool has_aperture =

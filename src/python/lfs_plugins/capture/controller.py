@@ -1443,7 +1443,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.seek(self.frame_times[target])
         elif n in (1, 2):
             self.set_timeline_mode("range")
-        elif n == 4 and self.slam_phase in ("starting", "running"):
+        elif n == 4 and self.slam_phase in ("starting", "running", "finishing"):
             self.set_timeline_mode("match")
         if prev == 3 and n != 3:
             self.sam.close()

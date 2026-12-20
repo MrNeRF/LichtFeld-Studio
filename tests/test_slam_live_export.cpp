@@ -4439,3 +4439,93 @@ TEST(SlamLiveExportTest, ExportColmapResizesWorkingResolutionNativeMaskToCameraS
     EXPECT_EQ(data[(static_cast<size_t>(kHeight - 1) * kWidth + (kWidth - 1)) * mc], 255);
     lfs::core::free_image(data);
 }
+
+TEST(SlamColmapExport, OpticalSharpnessCudaMatchesCpuBitExactlyAndReportsPreparingProgress) {
+    // Verify GPU optical sharpness matches CPU across both step=1 (<960px) and step=2 (>=960px) sizes.
+    for (const auto [w, h] : std::array<std::pair<int, int>, 2>{{{65, 49}, {1024, 961}}}) {
+        auto cpu_rgb = lfs::core::Tensor::empty(
+            {static_cast<size_t>(h), static_cast<size_t>(w), 3},
+            lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        uint8_t* ptr = cpu_rgb.ptr<uint8_t>();
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t base = (static_cast<size_t>(y) * w + x) * 3;
+                ptr[base + 0] = static_cast<uint8_t>((x * 7 + y * 3) & 0xFF);
+                ptr[base + 1] = static_cast<uint8_t>(((x * x + y * 13) ^ (x * 5 - y * 11)) & 0xFF);
+                ptr[base + 2] = static_cast<uint8_t>((x + y * 17) & 0xFF);
+            }
+        }
+        const float cpu_score = lfs::slam::computeOpticalSharpness(ptr, w, h);
+        const float cpu_tensor_score = lfs::slam::computeOpticalSharpness(cpu_rgb);
+        const float cuda_tensor_score = lfs::slam::computeOpticalSharpness(cpu_rgb.cuda());
+        EXPECT_GT(cpu_score, 0.0f);
+        EXPECT_FLOAT_EQ(cpu_tensor_score, cpu_score);
+        EXPECT_NEAR(cuda_tensor_score, cpu_score, 1e-5f);
+    }
+
+    // Verify proposeDatasetKeyframes emits Preparing progress updates when scoring uncached images.
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_slam_prep_progress";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(p, e);
+        }
+    } cleanup{root};
+    lfs::slam::Snapshot state;
+    state.image_width = 32;
+    state.image_height = 24;
+    state.fx = 50.0;
+    state.fy = 50.0;
+    state.cx = 16.0;
+    state.cy = 12.0;
+
+    for (uint32_t i = 0; i < 4; ++i) {
+        const auto img_path = root / std::format("f{}.png", i);
+        std::vector<uint8_t> rgb(32 * 24 * 3, 0);
+        for (size_t k = 0; k < rgb.size(); k += 3)
+            rgb[k + 1] = static_cast<uint8_t>(((k / 3 + i * 7) % 2) ? 220 : 20);
+        ASSERT_TRUE(lfs::core::save_png(img_path, rgb.data(), 32, 24, 3, 8, 1));
+
+        lfs::slam::CameraSample c;
+        c.id = i;
+        c.timestamp = double(i);
+        c.rotation = glm::dmat3(1.0);
+        c.center = glm::dvec3(double(i), 0.0, 0.0);
+        c.image_path = img_path;
+        c.source_image_path = img_path;
+        c.image_width = 32;
+        c.image_height = 24;
+        c.source_image_width = 32;
+        c.source_image_height = 24;
+        c.fx = 50.0;
+        c.fy = 50.0;
+        c.cx = 16.0;
+        c.cy = 12.0;
+        state.cameras.push_back(std::move(c));
+    }
+
+    std::vector<std::tuple<lfs::slam::DatasetExportPhase, size_t, size_t>> events;
+    lfs::slam::DatasetFrameSelectionOptions sel;
+    sel.enabled = true;
+    sel.sharp_only = true;
+    std::unordered_map<uint32_t, float> cache;
+    const auto proposal = lfs::slam::proposeDatasetKeyframes(
+        state, sel, &cache,
+        [&](lfs::slam::DatasetExportPhase phase, size_t done, size_t total) {
+            events.emplace_back(phase, done, total);
+        });
+    EXPECT_EQ(proposal.total_keyframes, 4u);
+    EXPECT_EQ(cache.size(), 4u);
+    ASSERT_FALSE(events.empty());
+    EXPECT_EQ(std::get<0>(events.front()), lfs::slam::DatasetExportPhase::Preparing);
+    EXPECT_EQ(std::get<1>(events.front()), 0u);
+    EXPECT_EQ(std::get<2>(events.front()), 4u);
+    EXPECT_EQ(std::get<0>(events.back()), lfs::slam::DatasetExportPhase::Preparing);
+    EXPECT_EQ(std::get<1>(events.back()), 4u);
+    EXPECT_EQ(std::get<2>(events.back()), 4u);
+}

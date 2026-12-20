@@ -49,13 +49,16 @@ namespace lfs::slam {
     // Uses 2px-strided Laplacian on high-res frames (>=960px) to reject sensor noise while
     // strongly separating motion-blurred frames from sharp frames across textured outdoor scenes.
     [[nodiscard]] float computeOpticalSharpness(const uint8_t* rgb, int w, int h);
+    // Device-aware overload: evaluates CUDA HWC uint8 tensors directly on GPU without D2H copy.
+    [[nodiscard]] float computeOpticalSharpness(const core::Tensor& rgb);
 
     // User-adjustable pre-dataset keyframe curation: rejects motion-blurred frames via optical
     // Laplacian sharpness scoring and selects spatially & angularly distinct views (sharpest-first).
     [[nodiscard]] DatasetFrameProposal proposeDatasetKeyframes(
         const Snapshot& state,
         const DatasetFrameSelectionOptions& options,
-        std::unordered_map<uint32_t, float>* sharpness_cache = nullptr);
+        std::unordered_map<uint32_t, float>* sharpness_cache = nullptr,
+        const DatasetExportProgress& progress = {});
 
     // Collects the eligible dataset candidate cameras in the exact ID space returned by
     // proposeDatasetKeyframes().selected_camera_ids.

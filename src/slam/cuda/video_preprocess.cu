@@ -174,6 +174,46 @@ namespace lfs::slam::cuda {
                 static_cast<std::uint8_t>(fminf(255.0f, fmaxf(0.0f, yn * 255.0f + 0.5f)));
         }
 
+        __global__ void optical_sharpness_kernel(const std::uint8_t* rgb,
+                                                 const int width, const int height,
+                                                 const int step,
+                                                 const int nx, const int ny,
+                                                 unsigned long long* out_sum_sq) {
+            __shared__ unsigned long long sdata[256];
+            const std::size_t row_stride = static_cast<std::size_t>(width) * 3;
+            const std::ptrdiff_t y_step_bytes = static_cast<std::ptrdiff_t>(row_stride) * step;
+            const std::ptrdiff_t x_step_bytes = static_cast<std::ptrdiff_t>(step) * 3;
+            const std::size_t total = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+            const std::size_t tid = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+
+            unsigned long long local_sum = 0;
+            for (std::size_t idx = tid; idx < total; idx += stride) {
+                const int iy = static_cast<int>(idx / static_cast<std::size_t>(nx));
+                const int ix = static_cast<int>(idx % static_cast<std::size_t>(nx));
+                const int y = step + iy * step;
+                const int x = step + ix * step;
+                const std::uint8_t* p = rgb + static_cast<std::size_t>(y) * row_stride +
+                                        static_cast<std::size_t>(x) * 3 + 1;
+                const int lap = 4 * static_cast<int>(p[0]) -
+                                static_cast<int>(p[-y_step_bytes]) -
+                                static_cast<int>(p[y_step_bytes]) -
+                                static_cast<int>(p[-x_step_bytes]) -
+                                static_cast<int>(p[x_step_bytes]);
+                local_sum += static_cast<unsigned long long>(lap * lap);
+            }
+
+            sdata[threadIdx.x] = local_sum;
+            __syncthreads();
+            for (unsigned int s = blockDim.x / 2; s > 0; s >>= 1) {
+                if (threadIdx.x < s)
+                    sdata[threadIdx.x] += sdata[threadIdx.x + s];
+                __syncthreads();
+            }
+            if (threadIdx.x == 0 && sdata[0] != 0)
+                atomicAdd(out_sum_sq, sdata[0]);
+        }
+
         void validate_rgb(const lfs::core::Tensor& tensor, const char* label) {
             if (!tensor.is_valid() || tensor.device() != lfs::core::Device::CUDA ||
                 tensor.dtype() != lfs::core::DataType::UInt8 || tensor.ndim() != 3 ||
@@ -261,5 +301,37 @@ namespace lfs::slam::cuda {
             surface.width, surface.height, dst_width, dst_height,
             surface.p010, surface.full_range, output.ptr<std::uint8_t>());
         check_launch(cudaGetLastError(), "video CUDA luma extraction");
+    }
+
+    float optical_sharpness_rgb_u8(const lfs::core::Tensor& input, const cudaStream_t stream) {
+        validate_rgb(input, "optical sharpness input");
+        const int height = static_cast<int>(input.shape()[0]);
+        const int width = static_cast<int>(input.shape()[1]);
+        if (width < 3 || height < 3)
+            return 0.0f;
+        const int step = std::max(width, height) >= 960 ? 2 : 1;
+        if (width <= 2 * step || height <= 2 * step)
+            return 0.0f;
+        const int nx = (width - step - 1) / step;
+        const int ny = (height - step - 1) / step;
+        const std::size_t total = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+        if (total == 0)
+            return 0.0f;
+
+        auto accum = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA, lfs::core::DataType::Int64);
+        constexpr unsigned int kThreads = 256;
+        const unsigned int blocks = static_cast<unsigned int>(
+            std::min<std::size_t>((total + kThreads - 1) / kThreads, 256));
+        optical_sharpness_kernel<<<blocks, kThreads, 0, stream>>>(
+            input.ptr<std::uint8_t>(), width, height, step, nx, ny,
+            reinterpret_cast<unsigned long long*>(accum.data_ptr()));
+        check_launch(cudaGetLastError(), "video CUDA optical sharpness");
+
+        unsigned long long host_sum_sq = 0;
+        check_launch(cudaMemcpyAsync(&host_sum_sq, accum.data_ptr(), sizeof(host_sum_sq),
+                                     cudaMemcpyDeviceToHost, stream),
+                     "video CUDA optical sharpness copy");
+        check_launch(cudaStreamSynchronize(stream), "video CUDA optical sharpness sync");
+        return static_cast<float>(std::sqrt(static_cast<double>(host_sum_sq) / static_cast<double>(total)));
     }
 } // namespace lfs::slam::cuda

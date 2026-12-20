@@ -225,6 +225,61 @@ namespace lfs::slam {
         std::filesystem::path owned_temp_staging_dir;
         mutable std::mutex sharpness_cache_mutex;
         mutable std::unordered_map<uint32_t, float> sharpness_cache;
+        mutable std::mutex sharpness_compute_mutex;
+        mutable std::mutex sharpness_progress_mutex;
+        mutable std::vector<const DatasetExportProgress*> sharpness_progress_waiters;
+
+        struct SharpnessProgressGuard {
+            const Impl* impl = nullptr;
+            const DatasetExportProgress* cb = nullptr;
+            SharpnessProgressGuard(const Impl* i, const DatasetExportProgress* c) : impl(i), cb(c) {
+                if (impl && cb && *cb) {
+                    std::lock_guard lock(impl->sharpness_progress_mutex);
+                    impl->sharpness_progress_waiters.push_back(cb);
+                }
+            }
+            ~SharpnessProgressGuard() {
+                if (impl && cb && *cb) {
+                    std::lock_guard lock(impl->sharpness_progress_mutex);
+                    auto& w = impl->sharpness_progress_waiters;
+                    w.erase(std::remove(w.begin(), w.end(), cb), w.end());
+                }
+            }
+            SharpnessProgressGuard(const SharpnessProgressGuard&) = delete;
+            SharpnessProgressGuard& operator=(const SharpnessProgressGuard&) = delete;
+        };
+
+        void broadcastSharpnessProgress(const DatasetExportPhase phase, const size_t done, const size_t total) const {
+            std::lock_guard lock(sharpness_progress_mutex);
+            for (const auto* cb : sharpness_progress_waiters) {
+                if (cb && *cb)
+                    (*cb)(phase, done, total);
+            }
+        }
+
+        std::pair<DatasetFrameProposal, std::unordered_map<uint32_t, float>> runCachedProposal(
+            const Snapshot& state,
+            const DatasetFrameSelectionOptions& options,
+            const DatasetExportProgress& progress = {}) const {
+            SharpnessProgressGuard guard(this, progress ? &progress : nullptr);
+            std::lock_guard compute_lock(sharpness_compute_mutex);
+            std::unordered_map<uint32_t, float> cache_copy;
+            {
+                std::lock_guard cache_lock(sharpness_cache_mutex);
+                cache_copy = sharpness_cache;
+            }
+            const DatasetExportProgress fanout =
+                [this](const DatasetExportPhase phase, const size_t done, const size_t total) {
+                    broadcastSharpnessProgress(phase, done, total);
+                };
+            auto proposal = lfs::slam::proposeDatasetKeyframes(state, options, &cache_copy, fanout);
+            if (!cache_copy.empty()) {
+                std::lock_guard cache_lock(sharpness_cache_mutex);
+                for (const auto& [k, v] : cache_copy)
+                    sharpness_cache.emplace(k, v);
+            }
+            return {std::move(proposal), std::move(cache_copy)};
+        }
         std::function<void()> on_update;
         Options last_options;
         Clock::time_point last_preview{};
@@ -1280,19 +1335,26 @@ namespace lfs::slam {
             }
             pipeline_guard.join();
             const auto drain_begin = Clock::now();
+            state.phase = SlamPhase::Refining;
+            state.state = "Refining";
+            state.message = "Finishing map optimization";
+            publish(state);
             pipeline.finish(state, [&] { publish(state); });
             publish(state);
             if (!stop.stop_requested() && depth) {
+                state.phase = SlamPhase::Colorizing;
                 state.state = "Draining depth";
                 state.message = state.depth_message.empty() ? "Estimating leftover depth views..." : state.depth_message;
                 publish(state);
                 const auto depth_begin = Clock::now();
                 depth->drain(state, options.final_drain_budget_seconds);
-                state.state = "Tracking";
-                state.phase = SlamPhase::Refining;
+                state.state = "Colorizing";
                 state.final_depth_drain_seconds = seconds(depth_begin);
                 publish(state);
             } else if (!stop.stop_requested() && !options.no_dense && !options.depth_weights.empty()) {
+                state.phase = SlamPhase::Colorizing;
+                state.state = "Adding depth";
+                publish(state);
                 const auto depth_begin = Clock::now();
                 try {
                     addDepthDetail(state, options.depth_weights, stop, [&] { publish(state); }, options.depth_tokens);
@@ -1301,6 +1363,7 @@ namespace lfs::slam {
                     state.depth_error = error.what();
                 }
                 state.final_depth_drain_seconds = seconds(depth_begin);
+                state.state = "Colorizing";
             }
             if (depth)
                 depth->close();
@@ -2059,18 +2122,10 @@ namespace lfs::slam {
                         if (sharp_src.is_valid() && sharp_src.ndim() == 3 && sharp_src.shape()[2] == 3 &&
                             sharp_src.dtype() == core::DataType::UInt8 &&
                             sharp_src.shape()[1] >= 3 && sharp_src.shape()[0] >= 3) {
-                            const core::Tensor sharp_cpu =
-                                (sharp_src.device() == core::Device::CPU && sharp_src.is_contiguous())
-                                    ? sharp_src
-                                    : sharp_src.cpu().contiguous();
-                            const uint8_t* sptr = sharp_cpu.is_valid() ? sharp_cpu.ptr<uint8_t>() : nullptr;
-                            if (sptr) {
-                                const float score = computeOpticalSharpness(
-                                    sptr, int(sharp_cpu.shape()[1]), int(sharp_cpu.shape()[0]));
-                                if (std::isfinite(score) && score >= 0.0f) {
-                                    sharp_sum += double(score);
-                                    ++sharp_count;
-                                }
+                            const float score = computeOpticalSharpness(sharp_src);
+                            if (std::isfinite(score) && score >= 0.0f) {
+                                sharp_sum += double(score);
+                                ++sharp_count;
                             }
                         }
                     }
@@ -2674,6 +2729,7 @@ namespace lfs::slam {
                         publish(state);
 
                         if (!stop.stop_requested() && !options.no_dense && !options.depth_weights.empty()) {
+                            state.phase = SlamPhase::Colorizing;
                             state.state = "Adding depth";
                             publish(state);
                             const auto drain_begin = Clock::now();
@@ -2684,7 +2740,7 @@ namespace lfs::slam {
                                 state.depth_error = error.what();
                             }
                             state.final_depth_drain_seconds = seconds(drain_begin);
-                            state.state = "Tracking";
+                            state.state = "Colorizing";
                         }
                         state.preview = {};
                         state.preview_right = {};
@@ -3392,13 +3448,14 @@ namespace lfs::slam {
                 }
                 publish(state);
                 if (!stop.stop_requested() && depth) {
+                    state.phase = SlamPhase::Colorizing;
                     state.state = "Draining depth";
                     state.message = state.depth_message.empty() ? "Estimating leftover depth views..." : state.depth_message;
                     publish(state);
                     const auto drain_begin = Clock::now();
                     // Zero drains to coverage saturation; explicit cancellation is still honored.
                     depth->drain(state, final_map_depth ? 0.0 : options.final_drain_budget_seconds);
-                    state.state = "Tracking";
+                    state.state = "Colorizing";
                     state.final_depth_drain_seconds = seconds(drain_begin);
                     size_t final_depth_pts = state.depth_point_count;
                     size_t final_depth_views = state.depth_accepted;
@@ -3413,7 +3470,9 @@ namespace lfs::slam {
                              state.final_depth_drain_seconds, final_depth_pts, final_depth_views);
                     publish(state);
                 } else if (!stop.stop_requested() && !options.no_dense && !options.depth_weights.empty()) {
+                    state.phase = SlamPhase::Colorizing;
                     state.state = "Adding depth";
+                    publish(state);
                     const auto drain_begin = Clock::now();
                     try {
                         addDepthDetail(state, options.depth_weights, stop, [&] { publish(state); }, options.depth_tokens);
@@ -3422,7 +3481,7 @@ namespace lfs::slam {
                         state.depth_error = error.what();
                     }
                     state.final_depth_drain_seconds = seconds(drain_begin);
-                    state.state = "Tracking";
+                    state.state = "Colorizing";
                 }
                 if (depth)
                     depth->close();
@@ -3927,18 +3986,7 @@ namespace lfs::slam {
         const auto state = snapshot();
         if (!state)
             return {};
-        std::unordered_map<uint32_t, float> cache_copy;
-        {
-            std::lock_guard lock(impl_->sharpness_cache_mutex);
-            cache_copy = impl_->sharpness_cache;
-        }
-        auto proposal = lfs::slam::proposeDatasetKeyframes(*state, options, &cache_copy);
-        if (!cache_copy.empty()) {
-            std::lock_guard lock(impl_->sharpness_cache_mutex);
-            for (const auto& [k, v] : cache_copy)
-                impl_->sharpness_cache.emplace(k, v);
-        }
-        return proposal;
+        return impl_->runCachedProposal(*state, options).first;
     }
     std::vector<CameraSample> Session::datasetCandidateCameras(
         const bool use_tracked_trajectory) const {
@@ -3956,16 +4004,12 @@ namespace lfs::slam {
             throw std::runtime_error("No SLAM snapshot available to export");
         std::unordered_map<uint32_t, float> cache_copy;
         if (frame_selection.enabled) {
-            std::lock_guard lock(impl_->sharpness_cache_mutex);
-            cache_copy = impl_->sharpness_cache;
+            if (options.progress)
+                options.progress(DatasetExportPhase::Preparing, 0, 0);
+            cache_copy = impl_->runCachedProposal(*state, frame_selection, options.progress).second;
         }
         exportColmapDataset(*state, output_dir, max_points, frame_selection,
                             frame_selection.enabled ? &cache_copy : nullptr, options);
-        if (frame_selection.enabled && !cache_copy.empty()) {
-            std::lock_guard lock(impl_->sharpness_cache_mutex);
-            for (const auto& [k, v] : cache_copy)
-                impl_->sharpness_cache.emplace(k, v);
-        }
     }
     Session::InMemoryDatasetResult Session::buildInMemoryDataset(
         const std::filesystem::path& image_cache_dir,
@@ -3979,16 +4023,12 @@ namespace lfs::slam {
         prune_opts.target_max_points = max_points;
         std::unordered_map<uint32_t, float> cache_copy;
         if (frame_selection.enabled) {
-            std::lock_guard lock(impl_->sharpness_cache_mutex);
-            cache_copy = impl_->sharpness_cache;
+            if (progress)
+                progress(DatasetExportPhase::Preparing, 0, 0);
+            cache_copy = impl_->runCachedProposal(*state, frame_selection, progress).second;
         }
         auto built = buildLoadedSceneFromSnapshot(*state, image_cache_dir, prune_opts, frame_selection,
                                                   frame_selection.enabled ? &cache_copy : nullptr, progress);
-        if (frame_selection.enabled && !cache_copy.empty()) {
-            std::lock_guard lock(impl_->sharpness_cache_mutex);
-            for (const auto& [k, v] : cache_copy)
-                impl_->sharpness_cache.emplace(k, v);
-        }
         return InMemoryDatasetResult{
             .load_result = std::move(built.load_result),
             .camera_count = built.camera_count,

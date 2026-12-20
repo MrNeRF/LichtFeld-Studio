@@ -619,6 +619,7 @@ def test_dataset_export_shows_current_phase_and_completed_count(capture_modules,
     # Monotonic progress across Preparing -> Images -> Masks -> Writing (no undistort).
     samples = [
         (0, 0, 0),
+        (0, 10, 20),
         (1, 0, 20),
         (1, 10, 20),
         (1, 20, 20),
@@ -634,7 +635,7 @@ def test_dataset_export_shows_current_phase_and_completed_count(capture_modules,
         assert 0.0 < val < 1.0
         assert panel._handoff_progress_pct().endswith("%")
     assert values == sorted(values)
-    assert values[0] < values[2] < values[4] < values[-1]
+    assert values[0] < values[1] < values[3] < values[5] < values[-1]
 
     state._shown_export_progress = (2, 15, 20)
     assert panel._handoff_text().startswith("capture.stage_mask")
@@ -2954,4 +2955,110 @@ def test_capture_open_single_directory_auto_discovers_rig_calibration(capture_mo
         assert len(submitted) == 1
         submitted[0]()
         assert opened_arg == [[str(c) for c in clips]]
+
+
+def test_capture_rail_and_timeline_slam_steps_stay_in_sync(capture_modules, monkeypatch):
+    import xml.etree.ElementTree as ET
+
+    ctrl = capture_modules.controller.CaptureController()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.rail.controller_mod, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.timeline.controller_mod, "get", lambda: ctrl)
+
+    class ModelCapture:
+        def __init__(self):
+            self.bindings = {}
+
+        def bind_func(self, name, fn):
+            self.bindings[name] = fn
+
+        def bind(self, name, getter, _setter=None):
+            self.bindings[name] = getter
+
+        def bind_event(self, _name, _fn):
+            pass
+
+        def get_handle(self):
+            return SimpleNamespace(dirty=lambda *_: None, dirty_all=lambda: None)
+
+    rail_model = ModelCapture()
+    timeline_model = ModelCapture()
+    capture_modules.rail.CaptureRailPanel().on_bind_model(
+        SimpleNamespace(create_data_model=lambda _name: rail_model)
+    )
+    capture_modules.timeline.CaptureTimelinePanel().on_bind_model(
+        SimpleNamespace(create_data_model=lambda _name: timeline_model)
+    )
+
+    def read_states():
+        rail_active = [bool(rail_model.bindings[f"step{i}_on"]()) for i in range(4)]
+        rail_done = [bool(rail_model.bindings[f"step{i}_done"]()) for i in range(4)]
+        tl_active = [bool(timeline_model.bindings[f"step{i}_active"]()) for i in range(4)]
+        tl_done = [bool(timeline_model.bindings[f"step{i}_done"]()) for i in range(4)]
+        assert rail_active == tl_active
+        assert rail_done == tl_done
+        return rail_active, rail_done
+
+    # Idle / stopped: nothing lit or done in either panel.
+    for idle_phase in ("ready", "stopped"):
+        ctrl.slam_phase = idle_phase
+        ctrl.snap = {"phase": "tracking", "state": "Tracking", "loop_closures": 54}
+        active, done = read_states()
+        assert active == [False, False, False, False]
+        assert done == [False, False, False, False]
+        assert not rail_model.bindings["step3_has_progress"]()
+
+    # Tracking with live loop closures: ONLY step 0 active (step 1 must not light out of sync).
+    ctrl.slam_phase = "running"
+    ctrl.snap = {"phase": "tracking", "state": "Tracking", "loop_closures": 54, "keyframes": 1733}
+    active, done = read_states()
+    assert active == [True, False, False, False]
+    assert done == [False, False, False, False]
+    assert rail_model.bindings["step1_v"]() == "54 loops"
+    assert not rail_model.bindings["step3_has_progress"]()
+
+    # Dedicated loop-closure phase: step 0 done, step 1 active.
+    ctrl.slam_phase = "finishing"
+    ctrl.snap = {"phase": "loop_closure", "state": "Closing loops", "loop_closures": 54}
+    active, done = read_states()
+    assert active == [False, True, False, False]
+    assert done == [True, False, False, False]
+
+    # Refining / post-tracking optimization: steps 0-1 done, step 2 active.
+    ctrl.slam_phase = "finishing"
+    ctrl.snap = {"phase": "refining", "state": "Refining", "message": "Finishing map optimization"}
+    active, done = read_states()
+    assert active == [False, False, True, False]
+    assert done == [True, True, False, False]
+    assert not rail_model.bindings["step3_has_progress"]()
+
+    # Colorizing / draining depth: steps 0-2 done, step 3 active with progress bar enabled.
+    ctrl.snap = {
+        "phase": "colorizing",
+        "state": "Draining depth",
+        "depth_message": "Estimating depth 4/10",
+        "depth_views": 4,
+        "depth_total": 10,
+    }
+    active, done = read_states()
+    assert active == [False, False, False, True]
+    assert done == [True, True, True, False]
+    assert rail_model.bindings["step3_has_progress"]()
+    assert 0.05 < float(rail_model.bindings["track_progress"]()) < 0.98
+
+    # Done: all 4 steps done, none active.
+    ctrl.slam_phase = "done"
+    ctrl.snap = {"phase": "finished", "state": "Colorizing", "loop_closures": 57}
+    active, done = read_states()
+    assert active == [False, False, False, False]
+    assert done == [True, True, True, True]
+    assert not rail_model.bindings["step3_has_progress"]()
+
+    # Verify capture_rail.rml binds the step 3 progress bar cleanly inside Stage 4's cs-steps container.
+    rml = ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml"
+    root = ET.fromstring(rml.read_text(encoding="utf-8"))
+    steps_box = next(el for el in root.iter("div") if "cs-steps" in el.get("class", "").split())
+    step_bars = [el.get("data-if") for el in steps_box.iter("progress") if "cs-step-progress" in el.get("class", "").split()]
+    assert step_bars == ["step0_on", "step3_has_progress"]
+
 

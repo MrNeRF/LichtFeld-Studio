@@ -3,6 +3,7 @@
 #include "colmap_export.hpp"
 #include "bounded_image_writer.hpp"
 #include "calibration.hpp"
+#include "cuda/video_preprocess.cuh"
 #include "io/sharpness_score.hpp"
 #include "rig_video.hpp"
 #include "video.hpp"
@@ -787,14 +788,7 @@ namespace lfs::slam {
         };
 
         float computeTensorSharpness(const core::Tensor& rgb) {
-            if (!rgb.is_valid() || rgb.ndim() != 3 || rgb.shape()[2] != 3 || rgb.dtype() != core::DataType::UInt8)
-                return 0.0f;
-            const auto cpu = rgb.device() == core::Device::CPU ? rgb.contiguous() : rgb.cpu().contiguous();
-            const int h = static_cast<int>(cpu.shape()[0]);
-            const int w = static_cast<int>(cpu.shape()[1]);
-            if (w < 3 || h < 3)
-                return 0.0f;
-            return computeOpticalSharpness(cpu.ptr<uint8_t>(), w, h);
+            return computeOpticalSharpness(rgb);
         }
 
         float computeImageFileSharpness(const std::filesystem::path& path) {
@@ -1153,6 +1147,22 @@ namespace lfs::slam {
         return count > 0 ? static_cast<float>(std::sqrt(sum_sq / static_cast<double>(count))) : 0.0f;
     }
 
+    float computeOpticalSharpness(const core::Tensor& rgb) {
+        if (!rgb.is_valid() || rgb.ndim() != 3 || rgb.shape()[2] != 3 || rgb.dtype() != core::DataType::UInt8)
+            return 0.0f;
+        const int h = static_cast<int>(rgb.shape()[0]);
+        const int w = static_cast<int>(rgb.shape()[1]);
+        if (w < 3 || h < 3)
+            return 0.0f;
+        if (rgb.device() == core::Device::CUDA) {
+            const auto gpu = rgb.is_contiguous() ? rgb : rgb.contiguous();
+            return cuda::optical_sharpness_rgb_u8(gpu, nullptr);
+        }
+        const auto cpu = rgb.is_contiguous() ? rgb : rgb.contiguous();
+        const uint8_t* ptr = cpu.is_valid() ? cpu.ptr<uint8_t>() : nullptr;
+        return ptr ? computeOpticalSharpness(ptr, w, h) : 0.0f;
+    }
+
     std::vector<CameraSample> collectDatasetCandidateCameras(
         const Snapshot& state,
         const bool use_tracked_trajectory) {
@@ -1171,7 +1181,8 @@ namespace lfs::slam {
     DatasetFrameProposal proposeDatasetKeyframes(
         const Snapshot& state,
         const DatasetFrameSelectionOptions& options,
-        std::unordered_map<uint32_t, float>* sharpness_cache) {
+        std::unordered_map<uint32_t, float>* sharpness_cache,
+        const DatasetExportProgress& progress) {
         DatasetFrameProposal proposal;
         const auto candidate_storage = buildExportCandidatePool(state, options);
         const auto candidates = collectEligibleExportSamples(state, candidate_storage);
@@ -1309,6 +1320,15 @@ namespace lfs::slam {
         }
 
         if (!uncached_indices.empty()) {
+            const size_t total_uncached = uncached_indices.size();
+            std::mutex progress_mutex;
+            size_t scored_count = 0;
+            const auto report_prep = [&](const size_t done) {
+                if (progress)
+                    progress(DatasetExportPhase::Preparing, done, total_uncached);
+            };
+            report_prep(0);
+
             const auto file_exists = [](const std::filesystem::path& p) {
                 if (p.empty())
                     return false;
@@ -1338,6 +1358,10 @@ namespace lfs::slam {
                             continue;
                         }
                         sample_scores[idx] = score;
+                        if (progress) {
+                            std::lock_guard lock(progress_mutex);
+                            report_prep(++scored_count);
+                        }
                     }
                 });
 
@@ -1349,6 +1373,10 @@ namespace lfs::slam {
                     (void)is_per_clip;
                     if (!file_exists(vp)) {
                         sample_scores[idx] = 0.0f;
+                        if (progress) {
+                            std::lock_guard lock(progress_mutex);
+                            report_prep(++scored_count);
+                        }
                         continue;
                     }
                     const auto gk = std::make_pair(core::path_to_utf8(vp), s->video_stream_index);
@@ -1384,18 +1412,25 @@ namespace lfs::slam {
                     try {
                         extractNativeVideoFrames(
                             g.video_path, stream_opt, cm, std::move(reqs),
-                            [&](uint64_t user_id, const core::Tensor& rgb_cpu) {
+                            [&](uint64_t user_id, const core::Tensor& rgb_frame) {
                                 const size_t idx = size_t(user_id);
-                                if (idx < sample_scores.size())
-                                    sample_scores[idx] = computeTensorSharpness(nativeLensView(rgb_cpu, state, candidates[idx]->lens_index));
+                                if (idx < sample_scores.size()) {
+                                    sample_scores[idx] = computeTensorSharpness(
+                                        nativeLensView(rgb_frame, state, candidates[idx]->lens_index));
+                                }
+                                if (progress) {
+                                    std::lock_guard lock(progress_mutex);
+                                    report_prep(++scored_count);
+                                }
                             },
-                            stop, state.packed_fisheye.has_value());
+                            stop, state.packed_fisheye.has_value(), /*keep_decoded_device=*/true);
                     } catch (const std::exception& e) {
                         LOG_WARN("Frame sharpness fallback extraction failed for '{}': {}",
                                  core::path_to_utf8(g.video_path), e.what());
                     }
                 });
             }
+            report_prep(total_uncached);
 
             if (sharpness_cache) {
                 for (const size_t idx : uncached_indices) {
@@ -1961,7 +1996,7 @@ namespace lfs::slam {
                 "Dual-lens COLMAP export requires calibrated lens views; run SLAM reconstruction first");
         }
         if (frame_selection.enabled && candidates.size() > 2) {
-            const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache);
+            const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache, options.progress);
             std::unordered_set<uint32_t> keep_ids(
                 proposal.selected_camera_ids.begin(), proposal.selected_camera_ids.end());
             std::vector<const CameraSample*> filtered;
@@ -3355,7 +3390,7 @@ namespace lfs::slam {
         const auto candidate_storage = buildExportCandidatePool(state, frame_selection);
         auto candidates = collectEligibleExportSamples(state, candidate_storage, /*require_panorama_faces=*/true);
         if (frame_selection.enabled && candidates.size() > 2) {
-            const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache);
+            const auto proposal = proposeDatasetKeyframes(state, frame_selection, sharpness_cache, progress);
             std::unordered_set<uint32_t> keep_ids(
                 proposal.selected_camera_ids.begin(), proposal.selected_camera_ids.end());
             std::vector<const CameraSample*> filtered;

@@ -322,6 +322,14 @@ class SlamHandoffMixin:
                 return i
         return 0
 
+    def slam_step_active(self, index: int) -> bool:
+        return self.slam_in_progress() and self.slam_step_index() == index
+
+    def slam_step_done(self, index: int) -> bool:
+        if self.slam_phase == "done":
+            return True
+        return self.slam_in_progress() and self.slam_step_index() > index
+
     def _apply_slam_render_settings(self, unit=None) -> None:
         settings = lf.get_render_settings()
         if settings is None:
@@ -455,7 +463,7 @@ class SlamHandoffMixin:
                 self.loop_marks.extend([ts] * (loops - self.last_loops))
                 self.last_loops = loops
                 self.range_rev += 1
-            if phase_str in ("loop_closure", "refining", "colorizing") and self.slam_phase == "running":
+            if phase_str in ("loop_closure", "refining", "colorizing") and self.slam_phase in ("starting", "running"):
                 self.slam_phase = "finishing"
                 self.match_images = [None, None]
                 self.match_ref_images = [None, None]

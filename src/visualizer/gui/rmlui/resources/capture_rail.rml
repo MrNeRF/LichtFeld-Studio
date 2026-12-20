@@ -182,6 +182,7 @@
           <div class="cs-step" data-class-step-done="step1_done" data-class-step-on="step1_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_loops</span><span class="cs-spacer"></span><span class="cs-step-v">{{step1_v}}</span></div>
           <div class="cs-step" data-class-step-done="step2_done" data-class-step-on="step2_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_refine</span><span class="cs-spacer"></span><span class="cs-step-v">{{step2_v}}</span></div>
           <div class="cs-step" data-class-step-done="step3_done" data-class-step-on="step3_on"><span class="cs-step-dot"></span><span class="cs-step-name">@tr:capture.step_colorize</span><span class="cs-spacer"></span><span class="cs-step-v">{{step3_v}}</span></div>
+          <progress class="cs-step-progress" max="1" data-attr-value="track_progress" data-if="step3_has_progress"></progress>
         </div>
         <span class="cs-slam-msg" data-if="slam_started &amp;&amp; slam_msg != ''">{{slam_msg}}</span>
         <span class="cs-readout" data-if="show_mask_audit">{{mask_audit_text}}</span>

@@ -115,4 +115,9 @@ namespace lfs::slam::cuda {
                                 lfs::core::Tensor& output,
                                 cudaStream_t stream);
 
+    // Compute exact 4-neighbor green-channel Laplacian RMS sharpness on a
+    // contiguous CUDA HWC uint8 RGB image without copying the image to CPU.
+    [[nodiscard]] float optical_sharpness_rgb_u8(const lfs::core::Tensor& input,
+                                                 cudaStream_t stream = nullptr);
+
 } // namespace lfs::slam::cuda

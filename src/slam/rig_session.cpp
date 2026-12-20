@@ -2220,24 +2220,15 @@ namespace lfs::slam {
                             pair[lens].native_valid_mask = std::move(composed_mask);
                         }
                         {
-                            // Compute working-resolution sharpness inline only when rgb is already CPU-resident.
-                            // For GPU-decoded frames, leave sharpness unset (-1) to avoid both a 22 MB D2H stall
-                            // during tracking and 640px preview aliasing mismatch; colmap_export computes exact
-                            // full-resolution sharpness on demand when --slam-frame-select is requested.
+                            // Compute working/native-resolution sharpness inline on GPU or CPU with zero
+                            // image D2H copy so Stage 5 curation and COLMAP export never re-decode the video.
                             const auto& sharp_src = frame.cameras[lens].rgb;
-                            if (sharp_src.is_valid() && sharp_src.device() == core::Device::CPU &&
-                                sharp_src.ndim() == 3 && sharp_src.shape()[2] == 3 &&
+                            if (sharp_src.is_valid() && sharp_src.ndim() == 3 && sharp_src.shape()[2] == 3 &&
                                 sharp_src.dtype() == core::DataType::UInt8 &&
                                 sharp_src.shape()[1] >= 3 && sharp_src.shape()[0] >= 3) {
-                                const core::Tensor sharp_cpu =
-                                    sharp_src.is_contiguous() ? sharp_src : sharp_src.contiguous();
-                                const uint8_t* sptr = sharp_cpu.is_valid() ? sharp_cpu.ptr<uint8_t>() : nullptr;
-                                if (sptr) {
-                                    const float score = computeOpticalSharpness(
-                                        sptr, int(sharp_cpu.shape()[1]), int(sharp_cpu.shape()[0]));
-                                    if (std::isfinite(score) && score >= 0.0f)
-                                        pair[lens].sharpness = score;
-                                }
+                                const float score = computeOpticalSharpness(sharp_src);
+                                if (std::isfinite(score) && score >= 0.0f)
+                                    pair[lens].sharpness = score;
                             }
                         }
                         const bool already_native_video =
