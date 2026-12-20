@@ -5,6 +5,7 @@
 from collections.abc import Callable
 from _lfs_path_io import Path
 from pathlib import PureWindowsPath
+import sys
 import threading
 import uuid
 
@@ -471,15 +472,15 @@ class Mesh2SplatOperator(Operator):
 
 class ExtractVideoFramesOperator(Operator):
     label = "menu.file.extract_video_frames"
-    description = "Extract frames from a video or capture in Capture"
+    description = "menu.file.extract_video_frames"
 
     def execute(self, context) -> set:
         from .capture import open_for_extraction, use_legacy_windows
 
         if use_legacy_windows():
             lf.ui.set_panel_enabled("native.video_extractor", True)
-        else:
-            open_for_extraction()
+        elif not open_for_extraction():
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -495,8 +496,8 @@ class CameraTrackingOperator(Operator):
             activate = getattr(lf.ui, "activate_bottom_dock_tab", None)
             if callable(activate):
                 activate("lfs.slam")
-        else:
-            open_capture()
+        elif not open_capture():
+            return {"CANCELLED"}
         return {"FINISHED"}
 
 
@@ -509,10 +510,32 @@ class ExitOperator(Operator):
         return {"FINISHED"}
 
 
-def _show_exit_confirmation(training_in_progress: bool = False) -> None:
+def _show_exit_confirmation(training_in_progress: bool = False, extraction_only: bool = False) -> None:
     tr = lf.ui.tr
     cancel_label = tr("common.cancel")
     lf.ui.set_exit_popup_open(True)
+    controller = sys.modules.get(f"{__package__}.capture.controller")
+    extraction_active = controller is not None and controller.extraction_running()
+
+    extraction_note = "\n" + tr("exit_popup.extraction_message") if extraction_active else ""
+
+    if extraction_only:
+        exit_label = tr("menu.file.exit")
+
+        def _on_extraction_result(button):
+            lf.ui.set_exit_popup_open(False)
+            if button == exit_label:
+                lf.force_exit()
+            else:
+                lf.cancel_exit()
+
+        lf.ui.confirm_dialog(
+            tr("exit_popup.title"),
+            tr("exit_popup.extraction_message"),
+            [exit_label, cancel_label],
+            _on_extraction_result,
+        )
+        return
 
     if training_in_progress:
         stop_save_label = tr("exit_popup.stop_and_save")
@@ -529,7 +552,7 @@ def _show_exit_confirmation(training_in_progress: bool = False) -> None:
 
         lf.ui.confirm_dialog(
             tr("exit_popup.training_title"),
-            tr("exit_popup.training_message"),
+            tr("exit_popup.training_message") + extraction_note,
             [stop_save_label, discard_label, cancel_label],
             _on_training_result,
         )
@@ -557,7 +580,7 @@ def _show_exit_confirmation(training_in_progress: bool = False) -> None:
 
     lf.ui.confirm_dialog(
         tr("exit_popup.title"),
-        tr("exit_popup.message") + "\n" + tr("exit_popup.unsaved_warning"),
+        tr("exit_popup.message") + "\n" + tr("exit_popup.unsaved_warning") + extraction_note,
         [save_label, discard_label, cancel_label],
         _on_result,
     )

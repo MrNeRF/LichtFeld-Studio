@@ -32,6 +32,10 @@ def _show_well_footer(studio):
 class CaptureTimelinePanel(Panel):
     """Shared bottom-dock timeline morphing across Source, Range, Mask, and SLAM."""
 
+    @staticmethod
+    def _controller():
+        return controller_mod.get()
+
     def __init__(self):
         self._handle = None
         self._mask_lane_detail = ""
@@ -98,7 +102,7 @@ class CaptureTimelinePanel(Panel):
         model = ctx.create_data_model(MODEL)
         if model is None:
             return
-        st = controller_mod.get
+        st = self._controller
         b = model.bind_func
         mk.bind_mask_tools(model, st, available=lambda: self.expanded_preview is None)
 
@@ -156,6 +160,8 @@ class CaptureTimelinePanel(Panel):
         b("legend_left", self._legend_left)
         b("legend_right", self._legend_right)
         b("scrub_mode", lambda: st().timeline_mode in ("range", "mask"))
+        b("show_density", lambda: st().timeline_mode == "range" and st().stage == 2
+          and not st().extraction.enabled)
         b("show_range", lambda: st().timeline_mode == "range" and st().stage == 2)
         b("show_interval_tools", lambda: self._can_edit_intervals(st()))
         b("range_add_active", lambda: self._interval_tool(st()) == "add")
@@ -220,13 +226,13 @@ class CaptureTimelinePanel(Panel):
             "step_back": lambda: self._step_frame(-1),
             "step_fwd": lambda: self._step_frame(1),
             "play": self._toggle_play,
+            "range_tool_add": lambda: self._toggle_interval_tool("add"),
+            "range_tool_cut": lambda: self._toggle_interval_tool("cut"),
             "panorama": self._toggle_panorama,
             "expand_preview": self._toggle_expanded_preview,
             "clip_back": lambda: self._switch_clip(st(), -1),
             "clip_fwd": lambda: self._switch_clip(st(), 1),
             "accept_suggestion": lambda: st().accept_suggestion(),
-            "range_tool_add": lambda: self._toggle_interval_tool("add"),
-            "range_tool_cut": lambda: self._toggle_interval_tool("cut"),
             "mask_prev_gap": lambda: self._jump_mask_gap(-1),
             "mask_next_gap": lambda: self._jump_mask_gap(1),
         }
@@ -238,12 +244,12 @@ class CaptureTimelinePanel(Panel):
 
     def on_mount(self, doc):
         self._doc = doc
-        s = controller_mod.get()
+        s = self._controller()
         s.ensure_hooks()
         s.timeline_doc = doc
         s.timeline_handle = self._handle
         doc.add_event_listener("keydown", self._on_timeline_key)
-        doc.add_event_listener("keyup", lambda ev: controller_mod.get().on_rml_keyup(ev))
+        doc.add_event_listener("keyup", lambda ev: self._controller().on_rml_keyup(ev))
         self._layout_key = None
         self._range_hit_key = None
         self._range_feedback_key = None
@@ -256,9 +262,9 @@ class CaptureTimelinePanel(Panel):
             media.add_event_listener("animationend", lambda _e: self._request_update())
         hold_ref = doc.get_element_by_id("cs-hold-ref")
         if hold_ref is not None:
-            hold_ref.add_event_listener("mousedown", lambda _e: controller_mod.get().set_hold_ref(True))
-            hold_ref.add_event_listener("mouseup", lambda _e: controller_mod.get().set_hold_ref(False))
-            hold_ref.add_event_listener("mouseout", lambda _e: controller_mod.get().set_hold_ref(False))
+            hold_ref.add_event_listener("mousedown", lambda _e: self._controller().set_hold_ref(True))
+            hold_ref.add_event_listener("mouseup", lambda _e: self._controller().set_hold_ref(False))
+            hold_ref.add_event_listener("mouseout", lambda _e: self._controller().set_hold_ref(False))
         panorama = doc.get_element_by_id("cs-panorama")
         if panorama is not None:
             panorama.add_event_listener("change", lambda _e: self._request_update())
@@ -271,14 +277,16 @@ class CaptureTimelinePanel(Panel):
         if dock is not None:
             dock.add_event_listener("mousemove", self._on_move)
             dock.add_event_listener("mouseup", self._on_up)
-            dock.add_event_listener("mouseover", lambda _e: setattr(controller_mod.get(), "_pointer_in_timeline", True))
-            dock.add_event_listener("mouseout", lambda _e: setattr(controller_mod.get(), "_pointer_in_timeline", False))
+            dock.add_event_listener("mouseover", lambda _e: setattr(self._controller(), "_pointer_in_timeline", True))
+            dock.add_event_listener("mouseout", lambda _e: setattr(self._controller(), "_pointer_in_timeline", False))
         self.bind_mask_images(doc, "cs-img-")
+        self._range_hit_key = None
+        self._range_feedback_key = None
         self._axis_key = None
         self._playhead_left = None
 
     def stop_transport(self, *, restore_frame: bool = False):
-        s = controller_mod.get()
+        s = self._controller()
         should_restore = (
             restore_frame and self._transport is not None
             and s.source is self._transport_source and not s.loading
@@ -294,7 +302,7 @@ class CaptureTimelinePanel(Panel):
         if not callable(is_enabled):
             return
         try:
-            if not is_enabled("lfs.capture_timeline"):
+            if not is_enabled(self._controller().timeline_panel_id):
                 if getattr(s, "timeline_visible", False) or getattr(s, "_applied_timeline", None) is not False:
                     s.timeline_visible = False
                     s._applied_timeline = False
@@ -304,13 +312,14 @@ class CaptureTimelinePanel(Panel):
             pass
 
     def on_visibility_changed(self, visible):
-        s = controller_mod.get()
+        s = self._controller()
         if not visible:
             if self.expanded_preview is not None:
                 self.expanded_preview.release_surfaces()
-                lf.ui.set_panel_enabled("lfs.capture_preview", False)
+                lf.ui.set_panel_enabled(self._controller().preview_panel_id, False)
             self.stop_transport(restore_frame=True)
             self._finish_drag(s, commit=False)
+            self._set_interval_tool(None)
             self._sync_controller_timeline_closed(s)
         else:
             if not getattr(s, "timeline_visible", True) or getattr(s, "_applied_timeline", None) is not True:
@@ -327,8 +336,8 @@ class CaptureTimelinePanel(Panel):
     def on_unmount(self, doc):
         if self.expanded_preview is not None:
             self.expanded_preview.release_surfaces()
-            lf.ui.set_panel_enabled("lfs.capture_preview", False)
-        s = controller_mod.get()
+            lf.ui.set_panel_enabled(self._controller().preview_panel_id, False)
+        s = self._controller()
         self.stop_transport(restore_frame=True)
         self._clear_panorama_element(doc.get_element_by_id("cs-panorama"))
         s.review_preview_dim = 0
@@ -357,7 +366,10 @@ class CaptureTimelinePanel(Panel):
             self._handle.request_update()
 
     def on_update(self, doc):
-        s = controller_mod.get()
+        s = self._controller()
+        if self._range_tool is not None and not self._interval_tool(s):
+            self._finish_drag(s, commit=False)
+            self._set_interval_tool(None)
         if not self._can_transport(s):
             self._playing = False
         if s.loading and self._film_job is not None:
@@ -400,10 +412,10 @@ class CaptureTimelinePanel(Panel):
             if self._handle is not None:
                 self._handle.dirty("panorama_active")
         if self.expanded_preview is not None:
-            if not lf.ui.is_panel_enabled("lfs.capture_preview"):
+            if not lf.ui.is_panel_enabled(self._controller().preview_panel_id):
                 self.detach_expanded_preview(self.expanded_preview, restore_view=False)
             elif not self._can_expand(s) and not s.loading:
-                lf.ui.set_panel_enabled("lfs.capture_preview", False)
+                lf.ui.set_panel_enabled(self._controller().preview_panel_id, False)
         self._sync_review_quality(s)
         self._layout(doc, s)
         self._update_wells(doc, s)
@@ -447,7 +459,7 @@ class CaptureTimelinePanel(Panel):
         return ""
 
     def bind_preview_badges(self, bind):
-        st = controller_mod.get
+        st = self._controller
         bind("has_video_color", lambda: bool(self._video_clip(st()).get("color")))
         bind("has_video_projection", lambda: bool(self._projection_badge(st())))
         bind("video_is_hdr", lambda: self._video_clip(st()).get("color") == "HDR")
@@ -465,7 +477,7 @@ class CaptureTimelinePanel(Panel):
         return self._video_clip(s).get("projection") in ("equirectangular", "dual_fisheye")
 
     def _toggle_panorama(self):
-        s = controller_mod.get()
+        s = self._controller()
         if not self._can_panorama(s):
             return
         self._panorama_active = not self._panorama_active
@@ -498,9 +510,9 @@ class CaptureTimelinePanel(Panel):
 
     def _toggle_expanded_preview(self):
         if self.expanded_preview is not None:
-            lf.ui.set_panel_enabled("lfs.capture_preview", False)
-        elif self._can_expand(controller_mod.get()):
-            lf.ui.set_panel_enabled("lfs.capture_preview", True)
+            lf.ui.set_panel_enabled(self._controller().preview_panel_id, False)
+        elif self._can_expand(self._controller()):
+            lf.ui.set_panel_enabled(self._controller().preview_panel_id, True)
 
     def attach_expanded_preview(self, panel):
         if self.expanded_preview is panel:
@@ -523,7 +535,7 @@ class CaptureTimelinePanel(Panel):
                     set_h(compact_h, 140)
             except Exception:
                 pass
-        s = controller_mod.get()
+        s = self._controller()
         self._sync_panorama_surface(s, panorama)
         self._sync_review_quality(s, refresh=True)
         s.touch(rail=False)
@@ -548,7 +560,7 @@ class CaptureTimelinePanel(Panel):
                         set_h(saved_h, 140)
                 except Exception:
                     pass
-        s = controller_mod.get()
+        s = self._controller()
         self._sync_panorama_surface(s, dock)
         self._sync_review_quality(s)
         s.touch(rail=False)
@@ -1510,7 +1522,7 @@ class CaptureTimelinePanel(Panel):
         hit = self._doc.get_element_by_id("cs-hit") if self._doc else None
         if hit is None:
             return 0.0, 0.0, 1.0
-        s = controller_mod.get()
+        s = self._controller()
         mx = float(event.get_parameter("mouse_x", "0"))
         my = float(event.get_parameter("mouse_y", "0"))
         x0 = float(hit.absolute_left)
@@ -1557,6 +1569,9 @@ class CaptureTimelinePanel(Panel):
             start = s.frame_times[first]
         else:
             start = float(s.clips[index]["start_time"])
+        if s.extraction.enabled and s.stage in (2, controller_mod.OUTPUT):
+            if not s.extraction.select_clip(s, index):
+                return
         self._scrub_to(s, start)
 
     @staticmethod
@@ -1586,7 +1601,7 @@ class CaptureTimelinePanel(Panel):
         self._request_update()
 
     def _toggle_interval_tool(self, mode):
-        s = controller_mod.get()
+        s = self._controller()
         if not self._can_edit_intervals(s):
             return
         self.stop_transport(restore_frame=True)
@@ -1595,7 +1610,7 @@ class CaptureTimelinePanel(Panel):
         self._set_interval_tool(tool)
 
     def _on_timeline_key(self, event):
-        s = controller_mod.get()
+        s = self._controller()
         if int(event.get_parameter("key_identifier", "0")) == KI_ESCAPE:
             if self._drag is not None and self._drag[0] == "interval":
                 self._finish_drag(s, commit=False)
@@ -1702,7 +1717,7 @@ class CaptureTimelinePanel(Panel):
         return name if abs(t - timestamp) <= tolerance else None
 
     def _on_lane_hover(self, event):
-        s = controller_mod.get()
+        s = self._controller()
         hit = self._doc.get_element_by_id("cs-hit") if self._doc else None
         if hit is None:
             return
@@ -1946,7 +1961,7 @@ class CaptureTimelinePanel(Panel):
         self._hover_active = True
 
     def _jump_mask_gap(self, direction: int) -> None:
-        s = controller_mod.get()
+        s = self._controller()
         if not self._can_transport(s) or s.timeline_mode != "mask":
             return
         cov_by_lens = self._mask_coverage(s)
@@ -1961,7 +1976,7 @@ class CaptureTimelinePanel(Panel):
         self._scrub_to(s, target)
 
     def _on_lane_down(self, event):
-        s = controller_mod.get()
+        s = self._controller()
         if not self._can_transport(s) or s.timeline_mode == "match":
             return
         t, y, width = self._lane_time(event)
@@ -2039,7 +2054,7 @@ class CaptureTimelinePanel(Panel):
             if img is not None:
                 img.add_event_listener("mousedown", lambda event, lens=lens, img=img: self._on_well_down(lens, event, img))
                 img.add_event_listener("mousemove", lambda event, lens=lens, img=img: self._on_well_hover(lens, event, img))
-                img.add_event_listener("mouseout", lambda _e: controller_mod.get().set_brush_cursor(None, 0.0, 0.0))
+                img.add_event_listener("mouseout", lambda _e: self._controller().set_brush_cursor(None, 0.0, 0.0))
 
     def _well_rect(self, lens, el):
         if el is None:
@@ -2070,7 +2085,7 @@ class CaptureTimelinePanel(Panel):
         v = (my - ry) / max(1.0, rh)
         if not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0):
             return None
-        s = controller_mod.get()
+        s = self._controller()
         if s.timeline_mode == "mask":
             if (s.displayed[0] != s.frame or self._playing or self._awaiting_exact
                     or (self._drag is not None and self._drag[0] == "scrub")):
@@ -2078,7 +2093,10 @@ class CaptureTimelinePanel(Panel):
         return max(0.0, min(1.0, u)), max(0.0, min(1.0, v))
 
     def _on_well_down(self, lens: int, event, image=None):
-        s = controller_mod.get()
+        s = self._controller()
+        extraction = getattr(s, "extraction", None)
+        if extraction and extraction.people_masks_only(s):
+            return
         if s.loading:
             return
         can_brush_people = callable(getattr(s, "can_brush_people_proposal", None)) and s.can_brush_people_proposal()
@@ -2115,7 +2133,7 @@ class CaptureTimelinePanel(Panel):
             s.mask_click(lens, u, v, positive=(btn == 0))
 
     def _on_well_hover(self, lens: int, event, image=None):
-        s = controller_mod.get()
+        s = self._controller()
         if s.timeline_mode != "mask":
             return
         uv = self._well_norm(lens, event, image)
@@ -2131,7 +2149,7 @@ class CaptureTimelinePanel(Panel):
     def _on_move(self, event):
         if self._drag is None:
             return
-        s = controller_mod.get()
+        s = self._controller()
         if self._cancel_stale_mask_drag(s):
             return
         kind = self._drag[0]
@@ -2140,6 +2158,16 @@ class CaptureTimelinePanel(Panel):
             if t != s.playhead:
                 self._scrub_is_dragging = True
                 self._scrub_to(s, t)
+        elif kind == "interval":
+            if not self._interval_drag_valid(s):
+                self._finish_drag(s, commit=False)
+                return
+            t, _, _ = self._lane_time(event)
+            frame = self._interval_frame(s, t)
+            candidate = self._interval_candidate(frame)
+            if candidate != self._drag[4]:
+                self._drag = (*self._drag[:4], candidate, self._drag[5])
+                self._refresh_range_targets(s)
         elif kind in ("in", "out") and s.stage == 2:
             t, _, _ = self._lane_time(event)
             if self._drag_clip is not None:
@@ -2169,8 +2197,10 @@ class CaptureTimelinePanel(Panel):
                 self._request_update()
 
     def _on_up(self, _event):
-        s = controller_mod.get()
+        s = self._controller()
         if not self._cancel_stale_mask_drag(s):
+            if self._drag and self._drag[0] == "interval" and _event is not None:
+                self._on_move(_event)
             if self._drag == ("scrub",) and _event is not None and not s.loading:
                 t, _, _ = self._lane_time(_event)
                 if t != s.playhead:
@@ -2228,13 +2258,13 @@ class CaptureTimelinePanel(Panel):
     @staticmethod
     def _uses_transport(s):
         return (not s.loading and s.source_kind == "video" and bool(s.clips)
-                and (s.stage in (1, 2) and s.timeline_mode == "range"
+                and (s.stage in (1, 2, controller_mod.OUTPUT) and s.timeline_mode == "range"
                      or s.stage == 3 and s.timeline_mode == "mask" and s.slam_phase == "ready"))
 
     def _close_transport(self):
         if self._transport is not None:
             self._transport.pause()
-            controller_mod.get().pool.submit(self._transport.close)
+            self._controller().pool.submit(self._transport.close)
         self._transport = self._transport_source = self._transport_clip = None
         self._transport_color = None
         self._transport_snapshot = None
@@ -2285,6 +2315,8 @@ class CaptureTimelinePanel(Panel):
             kwargs = {"width": width, "allow_proxy": True, "color_transform": color_transform}
             if clip.get("assume_equirectangular"):
                 kwargs["assume_equirectangular"] = True
+            if clip.get("exact_video_times"):
+                kwargs["exact_video_times"] = True
             playback.open(clip["path"], **kwargs)
 
     def _recover_transport(self, s):
@@ -2466,7 +2498,7 @@ class CaptureTimelinePanel(Panel):
                 and (s.timeline_mode != "mask" or s.mask_review_span() is not None))
 
     def _step_frame(self, delta):
-        s = controller_mod.get()
+        s = self._controller()
         if not self._can_transport(s):
             return
         if s.timeline_mode == "mask":
@@ -2477,7 +2509,7 @@ class CaptureTimelinePanel(Panel):
             s.step(delta)
 
     def _toggle_play(self):
-        s = controller_mod.get()
+        s = self._controller()
         if not self._can_transport(s):
             return
         self._playing = not self._playing
@@ -2529,14 +2561,14 @@ class CaptureTimelinePanel(Panel):
 
     @classmethod
     def _match_badge(cls, lens: int) -> str:
-        s = controller_mod.get()
+        s = cls._controller()
         if getattr(s, "hold_ref", False):
             return f"LENS {lens + 1} · REF"
         return f"LENS {lens + 1}"
 
     @classmethod
     def _lens_inlier_text(cls, lens: int) -> tuple[str, str, bool]:
-        s = controller_mod.get()
+        s = cls._controller()
         inl, tot = cls._lens_counts(s, lens)
         if tot <= 0 and inl <= 0:
             return ("—", "", False)
@@ -2544,15 +2576,15 @@ class CaptureTimelinePanel(Panel):
         matched_lbl = cls._tr("capture.matched_unit", "matched")
         return (f"{inl}", f" / {tot} {matched_lbl}" if tot > 0 else "", degraded)
 
-    @staticmethod
-    def _match_clock() -> str:
-        s = controller_mod.get()
+    @classmethod
+    def _match_clock(cls) -> str:
+        s = cls._controller()
         t = float((getattr(s, "snap", None) or {}).get("timestamp", 0.0) or 0.0) if s.session is not None else 0.0
         return f"{controller_mod.fmt_clock(t, False)} / {controller_mod.fmt_clock(s.duration, False)}"
 
     @classmethod
     def _match_phase_sub(cls) -> str:
-        s = controller_mod.get()
+        s = cls._controller()
         if s.slam_phase == "done":
             return cls._tr("capture.phase_done", "Ready for dataset selection & training")
         step = s.slam_step_index()
@@ -2566,17 +2598,17 @@ class CaptureTimelinePanel(Panel):
             return cls._tr("capture.phase_refine", "Bundle-adjusting camera poses")
         return cls._tr("capture.phase_color", "Colorizing dense point cloud")
 
-    @staticmethod
-    def _loops_summary() -> tuple[int, str]:
-        s = controller_mod.get()
+    @classmethod
+    def _loops_summary(cls) -> tuple[int, str]:
+        s = cls._controller()
         snap = getattr(s, "snap", None) or {}
         loops = max(int(snap.get("loop_closures", 0) or 0), len(getattr(s, "loop_arcs", ()) or ()))
         kf = int(snap.get("keyframes", 0) or 0)
         return loops, f"{kf} keyframes"
 
-    @staticmethod
-    def _speed_summary() -> tuple[str, str]:
-        s = controller_mod.get()
+    @classmethod
+    def _speed_summary(cls) -> tuple[str, str]:
+        s = cls._controller()
         ts = float((getattr(s, "snap", None) or {}).get("timestamp", 0.0) or 0.0) if s.session is not None else 0.0
         cur, peak = lanes_mod.LaneRenderer.speed_at_and_peak(s, ts)
         if cur is None:
@@ -2585,14 +2617,14 @@ class CaptureTimelinePanel(Panel):
 
     @classmethod
     def _fit_title(cls) -> str:
-        unit = getattr(controller_mod.get(), "fit_unit", "cm") or "cm"
+        unit = getattr(cls._controller(), "fit_unit", "cm") or "cm"
         if unit == "cm":
             return cls._tr("capture.lane_lidar_fit", "LiDAR Fit")
         return cls._tr("capture.lane_reproj", "Reproj Error")
 
     @classmethod
     def _fit_summary(cls) -> tuple[str, str, int]:
-        s = controller_mod.get()
+        s = cls._controller()
         ymax, thresh, unit = lanes_mod.LaneRenderer.fit_scale_and_threshold(s)
         _ = ymax
         snap = getattr(s, "snap", None) or {}
@@ -2626,14 +2658,14 @@ class CaptureTimelinePanel(Panel):
             sub = f"{word} · ≤ {lim_str}"
         return f"{val:.1f} {unit}", sub, health
 
-    @staticmethod
-    def _fit_scale_label() -> str:
-        ymax, _thresh, unit = lanes_mod.LaneRenderer.fit_scale_and_threshold(controller_mod.get())
+    @classmethod
+    def _fit_scale_label(cls) -> str:
+        ymax, _thresh, unit = lanes_mod.LaneRenderer.fit_scale_and_threshold(cls._controller())
         return f"{ymax:.0f}" if unit == "cm" else f"{ymax:.1f}"
 
     @classmethod
     def _fit_thresh_label(cls) -> str:
-        _ymax, thresh, unit = lanes_mod.LaneRenderer.fit_scale_and_threshold(controller_mod.get())
+        _ymax, thresh, unit = lanes_mod.LaneRenderer.fit_scale_and_threshold(cls._controller())
         lim = cls._tr("capture.fit_limit", "limit")
         val = f"{thresh:.0f} {unit}" if unit == "cm" else f"{thresh:.1f} {unit}"
         return f"{lim} {val}"
@@ -2700,18 +2732,18 @@ class CaptureTimelinePanel(Panel):
         width, height = metadata.get("width", 0), metadata.get("height", 0)
         return f"{width} × {height}" if width and height else ""
 
-    @staticmethod
-    def _lens_label(lens: int) -> str:
-        s = controller_mod.get()
+    @classmethod
+    def _lens_label(cls, lens: int) -> str:
+        s = cls._controller()
         if s.timeline_mode == "match":
             if s.lens_count > 1:
                 return f"Lens {lens + 1} · Reference KF | Live Frame (Feature Matching)"
             return "Reference KF | Live Frame (Feature Matching)" if lens == 0 else "Secondary lens"
         return f"Lens {lens + 1}"
 
-    @staticmethod
-    def _lens_foot(lens: int) -> str:
-        s = controller_mod.get()
+    @classmethod
+    def _lens_foot(cls, lens: int) -> str:
+        s = cls._controller()
         if s.timeline_mode == "mask":
             if callable(getattr(s, "operator_mask_running", None)) and s.operator_mask_running():
                 return mk.operator_mask_status_text(s)
@@ -2726,7 +2758,7 @@ class CaptureTimelinePanel(Panel):
 
     @classmethod
     def _legend_left(cls) -> str:
-        s = controller_mod.get()
+        s = cls._controller()
         if s.timeline_mode == "match":
             return "Green: mapped points · Yellow: candidate features"
         if s.timeline_mode == "mask":
@@ -2740,7 +2772,15 @@ class CaptureTimelinePanel(Panel):
                 if trigger:
                     parts.append(f"{trigger} = {cls._tr(key, fallback)}")
             return " · ".join(parts)
-        parts = ["Drag timeline to scrub", "I / O = In / Out"]
+        if cls._controller().extraction.enabled:
+            parts = [lf.ui.tr("video_extractor.scrub_legend")]
+            if s.stage != 2:
+                return parts[0]
+            parts.append(lf.ui.tr("video_extractor.draft_range_legend").format(
+                keep=lf.ui.tr("common.apply" if s.selected_range_interval() else "common.add"),
+                cut=lf.ui.tr("video_extractor.cut_span")))
+        else:
+            parts = ["Drag timeline to scrub", "I / O = In / Out"]
         x_key = mk._capture_shortcut("CAPTURE_EXCLUDE_SPAN")
         if x_key:
             parts.append(f"{x_key} = {cls._tr('input_settings.action.capture_exclude_span', 'Exclude')}")
@@ -2748,40 +2788,41 @@ class CaptureTimelinePanel(Panel):
 
     @classmethod
     def _legend_right(cls) -> str:
-        s = controller_mod.get()
+        s = cls._controller()
         if s.timeline_mode == "match":
             rej = int(s.snap.get("masked_keypoints_rejected", 0) or 0)
             if rej > 0:
                 return f"Masked rejected: {rej:,}"
         t_key = mk._capture_shortcut("CAPTURE_TOGGLE_TIMELINE")
         if t_key:
-            return f"{t_key} = {cls._tr('capture.timeline_label', 'Capture Timeline')}"
+            key = "video_extractor.timeline_label" if cls._controller().extraction.enabled else "capture.timeline_label"
+            return f"{t_key} = {lf.ui.tr(key)}"
         return ""
 
-    @staticmethod
-    def _slam_state() -> str:
-        s = controller_mod.get()
+    @classmethod
+    def _slam_state(cls) -> str:
+        s = cls._controller()
         if s.slam_phase == "done":
             return "Tracking done"
         return str(s.snap.get("state") or "Starting")
 
     def _time_text(self) -> str:
-        s = controller_mod.get()
+        s = self._controller()
         if s.timeline_mode == "match" and s.session is not None:
             t = float(s.snap.get("timestamp", 0.0) or 0.0)
             return f"{controller_mod.fmt_clock(t, False)} / {controller_mod.fmt_clock(s.duration, False)}"
         start, end = self._view(s)
         return f"{controller_mod.fmt_clock(s.playhead - start)} / {controller_mod.fmt_clock(end - start)}"
 
-    @staticmethod
-    def _kept_text() -> str:
-        s = controller_mod.get()
+    @classmethod
+    def _kept_text(cls) -> str:
+        s = cls._controller()
         kept, total = s.review_frame_counts()
         return f"{kept}/{total}"
 
     @classmethod
     def _density_tooltip(cls) -> str:
-        s = controller_mod.get()
+        s = cls._controller()
         if s.source_kind in ("lidar_rig_mcap", "tersus_mcap"):
             return cls._tr(
                 "capture.range_density_hint_lidar",
@@ -2799,17 +2840,17 @@ class CaptureTimelinePanel(Panel):
             "Too few frames can weaken visual tracking.",
         )
 
-    @staticmethod
-    def _chip_text() -> str:
-        s = controller_mod.get()
+    @classmethod
+    def _chip_text(cls) -> str:
+        s = cls._controller()
         if s.suggestion is None:
             return ""
         a, b = s.suggestion
         return f"At rest {controller_mod.fmt_clock(a, False)}–{controller_mod.fmt_clock(b, False)} · Exclude"
 
-    @staticmethod
-    def _right_text() -> str:
-        s = controller_mod.get()
+    @classmethod
+    def _right_text(cls) -> str:
+        s = cls._controller()
         if s.timeline_mode == "match":
             snap = s.snap
             kf = int(snap.get("keyframes", 0) or 0)
@@ -2822,17 +2863,17 @@ class CaptureTimelinePanel(Panel):
             return f"KF {kf} · Loops {loops} · {val}"
         return ""
 
-    @staticmethod
-    def _inset_text() -> str:
-        s = controller_mod.get()
+    @classmethod
+    def _inset_text(cls) -> str:
+        s = cls._controller()
         if s.suggestion is None:
             return ""
         a, b = s.suggestion
         return f"Excluded at-rest tail · {controller_mod.fmt_clock(a, False)}–{controller_mod.fmt_clock(b, False)}"
 
-    @staticmethod
-    def _status_text() -> str:
-        s = controller_mod.get()
+    @classmethod
+    def _status_text(cls) -> str:
+        s = cls._controller()
         if s.timeline_mode == "match":
             if str(s.snap.get("state", "")).lower() in ("draining depth", "adding depth"):
                 dm = str(s.snap.get("depth_message") or "").strip()
@@ -2840,6 +2881,13 @@ class CaptureTimelinePanel(Panel):
                     return dm
             return str(s.snap.get("message") or "")
         if s.timeline_mode == "mask":
+            if cls._controller().extraction.enabled:
+                ex = s.extraction
+                if ex.people_masks_only(s):
+                    enabled = ex.clip_has_people_mask(s, s.active_clip_index())
+                else:
+                    enabled = ex.exports_masks(s)
+                return lf.ui.tr("video_extractor.export_camera_masks") if enabled else ""
             if callable(getattr(s, "operator_mask_running", None)) and s.operator_mask_running():
                 return mk.operator_mask_status_text(s)
             tracked = s.tracked_mask_count()
@@ -2855,3 +2903,10 @@ class CaptureTimelinePanel(Panel):
             cname = clips[ci].get("display_name") or clips[ci].get("path") or ""
             return f"Video {ci + 1}/{len(clips)}: {cname}"
         return f"Source: {s.capture_path}"
+
+
+@panel_class("frame_extractor_timeline")
+class FrameExtractorTimelinePanel(CaptureTimelinePanel):
+    @staticmethod
+    def _controller():
+        return controller_mod.get_extractor()

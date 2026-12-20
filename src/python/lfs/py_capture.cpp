@@ -4,6 +4,9 @@
 
 #include "py_capture.hpp"
 
+#include "core/event_bridge/localization_manager.hpp"
+#include "core/events.hpp"
+#include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "io/capture_range.hpp"
 #include "io/tersus_capture_io.hpp"
@@ -11,9 +14,12 @@
 #include "io/video/video_color.hpp"
 #include "py_tensor.hpp"
 #include "py_video_color.hpp"
+#include "preprocessing/video_mask_extraction.hpp"
+#include "slam/capture_clip_export.hpp"
 #include "slam/capture_mask.hpp"
 #include "slam/capture_ops.hpp"
 #include "slam/capture_source.hpp"
+#include "visualizer/app_store.hpp"
 
 #include <core/nn/ops.hpp>
 
@@ -28,7 +34,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstring>
+#include <format>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -143,7 +152,141 @@ namespace lfs::python {
         }
     } // namespace
 
+    namespace {
+        struct ExtractionControl {
+            std::atomic<bool> stop{false};
+            std::atomic<float> progress{0};
+            void update(size_t current, size_t total) {
+                if (total)
+                    progress.store(std::min(1.0f, static_cast<float>(current) / static_cast<float>(total)));
+            }
+        };
+
+        nb::python_error partialExtractionError(const char* message, size_t written_frames) {
+            auto error = nb::borrow<nb::object>(PyExc_RuntimeError)(message);
+            error.attr("written_frames") = nb::int_(written_frames);
+            PyErr_SetObject(PyExc_RuntimeError, error.ptr());
+            return nb::python_error();
+        }
+
+        nb::object prepareClip(const nb::dict& settings,
+                               const std::vector<std::tuple<double, double, double>>& segments,
+                               const slam::CaptureMaskSpec* reviewed_masks,
+                               std::vector<double> frame_times,
+                               const size_t first_frame) {
+            const auto str = [&](const char* key) { return nb::cast<std::string>(settings[key]); };
+            const auto flag = [&](const char* key) { return nb::cast<bool>(settings[key]); };
+            const auto number = [&](const char* key) { return nb::cast<int>(settings[key]); };
+            io::VideoFrameExtractor::Params p;
+            p.video_path = core::utf8_to_path(str("video"));
+            p.mode = str("mode") == "fps" ? io::ExtractionMode::FPS : io::ExtractionMode::INTERVAL;
+            p.fps = nb::cast<double>(settings["fps"]);
+            p.frame_interval = number("interval");
+            p.format = str("format") == "png" ? io::ImageFormat::PNG : io::ImageFormat::JPG;
+            p.jpg_quality = number("quality");
+            const auto pattern = io::resolveFramePattern(p.video_path, number("preset"), str("pattern"), p.filename_pattern);
+            if (pattern != io::FramePatternError::None)
+                throw nb::value_error(pattern == io::FramePatternError::Placeholder
+                                          ? "video_extractor.naming_error_placeholder"
+                                          : "video_extractor.naming_error_filename");
+            p.first_source_frame_number = number("first");
+            p.generate_metadata = flag("metadata");
+            p.sharpness.enabled = flag("sharp");
+            p.sharpness.threshold = nb::cast<double>(settings["threshold"]);
+            p.sharpness.window_mode = str("strategy") == "window";
+            p.sharpness.window_candidates_target = number("candidates");
+            const auto algorithm = str("algorithm");
+            p.sharpness.algorithm = algorithm == "combined" ? io::SharpnessAlgorithm::COMBINED : algorithm == "tenengrad" ? io::SharpnessAlgorithm::TENENGRAD
+                                                                                                                          : io::SharpnessAlgorithm::LAPLACIAN;
+            const auto size = str("size");
+            p.resolution_mode = size == "original" ? io::ResolutionMode::Original : size == "custom" ? io::ResolutionMode::Custom
+                                                                                                     : io::ResolutionMode::Scale;
+            p.scale = static_cast<float>(number("scale")) / 100;
+            p.custom_width = number("width");
+            p.custom_height = number("height");
+            p.rotation = number("rotation");
+            p.convert_hdr_to_sdr = flag("tonemap");
+            for (const auto& [start, end, sample_time] : segments)
+                p.segments.push_back({start, end, sample_time});
+
+            preprocessing::VideoMaskExtractionOptions options;
+            options.enabled = flag("mask");
+            const bool sparse_masks = settings.contains("sparse_reviewed_masks") && flag("sparse_reviewed_masks");
+            auto masks = reviewed_masks ? std::optional(*reviewed_masks) : std::nullopt;
+            const int mask_rotation = p.rotation;
+            auto& mask = options.masking;
+            if (options.enabled) {
+                mask.weights = core::utf8_to_path(str("model"));
+                mask.require_operator = flag("required");
+                mask.dilation_radius = number("dilation");
+                if (flag("circle")) {
+                    options.circle = {0.5, 0.5, 0.5, 0.5};
+                    mask.recenter_fisheye = flag("recenter");
+                    mask.fisheye_fov_degrees = nb::cast<double>(settings["fov"]);
+                    mask.view_fov_degrees = nb::cast<double>(settings["view"]);
+                }
+                if (flag("manual")) {
+                    preprocessing::VideoMaskSeedPrompt seed;
+                    seed.frame = number("seed");
+                    seed.points.push_back({nb::cast<float>(settings["x"]), nb::cast<float>(settings["y"]), 1});
+                    mask.prompt = std::move(seed);
+                }
+            }
+
+            auto prepared = [&] {
+                nb::gil_scoped_release release;
+                return slam::prepareCaptureClipExport({
+                    std::move(p),
+                    std::move(options),
+                    std::move(masks),
+                    std::move(frame_times),
+                    first_frame,
+                    mask_rotation,
+                    sparse_masks,
+                });
+            }();
+            // NOLINTNEXTLINE(bugprone-exception-escape): nanobind translates exceptions to Python.
+            return nb::cpp_function([prepared = std::move(prepared)](const std::string& destination, ExtractionControl& control) {
+                const auto output = core::utf8_to_path(destination);
+                auto result = [&] {
+                    nb::gil_scoped_release release;
+                    return slam::runCaptureClipExport(prepared, output, [&] { return control.stop.load(); }, [&](size_t current, size_t total) { control.update(current, total); });
+                }();
+                const auto count = result.frames.size();
+                if (!result.error.empty())
+                    throw partialExtractionError(result.error.c_str(), count);
+                if (prepared.masks)
+                    return nb::make_tuple(count, result.warning, nb::none());
+                auto review = nb::cpp_function([frames = std::move(result.frames), video = prepared.params.video_path,
+                                                output, weights = prepared.masking.masking.weights, run = core::generate_uuid_v4()] {
+                    std::vector<std::filesystem::path> paths;
+                    for (const auto& frame : frames)
+                        paths.push_back(frame.path);
+                    if (!paths.empty())
+                        core::events::cmd::OpenImagePreview{.paths = std::move(paths), .weights = weights, .frames = frames, .video = video, .output = output, .run = run}.emit();
+                });
+                return nb::make_tuple(count, result.warning, review);
+            });
+        }
+    } // namespace
+
     void register_capture(nb::module_& m) {
+        nb::class_<ExtractionControl>(m, "FrameExtractionControl", "Progress and cancellation for a frame export. Use a fresh control for each run.")
+            .def(nb::init<>())
+            .def("reset_progress", [](ExtractionControl& c) { c.progress.store(0); })
+            .def("cancel", [](ExtractionControl& c) { c.stop.store(true); })
+            .def_prop_ro("cancelled", [](const ExtractionControl& c) { return c.stop.load(); })
+            .def_prop_ro("progress", [](const ExtractionControl& c) { return c.progress.load(); });
+        m.def("_extraction_progress", [](const float value) {
+            vis::AppStore::TaskProgressState state;
+            state.active = value >= 0.0f;
+            state.progress = std::max(0.0f, value);
+            vis::app_store().frame_extraction_progress.set(state);
+        });
+        m.def("_prepare_clip", &prepareClip, nb::arg("settings"), nb::arg("segments"),
+              nb::arg("reviewed_masks") = nb::none(), nb::arg("frame_times") = std::vector<double>{},
+              nb::arg("first_frame") = size_t(0));
+        m.def("_fps_sample_count", &io::calculateFpsSampleCount);
         nb::class_<std::stop_source>(m, "OpenCancellation", "Cancellation handle for opening or updating a capture source.")
             .def(nb::init<>())
             .def("cancel", &std::stop_source::request_stop);
@@ -518,6 +661,8 @@ namespace lfs::python {
                     d["start_time"] = c.start_time;
                     d["duration"] = c.duration;
                     d["start_frame"] = c.start_frame;
+                    d["exact_video_times"] = c.exact_video_times;
+                    d["frame_times_unavailable"] = c.frame_times_unavailable;
                     d["frame_count"] = c.frame_count;
                     d["width"] = c.width;
                     d["height"] = c.height;
@@ -622,43 +767,52 @@ namespace lfs::python {
                     nb::gil_scoped_release release;
                     return s.computeSharpness(lens, max_dim, stride, first, stop); }, nb::arg("lens") = size_t(0), nb::arg("max_dim") = 364, nb::arg("stride") = 1, nb::arg("first") = size_t(0), nb::arg("stop") = SIZE_MAX)
             .def("select_frames", &slam::CaptureSource::selectFrames, nb::arg("range"), nb::arg("lens") = size_t(0), nb::call_guard<nb::gil_scoped_release>())
-            .def("export_frames", [](const slam::CaptureSource& s, const io::CaptureRange& range, const std::string& output_dir, const std::string& format, const int jpeg_quality, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms) {
+            .def("export_frames", [](const slam::CaptureSource& s, const io::CaptureRange& range, const std::string& output_dir, const std::string& format, const int jpeg_quality, ExtractionControl* control, const bool require_complete, const slam::CaptureMaskSpec* masks, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms) {
                     const auto color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform, clip_color_transforms);
                     slam::CaptureExportResult res;
-                    {
+                    size_t written_frames = 0;
+                    try {
                         nb::gil_scoped_release release;
-                        res = s.exportFrames(range, core::utf8_to_path(output_dir), format, jpeg_quality, {}, {}, color);
+                        res = s.exportFrames(range, core::utf8_to_path(output_dir), format, jpeg_quality, [&](size_t current, size_t total) {
+                                written_frames = current;
+                                if (control) control->update(current, total); }, [&] { return control && control->stop.load(); }, color, require_complete, masks);
+                    } catch (const std::exception& e) {
+                        if (control)
+                            throw partialExtractionError(e.what(), written_frames);
+                        throw;
                     }
                     nb::dict d;
                     d["written_frames"] = res.written_frames;
                     d["output_dir"] = core::path_to_utf8(res.output_dir);
-                    return d; }, nb::arg("range"), nb::arg("output_dir"), nb::arg("format") = "jpg", nb::arg("jpeg_quality") = 95, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
+                    return d; }, nb::arg("range"), nb::arg("output_dir"), nb::arg("format") = "jpg", nb::arg("jpeg_quality") = 95, nb::arg("control") = nb::none(), nb::kw_only(), nb::arg("require_complete") = false, nb::arg("masks") = nb::none(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
             .def("mask_range", &launchMaskRange, nb::arg("range"), nb::arg("lens") = size_t(0), nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{}, nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt, nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12, nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455, nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364, nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
             .def("find_operator_masks", &launchOperatorMask, nb::arg("range"), nb::arg("fps") = 30.0, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{});
 
         m.def(
             "open",
-            [](const std::string& path, const std::string& camera_vendor, const std::stop_source* cancellation) {
+            [](const std::string& path, const std::string& camera_vendor, const std::stop_source* cancellation, const bool index_variable_rate) {
                 const auto p = core::utf8_to_path(path);
                 const auto vendor = slam::cameraVendorFromString(camera_vendor);
                 nb::gil_scoped_release release;
-                return slam::CaptureSource::open(p, vendor, cancellation ? cancellation->get_token() : std::stop_token{});
+                return slam::CaptureSource::open(p, vendor, cancellation ? cancellation->get_token() : std::stop_token{}, index_variable_rate);
             },
             nb::arg("path"), nb::arg("camera_vendor") = "auto", nb::arg("cancellation").none() = nb::none(),
+            nb::kw_only(), nb::arg("index_variable_rate") = false,
             "Open a capture directory, MCAP recording, video, folder of videos, or image folder as a unified CaptureSource.");
 
         m.def(
             "open",
-            [](const std::vector<std::string>& paths, const std::string& camera_vendor, const std::stop_source* cancellation) {
+            [](const std::vector<std::string>& paths, const std::string& camera_vendor, const std::stop_source* cancellation, const bool index_variable_rate) {
                 std::vector<std::filesystem::path> fs_paths;
                 fs_paths.reserve(paths.size());
                 for (const auto& s : paths)
                     fs_paths.push_back(core::utf8_to_path(s));
                 const auto vendor = slam::cameraVendorFromString(camera_vendor);
                 nb::gil_scoped_release release;
-                return slam::CaptureSource::open(fs_paths, vendor, cancellation ? cancellation->get_token() : std::stop_token{});
+                return slam::CaptureSource::open(fs_paths, vendor, cancellation ? cancellation->get_token() : std::stop_token{}, index_variable_rate);
             },
             nb::arg("paths"), nb::arg("camera_vendor") = "auto", nb::arg("cancellation").none() = nb::none(),
+            nb::kw_only(), nb::arg("index_variable_rate") = false,
             "Open multiple videos together as one unified multi-video CaptureSource.");
 
         m.def("_open_packed_fisheye", [](const std::string& path, const std::string& layout, const bool reverse_lenses) {

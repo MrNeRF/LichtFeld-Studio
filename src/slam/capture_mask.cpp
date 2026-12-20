@@ -692,7 +692,8 @@ namespace lfs::slam {
         const uint64_t source_frame_index,
         const int native_w,
         const int native_h,
-        const core::Tensor& base_native_mask) const {
+        const core::Tensor& base_native_mask,
+        const bool require_frame_mask) const {
         if (native_w <= 0 || native_h <= 0)
             return {};
 
@@ -711,11 +712,16 @@ namespace lfs::slam {
         const bool in_path_range = src_lens < frame_mask_paths.size();
         const auto fit_path = in_path_range ? frame_mask_paths[src_lens].find(source_frame_index)
                                             : frame_mask_paths[0].end();
+        const bool expects_frame_path =
+            in_path_range && fit_path != frame_mask_paths[src_lens].end() && !fit_path->second.empty();
         bool has_frame_path = false;
-        if (in_path_range && fit_path != frame_mask_paths[src_lens].end() && !fit_path->second.empty()) {
+        if (expects_frame_path) {
             std::error_code ec;
             has_frame_path = core::native_fs::is_regular_file(fit_path->second, ec);
         }
+
+        if (require_frame_mask && (expects_frame_path ? !has_frame_path : !has_frame_tensor))
+            return {};
 
         const auto* clip = has_frame_tensor && frame->includes_edited_paint ? nullptr : clipMask(lens, source_frame_index);
         const auto automatic = automaticBracket(*this, auto_lens, source_frame_index);
@@ -798,6 +804,9 @@ namespace lfs::slam {
                 // file mask cannot be decoded or allocated. The decoder buffer is owned by RAII.
             }
         }
+        if (require_frame_mask && expects_frame_path && !applied_frame_path)
+            return {};
+
         if (active_unmask) {
             applyUnmaskNearest(dst, floor_mask.data(), native_w, native_h, active_unmask->ptr<uint8_t>(),
                                static_cast<int>(active_unmask->shape()[1]),

@@ -1,7 +1,7 @@
 <template name="capture-mask-tools" content="capture-mask-tools-content">
 <head></head>
 <body>
-  <div class="capture-mask-options">
+  <div class="capture-mask-options" data-if="!people_masks_only">
     <label data-if="fisheye_masks" data-attr-title="circle_help_label"><input type="checkbox" data-checked="preset_circle" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_lens_circle</span></label>
     <label data-if="fisheye_masks" data-attr-title="rim_help_label"><input type="checkbox" data-checked="preset_rim" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_rim_occluder</span></label>
     <label data-if="rig_masks" data-attr-title="operator_help_label"><input type="checkbox" data-checked="auto_operator_mask" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_operator</span></label>
@@ -17,10 +17,10 @@
   <div class="capture-mask-tool-picker" id="capture-mask-tools-content">
     <div class="capture-mask-tools-row">
       <button type="button" class="btn capture-mask-icon btn--secondary" data-event-click="find_people" data-class-is-selected="people_proposal_active" data-attr-aria-pressed="people_proposal_active ? 'true' : 'false'" data-attrif-disabled="!can_find_people" data-attr-title="find_people_hint_label" data-attr-aria-label="find_people_label"><img src="../icon/people.png"/></button>
-      <button type="button" class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_sam" data-class-is-selected="tool_sam" data-attr-aria-pressed="tool_sam ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || mask_edit_locked" data-attr-title="set_tool_sam_hint_label" data-attr-aria-label="set_tool_sam_label"><img src="../icon/circle-dot.png"/></button>
-      <button type="button" class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_box" data-class-is-selected="tool_box" data-attr-aria-pressed="tool_box ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || mask_edit_locked" data-attr-title="set_tool_box_hint_label" data-attr-aria-label="set_tool_box_label"><img src="../icon/rectangle.png"/></button>
-      <button type="button" class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_paint" data-class-is-selected="tool_paint" data-attr-aria-pressed="tool_paint ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || (mask_edit_locked &amp;&amp; !people_ready)" data-attr-title="set_tool_paint_hint_label" data-attr-aria-label="set_tool_paint_label"><img src="../icon/brush.png"/></button>
-      <button type="button" class="btn capture-mask-icon btn--secondary" data-event-click="set_tool_erase" data-class-is-selected="tool_erase" data-attr-aria-pressed="tool_erase ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || (mask_edit_locked &amp;&amp; !people_ready)" data-attr-title="set_tool_erase_hint_label" data-attr-aria-label="set_tool_erase_label"><img src="../icon/cursor/select-remove.png"/></button>
+      <button type="button" class="btn capture-mask-icon btn--secondary" data-if="!people_masks_only" data-event-click="set_tool_sam" data-class-is-selected="tool_sam" data-attr-aria-pressed="tool_sam ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || mask_edit_locked" data-attr-title="set_tool_sam_hint_label" data-attr-aria-label="set_tool_sam_label"><img src="../icon/circle-dot.png"/></button>
+      <button type="button" class="btn capture-mask-icon btn--secondary" data-if="!people_masks_only" data-event-click="set_tool_box" data-class-is-selected="tool_box" data-attr-aria-pressed="tool_box ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || mask_edit_locked" data-attr-title="set_tool_box_hint_label" data-attr-aria-label="set_tool_box_label"><img src="../icon/rectangle.png"/></button>
+      <button type="button" class="btn capture-mask-icon btn--secondary" data-if="!people_masks_only" data-event-click="set_tool_paint" data-class-is-selected="tool_paint" data-attr-aria-pressed="tool_paint ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || (mask_edit_locked &amp;&amp; !people_ready)" data-attr-title="set_tool_paint_hint_label" data-attr-aria-label="set_tool_paint_label"><img src="../icon/brush.png"/></button>
+      <button type="button" class="btn capture-mask-icon btn--secondary" data-if="!people_masks_only" data-event-click="set_tool_erase" data-class-is-selected="tool_erase" data-attr-aria-pressed="tool_erase ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready || (mask_edit_locked &amp;&amp; !people_ready)" data-attr-title="set_tool_erase_hint_label" data-attr-aria-label="set_tool_erase_label"><img src="../icon/cursor/select-remove.png"/></button>
     </div>
     <div class="capture-mask-size" data-if="people_ready">
       <label class="capture-mask-tools-row" for="capture-people-border">
@@ -28,7 +28,7 @@
       </label>
       <input id="capture-people-border" type="range" min="-6" max="6" step="1" data-value="people_border" title="@tr:capture.people_border_hint"/>
     </div>
-    <div class="capture-mask-size" data-if="tool_brushing">
+    <div class="capture-mask-size" data-if="tool_brushing &amp;&amp; !people_masks_only">
       <label class="capture-mask-tools-row" for="capture-tool-size">
         <span>{{brush_tool_label}}</span><span class="capture-mask-size-value">{{brush_text}}</span>
       </label>
@@ -43,7 +43,7 @@
     <progress class="capture-mask-progress" max="1" data-attr-value="sam_download_progress" data-if="people_busy &amp;&amp; sam_has_download_progress"></progress>
     <span class="capture-mask-status">{{people_status}}</span>
   </div>
-  <div class="capture-mask-sam" data-if="track_running || (preset_operator &amp;&amp; !mask_edit_locked &amp;&amp; (tool_sam || tool_box || has_sam_edit || sam_tool_status != ''))">
+  <div class="capture-mask-sam" data-if="track_running || (!people_masks_only &amp;&amp; preset_operator &amp;&amp; !mask_edit_locked &amp;&amp; (tool_sam || tool_box || has_sam_edit || sam_tool_status != ''))">
     <button class="btn btn--primary capture-mask-propagate" data-if="!track_running" data-event-click="apply_mask_range" data-attrif-disabled="!can_track_range" data-attr-title="apply_mask_range_hint"><img src="../icon/sequencer/film-strip.png"/><span>{{apply_mask_range_label}}</span></button>
     <button class="btn capture-mask-icon btn--secondary" data-if="track_running" data-event-click="cancel_mask_range" data-attr-title="cancel_mask_range_label" data-attr-aria-label="cancel_mask_range_label"><img src="../icon/sequencer/stop.png"/></button>
     <button class="btn capture-mask-icon btn--secondary" data-if="!track_running &amp;&amp; has_mask_box" data-event-click="remove_mask_box" data-attrif-disabled="!mask_tools_ready" data-attr-title="remove_mask_box_label" data-attr-aria-label="remove_mask_box_label"><img src="../icon/deselect.png"/></button>
@@ -53,13 +53,19 @@
     <progress class="capture-mask-progress" max="1" data-attr-value="track_mask_progress" data-if="track_running"></progress>
     <span class="capture-mask-status" data-if="sam_tool_status != ''">{{sam_tool_status}}</span>
   </div>
-  <div class="capture-mask-tools-row" data-if="tool_brushing &amp;&amp; !people_ready">
+  <div class="capture-mask-tools-row" data-if="tool_brushing &amp;&amp; !people_ready &amp;&amp; !people_masks_only">
     <button class="btn btn--secondary capture-mask-scope" data-event-click="set_scope_static" title="@tr:capture.mask_scope_static_hint" data-class-is-selected="scope_static" data-attr-aria-pressed="scope_static ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready"><span>@tr:capture.mask_scope_static</span></button>
     <button class="btn btn--secondary capture-mask-scope" data-event-click="set_scope_frame" title="@tr:capture.mask_scope_frame_hint" data-class-is-selected="scope_frame" data-attr-aria-pressed="scope_frame ? 'true' : 'false'" data-attrif-disabled="!mask_tools_ready"><span>@tr:capture.mask_scope_frame</span></button>
   </div>
   <div class="capture-mask-tools-row" data-if="!people_proposal_active &amp;&amp; !track_running">
-    <button type="button" class="btn btn--secondary capture-mask-propagate" data-event-click="clear_frame_masks" data-attrif-disabled="!can_clear_frame_masks" title="@tr:capture.mask_clear_frame_hint"><img src="../icon/scene/trash.png"/><span>@tr:capture.mask_clear_frame</span></button>
-    <button type="button" class="btn btn--secondary capture-mask-propagate" data-event-click="clear_all_masks" data-attrif-disabled="!can_clear_all_masks" title="@tr:capture.mask_clear_all_hint"><img src="../icon/scene/trash.png"/><span>@tr:capture.mask_clear_all</span></button>
+    <button type="button" class="btn btn--secondary capture-mask-propagate" data-if="!people_masks_only" data-event-click="clear_frame_masks" data-attrif-disabled="!can_clear_frame_masks" title="@tr:capture.mask_clear_frame_hint"><img src="../icon/scene/trash.png"/><span>@tr:capture.mask_clear_frame</span></button>
+    <button type="button" class="btn btn--secondary capture-mask-propagate" data-if="!people_masks_only" data-event-click="clear_all_masks" data-attrif-disabled="!can_clear_all_masks" title="@tr:capture.mask_clear_all_hint"><img src="../icon/scene/trash.png"/><span>@tr:capture.mask_clear_all</span></button>
+  </div>
+  <div class="capture-mask-tools-row" data-if="people_masks_only">
+    <button type="button" class="btn btn--secondary capture-mask-icon" data-event-click="clear_sam"
+            data-attrif-disabled="!has_sam_edit || !mask_tools_ready || mask_edit_locked" data-attr-title="clear_sam_hint_label" data-attr-aria-label="clear_sam_label">
+      <img src="../icon/scene/trash.png"/>
+    </button>
   </div>
   <div class="capture-mask-tools-row">
     <button class="btn capture-mask-icon btn--secondary" data-event-click="toggle_overlay" data-class-is-selected="mask_overlay_on" data-attr-aria-pressed="mask_overlay_on ? 'true' : 'false'" data-attr-title="toggle_overlay_hint_label" data-attr-aria-label="toggle_overlay_label"><img src="../icon/sequencer/preview.png"/></button>

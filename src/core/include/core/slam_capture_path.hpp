@@ -280,6 +280,10 @@ namespace lfs::core {
         return lower == ".mcap" || detail::is_slam_video_extension(lower);
     }
 
+    [[nodiscard]] inline bool is_rig_video_file_extension(const std::string_view ext) {
+        return detail::is_rig_video_extension(detail::to_lower_ascii(std::string(ext)));
+    }
+
     // Discovers all SLAM video files in `path` in deterministic natural order.
     // Supports:
     //  - a single video file,
@@ -456,15 +460,15 @@ namespace lfs::core {
         [[nodiscard]] bool is_clean_slam_drop() const noexcept {
             return unhandled.empty() && has_capture_sources();
         }
+        [[nodiscard]] bool is_video_only() const noexcept {
+            return is_clean_slam_drop() && !videos.empty() && mcap_paths.empty() &&
+                   image_sequence_dirs.empty() && !has_auxiliary_slam_inputs();
+        }
         [[nodiscard]] bool is_plain_video_only() const noexcept {
-            if (!is_clean_slam_drop() || videos.empty() || !mcap_paths.empty() ||
-                !image_sequence_dirs.empty() || has_auxiliary_slam_inputs()) {
-                return false;
-            }
-            return std::ranges::all_of(videos, [](const std::filesystem::path& path) {
-                return detail::is_plain_video_extension(
-                    detail::to_lower_ascii(path_to_utf8(path.extension())));
-            });
+            return is_video_only() && std::ranges::all_of(videos, [](const std::filesystem::path& path) {
+                       return detail::is_plain_video_extension(
+                           detail::to_lower_ascii(path_to_utf8(path.extension())));
+                   });
         }
     };
 

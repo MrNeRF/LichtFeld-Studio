@@ -1064,6 +1064,7 @@ def test_capture_expanded_preview_clears_panorama_and_closes_when_dock_hides(cap
         clips=[{"projection": "dual_fisheye"}], active_clip_index=lambda: 0,
         lens_count=2, frame=0, displayed=(0, None, None), frame_preview_revision=1,
         review_preview_dim=1024, request_frame_decode=Mock(), touch=Mock(),
+        preview_panel_id="lfs.capture_preview",
     )
     capture_timeline.controller_mod.get = lambda: studio
     capture_timeline.lf.ui.set_panel_enabled = Mock()
@@ -1097,6 +1098,7 @@ def test_capture_clear_paint_handles_more_than_two_lenses_and_clear_sam_is_undoa
         module = importlib.import_module(f"{package.__name__}.capture.controller")
 
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio._mask_undo_scope = "capture_mask"
     studio._reset_people_masking()
     studio.loading = False
     studio.source = object()
@@ -1383,6 +1385,8 @@ def test_capture_brush_modifier_keys_and_cursor_state(capture_timeline):
         ctrl_mod = importlib.import_module(f"{package.__name__}.capture.controller")
 
     studio = ctrl_mod.CaptureController.__new__(ctrl_mod.CaptureController)
+    studio.extraction = ctrl_mod.Extraction()
+    studio._mask_undo_scope = "capture_mask"
     studio._reset_people_masking()
     studio.loading = False
     studio.source = object()
@@ -1471,6 +1475,8 @@ def test_unchecking_sam2_preset_cancels_active_range_tracking():
         ctrl_mod = importlib.import_module(f"{package.__name__}.capture.controller")
 
     studio = ctrl_mod.CaptureController.__new__(ctrl_mod.CaptureController)
+    studio.extraction = ctrl_mod.Extraction()
+    studio._mask_undo_scope = "capture_mask"
     studio._reset_people_masking()
     studio.loading = False
     studio.frame = 0
@@ -1737,7 +1743,7 @@ def test_capture_frame_density_presets_per_clip_and_source_filtering(capture_tim
     module.lf.capture = SimpleNamespace(CaptureDensityMode=modes, CaptureRange=_FakeRange)
 
     # 1) Single-source LiDAR MCAP at 2.0 Hz with odometry
-    studio = module.CaptureController.__new__(module.CaptureController)
+    studio = module.CaptureController()
     studio.loading = False
     studio.source = object()
     studio.source_kind = "lidar_rig_mcap"
@@ -2251,3 +2257,26 @@ def test_capture_timeline_close_tab_syncs_and_recovers(capture_timeline):
     assert dock_state["enabled"] is True
     assert dock_state["collapsed"] is False
     assert ctrl.timeline_is_visible() is True
+
+
+@pytest.mark.parametrize("stage", [2, "export"])
+@pytest.mark.parametrize("accepted", [True, False])
+def test_extractor_switch_clip_seeks_only_after_selection(capture_timeline, stage, accepted):
+    module = capture_timeline
+    panel = module.FrameExtractorTimelinePanel()
+    panel._scrub_to = Mock()
+    state = SimpleNamespace(
+        stage=module.controller_mod.OUTPUT if stage == "export" else stage,
+        loading=False, timeline_mode="range",
+        clips=[{"start_time": 0.0}, {"start_time": 2.5}],
+        active_clip_index=lambda: 0,
+        extraction=SimpleNamespace(enabled=True, select_clip=Mock(return_value=accepted)),
+    )
+
+    panel._switch_clip(state, 1)
+
+    state.extraction.select_clip.assert_called_once_with(state, 1)
+    if accepted:
+        panel._scrub_to.assert_called_once_with(state, 2.5)
+    else:
+        panel._scrub_to.assert_not_called()

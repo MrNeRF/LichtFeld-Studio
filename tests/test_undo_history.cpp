@@ -50,22 +50,29 @@ namespace {
 
     class CountingEntry final : public lfs::vis::op::UndoEntry {
     public:
-        CountingEntry(std::string name, int& value, int delta, size_t estimated_bytes = 0)
+        CountingEntry(std::string name, int& value, int delta, size_t estimated_bytes = 0, std::string scope = "general")
             : name_(std::move(name)),
               value_(value),
               delta_(delta),
-              estimated_bytes_(estimated_bytes) {}
+              estimated_bytes_(estimated_bytes),
+              scope_(std::move(scope)) {}
 
         void undo() override { value_ -= delta_; }
         void redo() override { value_ += delta_; }
         [[nodiscard]] std::string name() const override { return name_; }
         [[nodiscard]] size_t estimatedBytes() const override { return estimated_bytes_; }
+        [[nodiscard]] lfs::vis::op::UndoMetadata metadata() const override {
+            auto result = UndoEntry::metadata();
+            result.scope = scope_;
+            return result;
+        }
 
     private:
         std::string name_;
         int& value_;
         int delta_ = 0;
         size_t estimated_bytes_ = 0;
+        std::string scope_;
     };
 
     class ReentrantUndoEntry final : public lfs::vis::op::UndoEntry {
@@ -312,6 +319,7 @@ protected:
 
     void TearDown() override {
         lfs::vis::op::undoHistory().clear();
+        lfs::vis::op::undoHistory().setActiveWorkspace(std::nullopt);
         lfs::vis::op::undoHistory().setMaxBytes(lfs::vis::op::UndoHistory::MAX_BYTES);
         lfs::vis::services().clear();
         lfs::event::EventBridge::instance().clear_all();
@@ -326,6 +334,100 @@ TEST_F(UndoHistoryTest, EmptyPipelineIsNotReadyAndCannotExecute) {
     const auto result = pipeline.execute(scene);
     EXPECT_FALSE(result.ok());
     EXPECT_EQ(result.error, "Empty pipeline");
+}
+
+TEST_F(UndoHistoryTest, GlobalPlaybackAndMenusUseOnlyTheVisibleWorkspace) {
+    auto& history = lfs::vis::op::undoHistory();
+    int scene = 1;
+    int capture = 2;
+    int extractor = 3;
+    history.push(std::make_unique<CountingEntry>("scene", scene, 1));
+    history.push(std::make_unique<CountingEntry>("capture", capture, 2, 0, "workspace:lfs.capture_rail"));
+    history.push(std::make_unique<CountingEntry>("extractor", extractor, 3, 0, "workspace:lfs.frame_extractor_rail"));
+
+    history.setActiveWorkspace(std::string{});
+    EXPECT_EQ(history.undoName(), "scene");
+    EXPECT_EQ(history.undoNames(), std::vector<std::string>{"scene"});
+    EXPECT_EQ(history.undoItems().size(), 1u);
+    EXPECT_EQ(history.undoCount(), 1u);
+    EXPECT_TRUE(history.undo().success);
+    EXPECT_FALSE(history.canUndo());
+    EXPECT_FALSE(history.undo().success);
+    EXPECT_EQ(scene, 0);
+    EXPECT_EQ(capture, 2);
+    EXPECT_EQ(extractor, 3);
+
+    history.setActiveWorkspace("lfs.capture_rail");
+    EXPECT_EQ(history.undoName(), "capture");
+    EXPECT_TRUE(history.undo().success);
+    EXPECT_EQ(capture, 0);
+    EXPECT_EQ(extractor, 3);
+
+    history.setActiveWorkspace("lfs.frame_extractor_rail");
+    EXPECT_EQ(history.redoName(), "scene");
+    EXPECT_TRUE(history.redo().success);
+    EXPECT_FALSE(history.canRedo());
+    EXPECT_TRUE(history.undo().success);
+    EXPECT_TRUE(history.undo().success);
+    EXPECT_EQ(capture, 0);
+    EXPECT_EQ(extractor, 0);
+    EXPECT_EQ(history.redoName(), "extractor");
+
+    history.setActiveWorkspace("lfs.capture_rail");
+    const auto redo = history.redoMultiple(3);
+    EXPECT_TRUE(redo.success);
+    EXPECT_EQ(redo.steps_performed, 2u);
+    EXPECT_EQ(extractor, 0);
+    EXPECT_EQ(scene, 1);
+    EXPECT_EQ(capture, 2);
+}
+
+TEST_F(UndoHistoryTest, WorkspaceEditPreservesRedoInOtherWorkspace) {
+    auto& history = lfs::vis::op::undoHistory();
+    int scene = 1;
+    int capture = 2;
+    int extractor = 3;
+    history.push(std::make_unique<CountingEntry>("scene", scene, 1));
+    history.setActiveWorkspace("lfs.capture_rail");
+    history.push(std::make_unique<CountingEntry>("capture", capture, 2, 0, "workspace:lfs.capture_rail"));
+    ASSERT_TRUE(history.undo().success);
+    ASSERT_TRUE(history.undo().success);
+
+    history.setActiveWorkspace("lfs.frame_extractor_rail");
+    history.push(std::make_unique<CountingEntry>("extractor", extractor, 3, 0, "workspace:lfs.frame_extractor_rail"));
+    EXPECT_FALSE(history.canRedo());
+
+    history.setActiveWorkspace("lfs.capture_rail");
+    EXPECT_EQ(history.redoNames(), std::vector<std::string>{"capture"});
+    ASSERT_TRUE(history.redo().success);
+    EXPECT_EQ(capture, 2);
+    EXPECT_EQ(scene, 0);
+}
+
+TEST_F(UndoHistoryTest, GroupedWorkspaceEditsRemainAtomicWhenHiddenOrDiscarded) {
+    auto& history = lfs::vis::op::undoHistory();
+    int scene = 1;
+    int mask = 2;
+    history.setActiveWorkspace(std::string{});
+    history.beginTransaction("grouped.mask");
+    history.push(std::make_unique<CountingEntry>("scene", scene, 1));
+    history.push(std::make_unique<CountingEntry>("mask", mask, 2, 0, "workspace:lfs.capture_rail"));
+    history.commitTransaction();
+
+    EXPECT_FALSE(history.canUndo());
+    EXPECT_FALSE(history.undo().success);
+    EXPECT_EQ(scene, 1);
+    EXPECT_EQ(mask, 2);
+
+    history.setActiveWorkspace("lfs.capture_rail");
+    EXPECT_TRUE(history.undo().success);
+    EXPECT_EQ(scene, 0);
+    EXPECT_EQ(mask, 0);
+    history.setActiveWorkspace(std::string{});
+    EXPECT_FALSE(history.canRedo());
+    history.discardScope("workspace:lfs.capture_rail");
+    history.setActiveWorkspace("lfs.capture_rail");
+    EXPECT_EQ(history.redoCount(), 0u);
 }
 
 TEST_F(UndoHistoryTest, TransactionCommitGroupsEntriesIntoSingleUndoStep) {

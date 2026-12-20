@@ -141,7 +141,13 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     model.bind_event("clear_frame_masks", lambda *_args: state().clear_frame_masks())
     model.bind_event("toggle_overlay", lambda *_args: state().toggle_mask_overlay())
 
-    model.bind_func("fisheye_masks", lambda: state().is_fisheye)
+    def people_only():
+        s = state()
+        extraction = getattr(s, "extraction", None)
+        return bool(extraction and extraction.people_masks_only(s))
+
+    model.bind_func("people_masks_only", people_only)
+    model.bind_func("fisheye_masks", lambda: not people_only() and state().is_fisheye)
     model.bind_func("rig_masks", lambda: state().operator_mask_supported())
     model.bind_func("operator_mask_job_supported", lambda: state().operator_mask_job_supported())
     model.bind("auto_operator_mask", lambda: state().auto_operator_mask,

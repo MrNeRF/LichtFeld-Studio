@@ -2474,7 +2474,11 @@ namespace lfs::slam {
                         if (!kf || kf->erased)
                             continue;
                         const auto& source = panorama_frames.at(kf->frame_id);
-                        requests.push_back({kf->frame_id, source.timestamp, source.pts, /*exact_timestamp=*/true});
+                        requests.push_back({.user_id = kf->frame_id,
+                                            .timestamp = source.timestamp,
+                                            .source_pts = source.pts,
+                                            .exact_timestamp = true,
+                                            .panoramic_timestamp = true});
                     }
                 }
                 const auto expected = requests.size();

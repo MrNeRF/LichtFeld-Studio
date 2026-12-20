@@ -1775,15 +1775,17 @@ namespace lfs::slam {
                 LOG_DEBUG("Native frame seek fallback to linear decode at t={:.3f}s: {}", req.timestamp, e.what());
             }
             const double min_ts = req.exact_timestamp ? target_ts : std::max(0.0, target_ts - 0.002);
+            const auto timestamp_error = req.panoramic_timestamp ? "capture.err_panorama_timeline"
+                                                                 : "capture.err_video_timeline";
             if (!video.next(frame, min_ts)) {
                 if (req.exact_timestamp && !stop.stop_requested())
-                    throw std::runtime_error(LOC("capture.err_panorama_timeline"));
+                    throw std::runtime_error(LOC(timestamp_error));
                 break;
             }
             current_ts = frame.timestamp;
             if (req.exact_timestamp) {
                 if (exact_pts ? frame.source_pts != req.source_pts : std::abs(frame.timestamp - req.timestamp) > 1e-6)
-                    throw std::runtime_error(LOC("capture.err_panorama_timeline"));
+                    throw std::runtime_error(LOC(timestamp_error));
             }
             if (frame.rgb.is_valid()) {
                 auto rgb = keep_decoded_device || frame.rgb.device() == core::Device::CPU

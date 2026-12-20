@@ -306,6 +306,7 @@ namespace lfs::vis {
             Mesh2SplatStateValue,
             SplatSimplifyStateValue,
             CameraSelectionStateValue,
+            FrameExtractionProgress,
             ScriptsGeneration,
             LanguageGeneration,
             RenderSettingsGeneration,
@@ -354,6 +355,7 @@ namespace lfs::vis {
         lfs::core::reactive::Observable<TaskProgressState> mesh2splat_state;
         lfs::core::reactive::Observable<TaskProgressState> splat_simplify_state;
         lfs::core::reactive::Observable<TaskProgressState> camera_selection_state;
+        lfs::core::reactive::Observable<TaskProgressState> frame_extraction_progress;
         lfs::core::reactive::Observable<std::uint64_t> scripts_generation;
         lfs::core::reactive::Observable<std::uint64_t> language_generation;
         lfs::core::reactive::Observable<std::uint64_t> render_settings_generation;

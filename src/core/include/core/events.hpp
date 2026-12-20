@@ -106,7 +106,8 @@ namespace lfs::core {
             EVENT(SetProjectAutosaveInterval, std::uint64_t seconds;);
             EVENT(RequestExit, );
             EVENT(ShowExitConfirmation,
-                  bool training_in_progress = false;);
+                  bool training_in_progress = false;
+                  bool extraction_only = false;);
             EVENT(SaveAndExit, );
             EVENT(SaveAsAndExit, );
             EVENT(StopSaveAndExit, );

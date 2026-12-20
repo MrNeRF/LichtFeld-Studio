@@ -80,6 +80,7 @@
 #include "core/scene.hpp"
 #include "environment_math.hpp"
 #include "gui/error_surface_types.hpp"
+#include "operation/undo_history.hpp"
 #include "python/gil.hpp"
 #include "python/package_manager.hpp"
 #include "python/python_runtime.hpp"
@@ -5317,6 +5318,7 @@ namespace lfs::vis::gui {
           async_tasks_(viewer) {
 
         panel_layout_.loadState();
+        syncUndoWorkspace();
         if (const auto saved_window = loadWindowState()) {
             if (auto* const window_manager = viewer_ ? viewer_->getWindowManager() : nullptr)
                 window_manager->setInitialWindowState(*saved_window);
@@ -6183,6 +6185,30 @@ namespace lfs::vis::gui {
                 viewer_->projectMarkSessionChapterCommitted("GUIL");
             }
             panel_layout_.setActiveTab(id);
+            auto& panels = PanelRegistry::instance();
+            const auto selected = panels.get_panel(id);
+            if (!selected || selected->companions.dock.empty())
+                return;
+            const auto active_dock = panel_layout_.getBottomDockActiveTab();
+            for (const auto& tab : panels.get_panels_for_space(PanelSpace::MainPanelTab)) {
+                if (tab.id == id)
+                    continue;
+                const auto other = panels.get_panel(tab.id);
+                if (!other || other->companions.dock.empty())
+                    continue;
+                if (!other->companions.preview.empty())
+                    panels.set_panel_enabled(other->companions.preview, false);
+                if (active_dock != other->companions.dock)
+                    continue;
+                if (panels.is_panel_enabled(selected->companions.dock)) {
+                    panel_layout_.setBottomDockActiveTab(selected->companions.dock);
+                } else if (other->companions.hide_on_close) {
+                    panel_layout_.setBottomDockActiveTab({});
+                }
+                return;
+            }
+            if (selected->companions.hide_on_close && panels.is_panel_enabled(selected->companions.dock))
+                panel_layout_.setBottomDockActiveTab(selected->companions.dock);
         };
         rml_right_panel_.on_tab_closed = [this](const std::string& id) {
             closed_plugin_tab_ = id;
@@ -6213,6 +6239,17 @@ namespace lfs::vis::gui {
         rml_bottom_dock_.on_tab_changed = [this](const std::string& id) {
             if (panel_layout_.getBottomDockActiveTab() != id && viewer_) {
                 viewer_->projectMarkSessionChapterCommitted("GUIL");
+            }
+            auto& panels = PanelRegistry::instance();
+            const auto active_rail = panels.get_panel(panel_layout_.getActiveTab());
+            if (active_rail && !active_rail->companions.dock.empty() && active_rail->companions.dock != id) {
+                for (const auto& tab : panels.get_panels_for_space(PanelSpace::MainPanelTab)) {
+                    const auto candidate = panels.get_panel(tab.id);
+                    if (candidate && candidate->companions.dock == id) {
+                        rml_right_panel_.on_tab_changed(tab.id);
+                        break;
+                    }
+                }
             }
             panel_layout_.setBottomDockActiveTab(id);
         };
@@ -6685,6 +6722,8 @@ namespace lfs::vis::gui {
     }
 
     void GuiManager::shutdown() {
+        undo_workspace_layout_.reset();
+        op::undoHistory().setActiveWorkspace(std::nullopt);
         SDL_ShowCursor();
         floating_panel_cursor_hidden_ = false;
         destroyFloatingPanelDragCursorGeometry();
@@ -7325,6 +7364,38 @@ namespace lfs::vis::gui {
         }
     }
 
+    void GuiManager::syncUndoWorkspace() {
+        auto& panels = PanelRegistry::instance();
+        const bool visible = show_main_panel_ && !ui_hidden_;
+        const std::string_view rail_id = visible && !panel_layout_.isRightDockCollapsed()
+                                             ? panel_layout_.getActiveTab()
+                                             : std::string_view{};
+        const std::string_view dock_id = visible && panel_layout_.isBottomDockExpanded()
+                                             ? panel_layout_.getBottomDockActiveTab()
+                                             : std::string_view{};
+        const auto revision = panels.visibility_revision();
+        if (undo_workspace_layout_ && *undo_workspace_layout_ == std::tuple{rail_id, dock_id, revision})
+            return;
+        undo_workspace_layout_.emplace(rail_id, dock_id, revision);
+
+        if (!rail_id.empty()) {
+            const auto rail = panels.get_panel(std::string(rail_id));
+            if (rail && rail->enabled && !rail->companions.dock.empty()) {
+                op::undoHistory().setActiveWorkspace(rail->id);
+                return;
+            }
+        }
+        if (!dock_id.empty() && panels.is_panel_enabled(std::string(dock_id))) {
+            for (const auto& tab : panels.get_panels_for_space(PanelSpace::MainPanelTab)) {
+                if (const auto rail = panels.get_panel(tab.id); rail && rail->companions.dock == dock_id) {
+                    op::undoHistory().setActiveWorkspace(tab.id);
+                    return;
+                }
+            }
+        }
+        op::undoHistory().setActiveWorkspace(std::string{});
+    }
+
     void GuiManager::revealPanel(const std::string& id, const std::optional<PanelSpace> space) {
         if (!viewer_)
             return;
@@ -7355,7 +7426,10 @@ namespace lfs::vis::gui {
             // Enabling a plugin panel emits RevealPanel even during background setup.
             if (space != PanelSpace::BottomDock)
                 return;
-            panel_layout_.setBottomDockActiveTab(id);
+            if (rml_bottom_dock_.on_tab_changed)
+                rml_bottom_dock_.on_tab_changed(id);
+            else
+                panel_layout_.setBottomDockActiveTab(id);
             side = SideDock::Bottom;
             collapsed = ui_visibility_resize_active_ ? ui_target_bottom_collapsed_ : panel_layout_.isBottomDockCollapsed();
             break;
@@ -8459,7 +8533,7 @@ namespace lfs::vis::gui {
                 rml_right_panel_.processInput(rp_layout, side_input);
             }
 
-            // Unload after the click dispatch returns: unloading unregisters the plugin's panels.
+            // Close after click dispatch because closing can unmount the active panel.
             if (const auto id = std::exchange(closed_plugin_tab_, {}); !id.empty()) {
                 if (viewer_)
                     viewer_->projectMarkSessionChapterCommitted("GUIL");
@@ -8467,9 +8541,32 @@ namespace lfs::vis::gui {
                     panel_layout_.setActiveTab({});
                 if (focus_panel_name_ == id)
                     focus_panel_name_.clear();
-                const auto unload = python::bridge().unload_panel_plugin;
-                if (!unload || !unload(id.c_str()))
-                    LOG_WARN("Closing sidebar tab '{}' did not unload its plugin", id);
+                const auto tab = reg.get_panel(id);
+                if (tab && tab->companions.hide_on_close) {
+                    if (!tab->companions.preview.empty())
+                        reg.set_panel_enabled(tab->companions.preview, false);
+                    if (!tab->companions.dock.empty()) {
+                        reg.set_panel_enabled(tab->companions.dock, false);
+                        if (panel_layout_.getBottomDockActiveTab() == tab->companions.dock) {
+                            panel_layout_.setBottomDockActiveTab({});
+                            for (const auto& candidate : reg.get_panels_for_space(PanelSpace::MainPanelTab)) {
+                                if (candidate.id == id)
+                                    continue;
+                                const auto fallback = reg.get_panel(candidate.id);
+                                if (fallback && !fallback->companions.dock.empty() &&
+                                    reg.is_panel_enabled(fallback->companions.dock)) {
+                                    panel_layout_.setBottomDockActiveTab(fallback->companions.dock);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    reg.set_panel_enabled(id, false);
+                } else {
+                    const auto unload = python::bridge().unload_panel_plugin;
+                    if (!unload || !unload(id.c_str()))
+                        LOG_WARN("Closing sidebar tab '{}' did not unload its plugin", id);
+                }
             }
 
             if (rml_right_panel_.wantsInput() && !float_blocks_rp && !viewport_pointer_captured && !bottom_owns_resize)
@@ -8479,6 +8576,11 @@ namespace lfs::vis::gui {
 
             const auto main_tabs = reg.get_panels_for_space(PanelSpace::MainPanelTab);
             right_panel_active_tab_changed = panel_layout_.syncActiveTab(main_tabs, focus_panel_name_);
+            if (right_panel_active_tab_changed) {
+                const auto active_tab = panel_layout_.getActiveTab();
+                if (const auto tab = reg.get_panel(active_tab); tab && !tab->companions.dock.empty())
+                    rml_right_panel_.on_tab_changed(active_tab);
+            }
             std::vector<TabSnapshot> tab_snaps;
             tab_snaps.reserve(main_tabs.size());
             for (size_t i = 0; i < main_tabs.size(); ++i) {
@@ -8568,6 +8670,8 @@ namespace lfs::vis::gui {
                                                .active_tab_live = right_panel_active_tab_live,
                                            });
         }
+
+        syncUndoWorkspace();
 
         // ── Left Dock ─────────────────────────────────────────────
         auto left_dock_layout = panel_layout_.computeLeftDockLayout(show_main_panel_, ui_hidden_, screen);
@@ -10193,18 +10297,30 @@ namespace lfs::vis::gui {
                 request.body_rml = std::move(body);
             }
             request.buttons = {{extract, "primary"}, {track, "secondary"}, {LOC("common.cancel"), "secondary"}};
-            request.on_result = [video_paths, extract, track](const core::ModalResult& result) {
-                const auto primary = video_paths.front();
-                if (result.button_label == extract) {
-                    cmd::ShowVideoExtractor{
-                        .video_path = primary,
-                        .video_paths = video_paths.size() > 1 ? video_paths : std::vector<std::filesystem::path>{}}
-                        .emit();
-                } else if (result.button_label == track) {
-                    cmd::OpenSlamCapture{
-                        .path = primary,
-                        .paths = video_paths.size() > 1 ? video_paths : std::vector<std::filesystem::path>{}}
-                        .emit();
+            request.on_result = [this, video_paths, extract, track](const core::ModalResult& result) {
+                try {
+                    const auto primary = video_paths.front();
+                    if (result.button_label == extract) {
+                        if (!lfs::python::open_slam_capture(video_paths, false, {}, {}, {}, true, true)) {
+                            enqueueToast(ToastRequest{
+                                .title = LOC("menu.file.extract_video_frames"),
+                                .message = LOC("video_extractor.drop_rejected"),
+                                .level = ErrorNoticeLevel::Warning,
+                            });
+                        }
+                    } else if (result.button_label == track) {
+                        cmd::OpenSlamCapture{
+                            .path = primary,
+                            .paths = video_paths.size() > 1 ? video_paths : std::vector<std::filesystem::path>{}}
+                            .emit();
+                    }
+                } catch (const std::exception& error) {
+                    LOG_ERROR("Video drop could not be opened: {}", error.what());
+                    enqueueToast(ToastRequest{
+                        .title = result.button_label == extract ? LOC("menu.file.extract_video_frames") : track,
+                        .message = LOC("video_extractor.drop_rejected"),
+                        .level = ErrorNoticeLevel::Error,
+                    });
                 }
             };
             enqueueModal(std::move(request));
@@ -11023,15 +11139,15 @@ namespace lfs::vis::gui {
     }
 
     void GuiManager::requestExitConfirmation(
-        const bool training_in_progress) {
+        const bool training_in_progress, const bool extraction_only) {
         exit_confirmation_requested_ = true;
         exit_confirmation_dismissed_ = false;
         lfs::python::set_exit_popup_open(true);
         startup_overlay_.dismiss();
         lfs::core::events::cmd::
             ShowExitConfirmation{
-                .training_in_progress =
-                    training_in_progress}
+                .training_in_progress = training_in_progress,
+                .extraction_only = extraction_only}
                 .emit();
         const bool overlay_live =
             rml_modal_overlay_ &&

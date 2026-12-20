@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "video_frame_extractor.hpp"
+#include "core/event_bridge/localization_manager.hpp"
 #include "core/image_codecs.hpp"
 #include "core/include/core/logger.hpp"
 #include "core/native_fs.hpp"
@@ -12,6 +13,7 @@
 #include "io/hdr_tonemap.hpp"
 #include "io/video/cube_lut.cuh"
 #include "io/video/video_color.hpp"
+#include "io/capture_range.hpp"
 #include "nvcodec_image_loader.hpp"
 #include "video/color_convert.cuh"
 #include "video/cuda_frame_handoff.hpp"
@@ -37,6 +39,7 @@ extern "C" {
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -473,13 +476,16 @@ namespace lfs::io {
         const long double scaled_duration =
             static_cast<long double>(end_time - start_time) *
             static_cast<long double>(target_fps);
-        const long double exclusive_sample_count =
-            std::nextafter(scaled_duration, -std::numeric_limits<long double>::infinity());
-        if (exclusive_sample_count >=
-            static_cast<long double>(std::numeric_limits<std::size_t>::max() - 1)) {
+        // Subtracting a clip origin can leave an integral sample count just
+        // above its true value. Absorb sub-nanosecond timestamp error without
+        // losing the first sample in a positive, shorter-than-period trim.
+        const long double timestamp_error_in_samples =
+            std::min(static_cast<long double>(target_fps) * 1.0e-9L, 1.0e-6L);
+        const long double sample_count =
+            std::max(1.0L, std::ceil(scaled_duration - timestamp_error_in_samples));
+        if (sample_count >= static_cast<long double>(std::numeric_limits<std::size_t>::max()))
             return std::numeric_limits<std::size_t>::max();
-        }
-        return static_cast<std::size_t>(std::floor(exclusive_sample_count)) + 1;
+        return static_cast<std::size_t>(sample_count);
     }
 
     double fpsSampleTime(const double start_time, const double end_time,
@@ -787,6 +793,62 @@ namespace lfs::io {
         }
     } // namespace
 
+    FramePatternError resolveFramePattern(const std::filesystem::path& source_path, int preset, std::string_view custom, std::string& pattern) {
+        static constexpr std::array<std::string_view, 4> presets{
+            "{video}_frame_%05d", "{video}_%05d", "frame_%05d", "%05d"};
+        const std::string_view source = preset >= 0 && preset < 4
+                                            ? presets[preset]
+                                            : std::string_view(custom);
+        const std::string video_name = source_path.empty() ? "video" : lfs::core::path_to_utf8(source_path.stem());
+        pattern.clear();
+        for (size_t i = 0; i < source.size();) {
+            if (source.substr(i, 2) == "{{" || source.substr(i, 2) == "}}") {
+                pattern += source[i];
+                i += 2;
+            } else if (source.substr(i, 7) == "{video}") {
+                // Insert the source stem literally: percent signs must not become frame tokens.
+                for (const char c : video_name) {
+                    pattern += c;
+                    if (c == '%')
+                        pattern += '%';
+                }
+                i += 7;
+            } else if (source[i] == '{' || source[i] == '}') {
+                return FramePatternError::Placeholder;
+            } else {
+                pattern += source[i++];
+            }
+        }
+        // Keep platform-specific filesystem limits with the existing writer. In particular,
+        // a UTF-8 byte limit would incorrectly reject valid Unicode names on Windows.
+        for (const int number : {1, std::numeric_limits<int>::max()}) {
+            const std::string stem = io::formatFrameFilenameStem(pattern, number);
+            bool invalid = stem.empty() || stem.find('\0') != std::string::npos || stem.find('/') != std::string::npos;
+#ifdef _WIN32
+            // The writer appends the image extension, so a trailing dot or space
+            // in the stem is internal to the final filename and is valid.
+            invalid |= std::any_of(stem.begin(), stem.end(), [](const unsigned char c) {
+                return c < 32 || std::string_view("<>:\"\\|?*").find(static_cast<char>(c)) != std::string_view::npos;
+            });
+            std::string base = stem.substr(0, stem.find('.'));
+            while (!base.empty() && base.back() == ' ')
+                base.pop_back();
+            for (char& c : base)
+                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            const std::string_view suffix = base.size() >= 3 ? std::string_view(base).substr(3) : std::string_view{};
+            invalid |= base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" ||
+                       base == "CONIN$" || base == "CONOUT$" ||
+                       ((base.starts_with("COM") || base.starts_with("LPT")) &&
+                        ((suffix.size() == 1 && suffix[0] >= '1' && suffix[0] <= '9') ||
+                         suffix == "\xc2\xb9" || suffix == "\xc2\xb2" || suffix == "\xc2\xb3"));
+#endif
+            if (invalid) {
+                return FramePatternError::Filename;
+            }
+        }
+        return FramePatternError::None;
+    }
+
     std::string formatFrameFilenameStem(const std::string_view pattern, const int frame_number) {
         std::string out;
         out.reserve(pattern.size() + 8);
@@ -814,8 +876,9 @@ namespace lfs::io {
         // Each kept segment is extracted on its own, so the decoder seeks to it and never decodes a cut stretch;
         // progress and one metadata file then cover them all.
         bool extract(const Params& params, std::string& error) {
+            std::unordered_set<std::filesystem::path> emitted_filenames;
             if (params.segments.empty())
-                return extractRange(params, error, nullptr);
+                return extractRange(params, error, nullptr, emitted_filenames, -1.0, false);
             outcome_ = ExtractionOutcome::Failed;
             const auto segments = joinTouching(params.segments);
             for (std::size_t i = 0; i < segments.size(); ++i) {
@@ -823,6 +886,9 @@ namespace lfs::io {
                 const bool to_stream_end = segment.end == -1.0;
                 if (!std::isfinite(segment.start) || segment.start < 0.0 || !std::isfinite(segment.end) ||
                     (to_stream_end ? i + 1 != segments.size() : segment.end <= segment.start) ||
+                    (segment.sample_time != -1.0 &&
+                     (params.mode != ExtractionMode::INTERVAL || !std::isfinite(segment.sample_time) ||
+                      segment.sample_time < segment.start || (!to_stream_end && segment.sample_time > segment.end))) ||
                     (i > 0 && segment.start < segments[i - 1].end)) {
                     error = "Trim segments must be in time order without overlaps";
                     return false;
@@ -853,7 +919,8 @@ namespace lfs::io {
                         params.progress_callback(done + current, done + total + later, discarded + dropped);
                 };
                 nlohmann::json part_metadata;
-                if (!extractRange(part, error, params.generate_metadata ? &part_metadata : nullptr))
+                if (!extractRange(part, error, params.generate_metadata ? &part_metadata : nullptr,
+                                  emitted_filenames, segments[i].sample_time, true))
                     return false;
                 done += finished;
                 discarded += skipped;
@@ -871,6 +938,11 @@ namespace lfs::io {
                         add(metadata["processing"]["frame_selection"], part_metadata["processing"]["frame_selection"], key);
                 }
             }
+            if (params.mode == ExtractionMode::FPS && done == 0) {
+                error = LOC("video_extractor.err_empty_selection");
+                outcome_ = ExtractionOutcome::Failed;
+                return false;
+            }
             if (!metadata.is_null()) {
                 for (const auto& segment : segments)
                     metadata["segments"].push_back({{"start", segment.start}, {"end", segment.end}});
@@ -880,6 +952,7 @@ namespace lfs::io {
                 file.close();
                 if (!file) {
                     error = "Failed to write extraction metadata " + lfs::core::path_to_utf8(path);
+                    outcome_ = ExtractionOutcome::Failed;
                     return false;
                 }
             }
@@ -888,7 +961,9 @@ namespace lfs::io {
         }
 
         // `metadata`, when given, receives the extraction metadata instead of extraction_metadata.json.
-        bool extractRange(const Params& params, std::string& error, nlohmann::json* const metadata) {
+        bool extractRange(const Params& params, std::string& error, nlohmann::json* const metadata,
+                          std::unordered_set<std::filesystem::path>& emitted_filenames, const double sample_time,
+                          const bool allow_empty_fps) {
             outcome_ = ExtractionOutcome::Failed;
             error.clear();
             const auto extraction_started = std::chrono::steady_clock::now();
@@ -1593,7 +1668,6 @@ namespace lfs::io {
                     double sharpness_score;
                 };
                 std::vector<FrameSaveInfo> saved_frames;
-                std::unordered_set<std::filesystem::path> emitted_filenames;
 
                 const bool seek_timestamps_available =
                     std::isfinite(time_base) && time_base > 0.0 && std::isfinite(video_duration) &&
@@ -1674,6 +1748,8 @@ namespace lfs::io {
                 };
 
                 const auto source_frame_for_time = [&](const double frame_time) {
+                    if (!params.source_frame_times.empty())
+                        return static_cast<int>(nearestCaptureFrame(params.source_frame_times, frame_time)) + 1;
                     return std::max(
                         1, static_cast<int>(std::llround(frame_time * source_frame_fps)) + 1);
                 };
@@ -2130,7 +2206,14 @@ namespace lfs::io {
                     finish_selected_frame();
                 };
 
-                if (params.mode == ExtractionMode::FPS) {
+                // A single timeline cell may fall between two presentation timestamps
+                // on a variable-rate stream. Only bridge a bounded single-frame trim.
+                const double cadence = 1.0 / video_fps + time_base;
+                const bool single_interval = params.mode == ExtractionMode::INTERVAL &&
+                                             !untimed_stream && !extract_to_stream_end &&
+                                             trim_duration <= cadence;
+                const bool sample_cell = sample_time >= 0.0;
+                if (params.mode == ExtractionMode::FPS || single_interval || sample_cell) {
                     sparse_previous_frame = av_frame_alloc();
                     if (!sparse_previous_frame) {
                         error = "Failed to allocate retained extraction frame";
@@ -2166,18 +2249,32 @@ namespace lfs::io {
                         process_frame_sw(selected_frame);
                 };
 
-                const auto process_sequential_frame = [&](AVFrame* const decoded_frame) {
-                    const double frame_time = frameTimestampSeconds(
-                        decoded_frame, time_base, decoded_frame_count - 1,
-                        video_fps, stream_start_seconds, untimed_stream);
-                    if (frame_time < start_time)
-                        return false;
+                const double fps_boundary_tolerance = params.mode == ExtractionMode::FPS && time_base > 0.0
+                                                          ? time_base * 0.5
+                                                          : 0.0;
+                const auto before_fps_boundary = [&](const double frame_time, const double boundary) {
+                    return frame_time < boundary - fps_boundary_tolerance;
+                };
+                const auto consume_frame = [&](AVFrame* decoded_frame, double frame_time) {
                     const bool past_end = !unknown_stream_end &&
+                                          (params.mode == ExtractionMode::FPS || !extract_to_stream_end) &&
                                           (params.mode == ExtractionMode::FPS
-                                               ? frame_time >= end_time
-                                               : !extract_to_stream_end && frame_time > end_time);
-                    if (past_end)
+                                               ? !before_fps_boundary(frame_time, end_time)
+                                               : extractionEndReached(params.mode, frame_time, end_time));
+                    if (single_interval || sample_cell) {
+                        // Packet durations can follow decode order with B-frames.
+                        // Use the preceding image only if the next PTS confirms
+                        // the hold and no image started inside the selection.
+                        if (past_end && has_retained_frame && frame_time - retained_frame_time <= 2.0 * cadence) {
+                            decoded_frame = sparse_previous_frame;
+                            frame_time = retained_frame_time;
+                        } else if (past_end) {
+                            return true;
+                        }
+                        has_retained_frame = false;
+                    } else if (past_end) {
                         return true;
+                    }
 
                     if (params.mode == ExtractionMode::FPS) {
                         const double frame_duration =
@@ -2193,7 +2290,7 @@ namespace lfs::io {
                     if (params.sharpness.enabled && params.sharpness.window_mode) {
                         const int window_index = params.mode == ExtractionMode::FPS
                                                      ? static_cast<int>(std::floor(
-                                                           (frame_time - start_time) / target_interval))
+                                                           std::max(0.0, frame_time - start_time) / target_interval))
                                                      : in_window_frame_count / frame_step;
                         if (window_index != current_window_idx) {
                             flush_window();
@@ -2238,7 +2335,30 @@ namespace lfs::io {
                         else
                             process_frame_sw(decoded_frame);
                     }
-                    return false;
+                    return past_end || sample_cell;
+                };
+
+                const auto process_sequential_frame = [&](AVFrame* decoded_frame) {
+                    const double frame_time = frameTimestampSeconds(
+                        decoded_frame, time_base, decoded_frame_count - 1,
+                        video_fps, stream_start_seconds, untimed_stream);
+                    if (before_fps_boundary(frame_time, start_time)) {
+                        if ((single_interval || sample_cell) && frame_time >= 0.0 && start_time - frame_time <= cadence)
+                            retain_frame(decoded_frame, frame_time, 0.0);
+                        return false;
+                    }
+                    if (sample_cell) {
+                        // Compare the two PTS bracketing the playhead before encoding either.
+                        if (frame_time < sample_time) {
+                            retain_frame(decoded_frame, frame_time, 0.0);
+                            return false;
+                        }
+                        if (has_retained_frame && retained_frame_time >= start_time &&
+                            ((!extract_to_stream_end && frame_time > end_time) ||
+                             sample_time - retained_frame_time <= frame_time - sample_time))
+                            return consume_frame(sparse_previous_frame, retained_frame_time);
+                    }
+                    return consume_frame(decoded_frame, frame_time);
                 };
 
                 bool sparse_seek_fallback = false;
@@ -2327,12 +2447,13 @@ namespace lfs::io {
                             const double frame_duration = frame->duration > 0
                                                               ? static_cast<double>(frame->duration) * time_base
                                                               : 1.0 / video_fps;
-                            if (frame_time < target_time) {
-                                retain_frame(frame, frame_time, frame_duration);
+                            if (before_fps_boundary(frame_time, target_time)) {
+                                if (!before_fps_boundary(frame_time, start_time))
+                                    retain_frame(frame, frame_time, frame_duration);
                                 continue;
                             }
 
-                            if (frame_time >= end_time) {
+                            if (!before_fps_boundary(frame_time, end_time)) {
                                 if (has_retained_frame &&
                                     frameCoversSampleTime(
                                         retained_frame_time,
@@ -2381,6 +2502,10 @@ namespace lfs::io {
                         reached_end = process_sequential_frame(frame);
                     }
 
+                    if (sample_cell && reached_eof && has_retained_frame &&
+                        (retained_frame_time >= start_time || sample_time - retained_frame_time <= cadence))
+                        consume_frame(sparse_previous_frame, retained_frame_time);
+
                     while (shouldFillRetainedFpsTail(reached_eof, reached_end) &&
                            params.mode == ExtractionMode::FPS &&
                            !params.sharpness.window_mode && has_retained_frame &&
@@ -2408,6 +2533,10 @@ namespace lfs::io {
                     video_duration = static_cast<double>(total_frames) / video_fps;
                     end_time = video_duration;
                 }
+
+                throw_if_cancelled();
+                if (!allow_empty_fps && params.mode == ExtractionMode::FPS && written_count == 0 && skipped_count == 0)
+                    throw std::runtime_error(LOC("video_extractor.err_empty_selection"));
 
                 // Completion reports files actually written, including delayed encoder batches.
                 if (params.progress_callback)
@@ -2654,7 +2783,8 @@ namespace lfs::io {
     std::vector<VideoFrameExtractor::Segment> VideoFrameExtractor::joinTouching(std::vector<Segment> segments) {
         std::size_t kept = 0;
         for (const auto& segment : segments)
-            if (kept > 0 && segments[kept - 1].end == segment.start)
+            if (kept > 0 && segments[kept - 1].end == segment.start &&
+                segments[kept - 1].sample_time < 0.0 && segment.sample_time < 0.0)
                 segments[kept - 1].end = segment.end;
             else
                 segments[kept++] = segment;

@@ -1,16 +1,18 @@
 <rml>
 <head>
   <link type="text/template" href="docked_panel.rml"/>
+  <link type="text/template" href="capture_extraction_sampling.rml"/>
   <link type="text/rcss" href="capture_rail.rcss"/>
 </head>
 <body template="docked-panel" data-model="capture_rail">
   <div class="cs-rail">
 
     <div class="cs-rail-head">
-      <span class="cs-rail-title">@tr:capture.panel_title</span>
+      <span class="cs-rail-title" data-if="!extracting_mode">@tr:capture.panel_title</span>
+      <span class="cs-rail-title" data-if="extracting_mode">@tr:video_extractor.short_title</span>
       <span class="cs-spacer"></span>
       <span class="cs-rail-flow">{{flow_text}}</span>
-      <button type="button" class="btn btn--secondary cs-rail-timeline-btn" data-if="has_capture"
+      <button type="button" class="btn btn--secondary cs-rail-timeline-btn" data-if="has_capture &amp;&amp; (!extracting_mode || ready)"
               data-event-click="show_timeline"
               data-class-is-on="timeline_visible" data-attr-aria-pressed="timeline_visible ? 'true' : 'false'"
               data-attr-title="timeline_tooltip" data-attr-aria-label="timeline_label"><img src="../icon/sequencer/film-strip.png"/></button>
@@ -30,7 +32,8 @@
         <div data-if="!has_capture">
           <div class="cs-drop">
             <span class="cs-drop-title">@tr:capture.drop_title</span>
-            <span class="cs-drop-hint">@tr:capture.drop_hint</span>
+            <span class="cs-drop-hint" data-if="!extracting_mode">@tr:capture.drop_hint</span>
+            <span class="cs-drop-hint" data-if="extracting_mode">@tr:video_extractor.source_hint</span>
           </div>
         </div>
         <div data-if="has_capture">
@@ -43,16 +46,16 @@
             </div>
           </div>
           <div class="cs-pills">
-            <span class="cs-pill" data-if="has_lidar" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_lidar</span>{{pill_lidar}}</span>
-            <span class="cs-pill" data-if="has_imu" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">IMU</span>{{pill_imu}}</span>
+            <span class="cs-pill" data-if="has_lidar &amp;&amp; !extracting_mode" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_lidar</span>{{pill_lidar}}</span>
+            <span class="cs-pill" data-if="has_imu &amp;&amp; !extracting_mode" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">IMU</span>{{pill_imu}}</span>
             <span class="cs-pill cs-pill-cameras" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_cameras</span>{{pill_cam}}</span>
-            <span class="cs-pill" data-if="has_calib" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_calibration</span>{{pill_calib}}</span>
-            <span class="cs-pill pill-neutral" data-if="has_lidar"><span class="cs-pill-k">@tr:capture.pill_imu_mount</span>{{pill_mount}}</span>
-            <span class="cs-pill pill-dim" data-if="has_lidar"><span class="cs-pill-k">RTK</span>{{pill_rtk}}</span>
+            <span class="cs-pill" data-if="has_calib &amp;&amp; !extracting_mode" data-class-pill-ok="ready" data-class-pill-wait="!ready"><span class="cs-pill-k">@tr:capture.pill_calibration</span>{{pill_calib}}</span>
+            <span class="cs-pill pill-neutral" data-if="has_lidar &amp;&amp; !extracting_mode"><span class="cs-pill-k">@tr:capture.pill_imu_mount</span>{{pill_mount}}</span>
+            <span class="cs-pill pill-dim" data-if="has_lidar &amp;&amp; !extracting_mode"><span class="cs-pill-k">RTK</span>{{pill_rtk}}</span>
           </div>
           <div class="cs-kv-row">
             <div class="cs-kv"><span class="cs-k">@tr:capture.fact_duration</span><span class="cs-v">{{fact_dur}}</span></div>
-            <div class="cs-kv" data-if="has_odo"><span class="cs-k">@tr:capture.fact_path</span><span class="cs-v">{{fact_path}}</span></div>
+            <div class="cs-kv" data-if="has_odo &amp;&amp; !extracting_mode"><span class="cs-k">@tr:capture.fact_path</span><span class="cs-v">{{fact_path}}</span></div>
             <div class="cs-kv"><span class="cs-k">@tr:capture.fact_disk</span><span class="cs-v">{{fact_size}}</span></div>
           </div>
           <span class="cs-facts">{{facts}}</span>
@@ -97,7 +100,7 @@
                     data-attrif-disabled="source_change_blocked" data-attr-aria-pressed="manual_equirectangular ? 'true' : 'false'">@tr:main_panel.equirectangular</button>
           </div>
         </div>
-        <div class="cs-source-calibration" data-if="calibration_file != '' || (!equirectangular_tracking &amp;&amp; (packed_layout != '' || calibration_mapping != '' || calibration_error != ''))">
+        <div class="cs-source-calibration" data-if="!extracting_mode &amp;&amp; (calibration_file != '' || (!equirectangular_tracking &amp;&amp; (packed_layout != '' || calibration_mapping != '' || calibration_error != '')))">
           <span class="cs-section-label">@tr:capture.pill_calibration</span>
           <span class="cs-note" data-if="packed_layout != '' &amp;&amp; calibration_file == ''">@tr:capture.packed_calibrate_automatically</span>
           <span class="cs-note" data-if="calibration_file != ''" data-attr-title="calibration_file">{{calibration_name}}</span>
@@ -113,18 +116,18 @@
           <button type="button" class="btn btn--secondary cs-source-action" data-if="!can_edit_videos" data-event-click="pick_file" data-attrif-disabled="source_change_blocked" data-tooltip="capture.pick_files" title="@tr:capture.pick_files"><img src="../icon/video.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_video_folder" data-tooltip="capture.add_video_folder" title="@tr:capture.add_video_folder"><img src="../icon/scene/dataset.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-if="can_edit_videos" data-event-click="add_videos" data-tooltip="capture.add_videos" title="@tr:capture.add_videos"><img src="../icon/video.png"/></button>
-          <button type="button" class="btn btn--secondary cs-source-action" data-if="!equirectangular_tracking"
+          <button type="button" class="btn btn--secondary cs-source-action" data-if="!extracting_mode &amp;&amp; !equirectangular_tracking"
                   data-event-click="choose_calibration" data-attrif-disabled="locked1" data-tooltip="capture.choose_calibration"
                   title="@tr:capture.choose_calibration" data-attr-aria-label="choose_calibration_label"><img src="../icon/adjustments.png"/></button>
           <button type="button" class="btn btn--secondary cs-source-action" data-if="has_capture"
                   data-event-click="clear_source" data-attrif-disabled="source_change_blocked"
                   data-attr-title="clear_source_label" data-attr-aria-label="clear_source_label"><img src="../icon/scene/x.png"/></button>
-          <button type="button" class="btn btn--secondary cs-source-action" id="cs-recent-toggle" data-event-click="toggle_recent" data-class-is-on="recent_open" data-attr-aria-expanded="recent_expanded" data-attrif-disabled="loading" data-tooltip="capture.recent_captures" title="@tr:capture.recent_captures"><img src="../icon/layout-list.png"/></button>
+          <button type="button" class="btn btn--secondary cs-source-action" id="cs-recent-toggle" data-event-click="toggle_recent" data-class-is-on="recent_open" data-attr-aria-expanded="recent_expanded" data-attrif-disabled="loading" data-attr-title="recent_label" data-attr-aria-label="recent_label"><img src="../icon/layout-list.png"/></button>
         </div>
         <div data-if="recent_open">
-          <span class="cs-section-label">@tr:capture.recent_captures</span>
+          <span class="cs-section-label">{{recent_label}}</span>
           <div id="cs-shelf" class="cs-shelf" data-if="has_recent"></div>
-          <span class="cs-note" data-if="!has_recent">@tr:capture.no_recent</span>
+          <span class="cs-note" data-if="!has_recent">{{no_recent_label}}</span>
         </div>
         <button class="btn btn--primary cs-primary" data-if="has_capture" data-event-click="continue1" data-attrif-disabled="!ready">@tr:capture.next_range</button>
       </div>
@@ -178,13 +181,12 @@
           <span class="cs-note">@tr:video_extractor.interval_timeline_hint</span>
           <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_reset_intervals" data-attrif-disabled="!range_can_reset" data-attr-title="range_reset_label" data-attr-aria-label="range_reset_label">@tr:capture.btn_reset</button>
         </div>
-        <button type="button" class="btn btn--secondary cs-full" data-if="!timeline_visible" data-event-click="open_timeline" data-attr-title="timeline_tooltip">@tr:capture.timeline_label</button>
         <button class="btn btn--primary cs-full" data-event-click="continue2">@tr:capture.next_mask</button>
       </div>
     </div>
 
     <!-- 3 · Mask -->
-    <div class="cs-card" data-class-is-open="open3" data-class-is-done="done3" data-class-is-locked="locked3">
+    <div class="cs-card" data-if="!extracting_mode || ex_supports_pre_mask" data-class-is-open="open3" data-class-is-done="done3" data-class-is-locked="locked3">
       <div class="cs-card-head" data-event-click="stage3" data-attr-aria-disabled="locked3 ? 'true' : 'false'">
         <span class="cs-num">3</span>
         <div class="cs-card-caption">
@@ -203,14 +205,96 @@
         <progress class="cs-step-progress" max="1" data-attr-value="mask_busy_progress" data-if="mask_busy_has_progress"></progress>
         <span class="cs-slam-msg" data-if="mask_busy_text != ''">{{mask_busy_text}}</span>
         <button type="button" class="btn btn--secondary cs-full" data-if="operator_mask_running" data-event-click="cancel_operator_mask">@tr:capture.mask_operator_stop</button>
-        <span class="cs-truth">@tr:capture.mask_legend</span>
-        <button type="button" class="btn btn--secondary cs-full" data-if="!timeline_visible" data-event-click="open_timeline" data-attr-title="timeline_tooltip">@tr:capture.timeline_label</button>
-        <button class="btn btn--primary cs-primary" data-event-click="continue3" data-attrif-disabled="people_range_running || mask_range_running || operator_mask_running">@tr:capture.next_slam</button>
+        <button class="btn btn--primary cs-primary" data-if="!extracting_mode" data-event-click="continue3" data-attrif-disabled="people_range_running || mask_range_running || operator_mask_running">@tr:capture.next_slam</button>
+        <span class="cs-truth" data-if="!extracting_mode">@tr:capture.mask_legend</span>
+        <label class="ex-toggle" data-if="extracting_mode &amp;&amp; ex_can_export_masks" data-attr-title="ex_camera_masks_hint"><input type="checkbox" data-checked="ex_pre_mask"/> <span>@tr:video_extractor.export_camera_masks</span></label>
+        <button type="button" class="btn btn--secondary cs-full" data-if="!timeline_visible" data-event-click="open_timeline" data-attr-title="timeline_tooltip">{{timeline_label}}</button>
+      </div>
+    </div>
+
+    <div class="cs-card" data-if="extracting_mode" data-class-is-open="output_open" data-class-is-locked="output_locked">
+      <div class="cs-card-head" data-event-click="ex_open_output" data-attr-aria-disabled="output_locked ? 'true' : 'false'">
+        <span class="cs-num" data-if="!ex_supports_pre_mask">3</span>
+        <span class="cs-num" data-if="ex_supports_pre_mask">4</span>
+        <div class="cs-card-caption"><span class="cs-card-title">@tr:export.export</span></div>
+      </div>
+      <div class="cs-card-body ex-export" data-if="output_open">
+        <span class="cs-card-subline" data-attr-title="ex_name">{{ex_name}}</span>
+        <button class="btn btn--secondary cs-full" data-if="ex_running" id="ex-stop" data-event-click="ex_stop"
+                title="@tr:video_extractor.stop"><span>@tr:video_extractor.stop</span> <span>{{ex_progress}}</span></button>
+        <div data-if="!ex_running">
+          <div id="cs-output-clips" class="cs-clips" data-if="ex_has_clip_list"></div>
+          <span class="cs-note" data-if="ex_skipped &amp;&amp; !ex_has_clip_list">@tr:capture.clip_excluded</span>
+          <button type="button" class="btn btn--secondary cs-full" data-if="ex_editing_queue"
+                  data-event-click="ex_edit_current">@tr:video_extractor.edit_timeline_clip</button>
+          <span class="cs-note" data-if="ex_reading_queue">@tr:status.loading</span>
+          <div data-if="ex_editing_queue &amp;&amp; (ex_video || ex_sequence)"><template src="capture-extraction-sampling"></template></div>
+          <div data-if="ex_conflict">
+            <span class="cs-section-label">@tr:video_extractor.batch_existing_output</span>
+            <span class="ex-path ex-suggestions" data-attr-title="ex_suggestion_paths">{{ex_suggestions}}</span>
+            <button type="button" class="btn btn--secondary cs-full" data-event-click="ex_accept">@tr:video_extractor.use_folders</button>
+          </div>
+          <label class="ex-toggle" data-if="ex_can_export_masks &amp;&amp; !ex_editing_queue" data-attr-title="ex_camera_masks_hint"><input type="checkbox" data-checked="ex_pre_mask"/> <span>@tr:video_extractor.export_camera_masks</span></label>
+          <span class="ex-path" data-attr-title="ex_output">{{ex_folder_name}}</span>
+          <button class="btn btn--secondary cs-full" data-event-click="ex_folder">@tr:video_extractor.select_folder</button>
+          <div class="ex-field"><label for="ex-format">@tr:video_extractor.format</label><select class="control cs-full" id="ex-format" data-value="ex_format"><option value="png">@tr:video_extractor.format_png</option><option value="jpg">@tr:video_extractor.format_jpeg</option></select></div>
+          <div class="ex-field" data-if="ex_format == 'jpg'"><label for="ex-quality">@tr:video_extractor.quality_label</label><input type="text" class="control cs-full" id="ex-quality" data-value="ex_quality"/></div>
+          <button type="button" class="btn btn--secondary cs-full" data-if="ex_video"
+                  data-event-click="ex_toggle_advanced" data-attr-aria-expanded="ex_advanced ? 'true' : 'false'">@tr:video_extractor.advanced_options</button>
+          <div data-if="ex_video &amp;&amp; ex_advanced">
+          <div class="ex-field"><label for="ex-size">@tr:video_extractor.resolution</label><select class="control cs-full" id="ex-size" data-value="ex_size"><option value="original">@tr:video_extractor.res_original</option><option value="scale">@tr:video_extractor.res_scale</option><option value="custom">@tr:video_extractor.res_custom</option></select></div>
+          <div class="ex-field" data-if="ex_size == 'scale'"><select class="control cs-full" id="ex-scale" data-attr-aria-label="ex_scale_label" data-value="ex_scale"><option value="25">25%</option><option value="50">50%</option><option value="75">75%</option><option value="100">100%</option></select></div>
+          <div class="ex-field" data-if="ex_size == 'custom'"><label for="ex-width">@tr:video_extractor.width</label><input type="text" class="control cs-full" id="ex-width" data-value="ex_width"/></div>
+          <div class="ex-field" data-if="ex_size == 'custom'"><label for="ex-height">@tr:video_extractor.height</label><input type="text" class="control cs-full" id="ex-height" data-value="ex_height"/></div>
+          <div class="ex-field"><label for="ex-rotation">@tr:video_extractor.rotate_cw</label><select class="control cs-full" id="ex-rotation" data-value="ex_rotation"><option value="0">0°</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select></div>
+          <div data-if="ex_hdr">
+          <label class="ex-toggle"><input type="checkbox" data-checked="ex_tonemap"/> <span>@tr:video_extractor.convert_hdr_to_sdr</span></label>
+          </div>
+          <div class="ex-field"><label for="ex-preset">@tr:video_extractor.naming</label><select class="control cs-full" id="ex-preset" data-value="ex_preset"><option value="0">@tr:video_extractor.naming_video_frame</option><option value="1">@tr:video_extractor.naming_video_number</option><option value="2">@tr:video_extractor.naming_frame_number</option><option value="3">@tr:video_extractor.naming_number</option><option value="4">@tr:video_extractor.naming_custom</option></select></div>
+          <div class="ex-field" data-if="ex_preset == '4'"><label for="ex-pattern">@tr:video_extractor.pattern</label><input type="text" title="@tr:video_extractor.naming_help" class="control cs-full" id="ex-pattern" data-value="ex_pattern"/></div>
+          <div class="ex-field"><label for="ex-first">@tr:video_extractor.first_source_frame_number</label><input type="text" title="@tr:video_extractor.first_source_frame_number_help" class="control cs-full" id="ex-first" data-value="ex_first"/></div>
+          <label class="ex-toggle"><input type="checkbox" data-checked="ex_metadata"/> <span>@tr:video_extractor.generate_metadata</span></label>
+          <label class="ex-toggle" data-if="!ex_has_reviewed_mask"><input type="checkbox" data-checked="ex_mask"/> <span>@tr:video_extractor.masking_enable</span></label>
+          <div data-if="ex_mask &amp;&amp; !ex_has_reviewed_mask">
+            <span class="ex-path">@tr:video_extractor.masking_layout</span>
+          <div class="ex-field"><label for="ex-model">@tr:video_extractor.masking_model</label><input type="text" class="control cs-full" id="ex-model" data-value="ex_model"/></div>
+          <div class="ex-field"><label for="ex-dilation">@tr:video_extractor.masking_dilation</label><input type="text" class="control cs-full" id="ex-dilation" data-value="ex_dilation"/></div>
+          <label class="ex-toggle"><input type="checkbox" data-checked="ex_required"/> <span>@tr:video_extractor.masking_require_operator</span></label>
+          <label class="ex-toggle"><input type="checkbox" data-checked="ex_circle"/> <span>@tr:video_extractor.masking_circle</span></label>
+          <div data-if="ex_circle">
+          <div class="ex-field"><label for="ex-fov">@tr:video_extractor.masking_fov</label><input type="text" class="control cs-full" id="ex-fov" data-value="ex_fov"/></div>
+          <label class="ex-toggle"><input type="checkbox" data-checked="ex_recenter"/> <span>@tr:video_extractor.masking_recenter</span></label>
+          <div class="ex-field" data-if="ex_recenter"><label for="ex-view">@tr:video_extractor.masking_view_fov</label><input type="text" class="control cs-full" id="ex-view" data-value="ex_view"/></div>
+          </div>
+          <label class="ex-toggle"><input type="checkbox" data-checked="ex_manual"/> <span>@tr:video_extractor.masking_manual_seed</span></label>
+          <div data-if="ex_manual">
+          <div class="ex-field"><label for="ex-seed">@tr:video_extractor.masking_seed_frame</label><input type="text" class="control cs-full" id="ex-seed" data-value="ex_seed"/></div>
+          <div class="ex-field"><label for="ex-x">@tr:video_extractor.masking_seed_position</label><input type="text" class="control cs-full" id="ex-x" data-attr-aria-label="ex_seed_x_label" data-value="ex_x"/></div>
+          <div class="ex-field"><input type="text" class="control cs-full" id="ex-y" data-attr-aria-label="ex_seed_y_label" data-value="ex_y"/></div>
+          </div>
+          </div>
+          </div>
+          <button class="btn btn--primary cs-primary" id="ex-start" data-event-click="ex_start" data-attrif-disabled="ex_skipped || ex_conflict || ex_batch_reading || ex_queue_error">@tr:video_extractor.extract_selected</button>
+          <span class="ex-path">{{ex_result}}</span>
+          <button class="btn btn--secondary cs-full" data-if="ex_reviewable" data-event-click="ex_review">@tr:image_preview.sam_review_frames</button>
+          <button class="btn btn--secondary cs-full" id="ex-queue-add" data-event-click="ex_queue_videos" title="@tr:video_extractor.queue_full_videos">@tr:video_extractor.queue_videos_short</button>
+          <div id="ex-batch-queue" class="cs-clips"></div>
+          <div data-if="ex_batch_available">
+            <button class="btn btn--secondary cs-full" data-event-click="ex_apply_all" title="@tr:video_extractor.apply_compatible_settings_hint"
+                    data-attrif-disabled="ex_reading_queue || ex_queue_error">@tr:video_extractor.apply_settings_to_all</button>
+            <button class="btn btn--secondary cs-full" data-event-click="ex_batch_root">@tr:video_extractor.default_output_folder</button>
+            <span class="ex-path" data-if="ex_output_root != ''" data-attr-title="ex_output_root">{{ex_root_name}}</span>
+            <label class="ex-toggle"><input type="checkbox" data-checked="ex_continue"/> <span>@tr:video_extractor.continue_batch_on_failure</span></label>
+            <button class="btn btn--secondary cs-full" id="ex-batch" data-event-click="ex_batch" data-attrif-disabled="ex_conflict || ex_batch_reading">@tr:video_extractor.extract_included</button>
+            <button type="button" class="btn btn--secondary cs-full" data-if="ex_can_retry"
+                    id="ex-retry" data-event-click="ex_retry" data-attrif-disabled="ex_conflict || ex_batch_reading">@tr:video_extractor.retry_incomplete</button>
+          </div>
+        </div>
       </div>
     </div>
 
     <!-- 4 · SLAM -->
-    <div class="cs-card" data-class-is-open="open4" data-class-is-done="done4" data-class-is-locked="locked4" data-class-is-running="running4">
+    <div class="cs-card" data-if="!extracting_mode" data-class-is-open="open4" data-class-is-done="done4" data-class-is-locked="locked4" data-class-is-running="running4">
       <div class="cs-card-head" data-event-click="stage4">
         <span class="cs-num">4</span>
         <div class="cs-card-caption">
@@ -281,7 +365,7 @@
     </div>
 
     <!-- 5 · Dataset export and training handoff -->
-    <div class="cs-card" data-class-is-open="open5" data-class-is-done="done5" data-class-is-locked="locked5">
+    <div class="cs-card" data-if="!extracting_mode" data-class-is-open="open5" data-class-is-done="done5" data-class-is-locked="locked5">
       <div class="cs-card-head" data-event-click="stage5">
         <span class="cs-num">5</span>
         <div class="cs-card-caption">

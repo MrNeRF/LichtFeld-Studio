@@ -66,6 +66,7 @@ namespace lfs::vis {
                                  Field::CameraSelectionStateValue,
                                  "camera_selection_state",
                                  TaskProgressState{}),
+          frame_extraction_progress(store_, Field::FrameExtractionProgress, "frame_extraction_progress", TaskProgressState{}),
           scripts_generation(store_, Field::ScriptsGeneration, "scripts_generation", 0),
           language_generation(store_, Field::LanguageGeneration, "language_generation", 0),
           render_settings_generation(store_, Field::RenderSettingsGeneration, "render_settings_generation", 0),

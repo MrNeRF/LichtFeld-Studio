@@ -1279,8 +1279,16 @@ namespace lfs::vis::gui {
         if (impl_->sequence && impl_->sequence->run == run && first < impl_->sequence->frames.size()) {
             count = std::min({count, size_t(256), impl_->sequence->frames.size() - first});
             result.reserve(count);
-            for (size_t i = first; i < first + count; ++i)
-                result.push_back(impl_->sequence->frames[i].summary);
+            // The extractor puts masked sequences under images/. Resolve only
+            // the requested page. The preview metadata worker checks existence.
+            const auto& sequence = *impl_->sequence;
+            const auto images = preprocessing::video_frames_directory(sequence.output, true).lexically_normal();
+            for (size_t i = first; i < first + count; ++i) {
+                result.push_back(sequence.frames[i].summary);
+                const auto& path = sequence.sources[i].path;
+                if (result.back().mask_path.empty() && !sequence.output.empty() && path.parent_path() == images)
+                    result.back().mask_path = preprocessing::video_mask_path(sequence.output, path.filename());
+            }
         }
         return result;
     }

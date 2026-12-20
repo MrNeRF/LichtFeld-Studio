@@ -9,6 +9,7 @@ import importlib
 import json
 import sys
 from concurrent.futures import CancelledError
+from enum import Enum
 from pathlib import Path
 from threading import Event, get_ident
 from types import ModuleType, SimpleNamespace
@@ -104,10 +105,19 @@ def test_packed_fisheye_hint_requires_two_illuminated_discs(numpy_arrays, captur
     assert not has_hint(np.full((64 * (2 - axis), 64 * (1 + axis), 3), 128, dtype=np.uint8), layout)
 
 
-def test_packed_source_opens_and_retries_when_initial_preview_is_unavailable(capture_modules, tmp_path):
+@pytest.mark.parametrize("background_extractor", [False, True])
+def test_packed_source_opens_and_retries_when_initial_preview_is_unavailable(
+    capture_modules, tmp_path, background_extractor,
+):
     from concurrent.futures import Future
 
-    ctrl = capture_modules.controller.CaptureController()
+    ctrl = capture_modules.controller.CaptureController(extracting=background_extractor)
+    ui = capture_modules.lf.ui
+    ui.get_main_panel_active_tab = lambda: "lfs.capture_rail"
+    ui.is_panel_enabled = Mock(return_value=False)
+    ui.set_panel_enabled = Mock()
+    ui.activate_bottom_dock_tab = Mock()
+    ui.set_bottom_dock_collapsed = Mock()
     ctrl.source = object()
     ctrl.close_capture = Mock()
     ctrl._sync_range_fields = Mock()
@@ -130,7 +140,7 @@ def test_packed_source_opens_and_retries_when_initial_preview_is_unavailable(cap
     ctrl.pool = Mock()
     ctrl.pool.submit.return_value = job
 
-    ctrl._open_source(str(path), 1, False, "", "", (), False, packed_layout="top_bottom")
+    ctrl._open_source(str(path), 2 if background_extractor else 1, False, "", "", (), False, packed_layout="top_bottom")
     job.set_result(ctrl.pool.submit.call_args.args[0]())
     assert ctrl._poll_jobs()
 
@@ -139,6 +149,10 @@ def test_packed_source_opens_and_retries_when_initial_preview_is_unavailable(cap
     assert not ctrl.loading
     assert not ctrl.error
     ctrl.request_frame_decode.assert_called_once_with(0)
+    if background_extractor:
+        ui.set_panel_enabled.assert_any_call(ctrl.timeline_panel_id, True)
+        ui.activate_bottom_dock_tab.assert_not_called()
+        ui.set_bottom_dock_collapsed.assert_not_called()
 
 
 def test_packed_layout_change_preserves_cli_output_destination(capture_modules):
@@ -474,6 +488,705 @@ def test_extract_video_frames_can_prepare_an_occupied_project(capture_modules, m
 
     dialog.assert_not_called()
     ctrl._open_source.assert_called_once()
+
+
+def test_capture_and_extraction_keep_independent_sessions(capture_modules, monkeypatch):
+    controllers = capture_modules.controller
+    package = importlib.import_module(controllers.__package__)
+    ui = capture_modules.lf.ui
+    activate_tab = Mock()
+    activate_dock = Mock()
+    monkeypatch.setattr(ui, "set_panel_enabled", Mock(), raising=False)
+    monkeypatch.setattr(ui, "set_bottom_dock_collapsed", Mock(), raising=False)
+    monkeypatch.setattr(ui, "set_main_panel_active_tab", activate_tab, raising=False)
+    monkeypatch.setattr(ui, "activate_bottom_dock_tab", activate_dock, raising=False)
+
+    capture = controllers.get()
+    capture.source = original = object()
+    capture.capture_path = "tracking.insv"
+    capture.slam_phase = "running"
+    capture.stage = 4
+
+    assert package.open_for_extraction()
+    extractor = controllers.get_extractor()
+    assert extractor is not capture
+    assert capture_modules.rail.CaptureRailPanel._controller() is capture
+    assert capture_modules.rail.FrameExtractorRailPanel._controller() is extractor
+    assert capture_modules.timeline.FrameExtractorTimelinePanel._controller() is extractor
+    assert extractor.source is None
+    activate_tab.assert_called_with("lfs.frame_extractor_rail")
+    activate_dock.assert_not_called()
+    extractor.source = clip = object()
+    extractor.capture_path = "extract.mov"
+    extractor.status[2] = "ready"
+    extractor.open_stage(2)
+    extractor.open_stage(3)
+    assert extractor.stage == 2
+    extractor.open_stage(controllers.OUTPUT)
+    assert extractor.status[2] == "done"
+    assert extractor.status[3] != "done"
+
+    extractor.extraction.future = object()
+    assert package.open_capture()
+    activate_tab.assert_called_with("lfs.capture_rail")
+    activate_dock.assert_called_with("lfs.capture_timeline")
+    assert capture.source is original and capture.stage == 4 and capture.slam_phase == "running"
+    assert not package.open_for_extraction("different.mov")
+    assert package.open_for_extraction()
+    assert extractor.source is clip and extractor.stage == controllers.OUTPUT
+
+
+def test_extraction_keeps_trim_without_inheriting_tracking_density(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = Mock()
+    ctrl.source_kind, ctrl.lens_count = "video", 1
+    ctrl.clips = [dict(start_frame=0, frame_count=4)]
+    ctrl.frame_count, ctrl.frame_times = 4, [0, 1, 2, 3]
+    capture_modules.lf.capture.CaptureDensityMode = SimpleNamespace(ALL=0, EVERY_NTH=1, BY_DISTANCE=2, FPS=3)
+    ctrl.capture_range = SimpleNamespace(clip_density=[(0, 1)], in_time=1, out_time=3, excluded_spans=[])
+    ctrl.source.select_frames.side_effect = lambda r: list(range(r.in_time, r.out_time + 1, 2 if r.clip_density else 1))
+    ctrl.extraction.enabled = True
+    assert ctrl.active_density == "all" and ctrl.kept_indices() == [1, 2, 3]
+    ctrl.extraction.enabled = False
+    assert ctrl.active_density == "every2" and ctrl.kept_indices() == [1, 3]
+
+
+def test_extraction_snaps_exclusions_and_last_frame_to_local_timestamps(capture_modules):
+    extraction = importlib.import_module(capture_modules.controller.__package__ + ".extraction")
+    clip = dict(start_frame=2, frame_count=5, start_time=2.0, duration=2.0)
+    times = [0, 1, 2, 2.25, 2.5, 3.25, 3.5]
+    spans = [SimpleNamespace(start=0, end=2.25), SimpleNamespace(start=3.25, end=3.5)]
+    selection = SimpleNamespace(is_time_kept=lambda t: not 2.25 <= t <= 3.25)
+    assert extraction.clip_segments(clip, times, selection, spans, False) == [(0, .25, -1), (1.5, 2.0, -1)]
+    assert extraction.clip_segments(clip, times, selection, spans, True, True) == [(0, .125, 0), (1.375, -1.0, 1.5)]
+
+
+@pytest.mark.parametrize("case_only", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows path equality")),
+])
+def test_extraction_per_clip_settings_follow_paths_and_reject_shared_output(capture_modules, monkeypatch, tmp_path, case_only):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.source_kind = "video"
+    ctrl.lens_count = 1
+    ctrl.stage = capture_modules.controller.OUTPUT
+    ctrl.extraction.enabled = True
+    ctrl.clips = [dict(path=str(tmp_path / name), start_frame=i, frame_count=1, start_time=i, duration=1)
+                  for i, name in enumerate(("a.mp4", "b.mp4"))]
+    ctrl.frame_times = [0, 1]
+    ctrl.duration = 2
+    a, b = [ctrl.extraction.settings(ctrl, i) for i in range(2)]
+    a.update(mode="interval", interval="3")
+    assert a["output"] != b["output"] and b["mode"] == "fps"
+    ctrl.clips.reverse()
+    assert ctrl.extraction.settings(ctrl, 1)["interval"] == "3"
+    shared = Path(a["output"])
+    b["output"] = str(shared.with_name(shared.name.upper())) if case_only else str(shared)
+    ctrl._copy_capture_range = lambda **_: SimpleNamespace(
+        kept_segments=lambda _: [SimpleNamespace(start=0, end=2)], is_time_kept=lambda _: True)
+    api = capture_modules.lf.capture
+    writer = Mock()
+    monkeypatch.setattr(api, "_prepare_clip", lambda *_: writer, raising=False)
+    monkeypatch.setattr(api, "FrameExtractionControl", lambda: SimpleNamespace(cancelled=False), raising=False)
+    monkeypatch.setattr(api, "_extraction_progress", Mock(), raising=False)
+    ctrl.extraction.start(ctrl, batch=True)
+    ctrl.extraction.future.result(timeout=5)
+    assert ctrl.extraction.poll(ctrl)
+    assert "destination_overlap" in ctrl.error
+    writer.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+    ctrl.extraction.select_clip(ctrl, 0)
+    ctrl.active_clip_index = lambda: 1
+    assert ctrl.extraction.output_settings(ctrl) is b
+    custom = str(tmp_path / "custom")
+    ctrl.extraction.set_destination(b, custom)
+    ctrl.extraction.set_output_root(ctrl, str(tmp_path / "default"))
+    assert b["output"] == custom
+    assert Path(a["output"]).parent == tmp_path / "default"
+
+
+def test_extraction_conflict_does_not_write_any_batch_output(capture_modules, monkeypatch, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.source_kind, ctrl.lens_count = "video", 1
+    ctrl.stage = capture_modules.controller.OUTPUT
+    ex = ctrl.extraction
+    ex.enabled = True
+    ctrl.clips = [dict(path=str(tmp_path / name), start_frame=i, frame_count=1, start_time=i, duration=1)
+                  for i, name in enumerate(("a.mp4", "b.mp4"))]
+    ctrl.frame_times = [0, 1]
+    ctrl.duration = 2
+    ctrl._copy_capture_range = lambda **_: SimpleNamespace(
+        kept_segments=lambda _: [SimpleNamespace(start=0, end=2)], is_time_kept=lambda _: True)
+    a, b = [ex.settings(ctrl, i) for i in range(2)]
+    occupied = tmp_path / "b_frames"
+    occupied.mkdir()
+    original = occupied / "frame_00000.png"
+    original.write_bytes(b"existing")
+    unrelated = occupied / "reference.png"
+    unrelated.write_bytes(b"unrelated")
+    (tmp_path / "b_frames_2").mkdir()
+    api = capture_modules.lf.capture
+    writer = Mock(return_value=(1, "", None))
+    monkeypatch.setattr(api, "_prepare_clip", lambda *_: writer, raising=False)
+    monkeypatch.setattr(api, "FrameExtractionControl", lambda: SimpleNamespace(
+        cancelled=False, reset_progress=Mock()), raising=False)
+    monkeypatch.setattr(api, "_extraction_progress", Mock(), raising=False)
+    ex.start(ctrl, batch=True)
+    ex.future.result(timeout=5)
+    assert ex.poll(ctrl)
+    writer.assert_not_called()
+    assert not Path(a["output"]).exists() and original.read_bytes() == b"existing"
+    assert b["output"] == str(occupied)
+    assert ex.proposals == {b["video"]: str(tmp_path / "b_frames_3")}
+    ex.accept_outputs(ctrl)
+    assert b["output"] == str(tmp_path / "b_frames_3")
+    assert not Path(b["output"]).exists()
+    assert unrelated.read_bytes() == b"unrelated"
+
+    ex.set_destination(b, str(Path(a["output"]) / "nested"))
+    ex.start(ctrl, batch=True)
+    ex.future.result(timeout=5)
+    assert ex.poll(ctrl)
+    overlap = ex.results[b["video"]]
+    assert overlap.error
+    ctrl.capture_range = ctrl._copy_capture_range()
+    ex.range_changed(ctrl)
+    assert ex.results[b["video"]] is overlap
+    writer.assert_not_called()
+    assert not Path(a["output"]).exists()
+
+    ex.set_destination(b, str(tmp_path / "unreadable"))
+    Path(b["output"]).mkdir()
+    writer.reset_mock()
+    monkeypatch.setattr(capture_modules.lf.ui, "tr", lambda key: (
+        "Export failed: {error}" if key == "capture.err_export_failed" else key))
+
+    def prepare(opts, _segments):
+        if opts["video"] == a["video"]:
+            raise ValueError("video_extractor.naming_error_pattern")
+        return writer
+
+    original_iterdir = type(capture_modules.controller.Path(tmp_path)).iterdir
+
+    def iterdir(path):
+        if path.name == "unreadable":
+            raise PermissionError("test destination cannot be listed")
+        return original_iterdir(path)
+
+    monkeypatch.setattr(type(capture_modules.controller.Path(tmp_path)), "iterdir", iterdir)
+    monkeypatch.setattr(api, "_prepare_clip", prepare)
+    ex.keep_going = True
+    ex.start(ctrl, batch=True)
+    ex.future.result(timeout=5)
+    assert ex.poll(ctrl)
+    assert "naming_error" in ex.results[a["video"]].error
+    assert "test destination cannot be listed" in ex.results[b["video"]].error
+    assert ex.retry_paths == {a["video"], b["video"]}
+    writer.assert_not_called()
+
+    # With one invalid job and one occupied destination, both remain pending.
+    ex.set_destination(b, str(occupied))
+    ex.retry_paths.clear()
+    ex.start(ctrl, batch=True)
+    ex.future.result(timeout=5)
+    assert ex.poll(ctrl)
+    assert ex.proposals.keys() == {b["video"]}
+    assert ex.retry_paths == {a["video"], b["video"]}
+    error = ctrl.error
+    assert "naming_error" in error
+    ex.accept_outputs(ctrl)
+    assert ctrl.error == error and ex.can_retry(ctrl)
+    writer.assert_not_called()
+    monkeypatch.setattr(api, "_prepare_clip", lambda *_: writer)
+    ex.start(ctrl, retry=True)
+    ex.future.result(timeout=5)
+    assert ex.poll(ctrl)
+    assert writer.call_count == 2 and not ex.can_retry(ctrl)
+    assert original.read_bytes() == b"existing"
+
+
+def test_new_project_resets_capture_without_interrupting_extraction(capture_modules, monkeypatch):
+    controllers = capture_modules.controller
+    package = importlib.import_module(controllers.__package__)
+    capture, extractor = controllers.get(), controllers.get_extractor()
+    monkeypatch.setattr(capture, "stop_slam", Mock())
+    monkeypatch.setattr(capture, "close_capture", Mock())
+    monkeypatch.setattr(extractor, "close_capture", Mock())
+    extractor.source = object()
+    future = extractor.extraction.future = object()
+
+    package.reset_for_new_project()
+
+    capture.stop_slam.assert_called_once_with()
+    capture.close_capture.assert_called_once_with()
+    extractor.close_capture.assert_not_called()
+    assert extractor.extraction.future is future
+
+
+def test_extraction_apply_all_keeps_destinations_and_clip_local_edits(capture_modules, tmp_path):
+    ctrl = capture_modules.controller.CaptureController(extracting=True)
+    ctrl.source = object()
+    ctrl.source_kind, ctrl.lens_count = "video", 1
+    ctrl.stage = capture_modules.controller.OUTPUT
+    a, b, rig = (str(tmp_path / name) for name in ("a.mov", "b.mp4", "rig.insv"))
+    ctrl.capture_path, ctrl.video_paths = a, [a, b]
+    ctrl.clips = [dict(path=a, start_frame=0, frame_count=2),
+                  dict(path=b, start_frame=2, frame_count=2)]
+    ctrl._clip_trims[1] = (2, 3)
+    ex = ctrl.extraction
+    ex.queue_videos(ctrl, [rig])
+    first, second = [ex.settings(ctrl, i) for i in range(2)]
+    rig_opts = ex.settings_for_path(rig)
+    first.update(fps="5", format="jpg", quality="85", sharp=True, threshold="19",
+                 rotation="90", manual=True, x="0.2", seed="7")
+    second.update(fps="2", manual=True, x="0.7", seed="3")
+    roots = [opts["output"] for opts in (first, second, rig_opts)]
+
+    ex.apply_to_all(ctrl)
+
+    assert second["fps"] == "5" and second["format"] == "jpg" and second["quality"] == "85"
+    assert second["sharp"] and second["threshold"] == "19" and second["rotation"] == "0"
+    assert not rig_opts["sharp"]
+    assert (second["manual"], second["x"], second["seed"]) == (True, "0.7", "3")
+    assert rig_opts["format"] == "jpg" and rig_opts["quality"] == "85" and rig_opts["fps"] == "1"
+    assert [opts["output"] for opts in (first, second, rig_opts)] == roots
+    assert ctrl._clip_trims == {1: (2, 3)}
+
+    ex.select_queued(ctrl, rig)
+    assert ex.output_settings(ctrl) is rig_opts
+    assert ex.settings(ctrl) is first
+    ex.select_queued(ctrl, "")
+    assert ex.output_settings(ctrl) is first
+
+
+def test_extraction_mask_opt_out_survives_reopening_mask_stage(capture_modules, monkeypatch):
+    ctrl = capture_modules.controller.CaptureController(extracting=True)
+    ctrl.source = object()
+    ctrl.source_kind, ctrl.lens_count = "video", 2
+    ctrl.stage = 2
+    ctrl.status[3] = "ready"
+    monkeypatch.setattr(ctrl, "mask_review_frame", lambda *_: None)
+    export = capture_modules.controller.OUTPUT
+
+    ctrl.open_stage(export)
+    assert ctrl.extraction.exports_masks(ctrl)
+    ctrl.open_stage(3)
+    assert ctrl.extraction.pre_mask is True
+    ctrl.extraction.set_pre_mask(ctrl, False)
+    ctrl.open_stage(export)
+    ctrl.open_stage(3)
+
+    assert ctrl.stage == 3
+    assert ctrl.extraction.pre_mask is False
+
+    lf = capture_modules.lf
+    monkeypatch.setattr(lf, "undo", SimpleNamespace(_discard_scope=Mock()), raising=False)
+    monkeypatch.setattr(lf, "get_scene", lambda: None, raising=False)
+    monkeypatch.setattr(lf.ui, "set_panel_enabled", Mock(), raising=False)
+    ctrl.close_capture(keep_options=True)
+    assert ctrl.extraction.pre_mask is False
+    ctrl.close_capture()
+    assert ctrl.extraction.pre_mask is True
+
+
+def test_extraction_shortcuts_follow_active_rail_when_timeline_is_hidden(capture_modules):
+    lf = capture_modules.lf
+    capture = capture_modules.controller.CaptureController()
+    extractor = capture_modules.controller.CaptureController(extracting=True)
+    lf.ui.get_main_panel_active_tab = lambda: extractor.rail_panel_id
+    lf.ui.get_bottom_dock_active_tab = lambda: ""
+    lf.ui.Key = Enum("Key", {"I": 73, "O": 79})
+    lf.keymap = SimpleNamespace(is_capturing=lambda: False, ToolMode=SimpleNamespace(CAPTURE=1),
+                                get_action_for_key=lambda *_: 0, Action=SimpleNamespace(NONE=0))
+    for controller in (capture, extractor):
+        controller.capture_path = "clip.mp4"
+        controller.source = object()
+        controller.stage = 2
+        controller.slam_phase = "ready"
+        controller._mark_range_edge = Mock()
+
+    assert not capture.on_global_key(73, 73, 0, False)
+    assert extractor.on_global_key(73, 73, 0, False)
+    capture._mark_range_edge.assert_not_called()
+    extractor._mark_range_edge.assert_called_once_with(False)
+
+
+@pytest.mark.parametrize("scenario", ["stop", "invalid_naming", "invalid_owner", "failed_owner_open", "partial_failure"])
+def test_extraction_mixed_batch_uses_independent_sources_and_keeps_stop_status(
+    capture_modules, monkeypatch, tmp_path, scenario,
+):
+    ctrl = capture_modules.controller.CaptureController(extracting=True)
+    ctrl.source = object()
+    ctrl.source_kind, ctrl.lens_count = "video", 1
+    ctrl.stage = capture_modules.controller.OUTPUT
+    ordinary = str(tmp_path / "clip.mov")
+    rig = str(tmp_path / "clip.insv")
+    ctrl.clips = [dict(path=ordinary, start_frame=0, frame_count=1, start_time=0, duration=1)]
+    ctrl.capture_path, ctrl.video_paths = ordinary, [ordinary]
+    ctrl.frame_times, ctrl.duration = [0], 1
+    ctrl._copy_capture_range = lambda **_: SimpleNamespace(
+        kept_segments=lambda _: [SimpleNamespace(start=0, end=1)], is_time_kept=lambda _: True)
+
+    api = capture_modules.lf.capture
+    control = SimpleNamespace(cancelled=False, reset_progress=Mock())
+    writer = Mock(return_value=(1, "", None))
+    selection = Mock()
+    rig_source = SimpleNamespace(video_paths=[rig], kind="video", lens_count=2, duration=2, clips=lambda: [])
+
+    def export_frames(rng, output, fmt, quality, job_control, *, require_complete):
+        assert rng is selection and require_complete
+        assert Path(output).parent == tmp_path / "outputs"
+        assert job_control is control
+        if scenario == "partial_failure" and rig_source.export_frames.call_count == 1:
+            Path(output).mkdir(parents=True)
+            (Path(output) / "partial.png").write_bytes(b"partial")
+            error = RuntimeError("decoder failed after one frame")
+            error.written_frames = 1
+            raise error
+        control.cancelled = scenario == "stop"
+        return {"written_frames": 2}
+
+    rig_source.export_frames = Mock(side_effect=export_frames)
+    monkeypatch.setattr(api, "open", Mock(return_value=rig_source), raising=False)
+    monkeypatch.setattr(api, "CaptureRange", lambda: selection)
+    monkeypatch.setattr(api, "_prepare_clip", lambda *_: writer, raising=False)
+    monkeypatch.setattr(api, "FrameExtractionControl", lambda: control, raising=False)
+    monkeypatch.setattr(api, "_extraction_progress", Mock(), raising=False)
+
+    ex = ctrl.extraction
+    ex.queue_videos(ctrl, [ordinary, rig, rig])
+    assert ex.queued == [rig]
+    ex.set_output_root(ctrl, str(tmp_path / "outputs"))
+    assert Path(ex.settings(ctrl)["output"]).name == "clip_frames"
+    assert Path(ex.settings_for_path(rig)["output"]).name == "clip_frames_2"
+    assert not list(tmp_path.iterdir())
+
+    if scenario == "invalid_naming":
+        rig_source.lens_count = 1
+
+        def prepare(opts, _segments):
+            if opts["video"] == rig:
+                raise ValueError("video_extractor.naming_error_placeholder")
+            return writer
+
+        monkeypatch.setattr(api, "_prepare_clip", prepare)
+        ex.keep_going = False
+        ex.start(ctrl, batch=True)
+        ex.future.result(timeout=5)
+        assert ex.poll(ctrl)
+        writer.assert_not_called()
+        assert not list(tmp_path.iterdir())
+        assert ex.results[rig].error == "video_extractor.naming_error_placeholder"
+        return
+
+    alias = str(tmp_path / "lens2.insv")
+    rig_source.video_paths.append(alias)
+    ex.settings_for_path(rig).update(mask=True, model=str(tmp_path / "missing-model.pt"))
+    ex.queue_videos(ctrl, [alias])
+    if scenario in ("invalid_owner", "failed_owner_open"):
+        ex.settings_for_path(rig).update(format="jpg", quality="invalid" if scenario == "invalid_owner" else "95")
+        if scenario == "failed_owner_open":
+            api.open.side_effect = [OSError("temporary read error"), rig_source, rig_source]
+        ex.start(ctrl, batch=True)
+        ex.future.result(timeout=5)
+        assert ex.poll(ctrl)
+        assert ex.results[rig].error
+        assert ex.results[alias].included_in == rig
+        assert ex.retry_paths == {rig}
+        rig_source.export_frames.assert_not_called()
+        assert not Path(ex.settings_for_path(alias)["output"]).exists()
+        retry_path = rig
+        if scenario == "failed_owner_open":
+            ex.remove_queued(ctrl, rig)
+            assert alias not in ex.results
+            assert ex.retry_paths == {alias} and ex.can_retry(ctrl)
+            retry_path = alias
+        else:
+            ex.settings_for_path(rig)["quality"] = "95"
+        ex.start(ctrl, batch=True, retry=True)
+        ex.future.result(timeout=5)
+        assert ex.poll(ctrl)
+        assert not ex.can_retry(ctrl)
+        rig_source.export_frames.assert_called_once()
+        assert rig_source.export_frames.call_args.args[1] == ex.settings_for_path(retry_path)["output"]
+        if retry_path == rig:
+            assert ex.results[alias].included_in == rig
+        else:
+            assert ex.results[alias].count == 2 and not ex.results[alias].included_in
+        return
+
+    occupied = Path(ex.settings_for_path(alias)["output"])
+    occupied.mkdir(parents=True)
+    old_frame = occupied / "previous.png"
+    old_frame.write_bytes(b"previous")
+
+    ex.start(ctrl, batch=True)
+    ex.future.result(timeout=5)
+    assert ex.poll(ctrl)
+    writer.assert_called_once()
+    api.open.assert_called_once()
+    assert api.open.call_args.args == (rig,)
+    rig_source.export_frames.assert_called_once()
+    selection.normalize.assert_called_once_with(2)
+    assert ex.results[ordinary].count == 1 and not ex.results[ordinary].stopped
+    if scenario == "partial_failure":
+        assert ex.results[rig].count == 1 and ex.results[rig].error
+        assert ex.can_retry(ctrl)
+        ex.start(ctrl, batch=True, retry=True)
+        ex.future.result(timeout=5)
+        assert ex.poll(ctrl)
+        assert set(ex.proposals) == {rig}
+        ex.accept_outputs(ctrl)
+        assert ex.can_retry(ctrl)
+        ex.start(ctrl, batch=True, retry=True)
+        ex.future.result(timeout=5)
+        assert ex.poll(ctrl)
+        assert not ex.can_retry(ctrl)
+        writer.assert_called_once()
+        assert rig_source.export_frames.call_count == 2
+        assert ex.results[rig].count == 2 and not ex.results[rig].error
+        return
+    assert ex.results[rig].count == 2 and ex.results[rig].stopped
+    assert ex.results[rig].review is None
+    assert ctrl.error == "video_extractor.batch_stopped"
+    ex.remove_queued(ctrl, rig)
+    assert ex.queued == [alias] and rig not in ex.results
+    assert alias not in ex.results
+    assert ex.retry_paths == {alias} and ex.can_retry(ctrl)
+    assert not ex.proposals and old_frame.read_bytes() == b"previous"
+
+
+def test_extraction_retry_tracks_current_selection(capture_modules, monkeypatch, tmp_path):
+    ctrl = capture_modules.controller.CaptureController(extracting=True)
+    clip = str(tmp_path / "clip.mov")
+    ctrl.source = object()
+    ctrl.source_kind, ctrl.lens_count = "video", 1
+    ctrl.stage = capture_modules.controller.OUTPUT
+    ctrl.capture_path, ctrl.video_paths = clip, [clip]
+    ctrl.clips = [dict(path=clip, start_frame=0, frame_count=2, start_time=0, duration=2)]
+    ctrl.frame_times, ctrl.duration = [0, 1], 2
+    selection = SimpleNamespace(kept_segments=lambda _: [SimpleNamespace(start=0, end=2)],
+                                is_time_kept=lambda _: True)
+    ctrl._copy_capture_range = lambda **_: selection
+    ex = ctrl.extraction
+    ex.retry_paths.add(clip)
+    assert ex.can_retry(ctrl)
+
+    ctrl._excluded_clips.add(0)
+    assert not ex.can_retry(ctrl)
+    ex.start(ctrl, batch=True, retry=True)
+    assert ex.future is None and not ctrl.error
+
+    queued = str(tmp_path / "queued.mov")
+    ex.queue_videos(ctrl, [queued])
+    ex.retry_paths.add(queued)
+    api = capture_modules.lf.capture
+    writer = Mock(return_value=(1, "", None))
+    monkeypatch.setattr(api, "open", lambda *_args, **_kwargs: SimpleNamespace(
+        video_paths=[queued], kind="video", lens_count=1, duration=2, clips=lambda: []), raising=False)
+    monkeypatch.setattr(api, "CaptureRange", lambda: SimpleNamespace(normalize=Mock()))
+    monkeypatch.setattr(api, "FrameExtractionControl", lambda: SimpleNamespace(
+        cancelled=False, reset_progress=Mock()), raising=False)
+    monkeypatch.setattr(api, "_prepare_clip", lambda *_: writer, raising=False)
+    monkeypatch.setattr(api, "_extraction_progress", Mock(), raising=False)
+
+    assert ex.can_retry(ctrl)
+    ex.start(ctrl, batch=True, retry=True)
+    ex.future.result(timeout=5)
+    assert ex.poll(ctrl)
+    writer.assert_called_once()
+    assert ex.retry_paths == {clip} and not ex.can_retry(ctrl)
+
+    ctrl._excluded_clips.clear()
+    assert ex.can_retry(ctrl)
+    selection.kept_segments = lambda _: []
+    assert not ex.can_retry(ctrl)
+
+
+def test_extraction_results_follow_each_clips_effective_range(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.clips = [dict(path=f"{i}.mov", start_frame=i * 3, frame_count=3, start_time=i * 3, duration=3)
+                  for i in range(2)]
+    ctrl.source_kind, ctrl.lens_count = "video", 1
+    ctrl.duration, ctrl.frame_times = 6, list(range(6))
+    ex = ctrl.extraction
+    ex.enabled = True
+    span = SimpleNamespace(start=0, end=6)
+    ctrl.capture_range.kept_segments = lambda _: [span]
+    result_type = importlib.import_module(ex.__module__).ExtractionResult
+    for i in range(2):
+        ex.results[f"{i}.mov"] = result_type(3, "", Mock(), "", ex.segments(ctrl, i))
+    span.start = 2.5
+    ex.range_changed(ctrl)
+    assert not ex.segments(ctrl, 0)
+    assert list(ex.results) == ["1.mov"]
+    ex.change(ex.settings(ctrl, 1), "output", "another-folder")
+    assert not ex.results
+
+    ctrl.lens_count = 2
+    ex.queued = ["independent.mov"]
+    rig_result = result_type(2, "", None, "", None)
+    ex.results.update({"0.mov": rig_result, "1.mov": rig_result, "independent.mov": rig_result})
+    ex.range_changed(ctrl)
+    assert ex.results == {"independent.mov": rig_result}
+    partial = result_type(2, "", None, "decoder failed", None, range_revision=ctrl.range_rev)
+    ex.results["0.mov"] = partial
+    ex.range_changed(ctrl)
+    assert ex.results["0.mov"] is partial
+    ctrl.range_rev += 1
+    ex.range_changed(ctrl)
+    assert "0.mov" not in ex.results
+
+
+def test_extraction_job_focus_moves_to_stop_then_back_to_export(capture_modules, monkeypatch):
+    panel = capture_modules.rail.CaptureRailPanel()
+    state = SimpleNamespace(stage=capture_modules.controller.OUTPUT, extraction=SimpleNamespace(future=None))
+
+    def start(_state, **_kwargs):
+        state.extraction.future = object()
+
+    state.extraction.start = start
+    monkeypatch.setattr(panel, "_controller", lambda: state)
+    stop = Mock()
+    stop.focus.return_value = True
+    export = Mock()
+    elements = {"ex-stop": stop}
+    doc = SimpleNamespace(get_element_by_id=elements.get, query_selector=lambda _: elements.get("focused"))
+    panel._start_extraction("ex-retry", batch=True, retry=True)
+    panel._update_extraction_job_focus(doc, state)
+    panel._update_extraction_job_focus(doc, state)
+    stop.focus.assert_called_once()
+
+    state.extraction.future = None
+    elements.clear()
+    elements["ex-queue-add"] = export
+    panel._update_extraction_job_focus(doc, state)
+    panel._update_extraction_job_focus(doc, state)
+    export.focus.assert_called_once()
+
+    export.focus.reset_mock()
+    elements["ex-stop"] = stop
+    panel._start_extraction("ex-retry", batch=True, retry=True)
+    panel._update_extraction_job_focus(doc, state)
+    elements["focused"] = SimpleNamespace(id="ex-pattern")
+    state.extraction.future = None
+    panel._update_extraction_job_focus(doc, state)
+    export.focus.assert_not_called()
+
+    stop.reset_mock()
+    stop.focus.return_value = False
+    panel._start_extraction("ex-retry", batch=True, retry=True)
+    panel._update_extraction_job_focus(doc, state)
+    panel._update_extraction_job_focus(doc, state)
+    stop.focus.assert_called_once()
+    stop.add_event_listener.assert_not_called()
+    state.extraction.future = None
+    elements.pop("focused")
+    panel._update_extraction_job_focus(doc, state)
+    export.focus.assert_not_called()
+
+
+def test_single_composite_extraction_preserves_result_after_range_roundtrip(capture_modules):
+    ctrl = capture_modules.controller.CaptureController(extracting=True)
+    ctrl.source_kind, ctrl.lens_count = "rig", 2
+    ctrl.capture_path = "rig"
+    selection = SimpleNamespace(frames=[0, 1, 2])
+    ctrl._copy_capture_range = Mock(return_value=selection)
+    ctrl.source = SimpleNamespace(select_frames=lambda rng: rng.frames)
+    ex = ctrl.extraction
+    module = importlib.import_module(ex.__module__)
+    opts, _, _, frames, _ = next(ex._jobs(ctrl, batch=False, retry=False))
+    ex.results[opts["video"]] = module.ExtractionResult(
+        2, "", None, "decoder failed", None, range_revision=ctrl.range_rev,
+        selected_frames=module.array("Q", frames).tobytes())
+
+    ctrl.range_rev += 2
+    ex.range_changed(ctrl)
+    assert ex.results["rig"].count == 2
+    ctrl._copy_capture_range.assert_called_with(timing_only=True)
+
+    selection.frames = [0, 2]
+    ctrl.range_rev += 1
+    ex.range_changed(ctrl)
+    assert "rig" not in ex.results
+
+    opts.update(sequence_mode="fps", fps="0")
+    ex.results["rig"] = module.ExtractionResult(
+        0, "", None, "invalid fps", None, range_revision=ctrl.range_rev,
+        selected_frames=module.array("Q", frames).tobytes())
+    ctrl.range_rev += 1
+    ex.range_changed(ctrl)
+    assert "rig" not in ex.results
+
+
+def test_composite_extraction_preserves_other_clip_results_after_trim(capture_modules):
+    ctrl = capture_modules.controller.CaptureController(extracting=True)
+    ctrl.source_kind, ctrl.lens_count = "video", 2
+    ctrl.stage = capture_modules.controller.OUTPUT
+    ctrl.clips = [dict(path=f"{index}.insv", start_frame=index * 3, frame_count=3,
+                       start_time=index * 3, duration=3) for index in range(2)]
+    ctrl.frame_times = list(range(6))
+    excluded = set()
+    ctrl.capture_range.is_time_kept = lambda time: time not in excluded
+    ctrl._copy_capture_range = SimpleNamespace
+    ctrl.source = SimpleNamespace(select_frames=lambda rng: [
+        frame for frame in ctrl.frame_times if rng.in_time <= frame <= rng.out_time and frame not in excluded])
+    module = importlib.import_module(ctrl.extraction.__module__)
+    ex = ctrl.extraction
+    for index, clip in enumerate(ctrl.clips):
+        frames = ctrl.source.select_frames(ex._composite_clip_range(ctrl, index))
+        assert frames == list(range(index * 3, index * 3 + 3))
+        ex.results[clip["path"]] = module.ExtractionResult(
+            2, "", None, "decoder failed", None, range_revision=ctrl.range_rev,
+            selected_frames=module.array("Q", frames).tobytes())
+
+    excluded.add(1)
+    ctrl.range_rev += 1
+    ex.range_changed(ctrl)
+
+    assert "0.insv" not in ex.results
+    assert ex.results["1.insv"].count == 2
+    assert ex.results["1.insv"].error == "decoder failed"
+
+
+def test_extraction_numeric_range_is_local_inclusive_and_rejects_reversed_edges(capture_modules):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.clips = [dict(path="first.mov", start_frame=0, frame_count=3), dict(path="second.mov", start_frame=3, frame_count=4)]
+    ctrl.frame_times = [0, .1, .2, .5, .55, .7, .8]
+    ctrl.stage, ctrl.frame, ctrl.playhead = 2, 4, .55
+    ctrl.capture_range.kept_segments = lambda _: []
+    ctrl.source = SimpleNamespace(nearest_frame=lambda _, time: ctrl.frame_times.index(time))
+    ex = ctrl.extraction
+    ex.enabled = True
+    ex.change_interval = Mock()
+    ex.select_clip(ctrl, 1)
+    ex.set_edge(ctrl, False)
+    ex.set_edge(ctrl, True, "1")
+    ex.edit_range(ctrl, "add")
+    ex.change_interval.assert_not_called()
+    assert ctrl.error
+    ex.set_edge(ctrl, True, "4")
+    ex.edit_range(ctrl, "add")
+    ex.change_interval.assert_called_once_with(ctrl, None, (4, 7))
+    assert not ctrl.error
+
+    ex.select_clip(ctrl, 0)
+    ctrl.frame = 0
+    ctrl._mark_range_edge(False)
+    assert ctrl.error == "video_extractor.playhead_outside_clip"
+    assert not ex.edges
+    ctrl.playhead = .1
+    ctrl._mark_range_edge(False)
+    assert ex.edge(ctrl, False) == "2"
+    assert not ctrl.error
+
+    ctrl.error = "Pending export error"
+    ctrl._mark_range_edge(True)
+    assert ex.edge(ctrl, True) == "2"
+    assert ctrl.error == "Pending export error"
 
 
 def test_capture_device_preview_does_not_touch_occupied_scene(capture_modules, monkeypatch):
@@ -840,7 +1553,7 @@ def test_capture_calibration_picker_uses_source_actions(capture_modules, monkeyp
     assert events.index("pick_file") < events.index("choose_calibration") < events.index("toggle_recent")
 
     details = next(div for div in root.iter("div") if div.get("class") == "cs-source-calibration")
-    assert details.get("data-if").startswith("calibration_file != ''")
+    assert details.get("data-if").startswith("!extracting_mode && (calibration_file != ''")
     assert [button.get("data-event-click") for button in details.iter("button")] == ["clear_calibration"]
 
     controller = capture_modules.controller.get()
@@ -852,6 +1565,9 @@ def test_capture_calibration_picker_uses_source_actions(capture_modules, monkeyp
     capture_modules.rail.CaptureRailPanel._choose_calibration()
     capture_modules.rail.CaptureRailPanel._choose_calibration()
     set_calibration.assert_called_once_with("/tmp/rig.json")
+
+    capture_modules.rail.FrameExtractorRailPanel._choose_calibration()
+    assert picker.call_count == 2
 
 
 def test_capture_rail_rml_shows_progress_bar_during_dataset_export(capture_modules):
@@ -5430,3 +6146,82 @@ def test_capture_operator_mask_edge_cases_and_undo(capture_modules, monkeypatch)
     ctrl.set_auto_operator_mask(False)
     assert ctrl.auto_operator_mask is False
 
+
+
+@pytest.mark.parametrize("scenario", ("probe_failure", "selected_export", "manual_override"))
+def test_apply_all_preserves_sampling_when_queued_probe_is_delayed_or_retried(capture_modules, tmp_path, scenario):
+    from threading import Event
+    import time
+
+    ctrl = capture_modules.controller.CaptureController(extracting=True)
+    ctrl.source = object()
+    ctrl.source_kind, ctrl.lens_count = "video", 1
+    ctrl.stage = capture_modules.controller.OUTPUT
+    ordinary, queued = str(tmp_path / "donor.mov"), str(tmp_path / "queued.mov")
+    ctrl.clips = [dict(path=ordinary, start_frame=0, frame_count=1, start_time=0, duration=1)]
+    ctrl.capture_path, ctrl.video_paths = ordinary, [ordinary]
+    ctrl.frame_times, ctrl.duration = [0], 1
+    ctrl._copy_capture_range = lambda **_: SimpleNamespace(
+        kept_segments=lambda _: [SimpleNamespace(start=0, end=1)], is_time_kept=lambda _: True)
+    api = capture_modules.lf.capture
+    api.FrameExtractionControl = lambda: SimpleNamespace(cancelled=False, reset_progress=lambda: None)
+    api._extraction_progress = Mock()
+    api.CaptureRange = lambda: SimpleNamespace(normalize=lambda _: None)
+    api.open = Mock(side_effect=[OSError("Temporary probe failure"), SimpleNamespace(
+        kind="video", lens_count=1, duration=1, video_paths=[queued], clips=lambda: [])])
+    probe_release = Event()
+    if scenario == "selected_export":
+        target = SimpleNamespace(
+            kind="video", lens_count=1, duration=1, video_paths=[queued], clips=lambda: [])
+
+        def open_video(*_args, **kwargs):
+            if not kwargs.get("index_variable_rate"):
+                assert probe_release.wait(5)
+            return target
+
+        api.open = Mock(side_effect=open_video)
+
+    writer = Mock(return_value=(1, "", None))
+    api._prepare_clip = Mock(return_value=writer)
+    ex = ctrl.extraction
+    try:
+        ex.settings(ctrl).update(mode="interval", interval="3")
+        ex.queue_videos(ctrl, [queued])
+        ex.apply_to_all(ctrl)
+        if scenario == "selected_export":
+            assert ex.queue_probes
+            ex.start(ctrl)
+            assert ex.future is None
+            probe_release.set()
+        deadline = time.monotonic() + 5
+        while ex.queue_probes and time.monotonic() < deadline:
+            while ctrl._posted:
+                ctrl._posted.pop(0)()
+            time.sleep(.01)
+        assert not ex.queue_probes
+        if scenario == "selected_export":
+            assert queued in ex.queue_info and queued not in ex.pending_queue_settings
+            assert ex.settings_for_path(queued)["mode"] == "interval"
+        else:
+            assert queued in ex.queue_errors and queued in ex.pending_queue_settings
+        if scenario == "manual_override":
+            options = ex.settings_for_path(queued)
+            ex.change(options, "fps", "5")
+        ex.start(ctrl, batch=True)
+        ex.future.result(timeout=5)
+        assert ex.poll(ctrl)
+        prepared = [call.args[0] for call in api._prepare_clip.call_args_list if call.args[0]["video"] == queued]
+        assert len(prepared) == 1
+        assert queued not in ex.pending_queue_settings
+        assert queued not in ex.queue_errors
+        assert ex.queue_info[queued] == (True, False)
+        if scenario == "manual_override":
+            assert prepared[0]["mode"] == "fps" and prepared[0]["fps"] == 5
+            assert ex.settings_for_path(queued)["fps"] == "5"
+        else:
+            assert prepared[0]["mode"] == "interval" and prepared[0]["interval"] == 3
+            assert ex.settings_for_path(queued)["mode"] == "interval"
+    finally:
+        probe_release.set()
+        ctrl.pool.shutdown(wait=True, cancel_futures=True)
+        ctrl._scrub_pool.shutdown(wait=True, cancel_futures=True)

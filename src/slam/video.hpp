@@ -298,6 +298,7 @@ namespace lfs::slam {
         double timestamp = 0.0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
         bool exact_timestamp = false;
+        bool panoramic_timestamp = false;
     };
 
     // Preflights all transformed streams in `resolved_colors` (Vulkan/libplacebo availability

@@ -2691,6 +2691,139 @@ namespace {
     }
 } // namespace
 
+TEST(VideoFrameExtractorTrim, FpsTrimUsesPresentationBoundariesAfterOriginSubtraction) {
+    TempDir temp("fps_trim_origin");
+    const auto source = temp.path / "source.mp4";
+    ASSERT_TRUE(writeProbedVideoWithRate(source, "mp4", AV_CODEC_ID_MPEG4, 30, 0, 30, 1, false));
+    for (const double origin : {0.0, 3600.0, 86400.0}) {
+        auto params = extractionParams(source, temp.path / std::to_string(origin));
+        params.mode = ExtractionMode::FPS;
+        params.fps = 30.0;
+        params.segments = {{(origin + 4.0 / 30.0) - origin, (origin + 5.0 / 30.0) - origin}};
+        VideoFrameExtractor extractor;
+        std::string error;
+        ASSERT_TRUE(extractor.extract(params, error)) << error;
+        const auto frames = readMetadata(params.output_dir)["frames"];
+        ASSERT_EQ(frames.size(), 1);
+        EXPECT_EQ(frames[0]["source_frame"], 5);
+    }
+}
+
+TEST(VideoFrameExtractorTrim, SparseFpsKeepsHalfOpenBoundsAfterOriginSubtraction) {
+    if (!cudaAvailable())
+        GTEST_SKIP() << "Requires NVDEC";
+
+    TempDir temp("sparse_fps_trim_origin");
+    const auto source = temp.path / "source.mp4";
+    std::string error;
+    ASSERT_TRUE(writeEncodedVideo(source, 90, 30, error, 160, 90)) << error;
+    for (const double origin : {0.0, 3600.0, 86400.0}) {
+        auto params = extractionParams(source, temp.path / std::to_string(origin));
+        params.mode = ExtractionMode::FPS;
+        params.fps = 2.0;
+        params.start_time = (origin + 4.0 / 30.0) - origin;
+        params.end_time = (origin + 64.0 / 30.0) - origin;
+        VideoFrameExtractor extractor;
+        ASSERT_TRUE(extractor.extract(params, error)) << error;
+        const auto metadata = readMetadata(params.output_dir);
+        ASSERT_EQ(metadata.at("processing").at("frame_selection").at("strategy"), "keyframe_seek");
+        const auto& frames = metadata.at("frames");
+        ASSERT_EQ(frames.size(), 4);
+        for (size_t i = 0; i < frames.size(); ++i)
+            EXPECT_NEAR(frames[i].at("timestamp").get<double>(), 4.0 / 30.0 + i / 2.0, 1e-6);
+    }
+}
+
+TEST(VideoFrameExtractorOutcome, FpsSelectionWithoutDecodableFramesFails) {
+    TempDir temp("empty_fps_selection");
+    const auto source = temp.path / "source.mp4";
+    ASSERT_TRUE(writeProbedVideoWithRate(source, "mp4", AV_CODEC_ID_MPEG4, 12, 0, 30, 1, false));
+    auto params = extractionParams(source, temp.path / "frames");
+    params.mode = ExtractionMode::FPS;
+    params.fps = 30.0;
+    params.segments = {{0.01, 0.02}};
+    VideoFrameExtractor extractor;
+    std::string error;
+    EXPECT_FALSE(extractor.extract(params, error));
+    EXPECT_EQ(extractor.lastOutcome(), lfs::io::ExtractionOutcome::Failed);
+    EXPECT_FALSE(error.empty());
+}
+
+TEST(VideoFrameExtractorOutcome, EmptyFpsSegmentDoesNotFailNonemptySelection) {
+    TempDir temp("partly_empty_fps_selection");
+    const auto source = temp.path / "source.mp4";
+    ASSERT_TRUE(writeProbedVideoWithRate(source, "mp4", AV_CODEC_ID_MPEG4, 12, 0, 30, 1, false));
+    auto params = extractionParams(source, temp.path / "frames");
+    params.mode = ExtractionMode::FPS;
+    params.fps = 30.0;
+    params.segments = {{0.0, 0.1}, {0.11, 0.12}};
+    VideoFrameExtractor extractor;
+    std::string error;
+    ASSERT_TRUE(extractor.extract(params, error)) << error;
+    EXPECT_EQ(extractor.lastOutcome(), lfs::io::ExtractionOutcome::Completed);
+}
+
+TEST(VideoFrameExtractorOutcome, SegmentedMetadataWriteFailureIsNotCompleted) {
+    TempDir temp("segment_metadata_failure");
+    const auto source = temp.path / "source.mp4";
+    ASSERT_TRUE(writeProbedVideoWithRate(source, "mp4", AV_CODEC_ID_MPEG4, 12, 0, 30, 1, false));
+    auto params = extractionParams(source, temp.path / "frames");
+    params.segments = {{0.0, 0.1}};
+    ASSERT_TRUE(std::filesystem::create_directories(params.output_dir / "extraction_metadata.json"));
+    VideoFrameExtractor extractor;
+    std::string error;
+    EXPECT_FALSE(extractor.extract(params, error));
+    EXPECT_EQ(extractor.lastOutcome(), lfs::io::ExtractionOutcome::Failed);
+    EXPECT_FALSE(error.empty());
+}
+
+TEST(VideoFrameExtractorTrim, SingleCellChoosesNearestPresentationTime) {
+    TempDir temp("single_cell");
+    const auto source = temp.path / "source.mp4";
+    ASSERT_TRUE(writeProbedVideoWithRate(source, "mp4", AV_CODEC_ID_MPEG4, 30, 0, 30, 1, false));
+    auto params = extractionParams(source, temp.path / "frames");
+    params.segments = {{0.095, 0.145, 0.125}, {0.950, -1.0, 0.970}};
+    VideoFrameExtractor extractor;
+    std::string error;
+    ASSERT_TRUE(extractor.extract(params, error)) << error;
+    const auto frames = readMetadata(params.output_dir)["frames"];
+    ASSERT_EQ(frames.size(), 2);
+    EXPECT_EQ(frames[0]["source_frame"], 5);
+    EXPECT_EQ(frames[1]["source_frame"], 30);
+}
+
+TEST(VideoFrameExtractorTrim, DisjointTrimsSharingHeldFrameWriteOnce) {
+    TempDir temp("held_duplicate");
+    const auto source = temp.path / "source.mp4";
+    ASSERT_TRUE(writeProbedVideoWithRate(source, "mp4", AV_CODEC_ID_MPEG4, 8, 0, 4, 1, false));
+    auto params = extractionParams(source, temp.path / "frames");
+    params.segments = {{0.0, 0.110}, {0.130, 0.240}};
+    int writes = 0;
+    params.frame_written = [&](const auto&) { ++writes; };
+    VideoFrameExtractor extractor;
+    std::string error;
+    ASSERT_TRUE(extractor.extract(params, error)) << error;
+    EXPECT_EQ(writes, 1);
+    EXPECT_EQ(countPngFiles(params.output_dir), 1);
+    EXPECT_EQ(readMetadata(params.output_dir)["frames"].size(), 1);
+}
+
+TEST(VideoFrameExtractorTrim, IntervalInsideHeldFrameUsesItsPresentationTimestamp) {
+    TempDir temp("held_frame");
+    const auto source = temp.path / "source.mp4";
+    ASSERT_TRUE(writeProbedVideoWithRate(source, "mp4", AV_CODEC_ID_MPEG4, 110, 0, 30, 1, true));
+    const auto output = temp.path / "frames";
+    auto params = extractionParams(source, output);
+    // Frame 90 is held from 3.000 to 3.067 seconds.
+    params.start_time = 3.015;
+    params.end_time = 3.050;
+    VideoFrameExtractor extractor;
+    std::string error;
+    ASSERT_TRUE(extractor.extract(params, error)) << error;
+    ASSERT_EQ(countPngFiles(output), 1);
+    EXPECT_EQ(readMetadata(output)["frames"][0]["source_frame"], 91);
+}
+
 TEST(VideoFrameExtractorOutputNaming, VariableRateUsesNominalTimestampNumbers) {
     for (const bool variable_rate : {false, true}) {
         for (const auto* container : {"mp4", "matroska"}) {

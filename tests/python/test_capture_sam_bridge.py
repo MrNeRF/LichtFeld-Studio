@@ -4,6 +4,7 @@
 
 import sys
 import types
+import re
 from pathlib import Path
 
 import pytest
@@ -311,6 +312,280 @@ def test_capture_reports_unicode_rig_sidecar_path(lf, tmp_path, sidecar_location
     metadata = source.metadata()
     assert metadata["input_kind"] == "dual_image_sequence"
     assert Path(metadata["rig_calibration_path"]).samefile(sidecar)
+
+
+def test_rig_export_reports_missing_image_after_open(lf, tmp_path):
+    folder = tmp_path / "rig"
+    pixels = lf.Tensor.full([48, 64, 3], 0.5, device="cpu", dtype="float32")
+    for lens in ("cam0", "cam1"):
+        images = folder / "images" / lens
+        images.mkdir(parents=True)
+        for index in range(2):
+            lf.io.save_image(str(images / f"frame_{index:03}.png"), pixels, include_provenance=False)
+    source = lf.capture.open(str(folder))
+    assert source.lens_count == 2
+    selection = lf.capture.CaptureRange()
+    selection.normalize(source.duration)
+    missing = folder / "images" / "cam1" / "frame_001.png"
+    missing.unlink()
+    control = lf.capture.FrameExtractionControl()
+    with pytest.raises(RuntimeError) as failure:
+        source.export_frames(selection, str(tmp_path / "partial"), "png", control=control, require_complete=True)
+    assert str(failure.value) == lf.ui.tr("capture.err_export_read_frame") + " (1/2)"
+    assert failure.value.written_frames == len(list((tmp_path / "partial").glob("*.png"))) == 3
+    tolerated = source.export_frames(selection, str(tmp_path / "public"), "png")
+    assert tolerated["written_frames"] == len(list((tmp_path / "public").glob("*.png"))) == 3
+    lf.io.save_image(str(missing), pixels, include_provenance=False)
+    result = source.export_frames(selection, str(tmp_path / "retry"), "png")
+    assert result["written_frames"] == len(list((tmp_path / "retry").glob("*.png"))) == 4
+
+
+def test_extraction_intervals_update_the_native_range_per_clip(lf):
+    from lfs_plugins.capture.controller import CaptureController
+
+    studio = CaptureController(extracting=True)
+    studio.source = object()
+    studio.stage = 2
+    studio.source_kind = "video"
+    studio.clips = [
+        dict(path="a.mov", start_frame=0, frame_count=6),
+        dict(path="b.mov", start_frame=6, frame_count=4),
+    ]
+    studio.duration = 10.0
+    studio.frame_times = list(range(10))
+    studio.frame_count = len(studio.frame_times)
+    studio.capture_range.reset(studio.duration)
+    studio._sync_range_fields()
+    studio.touch = lambda **_: None
+    ex = studio.extraction
+    assert ex.intervals(studio) == ((0, 6),)
+
+    ex.change_interval(studio, (0, 6), (0, 2))
+    ex.change_interval(studio, None, (4, 6))
+    assert ex.intervals(studio) == ((0, 2), (4, 6))
+    ex.select_interval(studio, (0, 2), seek=False)
+    assert ex.edge(studio, True) == "2"
+    ex.set_edge(studio, True, "3")
+    ex.edit_range(studio, "apply")
+    assert ex.intervals(studio) == ((0, 3), (4, 6))
+
+    studio.frame = 6
+    assert ex.intervals(studio) == ((6, 10),)
+    ex.edit_range(studio, "cut")
+    assert ex.intervals(studio) == ((6, 10),)
+    studio.frame = 0
+    ex.change_interval(studio, (4, 6), None)
+    assert ex.intervals(studio) == ((0, 3),)
+    assert [i for i in studio.frame_times if studio.capture_range.is_time_kept(i)] == [0, 1, 2, 6, 7, 8, 9]
+
+
+def test_mono_reviewed_masks_reject_incompatible_export_before_video_open(lf):
+    from collections import defaultdict
+    from lfs_plugins.capture.extraction import DEFAULTS, validated
+
+    labels = defaultdict(lambda: "setting")
+    masks = lf.capture.CaptureMaskSpec()
+    opts = validated({**DEFAULTS, "video": "unused.mov", "mask": True}, labels)
+    with pytest.raises(ValueError) as error:
+        lf.capture._prepare_clip(opts, [(0.0, 1.0, -1.0)], masks, [0.0, 0.1])
+    assert str(error.value) == lf.ui.tr("video_extractor.err_reviewed_mask_options")
+    opts["mask"] = False
+    for invalid_timeline in ([0.1, 0.0], [0.0, 0.0]):
+        with pytest.raises(ValueError) as error:
+            lf.capture._prepare_clip(opts, [(0.0, 1.0, -1.0)], masks, invalid_timeline)
+        assert str(error.value) == lf.ui.tr("capture.err_video_timeline")
+
+
+@pytest.mark.parametrize(("overrides", "error_key"), [
+    ({"dilation": "129"}, "masking_invalid_dilation"),
+    ({"model": "missing.weights"}, "masking_invalid_model"),
+    ({"circle": True, "fov": "360"}, "masking_invalid_fov"),
+    ({"manual": True, "x": "1.1"}, "masking_invalid_seed"),
+])
+def test_automatic_mask_preflight_rejects_invalid_options_before_open(lf, overrides, error_key):
+    from collections import defaultdict
+    from lfs_plugins.capture.extraction import DEFAULTS, validated
+
+    opts = validated({**DEFAULTS, "video": "unused.mov", "mask": True, **overrides},
+                     defaultdict(lambda: "setting"))
+    with pytest.raises(ValueError) as error:
+        lf.capture._prepare_clip(opts, [(0.0, 1.0, -1.0)])
+    assert str(error.value) == lf.ui.tr(f"video_extractor.{error_key}")
+
+
+def test_mono_reviewed_masks_reject_incomplete_coverage_before_video_open(lf):
+    from collections import defaultdict
+    from lfs_plugins.capture.extraction import DEFAULTS, validated
+
+    masks = lf.capture.CaptureMaskSpec()
+    mask = lf.Tensor.full([8, 8], 255, device="cpu", dtype="uint8")
+    masks.set_frame_mask(0, 5, mask)
+    opts = validated({**DEFAULTS, "video": "unused.mov", "mode": "interval"}, defaultdict(lambda: "setting"))
+    with pytest.raises(RuntimeError) as error:
+        lf.capture._prepare_clip(opts, [(0.0, 0.1, -1.0)], masks, [0.0, 0.1], 5)
+    assert str(error.value) == lf.ui.tr("capture.mask_apply_range_hint")
+
+
+def test_mono_sparse_reviewed_export_writes_only_matching_masks(lf, tmp_path):
+    from collections import defaultdict
+    from pathlib import Path
+    from lfs_plugins.capture.extraction import DEFAULTS, validated
+
+    video = Path(__file__).resolve().parents[1] / "fixtures" / "panorama-vfr.mp4"
+    source = lf.capture.open(str(video), index_variable_rate=True)
+    times = source.frame_times()
+    masks = lf.capture.CaptureMaskSpec()
+    mask = lf.Tensor.full([8, 8], 255, device="cpu", dtype="uint8")
+    masks.set_frame_mask(0, 5, mask)
+    opts = validated({**DEFAULTS, "video": str(video), "mode": "interval", "interval": "1"},
+                     defaultdict(lambda: "setting"))
+    opts["sparse_reviewed_masks"] = True
+    segments = [(times[i], times[i + 1], times[i]) for i in range(2)]
+    run = lf.capture._prepare_clip(opts, segments, masks, times, 5)
+    count, summary, _ = run(str(tmp_path), lf.capture.FrameExtractionControl())
+    images = sorted((tmp_path / "images").glob("*.png"))
+    sidecars = list((tmp_path / "masks").glob("*.png"))
+    assert count == len(images) == 2
+    assert [sidecar.name for sidecar in sidecars] == [images[0].name + ".png"]
+    assert lf.ui.tr("video_extractor.reviewed_masks_written").format(1) in summary
+
+
+def test_apply_settings_probes_an_unclicked_queued_video(lf, tmp_path):
+    import time
+    from pathlib import Path
+    from lfs_plugins.capture.controller import CaptureController
+    from lfs_plugins.capture.extraction import OUTPUT
+
+    video = Path(__file__).resolve().parents[1] / "fixtures" / "panorama-vfr.mp4"
+    source = lf.capture.open(str(video))
+    studio = CaptureController(extracting=True)
+    studio.source, studio.stage = source, OUTPUT
+    studio.source_kind, studio.lens_count = source.kind, source.lens_count
+    studio.capture_path = str(tmp_path / "donor.mp4")
+    studio.video_paths = [studio.capture_path]
+    studio.clips = [{**source.clips()[0], "path": studio.capture_path}]
+    studio.touch = lambda **_: None
+    try:
+        extraction = studio.extraction
+        donor = extraction.settings(studio)
+        donor.update(mode="interval", interval="3", sharp=True, threshold="25")
+        extraction.queue_videos(studio, [str(video)])
+        assert not extraction.selected_queue_path
+        extraction.apply_to_all(studio)
+        assert extraction.queue_probes
+        deadline = time.monotonic() + 10
+        while extraction.queue_probes and time.monotonic() < deadline:
+            while studio._posted:
+                studio._posted.pop(0)()
+            time.sleep(0.01)
+        assert not extraction.queue_probes, extraction.queue_errors
+        options = extraction.settings_for_path(str(video))
+        assert (options["mode"], options["interval"], options["sharp"], options["threshold"]) == (
+            "interval", "3", True, "25")
+    finally:
+        studio.pool.shutdown(wait=True, cancel_futures=True)
+
+
+def test_closed_mask_workspace_releases_its_shared_history_entries(lf):
+    from lfs_plugins.capture.controller import CaptureController
+
+    lf.undo.clear()
+    try:
+        capture = CaptureController()
+        extractor = CaptureController(extracting=True)
+        for studio in (capture, extractor):
+            studio.source = object()
+            studio.stage, studio.slam_phase = 3, "ready"
+            studio.touch = lambda **_: None
+            studio._update_coverage = lambda: None
+
+        def change(owner, value):
+            owner.frame_add = value
+
+        before, after = {}, {(0, 0): object()}
+        for studio in (capture, extractor):
+            change(studio, after)
+            studio._record_mask_edit("capture.find_people", change, before, after)
+        lf.undo._discard_scope(extractor._mask_undo_scope)
+        assert all(item["scope"] != extractor._mask_undo_scope for item in lf.undo.stack()["undo"])
+        assert capture._dispatch_capture_action(lf.keymap.Action.UNDO)
+        assert capture.frame_add == before and extractor.frame_add == after
+    finally:
+        lf.undo.clear()
+
+
+def test_mono_people_this_frame_is_visible_to_reviewed_export(lf, monkeypatch):
+    from lfs_plugins.capture.controller import CaptureController
+    from lfs_plugins.capture.people import PeopleProposal
+
+    studio = CaptureController()
+    studio.extraction.enabled = True
+    studio.source = object()
+    studio.source_kind = "video"
+    studio.clips = [{"path": "clip.mov", "start_frame": 0, "frame_count": 1}]
+    studio.stage, studio.frame, studio.slam_phase = 3, 0, "ready"
+    studio.frame_count, studio.lens_count = 1, 1
+    studio.frame_times = [0.0]
+    studio.mask_frame_is_kept = lambda _: True
+    studio._lens_shape = lambda _: (8, 8)
+    undo = []
+    monkeypatch.setattr(lf.undo, "push", lambda _label, undo_fn, redo_fn, **_: undo.append((undo_fn, redo_fn)))
+    studio._update_coverage = lambda: None
+    studio.touch = lambda **_: None
+    studio._set_sam_enabled(0, True)
+    mask = lf.Tensor.full([8, 8], 255, dtype="uint8", device="cpu")
+    studio.people_proposal = PeopleProposal(studio.source, 0, {}, masks={0: mask}, ready=True)
+
+    studio.apply_people()
+
+    assert studio.has_sam_edit()
+    assert studio.extraction.clip_has_people_mask(studio, 0)
+    assert (0, 0) in studio.sam_single
+    assert (0, 0) not in studio.frame_add
+    undo[-1][0]()
+    assert not studio.extraction.clip_has_people_mask(studio, 0)
+    undo[-1][1]()
+    assert studio.extraction.clip_has_people_mask(studio, 0)
+    studio.clear_sam()
+    assert not studio.has_sam_edit()
+    assert not studio.extraction.clip_has_people_mask(studio, 0)
+
+
+def test_rig_mask_export_keeps_complete_pairs_on_conflict(lf, tmp_path):
+    folder = tmp_path / "source"
+    pixels = lf.Tensor.full([48, 64, 3], 0.5, device="cpu", dtype="float32")
+    for lens in ("cam0", "cam1"):
+        images = folder / "images" / lens
+        images.mkdir(parents=True)
+        for index in range(2):
+            lf.io.save_image(str(images / f"frame_{index:03}.png"), pixels, include_provenance=False)
+    source = lf.capture.open(str(folder))
+    selection = lf.capture.CaptureRange()
+    selection.normalize(source.duration)
+    masks = lf.capture.CaptureMaskSpec()
+    mask = lf.Tensor.full([48, 64], 0, device="cpu", dtype="uint8")
+    masks.set_frame_mask(0, 0, mask)
+
+    output = tmp_path / "paired"
+    result = source.export_frames(selection, str(output), "png", require_complete=True, masks=masks)
+    images = sorted((output / "images").glob("*.png"))
+    assert result["written_frames"] == len(images) == 4
+    assert {path.name for path in (output / "masks").glob("*.png")} == {
+        image.name + ".png" for image in images
+    }
+
+    partial = tmp_path / "partial"
+    conflicts = partial / "masks"
+    conflicts.mkdir(parents=True)
+    blocked = conflicts / (images[1].name + ".png")
+    blocked.write_bytes(b"existing mask")
+    control = lf.capture.FrameExtractionControl()
+    with pytest.raises(RuntimeError, match=re.escape(images[1].name)) as failure:
+        source.export_frames(selection, str(partial), "png", control=control, require_complete=True, masks=masks)
+    assert failure.value.written_frames == 1
+    assert [path.name for path in (partial / "images").glob("*.png")] == [images[0].name]
+    assert blocked.read_bytes() == b"existing mask"
+
 
 def test_people_proposal_is_applied_to_both_lenses_in_one_edit(lf):
     from lfs_plugins.capture import controller as capture

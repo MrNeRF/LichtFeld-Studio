@@ -271,6 +271,6 @@ namespace lfs::python {
                                                   const std::filesystem::path& output_path = {},
                                                   const std::filesystem::path& calibration_path = {},
                                                   const std::vector<std::filesystem::path>& mask_paths = {},
-                                                  bool append_videos = false);
+                                                  bool append_videos = false, bool extraction = false);
 
 } // namespace lfs::python

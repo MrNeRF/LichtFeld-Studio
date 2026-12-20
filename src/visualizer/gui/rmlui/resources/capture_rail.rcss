@@ -152,6 +152,14 @@ body { width: 100%; height: 100%; }
 .cs-clip-slots.is-reordering .cs-clip-slot { cursor: grabbing; }
 .cs-clip-slots.is-reordering .cs-clip-row { pointer-events: none; }
 
+.ex-field, .ex-toggle, .ex-path { display: block; margin: 4dp 0; font-size: 11dp; white-space: normal; }
+.ex-path { word-break: break-all; }
+.ex-suggestions { white-space: pre-line; }
+.ex-export button.cs-full, .ex-export button.cs-primary, button.ex-continue { height: auto; min-height: 24dp; padding-top: 3dp; padding-bottom: 3dp; white-space: normal; }
+.ex-queue-edit:focus { text-decoration: underline; }
+.ex-field .control { margin-top: 2dp; }
+.ex-edges { display: flex; align-items: center; gap: 3dp; margin: 3dp 0; }
+.ex-edges input { flex: 1 1 0; min-width: 0; height: 22dp; box-sizing: border-box; }
 .cs-source-calibration { margin-top: 6dp; }
 .cs-calibration-mapping { white-space: pre-line; }
 
@@ -168,3 +176,4 @@ body { width: 100%; height: 100%; }
 .cs-range-edges input { flex: 1 1 0; min-width: 0; height: 22dp; box-sizing: border-box; }
 .cs-range-intervals { max-height: 116dp; overflow-y: auto; }
 .cs-range-interval-row { text-align: left; background-color: transparent; border-width: 0; }
+.ex-queue-edit { border-width: 0; background-color: transparent; text-align: left; cursor: pointer; }

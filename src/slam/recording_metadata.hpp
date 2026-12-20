@@ -58,7 +58,8 @@ namespace lfs::slam {
         int height = 0;
         double fps = 30.0;
         std::vector<int> stream_indices;
-        std::vector<double> frame_times; // Presentation times for stitched panoramas.
+        std::vector<double> frame_times; // Indexed presentation times when needed by the source.
+        bool frame_times_unavailable = false;
     };
 
     // Single authoritative clip timeline & frame-index layout shared by CaptureSource,
@@ -68,7 +69,8 @@ namespace lfs::slam {
         const nlohmann::json& report,
         const std::vector<std::filesystem::path>& clip_paths,
         double fallback_fps = 30.0, std::stop_token stop = {},
-        std::span<const double> panorama_frame_times = {});
+        std::span<const double> panorama_frame_times = {}, bool index_variable_rate = false,
+        const std::function<std::optional<std::vector<double>>(const std::filesystem::path&)>& cached_times = {});
 
     [[nodiscard]] std::vector<std::filesystem::path> resolveRecordingVideoPaths(
         const std::vector<std::filesystem::path>& paths, CameraVendor vendor, std::stop_token stop = {});

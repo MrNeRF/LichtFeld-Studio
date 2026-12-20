@@ -2963,62 +2963,13 @@ namespace lfs::gui {
 
     bool VideoExtractorDialog::resolveFilenamePattern(const std::filesystem::path& source_path,
                                                       std::string& pattern, std::string& error) const {
-        static constexpr std::array<std::string_view, 4> presets{
-            "{video}_frame_%05d", "{video}_%05d", "frame_%05d", "%05d"};
-        const std::string_view source = naming_selection_ >= 0 && naming_selection_ < 4
-                                            ? presets[naming_selection_]
-                                            : std::string_view(filename_pattern_);
-        const std::string video_name = source_path.empty() ? "video" : lfs::core::path_to_utf8(source_path.stem());
-        pattern.clear();
+        const auto result = io::resolveFramePattern(source_path, naming_selection_, filename_pattern_, pattern);
         error.clear();
-        for (size_t i = 0; i < source.size();) {
-            if (source.substr(i, 2) == "{{" || source.substr(i, 2) == "}}") {
-                pattern += source[i];
-                i += 2;
-            } else if (source.substr(i, 7) == "{video}") {
-                // Insert the source stem literally: percent signs must not become frame tokens.
-                for (const char c : video_name) {
-                    pattern += c;
-                    if (c == '%')
-                        pattern += '%';
-                }
-                i += 7;
-            } else if (source[i] == '{' || source[i] == '}') {
-                error = LOC("video_extractor.naming_error_placeholder");
-                return false;
-            } else {
-                pattern += source[i++];
-            }
-        }
-        // Keep platform-specific filesystem limits with the existing writer. In particular,
-        // a UTF-8 byte limit would incorrectly reject valid Unicode names on Windows.
-        for (const int number : {1, std::numeric_limits<int>::max()}) {
-            const std::string stem = io::formatFrameFilenameStem(pattern, number);
-            bool invalid = stem.empty() || stem.find('\0') != std::string::npos || stem.find('/') != std::string::npos;
-#ifdef _WIN32
-            // The writer appends the image extension, so a trailing dot or space
-            // in the stem is internal to the final filename and is valid.
-            invalid |= std::any_of(stem.begin(), stem.end(), [](const unsigned char c) {
-                return c < 32 || std::string_view("<>:\"\\|?*").find(static_cast<char>(c)) != std::string_view::npos;
-            });
-            std::string base = stem.substr(0, stem.find('.'));
-            while (!base.empty() && base.back() == ' ')
-                base.pop_back();
-            for (char& c : base)
-                c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-            const std::string_view suffix = base.size() >= 3 ? std::string_view(base).substr(3) : std::string_view{};
-            invalid |= base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" ||
-                       base == "CONIN$" || base == "CONOUT$" ||
-                       ((base.starts_with("COM") || base.starts_with("LPT")) &&
-                        ((suffix.size() == 1 && suffix[0] >= '1' && suffix[0] <= '9') ||
-                         suffix == "\xc2\xb9" || suffix == "\xc2\xb2" || suffix == "\xc2\xb3"));
-#endif
-            if (invalid) {
-                error = LOC("video_extractor.naming_error_filename");
-                return false;
-            }
-        }
-        return true;
+        if (result == io::FramePatternError::Placeholder)
+            error = LOC("video_extractor.naming_error_placeholder");
+        if (result == io::FramePatternError::Filename)
+            error = LOC("video_extractor.naming_error_filename");
+        return error.empty();
     }
 
     bool VideoExtractorDialog::collectMaskingOptions(preprocessing::VideoMaskExtractionOptions& options,
@@ -3034,28 +2985,20 @@ namespace lfs::gui {
             return ec == std::errc{} && end == text.data() + text.size() && std::isfinite(double(value));
         };
         options.masking.require_operator = checked(mask_require_operator_el_);
-        if (!number(mask_dilation_el_, options.masking.dilation_radius) ||
-            options.masking.dilation_radius < 0 || options.masking.dilation_radius > 128) {
+        if (!number(mask_dilation_el_, options.masking.dilation_radius)) {
             error = LOC("video_extractor.masking_invalid_dilation");
             return false;
         }
         options.masking.weights = lfs::core::utf8_to_path(controlValue(mask_model_el_));
-        if (!options.masking.weights.empty() && !lfs::core::native_fs::is_regular_file(options.masking.weights)) {
-            error = LOC("video_extractor.masking_invalid_model");
-            return false;
-        }
         if (checked(mask_circle_el_)) {
             options.circle = {0.5, 0.5, 0.5, 0.5};
             options.masking.recenter_fisheye = checked(mask_recenter_el_);
-            if (!number(mask_fov_el_, options.masking.fisheye_fov_degrees) ||
-                !(options.masking.fisheye_fov_degrees > 0 && options.masking.fisheye_fov_degrees < 360)) {
+            if (!number(mask_fov_el_, options.masking.fisheye_fov_degrees)) {
                 error = LOC("video_extractor.masking_invalid_fov");
                 return false;
             }
         }
-        if (options.masking.recenter_fisheye &&
-            (!number(mask_view_fov_el_, options.masking.view_fov_degrees) ||
-             !(options.masking.view_fov_degrees > 0 && options.masking.view_fov_degrees < 360))) {
+        if (options.masking.recenter_fisheye && !number(mask_view_fov_el_, options.masking.view_fov_degrees)) {
             error = LOC("video_extractor.masking_invalid_fov");
             return false;
         }
@@ -3063,12 +3006,16 @@ namespace lfs::gui {
             preprocessing::VideoMaskSeedPrompt seed;
             float x = 0, y = 0;
             if (!number(mask_seed_x_el_, x) || !number(mask_seed_y_el_, y) ||
-                !number(mask_seed_frame_el_, seed.frame) || !(x >= 0 && x <= 1 && y >= 0 && y <= 1) || seed.frame < 0) {
+                !number(mask_seed_frame_el_, seed.frame)) {
                 error = LOC("video_extractor.masking_invalid_seed");
                 return false;
             }
             seed.points.push_back({x, y, 1});
             options.masking.prompt = std::move(seed);
+        }
+        if (const char* key = preprocessing::video_mask_extraction_error(options)) {
+            error = LOC(key);
+            return false;
         }
         return true;
     }

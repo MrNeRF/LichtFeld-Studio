@@ -81,6 +81,24 @@ namespace {
         return state;
     }
 
+    TEST(AssistedMasking, ExtractedMasksAreReviewableWithoutApprovingProposals) {
+        JobRegistry jobs;
+        AssistedMasking service(jobs, [] { return true; });
+        const auto run = lfs::core::generate_uuid_v4();
+        const std::filesystem::path root = "dataset";
+        service.beginSequence(run, {{root / "images/a.jpg", 32, 16, 0, 0}, {root / "images/b.png", 32, 16, 1, 1}}, root, {});
+        const auto page = service.sequenceFrames(run, 1, 1);
+        ASSERT_EQ(page.size(), 1u);
+        EXPECT_EQ(page.front().mask_path, root / "masks/b.png.png");
+        EXPECT_FALSE(page.front().approved);
+        EXPECT_EQ(page.front().revision, 0u);
+
+        const auto flat = lfs::core::generate_uuid_v4();
+        service.beginSequence(flat, {{root / "a.jpg", 32, 16, 0, 0}}, root, {});
+        ASSERT_EQ(service.sequenceFrames(flat).size(), 1u);
+        EXPECT_TRUE(service.sequenceFrames(flat).front().mask_path.empty());
+    }
+
     TEST(AssistedMasking, SemanticInputValidationDoesNotReserveAJob) {
         JobRegistry jobs;
         AssistedMasking service(jobs, [] { return false; });
