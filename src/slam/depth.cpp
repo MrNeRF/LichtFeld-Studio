@@ -1266,7 +1266,16 @@ namespace lfs::slam {
 
         size_t invalidate_refinement_pixels(CachedView& view, const std::unordered_set<uint32_t>& invalid_sources) {
             auto witnesses = view.learned_refinement_witnesses;
-            auto depth = view.accepted_depth;
+            std::vector<float> depth = view.accepted_depth;
+            if (depth.size() != witnesses.size() && view.accepted_payload) {
+                if (const auto lease = view.accepted_payload->acquire()) {
+                    const auto vals = lease.depth_values();
+                    if (vals.size() == witnesses.size())
+                        depth.assign(vals.begin(), vals.end());
+                }
+            }
+            if (depth.size() != witnesses.size())
+                return 0;
             auto counts = refinement_reference_counts(witnesses);
             size_t invalidated = 0;
             for (size_t pixel = 0; pixel < witnesses.size(); ++pixel) {
@@ -2170,6 +2179,9 @@ namespace lfs::slam {
                 };
             } else {
                 if (!v.fusion_depth_cpu.is_valid() || v.fusion_depth_revision != v.input_revision) {
+                    const size_t pixels = (v.width > 0 && v.height > 0) ? size_t(v.height) * size_t(v.width) : 0;
+                    if (pixels == 0 || v.accepted_depth.size() != pixels)
+                        throw std::runtime_error("Accepted depth view has no materialized depth buffer for fusion");
                     v.fusion_depth_cpu = Tensor::empty_unpinned({size_t(v.height), size_t(v.width)});
                     std::copy(v.accepted_depth.begin(), v.accepted_depth.end(), v.fusion_depth_cpu.ptr<float>());
                     v.fusion_depth_revision = v.input_revision;
@@ -3319,6 +3331,7 @@ namespace lfs::slam {
             view.depth_view_gate = depth_view_gate;
             const bool scale_only = depth_calibration == "scale";
             CompressedDepthPlanes::Lease raw_lease;
+            const auto prev_accepted_payload = view.accepted_payload;
             view.restore_evicted_affine_depth();
             revise_input(view);
             view.fit_pairs.clear();
@@ -3468,13 +3481,38 @@ namespace lfs::slam {
                 view.calibration_reason = view.affine_valid ? "saved_calibration_checked_against_surviving_observations"
                                                             : "saved_calibration_contradicted_or_unverifiable";
                 if (view.affine_valid) {
-                    for (auto* pairs : {&view.fit_pairs, &view.held_out})
-                        for (auto& pair : *pairs)
-                            pair.x = view.affine_scale * pair.x + view.affine_shift;
-                    view.anchor_pairs_aligned = true;
-                    view.fused = false;
-                    view.affine_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
-                    return true;
+                    const size_t expected_pixels =
+                        (view.width > 0 && view.height > 0) ? size_t(view.width) * size_t(view.height) : 0;
+                    if (expected_pixels > 0 && view.accepted_depth.size() != expected_pixels) {
+                        if (prev_accepted_payload) {
+                            if (const auto lease = prev_accepted_payload->acquire()) {
+                                const auto vals = lease.depth_values();
+                                if (vals.size() == expected_pixels)
+                                    view.accepted_depth.assign(vals.begin(), vals.end());
+                            }
+                        }
+                        if (view.accepted_depth.size() != expected_pixels) {
+                            view.restore_evicted_affine_depth();
+                            if (view.affine_depth.size() == expected_pixels) {
+                                view.accepted_depth = view.affine_depth;
+                                if (std::isfinite(view.fused_scale) && view.fused_scale > 0 && view.fused_scale != 1.0) {
+                                    for (auto& z : view.accepted_depth)
+                                        if (z > 0)
+                                            z = float(z * view.fused_scale);
+                                }
+                            }
+                        }
+                    }
+                    if (expected_pixels == 0 || view.accepted_depth.size() == expected_pixels) {
+                        for (auto* pairs : {&view.fit_pairs, &view.held_out})
+                            for (auto& pair : *pairs)
+                                pair.x = view.affine_scale * pair.x + view.affine_shift;
+                        view.anchor_pairs_aligned = true;
+                        view.fused = false;
+                        view.affine_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+                        return true;
+                    }
+                    view.affine_valid = false;
                 }
                 view.calibration_saved = false;
                 view.affine_depth.clear();
@@ -5136,7 +5174,16 @@ namespace lfs::slam {
                     auto staged_witnesses = view->learned_refinement_witnesses;
                     if (staged_witnesses.size() != pixels)
                         staged_witnesses.assign(pixels, {});
-                    auto staged_accepted = view->accepted_depth;
+                    std::vector<float> staged_accepted = view->accepted_depth;
+                    if (staged_accepted.size() != pixels && view->accepted_payload) {
+                        if (const auto lease = view->accepted_payload->acquire()) {
+                            const auto vals = lease.depth_values();
+                            if (vals.size() == pixels)
+                                staged_accepted.assign(vals.begin(), vals.end());
+                        }
+                    }
+                    if (staged_accepted.size() != pixels)
+                        staged_accepted = view->learned_refinement_seed;
                     const auto* candidate_depth = result.depth.ptr<float>();
                     const auto* candidate_confidence = result.confidence.ptr<float>();
                     const bool keep_reference_witness = !view->learned_refinement_sources.empty();
@@ -5322,42 +5369,49 @@ namespace lfs::slam {
             // source horizon after preserving the exact provenance endpoints.
             const auto* focus_view = nearest.front();
             const auto focus_read = read_view(*focus_view);
+            const auto& focus_values = focus_read.values();
+            const size_t focus_pixels =
+                (focus_view->width > 0 && focus_view->height > 0) ? size_t(focus_view->width) * size_t(focus_view->height) : 0;
             std::vector<float> positive;
-            for (const auto z : focus_read.values())
-                if (std::isfinite(z) && z > 0)
-                    positive.push_back(z);
-            const float median_depth = quantile(std::move(positive), 0.5);
-            for (unsigned lens = 0; lens < 2 && out.size() < cap; ++lens) {
-                if (std::any_of(out.begin(), out.end(), [=](const auto* view) { return view->camera.lens_index == lens; }))
-                    continue;
-                for (auto* view : nearest) {
-                    if (view->camera.lens_index != lens || std::abs(view->timestamp - focus) > 4.0)
+            if (focus_values.size() == focus_pixels) {
+                for (const auto z : focus_values)
+                    if (std::isfinite(z) && z > 0)
+                        positive.push_back(z);
+            }
+            const float median_depth = positive.empty() ? 0.f : quantile(std::move(positive), 0.5);
+            if (focus_pixels > 0 && focus_values.size() == focus_pixels && std::isfinite(median_depth) && median_depth > 0.f) {
+                for (unsigned lens = 0; lens < 2 && out.size() < cap; ++lens) {
+                    if (std::any_of(out.begin(), out.end(), [=](const auto* view) { return view->camera.lens_index == lens; }))
                         continue;
-                    const double baseline = glm::length(view->camera.center - focus_view->camera.center) / median_depth;
-                    if (view != focus_view && (!(baseline >= 0.05) || !(baseline <= 0.45)))
-                        continue;
-                    size_t valid = 0, overlap = 0;
-                    for (int y = 8; y < focus_view->height; y += 16)
-                        for (int x = 8; x < focus_view->width; x += 16) {
-                            const float z = focus_read.values()[size_t(y) * focus_view->width + x];
-                            if (!(z > 0) || !std::isfinite(z))
-                                continue;
-                            ++valid;
-                            const auto world = focus_view->camera.rotation * glm::dvec3(
-                                                                                 (x - focus_view->cx) / focus_view->fx * z, (y - focus_view->cy) / focus_view->fy * z, z) +
-                                               focus_view->camera.center;
-                            const auto pc = glm::transpose(view->camera.rotation) * (world - view->camera.center);
-                            int u, v;
-                            if (project(view->width, view->height, view->fx, view->fy, view->cx, view->cy, pc, u, v) &&
-                                (!view->camera.depth_valid_mask.is_valid() || view->camera.depth_valid_mask.ndim() != 2 ||
-                                 view->camera.depth_valid_mask.shape()[0] != size_t(view->height) ||
-                                 view->camera.depth_valid_mask.shape()[1] != size_t(view->width) ||
-                                 view->camera.depth_valid_mask.ptr<uint8_t>()[size_t(v) * view->width + u]))
-                                ++overlap;
+                    for (auto* view : nearest) {
+                        if (view->camera.lens_index != lens || std::abs(view->timestamp - focus) > 4.0)
+                            continue;
+                        const double baseline = glm::length(view->camera.center - focus_view->camera.center) / median_depth;
+                        if (view != focus_view && (!(baseline >= 0.05) || !(baseline <= 0.45)))
+                            continue;
+                        size_t valid = 0, overlap = 0;
+                        for (int y = 8; y < focus_view->height; y += 16)
+                            for (int x = 8; x < focus_view->width; x += 16) {
+                                const float z = focus_values[size_t(y) * focus_view->width + x];
+                                if (!(z > 0) || !std::isfinite(z))
+                                    continue;
+                                ++valid;
+                                const auto world = focus_view->camera.rotation * glm::dvec3(
+                                                                                     (x - focus_view->cx) / focus_view->fx * z, (y - focus_view->cy) / focus_view->fy * z, z) +
+                                                   focus_view->camera.center;
+                                const auto pc = glm::transpose(view->camera.rotation) * (world - view->camera.center);
+                                int u, v;
+                                if (project(view->width, view->height, view->fx, view->fy, view->cx, view->cy, pc, u, v) &&
+                                    (!view->camera.depth_valid_mask.is_valid() || view->camera.depth_valid_mask.ndim() != 2 ||
+                                     view->camera.depth_valid_mask.shape()[0] != size_t(view->height) ||
+                                     view->camera.depth_valid_mask.shape()[1] != size_t(view->width) ||
+                                     view->camera.depth_valid_mask.ptr<uint8_t>()[size_t(v) * view->width + u]))
+                                    ++overlap;
+                            }
+                        if (valid && double(overlap) / valid >= 0.10) {
+                            push(view->id);
+                            break;
                         }
-                    if (valid && double(overlap) / valid >= 0.10) {
-                        push(view->id);
-                        break;
                     }
                 }
             }
