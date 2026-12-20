@@ -233,22 +233,36 @@ class PeopleMaskingMixin:
         if not lens_targets:
             self.cancel_people()
             return
-        before = {lens: self._brush_buffers("frame", lens, src_f) for lens, src_f in lens_targets.items()}
-        after = {}
-        for lens, mask in proposal.preview_masks.items():
-            if lens not in lens_targets:
-                continue
-            add, erase = before[lens]
-            after[lens] = (self._merge_people_paint(lens, add, mask), erase)
+        if self.extraction.people_masks_only(self):
+            before = {lens: self.sam_single.get((lens, lens_targets[lens])) for lens in lens_targets}
+            after = {lens: self._merge_people_paint(lens, before[lens], mask)
+                     for lens, mask in proposal.preview_masks.items() if lens in lens_targets}
 
-        def restore(owner, state):
-            for lens, buffers in state.items():
-                owner._restore_brush_stroke("frame", lens, lens_targets[lens], buffers)
+            def restore(owner, state):
+                for lens, mask in state.items():
+                    key = (lens, lens_targets[lens])
+                    if mask is None:
+                        owner.sam_single.pop(key, None)
+                    else:
+                        owner.sam_single[key] = mask
 
-        self._record_mask_edit(
-            "capture.find_people", restore, before, after,
-            sum(add.numel for state in (before, after) for add, _ in state.values() if add is not None),
-        )
+            memory = sum(mask.numel for state in (before, after) for mask in state.values() if mask is not None)
+        else:
+            before = {lens: self._brush_buffers("frame", lens, lens_targets[lens]) for lens in lens_targets}
+            after = {}
+            for lens, mask in proposal.preview_masks.items():
+                if lens not in lens_targets:
+                    continue
+                add, erase = before[lens]
+                after[lens] = (self._merge_people_paint(lens, add, mask), erase)
+
+            def restore(owner, state):
+                for lens, buffers in state.items():
+                    owner._restore_brush_stroke("frame", lens, lens_targets[lens], buffers)
+
+            memory = sum(add.numel for state in (before, after) for add, _ in state.values() if add is not None)
+
+        self._record_mask_edit("capture.find_people", restore, before, after, memory)
         restore(self, after)
         self.cancel_people()
         self._update_coverage()

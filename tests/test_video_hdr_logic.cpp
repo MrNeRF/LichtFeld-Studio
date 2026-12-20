@@ -41,6 +41,11 @@ TEST(SparseExtractionContract, TargetCountUsesHalfOpenTrimRange) {
     EXPECT_EQ(lfs::io::calculateFpsSampleCount(2.25, 2.26, 1.0), 1u);
     EXPECT_EQ(lfs::io::calculateFpsSampleCount(0.0, 1.0001, 2.0), 3u);
     EXPECT_EQ(lfs::io::calculateFpsSampleCount(0.0, 1.0, 0.0), 0u);
+    for (const double origin : {0.0, 3600.0, 86400.0}) {
+        const double start_time = (origin + 4.0 / 30.0) - origin;
+        const double end_time = (origin + 5.0 / 30.0) - origin;
+        EXPECT_EQ(lfs::io::calculateFpsSampleCount(start_time, end_time, 30.0), 1u);
+    }
 
     const std::size_t target_count =
         lfs::io::calculateFpsSampleCount(2.0, 10.0, 1.0);

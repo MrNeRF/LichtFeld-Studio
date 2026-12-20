@@ -1213,6 +1213,13 @@ namespace lfs::python {
         }
     }
 
+    bool has_running_frame_extraction() {
+        if (!g_bridge.has_running_frame_extraction || !can_acquire_gil())
+            return false;
+        const GilAcquire gil;
+        return g_bridge.has_running_frame_extraction();
+    }
+
     void shutdown_python_ui_resources() {
         if (g_bridge.shutdown_ui_resources) {
             g_bridge.shutdown_ui_resources();

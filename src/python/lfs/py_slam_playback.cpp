@@ -36,12 +36,12 @@ namespace lfs::python {
             .def("__init__", [](slam::RecordingPlayback* self) {
                 new (self) slam::RecordingPlayback([] { request_redraw(); });
             })
-            .def("open", [](slam::RecordingPlayback& p, const std::string& path, const std::string& vendor, int width, bool allow_proxy, bool assume_equirectangular, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms) {
+            .def("open", [](slam::RecordingPlayback& p, const std::string& path, const std::string& vendor, int width, bool allow_proxy, bool assume_equirectangular, bool exact_video_times, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms) {
                     const auto color = resolvePythonVideoColorOptions(
                         convert_hdr_to_sdr, color_transform, io::video::VideoColorMode::HdrToSdr, clip_color_transforms);
                     nb::gil_scoped_release r;
                     p.open(core::utf8_to_path(path), slam::cameraVendorFromString(vendor), width, allow_proxy,
-                           std::nullopt, assume_equirectangular, color); }, nb::arg("video"), nb::arg("vendor") = "auto", nb::arg("width") = 640, nb::arg("allow_proxy") = false, nb::arg("assume_equirectangular") = false, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
+                           std::nullopt, assume_equirectangular, color, nullptr, exact_video_times); }, nb::arg("video"), nb::arg("vendor") = "auto", nb::arg("width") = 640, nb::arg("allow_proxy") = false, nb::arg("assume_equirectangular") = false, nb::kw_only(), nb::arg("exact_video_times") = false, nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
             .def("_open_packed_fisheye", [](slam::RecordingPlayback& playback, const std::string& path, const int width, const std::string& layout, const bool reverse_lenses, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms) {
                 const auto packed = slam::packedFisheyeFromString(layout, reverse_lenses);
                 const auto color = resolvePythonVideoColorOptions(

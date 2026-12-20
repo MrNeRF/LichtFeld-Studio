@@ -58,6 +58,19 @@ body.docked-panel #content-wrap { padding: 0 16dp; overflow: hidden; height: 100
 .cs-playhead { position: absolute; z-index: 3; top: -3dp; bottom: 0; width: 2dp; left: 0; margin-left: -1dp; }
 .cs-playhead-cap { position: absolute; left: -4dp; top: 0; width: 10dp; height: 6dp; }
 .cs-hit { position: absolute; z-index: 4; left: 0; right: 0; top: 0; bottom: 0; cursor: pointer; }
+.cs-interval-tools { display: flex; align-items: center; flex-shrink: 0; gap: 5dp; }
+.cs-interval-action { position: relative; width: auto; min-width: 24dp; height: 24dp; font-size: 11dp; padding: 0 19dp; text-align: center; white-space: nowrap; }
+.cs-dock--short .cs-interval-action { height: 20dp; }
+.cs-interval-check { position: absolute; left: 5dp; top: 50%; margin-top: -5dp; width: 10dp; height: 10dp; opacity: 0; pointer-events: none; }
+.cs-interval-action.is-active .cs-interval-check { opacity: 1; }
+.cs-interval-instruction { font-size: 10dp; white-space: nowrap; }
+.cs-dock--short .cs-interval-instruction, .cs-dock--minimal .cs-interval-instruction { display: none; }
+.cs-lane-range.is-adding .cs-gut-title, .cs-lane-range.is-excluding .cs-gut-title { text-overflow: ellipsis; }
+.cs-range-grip { position: absolute; width: 18dp; margin-left: -9dp; cursor: ew-resize; }
+.cs-range-grip.is-start { margin-left: 0; width: 10dp; }
+.cs-range-grip.is-end { margin-left: -10dp; width: 10dp; }
+.cs-range-grip:hover { background-color: #ffffff30; }
+.cs-interval-selection { display: none; position: absolute; box-sizing: border-box; min-width: 2dp; border-width: 1dp; pointer-events: none; }
 .cs-axis { position: relative; overflow: hidden; display: block; height: 20dp; line-height: 20dp; margin: 0 0 0 118dp; font-size: 11dp; flex-shrink: 0; }
 .cs-tick { position: absolute; top: 0; width: 1dp; height: 4dp; }
 .cs-tick-l { position: absolute; top: 2dp; white-space: nowrap; }

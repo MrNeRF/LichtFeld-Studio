@@ -244,7 +244,8 @@ namespace lfs::slam {
             int native_w,
             int native_h,
             const core::Tensor& base_native_mask,
-            const AutomaticMask* refined = nullptr) const;
+            const AutomaticMask* refined = nullptr,
+            bool require_frame_mask = false) const;
 
     private:
         struct NativeEntry;

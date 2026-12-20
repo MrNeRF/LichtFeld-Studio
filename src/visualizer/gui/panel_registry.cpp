@@ -1750,6 +1750,7 @@ apply_registered_chrome:
                     p.initial_width,
                     p.initial_height,
                     stack_order,
+                    p.companions,
                 };
             }
         }

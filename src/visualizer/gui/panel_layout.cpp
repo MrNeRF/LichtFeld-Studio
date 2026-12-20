@@ -648,16 +648,39 @@ namespace lfs::vis::gui {
             PanelSpace::BottomDock, draw_ctx, false);
         bottom_dock_tabs_ = reg.get_panel_summaries_for_space(
             PanelSpace::BottomDock, draw_ctx, true);
+        // A workspace without a dock can temporarily hide the previous workspace's
+        // companion dock while leaving it enabled for the return to its rail.
+        if (const auto rail = reg.get_panel(active_tab_id_);
+            rail && !rail->companions.dock.empty() && !reg.is_panel_enabled(rail->companions.dock)) {
+            for (const auto& tab : reg.get_panels_for_space(PanelSpace::MainPanelTab)) {
+                if (tab.id == active_tab_id_)
+                    continue;
+                if (const auto other = reg.get_panel(tab.id); other && !other->companions.dock.empty()) {
+                    const auto& dock = other->companions.dock;
+                    std::erase_if(bottom_dock_tabs_, [&](const PanelSummary& candidate) { return candidate.id == dock; });
+                }
+            }
+        }
         std::unordered_set<std::string> docked_ids;
         docked_ids.reserve(docked_tabs.size());
         for (const auto& tab : docked_tabs)
             docked_ids.insert(tab.id);
         if (bottom_dock_sync_seeded_) {
             for (const auto& tab : docked_tabs) {
-                if (!bottom_dock_collapsed_ && !previous_bottom_docked_ids_.contains(tab.id)) {
-                    setBottomDockActiveTab(tab.id);
-                    bottom_dock_active_tab_changed_ = true;
+                if (bottom_dock_collapsed_ || previous_bottom_docked_ids_.contains(tab.id))
+                    continue;
+
+                // Loading a companion in the background must not replace the active workspace's dock.
+                const auto rail = reg.get_panel(active_tab_id_);
+                if (rail && !rail->companions.dock.empty() && rail->companions.dock != tab.id &&
+                    std::ranges::any_of(reg.get_panels_for_space(PanelSpace::MainPanelTab), [&](const PanelSummary& candidate) {
+                        const auto owner = reg.get_panel(candidate.id);
+                        return owner && owner->companions.dock == tab.id;
+                    })) {
+                    continue;
                 }
+                setBottomDockActiveTab(tab.id);
+                bottom_dock_active_tab_changed_ = true;
             }
         } else {
             bottom_dock_sync_seeded_ = true;

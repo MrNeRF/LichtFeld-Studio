@@ -45,7 +45,8 @@ namespace lfs::slam {
         void open(const std::filesystem::path& video, CameraVendor vendor, int width, bool allow_proxy,
                   std::optional<PackedFisheyeSource> packed, bool assume_equirectangular = false,
                   io::video::VideoColorOptions color = io::video::VideoColorOptions::hdrToSdr(),
-                  std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors = nullptr);
+                  std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors = nullptr,
+                  bool exact_video_times = false);
         void play();
         void pause();
         void seek(double timestamp, bool approximate = false);

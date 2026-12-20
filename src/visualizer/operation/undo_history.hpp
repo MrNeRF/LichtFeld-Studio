@@ -13,8 +13,10 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -69,6 +71,8 @@ namespace lfs::vis::op {
         HistoryResult undoMultiple(size_t count);
         HistoryResult redoMultiple(size_t count);
         void clear();
+        void discardScope(std::string_view scope);
+        void setActiveWorkspace(std::optional<std::string> panel_id);
         void bindHydratedPayloadStorage(std::span<const lfs::core::Uuid> node_uuids);
 
         void beginTransaction(std::string name);
@@ -124,7 +128,7 @@ namespace lfs::vis::op {
         void updateAvailabilityLocked();
         void trimUndoStack();
         void trimRedoStack();
-        void resetRedoStack();
+        void invalidateRedoFor(const UndoEntry& entry);
         void notifyObservers();
         void bumpGenerationLocked();
         [[nodiscard]] size_t transactionBytesLocked() const;
@@ -133,7 +137,10 @@ namespace lfs::vis::op {
         [[nodiscard]] UndoMemoryBreakdown transactionMemoryLocked() const;
         [[nodiscard]] UndoMemoryBreakdown totalMemoryLocked() const;
         void refreshResidencyLocked();
+        [[nodiscard]] bool isPlayableLocked(const UndoEntryPtr& entry) const;
         HistoryResult performPlayback(bool undo_direction, size_t count);
+
+        std::optional<std::string> active_workspace_;
 
         std::deque<UndoEntryPtr> undo_stack_;
         std::deque<UndoEntryPtr> redo_stack_;

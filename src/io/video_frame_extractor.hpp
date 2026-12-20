@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,6 +20,11 @@
 #include "io/video/video_color.hpp"
 
 namespace lfs::io {
+
+    enum class FramePatternError { None,
+                                   Placeholder,
+                                   Filename };
+    [[nodiscard]] FramePatternError resolveFramePattern(const std::filesystem::path& source_path, int preset, std::string_view custom, std::string& pattern);
 
     // Supports %d, %0Nd zero-padding, %% escaping, and legacy %000 zero-padding.
     [[nodiscard]] std::string formatFrameFilenameStem(std::string_view pattern, int frame_number);
@@ -48,6 +54,11 @@ namespace lfs::io {
         FPS,     // Extract at specific FPS
         INTERVAL // Extract every N frames
     };
+
+    [[nodiscard]] constexpr bool extractionEndReached(const ExtractionMode mode, const double frame_time,
+                                                      const double end_time) noexcept {
+        return mode == ExtractionMode::FPS ? frame_time >= end_time : frame_time > end_time;
+    }
 
     enum class ImageFormat {
         PNG,
@@ -83,6 +94,8 @@ namespace lfs::io {
         struct Segment {
             double start = 0.0;
             double end = -1.0;
+            // A single Capture cell selects the presentation time nearest its playhead.
+            double sample_time = -1.0;
         };
 
         using WrittenFrame = core::ExtractedFrame;
@@ -106,6 +119,8 @@ namespace lfs::io {
             // Kept stretches in time order, touching ones extracted as one; when set they replace the trim range.
             // Frames keep their source frame numbers, so the stretches cut between them leave gaps in the names.
             std::vector<Segment> segments;
+            // Optional source presentation times, owned by the caller for the extraction lifetime.
+            std::span<const double> source_frame_times;
 
             // Resolution
             ResolutionMode resolution_mode = ResolutionMode::Original;

@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "runner.hpp"
+#include "core/events.hpp"
 #include "core/native_fs.hpp"
+#include "core/slam_capture_path.hpp"
 #include "package_manager.hpp"
 #include "python_buffer_analysis.hpp"
 
@@ -2566,7 +2568,7 @@ def _lfs_format_code(code, comment_preamble):
                            const std::filesystem::path& output_path,
                            const std::filesystem::path& calibration_path,
                            const std::vector<std::filesystem::path>& mask_paths,
-                           const bool append_videos) {
+                           const bool append_videos, const bool extraction) {
         if (paths.empty() && calibration_path.empty() && mask_paths.empty())
             return false;
         if (const auto init = ensure_initialized(); !init) {
@@ -2597,8 +2599,13 @@ def _lfs_format_code(code, comment_preamble):
         const std::string calib_utf8 =
             calibration_path.empty() ? std::string{} : lfs::core::path_to_utf8(calibration_path);
 
+        const bool rig_extraction = extraction && std::ranges::any_of(paths, [](const auto& path) {
+                                        return core::is_rig_video_file_extension(core::path_to_utf8(path.extension()));
+                                    });
+        bool use_legacy = false;
         if (PyObject* cap_mod = PyImport_ImportModule("lfs_plugins.capture")) {
-            if (!query_legacy_capture_windows(cap_mod)) {
+            use_legacy = query_legacy_capture_windows(cap_mod);
+            if (!use_legacy || rig_extraction) {
                 PyObject* open_fn = PyObject_GetAttrString(cap_mod, "open_capture");
                 Py_DECREF(cap_mod);
                 if (open_fn && PyCallable_Check(open_fn)) {
@@ -2607,6 +2614,8 @@ def _lfs_format_code(code, comment_preamble):
                     PyTuple_SET_ITEM(py_args, 1, PyBool_FromLong(auto_start ? 1 : 0));
                     PyTuple_SET_ITEM(py_args, 2, PyUnicode_FromStringAndSize(output_utf8.data(), static_cast<Py_ssize_t>(output_utf8.size())));
                     PyObject* py_kwargs = PyDict_New();
+                    if (extraction)
+                        PyDict_SetItemString(py_kwargs, "extraction", Py_True);
                     if (append_videos)
                         PyDict_SetItemString(py_kwargs, "append_videos", Py_True);
                     if (!calib_utf8.empty()) {
@@ -2633,8 +2642,9 @@ def _lfs_format_code(code, comment_preamble):
                         LOG_ERROR("Failed to open capture '{}' in Capture", label_utf8);
                         return false;
                     }
+                    const bool accepted = PyObject_IsTrue(py_res) == 1;
                     Py_DECREF(py_res);
-                    return true;
+                    return accepted;
                 }
                 Py_XDECREF(open_fn);
                 PyErr_Clear();
@@ -2643,6 +2653,13 @@ def _lfs_format_code(code, comment_preamble):
             }
         } else {
             PyErr_Clear();
+        }
+
+        if (extraction) {
+            if (!use_legacy || rig_extraction || paths.empty())
+                return false;
+            core::events::cmd::ShowVideoExtractor{.video_path = paths.front(), .video_paths = paths}.emit();
+            return true;
         }
 
         PyObject* slam_mod = PyImport_ImportModule("lfs_plugins.slam_panel");
