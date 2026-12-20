@@ -4205,3 +4205,728 @@ TEST(MRNFStrategyTest, PeakSalienceProtectsHighPeakSmallSplats) {
     EXPECT_NEAR(scores[1], std::pow(0.5f, 0.75f) * std::pow(0.90f, 0.75f), 1e-5f);
     EXPECT_GT(scores[1], scores[0]);
 }
+
+namespace {
+    // Helper: constructs a pinhole camera at `eye` looking at `target` with world-up `world_up`.
+    std::shared_ptr<Camera> make_oriented_camera(
+        const std::array<float, 3>& eye,
+        const std::array<float, 3>& target,
+        const std::array<float, 3>& world_up,
+        const int uid) {
+        auto normalize = [](std::array<float, 3> v) {
+            const float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            return std::array<float, 3>{v[0] / len, v[1] / len, v[2] / len};
+        };
+        auto cross = [](const std::array<float, 3>& a, const std::array<float, 3>& b) {
+            return std::array<float, 3>{
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            };
+        };
+        const auto fwd = normalize({target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]});
+        // Camera convention: +Z forward, +X right, +Y down (-row1 = camera up).
+        const auto right = normalize(cross(fwd, world_up));
+        const auto down = normalize(cross(fwd, right));
+        std::vector<float> R_data = {
+            right[0],
+            right[1],
+            right[2],
+            down[0],
+            down[1],
+            down[2],
+            fwd[0],
+            fwd[1],
+            fwd[2],
+        };
+        std::vector<float> T_data = {
+            -(right[0] * eye[0] + right[1] * eye[1] + right[2] * eye[2]),
+            -(down[0] * eye[0] + down[1] * eye[1] + down[2] * eye[2]),
+            -(fwd[0] * eye[0] + fwd[1] * eye[1] + fwd[2] * eye[2]),
+        };
+        auto R = Tensor::from_vector(R_data, TensorShape({3, 3}), Device::CPU).cuda();
+        auto T = Tensor::from_vector(T_data, TensorShape({3}), Device::CPU).cuda();
+        return std::make_shared<Camera>(
+            R, T, 100.f, 100.f, 4.f, 4.f, Tensor(), Tensor(),
+            CameraModelType::PINHOLE, "cam_" + std::to_string(uid), "", std::filesystem::path{}, 8, 8, uid);
+    }
+
+    // Builds a dense planar ground patch across [-2.3, 2.3]^2 (with optional overhead canopy points
+    // and optional 3D rotation to test non-axis-aligned gravity frames) plus corner anchors at (+/-8, 0, +/-8).
+    SplatData make_dense_ground_cloud(
+        const int pts_per_cell = 5,
+        const bool add_roof_over_center = false,
+        const std::vector<std::array<float, 3>>& extra_points = {},
+        const float tilt_z_rad = 0.0f) {
+        constexpr int kGrid = 46;
+        constexpr float kCell = 0.10f;
+        constexpr float kHalf = 0.5f * static_cast<float>(kGrid) * kCell;
+        constexpr int kCornerAnchors = 45;
+        const int n = kGrid * kGrid * pts_per_cell + 4 * kCornerAnchors + static_cast<int>(extra_points.size());
+        auto sd = create_mrnf_test_splat_data(n, 0);
+        std::vector<float> means(static_cast<size_t>(n) * 3u, 0.0f);
+        std::vector<float> scales(static_cast<size_t>(n) * 3u, std::log(0.15f));
+        const float ct = std::cos(tilt_z_rad);
+        const float st = std::sin(tilt_z_rad);
+        auto rot = [&](const float x, const float y, const float z) -> std::array<float, 3> {
+            return {ct * x - st * y, st * x + ct * y, z};
+        };
+        int idx = 0;
+        for (int ix = 0; ix < kGrid; ++ix) {
+            for (int iz = 0; iz < kGrid; ++iz) {
+                const float bx = -kHalf + (static_cast<float>(ix) + 0.5f) * kCell;
+                const float bz = -kHalf + (static_cast<float>(iz) + 0.5f) * kCell;
+                const bool under_roof = add_roof_over_center && (std::abs(bx) <= 1.5f && std::abs(bz) <= 1.5f);
+                for (int k = 0; k < pts_per_cell; ++k) {
+                    const float jitter = 0.005f * static_cast<float>((k % 3) - 1);
+                    const float y =
+                        (under_roof && k >= pts_per_cell - 2) ? 12.0f : (0.005f * static_cast<float>(k));
+                    const auto p = rot(bx + jitter, y, bz - jitter);
+                    means[static_cast<size_t>(idx) * 3u + 0u] = p[0];
+                    means[static_cast<size_t>(idx) * 3u + 1u] = p[1];
+                    means[static_cast<size_t>(idx) * 3u + 2u] = p[2];
+                    ++idx;
+                }
+            }
+        }
+        const float corners[4][2] = {{-8.0f, -8.0f}, {-8.0f, 8.0f}, {8.0f, -8.0f}, {8.0f, 8.0f}};
+        for (int c = 0; c < 4; ++c) {
+            for (int k = 0; k < kCornerAnchors; ++k) {
+                const auto p = rot(corners[c][0], 0.0f, corners[c][1]);
+                means[static_cast<size_t>(idx) * 3u + 0u] = p[0];
+                means[static_cast<size_t>(idx) * 3u + 1u] = p[1];
+                means[static_cast<size_t>(idx) * 3u + 2u] = p[2];
+                ++idx;
+            }
+        }
+        for (const auto& ep : extra_points) {
+            const auto p = rot(ep[0], ep[1], ep[2]);
+            means[static_cast<size_t>(idx) * 3u + 0u] = p[0];
+            means[static_cast<size_t>(idx) * 3u + 1u] = p[1];
+            means[static_cast<size_t>(idx) * 3u + 2u] = p[2];
+            ++idx;
+        }
+        sd.means().copy_(Tensor::from_vector(means, {static_cast<size_t>(n), 3}, Device::CUDA));
+        sd.scaling_raw().copy_(Tensor::from_vector(scales, {static_cast<size_t>(n), 3}, Device::CUDA));
+        return sd;
+    }
+
+    std::shared_ptr<CameraDataset> make_orbit_above_ground_dataset(
+        const int count,
+        const float radius = 2.0f,
+        const float height = 1.0f,
+        const bool bilateral = false,
+        const bool flipped_up = false,
+        const float tilt_z_rad = 0.0f) {
+        const float ct = std::cos(tilt_z_rad);
+        const float st = std::sin(tilt_z_rad);
+        auto rot = [&](const std::array<float, 3>& v) -> std::array<float, 3> {
+            return {ct * v[0] - st * v[1], st * v[0] + ct * v[1], v[2]};
+        };
+        std::vector<std::shared_ptr<Camera>> cams;
+        cams.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            const float ang = 2.0f * 3.14159265f * static_cast<float>(i) / static_cast<float>(count);
+            const float sign_h = (bilateral && (i % 2 == 1)) ? -1.0f : 1.0f;
+            const auto eye = rot({radius * std::cos(ang), sign_h * height, radius * std::sin(ang)});
+            const auto up = rot((flipped_up && (i % 2 == 1)) ? std::array<float, 3>{0.0f, -1.0f, 0.0f}
+                                                             : std::array<float, 3>{0.0f, 1.0f, 0.0f});
+            cams.push_back(make_oriented_camera(eye, {0.0f, 0.0f, 0.0f}, up, i));
+        }
+        DatasetConfig cfg;
+        cfg.test_every = 1000;
+        return std::make_shared<CameraDataset>(std::move(cams), cfg, CameraDataset::Split::ALL);
+    }
+} // namespace
+
+TEST(MRNFStrategyTest, SupportEnvelopeBuildsAndFailsOpenAcrossCaptureGeometries) {
+    // 1) Level orbit with ~27 deg downward pitch builds an active envelope recovering +Y gravity.
+    {
+        auto sd = make_dense_ground_cloud(/*pts_per_cell=*/5);
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        params.max_cap = static_cast<int>(sd.size());
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+        mrnf.initialize(params);
+        EXPECT_TRUE(mrnf.subsurface_guard_active());
+        const auto kp = mrnf._support_envelope.kernel_params();
+        EXPECT_NEAR(kp.n_y, 1.0f, 0.02f);
+        EXPECT_GT(kp.nx, 0);
+        EXPECT_GT(kp.ny, 0);
+    }
+
+    // 2) Arbitrary tilted world gravity (35 deg around Z) is recovered accurately via lod_merge_math Jacobi.
+    {
+        constexpr float kTilt = 0.610865f; // 35 deg
+        auto sd = make_dense_ground_cloud(/*pts_per_cell=*/5, false, {}, kTilt);
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f, false, false, kTilt));
+        mrnf.initialize(params);
+        EXPECT_TRUE(mrnf.subsurface_guard_active());
+        const auto kp = mrnf._support_envelope.kernel_params();
+        EXPECT_NEAR(kp.n_x, -std::sin(kTilt), 0.02f);
+        EXPECT_NEAR(kp.n_y, std::cos(kTilt), 0.02f);
+        EXPECT_NEAR(kp.n_z, 0.0f, 0.02f);
+    }
+
+    // 3) Suppressed outlier seeds (opacity_raw <= -5.0f) are excluded so they cannot drag floor_h down.
+    {
+        std::vector<std::array<float, 3>> deep_outliers;
+        for (int i = 0; i < 600; ++i) {
+            const float x = -1.5f + 3.0f * static_cast<float>(i % 30) / 29.0f;
+            const float z = -1.5f + 3.0f * static_cast<float>(i / 30) / 19.0f;
+            deep_outliers.push_back({x, -12.0f, z});
+        }
+        auto sd = make_dense_ground_cloud(5, false, deep_outliers);
+        const size_t n = static_cast<size_t>(sd.size());
+        auto op_cpu = sd.opacity_raw().cpu().to_vector();
+        for (size_t i = n - deep_outliers.size(); i < n; ++i) {
+            op_cpu[i] = -10.0f;
+        }
+        sd.opacity_raw().copy_(Tensor::from_vector(op_cpu, {n, 1}, Device::CUDA));
+
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+        mrnf.initialize(params);
+        ASSERT_TRUE(mrnf.subsurface_guard_active());
+        EXPECT_GT(mrnf._support_envelope.kernel_params().floor_h, -1.0f);
+    }
+
+    // 4) Spread rejection marks ambiguous multi-layer cells as NaN and NEVER re-imputes them from neighbors.
+    {
+        auto sd = make_dense_ground_cloud(5, /*add_roof_over_center=*/true);
+        auto ds = make_orbit_above_ground_dataset(16, 2.0f, 1.0f);
+        std::vector<SupportEnvelopeCameraSample> cams;
+        for (const auto& cam : ds->get_cameras()) {
+            const auto pos = cam->cam_position().cpu().contiguous();
+            const float* p = pos.ptr<float>();
+            cams.push_back({{p[0], p[1], p[2]}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, true});
+        }
+        SupportEnvelope env;
+        ASSERT_TRUE(env.build(cams, sd.means(), sd.opacity_raw(), /*max_spread_mult=*/2.0));
+        const auto kp = env.kernel_params();
+        const auto grid = env.grid().cpu().to_vector();
+        // Verify interior roof-over-ground cell at (0, 0) stays strictly NaN (not re-imputed),
+        // while an unambiguous single-layer outer ground cell around (2.0, 0.0) stays finite.
+        auto cell_at = [&](const float x, const float z) -> float {
+            const float u = x * kp.e1_x + z * kp.e1_z;
+            const float v = x * kp.e2_x + z * kp.e2_z;
+            const int iu = static_cast<int>(std::floor((u - kp.u0) * kp.inv_cell));
+            const int iv = static_cast<int>(std::floor((v - kp.v0) * kp.inv_cell));
+            EXPECT_GE(iu, 0);
+            EXPECT_LT(iu, kp.nx);
+            EXPECT_GE(iv, 0);
+            EXPECT_LT(iv, kp.ny);
+            return grid[static_cast<size_t>(iu) * static_cast<size_t>(kp.ny) + static_cast<size_t>(iv)];
+        };
+        EXPECT_TRUE(std::isnan(cell_at(0.0f, 0.0f)));
+        EXPECT_TRUE(std::isnan(cell_at(1.0f, 1.0f)));
+        EXPECT_TRUE(std::isfinite(cell_at(2.0f, 0.0f)));
+    }
+
+    // 5) Fail-open cases: bilateral cameras, incoherent camera-up, pitched straight-line pass,
+    //    and disabled modes (LiDAR, flat_init, random, GUT, stop_refine == 0).
+    {
+        auto sd = make_dense_ground_cloud(5);
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f, /*bilateral=*/true));
+        mrnf.initialize(params);
+        EXPECT_FALSE(mrnf.subsurface_guard_active());
+    }
+    {
+        auto sd = make_dense_ground_cloud(5);
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f, false, /*flipped_up=*/true));
+        mrnf.initialize(params);
+        EXPECT_FALSE(mrnf.subsurface_guard_active());
+    }
+    {
+        // Straight-line pitched pass (degenerate right-axis fan with up_coherence < 0.90) must fail open.
+        auto sd = make_dense_ground_cloud(5);
+        std::vector<std::shared_ptr<Camera>> cams;
+        for (int i = 0; i < 12; ++i) {
+            const float x = -1.5f + 0.25f * static_cast<float>(i);
+            cams.push_back(make_oriented_camera({x, 1.5f, 1.5f}, {x, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, i));
+        }
+        DatasetConfig cfg;
+        cfg.test_every = 1000;
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        mrnf.set_training_dataset(std::make_shared<CameraDataset>(std::move(cams), cfg, CameraDataset::Split::ALL));
+        mrnf.initialize(params);
+        EXPECT_FALSE(mrnf.subsurface_guard_active());
+    }
+    for (int mode = 0; mode < 5; ++mode) {
+        auto sd = make_dense_ground_cloud(5);
+        MRNF mrnf(sd);
+        auto params = param::OptimizationParameters::mrnf_defaults();
+        if (mode == 0)
+            params.use_lidar_priors = true;
+        else if (mode == 1)
+            params.flat_init = true;
+        else if (mode == 2)
+            params.random = true;
+        else if (mode == 3)
+            params.gut = true;
+        else
+            params.stop_refine = 0;
+        mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+        mrnf.initialize(params);
+        EXPECT_FALSE(mrnf.subsurface_guard_active()) << "mode=" << mode;
+    }
+}
+
+TEST(MRNFStrategyTest, ObserverRayCrossingDDACatchesTrueCrossingAndRejectsAboveTerrain) {
+    // Ground patch spans [-2.3, 2.3]^2 with h_cut ~ -0.30, min_depth = 0.5 * floor_margin.
+    // All 6 rows are keep-covered oversized quiet dead rows; only geometry & observer validity differ:
+    //  0: True descending DDA crossing: anchor (0,+1,0) -> outer deep (6,-4,0), crosses h_cut inside grid -> RETIRE (cat=2)
+    //  1: Ray above terrain: anchor (0,+10,0) -> outer deep (6,-10,0), stays h>=+2.3 over grid -> PROTECTED
+    //  2: Grazing horizon ray: anchor (0,+2,0) -> distant (100,+0.5,0), stays above h_cut -> PROTECTED
+    //  3: Ascending ray (observer below ground): anchor (0,-2,0) -> (6,-1,0) -> PROTECTED
+    //  4: Missing/unobserved anchor (v=-1): outer deep (6,-4,0) -> PROTECTED (rej_no_anchor++)
+    //  5: True local burial inside grid: anchor (0,+1,0) -> local buried (0,-2,0) -> RETIRE (cat=1)
+    auto sd = make_dense_ground_cloud(5);
+    MRNF mrnf(sd);
+    auto params = param::OptimizationParameters::mrnf_defaults();
+    mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+    mrnf.initialize(params);
+    ASSERT_TRUE(mrnf.subsurface_guard_active());
+
+    constexpr size_t N = 6;
+    const auto means = Tensor::from_vector(
+        std::vector<float>{
+            6.0f,
+            -4.0f,
+            0.0f,
+            6.0f,
+            -10.0f,
+            0.0f,
+            100.0f,
+            +0.5f,
+            0.0f,
+            6.0f,
+            -1.0f,
+            0.0f,
+            6.0f,
+            -4.0f,
+            0.0f,
+            0.0f,
+            -2.0f,
+            0.0f,
+        },
+        {N, 3}, Device::CUDA);
+    const auto ray_state = Tensor::from_vector(
+        std::vector<float>{
+            0.0f,
+            +1.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+            0.0f,
+            +10.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+            0.0f,
+            +2.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+            0.0f,
+            -2.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+            0.0f,
+            +1.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            -1.0f,
+            0.0f,
+            +1.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+        },
+        {N, 6}, Device::CUDA);
+    const auto log_scales = Tensor::full({N, 3}, std::log(2.0f), Device::CUDA);
+    const auto peak = Tensor::zeros({N}, Device::CUDA);
+    const auto renders = Tensor::full({N}, 40.0f, Device::CUDA);
+    const auto raw_op = Tensor::full({N}, 3.0f, Device::CUDA);
+    const auto covered = Tensor::zeros({N}, Device::CUDA);
+    const auto proj = Tensor::full({N}, 20.0f, Device::CUDA);
+    const auto win_err = Tensor::zeros({N}, Device::CUDA);
+    auto diag_dev = Tensor::zeros({5}, Device::CUDA, DataType::Int32);
+    auto cat_dev = Tensor::zeros({N}, Device::CUDA, DataType::UInt8);
+
+    lfs::training::mrnf_strategy::SubsurfaceEvidenceArgs subsurf{};
+    subsurf.env = mrnf._support_envelope.kernel_params();
+    subsurf.means = means.ptr<float>();
+    subsurf.log_scales = log_scales.ptr<float>();
+    subsurf.ray_depth_state = ray_state.ptr<float>();
+    subsurf.rendered_count = proj.ptr<float>();
+    subsurf.window_error = win_err.ptr<float>();
+    subsurf.min_proj = 10.0f;
+    subsurf.max_reach = 0.03f;
+    subsurf.giant_log_size_floor = std::log(1.0f);
+    subsurf.min_depth = 0.5f * subsurf.env.floor_margin;
+    subsurf.enable_local = true;
+    subsurf.enable_ray_crossing = true;
+    subsurf.diag_counts = reinterpret_cast<uint32_t*>(diag_dev.ptr<int32_t>());
+    subsurf.category_out = cat_dev.ptr<uint8_t>();
+
+    auto eligible = Tensor::empty({N}, Device::CUDA, DataType::Bool);
+    auto key = Tensor::empty({N}, Device::CUDA, DataType::Float32);
+    lfs::training::mrnf_strategy::launch_mrnf_retire_candidates_and_key(
+        peak.ptr<float>(), renders.ptr<float>(), raw_op.ptr<float>(),
+        nullptr, nullptr, nullptr, 0, covered.ptr<float>(),
+        30.0f, 0.5f, 0.01f, N, eligible.ptr<bool>(), key.ptr<float>(), nullptr, &subsurf);
+
+    const auto elig_v = eligible.cpu().to_vector_bool();
+    const auto key_v = key.cpu().to_vector();
+    const auto cat_v = cat_dev.cpu().contiguous();
+    const uint8_t* cats = cat_v.ptr<uint8_t>();
+    const auto diag_v = diag_dev.cpu().contiguous();
+    const int32_t* dc = diag_v.ptr<int32_t>();
+
+    EXPECT_TRUE(elig_v[0]); // true descending DDA crossing
+    EXPECT_EQ(cats[0], 2u);
+    EXPECT_NEAR(key_v[0], -1.0f, 1e-5f);
+    EXPECT_FALSE(elig_v[1]); // stays above terrain over entire supported grid
+    EXPECT_FALSE(elig_v[2]); // horizon ray above terrain
+    EXPECT_FALSE(elig_v[3]); // ascending ray
+    EXPECT_FALSE(elig_v[4]); // missing observer anchor
+    EXPECT_TRUE(elig_v[5]);  // local burial
+    EXPECT_EQ(cats[5], 1u);
+    EXPECT_NEAR(key_v[5], -1.0f, 1e-5f);
+    EXPECT_EQ(dc[0], 1); // cand_local
+    EXPECT_EQ(dc[1], 1); // cand_ray
+    EXPECT_EQ(dc[2], 1); // rej_no_anchor
+    EXPECT_EQ(dc[3], 0); // rej_high_reach
+    EXPECT_EQ(dc[4], 0); // rej_win_err
+}
+
+TEST(MRNFStrategyTest, ConservativeSubsurfaceBurialOverridesKeepCoveredAndHonorsVetoes) {
+    // Part A: Direct kernel verification of every conservative veto and preserved dead/live key order:
+    //  0: buried giant, peak=0.0, reach=0.0, quiet -> ELIGIBLE (key=-1.000, cat=1)
+    //  1: buried giant, peak=0.005, reach~0.005, quiet -> ELIGIBLE (key=-0.995, cat=1)
+    //  2: buried giant, peak=0.02 >= dead_peak -> PROTECTED (rej_high_reach++)
+    //  3: buried giant, peak=0.008, op=0.20 => reach=0.04 >= 0.03 -> PROTECTED (rej_high_reach++)
+    //  4: buried giant, window_error=0.01 > 0 -> PROTECTED (rej_win_err++)
+    //  5: buried giant, opp_error=10 > view_count=5 -> PROTECTED
+    //  6: buried giant, proj=3 < min_proj=10 -> PROTECTED
+    //  7: buried giant, renders=10 < grace=30 -> PROTECTED (no grace bypass)
+    //  8: buried non-giant (log_scale < floor) -> PROTECTED
+    //  9: ordinary above-ground dead row (peak=0.002, covered_factor=1.0) -> ELIGIBLE (key=-0.998, cat=0)
+    auto sd_k = make_dense_ground_cloud(5);
+    MRNF mrnf_k(sd_k);
+    auto params_k = param::OptimizationParameters::mrnf_defaults();
+    mrnf_k.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+    mrnf_k.initialize(params_k);
+    ASSERT_TRUE(mrnf_k.subsurface_guard_active());
+
+    constexpr size_t K = 10;
+    std::vector<float> means_k(K * 3u, 0.0f);
+    std::vector<float> ray_k(K * 6u, 0.0f);
+    std::vector<float> scales_k(K * 3u, std::log(2.0f));
+    for (size_t i = 0; i < K; ++i) {
+        means_k[i * 3u + 1u] = (i == 9) ? +0.2f : -1.5f;
+        ray_k[i * 6u + 1u] = +1.0f;
+        ray_k[i * 6u + 5u] = 1.0f;
+    }
+    scales_k[8 * 3u + 0u] = std::log(0.2f);
+    scales_k[8 * 3u + 1u] = std::log(0.2f);
+    scales_k[8 * 3u + 2u] = std::log(0.2f);
+
+    const auto means_t = Tensor::from_vector(means_k, {K, 3}, Device::CUDA);
+    const auto ray_t = Tensor::from_vector(ray_k, {K, 6}, Device::CUDA);
+    const auto scales_t = Tensor::from_vector(scales_k, {K, 3}, Device::CUDA);
+    const auto peak_t = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.005f, 0.02f, 0.008f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.002f},
+        {K}, Device::CUDA);
+    const auto renders_t = Tensor::from_vector(
+        std::vector<float>{40.0f, 40.0f, 40.0f, 40.0f, 40.0f, 40.0f, 40.0f, 10.0f, 40.0f, 40.0f},
+        {K}, Device::CUDA);
+    // Row 3 has logit(-1.386294) => sigmoid=0.20, so peak 0.008 => reach 0.04 >= 0.03.
+    const auto raw_op_t = Tensor::from_vector(
+        std::vector<float>{4.0f, 4.0f, 4.0f, -1.386294f, 4.0f, 4.0f, 4.0f, 4.0f, 4.0f, 4.0f},
+        {K}, Device::CUDA);
+    const auto covered_t = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f},
+        {K}, Device::CUDA);
+    const auto proj_t = Tensor::from_vector(
+        std::vector<float>{20.0f, 20.0f, 20.0f, 20.0f, 20.0f, 20.0f, 3.0f, 20.0f, 20.0f, 20.0f},
+        {K}, Device::CUDA);
+    const auto win_err_t = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f, 0.01f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {K}, Device::CUDA);
+    const auto opp_err_t = Tensor::from_vector(
+        std::vector<float>{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+        {K}, Device::CUDA);
+    const auto view_cnt_t = Tensor::full({K}, 5.0f, Device::CUDA);
+    auto diag_t = Tensor::zeros({5}, Device::CUDA, DataType::Int32);
+    auto cat_t = Tensor::zeros({K}, Device::CUDA, DataType::UInt8);
+
+    lfs::training::mrnf_strategy::SubsurfaceEvidenceArgs subsurf{};
+    subsurf.env = mrnf_k._support_envelope.kernel_params();
+    subsurf.means = means_t.ptr<float>();
+    subsurf.log_scales = scales_t.ptr<float>();
+    subsurf.ray_depth_state = ray_t.ptr<float>();
+    subsurf.rendered_count = proj_t.ptr<float>();
+    subsurf.window_error = win_err_t.ptr<float>();
+    subsurf.opp_error = opp_err_t.ptr<float>();
+    subsurf.view_count = view_cnt_t.ptr<float>();
+    subsurf.min_proj = 10.0f;
+    subsurf.max_reach = 0.03f;
+    subsurf.giant_log_size_floor = std::log(1.0f);
+    subsurf.min_depth = 0.5f * subsurf.env.floor_margin;
+    subsurf.enable_local = true;
+    subsurf.enable_ray_crossing = true;
+    subsurf.diag_counts = reinterpret_cast<uint32_t*>(diag_t.ptr<int32_t>());
+    subsurf.category_out = cat_t.ptr<uint8_t>();
+
+    auto elig_t = Tensor::empty({K}, Device::CUDA, DataType::Bool);
+    auto key_t = Tensor::empty({K}, Device::CUDA, DataType::Float32);
+    lfs::training::mrnf_strategy::launch_mrnf_retire_candidates_and_key(
+        peak_t.ptr<float>(), renders_t.ptr<float>(), raw_op_t.ptr<float>(),
+        nullptr, nullptr, nullptr, 0, covered_t.ptr<float>(),
+        30.0f, 0.5f, 0.01f, K, elig_t.ptr<bool>(), key_t.ptr<float>(), nullptr, &subsurf);
+
+    const auto ev = elig_t.cpu().to_vector_bool();
+    const auto kv = key_t.cpu().to_vector();
+    const auto dv = diag_t.cpu().contiguous();
+    const int32_t* dc = dv.ptr<int32_t>();
+    EXPECT_TRUE(ev[0]);
+    EXPECT_TRUE(ev[1]);
+    EXPECT_FALSE(ev[2]);
+    EXPECT_FALSE(ev[3]);
+    EXPECT_FALSE(ev[4]);
+    EXPECT_FALSE(ev[5]);
+    EXPECT_FALSE(ev[6]);
+    EXPECT_FALSE(ev[7]);
+    EXPECT_FALSE(ev[8]);
+    EXPECT_TRUE(ev[9]);
+    // Exact original dead key ordering: row 0 (-1.0) < row 9 (-0.998) < row 1 (-0.995).
+    EXPECT_LT(kv[0], kv[9]);
+    EXPECT_LT(kv[9], kv[1]);
+    EXPECT_NEAR(kv[0], -1.0f, 1e-5f);
+    EXPECT_NEAR(kv[9], -0.998f, 1e-5f);
+    EXPECT_NEAR(kv[1], -0.995f, 1e-5f);
+    EXPECT_EQ(dc[0], 2); // cand_local
+    EXPECT_EQ(dc[1], 0); // cand_ray
+    EXPECT_EQ(dc[2], 0); // rej_no_anchor
+    EXPECT_EQ(dc[3], 2); // rej_high_reach (rows 2 and 3)
+    EXPECT_EQ(dc[4], 1); // rej_win_err (row 4)
+
+    // Part B: End-to-end MRNF::covered_factor() and MRNF::retire_lowest_reach() verification:
+    //  - Normal covered_factor() decay shelter stays intact (< 0.05) for buried and above-ground rows.
+    //  - Only retirement overrides keep_covered for row A, honoring frozen/free/pruned exclusions and budget.
+    std::vector<std::array<float, 3>> extra(5, {0.0f, 0.0f, 0.0f});
+    auto sd = make_dense_ground_cloud(5, false, extra);
+    const size_t n = static_cast<size_t>(sd.size());
+    const size_t row_a = n - 5;
+    const size_t row_b = n - 4;
+    const size_t row_c = n - 3;
+    const size_t row_d = n - 2;
+    const size_t row_e = n - 1;
+
+    MRNF mrnf(sd);
+    auto params = param::OptimizationParameters::mrnf_defaults();
+    params.max_cap = static_cast<int>(n);
+    params.start_refine = 100;
+    params.refine_every = 50;
+    params.grow_until_iter = 2000;
+    params.stop_refine = 2500;
+    params.iterations = 3000;
+    mrnf.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+    mrnf.initialize(params);
+    ASSERT_TRUE(mrnf.subsurface_guard_active());
+
+    // Move rows A, C, D, E below the built support envelope (simulating post-init subsurface drift)
+    // while placing row B above the ground.
+    auto means_cpu = sd.means().cpu().to_vector();
+    means_cpu[row_a * 3u + 1u] = -1.5f;
+    means_cpu[row_b * 3u + 1u] = +0.2f;
+    means_cpu[row_c * 3u + 1u] = -1.5f;
+    means_cpu[row_d * 3u + 1u] = -1.5f;
+    means_cpu[row_e * 3u + 1u] = -1.5f;
+    sd.means().copy_(Tensor::from_vector(means_cpu, {n, 3}, Device::CUDA));
+
+    auto scales_cpu = sd.scaling_raw().cpu().to_vector();
+    auto op_cpu = sd.opacity_raw().cpu().to_vector();
+    for (size_t r : {row_a, row_b, row_c, row_d, row_e}) {
+        scales_cpu[r * 3 + 0] = std::log(2.0f);
+        scales_cpu[r * 3 + 1] = std::log(2.0f);
+        scales_cpu[r * 3 + 2] = std::log(2.0f);
+        op_cpu[r] = 3.0f;
+    }
+    sd.scaling_raw().copy_(Tensor::from_vector(scales_cpu, {n, 3}, Device::CUDA));
+    sd.opacity_raw().copy_(Tensor::from_vector(op_cpu, {n, 1}, Device::CUDA));
+    sd.set_frozen_ranges({{row_c, 1u}});
+
+    mrnf.ensure_peak_rows();
+    std::vector<float> peak_h(n, 0.9f);
+    std::vector<float> renders_h(n, 40.0f);
+    std::vector<float> proj_h(n, 20.0f);
+    std::vector<float> win_err_h(n, 0.0f);
+    std::vector<float> ray_h(n * 6u, 0.0f);
+    for (size_t i = 0; i < n; ++i) {
+        ray_h[i * 6u + 1u] = +1.0f;
+        ray_h[i * 6u + 5u] = 1.0f;
+    }
+    for (size_t r : {row_a, row_b, row_c, row_d, row_e}) {
+        peak_h[r] = 0.005f;
+    }
+    mrnf._blend_peak.copy_(Tensor::from_vector(peak_h, {n}, Device::CUDA));
+    mrnf._renders.copy_(Tensor::from_vector(renders_h, {n}, Device::CUDA));
+    mrnf._rendered_count.copy_(Tensor::from_vector(proj_h, {n}, Device::CUDA));
+    mrnf._refine_weight_max = Tensor::from_vector(win_err_h, {n}, Device::CUDA);
+    mrnf._ray_depth_state = Tensor::from_vector(ray_h, {n, 6}, Device::CUDA);
+
+    mrnf._free_mask.index_put_(
+        Tensor::from_vector(std::vector<int>{static_cast<int>(row_d)}, {1}, Device::CUDA).to(DataType::Int64),
+        Tensor::ones_bool({1}, Device::CUDA));
+    auto prune_mask = Tensor::zeros_bool({n}, Device::CUDA);
+    prune_mask.index_put_(
+        Tensor::from_vector(std::vector<int>{static_cast<int>(row_e)}, {1}, Device::CUDA).to(DataType::Int64),
+        Tensor::ones_bool({1}, Device::CUDA));
+
+    // Normal covered_factor() remains completely unchanged (both row_a and row_b keep < 0.05 decay factor).
+    mrnf.update_covered_size_floor(prune_mask);
+    const auto cf = mrnf.covered_factor().cpu().to_vector();
+    EXPECT_LT(cf[row_a], 0.05f);
+    EXPECT_LT(cf[row_b], 0.05f);
+
+    mrnf.retire_lowest_reach(300, prune_mask);
+    const auto pm = prune_mask.cpu().to_vector_bool();
+    EXPECT_TRUE(pm[row_a]);  // buried quiet dead giant retired
+    EXPECT_FALSE(pm[row_b]); // above-ground covered giant protected
+    EXPECT_FALSE(pm[row_c]); // frozen excluded
+    EXPECT_FALSE(pm[row_d]); // free excluded
+    EXPECT_TRUE(pm[row_e]);  // remains already-pruned
+
+    const size_t active = mrnf.active_count();
+    const size_t expected_budget = MRNF::retire_count(300, 300, static_cast<int>(params.grow_until_iter), active - 1);
+    EXPECT_LE(mrnf._last_retired, expected_budget);
+}
+
+TEST(MRNFStrategyTest, SupportEnvelopeCheckpointRoundTripAndAppendOnlyCompat) {
+    auto sd = make_dense_ground_cloud(5);
+    MRNF src(sd);
+    auto params = param::OptimizationParameters::mrnf_defaults();
+    src.set_training_dataset(make_orbit_above_ground_dataset(16, 2.0f, 1.0f));
+    src.initialize(params);
+    ASSERT_TRUE(src.subsurface_guard_active());
+
+    const auto src_kp = src._support_envelope.kernel_params();
+    const auto src_grid = src._support_envelope.grid().cpu().to_vector();
+
+    // 1) Round-trip without _opportunity_error: trailing version stays 1 (append-only for older builds!).
+    std::stringstream ss(std::ios::in | std::ios::out | std::ios::binary);
+    src.serialize(ss);
+    src.serialize_trailing_state(ss);
+
+    {
+        std::stringstream ss_hdr(ss.str(), std::ios::in | std::ios::binary);
+        auto sd_chk = make_dense_ground_cloud(5);
+        MRNF chk(sd_chk);
+        chk.initialize(params);
+        chk.deserialize(ss_hdr);
+        uint32_t trailing_ver = 0;
+        ss_hdr.read(reinterpret_cast<char*>(&trailing_ver), sizeof(trailing_ver));
+        EXPECT_EQ(trailing_ver, 1u);
+        // Legacy v1 reader parses peak state and lands directly on the "SENV" trailer tag.
+        chk.read_peak_state(ss_hdr);
+        uint32_t tag = 0;
+        ss_hdr.read(reinterpret_cast<char*>(&tag), sizeof(tag));
+        EXPECT_EQ(tag, 0x53454E56u);
+    }
+
+    auto sd_dst = make_dense_ground_cloud(5);
+    MRNF dst(sd_dst);
+    dst.initialize(params); // no dataset -> no envelope before load
+    EXPECT_FALSE(dst.subsurface_guard_active());
+    ss.seekg(0);
+    dst.deserialize(ss);
+    EXPECT_FALSE(dst._support_envelope.valid());
+    EXPECT_TRUE(dst._support_envelope_attempted);
+    dst.deserialize_trailing_state(ss);
+    ASSERT_TRUE(dst.subsurface_guard_active());
+
+    const auto dst_kp = dst._support_envelope.kernel_params();
+    const auto dst_grid = dst._support_envelope.grid().cpu().to_vector();
+    EXPECT_EQ(dst_kp.nx, src_kp.nx);
+    EXPECT_EQ(dst_kp.ny, src_kp.ny);
+    EXPECT_FLOAT_EQ(dst_kp.n_y, src_kp.n_y);
+    EXPECT_FLOAT_EQ(dst_kp.floor_h, src_kp.floor_h);
+    EXPECT_FLOAT_EQ(dst_kp.floor_margin, src_kp.floor_margin);
+    ASSERT_EQ(dst_grid.size(), src_grid.size());
+    for (size_t i = 0; i < src_grid.size(); ++i) {
+        if (std::isnan(src_grid[i])) {
+            EXPECT_TRUE(std::isnan(dst_grid[i]));
+        } else {
+            EXPECT_FLOAT_EQ(dst_grid[i], src_grid[i]);
+        }
+    }
+
+    // 2) Round-trip WITH _opportunity_error: trailing version stays 2 (append-only after opp payload).
+    const size_t n = static_cast<size_t>(sd.size());
+    src._opportunity_error = Tensor::zeros({n}, Device::CUDA);
+    src._exchange_importance_sum = Tensor::zeros({n}, Device::CUDA);
+    src._exchange_view_count = Tensor::ones({n}, Device::CUDA);
+    src._exchange_birth = Tensor::zeros({n}, Device::CUDA);
+    src._exchange_windows = 3;
+    src._initial_active = n;
+
+    std::stringstream ss_v2(std::ios::in | std::ios::out | std::ios::binary);
+    src.serialize_trailing_state(ss_v2);
+    {
+        uint32_t ver2 = 0;
+        ss_v2.seekg(0);
+        ss_v2.read(reinterpret_cast<char*>(&ver2), sizeof(ver2));
+        EXPECT_EQ(ver2, 2u);
+    }
+    ss_v2.seekg(0);
+    dst.deserialize_trailing_state(ss_v2);
+    EXPECT_TRUE(dst.subsurface_guard_active());
+    EXPECT_EQ(dst._exchange_windows, 3);
+
+    // 3) adopt_checkpoint_state transfers the loaded envelope cleanly.
+    auto sd_live = make_dense_ground_cloud(5);
+    MRNF live(sd_live);
+    live.initialize(params);
+    EXPECT_FALSE(live.subsurface_guard_active());
+    ASSERT_TRUE(live.can_adopt_checkpoint_state(dst));
+    live.adopt_checkpoint_state(dst);
+    EXPECT_TRUE(live.subsurface_guard_active());
+
+    // 4) Legacy v1 trailing state without SENV trailer loads cleanly without rebuilding from trained means.
+    std::stringstream ss_v1(std::ios::in | std::ios::out | std::ios::binary);
+    const uint32_t v1 = 1u;
+    ss_v1.write(reinterpret_cast<const char*>(&v1), sizeof(v1));
+    src.write_peak_state(ss_v1);
+    ss_v1.seekg(0);
+    live.deserialize_trailing_state(ss_v1);
+    EXPECT_FALSE(live._support_envelope.valid());
+    EXPECT_TRUE(live._support_envelope_attempted);
+
+    // 5) Corrupt envelope format version throws cleanly.
+    std::stringstream bad(std::ios::in | std::ios::out | std::ios::binary);
+    const uint32_t bad_fmt = 999u;
+    bad.write(reinterpret_cast<const char*>(&bad_fmt), sizeof(bad_fmt));
+    std::vector<char> pad(128, 0);
+    bad.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+    bad.seekg(0);
+    SupportEnvelope bad_env;
+    EXPECT_THROW(bad_env.read(bad), std::runtime_error);
+}

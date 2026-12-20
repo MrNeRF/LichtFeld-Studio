@@ -7,9 +7,11 @@
 // never reach a photo or show the least of their opacity, and large splats hidden behind others are
 // spared the decay they cannot undo.
 
+#include "core/logger.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "dataset.hpp"
 #include "kernels/mrnf_kernels.hpp"
+#include "lfs/training/ray_depth_step.cuh"
 #include "mrnf.hpp"
 #include "strategy_utils.hpp"
 #include <algorithm>
@@ -33,8 +35,97 @@ namespace lfs::training {
         constexpr float MRNF_KEEP_COVERED_SIZE_FACTOR = 6.0f;
         // Peak blend weight below which a splat is dead: the retire quota takes dead splats first.
         constexpr float MRNF_RETIRE_DEAD_PEAK = 0.01f;
+        // Burial retirement parameters (Arm W):
+        //  - Occluded oversized buried splats (reach < 0.50, >= 6x live median) lose keep-covered shelter
+        //    and rank in [-0.50, -0.01], strictly behind dead rows [-1.00, -0.99).
+        //  - Shallow local burial (depth > 0) and deep DDA crossings (depth > 0.5 * floor_margin, plunge > 0.20)
+        //    honor current-window error veto (<= 1.5 * proj); shallow local stops at 85% of grow_until_iter so
+        //    foreground surfaces cleanly re-seal. Deep local burial (> 0.5 * floor_margin) runs to grow_until_iter.
+        constexpr float MRNF_SUBSURF_RETIRE_MAX_REACH = 0.50f;
+        constexpr float MRNF_SUBSURF_MAX_WIN_ERR_PER_VIEW = 1.5f;
+        constexpr float MRNF_SUBSURF_RAY_MIN_PLUNGE_TAN = 0.20f;
+        constexpr double MRNF_SUBSURF_ENV_MAX_SPREAD_MULT = 2.0;
+        constexpr double MRNF_SUBSURF_SHALLOW_STOP_FRAC = 0.85;
 
     } // namespace
+
+    bool MRNF::should_build_support_envelope() const noexcept {
+        return !_support_envelope_attempted && _params && _params->stop_refine > 0 &&
+               !_temporal_motion && !_params->use_lidar_priors && !surfel_mode() && !_params->flat_init &&
+               !_params->random && !_params->gut && _splat_data && _views && _views->size() >= 4 &&
+               _splat_data->size() >= 500 && _splat_data->means().device() == lfs::core::Device::CUDA;
+    }
+
+    void MRNF::build_support_envelope(const std::vector<SupportEnvelopeCameraSample>& cameras) {
+        if (!should_build_support_envelope()) {
+            return;
+        }
+        _support_envelope_attempted = true;
+        _support_envelope.build(
+            cameras, _splat_data->means(), _splat_data->opacity_raw(), MRNF_SUBSURF_ENV_MAX_SPREAD_MULT);
+    }
+
+    bool MRNF::make_subsurface_evidence(
+        const size_t n,
+        const float max_reach,
+        mrnf_strategy::SubsurfaceEvidenceArgs& out) const {
+        using namespace lfs::core;
+        if (!subsurface_guard_active() || !_splat_data || n == 0 ||
+            !std::isfinite(_covered_log_size_floor) ||
+            _splat_data->means().device() != Device::CUDA ||
+            _splat_data->means().shape()[0] != n ||
+            _splat_data->scaling_raw().device() != Device::CUDA ||
+            _splat_data->scaling_raw().shape()[0] != n) {
+            return false;
+        }
+        if (!_refine_weight_max.is_valid() || _refine_weight_max.device() != Device::CUDA ||
+            _refine_weight_max.numel() != n) {
+            return false;
+        }
+        const cudaStream_t s = getCurrentCUDAStream();
+        _support_envelope.grid().sync_to_stream(s);
+        _refine_weight_max.sync_to_stream(s);
+        const bool has_proj = _rendered_count.is_valid() && _rendered_count.device() == Device::CUDA &&
+                              _rendered_count.numel() == n;
+        if (has_proj) {
+            _rendered_count.sync_to_stream(s);
+        }
+        const float* ray_depth_ptr = nullptr;
+        if (_ray_depth_state.is_valid() && _ray_depth_state.ndim() == 2 &&
+            _ray_depth_state.device() == Device::CUDA &&
+            _ray_depth_state.shape()[0] == n &&
+            _ray_depth_state.shape()[1] == static_cast<size_t>(ray_depth::kStateStride)) {
+            _ray_depth_state.sync_to_stream(s);
+            ray_depth_ptr = _ray_depth_state.ptr<float>();
+        }
+        const size_t every = std::max<size_t>(1u, _params->refine_every);
+        out = {};
+        out.env = _support_envelope.kernel_params();
+        out.means = _splat_data->means().ptr<float>();
+        out.log_scales = _splat_data->scaling_raw().ptr<float>();
+        out.ray_depth_state = ray_depth_ptr;
+        out.rendered_count = has_proj ? _rendered_count.ptr<float>() : nullptr;
+        out.window_error = _refine_weight_max.ptr<float>();
+        if (_opportunity_error.is_valid() && _opportunity_error.numel() == n &&
+            _exchange_view_count.is_valid() && _exchange_view_count.numel() == n) {
+            out.opp_error = _opportunity_error.ptr<float>();
+            out.view_count = _exchange_view_count.ptr<float>();
+        }
+        out.min_proj = static_cast<float>(std::clamp<size_t>(every / 10u, 4u, 16u));
+        out.max_reach = max_reach;
+        out.max_win_err_per_view = MRNF_SUBSURF_MAX_WIN_ERR_PER_VIEW;
+        out.giant_log_size_floor = _covered_log_size_floor;
+        out.min_depth = 0.0f;
+        out.deep_local_min_depth = 0.50f * out.env.floor_margin;
+        out.ray_min_depth = 0.50f * out.env.floor_margin;
+        out.ray_min_plunge_tan = MRNF_SUBSURF_RAY_MIN_PLUNGE_TAN;
+        out.enable_local = true;
+        out.enable_ray_crossing = true;
+        out.ray_bypass_win_err = false;
+        out.post_dead_priority = true;
+        out.kept_only = false;
+        return true;
+    }
 
     // The peak rows need the FastGS backward, which writes each step's peak blend weight.
     bool MRNF::peak_rows_on() const {
@@ -159,21 +250,49 @@ namespace lfs::training {
         if (count == 0 || n == 0 || _blend_peak.numel() != n || _renders.numel() != n) {
             return 0;
         }
-        // Rows that can retire: rendered past the grace, not pruned, free or frozen.
-        Tensor eligible = (_renders >= MRNF_RETIRE_GRACE).logical_and(prune_mask.logical_not());
-        if (_free_mask.is_valid()) {
-            eligible = eligible.logical_and(_free_mask.slice(0, 0, n).logical_not());
+        const Tensor factor = covered_factor();
+        const auto frozen_mask = make_frozen_mask(*_splat_data, n, Device::CUDA);
+        const bool* frozen_ptr =
+            (frozen_mask.is_valid() && frozen_mask.numel() > 0) ? frozen_mask.ptr<bool>() : nullptr;
+        const size_t frozen_n = frozen_ptr ? static_cast<size_t>(frozen_mask.numel()) : 0u;
+        const bool* pruned_ptr = (prune_mask.is_valid() && prune_mask.numel() == n) ? prune_mask.ptr<bool>() : nullptr;
+        const bool* free_ptr = (_free_mask.is_valid() && _free_mask.numel() >= n) ? _free_mask.ptr<bool>() : nullptr;
+        const float* factor_ptr = (factor.is_valid() && factor.numel() == n) ? factor.ptr<float>() : nullptr;
+
+        const int every = static_cast<int>(std::max<size_t>(1u, _params->refine_every));
+        const int first_buried_iter = static_cast<int>(_params->start_refine) + 2 * every;
+        const int stop_shallow_iter =
+            static_cast<int>(MRNF_SUBSURF_SHALLOW_STOP_FRAC * static_cast<double>(_params->grow_until_iter));
+        const int stop_buried_iter = static_cast<int>(_params->grow_until_iter);
+        mrnf_strategy::SubsurfaceEvidenceArgs subsurf{};
+        const bool use_subsurf =
+            iter >= first_buried_iter && iter < stop_buried_iter &&
+            make_subsurface_evidence(n, MRNF_SUBSURF_RETIRE_MAX_REACH, subsurf);
+        // After 85% of grow_until_iter, stop shallow local burial so foreground surfaces
+        // cleanly re-seal while deep local burial and DDA crossings remain active to grow_until_iter.
+        if (use_subsurf && iter >= stop_shallow_iter) {
+            subsurf.min_depth = subsurf.deep_local_min_depth;
         }
-        if (auto trainable = make_trainable_mask(*_splat_data, n, _splat_data->means().device()); trainable.is_valid()) {
-            eligible = eligible.logical_and(trainable);
-        }
-        if (const Tensor factor = covered_factor(); factor.is_valid()) {
-            // Kept rows leave the pool before the pick; the quota is taken from the others.
-            eligible = eligible.logical_and((factor < MRNF_COVERED_REACH).logical_not());
-        }
+
+        Tensor eligible = Tensor::empty({n}, Device::CUDA, DataType::Bool);
         Tensor key = Tensor::empty({n}, Device::CUDA, DataType::Float32);
-        mrnf_strategy::launch_mrnf_retire_key(_blend_peak.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
-                                              MRNF_RETIRE_DEAD_PEAK, n, key.ptr<float>());
+        mrnf_strategy::launch_mrnf_retire_candidates_and_key(
+            _blend_peak.ptr<float>(),
+            _renders.ptr<float>(),
+            _splat_data->opacity_raw().ptr<float>(),
+            pruned_ptr,
+            free_ptr,
+            frozen_ptr,
+            frozen_n,
+            factor_ptr,
+            MRNF_RETIRE_GRACE,
+            MRNF_COVERED_REACH,
+            MRNF_RETIRE_DEAD_PEAK,
+            n,
+            eligible.ptr<bool>(),
+            key.ptr<float>(),
+            nullptr,
+            use_subsurf ? &subsurf : nullptr);
         const bool has_raw_support =
             surfel_mode() && _raw_support_mask.is_valid() && _raw_support_mask.numel() == n;
         if (surfel_mode()) {
@@ -281,10 +400,10 @@ namespace lfs::training {
         const Tensor peak =
             _blend_peak_scale == 1.0 ? _blend_peak : _blend_peak.mul(static_cast<float>(_blend_peak_scale));
         Tensor factor = Tensor::empty({n}, Device::CUDA, DataType::Float32);
-        mrnf_strategy::launch_mrnf_covered_factor(
-            peak.ptr<float>(), _renders.ptr<float>(), _splat_data->opacity_raw().ptr<float>(),
-            _splat_data->scaling_raw().ptr<float>(), MRNF_RETIRE_GRACE, MRNF_COVERED_REACH,
-            _covered_log_size_floor, n, factor.ptr<float>());
+        mrnf_strategy::launch_mrnf_covered_factor(peak.ptr<float>(), _renders.ptr<float>(),
+                                                  _splat_data->opacity_raw().ptr<float>(),
+                                                  _splat_data->scaling_raw().ptr<float>(), MRNF_RETIRE_GRACE,
+                                                  MRNF_COVERED_REACH, _covered_log_size_floor, n, factor.ptr<float>());
         if (_opportunity_error.is_valid() && _opportunity_error.numel() == n) {
             factor.masked_fill_(_opportunity_error > _exchange_view_count, 1.0f);
         }

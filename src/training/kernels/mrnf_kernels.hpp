@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "support_envelope.cuh"
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -266,13 +267,28 @@ namespace lfs::training::mrnf_strategy {
 
     // Need-guided growth: turns the refine window's error into NEED in place,
     //   need = min(error / error_scale, error_max)^power; non-positive and NaN errors give 0.
+    // Optional existing-evidence inputs for damping growth ONLY on strictly observer-verified
+    // buried oversized parents (0 extra persistent bytes/splat, 0 FastGS changes).
+    struct SubsurfaceBurialGrowthArgs {
+        SupportEnvelopeParams env{};
+        const float* means = nullptr;           // [N, 3]
+        const float* log_scales = nullptr;      // [N, 3]
+        const float* raw_opacities = nullptr;   // [N]
+        const float* ray_depth_state = nullptr; // [N, 6]
+        float giant_log_size_floor = 0.0f;      // log(6 * median_scale)
+        float ray_min_depth = 0.0f;             // 0.5 * floor_margin for DDA crossing
+        float ray_min_plunge_tan = 0.20f;       // plunge guard sparing shallow horizons
+        float faint_opacity_cutoff = 0.05f;     // faint buried giants get zero need
+    };
+
     void launch_fold_need(
         float* error_inout,
         float error_scale,
         float error_max,
         float power,
         size_t N,
-        void* stream = nullptr);
+        void* stream = nullptr,
+        const SubsurfaceBurialGrowthArgs* burial = nullptr);
 
     // Peak-salience victim ranking: ranked[i] = cov[i]^cov_alpha * max(blend_peak[i], 1e-6)^peak_beta.
     // Protects small high-opacity detail splats (wires, foliage, text) while recycling large faint blobs.
@@ -295,6 +311,34 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
+    // Optional existing-evidence inputs for conservative retirement-time keep-covered override.
+    // All pointers are borrowed from MRNF's existing per-splat buffers (0 persistent bytes/splat).
+    struct SubsurfaceEvidenceArgs {
+        SupportEnvelopeParams env{};
+        const float* means = nullptr;           // [N, 3] world positions
+        const float* log_scales = nullptr;      // [N, 3] log scales
+        const float* ray_depth_state = nullptr; // [N, 6] borrowed observer anchor state
+        const float* rendered_count = nullptr;  // [N] projected views in current window
+        const float* window_error = nullptr;    // [N] current-window unaveraged error sum
+        const float* opp_error = nullptr;       // [N] persistent-growth error sum (optional)
+        const float* view_count = nullptr;      // [N] persistent-growth view count (optional)
+        float min_proj = 0.0f;                  // min projected views in current window
+        float max_reach = 0.03f;                // max recent peak / opacity
+        float max_win_err_per_view = 0.0f;      // <0 disables win_err veto; 0 requires exact 0; >0 ratio * max(1, proj)
+        float giant_log_size_floor = 0.0f;      // log(6 * median_scale)
+        float min_depth = 0.0f;                 // local burial depth below h_cut (world units)
+        float deep_local_min_depth = 0.0f;      // >0: local depth beyond which win_err veto lifts (impossible deep burial)
+        float ray_min_depth = 0.0f;             // DDA crossing depth below h_cut (defaults to min_depth if <=0)
+        float ray_min_plunge_tan = 0.0f;        // min downward slope (drop/horiz) for DDA crossing (spares horizons)
+        bool enable_local = false;              // conservative local burial under finite h_cut
+        bool enable_ray_crossing = false;       // grid-clipped 2D DDA observer-ray crossing
+        bool ray_bypass_win_err = false;        // if true, verified deep DDA crossings also bypass win_err veto
+        bool post_dead_priority = false;        // rank live buried giants in [-0.50, -0.01], strictly behind dead rows
+        bool kept_only = true;                  // if false, also classify faint/non-kept buried giants
+        uint32_t* diag_counts = nullptr;        // optional [5] counters: local, ray, no_anchor, high_reach, win_err
+        uint8_t* category_out = nullptr;        // optional [N] tag: 0=ordinary, 1=local_buried, 2=ray_buried
+    };
+
     // Keep covered. A row's reach: for a row rendered at least grace times, clamp(peak / max(sigmoid(raw
     // opacity), 1e-6), 0, 1), the share of its opacity that reached a photo in its best recent view; 1 for the
     // others. factor: the reach for a kept row (reach < keep_reach and largest log-scale >= log_size_floor), 1 for
@@ -315,6 +359,28 @@ namespace lfs::training::mrnf_strategy {
     // the reach of every other row, as in launch_mrnf_covered_factor.
     void launch_mrnf_retire_key(const float* peak, const float* raw_opacities, float dead_peak, size_t N, float* key,
                                 void* stream = nullptr);
+
+    // Fused retirement eligibility and ascending rank key: computes eligible[i] and key[i] in one pass.
+    // Preserves ordinary dead [-1, -1 + dead_peak) and live [0, 1] key ordering identically. When subsurf
+    // is provided, oversized visually-inactive keep-covered rows that are quiet in the current window and
+    // contradicted by a valid observer's support envelope lose keep-covered shelter in this selector only.
+    void launch_mrnf_retire_candidates_and_key(
+        const float* peak,
+        const float* renders,
+        const float* raw_opacities,
+        const bool* prune_mask,
+        const bool* free_mask,
+        const bool* frozen_mask,
+        size_t frozen_mask_size,
+        const float* covered_factor,
+        float grace,
+        float keep_reach,
+        float dead_peak,
+        size_t N,
+        bool* eligible_out,
+        float* key_out,
+        void* stream = nullptr,
+        const SubsurfaceEvidenceArgs* subsurf = nullptr);
 
     // Spatial cell-coverage guard for LiDAR raw-support splats: filters candidate victim rows so no
     // occupied voxel cell of side `cell_size` drops below `min_cell_count` live raw-support splats or

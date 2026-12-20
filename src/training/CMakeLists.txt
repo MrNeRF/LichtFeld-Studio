@@ -108,6 +108,7 @@ set(TRAINING_NEW_SOURCES
     strategies/mrnf.cpp
     strategies/mrnf_growth.cpp
     strategies/mrnf_retire.cpp
+    strategies/support_envelope.cpp
     strategies/blob_seeding.cpp
     strategies/strategy_factory.cpp
     strategies/improved_gs_plus.cpp

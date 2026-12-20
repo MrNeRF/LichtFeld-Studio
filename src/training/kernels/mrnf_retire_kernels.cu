@@ -25,6 +25,123 @@ namespace lfs::training::mrnf_strategy {
         return peak >= opacity ? 1.0f : fminf(fmaxf(peak / opacity, 0.0f), 1.0f);
     }
 
+    // Evaluates the conservative retirement-only keep-covered override for a row currently shielded
+    // by keep-covered. Requires: sufficient observations, visually inactive (peak < dead_peak and
+    // reach < max_reach), oversized (>= giant_log_size_floor), quiet in the current refine window
+    // (window_error == 0), no persistent high need, valid observed ray-depth anchor, and either
+    // reliable local burial or verified grid-clipped 2D DDA observer-ray terrain crossing.
+    // Returns 0 (keep protected), 1 (local burial override), or 2 (observer-ray crossing override).
+    __device__ __forceinline__ uint8_t classify_conservative_burial_dev(
+        const SubsurfaceEvidenceArgs& subsurf,
+        const float peak_val,
+        const float renders_val,
+        const float raw_opacity,
+        const float grace,
+        const float dead_peak,
+        const size_t idx) {
+        if (subsurf.env.grid == nullptr || subsurf.means == nullptr || subsurf.log_scales == nullptr ||
+            (!subsurf.enable_local && !subsurf.enable_ray_crossing)) {
+            return 0u;
+        }
+        const float proj = subsurf.rendered_count != nullptr ? subsurf.rendered_count[idx] : renders_val;
+        const bool sufficient_evidence = (renders_val >= grace) && (proj >= subsurf.min_proj);
+        if (!sufficient_evidence)
+            return 0u;
+        const float largest = fmaxf(
+            fmaxf(subsurf.log_scales[idx * 3u + 0u], subsurf.log_scales[idx * 3u + 1u]),
+            subsurf.log_scales[idx * 3u + 2u]);
+        if (!(largest >= subsurf.giant_log_size_floor))
+            return 0u;
+        if (subsurf.opp_error != nullptr && subsurf.view_count != nullptr &&
+            subsurf.opp_error[idx] > subsurf.view_count[idx]) {
+            return 0u;
+        }
+
+        const float reach_val = row_reach(peak_val, raw_opacity);
+        const bool visually_inactive =
+            (subsurf.max_reach <= 0.03f)
+                ? ((peak_val < dead_peak) && (reach_val < subsurf.max_reach))
+                : (reach_val < subsurf.max_reach);
+        const bool current_window_quiet =
+            (subsurf.max_win_err_per_view < 0.0f) ||
+            ((subsurf.window_error != nullptr) &&
+             isfinite(subsurf.window_error[idx]) &&
+             ((subsurf.max_win_err_per_view == 0.0f)
+                  ? (subsurf.window_error[idx] == 0.0f)
+                  : (subsurf.window_error[idx] <= subsurf.max_win_err_per_view * fmaxf(1.0f, proj))));
+
+        // Fast production path (no diagnostics): reject active/noisy rows before reading means/grid
+        // unless deep-burial win_err bypass is active (which depends on depth below h_cut).
+        const bool can_bypass_win_err = (subsurf.deep_local_min_depth > 0.0f) || subsurf.ray_bypass_win_err;
+        if (subsurf.diag_counts == nullptr) {
+            if (!visually_inactive || (!current_window_quiet && !can_bypass_win_err))
+                return 0u;
+        }
+
+        bool valid_observer = false;
+        float ax = 0.0f, ay = 0.0f, az = 0.0f;
+        if (subsurf.ray_depth_state != nullptr) {
+            const float* row = subsurf.ray_depth_state + idx * 6u;
+            if (row[5] >= 0.0f && isfinite(row[0]) && isfinite(row[1]) && isfinite(row[2])) {
+                ax = row[0];
+                ay = row[1];
+                az = row[2];
+                valid_observer = true;
+            }
+        }
+        if (!valid_observer) {
+            if (subsurf.diag_counts != nullptr && visually_inactive && (current_window_quiet || can_bypass_win_err))
+                atomicAdd(&subsurf.diag_counts[2], 1u);
+            return 0u;
+        }
+
+        const float mx = subsurf.means[idx * 3u + 0u];
+        const float my = subsurf.means[idx * 3u + 1u];
+        const float mz = subsurf.means[idx * 3u + 2u];
+        if (!isfinite(mx) || !isfinite(my) || !isfinite(mz))
+            return 0u;
+
+        const SupportEnvelopeParams& env = subsurf.env;
+        const float u_a = ax * env.e1_x + ay * env.e1_y + az * env.e1_z;
+        const float v_a = ax * env.e2_x + ay * env.e2_y + az * env.e2_z;
+        const float h_a = ax * env.n_x + ay * env.n_y + az * env.n_z;
+        const float u_m = mx * env.e1_x + my * env.e1_y + mz * env.e1_z;
+        const float v_m = mx * env.e2_x + my * env.e2_y + mz * env.e2_z;
+        const float h_m = mx * env.n_x + my * env.n_y + mz * env.n_z;
+
+        const bool reliable_local_burial =
+            subsurf.enable_local && eval_local_burial_dev(env, u_m, v_m, h_m, h_a, subsurf.min_depth);
+        const bool deep_local_burial =
+            reliable_local_burial && subsurf.deep_local_min_depth > 0.0f &&
+            eval_local_burial_dev(env, u_m, v_m, h_m, h_a, subsurf.deep_local_min_depth);
+        const float ray_depth = subsurf.ray_min_depth > 0.0f ? subsurf.ray_min_depth : subsurf.min_depth;
+        const bool verified_ray_crossing =
+            !reliable_local_burial && subsurf.enable_ray_crossing &&
+            eval_observer_ray_crossing_dda_dev(
+                env, u_a, v_a, h_a, u_m, v_m, h_m, ray_depth, subsurf.ray_min_plunge_tan);
+
+        if (!reliable_local_burial && !verified_ray_crossing)
+            return 0u;
+
+        if (!visually_inactive) {
+            if (subsurf.diag_counts != nullptr)
+                atomicAdd(&subsurf.diag_counts[3], 1u);
+            return 0u;
+        }
+        const bool bypass_win_err =
+            deep_local_burial || (verified_ray_crossing && subsurf.ray_bypass_win_err);
+        if (!current_window_quiet && !bypass_win_err) {
+            if (subsurf.diag_counts != nullptr)
+                atomicAdd(&subsurf.diag_counts[4], 1u);
+            return 0u;
+        }
+
+        const uint8_t cat = reliable_local_burial ? 1u : 2u;
+        if (subsurf.diag_counts != nullptr)
+            atomicAdd(&subsurf.diag_counts[cat == 1u ? 0 : 1], 1u);
+        return cat;
+    }
+
     __global__ void blend_peak_update_kernel(float* __restrict__ step_peak, float* __restrict__ peak,
                                              float* __restrict__ renders, const float peak_decay, const size_t N) {
         const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
@@ -64,7 +181,8 @@ namespace lfs::training::mrnf_strategy {
         const float op = 1.0f / (1.0f + expf(-raw_opacities[idx]));
         const float r = renders[idx] >= grace ? row_reach(peak[idx], raw_opacities[idx]) : 1.0f;
         const float largest = fmaxf(fmaxf(log_scales[idx * 3 + 0], log_scales[idx * 3 + 1]), log_scales[idx * 3 + 2]);
-        factor[idx] = op >= MRNF_RETIRE_REACH_OPACITY_FLOOR && r < keep_reach && largest >= log_size_floor ? r : 1.0f;
+        const bool keep = (op >= MRNF_RETIRE_REACH_OPACITY_FLOOR && r < keep_reach && largest >= log_size_floor);
+        factor[idx] = keep ? r : 1.0f;
     }
     void launch_mrnf_covered_factor(
         const float* peak,
@@ -111,6 +229,95 @@ namespace lfs::training::mrnf_strategy {
         cudaStream_t s = resolve_stream(stream);
         mrnf_retire_key_kernel<<<blocks, threads, 0, s>>>(peak, raw_opacities, dead_peak, N, key);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.retire_key");
+    }
+
+    __global__ void mrnf_retire_candidates_and_key_kernel(
+        const float* __restrict__ peak,
+        const float* __restrict__ renders,
+        const float* __restrict__ raw_opacities,
+        const bool* __restrict__ prune_mask,
+        const bool* __restrict__ free_mask,
+        const bool* __restrict__ frozen_mask,
+        const size_t frozen_mask_size,
+        const float* __restrict__ covered_factor,
+        const float grace,
+        const float keep_reach,
+        const float dead_peak,
+        const size_t N,
+        bool* __restrict__ eligible_out,
+        float* __restrict__ key_out,
+        const SubsurfaceEvidenceArgs subsurf) {
+
+        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+        if (idx >= N)
+            return;
+        if (subsurf.category_out != nullptr)
+            subsurf.category_out[idx] = 0u;
+        const bool blocked =
+            (prune_mask != nullptr && prune_mask[idx]) ||
+            (free_mask != nullptr && free_mask[idx]) ||
+            (frozen_mask != nullptr && idx < frozen_mask_size && frozen_mask[idx]);
+        if (blocked) {
+            eligible_out[idx] = false;
+            key_out[idx] = 1.0f;
+            return;
+        }
+        const float p = peak[idx];
+        const float ren = renders[idx];
+        const float raw_op = raw_opacities[idx];
+        bool kept = (covered_factor != nullptr && covered_factor[idx] < keep_reach);
+        uint8_t burial_cat = 0u;
+        if ((kept || !subsurf.kept_only) && subsurf.env.grid != nullptr) {
+            burial_cat = classify_conservative_burial_dev(subsurf, p, ren, raw_op, grace, dead_peak, idx);
+            if (burial_cat != 0u) {
+                kept = false;
+                if (subsurf.category_out != nullptr)
+                    subsurf.category_out[idx] = burial_cat;
+            }
+        }
+        eligible_out[idx] = (ren >= grace) && !kept;
+        // Dead rows ALWAYS rank first in [-1.00, -1.00 + dead_peak), never displaced.
+        if (p < dead_peak) {
+            key_out[idx] = p - 1.0f;
+            return;
+        }
+        const float denom = fmaxf(1.0f / (1.0f + expf(-raw_op)), MRNF_RETIRE_REACH_OPACITY_FLOOR);
+        const float reach_key = p >= denom ? 1.0f : fminf(fmaxf(p / denom, 0.0f), 1.0f);
+        // Optional post-dead band [-0.50, -0.01]: strictly behind all dead rows, ordered by lowest reach.
+        if (burial_cat != 0u && subsurf.post_dead_priority) {
+            key_out[idx] = -0.50f + 0.49f * reach_key;
+            return;
+        }
+        key_out[idx] = reach_key;
+    }
+
+    void launch_mrnf_retire_candidates_and_key(
+        const float* peak,
+        const float* renders,
+        const float* raw_opacities,
+        const bool* prune_mask,
+        const bool* free_mask,
+        const bool* frozen_mask,
+        const size_t frozen_mask_size,
+        const float* covered_factor,
+        const float grace,
+        const float keep_reach,
+        const float dead_peak,
+        const size_t N,
+        bool* eligible_out,
+        float* key_out,
+        void* stream,
+        const SubsurfaceEvidenceArgs* subsurf) {
+        if (N == 0)
+            return;
+        constexpr int threads = 256;
+        const int blocks = static_cast<int>((N + threads - 1) / threads);
+        cudaStream_t s = resolve_stream(stream);
+        const SubsurfaceEvidenceArgs sub = subsurf ? *subsurf : SubsurfaceEvidenceArgs{};
+        mrnf_retire_candidates_and_key_kernel<<<blocks, threads, 0, s>>>(
+            peak, renders, raw_opacities, prune_mask, free_mask, frozen_mask, frozen_mask_size,
+            covered_factor, grace, keep_reach, dead_peak, N, eligible_out, key_out, sub);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.retire_candidates_and_key");
     }
 
     namespace {

@@ -8,12 +8,15 @@
 // overlap.
 
 #include "core/assert.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "kernels/mrnf_kernels.hpp"
+#include "lfs/training/ray_depth_step.cuh"
 #include "mrnf.hpp"
 #include "strategy_utils.hpp"
 #include "training/dataset.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 
 namespace lfs::training {
@@ -129,8 +132,35 @@ namespace lfs::training {
                     .sum_scalar() /
                 static_cast<float>(std::max<size_t>(active, 1)),
             std::numeric_limits<float>::min());
+        mrnf_strategy::SubsurfaceBurialGrowthArgs burial{};
+        bool use_burial = false;
+        if (subsurface_guard_active() && std::isfinite(_covered_log_size_floor) &&
+            _splat_data->means().device() == Device::CUDA &&
+            _splat_data->means().shape()[0] == n &&
+            _splat_data->scaling_raw().device() == Device::CUDA &&
+            _splat_data->scaling_raw().shape()[0] == n &&
+            _splat_data->opacity_raw().device() == Device::CUDA &&
+            _splat_data->opacity_raw().numel() == n &&
+            _ray_depth_state.is_valid() && _ray_depth_state.ndim() == 2 &&
+            _ray_depth_state.device() == Device::CUDA &&
+            _ray_depth_state.shape()[0] == n &&
+            _ray_depth_state.shape()[1] == static_cast<size_t>(ray_depth::kStateStride)) {
+            const cudaStream_t s = getCurrentCUDAStream();
+            _support_envelope.grid().sync_to_stream(s);
+            _ray_depth_state.sync_to_stream(s);
+            burial.env = _support_envelope.kernel_params();
+            burial.means = _splat_data->means().ptr<float>();
+            burial.log_scales = _splat_data->scaling_raw().ptr<float>();
+            burial.raw_opacities = _splat_data->opacity_raw().ptr<float>();
+            burial.ray_depth_state = _ray_depth_state.ptr<float>();
+            burial.giant_log_size_floor = _covered_log_size_floor;
+            burial.ray_min_depth = 0.50f * burial.env.floor_margin;
+            burial.ray_min_plunge_tan = 0.20f;
+            burial.faint_opacity_cutoff = 0.05f;
+            use_burial = true;
+        }
         mrnf_strategy::launch_fold_need(_refine_weight_max.ptr<float>(), error_scale, MRNF_NEED_ERROR_MAX,
-                                        MRNF_REFINE_NEED_POWER, n);
+                                        MRNF_REFINE_NEED_POWER, n, nullptr, use_burial ? &burial : nullptr);
     }
 
     int MRNF::exchange_warmup_windows() const {

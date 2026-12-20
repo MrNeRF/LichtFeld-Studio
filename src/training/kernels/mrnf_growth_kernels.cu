@@ -48,23 +48,62 @@ namespace lfs::training::mrnf_strategy {
     }
 
     __global__ void fold_need_kernel(float* __restrict__ error, const float error_scale, const float error_max,
-                                     const float power, const size_t N) {
+                                     const float power, const size_t N, const SubsurfaceBurialGrowthArgs burial) {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (i >= N)
             return;
         const float e = error[i];
-        error[i] = e > 0.0f ? powf(fminf(e / error_scale, error_max), power) : 0.0f;
+        if (!(e > 0.0f)) {
+            error[i] = 0.0f;
+            return;
+        }
+        const float x = fminf(e / error_scale, error_max);
+        float w = powf(x, power);
+        if (burial.env.grid != nullptr && burial.means != nullptr && burial.log_scales != nullptr &&
+            burial.raw_opacities != nullptr && burial.ray_depth_state != nullptr) {
+            const float largest = fmaxf(
+                fmaxf(burial.log_scales[i * 3u + 0u], burial.log_scales[i * 3u + 1u]),
+                burial.log_scales[i * 3u + 2u]);
+            if (largest >= burial.giant_log_size_floor) {
+                const float* row = burial.ray_depth_state + i * 6u;
+                if (row[5] >= 0.0f && isfinite(row[0]) && isfinite(row[1]) && isfinite(row[2])) {
+                    const float mx = burial.means[i * 3u + 0u];
+                    const float my = burial.means[i * 3u + 1u];
+                    const float mz = burial.means[i * 3u + 2u];
+                    if (isfinite(mx) && isfinite(my) && isfinite(mz)) {
+                        const SupportEnvelopeParams& env = burial.env;
+                        const float u_a = row[0] * env.e1_x + row[1] * env.e1_y + row[2] * env.e1_z;
+                        const float v_a = row[0] * env.e2_x + row[1] * env.e2_y + row[2] * env.e2_z;
+                        const float h_a = row[0] * env.n_x + row[1] * env.n_y + row[2] * env.n_z;
+                        const float u_m = mx * env.e1_x + my * env.e1_y + mz * env.e1_z;
+                        const float v_m = mx * env.e2_x + my * env.e2_y + mz * env.e2_z;
+                        const float h_m = mx * env.n_x + my * env.n_y + mz * env.n_z;
+                        const bool buried =
+                            eval_local_burial_dev(env, u_m, v_m, h_m, h_a, 0.0f) ||
+                            eval_observer_ray_crossing_dda_dev(
+                                env, u_a, v_a, h_a, u_m, v_m, h_m,
+                                burial.ray_min_depth, burial.ray_min_plunge_tan);
+                        if (buried) {
+                            const float op = 1.0f / (1.0f + expf(-burial.raw_opacities[i]));
+                            w = (op < burial.faint_opacity_cutoff) ? 0.0f : fminf(w, x);
+                        }
+                    }
+                }
+            }
+        }
+        error[i] = w;
     }
 
     void launch_fold_need(float* error_inout, const float error_scale, const float error_max, const float power,
-                          const size_t N, void* stream) {
+                          const size_t N, void* stream, const SubsurfaceBurialGrowthArgs* burial) {
         if (N == 0)
             return;
         LFS_ASSERT_MSG(error_scale > 0.0f, "need error scale must be positive");
         constexpr int threads = 256;
         const int blocks = static_cast<int>((N + threads - 1) / threads);
         cudaStream_t s = resolve_stream(stream);
-        fold_need_kernel<<<blocks, threads, 0, s>>>(error_inout, error_scale, error_max, power, N);
+        const SubsurfaceBurialGrowthArgs bg = burial ? *burial : SubsurfaceBurialGrowthArgs{};
+        fold_need_kernel<<<blocks, threads, 0, s>>>(error_inout, error_scale, error_max, power, N, bg);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.fold_need");
     }
 

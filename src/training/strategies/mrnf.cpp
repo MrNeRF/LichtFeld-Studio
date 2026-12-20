@@ -647,7 +647,15 @@ namespace lfs::training {
 
         publish_vram_attribution();
         compute_bounds();
-        refresh_camera_hull();
+        _support_envelope_attempted = false;
+        _support_envelope_seed_synced = false;
+        _support_envelope.clear();
+        std::vector<SupportEnvelopeCameraSample> env_cameras;
+        const bool collect_env = should_build_support_envelope();
+        refresh_camera_hull(collect_env ? &env_cameras : nullptr);
+        if (collect_env) {
+            build_support_envelope(env_cameras);
+        }
         sync_ray_depth();
 
         cancel_blob_seeding();
@@ -662,10 +670,21 @@ namespace lfs::training {
     }
 
     void MRNF::set_training_dataset(std::shared_ptr<CameraDataset> views) {
-        if (_views && _views != views)
+        const bool dataset_changed = (_views && _views != views);
+        if (dataset_changed) {
             reset_exchange_state();
+            _support_envelope.clear();
+            const int64_t steps = _optimizer ? _optimizer->get_step_count(ParamType::Means) : 0;
+            _support_envelope_attempted = (steps > 0);
+            _support_envelope_seed_synced = (steps > 0);
+        }
         _views = std::move(views);
-        refresh_camera_hull();
+        std::vector<SupportEnvelopeCameraSample> env_cameras;
+        const bool collect_env = should_build_support_envelope();
+        refresh_camera_hull(collect_env ? &env_cameras : nullptr);
+        if (collect_env) {
+            build_support_envelope(env_cameras);
+        }
     }
 
     lfs::core::Tensor MRNF::edge_score_scratch(const int iter) {
@@ -1126,6 +1145,18 @@ namespace lfs::training {
     }
 
     void MRNF::post_render(int iter, RenderOutput& render_output) {
+        if (iter == 1 && !_support_envelope_seed_synced && _params &&
+            _params->bg_mode == lfs::core::param::BackgroundMode::Skysphere) {
+            _support_envelope_seed_synced = true;
+            _support_envelope_attempted = false;
+            _support_envelope.clear();
+            std::vector<SupportEnvelopeCameraSample> env_cameras;
+            const bool collect_env = should_build_support_envelope();
+            if (collect_env) {
+                refresh_camera_hull(&env_cameras);
+                build_support_envelope(env_cameras);
+            }
+        }
         const auto& seed_image = render_output.stable_target_image.is_valid() ? render_output.stable_target_image
                                                                               : render_output.target_image;
         if (_blob_seeder && render_output.camera && iter < static_cast<int>(_params->grow_until_iter) &&
@@ -1615,7 +1646,7 @@ namespace lfs::training {
         return _splat_data->_densification_info.slice(0, 2, 3).squeeze(0);
     }
 
-    void MRNF::refresh_camera_hull() {
+    void MRNF::refresh_camera_hull(std::vector<SupportEnvelopeCameraSample>* const out_samples) {
         _camera_hull_valid = false;
         _far_field_mask = {};
         // Invalidate the borrowed pointer before any early return.
@@ -1627,6 +1658,10 @@ namespace lfs::training {
         _orbit_radius = 0.0f;
 
         const size_t n_cam = _views ? _views->size() : 0;
+        if (out_samples) {
+            out_samples->clear();
+            out_samples->reserve(n_cam);
+        }
         float sum_x = 0.0f;
         float sum_y = 0.0f;
         float sum_z = 0.0f;
@@ -1657,6 +1692,18 @@ namespace lfs::training {
             positions.push_back(p[0]);
             positions.push_back(p[1]);
             positions.push_back(p[2]);
+            if (out_samples) {
+                SupportEnvelopeCameraSample sample;
+                sample.position = {p[0], p[1], p[2]};
+                const auto r_cpu = cam->R().cpu().contiguous();
+                if (r_cpu.is_valid() && r_cpu.numel() >= 9) {
+                    const float* r = r_cpu.ptr<float>();
+                    sample.right = {r[0], r[1], r[2]};
+                    sample.up = {-r[3], -r[4], -r[5]};
+                    sample.has_orientation = true;
+                }
+                out_samples->push_back(sample);
+            }
             ++counted;
         }
         if (!focals.empty()) {
@@ -3541,6 +3588,8 @@ namespace lfs::training {
         constexpr uint32_t LFS_MAX_VERSION = 4;
         // Later versions may append fields; a reader takes the ones it knows.
         constexpr uint32_t OPPORTUNITY_STATE_VERSION = 2;
+        // Optional append-only tag written after the v1/v2 trailing payload so older readers ignore it.
+        constexpr uint32_t SUPPORT_ENVELOPE_TRAILER_TAG = 0x53454E56u; // "SENV"
     } // namespace
 
     void MRNF::serialize(std::ostream& os) const {
@@ -3576,7 +3625,7 @@ namespace lfs::training {
     }
 
     void MRNF::serialize_trailing_state(std::ostream& os) const {
-        const uint32_t version = _opportunity_error.is_valid() ? OPPORTUNITY_STATE_VERSION : 1;
+        const uint32_t version = _opportunity_error.is_valid() ? OPPORTUNITY_STATE_VERSION : 1u;
         os.write(reinterpret_cast<const char*>(&version), sizeof(version));
         write_peak_state(os);
         if (version >= OPPORTUNITY_STATE_VERSION) {
@@ -3584,6 +3633,11 @@ namespace lfs::training {
             os.write(reinterpret_cast<const char*>(&initial), sizeof(initial));
             os.write(reinterpret_cast<const char*>(&_exchange_windows), sizeof(_exchange_windows));
             os << _opportunity_error << _exchange_importance_sum << _exchange_view_count << _exchange_birth;
+        }
+        if (_support_envelope.valid()) {
+            const uint32_t tag = SUPPORT_ENVELOPE_TRAILER_TAG;
+            os.write(reinterpret_cast<const char*>(&tag), sizeof(tag));
+            _support_envelope.write(os);
         }
     }
 
@@ -3609,6 +3663,17 @@ namespace lfs::training {
                 if (rows->device() != Device::CUDA)
                     *rows = rows->cuda();
             }
+        }
+        _support_envelope.clear();
+        _support_envelope_attempted = true;
+        _support_envelope_seed_synced = true;
+        uint32_t trailer_tag = 0u;
+        is.read(reinterpret_cast<char*>(&trailer_tag), sizeof(trailer_tag));
+        if (is.gcount() == static_cast<std::streamsize>(sizeof(trailer_tag)) &&
+            trailer_tag == SUPPORT_ENVELOPE_TRAILER_TAG) {
+            _support_envelope.read(is);
+        } else if (is.gcount() == 0 && is.eof()) {
+            is.clear();
         }
     }
 
@@ -3786,6 +3851,9 @@ namespace lfs::training {
         _precomputed_edge_scores = lfs::core::Tensor();
         _edge_precompute_valid = false;
         _planar_surfel_mask = lfs::core::Tensor();
+        _support_envelope.clear();
+        _support_envelope_attempted = true;
+        _support_envelope_seed_synced = true;
 
         if (_splat_data->size() == 0 || active_count() == 0) {
             _bounds_valid = false;
@@ -3832,6 +3900,9 @@ namespace lfs::training {
         std::swap(_blend_peak, source._blend_peak);
         std::swap(_step_blend_peak, source._step_blend_peak);
         std::swap(_renders, source._renders);
+        std::swap(_support_envelope, source._support_envelope);
+        std::swap(_support_envelope_attempted, source._support_envelope_attempted);
+        std::swap(_support_envelope_seed_synced, source._support_envelope_seed_synced);
         std::swap(_blend_peak_scale, source._blend_peak_scale);
         _step_stats_folded_sparse = false;
         _noise_injected_fused = false;

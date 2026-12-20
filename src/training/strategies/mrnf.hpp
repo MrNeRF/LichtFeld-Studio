@@ -12,6 +12,7 @@
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/scheduler.hpp"
 #include "strategy_utils.hpp"
+#include "support_envelope.hpp"
 #include <cassert>
 #include <functional>
 #include <future>
@@ -27,6 +28,10 @@ class MRNFStrategyTest_TemporalMotionFollowsReusedAppendedAndCompactedRows_Test;
 class MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
 class MRNFStrategyTest_PersistentRefillDebtAndStopRefineRefillReachCapWithoutPostFreezeWipe_Test;
 class MRNFStrategyTest_ReplaceOnlyRefillNeverAppendsPastFrozenFreeSlots_Test;
+class MRNFStrategyTest_SupportEnvelopeBuildsAndFailsOpenAcrossCaptureGeometries_Test;
+class MRNFStrategyTest_ObserverRayCrossingDDACatchesTrueCrossingAndRejectsAboveTerrain_Test;
+class MRNFStrategyTest_ConservativeSubsurfaceBurialOverridesKeepCoveredAndHonorsVetoes_Test;
+class MRNFStrategyTest_SupportEnvelopeCheckpointRoundTripAndAppendOnlyCompat_Test;
 class MRNFStrategyTest_MortonReorderKeepsFarMaskPublished_Test;
 class MRNFStrategyTest_RefineOutOfVramIsUndoneToTheRowsItStartedFrom_Test;
 class MRNFStrategyTest_GrowthExchangeSkipsNewbornsUntilScored_Test;
@@ -220,6 +225,10 @@ namespace lfs::training {
         friend class ::MRNFStrategyTest_PlanarSurfelMaskAlignedAcrossSlotReuseRemoveCompactMortonAndDeserialize_Test;
         friend class ::MRNFStrategyTest_PersistentRefillDebtAndStopRefineRefillReachCapWithoutPostFreezeWipe_Test;
         friend class ::MRNFStrategyTest_ReplaceOnlyRefillNeverAppendsPastFrozenFreeSlots_Test;
+        friend class ::MRNFStrategyTest_SupportEnvelopeBuildsAndFailsOpenAcrossCaptureGeometries_Test;
+        friend class ::MRNFStrategyTest_ObserverRayCrossingDDACatchesTrueCrossingAndRejectsAboveTerrain_Test;
+        friend class ::MRNFStrategyTest_ConservativeSubsurfaceBurialOverridesKeepCoveredAndHonorsVetoes_Test;
+        friend class ::MRNFStrategyTest_SupportEnvelopeCheckpointRoundTripAndAppendOnlyCompat_Test;
 
         void clear_rendered_support(const lfs::core::Tensor& indices);
         void clear_planar_surfel_mask(const lfs::core::Tensor& indices);
@@ -236,6 +245,17 @@ namespace lfs::training {
             return _params && _params->use_lidar_priors &&
                    _params->max_flatness_ratio > 0.0f && _params->max_flatness_ratio < 1.0f;
         }
+        [[nodiscard]] bool subsurface_guard_active() const noexcept {
+            return _support_envelope.valid() && _params && !_temporal_motion && !_params->use_lidar_priors &&
+                   !surfel_mode() && !_params->flat_init && !_params->random && !_params->gut &&
+                   !_topology_frozen;
+        }
+        [[nodiscard]] bool should_build_support_envelope() const noexcept;
+        void build_support_envelope(const std::vector<SupportEnvelopeCameraSample>& cameras);
+        [[nodiscard]] bool make_subsurface_evidence(
+            size_t n,
+            float max_reach,
+            mrnf_strategy::SubsurfaceEvidenceArgs& out) const;
         // Grow across windows if a pass outlasts the base peak half-life.
         static constexpr size_t base_peak_half_life = 800;
         static constexpr float MRNF_GHOST_PEAK_THRESHOLD = 0.04f;
@@ -315,7 +335,7 @@ namespace lfs::training {
         void cancel_blob_seeding();
         size_t append_blob_seeds(BlobSeeds seeds);
         [[nodiscard]] lfs::core::Tensor visibility_accumulator() const;
-        void refresh_camera_hull();
+        void refresh_camera_hull(std::vector<SupportEnvelopeCameraSample>* out_samples = nullptr);
         void refresh_far_field_mask(size_t n);
         void publish_mean_step_far_mask();
         void ensure_mean_step_far_mask();
@@ -405,6 +425,9 @@ namespace lfs::training {
         lfs::core::Tensor _blend_peak;                                          // [N] running peak blend weight (scaled by _blend_peak_scale)
         lfs::core::Tensor _step_blend_peak;                                     // [N] largest blend weight of this step (backward)
         lfs::core::Tensor _renders;                                             // [N] steps rendered since birth
+        SupportEnvelope _support_envelope;                                      // immutable camera-oriented ground envelope
+        bool _support_envelope_attempted = false;                               // built or rejected once at init/resume
+        bool _support_envelope_seed_synced = false;                             // rebuilt once at iter 1 after sky seed filter
         double _blend_peak_scale = 1.0;                                         // deferred global decay factor applied on flush
         bool _step_stats_folded_sparse = false;                                 // set when sparse hook folded the prior backward step
         bool _noise_injected_fused = false;                                     // set when the sparse backward applied this step's mean noise
