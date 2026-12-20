@@ -807,11 +807,81 @@ def test_explicit_colmap_export_rejects_an_existing_destination(capture_modules,
     original.write_text("unchanged", encoding="utf-8")
     session = SimpleNamespace(export_colmap=Mock())
     publish = capture_modules.controller.CaptureController._export_colmap_dataset
-    with pytest.raises(FileExistsError):
+    with pytest.raises(FileExistsError, match="Output folder already exists"):
         publish(session, target, None, binary=True, undistort=False, exact_path=True)
     session.export_colmap.assert_not_called()
     assert original.read_text(encoding="utf-8") == "unchanged"
     assert list(tmp_path.iterdir()) == [target]
+
+
+def test_train_with_existing_cli_output_prompts_for_suffixed_folder(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    existing = tmp_path / "output"
+    existing.mkdir()
+    sentinel = existing / "keep.txt"
+    sentinel.write_text("unchanged", encoding="utf-8")
+    ctrl._cli_output_path = str(existing)
+    monkeypatch.setattr(ctrl, "frame_selection_dict", lambda: None)
+    monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
+    monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
+    monkeypatch.setattr(module.lf, "load_file", Mock(), raising=False)
+    confirm = Mock()
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", confirm, raising=False)
+    ctrl.session = SimpleNamespace(
+        export_colmap=lambda path, *_args, **_kwargs: (Path(path) / "sparse").mkdir(),
+    )
+
+    try:
+        ctrl.train()
+        confirm.assert_called_once()
+        title, message, buttons, respond = confirm.call_args.args
+        assert title == "capture.stage_dataset_export"
+        assert str(existing) in message
+        assert str(tmp_path / "output_2") in message
+
+        respond(buttons[1])
+        assert ctrl.export_future is None
+        assert ctrl.handoff_phase == "ready"
+
+        respond(buttons[0])
+        assert ctrl.export_future is not None
+        exported = ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+    assert Path(exported) == tmp_path / "output_2"
+    assert (tmp_path / "output_2" / "sparse").is_dir()
+    assert sentinel.read_text(encoding="utf-8") == "unchanged"
+    assert module.lf.load_file.call_args.args == (str(tmp_path / "output_2"),)
+
+
+def test_capture_handoff_reconciles_auto_steps_scaler_without_clobbering_iterations(capture_modules, monkeypatch):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    reconciled = []
+
+    def reconcile():
+        reconciled.append(True)
+        params.iterations = 173300
+
+    params = SimpleNamespace(
+        has_params=lambda: True,
+        iterations=30000,
+        set_scaled_iterations=Mock(),
+        clear_auto_schedule_manual_override_and_reconcile=reconcile,
+    )
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params, raising=False)
+
+    ctrl._set_iteration_budget()
+
+    assert reconciled == [True]
+    params.set_scaled_iterations.assert_not_called()
+    assert params.iterations == 173300
+    assert ctrl.handoff_counts["iterations"] == 173300
 
 
 def test_reset_prevents_publication_of_a_pending_export(capture_modules, monkeypatch, tmp_path):

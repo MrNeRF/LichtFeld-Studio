@@ -2212,8 +2212,7 @@ namespace lfs::slam {
             const bool has_native_mask =
                 sample->native_valid_mask.is_valid() && sample->native_valid_mask.ndim() == 2 &&
                 sample->native_valid_mask.dtype() == core::DataType::UInt8 &&
-                sample->native_valid_mask.shape()[0] == static_cast<size_t>(sensor_height) &&
-                sample->native_valid_mask.shape()[1] == static_cast<size_t>(sensor_width);
+                sample->native_valid_mask.shape()[0] > 0 && sample->native_valid_mask.shape()[1] > 0;
             const bool has_depth_mask =
                 sample->depth_valid_mask.is_valid() && sample->depth_valid_mask.ndim() == 2 &&
                 sample->depth_valid_mask.dtype() == core::DataType::UInt8 &&
@@ -2222,9 +2221,7 @@ namespace lfs::slam {
                 img.valid_mask = sample->native_valid_mask;
                 if (has_depth_mask && sample->depth_valid_mask.data_ptr() != sample->native_valid_mask.data_ptr())
                     img.secondary_valid_mask = sample->depth_valid_mask;
-            } else if (has_depth_mask &&
-                       sample->depth_valid_mask.shape()[0] == static_cast<size_t>(sensor_height) &&
-                       sample->depth_valid_mask.shape()[1] == static_cast<size_t>(sensor_width)) {
+            } else if (has_depth_mask) {
                 img.valid_mask = sample->depth_valid_mask;
             }
             images.push_back(std::move(img));
@@ -2402,6 +2399,9 @@ namespace lfs::slam {
         for (const auto& img : images) {
             if (report_masks)
                 report(DatasetExportPhase::Masks, checked_masks++, images.size());
+            const auto& cam = cameras[img.camera_id - 1];
+            const int target_w = static_cast<int>(cam.width);
+            const int target_h = static_cast<int>(cam.height);
             const auto mask_name = core::utf8_to_path(img.name).stem().concat(".png");
             const bool has_tensor_mask = img.valid_mask.is_valid() || img.secondary_valid_mask.is_valid();
             if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
@@ -2412,7 +2412,19 @@ namespace lfs::slam {
                 const auto mask_dest = masks_dir / mask_name;
                 std::string ext = core::path_to_utf8(img.source_mask_path.extension());
                 std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+                bool direct_ok = false;
                 if (ext == ".png" && !img.rotate_cw_turns && !has_tensor_mask) {
+                    direct_ok = true;
+                    try {
+                        const auto [mw, mh, mc] = core::get_image_info(img.source_mask_path);
+                        (void)mc;
+                        if (mw > 0 && mh > 0 && target_w > 0 && target_h > 0)
+                            direct_ok = (mw == target_w && mh == target_h);
+                    } catch (const std::exception&) {
+                        // LFS-CENSUS-OK(empty-catch): Preserve zero-copy staging for stub/unprobeable PNG masks.
+                    }
+                }
+                if (direct_ok) {
                     stageImageFile(img.source_mask_path, mask_dest);
                 } else {
                     auto [data, mw, mh, mc] = core::load_image(img.source_mask_path);
@@ -2430,8 +2442,13 @@ namespace lfs::slam {
                         }
                         const int omh = static_cast<int>(oriented.shape()[0]);
                         const int omw = static_cast<int>(oriented.shape()[1]);
-                        if (!core::save_png(mask_dest, oriented.ptr<uint8_t>(), omw, omh, 1, 8, 1))
+                        if (target_w > 0 && target_h > 0 && (omw != target_w || omh != target_h)) {
+                            const auto resized = resizeMaskNearestU8(oriented.ptr<uint8_t>(), omw, omh, target_w, target_h);
+                            if (!core::save_png(mask_dest, resized.data(), target_w, target_h, 1, 8, 1))
+                                throw std::runtime_error("Cannot write mask " + core::path_to_utf8(mask_dest));
+                        } else if (!core::save_png(mask_dest, oriented.ptr<uint8_t>(), omw, omh, 1, 8, 1)) {
                             throw std::runtime_error("Cannot write mask " + core::path_to_utf8(mask_dest));
+                        }
                     } else if (data) {
                         core::free_image(data);
                     }
@@ -2443,7 +2460,7 @@ namespace lfs::slam {
             const MaskCacheKey key{
                 img.valid_mask.is_valid() ? img.valid_mask.data_ptr() : nullptr,
                 img.secondary_valid_mask.is_valid() ? img.secondary_valid_mask.data_ptr() : nullptr,
-                img.rotate_cw_turns, 0, 0};
+                img.rotate_cw_turns, target_w, target_h};
             auto cached = mask_cache.find(key);
             if (cached != mask_cache.end()) {
                 if (!cached->second.empty())
@@ -2472,44 +2489,21 @@ namespace lfs::slam {
             // Erode invalid boundary by 4 px so JPEG compression ringing across
             // the boundary never leaks into masked 3DGS training loss.
             constexpr int kErodeRadius = 4;
-            std::vector<uint8_t> tmp(total_px, 0);
-            std::vector<uint8_t> out_mask(total_px, 0);
-            for (int y = 0; y < mh; ++y) {
-                const uint8_t* row = src + static_cast<size_t>(y) * mw;
-                uint8_t* dst_row = tmp.data() + static_cast<size_t>(y) * mw;
-                int run = kErodeRadius;
-                for (int x = 0; x < mw; ++x) {
-                    run = row[x] ? (run + 1) : 0;
-                    dst_row[x] = (run > kErodeRadius) ? 255 : 0;
-                }
-                run = kErodeRadius;
-                for (int x = mw - 1; x >= 0; --x) {
-                    run = row[x] ? (run + 1) : 0;
-                    if (run <= kErodeRadius)
-                        dst_row[x] = 0;
-                }
+            const int out_w = target_w > 0 ? target_w : mw;
+            const int out_h = target_h > 0 ? target_h : mh;
+            std::vector<uint8_t> resized_buf;
+            const uint8_t* erode_src = src;
+            if (out_w != mw || out_h != mh) {
+                resized_buf = resizeMaskNearestU8(src, mw, mh, out_w, out_h);
+                erode_src = resized_buf.data();
             }
-            for (int x = 0; x < mw; ++x) {
-                int run = kErodeRadius;
-                for (int y = 0; y < mh; ++y) {
-                    const size_t idx = static_cast<size_t>(y) * mw + x;
-                    run = tmp[idx] ? (run + 1) : 0;
-                    out_mask[idx] = (run > kErodeRadius) ? 255 : 0;
-                }
-                run = kErodeRadius;
-                for (int y = mh - 1; y >= 0; --y) {
-                    const size_t idx = static_cast<size_t>(y) * mw + x;
-                    run = tmp[idx] ? (run + 1) : 0;
-                    if (run <= kErodeRadius)
-                        out_mask[idx] = 0;
-                }
-            }
+            const auto out_mask = erodeMaskBoundaryU8(erode_src, out_w, out_h, kErodeRadius);
             if (!created_masks_dir) {
                 lfs::core::native_fs::create_directories(masks_dir);
                 created_masks_dir = true;
             }
             const auto mask_dest = masks_dir / mask_name;
-            if (!core::save_png(mask_dest, out_mask.data(), mw, mh, 1, 8, 1))
+            if (!core::save_png(mask_dest, out_mask.data(), out_w, out_h, 1, 8, 1))
                 throw std::runtime_error("Cannot write mask " + core::path_to_utf8(mask_dest));
             mask_cache.emplace(key, mask_dest);
         }

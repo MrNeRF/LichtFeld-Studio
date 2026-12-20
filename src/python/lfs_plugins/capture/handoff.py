@@ -748,7 +748,7 @@ class SlamHandoffMixin:
                 requested.parent.mkdir(parents=True, exist_ok=True)
                 temp = cleanup.enter_context(TemporaryDirectory(prefix=".lfs-colmap-", dir=requested.parent))
             if exact_path and requested.exists():
-                raise FileExistsError(str(requested))
+                raise FileExistsError(f"Output folder already exists: {requested}")
             staging = Path(temp)
             kwargs = {"progress": progress} if progress is not None else {}
             session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
@@ -813,6 +813,13 @@ class SlamHandoffMixin:
                 pass
         return prepare(frame_sel, scene_generation)
 
+    @staticmethod
+    def _next_available_path(requested: Path) -> Path:
+        for index in count(2):
+            candidate = requested.with_name(f"{requested.name}_{index}")
+            if not candidate.exists():
+                return candidate
+
     def train(self, output_dir: str | None = None) -> None:
         if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
             return
@@ -847,9 +854,35 @@ class SlamHandoffMixin:
             self.status[5] = "running"
             self.touch()
             return
+        if not output_dir and self._cli_output_path:
+            requested = Path(self._cli_output_path)
+            confirm = getattr(getattr(lf, "ui", None), "confirm_dialog", None)
+            if requested.exists() and callable(confirm):
+                next_target = self._next_available_path(requested)
+                tr = lf.ui.tr
+                prepare_label = tr("capture.prepare_training")
+                scene_generation = self._handoff_scene_generation
+
+                def on_confirm(button):
+                    if (button != prepare_label or self.loading or self.slam_phase != "done"
+                            or self.handoff_phase not in ("ready", "error")
+                            or lf.slam._scene_epoch() != scene_generation):
+                        return
+                    self.error = ""
+                    self.exported_dataset_dir = ""
+                    self._handoff_scene_generation = scene_generation
+                    self._export_for_training(None, frame_sel, exact_path=False)
+
+                confirm(
+                    tr("capture.stage_dataset_export"),
+                    f"Output folder already exists: {requested}\n\nExport to '{next_target}' instead?",
+                    [prepare_label, tr("common.cancel")],
+                    on_confirm,
+                )
+                return
         self._export_for_training(output_dir, frame_sel)
 
-    def _export_for_training(self, output_dir, frame_sel) -> None:
+    def _export_for_training(self, output_dir, frame_sel, *, exact_path: bool | None = None) -> None:
         explicit_export = bool(output_dir or self._cli_output_path)
         override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
         if explicit_export:
@@ -859,7 +892,8 @@ class SlamHandoffMixin:
             target = (Path(override) if override else parent) / name
         self._start_colmap_export(
             target, frame_sel, binary=True, undistort=False,
-            allow_work_root=not explicit_export and not override, exact_path=explicit_export,
+            allow_work_root=not explicit_export and not override,
+            exact_path=explicit_export if exact_path is None else exact_path,
         )
 
     def open_training_tab(self) -> None:
@@ -1099,26 +1133,14 @@ class SlamHandoffMixin:
         params = lf.optimization_params()
         if not params or not params.has_params():
             return
-        is_lidar_profile = (
-            getattr(params, "training_profile", "sfm") == "lidar"
-            or bool(getattr(params, "use_lidar_priors", False))
-        )
-        active_cams = max(
-            0,
-            int(self.handoff_counts.get("cameras", 0)) - int(self.handoff_counts.get("disabled", 0)),
-        )
-        # Wide-FOV LiDAR fisheye rigs split into ~5 pinhole views per photo; scale iterations for large
-        # LiDAR captures so every view receives enough draws (~9-10 draws/view, capped at 90k).
-        if is_lidar_profile and active_cams > 0:
-            scaled_iters = ((active_cams * 45 + 4999) // 5000) * 5000
-            target_iters = min(90000, max(TRAIN_ITERATIONS, scaled_iters))
-        else:
-            target_iters = TRAIN_ITERATIONS
         try:
-            if hasattr(params, "set_scaled_iterations"):
-                params.set_scaled_iterations(target_iters)
-            else:
-                params.iterations = target_iters
+            # Let AutoSchedulePolicy compute steps_scaler and scaled iterations from the
+            # active training views (including undistorted fisheye views and disabled cameras)
+            # rather than overwriting them with a fixed iteration count.
+            if hasattr(params, "clear_auto_schedule_manual_override_and_reconcile"):
+                params.clear_auto_schedule_manual_override_and_reconcile()
+            elif hasattr(params, "reconcile_auto_schedule"):
+                params.reconcile_auto_schedule()
             self.handoff_counts["iterations"] = int(params.iterations)
         except Exception as exc:
-            lf.log.warn(f"Capture: failed to set iteration budget ({target_iters}): {exc}")
+            lf.log.warn(f"Capture: failed to reconcile iteration schedule: {exc}")

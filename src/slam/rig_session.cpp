@@ -418,7 +418,8 @@ namespace lfs::slam {
 
         core::Tensor buildNativeLensValidMask(const rig::RigFrontendCamera& lens,
                                               int native_w, int native_h,
-                                              const core::Tensor& sample_rgb_tracking) {
+                                              const core::Tensor& sample_rgb_tracking,
+                                              const CaptureMaskSpec* capture_masks = nullptr) {
             if (native_w <= 0 || native_h <= 0)
                 return {};
             const auto& cal = lens.calibration;
@@ -445,9 +446,10 @@ namespace lfs::slam {
             }
 
             // Detect circular fisheye aperture edge from tracking RGB when all 4 corners are dark.
+            const bool allow_circle = !capture_masks || capture_masks->enable_lens_circle;
             bool clip_circle = false;
             double circle_r_sq = 0.0;
-            if (sample_rgb_tracking.is_valid() && sample_rgb_tracking.ndim() == 3 &&
+            if (allow_circle && sample_rgb_tracking.is_valid() && sample_rgb_tracking.ndim() == 3 &&
                 sample_rgb_tracking.shape()[2] == 3 && sample_rgb_tracking.dtype() == core::DataType::UInt8) {
                 const auto cpu = sample_rgb_tracking.cpu().contiguous();
                 const int tw = int(cpu.shape()[1]);
@@ -506,6 +508,15 @@ namespace lfs::slam {
                             circle_r_sq = r_nat * r_nat;
                         }
                     }
+                }
+            }
+            if (!clip_circle && capture_masks && capture_masks->enable_lens_circle &&
+                capture_masks->lens_circle_radius_fraction > 0.0 &&
+                capture_masks->lens_circle_radius_fraction < 0.5) {
+                const double r_nat = capture_masks->lens_circle_radius_fraction * double(std::min(native_w, native_h));
+                if (r_nat > 32.0) {
+                    clip_circle = true;
+                    circle_r_sq = r_nat * r_nat;
                 }
             }
 
@@ -1178,7 +1189,7 @@ namespace lfs::slam {
                     if (body.native_valid_masks_built[lens]) {
                         body.native_valid_masks[lens] = buildNativeLensValidMask(
                             body.cameras.cameras[lens], body.source_width[lens], body.source_height[lens],
-                            body.native_mask_sample_rgb[lens]);
+                            body.native_mask_sample_rgb[lens], options.capture_masks.get());
                     }
                 }
             }
@@ -1198,9 +1209,12 @@ namespace lfs::slam {
                         pair[lens].colmap_width = body.native_colmap[lens].width;
                         pair[lens].colmap_height = body.native_colmap[lens].height;
                     }
-                    if (pair[lens].source_mask_path.empty() && body.native_valid_masks_built[lens]) {
+                    const bool has_external_mask =
+                        options.capture_masks && options.capture_masks->hasExternalMasksForLens(lens);
+                    if (pair[lens].source_mask_path.empty() &&
+                        (body.native_valid_masks_built[lens] || has_external_mask)) {
                         pair[lens].native_valid_mask =
-                            (options.capture_masks && options.capture_masks->hasExternalMasksForLens(lens))
+                            has_external_mask
                                 ? options.capture_masks->composeNativeValidMask(
                                       lens, pair[lens].source_frame_index,
                                       body.source_width[lens], body.source_height[lens],
@@ -2150,7 +2164,7 @@ namespace lfs::slam {
                                 body.native_mask_sample_rgb[lens] = frame.cameras[lens].rgb.cpu().contiguous();
                                 body.native_valid_masks[lens] = buildNativeLensValidMask(
                                     body.cameras.cameras[lens], body.source_width[lens], body.source_height[lens],
-                                    body.native_mask_sample_rgb[lens]);
+                                    body.native_mask_sample_rgb[lens], options.capture_masks.get());
                                 body.native_valid_masks_built[lens] = true;
                             }
                             core::Tensor composed_mask =

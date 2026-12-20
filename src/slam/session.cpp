@@ -1549,6 +1549,7 @@ namespace lfs::slam {
             };
             std::unordered_map<uint64_t, std::vector<RigKfSensorMeta>> saved_kf_meta;
             std::unordered_map<uint64_t, std::vector<RigKfSensorMeta>> saved_frame_meta;
+            std::vector<core::Tensor> last_saved_frame_masks(n_cams);
             size_t pair_idx = 0;
             size_t next_panorama_selection = 0;
             struct PanoramaFrame {
@@ -2227,6 +2228,18 @@ namespace lfs::slam {
                         fm.source_local_timestamp = frames[s].timestamp;
                         fm.source_image_width = frames[s].source_image_width;
                         fm.source_image_height = frames[s].source_image_height;
+                        fm.source_frame_index = source_frame_index;
+                        if (!panorama && frames[s].mask.is_valid()) {
+                            const core::Tensor cur_mask = frames[s].mask.cpu().contiguous();
+                            auto& prev_mask = last_saved_frame_masks[s];
+                            const bool same_as_prev =
+                                prev_mask.is_valid() && prev_mask.dtype() == cur_mask.dtype() &&
+                                prev_mask.shape() == cur_mask.shape() && prev_mask.bytes() == cur_mask.bytes() &&
+                                std::memcmp(prev_mask.ptr<uint8_t>(), cur_mask.ptr<uint8_t>(), prev_mask.bytes()) == 0;
+                            if (!same_as_prev)
+                                prev_mask = cur_mask.clone();
+                            fm.valid_mask = prev_mask;
+                        }
                     }
                 }
                 const auto tm = eng.processFrame(fd);
@@ -2236,6 +2249,7 @@ namespace lfs::slam {
                 if (tm.imu_prior_used)
                     ++state.orientation_predictions;
                 if (tm.inserted_keyframe) {
+                    const auto& frame_meta_ref = saved_frame_meta[pair_idx];
                     auto& meta_for_kf = saved_kf_meta[pair_idx];
                     meta_for_kf.resize(n_cams);
                     for (unsigned s = 0; s < n_cams; ++s) {
@@ -2249,7 +2263,9 @@ namespace lfs::slam {
                         sm.source_image_width = frames[s].source_image_width;
                         sm.source_image_height = frames[s].source_image_height;
                         sm.source_frame_index = source_frame_index;
-                        if (!panorama && frames[s].mask.is_valid())
+                        if (!panorama && s < frame_meta_ref.size() && frame_meta_ref[s].valid_mask.is_valid())
+                            sm.valid_mask = frame_meta_ref[s].valid_mask;
+                        else if (!panorama && frames[s].mask.is_valid())
                             sm.valid_mask = frames[s].mask.clone();
                         if (panorama)
                             sm.auto_valid_mask = panorama_auto_masks[s];
