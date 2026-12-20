@@ -252,7 +252,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND TARGET lfs_visualizer AND TARGET PkgCo
         ${CMAKE_SOURCE_DIR}/src/visualizer/gui/utils/native_file_dialog.cpp
     )
     target_link_libraries(lichtfeld_file_dialog_tests PRIVATE
-        lfs_io lfs_logger SDL3::SDL3 nfd::nfd PkgConfig::LFS_GTK3
+        lfs_io lfs_logger SDL3::SDL3 nfd::nfd PkgConfig::LFS_GTK3 X11
     )
     target_link_options(lichtfeld_file_dialog_tests PRIVATE
         "-Wl,--wrap=NFD_Init" "-Wl,--wrap=NFD_Quit" "-Wl,--wrap=NFD_SaveDialogU8_With_Impl"

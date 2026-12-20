@@ -3451,15 +3451,20 @@ namespace lfs::python {
     }
 
     static void register_ui_dialogs_and_input(nb::module_& m) {
+        const auto run_native_dialog = []<typename Fn>(Fn&& fn) {
+            nb::gil_scoped_release release;
+            return std::forward<Fn>(fn)();
+        };
+
         // File dialogs
         m.def(
             "open_image_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenImageFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenImageFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3467,12 +3472,12 @@ namespace lfs::python {
 
         m.def(
             "open_environment_map_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenEnvironmentMapFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenEnvironmentMapFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3480,35 +3485,34 @@ namespace lfs::python {
 
         m.def(
             "open_folder_dialog",
-            [](const std::string& /*title*/, const std::string& start_dir) -> std::string {
-                // `title` is accepted for Python API compatibility; native dialogs currently ignore it.
+            [run_native_dialog](const std::string& title, const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::PickFolderDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::PickFolderDialog(start_path, title); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("title") = "Select Folder", nb::arg("start_dir") = "",
-            "Open a folder selection dialog. Returns empty string if cancelled. "
-            "title is accepted for compatibility and currently ignored.");
+            "Open a folder selection dialog. Returns empty string if cancelled.");
 
         m.def(
             "open_file_dialog",
-            [](const std::string& start_dir) {
-                const auto path = vis::gui::OpenFileDialog(core::utf8_to_path(start_dir));
+            [run_native_dialog](const std::string& start_dir) {
+                const auto start_path = core::utf8_to_path(start_dir);
+                const auto path = run_native_dialog([&] { return vis::gui::OpenFileDialog(start_path); });
                 return path.empty() ? std::string{} : core::path_to_utf8(path);
             },
             nb::arg("start_dir") = "", "Open a native file picker. Returns an empty string on cancellation.");
 
         m.def(
             "open_project_file_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenProjectFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenProjectFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3516,9 +3520,11 @@ namespace lfs::python {
 
         m.def(
             "save_project_file_dialog",
-            [](const std::string& default_name, const std::string& start_dir) -> std::string {
-                const auto result = lfs::vis::gui::SaveProjectFileDialog(
-                    default_name, lfs::core::utf8_to_path(start_dir));
+            [run_native_dialog](const std::string& default_name, const std::string& start_dir) -> std::string {
+                const auto start_path = lfs::core::utf8_to_path(start_dir);
+                const auto result = run_native_dialog([&] {
+                    return lfs::vis::gui::SaveProjectFileDialog(default_name, start_path);
+                });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "project.licht", nb::arg("start_dir") = "",
@@ -3526,12 +3532,12 @@ namespace lfs::python {
 
         m.def(
             "open_ply_file_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenPointCloudFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenPointCloudFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3539,12 +3545,12 @@ namespace lfs::python {
 
         m.def(
             "open_mesh_file_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenMeshFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenMeshFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3552,12 +3558,12 @@ namespace lfs::python {
 
         m.def(
             "open_init_file_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenInitFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenInitFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3565,20 +3571,20 @@ namespace lfs::python {
 
         m.def(
             "open_checkpoint_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenCheckpointFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenCheckpointFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a checkpoint file. Returns empty string if cancelled.");
 
         m.def(
             "open_ppisp_file_dialog",
-            [](const std::string& start_dir) -> std::string {
+            [run_native_dialog](const std::string& start_dir) -> std::string {
                 std::filesystem::path start_path;
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = lfs::vis::gui::OpenPPISPFileDialog(start_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenPPISPFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
@@ -3586,40 +3592,40 @@ namespace lfs::python {
 
         m.def(
             "open_json_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenJsonFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenJsonFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a JSON config file. Returns empty string if cancelled.");
 
         m.def(
             "open_csv_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenCsvFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenCsvFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a CSV file. Returns empty string if cancelled.");
 
         m.def(
             "open_xml_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenXmlFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenXmlFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a Metashape XML file. Returns empty string if cancelled.");
 
         m.def(
             "open_las_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenLasFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenLasFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a LAS or LAZ point cloud file. Returns empty string if cancelled.");
 
         m.def(
             "save_las_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveLasFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveLasFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3627,8 +3633,8 @@ namespace lfs::python {
 
         m.def(
             "save_laz_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveLazFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveLazFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3636,8 +3642,8 @@ namespace lfs::python {
 
         m.def(
             "save_text_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                const auto result = lfs::vis::gui::SaveTextFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                const auto result = run_native_dialog([&] { return lfs::vis::gui::SaveTextFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "lichtfeld_logs",
@@ -3645,16 +3651,19 @@ namespace lfs::python {
 
         m.def(
             "save_json_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                return lfs::core::path_to_utf8(lfs::vis::gui::SaveJsonFileDialog(default_name));
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                const auto result = run_native_dialog([&] { return lfs::vis::gui::SaveJsonFileDialog(default_name); });
+                return lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "config.json",
             "Choose a JSON path. Returns empty string if cancelled.");
 
         m.def(
             "save_json_file_dialog_with_confirmation",
-            [](const std::string& default_name) -> std::tuple<std::string, bool> {
-                const auto [path, confirmed] = lfs::vis::gui::SaveJsonFileDialogWithConfirmation(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::tuple<std::string, bool> {
+                const auto [path, confirmed] = run_native_dialog([&] {
+                    return lfs::vis::gui::SaveJsonFileDialogWithConfirmation(default_name);
+                });
                 return {lfs::core::path_to_utf8(path), confirmed};
             },
             nb::arg("default_name") = "config.json",
@@ -3662,8 +3671,8 @@ namespace lfs::python {
 
         m.def(
             "save_png_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SavePngFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SavePngFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export.png",
@@ -3671,8 +3680,8 @@ namespace lfs::python {
 
         m.def(
             "save_jpg_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveJpgFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveJpgFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export.jpg",
@@ -3680,8 +3689,8 @@ namespace lfs::python {
 
         m.def(
             "save_ply_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SavePlyFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SavePlyFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3689,8 +3698,8 @@ namespace lfs::python {
 
         m.def(
             "save_sog_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveSogFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveSogFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3698,8 +3707,8 @@ namespace lfs::python {
 
         m.def(
             "save_ssog_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveSsogFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveSsogFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3707,8 +3716,8 @@ namespace lfs::python {
 
         m.def(
             "save_spz_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveSpzFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveSpzFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3716,32 +3725,35 @@ namespace lfs::python {
 
         m.def(
             "save_schematic_file_dialog",
-            [](const std::string& default_name) {
-                return lfs::core::path_to_utf8(lfs::vis::gui::SaveSchematicFileDialog(default_name));
+            [run_native_dialog](const std::string& default_name) {
+                const auto result = run_native_dialog([&] { return lfs::vis::gui::SaveSchematicFileDialog(default_name); });
+                return lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "scene.schem",
             "Choose a Voxel Schematic path. Returns empty string if cancelled.");
 
         m.def(
             "save_asog_file_dialog",
-            [](const std::string& default_name) {
-                return lfs::core::path_to_utf8(lfs::vis::gui::SaveAsogFileDialog(default_name));
+            [run_native_dialog](const std::string& default_name) {
+                const auto result = run_native_dialog([&] { return lfs::vis::gui::SaveAsogFileDialog(default_name); });
+                return lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
             "Open a save file dialog for an ASOG file. Returns empty string if cancelled.");
 
         m.def(
             "save_trigsbin_file_dialog",
-            [](const std::string& default_name) {
-                return lfs::core::path_to_utf8(lfs::vis::gui::SaveTrigsbinFileDialog(default_name));
+            [run_native_dialog](const std::string& default_name) {
+                const auto result = run_native_dialog([&] { return lfs::vis::gui::SaveTrigsbinFileDialog(default_name); });
+                return lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
             "Open a save file dialog for a TRiGS file. Returns empty string if cancelled.");
 
         m.def(
             "save_glb_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveGlbFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveGlbFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3749,8 +3761,8 @@ namespace lfs::python {
 
         m.def(
             "save_usd_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveUsdFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveUsdFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3758,8 +3770,8 @@ namespace lfs::python {
 
         m.def(
             "save_usdz_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveUsdzFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveUsdzFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3767,8 +3779,8 @@ namespace lfs::python {
 
         m.def(
             "save_html_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveHtmlFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveHtmlFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "viewer",
@@ -3776,8 +3788,8 @@ namespace lfs::python {
 
         m.def(
             "save_rad_file_dialog",
-            [](const std::string& default_name) -> std::string {
-                auto result = lfs::vis::gui::SaveRadFileDialog(default_name);
+            [run_native_dialog](const std::string& default_name) -> std::string {
+                auto result = run_native_dialog([&] { return lfs::vis::gui::SaveRadFileDialog(default_name); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_name") = "export",
@@ -3785,11 +3797,11 @@ namespace lfs::python {
 
         m.def(
             "open_dataset_folder_dialog",
-            [](const std::string& default_path) -> std::string {
+            [run_native_dialog](const std::string& default_path) -> std::string {
                 const auto default_fs_path = default_path.empty()
                                                  ? std::filesystem::path{}
                                                  : lfs::core::utf8_to_path(default_path);
-                auto result = lfs::vis::gui::OpenDatasetFolderDialog(default_fs_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenDatasetFolderDialog(default_fs_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_path") = "",
@@ -3797,11 +3809,11 @@ namespace lfs::python {
 
         m.def(
             "select_colmap_sparse_folder_dialog",
-            [](const std::string& default_path) -> std::string {
+            [run_native_dialog](const std::string& default_path) -> std::string {
                 const auto default_fs_path = default_path.empty()
                                                  ? std::filesystem::path{}
                                                  : lfs::core::utf8_to_path(default_path);
-                auto result = lfs::vis::gui::PickColmapSparseFolderDialog(default_fs_path);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::PickColmapSparseFolderDialog(default_fs_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("default_path") = "",
@@ -3809,24 +3821,24 @@ namespace lfs::python {
 
         m.def(
             "open_video_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenVideoFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenVideoFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a video file. Returns empty string if cancelled.");
 
         m.def(
             "open_slam_capture_file_dialog",
-            []() -> std::string {
-                auto result = lfs::vis::gui::OpenSlamCaptureFileDialog();
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenSlamCaptureFileDialog(); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             "Open a file dialog to select a video or MCAP SLAM capture. Returns empty string if cancelled.");
 
         m.def(
             "open_slam_capture_files_dialog",
-            []() -> std::vector<std::string> {
-                const auto results = lfs::vis::gui::OpenSlamCaptureFilesDialog();
+            [run_native_dialog]() -> std::vector<std::string> {
+                const auto results = run_native_dialog([] { return lfs::vis::gui::OpenSlamCaptureFilesDialog(); });
                 std::vector<std::string> out;
                 out.reserve(results.size());
                 for (const auto& p : results) {
@@ -3839,9 +3851,9 @@ namespace lfs::python {
 
         m.def(
             "open_new_project_file_dialog",
-            [](const std::string& start_dir) -> std::string {
-                auto result = lfs::vis::gui::OpenNewProjectFileDialog(
-                    start_dir.empty() ? std::filesystem::path{} : lfs::core::utf8_to_path(start_dir));
+            [run_native_dialog](const std::string& start_dir) -> std::string {
+                const auto start_path = start_dir.empty() ? std::filesystem::path{} : lfs::core::utf8_to_path(start_dir);
+                auto result = run_native_dialog([&] { return lfs::vis::gui::OpenNewProjectFileDialog(start_path); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",

@@ -9,6 +9,7 @@
 #include "core/path_utils.hpp"
 #include "gui/gui_manager.hpp"
 #include "gui/utils/native_drag_scheduler.hpp"
+#include "gui/utils/native_file_dialog.hpp"
 #include "gui/utils/native_file_drag.hpp"
 #include "input/input_controller.hpp"
 #include "input/sdl_coordinate_utils.hpp"
@@ -1020,7 +1021,8 @@ namespace lfs::vis {
         if (!SDL_IsMainThread())
             return true;
         auto& self = *static_cast<WindowManager*>(userdata);
-        if (!self.pumping_events_ || self.watching_event_ || event->type == SDL_EVENT_MOUSE_MOTION)
+        if (!self.pumping_events_ || self.watching_event_ || gui::nativeFileDialogActive() ||
+            event->type == SDL_EVENT_MOUSE_MOTION)
             return true;
         self.watching_event_ = true;
         self.flushPendingMouseMotion();

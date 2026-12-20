@@ -13,7 +13,10 @@
 #include "io/formats/colmap.hpp"
 #include "io/video/video_extensions.hpp"
 
+#include <SDL3/SDL_events.h>
+#include <SDL3/SDL_init.h>
 #include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_video.h>
 #include <nfd.h>
 
@@ -27,7 +30,9 @@
 #include <vector>
 
 #ifdef __linux__
+#include <X11/Xlib.h>
 #include <cstdlib>
+#include <gdk/gdkx.h>
 #include <gtk/gtk.h>
 #endif
 
@@ -304,9 +309,129 @@ namespace lfs::vis::gui {
             std::vector<nfdu8filteritem_t> items_;
         };
 
+        [[nodiscard]] SDL_Window* currentSdlWindow() {
+            if (SDL_Window* const window = SDL_GetKeyboardFocus()) {
+                return window;
+            }
+            if (SDL_Window* const window = SDL_GetMouseFocus()) {
+                return window;
+            }
+            int count = 0;
+            SDL_Window** const windows = SDL_GetWindows(&count);
+            SDL_Window* fallback = nullptr;
+            if (windows != nullptr) {
+                for (int i = 0; i < count; ++i) {
+                    if (windows[i] != nullptr &&
+                        (SDL_GetWindowFlags(windows[i]) & SDL_WINDOW_HIDDEN) == 0) {
+                        fallback = windows[i];
+                        break;
+                    }
+                }
+                if (fallback == nullptr && count > 0) {
+                    fallback = windows[0];
+                }
+                SDL_free(windows);
+            }
+            return fallback;
+        }
+
+#ifdef __linux__
+        [[nodiscard]] Window currentLinuxX11ParentWindow() {
+            SDL_Window* const window = currentSdlWindow();
+            if (window == nullptr) {
+                return 0;
+            }
+            const SDL_PropertiesID props = SDL_GetWindowProperties(window);
+            if (!props) {
+                return 0;
+            }
+            return static_cast<Window>(
+                SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0));
+        }
+
+        // Attach a GTK dialog directly via X11 WM_TRANSIENT_FOR without creating a
+        // foreign GdkWindow (which crashes across SDL/GDK X11 connections). Falls back
+        // to keep-above when SDL is not using X11 (e.g. Wayland + GTK XWayland).
+        void attachLinuxDialogToParent(GtkWidget* const widget, const Window parent_xid) {
+            if (widget == nullptr || !GTK_IS_WINDOW(widget)) {
+                return;
+            }
+            gtk_window_set_modal(GTK_WINDOW(widget), TRUE);
+            bool attached_x11 = false;
+            if (parent_xid != 0 && gtk_widget_get_realized(widget)) {
+                GdkDisplay* const gdk_display = gtk_widget_get_display(widget);
+                GdkWindow* const gdk_window = gtk_widget_get_window(widget);
+                if (gdk_display != nullptr && gdk_window != nullptr &&
+                    GDK_IS_X11_DISPLAY(gdk_display)) {
+                    Display* const xdisplay = gdk_x11_display_get_xdisplay(gdk_display);
+                    const Window dialog_xid = gdk_x11_window_get_xid(gdk_window);
+                    if (xdisplay != nullptr && dialog_xid != 0) {
+                        XSetTransientForHint(xdisplay, dialog_xid, parent_xid);
+                        XFlush(xdisplay);
+                        attached_x11 = true;
+                    }
+                }
+            }
+            if (!attached_x11) {
+                gtk_window_set_keep_above(GTK_WINDOW(widget), TRUE);
+            }
+            gtk_window_present_with_time(GTK_WINDOW(widget), GDK_CURRENT_TIME);
+        }
+
+        // Keeps SDL's native event connection alive while gtk_dialog_run() blocks the
+        // main thread, so GNOME/Mutter _NET_WM_PING keep-alives are answered and
+        // NFD-created GTK dialogs stay above maximized/borderless windows.
+        class ScopedLinuxSdlEventPump {
+        public:
+            explicit ScopedLinuxSdlEventPump(const Window parent_xid) : parent_xid_(parent_xid) {
+                timer_id_ = g_timeout_add(
+                    50,
+                    +[](gpointer userdata) -> gboolean {
+                        static_cast<ScopedLinuxSdlEventPump*>(userdata)->tick();
+                        return G_SOURCE_CONTINUE;
+                    },
+                    this);
+            }
+
+            ~ScopedLinuxSdlEventPump() {
+                if (timer_id_ != 0) {
+                    g_source_remove(timer_id_);
+                }
+            }
+
+            ScopedLinuxSdlEventPump(const ScopedLinuxSdlEventPump&) = delete;
+            ScopedLinuxSdlEventPump& operator=(const ScopedLinuxSdlEventPump&) = delete;
+
+        private:
+            void tick() const {
+                if (SDL_WasInit(SDL_INIT_VIDEO) != 0) {
+                    SDL_PumpEvents();
+                }
+
+                GList* const toplevels = gtk_window_list_toplevels();
+                for (GList* it = toplevels; it != nullptr; it = it->next) {
+                    auto* const widget = static_cast<GtkWidget*>(it->data);
+                    if (widget == nullptr || !GTK_IS_DIALOG(widget) ||
+                        !gtk_widget_get_visible(widget)) {
+                        continue;
+                    }
+                    if (g_object_get_data(G_OBJECT(widget), "lfs-dialog-parented") != nullptr) {
+                        continue;
+                    }
+                    attachLinuxDialogToParent(widget, parent_xid_);
+                    g_object_set_data(G_OBJECT(widget), "lfs-dialog-parented", GINT_TO_POINTER(1));
+                }
+                g_list_free(toplevels);
+            }
+
+            Window parent_xid_ = 0;
+            guint timer_id_ = 0;
+        };
+#endif
+
         [[nodiscard]] nfdwindowhandle_t currentParentWindowHandle() {
             nfdwindowhandle_t handle{};
-            SDL_Window* const window = SDL_GetKeyboardFocus();
+            SDL_Window* const window = currentSdlWindow();
             if (!window) {
                 return handle;
             }
@@ -365,6 +490,9 @@ namespace lfs::vis::gui {
             }
 
             const NativeDialogActivity activity;
+#ifdef __linux__
+            const ScopedLinuxSdlEventPump linux_sdl_pump(currentLinuxX11ParentWindow());
+#endif
             const FilterListStorage filters(request.filters);
             const std::filesystem::path defaultDirectory =
                 normalizeDefaultDirectory(request.default_path);
@@ -450,6 +578,9 @@ namespace lfs::vis::gui {
                 return false;
 
             const NativeDialogActivity activity;
+#ifdef __linux__
+            const ScopedLinuxSdlEventPump linux_sdl_pump(currentLinuxX11ParentWindow());
+#endif
             const FilterListStorage filters(request.filters);
             const std::filesystem::path default_directory = normalizeDefaultDirectory(request.default_path);
             const std::string default_directory_utf8 =
@@ -621,6 +752,10 @@ namespace lfs::vis::gui {
             }
 
             const NativeDialogActivity activity;
+#ifdef __linux__
+            const Window parent_xid = currentLinuxX11ParentWindow();
+            const ScopedLinuxSdlEventPump linux_sdl_pump(parent_xid);
+#endif
             const char* const acceptLabel =
                 action == GTK_FILE_CHOOSER_ACTION_OPEN ? "_Open" : "_Select";
             GtkWidget* const dialog = gtk_file_chooser_dialog_new(
@@ -639,6 +774,12 @@ namespace lfs::vis::gui {
                 const std::string utf8 = lfs::core::path_to_utf8(defaultDirectory);
                 gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dialog), utf8.c_str());
             }
+
+            gtk_widget_realize(dialog);
+            attachLinuxDialogToParent(dialog, parent_xid);
+            g_object_set_data(G_OBJECT(dialog), "lfs-dialog-parented", GINT_TO_POINTER(1));
+            gtk_widget_show_all(dialog);
+            gtk_window_present_with_time(GTK_WINDOW(dialog), GDK_CURRENT_TIME);
 
             std::filesystem::path result;
             if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
@@ -726,18 +867,18 @@ namespace lfs::vis::gui {
     std::filesystem::path PickFolderDialog(const std::filesystem::path& defaultPath,
                                            const std::string& dialogTitle) {
 #ifdef __linux__
-        if (!dialogTitle.empty()) {
-            return runLinuxGtkPathPicker(
-                normalizeDefaultDirectory(defaultPath), dialogTitle.c_str(),
-                GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, false);
-        }
+        return runLinuxGtkPathPicker(
+            normalizeDefaultDirectory(defaultPath),
+            dialogTitle.empty() ? "Select Folder" : dialogTitle.c_str(),
+            GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER,
+            false);
 #else
         if (!dialogTitle.empty())
             warnUnsupportedDialogTitleOnce();
-#endif
         std::filesystem::path result;
         runDialog(makePickFolderRequest(defaultPath), result);
         return result;
+#endif
     }
 
     std::filesystem::path OpenPointCloudFileDialog(const std::filesystem::path& defaultPath) {
