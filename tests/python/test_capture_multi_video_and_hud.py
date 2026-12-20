@@ -40,6 +40,7 @@ def capture_modules(monkeypatch, tmp_path):
             Panel=object,
             PanelSpace=SimpleNamespace(VIEWPORT_OVERLAY=0),
             request_redraw=lambda: None,
+            request_viewport_overlay_sync=lambda: None,
             tr=lambda key: export_strings.get(key, key),
             open_slam_capture_files_dialog=Mock(return_value=[]),
             open_slam_capture_file_dialog=Mock(return_value=""),
@@ -824,6 +825,16 @@ def test_extraction_mask_opt_out_survives_reopening_mask_stage(capture_modules, 
     assert ctrl.extraction.pre_mask is False
     ctrl.close_capture()
     assert ctrl.extraction.pre_mask is True
+
+
+def test_tracking_updates_empty_viewport_hint_on_enter_and_exit(capture_modules):
+    controller = capture_modules.controller.CaptureController()
+    sync_overlay = Mock()
+    capture_modules.lf.ui.request_viewport_overlay_sync = sync_overlay
+    for phase in ("starting", "running", "finishing", "done"):
+        controller.slam_phase = phase
+        controller.touch()
+    assert sync_overlay.call_count == 2
 
 
 def test_extraction_shortcuts_follow_active_rail_when_timeline_is_hidden(capture_modules):

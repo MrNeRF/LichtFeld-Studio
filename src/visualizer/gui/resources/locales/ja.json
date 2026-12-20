@@ -4342,7 +4342,7 @@
   "external_training.result_best": "最高評価：ステップ {step} · ガウシアン {count} 個 · SH{degree}",
   "external_training.result_last": "最終保存：ステップ {step} · ガウシアン {count} 個 · SH{degree}",
   "slam": {
-    "panel_title": "Camera Tracking",
+    "panel_title": "カメラトラッキング",
     "pause": "一時停止",
     "resume": "再開",
     "pause_preview": "プレビューを一時停止",

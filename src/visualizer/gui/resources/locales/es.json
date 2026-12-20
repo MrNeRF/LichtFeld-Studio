@@ -4342,7 +4342,7 @@
   "external_training.result_best": "Mejor evaluado: paso {step} · {count} gaussianas · SH{degree}",
   "external_training.result_last": "Último guardado: paso {step} · {count} gaussianas · SH{degree}",
   "slam": {
-    "panel_title": "Camera Tracking",
+    "panel_title": "Seguimiento de cámara",
     "pause": "Pausar",
     "resume": "Reanudar",
     "pause_preview": "Pausar vista previa",

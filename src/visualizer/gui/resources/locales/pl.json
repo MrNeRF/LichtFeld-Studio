@@ -4342,7 +4342,7 @@
   "external_training.result_best": "Najlepsza ocena: krok {step} · {count} funkcji Gaussa · SH{degree}",
   "external_training.result_last": "Ostatni zapis: krok {step} · {count} funkcji Gaussa · SH{degree}",
   "slam": {
-    "panel_title": "Camera Tracking",
+    "panel_title": "Śledzenie kamery",
     "pause": "Wstrzymaj",
     "resume": "Wznów",
     "pause_preview": "Wstrzymaj podgląd",

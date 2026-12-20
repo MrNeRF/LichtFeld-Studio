@@ -81,6 +81,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._scrub_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="capture-scrub")
         self._posted: list[Any] = []
         self._preview_analysis = None
+        self._overlay_tracking = False
         self._frame_lock = threading.Lock()
         self._pending_frame: tuple[lf.capture.CaptureSource, int, int, int] | None = None
         self._ready_frame: tuple[lf.capture.CaptureSource, int, int, int, lf.Tensor | None, lf.Tensor | None] | None = None
@@ -378,6 +379,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._proposal_inflight_seq: int = 0
 
     def touch(self, rail: bool = True, timeline: bool = True) -> None:
+        if not self.extraction.enabled:
+            tracking = self.slam_in_progress()
+            if tracking != self._overlay_tracking:
+                self._overlay_tracking = tracking
+                lf.ui.request_viewport_overlay_sync()
         if rail and self.rail_handle is not None:
             self.rail_handle.dirty_all()
         if timeline and self.timeline_handle is not None:

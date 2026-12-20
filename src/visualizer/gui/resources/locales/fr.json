@@ -4342,7 +4342,7 @@
   "external_training.result_best": "Meilleure évaluation : étape {step} · {count} gaussiennes · SH{degree}",
   "external_training.result_last": "Dernier enregistrement : étape {step} · {count} gaussiennes · SH{degree}",
   "slam": {
-    "panel_title": "Camera Tracking",
+    "panel_title": "Suivi de caméra",
     "pause": "Pause",
     "resume": "Reprendre",
     "pause_preview": "Mettre l’aperçu en pause",

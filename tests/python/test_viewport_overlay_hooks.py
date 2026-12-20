@@ -362,6 +362,7 @@ def test_empty_state_hint_stays_hidden_while_capture_tracks(overlays_module, mon
     monkeypatch.setattr(module.lf.ui, "is_drag_hovering", lambda: False)
     monkeypatch.setattr(module.lf.ui, "is_startup_visible", lambda: False)
     controller = SimpleNamespace(slam_phase="ready")
+    controller.slam_in_progress = lambda: controller.slam_phase in ("starting", "running", "finishing")
     monkeypatch.setitem(sys.modules, "lfs_plugins.capture.controller", SimpleNamespace(_CONTROLLER=controller))
     assert module._empty_state_visible(False)
     for phase in ("starting", "running", "finishing"):

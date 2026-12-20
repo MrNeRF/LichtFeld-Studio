@@ -4342,7 +4342,7 @@
   "external_training.result_best": "Beste Bewertung: Schritt {step} · {count} Gaußfunktionen · SH{degree}",
   "external_training.result_last": "Zuletzt gespeichert: Schritt {step} · {count} Gaußfunktionen · SH{degree}",
   "slam": {
-    "panel_title": "Camera Tracking",
+    "panel_title": "Kameraverfolgung",
     "pause": "Pause",
     "resume": "Fortsetzen",
     "pause_preview": "Vorschau pausieren",

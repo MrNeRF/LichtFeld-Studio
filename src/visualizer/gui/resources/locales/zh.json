@@ -4342,7 +4342,7 @@
   "external_training.result_best": "最佳评估：步数 {step} · {count} 个高斯 · SH{degree}",
   "external_training.result_last": "最后保存：步数 {step} · {count} 个高斯 · SH{degree}",
   "slam": {
-    "panel_title": "Camera Tracking",
+    "panel_title": "相机追踪",
     "pause": "暂停",
     "resume": "继续",
     "pause_preview": "暂停预览",
