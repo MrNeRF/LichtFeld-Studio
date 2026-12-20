@@ -3490,7 +3490,8 @@ namespace lfs::python {
                 if (!start_dir.empty()) {
                     start_path = lfs::core::utf8_to_path(start_dir);
                 }
-                auto result = run_native_dialog([&] { return lfs::vis::gui::PickFolderDialog(start_path, title); });
+                const std::string custom_title = (title == "Select Folder") ? std::string{} : title;
+                auto result = run_native_dialog([&] { return lfs::vis::gui::PickFolderDialog(start_path, custom_title); });
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("title") = "Select Folder", nb::arg("start_dir") = "",

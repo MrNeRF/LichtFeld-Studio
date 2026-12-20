@@ -814,13 +814,19 @@ def test_explicit_colmap_export_rejects_an_existing_destination(capture_modules,
     assert list(tmp_path.iterdir()) == [target]
 
 
-def test_train_with_existing_cli_output_prompts_for_suffixed_folder(capture_modules, monkeypatch, tmp_path):
+def test_train_with_existing_cli_output_prompts_for_overwrite_or_suffixed_folder(
+    capture_modules, monkeypatch, tmp_path,
+):
     module = capture_modules.controller
     ctrl = module.CaptureController()
     ctrl.slam_phase = "done"
     ctrl.handoff_phase = "ready"
     existing = tmp_path / "output"
     existing.mkdir()
+    (existing / "sparse").mkdir()
+    (existing / "sparse" / "stale.bin").write_text("old-sparse", encoding="utf-8")
+    (existing / "masks").mkdir()
+    (existing / "masks" / "stale.png").write_text("old-mask", encoding="utf-8")
     sentinel = existing / "keep.txt"
     sentinel.write_text("unchanged", encoding="utf-8")
     ctrl._cli_output_path = str(existing)
@@ -830,9 +836,13 @@ def test_train_with_existing_cli_output_prompts_for_suffixed_folder(capture_modu
     monkeypatch.setattr(module.lf, "load_file", Mock(), raising=False)
     confirm = Mock()
     monkeypatch.setattr(module.lf.ui, "confirm_dialog", confirm, raising=False)
-    ctrl.session = SimpleNamespace(
-        export_colmap=lambda path, *_args, **_kwargs: (Path(path) / "sparse").mkdir(),
-    )
+
+    def write_dataset(path, *_args, **_kwargs):
+        (Path(path) / "sparse").mkdir()
+        (Path(path) / "sparse" / "fresh.bin").write_text("new-sparse", encoding="utf-8")
+        (Path(path) / "images").mkdir()
+
+    ctrl.session = SimpleNamespace(export_colmap=write_dataset)
 
     try:
         ctrl.train()
@@ -841,11 +851,66 @@ def test_train_with_existing_cli_output_prompts_for_suffixed_folder(capture_modu
         assert title == "capture.stage_dataset_export"
         assert str(existing) in message
         assert str(tmp_path / "output_2") in message
+        assert buttons == ["export.overwrite", "Use output_2", "common.cancel"]
 
-        respond(buttons[1])
+        # Cancel leaves everything untouched.
+        respond(buttons[2])
         assert ctrl.export_future is None
         assert ctrl.handoff_phase == "ready"
 
+        # Suffixed folder writes output_2 without mutating existing output.
+        respond(buttons[1])
+        assert ctrl.export_future is not None
+        exported = ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+        assert Path(exported) == tmp_path / "output_2"
+        assert (tmp_path / "output_2" / "sparse" / "fresh.bin").is_file()
+        assert (existing / "sparse" / "stale.bin").is_file()
+
+        # Overwrite replaces sparse/images and clears stale masks while keeping unrelated files.
+        ctrl.handoff_phase = "ready"
+        ctrl.train()
+        _, _, buttons, respond = confirm.call_args.args
+        respond(buttons[0])
+        assert ctrl.export_future is not None
+        overwritten = ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+    assert Path(overwritten) == existing
+    assert (existing / "sparse" / "fresh.bin").is_file()
+    assert not (existing / "sparse" / "stale.bin").exists()
+    assert not (existing / "masks").exists()
+    assert sentinel.read_text(encoding="utf-8") == "unchanged"
+    assert module.lf.load_file.call_args.args == (str(existing),)
+
+
+def test_export_dataset_overwrite_replaces_existing_destination(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.capture_path = str(tmp_path / "walk.insv")
+    existing = tmp_path / "walk_capture_dataset"
+    existing.mkdir()
+    (existing / "sparse").mkdir()
+    (existing / "sparse" / "old.bin").write_text("old", encoding="utf-8")
+    monkeypatch.setattr(ctrl, "frame_selection_dict", lambda: None)
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", lambda: str(tmp_path), raising=False)
+    confirm = Mock()
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", confirm, raising=False)
+    ctrl.session = SimpleNamespace(
+        export_colmap=lambda path, *_args, **_kwargs: (
+            (Path(path) / "sparse").mkdir(),
+            (Path(path) / "sparse" / "new.bin").write_text("new", encoding="utf-8"),
+        ),
+    )
+
+    try:
+        ctrl.export_dataset()
+        confirm.assert_called_once()
+        _, _, buttons, respond = confirm.call_args.args
         respond(buttons[0])
         assert ctrl.export_future is not None
         exported = ctrl.export_future.result(timeout=5)
@@ -853,10 +918,10 @@ def test_train_with_existing_cli_output_prompts_for_suffixed_folder(capture_modu
     finally:
         ctrl.pool.shutdown(wait=True)
 
-    assert Path(exported) == tmp_path / "output_2"
-    assert (tmp_path / "output_2" / "sparse").is_dir()
-    assert sentinel.read_text(encoding="utf-8") == "unchanged"
-    assert module.lf.load_file.call_args.args == (str(tmp_path / "output_2"),)
+    assert Path(exported) == existing
+    assert (existing / "sparse" / "new.bin").is_file()
+    assert not (existing / "sparse" / "old.bin").exists()
+    assert ctrl.exported_dataset_dir == str(existing)
 
 
 def test_capture_handoff_reconciles_auto_steps_scaler_without_clobbering_iterations(capture_modules, monkeypatch):

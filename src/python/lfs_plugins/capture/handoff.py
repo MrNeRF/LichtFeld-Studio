@@ -714,6 +714,41 @@ class SlamHandoffMixin:
             if solid_bg is not None:
                 params.bg_mode = solid_bg
 
+    def _prompt_existing_export_destination(
+        self,
+        requested: Path,
+        *,
+        on_overwrite,
+        on_suffixed,
+        scene_generation: int | None = None,
+    ) -> bool:
+        confirm = getattr(getattr(lf, "ui", None), "confirm_dialog", None)
+        if not requested.exists() or not callable(confirm):
+            return False
+        next_target = self._next_available_path(requested)
+        tr = lf.ui.tr
+        overwrite_label = tr("export.overwrite")
+        new_folder_label = f"Use {next_target.name}"
+
+        def on_confirm(button):
+            if (self.loading or self.slam_phase != "done"
+                    or self.handoff_phase not in ("ready", "error")
+                    or (scene_generation is not None and lf.slam._scene_epoch() != scene_generation)):
+                return
+            if button == overwrite_label:
+                on_overwrite()
+            elif button == new_folder_label:
+                on_suffixed()
+
+        confirm(
+            tr("capture.stage_dataset_export"),
+            f"Output folder already exists: {requested}\n\n"
+            f"Overwrite its dataset files, or export to '{next_target}' instead?",
+            [overwrite_label, new_folder_label, tr("common.cancel")],
+            on_confirm,
+        )
+        return True
+
     def export_dataset(self) -> None:
         if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
             return
@@ -721,19 +756,31 @@ class SlamHandoffMixin:
         if not parent:
             return
 
-        self.error = ""
-        self.exported_dataset_dir = ""
         frame_sel = self.frame_selection_dict()
         _, name = _capture_dataset_location(self.capture_path)
-        self._start_colmap_export(
-            Path(parent) / name, frame_sel,
-            binary=self.dataset_export_format == "bin", undistort=self.dataset_export_undistort, export_only=True,
-        )
+        target = Path(parent) / name
+
+        def start(*, exact_path: bool = False, overwrite: bool = False) -> None:
+            self.error = ""
+            self.exported_dataset_dir = ""
+            self._start_colmap_export(
+                target, frame_sel,
+                binary=self.dataset_export_format == "bin", undistort=self.dataset_export_undistort,
+                export_only=True, exact_path=exact_path, overwrite=overwrite,
+            )
+
+        if self._prompt_existing_export_destination(
+            target,
+            on_overwrite=lambda: start(exact_path=True, overwrite=True),
+            on_suffixed=lambda: start(exact_path=False, overwrite=False),
+        ):
+            return
+        start(exact_path=False, overwrite=False)
 
     @staticmethod
     def _export_colmap_dataset(
         session, requested: Path, frame_sel, *, binary: bool, undistort: bool, cancel: Event | None = None,
-        allow_work_root: bool = False, exact_path: bool = False, progress=None,
+        allow_work_root: bool = False, exact_path: bool = False, overwrite: bool = False, progress=None,
     ) -> str:
         if cancel is not None and cancel.is_set():
             raise CancelledError()
@@ -747,11 +794,52 @@ class SlamHandoffMixin:
                 requested = Path(_work_root()) / "exports" / requested.name
                 requested.parent.mkdir(parents=True, exist_ok=True)
                 temp = cleanup.enter_context(TemporaryDirectory(prefix=".lfs-colmap-", dir=requested.parent))
-            if exact_path and requested.exists():
+            if overwrite:
+                if requested.exists() and not requested.is_dir():
+                    raise FileExistsError(f"Output path exists and is not a directory: {requested}")
+            elif exact_path and requested.exists():
                 raise FileExistsError(f"Output folder already exists: {requested}")
             staging = Path(temp)
             kwargs = {"progress": progress} if progress is not None else {}
             session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
+            if cancel is not None and cancel.is_set():
+                raise CancelledError()
+            if overwrite and requested.exists():
+                if not requested.is_dir():
+                    raise FileExistsError(f"Output path exists and is not a directory: {requested}")
+                backup = Path(cleanup.enter_context(TemporaryDirectory(prefix=".lfs-colmap-old-", dir=requested.parent)))
+                replaced: list[str] = []
+                moved_new: list[str] = []
+                try:
+                    # Clear previous dataset subdirectories into a same-filesystem backup first so
+                    # stale masks/images never leak across exports and rollback stays atomic.
+                    for name in ("sparse", "images", "masks"):
+                        existing_entry = requested / name
+                        if existing_entry.exists():
+                            existing_entry.rename(backup / name)
+                            replaced.append(name)
+                    for entry in sorted(staging.iterdir(), key=lambda entry: entry.name == "sparse"):
+                        if cancel is not None and cancel.is_set():
+                            raise CancelledError()
+                        dest = requested / entry.name
+                        if dest.exists():
+                            dest.rename(backup / entry.name)
+                            replaced.append(entry.name)
+                        entry.rename(dest)
+                        moved_new.append(entry.name)
+                except (OSError, CancelledError):
+                    for name in moved_new:
+                        path = requested / name
+                        if path.is_dir():
+                            shutil.rmtree(path, ignore_errors=True)
+                        elif path.exists():
+                            path.unlink(missing_ok=True)
+                    for name in replaced:
+                        old = backup / name
+                        if old.exists():
+                            old.rename(requested / name)
+                    raise
+                return str(requested)
             for index in count(1):
                 if cancel is not None and cancel.is_set():
                     raise CancelledError()
@@ -759,7 +847,7 @@ class SlamHandoffMixin:
                 try:
                     target.mkdir()
                 except FileExistsError:
-                    if exact_path:
+                    if exact_path or overwrite:
                         raise
                     continue
                 try:
@@ -775,7 +863,7 @@ class SlamHandoffMixin:
 
     def _start_colmap_export(
         self, target: Path, frame_sel, *, binary: bool, undistort: bool, export_only: bool = False,
-        allow_work_root: bool = False, exact_path: bool = False,
+        allow_work_root: bool = False, exact_path: bool = False, overwrite: bool = False,
     ) -> None:
         cancel = Event()
         progress_state = [None]
@@ -790,7 +878,7 @@ class SlamHandoffMixin:
         future = self.pool.submit(
             self._export_colmap_dataset, self.session, target, frame_sel,
             binary=binary, undistort=undistort, cancel=cancel,
-            allow_work_root=allow_work_root, exact_path=exact_path, progress=report,
+            allow_work_root=allow_work_root, exact_path=exact_path, overwrite=overwrite, progress=report,
         )
         self.dataset_export_cancel = cancel
         self.dataset_export_progress = progress_state
@@ -820,7 +908,7 @@ class SlamHandoffMixin:
             if not candidate.exists():
                 return candidate
 
-    def train(self, output_dir: str | None = None) -> None:
+    def train(self, output_dir: str | None = None, *, overwrite: bool = False) -> None:
         if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
             return
         # Ensure SAM preview worker is closed and polled down to idle before training begins.
@@ -854,35 +942,28 @@ class SlamHandoffMixin:
             self.status[5] = "running"
             self.touch()
             return
-        if not output_dir and self._cli_output_path:
+        if not overwrite and not output_dir and self._cli_output_path:
             requested = Path(self._cli_output_path)
-            confirm = getattr(getattr(lf, "ui", None), "confirm_dialog", None)
-            if requested.exists() and callable(confirm):
-                next_target = self._next_available_path(requested)
-                tr = lf.ui.tr
-                prepare_label = tr("capture.prepare_training")
-                scene_generation = self._handoff_scene_generation
+            scene_generation = self._handoff_scene_generation
 
-                def on_confirm(button):
-                    if (button != prepare_label or self.loading or self.slam_phase != "done"
-                            or self.handoff_phase not in ("ready", "error")
-                            or lf.slam._scene_epoch() != scene_generation):
-                        return
-                    self.error = ""
-                    self.exported_dataset_dir = ""
-                    self._handoff_scene_generation = scene_generation
-                    self._export_for_training(None, frame_sel, exact_path=False)
+            def launch(*, exact_path: bool, do_overwrite: bool) -> None:
+                self.error = ""
+                self.exported_dataset_dir = ""
+                self._handoff_scene_generation = scene_generation
+                self._export_for_training(None, frame_sel, exact_path=exact_path, overwrite=do_overwrite)
 
-                confirm(
-                    tr("capture.stage_dataset_export"),
-                    f"Output folder already exists: {requested}\n\nExport to '{next_target}' instead?",
-                    [prepare_label, tr("common.cancel")],
-                    on_confirm,
-                )
+            if self._prompt_existing_export_destination(
+                requested,
+                on_overwrite=lambda: launch(exact_path=True, do_overwrite=True),
+                on_suffixed=lambda: launch(exact_path=False, do_overwrite=False),
+                scene_generation=scene_generation,
+            ):
                 return
-        self._export_for_training(output_dir, frame_sel)
+        self._export_for_training(output_dir, frame_sel, overwrite=overwrite)
 
-    def _export_for_training(self, output_dir, frame_sel, *, exact_path: bool | None = None) -> None:
+    def _export_for_training(
+        self, output_dir, frame_sel, *, exact_path: bool | None = None, overwrite: bool = False,
+    ) -> None:
         explicit_export = bool(output_dir or self._cli_output_path)
         override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
         if explicit_export:
@@ -894,6 +975,7 @@ class SlamHandoffMixin:
             target, frame_sel, binary=True, undistort=False,
             allow_work_root=not explicit_export and not override,
             exact_path=explicit_export if exact_path is None else exact_path,
+            overwrite=overwrite,
         )
 
     def open_training_tab(self) -> None:
