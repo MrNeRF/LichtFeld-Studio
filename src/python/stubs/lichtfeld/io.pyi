@@ -49,12 +49,15 @@ class VoxelVolume:
     @property
     def voxel_size(self) -> float: ...
 
+def export_schematic(input: str | os.PathLike, output: str | os.PathLike, settings: VoxelSettings = ..., overwrite: bool = False, progress: object | None = None) -> int:
+    """
+    Write a compressed voxel schematic (.schem) and return the non-air count. Returning False from progress cancels.
+    """
+
 def generate_voxels(path: str | os.PathLike, settings: VoxelSettings = ..., progress: object | None = None) -> VoxelVolume:
     """
     Generate owned full-detail occupancy within voxel-pair export limits; callback False cancels.
     """
-
-def export_schematic(input: str | os.PathLike, output: str | os.PathLike, settings: VoxelSettings = ..., overwrite: bool = False, progress: object | None = None) -> int: ...
 
 def save_voxels(volume: VoxelVolume, path: str | os.PathLike, overwrite: bool = False, transform: Sequence[float] = [], progress: object | None = None) -> None:
     """

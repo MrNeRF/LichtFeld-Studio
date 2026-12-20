@@ -2003,9 +2003,7 @@ def open_environment_map_dialog(start_dir: str = '') -> str:
     """
 
 def open_folder_dialog(title: str = 'Select Folder', start_dir: str = '') -> str:
-    """
-    Open a folder selection dialog. Returns empty string if cancelled. title is accepted for compatibility and currently ignored.
-    """
+    """Open a folder selection dialog. Returns empty string if cancelled."""
 
 def open_file_dialog(start_dir: str = '') -> str:
     """Open a native file picker. Returns an empty string on cancellation."""
@@ -2114,7 +2112,8 @@ def save_spz_file_dialog(default_name: str = 'export') -> str:
     Open a save file dialog for SPZ files. Returns empty string if cancelled.
     """
 
-def save_schematic_file_dialog(default_name: str = "scene.schem") -> str: ...
+def save_schematic_file_dialog(default_name: str = 'scene.schem') -> str:
+    """Choose a Voxel Schematic path. Returns empty string if cancelled."""
 
 def save_asog_file_dialog(default_name: str = 'export') -> str:
     """
