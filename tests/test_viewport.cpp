@@ -406,8 +406,8 @@ TEST(ViewportTest, PanDraggingMovesProjectedContentWithCursorInVisualizerSpace) 
         lfs::rendering::DEFAULT_FOCAL_LENGTH_MM);
     ASSERT_TRUE(after.has_value());
 
-    EXPECT_GT(after->x, before->x);
-    EXPECT_LT(after->y, before->y);
+    EXPECT_NEAR(after->x - before->x, 20.0f, 1e-3f);
+    EXPECT_NEAR(after->y - before->y, -30.0f, 1e-3f);
 }
 
 TEST(ViewportTest, ClipSpaceMatrixProjectionMatchesVisualizerProjectionWhenYawed) {
@@ -735,4 +735,31 @@ TEST(ViewportTest, OrdinaryZoomMatchesPreviousMovementIncludingPivotCarry) {
             }
         }
     }
+}
+
+TEST(ViewportTest, PointerPanUsesSurfaceOrPivotPlaneIndependentOfSceneRadius) {
+    using lfs::rendering::DepthSample;
+    for (int height : {200, 1080, 2160})
+        for (float lens : {10.0f, 35.0f, 200.0f})
+            for (float radius : {0.0f, 0.05f, 50000.0f})
+                for (float depth : {0.1f, 5.0f, 5000.0f, lfs::rendering::DEFAULT_FAR_PLANE})
+                    for (const auto sample : {DepthSample::makeHit(depth), DepthSample::background(),
+                                              DepthSample::pendingSample(), DepthSample::unavailable()}) {
+                        Viewport view(2 * height, height);
+                        auto& c = view.camera;
+                        c.R = glm::mat3(1);
+                        c.t = glm::vec3(0);
+                        c.pivot = {1, 0, sample.hit() ? -0.5f : -depth};
+                        const auto pivot = c.pivot;
+                        c.setSceneExtent(radius);
+                        c.setPanProjection(height, lens);
+                        c.startPan({100, 80}, 0, sample);
+                        c.panDrag({120, 50}, 0.01f);
+                        const auto p = lfs::rendering::projectWorldPoint(
+                            c.R, c.t, view.windowSize, {0, 0, -depth}, lens);
+                        ASSERT_TRUE(p);
+                        EXPECT_NEAR(p->x - height, 20, 1e-3f);
+                        EXPECT_NEAR(p->y - height * 0.5f, -30, 1e-3f);
+                        EXPECT_LT(glm::length(c.pivot - c.t - pivot), 1e-4f);
+                    }
 }

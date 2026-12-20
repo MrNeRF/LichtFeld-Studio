@@ -454,18 +454,12 @@ namespace lfs::vis {
                 settings_scale, static_cast<int>(region_height), static_cast<float>(primary_viewport.windowSize.y));
         }
 
-        // Scale of an orthographic panel in the pixels pointer positions are measured in,
-        // or nothing for a perspective view.
-        [[nodiscard]] std::optional<float> pointerOrthoScale(const Viewport& panel_viewport,
-                                                             const Viewport& primary_viewport,
-                                                             const float bounds_height) {
-            const auto* const rendering = services().renderingOrNull();
-            if (!rendering)
-                return std::nullopt;
-            const auto projection = rendering->getCameraProjectionSettings();
-            if (!projection.orthographic)
-                return std::nullopt;
-            return panelOrthoScale(panel_viewport, primary_viewport, projection.ortho_scale, bounds_height);
+        void updatePanProjection(Viewport& target, const Viewport& primary, float height,
+                                 const RenderingManager::CameraProjectionSettings& projection) {
+            std::optional<float> scale;
+            if (projection.orthographic)
+                scale = panelOrthoScale(target, primary, projection.ortho_scale, height);
+            target.camera.setPanProjection(height, projection.focal_length_mm, scale);
         }
 
         // Distance at which a perspective camera of this lens shows what the orthographic
@@ -2050,12 +2044,13 @@ namespace lfs::vis {
             !pending_camera_context_menu_.released &&
             isMouseButtonPressed(static_cast<int>(input::AppMouseButton::RIGHT)) &&
             glm::length(current_pos - pending_camera_context_menu_.press_pos) >= kCameraContextMenuDragThreshold) {
+            const auto press_pos = pending_camera_context_menu_.press_pos;
             const auto interaction = pending_camera_context_menu_.interaction;
             clearSelectedCameraContextMenuGesture();
             if (interaction.valid()) {
                 beginPanDrag(interaction,
                              static_cast<int>(input::AppMouseButton::RIGHT),
-                             x, y);
+                             press_pos.x, press_pos.y);
             }
         }
 
@@ -2168,8 +2163,13 @@ namespace lfs::vis {
             switch (drag_mode_) {
             case DragMode::Pan: {
                 const float current_time = static_cast<float>(SDL_GetTicks() / 1000.0f);
-                target_viewport->camera.setOrthographicPanScale(
-                    pointerOrthoScale(*target_viewport, viewport_, viewport_bounds_.height));
+                auto* const rendering = services().renderingOrNull();
+                const auto projection = rendering ? rendering->getCameraProjectionSettings()
+                                                  : RenderingManager::CameraProjectionSettings{};
+                float height = viewport_bounds_.height;
+                if (rendering && rendering->isGTComparisonActive())
+                    height = rendering->getContentBounds(glm::ivec2(viewport_bounds_.width, height)).height;
+                updatePanProjection(*target_viewport, viewport_, height, projection);
                 target_viewport->camera.panDrag(pos, current_time);
                 pan_coast_viewport_ = target_viewport;
                 break;
@@ -3286,6 +3286,8 @@ namespace lfs::vis {
                 if (next_scale != scale)
                     applyPanelOrthoScale(*rendering, target, viewport_, next_scale);
             } else {
+                if (acquiring)
+                    camera.setSceneExtent(sceneExtent());
                 camera.advanceDolly(dt, intent.vertical * 0.8f * intent.speed);
                 camera.advancePan(dt, intent.move * pan_factor);
             }
@@ -4211,7 +4213,7 @@ namespace lfs::vis {
         return out_min.x <= out_max.x;
     }
 
-    // Cached whole-scene radius used to scale WASD speed and cap pan distance by
+    // Cached whole-scene radius used to seed the depth range and cap analog pan by
     // splat size. Uses the trimmed (1st/99th percentile) bounds so a few far-flung
     // floaters can't blow up the extent and make navigation far too fast. Lazily
     // computed after load (bounds may not exist the instant SceneLoaded fires) and
@@ -4447,10 +4449,14 @@ namespace lfs::vis {
         LOG_PERF("InputController::beginPanDrag button={} pos=({},{})", button, x, y);
         const float current_time = static_cast<float>(SDL_GetTicks() / 1000.0f);
         interaction.viewport->camera.finishGlide();
-        interaction.viewport->camera.setSceneExtent(sceneExtent());
-        interaction.viewport->camera.setOrthographicPanScale(
-            pointerOrthoScale(*interaction.viewport, viewport_, viewport_bounds_.height));
-        interaction.viewport->camera.startPan(glm::vec2(x, y), current_time);
+        lfs::rendering::DepthSample surface;
+        if (auto* rendering = services().renderingOrNull();
+            rendering && !rendering->getCameraProjectionSettings().orthographic) {
+            surface = rendering->sampleDepthAt(
+                glm::ivec2(interaction.local_x, interaction.local_y),
+                glm::ivec2(interaction.width, interaction.height), interaction.panel, /*nonblocking=*/true);
+        }
+        interaction.viewport->camera.startPan(glm::vec2(x, y), current_time, surface);
         drag_viewport_ = interaction.viewport;
         drag_split_panel_ = interaction.panel;
         focusSplitPanel(interaction.panel);

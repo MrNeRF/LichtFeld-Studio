@@ -859,8 +859,8 @@ class SlamPanel(Panel):
         cmd_eye, cmd_target = self._commanded_camera
         cur_eye = tuple(float(v) for v in camera.eye)
         cur_target = tuple(float(v) for v in camera.target)
-        eps = max(0.02, 0.004 * math.dist(cmd_eye, cmd_target))
-        return math.dist(cur_eye, cmd_eye) > eps or math.dist(cur_target, cmd_target) > eps
+        # Both poses come from get_camera(). Even a one-pixel drag should take control.
+        return cur_eye != cmd_eye or cur_target != cmd_target
 
     def _update_viewport(self, published):
         if self._preview_mode or self._viewport_mode == "free":

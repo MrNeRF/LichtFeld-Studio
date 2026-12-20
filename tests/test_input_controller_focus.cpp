@@ -469,11 +469,18 @@ namespace lfs::vis {
     TEST_F(InputControllerFocusTest, HeldPanVelocityIsNotAnAnimationUntilRelease) {
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
+        controller.updateViewportBounds(0, 0, 200, 200);
+        const auto point = viewport.camera.pivot;
         controller.handleMouseButton(static_cast<int>(input::AppMouseButton::RIGHT),
                                      input::ACTION_PRESS, 100.0, 100.0);
         ASSERT_TRUE(controller.isCameraDragging());
         EXPECT_FALSE(controller.needsCameraAnimationFrame());
         controller.handleMouseMove(125.0, 105.0);
+        const auto screen = lfs::rendering::projectWorldPoint(
+            viewport.camera.R, viewport.camera.t, viewport.windowSize, point, lfs::rendering::DEFAULT_FOCAL_LENGTH_MM);
+        ASSERT_TRUE(screen);
+        EXPECT_NEAR(screen->x, 125.0f, 1e-3f);
+        EXPECT_NEAR(screen->y, 105.0f, 1e-3f);
         ASSERT_TRUE(viewport.camera.hasPanMomentum());
         EXPECT_FALSE(controller.needsCameraAnimationFrame());
         controller.handleMouseButton(static_cast<int>(input::AppMouseButton::RIGHT),

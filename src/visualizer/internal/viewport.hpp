@@ -30,7 +30,9 @@ class Viewport {
         float rotateSpeed = 0.001f;
         float rotateCenterSpeed = 0.002f;
         float rotateRollSpeed = 0.01f;
-        float translateSpeed = 0.0005f;
+        // Serialized project coefficient. Its default represents unit gain.
+        static constexpr float kDefaultTranslateSpeed = 0.0005f;
+        float translateSpeed = kDefaultTranslateSpeed;
         float wasdSpeed = 10.0f;
         float maxWasdSpeed = 100.0f;
         bool isOrbiting = false;
@@ -183,9 +185,7 @@ class Viewport {
             return scale;
         }
 
-        // Record the whole-scene radius (half the bounds diagonal). It caps pan
-        // distance; the controller feeds it the trimmed whole-scene extent. 0
-        // clears the cache.
+        // Trimmed radius caps analog pan only. Zero clears the cap.
         void setSceneExtent(float radius) {
             if (std::isfinite(radius) && radius >= 0.0f)
                 scene_extent_ = radius;
@@ -236,7 +236,7 @@ class Viewport {
         }
 
         // Pan rate is a fraction of the working distance per second, right/up.
-        // The scene extent caps that distance just as it does for mouse pan.
+        // The scene radius caps analog velocity independently of pointer drags.
         void advancePan(float delta_time, glm::vec2 relative_velocity) {
             if (!validRateStep(delta_time, relative_velocity))
                 return;
@@ -758,20 +758,29 @@ class Viewport {
             orbit_vel_pitch = 0.0f;
         }
 
-        // Panning carries a world-space velocity so a released drag glides to
-        // rest instead of stopping dead, mirroring the orbit ease-out.
-        // Set the effective orthographic scale (viewport pixels per world unit) of the
-        // panned panel, or nothing for a perspective view. Applies to later pan drags.
-        void setOrthographicPanScale(const std::optional<float> ortho_scale) {
-            pan_world_per_pixel_ = ortho_scale && lfs::rendering::isValidOrthoScale(*ortho_scale)
-                                       ? std::optional<float>(1.0f / *ortho_scale)
-                                       : std::nullopt;
+        // Panel height and scale are both measured in pointer pixels.
+        void setPanProjection(float height, float focal_mm, std::optional<float> ortho_scale = std::nullopt) {
+            pan_orthographic_ = ortho_scale && lfs::rendering::isValidOrthoScale(*ortho_scale);
+            if (pan_orthographic_) {
+                pan_scale_ = 1.0f / *ortho_scale;
+                return;
+            }
+            if (!std::isfinite(focal_mm) || focal_mm <= 0.0f)
+                focal_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+            // 1 / fy = 2 tan(vertical FOV / 2) / height.
+            pan_scale_ = std::isfinite(height) && height > 0.0f
+                             ? lfs::rendering::SENSOR_HEIGHT_35MM / (focal_mm * height)
+                             : 0.0f;
         }
 
-        void startPan(const glm::vec2& pos, float time) {
+        void startPan(const glm::vec2& pos, float time, lfs::rendering::DepthSample surface = {}) {
             prePos = pos;
             pan_last_time = time;
             clearPanMomentum();
+            // Lock the grabbed plane through a dolly without replacing the orbit pivot.
+            pan_anchor_.reset();
+            if (surface.hit() && surface.view_depth > 0.0f && surface.view_depth <= lfs::rendering::DEFAULT_FAR_PLANE)
+                pan_anchor_ = t + lfs::rendering::cameraForward(R) * surface.view_depth;
         }
 
         // Applies a world-space pan from the drag delta and remembers the recent
@@ -1038,9 +1047,7 @@ class Viewport {
             return kWasdUnitsPerSecondPerLevel * std::min(boost, kWasdHoldMaxBoost);
         }
 
-        // Whole-scene radius (half the bounds diagonal), fed by the controller;
-        // panning is capped by it. 0 = unknown, in which case panning keeps its
-        // distance-based behavior.
+        // Analog pan uses pivot distance when the scene radius is unknown.
         float scene_extent_ = 0.0f;
         // Cap pan distance against the trimmed scene radius. A minimum tied to
         // scene size makes large scenes pan too fast when the camera/pivot is
@@ -1084,8 +1091,9 @@ class Viewport {
 
         glm::vec3 pan_velocity{0.0f};
         float pan_last_time = 0.0f;
-        // World units per pointer pixel while panning an orthographic view; empty in perspective.
-        std::optional<float> pan_world_per_pixel_;
+        std::optional<glm::vec3> pan_anchor_;
+        float pan_scale_ = 0.0f;
+        bool pan_orthographic_ = false;
         static constexpr float kPanMinSampleTime = 1.0f / 240.0f;
         static constexpr float kPanVelBlend = 0.35f;
         static constexpr float kPanCoastRate = 18.0f;
@@ -1106,15 +1114,20 @@ class Viewport {
         // callers can track momentum.
         glm::vec3 applyPanDrag(const glm::vec2& pos) {
             const glm::vec2 delta = pos - prePos;
-            // Perspective pans in proportion to the working distance. An orthographic
-            // image does not depend on that distance: the scene follows the pointer one to
-            // one, a pixel being 1 / ortho_scale world units.
-            const float adaptive_speed = pan_world_per_pixel_ ? *pan_world_per_pixel_
-                                                              : translateSpeed * panDistance();
-            const glm::vec3 movement = -(delta.x * adaptive_speed) * R[0] + (delta.y * adaptive_speed) * R[1];
+            prePos = pos;
+            float world_per_pixel = pan_scale_;
+            if (!pan_orthographic_) {
+                float depth = pan_anchor_ ? glm::dot(lfs::rendering::cameraForward(R), *pan_anchor_ - t) : pivotViewDepth();
+                if (!std::isfinite(depth) || depth <= 0.0f)
+                    depth = 5.0f;
+                world_per_pixel *= std::min(depth, lfs::rendering::DEFAULT_FAR_PLANE) *
+                                   (translateSpeed / kDefaultTranslateSpeed);
+            }
+            const glm::vec3 movement = (-delta.x * R[0] + delta.y * R[1]) * world_per_pixel;
+            if (!finiteVector(t + movement) || !finiteVector(pivot + movement))
+                return glm::vec3(0.0f);
             t += movement;
             pivot += movement;
-            prePos = pos;
             return movement;
         }
 
@@ -1361,6 +1374,7 @@ public:
     Viewport(size_t width = 1280, size_t height = 720) {
         windowSize = glm::ivec2(width, height);
         camera = CameraMotion();
+        camera.setPanProjection(static_cast<float>(height), lfs::rendering::DEFAULT_FOCAL_LENGTH_MM);
         camera.setZoomSpeed(lfs::vis::UserPreferences::instance().zoomSpeed());
         camera.setWasdSpeed(lfs::vis::UserPreferences::instance().navigationSpeed());
     }

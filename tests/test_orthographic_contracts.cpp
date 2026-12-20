@@ -316,7 +316,7 @@ namespace lfs::vis {
             const glm::vec3 eye = camera.t;
             const glm::vec3 pivot = camera.pivot;
 
-            camera.setOrthographicPanScale(50.0f);
+            camera.setPanProjection(200, 35, 50.0f);
             camera.startPan({100.0f, 100.0f}, 0.0f);
             camera.translate({200.0f, 75.0f});
 
@@ -336,8 +336,8 @@ namespace lfs::vis {
             camera.pivot = glm::vec3(0.0f);
             camera.t = {0.0f, 0.0f, distance};
             const glm::vec3 eye = camera.t;
-            camera.setOrthographicPanScale(50.0f);
-            camera.setOrthographicPanScale(scale);
+            camera.setPanProjection(200, 35, 50.0f);
+            camera.setPanProjection(200, 35, scale);
             camera.startPan({0.0f, 0.0f}, 0.0f);
             camera.translate({100.0f, 0.0f});
             return glm::length(camera.t - eye);

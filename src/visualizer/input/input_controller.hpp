@@ -389,7 +389,7 @@ namespace lfs::vis {
         Viewport* pan_coast_viewport_ = nullptr;
         Viewport* wasd_momentum_viewport_ = nullptr;
 
-        // Cached whole-scene radius (half the bounds diagonal) that caps pan
+        // Cached whole-scene radius (half the bounds diagonal) that caps analog pan
         // distance by splat size; 0 means "recompute" (after scene load/clear).
         float scene_extent_ = 0.0f;
         // One-shot guard: the depth-view range is seeded from the trimmed scene
