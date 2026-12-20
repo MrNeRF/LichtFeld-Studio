@@ -6204,6 +6204,13 @@ def test_apply_all_preserves_sampling_when_queued_probe_is_delayed_or_retried(ca
             assert ex.settings_for_path(queued)["mode"] == "interval"
         else:
             assert queued in ex.queue_errors and queued in ex.pending_queue_settings
+            ex.selected_queue_path = queued
+            opts = ex.settings_for_path(queued)
+            opts["format"] = "jpg"
+            ex.apply_to_all(ctrl)
+            assert ex.settings_for_path(ordinary)["format"] == "png"
+            opts["format"] = "png"
+            ex.selected_queue_path = ""
         if scenario == "manual_override":
             options = ex.settings_for_path(queued)
             ex.change(options, "fps", "5")
