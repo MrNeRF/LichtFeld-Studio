@@ -1138,6 +1138,83 @@ def test_capture_backup_cleanup_failure_keeps_successful_publication(capture_mod
     assert list((target / "images").iterdir()) == []
 
 
+def test_explicit_output_training_does_not_publish_after_scene_change_and_forwards_dropped_masks(
+    capture_modules, monkeypatch, tmp_path,
+):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    dropped_mask = tmp_path / "ext_mask.png"
+    dropped_mask.write_bytes(b"mask")
+    ctrl.dropped_mask_paths = [str(dropped_mask)]
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    target = tmp_path / "explicit_dataset"
+    (target / "images").mkdir(parents=True)
+    old_image = target / "images" / "old.jpg"
+    old_image.write_bytes(b"old")
+    generation = 1
+    monkeypatch.setattr(module.lf.slam, "_scene_epoch", lambda: generation)
+    monkeypatch.setattr(ctrl, "frame_selection_dict", lambda: None)
+    validate = Mock()
+
+    def write_export(staging, *_args, **_kwargs):
+        (Path(staging) / "images").mkdir()
+        (Path(staging) / "images" / "new.jpg").write_bytes(b"new")
+
+    ctrl.session = SimpleNamespace(_validate_dataset_destination=validate, export_colmap=write_export)
+    try:
+        ctrl.train(output_dir=str(target), overwrite=True)
+        ctrl.export_future.result(timeout=5)
+        # Worker prepared in staging only; destination is untouched before UI authorization.
+        assert old_image.read_bytes() == b"old"
+        assert not (target / "images" / "new.jpg").exists()
+        generation += 1
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+    assert old_image.read_bytes() == b"old"
+    assert not (target / "images" / "new.jpg").exists()
+    assert ctrl.handoff_phase == "ready"
+    assert not list(tmp_path.glob(".lfs-colmap-*"))
+    assert any(
+        len(call.args) >= 2 and str(dropped_mask) in call.args[1]
+        for call in validate.call_args_list
+    )
+
+
+def test_picker_handoff_cancellation_discards_cleanly_without_error_state(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    target = tmp_path / "walk_capture_dataset"
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", lambda: str(tmp_path), raising=False)
+    monkeypatch.setattr(ctrl, "frame_selection_dict", lambda: None)
+    apply_dataset = Mock()
+
+    def prepare(_selection, _generation, *, progress, staging_dir):
+        (Path(staging_dir) / "images").mkdir()
+        return apply_dataset
+
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare, _validate_dataset_destination=Mock(), export_colmap=Mock())
+    try:
+        ctrl.train(choose_destination=True)
+        ctrl.handoff_future.result(timeout=5)
+        ctrl.dataset_export_cancel.set()
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+    assert ctrl.handoff_phase == "ready"
+    assert ctrl.error == ""
+    assert ctrl._handoff_session is None
+    assert not target.exists()
+    apply_dataset.assert_not_called()
+
+
 def test_export_dataset_overwrite_replaces_existing_destination(capture_modules, monkeypatch, tmp_path):
     module = capture_modules.controller
     ctrl = module.CaptureController()

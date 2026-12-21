@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <io/loader.hpp>
 #include <slam/session.hpp>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -66,7 +67,10 @@ namespace lfs::slam {
         const Snapshot& state,
         bool use_tracked_trajectory = true);
 
-    void validateDatasetExportDestination(const Snapshot& state, const std::filesystem::path& output_dir);
+    void validateDatasetExportDestination(
+        const Snapshot& state,
+        const std::filesystem::path& output_dir,
+        std::span<const std::filesystem::path> extra_protected_sources = {});
 
     void exportColmapDataset(const Snapshot& state,
                              const std::filesystem::path& output_dir,

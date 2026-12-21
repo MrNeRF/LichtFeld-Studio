@@ -803,11 +803,33 @@ class SlamHandoffMixin:
             return
         start(exact_path=False, overwrite=False)
 
+    def _protected_source_paths(self) -> list[str]:
+        paths: list[str] = []
+        for attr in ("capture_path", "calibration_path"):
+            value = getattr(self, attr, "")
+            if value:
+                paths.append(str(value))
+        for attr in ("video_paths", "dropped_mask_paths"):
+            for value in getattr(self, attr, ()) or ():
+                if value:
+                    paths.append(str(value))
+        return paths
+
+    @staticmethod
+    def _validate_destination(session, path: Path, extra_sources: list[str]) -> None:
+        if extra_sources:
+            session._validate_dataset_destination(str(path), extra_sources)
+        else:
+            session._validate_dataset_destination(str(path))
+
     @staticmethod
     def _export_colmap_dataset(
         session, requested: Path, frame_sel, *, binary: bool, undistort: bool, cancel: Event | None = None,
         allow_work_root: bool = False, exact_path: bool = False, overwrite: bool = False, progress=None,
+        extra_sources: list[str] | None = None,
     ) -> str:
+        sources = list(extra_sources or ())
+
         def write(staging):
             kwargs = {"progress": progress} if progress is not None else {}
             session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
@@ -815,7 +837,7 @@ class SlamHandoffMixin:
         return SlamHandoffMixin._stage_dataset(
             requested, write, cancel=cancel, allow_work_root=allow_work_root,
             exact_path=exact_path, overwrite=overwrite, progress=progress,
-            validate=lambda target: session._validate_dataset_destination(str(target)),
+            validate=lambda target: SlamHandoffMixin._validate_destination(session, target, sources),
         )
 
     @staticmethod
@@ -885,11 +907,14 @@ class SlamHandoffMixin:
     def _publish_dataset(
         staging: Path, requested: Path, *, cancel: Event | None = None,
         exact_path: bool = False, overwrite: bool = False, progress=None, validate=None,
+        authorize=None,
     ) -> tuple[str, Path | None]:
         if progress is not None:
             progress(5, 0, 0)
         if validate is not None:
             validate(requested)
+        if authorize is not None:
+            authorize()
         if cancel is not None and cancel.is_set():
             raise CancelledError()
         if overwrite and requested.exists():
@@ -915,12 +940,20 @@ class SlamHandoffMixin:
                     entry.rename(dest)
                     moved_new.append(entry.name)
             except (OSError, CancelledError):
-                try:
-                    for name in reversed(moved_new):
+                restore_error: OSError | None = None
+                for name in reversed(moved_new):
+                    try:
                         (requested / name).rename(staging / name)
-                    for name in replaced:
+                    except OSError as err:
+                        if restore_error is None:
+                            restore_error = err
+                for name in replaced:
+                    try:
                         (backup / name).rename(requested / name)
-                except OSError as restore_error:
+                    except OSError as err:
+                        if restore_error is None:
+                            restore_error = err
+                if restore_error is not None:
                     raise OSError(lf.ui.tr("capture.export_restore_failed").format(path=backup)) from restore_error
                 SlamHandoffMixin._clean_export_backup(backup)
                 raise
@@ -929,8 +962,11 @@ class SlamHandoffMixin:
             if cancel is not None and cancel.is_set():
                 raise CancelledError()
             target = requested if index == 1 else requested.with_name(f"{requested.name}_{index}")
-            if index != 1 and validate is not None:
-                validate(target)
+            if index != 1:
+                if validate is not None:
+                    validate(target)
+                if authorize is not None:
+                    authorize()
             try:
                 target.mkdir()
             except FileExistsError:
@@ -944,7 +980,7 @@ class SlamHandoffMixin:
                         raise CancelledError()
                     entry.rename(target / entry.name)
             except (OSError, CancelledError):
-                shutil.rmtree(target)
+                shutil.rmtree(target, ignore_errors=True)
                 raise
             return str(target), None
 
@@ -954,6 +990,8 @@ class SlamHandoffMixin:
     ) -> None:
         cancel = Event()
         progress_state = [None]
+        session = self.session
+        extra_sources = self._protected_source_paths()
 
         def report(phase, completed, total):
             progress_state[0] = (phase, completed, total)
@@ -962,11 +1000,27 @@ class SlamHandoffMixin:
             except Exception:
                 pass
 
-        future = self.pool.submit(
-            self._export_colmap_dataset, self.session, target, frame_sel,
-            binary=binary, undistort=undistort, cancel=cancel,
-            allow_work_root=allow_work_root, exact_path=exact_path, overwrite=overwrite, progress=report,
-        )
+        if export_only:
+            future = self.pool.submit(
+                self._export_colmap_dataset, session, target, frame_sel,
+                binary=binary, undistort=undistort, cancel=cancel,
+                allow_work_root=allow_work_root, exact_path=exact_path, overwrite=overwrite,
+                progress=report, extra_sources=extra_sources,
+            )
+        else:
+            def prepare_training_export():
+                def write(staging):
+                    kwargs = {"progress": report} if report is not None else {}
+                    session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
+
+                destination, temp, _ = self._prepare_dataset(
+                    target, write, cancel=cancel, allow_work_root=allow_work_root,
+                    exact_path=exact_path, overwrite=overwrite,
+                    validate=lambda path: self._validate_destination(session, path, extra_sources),
+                )
+                return destination, temp, exact_path, overwrite, extra_sources
+
+            future = self.pool.submit(prepare_training_export)
         self.dataset_export_cancel = cancel
         self.dataset_export_progress = progress_state
         self._shown_export_progress = None
@@ -1053,13 +1107,14 @@ class SlamHandoffMixin:
         def run():
             if target is None:
                 return self._run_prepare_handoff(prepare, frame_sel, scene_generation, report), None
+            extra_sources = self._protected_source_paths()
             destination, temp, apply_dataset = self._prepare_dataset(
                 target,
                 lambda staging: prepare(frame_sel, scene_generation, progress=report, staging_dir=str(staging)),
                 cancel=cancel, exact_path=True, overwrite=overwrite,
-                validate=lambda path: session._validate_dataset_destination(str(path)),
+                validate=lambda path: self._validate_destination(session, path, extra_sources),
             )
-            return apply_dataset, (destination, temp, overwrite)
+            return apply_dataset, (destination, temp, overwrite, extra_sources)
 
         self._handoff_frame_selection = frame_sel
         self._handoff_destination = target
@@ -1104,11 +1159,15 @@ class SlamHandoffMixin:
 
     def _cancel_pending_handoff(self) -> None:
         future = getattr(self, "handoff_future", None)
-        if future is None:
-            return
-        self.handoff_future = None
-        if not future.cancel() and getattr(self, "_handoff_destination", None) is not None:
-            future.add_done_callback(self._discard_prepared_handoff)
+        if future is not None:
+            self.handoff_future = None
+            if not future.cancel() and getattr(self, "_handoff_destination", None) is not None:
+                future.add_done_callback(self._discard_prepared_handoff)
+        export_future = getattr(self, "export_future", None)
+        if export_future is not None:
+            self.export_future = None
+            if not export_future.cancel() and not getattr(self, "dataset_export_only", False):
+                export_future.add_done_callback(self._discard_prepared_export)
 
     def _discard_prepared_handoff(self, future) -> None:
         if future.cancelled() or future.exception() is not None:
@@ -1116,6 +1175,13 @@ class SlamHandoffMixin:
         _, publication = future.result()
         if publication is not None:
             self._schedule_handoff_cleanup(publication[1].cleanup)
+
+    def _discard_prepared_export(self, future) -> None:
+        if future.cancelled() or future.exception() is not None:
+            return
+        result = future.result()
+        if isinstance(result, tuple) and len(result) >= 2 and hasattr(result[1], "cleanup"):
+            self._schedule_handoff_cleanup(result[1].cleanup)
 
     def _schedule_handoff_cleanup(self, cleanup, *args) -> None:
         try:
@@ -1176,13 +1242,18 @@ class SlamHandoffMixin:
             try:
                 apply_dataset, publication = future.result()
                 if publication is not None:
-                    destination, temp, overwrite = publication
-                    try:
-                        if self._handoff_scene_stale() or cancel.is_set():
+                    destination, temp, overwrite, extra_sources = publication
+
+                    def authorize_publication():
+                        if self._handoff_scene_stale() or (cancel is not None and cancel.is_set()):
                             raise CancelledError()
+
+                    try:
+                        authorize_publication()
                         saved_path, backup = self._publish_dataset(
                             Path(temp.name), destination, cancel=cancel, exact_path=True, overwrite=overwrite,
-                            validate=lambda path: self.session._validate_dataset_destination(str(path)),
+                            validate=lambda path: self._validate_destination(self.session, path, extra_sources),
+                            authorize=authorize_publication,
                         )
                     finally:
                         self._schedule_handoff_cleanup(temp.cleanup)
@@ -1193,9 +1264,15 @@ class SlamHandoffMixin:
                 result = apply_dataset(saved_path) if saved_path is not None else apply_dataset()
                 if saved_path is not None and result is None:
                     raise CancelledError()
+            except CancelledError:
+                self._discard_stale_handoff()
+                if saved_path is not None:
+                    self.exported_dataset_dir = saved_path
+                return
             except Exception as exc:
                 if persistent:
                     self._handoff_scene_generation = None
+                    self._handoff_session = None
                     self.handoff_phase = self.status[5] = "error"
                     if saved_path is not None:
                         self.error = lf.ui.tr("capture.dataset_saved_training_failed").format(path=saved_path, error=exc)
@@ -1214,6 +1291,7 @@ class SlamHandoffMixin:
                 self._discard_stale_handoff()
                 return
             self._handoff_scene_generation = None
+            self._handoff_session = None
             self.dataset_dir = str(result["staging_root"])
             self.handoff_counts["masks"] = int(result["masks"])
             self.handoff_counts["in_memory"] = True
@@ -1224,42 +1302,72 @@ class SlamHandoffMixin:
             return
         if self.handoff_phase == "exporting" and self.export_future is not None and self.export_future.done():
             fut, self.export_future = self.export_future, None
+            cancel = self.dataset_export_cancel
             self.dataset_export_cancel = None
             self.dataset_export_progress = self._shown_export_progress = None
+            saved_path = None
             try:
-                result = fut.result()
+                raw_result = fut.result()
+                if self.dataset_export_only:
+                    self.exported_dataset_dir = str(raw_result)
+                    self.handoff_phase = "ready"
+                    self.status[5] = "done"
+                    self.touch()
+                    return
+                destination, temp, exact_path, overwrite, extra_sources = raw_result
+
+                def authorize_export():
+                    if self._handoff_scene_stale() or (cancel is not None and cancel.is_set()):
+                        raise CancelledError()
+
+                try:
+                    authorize_export()
+                    saved_path, backup = self._publish_dataset(
+                        Path(temp.name), destination, cancel=cancel, exact_path=exact_path, overwrite=overwrite,
+                        validate=lambda path: self._validate_destination(self.session, path, extra_sources),
+                        authorize=authorize_export,
+                    )
+                finally:
+                    self._schedule_handoff_cleanup(temp.cleanup)
+                if backup is not None:
+                    self._schedule_handoff_cleanup(self._clean_export_backup, backup)
+                self._handoff_scene_generation = None
+                self._handoff_session = None
+                self.dataset_dir = saved_path
+                masks_dir = os.path.join(self.dataset_dir, "masks")
+                has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))
+                self._configure_training_params_for_handoff(has_masks=has_masks)
+                self.handoff_counts["masks"] = len(os.listdir(masks_dir)) if has_masks else 0
+                self.handoff_counts["in_memory"] = False
+                self.timeline_visible = False
+                self._sync_timeline_dock(force=True)
+                lf.load_file(
+                    self.dataset_dir,
+                    is_dataset=True,
+                    min_track_length=0,
+                    discard_changes=True,
+                    preserve_view=True,
+                )
+                self.handoff_phase = "loading"
+                self.handoff_t = time.monotonic()
+                self.touch()
+            except CancelledError:
+                self._discard_stale_handoff()
+                if saved_path is not None:
+                    self.exported_dataset_dir = saved_path
+                return
             except Exception as error:
                 self._handoff_scene_generation = None
+                self._handoff_session = None
                 self.handoff_phase = "error"
                 self.status[5] = "error"
-                self.error = lf.ui.tr("capture.err_export_failed").format(error=error)
+                if saved_path is not None:
+                    self.exported_dataset_dir = saved_path
+                    self.error = lf.ui.tr("capture.dataset_saved_training_failed").format(path=saved_path, error=error)
+                else:
+                    self.error = lf.ui.tr("capture.err_export_failed").format(error=error)
                 self.touch()
                 return
-            if self.dataset_export_only:
-                self.exported_dataset_dir = str(result)
-                self.handoff_phase = "ready"
-                self.status[5] = "done"
-                self.touch()
-                return
-            self._handoff_scene_generation = None
-            self.dataset_dir = str(result)
-            masks_dir = os.path.join(self.dataset_dir, "masks")
-            has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))
-            self._configure_training_params_for_handoff(has_masks=has_masks)
-            self.handoff_counts["masks"] = len(os.listdir(masks_dir)) if has_masks else 0
-            self.handoff_counts["in_memory"] = False
-            self.timeline_visible = False
-            self._sync_timeline_dock(force=True)
-            lf.load_file(
-                self.dataset_dir,
-                is_dataset=True,
-                min_track_length=0,
-                discard_changes=True,
-                preserve_view=True,
-            )
-            self.handoff_phase = "loading"
-            self.handoff_t = time.monotonic()
-            self.touch()
         elif self.handoff_phase == "loading":
             names = self._scene_camera_names()
             if names or time.monotonic() - self.handoff_t > 20.0:

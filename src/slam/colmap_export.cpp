@@ -39,6 +39,7 @@
 #include <numeric>
 #include <queue>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tbb/blocked_range.h>
@@ -2259,8 +2260,11 @@ namespace lfs::slam {
         }
     }
 
-    static void validateExportDestination(const Snapshot& state, const std::filesystem::path& output_dir,
-                                          const bool reject_root_redirect) {
+    static void validateExportDestination(
+        const Snapshot& state,
+        const std::filesystem::path& output_dir,
+        const bool reject_root_redirect,
+        const std::span<const std::filesystem::path> extra_protected_sources = {}) {
         if (output_dir.empty())
             throw std::invalid_argument("COLMAP export output directory is empty");
         const auto absolute = [](const std::filesystem::path& path) {
@@ -2271,13 +2275,20 @@ namespace lfs::slam {
                 throw std::filesystem::filesystem_error("Cannot resolve export path", path, error);
             return result;
         };
-        const auto root = absolute(output_dir);
+        auto root = absolute(output_dir).lexically_normal();
+        while (root.has_relative_path() && root.filename().empty())
+            root = root.parent_path();
         const auto reject_redirect = [](const std::filesystem::path& path) {
 #ifdef _WIN32
             const auto native = lfs::core::native_fs::native_path(path);
             const auto attributes = GetFileAttributesW(native.c_str());
             bool redirected = false;
-            if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            if (attributes == INVALID_FILE_ATTRIBUTES) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND)
+                    throw std::filesystem::filesystem_error(
+                        "Cannot inspect export path", path, std::error_code(static_cast<int>(err), std::system_category()));
+            } else if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
                 WIN32_FIND_DATAW entry{};
                 const auto search = FindFirstFileW(native.c_str(), &entry);
                 if (search == INVALID_HANDLE_VALUE)
@@ -2290,6 +2301,8 @@ namespace lfs::slam {
 #else
             std::error_code error;
             const bool redirected = lfs::core::native_fs::is_symlink(path, error);
+            if (error && error != std::errc::no_such_file_or_directory && error != std::errc::not_a_directory)
+                throw std::filesystem::filesystem_error("Cannot inspect export path", path, error);
 #endif
             if (redirected)
                 throw std::runtime_error(LOCF("capture.export_redirected_destination", core::path_to_utf8(path)));
@@ -2307,12 +2320,22 @@ namespace lfs::slam {
         const auto check = [&](const std::filesystem::path& source) {
             if (source.empty() || !checked.insert(source).second)
                 return;
-            const auto absolute_source = absolute(source);
-            const auto logical_source = absolute_source.lexically_normal();
-            const auto resolved_source = lfs::core::native_fs::weakly_canonical(absolute_source);
+            auto absolute_source = absolute(source);
+            auto logical_source = absolute_source.lexically_normal();
+            while (logical_source.has_relative_path() && logical_source.filename().empty())
+                logical_source = logical_source.parent_path();
+            const auto resolved_source = lfs::core::native_fs::weakly_canonical(logical_source);
+            std::error_code dir_ec;
+            const bool source_is_dir = lfs::core::native_fs::is_directory(resolved_source, dir_ec) && !dir_ec;
             for (size_t i = 0; i < targets.size(); ++i) {
-                if (isPathInsideOrEqual(logical_source, targets[i].lexically_normal()) ||
-                    isPathInsideOrEqual(resolved_source, resolved_targets[i])) {
+                const auto logical_target = targets[i].lexically_normal();
+                const bool overlaps =
+                    isPathInsideOrEqual(logical_source, logical_target) ||
+                    isPathInsideOrEqual(resolved_source, resolved_targets[i]) ||
+                    (source_is_dir &&
+                     (isPathInsideOrEqual(logical_target, logical_source) ||
+                      isPathInsideOrEqual(resolved_targets[i], resolved_source)));
+                if (overlaps) {
                     throw std::runtime_error(std::format(
                         "Refusing to export COLMAP dataset into '{}': output directory overlaps input/staged file '{}'",
                         core::path_to_utf8(output_dir), core::path_to_utf8(source)));
@@ -2330,6 +2353,8 @@ namespace lfs::slam {
         check(state.source_video_path);
         for (const auto& source : state.source_video_paths)
             check(source);
+        for (const auto& source : extra_protected_sources)
+            check(source);
         check_samples(state.displayCameras());
         check_samples(state.depth_cameras);
         check_samples(state.tracked_rig_cameras);
@@ -2342,8 +2367,10 @@ namespace lfs::slam {
         }
     }
 
-    void validateDatasetExportDestination(const Snapshot& state, const std::filesystem::path& output_dir) {
-        validateExportDestination(state, output_dir, true);
+    void validateDatasetExportDestination(const Snapshot& state,
+                                          const std::filesystem::path& output_dir,
+                                          const std::span<const std::filesystem::path> extra_protected_sources) {
+        validateExportDestination(state, output_dir, true, extra_protected_sources);
     }
 
     void exportColmapDataset(const Snapshot& state,
@@ -2692,7 +2719,7 @@ namespace lfs::slam {
                 if (img.rotate_cw_turns)
                     rotateImageFileClockwise(img.source_image_path, dest, img.rotate_cw_turns);
                 else
-                    stageImageFile(img.source_image_path, dest);
+                    stageImageFile(img.source_image_path, dest, /*allow_hardlink=*/false);
                 image_materialized[idx] = 1;
                 report(DatasetExportPhase::Images, ++materialized, images.size());
                 continue;
@@ -2836,7 +2863,7 @@ namespace lfs::slam {
                     }
                 }
                 if (direct_ok) {
-                    stageImageFile(img.source_mask_path, mask_dest);
+                    stageImageFile(img.source_mask_path, mask_dest, /*allow_hardlink=*/false);
                 } else {
                     auto [data, mw, mh, mc] = core::load_image(img.source_mask_path);
                     if (data && mw > 0 && mh > 0) {
@@ -4006,6 +4033,9 @@ namespace lfs::slam {
                     actual_w = iw;
                     actual_h = ih;
                 } catch (const std::exception& e) {
+                    if (persist_dataset)
+                        throw std::runtime_error(std::format("Cannot inspect image '{}': {}",
+                                                             core::path_to_utf8(resolved_image_path), e.what()));
                     LOG_WARN("In-memory handoff could not inspect resolved image '{}': {}",
                              core::path_to_utf8(resolved_image_path), e.what());
                     actual_w = static_cast<int>(cam_rec.width);
@@ -4043,14 +4073,28 @@ namespace lfs::slam {
                 std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
                 bool direct_ok = false;
                 if (ext == ".png" && img.rotate_cw_turns == 0 && !has_tensor_mask) {
-                    try {
-                        const auto [mw, mh, mc] = core::get_image_info(img.source_mask_path);
+                    if (persist_dataset) {
+                        // Decode pixel payload so corrupt/truncated same-size PNGs cannot pass header checks.
+                        auto [data, mw, mh, mc] = core::load_image(img.source_mask_path);
                         (void)mc;
+                        if (!data || mw <= 0 || mh <= 0) {
+                            if (data)
+                                core::free_image(data);
+                            throw std::runtime_error(std::format("{}: {}", LOC("io.mask_decode_failed"),
+                                                                 core::path_to_utf8(img.source_mask_path)));
+                        }
+                        core::free_image(data);
                         direct_ok = (mw == actual_w && mh == actual_h);
-                    } catch (const std::exception& e) {
-                        LOG_WARN("In-memory handoff could not inspect source mask '{}': {}",
-                                 core::path_to_utf8(img.source_mask_path), e.what());
-                        direct_ok = false;
+                    } else {
+                        try {
+                            const auto [mw, mh, mc] = core::get_image_info(img.source_mask_path);
+                            (void)mc;
+                            direct_ok = (mw == actual_w && mh == actual_h);
+                        } catch (const std::exception& e) {
+                            LOG_WARN("In-memory handoff could not inspect source mask '{}': {}",
+                                     core::path_to_utf8(img.source_mask_path), e.what());
+                            direct_ok = false;
+                        }
                     }
                 }
                 if (direct_ok) {
@@ -4154,7 +4198,6 @@ namespace lfs::slam {
                     stageImageFile(resolved_mask_path, mask_path, /*allow_hardlink=*/false);
                     resolved_mask_path = mask_path;
                 }
-
             }
 
             const glm::dquat q(img.qvec[0], img.qvec[1], img.qvec[2], img.qvec[3]);
@@ -4213,8 +4256,11 @@ namespace lfs::slam {
                 if (camera->has_mask())
                     continue;
                 auto mask_name = core::utf8_to_path(camera->image_name()).filename().replace_extension(".png");
-                stageAllValidMask(masks_dir / mask_name, camera->camera_width(), camera->camera_height(),
+                const auto mask_dest = masks_dir / mask_name;
+                stageAllValidMask(mask_dest, camera->camera_width(), camera->camera_height(),
                                   white_mask_cache, /*allow_hardlink=*/false);
+                camera->set_mask_path(mask_dest);
+                ++result.mask_count;
             }
         }
 

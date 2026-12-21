@@ -3635,7 +3635,9 @@ TEST_F(PersistentSlamHandoffTest, MaterializesOriginalEncodingsAndRebasesIndepen
     EXPECT_FALSE(fs::equivalent(first->image_path(), png));
     EXPECT_FALSE(fs::equivalent(second->image_path(), jpeg));
     EXPECT_TRUE(fs::is_regular_file(first->mask_path()));
-    ASSERT_TRUE(fs::is_regular_file(staging / "masks" / second->image_path().stem().concat(".png")));
+    ASSERT_TRUE(second->has_mask());
+    ASSERT_TRUE(fs::is_regular_file(second->mask_path()));
+    EXPECT_EQ(built.mask_count, 2u);
     EXPECT_EQ(fs::file_size(first->image_path()), fs::file_size(png));
     EXPECT_EQ(fs::file_size(second->image_path()), fs::file_size(jpeg));
 
@@ -3648,9 +3650,11 @@ TEST_F(PersistentSlamHandoffTest, MaterializesOriginalEncodingsAndRebasesIndepen
     fs::remove(mask);
     EXPECT_EQ(first->image_path().parent_path(), published / "images");
     EXPECT_EQ(first->mask_path().parent_path(), published / "masks");
+    EXPECT_EQ(second->mask_path().parent_path(), published / "masks");
     EXPECT_TRUE(fs::is_regular_file(first->image_path()));
     EXPECT_TRUE(fs::is_regular_file(second->image_path()));
     EXPECT_TRUE(fs::is_regular_file(first->mask_path()));
+    EXPECT_TRUE(fs::is_regular_file(second->mask_path()));
 }
 
 TEST_F(PersistentSlamHandoffTest, FailsBeforeSparseModelWhenGeneratedMaskCannotBeWritten) {
@@ -3677,6 +3681,7 @@ TEST_F(PersistentSlamHandoffTest, AcceptsParentAliasButRejectsDestinationAndSpar
     const auto destination = alias / "new_dataset";
     EXPECT_NO_THROW(lfs::slam::validateDatasetExportDestination(state, destination));
     EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, alias), std::runtime_error);
+    EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, alias / ""), std::runtime_error);
     ASSERT_NO_THROW(lfs::slam::exportColmapDataset(state, alias, 100));
     EXPECT_TRUE(fs::is_regular_file(output_parent / "sparse" / "0" / "images.bin"));
     fs::create_directories(destination / "sparse");
@@ -3738,6 +3743,31 @@ TEST_F(PersistentSlamHandoffTest, MaterializesRelativeSourceSymlink) {
     EXPECT_FALSE(fs::equivalent(saved, png));
     fs::remove(png);
     EXPECT_TRUE(fs::is_regular_file(saved));
+}
+
+TEST_F(PersistentSlamHandoffTest, RejectsTruncatedSameSizePngMaskAndProtectedExternalMasks) {
+    namespace fs = std::filesystem;
+    // Create a valid 32x24 PNG mask and truncate its IDAT payload while keeping a valid IHDR header.
+    const auto truncated_mask = root / "truncated_mask.png";
+    const std::vector<uint8_t> pixels(32 * 24, 128);
+    ASSERT_TRUE(lfs::core::save_png(truncated_mask, pixels.data(), 32, 24, 1, 8, 1));
+    const auto full_size = fs::file_size(truncated_mask);
+    ASSERT_GT(full_size, 48u);
+    fs::resize_file(truncated_mask, 48u);
+    state.cameras.front().source_mask_path = truncated_mask;
+    EXPECT_THROW((void)lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, {}, true),
+                 std::runtime_error);
+    EXPECT_FALSE(fs::exists(staging / "sparse" / "0" / "images.bin"));
+
+    // Protected external mask paths (file or directory) inside destination/masks must block overwrite.
+    const auto dest = root / "target_dataset";
+    const auto dropped_file = dest / "masks" / "operator.png";
+    fs::create_directories(dropped_file.parent_path());
+    ASSERT_TRUE(lfs::core::save_png(dropped_file, pixels.data(), 32, 24, 1, 8, 1));
+    const std::array<fs::path, 1> protected_file{dropped_file};
+    EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, dest, protected_file), std::runtime_error);
+    const std::array<fs::path, 1> protected_dir{dest / "masks"};
+    EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, dest, protected_dir), std::runtime_error);
 }
 
 TEST(SlamColmapExport, MonoRadialK3ExportsFullOpenCvModel) {
