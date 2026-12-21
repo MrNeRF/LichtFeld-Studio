@@ -1516,6 +1516,8 @@ TEST(SlamColmapExport, MultiVideoPerSampleSourcesAndDistinctCameras) {
     EXPECT_EQ(exported_images[1], std::make_pair(2u, std::string("clip01_frame_000001.png")));
     EXPECT_EQ(exported_images[2], std::make_pair(3u, std::string("clip02_frame_000001.png")));
 
+    imgs_in.close();
+    cams_in.close();
     fs::remove_all(root);
 }
 
@@ -1694,6 +1696,9 @@ TEST(SlamColmapExport, SparseBackgroundSupplementFiltersSkyInteriorAndEmitsRotat
     }
     EXPECT_EQ(shifted_count, kDense + 4u);
 
+    ply_s.close();
+    ply_l.close();
+    ply.close();
     fs::remove_all(root);
 }
 
@@ -3654,7 +3659,7 @@ TEST_F(PersistentSlamHandoffTest, FailsBeforeSparseModelWhenGeneratedMaskCannotB
         if (phase == DatasetExportPhase::Masks && done == 0)
             std::filesystem::create_directories(staging / "masks" / "frame.png");
     };
-    EXPECT_THROW(lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, block_mask, true),
+    EXPECT_THROW((void)lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, block_mask, true),
                  std::runtime_error);
     EXPECT_FALSE(std::filesystem::exists(staging / "sparse" / "0" / "images.bin"));
     EXPECT_TRUE(std::filesystem::is_regular_file(mask));
