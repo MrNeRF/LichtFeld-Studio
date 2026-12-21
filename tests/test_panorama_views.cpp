@@ -1085,6 +1085,7 @@ namespace {
     }
 
     void ensure_image_loader() {
+        lfs::io::CacheLoader::getInstance(false);
         if (!has_image_loader())
             set_image_loader([](const ImageLoadParams& p) {
                 return lfs::io::CacheLoader::getInstance().load_cached_image(
