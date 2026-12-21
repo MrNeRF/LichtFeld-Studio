@@ -100,6 +100,15 @@ namespace lfs::core {
             }
         }
 
+        // Drops a stream's free-list entries without returning them to virgin when
+        // the stream could not be synchronized before destruction.
+        void quarantine_stream(cudaStream_t stream) {
+            for (auto& lists : free_lists_) {
+                std::lock_guard<std::mutex> lock(lists.mutex);
+                lists.per_stream.erase(stream);
+            }
+        }
+
         // Same, for every stream. Caller must have synchronized the device.
         void merge_all_streams_into_virgin() {
             for (auto& lists : free_lists_) {

@@ -2840,7 +2840,11 @@ namespace lfs::training::kernels {
             LFS_ASSERT(raw.precomputed.is_contiguous() && raw.precomputed.dtype() == lfs::core::DataType::Float32 &&
                        raw.precomputed.numel() == grad_out.numel() &&
                        raw.precomputed.data_ptr() != grad_out.data_ptr());
+            const auto producer_stream = raw.precomputed.stream();
             grad_out.copy_from(raw.precomputed);
+            const auto copy_stream = lfs::core::getCurrentCUDAStream();
+            if (producer_stream != copy_stream && !lfs::core::bridgeStreams(copy_stream, producer_stream))
+                throw std::runtime_error("CUDA decoupled raw gradient stream synchronization failed");
             return;
         }
         dispatch_decoupled_raw_gradient</*Accumulate=*/false>(raw, grad_out);
@@ -2854,9 +2858,16 @@ namespace lfs::training::kernels {
                        raw.precomputed.numel() == grad_image.numel());
             const size_t n = grad_image.numel();
             const auto stream = lfs::core::getCurrentCUDAStream();
+            const auto producer_stream = raw.precomputed.stream();
+            // Bridge producer stream and order producer stream after this read so borrowed
+            // scratch cannot be reused on another stream while accumulation is in flight.
+            raw.precomputed.sync_to_stream(stream);
+            grad_image.sync_to_stream(stream);
             add_gradient_kernel<<<static_cast<unsigned>((n + 255) / 256), 256, 0, stream>>>(
                 grad_image.ptr<float>(), raw.precomputed.ptr<float>(), n);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.decoupled_raw_precomputed");
+            if (producer_stream != stream && !lfs::core::bridgeStreams(stream, producer_stream))
+                throw std::runtime_error("CUDA decoupled raw gradient stream synchronization failed");
             return;
         }
         dispatch_decoupled_raw_gradient</*Accumulate=*/true>(raw, grad_image);

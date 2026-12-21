@@ -454,6 +454,44 @@ namespace lfs::core {
             }
         }
 
+        // Severs cached entries belonging to an unsynchronized retiring stream
+        // without freeing or reusing them (caller is about to destroy `from`).
+        void quarantine_stream(cudaStream_t from) {
+            bool changed = false;
+            for (size_t i = 0; i < NUM_BUCKETS; ++i) {
+                std::lock_guard<std::mutex> lock(buckets_[i].mutex);
+                Bucket& bucket = buckets_[i];
+                const size_t before = bucket.cache.size();
+                std::erase_if(bucket.cache, [from](const CachedBlock& b) { return b.stream == from; });
+                const size_t removed = before - bucket.cache.size();
+                if (removed > 0) {
+                    const size_t bytes = removed * bucket.bucket_size;
+                    bucket.cached_bytes -= bytes;
+                    bucket_bytes_cached_.fetch_sub(bytes, std::memory_order_relaxed);
+                    stats_.bytes_cached.fetch_sub(bytes, std::memory_order_relaxed);
+                    changed = true;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(exact_mutex_);
+                size_t removed_bytes = 0;
+                std::erase_if(exact_cache_, [from, &removed_bytes](const ExactCachedBlock& b) {
+                    if (b.stream != from)
+                        return false;
+                    removed_bytes += b.bytes;
+                    return true;
+                });
+                if (removed_bytes > 0) {
+                    exact_bytes_cached_ -= removed_bytes;
+                    stats_.bytes_cached.fetch_sub(removed_bytes, std::memory_order_relaxed);
+                    changed = true;
+                }
+            }
+            if (changed) {
+                publish_cache_bytes();
+            }
+        }
+
         // Caller must have synchronized the device first; after that cached
         // blocks no longer need their last-use stream to free safely.
         void retag_all_streams(cudaStream_t to) {

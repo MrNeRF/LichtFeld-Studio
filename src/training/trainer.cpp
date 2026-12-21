@@ -1288,6 +1288,14 @@ namespace lfs::training {
                 const size_t rgb_bytes = lfs::core::saturating_multiply(pixels, config.use_16bit_color ? size_t{12} : size_t{3});
                 estimate.max_rgb_bytes = std::max(estimate.max_rgb_bytes, rgb_bytes);
                 size_t slot_bytes = lfs::core::saturating_multiply(pixels, bytes_per_pixel);
+                if (cam->is_undistort_prepared()) {
+                    // CPU/GPU undistortion stages full-resolution float32 HWC alongside CHW (24 B/px).
+                    const size_t src_w = static_cast<size_t>(std::max(cam->camera_width(), cam->image_width()));
+                    const size_t src_h = static_cast<size_t>(std::max(cam->camera_height(), cam->image_height()));
+                    const size_t src_pixels = lfs::core::saturating_multiply(src_w, src_h);
+                    slot_bytes = lfs::core::saturating_add(
+                        slot_bytes, lfs::core::saturating_multiply(src_pixels, size_t{24}));
+                }
                 if (aux_config.load_depths && cam->has_depth()) {
                     slot_bytes = lfs::core::saturating_add(
                         slot_bytes, lfs::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->depth_prior_size()),
@@ -6259,7 +6267,7 @@ namespace lfs::training {
             training_stream_ = nullptr;
         }
 
-        if (!exiting_headless && !staged_initialization_) {
+        if (!exiting_headless && !staged_initialization_ && !core::cuda_device_lost()) {
             // Never let a
             // poisoned CUDA context turn arena full_reset into std::terminate.
             try {
@@ -6374,7 +6382,7 @@ namespace lfs::training {
                       validation_error);
             return false;
         }
-        if (update) {
+        if (update && !core::cuda_device_lost()) {
             apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed, mask_setting_changed);
         }
         return true;
@@ -6402,7 +6410,7 @@ namespace lfs::training {
                       validation_error);
             return;
         }
-        if (update) {
+        if (update && !core::cuda_device_lost()) {
             apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed, mask_setting_changed);
         }
     }
@@ -15523,6 +15531,12 @@ namespace lfs::training {
         }
 
         train_phase = StepPhase::TerminalCleanup;
+        // Install CommandCenter cleanup before any potentially throwing teardown step so
+        // terminal cleanup can never leave CommandCenter thinking training is still active.
+        auto& command_center = lfs::training::CommandCenter::instance();
+        auto snapshot_guard = makeScopeGuard([&command_center, this]() {
+            command_center.clear_snapshot(this);
+        });
 
         if (callback_busy_.load()) {
             const auto callback_status = cudaStreamSynchronize(callback_stream_);
@@ -15815,10 +15829,6 @@ namespace lfs::training {
         }
 
         // The CPU terminal transition must survive GPU teardown failures.
-        auto& command_center = lfs::training::CommandCenter::instance();
-        auto snapshot_guard = makeScopeGuard([&command_center, this]() {
-            command_center.clear_snapshot(this);
-        });
         try {
             if (core::cuda_device_lost()) {
                 kernels::clear_camera_ray_cache();

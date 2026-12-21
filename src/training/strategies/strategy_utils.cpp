@@ -415,6 +415,14 @@ namespace lfs::training {
                          retained + scale * static_cast<double>(m.backward_scratch_bytes)});
     }
 
+    double forecast_arena_bytes(const FastGSPhaseEnvelope& envelope, const size_t rows) {
+        double peak = 0.0;
+        for (const auto& frame : envelope.frames) {
+            peak = std::max(peak, forecast_arena_bytes(frame, rows));
+        }
+        return peak;
+    }
+
     double marginal_gaussian_bytes(const size_t rows, const size_t ledger_bytes, const size_t additional_per_row,
                                    const FastGSPhaseMemory& memory, const size_t growth) {
         if (!rows || !growth)
@@ -423,7 +431,18 @@ namespace lfs::training {
                              forecast_arena_bytes(memory, rows);
         return static_cast<double>(ledger_bytes) / static_cast<double>(rows) +
                static_cast<double>(core::saturating_add(kStrategyBytesPerGaussian, additional_per_row)) +
-               kArenaViewVariance * delta / static_cast<double>(growth);
+               kArenaViewVariance * std::max(0.0, delta) / static_cast<double>(growth);
+    }
+
+    double marginal_gaussian_bytes(const size_t rows, const size_t ledger_bytes, const size_t additional_per_row,
+                                   const FastGSPhaseEnvelope& envelope, const size_t growth) {
+        if (!rows || !growth)
+            return 0.0;
+        const double delta = forecast_arena_bytes(envelope, core::saturating_add(rows, growth)) -
+                             forecast_arena_bytes(envelope, rows);
+        return static_cast<double>(ledger_bytes) / static_cast<double>(rows) +
+               static_cast<double>(core::saturating_add(kStrategyBytesPerGaussian, additional_per_row)) +
+               kArenaViewVariance * std::max(0.0, delta) / static_cast<double>(growth);
     }
 
     size_t vram_growth_limit(const lfs::core::SplatData& splat_data,
@@ -456,9 +475,9 @@ namespace lfs::training {
         const size_t transient = std::max({transient_bytes_per_gaussian,
                                            g_refine_transient_per_gaussian.load(std::memory_order_relaxed),
                                            refine_window_transient_bytes() / n});
-        auto memory = optimizer ? optimizer->phase_memory : FastGSPhaseMemory{};
-        if (!memory.rows) // No FastGS sample yet. Conservatively scale the whole arena.
-            memory = {.rows = n, .forward_scratch_bytes = arena_bytes};
+        FastGSPhaseEnvelope memory = optimizer ? optimizer->phase_memory : FastGSPhaseEnvelope{};
+        if (memory.empty()) // No FastGS sample yet. Conservatively scale the whole arena.
+            memory.record({.rows = n, .forward_scratch_bytes = arena_bytes});
 
         // The arena's growth headroom is needed while it commits in forward;
         // a refine's transient comes after, with the arena already grown. The

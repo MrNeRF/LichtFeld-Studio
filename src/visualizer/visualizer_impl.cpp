@@ -1506,6 +1506,8 @@ namespace lfs::vis {
 
         const char* title = LOC(device_lost ? ErrModalKeys::RENDERER_DEVICE_LOST : ErrModalKeys::RENDERER_STALLED);
         SDL_SetWindowTitle(window, title);
+        if ((SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) != 0)
+            return;
         auto path = core::crash_diagnostic_path();
         if (path.empty())
             path = core::Logger::default_log_file_path();

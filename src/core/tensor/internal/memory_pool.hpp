@@ -389,8 +389,30 @@ namespace lfs::core {
                                                       static_cast<void*>(stream)),
                 LFS_SOURCE_SITE_CURRENT(),
                 CudaFailureDisposition::LogOnly);
-            if (status != cudaSuccess)
+            if (status != cudaSuccess) {
+                // The caller is about to destroy `stream`; sever every handle reference
+                // while quarantining affected allocations so unsynchronized work is
+                // neither reused nor freed against a dead stream handle.
+                {
+                    std::lock_guard<std::mutex> lock(map_mutex_);
+                    for (auto& entry : allocation_map_) {
+                        auto& info = entry.second;
+                        const bool had_extra = std::erase(info.extra_streams, stream) > 0;
+                        if (info.home_stream == stream) {
+                            info.home_stream = nullptr;
+                            info.quarantined = true;
+                        } else if (had_extra) {
+                            info.quarantined = true;
+                        }
+                    }
+                }
+                GPUSlabAllocator::instance().quarantine_stream(stream);
+                SizeBucketedPool::instance().quarantine_stream(stream);
+                PinnedMemoryAllocator::instance().release_stream(stream);
+                (void)cudaGetLastError();
+                retire_stream(stream);
                 return;
+            }
             {
                 std::lock_guard<std::mutex> lock(map_mutex_);
                 for (auto& entry : allocation_map_) {
@@ -685,6 +707,7 @@ namespace lfs::core {
             AllocMethod method = AllocMethod::Direct;
             cudaStream_t home_stream = nullptr;
             std::vector<cudaStream_t> extra_streams;
+            bool quarantined = false;
         };
 
         CudaMemoryPool() {
@@ -755,6 +778,9 @@ namespace lfs::core {
         // stream-ordered on home. The block is reusable the moment the GPU passes
         // the edges — no host sync, no deferred retention.
         void free_routed(void* ptr, const AllocationInfo& info) {
+            if (info.quarantined) {
+                return;
+            }
             for (cudaStream_t extra : info.extra_streams) {
                 // The legacy stream is bridged too: a non-blocking home stream has
                 // no implicit ordering against it. Bridging a destroyed capture

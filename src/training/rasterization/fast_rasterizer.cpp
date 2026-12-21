@@ -1338,8 +1338,9 @@ namespace lfs::training {
             depth_coherence);
 
         if (backward_result.success) {
-            optimizer.phase_memory = fast_lfs::rasterization::phase_memory(ctx.forward_ctx);
-            optimizer.phase_memory.rows = static_cast<size_t>(n_primitives);
+            auto sample = fast_lfs::rasterization::phase_memory(ctx.forward_ctx);
+            sample.rows = static_cast<size_t>(n_primitives);
+            optimizer.phase_memory.record(sample);
         }
         ctx.mark_forward_context_released();
         for (size_t i = 0; i < captured_count; ++i)

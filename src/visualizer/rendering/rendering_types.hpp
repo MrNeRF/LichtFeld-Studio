@@ -179,15 +179,17 @@ namespace lfs::vis {
             (std::isfinite(panel_aspect) && panel_aspect > 0.0f) ? std::max(panel_aspect, 0.1f) : 1.0f;
         const float safe_full_aspect =
             (std::isfinite(full_aspect) && full_aspect > 0.0f) ? std::max(full_aspect, 0.1f) : safe_panel_aspect;
-        float half_height = kDefaultDepthFilterGuideHalfWidth / safe_full_aspect;
+        float half_height = std::max(kDefaultDepthFilterGuideHalfWidth / safe_full_aspect,
+                                     kDepthFilterMinBoxHalfExtent);
         if (std::isfinite(depth_far) && depth_far > 0.0f && std::isfinite(tan_half_fov) && tan_half_fov > 0.0f) {
             const float far_viewport_half_height = depth_far * tan_half_fov;
             half_height = std::clamp(half_height,
                                      0.06f * far_viewport_half_height,
                                      0.85f * far_viewport_half_height);
         }
-        half_height = std::max(half_height, kDepthFilterMinBoxHalfExtent);
-        return {std::max(half_height * safe_panel_aspect, kDepthFilterMinBoxHalfExtent), half_height};
+        constexpr float kPositiveGuideFloor = 1.0e-4f;
+        half_height = std::max(half_height, kPositiveGuideFloor);
+        return {std::max(half_height * safe_panel_aspect, kPositiveGuideFloor), half_height};
     }
 
     enum class SplitViewMode {

@@ -832,7 +832,12 @@ namespace lfs::vis {
         // Close macro depth stays strictly inside the viewport instead of clipping off-screen.
         const auto macro = depthFilterOwnerGuideHalfExtents(0.8f, kAspect16x9, kAspect16x9, kTanHalfFov35mm);
         EXPECT_LE(macro.y, 0.85f * 0.8f * kTanHalfFov35mm + 1e-5f);
-        EXPECT_GE(macro.y, kDepthFilterMinBoxHalfExtent);
+        EXPECT_GT(macro.y, 0.0f);
+
+        // Very close macro depth (0.10 m) still honors viewport visibility over fixed world floors.
+        const auto near_macro = depthFilterOwnerGuideHalfExtents(0.10f, kAspect16x9, kAspect16x9, kTanHalfFov35mm);
+        EXPECT_LE(near_macro.y, 0.85f * 0.10f * kTanHalfFov35mm + 1e-5f);
+        EXPECT_GT(near_macro.y, 0.0f);
 
         // Extreme far depth never collapses below a legible fraction of the viewport.
         const auto aerial = depthFilterOwnerGuideHalfExtents(200.0f, kAspect16x9, kAspect16x9, kTanHalfFov35mm);

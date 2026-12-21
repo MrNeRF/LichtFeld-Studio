@@ -148,7 +148,7 @@ namespace lfs::training {
         void raise_vram_growth_reserve(size_t bytes);
         [[nodiscard]] size_t vram_growth_reserve() const { return vram_growth_reserve_.load(std::memory_order_relaxed); }
 
-        FastGSPhaseMemory phase_memory{};
+        FastGSPhaseEnvelope phase_memory{};
 
         // Post-training refinement can update resident SH coefficients immediately.
         void step(int iteration, bool apply_sh_warmup = true);
