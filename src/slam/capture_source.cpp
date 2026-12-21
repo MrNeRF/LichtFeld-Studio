@@ -1173,6 +1173,8 @@ namespace lfs::slam {
 
         const size_t nlenses = std::max<size_t>(1, lensCount());
         const auto& times = frameTimes(0);
+        if (require_complete && selected.empty())
+            return res;
         if (times.empty()) {
             core::native_fs::create_directories(output_dir);
             return res;
