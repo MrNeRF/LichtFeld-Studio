@@ -1251,6 +1251,7 @@ namespace lfs::training {
         struct PipelineMemoryEstimate {
             size_t max_slot_bytes = 0;
             size_t max_rgb_bytes = 0;
+            bool has_sidecars = false;
         };
 
         [[nodiscard]] PipelineMemoryEstimate estimatePipelineMemory(
@@ -1300,11 +1301,13 @@ namespace lfs::training {
                         slot_bytes, lfs::core::saturating_multiply(src_pixels, size_t{24}));
                 }
                 if (aux_config.load_depths && cam->has_depth()) {
+                    estimate.has_sidecars = true;
                     slot_bytes = lfs::core::saturating_add(
                         slot_bytes, lfs::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->depth_prior_size()),
                                                                    sizeof(float)));
                 }
                 if (aux_config.load_normals && cam->has_normal()) {
+                    estimate.has_sidecars = true;
                     // Cached normal decode retains float HWC input beside float CHW output.
                     slot_bytes = lfs::core::saturating_add(
                         slot_bytes, lfs::core::saturating_multiply(pipelined_prior_pixels(*cam, cam->normal_prior_size()),
@@ -1337,7 +1340,8 @@ namespace lfs::training {
             // Charge the entire resident RGB ring (target + two handoff positions)
             // separately from concurrent cold outputs, upload staging and sidecars.
             constexpr size_t MiB = 1024 * 1024;
-            const size_t budget = std::min<size_t>(free_bytes / 8, 512 * MiB);
+            const size_t budget_cap = estimate.has_sidecars ? 1024 * MiB : 512 * MiB;
+            const size_t budget = std::min<size_t>(free_bytes / 8, budget_cap);
             const size_t handoff = core::saturating_multiply(estimate.max_rgb_bytes, 2);
             const size_t slot = core::saturating_add(estimate.max_slot_bytes, estimate.max_rgb_bytes);
             const size_t slots = (budget - std::min(budget, handoff)) / slot;
