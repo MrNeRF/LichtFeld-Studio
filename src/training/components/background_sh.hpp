@@ -8,13 +8,20 @@
 #include <array>
 #include <cstdint>
 #include <iosfwd>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <span>
 #include <vector>
 
 namespace lfs::core {
     class Camera;
     struct SkyboxSHSnapshot;
 } // namespace lfs::core
+
+namespace lfs::training::kernels {
+    struct BackgroundShCamera;
+} // namespace lfs::training::kernels
 
 namespace lfs::training {
 
@@ -40,6 +47,36 @@ namespace lfs::training {
         bool segment_and_ignore = false;
     };
 
+    // Source-mask pixels whose kept value (after `invert`) is below `ignored_below` are ignored by training and
+    // never count as sky or foreground evidence. Zero loads no mask.
+    struct SourceMaskPolicy {
+        float ignored_below = 0.0f;
+        bool invert = false;
+        bool use_alpha = false;
+    };
+
+    // Per-splat multi-view sky-floater evidence of the open vote window, spent at refinement.
+    struct SkyVotes {
+        lfs::core::Tensor vis; // [N] CUDA Int32
+        lfs::core::Tensor sky; // [N] CUDA Int32
+        lfs::core::Tensor fg;  // [N] CUDA Int32
+        int views = 0;
+    };
+
+    struct ParallaxThumbnailFace {
+        std::array<double, 9> rotation_w2c{};
+        std::array<double, 3> cam_center{};
+        std::array<float, 9> source_from_face{1.0f, 0.0f, 0.0f,
+                                              0.0f, 1.0f, 0.0f,
+                                              0.0f, 0.0f, 1.0f};
+        double fx = 0.0;
+        double fy = 0.0;
+        double cx = 0.0;
+        double cy = 0.0;
+        int width = 0;
+        int height = 0;
+    };
+
     struct ParallaxViewInput {
         std::array<double, 9> rotation_w2c{};
         std::array<double, 3> cam_center{};
@@ -52,6 +89,16 @@ namespace lfs::training {
         int width = 0;
         int height = 0;
         std::vector<float> rgb_hwc; // [height * width * 3] float32 in [0, 1]
+        std::vector<uint8_t> valid; // [height * width]: 0 where training ignores the pixel; empty when all count
+        std::array<float, 12> distortion{};
+        int num_distortion = 0;
+        float fisheye_radial_limit = 0.0f;
+        // The view renders through the lens FastGS resolved: distortion and fisheye_radial_limit are its packed
+        // calibration and domain_limit, an angle for a fisheye and a radius of (x / z, y / z) for a distorted
+        // pinhole, and its pixels take calibrated rays even without coefficients.
+        bool native_lens_domain = false;
+        int photograph_uid = -1;
+        std::vector<ParallaxThumbnailFace> thumbnail_faces;
     };
 
     struct ParallaxFitSummary {
@@ -62,6 +109,11 @@ namespace lfs::training {
         float stage2_sky_fraction = 0.0f;
         bool closed_scene = true;
         bool narrow_sky = false;
+    };
+
+    struct SfmSeedRejection {
+        size_t unresolved = 0;
+        size_t sky = 0;
     };
 
     // Real spherical-harmonics skybox up to degree 3 (16 RGB coefficients) fitted with Adam.
@@ -118,13 +170,15 @@ namespace lfs::training {
             lfs::core::Tensor sky_prior_rgb;
             std::vector<float> sky_prior_p_cpu;
             std::vector<float> sky_prior_rgb_cpu;
+            SkyVotes sky_votes;
         };
 
         explicit BackgroundSH(int degree = kMaxDegree, BackgroundSHConfig config = {});
 
         ParallaxFitSummary fit_parallax_prior(
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-            bool retain_mv_thumbs = true);
+            bool retain_mv_thumbs = true,
+            const SourceMaskPolicy& masks = {});
         ParallaxFitSummary fit_parallax_prior_from_views(
             const std::vector<ParallaxViewInput>& views,
             bool retain_mv_thumbs = true);
@@ -139,6 +193,10 @@ namespace lfs::training {
         void step();
         void zero_grad();
         void reset();
+        // Calibrated fisheyes see the lens domain of the rasterizer that renders them: GUT's own inverse domain, the
+        // default, or under FastGS the native lens domain of resolve_fastgs_lens. Under FastGS a distorted pinhole is
+        // calibrated too; GUT keeps its ideal rays.
+        void set_gut_lens_domain(const bool gut) noexcept { gut_lens_domain_ = gut; }
         // Initializes an active, learnable uniform SH prior above the black-lock threshold
         // (used when the user explicitly requests a skybox on a scene with weak/undetected sky).
         void initialize_neutral_learnable(const std::array<float, 3>& rgb = {0.5f, 0.5f, 0.5f});
@@ -174,8 +232,8 @@ namespace lfs::training {
             const lfs::core::Tensor& means,
             const lfs::core::Tensor& sh0,
             lfs::core::Tensor& raw_opacities,
-            const std::array<float, 3>& cam_centroid,
-            float r_orb) const;
+            std::span<const std::array<float, 3>> centers,
+            float capture_radius) const;
 
         // Returns true if a distant 3D point (e.g. visual Zone-B landmark) sits in parallax-verified sky
         // with sky/cloud color so it should be excluded from foreground support.
@@ -183,27 +241,47 @@ namespace lfs::training {
             const float pos[3],
             const float rgb[3],
             const std::array<float, 3>& origin,
-            float min_dist) const;
+            float min_dist,
+            bool require_prior_agreement = false) const;
 
         void set_sfm_support(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-                             const lfs::core::Tensor& means);
+                             const lfs::core::Tensor& means,
+                             size_t refinement_horizon = 0);
+        // Refreshes the bootstrap horizon after a live schedule edit so uninterrupted
+        // training and checkpoint resume compute identical refinement_weight().
+        void update_sfm_refinement_horizon(size_t refinement_horizon) noexcept;
         // Removes landmarks whose raw opacity was suppressed (e.g. isolated sky seeds) so they never
         // contribute false support or distort planar finite-surface enclosure.
         void prune_sfm_support_by_opacity(
             const lfs::core::Tensor& opacity_raw,
             const std::vector<std::shared_ptr<lfs::core::Camera>>* cameras = nullptr);
-        void build_multiview_thumbs(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
+        // Rejects isolated (mean kNN spacing above `unresolved_radius`) and sky-triangulated seeds on a neutral
+        // copy (0 kept, -10 rejected) and prunes the support with it, so a fresh start and a resume rebuild the
+        // same support whatever the model logits are. A fresh start passes its logits to receive the rejections, and
+        // leaves the support alone when its seeds are a sample of the landmarks the support was built from.
+        SfmSeedRejection reject_sfm_seeds(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                          const lfs::core::Tensor& means,
+                                          const lfs::core::Tensor& sh0,
+                                          std::span<const std::array<float, 3>> centers,
+                                          float unresolved_radius,
+                                          lfs::core::Tensor* model_opacity = nullptr,
+                                          bool prune_support = true);
+        void build_multiview_thumbs(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                    const SourceMaskPolicy& masks = {});
         void clear_multiview_thumbs() noexcept {
             mv_thumb_cams_ = {};
             mv_thumb_rgb_ = {};
             mv_thumb_count_ = 0;
         }
-        // Bootstrap from visibility before refining occupancy. A repeat
-        // observation must not count as another independent point of view.
+        // Bootstrap from visibility before refining occupancy. Small split scenes
+        // wait one pass over all faces; large split scenes whose face count exceeds
+        // half the refinement horizon cap bootstrap at min(photographs, horizon / 2)
+        // so sealing and sky carving still engage before refinement ends.
         [[nodiscard]] float refinement_weight() const noexcept {
-            if (!confidence_.is_valid() || !sfm_view_count_ || step_ <= 0)
+            const size_t bootstrap = sfm_bootstrap_steps_ ? sfm_bootstrap_steps_ : sfm_view_count_;
+            if (!confidence_.is_valid() || !bootstrap || step_ <= 0)
                 return 0.f;
-            const float passes = static_cast<float>(step_) / static_cast<float>(sfm_view_count_);
+            const float passes = static_cast<float>(step_) / static_cast<float>(bootstrap);
             return passes > 1.f ? 1.f - 1.f / passes : 0.f;
         }
         [[nodiscard]] bool has_sfm_support() const noexcept { return sfm_points_.is_valid(); }
@@ -215,7 +293,8 @@ namespace lfs::training {
                                  const lfs::core::Tensor& photo_chw,
                                  lfs::core::Tensor& fg_seal_out,
                                  lfs::core::Tensor& fg_bwd_out,
-                                 lfs::core::Tensor& seal_depth_out) const;
+                                 lfs::core::Tensor& seal_depth_out,
+                                 const lfs::core::Tensor& validity = {}) const;
 
         // Accumulates per-splat multi-view sky/FG visibility votes for sky-floater pruning.
         void accumulate_sky_floater_votes(
@@ -280,6 +359,14 @@ namespace lfs::training {
         void set_coefficient_values(const std::vector<float>& coefficients);
         void set_prior_anchor(const std::vector<float>& c_init, const std::array<float, 3>& up_axis);
 
+        [[nodiscard]] SkyVotes& sky_votes() noexcept { return sky_votes_; }
+        [[nodiscard]] const SkyVotes& sky_votes() const noexcept { return sky_votes_; }
+        // Sized to `splat_count`; a window that no view has voted in yet starts from zero.
+        SkyVotes& prepare_sky_votes(size_t splat_count);
+        // The open vote window has its own checkpoint block, so builds without it still read the sky.
+        void serialize_sky_votes(std::ostream& os) const;
+        [[nodiscard]] static SkyVotes deserialize_sky_votes(std::istream& is, size_t splat_count);
+
         void serialize(std::ostream& os) const;
         [[nodiscard]] static DecodedRecord deserialize_record(std::istream& is);
         [[nodiscard]] static State state_from_record(DecodedRecord&& record);
@@ -287,7 +374,19 @@ namespace lfs::training {
         void adopt(State&& state) noexcept;
 
     private:
+        friend struct BackgroundSHTestAccess;
+        // Fold angle of each distinct native fisheye k1..k4. Keyed by the values, so an entry cannot go stale when a
+        // camera's coefficient tensors change in place.
+        mutable std::mutex lens_fold_mutex_;
+        mutable std::map<std::array<float, 4>, float> lens_folds_;
+        bool gut_lens_domain_ = true;
+        [[nodiscard]] kernels::BackgroundShCamera sky_camera(const lfs::core::Camera& camera) const;
+        [[nodiscard]] std::vector<ParallaxViewInput> decode_parallax_views(
+            const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+            const SourceMaskPolicy& masks = {}) const;
         void populate_multiview_thumbs(const std::vector<ParallaxViewInput>& views);
+        [[nodiscard]] bool residual_domain_complete(bool use_prior_gate, int width, int height) const noexcept;
+        void allocate_residual_domain(bool use_prior_gate, int width, int height);
         int degree_ = kMaxDegree;
         std::int64_t step_ = 0;
         BackgroundSHConfig config_{};
@@ -299,8 +398,12 @@ namespace lfs::training {
         lfs::core::Tensor sky_prior_rgb_;
         std::vector<float> sky_prior_p_cpu_;
         std::vector<float> sky_prior_rgb_cpu_;
+        SkyVotes sky_votes_;
         // Immutable SfM evidence, independent of the opacity and position optimizer.
         size_t sfm_view_count_ = 0;
+        size_t sfm_photo_count_ = 0;
+        size_t sfm_bootstrap_steps_ = 0;
+        size_t sfm_refinement_horizon_ = 0;
         lfs::core::Tensor sfm_points_;
         float sfm_capture_radius_ = 0.0f;
         bool sfm_enclosed_ = false;

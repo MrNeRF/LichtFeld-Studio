@@ -21,13 +21,29 @@
 #include "lfs/kernels/ssim.cuh"
 #include "mask_loss_reference.hpp"
 #include "training/losses/mask_loss.hpp"
+#include "training/mask_policy.hpp"
 #include "training/trainer.hpp"
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <gtest/gtest.h>
+#include <mutex>
 
 using namespace lfs::core;
+
+namespace lfs::training {
+    struct TrainerMaskPolicyTestAccess {
+        static void set_loader_state(Trainer& trainer, const bool active, const bool running) {
+            std::lock_guard lock(trainer.params_mutex_);
+            trainer.mask_preprocessing_active_ = active;
+            trainer.is_running_.store(running, std::memory_order_release);
+        }
+
+        static void apply_pending(Trainer& trainer) {
+            trainer.apply_pending_params_at_safe_point();
+        }
+    };
+} // namespace lfs::training
 
 class MaskLossTest : public ::testing::Test {
 protected:
@@ -350,6 +366,134 @@ TEST_F(MaskLossTest, MaskOptimizationParameters) {
     EXPECT_FLOAT_EQ(params.mask_threshold, 0.5f);
     EXPECT_FLOAT_EQ(params.mask_opacity_penalty_weight, 1.0f);
     EXPECT_FLOAT_EQ(params.mask_opacity_penalty_power, 2.0f);
+}
+
+TEST(MaskPolicyTest, TrainingNeverInvertsThreeClassMasks) {
+    using lfs::core::param::MaskMode;
+    EXPECT_FALSE(lfs::training::training_inverts_masks(MaskMode::SegmentAndIgnore, true));
+    EXPECT_FALSE(lfs::training::training_inverts_masks(MaskMode::SegmentAndIgnore, false));
+    EXPECT_TRUE(lfs::training::training_inverts_masks(MaskMode::Ignore, true));
+    EXPECT_TRUE(lfs::training::training_inverts_masks(MaskMode::AlphaConsistent, true));
+}
+
+TEST(MaskPolicyTest, AlphaConsistentSupervisesUnfilledRgb) {
+    using lfs::core::param::MaskMode;
+    EXPECT_FALSE(lfs::training::fills_masked_rgb(MaskMode::AlphaConsistent));
+    EXPECT_FALSE(lfs::training::fills_masked_rgb(MaskMode::None));
+    EXPECT_TRUE(lfs::training::fills_masked_rgb(MaskMode::Ignore));
+    EXPECT_TRUE(lfs::training::fills_masked_rgb(MaskMode::Segment));
+    EXPECT_TRUE(lfs::training::fills_masked_rgb(MaskMode::SegmentAndIgnore));
+}
+
+TEST(MaskPolicyTest, ZeroThresholdKeepsMasksContinuous) {
+    using lfs::core::param::MaskMode;
+    EXPECT_FALSE(lfs::training::binarizes_mask(MaskMode::Ignore, 0.0f));
+    EXPECT_FALSE(lfs::training::binarizes_mask(MaskMode::Segment, 0.0f));
+    EXPECT_TRUE(lfs::training::binarizes_mask(MaskMode::Ignore, 0.5f));
+    EXPECT_TRUE(lfs::training::binarizes_mask(MaskMode::Segment, 0.25f));
+    EXPECT_FALSE(lfs::training::binarizes_mask(MaskMode::SegmentAndIgnore, 0.5f));
+    EXPECT_FALSE(lfs::training::binarizes_mask(MaskMode::AlphaConsistent, 0.5f));
+}
+
+TEST(MaskPolicyTest, IgnoredSourcePixelsFollowTheTrainingThreshold) {
+    using lfs::core::param::MaskMode;
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::Ignore, 0.3f), 0.3f);
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::Ignore, 0.0f), 0.5f);
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::SegmentAndIgnore, 0.3f),
+                    lfs::core::kMaskIgnoreSegmentThreshold);
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::Segment, 0.5f), 0.0f);
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::AlphaConsistent, 0.5f), 0.0f);
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::None, 0.5f), 0.0f);
+}
+
+TEST(TrainerMaskPolicyTest, LoaderPolicyFreezesDirectAndPendingMaskUpdates) {
+    using lfs::core::param::MaskMode;
+    using Access = lfs::training::TrainerMaskPolicyTestAccess;
+
+    int device_count = 0;
+    const auto cuda_status = cudaGetDeviceCount(&device_count);
+    if (cuda_status != cudaSuccess || device_count == 0) {
+        GTEST_SKIP() << "Requires CUDA: " << cudaGetErrorString(cuda_status);
+    }
+
+    Scene scene;
+    const auto group = scene.addCameraGroup("Training", scene.addGroup("Cameras"), 1);
+    scene.addCamera(
+        "camera.png", group,
+        std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+            32.0f, 32.0f, 16.0f, 16.0f, Tensor{}, Tensor{}, CameraModelType::PINHOLE,
+            "camera.png", std::filesystem::path{}, std::filesystem::path{}, 32, 32, 0));
+    lfs::training::Trainer trainer(scene);
+    lfs::core::param::TrainingParameters initial;
+    initial.optimization = lfs::core::param::OptimizationParameters::mrnf_defaults();
+    initial.optimization.mask_mode = MaskMode::Ignore;
+    initial.optimization.invert_masks = false;
+    initial.optimization.mask_threshold = 0.35f;
+    initial.optimization.use_alpha_as_mask = true;
+    trainer.setParams(initial);
+
+    Access::set_loader_state(trainer, true, false);
+    auto direct = initial;
+    direct.optimization.mask_mode = MaskMode::AlphaConsistent;
+    direct.optimization.invert_masks = true;
+    direct.optimization.mask_threshold = 0.75f;
+    direct.optimization.use_alpha_as_mask = false;
+    direct.optimization.iterations += 17;
+    trainer.setParams(direct);
+
+    auto accepted = trainer.getParams();
+    EXPECT_EQ(accepted.optimization.mask_mode, initial.optimization.mask_mode);
+    EXPECT_EQ(accepted.optimization.invert_masks, initial.optimization.invert_masks);
+    EXPECT_FLOAT_EQ(accepted.optimization.mask_threshold, initial.optimization.mask_threshold);
+    EXPECT_EQ(accepted.optimization.use_alpha_as_mask, initial.optimization.use_alpha_as_mask);
+    EXPECT_EQ(accepted.optimization.iterations, direct.optimization.iterations);
+
+    Access::set_loader_state(trainer, true, true);
+    auto pending = accepted;
+    pending.optimization.mask_mode = MaskMode::SegmentAndIgnore;
+    pending.optimization.invert_masks = true;
+    pending.optimization.mask_threshold = 0.2f;
+    pending.optimization.use_alpha_as_mask = false;
+    pending.optimization.lambda_dssim = 0.31f;
+    trainer.setParams(pending);
+    Access::apply_pending(trainer);
+
+    accepted = trainer.getParams();
+    EXPECT_EQ(accepted.optimization.mask_mode, initial.optimization.mask_mode);
+    EXPECT_EQ(accepted.optimization.invert_masks, initial.optimization.invert_masks);
+    EXPECT_FLOAT_EQ(accepted.optimization.mask_threshold, initial.optimization.mask_threshold);
+    EXPECT_EQ(accepted.optimization.use_alpha_as_mask, initial.optimization.use_alpha_as_mask);
+    EXPECT_FLOAT_EQ(accepted.optimization.lambda_dssim, 0.31f);
+
+    auto invalid_after_preservation = accepted;
+    invalid_after_preservation.optimization.mask_mode = MaskMode::None;
+    invalid_after_preservation.optimization.color_variance_weight = 1.0f;
+    invalid_after_preservation.optimization.color_variance_warmup_iters = 0;
+    invalid_after_preservation.optimization.gut = false;
+    invalid_after_preservation.optimization.mip_filter = false;
+    invalid_after_preservation.optimization.enable_sparsity = false;
+    invalid_after_preservation.optimization.lambda_dssim = 0.11f;
+    ASSERT_TRUE(invalid_after_preservation.validate().empty())
+        << invalid_after_preservation.validate();
+    trainer.setParams(invalid_after_preservation);
+    Access::apply_pending(trainer);
+    const auto after_rejection = trainer.getParams();
+    EXPECT_FLOAT_EQ(after_rejection.optimization.color_variance_weight, 0.0f);
+    EXPECT_FLOAT_EQ(after_rejection.optimization.lambda_dssim, 0.31f);
+
+    Access::set_loader_state(trainer, false, false);
+    auto after_loader = after_rejection;
+    after_loader.optimization.mask_mode = MaskMode::SegmentAndIgnore;
+    after_loader.optimization.invert_masks = true;
+    after_loader.optimization.mask_threshold = 0.2f;
+    after_loader.optimization.use_alpha_as_mask = false;
+    trainer.setParams(after_loader);
+    const auto final_params = trainer.getParams();
+    EXPECT_EQ(final_params.optimization.mask_mode, MaskMode::SegmentAndIgnore);
+    EXPECT_TRUE(final_params.optimization.invert_masks);
+    EXPECT_FLOAT_EQ(final_params.optimization.mask_threshold, 0.2f);
+    EXPECT_FALSE(final_params.optimization.use_alpha_as_mask);
 }
 
 // Integration test: Full segment mode loss

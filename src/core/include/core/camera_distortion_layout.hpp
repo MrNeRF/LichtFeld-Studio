@@ -36,4 +36,33 @@ namespace lfs::core {
         return count;
     }
 
+    // Why undistortion cannot take a lens's coefficient vectors, or nullptr when it can: an OpenCV pinhole has k1 k2 k3
+    // or k1..k6 and none or both of p1 p2, a fisheye at most k1..k4 and no tangential terms, a thin-prism fisheye at
+    // most four radial and six tangential or prism terms, any other model none.
+    inline const char* undistortion_layout_error(const CameraModelType model, const std::span<const float> radial,
+                                                 const std::span<const float> tangential) {
+        switch (model) {
+        case CameraModelType::PINHOLE:
+            if (radial.size() > 3 && radial.size() != 6)
+                return "Pinhole distortion requires at most three polynomial radial coefficients or six rational "
+                       "radial coefficients";
+            if (!tangential.empty() && tangential.size() != 2)
+                return "Pinhole distortion supports exactly two tangential coefficients";
+            return nullptr;
+        case CameraModelType::FISHEYE:
+            if (radial.size() > 4)
+                return "Fisheye distortion supports at most four radial coefficients";
+            if (std::any_of(tangential.begin(), tangential.end(), [](const float value) { return value != 0.0f; }))
+                return "Fisheye distortion does not support tangential coefficients";
+            return nullptr;
+        case CameraModelType::THIN_PRISM_FISHEYE:
+            if (radial.size() > 4 || tangential.size() > 6)
+                return "Thin prism fisheye distortion supports four radial and six tangential or prism coefficients";
+            return nullptr;
+        default:
+            return radial.empty() && tangential.empty() ? nullptr
+                                                        : "Distortion coefficients are unsupported by this camera model";
+        }
+    }
+
 } // namespace lfs::core

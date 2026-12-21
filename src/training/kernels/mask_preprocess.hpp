@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/cuda/undistort/undistort.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -20,8 +21,8 @@ namespace lfs::training::kernels {
     ///
     /// Midpoints between adjacent eight-bit levels preserve their classification
     /// despite floating-point error in the normalization by 255.
-    inline constexpr float kMaskKeepMin = 250.5f / 255.0f;
-    inline constexpr float kMaskSegmentMin = 127.5f / 255.0f;
+    inline constexpr float kMaskKeepMin = lfs::core::kMaskSegmentKeepThreshold;
+    inline constexpr float kMaskSegmentMin = lfs::core::kMaskIgnoreSegmentThreshold;
 
     /// Photometric mask weight modes for the fused preprocess kernel.
     /// BinaryGt0: weight = (mask > 0)  — Segment / Ignore after binarize

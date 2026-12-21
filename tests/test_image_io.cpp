@@ -7,6 +7,7 @@
 #include "environment_image.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -321,6 +322,89 @@ TEST(ImageIoTest, JpegScaleDenominatorKeepsThumbnailResolution) {
     EXPECT_EQ(jpeg_scale_denominator(1023, 512), 2u);
     EXPECT_EQ(jpeg_scale_denominator(1022, 512), 1u);
     EXPECT_EQ(jpeg_scale_denominator(300, 512), 1u);
+}
+
+// Catches a preview footprint that misses source pixels a preview pixel reads. A 160 -> 128 resample blends two
+// source columns into each preview column, and a 1/2-scaled JPEG decode reads its whole 16-pixel 4:2:0 MCU, not
+// the 4-pixel box its two decoded taps cover.
+TEST(ImageIoTest, DctPreviewFootprintHoldsEverySourcePixelThePreviewReads) {
+    std::error_code ec;
+    lfs::core::PreviewFootprint footprint;
+    {
+        const auto path = unique_temp_path("footprint", ".png");
+        const std::vector<std::uint8_t> gray(static_cast<std::size_t>(160) * 160 * 3, 127);
+        ASSERT_TRUE(lfs::core::save_png(path, gray.data(), 160, 160, 3, 8, 0));
+        auto [preview, width, height, channels] = lfs::core::load_image_dct_preview(path, 128, &footprint);
+        std::filesystem::remove(path, ec);
+        ASSERT_NE(preview, nullptr);
+        lfs::core::free_image(preview);
+        ASSERT_EQ(width, 128);
+        ASSERT_EQ(height, 128);
+    }
+    EXPECT_EQ(footprint.source_width, 160);
+    EXPECT_EQ(footprint.source_height, 160);
+    ASSERT_EQ(footprint.columns.size(), 128u);
+    EXPECT_EQ(footprint.columns[64], (std::array<int, 2>{80, 81}));
+    EXPECT_EQ(footprint.columns[65], (std::array<int, 2>{81, 82}));
+    EXPECT_EQ(footprint.columns[66], (std::array<int, 2>{82, 83}));
+    EXPECT_EQ(footprint.rows, footprint.columns);
+
+    constexpr int kWidth = 512;
+    constexpr int kHeight = 384;
+    constexpr int kPreviewWidth = 128;
+    constexpr int kPreviewHeight = 96;
+    const auto preview_of = [&](const std::vector<std::uint8_t>& pixels) {
+        const auto path = unique_temp_path("footprint", ".jpg");
+        EXPECT_NE(stbi_write_jpg(path.string().c_str(), kWidth, kHeight, 3, pixels.data(), 90), 0);
+        auto [preview, width, height, channels] = lfs::core::load_image_dct_preview(path, kPreviewWidth, &footprint);
+        std::filesystem::remove(path, ec);
+        EXPECT_EQ(width, kPreviewWidth);
+        EXPECT_EQ(height, kPreviewHeight);
+        std::vector<std::uint8_t> result;
+        if (preview && width == kPreviewWidth && height == kPreviewHeight)
+            result.assign(preview, preview + static_cast<std::size_t>(width) * height * 3);
+        lfs::core::free_image(preview);
+        return result;
+    };
+    const auto column = [](const std::vector<std::uint8_t>& preview, const int x) {
+        std::vector<std::uint8_t> values;
+        for (int y = 0; y < kPreviewHeight; ++y)
+            for (int c = 0; c < 3; ++c)
+                values.push_back(preview[(static_cast<std::size_t>(y) * kPreviewWidth + x) * 3 + c]);
+        return values;
+    };
+
+    std::vector<std::uint8_t> source(static_cast<std::size_t>(kWidth) * kHeight * 3);
+    for (int y = 0; y < kHeight; ++y)
+        for (int x = 0; x < kWidth; ++x) {
+            const auto offset = (static_cast<std::size_t>(y) * kWidth + x) * 3;
+            source[offset + 0] = static_cast<std::uint8_t>(x * 37 + y * 11);
+            source[offset + 1] = static_cast<std::uint8_t>((x * 13) ^ (y * 7));
+            source[offset + 2] = static_cast<std::uint8_t>((x + y) * 3);
+        }
+    const auto original = preview_of(source);
+    ASSERT_FALSE(original.empty());
+    // Decoded at 1/2, preview column 37 resamples decoded columns 74 and 75: source columns 148..151 of MCU 144..159.
+    constexpr int kColumn = 37;
+    EXPECT_EQ(footprint.source_width, kWidth);
+    EXPECT_EQ(footprint.source_height, kHeight);
+    ASSERT_EQ(footprint.columns.size(), static_cast<std::size_t>(kPreviewWidth));
+    const auto [first, last] = footprint.columns[kColumn];
+    EXPECT_EQ(first, 144);
+    EXPECT_EQ(last, 159);
+
+    auto outside = source;
+    for (int y = 0; y < kHeight; ++y)
+        for (int x = 0; x < kWidth; ++x)
+            if (x < first || x > last)
+                for (int c = 0; c < 3; ++c) {
+                    auto& value = outside[(static_cast<std::size_t>(y) * kWidth + x) * 3 + c];
+                    value = static_cast<std::uint8_t>(255 - value);
+                }
+    const auto rewritten = preview_of(outside);
+    ASSERT_FALSE(rewritten.empty());
+    EXPECT_EQ(column(rewritten, kColumn), column(original, kColumn)) << "the preview read a pixel outside its footprint";
+    EXPECT_NE(column(rewritten, kColumn + 8), column(original, kColumn + 8));
 }
 
 TEST(ImageIoTest, LoadsEmbeddedExifThumbnailAndReportsFastPath) {

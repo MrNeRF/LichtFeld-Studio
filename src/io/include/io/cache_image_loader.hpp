@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/cuda/undistort/undistort.hpp"
 #include "core/export.hpp"
 #include "core/image_sharpen.hpp"
 #include <chrono>
@@ -18,7 +19,6 @@
 
 namespace lfs::core {
     class Tensor;
-    struct UndistortParams;
 } // namespace lfs::core
 
 namespace lfs::io {
@@ -83,7 +83,9 @@ namespace lfs::io {
     // Same for RGBA sources; returns float32 [4, H, W] with alpha in [0, 1].
     LFS_IO_API lfs::core::Tensor load_rgba_image_cpu_decoded(
         const std::filesystem::path& path, int resize_factor, int max_width, void* cuda_stream = nullptr,
-        bool decode_16bit = false, bool exact_mask_alpha = false, const MaskedImageFill* masked_fill = nullptr);
+        bool decode_16bit = false, bool exact_mask_alpha = false, const MaskedImageFill* masked_fill = nullptr,
+        lfs::core::MaskSampling mask_sampling = lfs::core::MaskSampling::Continuous,
+        bool invert_three_class_alpha = false);
 
     struct CachedImageData {
         std::shared_ptr<lfs::core::Tensor> tensor;

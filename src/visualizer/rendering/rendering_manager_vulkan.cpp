@@ -1652,7 +1652,7 @@ namespace lfs::vis {
                     }
                 } else if (request.camera) {
                     if (request.mode == GTComparisonMode::Depth) {
-                        auto depth = request.camera->load_and_get_depth(
+                        auto depth = request.camera->read_depth_prior(
                             -1, request.preview_max_dimension);
                         if (depth.is_valid() && depth.ndim() == 2) {
                             if (request.undistort_requested) {
@@ -1674,7 +1674,7 @@ namespace lfs::vis {
                             }
                         }
                     } else {
-                        auto normal = request.camera->load_and_get_normal(
+                        auto normal = request.camera->read_normal_prior(
                             -1, request.preview_max_dimension, lfs::core::Camera::NormalPriorDecode{});
                         if (normal.is_valid() && normal.ndim() == 3) {
                             const auto normal_layout = lfs::rendering::detectImageLayout(normal);

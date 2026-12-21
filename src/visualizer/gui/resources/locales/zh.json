@@ -3102,6 +3102,7 @@
     "success": "文件关联注册成功。"
   },
   "error_actions": {
+    "save_elsewhere": "保存到其他位置...",
     "retry": "重试",
     "choose_path": "选择位置...",
     "open_log": "打开日志",
@@ -3403,6 +3404,9 @@
     "environment_map_failed": "无法读取环境贴图“{}”。已保留之前的环境。",
     "training_save_no_memory": "项目保存失败：{}",
     "autosave_deferred_no_memory": "自动保存已暂停：可用内存不足。内存释放后自动保存会恢复。",
+    "project_save_recovery": "无法将项目保存到“{}”。最新更改尚未保存。",
+    "autosave_recovery": "无法在“{}”中自动保存项目。最新更改仍保留在内存中。",
+    "save_recovery_continue": "如果继续而不保存，自动保存警告将被静音，直到下次保存成功。",
     "autosave_no_disk_space": "磁盘空间不足，无法将项目自动保存到“{}”。",
     "training_init_unavailable": "训练初始化文件 \"{}\" 不可用；训练将从恢复的点云开始。",
     "scene_filter": "筛选器：“{}”",

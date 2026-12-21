@@ -3102,6 +3102,7 @@
     "success": "Dateizuordnungen erfolgreich registriert."
   },
   "error_actions": {
+    "save_elsewhere": "An anderem Ort speichern...",
     "retry": "Wiederholen",
     "choose_path": "Speicherort wählen...",
     "open_log": "Protokoll öffnen",
@@ -3403,6 +3404,9 @@
     "environment_map_failed": "Die Umgebungskarte „{}“ konnte nicht gelesen werden. Die bisherige Umgebung wurde beibehalten.",
     "training_save_no_memory": "Projekt konnte nicht gespeichert werden: {}",
     "autosave_deferred_no_memory": "Automatisches Speichern ist pausiert: nicht genug freier Speicher. Es wird fortgesetzt, sobald wieder Speicher frei ist.",
+    "project_save_recovery": "Das Projekt konnte nicht unter „{}“ gespeichert werden. Ihre letzten Änderungen wurden nicht gespeichert.",
+    "autosave_recovery": "Das Projekt konnte nicht automatisch in „{}“ gespeichert werden. Ihre letzten Änderungen sind noch im Arbeitsspeicher.",
+    "save_recovery_continue": "Wenn Sie ohne Speichern fortfahren, werden Warnungen zur automatischen Speicherung bis zum nächsten erfolgreichen Speichern ausgeblendet.",
     "autosave_no_disk_space": "Nicht genügend Speicherplatz zum automatischen Speichern des Projekts in „{}“.",
     "training_init_unavailable": "Die Trainings-Initialisierungsdatei \"{}\" ist nicht verfügbar; das Training startet von der wiederhergestellten Punktwolke.",
     "scene_filter": "Filter: „{}“",

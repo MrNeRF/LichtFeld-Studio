@@ -3115,6 +3115,7 @@
     "success": "Associazioni file registrate con successo."
   },
   "error_actions": {
+    "save_elsewhere": "Salva altrove...",
     "retry": "Riprova",
     "choose_path": "Scegli posizione...",
     "open_log": "Apri log",
@@ -3416,6 +3417,9 @@
     "environment_map_failed": "Impossibile leggere la mappa ambiente «{}». È stato mantenuto l’ambiente precedente.",
     "training_save_no_memory": "Salvataggio del progetto non riuscito: {}",
     "autosave_deferred_no_memory": "Il salvataggio automatico è in pausa: memoria libera insufficiente. Riprenderà quando si libererà memoria.",
+    "project_save_recovery": "Impossibile salvare il progetto in «{}». Le ultime modifiche non sono state salvate.",
+    "autosave_recovery": "Impossibile salvare automaticamente il progetto in «{}». Le ultime modifiche sono ancora in memoria.",
+    "save_recovery_continue": "Se continui senza salvare, gli avvisi di salvataggio automatico verranno nascosti fino al prossimo salvataggio riuscito.",
     "autosave_no_disk_space": "Spazio su disco insufficiente per salvare automaticamente il progetto in «{}».",
     "training_init_unavailable": "Il file di inizializzazione dell'addestramento \"{}\" non è disponibile; l'addestramento parte dalla nuvola di punti ripristinata.",
     "scene_filter": "Filtro: \"{}\"",

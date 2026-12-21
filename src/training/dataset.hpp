@@ -10,9 +10,11 @@
 #include "core/image_sharpen.hpp"
 #include "core/logger.hpp"
 #include "core/normal_prior_rotation.hpp"
+#include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/tensor.hpp"
 #include "io/pipelined_image_loader.hpp"
+#include "training/mask_policy.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -26,6 +28,7 @@
 #include <optional>
 #include <queue>
 #include <random>
+#include <span>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -480,6 +483,7 @@ namespace lfs::training {
         std::vector<std::optional<std::array<float, 9>>> normal_rotation_by_source;
         bool invert_masks = false;   // Invert mask values (1.0 - mask)
         float mask_threshold = 0.0f; // If > 0, values >= threshold become 1.0
+        lfs::core::param::MaskMode mask_mode = lfs::core::param::MaskMode::None;
         bool alpha_is_transparency = false;
         bool use_alpha_as_mask = false; // Extract alpha channel from RGBA as mask
         bool fill_masked_rgb = false;
@@ -665,13 +669,15 @@ namespace lfs::training {
                     // Direct-scene plugins attach masks as in-memory tensors
                     // via Camera::set_mask_tensor — load_and_get_mask returns
                     // the processed-and-cached tensor (skips file I/O).
-                    bool segment_and_ignore = aux_config_.mask_threshold <= 0.f;
+                    const bool binarize = binarizes_mask(aux_config_.mask_mode, aux_config_.mask_threshold);
                     auto m = cam->load_and_get_mask(
                         dataset_->get_resize_factor(),
                         dataset_->get_max_width(),
-                        aux_config_.invert_masks,
+                        training_inverts_masks(aux_config_.mask_mode, aux_config_.invert_masks),
                         aux_config_.mask_threshold,
-                        !segment_and_ignore);
+                        binarize,
+                        true,
+                        mask_sampling_for(aux_config_.mask_mode));
                     if (m.is_valid()) {
                         example.mask = std::move(m);
                     }
@@ -774,19 +780,30 @@ namespace lfs::training {
 
             request.fill_masked_rgb = aux_config_.fill_masked_rgb;
             request.mask_keep_high_band = aux_config_.mask_keep_high_band;
+            const bool binarize = binarizes_mask(aux_config_.mask_mode, aux_config_.mask_threshold);
+            const auto mask_sampling = mask_sampling_for(aux_config_.mask_mode);
+            const bool invert_masks =
+                training_inverts_masks(aux_config_.mask_mode, aux_config_.invert_masks);
+            const float mask_threshold = binarize ? aux_config_.mask_threshold : 0.0f;
             if (aux_config_.load_masks && cam->has_in_memory_mask()) {
                 request.rgb_mask = cam->raw_mask_tensor();
                 request.rgb_mask_revision = cam->mask_revision();
-                request.mask_params = {.invert = aux_config_.invert_masks, .threshold = aux_config_.mask_threshold};
+                request.mask_params = {
+                    .invert = invert_masks,
+                    .threshold = mask_threshold,
+                    .sampling = mask_sampling,
+                };
             } else if (aux_config_.load_masks && cam->has_mask()) {
                 request.mask_path = cam->mask_path();
-                request.mask_params.invert = aux_config_.invert_masks;
-                request.mask_params.threshold = aux_config_.mask_threshold;
+                request.mask_params.invert = invert_masks;
+                request.mask_params.threshold = mask_threshold;
+                request.mask_params.sampling = mask_sampling;
             } else if (aux_config_.use_alpha_as_mask && cam->has_alpha()) {
                 request.extract_alpha_as_mask = true;
                 request.alpha_is_transparency = aux_config_.alpha_is_transparency;
-                request.alpha_mask_params.invert = aux_config_.invert_masks;
-                request.alpha_mask_params.threshold = aux_config_.mask_threshold;
+                request.alpha_mask_params.invert = invert_masks;
+                request.alpha_mask_params.threshold = mask_threshold;
+                request.alpha_mask_params.sampling = mask_sampling;
             }
             const size_t prior_stride = std::max(aux_config_.depth_stride, aux_config_.normal_stride);
             const bool prior_step_selected =
@@ -900,30 +917,40 @@ namespace lfs::training {
 
     // Preserve order when all photographs have equal view counts. In a mixed
     // epoch, give every photograph the same number of draws and each
-    // chart of that photograph an equal share of its draws.
-    inline InfiniteRandomSampler photograph_sampler(const CameraDataset& dataset, std::optional<uint64_t> seed, size_t offset) {
+    // chart of that photograph an equal share of its draws. A non-empty
+    // `drawn` lists the only dataset indices to draw, and the charts of a
+    // photograph share its draws among those.
+    inline InfiniteRandomSampler photograph_sampler(const CameraDataset& dataset, std::optional<uint64_t> seed, size_t offset,
+                                                    std::span<const size_t> drawn = {}) {
+        std::vector<size_t> every;
+        if (drawn.empty()) {
+            every.resize(dataset.size());
+            std::iota(every.begin(), every.end(), size_t{0});
+            drawn = every;
+        }
+        const bool all = drawn.size() == dataset.size();
         std::unordered_map<int, size_t> counts;
         const auto count = [&](size_t i) {
             const auto* c = dataset.get_camera(i);
             return c->is_undistort_prepared() && is_view(c->undistort_params()) ? counts.at(c->photograph_uid()) : size_t{1};
         };
-        for (size_t i = 0; i < dataset.size(); ++i) {
+        for (const size_t i : drawn) {
             const auto* c = dataset.get_camera(i);
             if (c->is_undistort_prepared() && is_view(c->undistort_params()))
                 ++counts[c->photograph_uid()];
         }
-        if (counts.empty())
+        if (counts.empty() && all)
             return InfiniteRandomSampler(dataset.size(), seed, offset);
         size_t draws = 1;
         bool mixed = false;
-        for (size_t i = 0; i < dataset.size(); ++i) {
-            mixed |= count(i) != count(0);
+        for (const size_t i : drawn) {
+            mixed |= count(i) != count(drawn[0]);
             draws = std::lcm(draws, count(i));
         }
-        if (!mixed)
+        if (!mixed && all)
             return InfiniteRandomSampler(dataset.size(), seed, offset);
         std::vector<size_t> mapping;
-        for (size_t i = 0; i < dataset.size(); ++i)
+        for (const size_t i : drawn)
             mapping.insert(mapping.end(), draws / count(i), i);
         return InfiniteRandomSampler(std::move(mapping), seed, offset);
     }
@@ -933,11 +960,12 @@ namespace lfs::training {
                                                      PipelinedAuxiliaryImageConfig aux_config = {},
                                                      std::optional<std::uint64_t> sampler_seed = std::nullopt,
                                                      size_t sampler_offset = 0,
-                                                     std::shared_ptr<const std::vector<std::vector<size_t>>> groups = {}) {
+                                                     std::shared_ptr<const std::vector<std::vector<size_t>>> groups = {},
+                                                     std::span<const size_t> drawn = {}) {
         return std::make_unique<PipelinedDataLoader<InfiniteRandomSampler>>(
             dataset,
             groups ? InfiniteRandomSampler(std::move(groups), sampler_seed, sampler_offset)
-                   : photograph_sampler(*dataset, sampler_seed, sampler_offset),
+                   : photograph_sampler(*dataset, sampler_seed, sampler_offset, drawn),
             config,
             aux_config);
     }

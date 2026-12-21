@@ -845,13 +845,13 @@ namespace {
         Tensor alpha = Tensor::full({1, H, W}, 0.99f, Device::CUDA);
         Tensor mask = make_u8_cuda_tensor(mask_h, {H, W});
 
-        ppisp.warm_start_exposure_from_render(10, raw, gt_f32, alpha, mask, {}, false, /*damping=*/0.80f);
+        ppisp.warm_start_exposure_from_render(10, raw, gt_f32, alpha, mask, {}, false, {}, /*damping=*/0.80f);
         // Second call with different GT MUST be a no-op because warm_started[frame] is now 1.
         Tensor gt_different = Tensor::full({3, H, W}, 0.08f, Device::CUDA);
-        ppisp.warm_start_exposure_from_render(10, raw, gt_different, alpha, mask, {}, false, /*damping=*/0.80f);
+        ppisp.warm_start_exposure_from_render(10, raw, gt_different, alpha, mask, {}, false, {}, /*damping=*/0.80f);
 
         // Frame 30: already EXIF-seeded, warm-start must be a no-op.
-        ppisp.warm_start_exposure_from_render(30, raw, gt_f32, alpha, mask, {}, false, /*damping=*/0.80f);
+        ppisp.warm_start_exposure_from_render(30, raw, gt_f32, alpha, mask, {}, false, {}, /*damping=*/0.80f);
 
         // Frame 20: test UInt8 GT path on a fresh unseeded instance.
         PPISP ppisp_u8(100, cfg);
@@ -860,7 +860,7 @@ namespace {
         const uint8_t dark_val = static_cast<uint8_t>(std::lround(0.20f * std::exp2(-1.0f) * 255.0f));
         std::vector<uint8_t> gt_u8_h(3 * N, dark_val);
         Tensor gt_u8 = make_u8_cuda_tensor(gt_u8_h, {3, H, W});
-        ppisp_u8.warm_start_exposure_from_render(20, raw, gt_u8, alpha, {}, {}, false, /*damping=*/0.80f);
+        ppisp_u8.warm_start_exposure_from_render(20, raw, gt_u8, alpha, {}, {}, false, {}, /*damping=*/0.80f);
         cudaDeviceSynchronize();
 
         const auto exp10 = ppisp.exposure_params().cpu();
@@ -869,6 +869,85 @@ namespace {
 
         const auto exp20 = ppisp_u8.exposure_params().cpu();
         EXPECT_NEAR(exp20.ptr<float>()[0], 0.80f * (-1.0f), 0.05f);
+    }
+
+    // Fails if the warm-start ignores the seal gate (frame 10 reads the ungated mean of frame 11), ignores the
+    // full-image tile offsets (the sealed band shifts by three columns and two rows), drops sealed pixels the render
+    // already saturates (column 0 stops pulling the estimate up), or the u8 launcher drops the gate (frame 12).
+    TEST(LidarFlatProfileTest, PpispWarmStartExposureSkipsSealedTranslucentPixels) {
+        PPISP::Config cfg{};
+        cfg.train_crf = false;
+        cfg.exposure_mean = 0.0f;
+        cfg.color_mean = 0.0f;
+        PPISP ppisp(100, cfg);
+        ppisp.register_frame(10, 1);
+        ppisp.register_frame(11, 1);
+        ppisp.register_frame(12, 1);
+        ppisp.finalize();
+
+        constexpr int H = 32, W = 32, N = H * W;
+        constexpr int kFullWidth = W + 5, kFullHeight = H + 4, kTileX = 3, kTileY = 2;
+        constexpr float kRaw = 0.20f;
+        const float bright = kRaw * std::exp2(1.5f);
+        const float dark = kRaw * std::exp2(-1.0f);
+        const auto bright_u8 = static_cast<uint8_t>(std::lround(bright * 255.0f));
+        const auto dark_u8 = static_cast<uint8_t>(std::lround(dark * 255.0f));
+        std::vector<float> raw_h(3 * N, kRaw);
+        std::vector<float> gt_h(3 * N);
+        std::vector<uint8_t> gt_u8_h(3 * N);
+        std::vector<float> alpha_h(N, 0.90f);
+        std::vector<uint8_t> seal_h(kFullWidth * kFullHeight, 0);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const int p = y * W + x;
+                const bool sealed = x < W / 2;
+                seal_h[(y + kTileY) * kFullWidth + x + kTileX] = sealed ? 1 : 0;
+                if (x == 0)
+                    alpha_h[p] = 1.0f;
+                for (int c = 0; c < 3; ++c) {
+                    gt_h[c * N + p] = sealed ? bright : dark;
+                    gt_u8_h[c * N + p] = sealed ? bright_u8 : dark_u8;
+                }
+            }
+        }
+        Tensor raw = Tensor::from_vector(raw_h, {3, H, W}, Device::CUDA);
+        Tensor gt = Tensor::from_vector(gt_h, {3, H, W}, Device::CUDA);
+        Tensor gt_u8 = make_u8_cuda_tensor(gt_u8_h, {3, H, W});
+        Tensor alpha = Tensor::from_vector(alpha_h, {1, H, W}, Device::CUDA);
+        Tensor seal = make_u8_cuda_tensor(seal_h, {kFullHeight, kFullWidth});
+        const kernels::AppearanceGradientGate gate{.seal = seal.ptr<uint8_t>(),
+                                                   .alpha = alpha.ptr<float>(),
+                                                   .full_width = kFullWidth,
+                                                   .full_height = kFullHeight,
+                                                   .tile_x_offset = kTileX,
+                                                   .tile_y_offset = kTileY};
+
+        ppisp.warm_start_exposure_from_render(10, raw, gt, alpha, {}, {}, false, gate);
+        ppisp.warm_start_exposure_from_render(11, raw, gt, alpha, {}, {}, false);
+        ppisp.warm_start_exposure_from_render(12, raw, gt_u8, alpha, {}, {}, false, gate);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        const auto damped_mean_ev = [&](const float sealed_gt, const float unsealed_gt, const int sealed_count) {
+            constexpr int unsealed_count = N / 2;
+            const double sum = sealed_count * std::log2(sealed_gt / kRaw) + unsealed_count * std::log2(unsealed_gt / kRaw);
+            return static_cast<float>(0.80 * sum / (sealed_count + unsealed_count));
+        };
+        const auto exposure = ppisp.exposure_params().cpu();
+        EXPECT_NEAR(exposure.ptr<float>()[0], damped_mean_ev(bright, dark, H), 0.01f);
+        EXPECT_NEAR(exposure.ptr<float>()[1], damped_mean_ev(bright, dark, N / 2), 0.01f);
+        EXPECT_NEAR(exposure.ptr<float>()[2], damped_mean_ev(bright_u8 / 255.0f, dark_u8 / 255.0f, H), 0.01f);
+
+        const kernels::AppearanceGradientGate vertical_oob_gate{
+            .seal = seal.ptr<uint8_t>(),
+            .alpha = alpha.ptr<float>(),
+            .full_width = kFullWidth,
+            .full_height = kFullHeight,
+            .tile_x_offset = kTileX,
+            .tile_y_offset = kFullHeight - H + 1};
+        EXPECT_THROW(ppisp.warm_start_exposure_from_render(10, raw, gt, alpha, {}, {}, false, vertical_oob_gate),
+                     std::runtime_error);
+        EXPECT_THROW(ppisp.warm_start_exposure_from_render(12, raw, gt_u8, alpha, {}, {}, false, vertical_oob_gate),
+                     std::runtime_error);
     }
 
     TEST(LidarFlatProfileTest, CensoredClippingWeightAndHingeProtectSaturatedColorsAndShadows) {

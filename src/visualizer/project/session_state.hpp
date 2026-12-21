@@ -144,6 +144,7 @@ namespace lfs::vis {
             std::optional<std::filesystem::path> environment_map_path = std::nullopt;
             std::vector<std::optional<std::filesystem::path>> ply_sequence_directories;
             std::uint64_t ticket = 0;
+            bool restore_metrics = true;
         };
 
         using GuiSessionRestoreTicket = std::uint64_t;
@@ -189,6 +190,13 @@ namespace lfs::vis {
             [[nodiscard]] bool isCurrent(
                 GuiSessionRestoreTicket ticket) const noexcept {
                 return pending_ticket_ == ticket && ticket != 0;
+            }
+
+            void discardPendingMetrics() {
+                if (pending_) {
+                    pending_->restore_metrics = false;
+                    pending_->chapters.metrics = {};
+                }
             }
 
         private:

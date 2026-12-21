@@ -1519,6 +1519,102 @@ TEST(SlamColmapExport, MultiVideoPerSampleSourcesAndDistinctCameras) {
     fs::remove_all(root);
 }
 
+namespace {
+    constexpr size_t kSparseSupplementDensePoints = 1000;
+
+    struct SparseSupplementLandmark {
+        std::array<float, 3> position;
+        std::array<float, 3> color;
+        int32_t track_length = 8;
+        float parallax_deg = 5.0f;
+    };
+
+    lfs::slam::Snapshot makeSparseSupplementSnapshot(const std::filesystem::path& root,
+                                                     const bool gravity_available) {
+        namespace fs = std::filesystem;
+        fs::create_directories(root / "images");
+        auto image = lfs::core::Tensor::full(
+            {48, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+
+        lfs::slam::Snapshot state;
+        state.lens_count = 1;
+        state.image_width = 64;
+        state.image_height = 48;
+        state.fx = 50.0;
+        state.fy = 50.0;
+        state.cx = 31.5;
+        state.cy = 23.5;
+        state.gravity_leveling = true;
+        state.gravity_alignment.available = gravity_available;
+        state.gravity_alignment.rotation = glm::dmat3(1.0);
+        for (uint32_t index = 0; index < 3; ++index) {
+            const auto image_path = root / "images" / std::format("frame_{}.jpg", index);
+            lfs::core::save_image_u8(image_path, image, 90);
+            lfs::slam::CameraSample camera;
+            camera.id = index + 1;
+            camera.is_slam_keyframe = true;
+            camera.rotation = glm::dmat3(1.0);
+            camera.center = glm::dvec3(static_cast<double>(index) - 1.0, 0.0, 0.0);
+            camera.image_path = image_path;
+            camera.source_image_path = image_path;
+            camera.image_width = 64;
+            camera.image_height = 48;
+            state.cameras.push_back(std::move(camera));
+        }
+
+        std::vector<float> dense_points;
+        std::vector<float> dense_colors;
+        std::vector<float> dense_normals;
+        dense_points.reserve(kSparseSupplementDensePoints * 3);
+        dense_colors.reserve(kSparseSupplementDensePoints * 3);
+        dense_normals.reserve(kSparseSupplementDensePoints * 3);
+        for (size_t index = 0; index < kSparseSupplementDensePoints; ++index) {
+            const int grid_x = static_cast<int>(index % 20);
+            const int grid_y = static_cast<int>((index / 20) % 20);
+            const int depth_band = static_cast<int>(index / 400);
+            dense_points.insert(dense_points.end(),
+                                {0.02f * static_cast<float>(grid_x - 10),
+                                 0.02f * static_cast<float>(grid_y - 10),
+                                 2.0f + 0.02f * static_cast<float>(depth_band)});
+            dense_colors.insert(dense_colors.end(), {0.3f, 0.4f, 0.2f});
+            dense_normals.insert(dense_normals.end(), {0.0f, 0.0f, -1.0f});
+        }
+        state.depth_points = lfs::core::Tensor::from_vector(
+            dense_points, {kSparseSupplementDensePoints, 3}, lfs::core::Device::CPU);
+        state.depth_colors = lfs::core::Tensor::from_vector(
+            dense_colors, {kSparseSupplementDensePoints, 3}, lfs::core::Device::CPU);
+        state.depth_normals = lfs::core::Tensor::from_vector(
+            dense_normals, {kSparseSupplementDensePoints, 3}, lfs::core::Device::CPU);
+        return state;
+    }
+
+    void setSparseSupplementLandmarks(lfs::slam::Snapshot& state,
+                                      const std::vector<SparseSupplementLandmark>& landmarks) {
+        std::vector<float> points;
+        std::vector<float> colors;
+        std::vector<int32_t> track_lengths;
+        std::vector<float> parallax;
+        points.reserve(landmarks.size() * 3);
+        colors.reserve(landmarks.size() * 3);
+        track_lengths.reserve(landmarks.size());
+        parallax.reserve(landmarks.size());
+        for (const auto& landmark : landmarks) {
+            points.insert(points.end(), landmark.position.begin(), landmark.position.end());
+            colors.insert(colors.end(), landmark.color.begin(), landmark.color.end());
+            track_lengths.push_back(landmark.track_length);
+            parallax.push_back(landmark.parallax_deg);
+        }
+        state.points = lfs::core::Tensor::from_vector(
+            points, {landmarks.size(), 3}, lfs::core::Device::CPU);
+        state.colors = lfs::core::Tensor::from_vector(
+            colors, {landmarks.size(), 3}, lfs::core::Device::CPU);
+        state.point_track_lengths = lfs::core::Tensor::from_vector(
+            track_lengths, {landmarks.size()}, lfs::core::Device::CPU);
+        state.point_parallax_deg = lfs::core::Tensor::from_vector(
+            parallax, {landmarks.size()}, lfs::core::Device::CPU);
+    }
+} // namespace
+
 TEST(SlamColmapExport, SparseBackgroundSupplementFiltersSkyInteriorAndEmitsRotatedNormals) {
     namespace fs = std::filesystem;
     const auto root = fs::temp_directory_path() / "lfs_test_sparse_bg_supplement";
@@ -1693,6 +1789,235 @@ TEST(SlamColmapExport, SparseBackgroundSupplementFiltersSkyInteriorAndEmitsRotat
             break;
     }
     EXPECT_EQ(shifted_count, kDense + 4u);
+
+    fs::remove_all(root);
+}
+
+TEST(SlamColmapExport, SparseSupplementRejectsFarGreyCloudButKeepsBelowHorizonMountain) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_sparse_far_grey_cloud";
+    fs::remove_all(root);
+    auto state = makeSparseSupplementSnapshot(root, true);
+
+    std::vector<SparseSupplementLandmark> landmarks;
+    for (int index = 0; index < 2; ++index) {
+        const float z = 5.5f + 0.02f * static_cast<float>(index);
+        landmarks.push_back({{0.0f, -2.0f, z}, {0.60f, 0.58f, 0.56f}, 3, 1.0f});
+        landmarks.push_back({{0.0f, 2.0f, z}, {0.60f, 0.58f, 0.56f}});
+    }
+    setSparseSupplementLandmarks(state, landmarks);
+
+    const auto output = root / "out";
+    lfs::slam::exportColmapDataset(state, output, 2000);
+    const auto cloud = lfs::io::load_ply_point_cloud(output / "sparse" / "0" / "points3D.ply");
+    ASSERT_TRUE(cloud.has_value());
+    ASSERT_EQ(cloud->means.shape()[0], kSparseSupplementDensePoints + 2u);
+    const float* positions = cloud->means.ptr<float>();
+    for (size_t index = kSparseSupplementDensePoints; index < cloud->means.shape()[0]; ++index)
+        EXPECT_GT(positions[3 * index + 1], 0.0f);
+
+    fs::remove_all(root);
+}
+
+TEST(SlamColmapExport, SparseSupplementKeepsFarGreyCloudWithoutGravity) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_sparse_far_grey_no_gravity";
+    fs::remove_all(root);
+    auto state = makeSparseSupplementSnapshot(root, false);
+
+    std::vector<SparseSupplementLandmark> landmarks;
+    for (int index = 0; index < 2; ++index) {
+        const float z = 5.5f + 0.02f * static_cast<float>(index);
+        landmarks.push_back({{0.0f, -2.0f, z}, {0.60f, 0.58f, 0.56f}, 3, 1.0f});
+    }
+    setSparseSupplementLandmarks(state, landmarks);
+
+    const auto output = root / "out";
+    lfs::slam::exportColmapDataset(state, output, 2000);
+    const auto cloud = lfs::io::load_ply_point_cloud(output / "sparse" / "0" / "points3D.ply");
+    ASSERT_TRUE(cloud.has_value());
+    ASSERT_EQ(cloud->means.shape()[0], kSparseSupplementDensePoints + 2u);
+    const float* positions = cloud->means.ptr<float>();
+    for (size_t index = kSparseSupplementDensePoints; index < cloud->means.shape()[0]; ++index)
+        EXPECT_LT(positions[3 * index + 1], 0.0f);
+
+    fs::remove_all(root);
+}
+
+TEST(SlamColmapExport, SparseSupplementDiskAndInMemoryAcceptIdenticalPointsWithMatchedBudgets) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_sparse_supplement_parity";
+    fs::remove_all(root);
+    auto state = makeSparseSupplementSnapshot(root, true);
+
+    std::vector<SparseSupplementLandmark> landmarks;
+    const auto add_pair = [&](const std::array<float, 3>& position,
+                              const std::array<float, 3>& color,
+                              const int32_t track_length = 8,
+                              const float parallax_deg = 5.0f) {
+        for (int index = 0; index < 2; ++index) {
+            auto offset_position = position;
+            offset_position[2] += 0.02f * static_cast<float>(index);
+            landmarks.push_back({offset_position, color, track_length, parallax_deg});
+        }
+    };
+    add_pair({0.0f, 0.0f, 4.5f}, {0.20f, 0.70f, 0.20f});
+    add_pair({0.0f, 2.0f, 5.5f}, {0.60f, 0.58f, 0.56f});
+    add_pair({0.0f, -2.0f, 5.5f}, {0.60f, 0.58f, 0.56f}, 3, 1.0f);
+    add_pair({2.0f, 0.0f, 4.5f}, {0.20f, 0.70f, 0.20f}, 2);
+    setSparseSupplementLandmarks(state, landmarks);
+
+    constexpr size_t kMatchedBudget = 2000;
+    const auto disk_output = root / "disk";
+    lfs::slam::exportColmapDataset(state, disk_output, kMatchedBudget);
+    const auto disk_cloud =
+        lfs::io::load_ply_point_cloud(disk_output / "sparse" / "0" / "points3D.ply");
+    ASSERT_TRUE(disk_cloud.has_value());
+
+    lfs::slam::PointCloudPruneOptions prune_options;
+    prune_options.target_max_points = kMatchedBudget;
+    const auto handoff = lfs::slam::buildLoadedSceneFromSnapshot(
+        state, root / "handoff", prune_options);
+    ASSERT_TRUE(std::holds_alternative<lfs::io::LoadedScene>(handoff.load_result.data));
+    const auto& loaded = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+    ASSERT_NE(loaded.point_cloud, nullptr);
+
+    ASSERT_EQ(disk_cloud->means.shape()[0], kSparseSupplementDensePoints + 4u);
+    ASSERT_EQ(loaded.point_cloud->means.shape()[0], disk_cloud->means.shape()[0]);
+    ASSERT_EQ(disk_cloud->means.dtype(), lfs::core::DataType::Float32);
+    ASSERT_EQ(disk_cloud->colors.dtype(), lfs::core::DataType::UInt8);
+    ASSERT_EQ(loaded.point_cloud->means.dtype(), lfs::core::DataType::Float32);
+    ASSERT_EQ(loaded.point_cloud->colors.dtype(), lfs::core::DataType::UInt8);
+    const float* disk_positions = disk_cloud->means.ptr<float>();
+    const float* memory_positions = loaded.point_cloud->means.ptr<float>();
+    const uint8_t* disk_colors = disk_cloud->colors.ptr<uint8_t>();
+    const uint8_t* memory_colors = loaded.point_cloud->colors.ptr<uint8_t>();
+    for (size_t index = kSparseSupplementDensePoints; index < disk_cloud->means.shape()[0]; ++index) {
+        for (int channel = 0; channel < 3; ++channel) {
+            EXPECT_FLOAT_EQ(disk_positions[3 * index + channel], memory_positions[3 * index + channel]);
+            EXPECT_EQ(disk_colors[3 * index + channel], memory_colors[3 * index + channel]);
+        }
+    }
+
+    fs::remove_all(root);
+}
+
+TEST(SlamColmapExport, SparseSupplementKeepsStrongElevatedRidgeAndRejectsWeakFarCloud) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_sparse_strong_ridge";
+    fs::remove_all(root);
+    auto state = makeSparseSupplementSnapshot(root, true);
+
+    // Dense p98 is about 2.05 and the camera span 2: the ridge sits beyond 12 * p98 but inside 20 * span,
+    // 7.6 deg above the horizon; the cloud sits beyond 4 * p98, 29 deg up.
+    std::vector<SparseSupplementLandmark> landmarks;
+    for (int index = 0; index < 2; ++index) {
+        const float offset = 0.02f * static_cast<float>(index);
+        landmarks.push_back({{0.0f, -4.0f, 30.0f + offset}, {0.60f, 0.58f, 0.56f}, 8, 5.0f});
+        landmarks.push_back({{0.0f, -5.0f, 9.0f + offset}, {0.60f, 0.58f, 0.56f}, 3, 1.0f});
+    }
+    setSparseSupplementLandmarks(state, landmarks);
+
+    const auto output = root / "out";
+    lfs::slam::exportColmapDataset(state, output, 2000);
+    const auto cloud = lfs::io::load_ply_point_cloud(output / "sparse" / "0" / "points3D.ply");
+    ASSERT_TRUE(cloud.has_value());
+    ASSERT_EQ(cloud->means.shape()[0], kSparseSupplementDensePoints + 2u);
+    const float* positions = cloud->means.ptr<float>();
+    for (size_t index = kSparseSupplementDensePoints; index < cloud->means.shape()[0]; ++index) {
+        EXPECT_NEAR(positions[3 * index + 1], -4.0f, 1e-4f);
+        EXPECT_GT(positions[3 * index + 2], 25.0f);
+    }
+
+    fs::remove_all(root);
+}
+
+TEST(SlamColmapExport, SparseSupplementKeepsUnmeasuredPlaceholderGreyLandmarks) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_sparse_placeholder_grey";
+    fs::remove_all(root);
+    auto state = makeSparseSupplementSnapshot(root, true);
+
+    const lfs::slam::engine::Landmark unmeasured_landmark;
+    std::vector<SparseSupplementLandmark> landmarks;
+    for (int index = 0; index < 2; ++index) {
+        const float z = 9.0f + 0.02f * static_cast<float>(index);
+        landmarks.push_back({{0.0f, -5.0f, z}, unmeasured_landmark.color, 3, 1.0f});
+    }
+    setSparseSupplementLandmarks(state, landmarks);
+
+    const auto output = root / "out";
+    lfs::slam::exportColmapDataset(state, output, 2000);
+    const auto cloud = lfs::io::load_ply_point_cloud(output / "sparse" / "0" / "points3D.ply");
+    ASSERT_TRUE(cloud.has_value());
+    ASSERT_EQ(cloud->means.shape()[0], kSparseSupplementDensePoints + 2u);
+    const float* positions = cloud->means.ptr<float>();
+    for (size_t index = kSparseSupplementDensePoints; index < cloud->means.shape()[0]; ++index)
+        EXPECT_NEAR(positions[3 * index + 1], -5.0f, 1e-4f);
+
+    fs::remove_all(root);
+}
+
+TEST(SlamColmapExport, SparseSupplementDiskAndInMemoryMatchUnderBindingBudget) {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_sparse_supplement_binding_budget";
+    fs::remove_all(root);
+    auto state = makeSparseSupplementSnapshot(root, true);
+
+    constexpr int kWallColumns = 70;
+    constexpr int kWallRows = 10;
+    std::vector<SparseSupplementLandmark> landmarks;
+    for (int row = 0; row < kWallRows; ++row) {
+        for (int column = 0; column < kWallColumns; ++column) {
+            landmarks.push_back({{-1.05f + 0.03f * static_cast<float>(column), 0.03f * static_cast<float>(row), 4.5f},
+                                 {0.20f, 0.70f, 0.20f}});
+        }
+    }
+    setSparseSupplementLandmarks(state, landmarks);
+
+    // 1100 points split into 550 sparse and 550 resampled dense: both caps bind.
+    constexpr size_t kBindingBudget = 1100;
+    constexpr size_t kSparseBudget = kBindingBudget / 2;
+    ASSERT_GT(landmarks.size(), kSparseBudget);
+    ASSERT_GT(kSparseSupplementDensePoints, kBindingBudget - kSparseBudget);
+
+    const auto disk_output = root / "disk";
+    lfs::slam::exportColmapDataset(state, disk_output, kBindingBudget);
+    const auto disk_cloud =
+        lfs::io::load_ply_point_cloud(disk_output / "sparse" / "0" / "points3D.ply");
+    ASSERT_TRUE(disk_cloud.has_value());
+
+    lfs::slam::PointCloudPruneOptions prune_options;
+    prune_options.target_max_points = kBindingBudget;
+    const auto handoff = lfs::slam::buildLoadedSceneFromSnapshot(
+        state, root / "handoff", prune_options);
+    ASSERT_TRUE(std::holds_alternative<lfs::io::LoadedScene>(handoff.load_result.data));
+    const auto& loaded = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+    ASSERT_NE(loaded.point_cloud, nullptr);
+
+    const size_t count = disk_cloud->means.shape()[0];
+    ASSERT_EQ(count, kBindingBudget);
+    ASSERT_EQ(loaded.point_cloud->means.shape()[0], count);
+    ASSERT_EQ(disk_cloud->means.dtype(), lfs::core::DataType::Float32);
+    ASSERT_EQ(disk_cloud->colors.dtype(), lfs::core::DataType::UInt8);
+    ASSERT_EQ(loaded.point_cloud->means.dtype(), lfs::core::DataType::Float32);
+    ASSERT_EQ(loaded.point_cloud->colors.dtype(), lfs::core::DataType::UInt8);
+    const float* disk_positions = disk_cloud->means.ptr<float>();
+    const float* memory_positions = loaded.point_cloud->means.ptr<float>();
+    const uint8_t* disk_colors = disk_cloud->colors.ptr<uint8_t>();
+    const uint8_t* memory_colors = loaded.point_cloud->colors.ptr<uint8_t>();
+    size_t disk_sparse = 0;
+    size_t memory_sparse = 0;
+    for (size_t index = 0; index < count; ++index) {
+        disk_sparse += disk_positions[3 * index + 2] > 4.0f ? 1u : 0u;
+        memory_sparse += memory_positions[3 * index + 2] > 4.0f ? 1u : 0u;
+        for (int channel = 0; channel < 3; ++channel) {
+            EXPECT_FLOAT_EQ(disk_positions[3 * index + channel], memory_positions[3 * index + channel]);
+            EXPECT_EQ(disk_colors[3 * index + channel], memory_colors[3 * index + channel]);
+        }
+    }
+    EXPECT_EQ(disk_sparse, kSparseBudget);
+    EXPECT_EQ(memory_sparse, kSparseBudget);
 
     fs::remove_all(root);
 }

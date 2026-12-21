@@ -717,6 +717,8 @@ namespace lfs::vis {
         if (!state_machine_.transitionTo(TrainingState::Ready)) {
             LOG_WARN("Failed to transition to Ready");
         }
+        if (viewer_)
+            viewer_->bindTrainerProjectSnapshotTarget();
         internal::TrainerReady{}.emit();
     }
 
@@ -989,6 +991,25 @@ namespace lfs::vis {
         static_cast<void>(revalidateObsoleteAutoScheduleError());
         if (viewer_)
             python::bump_scene_generation();
+    }
+
+    // Counting undistorted views can read calibration tensors. Do it on the
+    // proposed graph while a failed read can still reject the replacement.
+    static bool needsSavedStaticSchedule(const lfs::training::Trainer& trainer) {
+        const auto* const parameters = services().paramsOrNull();
+        if (!parameters || !parameters->isLoaded() || trainer.getParams().temporal_training)
+            return false;
+        const auto active = parameters->copyActiveParams();
+        const auto views = trainer.getScene()->getProspectiveTrainingViewCount(active.undistort, {});
+        return views != 0 && !parameters->isCliStepLocked(active.strategy) &&
+               active.image_count_scaler != ParameterManager::imageCountScaler(views);
+    }
+
+    void TrainerManager::preserveStaticScheduleOnReset() {
+        if (trainer_ && needsSavedStaticSchedule(*trainer_)) {
+            auto_schedule_policy_.bindDataset(trainer_->getParams().dataset.data_path);
+            markAutoScheduleStaticManualOverride();
+        }
     }
 
     void TrainerManager::clearAutoScheduleSession() {
@@ -1334,7 +1355,7 @@ namespace lfs::vis {
         }
     }
 
-    std::optional<bool> TrainerManager::resetFromCurrentDataset(const core::param::TrainingParameters& params) {
+    std::optional<bool> TrainerManager::resetFromCurrentDataset(const core::param::TrainingParameters& params, PreparedTrainingReset& reset) {
         if (!scene_ || !trainer_ || params.temporal_training)
             return std::nullopt;
 
@@ -1367,7 +1388,8 @@ namespace lfs::vis {
             return false;
 
         auto active_cameras = scene.getActiveCameras();
-        const bool refresh_split = evaluationSplitNeedsRefresh(trainer_->getParams(), params, active_cameras);
+        // Reset keeps the membership of held-out cameras disabled for training.
+        const bool refresh_split = evaluationSplitNeedsRefresh(trainer_->getParams(), params, *scene.getAllCamerasCached());
 
         // A temporary Trainer binds its render mutex in the constructor and clears it on destruction.
         // Keep the installed trainer's binding until the reset commits, including on early returns.
@@ -1379,7 +1401,10 @@ namespace lfs::vis {
         });
         auto replacement = std::make_unique<lfs::training::Trainer>(scene);
         scene.setLiveModelMutex(previous_mutex);
-        replacement->setParams(params);
+        if (!replacement->setParams(params))
+            return false;
+        PreparedTrainer prepared(std::move(replacement));
+        prepared.reset = &reset;
         if (trainer_->isInitialized()) {
             const auto* model = scene.getNodeById(model_id);
             if (!model || scene.hasExternalPreview(model_id))
@@ -1465,14 +1490,14 @@ namespace lfs::vis {
 
             const auto points = seed.point_cloud;
             const bool point_cloud_modified = reset_seed->point_cloud_modified;
-            if (!clearTrainer(/*restore_training_poses=*/true))
+            if (!retireTrainer(&prepared, /*restore_training_poses=*/true))
                 return false;
             rollback.release();
             staging.reset();
             scene.removeNodeById(model_id, false);
             scene.setInitialPointCloud(original_points ? original_points : points);
             scene.setPointCloudModified(point_cloud_modified);
-        } else if (!clearTrainer()) {
+        } else if (!retireTrainer(&prepared)) {
             return false;
         }
         for (const auto& camera : *cameras) {
@@ -1484,7 +1509,7 @@ namespace lfs::vis {
         }
         if (refresh_split)
             refreshCameraEvaluationSplit(std::move(active_cameras), params);
-        installTrainer(std::move(replacement));
+        installTrainer(std::move(prepared));
         restore_live_model_mutex.release();
         return true;
     }
@@ -1497,41 +1522,50 @@ namespace lfs::vis {
             return;
         }
 
-        installTrainer(std::move(trainer));
+        if (trainer) {
+            PreparedTrainer prepared(std::move(trainer));
+            prepared.bindParameters();
+            installTrainer(std::move(prepared));
+        }
     }
 
-    void TrainerManager::installTrainer(std::unique_ptr<lfs::training::Trainer> trainer) {
-        if (trainer) {
-            clearStoredSessionPresentation();
-            const auto& params = trainer->getParams();
-            pending_opt_params_ = params.optimization;
-            pending_dataset_params_ = params.dataset;
-            if (auto* const param_mgr = services().paramsOrNull())
-                param_mgr->bindTrainingDataset(params.dataset, params.temporal_training);
-            // A new training run has no resumable elapsed-time authority.
-            clearRestoredProjectMetrics();
-            accumulated_training_time_ =
-                std::chrono::steady_clock::duration{0};
-            checkpoint_baseline_iteration_.reset();
+    TrainerManager::PreparedTrainer::PreparedTrainer(std::shared_ptr<lfs::training::Trainer> replacement)
+        : trainer(std::move(replacement)), optimization(trainer->getParams().optimization), dataset(trainer->getParams().dataset) {
+        trainer->prewarm_image_decoders();
+    }
 
-            {
-                std::lock_guard<std::mutex> lock(trainer_lifetime_mutex_);
-                trainer_ = std::move(trainer);
-                // One-lock: Scene live-model readers (cache rebuild, status) share the
-                // trainer step-boundary mutex with densify commit/trim and preview draw.
-                if (scene_ && trainer_) {
-                    scene_->setLiveModelMutex(&trainer_->getRenderMutex());
-                }
-                trainer_->prewarm_image_decoders();
-            }
-            if (ready_publication_defer_depth_ > 0) {
-                deferred_ready_publication_ = true;
-            } else {
-                finalizeReadyPublication();
+    void TrainerManager::PreparedTrainer::bindParameters() const {
+        if (auto* const manager = services().paramsOrNull())
+            manager->bindTrainingDataset(dataset, trainer->getParams().temporal_training, false, default_mask);
+    }
+
+    void TrainerManager::installTrainer(PreparedTrainer prepared) {
+        clearStoredSessionPresentation();
+        pending_opt_params_ = std::move(prepared.optimization);
+        pending_dataset_params_ = std::move(prepared.dataset);
+        // A new training run has no resumable elapsed-time authority.
+        clearRestoredProjectMetrics();
+        accumulated_training_time_ =
+            std::chrono::steady_clock::duration{0};
+        checkpoint_baseline_iteration_.reset();
+
+        {
+            std::lock_guard<std::mutex> lock(trainer_lifetime_mutex_);
+            trainer_ = std::move(prepared.trainer);
+            // One-lock: Scene live-model readers (cache rebuild, status) share the
+            // trainer step-boundary mutex with densify commit/trim and preview draw.
+            if (scene_ && trainer_) {
+                scene_->setLiveModelMutex(&trainer_->getRenderMutex());
             }
         }
-        if (viewer_) {
-            viewer_->bindTrainerProjectSnapshotTarget();
+        if (auto* reset = prepared.reset) {
+            reset->lifecycle.commitTrainingSnapshot(std::move(reset->snapshot), /*replacing=*/true);
+            clearMetricHistory();
+        }
+        if (ready_publication_defer_depth_ > 0) {
+            deferred_ready_publication_ = true;
+        } else {
+            finalizeReadyPublication();
         }
     }
 
@@ -1653,13 +1687,19 @@ namespace lfs::vis {
     }
 
     void TrainerManager::publishStoredSessionPresentation() {
+        Visualizer::ProjectTrainingSessionState session;
+        if (viewer_) {
+            session = viewer_->projectTrainingSessionState();
+        }
         if (trainer_) {
+            // The live trainer owns the presentation. Panels still re-read the stored
+            // session when a restore hydrates it or a Reset abandons it under this trainer.
             const auto& last = g_last_stored_session_publish;
-            const bool restore_completed =
-                last.owner == this && last.valid && last.available &&
-                !last.hydrated;
+            const bool session_changed =
+                last.owner == this && last.valid &&
+                (last.available != session.available || last.hydrated != session.hydrated);
             clearStoredSessionPresentation();
-            if (restore_completed) {
+            if (session_changed) {
                 auto& generation =
                     app_store().stored_session_generation;
                 generation.set(generation.get() + 1);
@@ -1667,11 +1707,9 @@ namespace lfs::vis {
             g_last_stored_session_publish = {};
             g_last_stored_session_publish.owner = this;
             g_last_stored_session_publish.valid = true;
+            g_last_stored_session_publish.available = session.available;
+            g_last_stored_session_publish.hydrated = session.hydrated;
             return;
-        }
-        Visualizer::ProjectTrainingSessionState session;
-        if (viewer_) {
-            session = viewer_->projectTrainingSessionState();
         }
 
         LastStoredSessionPublish desired;
@@ -1813,12 +1851,17 @@ namespace lfs::vis {
     }
 
     bool TrainerManager::clearTrainer() {
-        return clearTrainer(/*restore_training_poses=*/false);
+        return retireTrainer(nullptr);
     }
 
-    bool TrainerManager::clearTrainer(const bool restore_training_poses) {
-        LOG_DEBUG("Clearing trainer");
+    std::shared_ptr<lfs::training::Trainer> TrainerManager::retainTrainerForProjectWrite() const {
+        std::lock_guard lock(trainer_lifetime_mutex_);
+        return trainer_;
+    }
 
+    bool TrainerManager::retireTrainer(PreparedTrainer* replacement, const bool restore_training_poses) {
+        if (replacement && (!canPerform(TrainingAction::ClearScene) || isCompletionPending()))
+            return false;
         // A save hook running on this thread, as lf.clear_scene() from one does, cannot
         // release the trainer it runs for: refused before anything changes. With a training
         // thread, the stop below waits for that thread, and so for any hook it is running.
@@ -1828,7 +1871,7 @@ namespace lfs::vis {
         }
 
         const auto state = state_machine_.getState();
-        if (state == TrainingState::Running || state == TrainingState::Paused) {
+        if (!replacement && (state == TrainingState::Running || state == TrainingState::Paused)) {
             LOG_INFO("Stopping active training before clearing");
             if (state == TrainingState::Paused && trainer_) {
                 trainer_->request_resume();
@@ -1849,21 +1892,44 @@ namespace lfs::vis {
             }
         }
 
-        if (restore_training_poses && trainer_) {
-            try {
-                trainer_->restore_camera_poses_before_reset();
-            } catch (const std::exception& error) {
-                LOG_ERROR("Training reset could not restore camera poses: {}", error.what());
-                return false;
-            }
-        }
-
-        // Pause events and no-thread stops do not run TrainingEnd's clear_snapshot.
-        lfs::training::CommandCenter::instance().reset_snapshot();
-
+        const bool manual_schedule = replacement && replacement->reset && replacement->reset->preserve_schedule &&
+                                     needsSavedStaticSchedule(*replacement->trainer);
         [[maybe_unused]] bool released_trainer = false;
         {
             std::lock_guard<std::mutex> lock(trainer_lifetime_mutex_);
+            // A lifecycle writer pins the trainer until its polling thread has
+            // joined. Serialize acquisition of that pin with destruction.
+            if (trainer_.use_count() > 1)
+                return false;
+            if (trainer_) {
+                const auto metrics = trainer_->get_project_snapshot_metrics();
+                if (metrics.request_pending || (replacement && replacement->reset &&
+                                                (metrics.capture.completed_snapshots != replacement->reset->snapshot.count || !metrics.last_writer_error.empty())))
+                    return false;
+            }
+            if (restore_training_poses && trainer_) {
+                try {
+                    trainer_->restore_camera_poses_before_reset();
+                } catch (const std::exception& error) {
+                    LOG_ERROR("Training reset could not restore camera poses: {}", error.what());
+                    return false;
+                }
+            }
+
+            if (replacement) {
+                // Last fallible preparation. A baseline checkpoint has no worker,
+                // so no deferred Stop event may follow the new Ready publication.
+                replacement->bindParameters();
+                if (state == TrainingState::Paused && !state_machine_.transitionToFinished(FinishReason::UserStopped))
+                    return false;
+                if (state != TrainingState::Idle && !state_machine_.transitionTo(TrainingState::Idle))
+                    return false;
+                if (manual_schedule) {
+                    auto_schedule_policy_.bindDataset(replacement->dataset.data_path);
+                    auto_schedule_policy_.setStaticManualOverride(true);
+                }
+            }
+            lfs::training::CommandCenter::instance().reset_snapshot();
             if (scene_) {
                 scene_->setLiveModelMutex(nullptr);
             }
@@ -1884,6 +1950,8 @@ namespace lfs::vis {
             std::lock_guard lock(pending_fresh_start_mutex_);
             pending_fresh_start_.reset();
         }
+        if (replacement)
+            return true;
         // Trainer::shutdown() trims before Tensor-valued members are destroyed.
         // Trim again after destruction so those returned blocks do not survive clear.
         lfs::core::Tensor::trim_memory_pool();
@@ -2711,10 +2779,8 @@ namespace lfs::vis {
                 .run = [viewer = viewer_] {
                     if (auto saved = viewer->projectSave(true);
                         !saved) {
-                        LOG_ERROR(
-                            "Project save failed: {}",
-                            lfs::format_for_developer(
-                                saved.error()));
+                        if (viewer->project_lifecycle_)
+                            viewer->project_lifecycle_->publishSaveFailure(saved.error());
                     }
                 },
                 .cancel = {},
@@ -2869,6 +2935,11 @@ namespace lfs::vis {
                     }
                 }
             }
+            const bool project_save_failed = completion.typed_error && std::ranges::any_of(completion.typed_error->frames(), [](const auto& frame) {
+                                                 return frame.operation == lfs::training::Trainer::kTerminalSaveOperation;
+                                             });
+            if (project_save_failed && viewer_ && viewer_->project_lifecycle_)
+                viewer_->project_lifecycle_->publishSaveFailure(*completion.typed_error);
             state::TrainingCompleted{
                 .iteration = completion.iteration,
                 .final_loss = completion.final_loss,
@@ -2881,7 +2952,8 @@ namespace lfs::vis {
                                   ? std::optional(core::to_wire_error(*completion.typed_error))
                                   : std::nullopt,
                 .suppress_notification = suppress_completion_notification_.exchange(false, std::memory_order_relaxed),
-                .error_message_key = std::move(error_message_key)}
+                .error_message_key = std::move(error_message_key),
+                .project_save_failed = project_save_failed}
                 .emit();
         };
 
@@ -3320,6 +3392,20 @@ namespace lfs::vis {
         restored_accumulated_training_time_.reset();
         restored_finish_reason_.reset();
         restored_finish_published_ = false;
+    }
+
+    void TrainerManager::clearMetricHistory() {
+        lfs::training::CommandCenter::instance().clear_loss_history();
+        {
+            std::lock_guard<std::mutex> lock(loss_buffer_mutex_);
+            loss_buffer_.clear();
+        }
+        clearEvaluationMetrics();
+        auto& store = app_store();
+        lfs::core::reactive::BatchUpdate batch(store.store());
+        store.eval_psnr.set(std::nullopt);
+        store.eval_ssim.set(std::nullopt);
+        store.eval_lpips.set(std::nullopt);
     }
 
     FinishReason TrainerManager::resolvedRestoredFinishReason() const {

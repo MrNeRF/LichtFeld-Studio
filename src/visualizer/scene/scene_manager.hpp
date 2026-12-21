@@ -42,6 +42,8 @@ namespace lfs::vis {
         struct CameraMaskAssetSnapshot;
     } // namespace op
 
+    struct PreparedTrainingReset;
+
     class LFS_VIS_API SceneManager {
     public:
         // Content type - what's loaded, not execution state
@@ -283,8 +285,10 @@ namespace lfs::vis {
         core::NodeId getSelectedNodeCropPolygonId() const;
         core::NodeId getActiveSelectionCropPolygonId() const;
 
+        // The current scene and trainer stay intact until the replacement is built.
         std::expected<void, std::string> loadDataset(const std::filesystem::path& path,
-                                                     const lfs::core::param::TrainingParameters& params);
+                                                     lfs::core::param::TrainingParameters& params,
+                                                     const core::CameraSplitByIdentity* split = nullptr, PreparedTrainingReset* reset = nullptr);
 
         // Import COLMAP cameras only (no images required)
         // Loads cameras from sparse folder and displays frustums without needing image files
@@ -298,11 +302,12 @@ namespace lfs::vis {
 
         // Apply pre-loaded dataset to scene (for async loading)
         // The LoadResult comes from background thread, scene modification happens on main thread
+        // The current scene and trainer stay intact until the replacement is built.
         std::expected<void, std::string> applyLoadedDataset(
             const std::filesystem::path& path,
-            const lfs::core::param::TrainingParameters& params,
+            lfs::core::param::TrainingParameters& params,
             lfs::io::LoadResult&& load_result,
-            bool* storage_adopted = nullptr);
+            bool* storage_adopted = nullptr, const core::CameraSplitByIdentity* split = nullptr, PreparedTrainingReset* reset = nullptr);
 
         struct PreparedTrainingCheckpoint {
             std::unique_ptr<core::Scene> scene;
@@ -477,7 +482,9 @@ namespace lfs::vis {
             std::vector<std::string> removed_node_names;
         };
 
-        [[nodiscard]] bool resetToEmptyState(bool trainer_already_cleared = false, bool internal_import = false);
+        struct PreparedDataset;
+        [[nodiscard]] bool replaceScene(bool trainer_already_cleared = false, bool internal_import = false,
+                                        PreparedDataset* replacement = nullptr);
         enum class TrainingRemovalImpact {
             None,
             TrainingModel,

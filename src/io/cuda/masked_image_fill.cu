@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "core/cuda/mask_normalization.cuh"
 #include "core/cuda/mask_normalization.hpp"
+#include "core/cuda/undistort/undistort.hpp"
 #include "core/cuda_error.hpp"
 #include "core/image_io.hpp"
 #include "core/nn/ops.hpp"
@@ -35,7 +36,7 @@ namespace lfs::io {
                                            : mask[i];
                 if (invert)
                     value = __fsub_rn(1.f, value);
-                const bool retained = high_band         ? value > (250.5f / 255.0f)
+                const bool retained = high_band         ? value > lfs::core::kMaskSegmentKeepThreshold
                                       : threshold > 0.f ? lfs::core::cuda::mask_value_at_least(value, threshold)
                                                         : value > 0.f;
                 keep[i] = retained;

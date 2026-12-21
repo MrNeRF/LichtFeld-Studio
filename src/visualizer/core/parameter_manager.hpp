@@ -89,7 +89,7 @@ namespace lfs::vis {
         std::expected<void, lfs::Error> importConfigFile(const std::filesystem::path& path, bool import_dataset = true, bool temporal_training = false);
 
         // Import a fully resolved training configuration (e.g., checkpoint restore).
-        void importTrainingParams(const lfs::core::param::TrainingParameters& params);
+        void importTrainingParams(const lfs::core::param::TrainingParameters& params, bool mask_mode_explicit = true);
 
         [[nodiscard]] const std::string& getActiveStrategy() const { return active_strategy_; }
         void setActiveStrategy(std::string_view strategy);
@@ -108,7 +108,7 @@ namespace lfs::vis {
             const StepScheduleState& expected_current,
             const StepScheduleState& target);
 
-        void bindTrainingDataset(const core::param::DatasetConfig& dataset, bool temporal, bool restoring_project = false);
+        void bindTrainingDataset(core::param::DatasetConfig dataset, bool temporal, bool restoring_project = false, bool default_mask = false);
         [[nodiscard]] bool temporalAutoManual() const;
         [[nodiscard]] PreparedAutoScale prepareAutoScaleSteps(
             size_t image_count, std::optional<size_t> temporal_distinct_times = std::nullopt,
@@ -119,6 +119,8 @@ namespace lfs::vis {
         [[nodiscard]] lfs::core::param::TrainingParameters createForDataset(
             const std::filesystem::path& data_path,
             const std::filesystem::path& output_path) const;
+
+        [[nodiscard]] bool applyDatasetMaskDefault(bool dataset_has_masks, bool preview = false);
 
         [[nodiscard]] bool isLoaded() const { return loaded_; }
 
@@ -176,10 +178,14 @@ namespace lfs::vis {
                 }
                 const std::string previous_strategy = active_strategy_;
                 auto& active = getActiveParams();
+                const auto previous_mask_modes = maskModesLocked();
                 const bool previous_undistort = active.undistort;
                 const float previous_image_scaler = active.image_count_scaler;
                 const bool previous_scaler_enabled = active.steps_scaler > 0.0f;
                 fn(active);
+                const auto mask_modes = maskModesLocked();
+                for (size_t role = 0; role < mask_modes.size(); ++role)
+                    mask_mode_explicit_[role] = mask_mode_explicit_[role] || mask_modes[role] != previous_mask_modes[role];
                 const auto& updated_active = getActiveParams();
                 const bool strategy_changed = active_strategy_ != previous_strategy;
                 const bool undistort_changed = updated_active.undistort != previous_undistort;
@@ -219,6 +225,9 @@ namespace lfs::vis {
             const StepScheduleState& expected_current,
             const StepScheduleState& target) const;
         static size_t temporalRoleIndex(std::string_view strategy);
+        // Current mask modes in temporal_auto_roles order.
+        [[nodiscard]] std::array<lfs::core::param::MaskMode, lfs::io::project::temporal_auto_roles.size()>
+        maskModesLocked() const;
         lfs::io::project::TemporalAutoStates temporal_auto_;
         std::filesystem::path temporal_auto_dataset_;
         bool loaded_ = false;
@@ -258,6 +267,9 @@ namespace lfs::vis {
         std::vector<lfs::core::param::OutputFormat> export_formats_;
 
         mutable std::mutex params_mutex_;
+        // Per temporal_auto_roles entry: the user, CLI or an imported value chose the mask mode.
+        // Follows editable session state across dataset reloads; reset and clear drop the choice.
+        std::array<bool, lfs::io::project::temporal_auto_roles.size()> mask_mode_explicit_{};
         mutable std::mutex auto_schedule_callback_mutex_;
         std::function<void()> auto_schedule_reconcile_callback_;
         std::atomic<bool> dirty_{false};

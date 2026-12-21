@@ -908,6 +908,7 @@ namespace lichtfeld::Strings {
     } // namespace ErrorModal
 
     namespace ErrorActions {
+        inline constexpr const char* SAVE_ELSEWHERE = "error_actions.save_elsewhere";
         inline constexpr const char* RETRY = "error_actions.retry";
         inline constexpr const char* CHOOSE_PATH = "error_actions.choose_path";
         inline constexpr const char* OPEN_LOG = "error_actions.open_log";
@@ -915,6 +916,9 @@ namespace lichtfeld::Strings {
     } // namespace ErrorActions
 
     namespace Runtime {
+        inline constexpr const char* PROJECT_SAVE_RECOVERY = "runtime.project_save_recovery";
+        inline constexpr const char* AUTOSAVE_RECOVERY = "runtime.autosave_recovery";
+        inline constexpr const char* SAVE_RECOVERY_CONTINUE = "runtime.save_recovery_continue";
         inline constexpr const char* TASK_INITIALIZING = "runtime.task_initializing";
         inline constexpr const char* TASK_STARTING = "runtime.task_starting";
         inline constexpr const char* TASK_STARTING_ELLIPSIS = "runtime.task_starting_ellipsis";

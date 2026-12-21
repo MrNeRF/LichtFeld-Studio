@@ -3113,6 +3113,7 @@
     "success": "File associations registered successfully."
   },
   "error_actions": {
+    "save_elsewhere": "Save Elsewhere...",
     "retry": "Retry",
     "choose_path": "Choose Location...",
     "open_log": "Open Log",
@@ -3415,6 +3416,9 @@
     "environment_map_failed": "Could not read environment map \"{}\". The previous environment was kept.",
     "training_save_no_memory": "Project save failed: {}",
     "autosave_deferred_no_memory": "Autosave is paused: not enough free memory. Autosave resumes when memory frees up.",
+    "project_save_recovery": "The project could not be saved to \"{}\". Your latest changes have not been saved.",
+    "autosave_recovery": "The project could not be autosaved in \"{}\". Your latest changes are still in memory.",
+    "save_recovery_continue": "Continuing without saving silences automatic save warnings until a save succeeds.",
     "autosave_no_disk_space": "Not enough disk space to autosave the project in \"{}\".",
     "training_init_unavailable": "Training initialization file \"{}\" is unavailable; training starts from the restored point cloud.",
     "scene_filter": "Filter: \"{}\"",

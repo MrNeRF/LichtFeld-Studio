@@ -38,6 +38,7 @@
 #include "scene/point_cloud_merge.hpp"
 #include "scene/viewer_splat_quantize.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "training/camera_training_notice.hpp"
 #include "training/checkpoint.hpp"
 #include "training/components/ppisp.hpp"
 #include "training/components/ppisp_controller.hpp"
@@ -868,6 +869,19 @@ namespace lfs::vis {
                 point_count += static_cast<size_t>(node->point_cloud->size());
             }
             return point_count;
+        }
+
+        bool prepareDatasetMaskDefault(const core::Scene& scene, core::param::TrainingParameters& params,
+                                       ParameterManager* manager) {
+            if (params.overrides.has_optimization_key("mask_mode") ||
+                params.optimization.mask_mode != core::param::MaskMode::None ||
+                !std::ranges::any_of(scene.getAllCameras(), [](const auto& camera) {
+                    return detail::camera_has_training_mask(camera);
+                }) ||
+                (manager && !manager->applyDatasetMaskDefault(true, /*preview=*/true)))
+                return false;
+            params.optimization.mask_mode = core::param::MaskMode::Ignore;
+            return true;
         }
 
         [[nodiscard]] std::shared_ptr<core::PointCloud> buildMergedVisiblePointCloud(
@@ -1935,63 +1949,93 @@ namespace lfs::vis {
         }
     }
 
-    bool SceneManager::resetToEmptyState(const bool trainer_already_cleared, const bool internal_import) {
+    // Members destruct in reverse order. A refused trainer still points at its private scene.
+    struct SceneManager::PreparedDataset {
+        std::unique_ptr<core::Scene> scene;
+        std::optional<TrainerManager::PreparedTrainer> trainer;
+        core::param::TrainingParameters params;
+        std::filesystem::path root;
+        std::optional<ColmapExportSource> source;
+        std::optional<InMemoryDatasetBackup> backup;
+    };
+
+    bool SceneManager::replaceScene(const bool trainer_already_cleared, const bool internal_import, PreparedDataset* replacement) {
         if (auto* gui = services().guiOrNull();
             gui && services().sceneOrNull() == this && gui->asyncTasks().collisionWorkerActive()) {
             gui->asyncTasks().cancelCollision();
             LOG_WARN("Scene reset deferred while the collision worker is stopping");
             return false;
         }
-        if (!trainer_already_cleared) {
-            if (auto* trainer = services().trainerOrNull()) {
-                if (!trainer->clearTrainer()) {
-                    LOG_ERROR("Scene reset deferred while the training worker is still stopping");
-                    return false;
-                }
+        auto* const trainer = services().trainerOrNull();
+        if (replacement && ((replacement->trainer && !trainer) || !canClearScene()))
+            return false;
+        // Drain before any outgoing tensor can be freed by a synchronous GUI callback.
+        drainGpuForTensorRelease();
+        if (!trainer_already_cleared && trainer) {
+            auto* next = replacement && replacement->trainer ? &*replacement->trainer : nullptr;
+            if (!trainer->retireTrainer(next))
+                return false;
+        }
+
+        const auto invalidate = [&] {
+            if (services().sceneOrNull() == this &&
+                op::operators().activeModalId() == op::to_string(op::BuiltinOp::AlignPickPoint))
+                op::operators().cancelModalOperator();
+            if (!internal_import)
+                state::SceneReplacing{.scene = &scene_}.emit();
+            selection_.clearNodeSelection();
+            selection_.invalidateNodeMask();
+            clearAppearanceModel();
+            clearMeshCpuCache();
+            mask_discovery_cache_.clear();
+        };
+        // The old dataset graph stays alive through observer dispatch.
+        if (replacement) {
+            replacement->scene = scene_.commitRestoreStage(std::move(replacement->scene));
+            if (replacement->trainer)
+                replacement->trainer->trainer->adoptRestoredScene(scene_);
+        } else {
+            invalidate();
+            scene_.clear(true);
+        }
+        {
+            std::lock_guard lock(state_mutex_);
+            content_type_ = replacement ? ContentType::Dataset : ContentType::Empty;
+            cached_render_state_.reset();
+            splat_paths_.clear();
+            colmap_sparse_path_.clear();
+            ppisp_path_.clear();
+            merged_point_cloud_cache_.reset();
+            if (replacement) {
+                dataset_path_ = std::move(replacement->root);
+                colmap_export_source_ = std::move(replacement->source);
+                in_memory_dataset_backup_ = std::move(replacement->backup);
+                cached_params_ = std::move(replacement->params);
+            } else {
+                dataset_path_.clear();
+                colmap_export_source_.reset();
+                in_memory_dataset_backup_.reset();
+                cached_params_.reset();
             }
         }
 
-        if (services().sceneOrNull() == this &&
-            op::operators().activeModalId() == op::to_string(op::BuiltinOp::AlignPickPoint)) {
-            op::operators().cancelModalOperator();
+        if (replacement && replacement->trainer) {
+            trainer->setScene(&scene_);
+            trainer->installTrainer(std::move(*replacement->trainer));
         }
-
-        if (!internal_import)
-            state::SceneReplacing{.scene = &scene_}.emit();
-        selection_.clearNodeSelection();
-        selection_.invalidateNodeMask();
-        clearAppearanceModel();
-        // Scene clear can fire from a synchronous menu callback inside the current
-        // GUI render iteration; drain before scene_.clear() frees the backing memory,
-        // otherwise this same iteration's prepareVulkanSceneInterop dispatches a CUDA
-        // copy from freed memory and the device faults asynchronously.
-        drainGpuForTensorRelease();
-        clearMeshCpuCache();
-        scene_.clear(true);
-        lfs::core::Tensor::trim_memory_pool();
-        python::set_application_scene(&scene_);
-
-        if (lfs::io::CacheLoader::hasInstance()) {
-            lfs::io::CacheLoader::getInstance().reset_cache();
+        try {
+            if (replacement) {
+                op::undoHistory().clear();
+                invalidate();
+            }
+            lfs::core::Tensor::trim_memory_pool();
+            python::set_application_scene(&scene_);
+            if (lfs::io::CacheLoader::hasInstance())
+                lfs::io::CacheLoader::getInstance().reset_cache();
+            state::SceneCleared{}.emit();
+        } catch (const std::exception& error) {
+            LOG_ERROR("Scene committed but cleanup failed: {}", error.what());
         }
-
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            content_type_ = ContentType::Empty;
-            cached_render_state_.reset();
-            splat_paths_.clear();
-            dataset_path_.clear();
-            colmap_sparse_path_.clear();
-            colmap_export_source_.reset();
-            ppisp_path_.clear();
-            cached_params_.reset();
-            in_memory_dataset_backup_.reset();
-            merged_point_cloud_cache_.reset();
-        }
-        mask_discovery_cache_.clear();
-
-        state::SceneCleared{}.emit();
-
         return true;
     }
 
@@ -2271,7 +2315,7 @@ namespace lfs::vis {
         }
 
         if (scene_.getNodeCount() == 0) {
-            if (!resetToEmptyState(trainer_cleared, internal_import)) {
+            if (!replaceScene(trainer_cleared, internal_import)) {
                 return std::unexpected("Cannot finish scene reset while the training worker is still stopping");
             }
         }
@@ -4355,9 +4399,9 @@ namespace lfs::vis {
 
     std::expected<void, std::string> SceneManager::applyLoadedDataset(
         const std::filesystem::path& path,
-        const lfs::core::param::TrainingParameters& params,
+        lfs::core::param::TrainingParameters& params,
         lfs::io::LoadResult&& load_result,
-        bool* const storage_adopted) {
+        bool* const storage_adopted, const core::CameraSplitByIdentity* split, PreparedTrainingReset* reset) {
         LOG_TIMER("SceneManager::applyLoadedDataset");
 
         try {
@@ -4420,58 +4464,61 @@ namespace lfs::vis {
                 captured_backup = std::move(backup);
             }
 
-            core::Scene::Transaction txn(scene_);
-
-            if (services().trainerOrNull()) {
-                if (!services().trainerOrNull()->clearTrainer()) {
-                    return std::unexpected("Previous training worker is still stopping");
-                }
-            }
-            if (!clear()) {
-                return std::unexpected("Failed to clear existing scene");
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(state_mutex_);
-                in_memory_dataset_backup_ = std::move(captured_backup);
-            }
-
-            if (storage_adopted)
-                *storage_adopted = true;
-
             auto dataset_params = params;
             dataset_params.dataset.data_path = path;
             dataset_params.dataset.colmap_from_scene = retain_in_memory_backup && is_slam_handoff;
-            cached_params_ = dataset_params;
 
-            auto apply_result = lfs::training::applyLoadResultToScene(dataset_params, scene_, std::move(load_result));
-            if (!apply_result) {
-                return std::unexpected(apply_result.error());
+            PreparedDataset stage;
+            std::optional<TrainerManager::AutoScheduleSuspension> publication;
+            if (auto* manager = services().trainerOrNull(); manager && !reset)
+                publication.emplace(manager->suspendAutoScheduleReconciliation(true));
+            stage.scene = core::Scene::createRestoreStage(scene_);
+            if (auto applied = lfs::training::applyLoadResultToScene(dataset_params, *stage.scene, std::move(load_result), split);
+                !applied)
+                return std::unexpected(std::move(applied.error()));
+            stage.scene->installRestoreSelectionState({});
+            if (reset) {
+                if (auto result = reset->prepare_scene(*stage.scene); !result)
+                    return std::unexpected(std::string(result.error().user_message()));
             }
-
-            if (scene_.hasTrainingData(dataset_params.temporal_training)) {
-                if (dataset_params.temporal_training)
-                    dataset_params.apply_temporal_defaults();
-                auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
-                trainer->setParams(dataset_params);
-
-                if (!services().trainerOrNull()) {
-                    return std::unexpected("No trainer manager");
-                }
-                services().trainerOrNull()->setScene(&scene_);
-                services().trainerOrNull()->setTrainer(std::move(trainer));
+            const bool trainable = stage.scene->hasTrainingData(dataset_params.temporal_training);
+            if (!trainable && reset)
+                return std::unexpected("Reset dataset has no training data");
+            if (trainable && dataset_params.temporal_training)
+                dataset_params.apply_temporal_defaults();
+            const bool default_mask = prepareDatasetMaskDefault(*stage.scene, dataset_params, services().paramsOrNull());
+            if (const auto error = dataset_params.validate(); !error.empty())
+                return std::unexpected(error);
+            if (trainable) {
+                auto trainer = std::make_shared<lfs::training::Trainer>(*stage.scene);
+                if (!trainer->setParams(dataset_params))
+                    return std::unexpected("Invalid training parameters");
+                stage.trainer.emplace(std::move(trainer));
+                stage.trainer->default_mask = default_mask;
+                stage.trainer->reset = reset;
             }
-
-            const size_t num_gaussians = scene_.getTrainingModelGaussianCount();
-
-            finalizeDatasetSceneLoad(dataset_params.temporal_training ? path.parent_path() : path,
-                                     path, state::SceneLoaded::Type::Dataset, num_gaussians, 0,
-                                     dataset_params.dataset.colmap_from_scene);
-
-            showDatasetPointCloud();
-
+            stage.root = dataset_params.temporal_training ? path.parent_path() : path;
+            stage.source = colmapExportSource(stage.root, dataset_params.dataset.colmap_from_scene);
+            stage.backup = std::move(captured_backup);
+            stage.params = dataset_params;
+            const state::SceneLoaded loaded{.scene = nullptr, .path = path, .type = state::SceneLoaded::Type::Dataset, .num_gaussians = stage.scene->getTrainingModelGaussianCount(), .checkpoint_iteration = 0};
+            if (!replaceScene(false, false, &stage))
+                return std::unexpected("Dataset replacement refused while the scene or trainer is busy");
+            if (storage_adopted)
+                *storage_adopted = true;
+            params.optimization.mask_mode = dataset_params.optimization.mask_mode;
+            publication.reset();
+            try {
+                core::Scene::Transaction txn(scene_);
+                scene_.notifyMutation(core::Scene::MutationType::NODE_ADDED);
+                scene_.notifyMutation(core::Scene::MutationType::CAMERA_TRAINING_CHANGED);
+                loaded.emit();
+                syncDatasetCameraFrustumsToRenderSettings();
+                showDatasetPointCloud();
+            } catch (const std::exception& error) {
+                LOG_ERROR("Dataset committed but display notification failed: {}", error.what());
+            }
             return {};
-
         } catch (const std::exception& e) {
             LOG_ERROR("applyLoadedDataset failed: {}", e.what());
             return std::unexpected(e.what());
@@ -4479,7 +4526,8 @@ namespace lfs::vis {
     }
 
     std::expected<void, std::string> SceneManager::loadDataset(const std::filesystem::path& path,
-                                                               const lfs::core::param::TrainingParameters& params) {
+                                                               lfs::core::param::TrainingParameters& params,
+                                                               const core::CameraSplitByIdentity* const split, PreparedTrainingReset* reset) {
         LOG_TIMER("SceneManager::loadDataset");
 
         // Emit start event for progress tracking
@@ -4493,6 +4541,24 @@ namespace lfs::vis {
             dataset_params.dataset.data_path = path;
             dataset_params.dataset.colmap_from_scene = false;
 
+            const auto install = [&](io::LoadResult&& data) {
+                auto result = applyLoadedDataset(path, dataset_params, std::move(data), nullptr, split, reset);
+                if (result)
+                    params.optimization.mask_mode = dataset_params.optimization.mask_mode;
+                try {
+                    const auto gaussians = result ? scene_.getTrainingModelGaussianCount() : 0;
+                    state::DatasetLoadCompleted{
+                        .path = path,
+                        .success = result.has_value(),
+                        .error = result ? std::nullopt : std::optional(result.error()),
+                        .num_images = result ? scene_.getAllCameras().size() : 0,
+                        .num_points = result && !gaussians ? visiblePointCloudPointCount(scene_) : gaussians}
+                        .emit();
+                } catch (const std::exception& error) {
+                    LOG_ERROR("Dataset completion notification failed: {}", error.what());
+                }
+                return result;
+            };
             const bool explicit_colmap_capture = !dataset_params.temporal_training &&
                                                  lfs::training::is_synchronized_colmap_capture_manifest(path);
             dataset_params.temporal_training |= explicit_colmap_capture;
@@ -4500,26 +4566,18 @@ namespace lfs::vis {
                 auto loaded = lfs::training::loadTemporalDatasetPreview(dataset_params);
                 if (!loaded) {
                     const auto error = loaded.error().format();
-                    state::DatasetLoadCompleted{.path = path, .success = false, .error = error}.emit();
+                    state::DatasetLoadCompleted{.path = path, .success = false, .error = error, .num_images = 0, .num_points = 0}.emit();
                     return std::unexpected(error);
                 }
                 auto* const gui = services().guiOrNull();
                 auto* const viewer = gui ? gui->getViewer() : nullptr;
                 // The synchronous caller must validate the capture before replacing the project.
-                if (explicit_colmap_capture && viewer && !viewer->resetUntitledSessionForReplaceLoad()) {
+                if (explicit_colmap_capture && !reset && viewer && !viewer->resetUntitledSessionForReplaceLoad()) {
                     std::string error = "Failed to reset the project for dataset replacement.";
-                    state::DatasetLoadCompleted{.path = path, .success = false, .error = error}.emit();
+                    state::DatasetLoadCompleted{.path = path, .success = false, .error = error, .num_images = 0, .num_points = 0}.emit();
                     return std::unexpected(std::move(error));
                 }
-                auto result = applyLoadedDataset(path, dataset_params, std::move(*loaded));
-                state::DatasetLoadCompleted{
-                    .path = path,
-                    .success = result.has_value(),
-                    .error = result ? std::nullopt : std::optional(result.error()),
-                    .num_images = result ? scene_.getAllCameras().size() : 0,
-                    .num_points = 0}
-                    .emit();
-                return result;
+                return install(std::move(*loaded));
             }
 
             if (!dataset_params.temporal_training) {
@@ -4573,7 +4631,6 @@ namespace lfs::vis {
                         pc_copy->emit_zero_normals = backup_to_replay->point_cloud->emit_zero_normals;
                         pc_copy->attribute_names = backup_to_replay->point_cloud->attribute_names;
                     }
-                    const size_t num_pts = pc_copy ? static_cast<size_t>(pc_copy->size()) : 0;
                     lfs::io::LoadResult rebuilt{
                         .data = lfs::io::LoadedScene{
                             .cameras = std::move(cameras),
@@ -4586,15 +4643,7 @@ namespace lfs::vis {
                         .warnings = {},
                         .georeference = backup_to_replay->georeference,
                     };
-                    auto result = applyLoadedDataset(path, dataset_params, std::move(rebuilt));
-                    state::DatasetLoadCompleted{
-                        .path = path,
-                        .success = result.has_value(),
-                        .error = result ? std::nullopt : std::optional(result.error()),
-                        .num_images = result ? scene_.getAllCameras().size() : 0,
-                        .num_points = result ? num_pts : 0}
-                        .emit();
-                    return result;
+                    return install(std::move(rebuilt));
                 }
             }
 
@@ -4628,69 +4677,7 @@ namespace lfs::vis {
                 return std::unexpected(error);
             }
 
-            core::Scene::Transaction txn(scene_);
-
-            if (services().trainerOrNull()) {
-                if (!services().trainerOrNull()->clearTrainer()) {
-                    return std::unexpected("Previous training worker is still stopping");
-                }
-            }
-            if (!clear()) {
-                return std::unexpected("Failed to clear existing scene");
-            }
-
-            cached_params_ = dataset_params;
-
-            auto load_result = lfs::training::applyLoadResultToScene(dataset_params, scene_, std::move(*prepared));
-            if (!load_result) {
-                LOG_ERROR("Failed to load training data: {}", load_result.error());
-                state::DatasetLoadCompleted{
-                    .path = path,
-                    .success = false,
-                    .error = load_result.error(),
-                    .num_images = 0,
-                    .num_points = 0}
-                    .emit();
-                return std::unexpected(load_result.error());
-            }
-
-            // Create Trainer from Scene
-            auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
-            trainer->setParams(dataset_params);
-
-            // Pass trainer to manager
-            if (services().trainerOrNull()) {
-                LOG_DEBUG("Setting trainer in manager");
-                services().trainerOrNull()->setScene(&scene_);
-                services().trainerOrNull()->setTrainer(std::move(trainer));
-            } else {
-                LOG_ERROR("No trainer manager available");
-                throw std::runtime_error("No trainer manager available");
-            }
-
-            // Get info from scene
-            const size_t num_gaussians = scene_.getTrainingModelGaussianCount();
-            const size_t num_points = visiblePointCloudPointCount(scene_);
-            const size_t num_cameras = scene_.getAllCameras().size();
-
-            LOG_INFO("Dataset loaded successfully - {} images, {} initial points/gaussians",
-                     num_cameras, num_gaussians > 0 ? num_gaussians : num_points);
-
-            finalizeDatasetSceneLoad(path, path, state::SceneLoaded::Type::Dataset, num_gaussians);
-
-            state::DatasetLoadCompleted{
-                .path = path,
-                .success = true,
-                .error = std::nullopt,
-                .num_images = num_cameras,
-                .num_points = num_gaussians > 0 ? num_gaussians : num_points}
-                .emit();
-
-            // Switch to point cloud rendering mode by default for datasets
-            showDatasetPointCloud();
-
-            return {};
-
+            return install(std::move(*prepared));
         } catch (const std::exception& e) {
             LOG_ERROR("Failed to load dataset: {} (path: {})", e.what(), lfs::core::path_to_utf8(path));
 
@@ -5060,7 +5047,7 @@ namespace lfs::vis {
             // Admission required an empty scene. Release the trainer before
             // discarding tensors, including when installation had not moved it yet.
             prepared.trainer.reset();
-            if (!resetToEmptyState(false, true))
+            if (!replaceScene(false, true))
                 LOG_ERROR("Could not clear the scene after a failed startup checkpoint installation");
             throw;
         }
@@ -5117,7 +5104,7 @@ namespace lfs::vis {
             }
         }
         op::undoHistory().clear();
-        return resetToEmptyState(false, internal_import);
+        return replaceScene(false, internal_import);
     }
 
     bool SceneManager::hasTemporalCapture() const {

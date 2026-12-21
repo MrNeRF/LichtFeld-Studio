@@ -7,6 +7,7 @@
 #include "buffer_utils.h"
 #include "fused_adam_types.h"
 #include "helper_math.h"
+#include "native_projection.cuh"
 #include "rasterization_config.h"
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -98,6 +99,7 @@ namespace fast_lfs::rasterization::detail {
         float dilation_scale;
         bool mip_filter;
         bool surface_depth;
+        NativeLens lens;
         int n_primitives;
         int n_active_blocks;
         int active_sh_bases;
@@ -147,6 +149,7 @@ namespace fast_lfs::rasterization::detail {
         uint sh_layout_slots;
         bool mip_filter;
         bool surface_depth;
+        NativeLens lens;
         FusedAdamSettings fused_adam;
         const float2* shN_value_bounds;
         uint shN_value_n_cells;
@@ -168,5 +171,7 @@ namespace fast_lfs::rasterization::detail {
     void launch_dense_preprocess_generic_mip(const DensePreprocessBackwardArgs& args);
     void launch_dense_preprocess_camgrad_nomip(const DensePreprocessBackwardArgs& args);
     void launch_dense_preprocess_camgrad_mip(const DensePreprocessBackwardArgs& args);
+    void launch_dense_preprocess_native_nomip(const DensePreprocessBackwardArgs& args);
+    void launch_dense_preprocess_native_mip(const DensePreprocessBackwardArgs& args);
 
 } // namespace fast_lfs::rasterization::detail

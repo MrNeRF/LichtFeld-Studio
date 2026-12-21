@@ -274,9 +274,11 @@ namespace lfs::training {
     std::expected<void, std::string> validateDatasetPath(
         const lfs::core::param::TrainingParameters& params);
 
-    /// Apply pre-loaded data to scene (for async loading)
+    /// Apply pre-loaded data to scene (for async loading). A split that names exactly
+    /// the loaded cameras replaces the evaluation stride.
     std::expected<void, std::string> applyLoadResultToScene(
         const lfs::core::param::TrainingParameters& params,
         lfs::core::Scene& scene,
-        lfs::io::LoadResult&& load_result);
+        lfs::io::LoadResult&& load_result,
+        const lfs::core::CameraSplitByIdentity* split = nullptr);
 } // namespace lfs::training

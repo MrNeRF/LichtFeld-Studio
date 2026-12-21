@@ -176,6 +176,9 @@ namespace lfs::training::kernels {
 
             // Camera-facing orientation, detached like the rasterizer's own flip.
             const float3 ray_c = pixel_ray(k, x, y);
+            if (!isfinite(ray_c.x) || !isfinite(ray_c.y) || !isfinite(ray_c.z)) {
+                return s;
+            }
             const float facing = n_raw.x * ray_c.x + n_raw.y * ray_c.y + n_raw.z * ray_c.z;
             const float sign = facing > 0.0f ? -1.0f : 1.0f;
 

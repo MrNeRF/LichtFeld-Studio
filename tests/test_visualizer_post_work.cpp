@@ -206,11 +206,15 @@ namespace {
         : public lfs::NativeErrorConsumer {
     public:
         std::vector<std::string> user_messages;
+        std::vector<lfs::ErrorSurface> surfaces;
+        std::vector<std::vector<lfs::ErrorAction>> actions;
 
         void on_error(
             const lfs::ErrorNotification& notification,
             const lfs::ErrorDeliveryInfo&) noexcept override {
             try {
+                surfaces.push_back(notification.surface);
+                actions.push_back(notification.actions);
                 user_messages.emplace_back(
                     std::string(
                         notification.error.user_message()));
@@ -1355,17 +1359,22 @@ namespace {
         scene.setNodeVisibility(third->id, false);
     }
 
-    void write_resumable_flagged_three_camera_project(
+    // A resumable project with a dataset root, its cameras and a stored checkpoint.
+    // configure edits the saved parameters.
+    void write_resumable_dataset_project(
         const std::filesystem::path& path,
         const lfs::core::Uuid& training_uuid,
         const lfs::core::Uuid& checkpoint_uuid,
-        const std::filesystem::path& dataset_path) {
+        const std::filesystem::path& dataset_path,
+        const std::function<void(lfs::core::Scene&, lfs::core::NodeId)>& add_cameras,
+        const lfs::io::project::TrainingFinishReason finish_reason =
+            lfs::io::project::TrainingFinishReason::None,
+        const std::function<void(lfs::io::project::ParameterManagerSnapshot&)>& configure = {}) {
         auto document = lfs::test::licht::make_empty_document(
             lfs::core::generate_uuid_v4(), 1);
         lfs::core::Scene source;
         const auto root = source.addDataset("Dataset");
-        add_flagged_training_cameras(
-            source, root, dataset_path);
+        add_cameras(source, root);
         const auto training = source.restoreNodeWithUuid(
             lfs::core::Scene::RestoreNodeDesc{
                 .uuid = training_uuid,
@@ -1407,6 +1416,15 @@ namespace {
         lfs::test::licht::require_status(
             document->edit_project().set_dataset_reference(
                 reference));
+        if (finish_reason != lfs::io::project::TrainingFinishReason::None)
+            document->edit_metrics().finish_reason = finish_reason;
+        if (configure) {
+            auto snapshot = lfs::test::licht::require_result(
+                document->parameters().snapshot());
+            configure(snapshot);
+            lfs::test::licht::require_status(
+                document->edit_parameters().set_snapshot(snapshot));
+        }
         auto options =
             lfs::test::licht::
                 deterministic_document_save_options(
@@ -1414,6 +1432,21 @@ namespace {
         options.commit.snapshot_uuid = checkpoint_uuid;
         (void)lfs::test::licht::require_result(
             document->save(path, options));
+    }
+
+    void write_resumable_flagged_three_camera_project(
+        const std::filesystem::path& path,
+        const lfs::core::Uuid& training_uuid,
+        const lfs::core::Uuid& checkpoint_uuid,
+        const std::filesystem::path& dataset_path,
+        const lfs::io::project::TrainingFinishReason finish_reason =
+            lfs::io::project::TrainingFinishReason::None) {
+        write_resumable_dataset_project(
+            path, training_uuid, checkpoint_uuid, dataset_path,
+            [&](lfs::core::Scene& scene, const lfs::core::NodeId root) {
+                add_flagged_training_cameras(scene, root, dataset_path);
+            },
+            finish_reason);
     }
 
     void write_empty_project(
@@ -17214,8 +17247,267 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         lfs::vis::clearProjectLocationPreference();
     }
 
+    struct SaveRecoveryTestAccess {
+        using Lifecycle = project::ProjectLifecycle;
+        using Purpose = Lifecycle::ProjectWritePurpose;
+        VisualizerImpl& viewer;
+        Lifecycle& lifecycle;
+        CapturingErrorConsumer consumer;
+        decltype(lfs::ErrorBus::instance().subscribe(consumer)) subscription;
+        explicit SaveRecoveryTestAccess(VisualizerImpl& viewer)
+            : viewer(viewer), lifecycle(*viewer.project_lifecycle_), subscription(lfs::ErrorBus::instance().subscribe(consumer)) {
+            EXPECT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        }
+
+        static lfs::Error failure() {
+            return lfs::make_error(lfs::ErrorInit{.code = lfs::ErrorCode::Unavailable, .domain = lfs::ErrorDomain::Training, .detail = "private snapshot diagnostics", .detection = LFS_SOURCE_SITE_CURRENT()});
+        }
+        void fail(project::SaveIntent intent = {}) {
+            lifecycle.publishSaveFailure(failure(), std::move(intent));
+        }
+        void invoke(lfs::ErrorActionKind kind) {
+            ASSERT_FALSE(consumer.actions.empty());
+            const auto actions = consumer.actions.back();
+            const auto found = std::ranges::find(actions, kind, &lfs::ErrorAction::kind);
+            ASSERT_NE(found, actions.end());
+            found->on_invoke(lfs::OperationId::generate());
+        }
+        bool suppressed() const { return lifecycle.autosave_failure_prompts_suppressed_; }
+        auto& queue() { return viewer.work_queue_; }
+        auto& mutex() { return viewer.work_queue_mutex_; }
+        void expectRetry(const std::filesystem::path& path, bool approved) {
+            EXPECT_EQ(lifecycle.project_write_destination_, path);
+            EXPECT_TRUE(lifecycle.project_write_intent_.save_as);
+            EXPECT_EQ(lifecycle.project_write_intent_.replace_approved, approved);
+            EXPECT_FALSE(lifecycle.project_write_intent_.regenerate_preview);
+        }
+        void expectLightAutosave() {
+            EXPECT_EQ(lifecycle.project_write_purpose_, Purpose::Autosave);
+            EXPECT_EQ(lifecycle.autosave_failure_backoff_seconds_, 0u);
+            EXPECT_EQ(lifecycle.project_write_destination_, lifecycle.scratch_autosave_path_);
+            EXPECT_FALSE(lifecycle.hasSourcePath());
+        }
+        void failCloseWrite() {
+            lifecycle.markApplicationClosePending();
+            lifecycle.scene_dirty_.store(true);
+            lifecycle.close_save_state_.store(Lifecycle::CloseSaveState::Saving);
+            const auto job = viewer.jobs().init(JobType::ProjectWrite, "Close");
+            ASSERT_TRUE(job);
+            lifecycle.project_write_job_ = *job;
+            lifecycle.project_write_purpose_ = Purpose::CloseSave;
+            const auto error = failure();
+            std::async(std::launch::async, [&] {
+                viewer.jobs().work(*job);
+                viewer.jobs().finishWork(*job, false, lfs::format_for_developer(error), error.code(), error);
+            }).get();
+            lifecycle.settleProjectWrite();
+            EXPECT_FALSE(lifecycle.application_close_pending_);
+            EXPECT_EQ(lifecycle.close_save_state_.load(), Lifecycle::CloseSaveState::Idle);
+            invoke(lfs::ErrorActionKind::Dismiss);
+            EXPECT_TRUE(lifecycle.scene_dirty_.load());
+            EXPECT_FALSE(lifecycle.close_discard_requested_);
+        }
+
+        lfs::training::Trainer& installTrainer() {
+            auto& scene = viewer.getScene();
+            viewer.getTrainerManager()->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
+            return *viewer.getTrainer();
+        }
+        void failScheduled(const std::filesystem::path& path) {
+            auto& trainer = installTrainer();
+            // A missing training model fails reservation before the first safe point.
+            const auto id = trainer.enqueue_project_save(path, {}, {}, 17);
+            ASSERT_EQ(trainer.get_project_snapshot_metrics().last_failed_request_id, id);
+            lifecycle.updateMaintenance();
+            lifecycle.updateMaintenance();
+            EXPECT_FALSE(trainer.take_scheduled_save_failure());
+        }
+        void failWriter(const std::filesystem::path& path) {
+            auto& trainer = installTrainer();
+            trainer.last_project_snapshot_path_ = path;
+            trainer.last_project_writer_error_ = "writer failed before publication";
+            trainer.writer_failed_before_publish_ = true;
+            trainer.project_snapshot_service_->testing_advance_completed_snapshots(1);
+            ASSERT_FALSE(lifecycle.adoptCompletedTrainingSnapshot());
+            ASSERT_TRUE(lifecycle.adoptCompletedTrainingSnapshot(Lifecycle::TrainingSnapshotAdoption::BeforeExplicitSave));
+            EXPECT_EQ(lifecycle.adopted_training_snapshot_count_, 0u);
+        }
+        void refuseCapture(const std::filesystem::path& path) {
+            auto& scene = viewer.getScene();
+            scene.addCamera("camera.png", scene.addGroup("Cameras"), make_project_request_test_camera());
+            scene.setTrainingModelNode(scene.addSplat("Model", lfs::test::licht::make_splat(2)));
+            auto& trainer = installTrainer();
+            trainer.strategy_ = std::make_unique<lfs::training::MCMC>(*scene.getTrainingModel());
+            auto opt = lfs::core::param::OptimizationParameters::mcmc_defaults();
+            opt.max_cap = 2;
+            opt.sh_degree = 0;
+            trainer.strategy_->initialize(opt);
+            ASSERT_TRUE(trainer.initialize_project_snapshot_service());
+            const auto id = trainer.request_project_save(path);
+            ASSERT_TRUE(lifecycle.startTrainingWrite(Purpose::TrainingExplicitSave, id, path, 0, 0));
+            {
+                std::lock_guard lock(trainer.project_snapshot_mutex_);
+                trainer.requested_project_request_id_.reset();
+                trainer.requested_project_path_.reset();
+            }
+            trainer.prepare_project_snapshot_at_safe_point(0, path, {}, id);
+            ASSERT_TRUE(trainer.prepared_project_snapshot_);
+            auto& means = trainer.strategy_->get_model().means();
+            auto original = std::move(means);
+            means = original.clone();
+            trainer.capture_project_snapshot_at_safe_point(0);
+            means = std::move(original);
+            EXPECT_EQ(trainer.get_project_snapshot_metrics().last_failed_request_id, id);
+        }
+    };
+
+    TEST_F(VisualizerImplResetTest, TrainingSnapshotCaptureFailureTerminalizesProjectWrite) {
+        if (!cuda_device_available())
+            GTEST_SKIP();
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        ASSERT_NO_FATAL_FAILURE(test.refuseCapture(temporary_.path / "capture.licht"));
+        ASSERT_TRUE(pumpUntil(test.mutex(), test.queue(), [&] { return !viewer.jobs().anyRunning(JobType::ProjectWrite); }));
+        ASSERT_EQ(test.consumer.actions.size(), 1u);
+        EXPECT_EQ(test.consumer.actions.front().size(), 3u);
+    }
+
+    TEST_F(VisualizerImplResetTest, SaveFailureOffersThreeRecoveryActions) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail();
+        ASSERT_EQ(test.consumer.surfaces.size(), 1u);
+        EXPECT_EQ(test.consumer.surfaces.front(), lfs::ErrorSurface::Modal);
+        EXPECT_EQ(test.consumer.user_messages.front().find("private snapshot diagnostics"), std::string::npos);
+        const auto& actions = test.consumer.actions.front();
+        ASSERT_EQ(actions.size(), 3u);
+        EXPECT_EQ(actions[0].kind, lfs::ErrorActionKind::ChoosePath);
+        EXPECT_EQ(actions[1].kind, lfs::ErrorActionKind::Retry);
+        EXPECT_EQ(actions[2].kind, lfs::ErrorActionKind::Dismiss);
+    }
+
+    TEST_F(VisualizerImplResetTest, SaveElsewhereDispatchesProjectSaveAs) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail();
+        lfs::event::EventBridge::instance().clear_all();
+        int count = 0;
+        lfs::core::events::cmd::ProjectSaveAs::when([&](const auto& e) {++count;EXPECT_TRUE(e.path.empty()); });
+        test.invoke(lfs::ErrorActionKind::ChoosePath);
+        EXPECT_EQ(count, 1);
+    }
+
+    TEST_F(VisualizerImplResetTest, RetryPreservesFailedSaveAsDestinationAndApproval) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        for (bool approved : {false, true}) {
+            const auto path = temporary_.path / (approved ? "replace.licht" : "new.licht");
+            test.fail({.destination = path, .save_as = true, .regenerate_preview = false, .replace_approved = approved});
+            test.invoke(lfs::ErrorActionKind::Retry);
+            test.expectRetry(path, approved);
+            ASSERT_TRUE(pumpUntil(test.mutex(), test.queue(), [&] { return !viewer.jobs().anyRunning(JobType::ProjectWrite); }));
+            EXPECT_TRUE(std::filesystem::exists(path));
+        }
+    }
+
+    TEST_F(VisualizerImplResetTest, AutosaveRetryRemainsLightOnly) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        ASSERT_NE(viewer.getScene().addGroup("Unsaved"), lfs::core::NULL_NODE);
+        test.fail({.destination = temporary_.path / "scratch.licht", .autosave = true});
+        test.invoke(lfs::ErrorActionKind::Retry);
+        test.expectLightAutosave();
+        ASSERT_TRUE(pumpUntil(test.mutex(), test.queue(), [&] { return !viewer.jobs().anyRunning(JobType::ProjectWrite); }));
+        EXPECT_FALSE(test.lifecycle.hasSourcePath());
+    }
+
+    TEST_F(VisualizerImplResetTest, ContinueSuppressesAutomaticPromptsButAllowsManualSave) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail({.autosave = true});
+        test.invoke(lfs::ErrorActionKind::Dismiss);
+        test.fail({.destination = "other.licht", .autosave = true});
+        EXPECT_EQ(test.consumer.actions.size(), 1u);
+        test.fail();
+        EXPECT_EQ(test.consumer.actions.size(), 2u);
+        EXPECT_TRUE(test.suppressed());
+    }
+
+    TEST_F(VisualizerImplResetTest, SuccessfulSaveRearmsAutosaveRecovery) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail({.autosave = true});
+        test.invoke(lfs::ErrorActionKind::Dismiss);
+        ASSERT_TRUE(viewer.projectSaveAs(temporary_.path / "recovered.licht", false));
+        ASSERT_TRUE(pumpUntil(test.mutex(), test.queue(), [&] { return !viewer.jobs().anyRunning(JobType::ProjectWrite); }));
+        EXPECT_FALSE(test.suppressed());
+        test.invoke(lfs::ErrorActionKind::Dismiss);
+        EXPECT_FALSE(test.suppressed());
+        test.fail({.autosave = true});
+        EXPECT_EQ(test.consumer.actions.size(), 2u);
+    }
+
+    TEST_F(VisualizerImplResetTest, CancelledSaveAsPreservesSuppression) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail();
+        test.invoke(lfs::ErrorActionKind::Dismiss);
+        test.fail();
+        lfs::event::EventBridge::instance().clear_all();
+        test.invoke(lfs::ErrorActionKind::ChoosePath);
+        EXPECT_TRUE(test.suppressed());
+        EXPECT_FALSE(test.lifecycle.hasSourcePath());
+    }
+
+    TEST_F(VisualizerImplResetTest, RecoveryActionIgnoredAfterProjectSwitch) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail({.destination = temporary_.path / "old.licht", .save_as = true});
+        ASSERT_TRUE(test.lifecycle.newProject(ProjectSwitchDisposition::DiscardChanges));
+        test.invoke(lfs::ErrorActionKind::Dismiss);
+        test.invoke(lfs::ErrorActionKind::Retry);
+        EXPECT_FALSE(test.suppressed());
+        EXPECT_FALSE(viewer.jobs().anyRunning(JobType::ProjectWrite));
+    }
+
+    TEST_F(VisualizerImplResetTest, FailedWriterDoesNotBlockRecoverySaveAs) {
+        if (!cuda_device_available())
+            GTEST_SKIP();
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        const auto master = temporary_.path / "master.licht";
+        write_empty_project(master);
+        ASSERT_TRUE(viewer.projectOpen(master, ProjectSwitchDisposition::DiscardChanges));
+        ASSERT_TRUE(waitForHydrationComplete(viewer, test.mutex(), test.queue()));
+        test.failWriter(master);
+        EXPECT_FALSE(test.lifecycle.prepareTrainerReplacement());
+        const auto recovered = temporary_.path / "recovered.licht";
+        ASSERT_TRUE(viewer.projectSaveAs(recovered, false));
+        ASSERT_TRUE(pumpUntil(test.mutex(), test.queue(), [&] { return !viewer.jobs().anyRunning(JobType::ProjectWrite); }));
+        EXPECT_TRUE(std::filesystem::exists(recovered));
+        EXPECT_TRUE(test.lifecycle.prepareTrainerReplacement());
+        const auto metrics = viewer.getTrainer()->get_project_snapshot_metrics();
+        EXPECT_FALSE(metrics.writer_failed_before_publish);
+        EXPECT_TRUE(metrics.last_writer_error.empty());
+    }
+
+    TEST_F(VisualizerImplResetTest, ScheduledTrainingSaveFailureSurfacesExactlyOnce) {
+        if (!cuda_device_available())
+            GTEST_SKIP();
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.failScheduled(temporary_.path / "scheduled.licht");
+        EXPECT_EQ(test.consumer.surfaces, std::vector{lfs::ErrorSurface::Modal});
+    }
+
+    TEST_F(VisualizerImplResetTest, CloseSaveRecoveryNeverDiscardsDirtyProject) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.failCloseWrite();
+    }
+
     TEST_F(VisualizerImplResetTest,
-           UntitledAutosaveDiskFullToastNamesFolder) {
+           UntitledAutosaveDiskFullModalNamesFolder) {
         ASSERT_TRUE(lfs::event::LocalizationManager::getInstance().initialize(
             (std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/resources/locales").string()));
         struct LocaleReset {
@@ -17252,6 +17544,9 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
                                      lfs::ErrorCode::ResourceExhausted, full);
         }).get();
         lifecycle->settleProjectWrite();
+        ASSERT_FALSE(consumer.surfaces.empty());
+        EXPECT_EQ(consumer.surfaces.back(), lfs::ErrorSurface::Modal);
+        EXPECT_EQ(consumer.actions.back().size(), 3u);
         const auto folder = lfs::core::path_to_utf8(scratch.parent_path());
         EXPECT_TRUE(std::ranges::any_of(
             consumer.user_messages,
@@ -17262,7 +17557,7 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
     }
 
     TEST_F(VisualizerImplResetTest,
-           AutosaveDiskFullToastShowsOncePerFailureStreak) {
+           AutosaveDiskFullModalShowsOncePerFailureStreak) {
         ASSERT_TRUE(lfs::event::LocalizationManager::getInstance().initialize(
             (std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/resources/locales").string()));
         struct LocaleReset {
@@ -17309,7 +17604,8 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         const auto other = lfs::io::project::scratch_autosave_path(
             lifecycle->scratchAutosaveDirectory(), lfs::core::generate_uuid_v4());
         const auto folder = lfs::core::path_to_utf8(scratch.parent_path());
-        const auto toasts = [&] {
+        const auto modals = [&] {
+            EXPECT_EQ(consumer.surfaces.back(), lfs::ErrorSurface::Modal);
             return std::ranges::count_if(consumer.user_messages, [&](const std::string& message) {
                 return message.find(folder) != std::string::npos;
             });
@@ -17318,15 +17614,15 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         settle_autosave(scratch, &full);
         settle_autosave(scratch, &full);
         settle_autosave(scratch, &full);
-        EXPECT_EQ(toasts(), 1);
+        EXPECT_EQ(modals(), 1);
         // A successful autosave ends the streak.
         settle_autosave(scratch, nullptr);
         settle_autosave(scratch, &full);
         settle_autosave(scratch, &full);
-        EXPECT_EQ(toasts(), 2);
+        EXPECT_EQ(modals(), 2);
         // So does a new destination.
         settle_autosave(other, &full);
-        EXPECT_EQ(toasts(), 3);
+        EXPECT_EQ(modals(), 3);
 
         const auto memory = lfs::make_error(lfs::ErrorInit{
             .code = lfs::ErrorCode::ResourceExhausted,
@@ -22396,6 +22692,726 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
                                                StoredSessionRestoreCase::Failure,
                                                StoredSessionRestoreCase::Cancel,
                                                StoredSessionRestoreCase::Replace));
+
+    enum class ResetDatasetSource { External,
+                                    Embedded };
+    enum class ResetCheckpoint { Paused,
+                                 Completed };
+    enum class ResetTrainer { Lazy,
+                              Hydrated };
+
+    // Reset of a reopened project's stored checkpoint session.
+    class StoredSessionResetTest
+        : public VisualizerImplResetTest,
+          public ::testing::WithParamInterface<std::tuple<ResetDatasetSource, ResetCheckpoint, ResetTrainer>> {
+    protected:
+        [[nodiscard]] bool embedded() const { return std::get<0>(GetParam()) == ResetDatasetSource::Embedded; }
+        [[nodiscard]] bool completed() const { return std::get<1>(GetParam()) == ResetCheckpoint::Completed; }
+        [[nodiscard]] bool hydrated() const { return std::get<2>(GetParam()) == ResetTrainer::Hydrated; }
+
+        // An embedded project loses its external source, so only the extracted cache can serve Reset.
+        void writeProject() {
+            write_transforms_dataset_with_cameras(dataset_, 3);
+            write_resumable_flagged_three_camera_project(
+                project_, lfs::core::generate_uuid_v4(), lfs::core::generate_uuid_v4(), dataset_,
+                completed() ? lfs::io::project::TrainingFinishReason::Completed
+                            : lfs::io::project::TrainingFinishReason::None);
+            if (!embedded())
+                return;
+            const auto embedded_dataset = lfs::io::project::embed_dataset_file(project_);
+            ASSERT_TRUE(embedded_dataset) << lfs::format_for_developer(embedded_dataset.error());
+            std::filesystem::rename(dataset_, temporary_.path / "dataset-moved");
+        }
+
+        // The folder Reset reloads: the external dataset, or the project's extracted copy.
+        [[nodiscard]] std::filesystem::path datasetRoot() const {
+            if (!embedded())
+                return dataset_;
+            for (const auto& entry : std::filesystem::directory_iterator(
+                     temporary_.path / "home" / "cache" / "embedded_datasets")) {
+                if (entry.is_directory())
+                    return entry.path();
+            }
+            return {};
+        }
+
+        static void drain(VisualizerImpl& viewer) {
+            while (viewer.pumpPostedWorkForProjectWrite()) {
+            }
+        }
+
+        // Starts opening the project; its display hydration is still running on return.
+        void beginOpen(VisualizerImpl& viewer, const bool gui_ready = true) {
+            ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+            ASSERT_TRUE(viewer.getWindowManager()->init());
+            installSessionTestInputController(viewer);
+            const auto opened = viewer.projectOpen(project_, ProjectSwitchDisposition::DiscardChanges);
+            ASSERT_TRUE(opened) << lfs::format_for_developer(opened.error());
+            if (gui_ready)
+                viewer.noteGuiSessionRestoreOwnerReady(1);
+        }
+
+        void awaitOpen(VisualizerImpl& viewer) {
+            ASSERT_TRUE(waitUntil([&] {
+                drain(viewer);
+                const auto info = viewer.projectGetInfo();
+                return info && info->hydration_state == "complete" &&
+                       !viewer.jobs().anyRunning(JobType::ProjectOpen);
+            }));
+        }
+
+        void open(VisualizerImpl& viewer) {
+            ASSERT_NO_FATAL_FAILURE(beginOpen(viewer));
+            ASSERT_NO_FATAL_FAILURE(awaitOpen(viewer));
+        }
+
+        void hydrate(VisualizerImpl& viewer) {
+            ASSERT_TRUE(viewer.restoreProjectTrainingSession());
+            ASSERT_TRUE(waitUntil([&] {
+                drain(viewer);
+                return !viewer.projectTrainingSessionState().restoring &&
+                       viewer.getTrainerManager()->hasTrainer();
+            },
+                                  std::chrono::seconds(30)));
+            ASSERT_TRUE(viewer.projectTrainingSessionState().hydrated);
+        }
+
+        // Opens the stored session, and restores its checkpoint trainer when the case hydrates.
+        void openSession(VisualizerImpl& viewer) {
+            ASSERT_NO_FATAL_FAILURE(open(viewer));
+            ASSERT_TRUE(viewer.projectTrainingSessionState().available);
+            ASSERT_FALSE(viewer.getTrainerManager()->hasTrainer());
+            if (hydrated()) {
+                ASSERT_NO_FATAL_FAILURE(hydrate(viewer));
+                ASSERT_EQ(viewer.getTrainerManager()->isFinished(), completed());
+            }
+        }
+
+        [[nodiscard]] static const core::SceneNode* cameraNode(const core::Scene& scene, const std::string& image_name) {
+            for (const auto* node : scene.getNodes()) {
+                if (node && node->type == core::NodeType::CAMERA && node->camera &&
+                    node->camera->image_name() == image_name)
+                    return node;
+            }
+            ADD_FAILURE() << "No camera for " << image_name;
+            return nullptr;
+        }
+
+        [[nodiscard]] static bool trainingEnabled(const core::Scene& scene, const std::string& image_name) {
+            const auto* const node = cameraNode(scene, image_name);
+            return node && node->training_enabled;
+        }
+
+        [[nodiscard]] static project::ProjectLifecycle& lifecycle(VisualizerImpl& viewer) {
+            return *viewer.project_lifecycle_;
+        }
+
+        // Restore workers launched so far, display hydration included.
+        [[nodiscard]] static size_t restoreLaunches(VisualizerImpl& viewer) {
+            auto& owner = lifecycle(viewer);
+            std::lock_guard lock(owner.thread_mutex_);
+            return owner.hydration_threads_.size();
+        }
+
+        // The stored session's checkpoint, and the one the project document binds for resume.
+        [[nodiscard]] static std::pair<std::optional<core::Uuid>, std::optional<core::Uuid>>
+        checkpointIdentity(VisualizerImpl& viewer) {
+            const auto& owner = lifecycle(viewer);
+            auto bound = owner.document_->bound_checkpoint_uuid();
+            return {owner.stored_checkpoint_uuid_, bound ? *bound : std::nullopt};
+        }
+
+        static void refusePendingStart(VisualizerImpl& viewer) {
+            auto& owner = lifecycle(viewer);
+            owner.pending_training_start_active_.store(true);
+            core::events::cmd::ResetTraining{}.emit();
+            EXPECT_TRUE(owner.isTrainingStartPending());
+            owner.pending_training_start_active_.store(false);
+        }
+
+        static void refusePendingRequest(VisualizerImpl& viewer) {
+            auto* const trainer = viewer.getTrainer();
+            {
+                std::lock_guard lock(trainer->project_snapshot_mutex_);
+                trainer->requested_project_path_ = *lifecycle(viewer).document_->source_path();
+            }
+            core::events::cmd::ResetTraining{}.emit();
+            ASSERT_EQ(viewer.getTrainer(), trainer);
+            std::lock_guard lock(trainer->project_snapshot_mutex_);
+            trainer->requested_project_path_.reset();
+        }
+
+        static void refuseUnsettledWrite(VisualizerImpl& viewer) {
+            auto& owner = lifecycle(viewer);
+            auto* trainer = viewer.getTrainer();
+            const auto request = trainer->get_project_snapshot_metrics().last_completed_request_id + 1;
+            ASSERT_TRUE(owner.startTrainingWrite(project::ProjectLifecycle::ProjectWritePurpose::TrainingExplicitSave,
+                                                 request, *owner.document_->source_path(), 0, 0));
+            {
+                std::lock_guard lock(trainer->project_snapshot_mutex_);
+                trainer->last_completed_project_request_id_ = request;
+            }
+            // Even a finished waiter owns its trainer until viewer settlement.
+            owner.project_write_thread_.join();
+            ASSERT_FALSE(trainer->get_project_snapshot_metrics().request_pending);
+            core::events::cmd::ResetTraining{}.emit();
+            EXPECT_EQ(viewer.getTrainer(), trainer);
+            owner.settleProjectWrite();
+        }
+
+        static void refuseMissingSnapshot(VisualizerImpl& viewer, const std::filesystem::path& missing) {
+            auto& owner = lifecycle(viewer);
+            const auto original = owner.document_;
+            auto* trainer = viewer.getTrainer();
+            {
+                std::lock_guard lock(trainer->project_snapshot_mutex_);
+                trainer->last_project_snapshot_path_ = missing;
+            }
+            ASSERT_TRUE(trainer->project_snapshot_service_);
+            trainer->project_snapshot_service_->testing_advance_completed_snapshots(1);
+            core::events::cmd::ResetTraining{}.emit();
+            EXPECT_EQ(owner.document_, original);
+            EXPECT_EQ(viewer.getTrainer(), trainer);
+        }
+
+        static void setWriterInFlight(lfs::training::Trainer& trainer, const bool in_flight) {
+            trainer.project_writer_in_flight_.store(in_flight, std::memory_order_release);
+        }
+
+        static void setSaveHooksRunning(lfs::training::Trainer& trainer, const bool running) {
+            trainer.save_hooks_running_.store(running ? 1 : 0, std::memory_order_release);
+        }
+
+        static void expectNoMetricHistory(const lfs::io::project::MetricsChapter& metrics) {
+            EXPECT_TRUE(metrics.loss_history.empty());
+            EXPECT_TRUE(metrics.psnr_history.empty());
+            EXPECT_FALSE(metrics.last_evaluation);
+        }
+
+        static void expectNoMetricHistory(const TrainerManager& manager) {
+            expectNoMetricHistory(manager.captureProjectMetrics());
+            EXPECT_TRUE(manager.getLossBuffer().empty());
+            EXPECT_TRUE(manager.getPSNRBuffer().empty());
+            EXPECT_FALSE(manager.getLastEvaluationMetrics());
+        }
+
+        const std::filesystem::path project_ = temporary_.path / "stored-reset.licht";
+        const std::filesystem::path dataset_ = temporary_.path / "stored-reset-dataset";
+    };
+
+    TEST_P(StoredSessionResetTest, ResetProducesFreshReadyTrainer) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        ASSERT_NO_FATAL_FAILURE(writeProject());
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_NO_FATAL_FAILURE(openSession(viewer));
+        auto* const manager = viewer.getTrainerManager();
+        auto& scene = viewer.getScene();
+        const auto project = viewer.projectGetInfo();
+        ASSERT_TRUE(project);
+        viewer.getViewport().camera.t = glm::vec3(4.0f, 5.0f, 6.0f);
+        const auto viewport = viewer.getViewport().camera;
+        // A project mask survives Reset, which rematerializes its missing cache file.
+        std::optional<core::Uuid> mask;
+        if (!hydrated() && !embedded()) {
+            const auto* const node = cameraNode(scene, "frame_0002.png");
+            ASSERT_NE(node, nullptr);
+            auto png = std::make_shared<const std::vector<std::byte>>(
+                core::image_codecs::encode_png(std::vector<std::uint8_t>{255}, 1, 1, 1));
+            const auto applied = viewer.applyCameraMask(node->uuid, node->camera->image_path(), png, 1, 1);
+            ASSERT_TRUE(applied) << lfs::format_for_developer(applied.error());
+            mask = node->camera->mask_asset_uuid();
+            ASSERT_TRUE(mask);
+        }
+        // Reset never launches a checkpoint restore.
+        const auto launches = restoreLaunches(viewer);
+
+        for (int reset = 0; reset < 2; ++reset) {
+            SCOPED_TRACE(reset);
+            if (mask)
+                std::filesystem::remove(cameraNode(scene, "frame_0002.png")->camera->mask_path());
+            const auto generation = app_store().stored_session_generation.get();
+            core::events::cmd::ResetTraining{}.emit();
+            // Reset rebuilds from the dataset without restoring the stored checkpoint.
+            EXPECT_FALSE(viewer.projectTrainingSessionState().restoring);
+            drain(viewer);
+
+            const auto session = viewer.projectTrainingSessionState();
+            EXPECT_FALSE(session.available);
+            EXPECT_FALSE(session.hydrated);
+            EXPECT_FALSE(session.restoring);
+            EXPECT_FALSE(session.completed);
+            EXPECT_EQ(session.iteration, 0);
+            EXPECT_EQ(session.max_iterations, 0);
+            EXPECT_TRUE(session.error.empty());
+            if (reset == 0)
+                EXPECT_GT(app_store().stored_session_generation.get(), generation);
+
+            ASSERT_TRUE(manager->hasTrainer());
+            EXPECT_FALSE(manager->hasInitializedTrainer());
+            EXPECT_EQ(manager->getState(), TrainingState::Ready);
+            EXPECT_EQ(manager->getCurrentIteration(), 0);
+            EXPECT_EQ(manager->getNumSplats(), 0);
+            EXPECT_TRUE(manager->canStart());
+            EXPECT_FALSE(manager->canResume());
+            EXPECT_FALSE(manager->checkpointBaselineIteration());
+            EXPECT_EQ(manager->getTrainer()->getParams().dataset.data_path, datasetRoot());
+
+            EXPECT_TRUE(scene.getTrainingModelNodeUuid().is_nil());
+            EXPECT_NE(scene.getDatasetPointCloudNode(), nullptr);
+            EXPECT_FALSE(trainingEnabled(scene, "frame_0001.png"));
+            EXPECT_TRUE(trainingEnabled(scene, "frame_0002.png"));
+            EXPECT_EQ(viewer.getViewport().camera.t, viewport.t);
+            EXPECT_EQ(restoreLaunches(viewer), launches);
+            if (mask) {
+                const auto* const node = cameraNode(scene, "frame_0002.png");
+                ASSERT_NE(node, nullptr);
+                EXPECT_EQ(node->camera->mask_asset_uuid(), mask);
+                EXPECT_TRUE(core::native_fs::is_regular_file(node->camera->mask_path()));
+            }
+
+            EXPECT_EQ(app_store().iteration.get(), 0);
+            EXPECT_EQ(app_store().training_state.get(), "ready");
+            EXPECT_TRUE(app_store().trainer_loaded.get());
+
+            const auto info = viewer.projectGetInfo();
+            ASSERT_TRUE(info);
+            EXPECT_EQ(info->project_uuid, project->project_uuid);
+            EXPECT_EQ(info->path, project->path);
+        }
+    }
+
+    TEST_P(StoredSessionResetTest, FailedResetPreservesSession) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        ASSERT_NO_FATAL_FAILURE(writeProject());
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_NO_FATAL_FAILURE(openSession(viewer));
+        auto* const manager = viewer.getTrainerManager();
+        const auto root = datasetRoot();
+        ASSERT_FALSE(root.empty());
+
+        const auto session = viewer.projectTrainingSessionState();
+        const auto* const trainer = manager->getTrainer();
+        const auto state = manager->getState();
+        const auto iteration = manager->getCurrentIteration();
+        const auto baseline = manager->checkpointBaselineIteration();
+        const auto model = viewer.getScene().getTrainingModelNodeUuid();
+        const auto loader = viewer.getDataLoader()->getParameters();
+        const auto generation = app_store().stored_session_generation.get();
+        const auto checkpoint = checkpointIdentity(viewer);
+        ASSERT_TRUE(checkpoint.first);
+        const auto expect_unchanged = [&] {
+            const auto now = viewer.projectTrainingSessionState();
+            EXPECT_EQ(now.available, session.available);
+            EXPECT_EQ(now.hydrated, session.hydrated);
+            EXPECT_EQ(now.completed, session.completed);
+            EXPECT_EQ(now.iteration, session.iteration);
+            EXPECT_EQ(now.max_iterations, session.max_iterations);
+            EXPECT_EQ(now.strategy, session.strategy);
+            EXPECT_FALSE(now.restoring);
+            EXPECT_EQ(manager->getTrainer(), trainer);
+            EXPECT_EQ(manager->getState(), state);
+            EXPECT_EQ(manager->getCurrentIteration(), iteration);
+            EXPECT_EQ(manager->checkpointBaselineIteration(), baseline);
+            EXPECT_EQ(viewer.getScene().getTrainingModelNodeUuid(), model);
+            const auto& params = viewer.getDataLoader()->getParameters();
+            EXPECT_EQ(params.dataset.data_path, loader.dataset.data_path);
+            EXPECT_EQ(params.dataset.test_every, loader.dataset.test_every);
+            EXPECT_EQ(params.init_path, loader.init_path);
+            EXPECT_EQ(params.optimization.iterations, loader.optimization.iterations);
+            EXPECT_EQ(app_store().stored_session_generation.get(), generation);
+            EXPECT_EQ(checkpointIdentity(viewer), checkpoint);
+        };
+
+        {
+            SCOPED_TRACE("pending Start");
+            refusePendingStart(viewer);
+            expect_unchanged();
+        }
+        {
+            SCOPED_TRACE("invalid training parameters");
+            auto& stride = manager->getEditableDatasetParams().test_every;
+            const auto saved_stride = std::exchange(stride, 0);
+            core::events::cmd::ResetTraining{}.emit();
+            stride = saved_stride;
+            expect_unchanged();
+        }
+        {
+            SCOPED_TRACE("missing dataset");
+            const auto parked = temporary_.path / "dataset-parked";
+            std::filesystem::rename(root, parked);
+            core::events::cmd::ResetTraining{}.emit();
+            drain(viewer);
+            expect_unchanged();
+            std::filesystem::rename(parked, root);
+        }
+        {
+            SCOPED_TRACE("malformed dataset");
+            lfs::test::licht::write_file_bytes(root / "transforms.json", lfs::test::licht::byte_vector("{"));
+            core::events::cmd::ResetTraining{}.emit();
+            drain(viewer);
+            expect_unchanged();
+            write_transforms_dataset_with_cameras(root, 3);
+        }
+        {
+            SCOPED_TRACE("staged dataset lacks a disabled camera");
+            auto& scene = viewer.getScene();
+            const auto* third = cameraNode(scene, "frame_0003.png");
+            ASSERT_NE(third, nullptr);
+            const auto id = third->id;
+            scene.setCameraTrainingEnabled(id, false);
+            write_transforms_dataset_with_cameras(root, 2);
+            core::events::cmd::ResetTraining{}.emit();
+            drain(viewer);
+            expect_unchanged();
+            scene.setCameraTrainingEnabled(id, true);
+            write_transforms_dataset_with_cameras(root, 3);
+        }
+        {
+            SCOPED_TRACE("unavailable mask");
+            const auto* const camera = cameraNode(viewer.getScene(), "frame_0003.png");
+            ASSERT_NE(camera, nullptr);
+            auto* const node = viewer.getScene().getNodeByUuid(camera->uuid);
+            node->camera->set_mask_path(temporary_.path / "missing-mask.png", lfs::core::generate_uuid_v4());
+            core::events::cmd::ResetTraining{}.emit();
+            drain(viewer);
+            expect_unchanged();
+            node->camera->set_mask_path({});
+        }
+        if (hydrated()) {
+            auto& live = *manager->getTrainer();
+            {
+                SCOPED_TRACE("snapshot writer busy");
+                setWriterInFlight(live, true);
+                core::events::cmd::ResetTraining{}.emit();
+                drain(viewer);
+                expect_unchanged();
+                ASSERT_EQ(manager->getTrainer(), &live);
+                setWriterInFlight(live, false);
+            }
+            {
+                SCOPED_TRACE("save hooks running at commit");
+                // A changed dataset option reloads, so the replacement is staged before the refusal.
+                auto& dataset = manager->getEditableDatasetParams();
+                ++dataset.min_track_length;
+                setSaveHooksRunning(live, true);
+                core::events::cmd::ResetTraining{}.emit();
+                drain(viewer);
+                expect_unchanged();
+                ASSERT_EQ(manager->getTrainer(), &live);
+                setSaveHooksRunning(live, false);
+                --dataset.min_track_length;
+            }
+            ASSERT_NO_FATAL_FAILURE(refusePendingRequest(viewer));
+            expect_unchanged();
+            ASSERT_NO_FATAL_FAILURE(refuseUnsettledWrite(viewer));
+            expect_unchanged();
+            ASSERT_NO_FATAL_FAILURE(refuseMissingSnapshot(viewer, temporary_.path / "unpublished.licht"));
+            expect_unchanged();
+        }
+
+        if (completed())
+            return;
+        if (!hydrated())
+            ASSERT_NO_FATAL_FAILURE(hydrate(viewer));
+        EXPECT_TRUE(manager->canResume());
+    }
+
+    TEST_P(StoredSessionResetTest, ResetDoesNotRaceRestore) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        if (hydrated())
+            GTEST_SKIP() << "Only a lazy session restores asynchronously";
+        ASSERT_NO_FATAL_FAILURE(writeProject());
+        {
+            SCOPED_TRACE("project hydration");
+            VisualizerImpl opening(projectOptions());
+            ASSERT_NO_FATAL_FAILURE(beginOpen(opening));
+            ASSERT_TRUE(lifecycle(opening).hydrationInFlight());
+            ASSERT_TRUE(opening.getSceneManager()->hasDataset());
+            // Hydration captures the stored session Reset would abandon, so Reset refuses.
+            core::events::cmd::ResetTraining{}.emit();
+            ASSERT_NO_FATAL_FAILURE(awaitOpen(opening));
+            EXPECT_TRUE(opening.projectTrainingSessionState().available);
+            EXPECT_FALSE(opening.getTrainerManager()->hasTrainer());
+        }
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_NO_FATAL_FAILURE(openSession(viewer));
+        auto* const manager = viewer.getTrainerManager();
+
+        ASSERT_TRUE(viewer.restoreProjectTrainingSession());
+        ASSERT_TRUE(viewer.projectTrainingSessionState().restoring);
+        // Reset refuses while the restore is in flight, so the restore installs its own trainer.
+        core::events::cmd::ResetTraining{}.emit();
+        ASSERT_TRUE(waitUntil([&] {
+            drain(viewer);
+            return !viewer.projectTrainingSessionState().restoring && manager->hasTrainer();
+        },
+                              std::chrono::seconds(30)));
+        EXPECT_TRUE(viewer.projectTrainingSessionState().available);
+        EXPECT_TRUE(viewer.projectTrainingSessionState().hydrated);
+        EXPECT_EQ(manager->checkpointBaselineIteration(), std::optional<int>(11));
+
+        core::events::cmd::ResetTraining{}.emit();
+        drain(viewer);
+        const auto* const fresh = manager->getTrainer();
+        ASSERT_NE(fresh, nullptr);
+        drain(viewer);
+        EXPECT_EQ(manager->getTrainer(), fresh);
+        EXPECT_EQ(manager->getState(), TrainingState::Ready);
+        EXPECT_EQ(manager->getCurrentIteration(), 0);
+        EXPECT_FALSE(manager->checkpointBaselineIteration());
+        EXPECT_FALSE(viewer.projectTrainingSessionState().available);
+    }
+
+    TEST_P(StoredSessionResetTest, ResetExcludesConcurrentRestoreAndRetiresPendingGuiMetrics) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        ASSERT_NO_FATAL_FAILURE(writeProject());
+        {
+            auto saved = lfs::test::licht::require_result_ptr(lfs::io::project::ProjectDocument::open(project_));
+            saved->edit_metrics().loss_history = {{.iteration = 11, .value = 0.4f}};
+            const auto bound = saved->bound_checkpoint_uuid();
+            ASSERT_TRUE(bound && *bound);
+            auto options = lfs::test::licht::deterministic_document_save_options(0x76000012, 2, 3);
+            options.commit.snapshot_uuid = **bound;
+            ASSERT_TRUE(saved->save(project_, options));
+        }
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_NO_FATAL_FAILURE(beginOpen(viewer, false));
+        ASSERT_NO_FATAL_FAILURE(awaitOpen(viewer));
+        {
+            project::ProjectLifecycle::TrainingAdmission reset(lifecycle(viewer));
+            ASSERT_TRUE(reset);
+            auto restore = std::async(std::launch::async, [&] { return viewer.restoreProjectTrainingSession(true); });
+            EXPECT_FALSE(restore.get());
+            EXPECT_FALSE(viewer.projectTrainingSessionState().restoring);
+        }
+        if (hydrated())
+            ASSERT_NO_FATAL_FAILURE(hydrate(viewer));
+        core::events::cmd::ResetTraining{}.emit();
+        ASSERT_FALSE(viewer.projectTrainingSessionState().available);
+        viewer.noteGuiSessionRestoreOwnerReady(1);
+        drain(viewer);
+        expectNoMetricHistory(*viewer.getTrainerManager());
+        EXPECT_EQ(viewer.getTrainerManager()->getState(), TrainingState::Ready);
+    }
+
+    TEST_P(StoredSessionResetTest, SaveReopenAfterResetHasNoResumableCheckpoint) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        ASSERT_NO_FATAL_FAILURE(writeProject());
+        {
+            VisualizerImpl viewer(projectOptions());
+            ASSERT_NO_FATAL_FAILURE(openSession(viewer));
+            // The replaced run's history must not reach the new session or the save.
+            lfs::io::project::MetricsChapter history;
+            history.loss_history = {{.iteration = 3, .value = 0.8f}, {.iteration = 11, .value = 0.4f}};
+            history.psnr_history = {{.iteration = 11, .value = 23.0f}};
+            history.last_evaluation = lfs::io::project::LastEvaluationMetrics{.iteration = 11, .psnr = 23.0f, .ssim = 0.93f};
+            viewer.getTrainerManager()->restoreProjectMetrics(history);
+            ASSERT_EQ(viewer.getTrainerManager()->captureProjectMetrics().loss_history, history.loss_history);
+            app_store().eval_psnr.set(23.0f);
+            app_store().eval_ssim.set(0.93f);
+            app_store().eval_lpips.set(0.1f);
+            core::events::cmd::ResetTraining{}.emit();
+            drain(viewer);
+            ASSERT_FALSE(viewer.projectTrainingSessionState().available);
+            expectNoMetricHistory(*viewer.getTrainerManager());
+            EXPECT_FALSE(app_store().eval_psnr.get());
+            EXPECT_FALSE(app_store().eval_ssim.get());
+            EXPECT_FALSE(app_store().eval_lpips.get());
+            const auto saved = viewer.projectSave(false);
+            ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+            ASSERT_TRUE(waitUntil([&] {
+                drain(viewer);
+                return !viewer.jobs().anyRunning(JobType::ProjectWrite);
+            },
+                                  std::chrono::seconds(30)));
+        }
+
+        auto saved = lfs::test::licht::require_result_ptr(lfs::io::project::ProjectDocument::open(project_));
+        const auto bound = saved->bound_checkpoint_uuid();
+        ASSERT_TRUE(bound);
+        EXPECT_FALSE(*bound);
+        // History keeps the checkpoint bytes; nothing binds them for resume.
+        EXPECT_EQ(saved->checkpoint_uuids().size(), 1u);
+        const auto training_uuid = saved->scene_graph().training_model_uuid();
+        ASSERT_TRUE(training_uuid) << lfs::format_for_developer(training_uuid.error());
+        EXPECT_FALSE(training_uuid->has_value());
+        expectNoMetricHistory(saved->metrics());
+
+        VisualizerImpl reopened(projectOptions());
+        ASSERT_NO_FATAL_FAILURE(open(reopened));
+        auto* const manager = reopened.getTrainerManager();
+        ASSERT_TRUE(waitUntil([&] {
+            drain(reopened);
+            return !reopened.projectTrainingSessionState().restoring && manager->hasTrainer();
+        },
+                              std::chrono::seconds(30)));
+        const auto session = reopened.projectTrainingSessionState();
+        EXPECT_EQ(session.iteration, 0);
+        EXPECT_FALSE(session.completed);
+        EXPECT_EQ(manager->getState(), TrainingState::Ready);
+        EXPECT_EQ(manager->getCurrentIteration(), 0);
+        EXPECT_FALSE(manager->hasInitializedTrainer());
+        EXPECT_FALSE(manager->canResume());
+        EXPECT_FALSE(manager->checkpointBaselineIteration());
+        EXPECT_EQ(app_store().training_state.get(), "ready");
+        EXPECT_EQ(app_store().iteration.get(), 0);
+        expectNoMetricHistory(*manager);
+    }
+
+    INSTANTIATE_TEST_SUITE_P(
+        Cases, StoredSessionResetTest,
+        ::testing::Combine(::testing::Values(ResetDatasetSource::External, ResetDatasetSource::Embedded),
+                           ::testing::Values(ResetCheckpoint::Paused, ResetCheckpoint::Completed),
+                           ::testing::Values(ResetTrainer::Lazy, ResetTrainer::Hydrated)));
+
+    // A reopened project keeps its saved split and schedule across Reset. Its stride of 32
+    // differs from the automatic stride for this many views, and so does its schedule.
+    TEST_F(VisualizerImplResetTest, StoredSessionResetPreservesExplicitSplitAndSchedule) {
+        if (!cuda_device_available())
+            GTEST_SKIP() << "CUDA device unavailable";
+        constexpr int camera_count = 3020;
+        const auto project_path = temporary_.path / "explicit-split.licht";
+        const auto dataset_path = temporary_.path / "explicit-split-dataset";
+        write_transforms_dataset_with_cameras(dataset_path, camera_count);
+        write_resumable_dataset_project(
+            project_path, lfs::core::generate_uuid_v4(), lfs::core::generate_uuid_v4(), dataset_path,
+            [&](lfs::core::Scene& scene, const lfs::core::NodeId root) {
+                const auto group = scene.addCameraGroup("Training", root, camera_count);
+                for (int i = 0; i < camera_count; ++i) {
+                    const auto name = std::format("frame_{:04}.png", i + 1);
+                    auto camera = make_project_request_test_camera(dataset_path / name, i, name);
+                    camera->set_split(i % 32 == 0 ? lfs::core::CameraSplit::Eval : lfs::core::CameraSplit::Train);
+                    scene.addCamera(name, group, std::move(camera));
+                }
+            },
+            lfs::io::project::TrainingFinishReason::None,
+            [](lfs::io::project::ParameterManagerSnapshot& snapshot) {
+                snapshot.dataset.test_every = 32;
+                snapshot.for_each_role([](std::string_view, auto& params, auto&) {
+                    params.enable_eval = true;
+                    params.iterations = 15000;
+                    params.steps_scaler = 0.5f;
+                    params.image_count_scaler = 1.0f;
+                });
+            });
+
+        const auto open = [&](VisualizerImpl& viewer) {
+            ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+            ASSERT_TRUE(viewer.getWindowManager()->init());
+            installSessionTestInputController(viewer);
+
+            const auto opened = viewer.projectOpen(project_path, ProjectSwitchDisposition::DiscardChanges);
+            ASSERT_TRUE(opened) << lfs::format_for_developer(opened.error());
+            viewer.noteGuiSessionRestoreOwnerReady(1);
+            ASSERT_TRUE(waitUntil([&] {
+                while (viewer.pumpPostedWorkForProjectWrite()) {}
+                const auto info = viewer.projectGetInfo();
+                return info && info->hydration_state == "complete";
+            },
+                                  std::chrono::seconds(60)));
+        };
+        {
+            VisualizerImpl viewer(projectOptions());
+            ASSERT_NO_FATAL_FAILURE(open(viewer));
+            const auto drain = [&viewer] {
+                while (viewer.pumpPostedWorkForProjectWrite()) {}
+            };
+            auto* const manager = viewer.getTrainerManager();
+            auto* const parameters = viewer.getParameterManager();
+            ASSERT_TRUE(viewer.projectTrainingSessionState().available);
+            ASSERT_FALSE(manager->hasTrainer());
+
+            // Exactly the saved held-out views, frame_0001.png and every 32nd after it.
+            const auto expect_saved_split = [&] {
+                size_t eval_count = 0;
+                size_t misplaced = 0;
+                for (const auto& camera : viewer.getScene().getAllCameras()) {
+                    const bool eval = (std::stoi(camera->image_name().substr(6)) - 1) % 32 == 0;
+                    eval_count += eval;
+                    misplaced += eval != (camera->split() == lfs::core::CameraSplit::Eval);
+                }
+                EXPECT_EQ(eval_count, 95u);
+                EXPECT_EQ(misplaced, 0u);
+            };
+            const auto expect_saved_configuration = [&] {
+                expect_saved_split();
+                const auto active = parameters->copyActiveParams();
+                EXPECT_EQ(parameters->getDatasetConfig().test_every, 32);
+                EXPECT_EQ(active.iterations, 15000u);
+                EXPECT_FLOAT_EQ(active.steps_scaler, 0.5f);
+                EXPECT_FLOAT_EQ(active.image_count_scaler, 1.0f);
+                EXPECT_EQ(manager->getTotalIterations(), 15000);
+            };
+            core::events::cmd::ResetTraining{}.emit();
+            drain();
+            ASSERT_TRUE(manager->hasTrainer());
+            EXPECT_FALSE(viewer.projectTrainingSessionState().available);
+            expect_saved_configuration();
+
+            // Delayed reconciliation keeps the schedule through another Reset.
+            ASSERT_TRUE(manager->preflightFreshStart());
+            expect_saved_configuration();
+            core::events::cmd::ResetTraining{}.emit();
+            drain();
+            expect_saved_configuration();
+
+            ASSERT_TRUE(viewer.projectSave(false));
+            ASSERT_TRUE(waitUntil([&] {
+                drain();
+                return !viewer.jobs().anyRunning(JobType::ProjectWrite);
+            },
+                                  std::chrono::seconds(60)));
+        }
+        VisualizerImpl viewer(projectOptions());
+        ASSERT_NO_FATAL_FAILURE(open(viewer));
+        auto* const manager = viewer.getTrainerManager();
+        ASSERT_TRUE(manager->hasTrainer());
+        ASSERT_TRUE(manager->preflightFreshStart());
+        EXPECT_EQ(manager->getTotalIterations(), 15000);
+        EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().iterations, 15000u);
+        EXPECT_TRUE(manager->autoScheduleStaticManualOverride());
+
+        // The fast path keeps held-out views that are all disabled for training.
+        auto& scene = viewer.getScene();
+        std::vector<core::Scene::CameraTrainingFlag> held_out;
+        for (const auto* node : scene.getNodes()) {
+            if (node && node->type == core::NodeType::CAMERA && node->camera &&
+                node->camera->split() == lfs::core::CameraSplit::Eval)
+                held_out.push_back({.camera_id = node->id, .enabled = false});
+        }
+        {
+            core::Scene::Transaction transaction(scene);
+            const auto disabled = scene.setCameraTrainingFlags(held_out);
+            ASSERT_TRUE(disabled && *disabled);
+        }
+        ASSERT_EQ(held_out.size(), 95u);
+        core::events::cmd::ResetTraining{}.emit();
+        while (viewer.pumpPostedWorkForProjectWrite()) {}
+        const auto eligible_eval = [&] {
+            return std::ranges::count_if(scene.getNodes(), [](const auto* node) {
+                return node && core::Scene::contributesTrainingImage(*node) &&
+                       node->camera->split() == core::CameraSplit::Eval;
+            });
+        };
+        EXPECT_EQ(eligible_eval(), 0);
+        EXPECT_EQ(std::ranges::count_if(scene.getAllCameras(), [](const auto& camera) {
+                      return camera->split() == core::CameraSplit::Eval;
+                  }),
+                  95);
+        ASSERT_TRUE(manager->startTraining());
+        EXPECT_GT(eligible_eval(), 0);
+        manager->stopTraining();
+        ASSERT_TRUE(waitUntil([&] {
+            viewer.pumpPostedWorkForProjectWrite();
+            return !manager->isCompletionPending();
+        },
+                              std::chrono::seconds(60)));
+    }
 
     TEST_F(VisualizerImplResetTest,
            ErrorFinishedCheckpointProjectReopensPausedAndResumable) {

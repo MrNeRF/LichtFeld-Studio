@@ -216,6 +216,42 @@ namespace {
         return static_cast<T>(whole + (value - static_cast<double>(whole) >= 0.5 ? 1u : 0u));
     }
 
+    // Center-aligned bilinear taps of output pixel `index` when `source` pixels resample to `target`.
+    struct BilinearTaps {
+        int first;
+        int second;
+        float weight;
+    };
+
+    BilinearTaps bilinear_taps(const int index, const int source, const int target) {
+        const float s = (static_cast<float>(index) + 0.5f) * static_cast<float>(source) / target - 0.5f;
+        const int first = std::clamp(static_cast<int>(std::floor(s)), 0, source - 1);
+        return {first, std::min(first + 1, source - 1), s - std::floor(s)};
+    }
+
+    // Full-resolution range each of `target` preview pixels reads along one axis of a `decoded` image.
+    std::vector<std::array<int, 2>> preview_source_ranges(const int target, const int decoded,
+                                                          const image_codecs::DecodeFootprint& decode) {
+        const int source = decode.source > 0 ? decode.source : decoded;
+        std::vector<std::array<int, 2>> ranges(static_cast<size_t>(target));
+        const int out_mcu = (decode.scale > 1) ? std::max(1, decode.block / decode.scale) : 1;
+        for (int i = 0; i < target; ++i) {
+            const auto taps = target == decoded ? BilinearTaps{i, i, 0.0f} : bilinear_taps(i, decoded, target);
+            const int t0 = taps.first;
+            const int t1 = (taps.weight > 0.0f) ? taps.second : taps.first;
+            int first = t0 * decode.scale;
+            int last = t1 * decode.scale + decode.scale - 1;
+            if (decode.scale > 1) {
+                const int mcu0 = t0 / out_mcu - (decode.reach > 0 && (t0 % out_mcu) < decode.reach ? 1 : 0);
+                const int mcu1 = t1 / out_mcu + (decode.reach > 0 && (t1 % out_mcu) >= out_mcu - decode.reach ? 1 : 0);
+                first = mcu0 * decode.block;
+                last = (mcu1 + 1) * decode.block - 1;
+            }
+            ranges[static_cast<size_t>(i)] = {std::max(first, 0), std::min(last, source - 1)};
+        }
+        return ranges;
+    }
+
     template <typename T>
     T* downscale_resample_nch(const T* src,
                               int w, int h, int nw, int nh,
@@ -226,15 +262,9 @@ namespace {
             throw std::bad_alloc();
         tbb::parallel_for(tbb::blocked_range<int>(0, nh), [&](const tbb::blocked_range<int>& rows) {
             for (int y = rows.begin(); y < rows.end(); ++y) {
-                const float sy = (static_cast<float>(y) + 0.5f) * static_cast<float>(h) / nh - 0.5f;
-                const int y0 = std::clamp(static_cast<int>(std::floor(sy)), 0, h - 1);
-                const int y1 = std::min(y0 + 1, h - 1);
-                const float fy = sy - std::floor(sy);
+                const auto [y0, y1, fy] = bilinear_taps(y, h, nh);
                 for (int x = 0; x < nw; ++x) {
-                    const float sx = (static_cast<float>(x) + 0.5f) * static_cast<float>(w) / nw - 0.5f;
-                    const int x0 = std::clamp(static_cast<int>(std::floor(sx)), 0, w - 1);
-                    const int x1 = std::min(x0 + 1, w - 1);
-                    const float fx = sx - std::floor(sx);
+                    const auto [x0, x1, fx] = bilinear_taps(x, w, nw);
                     for (int c = 0; c < channels; ++c) {
                         const float top = static_cast<float>(src[(static_cast<size_t>(y0) * w + x0) * channels + c]) * (1.0f - fx) +
                                           static_cast<float>(src[(static_cast<size_t>(y0) * w + x1) * channels + c]) * fx;
@@ -516,12 +546,15 @@ namespace {
         return std::malloc(bytes);
     }
 
-    template <typename T>
+    struct EmptyFootprint {};
+
+    template <typename T, bool RecordFootprint = false>
     std::tuple<T*, int, int, int>
     load_image_t(std::filesystem::path p, int res_div, int max_width,
                  const bool prefer_embedded_thumbnail = false,
                  bool* used_embedded_thumbnail = nullptr,
-                 const bool allow_jpeg_dct_scale = false) {
+                 const bool allow_jpeg_dct_scale = false,
+                 lfs::core::PreviewFootprint* footprint = nullptr) {
         LOG_TIMER("load_image total");
         if (used_embedded_thumbnail)
             *used_embedded_thumbnail = false;
@@ -530,8 +563,17 @@ namespace {
                                                                 : image_codecs::SampleType::UInt16;
         const int dct_target_width =
             prefer_embedded_thumbnail ? max_width : (allow_jpeg_dct_scale ? max_width * 2 : 0);
+        using FootprintStorage =
+            std::conditional_t<RecordFootprint,
+                               std::pair<image_codecs::DecodeFootprint, image_codecs::DecodeFootprint>,
+                               EmptyFootprint>;
+        [[no_unique_address]] FootprintStorage decode_footprint{};
         image_codecs::DecodeTarget target{3, sample_type, nullptr, allocate_image_buffer, nullptr,
                                           dct_target_width};
+        if constexpr (RecordFootprint) {
+            target.footprint_x = &decode_footprint.first;
+            target.footprint_y = &decode_footprint.second;
+        }
         image_codecs::Probe direct_info;
         std::string error;
         int source_width = 0;
@@ -588,6 +630,16 @@ namespace {
 
         const auto [target_width, target_height] =
             lfs::core::resized_image_dimensions(source_width, source_height, res_div, max_width);
+        if constexpr (RecordFootprint) {
+            const auto& [decode_footprint_x, decode_footprint_y] = decode_footprint;
+            *footprint = {
+                .source_width = decode_footprint_x.source > 0 ? decode_footprint_x.source : source_width,
+                .source_height = decode_footprint_y.source > 0 ? decode_footprint_y.source : source_height,
+                .columns = preview_source_ranges(target_width, source_width, decode_footprint_x),
+                .rows = preview_source_ranges(target_height, source_height, decode_footprint_y)};
+        } else {
+            (void)footprint;
+        }
         if (target_width == source_width && target_height == source_height)
             return {base, source_width, source_height, 3};
         T* resized = nullptr;
@@ -611,17 +663,19 @@ namespace lfs::core {
         int target_width = source_width;
         int target_height = source_height;
         if (resize_factor == 2 || resize_factor == 4 || resize_factor == 8) {
-            target_width = std::max(1, target_width / resize_factor);
-            target_height = std::max(1, target_height / resize_factor);
+            target_width = (std::max)(1, target_width / resize_factor);
+            target_height = (std::max)(1, target_height / resize_factor);
         } else if (resize_factor > 1) {
             LOG_ERROR("load_image: unsupported resize factor {}", resize_factor);
         }
         if (max_width > 0 && (target_width > max_width || target_height > max_width)) {
             if (target_width > target_height) {
-                target_height = std::max(1, max_width * target_height / target_width);
+                target_height = (std::max)(
+                    1, static_cast<int>(static_cast<std::int64_t>(max_width) * target_height / target_width));
                 target_width = max_width;
             } else {
-                target_width = std::max(1, max_width * target_width / target_height);
+                target_width = (std::max)(
+                    1, static_cast<int>(static_cast<std::int64_t>(max_width) * target_width / target_height));
                 target_height = max_width;
             }
         }
@@ -769,10 +823,12 @@ namespace lfs::core {
     }
 
     std::tuple<unsigned char*, int, int, int>
-    load_image_dct_preview(std::filesystem::path p, const int max_width) {
+    load_image_dct_preview(std::filesystem::path p, const int max_width, PreviewFootprint* const footprint) {
         if (max_width <= 0)
             throw std::invalid_argument("load_image_dct_preview: max_width must be positive");
-        return ::load_image_t<unsigned char>(std::move(p), -1, max_width, false, nullptr, true);
+        return footprint
+                   ? ::load_image_t<unsigned char, true>(std::move(p), -1, max_width, false, nullptr, true, footprint)
+                   : ::load_image_t<unsigned char, false>(std::move(p), -1, max_width, false, nullptr, true, nullptr);
     }
 
     std::tuple<unsigned char*, int, int, int>

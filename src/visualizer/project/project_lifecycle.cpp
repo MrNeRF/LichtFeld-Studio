@@ -922,6 +922,18 @@ namespace lfs::vis::project {
                 lfs::core::path_to_utf8(dataset_root));
         }
 
+        // A temporal project trains from its capture manifest. A relocated
+        // folder keeps the manifest name the project was saved with.
+        [[nodiscard]] std::optional<std::filesystem::path>
+        temporalTrainingSource(const std::filesystem::path& dataset_root,
+                               const std::filesystem::path& saved_source) {
+            if (lfs::core::has_extension(dataset_root, ".json"))
+                return dataset_root;
+            if (lfs::core::has_extension(saved_source, ".json"))
+                return dataset_root / saved_source.filename();
+            return lfs::training::temporal_capture_manifest_in_directory(dataset_root);
+        }
+
         // Pre-training (and relocated-dataset) projects have cameras in
         // the already-hydrated SCNG. Do not LoadFile/re-import: that
         // rebuilds cameras from the folder and drops node-level
@@ -940,16 +952,11 @@ namespace lfs::vis::project {
             const bool resolved_manifest = temporal && lfs::core::has_extension(dataset_root, ".json");
             const auto new_root = lfs::io::resolve_dataset_root(dataset_root);
             const auto camera_root = resolved_manifest ? new_root : dataset_root;
-            auto training_source = dataset_root;
-            if (temporal && !resolved_manifest) {
-                if (lfs::core::has_extension(rebase_from, ".json")) {
-                    training_source = camera_root / rebase_from.filename();
-                } else if (auto manifest = lfs::training::temporal_capture_manifest_in_directory(camera_root)) {
-                    training_source = *manifest;
-                } else {
-                    reportTrainerRestoreFailure(viewer, "The temporal dataset folder is missing its capture manifest", on_failure);
-                    return;
-                }
+            const auto training_source =
+                temporal ? temporalTrainingSource(dataset_root, rebase_from) : std::optional(dataset_root);
+            if (!training_source) {
+                reportTrainerRestoreFailure(viewer, "The temporal dataset folder is missing its capture manifest", on_failure);
+                return;
             }
             const auto old_root = lfs::io::resolve_dataset_root(rebase_from);
             if (!old_root.empty() &&
@@ -1010,7 +1017,7 @@ namespace lfs::vis::project {
 
             auto params =
                 parameter_manager->createForDataset(
-                    training_source, output_path);
+                    *training_source, output_path);
             if (temporal) {
                 params.temporal_training = true;
                 params.apply_temporal_defaults();
@@ -1065,8 +1072,10 @@ namespace lfs::vis::project {
                 trainer->setParams(params);
                 trainer_manager->setScene(
                     &scene_manager.getScene());
-                trainer_manager->setTrainer(
-                    std::move(trainer));
+                // Bind the saved schedule before the first Ready reconciliation.
+                auto suspension = trainer_manager->suspendAutoScheduleReconciliation(true);
+                trainer_manager->setTrainer(std::move(trainer));
+                trainer_manager->preserveStaticScheduleOnReset();
             } catch (const std::exception& error) {
                 // LFS-CENSUS-OK(empty-catch): trainer-restore failure is notified; the hydrated display model is kept.
                 reportTrainerRestoreFailure(
@@ -1225,6 +1234,7 @@ namespace lfs::vis::project {
         stored_training_kind_ = StoredTrainingKind::None;
         stored_checkpoint_uuid_.reset();
         stored_dataset_output_path_.clear();
+        stored_dataset_hint_.clear();
         stored_max_iterations_ = 0;
         stored_strategy_.clear();
         stored_completed_ = false;
@@ -1233,8 +1243,6 @@ namespace lfs::vis::project {
         training_session_restoring_.store(
             false, std::memory_order_release);
         restore_then_start_.store(
-            false, std::memory_order_release);
-        restore_then_reset_.store(
             false, std::memory_order_release);
         {
             std::lock_guard lock(training_session_mutex_);
@@ -1246,8 +1254,90 @@ namespace lfs::vis::project {
     }
 
     void ProjectLifecycle::abandonStoredTrainingSession() {
+        ++training_session_generation_;
+        pending_dataset_relocation_.reset();
+        viewer_.gui_session_restore_.discardPendingMetrics();
+        viewer_.retained_project_session_.metrics = {};
         clearStoredTrainingSession();
         cached_bound_checkpoint_iteration_.reset();
+    }
+
+    bool ProjectLifecycle::hydrationInFlight() const {
+        const auto hydration = hydration_.load(std::memory_order_acquire);
+        return hydration == Hydration::ShellReady || hydration == Hydration::Hydrating;
+    }
+
+    bool ProjectLifecycle::storedSessionCurrent(const std::uint64_t epoch, const std::uint64_t session) const {
+        return epoch_.load(std::memory_order_acquire) == epoch && training_session_generation_ == session;
+    }
+
+    lfs::Result<ProjectLifecycle::TrainingResetSource>
+    ProjectLifecycle::resolveTrainingResetSource() const {
+        const auto* const manager = viewer_.getSceneManager();
+        if (!manager || !manager->hasDataset()) {
+            return fail<TrainingResetSource>(
+                lfs::ErrorCode::FailedPrecondition,
+                "Load a dataset first.",
+                "Reset needs the dataset the current cameras were loaded from",
+                "training.reset");
+        }
+        TrainingResetSource source;
+        const auto* const loader = viewer_.getDataLoader();
+        if (const auto* const trainer = viewer_.getTrainer()) {
+            source.params = trainer->getParams();
+        } else if (loader && !loader->getParameters().dataset.data_path.empty()) {
+            source.params = loader->getParameters();
+        } else {
+            // A stored session that was never resumed: the saved settings split its cameras.
+            source.params.temporal_training = manager->hasTemporalCapture();
+            if (document_) {
+                if (auto saved = document_->parameters().snapshot()) {
+                    source.params.optimization = saved->active_optimization();
+                    source.params.dataset = std::move(saved->dataset);
+                }
+            }
+        }
+        auto established = source.params.temporal_training ? source.params.dataset.data_path
+                                                           : manager->getDatasetPath();
+        if (!established.empty() && lfs::core::native_fs::exists(established)) {
+            source.path = std::move(established);
+            return source;
+        }
+
+        // Hydration normally establishes the source, and a moved dataset leaves it stale.
+        // Resolve it as Resume would, honoring relocation, embedded extraction, temporal
+        // manifests and the stored checkpoint's own dataset path.
+        std::filesystem::path saved_source;
+        const auto root = document_ ? resolveDatasetRootForTrainer(*document_, stored_dataset_hint_, &saved_source)
+                                    : std::nullopt;
+        // The live cameras name the root they were loaded from.
+        if (!established.empty())
+            saved_source = std::move(established);
+        if (!root || root->empty() || !lfs::core::native_fs::exists(*root)) {
+            return fail<TrainingResetSource>(
+                lfs::ErrorCode::NotFound,
+                "The project's dataset was not found.",
+                std::format("Reset could not resolve the project dataset root '{}'",
+                            root ? lfs::core::path_to_utf8(*root) : std::string{}),
+                "training.reset");
+        }
+        auto path = source.params.temporal_training ? temporalTrainingSource(*root, saved_source)
+                                                    : std::optional(*root);
+        if (!path) {
+            return fail<TrainingResetSource>(
+                lfs::ErrorCode::NotFound,
+                "The temporal dataset folder is missing its capture manifest.",
+                "Reset found no capture manifest in the resolved temporal dataset root",
+                "training.reset");
+        }
+        source.path = std::move(*path);
+        auto saved_root = lfs::io::resolve_dataset_root(saved_source);
+        auto reload_root = lfs::io::resolve_dataset_root(source.path);
+        if (!saved_root.empty() && saved_root.lexically_normal() != reload_root.lexically_normal()) {
+            source.moved_from = std::move(saved_root);
+            source.moved_to = std::move(reload_root);
+        }
+        return source;
     }
 
     bool ProjectLifecycle::keepStoredCheckpointChapters() const {
@@ -1289,6 +1379,7 @@ namespace lfs::vis::project {
         stored_training_kind_ = StoredTrainingKind::None;
         stored_checkpoint_uuid_.reset();
         stored_dataset_output_path_.clear();
+        stored_dataset_hint_.clear();
         stored_max_iterations_ = 0;
         stored_strategy_.clear();
         stored_completed_ = false;
@@ -1345,6 +1436,8 @@ namespace lfs::vis::project {
             stored_dataset_output_path_ =
                 report.pending_parameters.dataset
                     .output_path;
+            stored_dataset_hint_ = report.checkpoint_params ? report.checkpoint_params->dataset.data_path
+                                                            : report.pending_parameters.dataset.data_path;
             fill_facts();
             if (report.checkpoint_header->iteration < 0) {
                 std::lock_guard lock(training_session_mutex_);
@@ -1384,6 +1477,7 @@ namespace lfs::vis::project {
                 return false;
             }
             auto ckpt_params = std::move(*parsed_params);
+            stored_dataset_hint_ = ckpt_params.dataset.data_path;
             const auto ckpt_dataset_root =
                 resolveDatasetRootForTrainer(
                     *document_,
@@ -1458,9 +1552,10 @@ namespace lfs::vis::project {
         const auto expected_iteration =
             cached_bound_checkpoint_iteration_.value_or(-1);
         const auto output_path = stored_dataset_output_path_;
+        const auto session = training_session_generation_;
         std::lock_guard lock(thread_mutex_);
         hydration_threads_.emplace_back(
-            [this, epoch, document, kind, checkpoint_uuid,
+            [this, epoch, session, document, kind, checkpoint_uuid,
              expected_iteration, output_path](
                 const std::stop_token stop) {
                 const auto complete = [this, epoch, document](
@@ -1547,9 +1642,6 @@ namespace lfs::vis::project {
                 const bool then_start =
                     restore_then_start_.exchange(
                         false, std::memory_order_acq_rel);
-                const bool then_reset =
-                    restore_then_reset_.exchange(
-                        false, std::memory_order_acq_rel);
                 complete(installed, std::move(restore_error),
                          !restore_notification.empty());
                 if (!installed) {
@@ -1568,32 +1660,14 @@ namespace lfs::vis::project {
                     },
                     .cancel = {},
                 });
-                if (then_reset) {
-                    viewer_.postWork({
-                        .run =
-                            [this, epoch] {
-                                if (epoch_.load(
-                                        std::memory_order_acquire) !=
-                                    epoch) {
-                                    return;
-                                }
-                                lfs::core::events::cmd::
-                                    ResetTraining{}
-                                        .emit();
-                            },
-                        .cancel = {},
-                    });
-                    return;
-                }
                 if (!then_start) {
                     return;
                 }
                 viewer_.postWork({
                     .run =
-                        [this, epoch] {
-                            if (epoch_.load(
-                                    std::memory_order_acquire) !=
-                                epoch) {
+                        [this, epoch, session] {
+                            // A Reset after the restore completed replaced this trainer.
+                            if (!storedSessionCurrent(epoch, session)) {
                                 return;
                             }
                             if (auto started =
@@ -1619,8 +1693,11 @@ namespace lfs::vis::project {
 
     lfs::Result<void>
     ProjectLifecycle::restoreTrainingSession(
-        const bool then_start,
-        const bool then_reset) {
+        const bool then_start) {
+        TrainingAdmission admission(*this);
+        if (!admission)
+            return fail<void>(lfs::ErrorCode::FailedPrecondition, "Training session is busy.",
+                              "Reset or restore already owns training admission", "training.restore");
         if (!training_session_hydrated_.load(std::memory_order_acquire) && stored_training_kind_ != StoredTrainingKind::None) {
             if (const auto* trainer = viewer_.getTrainerManager()) {
                 if (const auto blocked = trainer->getResourceBlockedReason(TrainingAction::Resume);
@@ -1633,18 +1710,10 @@ namespace lfs::vis::project {
             restore_then_start_.store(
                 true, std::memory_order_release);
         }
-        if (then_reset) {
-            restore_then_reset_.store(
-                true, std::memory_order_release);
-        }
         if (training_session_hydrated_.load(
                 std::memory_order_acquire)) {
             if (then_start) {
                 restore_then_start_.store(
-                    false, std::memory_order_release);
-            }
-            if (then_reset) {
-                restore_then_reset_.store(
                     false, std::memory_order_release);
             }
             return {};
@@ -1652,8 +1721,6 @@ namespace lfs::vis::project {
         if (stored_training_kind_ ==
             StoredTrainingKind::None) {
             restore_then_start_.store(
-                false, std::memory_order_release);
-            restore_then_reset_.store(
                 false, std::memory_order_release);
             return {};
         }
@@ -3101,6 +3168,7 @@ namespace lfs::vis::project {
     }
 
     ProjectLifecycle::~ProjectLifecycle() {
+        recovery_actions_.reset();
         if (pending_collision_open_) {
             pending_collision_open_->worker.request_stop();
             pending_collision_open_.reset(); // join before the viewer or candidate is destroyed
@@ -3390,6 +3458,7 @@ namespace lfs::vis::project {
         std::filesystem::path rebase_from) {
         const auto epoch =
             epoch_.load(std::memory_order_acquire);
+        const auto session = training_session_generation_;
         if (rebase_from.empty()) {
             rebase_from = missing_path;
         }
@@ -3399,17 +3468,15 @@ namespace lfs::vis::project {
             manifest = lfs::core::has_extension(rebase_from, ".json") ? rebase_from.filename() : std::filesystem::path{};
         beginPendingDatasetRelocation(
             std::move(missing_path), std::move(manifest),
-            [this, epoch,
+            [this, epoch, session,
              output_path = std::move(output_path),
              old_root = std::move(rebase_from)](
                 const std::filesystem::path& new_root) {
                 if (!viewer_.postWork({
                         .run =
-                            [this, epoch, output_path,
+                            [this, epoch, session, output_path,
                              old_root, new_root] {
-                                if (epoch_.load(
-                                        std::memory_order_acquire) !=
-                                    epoch) {
+                                if (!storedSessionCurrent(epoch, session)) {
                                     return;
                                 }
                                 auto* scene_manager =
@@ -3451,20 +3518,19 @@ namespace lfs::vis::project {
         const int expected_iteration) {
         const auto epoch =
             epoch_.load(std::memory_order_acquire);
+        const auto session = training_session_generation_;
         beginPendingDatasetRelocation(
             std::move(missing_path), ckpt_params.temporal_training ? std::optional(ckpt_params.dataset.data_path.filename()) : std::nullopt,
-            [this, epoch, checkpoint_uuid, ckpt_params,
+            [this, epoch, session, checkpoint_uuid, ckpt_params,
              expected_iteration](
                 const std::filesystem::path& new_root) {
                 if (!viewer_.postWork({
                         .run =
-                            [this, epoch, checkpoint_uuid,
+                            [this, epoch, session, checkpoint_uuid,
                              ckpt_params,
                              expected_iteration,
                              new_root] {
-                                if (epoch_.load(
-                                        std::memory_order_acquire) !=
-                                    epoch) {
+                                if (!storedSessionCurrent(epoch, session)) {
                                     return;
                                 }
                                 if (!document_ ||
@@ -3811,6 +3877,130 @@ namespace lfs::vis::project {
         clearAutosaveFailureBackoff();
     }
 
+    void ProjectLifecycle::resetSaveRecovery() {
+        recovery_actions_.reset();
+        autosave_failure_destination_.reset();
+        autosave_failure_prompts_suppressed_ = false;
+        clearAutosaveFailureBackoff();
+    }
+
+    void ProjectLifecycle::publishSaveFailure(const lfs::Error& cause, SaveIntent intent) {
+        using namespace lichtfeld::Strings;
+        const auto detail = developerError(cause);
+        if (cause.code() == lfs::ErrorCode::Cancelled ||
+            (intent.autosave && isStaleAutosaveBasePublicationError(detail)))
+            return;
+
+        const bool disk_full = lfs::core::is_disk_space_save_error(detail) ||
+                               lfs::core::is_disk_space_save_error(cause.user_message());
+        if (intent.autosave) {
+            scheduleAutosaveFailureBackoff();
+            LOG_WARN("Autosave deferred: {}", detail);
+            if (cause.code() == lfs::ErrorCode::ResourceExhausted && !disk_full) {
+                if (!autosave_memory_warning_published_ && !autosave_failure_prompts_suppressed_) {
+                    publishAutosaveMemoryWarning(cause);
+                    autosave_memory_warning_published_ = true;
+                }
+                return;
+            }
+            if (autosave_failure_prompts_suppressed_ || autosave_failure_destination_ == intent.destination)
+                return;
+            autosave_failure_destination_ = intent.destination;
+        } else {
+            LOG_ERROR("Project save failed: {}", detail);
+            if (application_close_pending_ || viewer_.pending_training_action_ == VisualizerImpl::PendingTrainingAction::CloseSave)
+                lfs::core::events::cmd::CancelExit{}.emit();
+        }
+
+        if (intent.destination.empty() && document_)
+            intent.destination = recovered_master_path_.value_or(document_->source_path().value_or(std::filesystem::path{}));
+        if (intent.destination.empty() && viewer_.getTrainer())
+            intent.destination = viewer_.getTrainer()->bound_project_path().value_or(std::filesystem::path{});
+        const auto folder = lfs::core::path_to_utf8(intent.destination.parent_path());
+        auto message = intent.autosave ? LOCF(Runtime::AUTOSAVE_RECOVERY, folder)
+                                       : LOCF(Runtime::PROJECT_SAVE_RECOVERY, intent.destination.empty() ? std::string(LOC("python_console.untitled")) : lfs::core::path_to_utf8(intent.destination));
+        lfs::SmallFields fields;
+        if (disk_full) {
+            message += "\n";
+            message += intent.autosave ? LOCF("runtime.autosave_no_disk_space", folder) : LOC("disk_space_dialog.title");
+            const auto add_size = [&](std::string_view key, const char* label) {
+                if (const auto bytes = errorFieldBytes(cause, key)) {
+                    fields.add(key, static_cast<std::uint64_t>(bytes));
+                    message += std::format("\n{} {:.2f} MiB", LOC(label), bytes / (1024.0 * 1024.0));
+                }
+            };
+            add_size("required_bytes", DiskSpaceDialog::REQUIRED_LABEL);
+            add_size("available_bytes", DiskSpaceDialog::AVAILABLE_LABEL);
+            message += "\n";
+            message += LOC(DiskSpaceDialog::INSTRUCTION);
+        }
+        message += "\n\n";
+        message += LOC(Runtime::SAVE_RECOVERY_CONTINUE);
+
+        if (!recovery_actions_)
+            recovery_actions_ = std::make_shared<int>(0);
+        const auto current = [this, lifetime = std::weak_ptr(recovery_actions_), document = std::weak_ptr(document_), epoch = documentEpoch()] {
+            return !lifetime.expired() && documentEpoch() == epoch && document.lock() == document_;
+        };
+        using Kind = lfs::ErrorActionKind;
+        std::vector<lfs::ErrorAction> actions{
+            {Kind::ChoosePath, LOC(ErrorActions::SAVE_ELSEWHERE), [current](lfs::OperationId) {
+                 if (current())
+                     lfs::core::events::cmd::ProjectSaveAs{}.emit();
+             }},
+            {Kind::Retry, LOC(ErrorActions::RETRY), [this, current, intent](lfs::OperationId) {
+                 if (current())
+                     retryFailedSave(intent);
+             }},
+            {Kind::Dismiss, LOC("unsaved_work.continue_without_saving"), [this, current](lfs::OperationId) {
+                 if (current())
+                     autosave_failure_prompts_suppressed_ = true;
+             }},
+        };
+        auto error = lfs::make_error(lfs::ErrorInit{
+            .code = cause.code(),
+            .domain = lfs::ErrorDomain::IO,
+            .user_message = std::move(message),
+            .detail = detail,
+            .detection = LFS_SOURCE_SITE_CURRENT(),
+            .fields = std::move(fields),
+            .native = cause.native()});
+        lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
+            .error = std::move(error).with_context(gui::error_op::kSave, LFS_SOURCE_SITE_CURRENT()),
+            .surface = lfs::ErrorSurface::Modal,
+            .actions = std::move(actions),
+            .operation_id = lfs::OperationId::generate()});
+    }
+
+    void ProjectLifecycle::retryFailedSave(const SaveIntent& intent) {
+        if (intent.autosave) {
+            clearAutosaveFailureBackoff();
+            autosave_failure_destination_.reset();
+            if (!isBackgroundAutosaveSuppressed() && !viewer_.jobs().anyRunning(JobType::DatasetEmbed) &&
+                (!isTrainingWriteWindowOpen() || (viewer_.getTrainerManager() && viewer_.getTrainerManager()->isTrainingActive())))
+                attemptAutosave();
+            return;
+        }
+        if (!intent.save_as && !hasSourcePath()) {
+            lfs::core::events::cmd::ProjectSaveAs{}.emit();
+            return;
+        }
+        auto saved = intent.save_as ? saveAs(intent.destination, intent.regenerate_preview, intent.replace_approved, intent.fresh_training_start)
+                                    : save(intent.regenerate_preview);
+        if (!saved)
+            publishSaveFailure(saved.error(), intent);
+    }
+
+    void ProjectLifecycle::attemptAutosave() {
+        if (auto started = startAutosave(); !started) {
+            last_project_write_error_ = developerError(started.error());
+            const auto destination = document_->source_path()
+                                         ? lfs::io::project::autosave_sidecar_path(recovered_master_path_.value_or(*document_->source_path()))
+                                         : lfs::io::project::scratch_autosave_path(scratchAutosaveDirectory(), document_->project_uuid());
+            publishSaveFailure(started.error(), {.destination = destination, .autosave = true});
+        }
+    }
+
     void ProjectLifecycle::clearAutosaveFailureBackoff() {
         autosave_failure_backoff_seconds_ = 0;
         autosave_retry_not_before_ = {};
@@ -4024,7 +4214,7 @@ namespace lfs::vis::project {
         const bool regenerate_preview = *pending_explicit_save_regenerate_preview_;
         pending_explicit_save_regenerate_preview_.reset();
         if (auto saved = save(regenerate_preview); !saved) {
-            LOG_ERROR("Queued project save failed: {}", developerError(saved.error()));
+            publishSaveFailure(saved.error(), {.regenerate_preview = regenerate_preview});
         }
     }
 
@@ -4380,6 +4570,7 @@ namespace lfs::vis::project {
         }
         project_write_job_ = *handle;
         project_write_purpose_ = purpose;
+        project_write_intent_ = {};
         project_write_shader_token_ = captured_shader_token_;
         project_write_destination_ =
             destination;
@@ -4908,8 +5099,7 @@ namespace lfs::vis::project {
         std::filesystem::path master_path,
         const std::uint64_t dirty_epoch,
         const std::uint64_t scene_serial) {
-        auto* const trainer =
-            viewer_.getTrainer();
+        auto trainer = viewer_.getTrainerManager() ? viewer_.getTrainerManager()->retainTrainerForProjectWrite() : nullptr;
         if (!trainer || request_id == 0) {
             return fail<void>(
                 lfs::ErrorCode::FailedPrecondition,
@@ -4934,8 +5124,10 @@ namespace lfs::vis::project {
         if (project_write_thread_.joinable()) {
             project_write_thread_.join();
         }
+        training_write_owner_ = trainer;
         project_write_job_ = *handle;
         project_write_purpose_ = purpose;
+        project_write_intent_ = {};
         project_write_shader_token_ = captured_shader_token_;
         project_write_destination_ =
             std::move(master_path);
@@ -4995,17 +5187,17 @@ namespace lfs::vis::project {
                             if (metrics
                                     .last_failed_request_id >=
                                 request_id) {
+                                // A newer request can finish before this monitor wakes. Its
+                                // diagnostics must never become this request's recovery prompt.
+                                if (metrics.last_failed_request_id != request_id || metrics.last_writer_error.empty()) {
+                                    canceled = true;
+                                    break;
+                                }
                                 typed_error = metrics.last_writer_typed_error;
                                 if (typed_error) {
                                     error_code = typed_error->code();
                                 }
-                                error =
-                                    metrics
-                                            .last_writer_error
-                                            .empty()
-                                        ? "The training snapshot request was superseded or failed"
-                                        : metrics
-                                              .last_writer_error;
+                                error = metrics.last_writer_error;
                                 break;
                             }
                             if (metrics
@@ -5043,6 +5235,7 @@ namespace lfs::vis::project {
             viewer_.jobs().failed(
                 *handle, error.what());
             viewer_.jobs().free(*handle);
+            training_write_owner_.reset();
             project_write_job_.reset();
             project_write_purpose_ =
                 ProjectWritePurpose::None;
@@ -5115,6 +5308,9 @@ namespace lfs::vis::project {
 
     lfs::Result<void>
     ProjectLifecycle::prepareTrainingStartProject(const bool wait_for_write) {
+        if (training_admission_.test())
+            return fail<void>(lfs::ErrorCode::FailedPrecondition, "Training session is busy.",
+                              "Reset or restore owns training admission", "project.training");
         if (pending_collision_open_) {
             return fail<void>(lfs::ErrorCode::FailedPrecondition,
                               "Wait for project opening before starting training.",
@@ -5264,6 +5460,9 @@ namespace lfs::vis::project {
 
     lfs::Result<void>
     ProjectLifecycle::prepareTrainingStartProjectAsync(std::function<lfs::Result<void>()> on_ready) {
+        if (training_admission_.test())
+            return fail<void>(lfs::ErrorCode::FailedPrecondition, "Training session is busy.",
+                              "Reset or restore owns training admission", "project.training");
         if (pending_collision_open_) {
             return fail<void>(lfs::ErrorCode::FailedPrecondition,
                               "Wait for project opening before starting training.",
@@ -5537,7 +5736,7 @@ namespace lfs::vis::project {
     ProjectLifecycle::startLiveTrainingSnapshotWrite(
         const ProjectWritePurpose purpose,
         const bool regenerate_preview) {
-        auto* trainer = viewer_.getTrainer();
+        auto trainer = viewer_.getTrainerManager() ? viewer_.getTrainerManager()->retainTrainerForProjectWrite() : nullptr;
         if (!trainer || !document_ ||
             !document_->source_path()) {
             return fail<void>(
@@ -5587,11 +5786,14 @@ namespace lfs::vis::project {
             trainer->consume_requested_project_snapshot(
                 trainer->project_snapshot_iteration());
         }
-        return startTrainingWrite(
+        auto started = startTrainingWrite(
             purpose, request_id, destination,
             document_->dirty_epoch(),
             scene_mutation_serial_.load(
                 std::memory_order_acquire));
+        if (started)
+            project_write_intent_.regenerate_preview = regenerate_preview;
+        return started;
     }
 
     lfs::Result<void>
@@ -6387,7 +6589,8 @@ namespace lfs::vis::project {
                 }
             }
             jobs.completed(*project_write_job_);
-            clearAutosaveFailureBackoff();
+            if (was_autosave || rebases_project_dirty_state)
+                resetSaveRecovery();
             if (was_autosave) {
                 last_autosaved_shader_token_ = project_write_shader_token_;
                 autosave_sequence_ = std::max(
@@ -6403,7 +6606,6 @@ namespace lfs::vis::project {
                     std::chrono::steady_clock::
                         now();
                 autosave_quiesce_logged_ = false;
-                autosave_disk_full_destination_.reset();
             } else if (
                 !dest_is_scratch &&
                 (project_write_purpose_ ==
@@ -6439,6 +6641,21 @@ namespace lfs::vis::project {
                 }
                 cleanupRecoverySession();
                 resetMaintenanceClocks();
+                if (project_write_purpose_ == ProjectWritePurpose::ExplicitSave ||
+                    project_write_purpose_ == ProjectWritePurpose::SaveAs ||
+                    project_write_purpose_ == ProjectWritePurpose::CloseSave) {
+                    if (auto* trainer = viewer_.getTrainer()) {
+                        const auto completed =
+                            trainer->get_project_snapshot_metrics().capture.completed_snapshots;
+                        resetAdoptedSnapshotCountOnServiceRestart(completed);
+                        if (const auto superseded =
+                                trainer->acknowledge_superseded_unpublished_writer_failure(
+                                    adopted_training_snapshot_count_)) {
+                            adopted_training_snapshot_count_ =
+                                std::max(adopted_training_snapshot_count_, *superseded);
+                        }
+                    }
+                }
                 bindTrainerSnapshotTarget();
             } else if (
                 project_write_purpose_ ==
@@ -6474,83 +6691,20 @@ namespace lfs::vis::project {
                 LOG_INFO(
                     "Autosave skipped because the master moved: {}",
                     error);
+            } else if (was_autosave || rebases_project_dirty_state) {
+                auto intent = project_write_intent_;
+                intent.destination = project_write_destination_;
+                intent.autosave = was_autosave;
+                if (project_write_purpose_ == ProjectWritePurpose::CloseSave)
+                    intent.regenerate_preview = false;
+                if (!last_project_write_typed_error_)
+                    last_project_write_typed_error_ = lifecycleError(
+                        last_project_write_error_code_.value_or(lfs::ErrorCode::Unavailable), {}, error);
+                publishSaveFailure(*last_project_write_typed_error_, std::move(intent));
+            } else if (last_project_write_typed_error_) {
+                publishProjectToast(*last_project_write_typed_error_, gui::error_op::kSave);
             } else {
-                const bool disk_full =
-                    lfs::core::is_disk_space_save_error(error);
-                const bool memory_deferred =
-                    was_autosave && !disk_full &&
-                    last_project_write_error_code_ ==
-                        lfs::ErrorCode::ResourceExhausted;
-                if (memory_deferred) {
-                    LOG_WARN(
-                        "Autosave deferred: {}",
-                        error);
-                    if (!autosave_memory_warning_published_) {
-                        if (last_project_write_typed_error_) {
-                            publishAutosaveMemoryWarning(
-                                *last_project_write_typed_error_);
-                        } else {
-                            publishAutosaveMemoryWarning(error);
-                        }
-                        autosave_memory_warning_published_ = true;
-                    }
-                } else if (!was_autosave && disk_full) {
-                    LOG_ERROR(
-                        "Project background write failed: {}",
-                        error);
-                    const auto& typed = last_project_write_typed_error_;
-                    lfs::core::events::state::DiskSpaceSaveFailed{
-                        .iteration = 0,
-                        .path = project_write_destination_,
-                        .error = lfs::core::DISK_SPACE_SAVE_ERROR_MESSAGE,
-                        .required_bytes = typed ? errorFieldBytes(*typed, "required_bytes") : 0,
-                        .available_bytes = typed ? errorFieldBytes(*typed, "available_bytes") : 0,
-                        .is_disk_space_error = true,
-                        .is_project_save = true}
-                        .emit();
-                } else if (disk_full) {
-                    // Autosave only toasts; name the folder so the full volume is visible.
-                    // Once per failure streak: backoff retries of the same write stay quiet.
-                    LOG_ERROR(
-                        "Project background write failed: {}",
-                        error);
-                    if (autosave_disk_full_destination_ !=
-                        project_write_destination_) {
-                        autosave_disk_full_destination_ =
-                            project_write_destination_;
-                        publishProjectToast(
-                            lfs::ErrorCode::ResourceExhausted,
-                            lfs::ErrorDomain::IO,
-                            LOCF("runtime.autosave_no_disk_space",
-                                 lfs::core::path_to_utf8(
-                                     project_write_destination_.parent_path())),
-                            gui::error_op::kSave);
-                    }
-                } else {
-                    LOG_ERROR(
-                        "Project background write failed: {}",
-                        error);
-                    if (last_project_write_typed_error_ &&
-                        !last_project_write_typed_error_
-                             ->user_message()
-                             .empty()) {
-                        publishProjectToast(
-                            *last_project_write_typed_error_,
-                            gui::error_op::kSave);
-                    } else {
-                        publishProjectToast(
-                            last_project_write_error_code_.value_or(
-                                lfs::ErrorCode::Unavailable),
-                            lfs::ErrorDomain::IO,
-                            error,
-                            gui::error_op::kSave);
-                    }
-                }
-            }
-            if (was_autosave &&
-                !isStaleAutosaveBasePublicationError(
-                    error)) {
-                scheduleAutosaveFailureBackoff();
+                publishProjectToast(last_project_write_error_code_.value_or(lfs::ErrorCode::Unavailable), lfs::ErrorDomain::IO, error, gui::error_op::kSave);
             }
         }
         const bool close_save =
@@ -6583,6 +6737,7 @@ namespace lfs::vis::project {
             }
         }
         jobs.free(*project_write_job_);
+        training_write_owner_.reset();
         project_write_job_.reset();
         project_write_purpose_ =
             ProjectWritePurpose::None;
@@ -6615,6 +6770,8 @@ namespace lfs::vis::project {
         // step is left to run its save hooks: a frame runs them, the end once the writer is
         // done. Before a pending training start, so a save's hooks come before training's.
         if (auto* const trainer = viewer_.getTrainer()) {
+            if (auto failure = trainer->take_scheduled_save_failure())
+                publishSaveFailure(failure->error, {.destination = failure->destination});
             if (const auto* const manager = viewer_.getTrainerManager();
                 !manager || !manager->hasLiveTrainingThread()) {
                 trainer->run_save_hooks();
@@ -6757,31 +6914,7 @@ namespace lfs::vis::project {
                         .autosave_quiet_seconds)) {
             return;
         }
-        if (auto started = startAutosave();
-            !started) {
-            const auto& cause = started.error();
-            last_project_write_error_ =
-                developerError(
-                    cause);
-            if (cause.code() ==
-                    lfs::ErrorCode::ResourceExhausted &&
-                !autosave_memory_warning_published_) {
-                const auto message =
-                    cause.user_message().empty()
-                        ? last_project_write_error_
-                        : std::string(cause.user_message());
-                LOG_WARN(
-                    "Autosave deferred: {}",
-                    message);
-                publishAutosaveMemoryWarning(cause);
-                autosave_memory_warning_published_ = true;
-            } else {
-                LOG_WARN(
-                    "Autosave deferred: {}",
-                    last_project_write_error_);
-            }
-            scheduleAutosaveFailureBackoff();
-        }
+        attemptAutosave();
     }
 
     void ProjectLifecycle::noteProjectFrameRendered(
@@ -7012,6 +7145,23 @@ namespace lfs::vis::project {
     lfs::Result<void>
     ProjectLifecycle::adoptCompletedTrainingSnapshot(
         const TrainingSnapshotAdoption reason) {
+        if (reason == TrainingSnapshotAdoption::Automatic && training_admission_.test())
+            return {};
+        auto* trainer = viewer_.getTrainer();
+        if (!trainer)
+            return {};
+        PreparedTrainingSnapshot prepared;
+        if (auto result = prepareTrainingSnapshot(trainer->get_project_snapshot_metrics(), reason, prepared); !result)
+            return result;
+        commitTrainingSnapshot(std::move(prepared));
+        return {};
+    }
+
+    template <typename SnapshotMetrics>
+    lfs::Result<void>
+    ProjectLifecycle::prepareTrainingSnapshot(
+        const SnapshotMetrics& metrics, const TrainingSnapshotAdoption reason, PreparedTrainingSnapshot& prepared) {
+        prepared.count = adopted_training_snapshot_count_;
         // ForceExit still suppresses adoption. Close-pending
         // only blocks *silent* snapshot adoption (info /
         // hasDirtyProject) so a background trainer write
@@ -7023,25 +7173,15 @@ namespace lfs::vis::project {
              reason != TrainingSnapshotAdoption::WriteSettlement)) {
             return {};
         }
-        auto* trainer = viewer_.getTrainer();
-        if (!trainer) {
+        if (metrics.capture.completed_snapshots < prepared.count)
+            prepared.count = 0;
+        if (metrics.writer_in_flight || metrics.last_path.empty() || metrics.capture.completed_snapshots <= prepared.count)
             return {};
-        }
-        const auto metrics =
-            trainer->get_project_snapshot_metrics();
-        resetAdoptedSnapshotCountOnServiceRestart(
-            metrics.capture.completed_snapshots);
-        if (metrics.writer_in_flight ||
-            metrics.last_path.empty()) {
-            return {};
-        }
-        const bool counter_advanced =
-            metrics.capture.completed_snapshots >
-            adopted_training_snapshot_count_;
-        if (!counter_advanced) {
-            return {};
-        }
-        if (!metrics.last_writer_error.empty()) {
+        if (metrics.writer_failed_before_publish || !metrics.last_writer_error.empty()) {
+            // Capture can finish before publication fails. The caller still
+            // validates the existing master before starting the replacement.
+            if (reason == TrainingSnapshotAdoption::BeforeExplicitSave && metrics.writer_failed_before_publish)
+                return {};
             // A failed first write has no published head to adopt. The write
             // job reports the error, and the next Save As can retry the bind.
             if (reason == TrainingSnapshotAdoption::BeforeExplicitSave &&
@@ -7063,39 +7203,35 @@ namespace lfs::vis::project {
                 .geometry = {},
                 .defer_geometry_payloads = true,
             });
-        if (!opened) {
-            if (!metrics.last_writer_error.empty()) {
-                return fail<void>(
-                    lfs::ErrorCode::Unavailable,
-                    "The latest training project generation failed.",
-                    metrics.last_writer_error,
-                    "project.training_snapshot");
-            }
-            return lfs::Status::failure(
-                std::move(opened).error());
-        }
-        if (document_ &&
-            document_->source_path() &&
-            projectMruPathsEqual(
-                document_->source_path()
-                    ->lexically_normal(),
-                metrics.last_path
-                    .lexically_normal()) &&
-            documentMatchesOpenedHead(
-                *document_, *opened)) {
-            adopted_training_snapshot_count_ =
-                metrics.capture
-                    .completed_snapshots;
+        if (!opened)
+            return lfs::Status::failure(std::move(opened).error());
+        prepared.adopted = true;
+        prepared.count = metrics.capture.completed_snapshots;
+        if (document_ && document_->source_path() &&
+            projectMruPathsEqual(document_->source_path()->lexically_normal(), metrics.last_path.lexically_normal()) &&
+            documentMatchesOpenedHead(*document_, *opened))
             return {};
+        prepared.path = metrics.last_path;
+        prepared.document = std::make_shared<ProjectDocument>(std::move(*opened));
+        return {};
+    }
+
+    void ProjectLifecycle::commitTrainingSnapshot(PreparedTrainingSnapshot prepared, const bool replacing) {
+        if (prepared.adopted)
+            resetSaveRecovery();
+        // The incoming snapshot service starts its own counter at zero.
+        adopted_training_snapshot_count_ = replacing ? 0 : prepared.count;
+        if (!prepared.document) {
+            if (replacing)
+                abandonStoredTrainingSession();
+            return;
         }
         const bool adopts_pending_preparation = pending_training_start_ &&
                                                 pending_training_write_started_ &&
                                                 project_write_purpose_ == ProjectWritePurpose::TrainingExplicitSave &&
                                                 pending_training_document_.lock() == document_ &&
                                                 pending_training_trainer_generation_ == viewer_.getTrainerManager()->trainerGeneration();
-        document_ =
-            std::make_shared<ProjectDocument>(
-                std::move(*opened));
+        document_ = std::move(prepared.document);
         epoch_.fetch_add(1, std::memory_order_acq_rel);
         if (adopts_pending_preparation)
             pending_training_document_ = document_;
@@ -7103,31 +7239,36 @@ namespace lfs::vis::project {
         captured_splat_serials_.clear();
         cached_project_info_.reset();
         cached_bound_checkpoint_iteration_.reset();
-        clearStoredTrainingSession();
-        adopted_training_snapshot_count_ =
-            metrics.capture.completed_snapshots;
+        if (replacing)
+            abandonStoredTrainingSession();
+        else
+            clearStoredTrainingSession();
         hydration_.store(
             Hydration::Complete,
             std::memory_order_release);
         hydration_error_.clear();
-        if (!isScratchPath(metrics.last_path)) {
-            {
-                const std::lock_guard lock(
-                    settings_mutex_);
-                rememberProject(
-                    settings_,
-                    document_->project_uuid(),
-                    metrics.last_path);
+        try {
+            if (!isScratchPath(prepared.path)) {
+                {
+                    const std::lock_guard lock(
+                        settings_mutex_);
+                    rememberProject(
+                        settings_,
+                        document_->project_uuid(),
+                        prepared.path);
+                }
+                if (auto persisted = persistSettings();
+                    !persisted) {
+                    LOG_WARN(
+                        "Training project generation was adopted, but MRU settings failed: {}",
+                        developerError(persisted.error()));
+                }
             }
-            if (auto persisted = persistSettings();
-                !persisted) {
-                LOG_WARN(
-                    "Training project generation was adopted, but MRU settings failed: {}",
-                    developerError(persisted.error()));
-            }
+        } catch (const std::exception& error) {
+            LOG_WARN("Could not update recent projects after snapshot adoption: {}", error.what());
         }
-        bindTrainerSnapshotTarget();
-        return {};
+        if (!replacing)
+            bindTrainerSnapshotTarget();
     }
 
     void ProjectLifecycle::
@@ -7159,7 +7300,7 @@ namespace lfs::vis::project {
         resetAdoptedSnapshotCountOnServiceRestart(
             metrics.capture.completed_snapshots);
         if (metrics.writer_in_flight ||
-            metrics.last_path.empty() ||
+            metrics.last_path.empty() || metrics.writer_failed_before_publish ||
             !metrics.last_writer_error.empty()) {
             return {};
         }
@@ -7183,17 +7324,43 @@ namespace lfs::vis::project {
                               "Edit Mode cannot preserve temporal motion when detaching the trainer",
                               "project.temporal_training");
         }
+        return prepareForTrainerRelease();
+    }
+
+    lfs::Result<ProjectLifecycle::PreparedTrainingSnapshot>
+    ProjectLifecycle::prepareTrainerReplacement() {
+        if (isTrainingStartPending() || training_write_owner_ || hydrationInFlight() ||
+            training_session_restoring_.load(std::memory_order_acquire))
+            return fail<PreparedTrainingSnapshot>(lfs::ErrorCode::FailedPrecondition, "Training session is busy.",
+                                                  "Training preparation, restore or project write still owns the session", "training.reset");
+        PreparedTrainingSnapshot prepared;
+        if (const auto* trainer = viewer_.getTrainer()) {
+            const auto metrics = trainer->get_project_snapshot_metrics();
+            if (metrics.request_pending || metrics.writer_failed_before_publish || !metrics.last_writer_error.empty())
+                return fail<PreparedTrainingSnapshot>(lfs::ErrorCode::FailedPrecondition,
+                                                      "The latest training snapshot is pending or failed.", metrics.last_writer_error, "project.training_snapshot");
+            if (auto result = prepareTrainingSnapshot(metrics, TrainingSnapshotAdoption::Automatic, prepared); !result)
+                return std::move(result).error();
+            if (metrics.capture.completed_snapshots > prepared.count)
+                return fail<PreparedTrainingSnapshot>(lfs::ErrorCode::FailedPrecondition,
+                                                      "The final training snapshot is not ready yet.", "Unadopted trainer generation", "project.training_snapshot");
+        }
+        return prepared;
+    }
+
+    lfs::Result<void>
+    ProjectLifecycle::prepareForTrainerRelease() {
         auto* const trainer = viewer_.getTrainer();
         if (!trainer) {
             return {};
         }
         const auto before =
             trainer->get_project_snapshot_metrics();
-        if (before.writer_in_flight) {
+        if (training_write_owner_ || before.request_pending) {
             return fail<void>(
                 lfs::ErrorCode::FailedPrecondition,
-                "Wait for the final training snapshot before entering Edit Mode.",
-                "Edit Mode cannot release the trainer while its project writer still owns the next durable generation",
+                "Wait for the final training snapshot to finish.",
+                "The trainer cannot be released while its project writer still owns the next durable generation",
                 "project.training_snapshot");
         }
         if (auto adopted =
@@ -7207,7 +7374,7 @@ namespace lfs::vis::project {
             adopted_training_snapshot_count_) {
             return fail<void>(
                 lfs::ErrorCode::FailedPrecondition,
-                "The final training snapshot is not ready for Edit Mode.",
+                "The final training snapshot is not ready yet.",
                 "A completed trainer generation remains unadopted; retaining the trainer prevents stale clean proofs",
                 "project.training_snapshot");
         }
@@ -8271,9 +8438,8 @@ namespace lfs::vis::project {
             }
             return rebased;
         }
-        if (auto* trainer = viewer_.getTrainer();
+        if (auto trainer = viewer_.getTrainerManager() ? viewer_.getTrainerManager()->retainTrainerForProjectWrite() : nullptr;
             trainer &&
-            viewer_.getTrainerManager() &&
             (viewer_.getTrainerManager()->hasLiveTrainingThread() ||
              trainer->can_flush_project_snapshot()) &&
             (viewer_.getTrainerManager()->isTrainingActive() ||
@@ -8356,6 +8522,7 @@ namespace lfs::vis::project {
         if (!started) {
             return started;
         }
+        project_write_intent_.regenerate_preview = regenerate_preview;
         close_save_state_.store(
             CloseSaveState::Idle,
             std::memory_order_release);
@@ -8392,6 +8559,7 @@ namespace lfs::vis::project {
             return lfs::Status::failure(
                 std::move(normalized).error());
         }
+        const SaveIntent intent{.destination = *normalized, .save_as = true, .regenerate_preview = regenerate_preview, .replace_approved = allow_existing_destination_replacement, .fresh_training_start = fresh_training_start};
         lfs::core::Uuid save_as_project_uuid;
         const auto current_project_path =
             recovered_master_path_
@@ -8405,9 +8573,8 @@ namespace lfs::vis::project {
             save_as_project_uuid =
                 lfs::core::generate_uuid_v4();
         }
-        if (auto* trainer = viewer_.getTrainer();
+        if (auto trainer = viewer_.getTrainerManager() ? viewer_.getTrainerManager()->retainTrainerForProjectWrite() : nullptr;
             trainer &&
-            viewer_.getTrainerManager() &&
             (viewer_.getTrainerManager()->hasLiveTrainingThread() ||
              trainer->can_flush_project_snapshot()) &&
             (viewer_.getTrainerManager()->isTrainingActive() ||
@@ -8467,13 +8634,16 @@ namespace lfs::vis::project {
                         trainer
                             ->project_snapshot_iteration());
             }
-            return startTrainingWrite(
+            auto started = startTrainingWrite(
                 ProjectWritePurpose::
                     TrainingExplicitSave,
                 request_id, *normalized,
                 document_->dirty_epoch(),
                 scene_mutation_serial_.load(
                     std::memory_order_acquire));
+            if (started)
+                project_write_intent_ = intent;
+            return started;
         }
         if (auto synchronized =
                 synchronizeDocumentFromViewer();
@@ -8544,6 +8714,7 @@ namespace lfs::vis::project {
         if (!started) {
             return started;
         }
+        project_write_intent_ = intent;
         close_save_state_.store(
             CloseSaveState::Idle,
             std::memory_order_release);
@@ -9115,6 +9286,7 @@ namespace lfs::vis::project {
                 *discard_master);
         }
         adopted_training_snapshot_count_ = 0;
+        resetSaveRecovery();
         application_close_pending_ = false;
         suppress_training_adoption_ = false;
         close_save_state_.store(
@@ -10004,6 +10176,7 @@ namespace lfs::vis::project {
         removeScratchAutosave();
         freezeTempProjectDirectory();
         adopted_training_snapshot_count_ = 0;
+        resetSaveRecovery();
         application_close_pending_ = false;
         suppress_training_adoption_ = false;
         close_save_state_.store(
@@ -10441,7 +10614,10 @@ namespace lfs::vis::project {
 
     ProjectLifecycle::CloseSaveStatus
     ProjectLifecycle::beginOrPollCloseSave() {
+        const bool closing = application_close_pending_;
         settleProjectWrite();
+        if (closing && !application_close_pending_)
+            return CloseSaveStatus::Saving; // Settlement cancelled this exit attempt.
         markApplicationClosePending();
         // Keep pumping the window while the reader finishes its current chunk.
         // Joining it in the destructor would make a normal Close look hung.

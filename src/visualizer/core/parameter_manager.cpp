@@ -112,6 +112,7 @@ namespace lfs::vis {
         }
         return lfs::io::project::ParameterManagerSnapshot{
             .cli_step_locked_strategy = cli_step_locked_strategy_,
+            .mask_mode_explicit = mask_mode_explicit_,
             .active_strategy = active_strategy_,
             .mcmc_session = mcmc_session_,
             .mrnf_session = mrnf_session_,
@@ -218,6 +219,7 @@ namespace lfs::vis {
         temporal_auto_ = snapshot.temporal_auto;
         temporal_auto_dataset_.clear();
         dataset_config_ = snapshot.dataset;
+        mask_mode_explicit_ = snapshot.mask_mode_explicit;
         loaded_ = true;
         dirty_.store(false, std::memory_order_release);
         bumpScheduleRevision();
@@ -272,9 +274,12 @@ namespace lfs::vis {
         std::lock_guard lock(params_mutex_);
         if (strategy.empty()) {
             temporal_auto_ = {};
+            mask_mode_explicit_ = {};
         } else {
-            if (core::param::is_valid_strategy_name(strategy))
+            if (core::param::is_valid_strategy_name(strategy)) {
                 temporal_auto_[temporalRoleIndex(strategy)] = {};
+                mask_mode_explicit_[temporalRoleIndex(strategy)] = false;
+            }
         }
         if (strategy.empty() || strategy == "mcmc") {
             mcmc_current_ = mcmc_session_;
@@ -336,6 +341,7 @@ namespace lfs::vis {
         dataset_config_.loading_params = lfs::core::param::LoadingParams{};
         server_config_ = lfs::core::param::ServerConfig{};
         export_formats_.clear();
+        mask_mode_explicit_ = {};
         dirty_.store(false, std::memory_order_release);
         bumpScheduleRevision();
     }
@@ -376,6 +382,7 @@ namespace lfs::vis {
                 &igs_current_references_;
         }
         temporal_auto_[temporalRoleIndex(active_strategy_)] = {};
+        mask_mode_explicit_[temporalRoleIndex(active_strategy_)] = params.overrides.has_optimization_key("mask_mode");
         *session = opt;
         *current = opt;
         *session_references = {};
@@ -414,6 +421,7 @@ namespace lfs::vis {
             setActiveStrategy(params.strategy);
         }
         temporal_auto_[temporalRoleIndex(active_strategy_)] = {};
+        mask_mode_explicit_[temporalRoleIndex(active_strategy_)] = true;
         if (active_strategy_ == "mcmc") {
             mcmc_session_ = params;
             mcmc_current_ = params;
@@ -454,12 +462,14 @@ namespace lfs::vis {
             if (const auto error = candidate->validate_temporal_options(); !error.empty())
                 return std::unexpected(parameter_project_error(lfs::ErrorCode::InvalidArgument, error));
         }
-        importTrainingParams(*candidate);
+        // Only a mask_mode key in the file is an explicit choice.
+        importTrainingParams(*candidate, candidate->overrides.has_optimization_key("mask_mode"));
         markDirty();
         return {};
     }
 
-    void ParameterManager::importTrainingParams(const lfs::core::param::TrainingParameters& params) {
+    void ParameterManager::importTrainingParams(const lfs::core::param::TrainingParameters& params,
+                                                const bool mask_mode_explicit) {
         if (const auto result = ensureLoaded(); !result) {
             LOG_ERROR("Failed to load params: {}", result.error());
             return;
@@ -472,6 +482,7 @@ namespace lfs::vis {
         }
 
         temporal_auto_[temporalRoleIndex(active_strategy_)] = {};
+        mask_mode_explicit_[temporalRoleIndex(active_strategy_)] = mask_mode_explicit;
         const auto assign = [&](auto& slot) {
             auto opt = params.optimization;
             if (params.temporal_training) {
@@ -635,32 +646,48 @@ namespace lfs::vis {
         return true;
     }
 
-    void ParameterManager::bindTrainingDataset(const core::param::DatasetConfig& dataset, const bool temporal, const bool restoring_project) {
+    void ParameterManager::bindTrainingDataset(core::param::DatasetConfig dataset, const bool temporal, const bool restoring_project, const bool default_mask) {
+        auto temporal_path = temporal ? dataset.data_path : std::filesystem::path{};
         std::lock_guard lock(params_mutex_);
         // Project hydration binds its restored presets to the relocated dataset on first use.
         // Resetting the same trainer retains its manual choices.
         if ((!temporal || temporal_auto_dataset_ != dataset.data_path) &&
             !(restoring_project && temporal && temporal_auto_dataset_.empty())) {
-            bool restored_any = false;
+            // Decode every prior schedule before changing any live preset.
+            std::vector<std::pair<size_t, core::param::OptimizationParameters>> restored;
             for (size_t i = 0; i < temporal_auto_.size(); ++i) {
                 if (const auto& source = temporal_auto_[i].source) {
-                    restore_step_schedule(getCurrentParams(io::project::temporal_auto_roles[i]), *source);
-                    restored_any = true;
+                    auto& candidate = restored.emplace_back(i, getCurrentParams(io::project::temporal_auto_roles[i])).second;
+                    restore_step_schedule(candidate, *source);
                 }
             }
+            for (auto& [i, candidate] : restored)
+                getCurrentParams(io::project::temporal_auto_roles[i]) = std::move(candidate);
             if (!restoring_project && temporal_auto_ != io::project::TemporalAutoStates{})
                 markDirty();
-            if (restored_any)
+            if (!restored.empty())
                 bumpScheduleRevision();
             temporal_auto_ = {};
         }
-        temporal_auto_dataset_ = temporal ? dataset.data_path : std::filesystem::path{};
-        dataset_config_ = dataset;
+        if (default_mask) {
+            getActiveParams().mask_mode = core::param::MaskMode::Ignore;
+            markDirty();
+        }
+        temporal_auto_dataset_ = std::move(temporal_path);
+        dataset_config_ = std::move(dataset);
     }
 
     bool ParameterManager::temporalAutoManual() const {
         std::lock_guard lock(params_mutex_);
         return temporal_auto_[temporalRoleIndex(active_strategy_)].manual;
+    }
+
+    std::array<lfs::core::param::MaskMode, lfs::io::project::temporal_auto_roles.size()>
+    ParameterManager::maskModesLocked() const {
+        std::array<lfs::core::param::MaskMode, lfs::io::project::temporal_auto_roles.size()> modes{};
+        for (size_t role = 0; role < modes.size(); ++role)
+            modes[role] = getCurrentParams(lfs::io::project::temporal_auto_roles[role]).mask_mode;
+        return modes;
     }
 
     size_t ParameterManager::temporalRoleIndex(std::string_view strategy) {
@@ -785,6 +812,34 @@ namespace lfs::vis {
         params.server = server_config_;
         params.export_formats = export_formats_;
         return params;
+    }
+
+    bool ParameterManager::applyDatasetMaskDefault(const bool dataset_has_masks, const bool preview) {
+        if (const auto result = ensureLoaded(); !result) {
+            LOG_ERROR("Failed to load params: {}", result.error());
+            return false;
+        }
+
+        std::lock_guard lock(params_mutex_);
+        auto& active = getActiveParams();
+        if (!dataset_has_masks || mask_mode_explicit_[temporalRoleIndex(active_strategy_)] ||
+            active.mask_mode != core::param::MaskMode::None) {
+            return false;
+        }
+
+        auto proposed = active;
+        proposed.mask_mode = core::param::MaskMode::Ignore;
+        if (const auto error = proposed.validate(); !error.empty()) {
+            LOG_DEBUG("Dataset mask default blocked by parameter validation: {}", error);
+            return false;
+        }
+
+        if (preview)
+            return true;
+        active = std::move(proposed);
+        markDirty();
+        LOG_INFO("Dataset masks detected; default mask mode changed to ignore");
+        return true;
     }
 
 } // namespace lfs::vis

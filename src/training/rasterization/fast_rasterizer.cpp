@@ -3,9 +3,12 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "fast_rasterizer.hpp"
+#include "core/camera_distortion_layout.hpp"
 #include "core/crash_handler.hpp"
+#include "core/distortion_model.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
+#include "core/native_lens.hpp"
 #include "core/path_utils.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/splat_exportable_storage.hpp"
@@ -13,17 +16,22 @@
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/kernels/grad_alpha.hpp"
+#include "training/kernels/multiview.hpp"
 #include "training/rasterization/fastgs/rasterization/include/forward.h"
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -272,7 +280,113 @@ namespace lfs::training {
             }
             return bind;
         }
+
+        using fast_lfs::rasterization::NativeLens;
+        using fast_lfs::rasterization::ProjectionKind;
+
+        lfs::Error lens_error(const core::Camera& camera, const std::string_view reason) {
+            return lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::Rendering,
+                .user_message = std::format("FastGS cannot project camera '{}' through its lens: {}",
+                                            camera.image_name(), reason),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+
+        float fastgs_dilation_ablation() {
+            static const float scale = [] {
+                const char* value = std::getenv("LFS_FASTGS_DILATION_SCALE");
+                if (value == nullptr || *value == '\0')
+                    return 1.0f;
+                char* end = nullptr;
+                const float parsed = std::strtof(value, &end);
+                if (end == value || *end != '\0' || !std::isfinite(parsed) || parsed < 0.0f) {
+                    LOG_WARN("Ignoring LFS_FASTGS_DILATION_SCALE={}: expected a finite value >= 0", value);
+                    return 1.0f;
+                }
+                LOG_INFO("FastGS screen-space dilation scaled by {} (LFS_FASTGS_DILATION_SCALE)", parsed);
+                return parsed;
+            }();
+            return scale;
+        }
     } // namespace
+
+    bool renders_through_calibrated_lens(const core::Camera& camera) {
+        if (camera.is_undistort_prepared())
+            return false;
+        const auto model = camera.camera_model_type();
+        if (model == core::CameraModelType::FISHEYE || model == core::CameraModelType::THIN_PRISM_FISHEYE)
+            return true;
+        const auto lens = core::resolve_native_lens(camera);
+        return lens && lens->kind == ProjectionKind::DistortedPerspective;
+    }
+
+    std::expected<NativeLens, lfs::Error> resolve_fastgs_lens(const core::Camera& camera) {
+        auto lens = core::resolve_native_lens(camera);
+        if (!lens)
+            return std::unexpected(lens_error(camera, lens.error()));
+        return *lens;
+    }
+
+    core::UndistortParams native_lens_params(const core::Camera& camera, const NativeLens& lens) {
+        assert(lens.kind != ProjectionKind::Pinhole);
+        const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+        core::UndistortParams params{};
+        params.src_fx = fx;
+        params.src_fy = fy;
+        params.src_cx = cx;
+        params.src_cy = cy;
+        params.src_width = camera.image_width();
+        params.src_height = camera.image_height();
+        params.model_type = camera.camera_model_type();
+        params.num_distortion = lens.num_distortion;
+        std::copy(std::begin(lens.distortion), std::end(lens.distortion), params.distortion);
+        return params;
+    }
+
+    core::Tensor native_lens_validity(const core::Camera& camera, const NativeLens& lens, const cudaStream_t stream) {
+        const auto params = native_lens_params(camera, lens);
+        auto validity = core::Tensor::empty(
+            {static_cast<size_t>(params.src_height), static_cast<size_t>(params.src_width)}, core::Device::CUDA,
+            core::DataType::UInt8);
+        validity.set_stream(stream);
+        launch_lens_rays(nullptr, validity.ptr<uint8_t>(), params, lens.domain_limit, 0, 0, params.src_width,
+                         params.src_height, stream);
+        return validity;
+    }
+
+    core::Tensor NativeLensValidityCache::get(const core::Camera& camera, const NativeLens& lens,
+                                              const cudaStream_t stream) {
+        const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+        Key key{fx, fy, cx, cy, static_cast<float>(camera.image_width()), static_cast<float>(camera.image_height()),
+                lens.domain_limit, static_cast<float>(lens.kind)};
+        std::copy_n(lens.distortion, 10, key.begin() + 8);
+        ++clock_;
+        auto it = std::ranges::find(entries_, key, &Entry::key);
+        if (it == entries_.end()) {
+            if (entries_.size() == kCapacity)
+                entries_.erase(std::ranges::min_element(entries_, {}, &Entry::used));
+            entries_.push_back({key, native_lens_validity(camera, lens, stream), 0});
+            it = std::prev(entries_.end());
+        }
+        it->used = clock_;
+        return it->validity;
+    }
+
+    core::Tensor NativeLensValidityCache::render_validity(const core::Camera& camera, const FastRasterizeContext& ctx,
+                                                          const cudaStream_t stream) {
+        if (ctx.forward_ctx.lens.kind == ProjectionKind::Pinhole)
+            return {};
+        assert(ctx.width > 0 && ctx.height > 0 && ctx.tile_x_offset >= 0 && ctx.tile_y_offset >= 0);
+        assert(ctx.tile_x_offset + ctx.width <= camera.image_width() &&
+               ctx.tile_y_offset + ctx.height <= camera.image_height());
+        return get(camera, ctx.forward_ctx.lens, stream)
+            .slice(0, ctx.tile_y_offset, ctx.tile_y_offset + ctx.height)
+            .slice(1, ctx.tile_x_offset, ctx.tile_x_offset + ctx.width)
+            .to(core::DataType::Float32)
+            .contiguous();
+    }
 
     /**
      * @brief Dumps all rasterizer input data when a crash occurs for debugging.
@@ -504,6 +618,22 @@ namespace lfs::training {
         // Get direct GPU pointers (tensors are already contiguous on CUDA)
         const float* w2c_ptr = viewpoint_camera.world_view_transform_ptr();
         const float* cam_position_ptr = viewpoint_camera.cam_position_ptr();
+        const auto lens = resolve_fastgs_lens(viewpoint_camera);
+        if (!lens)
+            return std::unexpected(lens.error());
+        const bool native_lens = lens->kind != ProjectionKind::Pinhole;
+        if (native_lens && surface_depth) {
+            return std::unexpected(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::Rendering,
+                .user_message = "Surface-consistent depth needs a pinhole or undistorted camera; "
+                                "FastGS renders this camera through its distorted lens.",
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+        const bool radial_sort =
+            lens->kind == ProjectionKind::Fisheye ||
+            (viewpoint_camera.is_undistort_prepared() && lfs::core::is_view(viewpoint_camera.undistort_params()));
 
         const int n_primitives = checked_dim_to_int(canonical_means.shape()[0], "n_primitives");
         if (n_primitives == 0) {
@@ -651,8 +781,10 @@ namespace lfs::training {
                  gaussian_model._max_screen_share.numel() >= static_cast<size_t>(n_primitives))
                     ? gaussian_model._max_screen_share.ptr<float>()
                     : nullptr,
-                dilation_scale,
-                surface_depth);
+                dilation_scale * fastgs_dilation_ablation(),
+                surface_depth,
+                radial_sort,
+                *lens);
         } catch (const std::exception& e) {
             // Dump all input data for debugging
             dump_crash_data(

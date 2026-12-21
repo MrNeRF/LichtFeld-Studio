@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "lfs/kernels/appearance_gradient_gate.hpp"
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -29,7 +30,7 @@ namespace lfs::training::kernels {
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
                                    int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
-                                   bool restoring_highlight_clamp = false);
+                                   bool restoring_highlight_clamp = false, AppearanceGradientGate gate = {});
 
     // Adam optimizer update
     void launch_ppisp_adam_update(float* params, float* exp_avg, float* exp_avg_sq, const float* grad, int num_elements,
@@ -57,15 +58,15 @@ namespace lfs::training::kernels {
                                               const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
                                               bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
                                               const int32_t* exposure_steps, int frame_idx, int num_pixels,
-                                              int min_valid_pixels, float damping, float max_abs_ev,
-                                              cudaStream_t stream = nullptr);
+                                              int width, int min_valid_pixels, float damping, float max_abs_ev,
+                                              cudaStream_t stream = nullptr, AppearanceGradientGate gate = {});
 
     void launch_ppisp_warm_start_exposure_u8(const float* raw_rgb, const uint8_t* gt_rgb, const float* alpha,
                                              const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
                                              bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
                                              const int32_t* exposure_steps, int frame_idx, int num_pixels,
-                                             int min_valid_pixels, float damping, float max_abs_ev,
-                                             cudaStream_t stream = nullptr);
+                                             int width, int min_valid_pixels, float damping, float max_abs_ev,
+                                             cudaStream_t stream = nullptr, AppearanceGradientGate gate = {});
 
     // Fused vignetting regulariser. Layout [num_cameras, 3, 5]. Null grad or loss
     // skips that output. Grad is accumulated (+=). Caller zeros *loss if writing it.

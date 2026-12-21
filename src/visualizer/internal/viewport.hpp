@@ -32,6 +32,7 @@ class Viewport {
         float rotateRollSpeed = 0.01f;
         // Serialized project coefficient. Its default represents unit gain.
         static constexpr float kDefaultTranslateSpeed = 0.0005f;
+        static constexpr float kPerspectivePanGain = 0.6f;
         float translateSpeed = kDefaultTranslateSpeed;
         float wasdSpeed = 10.0f;
         float maxWasdSpeed = 100.0f;
@@ -1121,6 +1122,7 @@ class Viewport {
                 if (!std::isfinite(depth) || depth <= 0.0f)
                     depth = 5.0f;
                 world_per_pixel *= std::min(depth, lfs::rendering::DEFAULT_FAR_PLANE) *
+                                   kPerspectivePanGain *
                                    (translateSpeed / kDefaultTranslateSpeed);
             }
             const glm::vec3 movement = (-delta.x * R[0] + delta.y * R[1]) * world_per_pixel;

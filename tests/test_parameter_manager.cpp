@@ -103,6 +103,193 @@ namespace {
         EXPECT_EQ(manager.copyActiveParams().iterations, 321u);
     }
 
+    TEST(ParameterManagerTest, DatasetMaskDefaultPublishesValidDirtyState) {
+        using lfs::core::param::MaskMode;
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::None);
+        EXPECT_FALSE(manager.isDirty());
+
+        EXPECT_TRUE(manager.applyDatasetMaskDefault(true));
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::Ignore);
+        EXPECT_TRUE(manager.isDirty());
+        EXPECT_FALSE(manager.applyDatasetMaskDefault(true));
+    }
+
+    TEST(ParameterManagerTest, ExplicitMaskChoicesSurviveDatasetCreation) {
+        using lfs::core::param::MaskMode;
+        const char* argv[]{"LichtFeld-Studio", "--mask-mode", "none"};
+        const auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        ASSERT_TRUE((*parsed)->overrides.has_optimization_key("mask_mode"));
+
+        lfs::vis::ParameterManager manager;
+        manager.setSessionDefaults(**parsed);
+        EXPECT_FALSE(manager.applyDatasetMaskDefault(true));
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::None);
+
+        manager.modifyActiveParams([](auto& params) {
+            params.mask_mode = MaskMode::Ignore;
+        });
+        manager.modifyActiveParams([](auto& params) {
+            params.mask_mode = MaskMode::None;
+        });
+        const auto recreated = manager.createForDataset("dataset", "output");
+        EXPECT_EQ(recreated.optimization.mask_mode, MaskMode::None);
+        EXPECT_FALSE(manager.applyDatasetMaskDefault(true));
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::None);
+    }
+
+    TEST(ParameterManagerTest, MaskDefaultEligibilityReturnsAfterResetAndClear) {
+        using lfs::core::param::MaskMode;
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        manager.modifyActiveParams([](auto& params) {
+            params.mask_mode = MaskMode::Ignore;
+        });
+        manager.modifyActiveParams([](auto& params) {
+            params.mask_mode = MaskMode::None;
+        });
+        EXPECT_FALSE(manager.applyDatasetMaskDefault(true));
+
+        manager.resetToDefaults();
+        EXPECT_TRUE(manager.applyDatasetMaskDefault(true));
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::Ignore);
+
+        manager.clearSession();
+        EXPECT_TRUE(manager.applyDatasetMaskDefault(true));
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::Ignore);
+    }
+
+    TEST(ParameterManagerTest, MaskDefaultValidationKeepsCompatibleNoneMode) {
+        using lfs::core::param::MaskMode;
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        manager.modifyActiveParams([](auto& params) {
+            params.color_variance_weight = 1.0f;
+            params.color_variance_warmup_iters = 0;
+            params.gut = false;
+            params.mip_filter = false;
+            params.enable_sparsity = false;
+        });
+        ASSERT_TRUE(manager.copyActiveParams().validate().empty());
+        EXPECT_TRUE(manager.consumeDirty());
+
+        EXPECT_FALSE(manager.applyDatasetMaskDefault(true));
+        const auto active = manager.copyActiveParams();
+        EXPECT_EQ(active.mask_mode, MaskMode::None);
+        EXPECT_TRUE(active.validate().empty());
+        EXPECT_FALSE(manager.isDirty());
+    }
+
+    TEST(ParameterManagerTest, ReplaceLoadSnapshotPreservesAutomaticMaskDefaultEligibility) {
+        using lfs::core::param::MaskMode;
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        const auto snapshot = manager.capturePendingProjectState();
+        ASSERT_TRUE(snapshot);
+        EXPECT_EQ(snapshot->mask_mode_explicit, (std::array{false, false, false}));
+
+        manager.clearSession();
+        manager.installValidatedPendingProjectState(*snapshot);
+        EXPECT_TRUE(manager.applyDatasetMaskDefault(true));
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::Ignore);
+    }
+
+    TEST(ParameterManagerTest, ReplaceLoadSnapshotPreservesExplicitNoneMaskChoice) {
+        using lfs::core::param::MaskMode;
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        manager.modifyActiveParams([](auto& params) {
+            params.mask_mode = MaskMode::Ignore;
+        });
+        manager.modifyActiveParams([](auto& params) {
+            params.mask_mode = MaskMode::None;
+        });
+        const auto snapshot = manager.capturePendingProjectState();
+        ASSERT_TRUE(snapshot);
+        EXPECT_EQ(snapshot->mask_mode_explicit, (std::array{false, true, false}));
+
+        manager.clearSession();
+        manager.installValidatedPendingProjectState(*snapshot);
+        EXPECT_FALSE(manager.applyDatasetMaskDefault(true));
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::None);
+    }
+
+    TEST(ParameterManagerTest, ImportedAndRestoredMaskModesRemainExplicit) {
+        using lfs::core::param::MaskMode;
+        const auto path = unique_temp_config_path();
+        auto config = lfs::core::param::OptimizationParameters::mrnf_defaults().to_json();
+        config["mask_mode"] = "none";
+        std::ofstream(path) << config.dump();
+
+        lfs::vis::ParameterManager imported;
+        ASSERT_TRUE(imported.ensureLoaded());
+        ASSERT_TRUE(imported.importConfigFile(path));
+        EXPECT_EQ(imported.copyActiveParams().mask_mode, MaskMode::None);
+        EXPECT_FALSE(imported.applyDatasetMaskDefault(true));
+        std::filesystem::remove(path);
+
+        lfs::vis::ParameterManager source;
+        ASSERT_TRUE(source.ensureLoaded());
+        auto snapshot = source.capturePendingProjectState();
+        ASSERT_TRUE(snapshot);
+        EXPECT_EQ(snapshot->mask_mode_explicit, (std::array{false, false, false}));
+        const lfs::io::project::ParameterManagerSnapshot file_snapshot_defaults;
+        ASSERT_EQ(file_snapshot_defaults.mask_mode_explicit, (std::array{true, true, true}));
+        snapshot->mask_mode_explicit = file_snapshot_defaults.mask_mode_explicit;
+        ASSERT_EQ(snapshot->mask_mode_explicit, (std::array{true, true, true}));
+        lfs::vis::ParameterManager restored;
+        ASSERT_TRUE(restored.ensureLoaded());
+        ASSERT_TRUE(restored.restorePendingProjectState(*snapshot));
+        EXPECT_EQ(restored.copyActiveParams().mask_mode, MaskMode::None);
+        EXPECT_FALSE(restored.applyDatasetMaskDefault(true));
+    }
+
+    TEST(ParameterManagerTest, MaskModeProvenanceIsTrackedPerStrategy) {
+        using lfs::core::param::MaskMode;
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        manager.setActiveStrategy("mcmc");
+        manager.modifyActiveParams([](auto& params) {
+            params.mask_mode = MaskMode::Ignore;
+        });
+        manager.modifyActiveParams([](auto& params) {
+            params.mask_mode = MaskMode::None;
+        });
+        EXPECT_FALSE(manager.applyDatasetMaskDefault(true));
+
+        // An explicit None in one strategy leaves the untouched strategy eligible.
+        manager.setActiveStrategy("mrnf");
+        EXPECT_TRUE(manager.applyDatasetMaskDefault(true));
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::Ignore);
+
+        // Resetting one strategy keeps the explicit choice of another.
+        manager.resetToDefaults("mrnf");
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::None);
+        manager.setActiveStrategy("mcmc");
+        EXPECT_FALSE(manager.applyDatasetMaskDefault(true));
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::None);
+        const auto snapshot = manager.capturePendingProjectState();
+        ASSERT_TRUE(snapshot);
+        EXPECT_EQ(snapshot->mask_mode_explicit, (std::array{true, false, false}));
+    }
+
+    TEST(ParameterManagerTest, PartialConfigWithoutMaskModeKeepsAutomaticMaskDefault) {
+        using lfs::core::param::MaskMode;
+        const auto path = unique_temp_config_path();
+        std::ofstream(path) << nlohmann::json{{"optimization", {{"iterations", 4321}}}}.dump();
+
+        lfs::vis::ParameterManager manager;
+        ASSERT_TRUE(manager.ensureLoaded());
+        ASSERT_TRUE(manager.importConfigFile(path));
+        std::filesystem::remove(path);
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::None);
+        EXPECT_TRUE(manager.applyDatasetMaskDefault(true));
+        EXPECT_EQ(manager.copyActiveParams().mask_mode, MaskMode::Ignore);
+    }
+
     TEST(ParameterManagerTest, EditableDatasetUsesConfigurationAuthorityWithHeadlessFallback) {
         lfs::vis::ParameterManager manager;
         ASSERT_TRUE(manager.ensureLoaded());

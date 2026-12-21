@@ -364,6 +364,8 @@ namespace lfs::training {
     struct EvaluationViewSource {
         EvaluationViewRenderFn render;
         int num_gaussians = 0;
+        // Accumulated depth must be divided by alpha after matched resampling.
+        bool depth_is_alpha_accumulated = false;
         // Images that exist at one size, like files, are warped at that size.
         int warp_supersample = kEvaluationWarpSupersample;
         std::filesystem::path image_dir;                                   // Where images are saved; empty = <output>/eval_step_<iteration>
@@ -409,9 +411,14 @@ namespace lfs::training {
         float true_depth = 0.0f;
     };
 
+    // Depth of a camera-space point as the renderer writes it. Radial depth (GUT on native lenses) also covers
+    // points behind the image plane, which a fisheye wider than 180 degrees sees.
+    [[nodiscard]] std::optional<float> rendered_point_depth(float x, float y, float z, bool radial_depth);
+
     [[nodiscard]] std::optional<float> median_depth_absrel(
         const lfs::core::Tensor& rendered_depth,
-        const std::vector<DepthAbsRelSample>& samples);
+        const std::vector<DepthAbsRelSample>& samples,
+        const lfs::core::Tensor& rendered_alpha = {});
 
     // Configured evaluation steps a run with this last iteration never reaches.
     [[nodiscard]] std::vector<size_t> unreachable_eval_steps(const std::vector<size_t>& eval_steps,

@@ -18,6 +18,7 @@
 #include <expected>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -37,6 +38,45 @@ namespace lfs::core {
     enum class ExportFormat;
     using NodeId = int32_t;
     constexpr NodeId NULL_NODE = -1;
+
+    // Identifies a camera across a dataset reload: its image, calibration and capture
+    // time, and which repeat of those it is in load order.
+    struct CameraReloadIdentity {
+        std::filesystem::path image_path;
+        std::string image_name;
+        std::optional<double> capture_seconds;
+        int camera_id = 0;
+        size_t occurrence = 0;
+
+        auto operator<=>(const CameraReloadIdentity&) const = default;
+    };
+
+    // Identifies cameras taken in order, numbering the repeats of each.
+    class CameraReloadIdentities {
+    public:
+        static bool less(const Camera& lhs, const Camera& rhs) {
+            if (lhs.image_name() != rhs.image_name())
+                return lhs.image_name() < rhs.image_name();
+            return lhs.uid() < rhs.uid();
+        }
+
+        [[nodiscard]] CameraReloadIdentity next(const Camera& camera, const std::filesystem::path& image_path) {
+            CameraReloadIdentity identity{
+                .image_path = image_path.lexically_normal(),
+                .image_name = camera.image_name(),
+                .capture_seconds = camera.capture_seconds(),
+                .camera_id = camera.camera_id(),
+            };
+            identity.occurrence = repeats_[identity]++;
+            return identity;
+        }
+
+    private:
+        std::map<CameraReloadIdentity, size_t> repeats_;
+    };
+
+    // Train/eval membership by camera reload identity.
+    using CameraSplitByIdentity = std::map<CameraReloadIdentity, CameraSplit>;
 
     [[nodiscard]] LFS_CORE_API std::string makeUniqueNodeName(
         const std::unordered_set<std::string>& existing_names,
@@ -858,6 +898,8 @@ namespace lfs::core {
         // the image names of cameras whose files are currently missing.
         std::vector<std::string> revalidateCameraImagePresence();
         [[nodiscard]] bool setCameraImageAvailable(NodeId camera_id, bool available);
+        // Points the camera at another photograph, available when the path is not empty.
+        void setCameraImageSource(NodeId camera_id, std::filesystem::path image_path);
         [[nodiscard]] size_t getActiveCameraCount() const;
         [[nodiscard]] size_t getActiveTrainingViewCount(bool undistort) const;
         [[nodiscard]] size_t getProspectiveTrainingViewCount(

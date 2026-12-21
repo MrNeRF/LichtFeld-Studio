@@ -479,8 +479,8 @@ namespace lfs::vis {
         const auto screen = lfs::rendering::projectWorldPoint(
             viewport.camera.R, viewport.camera.t, viewport.windowSize, point, lfs::rendering::DEFAULT_FOCAL_LENGTH_MM);
         ASSERT_TRUE(screen);
-        EXPECT_NEAR(screen->x, 125.0f, 1e-3f);
-        EXPECT_NEAR(screen->y, 105.0f, 1e-3f);
+        EXPECT_NEAR(screen->x, 115.0f, 1e-3f);
+        EXPECT_NEAR(screen->y, 103.0f, 1e-3f);
         ASSERT_TRUE(viewport.camera.hasPanMomentum());
         EXPECT_FALSE(controller.needsCameraAnimationFrame());
         controller.handleMouseButton(static_cast<int>(input::AppMouseButton::RIGHT),

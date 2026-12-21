@@ -190,6 +190,8 @@ namespace lfs::training {
         constexpr uint32_t CALIBRATION_CORRECTION_TAG = 0x4C464343; // "LFCC"
         // The sky background follows the calibration correction field in the same framing: tag, byte length, state.
         constexpr uint32_t SKYBOX_BACKGROUND_TAG = 0x4C465342; // "LFSB"
+        // An open sky vote window follows the sky in the same framing; without it the window starts over.
+        constexpr uint32_t SKY_VOTES_TAG = 0x4C465356; // "LFSV"
         // Strategy state newer than its section follows in the same framing (IStrategy::has_trailing_state).
         constexpr uint32_t STRATEGY_STATE_TAG = 0x4C465347; // "LFSG"
         // Sparse per-frame PPISP Adam step counts follow in the same length-prefixed framing so
@@ -311,6 +313,21 @@ namespace lfs::training {
 
         BackgroundSH::State read_skybox_block(std::istream& file, const uint64_t file_size) {
             return BackgroundSH::state_from_record(read_skybox_record_block(file, file_size));
+        }
+
+        SkyVotes read_sky_votes_block(std::istream& file, const uint64_t file_size, const size_t splat_count) {
+            uint64_t bytes = 0;
+            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "sky votes length");
+            const auto start = file.tellg();
+            if (start == std::streampos(-1) || bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
+                throw std::runtime_error("block is cut short");
+            std::string payload(bytes, '\0');
+            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "sky votes");
+            std::istringstream block(std::move(payload), std::ios::binary);
+            auto votes = BackgroundSH::deserialize_sky_votes(block, splat_count);
+            if (block.tellg() != std::streampos(static_cast<std::streamoff>(bytes)))
+                throw std::runtime_error("block length does not match its votes");
+            return votes;
         }
 
         lfs::core::SkyboxSHSnapshot read_skybox_snapshot_block(std::istream& file, const uint64_t file_size) {
@@ -767,6 +784,10 @@ namespace lfs::training {
                            skybox->step_count() > 0)) {
                 write_trailing_block(destination, SKYBOX_BACKGROUND_TAG,
                                      [&](std::ostream& os) { skybox->serialize(os); });
+                const auto& votes = skybox->sky_votes();
+                if (votes.views > 0 && votes.vis.numel() == static_cast<size_t>(strategy.get_model().size()))
+                    write_trailing_block(destination, SKY_VOTES_TAG,
+                                         [&](std::ostream& os) { skybox->serialize_sky_votes(os); });
             }
             if (strategy.has_trailing_state()) {
                 write_trailing_block(destination, STRATEGY_STATE_TAG,
@@ -812,16 +833,10 @@ namespace lfs::training {
             };
         } catch (const std::exception& error) {
             // LFS-CENSUS-OK(empty-catch): normalize the exception into a typed checkpoint error.
-            const bool layout_changed =
-                std::string_view(error.what()).find("layout changed") !=
-                std::string_view::npos;
-            return checkpoint_stream_error(
-                layout_changed
-                    ? lfs::ErrorCode::FailedPrecondition
-                    : lfs::ErrorCode::Internal,
-                std::string("Serialize checkpoint failed: ") +
-                    error.what(),
-                LFS_SOURCE_SITE_CURRENT());
+            return checkpoint_stream_error(lfs::ErrorCode::Internal,
+                                           std::string("Serialize checkpoint failed: ") +
+                                               error.what(),
+                                           LFS_SOURCE_SITE_CURRENT());
         }
     }
 
@@ -1249,6 +1264,13 @@ namespace lfs::training {
                 } catch (const std::exception& error) {
                     LOG_WARN("Sky background checkpoint block is damaged ({}); starting from a grey sky", error.what());
                     loaded_skybox.reset();
+                }
+            }
+            if (loaded_skybox && seek_trailing_block(file, header, file_size, SKY_VOTES_TAG)) {
+                try {
+                    loaded_skybox->sky_votes = read_sky_votes_block(file, file_size, loaded_model.size());
+                } catch (const std::exception& error) {
+                    LOG_WARN("Sky vote checkpoint block is damaged ({}); the vote window starts over", error.what());
                 }
             }
 

@@ -702,6 +702,7 @@ def test_training_panel_progress_updates_bound_value(training_panel_module, monk
         training_panel_module,
         "RuntimeState",
         SimpleNamespace(
+            has_trainer=_make_signal(True),
             iteration=_make_signal(25),
             max_iterations=_make_signal(100),
         ),
@@ -2316,6 +2317,275 @@ def test_resume_on_stored_session_restores_before_resuming(
         runtime.training_state._fallback = "idle"
 
 
+def _reset_action_harness(training_panel_module, monkeypatch, dirty=True):
+    dialogs = []
+    calls = []
+    lf = training_panel_module.lf
+    monkeypatch.setattr(
+        lf.ui,
+        "confirm_dialog",
+        lambda title, message, buttons, callback=None: dialogs.append(
+            (title, message, list(buttons), callback)
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(lf, "project_is_dirty", lambda: dirty, raising=False)
+    monkeypatch.setattr(lf, "project_has_path", lambda: False, raising=False)
+    monkeypatch.setattr(lf, "is_training_active", lambda: False, raising=False)
+    monkeypatch.setattr(lf, "reset_training", lambda: calls.append(("reset",)), raising=False)
+    monkeypatch.setattr(
+        lf,
+        "restore_training_session",
+        lambda then_start=False: calls.append(("restore", then_start)),
+        raising=False,
+    )
+    monkeypatch.setattr(lf, "resume_training", lambda: calls.append(("resume",)), raising=False)
+    monkeypatch.setattr(lf, "start_training", lambda: calls.append(("start",)), raising=False)
+    return dialogs, calls
+
+
+def _bind_session_panel(training_panel_module):
+    panel = training_panel_module.TrainingPanel()
+    model = _ModelStub()
+    panel._bind_labels(model)
+    panel._bind_visibility(model, lambda: _ParamsStub(), lambda: _DatasetStub())
+    panel._bind_status(model, lambda: _ParamsStub())
+    return panel, model
+
+
+def _restore_runtime_fallbacks(runtime):
+    runtime.has_trainer._fallback = False
+    runtime.training_state._fallback = "idle"
+    runtime.iteration._fallback = 0
+    runtime.total_iterations._fallback = 0
+
+
+@pytest.mark.parametrize("hydrated", [False, True])
+@pytest.mark.parametrize("completed", [False, True])
+def test_reset_stored_session_never_requests_restore(
+    training_panel_module, monkeypatch, completed, hydrated
+):
+    _stub_stored_session(
+        training_panel_module,
+        monkeypatch,
+        iteration=15000,
+        max_iterations=15000 if completed else 30000,
+        completed=completed,
+        hydrated=hydrated,
+    )
+    dialogs, calls = _reset_action_harness(training_panel_module, monkeypatch)
+
+    training_panel_module.TrainingPanel()._on_action(None, None, ["reset"])
+    assert calls == []
+    assert len(dialogs) == 1
+    dialogs[0][3]("unsaved_work.continue_without_saving")
+
+    assert calls == [("reset",)]
+
+
+def test_cancel_reset_preserves_stored_session(training_panel_module, monkeypatch):
+    session = _stub_stored_session(
+        training_panel_module, monkeypatch, iteration=15000, max_iterations=30000
+    )
+    before = dict(session)
+    dialogs, calls = _reset_action_harness(training_panel_module, monkeypatch)
+
+    training_panel_module.TrainingPanel()._on_action(None, None, ["reset"])
+    dialogs[0][3]("common.cancel")
+
+    assert calls == []
+    assert training_panel_module._training_session_state() == before
+
+
+def test_ready_zero_iteration_wins_over_stored_checkpoint(
+    training_panel_module, monkeypatch
+):
+    # A stale stored checkpoint must not lend its counter to a fresh trainer.
+    _stub_stored_session(
+        training_panel_module, monkeypatch, iteration=15000, max_iterations=15000
+    )
+    runtime = training_panel_module.RuntimeState
+    panel, model = _bind_session_panel(training_panel_module)
+    try:
+        runtime.has_trainer.value = True
+        runtime.trainer_state.value = "ready"
+        runtime.iteration.value = 0
+        runtime.max_iterations.value = 151000
+
+        assert model.bindings["btn_start"][0]() == "training_panel.start_training"
+        assert model.bindings["status_iteration"][0]() == (
+            "status.iteration 0 (0.0 training_panel.iters_per_sec)"
+        )
+        assert model.bindings["progress_text"][0]() == "0/151,000"
+        assert model.bindings["status_mode"][0]() == "status.mode status.ready"
+        assert model.bindings["show_ctrl_ready"][0]() is True
+        assert model.bindings["show_ctrl_paused"][0]() is False
+        panel._update_progress()
+        assert float(panel._progress_value) == 0.0
+    finally:
+        _restore_runtime_fallbacks(runtime)
+
+
+@pytest.mark.parametrize(
+    ("has_trainer", "runtime_counters", "stored_counters", "text", "fraction"),
+    [
+        (True, (0, 151000), (15000, 15000), "0/151,000", 0.0),
+        (False, (373, 151000), (0, 15000), "0/15,000", 0.0),
+        (False, (0, 0), (15000, 30000), "15,000/30,000", 0.5),
+    ],
+)
+def test_progress_text_and_bar_read_one_counter_owner(
+    training_panel_module,
+    monkeypatch,
+    has_trainer,
+    runtime_counters,
+    stored_counters,
+    text,
+    fraction,
+):
+    # A live trainer owns both counters; without one, the stored session owns both.
+    _stub_stored_session(
+        training_panel_module,
+        monkeypatch,
+        iteration=stored_counters[0],
+        max_iterations=stored_counters[1],
+    )
+    runtime = training_panel_module.RuntimeState
+    panel, model = _bind_session_panel(training_panel_module)
+    try:
+        runtime.has_trainer.value = has_trainer
+        runtime.trainer_state.value = "ready" if has_trainer else "idle"
+        runtime.iteration.value, runtime.max_iterations.value = runtime_counters
+        assert model.bindings["progress_text"][0]() == text
+        panel._update_progress()
+        assert float(panel._progress_value) == pytest.approx(fraction)
+    finally:
+        _restore_runtime_fallbacks(runtime)
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_reset_session_generation_refreshes_retained_bindings(
+    training_panel_module, monkeypatch, completed
+):
+    session = {
+        "available": True,
+        "iteration": 15000,
+        "max_iterations": 15000 if completed else 30000,
+        "strategy": "mrnf",
+        "completed": completed,
+        "hydrated": False,
+        "restoring": False,
+        "error": "",
+    }
+    monkeypatch.setattr(training_panel_module, "_training_session_state", lambda: dict(session))
+    runtime = training_panel_module.RuntimeState
+    panel, model = _bind_session_panel(training_panel_module)
+    panel._handle = _HandleStub()
+    monkeypatch.setattr(panel, "_schedule_deferred_update", lambda *_args: None)
+    for name in "_sync_text_bufs _update_step_repeat " \
+                "_update_progress _update_save_steps _update_color_swatch " \
+                "_update_loss_graph _update_psnr_graph".split():
+        monkeypatch.setattr(panel, name, lambda *_args: False)
+    monkeypatch.setattr(panel._scrub_fields, "sync_all", lambda: False)
+    panel._subscribe_reactive_state()
+    stored_mode = "status.complete" if completed else "status.paused"
+    total = "15,000" if completed else "30,000"
+    try:
+        runtime.has_trainer.value = False
+        runtime.trainer_state.value = "idle"
+        runtime.iteration.value = 0
+        runtime.max_iterations.value = 0
+        panel.on_update(None)
+        assert model.bindings["btn_start"][0]() == "training_panel.resume_training"
+        assert stored_mode in model.bindings["status_mode"][0]()
+        assert model.bindings["progress_text"][0]() == f"15,000/{total}"
+        assert model.bindings["show_ctrl_ready"][0]() is False
+
+        # Native Reset abandons the stored session before the deferred Ready publication,
+        # so only the session and its generation change here.
+        generation = runtime.stored_session_generation.value
+        panel._handle.request_update_count = 0
+        session.update(available=False, iteration=0, max_iterations=0, completed=False)
+        runtime.stored_session_generation.value = generation + 1
+
+        assert panel._handle.request_update_count == 1
+        panel.on_update(None)
+        assert model.bindings["btn_start"][0]() == "training_panel.start_training"
+        assert stored_mode not in model.bindings["status_mode"][0]()
+        assert model.bindings["progress_text"][0]() == ""
+        assert model.bindings["show_ctrl_paused"][0]() is False
+        assert model.bindings["show_ctrl_completed"][0]() is False
+
+        runtime.has_trainer.value = True
+        runtime.trainer_state.value = "ready"
+        runtime.max_iterations.value = 151000
+        panel.on_update(None)
+        assert model.bindings["status_mode"][0]() == "status.mode status.ready"
+        assert model.bindings["status_iteration"][0]().startswith("status.iteration 0 (")
+        assert model.bindings["progress_text"][0]() == "0/151,000"
+        assert model.bindings["show_ctrl_ready"][0]() is True
+    finally:
+        panel._unsubscribe_reactive_state()
+        _restore_runtime_fallbacks(runtime)
+
+
+@pytest.mark.parametrize("completed", [False, True])
+def test_failed_reset_keeps_stored_session_controls(
+    training_panel_module, monkeypatch, completed
+):
+    _stub_stored_session(
+        training_panel_module,
+        monkeypatch,
+        iteration=15000,
+        max_iterations=15000 if completed else 30000,
+        completed=completed,
+    )
+    # The native reset rejects the request and leaves every lifecycle fact in place.
+    _dialogs, calls = _reset_action_harness(training_panel_module, monkeypatch, dirty=False)
+    runtime = training_panel_module.RuntimeState
+    panel, model = _bind_session_panel(training_panel_module)
+    try:
+        runtime.has_trainer.value = False
+        runtime.trainer_state.value = "idle"
+        runtime.iteration.value = 0
+        runtime.max_iterations.value = 0
+        panel._on_action(None, None, ["reset"])
+
+        assert calls == [("reset",)]
+        assert model.bindings["btn_start"][0]() == "training_panel.resume_training"
+        assert model.bindings["status_iteration"][0]() == "status.iteration 15,000"
+        total = "15,000" if completed else "30,000"
+        assert model.bindings["progress_text"][0]() == f"15,000/{total}"
+        assert model.bindings[f"show_ctrl_{'completed' if completed else 'paused'}"][0]() is True
+        assert model.bindings["show_ctrl_ready"][0]() is False
+    finally:
+        _restore_runtime_fallbacks(runtime)
+
+
+def test_stored_resume_still_restores_checkpoint(training_panel_module, monkeypatch):
+    _stub_stored_session(
+        training_panel_module, monkeypatch, iteration=7000, max_iterations=30000
+    )
+    _dialogs, calls = _reset_action_harness(training_panel_module, monkeypatch, dirty=False)
+    runtime = training_panel_module.RuntimeState
+    try:
+        runtime.has_trainer.value = False
+        runtime.trainer_state.value = "paused"
+        panel = training_panel_module.TrainingPanel()
+        panel._on_action(None, None, ["resume"])
+        assert calls == [("restore", True), ("resume",)]
+
+        calls.clear()
+        panel._action_start()
+        assert calls == [("restore", True)]
+
+        calls.clear()
+        panel._on_action(None, None, ["reset"])
+        assert calls == [("reset",)]
+    finally:
+        _restore_runtime_fallbacks(runtime)
+
+
 def test_save_modified_pc_writes_to_bound_project(training_panel_module, monkeypatch):
     project_saves = []
     detect_calls = []
@@ -2577,7 +2847,8 @@ def test_live_iteration_rate_matches_existing_window(training_panel_module, monk
         now[0] = elapsed
         runtime.iteration.value = iteration
         # Reference the existing five-second estimator, including paused updates.
-        shown_iteration = iteration or 373
+        # The live trainer owns its counter, even at zero.
+        shown_iteration = iteration
         samples.append((shown_iteration, elapsed))
         samples = [(i, t) for i, t in samples if elapsed - t <= 5.0]
         dt = samples[-1][1] - samples[0][1]
@@ -3256,6 +3527,52 @@ def test_distorted_images_skipped_if_already_undistorted_or_gut(training_panel_m
     panel._check_distortion_and_start()
     assert len(dialog_opened) == 0
     assert len(started) == 1
+
+
+@pytest.mark.parametrize(
+    ("needs_handling", "can_undistort", "strategy", "offered"),
+    [
+        (False, True, "mcmc", None),
+        (True, True, "mcmc", ("btn_undistort", "btn_gut")),
+        (True, False, "mcmc", ("btn_gut",)),
+        (True, False, "igs+", ()),
+    ],
+    ids=["native_lens_trains_as_is", "undistortable_lens", "malformed_calibration", "malformed_calibration_igs"],
+)
+def test_distortion_prompt_offers_only_the_fallbacks_the_scene_supports(
+    training_panel_module, monkeypatch, needs_handling, can_undistort, strategy, offered
+):
+    # The scene answers from FastGS's lens resolver and undistortion's coefficient layouts: a fisheye or OpenCV
+    # pinhole FastGS renders as it is trains without a prompt, and a calibration undistortion would reject is never
+    # offered Undistort.
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+    params = _ParamsStub()
+    params.strategy = strategy
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    scene = SimpleNamespace(
+        has_active_distorted_cameras=lambda: needs_handling,
+        can_undistort_active_cameras=lambda: can_undistort,
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+    started = []
+    monkeypatch.setattr(module.lf, "start_training", lambda: started.append(True))
+    dialogs = []
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", lambda *args, **kwargs: dialogs.append(args))
+
+    panel._check_distortion_and_start()
+
+    if offered is None:
+        assert dialogs == []
+        assert started == [True]
+        assert (params.undistort, params.gut) == (False, False)
+        return
+    assert started == []
+    assert len(dialogs) == 1
+    buttons = dialogs[0][2]
+    labels = [module.tr(f"training.distorted_warning.{name}") for name in offered]
+    assert buttons == labels + [module.tr("training.conflict.btn_cancel")]
 
 
 def test_mask_mode_control_refreshes_scene_sidecars(training_panel_module, monkeypatch):

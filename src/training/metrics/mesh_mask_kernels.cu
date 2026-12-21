@@ -602,6 +602,7 @@ namespace lfs::training {
         __global__ void splat_points_kernel(const float* __restrict__ means, const int count,
                                             const MeshMaskCamera camera, const int radius,
                                             const bool distorted, const lfs::core::UndistortParams distortion,
+                                            const fast_lfs::rasterization::NativeLens native,
                                             uint8_t* __restrict__ mask) {
             const int i = blockIdx.x * blockDim.x + threadIdx.x;
             if (i >= count)
@@ -611,18 +612,28 @@ namespace lfs::training {
             const float x = m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3];
             const float y = m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7];
             const float z = m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11];
-            if (!(z > 1.0e-6f))
-                return;
-            float nx = x / z;
-            float ny = y / z;
-            if (distorted) {
-                float dx, dy;
-                apply_distortion(nx, ny, distortion, dx, dy);
-                nx = dx;
-                ny = dy;
+            float u, v;
+            if (native.kind != fast_lfs::rasterization::ProjectionKind::Pinhole) {
+                const auto projected = fast_lfs::rasterization::native::project<float>(
+                    native, camera.fx, camera.fy, camera.cx, camera.cy, x, y, z);
+                if (!projected.valid)
+                    return;
+                u = projected.mean_x;
+                v = projected.mean_y;
+            } else {
+                if (!(z > 1.0e-6f))
+                    return;
+                float nx = x / z;
+                float ny = y / z;
+                if (distorted) {
+                    float dx, dy;
+                    apply_distortion(nx, ny, distortion, dx, dy);
+                    nx = dx;
+                    ny = dy;
+                }
+                u = camera.fx * nx + camera.cx;
+                v = camera.fy * ny + camera.cy;
             }
-            const float u = camera.fx * nx + camera.cx;
-            const float v = camera.fy * ny + camera.cy;
             if (!isfinite(u) || !isfinite(v) || u < -radius || v < -radius ||
                 u >= camera.width + radius || v >= camera.height + radius)
                 return;
@@ -663,9 +674,11 @@ namespace lfs::training {
         }
     } // namespace
 
-    lfs::core::Tensor splat_point_coverage(const lfs::core::Tensor& means, const MeshMaskCamera& camera, const int radius,
-                                           const int close, const lfs::core::UndistortParams* distortion,
-                                           cudaStream_t stream) {
+    static lfs::core::Tensor splat_point_coverage_impl(const lfs::core::Tensor& means, const MeshMaskCamera& camera,
+                                                       const int radius, const int close,
+                                                       const lfs::core::UndistortParams* distortion,
+                                                       const fast_lfs::rasterization::NativeLens& native,
+                                                       cudaStream_t stream) {
         LFS_ASSERT_MSG(means.device() == lfs::core::Device::CUDA && means.dtype() == lfs::core::DataType::Float32 &&
                            means.ndim() == 2 && means.shape()[1] == 3,
                        "Point mask means must be a CUDA Float32 [N,3] tensor");
@@ -683,7 +696,7 @@ namespace lfs::training {
         if (count > 0) {
             splat_points_kernel<<<(count + POINT_THREADS - 1) / POINT_THREADS, POINT_THREADS, 0, stream>>>(
                 points.ptr<float>(), count, camera, radius, distortion != nullptr,
-                distortion ? *distortion : lfs::core::UndistortParams{}, mask.ptr<uint8_t>());
+                distortion ? *distortion : lfs::core::UndistortParams{}, native, mask.ptr<uint8_t>());
             LFS_CUDA_LAUNCH_CHECK(stream, "training.point_mask.splat");
         }
         if (close > 0) {
@@ -700,6 +713,18 @@ namespace lfs::training {
         }
         nvtxRangePop();
         return mask;
+    }
+
+    lfs::core::Tensor splat_point_coverage(const lfs::core::Tensor& means, const MeshMaskCamera& camera, const int radius,
+                                           const int close, const lfs::core::UndistortParams* distortion,
+                                           cudaStream_t stream) {
+        return splat_point_coverage_impl(means, camera, radius, close, distortion, {}, stream);
+    }
+
+    lfs::core::Tensor splat_point_coverage(const lfs::core::Tensor& means, const MeshMaskCamera& camera, const int radius,
+                                           const int close, const fast_lfs::rasterization::NativeLens& lens,
+                                           cudaStream_t stream) {
+        return splat_point_coverage_impl(means, camera, radius, close, nullptr, lens, stream);
     }
 
 } // namespace lfs::training

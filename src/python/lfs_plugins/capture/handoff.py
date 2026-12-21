@@ -715,12 +715,31 @@ class SlamHandoffMixin:
                 elif getattr(params, "training_profile", "sfm") == "lidar":
                     params.apply_training_profile("sfm")
             params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
+            # Safe until the cameras load; _configure_lens_params_for_handoff then trains natively when it can.
             params.gut = False
             params.undistort = True
             params.pose_opt = True
             solid_bg = getattr(getattr(lf, "BackgroundMode", None), "SOLID_COLOR", None)
             if solid_bg is not None:
                 params.bg_mode = solid_bg
+
+    @staticmethod
+    def _configure_lens_params_for_handoff() -> None:
+        """Train the loaded cameras through native FastGS when it renders their lenses as they are."""
+        params = lf.optimization_params()
+        scene = lf.get_scene()
+        if not params or not params.has_params() or scene is None:
+            return
+        if not scene.get_active_cameras() or scene.has_active_distorted_cameras():
+            return
+        # Surface-consistent depth (the LiDAR profile) and pose optimization need pinhole views: a profile asking
+        # for the former keeps undistorting fisheyes and distorted pinholes.
+        native_lens = scene.has_active_native_non_pinhole_cameras()
+        if native_lens and getattr(params, "surface_consistent_depth", False):
+            return
+        params.gut = False
+        params.undistort = False
+        params.pose_opt = not native_lens
 
     def _prompt_existing_export_destination(
         self,
@@ -1215,6 +1234,7 @@ class SlamHandoffMixin:
                 settings.point_cloud_mode = False
                 settings.show_grid = False
                 settings.background_color = (0.038, 0.056, 0.088)
+            self._configure_lens_params_for_handoff()
             self._set_iteration_budget()
             lb = self.loaded_bounds()
             b = lb if lb is not None else self.final_bounds

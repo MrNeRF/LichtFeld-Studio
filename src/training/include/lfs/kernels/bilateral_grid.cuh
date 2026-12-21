@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "lfs/kernels/appearance_gradient_gate.hpp"
 #include <cuda_runtime.h>
 
 namespace lfs::training::kernels {
@@ -28,7 +29,7 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
 
     // CHW layout kernels (zero-copy for rasterizer output)
 
@@ -43,7 +44,7 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
 
     void launch_bilateral_grid_slice_forward_exposure_chroma(
         const float* grid, const float* rgb, float* output,
@@ -56,7 +57,7 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
 
     void launch_bilateral_grid_slice_forward_exposure_chroma_chw(
         const float* grid, const float* rgb, float* output,
@@ -69,7 +70,7 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
 
     // Scatter gradients for arbitrary source coordinates and reference comparisons.
     void launch_bilateral_grid_slice_backward_reference(

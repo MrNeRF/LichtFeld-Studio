@@ -25,6 +25,7 @@
 #include <limits>
 #include <numbers>
 #include <random>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -1419,6 +1420,69 @@ TEST(UndistortDiagnostics, ReportsCropSolveFailure) {
     EXPECT_TRUE(params.crop_solve_failed);
     EXPECT_EQ(params.dst_width, 0);
     EXPECT_EQ(params.dst_height, 0);
+}
+
+TEST(UndistortValidation, RejectsInvalidLensesAndPreservesValidIdentity) {
+    const auto valid = compute_undistort_params(
+        TEST_FX, TEST_FY, TEST_CX, TEST_CY, TEST_W, TEST_H,
+        Tensor(), Tensor(), CameraModelType::PINHOLE);
+    const std::array invalid_focals{
+        -1.0f,
+        0.0f,
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity()};
+
+    for (const float focal : invalid_focals) {
+        const auto failed_fx = compute_undistort_params(
+            focal, TEST_FY, TEST_CX, TEST_CY, TEST_W, TEST_H,
+            Tensor(), Tensor(), CameraModelType::PINHOLE);
+        EXPECT_TRUE(failed_fx.crop_solve_failed);
+        const auto failed_fy = compute_undistort_params(
+            TEST_FX, focal, TEST_CX, TEST_CY, TEST_W, TEST_H,
+            Tensor(), Tensor(), CameraModelType::PINHOLE);
+        EXPECT_TRUE(failed_fy.crop_solve_failed);
+
+        auto invalid_source = valid;
+        invalid_source.src_fx = focal;
+        EXPECT_THROW(
+            prepare_undistort_params(invalid_source, TEST_W, TEST_H, 1, 0),
+            std::invalid_argument);
+        EXPECT_THROW(
+            undistort_image(Tensor(), invalid_source, nullptr),
+            std::invalid_argument);
+
+        auto invalid_destination = valid;
+        invalid_destination.dst_fy = focal;
+        EXPECT_THROW(
+            prepare_undistort_params(invalid_destination, TEST_W, TEST_H, 1, 0),
+            std::invalid_argument);
+        EXPECT_THROW(
+            undistort_image(Tensor(), invalid_destination, nullptr),
+            std::invalid_argument);
+    }
+
+    const auto failed_cx = compute_undistort_params(
+        TEST_FX, TEST_FY, std::numeric_limits<float>::quiet_NaN(), TEST_CY,
+        TEST_W, TEST_H, Tensor(), Tensor(), CameraModelType::PINHOLE);
+    EXPECT_TRUE(failed_cx.crop_solve_failed);
+    const auto failed_cy = compute_undistort_params(
+        TEST_FX, TEST_FY, TEST_CX, std::numeric_limits<float>::infinity(),
+        TEST_W, TEST_H, Tensor(), Tensor(), CameraModelType::PINHOLE);
+    EXPECT_TRUE(failed_cy.crop_solve_failed);
+    auto invalid_principal = valid;
+    invalid_principal.dst_cy = std::numeric_limits<float>::infinity();
+    EXPECT_THROW(
+        prepare_undistort_params(invalid_principal, TEST_W, TEST_H, 1, 0),
+        std::invalid_argument);
+    EXPECT_THROW(
+        undistort_image(Tensor(), invalid_principal, nullptr),
+        std::invalid_argument);
+    EXPECT_THROW(
+        prepare_undistort_params(valid, 0, TEST_H, 1, 0),
+        std::invalid_argument);
+
+    const auto prepared = prepare_undistort_params(valid, TEST_W, TEST_H, 1, 0);
+    expect_params_equal(prepared, valid);
 }
 
 // ====================== Fisheye model tests ======================

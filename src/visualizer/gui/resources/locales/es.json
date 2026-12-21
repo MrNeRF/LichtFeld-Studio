@@ -3102,6 +3102,7 @@
     "success": "Asociaciones de archivos registradas correctamente."
   },
   "error_actions": {
+    "save_elsewhere": "Guardar en otro lugar...",
     "retry": "Reintentar",
     "choose_path": "Elegir ubicación...",
     "open_log": "Abrir registro",
@@ -3403,6 +3404,9 @@
     "environment_map_failed": "No se pudo leer el mapa de entorno «{}». Se ha conservado el entorno anterior.",
     "training_save_no_memory": "No se pudo guardar el proyecto: {}",
     "autosave_deferred_no_memory": "El guardado automático está en pausa: no hay suficiente memoria libre. Se reanudará cuando se libere memoria.",
+    "project_save_recovery": "No se pudo guardar el proyecto en «{}». No se han guardado los últimos cambios.",
+    "autosave_recovery": "No se pudo guardar automáticamente el proyecto en «{}». Los últimos cambios siguen en memoria.",
+    "save_recovery_continue": "Si continúa sin guardar, se silenciarán los avisos de guardado automático hasta que se guarde el proyecto correctamente.",
     "autosave_no_disk_space": "No hay suficiente espacio en disco para guardar automáticamente el proyecto en «{}».",
     "training_init_unavailable": "El archivo de inicialización del entrenamiento \"{}\" no está disponible; el entrenamiento empieza desde la nube de puntos restaurada.",
     "scene_filter": "Filtro: \"{}\"",

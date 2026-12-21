@@ -7276,6 +7276,20 @@ namespace lfs::core {
         return true;
     }
 
+    void Scene::setCameraImageSource(const NodeId camera_id, std::filesystem::path image_path) {
+        auto* const node = getNodeById(camera_id);
+        if (!node || node->type != NodeType::CAMERA || !node->camera)
+            return;
+        const bool available = !image_path.empty();
+        const bool availability_changed = node->camera->has_image() != available;
+        node->image_path = path_to_utf8(image_path);
+        node->camera->set_image_source(std::move(image_path), available);
+        if (availability_changed) {
+            ++camera_training_generation_;
+            notifyMutation(MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED, true);
+        }
+    }
+
     size_t Scene::getActiveCameraCount() const {
         size_t count = 0;
         for (const auto& node : nodes_) {

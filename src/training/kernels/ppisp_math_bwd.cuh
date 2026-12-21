@@ -102,7 +102,8 @@ __device__ __forceinline__ void ppisp_apply_vignetting_bwd(const float3& rgb_in,
                                                            const float2& pixel_coords, float resolution_x,
                                                            float resolution_y, const float3& grad_rgb_out,
                                                            float3& grad_rgb_in,
-                                                           VignettingChannelParams* grad_vignetting_params) {
+                                                           VignettingChannelParams* grad_vignetting_params,
+                                                           const bool train_params = true) {
     float max_res = fmaxf(resolution_x, resolution_y);
     float2 uv = make_float2(__fdividef(pixel_coords.x - resolution_x * 0.5f, max_res),
                             __fdividef(pixel_coords.y - resolution_y * 0.5f, max_res));
@@ -132,7 +133,7 @@ __device__ __forceinline__ void ppisp_apply_vignetting_bwd(const float3& rgb_in,
         grad_rgb_in_arr[i] = grad_rgb_out_arr[i] * falloff_clamped;
         float grad_falloff = grad_rgb_out_arr[i] * rgb_arr[i];
 
-        if (falloff >= 0.0f && falloff <= 1.0f) {
+        if (train_params && falloff >= 0.0f && falloff <= 1.0f) {
             grad_vignetting_params[i].alpha0 += grad_falloff * r2;
             grad_vignetting_params[i].alpha1 += grad_falloff * r4;
             grad_vignetting_params[i].alpha2 += grad_falloff * r6;
@@ -387,7 +388,8 @@ __device__ __forceinline__ void ppisp_compute_homography_bwd(const ColorPPISPPar
 __device__ __forceinline__ void ppisp_apply_color_correction_bwd(const float3& rgb_in,
                                                                  const ColorPPISPParams* color_params,
                                                                  const float3& grad_rgb_out, float3& grad_rgb_in,
-                                                                 ColorPPISPParams* grad_color_params) {
+                                                                 ColorPPISPParams* grad_color_params,
+                                                                 const bool train_params = true) {
     float3x3 H = ppisp_compute_homography(color_params);
 
     const float3 rgb = make_float3(fmaxf(rgb_in.x, 0.0f), fmaxf(rgb_in.y, 0.0f), fmaxf(rgb_in.z, 0.0f));
@@ -435,14 +437,16 @@ __device__ __forceinline__ void ppisp_apply_color_correction_bwd(const float3& r
     if (rgb_in.z < 0.0f)
         grad_rgb_in.z = 0.0f;
 
-    ppisp_compute_homography_bwd(color_params, grad_H, grad_color_params);
+    if (train_params)
+        ppisp_compute_homography_bwd(color_params, grad_H, grad_color_params);
 }
 
 // CRF backward
 __device__ __forceinline__ void ppisp_apply_crf_bwd(const float3& rgb_in, const CRFPPISPChannelParams* crf_params,
                                                     const float3& grad_rgb_out, float3& grad_rgb_in,
                                                     CRFPPISPChannelParams* grad_crf_params,
-                                                    bool restoring_highlight_clamp = false) {
+                                                    bool restoring_highlight_clamp = false,
+                                                    const bool train_params = true) {
     float3 rgb_clamped = ppisp_clamp(rgb_in, 0.0f, 1.0f);
     float raw_arr[3] = {rgb_in.x, rgb_in.y, rgb_in.z};
     float rgb_arr[3] = {rgb_clamped.x, rgb_clamped.y, rgb_clamped.z};
@@ -507,6 +511,8 @@ __device__ __forceinline__ void ppisp_apply_crf_bwd(const float3& rgb_in, const 
         }
 
         grad_in_arr[i] = grad_x;
+        if (!train_params)
+            continue;
 
         float grad_toe = 0.0f;
         float grad_shoulder = 0.0f;

@@ -47,6 +47,7 @@
 #include "training/trainer.hpp"
 #include "training/training_setup.hpp"
 #include "visualizer/app_store.hpp"
+#include "visualizer/core/parameter_manager.hpp"
 #include "visualizer/core/services.hpp"
 #include "visualizer/operation/undo_history.hpp"
 #include "visualizer/scene/scene_manager.hpp"
@@ -725,6 +726,25 @@ namespace lfs::python {
             return std::make_shared<core::PointCloud>(
                 core::Tensor::from_vector(means, {count, size_t{3}}, core::Device::CPU),
                 core::Tensor::from_vector(colors, {count, size_t{3}}, core::Device::CPU));
+        }
+
+        // A capture time keeps the camera out of non-temporal training, so no trainer is built.
+        lfs::io::LoadResult make_masked_dataset_load_result(const bool capture_time = true) {
+            auto camera = make_test_camera();
+            if (capture_time)
+                camera->set_capture_seconds(0.0);
+            camera->set_mask_path("mask.png", core::generate_uuid_v4());
+            return {
+                .data = lfs::io::LoadedScene{
+                    .cameras = {std::move(camera)},
+                    .point_cloud = make_test_point_cloud(1),
+                },
+                .scene_center = core::Tensor::zeros({3}, core::Device::CPU),
+                .images_have_alpha = false,
+                .loader_used = "test",
+                .load_time = std::chrono::milliseconds{0},
+                .warnings = {},
+            };
         }
 
         core::MeshData make_test_mesh_data(const float x_offset = 0.0f) {
@@ -2368,6 +2388,44 @@ namespace lfs::python {
         EXPECT_EQ(changes.size(), 1u);
     }
 
+    TEST_F(SceneValidityTest, CameraImageSourceMovesPathAndAvailabilityTogether) {
+        core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 1);
+        const auto camera = scene.addCamera("Camera", group, make_test_camera());
+        const auto* const node = scene.getNodeById(camera);
+        ASSERT_NE(node, nullptr);
+        const auto initial_generation = scene.cameraTrainingGeneration();
+        std::vector<core::events::state::SceneChanged> changes;
+        auto handler = core::events::state::SceneChanged::when(
+            [&](const auto& event) { changes.push_back(event); });
+        (void)handler;
+
+        scene.setCameraImageSource(camera, "frames/000001.png");
+        auto source = node->camera->source_state();
+        EXPECT_EQ(source.image_path, std::filesystem::path("frames/000001.png"));
+        EXPECT_TRUE(source.has_image);
+        EXPECT_EQ(node->image_path, "frames/000001.png");
+        EXPECT_TRUE(changes.empty()) << "the camera had an image before";
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation);
+
+        scene.setCameraImageSource(camera, {});
+        source = node->camera->source_state();
+        EXPECT_TRUE(source.image_path.empty());
+        EXPECT_FALSE(source.has_image);
+        EXPECT_TRUE(node->image_path.empty());
+        ASSERT_EQ(changes.size(), 1u);
+        EXPECT_EQ(changes.front().mutation_flags,
+                  static_cast<std::uint32_t>(
+                      core::Scene::MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED));
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation + 1);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 0u);
+
+        scene.setCameraImageSource(camera, "frames/000002.png");
+        EXPECT_TRUE(node->camera->has_image());
+        EXPECT_EQ(changes.size(), 2u);
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation + 2);
+    }
+
     TEST_F(SceneValidityTest, ExactCameraTrainingFlagsValidateBeforeOneMutation) {
         core::Scene scene;
         const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 3);
@@ -2622,6 +2680,111 @@ namespace lfs::python {
         ASSERT_TRUE(manager.clearTrainer());
         EXPECT_TRUE(manager.isDatasetEditable());
         EXPECT_TRUE(manager.canChangeProperty(*meta_restart, false, true));
+    }
+
+    TEST(TrainerManagerTest, MaskPreprocessingPropertiesRequireRestart) {
+        lfs::core::param::ensure_optimization_properties_registered();
+        for (const char* const id : {
+                 "mask_mode",
+                 "invert_masks",
+                 "mask_threshold",
+                 "use_alpha_as_mask",
+             }) {
+            const auto property =
+                lfs::core::prop::PropertyRegistry::instance().get_property("optimization", id);
+            ASSERT_TRUE(property.has_value()) << id;
+            EXPECT_TRUE(property->needs_restart()) << id;
+        }
+    }
+
+    TEST_F(SceneValidityTest, DatasetMaskDefaultPublishesEffectiveCallerParameters) {
+        using core::param::MaskMode;
+        const ScopedServicesClear services_scope;
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::SceneManager scene_manager;
+        lfs::vis::services().set(&parameters);
+        lfs::vis::services().set(&scene_manager);
+
+        auto params = parameters.createForDataset({}, {});
+        ASSERT_EQ(params.optimization.mask_mode, MaskMode::None);
+        params.dataset.data_path = "caller_dataset";
+
+        const auto applied = scene_manager.applyLoadedDataset(
+            {}, params, make_masked_dataset_load_result());
+        ASSERT_TRUE(applied) << applied.error();
+        EXPECT_EQ(params.optimization.mask_mode, MaskMode::Ignore);
+        EXPECT_EQ(params.dataset.data_path, std::filesystem::path("caller_dataset"));
+        EXPECT_EQ(parameters.copyActiveParams().mask_mode, MaskMode::Ignore);
+    }
+
+    TEST_F(SceneValidityTest, DatasetMaskDefaultKeepsNonDefaultCallerMode) {
+        using core::param::MaskMode;
+        const ScopedServicesClear services_scope;
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        lfs::vis::SceneManager scene_manager;
+        lfs::vis::services().set(&parameters);
+        lfs::vis::services().set(&scene_manager);
+
+        auto params = parameters.createForDataset({}, {});
+        params.optimization.mask_mode = MaskMode::Segment;
+        const auto applied = scene_manager.applyLoadedDataset(
+            {}, params, make_masked_dataset_load_result());
+        ASSERT_TRUE(applied) << applied.error();
+        EXPECT_EQ(params.optimization.mask_mode, MaskMode::Segment);
+        EXPECT_EQ(parameters.copyActiveParams().mask_mode, MaskMode::None);
+        EXPECT_FALSE(parameters.isDirty());
+    }
+
+    TEST_F(SceneValidityTest, DatasetMaskDefaultWorksWithoutParameterManager) {
+        using core::param::MaskMode;
+        const ScopedServicesClear services_scope;
+        lfs::vis::SceneManager scene_manager;
+        lfs::vis::services().set(&scene_manager);
+
+        core::param::TrainingParameters params;
+        params.optimization = core::param::OptimizationParameters::mrnf_defaults();
+        ASSERT_EQ(params.optimization.mask_mode, MaskMode::None);
+        const auto applied = scene_manager.applyLoadedDataset(
+            {}, params, make_masked_dataset_load_result());
+        ASSERT_TRUE(applied) << applied.error();
+        EXPECT_EQ(params.optimization.mask_mode, MaskMode::Ignore);
+    }
+
+    TEST_F(SceneValidityTest, DatasetMaskDefaultValidatesCallerBeforeManagerAndTrainer) {
+        using core::param::MaskMode;
+        const ScopedServicesClear services_scope;
+        lfs::vis::ParameterManager parameters;
+        ASSERT_TRUE(parameters.ensureLoaded());
+        ASSERT_EQ(parameters.copyActiveParams().color_variance_weight, 0.0f);
+        lfs::vis::SceneManager scene_manager;
+        lfs::vis::TrainerManager trainer_manager;
+        lfs::vis::services().set(&parameters);
+        lfs::vis::services().set(&scene_manager);
+        lfs::vis::services().set(&trainer_manager);
+
+        // Color variance trains only without masks; the default manager alone would accept Ignore.
+        auto params = parameters.createForDataset({}, {});
+        params.optimization.color_variance_weight = 1.0f;
+        params.optimization.color_variance_warmup_iters = 0;
+        params.optimization.gut = false;
+        params.optimization.mip_filter = false;
+        params.optimization.enable_sparsity = false;
+        ASSERT_EQ(params.optimization.mask_mode, MaskMode::None);
+        ASSERT_TRUE(params.optimization.validate().empty());
+
+        const auto applied = scene_manager.applyLoadedDataset(
+            {}, params, make_masked_dataset_load_result(false));
+        ASSERT_TRUE(applied) << applied.error();
+        EXPECT_EQ(params.optimization.mask_mode, MaskMode::None);
+        EXPECT_EQ(parameters.copyActiveParams().mask_mode, MaskMode::None);
+        EXPECT_FALSE(parameters.isDirty());
+        const auto* const trainer = trainer_manager.getTrainer();
+        ASSERT_NE(trainer, nullptr);
+        const auto trained = trainer->getParams().optimization;
+        EXPECT_EQ(trained.mask_mode, MaskMode::None);
+        EXPECT_EQ(trained.color_variance_weight, 1.0f);
     }
 
 } // namespace lfs::python

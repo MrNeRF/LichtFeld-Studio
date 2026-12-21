@@ -15,16 +15,22 @@
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <iostream>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 
+    using lfs::core::DataType;
     using lfs::core::Device;
     using lfs::core::Tensor;
+    using lfs::training::bilateral_grid_parameterization_name;
     using lfs::training::BilateralGrid;
     using lfs::training::BilateralGridParameterization;
+    using lfs::training::kernels::AppearanceGradientGate;
     using lfs::training::kernels::GridCoordinates;
+    using lfs::training::kernels::kSealSolidAlpha;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward_chw;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward_chw_reference;
@@ -579,6 +585,158 @@ namespace {
                 }
             }
         }
+    }
+
+    // Fails if the parameter gate reaches the independent RGB-gradient kernel, ignores full-image tile offsets, treats
+    // mapped grid coordinates as seal coordinates, or indexes the tile alpha by the HWC channel-interleaved offset.
+    TEST_F(BilateralGridBackwardTiledTest, SealGateMatchesZeroedUpstreamAcrossLayoutsParameterizationsAndCoordinates) {
+        const auto hwc = load_bicycle_hwc();
+        if (!hwc.is_valid() || hwc.numel() == 0)
+            GTEST_SKIP() << "missing data/bicycle/images_4/_DSC8679.JPG";
+
+        constexpr int tile_height = 5;
+        constexpr int tile_width = 7;
+        constexpr int full_height = 10;
+        constexpr int full_width = 12;
+        constexpr int tile_x_offset = 4;
+        constexpr int tile_y_offset = 3;
+        const auto hwc_tile = hwc.slice(0, 0, tile_height).slice(1, 0, tile_width).contiguous();
+
+        std::vector<float> seal_values(static_cast<size_t>(full_height * full_width), 0.0f);
+        const auto seal_pixel = [&](const int x, const int y) {
+            seal_values[static_cast<size_t>((y + tile_y_offset) * full_width + x + tile_x_offset)] = 1.0f;
+        };
+        seal_pixel(0, 0);
+        seal_pixel(6, 1);
+        seal_pixel(2, 3);
+        seal_pixel(5, 4);
+        const auto seal = Tensor::from_vector(
+                              seal_values, {size_t{full_height}, size_t{full_width}}, Device::CUDA)
+                              .to(DataType::UInt8);
+
+        std::vector<float> alpha_values(static_cast<size_t>(tile_height * tile_width), 0.1f);
+        alpha_values[0] = 0.5f;
+        alpha_values[static_cast<size_t>(tile_width + 6)] = kSealSolidAlpha - 0.001f;
+        alpha_values[static_cast<size_t>(3 * tile_width + 2)] = 0.0f;
+        alpha_values[static_cast<size_t>(4 * tile_width + 5)] = kSealSolidAlpha;
+        const auto alpha = Tensor::from_vector(
+            alpha_values, {size_t{tile_height}, size_t{tile_width}}, Device::CUDA);
+        const AppearanceGradientGate gate{
+            .seal = seal.ptr<uint8_t>(),
+            .alpha = alpha.ptr<float>(),
+            .full_width = full_width,
+            .full_height = full_height,
+            .tile_x_offset = tile_x_offset,
+            .tile_y_offset = tile_y_offset};
+
+        constexpr int excluded[] = {0, tile_width + 6, 3 * tile_width + 2};
+        for (const bool chw : {true, false}) {
+            const auto image = chw ? hwc_to_chw(hwc_tile) : hwc_tile;
+            const auto grad_output = random_grad(image.shape(), 47.0f);
+            auto expected_values = cpu_copy(grad_output);
+            for (const int pixel : excluded) {
+                for (int channel = 0; channel < 3; ++channel) {
+                    const int index = chw ? channel * tile_height * tile_width + pixel : 3 * pixel + channel;
+                    expected_values[static_cast<size_t>(index)] = 0.0f;
+                }
+            }
+            const auto expected_upstream = Tensor::from_vector(expected_values, image.shape(), Device::CUDA);
+
+            for (const auto parameterization :
+                 {BilateralGridParameterization::Affine, BilateralGridParameterization::ExposureChroma}) {
+                for (const bool mapped : {false, true}) {
+                    const auto uv = mapped ? make_mapped_uv(tile_height, tile_width, true) : Tensor{};
+                    const GridCoordinates coords = mapped
+                                                       ? GridCoordinates{
+                                                             reinterpret_cast<const float2*>(uv.ptr<float>()), true}
+                                                       : GridCoordinates{};
+                    const std::string context =
+                        std::string(chw ? "CHW " : "HWC ") +
+                        std::string(bilateral_grid_parameterization_name(parameterization)) +
+                        (mapped ? " mapped periodic" : " identity");
+                    BilateralGrid grid(1, 8, 8, 4, 20, {}, parameterization);
+                    fill_grid(grid, mapped ? 5.3f : 4.7f);
+
+                    auto rgb_grad_ungated = grad_output.clone();
+                    grid.backward_in_place(image, rgb_grad_ungated, 0, coords);
+                    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << context;
+                    const auto grid_grad_ungated = cpu_copy(grid.grad_slice());
+
+                    auto rgb_grad_gated = grad_output.clone();
+                    grid.backward_in_place(image, rgb_grad_gated, 0, coords, gate);
+                    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << context;
+                    const auto grid_grad_gated = cpu_copy(grid.grad_slice());
+                    EXPECT_EQ(cpu_copy(rgb_grad_gated), cpu_copy(rgb_grad_ungated)) << context;
+
+                    auto expected_rgb = expected_upstream.clone();
+                    grid.backward_in_place(image, expected_rgb, 0, coords);
+                    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess) << context;
+                    const auto expected_grid_grad = cpu_copy(grid.grad_slice());
+                    expect_rel_near(grid_grad_gated, expected_grid_grad, 2e-5f, context, 2e-6f);
+
+                    bool excluded_contribution_was_nonzero = false;
+                    for (size_t i = 0; i < grid_grad_gated.size(); ++i) {
+                        excluded_contribution_was_nonzero |=
+                            std::abs(grid_grad_gated[i] - grid_grad_ungated[i]) > 1e-6f;
+                    }
+                    EXPECT_TRUE(excluded_contribution_was_nonzero) << context;
+                }
+            }
+        }
+    }
+
+    // Fails if a raw launcher trusts a seal without alpha or a tile that overruns the seal row: release builds would
+    // then read the missing alpha or the next seal row on the device.
+    TEST_F(BilateralGridBackwardTiledTest, RawLaunchersRejectIncompleteSealGate) {
+        const auto hwc = load_bicycle_hwc();
+        if (!hwc.is_valid() || hwc.numel() == 0)
+            GTEST_SKIP() << "missing data/bicycle/images_4/_DSC8679.JPG";
+
+        constexpr int h = 4;
+        constexpr int w = 6;
+        const auto hwc_tile = hwc.slice(0, 0, h).slice(1, 0, w).contiguous();
+        const auto chw_tile = hwc_to_chw(hwc_tile);
+        const auto seal = Tensor::zeros({size_t{h + 1}, size_t{w}}, Device::CUDA, DataType::UInt8);
+        const auto alpha = Tensor::ones({size_t{h}, size_t{w}}, Device::CUDA);
+        const AppearanceGradientGate missing_alpha{
+            .seal = seal.ptr<uint8_t>(),
+            .full_width = w,
+            .full_height = h + 1};
+        const AppearanceGradientGate overrunning_cols{
+            .seal = seal.ptr<uint8_t>(),
+            .alpha = alpha.ptr<float>(),
+            .full_width = w,
+            .full_height = h + 1,
+            .tile_x_offset = 1};
+        const AppearanceGradientGate overrunning_rows{
+            .seal = seal.ptr<uint8_t>(),
+            .alpha = alpha.ptr<float>(),
+            .full_width = w,
+            .full_height = h + 1,
+            .tile_y_offset = 2};
+
+        using Launcher = decltype(&launch_bilateral_grid_slice_backward);
+        const std::pair<Launcher, bool> launchers[] = {
+            {launch_bilateral_grid_slice_backward, false},
+            {launch_bilateral_grid_slice_backward_chw, true},
+            {launch_bilateral_grid_slice_backward_exposure_chroma, false},
+            {launch_bilateral_grid_slice_backward_exposure_chroma_chw, true}};
+        BilateralGrid grid(1, 8, 8, 4, 20);
+        const auto grid_cuda = grid.grids().cuda().contiguous();
+        auto grad_grid = Tensor::zeros(grid.grad_slice().shape(), Device::CUDA);
+        for (const auto& [launch, chw] : launchers) {
+            const auto& image = chw ? chw_tile : hwc_tile;
+            const auto grad_output = random_grad(image.shape(), 11.0f);
+            auto grad_rgb = Tensor::empty(image.shape(), Device::CUDA);
+            for (const auto& gate : {missing_alpha, overrunning_cols, overrunning_rows}) {
+                EXPECT_THROW(launch(grid_cuda.ptr<float>(), image.ptr<float>(), grad_output.ptr<float>(),
+                                    grad_grid.ptr<float>(), grad_rgb.ptr<float>(), grid.grid_guidance(),
+                                    grid.grid_height(), grid.grid_width(), h, w, grid.shared_offset().ptr<float>(),
+                                    nullptr, {}, gate),
+                             std::runtime_error);
+            }
+        }
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     }
 
     TEST_F(BilateralGridBackwardTiledTest, DISABLED_MicroBenchBackwardMapped) {

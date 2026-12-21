@@ -50,6 +50,7 @@ namespace lfs::vis {
 
     // Forward declarations
     class VisualizerImpl;
+    struct PreparedTrainingReset;
     class ParameterManager;
     class VulkanExternalTensorStorage;
     class VisualizerImplResetTest_ForceExitWhileStoppingArmsWatcher_Test;
@@ -84,8 +85,9 @@ namespace lfs::vis {
         void setTrainer(std::unique_ptr<lfs::training::Trainer> trainer);
         void setTrainerFromCheckpoint(std::unique_ptr<lfs::training::Trainer> trainer, int checkpoint_iteration);
         [[nodiscard]] bool clearTrainer();
+        [[nodiscard]] std::shared_ptr<lfs::training::Trainer> retainTrainerForProjectWrite() const;
         // No value when the current trainer has no scene source it can reset in place.
-        [[nodiscard]] std::optional<bool> resetFromCurrentDataset(const core::param::TrainingParameters& params);
+        [[nodiscard]] std::optional<bool> resetFromCurrentDataset(const core::param::TrainingParameters& params, PreparedTrainingReset& reset);
         bool hasTrainer() const;
         [[nodiscard]] std::uint64_t trainerGeneration() const {
             return trainer_generation_.load(std::memory_order_acquire);
@@ -165,6 +167,10 @@ namespace lfs::vis {
         [[nodiscard]] AutoScheduleResult applyLegacyAutoScaleSteps(size_t image_count, bool resume_manual = false);
         void syncAutoScheduleMarkerToCurrentScene();
         void markAutoScheduleStaticManualOverride();
+        // A Reset of a stored static project keeps the saved schedule when it differs
+        // from the automatic one. Call after the trainer binds its dataset and before
+        // deferred Ready publication reconciles the schedule.
+        void preserveStaticScheduleOnReset();
         void clearAutoScheduleSession();
 
         class AutoScheduleSuspension {
@@ -209,6 +215,11 @@ namespace lfs::vis {
             return isCompletionPending() && !isTrainingActive();
         }
         [[nodiscard]] bool isPausedAtCheckpointBaseline() const;
+        // A stored checkpoint paused before any step ran here: hydrated at its baseline, or
+        // presented without a trainer. Releasing it needs no stop.
+        [[nodiscard]] bool isPausedBeforeFirstStep() const {
+            return isPausedAtCheckpointBaseline() || (!trainer_ && isPaused());
+        }
         [[nodiscard]] std::optional<int> checkpointBaselineIteration() const {
             return checkpoint_baseline_iteration_;
         }
@@ -253,6 +264,8 @@ namespace lfs::vis {
         void restoreProjectMetrics(
             const lfs::io::project::MetricsChapter& metrics);
         void clearRestoredProjectMetrics();
+        // Loss and evaluation history belong to the run that recorded them.
+        void clearMetricHistory();
         void publishStoredSessionPresentation();
 
         // Access to trainer (for rendering, etc.)
@@ -302,8 +315,18 @@ namespace lfs::vis {
         [[nodiscard]] AutoScheduleResult executeAutoSchedule(
             ParameterManager& parameters,
             const AutoSchedulePolicy::PrepareOptions& options);
-        [[nodiscard]] bool clearTrainer(bool restore_training_poses);
-        void installTrainer(std::unique_ptr<lfs::training::Trainer> trainer);
+        friend class SceneManager;
+        struct PreparedTrainer {
+            explicit PreparedTrainer(std::shared_ptr<lfs::training::Trainer> replacement);
+            std::shared_ptr<lfs::training::Trainer> trainer;
+            core::param::OptimizationParameters optimization;
+            core::param::DatasetConfig dataset;
+            bool default_mask = false;
+            PreparedTrainingReset* reset = nullptr;
+            void bindParameters() const;
+        };
+        [[nodiscard]] bool retireTrainer(PreparedTrainer* replacement, bool restore_training_poses = false);
+        void installTrainer(PreparedTrainer prepared);
         void notifyUnusedCameraMasks();
         void notifySkysphereNotice();
 
@@ -383,7 +406,7 @@ namespace lfs::vis {
         [[nodiscard]] bool endExportableDensifyBarrier();
 
         // Member variables
-        std::unique_ptr<lfs::training::Trainer> trainer_;
+        std::shared_ptr<lfs::training::Trainer> trainer_;
         struct ResetSeed;
         std::unique_ptr<ResetSeed> reset_seed_;
         EvaluationWeightsPreparer evaluation_weights_preparer_;

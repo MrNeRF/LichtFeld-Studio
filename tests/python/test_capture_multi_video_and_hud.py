@@ -960,6 +960,111 @@ def test_capture_handoff_reconciles_auto_steps_scaler_without_clobbering_iterati
     assert ctrl.handoff_counts["iterations"] == 173300
 
 
+@pytest.mark.parametrize(
+    ("needs_undistort", "coefficients", "native_lens", "surface_depth", "expected"),
+    [
+        (False, (False, False), False, False, (False, False, True)),
+        (False, (True, True), False, False, (False, False, True)),
+        (False, (False, True), True, False, (False, False, False)),
+        (False, (False, True), True, True, (False, True, True)),
+        (False, (False, False), False, True, (False, False, True)),
+        (True, (True, False), False, False, (False, True, True)),
+        (False, (), False, False, (False, True, True)),
+    ],
+    ids=[
+        "plain_pinholes",
+        "all_zero_opencv_coefficients",
+        "native_distorted_lens",
+        "surface_depth_keeps_undistort_for_native_lens",
+        "surface_depth_with_plain_pinholes",
+        "needs_undistort",
+        "no_cameras",
+    ],
+)
+def test_capture_handoff_trains_native_lenses_without_undistort(
+    capture_modules, monkeypatch, needs_undistort, coefficients, native_lens, surface_depth, expected
+):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    params = SimpleNamespace(
+        has_params=lambda: True, gut=False, undistort=True, pose_opt=True, surface_consistent_depth=surface_depth
+    )
+    # Pose optimization follows the lens kind the scene resolves, not whether a camera carries coefficient
+    # tensors: all-zero OpenCV coefficients render as a plain pinhole.
+    scene = SimpleNamespace(
+        get_active_cameras=lambda: [SimpleNamespace(has_distortion=flag) for flag in coefficients],
+        has_active_distorted_cameras=lambda: needs_undistort,
+        has_active_native_non_pinhole_cameras=lambda: native_lens,
+    )
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params, raising=False)
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene, raising=False)
+    order = []
+    monkeypatch.setattr(
+        ctrl,
+        "_set_iteration_budget",
+        lambda: order.append((params.gut, params.undistort, params.pose_opt)),
+    )
+    for name in ("loaded_bounds", "open_training_tab", "touch"):
+        monkeypatch.setattr(ctrl, name, lambda: None)
+    monkeypatch.setattr(module.lf, "get_render_settings", lambda: None, raising=False)
+    ctrl.final_bounds = None
+    ctrl.settle = {"t0": 0.0, "framed_at": None, "rechecked": False}
+
+    ctrl._settle_view()
+
+    # The lens choice lands before the automatic schedule counts the training views.
+    assert order == [expected]
+    assert ctrl.handoff_phase == "handed_off"
+
+
+@pytest.mark.parametrize(
+    ("source_kind", "expected"),
+    [("lidar_rig_mcap", (False, True, True, True)), ("video", (False, False, False, False))],
+    ids=["lidar_profile", "sfm_profile"],
+)
+def test_capture_handoff_lidar_profile_on_native_fisheyes_stays_trainable(
+    capture_modules, monkeypatch, source_kind, expected
+):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.source_kind = source_kind
+
+    class Params:
+        gut = True
+        undistort = False
+        pose_opt = False
+        surface_consistent_depth = False
+        training_profile = "sfm"
+        mask_mode = None
+        bg_mode = None
+
+        def has_params(self):
+            return True
+
+        def apply_training_profile(self, name):
+            # As parameters.cpp: the LiDAR profile turns surface-consistent depth on.
+            self.training_profile = name
+            self.surface_consistent_depth = name == "lidar"
+
+    params = Params()
+    scene = SimpleNamespace(
+        get_active_cameras=lambda: [SimpleNamespace(has_distortion=True), SimpleNamespace(has_distortion=True)],
+        has_active_distorted_cameras=lambda: False,
+        has_active_native_non_pinhole_cameras=lambda: True,
+    )
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params, raising=False)
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene, raising=False)
+    monkeypatch.setattr(module.lf, "get_render_settings", lambda: None, raising=False)
+    monkeypatch.setattr(module.lf, "MaskMode", SimpleNamespace(IGNORE="ignore", NONE="none"), raising=False)
+
+    ctrl._configure_training_params_for_handoff(has_masks=False)
+    ctrl._configure_lens_params_for_handoff()
+
+    assert (params.gut, params.undistort, params.pose_opt, params.surface_consistent_depth) == expected
+    # The trainer rejects surface-consistent depth through a fisheye or distorted pinhole lens.
+    assert not (params.surface_consistent_depth and not params.undistort and not params.gut)
+
+
 def test_reset_prevents_publication_of_a_pending_export(capture_modules, monkeypatch, tmp_path):
     module = capture_modules.controller
     studio = module.CaptureController()

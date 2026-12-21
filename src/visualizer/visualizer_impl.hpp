@@ -63,6 +63,15 @@ namespace lfs::vis {
 namespace lfs::vis {
     class DataLoadingService;
 
+    // Borrowed only for the synchronous replacement. The document and trainer
+    // become current together, before any Ready or scene load notification.
+    struct PreparedTrainingReset {
+        project::ProjectLifecycle& lifecycle;
+        project::ProjectLifecycle::PreparedTrainingSnapshot snapshot;
+        bool preserve_schedule;
+        std::function<lfs::Status(core::Scene&)> prepare_scene;
+    };
+
     namespace shaders {
         class ShaderService;
     } // namespace shaders
@@ -333,7 +342,10 @@ namespace lfs::vis {
         friend class AlignDepthIntegrationTest;
         friend class gui::GuiManager;
         friend class project::ProjectLifecycle;
+        friend class TrainerManager;
+        friend struct SaveRecoveryTestAccess;
         friend class CollisionProjectOpenTest;
+        friend class StoredSessionResetTest;
         friend void installSessionTestInputController(VisualizerImpl& viewer);
         friend class McpSceneExportTest_ShutdownCancelsAndDrainsActiveArchive_Test;
         friend class VisualizerImplResetTest_AprilTagJobShutdownSettlesPendingRequestWaiter_Test;
@@ -380,8 +392,8 @@ namespace lfs::vis {
         friend class VisualizerImplResetTest_ScratchDirectoryFollowsProjectLocationPreference_Test;
         friend class VisualizerImplResetTest_ScratchDirectoryFallsBackToRootWhenProjectLocationUnusable_Test;
         friend class VisualizerImplResetTest_StartupRecoveryScansRootAndProjectLocationScratch_Test;
-        friend class VisualizerImplResetTest_UntitledAutosaveDiskFullToastNamesFolder_Test;
-        friend class VisualizerImplResetTest_AutosaveDiskFullToastShowsOncePerFailureStreak_Test;
+        friend class VisualizerImplResetTest_UntitledAutosaveDiskFullModalNamesFolder_Test;
+        friend class VisualizerImplResetTest_AutosaveDiskFullModalShowsOncePerFailureStreak_Test;
         friend class VisualizerImplResetTest_ScratchLocationProbeRunsOffCallingThread_Test;
         friend class VisualizerImplResetTest_ProjectCreateWhileTrainingPromptsWithCreatePath_Test;
         friend class VisualizerImplResetTest_ProjectCreateStopTrainingDefersWithoutBinding_Test;

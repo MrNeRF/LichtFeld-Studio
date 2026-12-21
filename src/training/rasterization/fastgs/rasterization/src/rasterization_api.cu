@@ -258,7 +258,9 @@ namespace fast_lfs::rasterization {
         unsigned int sh_value_bits,
         float* max_screen_share_ptr,
         float dilation_scale,
-        bool surface_depth) {
+        bool surface_depth,
+        bool radial_sort,
+        const NativeLens& lens) {
 
         if (stream == nullptr) {
             stream = lfs::core::getCurrentCUDAStream();
@@ -409,7 +411,9 @@ namespace fast_lfs::rasterization {
                     max_screen_share_ptr,
                     dilation_scale,
                     visible_cap,
-                    surface_depth);
+                    surface_depth,
+                    radial_sort,
+                    lens);
 
                 if (!forward_result.visible_capacity_overflow) {
                     if (n_primitives > kSmallPrimitiveExactCap) {
@@ -478,6 +482,7 @@ namespace fast_lfs::rasterization {
             ctx.sh_layout_bases = sh_layout_bases;
             ctx.dilation_scale = dilation_scale;
             ctx.surface_depth = surface_depth;
+            ctx.lens = lens;
             ctx.frame_id = frame_id;
             ctx.stream = stream;
             ctx.depth_planes = forward_result.depth_planes;
@@ -637,6 +642,11 @@ namespace fast_lfs::rasterization {
         if ((edge_weight_map == nullptr) != (edge_score_out == nullptr)) {
             release_forward_context(forward_ctx);
             outputs.error_message = "Invalid edge-score inputs in backward_raw";
+            return outputs;
+        }
+        if (forward_ctx.lens.kind != ProjectionKind::Pinhole && grad_w2c_ptr != nullptr) {
+            release_forward_context(forward_ctx);
+            outputs.error_message = "FastGS camera gradients support pinhole projection only";
             return outputs;
         }
 
@@ -864,7 +874,8 @@ namespace fast_lfs::rasterization {
                 stream,
                 color_variance,
                 depth_coherence,
-                forward_ctx.surface_depth);
+                forward_ctx.surface_depth,
+                forward_ctx.lens);
 
             if (post_backward_hook.fn != nullptr) {
                 post_backward_hook.fn(

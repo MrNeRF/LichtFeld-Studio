@@ -10,10 +10,12 @@
 
 namespace fast_lfs::rasterization::detail {
 
-    template <bool MIP_FILTER, bool DISABLED_FEATURES, bool CAMERA_GRAD>
-    inline void launch_dense_preprocess_for_sh(const DensePreprocessBackwardArgs& args) {
+    template <bool MIP_FILTER, bool DISABLED_FEATURES, bool CAMERA_GRAD, typename... NativeLensArg>
+    inline void launch_dense_preprocess_for_sh(const DensePreprocessBackwardArgs& args,
+                                               const NativeLensArg&... native_lens) {
         auto launch = [&]<int ACTIVE_SH_BASES>() {
-            kernels::backward::preprocess_backward_cu<MIP_FILTER, ACTIVE_SH_BASES, DISABLED_FEATURES, CAMERA_GRAD>
+            kernels::backward::preprocess_backward_cu<MIP_FILTER, ACTIVE_SH_BASES, DISABLED_FEATURES, CAMERA_GRAD,
+                                                      NativeLensArg...>
                 <<<div_round_up(args.n_primitives, config::block_size_preprocess_backward),
                    config::block_size_preprocess_backward, 0, args.stream>>>(
                     args.means,
@@ -55,7 +57,8 @@ namespace fast_lfs::rasterization::detail {
                     args.fused_adam,
                     args.shN_value_bounds,
                     args.shN_value_n_cells,
-                    args.shN_value_bits);
+                    args.shN_value_bits,
+                    native_lens...);
             LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.preprocess_backward");
         };
         if (args.active_sh_bases <= 1) {

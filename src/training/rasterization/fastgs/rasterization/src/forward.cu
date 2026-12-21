@@ -284,7 +284,9 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     float* max_screen_share,
     float dilation_scale,
     int visible_capacity_hint,
-    bool surface_depth) {
+    bool surface_depth,
+    bool radial_sort,
+    const NativeLens& lens) {
 
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const uint64_t n_tiles_u64 = static_cast<uint64_t>(grid.x) * static_cast<uint64_t>(grid.y);
@@ -380,8 +382,8 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     const bool sh_is_q16 = (sh_value_bounds != nullptr && sh_value_n_cells > 0u);
     const bool render_depth_planes = (depth != nullptr);
     const bool compute_surface_depth = surface_depth && render_depth_planes;
-    auto launch_preprocess = [&]<int ACTIVE_SH_BASES, bool SH_Q16>() {
-        kernels::forward::preprocess_single_pass_cu<ACTIVE_SH_BASES, SH_Q16><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
+    auto launch_preprocess = [&]<int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>(const NativeLensArg&... native_lens) {
+        kernels::forward::preprocess_single_pass_cu<ACTIVE_SH_BASES, SH_Q16, NativeLensArg...><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
             means,
             scales_raw,
             rotations_raw,
@@ -425,23 +427,31 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             mip_filter,
             dilation_scale,
             compute_surface_depth,
-            max_screen_share);
+            radial_sort,
+            max_screen_share,
+            native_lens...);
         LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.preprocess_single_pass");
     };
-    auto launch_preprocess_for_bases = [&]<int ACTIVE_SH_BASES>() {
+    auto launch_preprocess_for_bases = [&]<int ACTIVE_SH_BASES>(const auto&... native_lens) {
         if (sh_is_q16)
-            launch_preprocess.template operator()<ACTIVE_SH_BASES, true>();
+            launch_preprocess.template operator()<ACTIVE_SH_BASES, true>(native_lens...);
         else
-            launch_preprocess.template operator()<ACTIVE_SH_BASES, false>();
+            launch_preprocess.template operator()<ACTIVE_SH_BASES, false>(native_lens...);
     };
-    if (active_sh_bases <= 1)
-        launch_preprocess.template operator()<1, false>();
-    else if (active_sh_bases <= 4)
-        launch_preprocess_for_bases.template operator()<4>();
-    else if (active_sh_bases <= 9)
-        launch_preprocess_for_bases.template operator()<9>();
+    auto launch_preprocess_for_sh = [&](const auto&... native_lens) {
+        if (active_sh_bases <= 1)
+            launch_preprocess.template operator()<1, false>(native_lens...);
+        else if (active_sh_bases <= 4)
+            launch_preprocess_for_bases.template operator()<4>(native_lens...);
+        else if (active_sh_bases <= 9)
+            launch_preprocess_for_bases.template operator()<9>(native_lens...);
+        else
+            launch_preprocess_for_bases.template operator()<16>(native_lens...);
+    };
+    if (lens.kind != ProjectionKind::Pinhole)
+        launch_preprocess_for_sh(lens);
     else
-        launch_preprocess_for_bases.template operator()<16>();
+        launch_preprocess_for_sh();
     check_cuda_with_fastgs_status(cudaGetLastError(), "preprocess", forward_status, "preprocess", static_cast<uint64_t>(n_primitives), n_tiles_u64);
     sync_fastgs_phase_if_requested("preprocess", forward_status, "preprocess", static_cast<uint64_t>(n_primitives), n_tiles_u64);
 

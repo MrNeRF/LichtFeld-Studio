@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -43,6 +44,46 @@ namespace lfs::core {
         constexpr int OUTPUT_TILE_ROWS = 256;
         constexpr float MIN_SIGNED_WEIGHT_RATIO = 1.0e-4f;
         constexpr float EVALUATION_MIN_COVERAGE = 0.999f;
+        // Keeps 2D CUDA grid-Y <= 65,535, tiled loop increments overflow-free, and crop scaling within int.
+        constexpr int MAX_UNDISTORT_EXTENT = 65535 * BLOCK_DIM;
+
+        void validate_undistort_lens(const UndistortParams& params) {
+            const auto finite_positive = [](const float value) {
+                return value > 0.0f && std::isfinite(value);
+            };
+            const auto finite = [](const float value) {
+                return std::isfinite(value);
+            };
+            if (!finite_positive(params.src_fx) || !finite_positive(params.src_fy) ||
+                !finite_positive(params.dst_fx) || !finite_positive(params.dst_fy) ||
+                !finite(params.src_cx) || !finite(params.src_cy) ||
+                !finite(params.dst_cx) || !finite(params.dst_cy) ||
+                params.src_width <= 0 || params.src_height <= 0 ||
+                params.dst_width <= 0 || params.dst_height <= 0 ||
+                params.src_width > MAX_UNDISTORT_EXTENT || params.src_height > MAX_UNDISTORT_EXTENT ||
+                params.dst_width > MAX_UNDISTORT_EXTENT || params.dst_height > MAX_UNDISTORT_EXTENT) {
+                throw std::invalid_argument("Invalid undistortion lens calibration");
+            }
+        }
+
+        // Release builds drop the shape asserts, and the kernels hold at most four channels per pixel.
+        // Plane offsets are 64-bit; both grids must stay within a byte-addressable float allocation.
+        int validated_channels(const Tensor& input, const UndistortParams& params, const bool input_is_source) {
+            const size_t rank = input.ndim();
+            const size_t channels = rank == 3 ? input.shape()[0] : 1;
+            const int width = input_is_source ? params.src_width : params.dst_width;
+            const int height = input_is_source ? params.src_height : params.dst_height;
+            constexpr size_t max_elements = static_cast<size_t>(PTRDIFF_MAX) / sizeof(float);
+            const auto fits = [&](const int w, const int h) {
+                return channels * static_cast<size_t>(w) <= max_elements / static_cast<size_t>(h);
+            };
+            if ((rank != 2 && rank != 3) || channels == 0 || channels > 4 ||
+                input.shape()[rank - 2] != static_cast<size_t>(height) ||
+                input.shape()[rank - 1] != static_cast<size_t>(width) ||
+                !fits(params.src_width, params.src_height) || !fits(params.dst_width, params.dst_height))
+                throw std::invalid_argument("Undistortion input does not match its calibration");
+            return static_cast<int>(channels);
+        }
 
         using detail::apply_distortion;
         using detail::thin_prism_fisheye_from_theta_point;
@@ -70,13 +111,34 @@ namespace lfs::core {
             return true;
         }
 
+        __device__ __forceinline__ size_t pixel_index(const int x, const int y, const int width) {
+            return static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
+        }
+
+        __device__ __forceinline__ bool floor_coordinate_to_int(
+            const float value, const int extent, int& result) {
+            if (!isfinite(value))
+                return false;
+            const double rounded_down = floor(static_cast<double>(value));
+            const int upper_bound = extent < INT_MAX - 1 ? extent + 1 : INT_MAX - 1;
+            if (rounded_down <= static_cast<double>(INT_MIN))
+                result = -2;
+            else if (rounded_down >= static_cast<double>(INT_MAX))
+                result = upper_bound;
+            else
+                result = static_cast<int>(rounded_down);
+            return true;
+        }
+
         __device__ float bilinear_sample_renormalized(
             const float* __restrict__ src,
             const int width, const int height, const int stride,
             const float sx, const float sy,
             const bool positive_only = false, const bool panorama = false) {
-            const int x0 = static_cast<int>(floorf(sx));
-            const int y0 = static_cast<int>(floorf(sy));
+            int x0 = 0;
+            int y0 = 0;
+            if (!floor_coordinate_to_int(sx, width, x0) || !floor_coordinate_to_int(sy, height, y0))
+                return 0.0f;
             const float fx = sx - static_cast<float>(x0);
             const float fy = sy - static_cast<float>(y0);
             float value = 0.0f;
@@ -89,7 +151,8 @@ namespace lfs::core {
                     bool half;
                     if (!remap_tap(x, y, half, width, height, panorama))
                         continue;
-                    const float sample = half ? .5f * (src[y * stride + x] + src[y * stride + (x + 1) % width]) : src[y * stride + x];
+                    const float sample = half ? .5f * (src[pixel_index(x, y, stride)] + src[pixel_index((x + 1) % width, y, stride)])
+                                              : src[pixel_index(x, y, stride)];
                     if (!isfinite(sample) || (positive_only && sample <= 0.0f))
                         continue;
                     const float wx = dx == 0 ? 1.0f - fx : fx;
@@ -103,15 +166,24 @@ namespace lfs::core {
             if (positive_only)
                 return 0.0f;
             if (panorama) {
-                int x = static_cast<int>(floorf(sx + 0.5f));
-                int y = static_cast<int>(floorf(sy + 0.5f));
+                int x = 0;
+                int y = 0;
+                if (!floor_coordinate_to_int(sx + 0.5f, width, x) ||
+                    !floor_coordinate_to_int(sy + 0.5f, height, y))
+                    return 0.0f;
                 bool half;
                 remap_tap(x, y, half, width, height, true);
-                return half ? .5f * (src[y * stride + x] + src[y * stride + (x + 1) % width]) : src[y * stride + x];
+                return half ? .5f * (src[pixel_index(x, y, stride)] + src[pixel_index((x + 1) % width, y, stride)])
+                            : src[pixel_index(x, y, stride)];
             }
-            const int nearest_x = min(max(static_cast<int>(floorf(sx + 0.5f)), 0), width - 1);
-            const int nearest_y = min(max(static_cast<int>(floorf(sy + 0.5f)), 0), height - 1);
-            return src[nearest_y * stride + nearest_x];
+            int nearest_x = 0;
+            int nearest_y = 0;
+            if (!floor_coordinate_to_int(sx + 0.5f, width, nearest_x) ||
+                !floor_coordinate_to_int(sy + 0.5f, height, nearest_y))
+                return 0.0f;
+            nearest_x = nearest_x < 0 ? 0 : (nearest_x >= width ? width - 1 : nearest_x);
+            nearest_y = nearest_y < 0 ? 0 : (nearest_y >= height ? height - 1 : nearest_y);
+            return src[pixel_index(nearest_x, nearest_y, stride)];
         }
 
         __device__ __forceinline__ void lanczos3_weights(const float frac, float w[6]) {
@@ -168,7 +240,10 @@ namespace lfs::core {
                 return 2; // 2-point Gauss-Legendre (exact to degree 3)
             if (span <= 2.25f)
                 return 3; // 3-point Gauss-Legendre (exact to degree 5)
-            return min(max(4, static_cast<int>(ceilf(span))), MAX_ADAPTIVE_QUADRATURE);
+            if (span >= static_cast<float>(MAX_ADAPTIVE_QUADRATURE))
+                return MAX_ADAPTIVE_QUADRATURE;
+            const int rounded_up = static_cast<int>(ceilf(span));
+            return rounded_up < 4 ? 4 : rounded_up;
         }
 
         __device__ __forceinline__ void quadrature_node(
@@ -248,14 +323,22 @@ namespace lfs::core {
             const int width, const int height, const int channels,
             const float sx, const float sy,
             float* values, float& absolute_inside, float& absolute_full, const bool panorama = false) {
-            const int base_x = static_cast<int>(floorf(sx));
-            const int base_y = static_cast<int>(floorf(sy));
+            int base_x = 0;
+            int base_y = 0;
+            if (!floor_coordinate_to_int(sx, width, base_x) ||
+                !floor_coordinate_to_int(sy, height, base_y)) {
+                absolute_inside = 0.0f;
+                absolute_full = 0.0f;
+                for (int channel = 0; channel < channels; ++channel)
+                    values[channel] = 0.0f;
+                return false;
+            }
             float weights_x[6];
             float weights_y[6];
             lanczos3_weights(sx - static_cast<float>(base_x), weights_x);
             lanczos3_weights(sy - static_cast<float>(base_y), weights_y);
 
-            const int plane = width * height;
+            const size_t plane = static_cast<size_t>(width) * static_cast<size_t>(height);
             if (base_x >= 2 && base_x + 3 < width && base_y >= 2 && base_y + 3 < height) {
                 float sum_wx = 0.0f;
                 float sum_wy = 0.0f;
@@ -285,7 +368,7 @@ namespace lfs::core {
                     const int start_y = base_y - 2;
                     if (channels == 3) {
                         float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
-                        const float* __restrict__ p0 = src + start_y * width + start_x;
+                        const float* __restrict__ p0 = src + pixel_index(start_x, start_y, width);
                         const float* __restrict__ p1 = p0 + plane;
                         const float* __restrict__ p2 = p1 + plane;
 #pragma unroll
@@ -313,7 +396,7 @@ namespace lfs::core {
                     }
                     if (channels == 1) {
                         float acc0 = 0.0f;
-                        const float* __restrict__ p0 = src + start_y * width + start_x;
+                        const float* __restrict__ p0 = src + pixel_index(start_x, start_y, width);
 #pragma unroll
                         for (int j = 0; j < 6; ++j) {
                             float r0 = 0.0f;
@@ -330,11 +413,11 @@ namespace lfs::core {
                     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     for (int j = 0; j < 6; ++j) {
                         float row_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                        const int row_base = (start_y + j) * width + start_x;
+                        const size_t row_base = pixel_index(start_x, start_y + j, width);
 #pragma unroll
                         for (int i = 0; i < 6; ++i) {
                             const float wx = weights_x[i];
-                            const int idx = row_base + i;
+                            const size_t idx = row_base + i;
                             for (int channel = 0; channel < channels; ++channel)
                                 row_acc[channel] = fmaf(wx, __ldg(src + channel * plane + idx), row_acc[channel]);
                         }
@@ -363,10 +446,10 @@ namespace lfs::core {
                         continue;
                     signed_inside += weight;
                     absolute_inside += fabsf(weight);
-                    const int index = y * width + x;
+                    const size_t index = pixel_index(x, y, width);
                     for (int channel = 0; channel < channels; ++channel) {
                         const auto* data = src + channel * plane;
-                        const float sample = half ? .5f * (data[index] + data[y * width + (x + 1) % width]) : data[index];
+                        const float sample = half ? .5f * (data[index] + data[pixel_index((x + 1) % width, y, width)]) : data[index];
                         weighted[channel] += sample * weight;
                     }
                 }
@@ -430,8 +513,8 @@ namespace lfs::core {
                     result[channel] = fmaf(row[channel], wy, result[channel]);
             }
 
-            const int output_index = oy * params.dst_width + ox;
-            const int output_plane = params.dst_width * params.dst_height;
+            const size_t output_index = pixel_index(ox, oy, params.dst_width);
+            const size_t output_plane = static_cast<size_t>(params.dst_width) * static_cast<size_t>(params.dst_height);
             for (int channel = 0; channel < channels; ++channel)
                 dst[channel * output_plane + output_index] = result[channel];
         }
@@ -711,8 +794,16 @@ namespace lfs::core {
                 dimensions[0] = dimensions[1] = 0;
                 return;
             }
-            dimensions[0] = max(1, static_cast<int>(params.src_width * scale[0]));
-            dimensions[1] = max(1, static_cast<int>(params.src_height * scale[1]));
+            const double scaled_w = static_cast<double>(params.src_width) * static_cast<double>(scale[0]);
+            const double scaled_h = static_cast<double>(params.src_height) * static_cast<double>(scale[1]);
+            if (!isfinite(scaled_w) || !isfinite(scaled_h) ||
+                scaled_w > static_cast<double>(MAX_UNDISTORT_EXTENT) ||
+                scaled_h > static_cast<double>(MAX_UNDISTORT_EXTENT)) {
+                dimensions[0] = dimensions[1] = 0;
+                return;
+            }
+            dimensions[0] = max(1, static_cast<int>(scaled_w));
+            dimensions[1] = max(1, static_cast<int>(scaled_h));
         }
 
         __global__ void __launch_bounds__(BLOCK_DIM* BLOCK_DIM)
@@ -768,8 +859,8 @@ namespace lfs::core {
                 }
             }
 
-            const int output_index = oy * params.src_width + ox;
-            const int output_plane = params.src_width * params.src_height;
+            const size_t output_index = pixel_index(ox, oy, params.src_width);
+            const size_t output_plane = static_cast<size_t>(params.src_width) * static_cast<size_t>(params.src_height);
             const float coverage = absolute_full_sum > 0.0f
                                        ? absolute_inside_sum / absolute_full_sum
                                        : 0.0f;
@@ -788,6 +879,7 @@ namespace lfs::core {
 
         enum class AreaFilterMode : int {
             NONNEGATIVE,
+            THREE_CLASS,
             DEPTH,
             NORMAL
         };
@@ -799,15 +891,15 @@ namespace lfs::core {
 
         __device__ __forceinline__ bool sample_valid_normal(
             const float* __restrict__ src,
-            const int width, const int height, const int input_plane,
+            const int width, const int height, const size_t input_plane,
             const float sx, const float sy, const bool panorama, float out[3]) {
             const float* __restrict__ p0 = src;
             const float* __restrict__ p1 = src + input_plane;
             const float* __restrict__ p2 = src + 2 * input_plane;
             const auto fetch = [&](const int x, const int y, const bool half, float& nx, float& ny, float& nz) {
-                const int idx = y * width + x;
+                const size_t idx = pixel_index(x, y, width);
                 if (half) {
-                    const int idx2 = y * width + (x + 1) % width;
+                    const size_t idx2 = pixel_index((x + 1) % width, y, width);
                     nx = 0.5f * (__ldg(p0 + idx) + __ldg(p0 + idx2));
                     ny = 0.5f * (__ldg(p1 + idx) + __ldg(p1 + idx2));
                     nz = 0.5f * (__ldg(p2 + idx) + __ldg(p2 + idx2));
@@ -819,8 +911,11 @@ namespace lfs::core {
             };
 
             // Nearest texel must be valid (mirrors resize_prior_kernel to prevent neutral-sky bleed).
-            int nx_i = static_cast<int>(floorf(sx + 0.5f));
-            int ny_i = static_cast<int>(floorf(sy + 0.5f));
+            int nx_i = 0;
+            int ny_i = 0;
+            if (!floor_coordinate_to_int(sx + 0.5f, width, nx_i) ||
+                !floor_coordinate_to_int(sy + 0.5f, height, ny_i))
+                return false;
             bool nhalf = false;
             if (!remap_tap(nx_i, ny_i, nhalf, width, height, panorama))
                 return false;
@@ -829,8 +924,11 @@ namespace lfs::core {
             if (!valid_normal_vec(near_x, near_y, near_z))
                 return false;
 
-            const int x0 = static_cast<int>(floorf(sx));
-            const int y0 = static_cast<int>(floorf(sy));
+            int x0 = 0;
+            int y0 = 0;
+            if (!floor_coordinate_to_int(sx, width, x0) ||
+                !floor_coordinate_to_int(sy, height, y0))
+                return false;
             const float fx = sx - static_cast<float>(x0);
             const float fy = sy - static_cast<float>(y0);
             float acc_x = 0.0f, acc_y = 0.0f, acc_z = 0.0f;
@@ -870,22 +968,25 @@ namespace lfs::core {
             return true;
         }
 
-        __device__ __forceinline__ void accumulate_bilinear_multichannel(
+        __device__ __forceinline__ bool accumulate_bilinear_multichannel(
             const float* __restrict__ src,
-            const int width, const int height, const int input_plane,
+            const int width, const int height, const size_t input_plane,
             const int channels, const float sx, const float sy,
             const float qw, const bool panorama, float* result) {
-            const int x0 = static_cast<int>(floorf(sx));
-            const int y0 = static_cast<int>(floorf(sy));
-            if (x0 >= 0 && x0 + 1 < width && y0 >= 0 && y0 + 1 < height) {
+            int x0 = 0;
+            int y0 = 0;
+            if (!floor_coordinate_to_int(sx, width, x0) ||
+                !floor_coordinate_to_int(sy, height, y0))
+                return false;
+            if (x0 >= 0 && x0 < width - 1 && y0 >= 0 && y0 < height - 1) {
                 const float fx = sx - static_cast<float>(x0);
                 const float fy = sy - static_cast<float>(y0);
                 const float w00 = (1.0f - fx) * (1.0f - fy);
                 const float w10 = fx * (1.0f - fy);
                 const float w01 = (1.0f - fx) * fy;
                 const float w11 = fx * fy;
-                const int idx00 = y0 * width + x0;
-                const int idx01 = idx00 + width;
+                const size_t idx00 = pixel_index(x0, y0, width);
+                const size_t idx01 = idx00 + static_cast<size_t>(width);
                 for (int channel = 0; channel < channels; ++channel) {
                     const float* __restrict__ plane = src + channel * input_plane;
                     const float s00 = __ldg(plane + idx00);
@@ -901,7 +1002,7 @@ namespace lfs::core {
                             qw, result[channel]);
                     }
                 }
-                return;
+                return true;
             }
             for (int channel = 0; channel < channels; ++channel) {
                 result[channel] = fmaf(
@@ -909,6 +1010,99 @@ namespace lfs::core {
                         src + channel * input_plane, width, height, width, sx, sy, false, panorama),
                     qw, result[channel]);
             }
+            return true;
+        }
+
+        __device__ __forceinline__ bool accumulate_three_class_tap(
+            const float* __restrict__ src, const int width,
+            const int x, const int y, const bool half,
+            const double weight, double* class_mass) {
+            if (!(weight > 0.0) || !isfinite(weight))
+                return false;
+            const size_t index = pixel_index(x, y, width);
+            const int first_class = classify_three_class(__ldg(src + index));
+            if (first_class < 0)
+                return false;
+            if (!half) {
+                class_mass[first_class] += weight;
+                return true;
+            }
+            const int second_class = classify_three_class(__ldg(src + pixel_index((x + 1) % width, y, width)));
+            if (second_class < 0)
+                return false;
+            class_mass[first_class] += 0.5 * weight;
+            class_mass[second_class] += 0.5 * weight;
+            return true;
+        }
+
+        __device__ __forceinline__ bool add_normalized_three_class_sample(
+            const double* sample_mass, const double quadrature_weight,
+            double* class_mass) {
+            const double sample_total = sample_mass[0] + sample_mass[1] + sample_mass[2];
+            if (!(sample_total > 1.0e-8) || !isfinite(sample_total))
+                return false;
+            const double scale = quadrature_weight / sample_total;
+            for (int sample_class = 0; sample_class < 3; ++sample_class)
+                class_mass[sample_class] += sample_mass[sample_class] * scale;
+            return true;
+        }
+
+        __device__ __forceinline__ bool accumulate_nearest_three_class(
+            const float* __restrict__ src,
+            const int width, const int height,
+            const float sx, const float sy,
+            const double quadrature_weight, const bool panorama,
+            double* class_mass) {
+            int x = 0;
+            int y = 0;
+            if (!floor_coordinate_to_int(sx + 0.5f, width, x) ||
+                !floor_coordinate_to_int(sy + 0.5f, height, y))
+                return false;
+            bool half = false;
+            if (panorama) {
+                if (!remap_tap(x, y, half, width, height, true))
+                    return false;
+            } else {
+                x = x < 0 ? 0 : (x >= width ? width - 1 : x);
+                y = y < 0 ? 0 : (y >= height ? height - 1 : y);
+            }
+            double sample_mass[3] = {0.0, 0.0, 0.0};
+            if (!accumulate_three_class_tap(src, width, x, y, half, 1.0, sample_mass))
+                return false;
+            return add_normalized_three_class_sample(sample_mass, quadrature_weight, class_mass);
+        }
+
+        __device__ __forceinline__ bool accumulate_bilinear_three_class(
+            const float* __restrict__ src,
+            const int width, const int height,
+            const float sx, const float sy,
+            const double quadrature_weight, const bool panorama,
+            double* class_mass) {
+            int x0 = 0;
+            int y0 = 0;
+            if (!floor_coordinate_to_int(sx, width, x0) ||
+                !floor_coordinate_to_int(sy, height, y0))
+                return false;
+            const double fx = static_cast<double>(sx) - static_cast<double>(x0);
+            const double fy = static_cast<double>(sy) - static_cast<double>(y0);
+            double sample_mass[3] = {0.0, 0.0, 0.0};
+            for (int dy = 0; dy < 2; ++dy) {
+                const double wy = dy == 0 ? 1.0 - fy : fy;
+                for (int dx = 0; dx < 2; ++dx) {
+                    int x = x0 + dx;
+                    int y = y0 + dy;
+                    bool half = false;
+                    if (!remap_tap(x, y, half, width, height, panorama))
+                        continue;
+                    const double wx = dx == 0 ? 1.0 - fx : fx;
+                    accumulate_three_class_tap(
+                        src, width, x, y, half, wx * wy, sample_mass);
+                }
+            }
+            if (add_normalized_three_class_sample(sample_mass, quadrature_weight, class_mass))
+                return true;
+            return accumulate_nearest_three_class(
+                src, width, height, sx, sy, quadrature_weight, panorama, class_mass);
         }
 
         __global__ void __launch_bounds__(BLOCK_DIM* BLOCK_DIM)
@@ -932,16 +1126,24 @@ namespace lfs::core {
             const int qy_count = quadrature_count_for_span(span_y);
 
             float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            double class_mass[3] = {0.0, 0.0, 0.0};
             float valid_samples = 0.0f;
-            const int input_plane = params.src_width * params.src_height;
+            const size_t input_plane = static_cast<size_t>(params.src_width) * static_cast<size_t>(params.src_height);
             const float inv_qx = 1.0f / static_cast<float>(qx_count);
             const float inv_qy = 1.0f / static_cast<float>(qy_count);
+            const double quadrature_weight =
+                1.0 / (static_cast<double>(qx_count) * static_cast<double>(qy_count));
             for (int qy = 0; qy < qy_count; ++qy) {
                 const float pixel_y = static_cast<float>(oy) + (static_cast<float>(qy) + 0.5f) * inv_qy;
                 for (int qx = 0; qx < qx_count; ++qx) {
                     const float pixel_x = static_cast<float>(ox) + (static_cast<float>(qx) + 0.5f) * inv_qx;
                     const float2 source = source_position(pixel_x, pixel_y, params);
-                    if (mode == AreaFilterMode::DEPTH) {
+                    if (mode == AreaFilterMode::THREE_CLASS) {
+                        if (accumulate_bilinear_three_class(
+                                src, params.src_width, params.src_height,
+                                source.x, source.y, quadrature_weight, panorama, class_mass))
+                            valid_samples += 1.0f;
+                    } else if (mode == AreaFilterMode::DEPTH) {
                         const float sample = bilinear_sample_renormalized(
                             src, params.src_width, params.src_height, params.src_width,
                             source.x, source.y, true, panorama);
@@ -960,21 +1162,26 @@ namespace lfs::core {
                             valid_samples += 1.0f;
                         }
                     } else {
-                        accumulate_bilinear_multichannel(
-                            src, params.src_width, params.src_height, input_plane,
-                            channels, source.x, source.y, 1.0f, panorama, result);
-                        valid_samples += 1.0f;
+                        if (accumulate_bilinear_multichannel(
+                                src, params.src_width, params.src_height, input_plane,
+                                channels, source.x, source.y, 1.0f, panorama, result))
+                            valid_samples += 1.0f;
                     }
                 }
             }
 
-            const int output_index = oy * params.dst_width + ox;
-            const int output_plane = params.dst_width * params.dst_height;
+            const size_t output_index = pixel_index(ox, oy, params.dst_width);
+            const size_t output_plane = static_cast<size_t>(params.dst_width) * static_cast<size_t>(params.dst_height);
             if (valid_samples <= 0.0f ||
                 (mode == AreaFilterMode::NORMAL &&
                  2.0f * valid_samples < static_cast<float>(qx_count * qy_count))) {
                 for (int channel = 0; channel < channels; ++channel)
                     dst[channel * output_plane + output_index] = 0.0f;
+                return;
+            }
+            if (mode == AreaFilterMode::THREE_CLASS) {
+                dst[output_index] = dominant_three_class(
+                    class_mass[0], class_mass[1], class_mass[2]);
                 return;
             }
             for (int channel = 0; channel < channels; ++channel)
@@ -1011,7 +1218,7 @@ namespace lfs::core {
 
             float result[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             float valid_samples = 0.0f;
-            const int input_plane = params.dst_width * params.dst_height;
+            const size_t input_plane = static_cast<size_t>(params.dst_width) * static_cast<size_t>(params.dst_height);
             bool converged = true;
             for (int qy = 0; qy < AREA_QUADRATURE && converged; ++qy) {
                 const float pixel_y = static_cast<float>(oy) +
@@ -1055,8 +1262,8 @@ namespace lfs::core {
                 }
             }
 
-            const int output_index = oy * params.src_width + ox;
-            const int output_plane = params.src_width * params.src_height;
+            const size_t output_index = pixel_index(ox, oy, params.src_width);
+            const size_t output_plane = static_cast<size_t>(params.src_width) * static_cast<size_t>(params.src_height);
             if (!converged || valid_samples <= 0.0f ||
                 (mode == AreaFilterMode::NORMAL &&
                  2.0f * valid_samples < static_cast<float>(AREA_QUADRATURE * AREA_QUADRATURE))) {
@@ -1115,7 +1322,7 @@ namespace lfs::core {
                 ux = nanf("");
                 uy = nanf("");
             }
-            samples[oy * params.src_width + ox] = make_float2(ux, uy);
+            samples[pixel_index(ox, oy, params.src_width)] = make_float2(ux, uy);
         }
 
     } // anonymous namespace
@@ -1149,47 +1356,8 @@ namespace lfs::core {
         const auto rad_vec = coefficients(radial);
         const auto tan_vec = coefficients(tangential);
 
-        switch (model) {
-        case CameraModelType::PINHOLE: {
-            if (rad_vec.size() > 3 && rad_vec.size() != 6) {
-                throw std::invalid_argument(
-                    "Pinhole distortion requires at most three polynomial radial coefficients or six rational radial coefficients");
-            }
-            if (!tan_vec.empty() && tan_vec.size() != 2) {
-                throw std::invalid_argument(
-                    "Pinhole distortion supports exactly two tangential coefficients");
-            }
-            break;
-        }
-
-        case CameraModelType::FISHEYE:
-            if (rad_vec.size() > 4) {
-                throw std::invalid_argument(
-                    "Fisheye distortion supports at most four radial coefficients");
-            }
-            if (std::any_of(tan_vec.begin(), tan_vec.end(), [](const float value) {
-                    return value != 0.0f;
-                })) {
-                throw std::invalid_argument(
-                    "Fisheye distortion does not support tangential coefficients");
-            }
-            break;
-
-        case CameraModelType::THIN_PRISM_FISHEYE: {
-            if (rad_vec.size() > 4 || tan_vec.size() > 6) {
-                throw std::invalid_argument(
-                    "Thin prism fisheye distortion supports four radial and six tangential or prism coefficients");
-            }
-            break;
-        }
-
-        default:
-            if (!rad_vec.empty() || !tan_vec.empty()) {
-                throw std::invalid_argument(
-                    "Distortion coefficients are unsupported by this camera model");
-            }
-            break;
-        }
+        if (const char* error = undistortion_layout_error(model, rad_vec, tan_vec))
+            throw std::invalid_argument(error);
 
         params.num_distortion = packCameraDistortion(model, rad_vec, tan_vec, std::span(params.distortion));
 
@@ -1200,12 +1368,16 @@ namespace lfs::core {
         params.dst_width = width;
         params.dst_height = height;
 
-        if (is_identity_resample(params)) {
+        if (width <= 0 || height <= 0 ||
+            width > MAX_UNDISTORT_EXTENT || height > MAX_UNDISTORT_EXTENT ||
+            !(fx > 0.0f && std::isfinite(fx)) ||
+            !(fy > 0.0f && std::isfinite(fy)) ||
+            !std::isfinite(cx) || !std::isfinite(cy)) {
+            params.crop_solve_failed = true;
             return params;
         }
 
-        if (width <= 0 || height <= 0 || fx <= 0.0f || fy <= 0.0f) {
-            params.crop_solve_failed = true;
+        if (is_identity_resample(params)) {
             return params;
         }
         auto dimensions = Tensor::empty({2}, Device::CUDA, DataType::Int32);
@@ -1257,8 +1429,10 @@ namespace lfs::core {
         const int actual_src_height,
         const int resize_factor,
         const int max_width) {
+        validate_undistort_lens(params);
+        if (actual_src_width <= 0 || actual_src_height <= 0)
+            throw std::invalid_argument("Invalid undistortion source dimensions");
         const auto grid = compute_undistort_grid(params, resize_factor, max_width);
-        assert(actual_src_width > 0 && actual_src_height > 0);
         assert(grid.width > 0 && grid.height > 0);
         UndistortParams scaled = params;
         const float src_scale_x = static_cast<float>(actual_src_width) /
@@ -1282,6 +1456,7 @@ namespace lfs::core {
 
     Tensor undistort_image(
         const Tensor& src, const UndistortParams& params, cudaStream_t stream) {
+        validate_undistort_lens(params);
         assert(src.is_valid());
         assert(src.ndim() == 3);
         assert(src.device() == Device::CUDA);
@@ -1289,10 +1464,7 @@ namespace lfs::core {
         const CUDAStreamGuard stream_guard(stream);
         const auto input = src.contiguous();
         input.sync_to_stream(stream);
-        const int channels = static_cast<int>(input.shape()[0]);
-        assert(channels > 0 && channels <= 4);
-        assert(static_cast<int>(src.shape()[1]) == params.src_height);
-        assert(static_cast<int>(src.shape()[2]) == params.src_width);
+        const int channels = validated_channels(input, params, true);
         if (is_identity_resample(params))
             return input.clone();
 
@@ -1319,6 +1491,7 @@ namespace lfs::core {
     Tensor distort_image_to_source(
         const Tensor& src, const UndistortParams& params,
         Tensor& validity_mask, cudaStream_t stream) {
+        validate_undistort_lens(params);
         assert(!is_view(params));
         assert(src.is_valid());
         assert(src.ndim() == 3);
@@ -1327,10 +1500,7 @@ namespace lfs::core {
         const CUDAStreamGuard stream_guard(stream);
         const auto input = src.contiguous();
         input.sync_to_stream(stream);
-        const int channels = static_cast<int>(input.shape()[0]);
-        assert(channels > 0 && channels <= 4);
-        assert(static_cast<int>(src.shape()[1]) == params.dst_height);
-        assert(static_cast<int>(src.shape()[2]) == params.dst_width);
+        const int channels = validated_channels(input, params, false);
 
         auto dst = Tensor::zeros(
             {static_cast<size_t>(channels), static_cast<size_t>(params.src_height),
@@ -1365,12 +1535,11 @@ namespace lfs::core {
             const auto input = src.contiguous();
             input.sync_to_stream(stream);
             const bool scalar = input.ndim() == 2;
-            const int channels = scalar ? 1 : static_cast<int>(input.shape()[0]);
-            assert((scalar || src.ndim() == 3) && channels > 0 && channels <= 4);
-            assert(static_cast<int>(src.shape()[src.ndim() - 2]) == params.src_height);
-            assert(static_cast<int>(src.shape()[src.ndim() - 1]) == params.src_width);
-            if (mode == AreaFilterMode::NORMAL)
-                assert(!scalar && channels == 3);
+            const int channels = validated_channels(input, params, true);
+            if ((mode == AreaFilterMode::NORMAL && (scalar || channels != 3)) ||
+                (mode == AreaFilterMode::DEPTH && !scalar) ||
+                (mode == AreaFilterMode::THREE_CLASS && !scalar))
+                throw std::invalid_argument("Undistortion input has the wrong channel layout");
 
             TensorShape output_shape = scalar
                                            ? TensorShape({static_cast<size_t>(params.dst_height),
@@ -1395,17 +1564,25 @@ namespace lfs::core {
     } // namespace
 
     Tensor undistort_mask_area(
-        const Tensor& src, const UndistortParams& params, cudaStream_t stream) {
-        return launch_undistort_area(src, params, AreaFilterMode::NONNEGATIVE, stream);
+        const Tensor& src, const UndistortParams& params, cudaStream_t stream,
+        const MaskSampling sampling) {
+        validate_undistort_lens(params);
+        return launch_undistort_area(
+            src, params,
+            sampling == MaskSampling::ThreeClass ? AreaFilterMode::THREE_CLASS
+                                                 : AreaFilterMode::NONNEGATIVE,
+            stream);
     }
 
     Tensor undistort_depth_area(
         const Tensor& src, const UndistortParams& params, cudaStream_t stream) {
+        validate_undistort_lens(params);
         return launch_undistort_area(src, params, AreaFilterMode::DEPTH, stream);
     }
 
     Tensor undistort_normal_area(
         const Tensor& src, const UndistortParams& params, cudaStream_t stream) {
+        validate_undistort_lens(params);
         return launch_undistort_area(src, params, AreaFilterMode::NORMAL, stream);
     }
 
@@ -1420,12 +1597,10 @@ namespace lfs::core {
             const auto input = src.contiguous();
             input.sync_to_stream(stream);
             const bool scalar = input.ndim() == 2;
-            const int channels = scalar ? 1 : static_cast<int>(input.shape()[0]);
-            assert((scalar || src.ndim() == 3) && channels > 0 && channels <= 4);
-            assert(static_cast<int>(src.shape()[src.ndim() - 2]) == params.dst_height);
-            assert(static_cast<int>(src.shape()[src.ndim() - 1]) == params.dst_width);
-            if (mode == AreaFilterMode::NORMAL)
-                assert(!scalar && channels == 3);
+            const int channels = validated_channels(input, params, false);
+            if ((mode == AreaFilterMode::NORMAL && (scalar || channels != 3)) ||
+                (mode == AreaFilterMode::DEPTH && !scalar))
+                throw std::invalid_argument("Undistortion input has the wrong channel layout");
 
             TensorShape output_shape = scalar
                                            ? TensorShape({static_cast<size_t>(params.src_height),
@@ -1451,6 +1626,7 @@ namespace lfs::core {
 
     Tensor distort_mask_to_source_area(
         const Tensor& src, const UndistortParams& params, cudaStream_t stream) {
+        validate_undistort_lens(params);
         assert(!is_view(params));
         return launch_distort_area_to_source(
             src, params, AreaFilterMode::NONNEGATIVE, stream);
@@ -1458,17 +1634,20 @@ namespace lfs::core {
 
     Tensor distort_depth_to_source_area(
         const Tensor& src, const UndistortParams& params, cudaStream_t stream) {
+        validate_undistort_lens(params);
         assert(!is_view(params));
         return launch_distort_area_to_source(src, params, AreaFilterMode::DEPTH, stream);
     }
 
     Tensor distort_normal_to_source_area(
         const Tensor& src, const UndistortParams& params, cudaStream_t stream) {
+        validate_undistort_lens(params);
         assert(!is_view(params));
         return launch_distort_area_to_source(src, params, AreaFilterMode::NORMAL, stream);
     }
 
     Tensor inverse_distortion_sample_map(const UndistortParams& params, cudaStream_t stream) {
+        validate_undistort_lens(params);
         assert(!is_view(params));
         assert(params.src_width > 0 && params.src_height > 0);
         nvtxRangePush("inverse_distortion_sample_map");
@@ -1482,8 +1661,7 @@ namespace lfs::core {
             (params.src_height + BLOCK_DIM - 1) / BLOCK_DIM);
         inverse_distortion_sample_map_kernel<<<grid, block, 0, stream>>>(
             reinterpret_cast<float2*>(samples.ptr<float>()), params);
-        const cudaError_t error = cudaGetLastError();
-        assert(error == cudaSuccess && "inverse_distortion_sample_map_kernel launch failed");
+        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "inverse_distortion_sample_map_kernel launch");
         nvtxRangePop();
         return samples;
     }

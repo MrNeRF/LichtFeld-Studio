@@ -36,6 +36,16 @@ namespace lfs::core::image_codecs {
 
     using DecodeAllocator = void* (*)(std::size_t bytes, void* user);
 
+    // Full-resolution pixels one decoded pixel reads along an axis. A JPEG decoded at 1/scale reads the whole MCU
+    // of `block` pixels holding it, and decoded pixels within `reach` of an MCU edge also read the neighboring MCU
+    // when an interpolating upsampler bridges chroma across MCU boundaries.
+    struct DecodeFootprint {
+        int source = 0;
+        int scale = 1;
+        int block = 1;
+        int reach = 0;
+    };
+
     struct DecodeTarget {
         int channels = 0;
         SampleType sample_type = SampleType::UInt8;
@@ -45,6 +55,9 @@ namespace lfs::core::image_codecs {
         // JPEG decoders may use DCT scaling before writing to the target. Other
         // codecs leave this at zero and the image I/O layer resamples afterward.
         int max_width = 0;
+        // Optional caller-provided storage written by a DCT-scaled decode; null skips all footprint work.
+        DecodeFootprint* footprint_x = nullptr;
+        DecodeFootprint* footprint_y = nullptr;
     };
 
     /// libjpeg scale denominator for a decode that is resampled to max_width afterwards: the largest

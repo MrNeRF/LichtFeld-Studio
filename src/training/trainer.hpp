@@ -44,6 +44,7 @@
 #include "training_snapshot_service.hpp"
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -68,6 +69,8 @@ namespace lfs::core {
 }
 
 namespace lfs::vis {
+    class StoredSessionResetTest;
+    struct SaveRecoveryTestAccess;
     class VisualizerImplResetTest_TrainingSnapshotCleanupTerminalizesProjectWrite_Test;
     class VisualizerImplResetTest_TrainingSnapshotPrepareFailureTerminalizesProjectWrite_Test;
     class VisualizerImplResetTest_TrainingSnapshotSupersedeTerminalizesOldAndCompletesNew_Test;
@@ -108,6 +111,7 @@ namespace lfs::vis::project {
 
 namespace lfs::training {
     class AdamOptimizer;
+    class NativeLensValidityCache;
     struct TrainerBilateralGridTestAccess;
     struct TrainerHoldoutAppearanceTestAccess;
     struct TrainerRetryTestAccess;
@@ -193,6 +197,15 @@ namespace lfs::training {
             std::uint64_t last_used = 0;
         };
 
+        static constexpr const char* kTerminalSaveOperation = "project.terminal_save";
+        struct ScheduledSaveFailure {
+            std::uint64_t request_id;
+            int iteration;
+            std::filesystem::path destination;
+            lfs::Error error;
+        };
+        [[nodiscard]] std::optional<ScheduledSaveFailure> take_scheduled_save_failure();
+
         struct ProjectSnapshotRuntimeMetrics {
             TrainingSnapshotServiceMetrics capture;
             std::filesystem::path last_path;
@@ -210,6 +223,7 @@ namespace lfs::training {
             bool step_regression_gate_evaluated = false;
             bool step_regression_within_gate = false;
             bool writer_in_flight = false;
+            bool writer_failed_before_publish = false;
             bool request_pending = false;
             std::uint64_t
                 last_completed_request_id = 0;
@@ -258,7 +272,8 @@ namespace lfs::training {
             bool defer_initial_publication = false);
 
         // A staged checkpoint keeps the model and camera objects when the
-        // graph is transferred to the live scene.
+        // graph is transferred to the live scene. A trainer not yet initialized
+        // only moves its scene binding.
         void adoptRestoredScene(lfs::core::Scene& scene);
         void publishInitialTrainingState(bool reporting_best_effort = false);
 
@@ -399,7 +414,7 @@ namespace lfs::training {
             std::lock_guard<std::mutex> lock(params_mutex_);
             return params_;
         }
-        void setParams(const lfs::core::param::TrainingParameters& params);
+        bool setParams(const lfs::core::param::TrainingParameters& params);
 
         // The viewer publishes the training crop box from the thread that owns the scene, so the
         // training thread never reads scene nodes while they are being edited. Without a
@@ -574,11 +589,16 @@ namespace lfs::training {
             lfs::core::SplatData* preloaded_model = nullptr);
         [[nodiscard]] ProjectSnapshotRuntimeMetrics
         get_project_snapshot_metrics() const;
+        [[nodiscard]] std::optional<std::uint64_t>
+        acknowledge_superseded_unpublished_writer_failure(
+            std::uint64_t adopted_snapshots);
 
         // Orderly shutdown - GPU sync, wait for async saves, release resources. Idempotent.
         void shutdown();
 
     private:
+        friend class lfs::vis::StoredSessionResetTest;
+        friend struct lfs::vis::SaveRecoveryTestAccess;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotCleanupTerminalizesProjectWrite_Test;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotPrepareFailureTerminalizesProjectWrite_Test;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotSupersedeTerminalizesOldAndCompletesNew_Test;
@@ -621,6 +641,7 @@ namespace lfs::training {
         friend struct TrainerCameraLossTestAccess;
         friend struct TrainerDepthAnchorTestAccess;
         friend struct TrainerViewIdTestAccess;
+        friend struct TrainerSkyVoteTestAccess;
 
         // Helper for deferred event emission to prevent deadlocks
         struct DeferredEvents {
@@ -686,6 +707,7 @@ namespace lfs::training {
         friend struct TrainerThinStructureTestAccess;
         friend struct TrainerGradientResidualTestAccess;
         friend struct TrainerMaskSupervisionTestAccess;
+        friend struct TrainerMaskPolicyTestAccess;
         friend struct TrainerBlurTolerantSsimTestAccess;
         friend struct TrainerBackgroundTestAccess;
 
@@ -700,6 +722,8 @@ namespace lfs::training {
         void publish_skybox_snapshot(const std::optional<lfs::core::SkyboxShellBounds>& shell_bounds = std::nullopt);
         void clear_skybox_snapshot();
         [[nodiscard]] bool has_skybox_segment_masks() const;
+        [[nodiscard]] bool eligible_for_sfm_support() const;
+        [[nodiscard]] bool eligible_for_sfm_seed_rejection() const;
         void compute_sky_capture_volume();
         void resolve_skybox_state_after_load(bool saved_enclosed, bool had_skybox_block);
         void evaluate_lidar_enclosure_switch();
@@ -749,6 +773,12 @@ namespace lfs::training {
         AdamOptimizer& active_gaussian_optimizer();
         [[nodiscard]] lfs::core::param::OptimizationParameters popspa_step_parameters() const;
         void preserve_active_popspa_parameters(lfs::core::param::TrainingParameters& update) const;
+        void preserve_active_mask_preprocessing(lfs::core::param::TrainingParameters& update) const;
+        std::optional<lfs::core::param::TrainingParameters> consume_pending_params_locked(
+            bool& bg_image_path_changed,
+            bool& bg_setting_changed,
+            bool& mask_setting_changed,
+            std::string& validation_error);
         void consume_popspa_project_snapshot(int completed_iteration);
         std::expected<void, std::string> initialize_camera_loss_heatmap(
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
@@ -957,7 +987,7 @@ namespace lfs::training {
         [[nodiscard]] lfs::Result<void>
         initialize_project_snapshot_service();
         void capture_project_snapshot_at_safe_point(int iteration);
-        void consume_requested_project_snapshot(int iteration);
+        void consume_requested_project_snapshot(int iteration, std::optional<std::uint64_t> only_request = {});
         // What the save hooks are told of one save as it starts.
         [[nodiscard]] HookContext save_hook_context(
             int iteration, const lfs::core::Uuid& snapshot_uuid,
@@ -990,9 +1020,12 @@ namespace lfs::training {
         void join_finished_project_writer();
         void wait_for_project_writer();
         void finish_project_writer();
+        std::uint64_t enqueue_project_save(std::filesystem::path path, std::vector<std::byte> preview_png,
+                                           std::optional<ProjectSnapshotDocumentContext> document_context, std::optional<int> scheduled_iteration);
+        void supersede_project_request_locked(std::uint64_t request_id);
         void fail_project_request_locked(
             std::uint64_t request_id,
-            std::string_view message);
+            std::string_view message, std::optional<lfs::Error> error = {});
         void abandon_pending_project_requests(
             std::string_view reason);
         void clear_prepared_project_request();
@@ -1049,6 +1082,8 @@ namespace lfs::training {
         mutable std::mutex params_mutex_;
         lfs::core::param::TrainingParameters params_;
         std::optional<lfs::core::param::TrainingParameters> pending_params_;
+        // Guarded by params_mutex_; the local loader owns this policy while set.
+        bool mask_preprocessing_active_ = false;
         lfs::io::MaskDiscoveryCache mask_discovery_cache_;
         lfs::core::SplatTensorAllocator splat_tensor_allocator_;
 
@@ -1195,6 +1230,15 @@ namespace lfs::training {
         TrainingStepRegressionTracker
             project_step_regression_;
         std::filesystem::path last_project_snapshot_path_;
+        // Step saves drain the previous writer before enqueueing another.
+        struct ScheduledSave {
+            std::uint64_t request_id;
+            int iteration;
+            std::filesystem::path destination;
+        };
+        std::optional<ScheduledSave> scheduled_save_;
+        std::optional<ScheduledSaveFailure> scheduled_save_failure_;
+        bool writer_failed_before_publish_ = false;
         std::string last_project_writer_error_;
         std::optional<lfs::Error>
             last_project_writer_typed_error_;
@@ -1243,6 +1287,7 @@ namespace lfs::training {
         core::Tensor cropbox_roi_rows_;
         core::Tensor cropbox_camera_centres_;
         core::Tensor roi_camera_rays_;
+        std::unique_ptr<NativeLensValidityCache> native_lens_validity_;
         core::Tensor depth_loss_scalar_;
         core::Tensor depth_loss_grad_;
         core::Tensor depth_loss_grad_alpha_;
@@ -1286,6 +1331,14 @@ namespace lfs::training {
             int lens_group_id = -1;
             float domain_area = 0;
             float retained_scale = 1;
+            // Bit j: face j keeps photometric mass under an Ignore mask. The sampler draws drawn_faces.
+            std::uint8_t active_faces = 0x3f;
+            std::uint8_t drawn_faces = 0x3f;
+            // Draws spread over the drawn faces only, so each stands for a larger share of the photograph.
+            float drawn_share() const {
+                const auto faces = static_cast<unsigned>(lenses.size());
+                return static_cast<float>(std::popcount(drawn_faces & ((1u << faces) - 1u))) / static_cast<float>(faces);
+            }
             std::vector<uint64_t> mask_revisions;
             float threshold = 0;
             bool invert = false;
@@ -1293,10 +1346,17 @@ namespace lfs::training {
             core::param::MaskMode mode = core::param::MaskMode::None;
         };
         std::unordered_map<int, ParentCharts> parent_charts_;
-        std::map<std::tuple<int, uint64_t, uint64_t, uint64_t, int, uint32_t, bool, bool>, float>
+        std::map<std::tuple<int, uint64_t, uint64_t, uint64_t, int, uint32_t, bool, bool>, std::pair<float, std::uint8_t>>
             parent_mask_area_cache_;
         int grid_tv_samples_ = 0;
-        void update_mask_area(ParentCharts& group, const core::param::OptimizationParameters& opt);
+        // The mask file all views of a photograph share, read ahead: its content digest and decoded mask.
+        struct MaskFile {
+            std::optional<std::array<uint64_t, 3>> digest;
+            core::Tensor decoded;
+        };
+        void update_mask_area(ParentCharts& group, const core::param::OptimizationParameters& opt, MaskFile ahead = {});
+        // Dataset indices of the training views to draw, empty to draw all of them.
+        std::vector<size_t> drawn_training_views();
         bool depth_anchor_fit_attempted_ = false;
         lfs::training::kernels::DepthPriorType resolved_depth_prior_ =
             lfs::training::kernels::DepthPriorType::Auto;
@@ -1325,10 +1385,12 @@ namespace lfs::training {
         core::Tensor sfm_fg_seal_mask_;
         core::Tensor sfm_fg_bwd_mask_;
         core::Tensor sfm_seal_depth_buffer_;
-        core::Tensor sky_vote_vis_;
-        core::Tensor sky_vote_sky_;
-        core::Tensor sky_vote_fg_;
-        int sky_vote_views_ = 0;
+        // Whether the sky votes retire floaters this step.
+        [[nodiscard]] bool sky_floater_prune_due(int iter, bool refining,
+                                                 const core::param::OptimizationParameters& opt) const;
+        // Retires the splats the votes show as sky when due, and starts a new vote window on refinement, which can
+        // replace splats in place. Every step path calls it before refinement changes the splats.
+        void spend_sky_votes(int iter, bool refining, const core::param::OptimizationParameters& opt);
         std::vector<float> pending_void_means_;
         std::vector<float> pending_void_colors_;
         std::vector<float> pending_void_log_scales_;

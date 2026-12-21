@@ -5,6 +5,7 @@
  * Based on NVIDIA PPISP implementation.
  */
 
+#include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "lfs/kernels/ppisp.cuh"
 #include "ppisp_math.cuh"
@@ -74,7 +75,7 @@ namespace lfs::training::kernels {
 
     // Backward kernel (CHW layout): grid-stride pixel loop with warp-shuffle + single-barrier
     // shared reduction across all 36 parameter gradients (1 __syncthreads vs 64, ~128 blocks vs ~2090).
-    template <int BLOCK_SIZE>
+    template <int BLOCK_SIZE, bool kGated>
     __global__ void ppisp_backward_chw_kernel(int height, int width, int num_cameras, int num_frames,
                                               const float* __restrict__ exposure_params,
                                               const VignettingChannelParams* __restrict__ vignetting_params,
@@ -86,7 +87,7 @@ namespace lfs::training::kernels {
                                               ColorPPISPParams* __restrict__ grad_color_params,
                                               CRFPPISPChannelParams* __restrict__ grad_crf_params,
                                               float* grad_rgb_in, int camera_idx, int frame_idx,
-                                              bool restoring_highlight_clamp) {
+                                              bool restoring_highlight_clamp, AppearanceGradientGate gate) {
         static_assert(BLOCK_SIZE >= 64 && (BLOCK_SIZE % 32) == 0, "PPISP backward expects full warps");
         constexpr int kWarps = BLOCK_SIZE / 32;
         const int num_pixels = height * width;
@@ -101,6 +102,9 @@ namespace lfs::training::kernels {
         for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < num_pixels; idx += stride) {
             const int y = idx / width;
             const int x = idx % width;
+            bool train_params = true;
+            if constexpr (kGated)
+                train_params = appearance_parameters_trainable(gate, x, y, width);
 
             // Load input from CHW
             const float3 rgb_input = make_float3(rgb_in[0 * num_pixels + idx], rgb_in[1 * num_pixels + idx],
@@ -139,24 +143,25 @@ namespace lfs::training::kernels {
 
             if (camera_idx != -1) {
                 ppisp_apply_crf_bwd(rgb_after_color, &crf_params[camera_idx * 3], grad_rgb, grad_rgb, grad_crf_local,
-                                    restoring_highlight_clamp);
+                                    restoring_highlight_clamp, train_params);
             }
 
             if (frame_idx != -1) {
                 ppisp_apply_color_correction_bwd(rgb_after_vig, &color_params[frame_idx], grad_rgb, grad_rgb,
-                                                 &grad_color_local);
+                                                 &grad_color_local, train_params);
             }
 
             if (camera_idx != -1) {
                 ppisp_apply_vignetting_bwd(rgb_after_exp, &vignetting_params[camera_idx * 3], pixel_coord, (float)width,
-                                           (float)height, grad_rgb, grad_rgb, grad_vignetting_local);
+                                           (float)height, grad_rgb, grad_rgb, grad_vignetting_local, train_params);
             }
 
             if (frame_idx != -1) {
                 // ppisp_apply_exposure_bwd assigns (does not +=) its output scalar.
                 float grad_exp_px = 0.0f;
                 ppisp_apply_exposure_bwd(rgb_input, exposure_params[frame_idx], grad_rgb, grad_rgb, grad_exp_px);
-                grad_exposure_local += grad_exp_px;
+                if (train_params)
+                    grad_exposure_local += grad_exp_px;
             }
 
             // Store RGB input gradient (CHW)
@@ -393,9 +398,11 @@ namespace lfs::training::kernels {
                                                      const int32_t* __restrict__ exposure_steps,
                                                      int frame_idx,
                                                      int num_pixels,
+                                                     int width,
                                                      int min_valid_pixels,
                                                      float damping,
-                                                     float max_abs_ev) {
+                                                     float max_abs_ev,
+                                                     AppearanceGradientGate gate) {
         if (warm_started[frame_idx] != 0 || (exposure_steps != nullptr && exposure_steps[frame_idx] > 0))
             return;
 
@@ -426,6 +433,8 @@ namespace lfs::training::kernels {
             if (roi_weight != nullptr && roi_weight[p] <= 0.5f)
                 continue;
             if (alpha != nullptr && alpha[p] < 0.85f)
+                continue;
+            if (gate.seal != nullptr && !appearance_parameters_trainable(gate, p % width, p / width, width))
                 continue;
 
             float gr, gg, gb;
@@ -697,7 +706,8 @@ namespace lfs::training::kernels {
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
                                    int camera_idx, int frame_idx, cudaStream_t stream,
-                                   bool restoring_highlight_clamp) {
+                                   bool restoring_highlight_clamp, AppearanceGradientGate gate) {
+        LFS_ASSERT_MSG(appearance_gradient_gate_valid(gate, width, height), "PPISP appearance gate is incomplete");
         const int num_pixels = height * width;
         if (num_pixels <= 0)
             return;
@@ -705,17 +715,22 @@ namespace lfs::training::kernels {
         const int threads = PPISP_BLOCK_SIZE;
         const int blocks = std::min(divUp(num_pixels, threads), 128);
 
-        ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE><<<blocks, threads, 0, stream>>>(
-            height, width, num_cameras, num_frames, exposure_params,
-            reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
-            reinterpret_cast<const ColorPPISPParams*>(color_params),
-            reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, grad_rgb_out, grad_exposure_params,
-            reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
-            reinterpret_cast<ColorPPISPParams*>(grad_color_params),
-            reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx,
-            restoring_highlight_clamp);
-
-        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP backward kernel launch failed");
+        const auto launch = [&]<bool Gated>() {
+            ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, Gated><<<blocks, threads, 0, stream>>>(
+                height, width, num_cameras, num_frames, exposure_params,
+                reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
+                reinterpret_cast<const ColorPPISPParams*>(color_params),
+                reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, grad_rgb_out, grad_exposure_params,
+                reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
+                reinterpret_cast<ColorPPISPParams*>(grad_color_params),
+                reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx,
+                restoring_highlight_clamp, gate);
+            LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP backward kernel launch failed");
+        };
+        if (gate.seal)
+            launch.template operator()<true>();
+        else
+            launch.template operator()<false>();
     }
 
     void launch_ppisp_adam_update(float* params, float* exp_avg, float* exp_avg_sq, const float* grad, int num_elements,
@@ -753,14 +768,17 @@ namespace lfs::training::kernels {
                                               const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
                                               bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
                                               const int32_t* exposure_steps, int frame_idx, int num_pixels,
-                                              int min_valid_pixels, float damping, float max_abs_ev,
-                                              cudaStream_t stream) {
+                                              int width, int min_valid_pixels, float damping, float max_abs_ev,
+                                              cudaStream_t stream, AppearanceGradientGate gate) {
+        LFS_ASSERT_MSG(!gate.seal || (width > 0 && num_pixels > 0 && num_pixels % width == 0 &&
+                                      appearance_gradient_gate_valid(gate, width, num_pixels / width)),
+                       "PPISP warm-start appearance gate is incomplete");
         if (num_pixels <= 0 || frame_idx < 0)
             return;
         stream = resolve_stream(stream);
         ppisp_warm_start_exposure_kernel<float><<<1, PPISP_BLOCK_SIZE, 0, stream>>>(
             raw_rgb, gt_rgb, alpha, mask_f32, mask_u8, roi_weight, segment_and_ignore, exposure_params, warm_started,
-            exposure_steps, frame_idx, num_pixels, min_valid_pixels, damping, max_abs_ev);
+            exposure_steps, frame_idx, num_pixels, width, min_valid_pixels, damping, max_abs_ev, gate);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP exposure warm-start (f32) kernel launch failed");
     }
 
@@ -768,14 +786,17 @@ namespace lfs::training::kernels {
                                              const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
                                              bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
                                              const int32_t* exposure_steps, int frame_idx, int num_pixels,
-                                             int min_valid_pixels, float damping, float max_abs_ev,
-                                             cudaStream_t stream) {
+                                             int width, int min_valid_pixels, float damping, float max_abs_ev,
+                                             cudaStream_t stream, AppearanceGradientGate gate) {
+        LFS_ASSERT_MSG(!gate.seal || (width > 0 && num_pixels > 0 && num_pixels % width == 0 &&
+                                      appearance_gradient_gate_valid(gate, width, num_pixels / width)),
+                       "PPISP warm-start appearance gate is incomplete");
         if (num_pixels <= 0 || frame_idx < 0)
             return;
         stream = resolve_stream(stream);
         ppisp_warm_start_exposure_kernel<uint8_t><<<1, PPISP_BLOCK_SIZE, 0, stream>>>(
             raw_rgb, gt_rgb, alpha, mask_f32, mask_u8, roi_weight, segment_and_ignore, exposure_params, warm_started,
-            exposure_steps, frame_idx, num_pixels, min_valid_pixels, damping, max_abs_ev);
+            exposure_steps, frame_idx, num_pixels, width, min_valid_pixels, damping, max_abs_ev, gate);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP exposure warm-start (u8) kernel launch failed");
     }
 

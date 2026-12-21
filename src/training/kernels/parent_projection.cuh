@@ -19,17 +19,36 @@ namespace lfs::training::parent {
     __host__ __device__ inline float project(const UndistortParams& p, float3 d, float2& pixel) {
         const auto* r = p.view_rotation;
         const float z = r[2] * d.x + r[5] * d.y + r[8] * d.z;
-        if (z > 0) {
+        if (z > 0 && z <= FLT_MAX) {
             pixel = {p.dst_cx + p.dst_fx * (r[0] * d.x + r[3] * d.y + r[6] * d.z) / z,
                      p.dst_cy + p.dst_fy * (r[1] * d.x + r[4] * d.y + r[7] * d.z) / z};
+        } else {
+            pixel = {FLT_MAX, FLT_MAX};
         }
         return z;
+    }
+
+    __host__ __device__ inline bool projection_in_chart(
+        const UndistortParams& lens, const float z, const float2 pixel) {
+        return z > 0 && z <= FLT_MAX &&
+               pixel.x >= 0 && pixel.x < lens.dst_width &&
+               pixel.y >= 0 && pixel.y < lens.dst_height;
     }
 
     // Round trips through two chart intrinsics perturb equal depths by a
     // few float ulps. Keep the first chart for such ties on both paths.
     __host__ __device__ inline bool dominates(float z, float previous) {
         return z > previous * (1.f + 8 * FLT_EPSILON);
+    }
+
+    __host__ __device__ inline float chart_support(const UndistortParams& lens, float2 pixel, float cosine) {
+        const float margin = fminf(fminf(pixel.x, lens.dst_width - pixel.x),
+                                   fminf(pixel.y, lens.dst_height - pixel.y));
+        const float context = fminf(10.f, .04f * fminf(lens.dst_fx, lens.dst_fy));
+        const float t = fminf(1.f, fmaxf(0.f, (margin - context) * .2f));
+        const float z2 = cosine * cosine;
+        const float z4 = z2 * z2;
+        return t * t * (3 - 2 * t) * (z4 * z4);
     }
 
     // Reserve up to ten pixels of filter context. Fade in over the next
@@ -44,19 +63,14 @@ namespace lfs::training::parent {
             const auto& p = lenses[j];
             float2 q;
             const float z = project(p, direction, q);
-            if (z <= 0 || q.x < 0 || q.y < 0 || q.x >= p.dst_width || q.y >= p.dst_height)
+            if (!projection_in_chart(p, z, q))
                 continue;
             if (dominates(z, depth)) {
                 best = j;
                 depth = z;
             }
-            const float margin = fminf(fminf(q.x, p.dst_width - q.x), fminf(q.y, p.dst_height - q.y));
-            const float context = fminf(10.f, .04f * fminf(p.dst_fx, p.dst_fy));
-            const float t = fminf(1.f, fmaxf(0.f, (margin - context) * .2f));
-            const float z2 = (z * inv_norm) * (z * inv_norm);
-            const float z4 = z2 * z2;
             // Bias toward the maximum-depth chart used for evaluation.
-            const float support = t * t * (3 - 2 * t) * (z4 * z4);
+            const float support = chart_support(p, q, z * inv_norm);
             mass += support;
             if (j == face)
                 weight = support;
@@ -71,15 +85,9 @@ namespace lfs::training::parent {
 
     // Derivative in the angular plane, including tangential and prism terms.
     __host__ __device__ inline Jacobian jacobian(const UndistortParams& p, float u, float v) {
-        const float* k = p.distortion;
-        const float r = u * u + v * v;
-        const float radial = 1 + r * (k[0] + r * (k[1] + r * (k[2] + r * k[3])));
-        const float dr = 2 * (k[0] + r * (2 * k[1] + r * (3 * k[2] + 4 * r * k[3])));
-        const float tx = 2 * (k[6] + 2 * r * k[7]), ty = 2 * (k[8] + 2 * r * k[9]);
-        const float cross = dr * u * v + 2 * (k[4] * u + k[5] * v);
-        return {radial + dr * u * u + 2 * k[4] * v + (6 * k[5] + tx) * u,
-                cross + tx * v, cross + ty * u,
-                radial + dr * v * v + 2 * k[5] * u + (6 * k[4] + ty) * v};
+        Jacobian j;
+        core::detail::thin_prism_fisheye_jacobian(p.distortion, u, v, j.xx, j.xy, j.yx, j.yy);
+        return j;
     }
 
     // Angular plane area per steradian is theta / sin(theta). The sensor
@@ -96,31 +104,58 @@ namespace lfs::training::parent {
         return fmaxf(0.f, det) * p.src_fx * p.src_fy * (r > 0 ? scale * hypotf(r, d.z) : 1.f);
     }
 
+    // The lens unproject inverts at (u, v) and its Jacobian; true on the
+    // unfolded branch. Forced inline so its callers keep the lens parameters
+    // out of local memory.
+    __host__ __device__ __forceinline__ bool lens_at(const UndistortParams& p, const bool perspective, const float u,
+                                                     const float v, float& f, float& g, Jacobian& j) {
+        if (perspective) {
+            const bool unfolded = core::detail::opencv_lens(p.distortion, u, v, f, g, j.xx, j.xy, j.yy);
+            j.yx = j.xy;
+            return unfolded;
+        }
+        j = jacobian(p, u, v);
+        core::detail::thin_prism_fisheye_from_theta_point(u, v, p.distortion, p.num_distortion, f, g);
+        return j.determinant() > 0;
+    }
+
     // Damped Newton on the positive-Jacobian branch. Accept only after
     // reprojection, including on the last iteration near a turning point.
+    // A fisheye inverts its lens to the angular point, |(u, v)| = theta below
+    // limit. A PINHOLE, its distortion packed k1..k6 p1 p2 as NativeLens, to
+    // the perspective point (u, v) = (x / z, y / z), its radius below limit.
+    // Either gives the unit ray.
     __host__ __device__ inline bool unproject(const UndistortParams& p, float x, float y, float limit, float3& d) {
+        if (!(p.src_fx > 0 && p.src_fx <= FLT_MAX && p.src_fy > 0 && p.src_fy <= FLT_MAX))
+            return false;
         const float a = (x - p.src_cx) / p.src_fx, b = (y - p.src_cy) / p.src_fy;
+        if (!(a >= -FLT_MAX && a <= FLT_MAX && b >= -FLT_MAX && b <= FLT_MAX))
+            return false;
         if (periodic(p)) {
             d = {sinf(a) * cosf(b), sinf(b), cosf(a) * cosf(b)};
             return true;
         }
+        const bool perspective = p.model_type == core::CameraModelType::PINHOLE;
         const float scale = fminf(1.f, .9f * limit / fmaxf(hypotf(a, b), 1.e-8f));
-        float u = a * scale, v = b * scale;
-        for (int i = 0; i < 12 && !(jacobian(p, u, v).determinant() > 0); ++i) {
+        float u = a * scale, v = b * scale, f, g;
+        Jacobian j;
+        for (int i = 0; i < 12 && !lens_at(p, perspective, u, v, f, g, j); ++i) {
             u *= .5f;
             v *= .5f;
         }
         for (int i = 0; i < 32; ++i) {
-            const auto j = jacobian(p, u, v);
-            const float det = j.determinant();
-            if (!(det > 0))
+            if (!lens_at(p, perspective, u, v, f, g, j))
                 return false;
-            float f, g;
-            core::detail::thin_prism_fisheye_from_theta_point(u, v, p.distortion, p.num_distortion, f, g);
+            const float det = j.determinant();
             f -= a;
             g -= b;
             const float error = f * f + g * g;
             if (error < 2.5e-13f) {
+                if (perspective) {
+                    const float n = 1.f / sqrtf(u * u + v * v + 1.f);
+                    d = {u * n, v * n, n};
+                    return u * u + v * v < limit * limit;
+                }
                 const float t = hypotf(u, v);
                 const float s = t > 0 ? sinf(t) / t : 1.f;
                 d = {s * u, s * v, cosf(t)};
@@ -132,9 +167,9 @@ namespace lfs::training::parent {
             bool accepted = false;
             for (int k = 0; k < 16; ++k, step *= .5f) {
                 const float m = u - step * du, n = v - step * dv;
-                if (m * m + n * n >= limit * limit || !(jacobian(p, m, n).determinant() > 0))
+                Jacobian jm;
+                if (m * m + n * n >= limit * limit || !lens_at(p, perspective, m, n, f, g, jm))
                     continue;
-                core::detail::thin_prism_fisheye_from_theta_point(m, n, p.distortion, p.num_distortion, f, g);
                 if ((f - a) * (f - a) + (g - b) * (g - b) < error) {
                     u = m;
                     v = n;
