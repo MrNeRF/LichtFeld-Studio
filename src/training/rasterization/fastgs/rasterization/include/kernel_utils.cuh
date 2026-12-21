@@ -2589,8 +2589,8 @@ namespace fast_lfs::rasterization::kernels {
         const float bv1 = -b * v1;
 
         const float inv_a = 1.0f / a;
-        const float x0 = inv_a * (bv0 - sqrtf(fmaxf(bv0 * bv0 - a * (c * v0 * v0 - radius_sq), 0.0f)));
-        const float x1 = inv_a * (bv1 + sqrtf(fmaxf(bv1 * bv1 - a * (c * v1 * v1 - radius_sq), 0.0f)));
+        const float x0 = __fmul_rn(inv_a, bv0 - sqrtf(fmaxf(bv0 * bv0 - a * (c * v0 * v0 - radius_sq), 0.0f)));
+        const float x1 = __fmul_rn(inv_a, bv1 + sqrtf(fmaxf(bv1 * bv1 - a * (c * v1 * v1 - radius_sq), 0.0f)));
         return make_float2(x0, x1);
     }
 

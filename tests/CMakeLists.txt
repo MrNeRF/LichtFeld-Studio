@@ -1044,6 +1044,7 @@ set(TEST_FILES
     test_fastgs_fuzz.cpp
     test_fastgs_tile_culling_boundary.cpp
     fastgs_tile_culling_boundary_cuda.cu
+    test_fastgs_tile_span_regression.cu
     test_fastgs_forward_mask.cpp
     test_fastgs_native_projection.cpp
     test_fastgs_pinhole_digest.cpp
@@ -1310,6 +1311,8 @@ list(APPEND TEST_SOURCES
 )
 
 # Create test executable
+set_source_files_properties(test_fastgs_tile_span_regression.cu PROPERTIES
+    COMPILE_OPTIONS "-O3;--use_fast_math")
 add_executable(lichtfeld_tests ${TEST_SOURCES})
 
 # test_assert_hardening.cpp includes the generated ABI header directly. Ensure
