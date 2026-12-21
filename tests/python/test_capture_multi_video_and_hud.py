@@ -72,6 +72,23 @@ def capture_modules(monkeypatch, tmp_path):
         )
 
 
+def test_camera_director_yields_to_small_manual_motion(capture_modules, monkeypatch):
+    controllers = capture_modules.controller
+    director_type = importlib.import_module(f"{controllers.__package__}.camera_director").CameraDirector
+    camera = SimpleNamespace(eye=(1.0, 2.0, 3.0), target=(0.0, 0.0, 0.0))
+    read_camera = Mock(return_value=camera)
+    monkeypatch.setattr(capture_modules.lf, "get_camera", read_camera, raising=False)
+
+    director = director_type()
+    assert not director.user_moved()
+    director.commanded = director._current()
+    assert not director.user_moved()
+    camera.eye = (1.00001, 2.0, 3.0)
+    assert director.user_moved()
+    read_camera.return_value = None
+    assert not director.user_moved()
+
+
 def test_close_capture_cancels_native_source_open(capture_modules):
     from concurrent.futures import Future
 
