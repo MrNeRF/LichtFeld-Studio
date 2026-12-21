@@ -46,6 +46,25 @@ namespace lfs::vis::gui {
         // Below this the empty-scene hint no longer fits beside the tool rail.
         constexpr float kCrampedViewportWidthDp = 360.0f;
         constexpr float kCrampedViewportHeightDp = 240.0f;
+        // Nine 30dp selection tools with their frame and the padding of the bar.
+        constexpr float kSelectionToolRowWidthDp = 286.0f;
+
+        // Compares pixels, not text: RmlUi prints a stored "42.0px" as "42px".
+        bool movePx(Rml::Element& element, const char* const property, const float px) {
+            const auto* const current = element.GetLocalProperty(property);
+            if (current && current->unit == Rml::Unit::PX && std::abs(current->Get<float>() - px) <= 0.5f)
+                return false;
+            element.SetProperty(property, std::format("{:.1f}px", px));
+            return true;
+        }
+
+        // GetLocalProperty also finds values from the style sheet, which cannot be removed.
+        bool clearInline(Rml::Element& element, const Rml::PropertyId property) {
+            if (!element.GetLocalStyleProperties().contains(property))
+                return false;
+            element.RemoveProperty(property);
+            return true;
+        }
 
         [[nodiscard]] bool isInteractiveViewportOverlayElement(const Rml::Element* const element) {
             if (!element)
@@ -686,7 +705,6 @@ namespace lfs::vis::gui {
         markRenderNeeded(RenderReason::ToolbarLayout);
         toolbar_roots_dirty_ = true;
         toolbar_rail_layout_dirty_ = true;
-        overlay_panel_layout_dirty_ = true;
         updateToolbarRoots();
     }
 
@@ -981,6 +999,52 @@ namespace lfs::vis::gui {
         return changed;
     }
 
+    // Stacks the selection bar below the compare bar when both show, and its depth fields one
+    // above the other when the bar is too narrow for them side by side.
+    bool RmlViewportOverlay::updateSelectionPanelLayout(const bool bars_moved) {
+        if (bars_moved)
+            rml_context_->Update();
+        auto* const block = document_->GetElementById("selection-block");
+        if (!block || block->IsClassSet("hidden"))
+            return false;
+
+        const float dpi = std::max(rml_context_->GetDensityIndependentPixelRatio(), 0.01f);
+        const float available = block->GetBox().GetSize(Rml::BoxArea::Content).x + 0.5f;
+        bool changed = false;
+        const auto set_class = [&](const char* const name, const bool enabled) {
+            if (block->IsClassSet(name) != enabled) {
+                block->SetClass(name, enabled);
+                changed = true;
+            }
+        };
+        set_class("compact", available < kSelectionToolRowWidthDp * dpi);
+        if (changed)
+            rml_context_->Update();
+
+        // The labels are translated, so the row is as wide as its fields say.
+        auto* const panel = block->QuerySelector(".viewport-selection-panel");
+        auto* const fields = block->QuerySelector(".viewport-selection-depth-fields");
+        if (panel && fields && fields->IsVisible(true)) {
+            const auto& box = panel->GetBox();
+            const float gap = fields->GetComputedValues().column_gap().value;
+            float row = box.GetSize(Rml::BoxArea::Border).x - box.GetSize(Rml::BoxArea::Content).x - gap;
+            for (int i = 0; i < fields->GetNumChildren(); ++i)
+                row += fields->GetChild(i)->GetBox().GetSize(Rml::BoxArea::Border).x + gap;
+            set_class("narrow", row > available);
+        }
+
+        auto* const compare = document_->GetElementById("gt-compare-mode-block");
+        if (compare && !compare->IsClassSet("hidden") && compare->IsVisible(true)) {
+            const float top = compare->GetOffsetTop() + compare->GetBox().GetSize(Rml::BoxArea::Border).y + 5.0f * dpi;
+            changed |= movePx(*block, "top", top);
+        } else {
+            changed |= clearInline(*block, Rml::PropertyId::Top);
+        }
+        if (changed)
+            rml_context_->Update();
+        return changed;
+    }
+
     bool RmlViewportOverlay::updateViewportOverlayPanelLayout() {
         if (!document_ || !rml_context_)
             return false;
@@ -989,7 +1053,6 @@ namespace lfs::vis::gui {
         if (!content)
             return false;
 
-        overlay_panel_layout_dirty_ = false;
         const float dpi = std::max(rml_context_->GetDensityIndependentPixelRatio(), 0.01f);
         const bool split_view = show_secondary_toolbar_ || content->IsClassSet("split-view");
         bool changed = false;
@@ -1007,11 +1070,9 @@ namespace lfs::vis::gui {
                 auto* const overlay = document_->GetElementById(id);
                 if (!overlay)
                     continue;
-                if (overlay->GetLocalProperty("left") != nullptr) {
-                    overlay->RemoveProperty("left");
-                    changed = true;
-                }
+                changed |= clearInline(*overlay, Rml::PropertyId::Left);
             }
+            changed |= updateSelectionPanelLayout(changed);
 
             const float content_top = content->GetAbsoluteOffset(Rml::BoxArea::Border).y;
             float max_bottom = content_top;
@@ -1067,6 +1128,9 @@ namespace lfs::vis::gui {
             updateToolbarRoots();
             updateViewportContentClasses(dpi);
             applySplitDividerOverlay();
+            // The rail may take fewer columns now, and the bars start beside it.
+            rml_context_->Update();
+            updateToolbarRailLayout();
             changed = true;
         }
 
@@ -1098,14 +1162,10 @@ namespace lfs::vis::gui {
                     changed = true;
                 }
             } else {
-                const auto value = std::format("{:.1f}px", panel_left);
-                const auto* const current = overlay->GetProperty("left");
-                if (!current || current->ToString() != value) {
-                    overlay->SetProperty("left", value);
-                    changed = true;
-                }
+                changed |= movePx(*overlay, "left", panel_left);
             }
         }
+        changed |= updateSelectionPanelLayout(changed);
         return changed;
     }
 
@@ -1544,8 +1604,6 @@ namespace lfs::vis::gui {
             input.mouse_wheel != 0.0f;
         const bool any_mouse_down =
             input.mouse_down[0] || input.mouse_down[1] || input.mouse_down[2];
-        if (!any_mouse_down && !mouse_clicked)
-            overlay_owns_pointer_drag_ = false;
         const bool keyboard_event =
             !input.keys_pressed.empty() || !input.input_events.empty();
         bool vram_drag_capture = vram_hud_ && vram_hud_->isCapturingPointer();
@@ -1599,9 +1657,10 @@ namespace lfs::vis::gui {
             });
         if (has_interactive_button_down || (mouse_clicked && point_interactive))
             overlay_owns_pointer_drag_ = true;
+        const bool overlay_drag_capture = overlay_owns_pointer_drag_;
         const bool effective_pointer_drag =
             any_mouse_down &&
-            (overlay_owns_pointer_drag_ || vram_drag_capture || toolbar_drag_capture);
+            (overlay_drag_capture || vram_drag_capture || toolbar_drag_capture);
         const bool hover_target_changed = point_element != last_hover_element_;
         if (focused_text_target &&
             mouse_clicked &&
@@ -1611,18 +1670,19 @@ namespace lfs::vis::gui {
             markRenderNeeded(RenderReason::Keyboard);
         }
         if (external_mouse_capture && !point_interactive && !hovered_interactive_ &&
-            !vram_drag_capture && !toolbar_drag_capture && !has_interactive_button_event) {
+            !overlay_drag_capture && !vram_drag_capture && !toolbar_drag_capture &&
+            !has_interactive_button_event) {
             tooltip_.setHover({}, nullptr);
             return;
         }
         const bool should_process_mouse_move =
             (mouse_moved || pointer_event) &&
-            (was_inside || is_inside || vram_drag_capture || toolbar_drag_capture) &&
+            (was_inside || is_inside || overlay_drag_capture || vram_drag_capture || toolbar_drag_capture) &&
             (pointer_event || effective_pointer_drag || hover_target_changed ||
-             hovered_interactive_ || was_inside != is_inside || vram_drag_capture ||
-             toolbar_drag_capture) &&
+             hovered_interactive_ || was_inside != is_inside || overlay_drag_capture ||
+             vram_drag_capture || toolbar_drag_capture) &&
             (is_inside || hovered_interactive_ || was_inside != is_inside ||
-             vram_drag_capture || toolbar_drag_capture);
+             overlay_drag_capture || vram_drag_capture || toolbar_drag_capture);
         if (should_process_mouse_move) {
             mouse_pos_valid_ = true;
             last_mouse_x_ = rml_mx;
@@ -1680,7 +1740,7 @@ namespace lfs::vis::gui {
                 if (rml_input::hideOpenSelectBoxes(*rml_context_))
                     markRenderNeeded(RenderReason::PointerButton);
             }
-            if (!vram_drag_capture && !toolbar_drag_capture &&
+            if (!overlay_drag_capture && !vram_drag_capture && !toolbar_drag_capture &&
                 viewportOverlayHoverRoot(event_element) == nullptr)
                 continue;
             rml_context_->ProcessMouseMove(static_cast<int>(event_x),
@@ -1699,13 +1759,13 @@ namespace lfs::vis::gui {
                 markRenderNeeded(RenderReason::PointerButton);
         }
 
-        if (over_interactive || vram_drag_capture || toolbar_drag_capture ||
+        if (over_interactive || overlay_drag_capture || vram_drag_capture || toolbar_drag_capture ||
             replayed_button_events) {
             wants_input_ = true;
             guiFocusState().want_capture_mouse = true;
 
             if (!replayed_button_events &&
-                (over_interactive || vram_drag_capture || toolbar_drag_capture)) {
+                (over_interactive || overlay_drag_capture || vram_drag_capture || toolbar_drag_capture)) {
                 if (input.mouse_clicked[0]) {
                     markRenderNeeded(RenderReason::PointerButton);
                     rml_context_->ProcessMouseButtonDown(0, mods);
@@ -1736,6 +1796,8 @@ namespace lfs::vis::gui {
         } else {
             tooltip_.setHover({}, nullptr);
         }
+        if (!any_mouse_down)
+            overlay_owns_pointer_drag_ = false;
 
         // Focused scrub fields and selects need keys too, including when the
         // pointer leaves the overlay. Only text controls request text input.
@@ -2089,7 +2151,6 @@ namespace lfs::vis::gui {
         const int h = static_cast<int>(vp_size_.y);
         const bool size_changed = (w != last_render_w_ || h != last_render_h_);
         const bool toolbar_changed = updateToolbarRoots();
-        const bool content_offset_changed = viewport_content_offset_dirty_;
         updateViewportContentOffset();
         updateViewportContentClasses(toolbar_dpi);
         const bool python_document_dirty = lfs::python::consume_pending_rml_document_updates(document_);
@@ -2171,21 +2232,18 @@ namespace lfs::vis::gui {
             }
             if (vram_hud_ && vram_hud_->initializeGeometryAfterLayout())
                 rml_context_->Update();
-            const bool rail_layout_changed = updateToolbarRailLayout();
+            updateToolbarRailLayout();
             if (viewport_toolbar_position_ == "free" && applyToolbarPosition()) {
                 LOG_TIMER_THRESHOLD("gui_render.rml_viewport_overlay.render.update.toolbar_position", 0.25);
                 rml_context_->Update();
             }
-            if (overlay_panel_layout_dirty_ || toolbar_changed || content_offset_changed ||
-                size_changed || dpi_changed || rail_layout_changed || show_secondary_toolbar_) {
-                if (updateViewportOverlayPanelLayout()) {
+            if (updateViewportOverlayPanelLayout()) {
+                rml_context_->Update();
+                if (updateToolbarRailLayout()) {
                     rml_context_->Update();
-                    if (updateToolbarRailLayout()) {
-                        rml_context_->Update();
-                    }
-                    if (viewport_toolbar_position_ == "free" && applyToolbarPosition()) {
-                        rml_context_->Update();
-                    }
+                }
+                if (viewport_toolbar_position_ == "free" && applyToolbarPosition()) {
+                    rml_context_->Update();
                 }
             }
             if (auto* bar = document_->GetElementById("primary-align-toolbar")) {

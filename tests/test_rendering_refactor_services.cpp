@@ -1280,12 +1280,18 @@ namespace lfs::vis {
         settings.split_view_offset = 13;
         manager.updateSettings(settings);
 
+        // 640x480 inside 800x400 letterboxes to x=133, width=533; 40% divider lies at 133 + 213 = 346.
+        const auto outside = std::as_const(manager).resolveViewerPanel(
+            primary, {0.0f, 0.0f}, {800.0f, 400.0f}, glm::vec2(132.0f, 200.0f));
         const auto reference = std::as_const(manager).resolveViewerPanel(
-            primary, {0.0f, 0.0f}, {800.0f, 400.0f}, glm::vec2(319.0f, 200.0f));
+            primary, {0.0f, 0.0f}, {800.0f, 400.0f}, glm::vec2(345.0f, 200.0f));
         const auto rendered = std::as_const(manager).resolveViewerPanel(
-            primary, {0.0f, 0.0f}, {800.0f, 400.0f}, glm::vec2(320.0f, 200.0f));
+            primary, {0.0f, 0.0f}, {800.0f, 400.0f}, glm::vec2(346.0f, 200.0f));
+        EXPECT_FALSE(outside.has_value());
         ASSERT_TRUE(reference);
         ASSERT_TRUE(rendered);
+        EXPECT_FLOAT_EQ(reference->x, 133.0f);
+        EXPECT_FLOAT_EQ(reference->width, 533.0f);
         EXPECT_EQ(reference->panel, SplitViewPanelId::Left);
         EXPECT_EQ(reference->depth_slot, RenderingManager::ViewerArtifactSlot::None);
         EXPECT_EQ(rendered->panel, SplitViewPanelId::Right);

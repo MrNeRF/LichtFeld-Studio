@@ -3523,6 +3523,9 @@ namespace lfs::vis {
         if (gui_manager_)
             gui_manager_->sequencerUI().tickPlaybackBeforeSceneRender();
 
+        if (selection_tool_ && !vr_active_ && !op::modelAlignmentSession())
+            selection_tool_->syncFiltersBeforeRender();
+
         if (scene_capture_jobs_.hasPending()) {
             const bool has_mesh = scene_manager_ &&
                                   !scene_manager_->getScene().getVisibleMeshes().empty();

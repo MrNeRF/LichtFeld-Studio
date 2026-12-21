@@ -1265,13 +1265,17 @@ namespace lfs::vis::gui {
             glm::vec2 b{0.0f};
             float depth_a = 0.0f;
             float depth_b = 0.0f;
+            // Set when the segment crosses the panorama seam: b lies past the panel edge, and a
+            // copy moved by this much draws the rest at the other edge.
+            float seam_shift = 0.0f;
         };
 
         [[nodiscard]] std::optional<ProjectedSegment> projectSegmentToScreenClipped(
             const VulkanGuidePanelTarget& panel,
             const RenderSettings& settings,
             const glm::vec3& world_a,
-            const glm::vec3& world_b) {
+            const glm::vec3& world_b,
+            const float near_plane = 1e-4f) {
             const float ortho_scale = panelRenderOrthoScale(panel, settings);
             const auto& camera = panel.camera_override;
             const bool orthographic = !camera && settings.orthographic;
@@ -1305,13 +1309,18 @@ namespace lfs::vis::gui {
 
                 const auto pa = project_equirect(world_a);
                 const auto pb = project_equirect(world_b);
-                if (!pa || !pb || std::abs((pa->screen.x - panel.pos.x) / panel.size.x - (pb->screen.x - panel.pos.x) / panel.size.x) > 0.5f) {
+                if (!pa || !pb) {
                     return std::nullopt;
                 }
-                return ProjectedSegment{.a = pa->screen, .b = pb->screen, .depth_a = pa->depth, .depth_b = pb->depth};
+                ProjectedSegment segment{.a = pa->screen, .b = pb->screen, .depth_a = pa->depth, .depth_b = pb->depth};
+                // A straight line spans less than half a turn, so a wider gap goes over the seam.
+                if (const float dx = segment.b.x - segment.a.x; std::abs(dx) > 0.5f * panel.size.x) {
+                    segment.seam_shift = std::copysign(panel.size.x, dx);
+                    segment.b.x -= segment.seam_shift;
+                }
+                return segment;
             }
 
-            constexpr float kMinViewZ = -1e-4f;
             const glm::vec3 view_a = glm::transpose(rotation) * (world_a - translation);
             const glm::vec3 view_b = glm::transpose(rotation) * (world_b - translation);
 
@@ -1329,14 +1338,14 @@ namespace lfs::vis::gui {
             const std::array<GuideClipPlane, 5> clip_planes =
                 orthographic
                     ? std::array<GuideClipPlane, 5>{{
-                          {{0.0f, 0.0f, -1.0f}, kMinViewZ},
+                          {{0.0f, 0.0f, -1.0f}, -near_plane},
                           {{ortho_scale, 0.0f, 0.0f}, cx},
                           {{-ortho_scale, 0.0f, 0.0f}, cx},
                           {{0.0f, -ortho_scale, 0.0f}, cy},
                           {{0.0f, ortho_scale, 0.0f}, cy},
                       }}
                     : std::array<GuideClipPlane, 5>{{
-                          {{0.0f, 0.0f, -1.0f}, kMinViewZ},
+                          {{0.0f, 0.0f, -1.0f}, -near_plane},
                           {{fx, 0.0f, -cx}, 0.0f},
                           {{-fx, 0.0f, cx - panel.render_size.x}, 0.0f},
                           {{0.0f, -fy, -cy}, 0.0f},
@@ -1592,6 +1601,25 @@ namespace lfs::vis::gui {
             }
         }
 
+        void appendProjectedSegment(VulkanViewportPassParams& params,
+                                    const VulkanGuidePanelTarget& panel,
+                                    const ProjectedSegment& segment,
+                                    const glm::vec4& color,
+                                    const float thickness,
+                                    const bool depth_aware = false) {
+            const lfs::rendering::OverlayClipRect clip{.min = panel.pos, .max = panel.pos + panel.size};
+            const auto append = [&](const glm::vec2& shift) {
+                appendShapeOverlayLine(params.shape_overlay_triangles, params,
+                                       segment.a + shift, segment.b + shift, color, thickness,
+                                       depth_aware ? segment.depth_a : 0.0f,
+                                       depth_aware ? segment.depth_b : 0.0f,
+                                       clip, depth_aware);
+            };
+            append({0.0f, 0.0f});
+            if (segment.seam_shift != 0.0f)
+                append({segment.seam_shift, 0.0f});
+        }
+
         void addProjectedOverlayLine(VulkanViewportPassParams& params,
                                      const VulkanGuidePanelTarget& panel,
                                      const RenderSettings& settings,
@@ -1600,19 +1628,8 @@ namespace lfs::vis::gui {
                                      const glm::vec4& color,
                                      const float thickness,
                                      const bool depth_aware = false) {
-            if (const auto projected = projectSegmentToScreenClipped(panel, settings, a, b)) {
-                appendShapeOverlayLine(params.shape_overlay_triangles,
-                                       params,
-                                       projected->a,
-                                       projected->b,
-                                       color,
-                                       thickness,
-                                       depth_aware ? projected->depth_a : 0.0f,
-                                       depth_aware ? projected->depth_b : 0.0f,
-                                       lfs::rendering::OverlayClipRect{.min = panel.pos,
-                                                                       .max = panel.pos + panel.size},
-                                       depth_aware);
-            }
+            if (const auto projected = projectSegmentToScreenClipped(panel, settings, a, b))
+                appendProjectedSegment(params, panel, *projected, color, thickness, depth_aware);
         }
 
         struct ProjectedWorldPoint {
@@ -4543,13 +4560,61 @@ namespace lfs::vis::gui {
             }
         }
 
-        void appendDepthFilterEdge(VulkanViewportPassParams& params,
-                                   const VulkanGuidePanelTarget& panel,
-                                   const RenderSettings& settings,
-                                   const glm::vec3& a,
-                                   const glm::vec3& b) {
-            addProjectedOverlayLine(params, panel, settings, a, b, glm::vec4(0.0f, 0.0f, 0.0f, 0.85f), 6.0f);
-            addProjectedOverlayLine(params, panel, settings, a, b, glm::vec4(1.0f, 1.0f, 1.0f, 0.95f), 3.0f);
+        // The finite depth box. The near and far faces carry the colors of the Near and Far
+        // labels in the toolbar, so any view tells which end is which. All halos go below all
+        // edges, and the near face on top, so crossing edges never cut each other.
+        void appendDepthFilterBox(VulkanViewportPassParams& params,
+                                  const VulkanGuidePanelTarget& panel,
+                                  const RenderSettings& settings) {
+            struct Edge {
+                size_t a, b;
+                glm::vec4 color;
+                float thickness;
+            };
+            const auto& palette = theme().palette;
+            const glm::vec4 near_color = guideColor(palette.info, 1.0f);
+            const glm::vec4 far_color = guideColor(palette.warning, 1.0f);
+            constexpr glm::vec4 kSideColor{1.0f, 1.0f, 1.0f, 0.75f};
+            constexpr glm::vec4 kHaloColor{0.0f, 0.0f, 0.0f, 0.8f};
+            // boxCorners lists the min-z face first, which is the far one: the box looks down -Z.
+            const std::array<Edge, 12> edges{{
+                {0, 1, far_color, 3.0f},
+                {1, 2, far_color, 3.0f},
+                {2, 3, far_color, 3.0f},
+                {3, 0, far_color, 3.0f},
+                {0, 4, kSideColor, 2.0f},
+                {1, 5, kSideColor, 2.0f},
+                {2, 6, kSideColor, 2.0f},
+                {3, 7, kSideColor, 2.0f},
+                {4, 5, near_color, 3.0f},
+                {5, 6, near_color, 3.0f},
+                {6, 7, near_color, 3.0f},
+                {7, 4, near_color, 3.0f},
+            }};
+            const auto corners = boxCorners(settings.depth_filter_min, settings.depth_filter_max,
+                                            settings.depth_filter_transform.toMat4());
+
+            // Straight edges bend in an equirectangular view.
+            const bool equirectangular =
+                panel.camera_override ? panel.camera_override->equirectangular : settings.equirectangular;
+            const int pieces = equirectangular ? 24 : 1;
+            std::vector<std::pair<const Edge*, ProjectedSegment>> segments;
+            segments.reserve(edges.size() * static_cast<size_t>(pieces));
+            for (const auto& edge : edges) {
+                glm::vec3 previous = corners[edge.a];
+                for (int i = 1; i <= pieces; ++i) {
+                    const glm::vec3 current = glm::mix(corners[edge.a], corners[edge.b],
+                                                       static_cast<float>(i) / static_cast<float>(pieces));
+                    if (const auto segment = projectSegmentToScreenClipped(
+                            panel, settings, previous, current, lfs::rendering::DEFAULT_NEAR_PLANE))
+                        segments.emplace_back(&edge, *segment);
+                    previous = current;
+                }
+            }
+            for (const auto& [edge, segment] : segments)
+                appendProjectedSegment(params, panel, segment, kHaloColor, edge->thickness + 3.0f);
+            for (const auto& [edge, segment] : segments)
+                appendProjectedSegment(params, panel, segment, edge->color, edge->thickness);
         }
 
         // Depth filter guide. A finite box (including the GUI's automatic depth box) draws the
@@ -4560,16 +4625,8 @@ namespace lfs::vis::gui {
                                     const VulkanGuidePanelTarget& panel,
                                     const RenderSettings& settings,
                                     const VulkanGuidePanelTarget* const owner) {
-            constexpr std::array<std::pair<int, int>, 12> edges{{{0, 1}, {1, 2}, {2, 3}, {3, 0}, {4, 5}, {5, 6}, {6, 7}, {7, 4}, {0, 4}, {1, 5}, {2, 6}, {3, 7}}};
-            const glm::mat4 filter_to_world = settings.depth_filter_transform.toMat4();
-            const auto draw = [&](const std::array<glm::vec3, 8>& corners) {
-                for (const auto& [a, b] : edges)
-                    appendDepthFilterEdge(params, panel, settings, corners[static_cast<size_t>(a)],
-                                          corners[static_cast<size_t>(b)]);
-            };
-
             if (!depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max)) {
-                draw(boxCorners(settings.depth_filter_min, settings.depth_filter_max, filter_to_world));
+                appendDepthFilterBox(params, panel, settings);
                 return;
             }
 
@@ -4813,11 +4870,11 @@ namespace lfs::vis::gui {
             auto panels = collectVulkanGuidePanels(viewer, viewport_layout, rendering_manager);
             const bool gt_compare = rendering_manager.isGTComparisonActive();
             if (gt_compare) {
-                const auto gt = rendering_manager.getGTComparisonGuideCamera();
+                auto& panel = panels.front();
+                const auto gt = rendering_manager.resolveGTComparisonGuideCamera(panel.render_size);
                 if (!gt)
                     return;
-                auto& panel = panels.front();
-                const auto bounds = rendering_manager.getContentBounds(panel.render_size);
+                const auto bounds = rendering_manager.resolveGTComparisonContentBounds(*gt, panel.render_size);
                 panel.pos = viewport_layout.pos + glm::vec2(bounds.x, bounds.y);
                 panel.size = {bounds.width, bounds.height};
                 panel.render_size = gt->render_size;

@@ -7,6 +7,7 @@
 #include "core/export.hpp"
 #include "internal/viewport.hpp"
 #include "rendering_types.hpp"
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -22,6 +23,18 @@ namespace lfs::core {
 namespace lfs::vis {
 
     namespace detail {
+        struct SplitCompositeContentRect {
+            int x = 0;
+            int y = 0;
+            int width = 0;
+            int height = 0;
+        };
+
+        struct ResolvedGTCameraView {
+            std::shared_ptr<lfs::core::Camera> active_camera;
+            int active_view_index = -1;
+        };
+
         [[nodiscard]] LFS_VIS_API glm::mat4 currentSceneTransform(SceneManager* const scene_manager,
                                                                   const int camera_uid);
 
@@ -29,6 +42,24 @@ namespace lfs::vis {
             const lfs::core::Camera& cam,
             glm::ivec2 render_size,
             const glm::mat4& scene_transform);
+
+        [[nodiscard]] LFS_VIS_API SplitCompositeContentRect resolveSplitCompositeContentRect(
+            glm::ivec2 output_size,
+            bool letterbox,
+            glm::ivec2 content_size);
+
+        [[nodiscard]] LFS_VIS_API glm::ivec2 gtComparisonOutputSize(
+            glm::ivec2 viewport_size,
+            float render_scale);
+
+        [[nodiscard]] LFS_VIS_API glm::ivec2 gtComparisonPreviewSize(
+            const lfs::core::Camera& camera,
+            glm::ivec2 viewport_size);
+
+        [[nodiscard]] LFS_VIS_API ResolvedGTCameraView resolveGTComparisonCameraView(
+            const std::shared_ptr<lfs::core::Camera>& camera,
+            int requested_view_index,
+            bool undistort_enabled);
     } // namespace detail
 
     class LFS_VIS_API SplitViewService {

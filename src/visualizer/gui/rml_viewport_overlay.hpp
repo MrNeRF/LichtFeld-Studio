@@ -195,6 +195,7 @@ namespace lfs::vis::gui {
         bool updateToolbarRoots();
         bool updateToolbarRailLayout();
         bool updateViewportOverlayPanelLayout();
+        bool updateSelectionPanelLayout(bool bars_moved);
         bool applyToolbarPosition();
         void attachToolbarDragListeners();
         void resetToolbarDragListeners();
@@ -259,7 +260,6 @@ namespace lfs::vis::gui {
         float applied_secondary_toolbar_width_ = -1.0f;
         bool toolbar_roots_dirty_ = true;
         bool toolbar_rail_layout_dirty_ = true;
-        bool overlay_panel_layout_dirty_ = true;
         float split_top_bar_clearance_ = 0.0f;
         float applied_toolbar_top_clearance_ = -1.0f;
         float last_toolbar_dpi_ = 0.0f;

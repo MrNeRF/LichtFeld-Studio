@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/logger.hpp"
+#include "core/parameter_manager.hpp"
 #include "core/services.hpp"
 #include "core/splat_data_transform.hpp"
 #include "mesh_offscreen_renderer.hpp"
@@ -253,6 +254,31 @@ namespace lfs::vis {
         return {0.0f, 0.0f, float(std::max(viewport_size.x, 0)), float(std::max(viewport_size.y, 0)), false};
     }
 
+    RenderingManager::ContentBounds RenderingManager::resolveGTComparisonContentBounds(
+        const GTComparisonGuideCamera& gt_camera,
+        const glm::ivec2& viewport_size) const {
+        if (viewport_size.x <= 0 || viewport_size.y <= 0) {
+            return {0.0f, 0.0f, 0.0f, 0.0f, false};
+        }
+        const glm::ivec2 content_size =
+            (gt_camera.content_size.x > 0 && gt_camera.content_size.y > 0)
+                ? gt_camera.content_size
+                : gt_camera.render_size;
+        if (content_size.x <= 0 || content_size.y <= 0) {
+            return getContentBounds(viewport_size);
+        }
+        const glm::ivec2 coord_extent =
+            (gt_camera.coordinate_extent.x > 0 && gt_camera.coordinate_extent.y > 0)
+                ? gt_camera.coordinate_extent
+                : detail::gtComparisonOutputSize(viewport_size, settings_.render_scale);
+        const auto rect = detail::resolveSplitCompositeContentRect(coord_extent, true, content_size);
+        VulkanSplitViewParams split_params{};
+        split_params.content_rect = {rect.x, rect.y, rect.width, rect.height};
+        split_params.coordinate_extent = coord_extent;
+        const auto scaled = split_params.contentRectAt(viewport_size);
+        return {float(scaled.x), float(scaled.y), float(scaled.z), float(scaled.w), true};
+    }
+
     std::optional<RenderingManager::ViewerPanelInfo> RenderingManager::resolveViewerPanelCore(
         const Viewport& primary_viewport,
         const glm::vec2& viewport_pos,
@@ -316,7 +342,12 @@ namespace lfs::vis {
         SplitViewPanelId panel = panel_override.value_or(split_view_service_.focusedPanel());
 
         if (splitViewUsesGTComparison(settings_.split_view_mode)) {
-            const auto bounds = getContentBounds(glm::ivec2(viewport_size));
+            const glm::ivec2 vp_size_i(std::max(static_cast<int>(std::lround(viewport_size.x)), 1),
+                                       std::max(static_cast<int>(std::lround(viewport_size.y)), 1));
+            const auto gt_camera = resolveGTComparisonGuideCamera(vp_size_i);
+            const ContentBounds bounds = gt_camera
+                                             ? resolveGTComparisonContentBounds(*gt_camera, vp_size_i)
+                                             : getContentBounds(vp_size_i);
             info.x = viewport_pos.x + bounds.x;
             info.y = viewport_pos.y + bounds.y;
             info.width = bounds.width;
@@ -341,7 +372,7 @@ namespace lfs::vis {
             info.depth_slot = panel == SplitViewPanelId::Right
                                   ? ViewerArtifactSlot::SplitRight
                                   : ViewerArtifactSlot::None;
-            if (const auto gt_camera = getGTComparisonGuideCamera()) {
+            if (gt_camera) {
                 info.render_width = gt_camera->render_size.x;
                 info.render_height = gt_camera->render_size.y;
                 info.equirectangular = gt_camera->camera.equirectangular;
@@ -439,6 +470,113 @@ namespace lfs::vis {
             .sampling_frame = resolved->sampling_frame,
         };
         return mutable_info.valid() ? std::optional{std::move(mutable_info)} : std::nullopt;
+    }
+
+    std::optional<RenderingManager::GTComparisonGuideCamera>
+    RenderingManager::resolveGTComparisonGuideCamera(const glm::ivec2 viewport_size) const {
+        const auto cached = getGTComparisonGuideCamera();
+        if (!splitViewUsesGTComparison(settings_.split_view_mode)) {
+            return cached;
+        }
+        auto* const scene_manager = services().sceneOrNull();
+        const int cam_id = camera_interaction_service_.currentCameraId();
+        const int requested_view = camera_interaction_service_.currentCameraViewIndex();
+        const auto* const params_mgr = services().paramsOrNull();
+        const bool undistort_enabled = params_mgr && params_mgr->getActiveParams().undistort;
+        const bool has_viewport_size = viewport_size.x > 0 && viewport_size.y > 0;
+        const glm::ivec2 gt_output_size =
+            has_viewport_size ? detail::gtComparisonOutputSize(viewport_size, settings_.render_scale)
+                              : glm::ivec2{0, 0};
+        const std::uint64_t cache_gen =
+            gt_comparison_image_cache_generation_.load(std::memory_order_acquire);
+        if (cached && cached->camera_uid >= 0 && scene_manager) {
+            const auto& scene = scene_manager->getScene();
+            const bool pose_valid =
+                cached->scene == &scene &&
+                cached->camera_list_generation == scene.cameraListGeneration() &&
+                cached->render_generation == scene.renderGeneration() &&
+                (cam_id < 0 || cached->camera_uid == cam_id) &&
+                cached->requested_view_index == requested_view &&
+                cached->undistort_enabled == undistort_enabled;
+            if (pose_valid) {
+                const bool sizing_valid =
+                    cached->gt_mode == settings_.gt_comparison_mode &&
+                    !cached->content_size_provisional &&
+                    cached->gt_image_cache_generation == cache_gen &&
+                    (!has_viewport_size || cached->coordinate_extent.x <= 0 ||
+                     cached->coordinate_extent == gt_output_size);
+                if (sizing_valid) {
+                    return cached;
+                }
+                if (cached->active_camera) {
+                    GTComparisonGuideCamera updated = *cached;
+                    updated.gt_mode = settings_.gt_comparison_mode;
+                    updated.gt_image_cache_generation = cache_gen;
+                    if (has_viewport_size) {
+                        std::tie(updated.content_size, updated.content_size_provisional) =
+                            resolveGTComparisonDisplayContentSize(
+                                cached->camera_uid, cached->active_view_index, *cached->active_camera,
+                                gt_output_size);
+                        updated.coordinate_extent = gt_output_size;
+                    }
+                    return updated;
+                }
+            }
+        }
+        if (scene_manager) {
+            auto& scene = scene_manager->getScene();
+            std::shared_ptr<lfs::core::Camera> camera;
+            if (cam_id >= 0) {
+                camera = scene.getCameraByUid(cam_id);
+            }
+            if (!camera) {
+                for (const auto& candidate : scene.getAllCameras()) {
+                    if (candidate) {
+                        camera = candidate;
+                        break;
+                    }
+                }
+            }
+            if (camera) {
+                const auto resolved =
+                    detail::resolveGTComparisonCameraView(camera, requested_view, undistort_enabled);
+                const auto& active_camera = resolved.active_camera;
+                glm::ivec2 content_size{std::max(active_camera->image_width(), 1),
+                                        std::max(active_camera->image_height(), 1)};
+                bool content_size_provisional = true;
+                if (has_viewport_size) {
+                    std::tie(content_size, content_size_provisional) =
+                        resolveGTComparisonDisplayContentSize(
+                            camera->uid(), resolved.active_view_index, *active_camera, gt_output_size);
+                }
+                const glm::mat4 scene_transform =
+                    detail::currentSceneTransform(scene_manager, camera->uid());
+                if (const auto built =
+                        detail::buildGTRenderCamera(*active_camera, content_size, scene_transform)) {
+                    return GTComparisonGuideCamera{
+                        .camera = *built,
+                        .render_size = content_size,
+                        .content_size = content_size,
+                        .coordinate_extent = gt_output_size,
+                        .camera_uid = camera->uid(),
+                        .requested_view_index = requested_view,
+                        .active_view_index = resolved.active_view_index,
+                        .gt_mode = settings_.gt_comparison_mode,
+                        .undistort_enabled = undistort_enabled,
+                        .content_size_provisional = content_size_provisional,
+                        .scene = &scene,
+                        .camera_list_generation = scene.cameraListGeneration(),
+                        .render_generation = scene.renderGeneration(),
+                        .gt_image_cache_generation = cache_gen,
+                        .active_camera = active_camera};
+                }
+            }
+            // Never resurrect a rejected scene-backed guide if the scene no longer has a camera.
+            if (cached && cached->scene != nullptr) {
+                return std::nullopt;
+            }
+        }
+        return cached;
     }
 
     std::optional<RenderingManager::ViewerPanelInfo> RenderingManager::resolveViewerPanel(

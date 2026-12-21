@@ -151,13 +151,20 @@ void main() {
 
     vec3 w_center = local_center;
     vec3 w_half = local_half;
+    vec3 w_magnitude = abs(local_center) + local_half;
     if (n_transforms > 0) {
         mat4 M = model_transforms[t_idx];
         w_center = (M * vec4(local_center, 1.0)).xyz;
         w_half = abs(M[0].xyz) * local_half.x +
                  abs(M[1].xyz) * local_half.y +
                  abs(M[2].xyz) * local_half.z;
+        w_magnitude = abs(M[0].xyz) * w_magnitude.x +
+                      abs(M[1].xyz) * w_magnitude.y +
+                      abs(M[2].xyz) * w_magnitude.z +
+                      abs(M[3].xyz);
     }
+
+    const float ROUNDING = 32.0 * 1.1920929e-7;
 
     // Conservative crop-volume culling (only when non-inverted and non-desaturated).
     if ((flags & FLAG_HAS_CROP) != 0 &&
@@ -168,22 +175,27 @@ void main() {
         vec3 c_half = abs(C[0].xyz) * w_half.x +
                       abs(C[1].xyz) * w_half.y +
                       abs(C[2].xyz) * w_half.z;
+        vec3 c_eps = ROUNDING * (abs(C[0].xyz) * w_magnitude.x +
+                                 abs(C[1].xyz) * w_magnitude.y +
+                                 abs(C[2].xyz) * w_magnitude.z +
+                                 abs(C[3].xyz) + abs(c_center) + c_half);
+        vec3 c_ext = c_half + c_eps;
         if ((flags & FLAG_CROP_ELLIPSOID) != 0) {
             vec3 radii = max(abs(pc.crop_min.xyz), vec3(1e-8));
-            if (any(lessThan(c_center + c_half, -radii)) ||
-                any(greaterThan(c_center - c_half, radii))) {
+            if (any(lessThan(c_center + c_ext, -radii)) ||
+                any(greaterThan(c_center - c_ext, radii))) {
                 emitEmpty(chunk_idx);
                 return;
             }
         } else if ((flags & FLAG_CROP_POLYGON) != 0) {
             float half_depth = pc.crop_min.x;
-            if (c_center.z + c_half.z < -half_depth || c_center.z - c_half.z > half_depth) {
+            if (c_center.z + c_ext.z < -half_depth || c_center.z - c_ext.z > half_depth) {
                 emitEmpty(chunk_idx);
                 return;
             }
         } else {
-            if (any(lessThan(c_center + c_half, pc.crop_min.xyz)) ||
-                any(greaterThan(c_center - c_half, pc.crop_max.xyz))) {
+            if (any(lessThan(c_center + c_ext, pc.crop_min.xyz)) ||
+                any(greaterThan(c_center - c_ext, pc.crop_max.xyz))) {
                 emitEmpty(chunk_idx);
                 return;
             }
@@ -197,8 +209,13 @@ void main() {
         vec3 v_half = abs(V[0].xyz) * w_half.x +
                       abs(V[1].xyz) * w_half.y +
                       abs(V[2].xyz) * w_half.z;
-        if (any(lessThan(v_center + v_half, view_volume[4].xyz)) ||
-            any(greaterThan(v_center - v_half, view_volume[5].xyz))) {
+        // Rounding grows with the values before they cancel, not with their small difference.
+        vec3 eps = ROUNDING * (abs(V[0].xyz) * w_magnitude.x +
+                               abs(V[1].xyz) * w_magnitude.y +
+                               abs(V[2].xyz) * w_magnitude.z +
+                               abs(V[3].xyz) + abs(v_center) + v_half);
+        if (any(lessThan(v_center + v_half + eps, view_volume[4].xyz)) ||
+            any(greaterThan(v_center - v_half - eps, view_volume[5].xyz))) {
             emitEmpty(chunk_idx);
             return;
         }
@@ -209,21 +226,30 @@ void main() {
 
     // Exact conservative 6-plane Vulkan clip-space frustum test on the 8 world AABB corners.
     if (!equirect) {
+        vec3 world_eps = ROUNDING * w_magnitude;
+        vec3 frustum_min = (n_transforms == 0) ? bmin : (w_center - w_half - world_eps);
+        vec3 frustum_max = (n_transforms == 0) ? bmax : (w_center + w_half + world_eps);
         uint out_mask = 0x3Fu;
         for (int i = 0; i < 8; ++i) {
-            vec3 corner = w_center + vec3(
-                (i & 1) != 0 ? w_half.x : -w_half.x,
-                (i & 2) != 0 ? w_half.y : -w_half.y,
-                (i & 4) != 0 ? w_half.z : -w_half.z);
+            vec3 corner = vec3(
+                (i & 1) != 0 ? frustum_max.x : frustum_min.x,
+                (i & 2) != 0 ? frustum_max.y : frustum_min.y,
+                (i & 4) != 0 ? frustum_max.z : frustum_min.z);
             vec4 clip = pc.view_proj * vec4(corner, 1.0);
+            vec3 corner_mag = abs(corner);
+            vec4 clip_eps = ROUNDING * (abs(pc.view_proj[0]) * corner_mag.x +
+                                        abs(pc.view_proj[1]) * corner_mag.y +
+                                        abs(pc.view_proj[2]) * corner_mag.z +
+                                        abs(pc.view_proj[3]));
             float wx = clip.w * 1.15;
+            float wx_eps = clip_eps.w * 1.15;
             uint cm = 0u;
-            if (clip.x < -wx) cm |= 1u;
-            if (clip.x >  wx) cm |= 2u;
-            if (clip.y < -wx) cm |= 4u;
-            if (clip.y >  wx) cm |= 8u;
-            if (clip.z < 0.0) cm |= 16u;
-            if (clip.z > clip.w) cm |= 32u;
+            if (clip.x + clip_eps.x < -wx - wx_eps) cm |= 1u;
+            if (clip.x - clip_eps.x >  wx + wx_eps) cm |= 2u;
+            if (clip.y + clip_eps.y < -wx - wx_eps) cm |= 4u;
+            if (clip.y - clip_eps.y >  wx + wx_eps) cm |= 8u;
+            if (clip.z + clip_eps.z < 0.0) cm |= 16u;
+            if (clip.z - clip_eps.z > clip.w + clip_eps.w) cm |= 32u;
             out_mask &= cm;
             if (out_mask == 0u) {
                 break;

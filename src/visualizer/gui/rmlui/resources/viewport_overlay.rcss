@@ -558,14 +558,15 @@ body {
 }
 
 #selection-block .viewport-selection-depth-fields {
-    flex-wrap: wrap;
-    justify-content: center;
+    flex-wrap: nowrap;
     gap: 5dp;
-    row-gap: 4dp;
     flex-grow: 0;
-    flex-shrink: 1;
-    min-width: 0;
-    max-width: 100%;
+    flex-shrink: 0;
+}
+
+#selection-block.narrow .viewport-selection-depth-fields {
+    flex-direction: column;
+    align-items: flex-end;
 }
 
 .viewport-selection-depth-axis {
@@ -573,24 +574,29 @@ body {
     align-items: center;
     gap: 3dp;
     min-width: 0;
-    flex-shrink: 1;
+    flex-shrink: 0;
 }
 
 .viewport-selection-depth-axis > .viewport-transform-axis-label {
-    width: 24dp;
+    width: auto;
     min-width: 24dp;
+    white-space: nowrap;
+    flex-shrink: 0;
 }
 
 .viewport-selection-slider {
     width: 112dp;
-    min-width: 64dp;
+    min-width: 112dp;
     height: 22dp;
     min-height: 22dp;
     margin-top: 0;
     position: relative;
     top: 0;
-    flex-shrink: 1;
 }
+
+/* The 4dp track and 10dp thumb, centered on the 22dp row like the label and the field. */
+#selection-block .viewport-selection-slider slidertrack { margin-top: 9dp; }
+#selection-block .viewport-selection-slider sliderbar { margin-top: 6dp; }
 
 .viewport-selection-depth-axis > .number-input.viewport-selection-depth-input {
     width: 72dp;
@@ -680,9 +686,6 @@ body {
 
 .viewport-selection-actions {
     margin-left: 0;
-    flex-wrap: wrap;
-    justify-content: center;
-    max-width: 100%;
 }
 
 .viewport-depth-actions {
@@ -872,14 +875,10 @@ body {
 .viewport-selection-tool-group {
     display: flex;
     align-items: center;
-    justify-content: center;
-    flex-wrap: wrap;
     gap: 0;
     padding: 0;
     border-width: 1dp;
-    min-width: 0;
-    max-width: 100%;
-    flex-shrink: 1;
+    flex-shrink: 0;
 }
 
 .viewport-export-overlay {
@@ -966,6 +965,13 @@ body {
     min-height: 30dp;
     padding: 3dp;
 }
+
+/* Less room than a full row of tools: the rows stay whole and everything in them gets smaller. */
+#selection-block.compact .viewport-selection-panel { padding: 5dp 2dp; }
+#selection-block.compact .viewport-selection-slider { width: 40dp; min-width: 40dp; }
+#selection-block.compact .viewport-selection-depth-input { width: 56dp; min-width: 56dp; }
+#selection-block.compact .icon-btn { width: 15dp; min-width: 15dp; padding: 1dp; }
+#selection-block.compact .icon-btn img { width: 13dp; height: 13dp; }
 
 #transform-block .viewport-transform-option img,
 #transform-block .viewport-transform-action img,

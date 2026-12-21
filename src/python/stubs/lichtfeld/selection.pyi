@@ -79,6 +79,11 @@ def set_depth_filter_range(enabled: bool, depth_near: float = 0.0, depth_far: fl
     Set the selection depth filter range (near, far) along the view axis, across the whole viewport. An orthographic view accepts a negative near. A positive frustum_half_width limits the filter to a box of that half width instead.
     """
 
+def set_depth_filter_panel_range(enabled: bool, depth_near: float = 0.0, depth_far: float = 6.0) -> None:
+    """
+    Update selection depth filter enabled/near/far from the GUI while preserving its sizing mode.
+    """
+
 def get_depth_filter() -> tuple[bool, float, float]:
     """
     Get depth filter state: (enabled, depth_far, frustum_half_width). frustum_half_width is 0 for a range across the whole viewport.

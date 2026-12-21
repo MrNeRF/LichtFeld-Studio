@@ -3,11 +3,16 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "split_view_service.hpp"
+#include "core/camera.hpp"
+#include "core/camera_views.hpp"
+#include "core/events.hpp"
 #include "render_pass.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "scene/scene_manager.hpp"
 #include "viewport_request_builder.hpp"
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 
 namespace lfs::vis {
 
@@ -105,6 +110,111 @@ namespace lfs::vis {
             }
 
             return render_camera;
+        }
+
+        SplitCompositeContentRect resolveSplitCompositeContentRect(
+            const glm::ivec2 output_size,
+            const bool letterbox,
+            const glm::ivec2 content_size) {
+            SplitCompositeContentRect rect{
+                .x = 0,
+                .y = 0,
+                .width = output_size.x,
+                .height = output_size.y};
+            if (!letterbox || content_size.x <= 0 || content_size.y <= 0 ||
+                output_size.x <= 0 || output_size.y <= 0) {
+                return rect;
+            }
+
+            const float content_aspect =
+                static_cast<float>(content_size.x) / static_cast<float>(content_size.y);
+            const float output_aspect =
+                static_cast<float>(output_size.x) / static_cast<float>(output_size.y);
+            if (content_aspect > output_aspect) {
+                rect.width = output_size.x;
+                rect.height = std::max(
+                    static_cast<int>(std::lround(static_cast<float>(output_size.x) / content_aspect)),
+                    1);
+                rect.x = 0;
+                rect.y = std::max((output_size.y - rect.height) / 2, 0);
+            } else {
+                rect.height = output_size.y;
+                rect.width = std::max(
+                    static_cast<int>(std::lround(static_cast<float>(output_size.y) * content_aspect)),
+                    1);
+                rect.x = std::max((output_size.x - rect.width) / 2, 0);
+                rect.y = 0;
+            }
+            rect.width = std::clamp(rect.width, 1, output_size.x);
+            rect.height = std::clamp(rect.height, 1, output_size.y);
+            return rect;
+        }
+
+        glm::ivec2 gtComparisonOutputSize(const glm::ivec2 viewport_size,
+                                          const float render_scale) {
+            const float gt_scale = effectiveSceneRenderScale(render_scale, 1.0f, false);
+            return {
+                std::max(static_cast<int>(std::lround(static_cast<float>(viewport_size.x) * gt_scale)), 1),
+                std::max(static_cast<int>(std::lround(static_cast<float>(viewport_size.y) * gt_scale)), 1)};
+        }
+
+        glm::ivec2 gtComparisonPreviewSize(const lfs::core::Camera& camera,
+                                           const glm::ivec2 viewport_size) {
+            int base_width = camera.camera_width();
+            int base_height = camera.camera_height();
+            if (base_width <= 0 || base_height <= 0) {
+                base_width = camera.image_width();
+                base_height = camera.image_height();
+            }
+            if (camera.camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
+                camera.is_undistort_precomputed()) {
+                const auto& undistort = camera.undistort_params();
+                base_width = undistort.dst_width;
+                base_height = undistort.dst_height;
+            }
+
+            base_width = std::max(base_width, 1);
+            base_height = std::max(base_height, 1);
+            const int bound_width = std::max(viewport_size.x, 1);
+            const int bound_height = std::max(viewport_size.y, 1);
+            const bool width_limited = static_cast<std::int64_t>(base_width) * bound_height >=
+                                       static_cast<std::int64_t>(base_height) * bound_width;
+            const int max_dimension = std::max(width_limited ? bound_width : bound_height, 1);
+            if (base_width <= max_dimension && base_height <= max_dimension) {
+                return {base_width, base_height};
+            }
+            if (base_width >= base_height) {
+                return {max_dimension,
+                        std::max(static_cast<int>(static_cast<std::int64_t>(max_dimension) * base_height /
+                                                  base_width),
+                                 1)};
+            }
+            return {std::max(static_cast<int>(static_cast<std::int64_t>(max_dimension) * base_width / base_height), 1),
+                    max_dimension};
+        }
+
+        ResolvedGTCameraView resolveGTComparisonCameraView(
+            const std::shared_ptr<lfs::core::Camera>& camera,
+            const int requested_view_index,
+            const bool undistort_enabled) {
+            ResolvedGTCameraView result{
+                .active_camera = camera,
+                .active_view_index = requested_view_index};
+            if (!camera) {
+                return result;
+            }
+            if (requested_view_index >= 0) {
+                if (auto resolved = lfs::core::resolve_camera_view(*camera, requested_view_index)) {
+                    result.active_camera = std::move(resolved);
+                }
+            } else if (requested_view_index == lfs::core::events::cmd::kDefaultCameraViewIndex &&
+                       undistort_enabled && lfs::core::count_camera_views(*camera) > 1) {
+                if (auto resolved = lfs::core::resolve_camera_view(*camera, 0)) {
+                    result.active_camera = std::move(resolved);
+                    result.active_view_index = 0;
+                }
+            }
+            return result;
         }
     } // namespace detail
 

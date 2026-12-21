@@ -52,6 +52,9 @@ namespace lfs::vis::tools {
         void toggleDepthFilter() { setDepthFilterEnabled(!depth_filter_enabled_); }
         void adjustDepthFar(float scale);
         void syncDepthFilterToCamera(const Viewport& viewport);
+        // The one per-frame filter update. Runs right before the scene is drawn, so no camera,
+        // divider or projection change shows a frame-old box.
+        void syncFiltersBeforeRender();
         // The split panel the user selects in owns the depth filter; camera navigation in the other panel does not.
         [[nodiscard]] SplitViewPanelId getFilterPanel() const { return filter_panel_; }
         void setFilterPanel(SplitViewPanelId panel);
@@ -112,11 +115,19 @@ namespace lfs::vis::tools {
 
         void storeDepthFilterRange(float depth_near, float depth_far,
                                    std::optional<float> frustum_half_width, bool signed_near);
+        // Enabling in an independent split view hands the box to the focused pane.
+        void switchDepthFilter(bool enabled);
         [[nodiscard]] bool orthographicView() const;
         // The one place the filter volume is built, in the frame of the camera it follows.
-        [[nodiscard]] DepthFilterVolume depthFilterVolume(const ToolContext& ctx, bool orthographic) const;
+        [[nodiscard]] DepthFilterVolume depthFilterVolume(
+            const ToolContext& ctx,
+            const RenderSettings& settings,
+            const std::optional<RenderingManager::ViewerPanelInfo>& owner,
+            bool orthographic) const;
         void applySelectionFilterSettings(const ToolContext& ctx) const;
-        void applySelectionFilterSettings(const ToolContext& ctx, const Viewport& filter_camera) const;
+        void applySelectionFilterSettings(
+            const ToolContext& ctx,
+            const std::optional<RenderingManager::ViewerPanelInfo>& owner) const;
         void clearSelectionRenderState(const ToolContext& ctx) const;
     };
 

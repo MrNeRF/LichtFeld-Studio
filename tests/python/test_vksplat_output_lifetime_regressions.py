@@ -15,13 +15,13 @@ def _read(rel_path: str) -> str:
 def test_live_training_reserves_shared_scratch_before_render_frame():
     source = _read("src/visualizer/rendering/vksplat_viewport_renderer.cpp")
     render_start = source.index("VksplatViewportRenderer::render(")
-    render_body = source[render_start:]
+    render_body = source[render_start : source.index(" VksplatViewportRenderer::", render_start)]
 
     # A timed install/grow reservation needs an idle window. Taking the render
     # guard first makes the renderer itself an active frame and starves that
     # reservation. Keep scratch setup ahead of the guard acquisition.
-    ensure_pos = render_body.index("ensureSharedScratchArena(context, required_shared_scratch)")
-    guard_pos = render_body.index("shared_arena_guard.emplace(")
+    ensure_pos = render_body.index("ensureSharedScratchArena(context, ensure_bytes)")
+    guard_pos = render_body.index("active_shared_guard.emplace(")
     assert ensure_pos < guard_pos
 
 

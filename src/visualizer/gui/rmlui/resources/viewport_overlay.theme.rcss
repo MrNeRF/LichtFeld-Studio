@@ -278,6 +278,10 @@
     color: @{viewport.toolbar_text};
 }
 
+/* Match the near and far faces of the depth box in the viewport. */
+.viewport-selection-depth-near > .viewport-transform-axis-label { color: @{info}; }
+.viewport-selection-depth-far > .viewport-transform-axis-label { color: @{warning}; }
+
 .viewport-transform-axis--split {
     border-color: @{border};
 }

@@ -1837,8 +1837,11 @@ class _ViewportToolbarController:
                 self._hide_tool_overlay(doc, "transform-block")
             elif self._gt_compare_controls.visible:
                 self._hide_tool_overlay(doc, "depth-view-block")
-                self._hide_tool_overlay(doc, "selection-block")
                 self._hide_tool_overlay(doc, "transform-block")
+                # Selecting works on the comparison too; its bar sits below the compare bar.
+                selection_dirty = self._selection_controls.update(doc)
+                if selection_dirty:
+                    dirty_sources.append(f"selection_controls:{selection_dirty}")
             else:
                 selection_dirty = self._selection_controls.update(doc)
                 if selection_dirty:
@@ -1849,6 +1852,8 @@ class _ViewportToolbarController:
         return dirty_sources
 
     def _hide_tool_overlay(self, doc, element_id):
+        if element_id == "selection-block":
+            self._selection_controls.end_slider_drag()
         element = doc.get_element_by_id(element_id)
         if element:
             element.set_class("hidden", True)
@@ -1872,8 +1877,8 @@ class _ViewportToolbarController:
             self._hide_tool_overlay(doc, "transform-block")
         elif self._gt_compare_controls.visible:
             self._hide_tool_overlay(doc, "depth-view-block")
-            self._hide_tool_overlay(doc, "selection-block")
             self._hide_tool_overlay(doc, "transform-block")
+            self._selection_controls.update(doc)
         else:
             self._selection_controls.update(doc)
             self._transform_controls.update(doc)

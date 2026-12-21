@@ -47,31 +47,17 @@ namespace lfs::vis::tools {
             return rm ? rm->getScreenOverlayRenderer() : nullptr;
         }
 
-        // Aspect ratio and split-panel width fraction used when constructing a finite box.
-        [[nodiscard]] std::pair<float, float> depthFilterBoxLayout(const ToolContext& ctx,
-                                                                   const SplitViewPanelId panel) {
-            const auto& bounds = ctx.getViewportBounds();
-            if (const auto* const rm = ctx.getRenderingManager()) {
-                return rm->resolveDepthFilterBoxLayout(
-                    ctx.getViewport(), {bounds.x, bounds.y}, {bounds.width, bounds.height}, panel);
+        [[nodiscard]] std::optional<RenderingManager::ViewerPanelInfo> selectionFilterPanel(
+            const ToolContext& ctx, const SplitViewPanelId panel) {
+            const auto* const rm = ctx.getRenderingManager();
+            if (!rm) {
+                return std::nullopt;
             }
-            const float aspect = (bounds.height > 0.0f)
-                                     ? std::max(bounds.width / bounds.height, 0.1f)
-                                     : 1.0f;
-            return {aspect, 1.0f};
-        }
-
-        [[nodiscard]] const Viewport& selectionFilterViewport(const ToolContext& ctx, const SplitViewPanelId panel) {
             const auto& bounds = ctx.getViewportBounds();
-            if (const auto* const rm = ctx.getRenderingManager()) {
-                if (const auto info = rm->resolveViewerPanel(ctx.getViewport(),
-                                                             {bounds.x, bounds.y},
-                                                             {bounds.width, bounds.height},
-                                                             std::nullopt, panel)) {
-                    return *info->viewport;
-                }
-            }
-            return ctx.getViewport();
+            return rm->resolveViewerPanel(ctx.getViewport(),
+                                          {bounds.x, bounds.y},
+                                          {bounds.width, bounds.height},
+                                          std::nullopt, panel);
         }
 
         [[nodiscard]] bool pointInViewportBounds(const ViewportBounds& bounds, const glm::vec2 point) {
@@ -125,10 +111,6 @@ namespace lfs::vis::tools {
         float mx, my;
         const SDL_MouseButtonFlags mouse_buttons = input::mouseStateInPixels(ctx.getWindow(), &mx, &my);
         last_mouse_pos_ = glm::vec2(mx, my);
-
-        if (depth_filter_enabled_ || crop_filter_enabled_) {
-            applySelectionFilterSettings(ctx);
-        }
 
         if (auto* const sm = ctx.getSceneManager()) {
             if (auto* const service = sm->getSelectionService()) {
@@ -213,12 +195,20 @@ namespace lfs::vis::tools {
             return;
         }
 
-        depth_filter_enabled_ = enabled;
+        switchDepthFilter(enabled);
         if (!tool_context_ || !isEnabled()) {
             return;
         }
 
         applySelectionFilterSettings(*tool_context_);
+    }
+
+    void SelectionTool::switchDepthFilter(const bool enabled) {
+        const auto* const rm = tool_context_ ? tool_context_->getRenderingManager() : nullptr;
+        if (enabled && !depth_filter_enabled_ && rm && rm->isIndependentSplitViewActive()) {
+            filter_panel_ = rm->getFocusedSplitPanel();
+        }
+        depth_filter_enabled_ = enabled;
     }
 
     bool SelectionTool::orthographicView() const {
@@ -243,7 +233,7 @@ namespace lfs::vis::tools {
                                                  const float depth_near,
                                                  const float depth_far) {
         storeDepthFilterRange(depth_near, depth_far, depth_box_half_width_, orthographicView());
-        depth_filter_enabled_ = enabled;
+        switchDepthFilter(enabled);
         if (!tool_context_ || !isEnabled() ||
             preserve_restored_render_state_) {
             return;
@@ -259,7 +249,7 @@ namespace lfs::vis::tools {
         // behind the camera position, so its range is signed.
         storeDepthFilterRange(depth_near, depth_far, frustum_half_width, orthographicView());
 
-        depth_filter_enabled_ = enabled;
+        switchDepthFilter(enabled);
         if (!tool_context_ || !isEnabled() ||
             preserve_restored_render_state_) {
             return;
@@ -302,10 +292,17 @@ namespace lfs::vis::tools {
         if (!tool_context_ || !isEnabled() || !depth_filter_enabled_) {
             return;
         }
-        if (&viewport != &selectionFilterViewport(*tool_context_, filter_panel_)) {
+        const auto owner = selectionFilterPanel(*tool_context_, filter_panel_);
+        if (&viewport != (owner ? owner->viewport : &tool_context_->getViewport())) {
             return;
         }
-        applySelectionFilterSettings(*tool_context_, viewport);
+        applySelectionFilterSettings(*tool_context_, owner);
+    }
+
+    void SelectionTool::syncFiltersBeforeRender() {
+        if (tool_context_ && isEnabled() && (depth_filter_enabled_ || crop_filter_enabled_)) {
+            applySelectionFilterSettings(*tool_context_);
+        }
     }
 
     void SelectionTool::setFilterPanel(const SplitViewPanelId panel) {
@@ -326,44 +323,47 @@ namespace lfs::vis::tools {
         applySelectionFilterSettings(*tool_context_);
     }
 
-    DepthFilterVolume SelectionTool::depthFilterVolume(const ToolContext& ctx,
-                                                       const bool orthographic) const {
-        if (depth_box_half_width_.has_value()) {
-            const auto [aspect, panel_width_fraction] = depthFilterBoxLayout(ctx, filter_panel_);
-            return makeDepthFilterVolume(depth_near_, depth_far_, orthographic,
-                                         *depth_box_half_width_, aspect, panel_width_fraction);
-        }
+    DepthFilterVolume SelectionTool::depthFilterVolume(
+        const ToolContext& ctx,
+        const RenderSettings& settings,
+        const std::optional<RenderingManager::ViewerPanelInfo>& owner,
+        const bool orthographic) const {
         const auto& bounds = ctx.getViewportBounds();
-        glm::vec2 panel_size{bounds.width, bounds.height};
         const float full_aspect = (bounds.height > 0.0f) ? std::max(bounds.width / bounds.height, 0.1f) : 1.0f;
-        float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
-        bool equirectangular = false;
-        float effective_ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
-        if (const auto* const rm = ctx.getRenderingManager()) {
-            const auto settings = rm->getSettings();
-            focal_length_mm = settings.focal_length_mm;
-            equirectangular = settings.equirectangular;
-            const Viewport* owner_vp = &ctx.getViewport();
-            if (const auto info = rm->resolveViewerPanel(ctx.getViewport(),
-                                                         {bounds.x, bounds.y},
-                                                         {bounds.width, bounds.height},
-                                                         std::nullopt, filter_panel_)) {
-                panel_size = {info->width, info->height};
-                if (info->viewport) {
-                    owner_vp = info->viewport;
-                }
-            }
-            effective_ortho_scale = owner_vp->effectiveOrthoScale(settings.ortho_scale);
+        if (depth_box_half_width_.has_value()) {
+            const float panel_width_fraction =
+                (owner && bounds.width > 0.0f) ? std::clamp(owner->width / bounds.width, 0.0f, 1.0f) : 1.0f;
+            return makeDepthFilterVolume(depth_near_, depth_far_, orthographic,
+                                         *depth_box_half_width_, full_aspect, panel_width_fraction);
         }
+        glm::vec2 panel_size{bounds.width, bounds.height};
+        float focal_length_mm = settings.focal_length_mm;
+        bool equirectangular = settings.equirectangular;
+        const Viewport* owner_vp = &ctx.getViewport();
+        if (owner) {
+            panel_size = {owner->width, owner->height};
+            equirectangular = owner->equirectangular;
+            if (const auto& frame = owner->sampling_frame; frame && frame->intrinsics_override) {
+                focal_length_mm = lfs::rendering::SENSOR_HEIGHT_35MM * frame->intrinsics_override->focal_y /
+                                  static_cast<float>(frame->size.y);
+            }
+            if (owner->viewport) {
+                owner_vp = owner->viewport;
+            }
+        }
+        const float effective_ortho_scale = owner_vp->effectiveOrthoScale(settings.ortho_scale);
         return makeAutoDepthFilterVolume(depth_near_, depth_far_, orthographic, equirectangular,
                                          focal_length_mm, panel_size, full_aspect, effective_ortho_scale);
     }
 
     void SelectionTool::applySelectionFilterSettings(const ToolContext& ctx) const {
-        applySelectionFilterSettings(ctx, selectionFilterViewport(ctx, filter_panel_));
+        const auto owner = depth_filter_enabled_ ? selectionFilterPanel(ctx, filter_panel_) : std::nullopt;
+        applySelectionFilterSettings(ctx, owner);
     }
 
-    void SelectionTool::applySelectionFilterSettings(const ToolContext& ctx, const Viewport& filter_camera) const {
+    void SelectionTool::applySelectionFilterSettings(
+        const ToolContext& ctx,
+        const std::optional<RenderingManager::ViewerPanelInfo>& owner) const {
         auto* const rm = ctx.getRenderingManager();
         if (!rm) {
             return;
@@ -379,9 +379,13 @@ namespace lfs::vis::tools {
         settings.depth_filter_enabled = depth_filter_enabled_;
         settings.depth_filter_panel = filter_panel_;
         if (depth_filter_enabled_) {
-            const auto volume = depthFilterVolume(ctx, current.orthographic);
+            // The frame on screen: a GT comparison shows the dataset camera, not the viewport's.
+            const auto* const frame = owner && owner->sampling_frame ? &*owner->sampling_frame : nullptr;
+            const auto& camera = ctx.getViewport().camera;
+            const auto volume = depthFilterVolume(ctx, current, owner,
+                                                  frame ? frame->orthographic : current.orthographic);
             settings.depth_filter_transform = lfs::geometry::EuclideanTransform(
-                glm::quat_cast(filter_camera.camera.R), filter_camera.camera.t);
+                glm::quat_cast(frame ? frame->rotation : camera.R), frame ? frame->translation : camera.t);
             settings.depth_filter_min = volume.box_min;
             settings.depth_filter_max = volume.box_max;
         }

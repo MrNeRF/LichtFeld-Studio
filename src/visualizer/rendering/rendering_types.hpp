@@ -184,7 +184,7 @@ namespace lfs::vis {
         if (std::isfinite(depth_far) && depth_far > 0.0f && std::isfinite(tan_half_fov) && tan_half_fov > 0.0f) {
             const float far_viewport_half_height = depth_far * tan_half_fov;
             half_height = std::clamp(half_height,
-                                     0.06f * far_viewport_half_height,
+                                     0.20f * far_viewport_half_height,
                                      0.85f * far_viewport_half_height);
         }
         constexpr float kPositiveGuideFloor = 1.0e-4f;

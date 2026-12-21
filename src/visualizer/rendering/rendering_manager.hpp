@@ -650,11 +650,29 @@ namespace lfs::vis {
         struct GTComparisonGuideCamera {
             GTRenderCamera camera;
             glm::ivec2 render_size;
+            glm::ivec2 content_size{0, 0};
+            glm::ivec2 coordinate_extent{0, 0};
+            int camera_uid = -1;
+            int requested_view_index = -1;
+            int active_view_index = -1;
+            GTComparisonMode gt_mode = GTComparisonMode::RGB;
+            bool undistort_enabled = false;
+            bool content_size_provisional = false;
+            const lfs::core::Scene* scene = nullptr;
+            std::uint64_t camera_list_generation = 0;
+            std::uint64_t render_generation = 0;
+            std::uint64_t gt_image_cache_generation = 0;
+            std::shared_ptr<const lfs::core::Camera> active_camera;
         };
         [[nodiscard]] std::optional<GTComparisonGuideCamera> getGTComparisonGuideCamera() const {
             std::lock_guard lock(vulkan_mesh_frame_mutex_);
             return vulkan_mesh_frame_.gt_camera;
         }
+        [[nodiscard]] std::optional<GTComparisonGuideCamera> resolveGTComparisonGuideCamera(
+            glm::ivec2 viewport_size = {0, 0}) const;
+        [[nodiscard]] ContentBounds resolveGTComparisonContentBounds(
+            const GTComparisonGuideCamera& gt_camera,
+            const glm::ivec2& viewport_size) const;
 
         // Current camera tracking for GT comparison
         void setCurrentCameraId(int cam_id) {
@@ -1169,8 +1187,29 @@ namespace lfs::vis {
         void requestResizeTrainingPause(TrainerManager* trainer_manager);
         void releaseResizeTrainingPause();
         void cameraMetricsWorkerLoop(std::stop_token stop_token);
+        template <bool Mutate, typename Self>
+        [[nodiscard]] static GTComparisonImageLookup evaluateGTComparisonImageLookup(
+            Self& self,
+            GTComparisonImageJobRequest request,
+            std::chrono::steady_clock::time_point now,
+            bool& queued);
+        [[nodiscard]] static std::optional<GTComparisonImageJobRequest> buildGTComparisonImageRequest(
+            int camera_uid,
+            int active_view_index,
+            const lfs::core::Camera& active_camera,
+            glm::ivec2 preview_gt_size,
+            const RenderSettings& settings,
+            std::shared_ptr<lfs::core::Camera> camera_ref = {},
+            std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader = {});
         [[nodiscard]] GTComparisonImageLookup getOrQueueGTComparisonImage(
             GTComparisonImageJobRequest request);
+        [[nodiscard]] GTComparisonImageLookup peekGTComparisonImage(
+            const GTComparisonImageJobRequest& request) const;
+        [[nodiscard]] std::pair<glm::ivec2, bool> resolveGTComparisonDisplayContentSize(
+            int camera_uid,
+            int active_view_index,
+            const lfs::core::Camera& active_camera,
+            glm::ivec2 gt_output_size) const;
         void queueGTComparisonImagePrefetch(GTComparisonImageJobRequest request);
         void invalidateGTComparisonImageCache();
         void insertGTComparisonImageCacheEntry(
@@ -1343,6 +1382,7 @@ namespace lfs::vis {
         bool active_gt_comparison_image_is_prefetch_ = false;
         std::deque<GTComparisonImageJobRequest> prefetch_gt_comparison_image_requests_;
         uint64_t gt_comparison_image_request_generation_ = 0;
+        std::atomic<uint64_t> gt_comparison_image_cache_generation_{0};
         std::condition_variable_any gt_comparison_image_cv_;
         std::jthread gt_comparison_image_worker_;
         // #1574 GT depth/normal async hold-then-swap: at most one outstanding ticket.
@@ -1481,6 +1521,9 @@ namespace lfs::vis {
 
         lfs::event::ScopedHandler event_handlers_;
 
+        friend class DepthFilterContract_BoxUsesTheDatasetCameraOnScreenInAGTComparison_Test;
+        friend class DepthFilterContract_GTComparisonDisplaySizingMatchesVulkanStateMachine_Test;
+        friend class DepthFilterContract_GTCameraTransitionTracksRetainedPreviewAndTransformChanges_Test;
         friend class RenderingManagerEventsTest_SceneClearedResetsFrustumLoaderSyncCache_Test;
         friend class SequencerFrameDemandTest_ObjectTransportKeepsTemporalSourcesIndependent_Test;
         friend class SceneManager;

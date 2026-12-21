@@ -3063,3 +3063,25 @@ def test_scale_distance_apply_closes_tool_only_on_success(toolbar_module, monkey
 
     assert apply_calls == [2.5]
     assert bool(clear_calls) is expect_closed
+
+
+@pytest.mark.parametrize("render_selector_open", [False, True])
+def test_gt_comparison_keeps_the_selection_bar(toolbar_module, monkeypatch, render_selector_open):
+    module, _hook_calls, _remove_calls = toolbar_module
+    lf_stub = sys.modules["lichtfeld"]
+    controller = module._ViewportToolbarController()
+    doc = _DocumentStub()
+    controller._current_doc = doc
+    lf_stub.get_render_mode_controls_open = lambda: render_selector_open
+    lf_stub.ui.get_active_tool = lambda: "builtin.select"
+    monkeypatch.setattr(lf_stub.ui, "get_split_view_mode", lambda: "gt_comparison", raising=False)
+    monkeypatch.setattr(controller._viewport_export_controls, "update", lambda _doc: None)
+    monkeypatch.setattr(controller._depth_view_controls, "_refresh_state", lambda: None)
+
+    controller._selection_controls._slider_drag = "far"
+    controller._sync_tool_overlays_now()
+
+    assert controller._gt_compare_controls.visible
+    assert ("hidden" in doc.elements["selection-block"].classes) is render_selector_open
+    # Hiding the bar in the middle of a drag ends the drag.
+    assert (controller._selection_controls._slider_drag is None) is render_selector_open

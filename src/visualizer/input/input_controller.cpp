@@ -1317,13 +1317,7 @@ namespace lfs::vis {
             is_left_button &&
             action == input::ACTION_PRESS) {
             if (isInViewport(x, y) && isIndependentSplitViewActive()) {
-                const SplitViewPanelId panel = splitPanelForScreenX(x);
-                focusSplitPanel(panel);
-                // Keep the depth box anchored to the pane that enabled it so inspecting or
-                // selecting from the secondary split pane does not snap the box onto that camera.
-                if (selection_tool_ && !selection_tool_->isDepthFilterEnabled()) {
-                    selection_tool_->setFilterPanel(panel);
-                }
+                focusSplitPanel(splitPanelForScreenX(x));
             }
 
             // Check for double-click on camera frustum
@@ -2706,7 +2700,6 @@ namespace lfs::vis {
             case input::Action::TOGGLE_SELECTION_DEPTH_FILTER:
                 if (selection_tool_ && selection_tool_->isEnabled()) {
                     selection_tool_->toggleDepthFilter();
-                    selection_tool_->syncDepthFilterToCamera(activeKeyboardViewport());
                     if (auto* const viewer = lfs::python::get_visualizer()) {
                         viewer->projectMarkSessionChapterCommitted("VIEW");
                     }
@@ -4841,9 +4834,6 @@ namespace lfs::vis {
     void InputController::publishCameraMove(Viewport* target_viewport) {
         LOG_PERF("InputController::publishCameraMove drag_mode={}", static_cast<int>(drag_mode_));
         auto* const active_viewport = target_viewport ? target_viewport : &viewport_;
-        if (selection_tool_ && selection_tool_->isEnabled()) {
-            selection_tool_->syncDepthFilterToCamera(*active_viewport);
-        }
 
         if (auto* const rendering = services().renderingOrNull()) {
             if (auto* alignment = op::ModelAlignmentOperator::active())

@@ -1,8 +1,10 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/camera.hpp"
 #include "core/crop_polygon.hpp"
 #include "core/mesh_data.hpp"
+#include "core/services.hpp"
 #include "core/splat_data.hpp"
 #include "gui/bounds_gizmo.hpp"
 #include "gui/gizmo_ray_utils.hpp"
@@ -839,9 +841,10 @@ namespace lfs::vis {
         EXPECT_LE(near_macro.y, 0.85f * 0.10f * kTanHalfFov35mm + 1e-5f);
         EXPECT_GT(near_macro.y, 0.0f);
 
-        // Extreme far depth never collapses below a legible fraction of the viewport.
+        // Extreme far depth never collapses below a readable fraction of the viewport.
         const auto aerial = depthFilterOwnerGuideHalfExtents(200.0f, kAspect16x9, kAspect16x9, kTanHalfFov35mm);
-        EXPECT_GE(aerial.y, 0.06f * 200.0f * kTanHalfFov35mm - 1e-5f);
+        EXPECT_GE(aerial.y, 0.20f * 200.0f * kTanHalfFov35mm - 1e-5f);
+        EXPECT_LE(aerial.y, 0.85f * 200.0f * kTanHalfFov35mm + 1e-5f);
     }
 
     TEST(DepthFilterContract, AutoDepthFilterVolumeMatchesFiniteBoxInPerspectiveAndOrthographic) {
@@ -887,6 +890,326 @@ namespace lfs::vis {
         EXPECT_FALSE(tool.usesAutoDepthBox());
         EXPECT_TRUE(depthFilterSpansViewport(rm.getSettings().depth_filter_min, rm.getSettings().depth_filter_max));
         tool.shutdown();
+    }
+
+    // Whatever moves the owner camera, resizes its pane or changes the lens after the tool ran, the
+    // box drawn with the next frame follows. The observer pane never moves it.
+    TEST(DepthFilterContract, BoxFollowsTheOwnerPaneRightBeforeTheFrame) {
+        RenderingManager rm;
+        Viewport primary(1600, 900);
+        rm.restoreSplitViewMode(SplitViewMode::IndependentDual, primary);
+        ToolContext ctx(&rm, nullptr, &primary, nullptr);
+        ctx.updateViewportBounds(0.0f, 0.0f, 1600.0f, 900.0f);
+        tools::SelectionTool tool;
+        ASSERT_TRUE(tool.initialize(ctx));
+        tool.setEnabled(true);
+        // Enabling hands the box to the focused pane. Focusing the other one later does not move it.
+        tool.setDepthFilterPanelRange(true, 0.5f, 8.0f);
+        EXPECT_EQ(tool.getFilterPanel(), SplitViewPanelId::Left);
+        rm.setFocusedSplitPanel(SplitViewPanelId::Right);
+        tool.setDepthFilterPanelRange(true, 0.5f, 8.0f);
+        EXPECT_EQ(tool.getFilterPanel(), SplitViewPanelId::Left);
+        tool.setDepthFilterEnabled(false);
+        tool.setDepthFilterEnabled(true);
+        EXPECT_EQ(tool.getFilterPanel(), SplitViewPanelId::Right);
+        const auto before = rm.getSettings();
+
+        primary.camera.t = {9.0f, 0.0f, 0.0f};
+        tool.syncFiltersBeforeRender();
+        EXPECT_EQ(rm.getSettings().depth_filter_transform.getTranslation(),
+                  before.depth_filter_transform.getTranslation());
+
+        const glm::vec3 moved{1.0f, 2.0f, 3.0f};
+        rm.projectSecondaryViewport().camera.t = moved;
+        tool.syncFiltersBeforeRender();
+        EXPECT_EQ(rm.getSettings().depth_filter_transform.getTranslation(), moved);
+
+        auto settings = rm.getSettings();
+        settings.split_position = 0.75f;
+        rm.updateSettings(settings);
+        tool.syncFiltersBeforeRender();
+        EXPECT_NEAR(rm.getSettings().depth_filter_max.x, 0.5f * before.depth_filter_max.x, 1e-3f);
+        EXPECT_FLOAT_EQ(rm.getSettings().depth_filter_max.y, before.depth_filter_max.y);
+        tool.shutdown();
+    }
+
+    TEST(DepthFilterContract, BoxUsesTheDatasetCameraOnScreenInAGTComparison) {
+        RenderingManager rm;
+        Viewport primary(1600, 900);
+        primary.camera.t = {9.0f, 0.0f, 0.0f};
+        rm.restoreSplitViewMode(SplitViewMode::GTComparison, primary);
+        auto settings = rm.getSettings();
+        settings.orthographic = true;
+        rm.updateSettings(settings);
+        constexpr glm::ivec2 kImage{800, 600};
+        const glm::vec3 eye{1.0f, 2.0f, 3.0f};
+        const glm::mat3 rotation(glm::rotate(glm::mat4(1.0f), 0.5f, glm::vec3(0.0f, 1.0f, 0.0f)));
+        rm.vulkan_mesh_frame_.gt_camera = RenderingManager::GTComparisonGuideCamera{
+            .camera = {.rotation = rotation,
+                       .translation = eye,
+                       .intrinsics = lfs::rendering::CameraIntrinsics{300.0f, 300.0f, 400.0f, 300.0f}},
+            .render_size = kImage};
+        ToolContext ctx(&rm, nullptr, &primary, nullptr);
+        ctx.updateViewportBounds(0.0f, 0.0f, 1600.0f, 900.0f);
+        tools::SelectionTool tool;
+        ASSERT_TRUE(tool.initialize(ctx));
+        tool.setEnabled(true);
+        tool.setDepthFilterPanelRange(true, 0.5f, 100.0f);
+
+        const auto applied = rm.getSettings();
+        EXPECT_EQ(applied.depth_filter_transform.getTranslation(), eye);
+        const glm::mat4 box = applied.depth_filter_transform.toMat4();
+        for (int column = 0; column < 3; ++column)
+            EXPECT_LT(glm::distance(glm::vec3(box[column]), rotation[column]), 1e-5f);
+        // 300 px of focal length over a 600 px high image is a 90 degree lens; 4:3 in 1600x900 letterboxes to 1200x900.
+        const auto panel = rm.resolveViewerPanel(std::as_const(primary), {0.0f, 0.0f}, {1600.0f, 900.0f});
+        ASSERT_TRUE(panel);
+        EXPECT_FLOAT_EQ(panel->x, 200.0f);
+        EXPECT_FLOAT_EQ(panel->y, 0.0f);
+        EXPECT_FLOAT_EQ(panel->width, 1200.0f);
+        EXPECT_FLOAT_EQ(panel->height, 900.0f);
+        const glm::vec2 expected =
+            depthFilterAutoHalfExtents(100.0f, 1200.0f / 900.0f, 1600.0f / 900.0f, 1.0f);
+        EXPECT_NEAR(applied.depth_filter_max.x, expected.x, 1e-3f);
+        EXPECT_NEAR(applied.depth_filter_max.y, expected.y, 1e-3f);
+
+        // Reduced render scale with distinct GT display size vs raster size still letterboxes from content_size.
+        rm.vulkan_mesh_frame_.gt_camera = RenderingManager::GTComparisonGuideCamera{
+            .camera = {.rotation = rotation,
+                       .translation = eye,
+                       .intrinsics = lfs::rendering::CameraIntrinsics{150.0f, 150.0f, 200.0f, 150.0f}},
+            .render_size = {450, 338},
+            .content_size = {901, 675},
+            .coordinate_extent = {1600, 901}};
+        const auto odd_panel = rm.resolveViewerPanel(std::as_const(primary), {0.0f, 0.0f}, {1600.0f, 901.0f});
+        ASSERT_TRUE(odd_panel);
+        EXPECT_FLOAT_EQ(odd_panel->width, 1203.0f);
+        EXPECT_FLOAT_EQ(odd_panel->height, 901.0f);
+        tool.shutdown();
+    }
+
+    // Pure CPU test of the shared GT display-image lookup & letterboxing state machine.
+    TEST(DepthFilterContract, GTComparisonDisplaySizingMatchesVulkanStateMachine) {
+        RenderingManager rm;
+        const auto now = std::chrono::steady_clock::now();
+        const auto retained_1x = std::make_shared<lfs::core::Tensor>(
+            lfs::core::Tensor::zeros({3, 675, 900}, lfs::core::Device::CPU));
+        rm.gt_comparison_image_cache_.push_back({.camera_uid = 7,
+                                                 .camera_view_index = -1,
+                                                 .mode = GTComparisonMode::RGB,
+                                                 .image_path = "frame_7.jpg",
+                                                 .image_size = {900, 675},
+                                                 .image = retained_1x,
+                                                 .last_used = now});
+
+        const auto make_probe = [](const GTComparisonMode mode,
+                                   const std::filesystem::path& path,
+                                   const glm::ivec2 preview_size) {
+            RenderingManager::GTComparisonImageJobRequest req{};
+            req.camera_uid = 7;
+            req.camera_view_index = -1;
+            req.mode = mode;
+            req.image_path = path;
+            req.preview_max_dimension = std::max(preview_size.x, preview_size.y);
+            req.image_size = preview_size;
+            return req;
+        };
+
+        // 1. Fresh resize (901x675) while 900x675 is cached: peek and Vulkan both retain 900x675.
+        const auto req_901 = make_probe(GTComparisonMode::RGB, "frame_7.jpg", {901, 675});
+        const auto peek_901 = rm.peekGTComparisonImage(req_901);
+        EXPECT_EQ(peek_901.status, RenderingManager::GTComparisonImageStatus::Loading);
+        EXPECT_FALSE(peek_901.grace_elapsed);
+        EXPECT_EQ(peek_901.stale_image, retained_1x);
+        EXPECT_EQ(detail::resolveSplitCompositeContentRect({1600, 901}, true, {900, 675}).width, 1201);
+
+        // 2. Consecutive async resize while 901 is active: probing 902 cannot queue, so both
+        // peek and Vulkan evaluate grace_elapsed=true and fall back to the 902x676 placeholder (width 1204).
+        rm.active_gt_comparison_image_request_ = req_901;
+        rm.active_gt_comparison_image_request_->generation = 1;
+        rm.active_gt_comparison_image_request_->queued_at = now;
+        rm.gt_comparison_image_request_generation_ = 1;
+        rm.active_gt_comparison_image_is_prefetch_ = false;
+        const auto req_902 = make_probe(GTComparisonMode::RGB, "frame_7.jpg", {902, 676});
+        const auto peek_902 = rm.peekGTComparisonImage(req_902);
+        EXPECT_EQ(peek_902.status, RenderingManager::GTComparisonImageStatus::Loading);
+        EXPECT_TRUE(peek_902.grace_elapsed);
+        EXPECT_EQ(detail::resolveSplitCompositeContentRect({1600, 902}, true, {902, 676}).width, 1204);
+
+        // 3. Expired grace period (>300ms) on the matching active request also falls back to placeholder.
+        rm.active_gt_comparison_image_request_->queued_at = now - std::chrono::milliseconds(400);
+        const auto peek_901_expired = rm.peekGTComparisonImage(req_901);
+        EXPECT_EQ(peek_901_expired.status, RenderingManager::GTComparisonImageStatus::Loading);
+        EXPECT_TRUE(peek_901_expired.grace_elapsed);
+
+        // 4. Completed exact cache hit across RGB, Loss, Depth, and Normal modes returns Ready.
+        rm.active_gt_comparison_image_request_.reset();
+        for (const auto& [mode, path] : {
+                 std::pair{GTComparisonMode::RGB, "frame_7.jpg"},
+                 std::pair{GTComparisonMode::Loss, "frame_7.jpg"},
+                 std::pair{GTComparisonMode::Depth, "depth_7.png"},
+                 std::pair{GTComparisonMode::Normal, "normal_7.png"},
+             }) {
+            const auto ready_img = std::make_shared<lfs::core::Tensor>(
+                lfs::core::Tensor::zeros({3, 676, 902}, lfs::core::Device::CPU));
+            const auto req = make_probe(mode, path, {902, 676});
+            rm.insertGTComparisonImageCacheEntry(req, ready_img, "", now);
+            const auto hit = rm.peekGTComparisonImage(req);
+            EXPECT_EQ(hit.status, RenderingManager::GTComparisonImageStatus::Ready);
+            EXPECT_EQ(hit.image, ready_img);
+        }
+
+        // 5. Rejected scene-backed guide never resurrects when the live scene has no cameras.
+        SceneManager empty_scene_manager;
+        auto* const prev_scene_mgr = services().sceneOrNull();
+        services().set(&empty_scene_manager);
+        struct RestoreSceneService {
+            SceneManager* prev;
+            ~RestoreSceneService() { services().set(prev); }
+        } restore{prev_scene_mgr};
+        Viewport primary(1600, 900);
+        rm.restoreSplitViewMode(SplitViewMode::GTComparison, primary);
+        rm.vulkan_mesh_frame_.gt_camera = RenderingManager::GTComparisonGuideCamera{
+            .render_size = {900, 675},
+            .camera_uid = 7,
+            .scene = &empty_scene_manager.getScene(),
+            .camera_list_generation = empty_scene_manager.getScene().cameraListGeneration() + 1};
+        EXPECT_FALSE(rm.resolveGTComparisonGuideCamera({1600, 900}).has_value());
+    }
+
+    TEST(DepthFilterContract, GTCameraTransitionTracksRetainedPreviewAndTransformChanges) {
+        if (!lfs::vis::test::cuda_device_available()) {
+            GTEST_SKIP() << "CUDA device unavailable";
+        }
+        SceneManager scene_manager;
+        auto* const prev_scene_mgr = services().sceneOrNull();
+        services().set(&scene_manager);
+        struct RestoreSceneService {
+            SceneManager* prev;
+            ~RestoreSceneService() { services().set(prev); }
+        } restore{prev_scene_mgr};
+
+        auto& scene = scene_manager.getScene();
+        const auto dataset = scene.addDataset("Dataset");
+        const auto cameras = scene.addCameraGroup("Training (1)", dataset, 1);
+        auto cam = std::make_shared<lfs::core::Camera>(
+            lfs::core::Tensor::eye(3, lfs::core::Device::CPU),
+            lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU),
+            3024.0f, 3024.0f, 2016.0f, 1512.0f,
+            lfs::core::Tensor(), lfs::core::Tensor(), lfs::core::CameraModelType::PINHOLE,
+            "frame_7.jpg", std::filesystem::path("frame_7.jpg"), std::filesystem::path{},
+            4032, 3024, 7);
+        cam->set_has_image(true);
+        const auto cam_node = scene.addCamera("frame_7.jpg", cameras, cam);
+        ASSERT_NE(cam_node, lfs::core::NULL_NODE);
+
+        RenderingManager rm;
+        Viewport primary(1600, 900);
+        rm.setCurrentCameraId(7);
+        rm.restoreSplitViewMode(SplitViewMode::GTComparison, primary);
+
+        // 1. Uncached live GT transition before Vulkan renders its first frame.
+        ASSERT_FALSE(rm.getGTComparisonGuideCamera().has_value());
+        const auto initial = rm.resolveViewerPanel(std::as_const(primary), {0.0f, 0.0f}, {1600.0f, 900.0f});
+        ASSERT_TRUE(initial);
+        EXPECT_FLOAT_EQ(initial->x, 200.0f);
+        EXPECT_FLOAT_EQ(initial->width, 1200.0f);
+        EXPECT_FLOAT_EQ(initial->height, 900.0f);
+
+        // 2. Asynchronous resize with a retained same-camera 900x675 preview in cache matches Vulkan.
+        const auto preview_1x = std::make_shared<lfs::core::Tensor>(
+            lfs::core::Tensor::zeros({3, 675, 900}, lfs::core::Device::CPU));
+        rm.gt_comparison_image_cache_.push_back({.camera_uid = 7,
+                                                 .camera_view_index = -1,
+                                                 .mode = GTComparisonMode::RGB,
+                                                 .image_path = "frame_7.jpg",
+                                                 .image_size = {900, 675},
+                                                 .image = preview_1x,
+                                                 .last_used = std::chrono::steady_clock::now()});
+        const auto resize_901 = rm.resolveViewerPanel(std::as_const(primary), {0.0f, 0.0f}, {1600.0f, 901.0f});
+        ASSERT_TRUE(resize_901);
+        EXPECT_FLOAT_EQ(resize_901->x, 199.0f);
+        EXPECT_FLOAT_EQ(resize_901->width, 1201.0f);
+        const auto resize_902 = rm.resolveViewerPanel(std::as_const(primary), {0.0f, 0.0f}, {1600.0f, 902.0f});
+        ASSERT_TRUE(resize_902);
+        EXPECT_FLOAT_EQ(resize_902->width, 1203.0f);
+
+        // Reduced render scale (0.5) with retained 450x337 preview matches Vulkan on 1600x903.
+        auto settings = rm.getSettings();
+        settings.render_scale = 0.5f;
+        rm.updateSettings(settings);
+        const auto preview_half = std::make_shared<lfs::core::Tensor>(
+            lfs::core::Tensor::zeros({3, 337, 450}, lfs::core::Device::CPU));
+        rm.gt_comparison_image_cache_.push_back({.camera_uid = 7,
+                                                 .camera_view_index = -1,
+                                                 .mode = GTComparisonMode::RGB,
+                                                 .image_path = "frame_7.jpg",
+                                                 .image_size = {450, 337},
+                                                 .image = preview_half,
+                                                 .last_used = std::chrono::steady_clock::now() +
+                                                              std::chrono::milliseconds(1)});
+        const auto resize_half = rm.resolveViewerPanel(std::as_const(primary), {0.0f, 0.0f}, {1600.0f, 903.0f});
+        ASSERT_TRUE(resize_half);
+        EXPECT_FLOAT_EQ(resize_half->width, 1208.0f);
+
+        // 3. Cached GT guide camera invalidates immediately on direct AND ancestor transform changes.
+        settings.render_scale = 1.0f;
+        rm.updateSettings(settings);
+        const auto resolved_before = rm.resolveGTComparisonGuideCamera({1600, 900});
+        ASSERT_TRUE(resolved_before);
+        rm.vulkan_mesh_frame_.gt_camera = resolved_before;
+        const glm::vec3 pos_before = resolved_before->camera.translation;
+
+        scene.setNodeTransform(cam_node, glm::translate(glm::mat4(1.0f), glm::vec3(4.0f, 5.0f, 6.0f)));
+        const auto resolved_after_node = rm.resolveGTComparisonGuideCamera({1600, 900});
+        ASSERT_TRUE(resolved_after_node);
+        EXPECT_GT(glm::distance(resolved_after_node->camera.translation, pos_before), 1.0f);
+
+        rm.vulkan_mesh_frame_.gt_camera = resolved_after_node;
+        const glm::vec3 pos_after_node = resolved_after_node->camera.translation;
+        scene.setNodeTransform(cameras, glm::translate(glm::mat4(1.0f), glm::vec3(-3.0f, 2.0f, 1.0f)));
+        const auto resolved_after_parent = rm.resolveGTComparisonGuideCamera({1600, 900});
+        ASSERT_TRUE(resolved_after_parent);
+        EXPECT_GT(glm::distance(resolved_after_parent->camera.translation, pos_after_node), 1.0f);
+
+        // 4. Switching GT comparison mode (RGB -> Depth) re-evaluates retained Depth dimensions in O(1).
+        const auto depth_file = std::filesystem::path(PROJECT_ROOT_PATH) / "CMakeLists.txt";
+        cam->set_depth_path(depth_file);
+        const auto now = std::chrono::steady_clock::now();
+        const auto depth_retained = std::make_shared<lfs::core::Tensor>(
+            lfs::core::Tensor::zeros({3, 675, 900}, lfs::core::Device::CPU));
+        const auto rgb_ready = std::make_shared<lfs::core::Tensor>(
+            lfs::core::Tensor::zeros({3, 676, 902}, lfs::core::Device::CPU));
+        rm.gt_comparison_image_cache_.clear();
+        rm.gt_comparison_image_cache_.push_back({.camera_uid = 7,
+                                                 .camera_view_index = -1,
+                                                 .mode = GTComparisonMode::Depth,
+                                                 .image_path = depth_file,
+                                                 .image_size = {900, 675},
+                                                 .image = depth_retained,
+                                                 .last_used = now});
+        rm.gt_comparison_image_cache_.push_back({.camera_uid = 7,
+                                                 .camera_view_index = -1,
+                                                 .mode = GTComparisonMode::RGB,
+                                                 .image_path = "frame_7.jpg",
+                                                 .image_size = {902, 676},
+                                                 .image = rgb_ready,
+                                                 .last_used = now});
+        settings.gt_comparison_mode = GTComparisonMode::RGB;
+        rm.updateSettings(settings);
+        const auto rgb_guide = rm.resolveGTComparisonGuideCamera({1600, 902});
+        ASSERT_TRUE(rgb_guide);
+        EXPECT_FALSE(rgb_guide->content_size_provisional);
+        rm.vulkan_mesh_frame_.gt_camera = rgb_guide;
+        const auto rgb_panel = rm.resolveViewerPanel(std::as_const(primary), {0.0f, 0.0f}, {1600.0f, 902.0f});
+        ASSERT_TRUE(rgb_panel);
+        EXPECT_FLOAT_EQ(rgb_panel->width, 1204.0f);
+
+        settings.gt_comparison_mode = GTComparisonMode::Depth;
+        rm.updateSettings(settings);
+        const auto depth_panel = rm.resolveViewerPanel(std::as_const(primary), {0.0f, 0.0f}, {1600.0f, 902.0f});
+        ASSERT_TRUE(depth_panel);
+        EXPECT_FLOAT_EQ(depth_panel->width, 1203.0f);
     }
 
     TEST(DepthFilterContract, SignedDepthScrollIsInvertibleAcrossNegativeZeroAndPositive) {
