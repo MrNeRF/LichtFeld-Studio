@@ -258,7 +258,8 @@ namespace fast_lfs::rasterization {
         unsigned int sh_value_bits,
         float* max_screen_share_ptr,
         float dilation_scale,
-        bool surface_depth) {
+        bool surface_depth,
+        bool radial_sort) {
 
         if (stream == nullptr) {
             stream = lfs::core::getCurrentCUDAStream();
@@ -409,7 +410,8 @@ namespace fast_lfs::rasterization {
                     max_screen_share_ptr,
                     dilation_scale,
                     visible_cap,
-                    surface_depth);
+                    surface_depth,
+                    radial_sort);
 
                 if (!forward_result.visible_capacity_overflow) {
                     if (n_primitives > kSmallPrimitiveExactCap) {

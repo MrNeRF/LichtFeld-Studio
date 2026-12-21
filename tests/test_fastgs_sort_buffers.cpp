@@ -462,3 +462,146 @@ TEST(FastGSThreadLocalCacheTest, SpawnRenderJoinReturnsVram) {
         << (static_cast<long long>(used_after) - static_cast<long long>(used_before)) /
                (1024 * 1024);
 }
+
+namespace {
+
+    // Three Gaussians seen by two faces of one photograph at the origin. Their axial order differs between the
+    // faces: 1 lies before 0 in the front face and 0 before 1 in the face turned 30 degrees about y. Their distances
+    // to the shared centre order them 0, 1, 2 in every face.
+    constexpr std::array<std::array<float, 3>, 3> kRadialScene{{{-0.3f, 0.0f, 2.0f}, {1.2f, 0.0f, 1.9f}, {0.4f, 0.2f, 2.6f}}};
+    constexpr float kFaceYaw = 0.5235988f; // 30 degrees
+
+    std::unique_ptr<SplatData> scene_splat(const std::vector<std::array<float, 3>>& centres) {
+        auto splat = make_splat(static_cast<int>(centres.size()));
+        std::vector<float> flat;
+        for (const auto& c : centres)
+            flat.insert(flat.end(), c.begin(), c.end());
+        splat->means().copy_from(Tensor::from_vector(flat, {centres.size(), 3}, Device::CPU));
+        return splat;
+    }
+
+    // One 16x16 tile, so the sorted instances are the depth order of all visible Gaussians.
+    Camera scene_camera(const CameraModelType model) {
+        return Camera(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 8.f, 8.f, 8.f, 8.f, Tensor(), Tensor(),
+                      model, "photo", "", std::filesystem::path{}, 16, 16, 0);
+    }
+
+    std::shared_ptr<Camera> split_face(const Camera& photo, const float yaw, const int uid) {
+        UndistortParams p{};
+        p.src_fx = p.src_fy = p.dst_fx = p.dst_fy = 8.f;
+        p.src_cx = p.src_cy = p.dst_cx = p.dst_cy = 8.f;
+        p.src_width = p.src_height = p.dst_width = p.dst_height = 16;
+        p.model_type = CameraModelType::FISHEYE;
+        p.view = true;
+        const float c = std::cos(yaw), s = std::sin(yaw);
+        const float rotation[9] = {c, 0.f, s, 0.f, 1.f, 0.f, -s, 0.f, c};
+        std::copy(std::begin(rotation), std::end(rotation), p.view_rotation);
+        return photo.make_pinhole_view(p, uid, "face");
+    }
+
+    struct SortedRender {
+        std::vector<std::uint32_t> ids;
+        std::vector<float> image, alpha, depth;
+    };
+
+    SortedRender read_back(const fast_lfs::rasterization::ForwardContext& raw, const Tensor& image, const Tensor& alpha,
+                           const Tensor& depth) {
+        SortedRender out;
+        out.ids.resize(static_cast<size_t>(raw.n_instances));
+        EXPECT_EQ(cudaMemcpyAsync(out.ids.data(), raw.sorted_primitive_indices, out.ids.size() * sizeof(std::uint32_t),
+                                  cudaMemcpyDeviceToHost, raw.stream),
+                  cudaSuccess);
+        EXPECT_EQ(cudaStreamSynchronize(raw.stream), cudaSuccess);
+        out.image = image.cpu().to_vector();
+        out.alpha = alpha.cpu().to_vector();
+        out.depth = depth.cpu().to_vector();
+        return out;
+    }
+
+    SortedRender render_sorted(Camera& camera, SplatData& splat) {
+        auto bg = Tensor::zeros({3}, Device::CUDA);
+        auto result = fast_rasterize_forward(camera, splat, bg);
+        EXPECT_TRUE(result) << lfs::format_for_developer(result.error());
+        if (!result)
+            return {};
+        auto out = read_back(result->second.forward_ctx, result->first.image, result->first.alpha, result->first.depth);
+        result->second.release_forward_context();
+        return out;
+    }
+
+    // The rasterizer entry point with the sort metric chosen explicitly and every other input as the wrapper sets it.
+    SortedRender render_raw(Camera& camera, SplatData& splat, const bool radial_sort) {
+        const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+        const size_t w = static_cast<size_t>(camera.image_width()), h = static_cast<size_t>(camera.image_height());
+        auto image = Tensor::zeros({3, h, w}, Device::CUDA);
+        auto alpha = Tensor::zeros({1, h, w}, Device::CUDA);
+        auto depth = Tensor::zeros({1, h, w}, Device::CUDA);
+        auto bg = Tensor::zeros({3}, Device::CUDA);
+        const auto raw = fast_lfs::rasterization::forward_raw(
+            splat.means().ptr<float>(), splat.scaling_raw().ptr<float>(), splat.rotation_raw().ptr<float>(),
+            splat.opacity_raw().ptr<float>(), splat.sh0().ptr<float>(), splat.shN().ptr<float>(),
+            camera.world_view_transform_ptr(), camera.cam_position_ptr(), image.ptr<float>(), alpha.ptr<float>(),
+            depth.ptr<float>(), nullptr, bg.ptr<float>(), nullptr, static_cast<int>(splat.size()), 1, 1,
+            static_cast<int>(w), static_cast<int>(h), fx, fy, cx, cy, 0.01f, 1e10f, false, splat.means().stream(),
+            nullptr, 0, 0, nullptr, 1.0f, false, radial_sort);
+        EXPECT_TRUE(raw.success);
+        auto out = read_back(raw, image, alpha, depth);
+        fast_lfs::rasterization::release_forward_context(raw);
+        return out;
+    }
+
+    void expect_same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+        ASSERT_EQ(a.size(), b.size());
+        EXPECT_EQ(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)), 0);
+    }
+
+} // namespace
+
+TEST_F(FastGSSortBufferTest, OrdinaryPinholeKeepsAxialSortBitIdentical) {
+    auto splat = scene_splat({kRadialScene.begin(), kRadialScene.end()});
+    auto camera = scene_camera(CameraModelType::PINHOLE);
+    const auto wrapped = render_sorted(camera, *splat);
+    const auto axial = render_raw(camera, *splat, false);
+    EXPECT_EQ(wrapped.ids, (std::vector<std::uint32_t>{1, 0, 2}));
+    EXPECT_EQ(wrapped.ids, axial.ids);
+    expect_same_bits(wrapped.image, axial.image);
+    expect_same_bits(wrapped.alpha, axial.alpha);
+    expect_same_bits(wrapped.depth, axial.depth);
+    // The scene separates the two metrics, so an ordinary pinhole sorting radially would fail above.
+    EXPECT_EQ(render_raw(camera, *splat, true).ids, (std::vector<std::uint32_t>{0, 1, 2}));
+}
+
+TEST_F(FastGSSortBufferTest, SplitFacesShareRadialOrderAcrossReversedAxialOrder) {
+    struct RestoreMode {
+        int mode = fast_lfs::rasterization::sort_mode_for_testing();
+        ~RestoreMode() { fast_lfs::rasterization::set_sort_mode_for_testing(mode); }
+    } restore;
+    auto splat = scene_splat({kRadialScene.begin(), kRadialScene.end()});
+    const auto photo = scene_camera(CameraModelType::FISHEYE);
+    const auto front = split_face(photo, 0.f, 10);
+    const auto turned = split_face(photo, kFaceYaw, 11);
+    ASSERT_TRUE(front->is_undistort_prepared() && is_view(front->undistort_params()));
+    // Axial order of the pinhole twins of both faces is reversed between them.
+    EXPECT_EQ(render_raw(*front, *splat, false).ids, (std::vector<std::uint32_t>{1, 0, 2}));
+    EXPECT_EQ(render_raw(*turned, *splat, false).ids, (std::vector<std::uint32_t>{0, 1, 2}));
+    for (const int mode : {0, 1}) { // packed tile/depth keys and the stable two-pass sort
+        fast_lfs::rasterization::set_sort_mode_for_testing(mode);
+        EXPECT_EQ(render_sorted(*front, *splat).ids, (std::vector<std::uint32_t>{0, 1, 2})) << "mode " << mode;
+        EXPECT_EQ(render_sorted(*turned, *splat).ids, (std::vector<std::uint32_t>{0, 1, 2})) << "mode " << mode;
+    }
+}
+
+TEST_F(FastGSSortBufferTest, RadialSortKeepsFaceDepthInRenderedDepth) {
+    const auto& centre = kRadialScene[1];
+    auto splat = scene_splat({centre});
+    const auto turned = split_face(scene_camera(CameraModelType::FISHEYE), kFaceYaw, 11);
+    const auto out = render_sorted(*turned, *splat);
+    ASSERT_EQ(out.ids, (std::vector<std::uint32_t>{0}));
+    const float face_z = centre[0] * std::sin(kFaceYaw) + centre[2] * std::cos(kFaceYaw);
+    const float radial2 = centre[0] * centre[0] + centre[1] * centre[1] + centre[2] * centre[2];
+    const size_t pixel = 8 * 16 + 8;
+    ASSERT_GT(out.alpha[pixel], 0.1f);
+    const float depth = out.depth[pixel] / out.alpha[pixel];
+    EXPECT_NEAR(depth, face_z, 1e-4f * face_z);
+    EXPECT_GT(std::abs(depth - radial2), 1.f);
+}

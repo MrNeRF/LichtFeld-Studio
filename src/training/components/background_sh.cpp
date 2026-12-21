@@ -711,21 +711,6 @@ namespace lfs::training {
             return selected;
         }
 
-        [[nodiscard]] kernels::BackgroundShCamera sky_camera(const lfs::core::Camera& camera) {
-            const auto [fx, fy, cx, cy] = camera.get_intrinsics();
-            const int model = camera.is_undistort_prepared()
-                                  ? sky::kModelPinhole
-                                  : static_cast<int>(camera.camera_model_type());
-            return {.world_to_camera = camera.world_view_transform_ptr(),
-                    .fx = fx,
-                    .fy = fy,
-                    .cx = cx,
-                    .cy = cy,
-                    .width = camera.image_width(),
-                    .height = camera.image_height(),
-                    .model = model};
-        }
-
         [[nodiscard]] kernels::BackgroundShMask sky_mask(const BackgroundSHMask* mask, const size_t height,
                                                          const size_t width, Tensor& contiguous,
                                                          Tensor& fg_bwd_contiguous,
@@ -1841,6 +1826,113 @@ namespace lfs::training {
         return (el > 0.25 && bright_sky_like);
     }
 
+    kernels::BackgroundShCamera BackgroundSH::sky_camera(const lfs::core::Camera& camera) const {
+        const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+        const int model = camera.is_undistort_prepared()
+                              ? sky::kModelPinhole
+                              : static_cast<int>(camera.camera_model_type());
+        kernels::BackgroundShCamera view{.world_to_camera = camera.world_view_transform_ptr(),
+                                         .fx = fx,
+                                         .fy = fy,
+                                         .cx = cx,
+                                         .cy = cy,
+                                         .width = camera.image_width(),
+                                         .height = camera.image_height(),
+                                         .model = model};
+        if (model != sky::kModelFisheye && model != sky::kModelThinPrismFisheye)
+            return view;
+        // Cameras hold their coefficients in host tensors, so packing them copies at most twelve floats.
+        std::array<float, 12> k{};
+        view.calibrated = true;
+        view.num_distortion = lfs::core::packCameraDistortionFromTensors(
+            camera.camera_model_type(), camera.radial_distortion(), camera.tangential_distortion(), k);
+        if (model == sky::kModelFisheye) { // OpenCV fisheye: k1..k4 only
+            std::fill(k.begin() + 4, k.end(), 0.0f);
+            view.num_distortion = std::min(view.num_distortion, 4);
+        }
+        std::copy(k.begin(), k.end(), view.distortion);
+        if (!kernels::finite_intrinsics(view) || !std::ranges::all_of(k, [](const float v) { return std::isfinite(v); }))
+            return view; // no limit: the lens sees nothing
+        float fold;
+        {
+            const std::lock_guard lock(lens_fold_mutex_);
+            const auto [it, inserted] = lens_folds_.try_emplace({k[0], k[1], k[2], k[3]}, 0.0f);
+            if (inserted)
+                it->second = static_cast<float>(lfs::core::fisheye_radial_limit(k.data()));
+            fold = it->second;
+        }
+        // GUT also stops at its polynomial fold (20-iter Newton for k4 != 0, analytic root for k4 == 0)
+        // clamped to pi and the farthest sensor corner angle (Cameras.cuh).
+        const auto compute_gut_max_angle = [&](const std::array<float, 12>& coeff) -> float {
+            const float k1 = coeff[0], k2 = coeff[1], k3 = coeff[2], k4 = coeff[3];
+            float gut_fold = std::numeric_limits<float>::max();
+            if (k4 == 0.0f) {
+                const float a = 3.0f * k1, b = 5.0f * k2, c = 7.0f * k3;
+                float s = std::numeric_limits<float>::infinity();
+                if (c == 0.0f) {
+                    if (b == 0.0f) {
+                        if (a < 0.0f)
+                            s = -1.0f / a;
+                    } else {
+                        const float d = a * a - 4.0f * b;
+                        if (d >= 0.0f) {
+                            const float denom = std::sqrt(d) - a;
+                            if (denom > 0.0f)
+                                s = 2.0f / denom;
+                        }
+                    }
+                } else {
+                    const float boc = b / c;
+                    const float boc2 = boc * boc;
+                    const float t1 = (9.0f * a * boc - 2.0f * b * boc2 - 27.0f) / c;
+                    const float t2 = 3.0f * a / c - boc2;
+                    const float disc = t1 * t1 + 4.0f * t2 * t2 * t2;
+                    if (disc >= 0.0f) {
+                        const float cr = std::cbrt((std::sqrt(disc) + t1) / 2.0f);
+                        if (cr != 0.0f) {
+                            const float sol = (cr - (t2 / cr) - boc) / 3.0f;
+                            if (sol > 0.0f)
+                                s = sol;
+                        }
+                    } else {
+                        const float ang = std::atan2(std::sqrt(-disc), t1) / 3.0f;
+                        const float t3 = 2.0f * std::sqrt(-t2);
+                        for (const int i : {-1, 0, 1}) {
+                            const float sol = (t3 * std::cos(ang + static_cast<float>(i) * (2.0f * static_cast<float>(kPi) / 3.0f)) - boc) / 3.0f;
+                            if (sol > 0.0f)
+                                s = std::min(s, sol);
+                        }
+                    }
+                }
+                gut_fold = std::sqrt(s);
+            } else {
+                float x = 1.57f;
+                bool converged = false;
+                for (int j = 0; j < 20; ++j) {
+                    const float x2 = x * x;
+                    const float f = 1.0f + x2 * (3.0f * k1 + x2 * (5.0f * k2 + x2 * (7.0f * k3 + x2 * (9.0f * k4))));
+                    const float df = x * (6.0f * k1 + x2 * (20.0f * k2 + x2 * (42.0f * k3 + x2 * (72.0f * k4))));
+                    const float dx = f / df;
+                    x -= dx;
+                    if (std::fabs(dx) < 1e-6f) {
+                        converged = true;
+                        break;
+                    }
+                }
+                if (converged && x > 0.0f)
+                    gut_fold = x;
+            }
+            const float dx = std::max(static_cast<float>(view.width) - view.cx, view.cx);
+            const float dy = std::max(static_cast<float>(view.height) - view.cy, view.cy);
+            const float corner = std::sqrt(dx * dx + dy * dy);
+            return std::min(std::min(gut_fold, static_cast<float>(kPi)),
+                            std::max(corner / view.fx, corner / view.fy));
+        };
+        view.gut_max_angle = compute_gut_max_angle(k);
+        view.radial_limit = std::min(fold, view.gut_max_angle);
+        return view;
+    }
+
     void BackgroundSH::render(const lfs::core::Camera& camera, Tensor& out, const BackgroundSHMask* mask,
                               const Tensor& kept_background) const {
         const auto view = sky_camera(camera);
@@ -2565,8 +2657,9 @@ namespace lfs::training {
             corr_render_chw.ndim() != 3 || corr_render_chw.shape()[0] != 3 ||
             photo_chw.ndim() != 3 || photo_chw.shape()[0] != 3)
             return false;
+        // Pinholes and calibrated native fisheyes, whose GUT depth is the ray distance the kernel compares.
         const auto view = sky_camera(camera);
-        if (view.model != sky::kModelPinhole)
+        if (view.model != sky::kModelPinhole && !view.calibrated)
             return false;
         const size_t n = static_cast<size_t>(means.shape()[0]);
         const size_t img_h = static_cast<size_t>(view.height);
@@ -2816,6 +2909,10 @@ namespace lfs::training {
         sfm_geom_dome_ = {};
         sfm_geom_gain_ = {};
         clear_multiview_thumbs();
+        {
+            const std::lock_guard lock(lens_fold_mutex_);
+            lens_folds_.clear();
+        }
         confidence_ = {};
         completed_residual_ = {};
         completion_scratch_ = {};
@@ -3185,6 +3282,10 @@ namespace lfs::training {
         sfm_geom_dome_ = {};
         sfm_geom_gain_ = {};
         clear_multiview_thumbs();
+        {
+            const std::lock_guard lock(lens_fold_mutex_);
+            lens_folds_.clear();
+        }
         confidence_ = {};
         completed_residual_ = {};
         completion_scratch_ = {};

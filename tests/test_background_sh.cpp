@@ -13,6 +13,8 @@
 #include "training/kernels/background_sh_math.hpp"
 #include "training/kernels/parent_projection.cuh"
 
+#include "gut_camera_model_cuda.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -2550,6 +2552,10 @@ namespace lfs::training {
             return background.sky_prior_p_cpu_;
         }
 
+        static kernels::BackgroundShCamera sky_camera(const BackgroundSH& background, const lfs::core::Camera& camera) {
+            return background.sky_camera(camera);
+        }
+
         static PriorFrame prior_frame(const BackgroundSH& background) {
             return {background.sky_frame_e1_, background.sky_frame_e2_, background.sky_frame_u_};
         }
@@ -3134,4 +3140,468 @@ TEST(BackgroundShTest, ResumedResidualDomainReconcilesToFreshAllocation) {
     EXPECT_FALSE(gated.complete);
     EXPECT_TRUE(gated.prior_gate);
     EXPECT_FLOAT_EQ(gated.el_min, -0.04f);
+}
+
+namespace {
+
+    namespace sky_kernels = lfs::training::kernels;
+
+    constexpr std::array<float, 4> kNativeRadial{0.02f, -0.004f, 0.0003f, 0.00001f};
+
+    // A 220 degree lens at the origin looking along +Z, image down = world down: 110 degrees off axis reach the
+    // edge of its 128 px sensor.
+    std::shared_ptr<Camera> native_fisheye(const CameraModelType model) {
+        Tensor tangential;
+        if (model == CameraModelType::THIN_PRISM_FISHEYE)
+            tangential = Tensor::from_vector(std::vector<float>{0.002f, -0.001f, 0.0015f, -0.001f}, {4}, Device::CPU);
+        const double reach = 110.0 * kPi / 180.0, t2 = reach * reach;
+        const auto& k = kNativeRadial;
+        const auto focal = static_cast<float>(64.0 / (reach * (1.0 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))))));
+        return std::make_shared<Camera>(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), focal, focal, 64.0f,
+                                        64.0f, Tensor::from_vector(std::vector<float>(k.begin(), k.end()), {4}, Device::CPU),
+                                        tangential, model, "native_fisheye", std::filesystem::path{},
+                                        std::filesystem::path{}, 128, 128, 0);
+    }
+
+    // A lens that folds 46.8 degrees off axis, inside its sensor: pixels past the fold have no ray.
+    sky_kernels::BackgroundShCamera folded_lens(const int model, const float* w2c) {
+        sky_kernels::BackgroundShCamera camera{};
+        camera.world_to_camera = w2c;
+        camera.fx = camera.fy = 20.0f;
+        camera.cx = camera.cy = 32.0f;
+        camera.width = camera.height = 64;
+        camera.model = model;
+        camera.distortion[0] = -0.5f;
+        camera.num_distortion = 1;
+        if (model == sky::kModelThinPrismFisheye) {
+            camera.distortion[4] = 0.004f;
+            camera.distortion[6] = -0.003f;
+            camera.distortion[8] = 0.002f;
+            camera.num_distortion = 9;
+        }
+        camera.radial_limit = static_cast<float>(lfs::core::fisheye_radial_limit(camera.distortion));
+        camera.gut_max_angle = camera.radial_limit;
+        camera.calibrated = true;
+        return camera;
+    }
+
+} // namespace
+
+TEST(BackgroundShTest, CalibratedFisheyeRaysRoundTripBehindTheOpticalPlane) {
+    using lfs::training::BackgroundSHTestAccess;
+    BackgroundSH background(3);
+    for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
+        const auto camera = native_fisheye(model);
+        const auto view = BackgroundSHTestAccess::sky_camera(background, *camera);
+        ASSERT_EQ(view.model, static_cast<int>(model));
+        ASSERT_TRUE(view.calibrated);
+        // Thin-prism p1, p2, sx1, sy1 occupy slots 4, 5, 6 and 8.
+        ASSERT_EQ(view.num_distortion, model == CameraModelType::FISHEYE ? 4 : 9);
+        EXPECT_FLOAT_EQ(view.distortion[0], kNativeRadial[0]);
+        // The lens never folds, so GUT's limit holds: the sensor corner over the focal length, 161 degrees.
+        EXPECT_FLOAT_EQ(static_cast<float>(lfs::core::fisheye_radial_limit(view.distortion)), static_cast<float>(kPi));
+        EXPECT_FLOAT_EQ(view.radial_limit, std::hypot(64.0f, 64.0f) / view.fx);
+        int behind = 0;
+        for (int py = 0; py < view.height; py += 3) {
+            for (int px = 0; px < view.width; px += 3) {
+                if (std::hypot(px + 0.5 - view.cx, py + 0.5 - view.cy) > 63.0)
+                    continue;
+                float dir[3];
+                ASSERT_TRUE(sky_kernels::calibrated_camera_ray(view, px, py, dir)) << px << " " << py;
+                EXPECT_NEAR(std::hypot(dir[0], dir[1], dir[2]), 1.0f, 1e-5f);
+                behind += dir[2] <= 0.0f;
+                float2 pixel;
+                float depth;
+                ASSERT_TRUE(sky_kernels::project_camera_point(
+                    view, make_float3(3.0f * dir[0], 3.0f * dir[1], 3.0f * dir[2]), pixel, depth));
+                EXPECT_NEAR(depth, 3.0f, 1e-4f);
+                EXPECT_NEAR(pixel.x, px + 0.5f, 0.02f);
+                EXPECT_NEAR(pixel.y, py + 0.5f, 0.02f);
+            }
+        }
+        EXPECT_GT(behind, 100);
+
+        // 95 degrees off axis: behind the optical plane, at its ray distance, and back to the same direction.
+        const auto theta = static_cast<float>(95.0 * kPi / 180.0);
+        float2 pixel;
+        float depth;
+        ASSERT_TRUE(sky_kernels::project_camera_point(
+            view, make_float3(0.0f, -2.0f * std::sin(theta), 2.0f * std::cos(theta)), pixel, depth));
+        EXPECT_NEAR(depth, 2.0f, 1e-5f);
+        float dir[3];
+        ASSERT_TRUE(sky_kernels::calibrated_camera_ray(view, static_cast<int>(std::floor(pixel.x)),
+                                                       static_cast<int>(std::floor(pixel.y)), dir));
+        EXPECT_LT(dir[2], 0.0f);
+        EXPECT_NEAR(std::acos(dir[2]), theta, 0.03f);
+        EXPECT_FALSE(sky_kernels::project_camera_point(view, make_float3(0.0f, 0.0f, -1.0f), pixel, depth));
+
+        // Split views of the lens stay ideal pinholes.
+        lfs::core::UndistortParams face{};
+        face.src_fx = face.src_fy = camera->focal_x();
+        face.src_cx = face.src_cy = 64.0f;
+        face.src_width = face.src_height = 128;
+        face.dst_fx = face.dst_fy = 8.0f;
+        face.dst_cx = face.dst_cy = 8.0f;
+        face.dst_width = face.dst_height = 16;
+        face.model_type = model;
+        face.view = true;
+        const auto split = BackgroundSHTestAccess::sky_camera(background, *camera->make_pinhole_view(face, 5, "face"));
+        EXPECT_EQ(split.model, sky::kModelPinhole);
+        EXPECT_FALSE(split.calibrated);
+        EXPECT_EQ(split.num_distortion, 0);
+        EXPECT_EQ(split.radial_limit, 0.0f);
+    }
+
+    // Past the fold of a lens there is no ray, only the finite ideal one, and no projection.
+    const auto folded = folded_lens(sky::kModelFisheye, nullptr);
+    float dir[3];
+    float2 pixel;
+    float depth;
+    EXPECT_TRUE(sky_kernels::calibrated_camera_ray(folded, 32, 32, dir));
+    EXPECT_FALSE(sky_kernels::calibrated_camera_ray(folded, 63, 63, dir));
+    for (const float d : dir)
+        EXPECT_TRUE(std::isfinite(d));
+    EXPECT_FALSE(sky_kernels::project_camera_point(folded, make_float3(std::sin(1.2f), 0.0f, std::cos(1.2f)), pixel, depth));
+
+    // A pinhole keeps camera z as depth and sees nothing behind its plane.
+    sky_kernels::BackgroundShCamera pinhole{};
+    pinhole.fx = pinhole.fy = 40.0f;
+    pinhole.cx = pinhole.cy = 16.0f;
+    pinhole.width = pinhole.height = 32;
+    ASSERT_TRUE(sky_kernels::project_camera_point(pinhole, make_float3(0.5f, -0.25f, 2.0f), pixel, depth));
+    EXPECT_FLOAT_EQ(depth, 2.0f);
+    EXPECT_FLOAT_EQ(pixel.x, 26.0f);
+    EXPECT_FLOAT_EQ(pixel.y, 11.0f);
+    EXPECT_FALSE(sky_kernels::project_camera_point(pinhole, make_float3(0.5f, -0.25f, -2.0f), pixel, depth));
+}
+
+TEST(BackgroundShTest, CalibratedFisheyeShForwardBackwardShareRaysAndSkipFoldedPixels) {
+    constexpr int W = 64, H = 64, n = W * H;
+    constexpr int kDegree = 3;
+    constexpr int K = sky::num_coeffs(kDegree);
+    const auto w2c = Tensor::eye(4, Device::CUDA);
+    std::vector<float> coeffs(3 * K, 0.0f);
+    for (int i = 3; i < 3 * K; ++i)
+        coeffs[static_cast<size_t>(i)] = 0.04f * std::sin(1.7f * static_cast<float>(i));
+    const auto coeffs_dev = Tensor::from_vector(coeffs, {static_cast<size_t>(K), 3}, Device::CUDA);
+    const auto alpha = Tensor::zeros({H, W}, Device::CUDA);
+    for (const int model : {sky::kModelFisheye, sky::kModelThinPrismFisheye}) {
+        const auto camera = folded_lens(model, w2c.ptr<float>());
+        // Host reference from the same rays: the calibrated one inside the fold, the ideal one past it.
+        std::vector<bool> valid(n);
+        std::vector<std::array<float, K>> basis(n);
+        std::vector<float> expected(3 * n), ideal(3 * n);
+        int valid_count = 0;
+        for (int i = 0; i < n; ++i) {
+            float dir[3], ideal_dir[3];
+            valid[i] = sky_kernels::calibrated_camera_ray(camera, i % W, i / W, dir);
+            valid_count += valid[i];
+            sky::camera_ray<float>(model, i % W, i / W, W, H, camera.fx, camera.fy, camera.cx, camera.cy, ideal_dir);
+            std::array<float, K> ideal_basis{};
+            sky::eval_basis<kDegree, float>(dir[0], dir[1], dir[2], basis[i].data());
+            sky::eval_basis<kDegree, float>(ideal_dir[0], ideal_dir[1], ideal_dir[2], ideal_basis.data());
+            for (int c = 0; c < 3; ++c) {
+                float raw = sky::kColorOffset, raw_ideal = sky::kColorOffset;
+                for (int k = 0; k < K; ++k) {
+                    raw += coeffs[3 * k + c] * basis[i][k];
+                    raw_ideal += coeffs[3 * k + c] * ideal_basis[k];
+                }
+                expected[c * n + i] = std::max(raw, 0.0f);
+                ideal[c * n + i] = std::max(raw_ideal, 0.0f);
+            }
+        }
+        ASSERT_GT(valid_count, 100);
+        ASSERT_LT(valid_count, n / 2);
+
+        auto out = Tensor::zeros({3, H, W}, Device::CUDA);
+        sky_kernels::launch_background_sh_forward(coeffs_dev.ptr<float>(), kDegree, camera, {}, nullptr, out.ptr<float>());
+        const auto rendered = out.cpu().to_vector();
+        int calibrated = 0;
+        for (int i = 0; i < 3 * n; ++i) {
+            ASSERT_TRUE(std::isfinite(rendered[i]));
+            EXPECT_NEAR(rendered[i], expected[i], 2e-4f) << i;
+            calibrated += valid[i % n] && std::abs(expected[i] - ideal[i]) > 1e-3f;
+        }
+        EXPECT_GT(calibrated, 0);
+
+        // dL/dc_k = sum over pixels of the basis on their ray; pixels past the fold add nothing, to the coefficients
+        // or to the residual map, which every elevation reaches here.
+        const auto res_rgb = Tensor::zeros({8, 16, 3}, Device::CUDA);
+        const sky_kernels::SkyResidualGrid residual{
+            .res_rgb = res_rgb.ptr<float>(),
+            .width = 16,
+            .height = 8,
+            .el_min = -2.0f,
+            .strength = 1.0f};
+        const auto backward = [&](const bool on_valid) {
+            std::vector<float> g(3 * n);
+            for (int i = 0; i < 3 * n; ++i)
+                g[i] = valid[i % n] == on_valid ? 1.0f : 0.0f;
+            const auto grad_image = Tensor::from_vector(g, {3, H, W}, Device::CUDA);
+            auto grad = Tensor::zeros({static_cast<size_t>(K), 3}, Device::CUDA);
+            auto grad_residual = Tensor::zeros({8, 16, 3}, Device::CUDA);
+            auto hits = Tensor::zeros({8, 16}, Device::CUDA);
+            sky_kernels::launch_background_sh_backward(coeffs_dev.ptr<float>(), kDegree, camera, {},
+                                                       grad_image.ptr<float>(), alpha.ptr<float>(), grad.ptr<float>(),
+                                                       true, nullptr, &residual, grad_residual.ptr<float>(),
+                                                       hits.ptr<float>());
+            return std::array{grad.cpu().to_vector(), grad_residual.cpu().to_vector(), hits.cpu().to_vector()};
+        };
+        const auto folded = backward(false);
+        for (const float g : folded[0])
+            EXPECT_EQ(g, 0.0f);
+        for (const float g : folded[1])
+            EXPECT_EQ(g, 0.0f);
+        for (const float h : folded[2])
+            EXPECT_EQ(h, 0.0f);
+        const auto seen = backward(true);
+        EXPECT_GT(std::ranges::max(seen[1]), 0.0f);
+        EXPECT_GT(std::ranges::max(seen[2]), 0.0f);
+        const auto& grad = seen[0];
+        for (int k = 0; k < K; ++k) {
+            double reference = 0.0;
+            for (int i = 0; i < n; ++i)
+                reference += valid[i] ? basis[i][k] : 0.0f;
+            for (int c = 0; c < 3; ++c)
+                EXPECT_NEAR(grad[3 * k + c], reference, 1e-3 * (1.0 + std::abs(reference))) << k << " " << c;
+        }
+    }
+}
+
+TEST(BackgroundShTest, NativeFisheyeSkyVotesUseRayDistanceBehindTheOpticalPlane) {
+    using lfs::training::BackgroundSHTestAccess;
+    constexpr float kShC0 = 0.28209479177387814f;
+    constexpr size_t kCoeffs = static_cast<size_t>(sky::num_coeffs(3));
+    constexpr size_t W = 128, H = 128;
+    const std::array<float, 3> sky_rgb{0.31f, 0.49f, 0.66f}, forest_rgb{0.15f, 0.18f, 0.12f};
+    for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
+        BackgroundSH sky_bg(3);
+        std::vector<float> c_init(3u * kCoeffs, 0.0f);
+        for (int c = 0; c < 3; ++c)
+            c_init[static_cast<size_t>(c)] = (sky_rgb[static_cast<size_t>(c)] - sky::kColorOffset) / kShC0;
+        sky_bg.set_prior_anchor(c_init, {0.0f, -1.0f, 0.0f});
+        sky_bg.set_coefficient_values(c_init);
+        const auto camera = native_fisheye(model);
+        const auto view = BackgroundSHTestAccess::sky_camera(sky_bg, *camera);
+
+        // 0: distant sky floater 95 degrees off axis, above the horizon and behind the optical plane.
+        // 1: foreground splat 70 degrees off axis below the horizon, on the rendered surface 10 m away.
+        // 2: splat 30 m away on the same ray, hidden behind that surface.
+        const float up = static_cast<float>(95.0 * kPi / 180.0), down = static_cast<float>(70.0 * kPi / 180.0);
+        const float3 sky_dir{0.0f, -std::sin(up), std::cos(up)}, ground_dir{0.0f, std::sin(down), std::cos(down)};
+        const auto means = Tensor::from_vector(
+            std::vector<float>{40.0f * sky_dir.x, 40.0f * sky_dir.y, 40.0f * sky_dir.z,
+                               10.0f * ground_dir.x, 10.0f * ground_dir.y, 10.0f * ground_dir.z,
+                               30.0f * ground_dir.x, 30.0f * ground_dir.y, 30.0f * ground_dir.z},
+            {3, 3}, Device::CUDA);
+        auto op = Tensor::from_vector(std::vector<float>{2.0f, 2.0f, 2.0f}, {3}, Device::CUDA);
+        float2 sky_pixel, ground_pixel;
+        float depth;
+        ASSERT_TRUE(sky_kernels::project_camera_point(view, make_float3(40.0f * sky_dir.x, 40.0f * sky_dir.y, 40.0f * sky_dir.z),
+                                                      sky_pixel, depth));
+        ASSERT_TRUE(sky_kernels::project_camera_point(view, make_float3(10.0f * ground_dir.x, 10.0f * ground_dir.y, 10.0f * ground_dir.z),
+                                                      ground_pixel, depth));
+        ASSERT_GE(sky_pixel.y, 2.0f);
+        ASSERT_LT(ground_pixel.y, static_cast<float>(H - 2));
+
+        // Open sky everywhere, with an opaque forest surface 10 m away around splat 1.
+        std::vector<float> photo(3 * W * H), alpha(W * H, 0.2f), rendered_depth(W * H, 0.2f * 50.0f);
+        const int gx = static_cast<int>(std::floor(ground_pixel.x)), gy = static_cast<int>(std::floor(ground_pixel.y));
+        for (size_t i = 0; i < W * H; ++i) {
+            const bool surface = std::abs(static_cast<int>(i % W) - gx) <= 2 && std::abs(static_cast<int>(i / W) - gy) <= 2;
+            for (size_t c = 0; c < 3; ++c)
+                photo[c * W * H + i] = surface ? forest_rgb[c] : sky_rgb[c];
+            if (surface) {
+                alpha[i] = 0.9f;
+                rendered_depth[i] = 0.9f * 10.0f;
+            }
+        }
+        const auto photo_t = Tensor::from_vector(photo, {3, H, W}, Device::CUDA);
+        const auto alpha_t = Tensor::from_vector(alpha, {H, W}, Device::CUDA);
+        const auto depth_t = Tensor::from_vector(rendered_depth, {H, W}, Device::CUDA);
+        const auto seal = Tensor::full({H, W}, -2.0f, Device::CUDA, DataType::Float32);
+        auto vis = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
+        auto sky_votes = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
+        auto fg_votes = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
+        for (int pass = 0; pass < 4; ++pass)
+            ASSERT_TRUE(sky_bg.accumulate_sfm_sky_evidence(means, op, *camera, photo_t, photo_t, photo_t, seal, Tensor{},
+                                                           alpha_t, depth_t, vis, sky_votes, fg_votes));
+        EXPECT_EQ(vis.cpu().to_vector_int(), (std::vector<int>{4, 4, 0}));
+        EXPECT_EQ(sky_votes.cpu().to_vector_int(), (std::vector<int>{4, 0, 0}));
+        EXPECT_EQ(fg_votes.cpu().to_vector_int(), (std::vector<int>{0, 4, 0}));
+
+        EXPECT_EQ(sky_bg.suppress_sfm_sky_redundant(op, vis, sky_votes, fg_votes, /*min_vis=*/4, /*min_sky_hits=*/3,
+                                                    /*min_sky_to_fg_ratio=*/3),
+                  1u);
+        const auto opacity = op.cpu().to_vector();
+        EXPECT_LT(opacity[0], -9.0f);
+        EXPECT_GT(opacity[1], 1.5f);
+        EXPECT_GT(opacity[2], 1.5f);
+    }
+}
+
+TEST(BackgroundShTest, CalibratedFisheyeSeesOnlyRaysGutRenders) {
+    using lfs::training::BackgroundSHTestAccess;
+    namespace gut = gut_camera_model_test;
+    constexpr float kShC0 = 0.28209479177387814f;
+    constexpr int W = 100, H = 100;
+    const std::array<float, 4> radial{-0.05f, 0.0f, 0.0f, 0.0f};
+    // The lens folds at 2.582 rad, but GUT stops at the angle of the sensor corner, 70.7 px / 50 px = 1.414 rad. A
+    // diagonal ray at 1.45 rad still lands inside the image, at (95.876, 4.124).
+    const float theta = 1.45f;
+    const std::vector<float> ray{std::sin(theta) / std::sqrt(2.0f), -std::sin(theta) / std::sqrt(2.0f), std::cos(theta)};
+    for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
+        const bool prism = model == CameraModelType::THIN_PRISM_FISHEYE;
+        const auto camera = std::make_shared<Camera>(
+            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 50.0f, 50.0f, 50.0f, 50.0f,
+            Tensor::from_vector(std::vector<float>(radial.begin(), radial.end()), {4}, Device::CPU),
+            prism ? Tensor::zeros({4}, Device::CPU) : Tensor{}, model, "gut_limit", std::filesystem::path{},
+            std::filesystem::path{}, W, H, 0);
+        BackgroundSH sky_bg(3);
+        const auto view = BackgroundSHTestAccess::sky_camera(sky_bg, *camera);
+        ASSERT_TRUE(view.calibrated);
+        EXPECT_NEAR(lfs::core::fisheye_radial_limit(view.distortion), 2.582, 1e-3);
+        EXPECT_FLOAT_EQ(view.radial_limit, std::sqrt(2.0f));
+        const auto gut_project = [&](const std::vector<float>& rays) {
+            return prism ? gut::project(gut::ThinPrismCamera{{50.0f, 50.0f}, {50.0f, 50.0f}, {W, H}, radial, {}}, rays)
+                         : gut::project(gut::OpenCvFisheyeCamera{{50.0f, 50.0f}, {50.0f, 50.0f}, {W, H}, radial}, rays);
+        };
+        const auto gut_unproject = [&](const std::vector<float>& points) {
+            return prism ? gut::unproject(gut::ThinPrismCamera{{50.0f, 50.0f}, {50.0f, 50.0f}, {W, H}, radial, {}}, points)
+                         : gut::unproject(gut::OpenCvFisheyeCamera{{50.0f, 50.0f}, {50.0f, 50.0f}, {W, H}, radial}, points);
+        };
+
+        const auto point = gut_project(ray);
+        EXPECT_NEAR(point[0], 95.0f, 1e-2f);
+        EXPECT_NEAR(point[1], 5.0f, 1e-2f);
+        EXPECT_EQ(point[2], 0.0f);
+        float2 pixel;
+        float depth;
+        EXPECT_FALSE(sky_kernels::project_camera_point(view, make_float3(ray[0], ray[1], ray[2]), pixel, depth));
+
+        // Every pixel centre with a ray here has the same ray in GUT. Centres within 1e-4 rad of the limit are left
+        // to rounding.
+        std::vector<float> centres;
+        for (int i = 0; i < W * H; ++i)
+            centres.insert(centres.end(), {static_cast<float>(i % W) + 0.5f, static_cast<float>(i / W) + 0.5f});
+        const auto gut_rays = gut_unproject(centres);
+        int seen = 0, only_here = 0, only_gut = 0, differ = 0;
+        for (int i = 0; i < W * H; ++i) {
+            float dir[3];
+            const bool here = sky_kernels::calibrated_camera_ray(view, i % W, i / W, dir);
+            const bool there = gut_rays[4 * i + 3] != 0.0f;
+            const float z = here ? dir[2] : there ? gut_rays[4 * i + 2]
+                                                  : -2.0f;
+            if (std::abs(std::acos(std::clamp(z, -1.0f, 1.0f)) - view.radial_limit) < 1e-4f)
+                continue;
+            seen += here && there;
+            only_here += here && !there;
+            only_gut += there && !here;
+            if (here && there)
+                for (int c = 0; c < 3; ++c)
+                    differ += std::abs(dir[c] - gut_rays[4 * i + c]) > 1e-4f;
+        }
+        EXPECT_GT(seen, 9000);
+        EXPECT_EQ(only_here, 0);
+        EXPECT_EQ(only_gut, 0);
+        EXPECT_EQ(differ, 0);
+
+        // Astra counterexamples: nonzero thin-prism sx1 at (96, 6) and nonzero k4 at (96, 50) where GUT's fixed-point
+        // / Newton inverse rejects rays that an unconstrained joint solver would accept.
+        if (prism) {
+            const std::array<float, 4> prism_coeffs{0.0f, 0.0f, 0.005f, 0.0f};
+            const auto prism_cam = std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 50.0f, 50.0f, 50.0f, 50.0f,
+                Tensor::from_vector(std::vector<float>(radial.begin(), radial.end()), {4}, Device::CPU),
+                Tensor::from_vector(std::vector<float>(prism_coeffs.begin(), prism_coeffs.end()), {4}, Device::CPU),
+                CameraModelType::THIN_PRISM_FISHEYE, "gut_prism_edge", std::filesystem::path{},
+                std::filesystem::path{}, W, H, 1);
+            const auto prism_view = BackgroundSHTestAccess::sky_camera(sky_bg, *prism_cam);
+            const auto gut_edge = gut::unproject(
+                gut::ThinPrismCamera{{50.0f, 50.0f}, {50.0f, 50.0f}, {W, H}, radial, prism_coeffs}, {96.5f, 6.5f});
+            float edge_dir[3];
+            EXPECT_EQ(gut_edge[3], 0.0f);
+            EXPECT_FALSE(sky_kernels::calibrated_camera_ray(prism_view, 96, 6, edge_dir));
+        } else {
+            const std::array<float, 4> k4_radial{0.0f, 0.0f, 0.0f, -0.000025f};
+            const auto k4_cam = std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 20.0f, 20.0f, 50.0f, 50.0f,
+                Tensor::from_vector(std::vector<float>(k4_radial.begin(), k4_radial.end()), {4}, Device::CPU),
+                Tensor{}, CameraModelType::FISHEYE, "gut_k4_edge", std::filesystem::path{},
+                std::filesystem::path{}, W, H, 2);
+            const auto k4_view = BackgroundSHTestAccess::sky_camera(sky_bg, *k4_cam);
+            const auto gut_k4 = gut::unproject(
+                gut::OpenCvFisheyeCamera{{20.0f, 20.0f}, {50.0f, 50.0f}, {W, H}, k4_radial}, {96.5f, 50.5f});
+            float k4_dir[3];
+            EXPECT_EQ(gut_k4[3], 0.0f);
+            EXPECT_FALSE(sky_kernels::calibrated_camera_ray(k4_view, 96, 50, k4_dir));
+        }
+
+        // Splat 0 lies inside the limit, but the centre of its pixel (96, 6) lies 0.001 rad past it: that pixel is
+        // held, so the splat casts neither a sky nor a surface vote. Splat 1 is well inside and casts both.
+        float3 held_dir, seen_dir;
+        ASSERT_TRUE(lfs::training::parent::unproject(sky_kernels::calibrated_lens(view), 96.05f, 6.95f,
+                                                     view.radial_limit, held_dir));
+        ASSERT_TRUE(lfs::training::parent::unproject(sky_kernels::calibrated_lens(view), 80.3f, 20.3f,
+                                                     view.radial_limit, seen_dir));
+        float dir[3];
+        ASSERT_FALSE(sky_kernels::calibrated_camera_ray(view, 96, 6, dir));
+        ASSERT_TRUE(sky_kernels::calibrated_camera_ray(view, 80, 20, dir));
+        const std::array<float, 3> sky_rgb{0.31f, 0.49f, 0.66f};
+        std::vector<float> c_init(3u * static_cast<size_t>(sky::num_coeffs(3)), 0.0f);
+        for (size_t c = 0; c < 3; ++c)
+            c_init[c] = (sky_rgb[c] - sky::kColorOffset) / kShC0;
+        sky_bg.set_prior_anchor(c_init, {0.0f, -1.0f, 0.0f});
+        sky_bg.set_coefficient_values(c_init);
+        const auto means = Tensor::from_vector(
+            std::vector<float>{10.0f * held_dir.x, 10.0f * held_dir.y, 10.0f * held_dir.z,
+                               10.0f * seen_dir.x, 10.0f * seen_dir.y, 10.0f * seen_dir.z},
+            {2, 3}, Device::CUDA);
+        auto op = Tensor::from_vector(std::vector<float>{2.0f, 2.0f}, {2}, Device::CUDA);
+        std::vector<float> photo(3 * W * H);
+        for (size_t i = 0; i < photo.size(); ++i)
+            photo[i] = sky_rgb[i / (W * H)];
+        const auto photo_t = Tensor::from_vector(photo, {3, H, W}, Device::CUDA);
+        auto vis = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+        auto sky_votes = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+        auto fg_votes = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+        // Open sky; then an opaque surface 10 m away that the render matches.
+        for (const bool surface : {false, true}) {
+            const auto seal = Tensor::full({H, W}, surface ? 0.0f : -2.0f, Device::CUDA, DataType::Float32);
+            const auto alpha = Tensor::full({H, W}, surface ? 0.9f : 0.2f, Device::CUDA, DataType::Float32);
+            const auto rendered_depth = Tensor::full({H, W}, surface ? 9.0f : 10.0f, Device::CUDA, DataType::Float32);
+            ASSERT_TRUE(sky_bg.accumulate_sfm_sky_evidence(means, op, *camera, photo_t, photo_t, photo_t, seal, Tensor{},
+                                                           alpha, rendered_depth, vis, sky_votes, fg_votes));
+        }
+        EXPECT_EQ(vis.cpu().to_vector_int(), (std::vector<int>{0, 2}));
+        EXPECT_EQ(sky_votes.cpu().to_vector_int(), (std::vector<int>{0, 1}));
+        EXPECT_EQ(fg_votes.cpu().to_vector_int(), (std::vector<int>{0, 1}));
+    }
+
+    // Degenerate intrinsics give the axis and no ray, a calibrated lens without a limit sees nothing, and a pinhole
+    // sees nothing at infinite depth.
+    sky_kernels::BackgroundShCamera camera{};
+    camera.width = camera.height = 32;
+    camera.cx = camera.cy = 16.0f;
+    camera.fy = 40.0f;
+    float dir[3] = {1.0f, 1.0f, 1.0f};
+    float2 pixel;
+    float depth;
+    EXPECT_FALSE(sky_kernels::calibrated_camera_ray(camera, 3, 7, dir));
+    EXPECT_EQ(dir[0], 0.0f);
+    EXPECT_EQ(dir[1], 0.0f);
+    EXPECT_EQ(dir[2], 1.0f);
+    EXPECT_FALSE(sky_kernels::project_camera_point(camera, make_float3(0.1f, 0.1f, 2.0f), pixel, depth));
+    camera.fx = 40.0f;
+    EXPECT_TRUE(sky_kernels::calibrated_camera_ray(camera, 3, 7, dir));
+    EXPECT_FALSE(sky_kernels::project_camera_point(
+        camera, make_float3(0.1f, 0.1f, std::numeric_limits<float>::infinity()), pixel, depth));
+    camera.model = sky::kModelFisheye;
+    camera.calibrated = true;
+    EXPECT_FALSE(sky_kernels::calibrated_camera_ray(camera, 16, 16, dir));
+    EXPECT_FALSE(sky_kernels::project_camera_point(camera, make_float3(0.0f, 0.0f, 2.0f), pixel, depth));
+    camera.radial_limit = 1.0f;
+    camera.gut_max_angle = 1.0f;
+    EXPECT_TRUE(sky_kernels::calibrated_camera_ray(camera, 16, 16, dir));
+    EXPECT_TRUE(sky_kernels::project_camera_point(camera, make_float3(0.0f, 0.0f, 2.0f), pixel, depth));
 }

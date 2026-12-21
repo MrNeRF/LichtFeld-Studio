@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include "background_sh_math.hpp"
+#include "parent_projection.cuh"
+
+#include <cfloat>
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -19,7 +23,180 @@ namespace lfs::training::kernels {
         int width = 0;
         int height = 0;
         int model = 0; // lfs::core::CameraModelType
+        // Calibration of a native fisheye or thin-prism fisheye: the packed lens coefficients, the angle below which
+        // both the physical lens and GUT see rays, and GUT's own max_angle for exact inverse-domain parity.
+        float distortion[12]{};
+        int num_distortion = 0;
+        float radial_limit = 0.0f;
+        float gut_max_angle = 0.0f;
+        bool calibrated = false;
     };
+
+    // Whether the intrinsics give finite rays. Models that divide by the focal lengths need them positive and finite.
+    __host__ __device__ inline bool finite_intrinsics(const BackgroundShCamera& camera) {
+        if (camera.model == background_sh::kModelOrtho || camera.model == background_sh::kModelEquirectangular)
+            return true;
+        return camera.fx > 0.0f && camera.fx <= FLT_MAX && camera.fy > 0.0f && camera.fy <= FLT_MAX &&
+               fabsf(camera.cx) <= FLT_MAX && fabsf(camera.cy) <= FLT_MAX;
+    }
+
+    __host__ __device__ inline core::UndistortParams calibrated_lens(const BackgroundShCamera& camera) {
+        core::UndistortParams lens{};
+        lens.src_fx = camera.fx;
+        lens.src_fy = camera.fy;
+        lens.src_cx = camera.cx;
+        lens.src_cy = camera.cy;
+        lens.src_width = camera.width;
+        lens.src_height = camera.height;
+        lens.model_type = static_cast<core::CameraModelType>(camera.model);
+        lens.num_distortion = camera.num_distortion;
+        for (int i = 0; i < 12; ++i)
+            lens.distortion[i] = camera.distortion[i];
+        return lens;
+    }
+
+    // Exact mirror of gsplat Cameras.cuh's radial/thin-prism inverse validity check so BackgroundSH never accepts a
+    // pixel center that GUT rejects (including nonzero thin-prism terms and k4 fallback behavior).
+    __host__ __device__ inline bool gut_fisheye_unproject_valid(const BackgroundShCamera& camera, const int px,
+                                                                const int py) {
+        const float max_angle = camera.gut_max_angle;
+        if (!(max_angle > 0.0f) || !(camera.fx > 0.0f) || !(camera.fy > 0.0f) ||
+            camera.width <= 0 || camera.height <= 0)
+            return false;
+        const float k1 = camera.distortion[0];
+        const float k2 = camera.distortion[1];
+        const float k3 = camera.distortion[2];
+        const float k4 = camera.distortion[3];
+        const auto eval_odd = [&](const float x) {
+            const float x2 = x * x;
+            return x * (1.0f + x2 * (k1 + x2 * (k2 + x2 * (k3 + x2 * k4))));
+        };
+        const auto eval_even_deriv = [&](const float x) {
+            const float x2 = x * x;
+            return 1.0f + x2 * (3.0f * k1 + x2 * (5.0f * k2 + x2 * (7.0f * k3 + x2 * (9.0f * k4))));
+        };
+        const bool is_prism = camera.model == background_sh::kModelThinPrismFisheye;
+        float max_norm_dist = 0.0f;
+        if (is_prism) {
+            const float nx = 0.5f * static_cast<float>(camera.width) / camera.fx;
+            const float ny = 0.5f * static_cast<float>(camera.height) / camera.fy;
+            max_norm_dist = nx > ny ? nx : ny;
+        } else {
+            max_norm_dist = eval_odd(max_angle);
+        }
+        if (!(max_norm_dist > 0.0f) || !(max_norm_dist <= FLT_MAX))
+            return false;
+        const float approx_slope = max_angle / max_norm_dist;
+        const auto invert_radial = [&](const float y, bool& converged) {
+            float x = approx_slope * y;
+            converged = false;
+            for (int j = 0; j < 20; ++j) {
+                const float dfdx = eval_even_deriv(x);
+                const float dx = (eval_odd(x) - y) / dfdx;
+                x -= dx;
+                if (fabsf(dx) < 1e-6f) {
+                    converged = true;
+                    break;
+                }
+            }
+            return x;
+        };
+
+        const float u = (static_cast<float>(px) + 0.5f - camera.cx) / camera.fx;
+        const float v = (static_cast<float>(py) + 0.5f - camera.cy) / camera.fy;
+        if (!is_prism) {
+            bool converged = false;
+            const float theta = invert_radial(hypotf(u, v), converged);
+            return converged && theta >= 0.0f && theta < max_angle;
+        }
+        const float p1 = camera.distortion[4];
+        const float p2 = camera.distortion[5];
+        const float sx1 = camera.distortion[6];
+        const float sy1 = camera.distortion[8];
+        float rx = u;
+        float ry = v;
+        float tx = 0.0f;
+        float ty = 0.0f;
+        for (int i = 0; i <= 5; ++i) {
+            if (i > 0) {
+                const float r2 = tx * tx + ty * ty;
+                const float px_t = 2.0f * p1 * tx * ty + p2 * (r2 + 2.0f * tx * tx) + sx1 * r2;
+                const float py_t = p1 * (r2 + 2.0f * ty * ty) + 2.0f * p2 * tx * ty + sy1 * r2;
+                rx = u - px_t;
+                ry = v - py_t;
+            }
+            const float thetad = hypotf(rx, ry);
+            bool converged = false;
+            const float theta = invert_radial(thetad, converged);
+            if (!converged || theta < 0.0f || theta >= max_angle)
+                return false;
+            if (thetad >= 1e-6f) {
+                const float scale = theta / thetad;
+                tx = rx * scale;
+                ty = ry * scale;
+            } else {
+                tx = 0.0f;
+                ty = 0.0f;
+            }
+        }
+        return true;
+    }
+
+    // Camera-axis direction through the centre of pixel (px, py) and whether the lens sees it. A calibrated fisheye
+    // inverts its lens and rejects pixels off its unfolded branch or past its limit, which still get the ideal ray, so
+    // renders stay finite; every other camera keeps the ideal ray of camera_ray. Degenerate intrinsics give the axis.
+    __host__ __device__ inline bool calibrated_camera_ray(const BackgroundShCamera& camera, const int px, const int py,
+                                                          float dir[3]) {
+        if (!finite_intrinsics(camera)) {
+            dir[0] = 0.0f;
+            dir[1] = 0.0f;
+            dir[2] = 1.0f;
+            return false;
+        }
+        background_sh::camera_ray<float>(camera.model, px, py, camera.width, camera.height, camera.fx, camera.fy,
+                                         camera.cx, camera.cy, dir);
+        if (!camera.calibrated)
+            return true;
+        float3 d;
+        if (!(camera.radial_limit > 0.0f) ||
+            !gut_fisheye_unproject_valid(camera, px, py) ||
+            !parent::unproject(calibrated_lens(camera), static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f,
+                               camera.radial_limit, d))
+            return false;
+        dir[0] = d.x;
+        dir[1] = d.y;
+        dir[2] = d.z;
+        return true;
+    }
+
+    // Continuous pixel position (pixel centres at +0.5) and depth of a camera-space point, the inverse of
+    // calibrated_camera_ray. A pinhole needs finite positive z and gives z as depth. A calibrated fisheye gives the ray
+    // distance and accepts points behind its optical plane, which lenses beyond 180 degrees see, but rejects the rear
+    // axis, directions past its limit and directions with a degenerate Jacobian.
+    __host__ __device__ inline bool project_camera_point(const BackgroundShCamera& camera, const float3 p,
+                                                         float2& pixel, float& depth) {
+        if (!finite_intrinsics(camera))
+            return false;
+        if (camera.calibrated) {
+            depth = sqrtf(p.x * p.x + p.y * p.y + p.z * p.z);
+            if (!(depth > 0.0f && depth <= FLT_MAX))
+                return false;
+            const float3 d{p.x / depth, p.y / depth, p.z / depth};
+            const auto lens = calibrated_lens(camera);
+            if (!(parent::density(lens, d, camera.radial_limit) > 0.0f))
+                return false;
+            float x, y;
+            core::detail::project_fisheye_ray(d.x, d.y, d.z, lens.model_type, lens.distortion, lens.num_distortion, x, y);
+            pixel = {camera.fx * x + camera.cx, camera.fy * y + camera.cy};
+        } else {
+            depth = p.z;
+            if (camera.model != background_sh::kModelPinhole || !(p.z > 0.0f && p.z <= FLT_MAX))
+                return false;
+            const float inv_z = 1.0f / p.z;
+            pixel = {camera.fx * p.x * inv_z + camera.cx, camera.fy * p.y * inv_z + camera.cy};
+        }
+        return fabsf(pixel.x) <= FLT_MAX && fabsf(pixel.y) <= FLT_MAX;
+    }
 
     // A photometric mask [H, W]: pixels it keeps show the kept background instead of the sky, and the sky learns only
     // from the others. Segment reads the mask value as the kept share; SegmentAndIgnore keeps its keep band.

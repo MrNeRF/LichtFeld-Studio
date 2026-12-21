@@ -139,9 +139,9 @@ namespace lfs::training::kernels {
                    tap.w01 * res_rgb[tap.i01 * 3 + c] + tap.w11 * res_rgb[tap.i11 * 3 + c];
         }
 
-        // Unit world direction of the ray through pixel idx and the basis there.
+        // Unit world direction of the ray through pixel idx and the basis there; false where the lens has no ray.
         template <int Degree>
-        __device__ __forceinline__ void pixel_dir_and_basis(
+        __device__ __forceinline__ bool pixel_dir_and_basis(
             const BackgroundShCamera& camera,
             const float* w2c,
             const size_t idx,
@@ -151,8 +151,7 @@ namespace lfs::training::kernels {
             const int x = static_cast<int>(idx % w);
             const int y = static_cast<int>(idx / w);
             float cam[3];
-            sky::camera_ray<float>(camera.model, x, y, camera.width, camera.height,
-                                   camera.fx, camera.fy, camera.cx, camera.cy, cam);
+            const bool valid = calibrated_camera_ray(camera, x, y, cam);
             float world[3];
             sky::world_direction<float>(w2c, cam, world);
             const float inv = rsqrtf(fmaxf(world[0] * world[0] + world[1] * world[1] + world[2] * world[2], 1e-20f));
@@ -160,6 +159,7 @@ namespace lfs::training::kernels {
             out_dir[1] = world[1] * inv;
             out_dir[2] = world[2] * inv;
             sky::eval_basis<Degree, float>(out_dir[0], out_dir[1], out_dir[2], basis);
+            return valid;
         }
 
         template <int Degree>
@@ -270,7 +270,8 @@ namespace lfs::training::kernels {
                     continue;
                 float dir[3];
                 float basis[K];
-                pixel_dir_and_basis<Degree>(camera, shared_w2c, idx, dir, basis);
+                if (!pixel_dir_and_basis<Degree>(camera, shared_w2c, idx, dir, basis))
+                    continue; // outside the lens: rendered from the ideal ray, learns nothing
                 ResBilinearTap tap{};
                 if (has_res)
                     tap = compute_sky_res_tap(residual, dir[0], dir[1], dir[2]);
@@ -619,14 +620,12 @@ namespace lfs::training::kernels {
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
                 const int x = static_cast<int>(idx % static_cast<size_t>(W));
                 const int y = static_cast<int>(idx / static_cast<size_t>(W));
-                if (valid != nullptr && valid[idx] == 0u) {
+                float cam[3];
+                if ((valid != nullptr && valid[idx] == 0u) || !calibrated_camera_ray(camera, x, y, cam)) {
                     raw_state_out[idx] = 128u;
                     clear_sky_out[idx] = 0u;
                     continue;
                 }
-
-                float cam[3];
-                sky::camera_ray<float>(camera.model, x, y, W, H, camera.fx, camera.fy, camera.cx, camera.cy, cam);
                 float w[3];
                 sky::world_direction<float>(shared_w2c, cam, w);
                 const float inv_n = rsqrtf(fmaxf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2], 1e-20f));
@@ -819,16 +818,50 @@ namespace lfs::training::kernels {
             if (x >= W || H <= 1)
                 return;
 
-            auto ray_elev = [&](const int py) -> float {
+            auto ray_elev = [&](const int py, float& elev) -> bool {
                 float cam[3];
-                sky::camera_ray<float>(camera.model, x, py, W, H, camera.fx, camera.fy, camera.cx, camera.cy, cam);
+                const bool ok = calibrated_camera_ray(camera, x, py, cam);
                 float w[3];
                 sky::world_direction<float>(shared_w2c, cam, w);
                 const float inv_n = rsqrtf(fmaxf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2], 1e-20f));
-                return (w[0] * prior.u[0] + w[1] * prior.u[1] + w[2] * prior.u[2]) * inv_n;
+                elev = (w[0] * prior.u[0] + w[1] * prior.u[1] + w[2] * prior.u[2]) * inv_n;
+                return ok;
             };
 
-            const bool top_down = (ray_elev(0) >= ray_elev(H - 1));
+            // A calibrated lens can lose both sensor rows and bend a column so that lower in the image is no longer
+            // lower in the sky: orient by the valid pixels and leave columns whose elevation turns untouched. Elevations
+            // are compared within runs of valid pixels only, as the scan below resets across gaps.
+            const bool calibrated = camera.calibrated;
+            bool top_down = true;
+            if (calibrated) {
+                int trend = 0; // +1 when elevation falls down the column, -1 when it rises
+                bool seen = false;
+                float last = 0.0f;
+                for (int y = 0; y < H; ++y) {
+                    float elev;
+                    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+                    if ((valid != nullptr && valid[idx] == 0u) || !ray_elev(y, elev)) {
+                        seen = false;
+                        continue;
+                    }
+                    if (seen && elev != last) {
+                        const int sign = elev < last ? 1 : -1;
+                        if (trend == -sign)
+                            return;
+                        trend = sign;
+                    }
+                    seen = true;
+                    last = elev;
+                }
+                if (trend == 0)
+                    return;
+                top_down = trend > 0;
+            } else {
+                float top, bottom;
+                ray_elev(0, top);
+                ray_elev(H - 1, bottom);
+                top_down = top >= bottom;
+            }
             const int y_start = top_down ? 0 : (H - 1);
             const int y_step = top_down ? 1 : -1;
 
@@ -837,7 +870,8 @@ namespace lfs::training::kernels {
             for (int step = 0; step < H; ++step) {
                 const int y = y_start + step * y_step;
                 const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
-                if (valid != nullptr && valid[idx] == 0u) {
+                float elev = 0.0f;
+                if ((valid != nullptr && valid[idx] == 0u) || (calibrated && !ray_elev(y, elev))) {
                     consec_fg = 0;
                     below_thick_fg = false;
                     continue;
@@ -848,7 +882,9 @@ namespace lfs::training::kernels {
                         below_thick_fg = true;
                 } else {
                     consec_fg = 0;
-                    if (below_thick_fg && ray_elev(y) < 0.08f) {
+                    if (below_thick_fg && !calibrated)
+                        ray_elev(y, elev);
+                    if (below_thick_fg && elev < 0.08f) {
                         raw_state[idx] = 255u;
                         clear_sky[idx] = 0u;
                     }
@@ -2709,12 +2745,13 @@ namespace lfs::training::kernels {
             const float cx_cam = s_w2c[0] * mx + s_w2c[1] * my + s_w2c[2] * mz + s_w2c[3];
             const float cy_cam = s_w2c[4] * mx + s_w2c[5] * my + s_w2c[6] * mz + s_w2c[7];
             const float cz_cam = s_w2c[8] * mx + s_w2c[9] * my + s_w2c[10] * mz + s_w2c[11];
-            if (!(cz_cam > 0.5f))
+            // Depth in the convention of the rendered depth: ray distance on a calibrated fisheye, z on a pinhole.
+            float2 pixel;
+            float depth;
+            if (!project_camera_point(camera, make_float3(cx_cam, cy_cam, cz_cam), pixel, depth) || !(depth > 0.5f))
                 return;
-
-            const float inv_z = 1.0f / cz_cam;
-            const int px = static_cast<int>(floorf(camera.fx * cx_cam * inv_z + camera.cx));
-            const int py = static_cast<int>(floorf(camera.fy * cy_cam * inv_z + camera.cy));
+            const int px = static_cast<int>(floorf(pixel.x));
+            const int py = static_cast<int>(floorf(pixel.y));
             if (px < 2 || px >= camera.width - 2 || py < 2 || py >= camera.height - 2)
                 return;
 
@@ -2722,6 +2759,9 @@ namespace lfs::training::kernels {
             const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(camera.width) + static_cast<size_t>(px);
             if (valid_mask != nullptr && valid_mask[pidx] <= 0.0f)
                 return; // masked-out / ignored pixel: abstain
+            float pixel_ray[3];
+            if (!calibrated_camera_ray(camera, px, py, pixel_ray))
+                return; // the lens has no ray at this pixel (HOLD): abstain from both outcomes
 
             // Strictly abstain when rendered alpha or depth is missing, so occlusion
             // culling and foreground surface verification are never bypassed.
@@ -2740,7 +2780,7 @@ namespace lfs::training::kernels {
                 const float d = rendered_depth[pidx] / ra;
                 if (!isfinite(d) || d <= 0.1f)
                     return;
-                if (cz_cam > 1.25f * d + 0.5f)
+                if (depth > 1.25f * d + 0.5f)
                     return;
                 rd = d;
                 has_surface = true;
@@ -2792,7 +2832,7 @@ namespace lfs::training::kernels {
 
             // Outcome B: verified physical surface support (splat lies on the rendered opaque surface
             // AND the post-PPISP render photometrically matches the photo within 0.15 RMS).
-            if (has_surface && fabsf(cz_cam - rd) <= 0.25f * rd + 0.5f) {
+            if (has_surface && fabsf(depth - rd) <= 0.25f * rd + 0.5f) {
                 const float cr = corr_render_chw[pidx];
                 const float cg = corr_render_chw[img_n + pidx];
                 const float cb = corr_render_chw[2u * img_n + pidx];
@@ -3367,7 +3407,8 @@ namespace lfs::training::kernels {
         uint32_t* sky_cnt,
         uint32_t* fg_cnt,
         cudaStream_t stream) {
-        if (num_splats == 0 || camera.model != sky::kModelPinhole || means == nullptr || raw_opacities == nullptr ||
+        if (num_splats == 0 || (camera.model != sky::kModelPinhole && !camera.calibrated) ||
+            means == nullptr || raw_opacities == nullptr ||
             coeffs == nullptr || raw_render_chw == nullptr || corr_render_chw == nullptr || photo_chw == nullptr ||
             cam_center == nullptr || rendered_alpha == nullptr || rendered_depth == nullptr ||
             vis_cnt == nullptr || sky_cnt == nullptr || fg_cnt == nullptr)

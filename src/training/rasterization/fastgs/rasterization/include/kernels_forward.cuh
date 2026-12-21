@@ -131,6 +131,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         const bool mip_filter,
         const float dilation_scale,
         const bool surface_depth,
+        const bool radial_sort,
         float* __restrict__ max_screen_share) {
         static_assert(config::block_size_preprocess == 256, "single-pass preprocess assumes 256-thread blocks");
         const uint tid = threadIdx.x;
@@ -504,7 +505,10 @@ namespace fast_lfs::rasterization::kernels::forward {
             primitive_idx, sh_layout_slots,
             sh_value_bounds, sh_value_n_cells, sh_value_bits);
         projected[work_idx].color = make_float4(sh_color, 0.0f);
-        primitive_depth_keys[work_idx] = depth_sort_key(depth);
+        // Split views of one photograph share its centre, so squared distance to it orders their common
+        // Gaussians identically under every face rotation; depth itself stays camera Z.
+        const float3 sort_delta = mean3d - cam_position[0];
+        primitive_depth_keys[work_idx] = depth_sort_key(radial_sort ? dot(sort_delta, sort_delta) : depth);
         primitive_depths[work_idx] = depth;
         if (primitive_depth_planes != nullptr) {
             primitive_depth_planes[work_idx] = depth_plane;

@@ -8,7 +8,9 @@
 #include <array>
 #include <cstdint>
 #include <iosfwd>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -16,6 +18,10 @@ namespace lfs::core {
     class Camera;
     struct SkyboxSHSnapshot;
 } // namespace lfs::core
+
+namespace lfs::training::kernels {
+    struct BackgroundShCamera;
+} // namespace lfs::training::kernels
 
 namespace lfs::training {
 
@@ -332,6 +338,11 @@ namespace lfs::training {
 
     private:
         friend struct BackgroundSHTestAccess;
+        // Fold angle of each distinct native fisheye k1..k4, whose search scans 4096 angles. Keyed by the values, so
+        // an entry cannot go stale when a camera's coefficient tensors change in place.
+        mutable std::mutex lens_fold_mutex_;
+        mutable std::map<std::array<float, 4>, float> lens_folds_;
+        [[nodiscard]] kernels::BackgroundShCamera sky_camera(const lfs::core::Camera& camera) const;
         void populate_multiview_thumbs(const std::vector<ParallaxViewInput>& views);
         [[nodiscard]] bool residual_domain_complete(bool use_prior_gate, int width, int height) const noexcept;
         void allocate_residual_domain(bool use_prior_gate, int width, int height);

@@ -504,6 +504,8 @@ namespace lfs::training {
         // Get direct GPU pointers (tensors are already contiguous on CUDA)
         const float* w2c_ptr = viewpoint_camera.world_view_transform_ptr();
         const float* cam_position_ptr = viewpoint_camera.cam_position_ptr();
+        const bool radial_sort =
+            viewpoint_camera.is_undistort_prepared() && lfs::core::is_view(viewpoint_camera.undistort_params());
 
         const int n_primitives = checked_dim_to_int(canonical_means.shape()[0], "n_primitives");
         if (n_primitives == 0) {
@@ -652,7 +654,8 @@ namespace lfs::training {
                     ? gaussian_model._max_screen_share.ptr<float>()
                     : nullptr,
                 dilation_scale,
-                surface_depth);
+                surface_depth,
+                radial_sort);
         } catch (const std::exception& e) {
             // Dump all input data for debugging
             dump_crash_data(

@@ -44,6 +44,7 @@
 #include "training_snapshot_service.hpp"
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -621,6 +622,7 @@ namespace lfs::training {
         friend struct TrainerCameraLossTestAccess;
         friend struct TrainerDepthAnchorTestAccess;
         friend struct TrainerViewIdTestAccess;
+        friend struct TrainerSkyVoteTestAccess;
 
         // Helper for deferred event emission to prevent deadlocks
         struct DeferredEvents {
@@ -1297,6 +1299,14 @@ namespace lfs::training {
             int lens_group_id = -1;
             float domain_area = 0;
             float retained_scale = 1;
+            // Bit j: face j keeps photometric mass under an Ignore mask. The sampler draws drawn_faces.
+            std::uint8_t active_faces = 0x3f;
+            std::uint8_t drawn_faces = 0x3f;
+            // Draws spread over the drawn faces only, so each stands for a larger share of the photograph.
+            float drawn_share() const {
+                const auto faces = static_cast<unsigned>(lenses.size());
+                return static_cast<float>(std::popcount(drawn_faces & ((1u << faces) - 1u))) / static_cast<float>(faces);
+            }
             std::vector<uint64_t> mask_revisions;
             float threshold = 0;
             bool invert = false;
@@ -1304,10 +1314,17 @@ namespace lfs::training {
             core::param::MaskMode mode = core::param::MaskMode::None;
         };
         std::unordered_map<int, ParentCharts> parent_charts_;
-        std::map<std::tuple<int, uint64_t, uint64_t, uint64_t, int, uint32_t, bool, bool>, float>
+        std::map<std::tuple<int, uint64_t, uint64_t, uint64_t, int, uint32_t, bool, bool>, std::pair<float, std::uint8_t>>
             parent_mask_area_cache_;
         int grid_tv_samples_ = 0;
-        void update_mask_area(ParentCharts& group, const core::param::OptimizationParameters& opt);
+        // The mask file all views of a photograph share, read ahead: its content digest and decoded mask.
+        struct MaskFile {
+            std::optional<std::array<uint64_t, 3>> digest;
+            core::Tensor decoded;
+        };
+        void update_mask_area(ParentCharts& group, const core::param::OptimizationParameters& opt, MaskFile ahead = {});
+        // Dataset indices of the training views to draw, empty to draw all of them.
+        std::vector<size_t> drawn_training_views();
         bool depth_anchor_fit_attempted_ = false;
         lfs::training::kernels::DepthPriorType resolved_depth_prior_ =
             lfs::training::kernels::DepthPriorType::Auto;
@@ -1340,6 +1357,12 @@ namespace lfs::training {
         core::Tensor sky_vote_sky_;
         core::Tensor sky_vote_fg_;
         int sky_vote_views_ = 0;
+        // Whether the sky votes retire floaters this step.
+        [[nodiscard]] bool sky_floater_prune_due(int iter, bool refining,
+                                                 const core::param::OptimizationParameters& opt) const;
+        // Retires the splats the votes show as sky when due, and starts a new vote window on refinement, which can
+        // replace splats in place. Every step path calls it before refinement changes the splats.
+        void spend_sky_votes(int iter, bool refining, const core::param::OptimizationParameters& opt);
         std::vector<float> pending_void_means_;
         std::vector<float> pending_void_colors_;
         std::vector<float> pending_void_log_scales_;

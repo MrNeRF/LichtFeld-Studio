@@ -3,8 +3,10 @@
 #include "core/camera_views.hpp"
 #include "core/cuda_error.hpp"
 #include "core/image_io.hpp"
+#include "core/image_loader.hpp"
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
+#include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
 #include "io/pipelined_image_loader.hpp"
 #include "licht_test_support.hpp"
@@ -104,6 +106,75 @@ namespace lfs::training {
             std::erase_if(cameras, [&](const auto& camera) { return camera->photograph_uid() == photograph; });
             trainer.train_dataset_ = std::make_shared<CameraDataset>(cameras, DatasetConfig{});
         }
+        // Makes the views the training set with the parent charts training builds; returns the views to draw.
+        static std::vector<size_t> drawn_views(Trainer& trainer, const std::vector<std::shared_ptr<core::Camera>>& views,
+                                               const core::param::MaskMode mode) {
+            trainer.params_.dataset.resize_factor = 1;
+            trainer.params_.dataset.max_width = 0;
+            auto& opt = trainer.params_.optimization;
+            opt.mask_mode = mode;
+            opt.mask_threshold = .5f;
+            opt.invert_masks = false;
+            trainer.train_dataset_ = std::make_shared<CameraDataset>(views, DatasetConfig{});
+            trainer.parent_charts_.clear();
+            trainer.parent_mask_area_cache_.clear();
+            for (const auto& view : views) {
+                auto& group = trainer.parent_charts_[view->photograph_uid()];
+                group.lenses.push_back(view->undistort_params());
+                group.views.push_back(view->uid());
+                group.cameras.push_back(view.get());
+            }
+            // The test photographs share one calibration, so training puts them in one lens group.
+            for (auto& [photograph, group] : trainer.parent_charts_) {
+                group.domain_area = parent_domain_area(group.lenses);
+                group.lens_group_id = 0;
+            }
+            return trainer.drawn_training_views();
+        }
+        static core::param::OptimizationParameters& optimization(Trainer& trainer) {
+            return trainer.params_.optimization;
+        }
+        static const Trainer::ParentCharts& charts(const Trainer& trainer, const int photograph) {
+            return trainer.parent_charts_.at(photograph);
+        }
+        // Integrates the masks of `photograph` as a training step does.
+        static std::uint8_t active_faces(Trainer& trainer, const int photograph) {
+            auto& group = trainer.parent_charts_.at(photograph);
+            trainer.update_mask_area(group, trainer.params_.optimization);
+            return group.active_faces;
+        }
+    };
+
+    struct TrainerSkyVoteTestAccess {
+        // Hands `trainer` the splats, the sky and the votes of a run; take() hands the first two back.
+        static void give(Trainer& trainer, std::unique_ptr<IStrategy>& strategy, std::unique_ptr<BackgroundSH>& sky,
+                         const std::vector<int>& vis, const std::vector<int>& sky_hits, const std::vector<int>& fg,
+                         const int views) {
+            trainer.params_.optimization.bg_mode = core::param::BackgroundMode::Skysphere;
+            trainer.strategy_ = std::move(strategy);
+            trainer.skybox_ = std::move(sky);
+            vote(trainer, vis, sky_hits, fg, views);
+        }
+        static void vote(Trainer& trainer, const std::vector<int>& vis, const std::vector<int>& sky_hits,
+                         const std::vector<int>& fg, const int views) {
+            const core::TensorShape shape{vis.size()};
+            trainer.sky_vote_vis_ = core::Tensor::from_vector(vis, shape, core::Device::CUDA);
+            trainer.sky_vote_sky_ = core::Tensor::from_vector(sky_hits, shape, core::Device::CUDA);
+            trainer.sky_vote_fg_ = core::Tensor::from_vector(fg, shape, core::Device::CUDA);
+            trainer.sky_vote_views_ = views;
+        }
+        static void take(Trainer& trainer, std::unique_ptr<IStrategy>& strategy, std::unique_ptr<BackgroundSH>& sky) {
+            strategy = std::move(trainer.strategy_);
+            sky = std::move(trainer.skybox_);
+        }
+        static bool due(const Trainer& trainer, const int iter, const bool refining) {
+            return trainer.sky_floater_prune_due(iter, refining, trainer.params_.optimization);
+        }
+        // What the FastGS and the GUT steps do before refinement changes the splats.
+        static void spend(Trainer& trainer, const int iter, const bool refining) {
+            trainer.spend_sky_votes(iter, refining, trainer.params_.optimization);
+        }
+        static int views(const Trainer& trainer) { return trainer.sky_vote_views_; }
     };
 
     struct TrainerDepthAnchorTestAccess {
@@ -981,6 +1052,192 @@ namespace {
         EXPECT_NEAR(owned_error_mean(weighted, weight).item<float>(), 2.8f, 1.e-6f);
         const auto empty = Tensor::zeros_like(weight);
         EXPECT_EQ(owned_error_mean(empty, empty).item<float>(), 0);
+    }
+
+    // An equidistant fisheye whose image circle reaches 95 degrees. Its corners pass 128 degrees, so the
+    // sensor rectangle also needs the rear `_nz` view.
+    std::vector<std::shared_ptr<Camera>> wide_fisheye_views(const int uid, const int first_view_uid) {
+        const float focal = 128 / (95 * pi / 180);
+        const auto name = std::format("photo{}.png", uid);
+        const Camera source(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), focal, focal, 128.f, 128.f,
+                            Tensor::zeros({4}, Device::CPU), Tensor{}, CameraModelType::FISHEYE, name, name,
+                            std::filesystem::path{}, 256, 256, uid);
+        return make_camera_views(source, plan_camera_views_default(source), first_view_uid);
+    }
+
+    // Keeps the pixels within `radius` of the image centre, in a mask file the views share or, without a file, in
+    // memory.
+    void keep_circle(const std::vector<std::shared_ptr<Camera>>& views, const float radius,
+                     const std::filesystem::path& file = {}) {
+        std::vector<std::uint8_t> mask(256 * 256);
+        for (int y = 0; y < 256; ++y)
+            for (int x = 0; x < 256; ++x)
+                mask[y * 256 + x] = std::hypot(x + .5f - 128, y + .5f - 128) <= radius ? 255 : 0;
+        if (!file.empty())
+            ASSERT_TRUE(save_png(file, mask.data(), 256, 256, 1, 8, 0));
+        for (const auto& view : views) {
+            if (file.empty())
+                view->set_mask_tensor(
+                    Tensor::from_vector(std::vector<float>(mask.begin(), mask.end()), {256, 256}, Device::CPU) / 255.f);
+            else
+                view->set_mask_path(file);
+        }
+    }
+
+    void ensure_image_loader() {
+        if (!has_image_loader())
+            set_image_loader([](const ImageLoadParams& p) {
+                return lfs::io::CacheLoader::getInstance().load_cached_image(
+                    p.path, {.resize_factor = p.resize_factor,
+                             .max_width = p.max_width,
+                             .cuda_stream = p.stream,
+                             .output_uint8 = p.output_uint8,
+                             .skip_blob_cache = p.skip_blob_cache,
+                             .mask_grayscale = p.mask_grayscale});
+            });
+    }
+
+    TEST(PanoramaViews, IgnoreMaskNeverDrawsFacesWithoutKeptPixels) {
+        using namespace lfs::training;
+        using lfs::core::param::MaskMode;
+        ensure_image_loader();
+        lfs::test::licht::TemporaryDirectory temp;
+        Scene scene;
+        const auto reference = photograph(CameraModelType::EQUIRECTANGULAR, 0);
+        scene.addCamera(reference->image_name(), NULL_NODE, reference);
+        Trainer trainer(scene);
+        const auto masked = wide_fisheye_views(1, 10);
+        ASSERT_EQ(masked.size(), 6u);
+        ASSERT_TRUE(masked.back()->image_name().ends_with("_nz.png"));
+        auto views = masked;
+        std::ranges::copy(wide_fisheye_views(2, 20), std::back_inserter(views));
+
+        // Without masks, or when every face keeps pixels, the rectangular fisheye draws all six faces.
+        EXPECT_TRUE(TrainerViewIdTestAccess::drawn_views(trainer, views, MaskMode::Ignore).empty());
+        keep_circle(masked, 1.e6f, temp.path / "keep_all.png");
+        EXPECT_TRUE(TrainerViewIdTestAccess::drawn_views(trainer, views, MaskMode::Ignore).empty());
+        EXPECT_EQ(TrainerViewIdTestAccess::charts(trainer, 1).active_faces, 0x3f);
+        EXPECT_EQ(TrainerViewIdTestAccess::charts(trainer, 1).drawn_share(), 1.f);
+
+        // The rear face starts beyond 120 degrees, outside the kept image circle.
+        keep_circle(masked, 128, temp.path / "keep_circle.png");
+        const auto drawn = TrainerViewIdTestAccess::drawn_views(trainer, views, MaskMode::Ignore);
+        const auto& group = TrainerViewIdTestAccess::charts(trainer, 1);
+        EXPECT_EQ(group.active_faces, 0x1f);
+        EXPECT_EQ(group.drawn_faces, 0x1f);
+        // Five faces carry the draws of six, so each stands for 5/6 of its uniform weight.
+        EXPECT_FLOAT_EQ(group.drawn_share(), 5.f / 6.f);
+        EXPECT_EQ(TrainerViewIdTestAccess::charts(trainer, 2).drawn_share(), 1.f);
+        const std::vector<size_t> expected{0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11};
+        EXPECT_EQ(drawn, expected);
+
+        // Both photographs get equal draws; the masked one shares them among its five faces.
+        CameraDataset data(views, DatasetConfig{}, CameraDataset::Split::ALL);
+        auto sampler = photograph_sampler(data, 42, 0, drawn);
+        const auto epoch = sampler.next(60);
+        ASSERT_TRUE(epoch);
+        for (size_t i = 0; i < 5; ++i)
+            EXPECT_EQ(std::ranges::count(*epoch, i), 6) << i;
+        EXPECT_EQ(std::ranges::count(*epoch, size_t{5}), 0);
+        for (size_t i = 6; i < views.size(); ++i)
+            EXPECT_EQ(std::ranges::count(*epoch, i), 5) << i;
+        // Restarts of the sampler draw from the same views.
+        InfiniteRandomSampler restart(drawn, 7, 3);
+        const auto later = restart.next(drawn.size());
+        ASSERT_TRUE(later);
+        EXPECT_EQ(std::ranges::count(*later, size_t{5}), 0);
+        // POPSpa restarts the photograph sampler, which keeps the balance as well.
+        auto popspa = photograph_sampler(data, 7, 0, drawn);
+        const auto phase = popspa.next(60);
+        ASSERT_TRUE(phase);
+        for (size_t i = 0; i < 5; ++i)
+            EXPECT_EQ(std::ranges::count(*phase, i), 6) << i;
+        EXPECT_EQ(std::ranges::count(*phase, size_t{5}), 0);
+        for (size_t i = 6; i < views.size(); ++i)
+            EXPECT_EQ(std::ranges::count(*phase, i), 5) << i;
+
+        // Segment bands and alpha targets supervise a face without kept pixels, so they draw every face.
+        for (const auto mode : {MaskMode::Segment, MaskMode::SegmentAndIgnore, MaskMode::AlphaConsistent}) {
+            EXPECT_TRUE(TrainerViewIdTestAccess::drawn_views(trainer, views, mode).empty());
+            EXPECT_EQ(TrainerViewIdTestAccess::active_faces(trainer, 1), 0x3f);
+            EXPECT_EQ(TrainerViewIdTestAccess::charts(trainer, 1).drawn_share(), 1.f);
+        }
+
+        // Static file masks take precedence over default use_alpha_as_mask=true (so circular mask files still skip _nz
+        // under default training options), while alpha-only views without mask files and mutable in-memory masks never
+        // retire a face.
+        auto& opt = TrainerViewIdTestAccess::optimization(trainer);
+        opt.use_alpha_as_mask = true;
+        EXPECT_EQ(TrainerViewIdTestAccess::drawn_views(trainer, views, MaskMode::Ignore), expected);
+        EXPECT_FLOAT_EQ(TrainerViewIdTestAccess::charts(trainer, 1).drawn_share(), 5.f / 6.f);
+
+        auto alpha_only = wide_fisheye_views(3, 30);
+        for (const auto& view : alpha_only)
+            view->set_has_alpha(true);
+        EXPECT_TRUE(TrainerViewIdTestAccess::drawn_views(trainer, alpha_only, MaskMode::Ignore).empty());
+        EXPECT_EQ(TrainerViewIdTestAccess::charts(trainer, 3).drawn_faces, 0x3f);
+        EXPECT_EQ(TrainerViewIdTestAccess::charts(trainer, 3).drawn_share(), 1.f);
+
+        opt.use_alpha_as_mask = false;
+        keep_circle(masked, 128);
+        EXPECT_TRUE(TrainerViewIdTestAccess::drawn_views(trainer, views, MaskMode::Ignore).empty());
+        EXPECT_EQ(TrainerViewIdTestAccess::charts(trainer, 1).drawn_faces, 0x3f);
+        EXPECT_EQ(TrainerViewIdTestAccess::charts(trainer, 1).drawn_share(), 1.f);
+        EXPECT_EQ(TrainerViewIdTestAccess::active_faces(trainer, 1), 0x1f);
+    }
+
+    TEST(PanoramaViews, SkyVotesRetireFloatersAndRestartOnRefinementOnEveryStepPath) {
+        using namespace lfs::training;
+        Scene scene;
+        const auto reference = photograph(CameraModelType::EQUIRECTANGULAR, 0);
+        scene.addCamera(reference->image_name(), NULL_NODE, reference);
+        Trainer trainer(scene);
+        const auto means = Tensor::from_vector({0.f, 0.f, 5.f, 1.f, 0.f, 5.f, 0.f, 1.f, 5.f}, {3, 3}, Device::CUDA);
+        SplatData model(0, means, Tensor::zeros({3, 1, 3}, Device::CUDA), Tensor::zeros({3, 0, 3}, Device::CUDA),
+                        Tensor::zeros({3, 3}, Device::CUDA), Tensor::zeros({3, 4}, Device::CUDA),
+                        Tensor::full({3}, 2.f, Device::CUDA), 1.0f);
+        auto created = StrategyFactory::instance().create("mcmc", model);
+        ASSERT_TRUE(created) << created.error();
+        auto strategy = std::move(*created);
+        auto sky = std::make_unique<BackgroundSH>(3);
+        // Splat 0 is sky in four of four views, splat 1 a verified surface, splat 2 as often sky as surface.
+        TrainerSkyVoteTestAccess::give(trainer, strategy, sky, {4, 4, 6}, {4, 0, 6}, {0, 4, 6}, 23);
+
+        // A full window holds 24 views, and only refinement steps act before 3500.
+        EXPECT_FALSE(TrainerSkyVoteTestAccess::due(trainer, 4000, false));
+        TrainerSkyVoteTestAccess::spend(trainer, 4000, false);
+        EXPECT_EQ(TrainerSkyVoteTestAccess::views(trainer), 23);
+        TrainerSkyVoteTestAccess::vote(trainer, {4, 4, 6}, {4, 0, 6}, {0, 4, 6}, 24);
+        EXPECT_FALSE(TrainerSkyVoteTestAccess::due(trainer, 3000, false));
+        EXPECT_TRUE(TrainerSkyVoteTestAccess::due(trainer, 3000, true));
+        EXPECT_TRUE(TrainerSkyVoteTestAccess::due(trainer, 4000, false));
+
+        // Outside refinement, five views must see a splat; four see splat 0, so it stays.
+        TrainerSkyVoteTestAccess::spend(trainer, 4000, false);
+        EXPECT_EQ(TrainerSkyVoteTestAccess::views(trainer), 0);
+        EXPECT_EQ(model.opacity_raw().cpu().to_vector(), (std::vector<float>{2.f, 2.f, 2.f}));
+
+        // A refinement step retires it before the splats change, and starts a new window.
+        TrainerSkyVoteTestAccess::vote(trainer, {4, 4, 6}, {4, 0, 6}, {0, 4, 6}, 24);
+        TrainerSkyVoteTestAccess::spend(trainer, 2000, true);
+        EXPECT_EQ(TrainerSkyVoteTestAccess::views(trainer), 0);
+        auto opacity = model.opacity_raw().cpu().to_vector();
+        EXPECT_LT(opacity[0], -9.f);
+        EXPECT_EQ(opacity[1], 2.f);
+        EXPECT_EQ(opacity[2], 2.f);
+
+        // Refinement can replace splats in place, so a window it interrupts starts over even when nothing is due.
+        TrainerSkyVoteTestAccess::vote(trainer, {0, 5, 0}, {0, 5, 0}, {0, 0, 0}, 10);
+        EXPECT_FALSE(TrainerSkyVoteTestAccess::due(trainer, 2163, true));
+        TrainerSkyVoteTestAccess::spend(trainer, 2163, true);
+        EXPECT_EQ(TrainerSkyVoteTestAccess::views(trainer), 0);
+        opacity = model.opacity_raw().cpu().to_vector();
+        EXPECT_EQ(opacity[1], 2.f);
+
+        // Votes counted for other splats than the model holds are never spent.
+        TrainerSkyVoteTestAccess::vote(trainer, {5, 5}, {5, 5}, {0, 0}, 600);
+        EXPECT_FALSE(TrainerSkyVoteTestAccess::due(trainer, 4000, false));
+        TrainerSkyVoteTestAccess::take(trainer, strategy, sky);
     }
 
     TEST(PanoramaViews, RayCreditRespectsOwnership) {

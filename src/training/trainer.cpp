@@ -1592,11 +1592,44 @@ namespace lfs::training {
         }
     }
 
-    void Trainer::update_mask_area(ParentCharts& group, const core::param::OptimizationParameters& opt) {
+    namespace {
+        // Content digest (two hashes and the size) of the one mask file every view of a photograph shares.
+        std::optional<std::array<uint64_t, 3>> shared_mask_digest(const std::vector<core::Camera*>& views) {
+            if (views.empty())
+                return std::nullopt;
+            const auto& first_path = views.front()->mask_path();
+            if (first_path.empty() || !std::ranges::all_of(views, [&](const core::Camera* view) {
+                    return !view->has_in_memory_mask() && view->mask_path() == first_path;
+                }))
+                return std::nullopt;
+            std::ifstream file;
+            if (!core::open_file_for_read(first_path, std::ios::binary, file))
+                return std::nullopt;
+            uint64_t h1 = 14695981039346656037ULL;
+            uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+            uint64_t total_bytes = 0;
+            std::array<char, 8192> buf{};
+            while (file.read(buf.data(), static_cast<std::streamsize>(buf.size())) || file.gcount() > 0) {
+                const auto n = static_cast<size_t>(file.gcount());
+                total_bytes += n;
+                for (size_t k = 0; k < n; ++k) {
+                    const auto byte = static_cast<uint8_t>(buf[k]);
+                    h1 = (h1 ^ byte) * 1099511628211ULL;
+                    h2 = ((h2 << 7) | (h2 >> 57)) ^ (static_cast<uint64_t>(byte) * 0xbf58476d1ce4e5b9ULL);
+                }
+            }
+            if (file.bad() || total_bytes == 0)
+                return std::nullopt;
+            return std::array{h1, h2, total_bytes};
+        }
+    } // namespace
+
+    void Trainer::update_mask_area(ParentCharts& group, const core::param::OptimizationParameters& opt, MaskFile ahead) {
         using namespace core;
         using param::MaskMode;
         if (opt.mask_mode == MaskMode::None || opt.mask_mode == MaskMode::AlphaConsistent) {
             group.retained_scale = 1;
+            group.active_faces = 0x3f;
             group.mode = opt.mask_mode;
             return;
         }
@@ -1615,46 +1648,24 @@ namespace lfs::training {
         // decoding per photograph or allocating per-camera CUDA streams.
         using MaskAreaKey = std::tuple<int, uint64_t, uint64_t, uint64_t, int, uint32_t, bool, bool>;
         std::optional<MaskAreaKey> cache_key;
-        if (group.lens_group_id >= 0 && !group.cameras.empty()) {
-            const auto& first_path = group.cameras.front()->mask_path();
-            const bool shared_file_mask =
-                !first_path.empty() &&
-                std::ranges::all_of(group.cameras, [&](const Camera* view) {
-                    return !view->has_in_memory_mask() && view->mask_path() == first_path;
-                });
-            if (shared_file_mask) {
-                std::ifstream file;
-                if (open_file_for_read(first_path, std::ios::binary, file)) {
-                    uint64_t h1 = 14695981039346656037ULL;
-                    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
-                    uint64_t total_bytes = 0;
-                    std::array<char, 8192> buf{};
-                    while (file.read(buf.data(), static_cast<std::streamsize>(buf.size())) || file.gcount() > 0) {
-                        const auto n = static_cast<size_t>(file.gcount());
-                        total_bytes += n;
-                        for (size_t k = 0; k < n; ++k) {
-                            const auto byte = static_cast<uint8_t>(buf[k]);
-                            h1 = (h1 ^ byte) * 1099511628211ULL;
-                            h2 = ((h2 << 7) | (h2 >> 57)) ^ (static_cast<uint64_t>(byte) * 0xbf58476d1ce4e5b9ULL);
-                        }
-                    }
-                    if (!file.bad() && total_bytes > 0) {
-                        uint32_t threshold_bits = 0;
-                        std::memcpy(&threshold_bits, &opt.mask_threshold, sizeof(threshold_bits));
-                        cache_key.emplace(group.lens_group_id, h1, h2, total_bytes,
-                                          static_cast<int>(opt.mask_mode), threshold_bits,
-                                          invert_masks, opt.use_alpha_as_mask);
-                        if (const auto found = parent_mask_area_cache_.find(*cache_key);
-                            found != parent_mask_area_cache_.end()) {
-                            group.retained_scale = found->second;
-                            group.mode = opt.mask_mode;
-                            group.threshold = opt.mask_threshold;
-                            group.invert = invert_masks;
-                            group.use_alpha = opt.use_alpha_as_mask;
-                            group.mask_revisions = std::move(revisions);
-                            return;
-                        }
-                    }
+        if (group.lens_group_id >= 0) {
+            if (!ahead.digest)
+                ahead.digest = shared_mask_digest(group.cameras);
+            if (ahead.digest) {
+                const auto [h1, h2, total_bytes] = *ahead.digest;
+                uint32_t threshold_bits = 0;
+                std::memcpy(&threshold_bits, &opt.mask_threshold, sizeof(threshold_bits));
+                cache_key.emplace(group.lens_group_id, h1, h2, total_bytes, static_cast<int>(opt.mask_mode),
+                                  threshold_bits, invert_masks, opt.use_alpha_as_mask);
+                if (const auto found = parent_mask_area_cache_.find(*cache_key);
+                    found != parent_mask_area_cache_.end()) {
+                    std::tie(group.retained_scale, group.active_faces) = found->second;
+                    group.mode = opt.mask_mode;
+                    group.threshold = opt.mask_threshold;
+                    group.invert = invert_masks;
+                    group.use_alpha = opt.use_alpha_as_mask;
+                    group.mask_revisions = std::move(revisions);
+                    return;
                 }
             }
         }
@@ -1665,7 +1676,7 @@ namespace lfs::training {
         const auto stream = getCurrentCUDAStream();
         const float final_threshold =
             opt.mask_threshold > 0.0f && opt.mask_threshold <= 1.0f ? opt.mask_threshold : 0.5f;
-        Tensor sum = Tensor::zeros({1}, Device::CUDA);
+        std::vector<Tensor> masses;
         Tensor source_file_mask;
         std::filesystem::path loaded_mask_path;
         Tensor alpha;
@@ -1707,7 +1718,9 @@ namespace lfs::training {
                         .max_width = 0,
                         .stream = stream,
                         .mask_grayscale = true};
-                    Tensor loaded = load_image_cached(load_params);
+                    Tensor loaded = ahead.decoded.is_valid() && view.mask_path() == group.cameras.front()->mask_path()
+                                        ? std::exchange(ahead.decoded, Tensor{})
+                                        : load_image_cached(load_params);
                     if (loaded.device() != Device::CUDA)
                         loaded = loaded.to(Device::CUDA, stream);
                     else
@@ -1759,16 +1772,105 @@ namespace lfs::training {
                     mask = mask.gt(kernels::kMaskKeepMin);
                 measure.mul_(mask.to(DataType::Float32));
             }
-            sum = sum + measure.sum();
+            masses.push_back(measure.sum());
         }
-        group.retained_scale = retained_scale(group.domain_area, sum.item<float>());
+        // One readback for all faces. Segment bands and alpha targets supervise a face without kept pixels, so only
+        // Ignore masks retire one.
+        float total = 0;
+        std::uint8_t active = 0;
+        const auto mass = Tensor::stack(masses).cpu().to_vector();
+        for (size_t j = 0; j < mass.size(); ++j) {
+            total += mass[j];
+            if (mass[j] > 0)
+                active |= static_cast<std::uint8_t>(1u << j);
+        }
+        group.retained_scale = retained_scale(group.domain_area, total);
+        group.active_faces = opt.mask_mode == MaskMode::Ignore ? active : 0x3f;
         if (cache_key)
-            parent_mask_area_cache_.emplace(*cache_key, group.retained_scale);
+            parent_mask_area_cache_.emplace(*cache_key, std::pair{group.retained_scale, group.active_faces});
         group.mode = opt.mask_mode;
         group.threshold = opt.mask_threshold;
         group.invert = invert_masks;
         group.use_alpha = opt.use_alpha_as_mask;
         group.mask_revisions = std::move(revisions);
+    }
+
+    std::vector<size_t> Trainer::drawn_training_views() {
+        // An Ignore mask can leave a face of a photograph without a kept pixel. Never draw such faces, unless that
+        // would leave nothing to draw; the drawn faces of a photograph then stand for all of it. Only mask files
+        // count: an in-memory mask can change during training, and alpha would need every RGBA image decoded.
+        const auto& opt = params_.optimization;
+        for (auto& [photograph, group] : parent_charts_)
+            group.drawn_faces = 0x3f;
+        if (temporal_range_ || opt.mask_mode != core::param::MaskMode::Ignore || !train_dataset_)
+            return {};
+        std::vector<ParentCharts*> masked;
+        for (auto& [photograph, group] : parent_charts_)
+            if (!group.cameras.empty() && std::ranges::all_of(group.cameras, [](const auto* view) {
+                    return view->has_mask() && !view->has_in_memory_mask();
+                }))
+                masked.push_back(&group);
+        // Hash the mask files on up to eight threads, then decode each distinct one at most eight ahead of the
+        // integration, which stays on this thread and in order, so a repeated mask reuses the first one's result.
+        const size_t workers = std::clamp<size_t>(std::thread::hardware_concurrency(), 1, 8);
+        std::vector<MaskFile> files(masked.size());
+        {
+            std::atomic<size_t> next = 0;
+            std::vector<std::future<void>> hashing;
+            for (size_t t = 0; t < workers; ++t)
+                hashing.push_back(std::async(std::launch::async, [&] {
+                    for (size_t i = next++; i < masked.size(); i = next++)
+                        if (masked[i]->lens_group_id >= 0)
+                            files[i].digest = shared_mask_digest(masked[i]->cameras);
+                }));
+            for (auto& task : hashing)
+                task.get();
+        }
+        std::map<std::pair<int, std::array<uint64_t, 3>>, size_t> first;
+        std::vector<std::future<core::Tensor>> decoding(masked.size());
+        for (size_t i = 0, issued = 0, ahead = 0; i < masked.size(); ++i) {
+            for (; issued < masked.size() && ahead < workers; ++issued) {
+                if (!files[issued].digest ||
+                    !first.try_emplace({masked[issued]->lens_group_id, *files[issued].digest}, issued).second)
+                    continue;
+                ++ahead;
+                decoding[issued] = std::async(std::launch::async, [path = masked[issued]->cameras.front()->mask_path()] {
+                    try {
+                        io::LoadParams lp{};
+                        lp.resize_factor = 1;
+                        lp.max_width = 0;
+                        lp.cuda_stream = nullptr;
+                        return io::load_mask_image_cpu_decoded(path, lp);
+                    } catch (...) {
+                        return core::Tensor{}; // update_mask_area decodes it again and reports the failure
+                    }
+                });
+            }
+            if (decoding[i].valid()) {
+                files[i].decoded = decoding[i].get();
+                --ahead;
+            }
+            update_mask_area(*masked[i], opt, std::move(files[i]));
+            masked[i]->drawn_faces = masked[i]->active_faces;
+        }
+        std::vector<size_t> drawn;
+        for (size_t i = 0; i < train_dataset_->size(); ++i) {
+            const auto* view = train_dataset_->get_camera(i);
+            const auto group = parent_charts_.find(view->photograph_uid());
+            const auto face = group == parent_charts_.end()
+                                  ? std::ptrdiff_t{0}
+                                  : std::ranges::find(group->second.views, view->uid()) - group->second.views.begin();
+            if (group == parent_charts_.end() || face == std::ssize(group->second.views) ||
+                (group->second.drawn_faces >> face & 1) != 0)
+                drawn.push_back(i);
+        }
+        if (drawn.empty() || drawn.size() == train_dataset_->size()) {
+            for (auto& [photograph, group] : parent_charts_)
+                group.drawn_faces = 0x3f;
+            return {};
+        }
+        LOG_INFO("Never drawing {} split views without kept mask pixels", train_dataset_->size() - drawn.size());
+        return drawn;
     }
 
     lfs::Result<int> Trainer::camera_slot_count() const {
@@ -2971,6 +3073,48 @@ namespace lfs::training {
                 lidar_prior_projector_->reset_freespace_counters(training_stream_);
             }
         }
+    }
+
+    bool Trainer::sky_floater_prune_due(const int iter, const bool refining,
+                                        const lfs::core::param::OptimizationParameters& opt) const {
+        if (opt.bg_mode != lfs::core::param::BackgroundMode::Skysphere || !strategy_ || !skybox_ ||
+            skybox_->is_closed_black() || !sky_vote_vis_.is_valid() ||
+            sky_vote_vis_.numel() != static_cast<size_t>(strategy_->get_model().size()))
+            return false;
+        // A full window holds a sixteenth of the views (24 to 600); a refinement settles for the views since the last.
+        const int stop_refine = static_cast<int>(opt.stop_refine);
+        const int target = std::clamp(static_cast<int>((train_dataset_ ? train_dataset_->size() : 0) / 16), 24, 600);
+        if (lidar_priors_active_)
+            return !opt.gut && refining && iter >= 3500 && sky_vote_views_ >= target;
+        return ((refining && iter >= 1600 && iter <= stop_refine) || (!refining && iter >= 3500 && iter < stop_refine)) &&
+               sky_vote_views_ >= (refining ? std::min(target, std::max(24, static_cast<int>(opt.refine_every) - 10))
+                                            : target);
+    }
+
+    void Trainer::spend_sky_votes(const int iter, const bool refining,
+                                  const lfs::core::param::OptimizationParameters& opt) {
+        if (sky_floater_prune_due(iter, refining, opt)) {
+            auto& model = strategy_->get_model();
+            size_t killed = 0;
+            if (lidar_priors_active_) {
+                killed = skybox_->suppress_sky_floaters(
+                    model.means(), model.sh0(), model.opacity_raw(), sky_vote_vis_, sky_vote_sky_, sky_vote_fg_,
+                    sky_capture_center_, /*min_vis=*/3, /*min_sky_ratio=*/0.85f, /*far_uncond_radius=*/0.0f);
+            } else {
+                lfs::core::Tensor frozen_mask;
+                if (model.has_frozen_ranges())
+                    frozen_mask = make_frozen_mask(model, static_cast<size_t>(model.size()), model.opacity_raw().device());
+                killed = skybox_->suppress_sfm_sky_redundant(
+                    model.opacity_raw(), sky_vote_vis_, sky_vote_sky_, sky_vote_fg_, /*min_vis=*/refining ? 4 : 5,
+                    /*min_sky_hits=*/3, /*min_sky_to_fg_ratio=*/3, frozen_mask);
+            }
+            if (killed > 0)
+                LOG_INFO("Sky floater multi-view prune at iter {}: suppressed {} splats ({} views)", iter, killed,
+                         sky_vote_views_);
+            sky_vote_views_ = 0;
+        }
+        if (refining && !(lidar_priors_active_ && opt.gut))
+            sky_vote_views_ = 0;
     }
 
     void Trainer::setCropBoxSnapshot(std::optional<TrainingCropBoxGeometry> geometry) {
@@ -10020,17 +10164,8 @@ namespace lfs::training {
                     // blocks. See trainer.cpp step() lock below; both must be gated.
                     std::unique_lock<std::shared_mutex> lock(render_mutex_, std::defer_lock);
                     const bool refining = refining_this_step;
-                    const size_t sky_n_train_views = train_dataset_ ? train_dataset_->size() : 0;
-                    const int sky_base_vote_target =
-                        std::clamp(static_cast<int>(sky_n_train_views / 16), 24, 600);
-                    const bool sky_post_refine_prune_due =
-                        !lidar_priors_active_ && !refining && iter >= 3500 &&
-                        iter < static_cast<int>(step_params.stop_refine) &&
-                        skybox_ && !skybox_->is_closed_black() &&
-                        sky_vote_views_ >= sky_base_vote_target &&
-                        sky_vote_vis_.is_valid() &&
-                        sky_vote_vis_.numel() == static_cast<size_t>(strategy_->get_model().size());
-                    const bool need_exclusive = refining || morton_due || sky_post_refine_prune_due;
+                    const bool need_exclusive =
+                        refining || morton_due || sky_floater_prune_due(iter, refining, step_params);
                     if (need_exclusive) {
                         lock.lock();
                     }
@@ -10150,48 +10285,7 @@ namespace lfs::training {
                                          iter, shell_killed, sweep_killed);
                             }
                         }
-                        const int target_sky_vote_views =
-                            lidar_priors_active_
-                                ? sky_base_vote_target
-                                : (refining
-                                       ? std::min(sky_base_vote_target,
-                                                  std::max(24, static_cast<int>(step_params.refine_every) - 10))
-                                       : sky_base_vote_target);
-                        const bool sky_prune_due =
-                            lidar_priors_active_
-                                ? (refining && iter >= 3500 && sky_vote_views_ >= target_sky_vote_views)
-                                : (((refining && iter >= 1600 && iter <= static_cast<int>(step_params.stop_refine)) ||
-                                    (!refining && iter >= 3500 && iter < static_cast<int>(step_params.stop_refine))) &&
-                                   sky_vote_views_ >= target_sky_vote_views);
-                        if (sky_prune_due &&
-                            step_params.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
-                            skybox_ && !skybox_->is_closed_black() &&
-                            sky_vote_vis_.is_valid() &&
-                            sky_vote_vis_.numel() == static_cast<size_t>(model.size())) {
-                            size_t sky_killed = 0;
-                            if (lidar_priors_active_) {
-                                sky_killed = skybox_->suppress_sky_floaters(
-                                    model.means(), model.sh0(), model.opacity_raw(),
-                                    sky_vote_vis_, sky_vote_sky_, sky_vote_fg_,
-                                    sky_capture_center_, /*min_vis=*/3, /*min_sky_ratio=*/0.85f,
-                                    /*far_uncond_radius=*/0.0f);
-                            } else {
-                                const int sfm_min_vis = refining ? 4 : 5;
-                                lfs::core::Tensor frozen_mask;
-                                if (model.has_frozen_ranges()) {
-                                    frozen_mask = make_frozen_mask(model, static_cast<size_t>(model.size()),
-                                                                   model.opacity_raw().device());
-                                }
-                                sky_killed = skybox_->suppress_sfm_sky_redundant(
-                                    model.opacity_raw(), sky_vote_vis_, sky_vote_sky_, sky_vote_fg_,
-                                    sfm_min_vis, /*min_sky_hits=*/3, /*min_sky_to_fg_ratio=*/3, frozen_mask);
-                            }
-                            if (sky_killed > 0) {
-                                LOG_INFO("Sky floater multi-view prune at iter {}: suppressed {} splats ({} views)",
-                                         iter, sky_killed, sky_vote_views_);
-                            }
-                            sky_vote_views_ = 0;
-                        }
+                        spend_sky_votes(iter, refining, step_params);
                         if (refining && !pending_void_log_scales_.empty()) {
                             (void)strategy_->replace_lowest_opacity_with_seeds(
                                 pending_void_means_, pending_void_colors_, pending_void_log_scales_, /*opacity=*/0.25f);
@@ -10608,7 +10702,9 @@ namespace lfs::training {
                         skybox_ && !skybox_->is_closed_black() && !skybox_->is_sfm_enclosed() &&
                         skybox_->has_sky_prior() &&
                         (cam->is_undistort_prepared() ||
-                         cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE);
+                         cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE ||
+                         (step_params.gut && (cam->camera_model_type() == lfs::core::CameraModelType::FISHEYE ||
+                                              cam->camera_model_type() == lfs::core::CameraModelType::THIN_PRISM_FISHEYE)));
                     {
                         LFS_VRAM_SCOPE("train.rasterize_forward");
                         LOG_VRAM_DIFF("train.rasterize_forward");
@@ -10821,6 +10917,8 @@ namespace lfs::training {
                         face = face_weights(charts->second.lenses, face_index, charts->second.domain_area, x, y,
                                             output.image.shape()[2], output.image.shape()[1]);
                         face.retained_scale = charts->second.retained_scale;
+                        if (const float share = charts->second.drawn_share(); share < 1.f)
+                            face.measure.mul_(share);
                         coordinates = {reinterpret_cast<const float2*>(face.uv.ptr<float>()), face.periodic};
                     }
                     core::Tensor corrected_structure;
@@ -13717,7 +13815,10 @@ namespace lfs::training {
                         const bool refining = update_gaussians_this_iter && strategy_->is_refining(iter);
                         const bool morton_here =
                             morton_due && !fastgs_strategy_hooks_at_start && !in_sparsification;
-                        const bool need_exclusive = refining || morton_here;
+                        const bool sky_prune_here =
+                            update_gaussians_this_iter && !in_sparsification && !fastgs_strategy_hooks_at_start &&
+                            sky_floater_prune_due(iter, refining, step_params);
+                        const bool need_exclusive = refining || morton_here || sky_prune_here;
                         if (need_exclusive) {
                             lock.lock();
                         } else {
@@ -13791,6 +13892,8 @@ namespace lfs::training {
                                 !step_params.geometry_frozen()) {
                                 (void)enforce_lidar_support_shell(step_params, iter, /*readback_count=*/false);
                             }
+                            // GUT and temporal FastGS steps refine here, under the locks above.
+                            spend_sky_votes(iter, refining, step_params);
                             post_backward_or_undo(iter, r_output, refine_undone);
                             const float post_refine_flatness =
                                 effective_lidar_flatness_ratio(iter, step_params.max_flatness_ratio);
@@ -14975,13 +15078,15 @@ namespace lfs::training {
                 std::lock_guard lock(params_mutex_);
                 mask_preprocessing_active_ = false;
             });
+            const std::vector<size_t> drawn_views = drawn_training_views();
             auto train_dataloader = create_infinite_pipelined_dataloader(
                 train_dataset_,
                 pipelined_config,
                 aux_pipeline_config,
                 dataloader_seed,
                 static_cast<size_t>(next_iter - 1),
-                camera_groups);
+                camera_groups,
+                drawn_views);
             auto active_image_loader_guard = makeScopeGuard([this]() {
                 clearActiveImageLoader();
             });
@@ -15007,7 +15112,7 @@ namespace lfs::training {
             const size_t views = train_dataset_->size();
             const size_t tail = views ? horizon % views : 0;
             const size_t coverage = horizon - tail;
-            bool prioritize_tail = tail && coverage == views && next_iter == 1 && !camera_groups &&
+            bool prioritize_tail = tail && coverage == views && next_iter == 1 && !camera_groups && drawn_views.empty() &&
                                    core::param::is_mrnf_strategy(params_.optimization.strategy) &&
                                    !params_.optimization.ppisp_use_controller &&
                                    !params_.optimization.use_lidar_priors &&
@@ -15078,8 +15183,8 @@ namespace lfs::training {
                     popspa_sampler_phase = popspa_controller_.phase();
                     const uint64_t seed = static_cast<uint64_t>(params_.optimization.popspa_seed) +
                                           (*popspa_sampler_phase == POPSpaPhase::Recover ? 1 : 0);
-                    train_dataloader->restart(InfiniteRandomSampler(
-                        train_dataset_->size(), seed, popspa_controller_.phase_step()));
+                    train_dataloader->restart(
+                        photograph_sampler(*train_dataset_, seed, popspa_controller_.phase_step(), drawn_views));
                 }
                 if (callback_busy_.load(std::memory_order_acquire)) {
                     const cudaError_t callback_status = cudaStreamQuery(callback_stream_);

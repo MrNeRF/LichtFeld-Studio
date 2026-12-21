@@ -116,6 +116,7 @@ namespace fast_lfs::rasterization {
         float* max_screen_share = nullptr,
         float dilation_scale = 1.0f,
         int visible_capacity_hint = 0,
-        bool surface_depth = false);
+        bool surface_depth = false,
+        bool radial_sort = false);
 
 } // namespace fast_lfs::rasterization
