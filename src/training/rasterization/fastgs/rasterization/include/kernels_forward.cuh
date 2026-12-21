@@ -11,6 +11,7 @@
 #include "instance_sort.cuh"
 #include "kernel_utils.cuh"
 #include "lfs/training/screen_share.cuh"
+#include "native_projection.cuh"
 #include "rasterization_config.h"
 #include "utils.h"
 #include <cooperative_groups.h>
@@ -86,7 +87,7 @@ namespace fast_lfs::rasterization::kernels::forward {
     // Single-pass forward preprocess + conservative frustum cull + compact 64-bit
     // decoupled-lookback visibility compaction. Assigns deterministic ascending work_idx
     // with 8-byte lookback tiles (no per-instance prefix scan or dead offset store).
-    template <int ACTIVE_SH_BASES, bool SH_Q16>
+    template <int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>
     __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_cu(
         const float3* __restrict__ means,
         const float3* __restrict__ raw_scales,
@@ -132,7 +133,10 @@ namespace fast_lfs::rasterization::kernels::forward {
         const float dilation_scale,
         const bool surface_depth,
         const bool radial_sort,
-        float* __restrict__ max_screen_share) {
+        float* __restrict__ max_screen_share,
+        const NativeLensArg... lens) {
+        static_assert(native_lens_pack_v<NativeLensArg...>);
+        constexpr ProjectionKind KIND = projection_kind_v<NativeLensArg...>;
         static_assert(config::block_size_preprocess == 256, "single-pass preprocess assumes 256-thread blocks");
         const uint tid = threadIdx.x;
         const uint lane = tid & 31u;
@@ -153,7 +157,14 @@ namespace fast_lfs::rasterization::kernels::forward {
         const float4 w2c_r3 = w2c[2];
 
         const float3 mean3d = active ? means[primitive_idx] : make_float3(0.0f, 0.0f, 0.0f);
-        const float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
+        float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
+        [[maybe_unused]] float3 cam_point;
+        if constexpr (KIND != ProjectionKind::Pinhole) {
+            cam_point = make_float3(w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
+                                    w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w,
+                                    depth);
+            depth = length(cam_point);
+        }
         if (!isfinite(mean3d.x) || !isfinite(mean3d.y) || !isfinite(mean3d.z) ||
             depth < near_ || depth > far_) {
             active = false;
@@ -194,14 +205,23 @@ namespace fast_lfs::rasterization::kernels::forward {
                 const float j13 = -j11 * tx;
                 const float j22 = fy * inv_depth;
                 const float j23 = -j22 * ty;
-                const float3 jw_r1 = make_float3(
+                float3 jw_r1 = make_float3(
                     j11 * w2c_r1.x + j13 * w2c_r3.x,
                     j11 * w2c_r1.y + j13 * w2c_r3.y,
                     j11 * w2c_r1.z + j13 * w2c_r3.z);
-                const float3 jw_r2 = make_float3(
+                float3 jw_r2 = make_float3(
                     j22 * w2c_r2.x + j23 * w2c_r3.x,
                     j22 * w2c_r2.y + j23 * w2c_r3.y,
                     j22 * w2c_r2.z + j23 * w2c_r3.z);
+                if constexpr (KIND != ProjectionKind::Pinhole) {
+                    const auto projection = native::project<float>(
+                        lens..., fx, fy, cx, cy, cam_point.x, cam_point.y, cam_point.z);
+                    if (!projection.valid)
+                        active = false;
+                    mean2d = make_float2(projection.mean_x, projection.mean_y);
+                    jw_r1 = native::jw_row(projection.j[0], projection.j[1], projection.j[2], w2c_r1, w2c_r2, w2c_r3);
+                    jw_r2 = native::jw_row(projection.j[3], projection.j[4], projection.j[5], w2c_r1, w2c_r2, w2c_r3);
+                }
 
                 const float3 clamped_scale = make_float3(
                     fminf(raw_scale.x, config::max_raw_scale),
@@ -283,6 +303,10 @@ namespace fast_lfs::rasterization::kernels::forward {
                         if (det < config::min_cov2d_determinant) {
                             active = false;
                         }
+                        if constexpr (KIND != ProjectionKind::Pinhole) {
+                            if (!isfinite(det))
+                                active = false;
+                        }
                         const float det_rcp = 1.0f / det;
                         output_opacity = mip_filter ? opacity * sqrtf(det_raw * det_rcp) : opacity;
                         if (output_opacity < config::min_alpha_threshold) {
@@ -313,7 +337,7 @@ namespace fast_lfs::rasterization::kernels::forward {
                                 extent_y_full = power_threshold_factor * sqrtf(cov2d.z);
                                 if (primitive_depth_planes != nullptr) {
                                     depth_plane = make_float3(inv_depth, 0.0f, 0.0f);
-                                    if (surface_depth) {
+                                    if (KIND == ProjectionKind::Pinhole && surface_depth) {
                                         const float3 d_world = mean3d - cam_position[0];
                                         const float3 d_local = make_float3(
                                             rotation.m11 * d_world.x + rotation.m21 * d_world.y + rotation.m31 * d_world.z,
@@ -506,7 +530,8 @@ namespace fast_lfs::rasterization::kernels::forward {
             sh_value_bounds, sh_value_n_cells, sh_value_bits);
         projected[work_idx].color = make_float4(sh_color, 0.0f);
         // Split views of one photograph share its centre, so squared distance to it orders their common
-        // Gaussians identically under every face rotation; depth itself stays camera Z.
+        // Gaussians identically under every face rotation, as it orders rays through a native lens that
+        // reach behind the image plane. depth stays camera Z for pinhole projection, the ray distance otherwise.
         const float3 sort_delta = mean3d - cam_position[0];
         primitive_depth_keys[work_idx] = depth_sort_key(radial_sort ? dot(sort_delta, sort_delta) : depth);
         primitive_depths[work_idx] = depth;

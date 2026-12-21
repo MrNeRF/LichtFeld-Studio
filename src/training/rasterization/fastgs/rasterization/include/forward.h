@@ -5,6 +5,7 @@
 #pragma once
 
 #include "helper_math.h"
+#include "native_projection.cuh"
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -117,6 +118,7 @@ namespace fast_lfs::rasterization {
         float dilation_scale = 1.0f,
         int visible_capacity_hint = 0,
         bool surface_depth = false,
-        bool radial_sort = false);
+        bool radial_sort = false,
+        const NativeLens& lens = {});
 
 } // namespace fast_lfs::rasterization

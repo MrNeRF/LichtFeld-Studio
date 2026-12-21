@@ -12,6 +12,7 @@
 #include "training/kernels/background_sh.hpp"
 #include "training/kernels/background_sh_math.hpp"
 #include "training/kernels/parent_projection.cuh"
+#include "training/rasterization/fast_rasterizer.hpp"
 
 #include "gut_camera_model_cuda.hpp"
 
@@ -2561,6 +2562,11 @@ namespace lfs::training {
             return background.sky_camera(camera);
         }
 
+        static std::vector<ParallaxViewInput> parallax_views(
+            const BackgroundSH& background, const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+            return background.decode_parallax_views(cameras);
+        }
+
         static PriorFrame prior_frame(const BackgroundSH& background) {
             return {background.sky_frame_e1_, background.sky_frame_e2_, background.sky_frame_u_};
         }
@@ -3907,4 +3913,158 @@ TEST(BackgroundShTest, CalibratedFisheyeSeesOnlyRaysGutRenders) {
     camera.gut_max_angle = 1.0f;
     EXPECT_TRUE(sky_kernels::calibrated_camera_ray(camera, 16, 16, dir));
     EXPECT_TRUE(sky_kernels::project_camera_point(camera, make_float3(0.0f, 0.0f, 2.0f), pixel, depth));
+}
+
+TEST(BackgroundShTest, FastGSFisheyeSkySharesTheNativeLensDomain) {
+    using lfs::training::BackgroundSHTestAccess;
+    // k1 = -0.08 folds at 2.0412 rad. GUT stops at the sensor corner, 1.4142 rad; FastGS projects up to the fold and
+    // its sky sees the same rays: the ray 1.6 rad off the axis lands at (949.83, 949.83).
+    constexpr int size = 1000;
+    const auto camera = std::make_shared<Camera>(
+        Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 500.0f, 500.0f, 500.0f, 500.0f,
+        Tensor::from_vector(std::vector<float>{-0.08f}, {1}, Device::CPU), Tensor{}, CameraModelType::FISHEYE,
+        "native_sky", std::filesystem::path{}, std::filesystem::path{}, size, size, 0);
+    const auto lens = lfs::training::resolve_fastgs_lens(*camera);
+    ASSERT_TRUE(lens.has_value());
+    const float theta = 1.6f, azimuth = static_cast<float>(kPi / 4.0);
+    const float3 ray = make_float3(std::sin(theta) * std::cos(azimuth), std::sin(theta) * std::sin(azimuth),
+                                   std::cos(theta));
+    float2 pixel;
+    float depth;
+
+    BackgroundSH gut_sky(3);
+    const auto gut_view = BackgroundSHTestAccess::sky_camera(gut_sky, *camera);
+    EXPECT_FALSE(gut_view.native_lens_domain);
+    EXPECT_NEAR(gut_view.radial_limit, std::sqrt(2.0f), 1e-6f);
+    EXPECT_FALSE(sky_kernels::project_camera_point(gut_view, ray, pixel, depth));
+
+    BackgroundSH fast_sky(3);
+    fast_sky.set_gut_lens_domain(false);
+    const auto view = BackgroundSHTestAccess::sky_camera(fast_sky, *camera);
+    ASSERT_TRUE(view.calibrated);
+    EXPECT_TRUE(view.native_lens_domain);
+    EXPECT_EQ(view.radial_limit, lens->theta_limit);
+    ASSERT_TRUE(sky_kernels::project_camera_point(view, make_float3(2.0f * ray.x, 2.0f * ray.y, 2.0f * ray.z), pixel,
+                                                  depth));
+    EXPECT_NEAR(pixel.x, 949.833f, 1e-3f);
+    EXPECT_NEAR(pixel.y, 949.833f, 1e-3f);
+    EXPECT_NEAR(depth, 2.0f, 1e-5f);
+
+    // A pixel has a sky ray exactly where FastGS's validity mask has one; centres within half a pixel of the image
+    // radius at the limit are left to rounding.
+    const auto validity = lfs::training::native_lens_validity(*camera, *lens, nullptr).cpu().to_vector_uint8();
+    const double limit = lens->theta_limit;
+    const double edge = 500.0 * limit * (1.0 + static_cast<double>(lens->distortion[0]) * limit * limit);
+    int differ = 0, unreached = 0;
+    for (int y = 0; y < size; y += 3) {
+        for (int x = 0; x < size; x += 3) {
+            if (std::abs(std::hypot(x + 0.5 - 500.0, y + 0.5 - 500.0) - edge) < 0.5)
+                continue;
+            float dir[3];
+            const bool here = sky_kernels::calibrated_camera_ray(view, x, y, dir);
+            differ += here != (validity[static_cast<size_t>(y) * size + x] != 0);
+            unreached += !here;
+        }
+    }
+    EXPECT_EQ(differ, 0);
+    EXPECT_GT(unreached, 100);
+}
+
+TEST(BackgroundShTest, ParallaxFittingSharesTheFastGSLensDomain) {
+    using lfs::training::BackgroundSHTestAccess;
+    // Twelve views on a ring through a coefficient-free equidistant lens, f = 16 px. Their wide sky patch lies
+    // 1.56 to 2.1 rad off the axis: past the 0.49 pi the uncalibrated GUT binning keeps, inside the FastGS lens.
+    constexpr int width = 64;
+    constexpr int height = 64;
+    constexpr float focal = 16.0f;
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_parallax_native_lens_domain";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    std::vector<uint8_t> rgb(static_cast<size_t>(width * height * 3));
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const bool central_sky = x >= 20 && x < 44 && y >= 22 && y < 32;
+            const bool wide_sky = x >= 56 && y >= 20 && y < 28;
+            const std::array<uint8_t, 3> color = central_sky || wide_sky ? std::array<uint8_t, 3>{209, 219, 235}
+                                                                         : std::array<uint8_t, 3>{31, 41, 36};
+            std::copy(color.begin(), color.end(), rgb.begin() + static_cast<std::ptrdiff_t>((y * width + x) * 3));
+        }
+    }
+    const auto path = tmp / "ring.png";
+    ASSERT_TRUE(lfs::core::save_png(path, rgb.data(), width, height, 3, 8, 1));
+    const auto ring = [&](const CameraModelType model, const std::vector<float>& tangential) {
+        std::vector<std::shared_ptr<Camera>> cameras;
+        for (int i = 0; i < 12; ++i) {
+            const double angle = 2.0 * kPi * i / 12.0;
+            const std::vector<float> t = {static_cast<float>(-10.0 * std::cos(angle)), 0.0f,
+                                          static_cast<float>(-10.0 * std::sin(angle))};
+            cameras.push_back(std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::from_vector(t, {3}, Device::CPU), focal, focal, 32.0f, 32.0f,
+                Tensor{},
+                tangential.empty() ? Tensor{} : Tensor::from_vector(tangential, {tangential.size()}, Device::CPU),
+                model, "ring_" + std::to_string(i), path, std::filesystem::path{}, width, height, i));
+        }
+        return cameras;
+    };
+    BackgroundSH gut_sky(3);
+    BackgroundSH fast_sky(3);
+    fast_sky.set_gut_lens_domain(false);
+
+    // The sx1 = sy1 = -0.3 prism folds near 1.18 rad (det J_D = 1 - 0.6 (u + v)), far inside its radial pi.
+    const auto prism = ring(CameraModelType::THIN_PRISM_FISHEYE, {0.0f, 0.0f, -0.3f, -0.3f});
+    const auto prism_lens = lfs::training::resolve_fastgs_lens(*prism.front());
+    ASSERT_TRUE(prism_lens.has_value());
+    ASSERT_LT(prism_lens->theta_limit, 1.2f);
+    const auto equidistant = ring(CameraModelType::FISHEYE, {});
+    const auto equidistant_lens = lfs::training::resolve_fastgs_lens(*equidistant.front());
+    ASSERT_TRUE(equidistant_lens.has_value());
+    ASSERT_GT(equidistant_lens->theta_limit, 0.99f * static_cast<float>(kPi));
+    for (const auto& [cameras, lens] : {std::pair{&prism, &*prism_lens}, std::pair{&equidistant, &*equidistant_lens}}) {
+        const auto views = BackgroundSHTestAccess::parallax_views(fast_sky, *cameras);
+        ASSERT_EQ(views.size(), cameras->size());
+        for (const auto& view : views) {
+            EXPECT_TRUE(view.native_lens_domain);
+            EXPECT_EQ(view.fisheye_radial_limit, lens->theta_limit);
+            EXPECT_EQ(view.num_distortion, lens->num_distortion);
+            EXPECT_TRUE(std::equal(view.distortion.begin(), view.distortion.end(), std::begin(lens->distortion)));
+        }
+        for (const auto& view : BackgroundSHTestAccess::parallax_views(gut_sky, *cameras))
+            EXPECT_FALSE(view.native_lens_domain);
+    }
+    EXPECT_GT(BackgroundSHTestAccess::parallax_views(gut_sky, prism).front().fisheye_radial_limit, 3.0f);
+
+    ASSERT_FALSE(gut_sky.fit_parallax_prior(equidistant, false).closed_scene);
+    ASSERT_FALSE(fast_sky.fit_parallax_prior(equidistant, false).closed_scene);
+    std::filesystem::remove_all(tmp);
+    const auto gut_prior = BackgroundSHTestAccess::prior_probability(gut_sky);
+    const auto fast_prior = BackgroundSHTestAccess::prior_probability(fast_sky);
+    ASSERT_EQ(fast_prior.size(), 64u * 32u);
+    ASSERT_EQ(gut_prior.size(), fast_prior.size());
+    const auto frame = BackgroundSHTestAccess::prior_frame(fast_sky);
+    const glm::dvec3 e1(frame.e1[0], frame.e1[1], frame.e1[2]);
+    const glm::dvec3 e2(frame.e2[0], frame.e2[1], frame.e2[2]);
+    const glm::dvec3 up(frame.up[0], frame.up[1], frame.up[2]);
+    std::vector<size_t> wide_bins;
+    for (int y = 20; y < 28; ++y) {
+        for (int x = 56; x < width; ++x) {
+            double camera_direction[3];
+            sky::camera_ray<double>(sky::kModelFisheye, x, y, width, height, focal, focal, 32.0, 32.0,
+                                    camera_direction);
+            const glm::dvec3 direction =
+                glm::normalize(glm::dvec3(camera_direction[0], camera_direction[1], camera_direction[2]));
+            const double elevation = std::asin(std::clamp(glm::dot(direction, up), -1.0, 1.0));
+            const double azimuth = std::atan2(glm::dot(direction, e2), glm::dot(direction, e1));
+            const int elevation_bin =
+                std::clamp(static_cast<int>(std::floor((elevation + 0.5 * kPi) / kPi * 32.0)), 0, 31);
+            const int azimuth_bin =
+                std::clamp(static_cast<int>(std::floor((azimuth + kPi) / (2.0 * kPi) * 64.0)), 0, 63);
+            wide_bins.push_back(static_cast<size_t>(elevation_bin * 64 + azimuth_bin));
+        }
+    }
+    std::sort(wide_bins.begin(), wide_bins.end());
+    wide_bins.erase(std::unique(wide_bins.begin(), wide_bins.end()), wide_bins.end());
+    const auto fast_only = std::count_if(wide_bins.begin(), wide_bins.end(), [&](const size_t bin) {
+        return fast_prior[bin] > 0.0f && gut_prior[bin] == 0.0f;
+    });
+    EXPECT_GT(fast_only, 0);
 }

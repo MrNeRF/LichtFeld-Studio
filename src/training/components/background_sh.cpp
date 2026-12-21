@@ -19,6 +19,7 @@
 #include "kernels/background_sh.hpp"
 #include "kernels/background_sh_math.hpp"
 #include "kernels/parent_projection.cuh"
+#include "rasterization/fast_rasterizer.hpp"
 
 #include <algorithm>
 #include <array>
@@ -269,7 +270,7 @@ namespace lfs::training {
                 return summary;
 
             const bool is_fisheye = (model == sky::kModelFisheye || model == sky::kModelThinPrismFisheye);
-            const bool calibrated_fisheye = is_fisheye && distortion && num_distortion > 0;
+            const bool calibrated_fisheye = is_fisheye && distortion && radial_limit > 0.0f;
             const double fisheye_max_theta = 0.49 * kPi;
             constexpr double kSmoothGradThreshSq = 0.022 * 0.022;
 
@@ -846,7 +847,7 @@ namespace lfs::training {
         for (size_t i = 0; i < views.size(); ++i) {
             const auto& v = views[i];
             if ((v.model == sky::kModelFisheye || v.model == sky::kModelThinPrismFisheye) &&
-                v.num_distortion > 0) {
+                (v.num_distortion > 0 || v.native_lens_domain)) {
                 radial_limits[i] = v.fisheye_radial_limit > 0.0f
                                        ? v.fisheye_radial_limit
                                        : static_cast<float>(lfs::core::fisheye_radial_limit(v.distortion.data()));
@@ -1034,265 +1035,279 @@ namespace lfs::training {
             }
             return kept;
         }
+    } // namespace
 
-        std::vector<ParallaxViewInput> decode_parallax_views(
-            const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras, const SourceMaskPolicy& masks) {
-            struct CameraJob {
-                std::filesystem::path image_path;
-                lfs::core::Tensor memory_mask;
-                std::filesystem::path mask_path;
-                bool alpha_mask = false;
-                std::array<double, 9> r_w2c{};
-                glm::dvec3 cam_center{0.0};
-                double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0;
-                int ref_width = 0, ref_height = 0, model = 0;
-                bool has_distortion = false;
-                std::array<float, 12> distortion{};
-                int num_distortion = 0;
-                float fisheye_radial_limit = 0.0f;
-                int photograph_uid = -1;
-                std::vector<ParallaxThumbnailFace> thumbnail_faces;
-            };
+    std::vector<ParallaxViewInput> BackgroundSH::decode_parallax_views(
+        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras, const SourceMaskPolicy& masks) const {
+        struct CameraJob {
+            std::filesystem::path image_path;
+            lfs::core::Tensor memory_mask;
+            std::filesystem::path mask_path;
+            bool alpha_mask = false;
+            std::array<double, 9> r_w2c{};
+            glm::dvec3 cam_center{0.0};
+            double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0;
+            int ref_width = 0, ref_height = 0, model = 0;
+            bool has_distortion = false;
+            std::array<float, 12> distortion{};
+            int num_distortion = 0;
+            float fisheye_radial_limit = 0.0f;
+            bool native_lens_domain = false;
+            int photograph_uid = -1;
+            std::vector<ParallaxThumbnailFace> thumbnail_faces;
+        };
 
-            std::unordered_map<int, size_t> split_job_by_photograph;
-            std::vector<std::pair<std::array<float, 12>, float>> radial_limit_by_calibration;
-            std::vector<CameraJob> jobs;
-            jobs.reserve(cameras.size());
-            for (const auto& cam : cameras) {
-                if (!cam || !cam->has_image() || cam->image_path().empty() || !lfs::core::native_fs::exists(cam->image_path()))
-                    continue;
-                const bool has_undistort_src = cam->is_undistort_prepared() &&
-                                               cam->undistort_params().src_width > 0 &&
-                                               cam->undistort_params().src_height > 0;
-                const bool is_split_view = has_undistort_src && lfs::core::is_view(cam->undistort_params());
+        std::unordered_map<int, size_t> split_job_by_photograph;
+        std::vector<std::pair<std::array<float, 12>, float>> radial_limit_by_calibration;
+        std::vector<CameraJob> jobs;
+        jobs.reserve(cameras.size());
+        for (const auto& cam : cameras) {
+            if (!cam || !cam->has_image() || cam->image_path().empty() || !lfs::core::native_fs::exists(cam->image_path()))
+                continue;
+            const bool has_undistort_src = cam->is_undistort_prepared() &&
+                                           cam->undistort_params().src_width > 0 &&
+                                           cam->undistort_params().src_height > 0;
+            const bool is_split_view = has_undistort_src && lfs::core::is_view(cam->undistort_params());
 
-                const auto r_vec = cam->R().cpu().contiguous().to_vector();
-                const auto t_vec = cam->T().cpu().contiguous().to_vector();
-                if (r_vec.size() != 9 || t_vec.size() != 3)
-                    continue;
+            const auto r_vec = cam->R().cpu().contiguous().to_vector();
+            const auto t_vec = cam->T().cpu().contiguous().to_vector();
+            if (r_vec.size() != 9 || t_vec.size() != 3)
+                continue;
 
-                std::array<double, 9> r_view{};
-                for (size_t i = 0; i < 9; ++i)
-                    r_view[i] = static_cast<double>(r_vec[i]);
+            std::array<double, 9> r_view{};
+            for (size_t i = 0; i < 9; ++i)
+                r_view[i] = static_cast<double>(r_vec[i]);
 
-                CameraJob job{.image_path = cam->image_path()};
-                if (masks.ignored_below > 0.0f) {
-                    job.memory_mask = cam->raw_mask_tensor();
-                    if (!job.memory_mask.is_valid() && cam->has_mask())
-                        job.mask_path = cam->mask_path();
-                    job.alpha_mask = !job.memory_mask.is_valid() && job.mask_path.empty() && masks.use_alpha &&
-                                     cam->has_alpha();
-                }
-                job.photograph_uid = cam->photograph_uid();
-                // Camera center -R^T * T is invariant under view rotation V (R_view = V^T R_src, T_view = V^T T_src).
-                for (int j = 0; j < 3; ++j)
-                    job.cam_center[j] = -(r_view[j] * t_vec[0] + r_view[3 + j] * t_vec[1] + r_view[6 + j] * t_vec[2]);
+            CameraJob job{.image_path = cam->image_path()};
+            if (masks.ignored_below > 0.0f) {
+                job.memory_mask = cam->raw_mask_tensor();
+                if (!job.memory_mask.is_valid() && cam->has_mask())
+                    job.mask_path = cam->mask_path();
+                job.alpha_mask = !job.memory_mask.is_valid() && job.mask_path.empty() && masks.use_alpha &&
+                                 cam->has_alpha();
+            }
+            job.photograph_uid = cam->photograph_uid();
+            // Camera center -R^T * T is invariant under view rotation V (R_view = V^T R_src, T_view = V^T T_src).
+            for (int j = 0; j < 3; ++j)
+                job.cam_center[j] = -(r_view[j] * t_vec[0] + r_view[3 + j] * t_vec[1] + r_view[6 + j] * t_vec[2]);
 
-                if (has_undistort_src) {
-                    const auto& up = cam->undistort_params();
-                    job.fx = static_cast<double>(up.src_fx);
-                    job.fy = static_cast<double>(up.src_fy);
-                    job.cx = static_cast<double>(up.src_cx);
-                    job.cy = static_cast<double>(up.src_cy);
-                    job.ref_width = up.src_width;
-                    job.ref_height = up.src_height;
-                    job.model = static_cast<int>(up.model_type);
-                    job.has_distortion = true;
-                    job.num_distortion = std::clamp(up.num_distortion, 0, 12);
-                    std::copy_n(up.distortion, job.num_distortion, job.distortion.begin());
-                    if (is_split_view) {
-                        // Undo make_pinhole_view's rotation: R_view = V^T * R_src => R_src = V * R_view.
-                        for (int r = 0; r < 3; ++r) {
-                            for (int c = 0; c < 3; ++c) {
-                                job.r_w2c[static_cast<size_t>(r * 3 + c)] =
-                                    static_cast<double>(up.view_rotation[r * 3 + 0]) * r_view[0 * 3 + c] +
-                                    static_cast<double>(up.view_rotation[r * 3 + 1]) * r_view[1 * 3 + c] +
-                                    static_cast<double>(up.view_rotation[r * 3 + 2]) * r_view[2 * 3 + c];
-                            }
+            if (has_undistort_src) {
+                const auto& up = cam->undistort_params();
+                job.fx = static_cast<double>(up.src_fx);
+                job.fy = static_cast<double>(up.src_fy);
+                job.cx = static_cast<double>(up.src_cx);
+                job.cy = static_cast<double>(up.src_cy);
+                job.ref_width = up.src_width;
+                job.ref_height = up.src_height;
+                job.model = static_cast<int>(up.model_type);
+                job.has_distortion = true;
+                job.num_distortion = std::clamp(up.num_distortion, 0, 12);
+                std::copy_n(up.distortion, job.num_distortion, job.distortion.begin());
+                if (is_split_view) {
+                    // Undo make_pinhole_view's rotation: R_view = V^T * R_src => R_src = V * R_view.
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 3; ++c) {
+                            job.r_w2c[static_cast<size_t>(r * 3 + c)] =
+                                static_cast<double>(up.view_rotation[r * 3 + 0]) * r_view[0 * 3 + c] +
+                                static_cast<double>(up.view_rotation[r * 3 + 1]) * r_view[1 * 3 + c] +
+                                static_cast<double>(up.view_rotation[r * 3 + 2]) * r_view[2 * 3 + c];
                         }
-                    } else {
-                        job.r_w2c = r_view;
                     }
                 } else {
-                    const int ref_w = cam->camera_width() > 0 ? cam->camera_width() : cam->image_width();
-                    const int ref_h = cam->camera_height() > 0 ? cam->camera_height() : cam->image_height();
-                    if (ref_w <= 0 || ref_h <= 0)
-                        continue;
-                    job.fx = cam->focal_x();
-                    job.fy = cam->focal_y();
-                    job.cx = cam->center_x();
-                    job.cy = cam->center_y();
-                    job.ref_width = ref_w;
-                    job.ref_height = ref_h;
-                    job.model = static_cast<int>(cam->camera_model_type());
-                    job.has_distortion = cam->has_distortion();
-                    job.num_distortion = lfs::core::packCameraDistortionFromTensors(
-                        cam->camera_model_type(), cam->radial_distortion(), cam->tangential_distortion(),
-                        job.distortion);
                     job.r_w2c = r_view;
                 }
-                if (job.model == sky::kModelFisheye || job.model == sky::kModelThinPrismFisheye) {
-                    auto cached = std::find_if(radial_limit_by_calibration.begin(), radial_limit_by_calibration.end(),
-                                               [&](const auto& entry) { return entry.first == job.distortion; });
-                    if (cached == radial_limit_by_calibration.end()) {
-                        cached = radial_limit_by_calibration.emplace(
-                            radial_limit_by_calibration.end(), job.distortion,
-                            static_cast<float>(lfs::core::fisheye_radial_limit(job.distortion.data())));
-                    }
-                    job.fisheye_radial_limit = cached->second;
-                }
-
-                if (is_split_view) {
-                    const auto& up = cam->undistort_params();
-                    ParallaxThumbnailFace face{};
-                    face.rotation_w2c = r_view;
-                    face.cam_center = {job.cam_center.x, job.cam_center.y, job.cam_center.z};
-                    std::copy(std::begin(up.view_rotation), std::end(up.view_rotation),
-                              face.source_from_face.begin());
-                    face.fx = up.dst_fx;
-                    face.fy = up.dst_fy;
-                    face.cx = up.dst_cx;
-                    face.cy = up.dst_cy;
-                    face.width = up.dst_width;
-                    face.height = up.dst_height;
-
-                    const auto [it, inserted] =
-                        split_job_by_photograph.emplace(job.photograph_uid, jobs.size());
-                    if (inserted)
-                        jobs.push_back(std::move(job));
-                    jobs[it->second].thumbnail_faces.push_back(std::move(face));
-                } else {
-                    jobs.push_back(std::move(job));
-                }
-            }
-
-            const auto selected = select_parallax_indices(jobs.size());
-            std::vector<ParallaxViewInput> decoded(selected.size());
-            std::vector<size_t> footprint_of_slot;
-            size_t masked_slots = 0;
-            if (masks.ignored_below > 0.0f) {
-                for (const size_t idx : selected) {
-                    const auto& job = jobs[idx];
-                    if (job.memory_mask.is_valid() || !job.mask_path.empty() || job.alpha_mask)
-                        ++masked_slots;
-                }
-                if (masked_slots > 0) {
-                    footprint_of_slot.assign(selected.size(), selected.size());
-                    size_t next_fp = 0;
-                    for (size_t slot = 0; slot < selected.size(); ++slot) {
-                        const auto& job = jobs[selected[slot]];
-                        if (job.memory_mask.is_valid() || !job.mask_path.empty() || job.alpha_mask)
-                            footprint_of_slot[slot] = next_fp++;
-                    }
-                }
-            }
-            std::vector<lfs::core::PreviewFootprint> footprints(masked_slots);
-            parallel_for(selected.size(), [&](const size_t slot) {
-                constexpr float kInv255 = 1.0f / 255.0f;
-                const auto& job = jobs[selected[slot]];
-                lfs::core::PreviewFootprint* slot_fp =
-                    (!footprint_of_slot.empty() && footprint_of_slot[slot] < footprints.size())
-                        ? &footprints[footprint_of_slot[slot]]
-                        : nullptr;
-                try {
-                    auto [raw_u8, w, h, ch] = lfs::core::load_image_dct_preview(
-                        job.image_path, kParallaxMaxWidth, slot_fp);
-                    if (!raw_u8 || w <= 0 || h <= 0 || ch < 3) {
-                        if (raw_u8)
-                            lfs::core::free_image(raw_u8);
-                        return;
-                    }
-                    const size_t n_elems = static_cast<size_t>(w) * static_cast<size_t>(h) * 3;
-                    auto& out = decoded[slot];
-                    out.rotation_w2c = job.r_w2c;
-                    out.cam_center = {job.cam_center.x, job.cam_center.y, job.cam_center.z};
-                    const double sx = static_cast<double>(w) / static_cast<double>(job.ref_width);
-                    const double sy = static_cast<double>(h) / static_cast<double>(job.ref_height);
-                    out.fx = job.fx * sx;
-                    out.fy = job.fy * sy;
-                    out.cx = job.cx * sx;
-                    out.cy = job.cy * sy;
-                    out.model = job.model;
-                    out.has_distortion = job.has_distortion;
-                    out.width = w;
-                    out.height = h;
-                    out.rgb_hwc.resize(n_elems);
-                    for (size_t i = 0; i < n_elems; ++i)
-                        out.rgb_hwc[i] = static_cast<float>(raw_u8[i]) * kInv255;
-                    out.distortion = job.distortion;
-                    out.num_distortion = job.num_distortion;
-                    out.fisheye_radial_limit = job.fisheye_radial_limit;
-                    out.photograph_uid = job.photograph_uid;
-                    out.thumbnail_faces = job.thumbnail_faces;
-                    lfs::core::free_image(raw_u8);
-                } catch (const std::exception& e) {
-                    LOG_DEBUG("Sky parallax prior: skipping '{}': {}", lfs::core::path_to_utf8(job.image_path), e.what());
-                }
-            });
-            if (!(masks.ignored_below > 0.0f))
-                return decoded;
-
-            std::unordered_map<std::string, std::vector<size_t>> slots_by_mask;
-            for (size_t slot = 0; slot < selected.size(); ++slot) {
-                const auto& job = jobs[selected[slot]];
-                if (decoded[slot].width <= 0)
+            } else {
+                const int ref_w = cam->camera_width() > 0 ? cam->camera_width() : cam->image_width();
+                const int ref_h = cam->camera_height() > 0 ? cam->camera_height() : cam->image_height();
+                if (ref_w <= 0 || ref_h <= 0)
                     continue;
-                if (job.memory_mask.is_valid())
-                    slots_by_mask[std::format("memory:{}", job.memory_mask.data_ptr())].push_back(slot);
-                else if (!job.mask_path.empty())
-                    slots_by_mask["file:" + lfs::core::path_to_utf8(job.mask_path)].push_back(slot);
-                else if (job.alpha_mask)
-                    slots_by_mask["alpha:" + lfs::core::path_to_utf8(job.image_path)].push_back(slot);
-            }
-            std::vector<const std::vector<size_t>*> mask_groups;
-            mask_groups.reserve(slots_by_mask.size());
-            for (const auto& [source, slots] : slots_by_mask)
-                mask_groups.push_back(&slots);
-            parallel_for(mask_groups.size(), [&](const size_t group) {
-                const auto& slots = *mask_groups[group];
-                const auto& job = jobs[selected[slots.front()]];
-                try {
-                    lfs::core::Tensor mask;
-                    if (job.memory_mask.is_valid()) {
-                        mask = job.memory_mask.cuda().contiguous();
-                        mask = mask.dtype() == lfs::core::DataType::UInt8 ? lfs::core::cuda::normalize_mask_bytes(mask)
-                                                                          : mask.to(lfs::core::DataType::Float32);
-                    } else if (!job.mask_path.empty()) {
-                        mask = lfs::io::load_mask_image_cpu_decoded(job.mask_path, lfs::io::LoadParams{});
-                    } else {
-                        mask = lfs::io::load_rgba_image_cpu_decoded(job.image_path, 1, 0).slice(0, 3, 4);
-                    }
-                    if (mask.ndim() == 3 && mask.shape()[0] == 1)
-                        mask = mask.squeeze(0);
-                    else if (mask.ndim() == 3 && mask.shape()[2] == 1)
-                        mask = mask.squeeze(2);
-                    if (mask.ndim() != 2 || mask.numel() == 0)
-                        throw std::runtime_error("mask is not a single-channel image");
-                    mask = mask.cpu().contiguous();
-                    std::vector<uint8_t> kept;
-                    const lfs::core::PreviewFootprint* kept_footprint = nullptr;
-                    for (const size_t slot : slots) {
-                        auto& view = decoded[slot];
-                        const auto& footprint = footprints[footprint_of_slot[slot]];
-                        LFS_ASSERT_MSG(footprint.columns.size() == static_cast<size_t>(view.width) &&
-                                           footprint.rows.size() == static_cast<size_t>(view.height),
-                                       "a masked preview needs the footprint of every pixel");
-                        if (!kept_footprint || footprint != *kept_footprint) {
-                            kept = kept_preview_pixels(mask, footprint, masks);
-                            kept_footprint = &footprint;
-                        }
-                        view.valid = kept;
-                    }
-                } catch (const std::exception& e) {
-                    LOG_WARN("Sky parallax prior: skipping {} view(s) of '{}', their mask failed to load: {}",
-                             slots.size(), lfs::core::path_to_utf8(job.image_path), e.what());
-                    for (const size_t slot : slots)
-                        decoded[slot] = {};
+                job.fx = cam->focal_x();
+                job.fy = cam->focal_y();
+                job.cx = cam->center_x();
+                job.cy = cam->center_y();
+                job.ref_width = ref_w;
+                job.ref_height = ref_h;
+                job.model = static_cast<int>(cam->camera_model_type());
+                job.has_distortion = cam->has_distortion();
+                job.num_distortion = lfs::core::packCameraDistortionFromTensors(
+                    cam->camera_model_type(), cam->radial_distortion(), cam->tangential_distortion(),
+                    job.distortion);
+                job.r_w2c = r_view;
+                if (!gut_lens_domain_ && renders_through_calibrated_lens(*cam)) {
+                    const auto lens = resolve_fastgs_lens(*cam);
+                    if (!lens)
+                        continue;
+                    std::copy(std::begin(lens->distortion), std::end(lens->distortion), job.distortion.begin());
+                    job.num_distortion = lens->num_distortion;
+                    job.fisheye_radial_limit = lens->theta_limit;
+                    job.native_lens_domain = true;
                 }
-            });
-            return decoded;
+            }
+            if ((job.model == sky::kModelFisheye || job.model == sky::kModelThinPrismFisheye) &&
+                !job.native_lens_domain) {
+                auto cached = std::find_if(radial_limit_by_calibration.begin(), radial_limit_by_calibration.end(),
+                                           [&](const auto& entry) { return entry.first == job.distortion; });
+                if (cached == radial_limit_by_calibration.end()) {
+                    cached = radial_limit_by_calibration.emplace(
+                        radial_limit_by_calibration.end(), job.distortion,
+                        static_cast<float>(lfs::core::fisheye_radial_limit(job.distortion.data())));
+                }
+                job.fisheye_radial_limit = cached->second;
+            }
+
+            if (is_split_view) {
+                const auto& up = cam->undistort_params();
+                ParallaxThumbnailFace face{};
+                face.rotation_w2c = r_view;
+                face.cam_center = {job.cam_center.x, job.cam_center.y, job.cam_center.z};
+                std::copy(std::begin(up.view_rotation), std::end(up.view_rotation),
+                          face.source_from_face.begin());
+                face.fx = up.dst_fx;
+                face.fy = up.dst_fy;
+                face.cx = up.dst_cx;
+                face.cy = up.dst_cy;
+                face.width = up.dst_width;
+                face.height = up.dst_height;
+
+                const auto [it, inserted] =
+                    split_job_by_photograph.emplace(job.photograph_uid, jobs.size());
+                if (inserted)
+                    jobs.push_back(std::move(job));
+                jobs[it->second].thumbnail_faces.push_back(std::move(face));
+            } else {
+                jobs.push_back(std::move(job));
+            }
         }
 
+        const auto selected = select_parallax_indices(jobs.size());
+        std::vector<ParallaxViewInput> decoded(selected.size());
+        std::vector<size_t> footprint_of_slot;
+        size_t masked_slots = 0;
+        if (masks.ignored_below > 0.0f) {
+            for (const size_t idx : selected) {
+                const auto& job = jobs[idx];
+                if (job.memory_mask.is_valid() || !job.mask_path.empty() || job.alpha_mask)
+                    ++masked_slots;
+            }
+            if (masked_slots > 0) {
+                footprint_of_slot.assign(selected.size(), selected.size());
+                size_t next_fp = 0;
+                for (size_t slot = 0; slot < selected.size(); ++slot) {
+                    const auto& job = jobs[selected[slot]];
+                    if (job.memory_mask.is_valid() || !job.mask_path.empty() || job.alpha_mask)
+                        footprint_of_slot[slot] = next_fp++;
+                }
+            }
+        }
+        std::vector<lfs::core::PreviewFootprint> footprints(masked_slots);
+        parallel_for(selected.size(), [&](const size_t slot) {
+            constexpr float kInv255 = 1.0f / 255.0f;
+            const auto& job = jobs[selected[slot]];
+            lfs::core::PreviewFootprint* slot_fp =
+                (!footprint_of_slot.empty() && footprint_of_slot[slot] < footprints.size())
+                    ? &footprints[footprint_of_slot[slot]]
+                    : nullptr;
+            try {
+                auto [raw_u8, w, h, ch] = lfs::core::load_image_dct_preview(
+                    job.image_path, kParallaxMaxWidth, slot_fp);
+                if (!raw_u8 || w <= 0 || h <= 0 || ch < 3) {
+                    if (raw_u8)
+                        lfs::core::free_image(raw_u8);
+                    return;
+                }
+                const size_t n_elems = static_cast<size_t>(w) * static_cast<size_t>(h) * 3;
+                auto& out = decoded[slot];
+                out.rotation_w2c = job.r_w2c;
+                out.cam_center = {job.cam_center.x, job.cam_center.y, job.cam_center.z};
+                const double sx = static_cast<double>(w) / static_cast<double>(job.ref_width);
+                const double sy = static_cast<double>(h) / static_cast<double>(job.ref_height);
+                out.fx = job.fx * sx;
+                out.fy = job.fy * sy;
+                out.cx = job.cx * sx;
+                out.cy = job.cy * sy;
+                out.model = job.model;
+                out.has_distortion = job.has_distortion;
+                out.width = w;
+                out.height = h;
+                out.rgb_hwc.resize(n_elems);
+                for (size_t i = 0; i < n_elems; ++i)
+                    out.rgb_hwc[i] = static_cast<float>(raw_u8[i]) * kInv255;
+                out.distortion = job.distortion;
+                out.num_distortion = job.num_distortion;
+                out.fisheye_radial_limit = job.fisheye_radial_limit;
+                out.native_lens_domain = job.native_lens_domain;
+                out.photograph_uid = job.photograph_uid;
+                out.thumbnail_faces = job.thumbnail_faces;
+                lfs::core::free_image(raw_u8);
+            } catch (const std::exception& e) {
+                LOG_DEBUG("Sky parallax prior: skipping '{}': {}", lfs::core::path_to_utf8(job.image_path), e.what());
+            }
+        });
+        if (!(masks.ignored_below > 0.0f))
+            return decoded;
+
+        std::unordered_map<std::string, std::vector<size_t>> slots_by_mask;
+        for (size_t slot = 0; slot < selected.size(); ++slot) {
+            const auto& job = jobs[selected[slot]];
+            if (decoded[slot].width <= 0)
+                continue;
+            if (job.memory_mask.is_valid())
+                slots_by_mask[std::format("memory:{}", job.memory_mask.data_ptr())].push_back(slot);
+            else if (!job.mask_path.empty())
+                slots_by_mask["file:" + lfs::core::path_to_utf8(job.mask_path)].push_back(slot);
+            else if (job.alpha_mask)
+                slots_by_mask["alpha:" + lfs::core::path_to_utf8(job.image_path)].push_back(slot);
+        }
+        std::vector<const std::vector<size_t>*> mask_groups;
+        mask_groups.reserve(slots_by_mask.size());
+        for (const auto& [source, slots] : slots_by_mask)
+            mask_groups.push_back(&slots);
+        parallel_for(mask_groups.size(), [&](const size_t group) {
+            const auto& slots = *mask_groups[group];
+            const auto& job = jobs[selected[slots.front()]];
+            try {
+                lfs::core::Tensor mask;
+                if (job.memory_mask.is_valid()) {
+                    mask = job.memory_mask.cuda().contiguous();
+                    mask = mask.dtype() == lfs::core::DataType::UInt8 ? lfs::core::cuda::normalize_mask_bytes(mask)
+                                                                      : mask.to(lfs::core::DataType::Float32);
+                } else if (!job.mask_path.empty()) {
+                    mask = lfs::io::load_mask_image_cpu_decoded(job.mask_path, lfs::io::LoadParams{});
+                } else {
+                    mask = lfs::io::load_rgba_image_cpu_decoded(job.image_path, 1, 0).slice(0, 3, 4);
+                }
+                if (mask.ndim() == 3 && mask.shape()[0] == 1)
+                    mask = mask.squeeze(0);
+                else if (mask.ndim() == 3 && mask.shape()[2] == 1)
+                    mask = mask.squeeze(2);
+                if (mask.ndim() != 2 || mask.numel() == 0)
+                    throw std::runtime_error("mask is not a single-channel image");
+                mask = mask.cpu().contiguous();
+                std::vector<uint8_t> kept;
+                const lfs::core::PreviewFootprint* kept_footprint = nullptr;
+                for (const size_t slot : slots) {
+                    auto& view = decoded[slot];
+                    const auto& footprint = footprints[footprint_of_slot[slot]];
+                    LFS_ASSERT_MSG(footprint.columns.size() == static_cast<size_t>(view.width) &&
+                                       footprint.rows.size() == static_cast<size_t>(view.height),
+                                   "a masked preview needs the footprint of every pixel");
+                    if (!kept_footprint || footprint != *kept_footprint) {
+                        kept = kept_preview_pixels(mask, footprint, masks);
+                        kept_footprint = &footprint;
+                    }
+                    view.valid = kept;
+                }
+            } catch (const std::exception& e) {
+                LOG_WARN("Sky parallax prior: skipping {} view(s) of '{}', their mask failed to load: {}",
+                         slots.size(), lfs::core::path_to_utf8(job.image_path), e.what());
+                for (const size_t slot : slots)
+                    decoded[slot] = {};
+            }
+        });
+        return decoded;
+    }
+
+    namespace {
         size_t reject_unresolved_seeds(const lfs::core::Tensor& means, lfs::core::Tensor& opacity_raw,
                                        const float radius) {
             if (!(radius > 0.0f) || !means.is_valid())
@@ -1976,9 +1991,19 @@ namespace lfs::training {
                                          .model = model};
         if (model != sky::kModelFisheye && model != sky::kModelThinPrismFisheye)
             return view;
+        view.calibrated = true;
+        if (!gut_lens_domain_) {
+            view.native_lens_domain = true;
+            const auto lens = resolve_fastgs_lens(camera);
+            if (!lens)
+                return view; // no limit: the lens sees nothing
+            std::copy(std::begin(lens->distortion), std::end(lens->distortion), view.distortion);
+            view.num_distortion = lens->num_distortion;
+            view.radial_limit = lens->theta_limit;
+            return view;
+        }
         // Cameras hold their coefficients in host tensors, so packing them copies at most twelve floats.
         std::array<float, 12> k{};
-        view.calibrated = true;
         view.num_distortion = lfs::core::packCameraDistortionFromTensors(
             camera.camera_model_type(), camera.radial_distortion(), camera.tangential_distortion(), k);
         if (model == sky::kModelFisheye) { // OpenCV fisheye: k1..k4 only
@@ -2794,7 +2819,7 @@ namespace lfs::training {
             corr_render_chw.ndim() != 3 || corr_render_chw.shape()[0] != 3 ||
             photo_chw.ndim() != 3 || photo_chw.shape()[0] != 3)
             return false;
-        // Pinholes and calibrated native fisheyes, whose GUT depth is the ray distance the kernel compares.
+        // Pinholes and calibrated native fisheyes, whose GUT and FastGS depth is the ray distance the kernel compares.
         const auto view = sky_camera(camera);
         if (view.model != sky::kModelPinhole && !view.calibrated)
             return false;

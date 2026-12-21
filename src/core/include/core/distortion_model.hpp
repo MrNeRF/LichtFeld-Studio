@@ -119,6 +119,23 @@ namespace lfs::core::detail {
         dy = vv + vv * radial + ty;
     }
 
+    // Jacobian of thin_prism_fisheye_from_theta_point in the angular plane, k packed as
+    // packCameraDistortion (k1 k2 k3 k4 p1 p2 sx1 sx2 sy1 sy2, all ten read).
+    template <typename Scalar>
+    LFS_DISTORTION_HD inline void thin_prism_fisheye_jacobian(
+        const Scalar* __restrict k, const Scalar u, const Scalar v,
+        Scalar& xx, Scalar& xy, Scalar& yx, Scalar& yy) {
+        const Scalar r = u * u + v * v;
+        const Scalar radial = 1 + r * (k[0] + r * (k[1] + r * (k[2] + r * k[3])));
+        const Scalar dr = 2 * (k[0] + r * (2 * k[1] + r * (3 * k[2] + 4 * r * k[3])));
+        const Scalar tx = 2 * (k[6] + 2 * r * k[7]), ty = 2 * (k[8] + 2 * r * k[9]);
+        const Scalar cross = dr * u * v + 2 * (k[4] * u + k[5] * v);
+        xx = radial + dr * u * u + 2 * k[4] * v + (6 * k[5] + tx) * u;
+        xy = cross + tx * v;
+        yx = cross + ty * u;
+        yy = radial + dr * v * v + 2 * k[5] * u + (6 * k[4] + ty) * v;
+    }
+
     template <typename Scalar>
     LFS_DISTORTION_HD inline void apply_distortion_thin_prism_fisheye(
         const Scalar x, const Scalar y,
@@ -175,29 +192,76 @@ namespace lfs::core::detail {
 
 namespace lfs::core {
 
+    namespace detail {
+        inline long double polynomial_value(const long double* c, const int degree, const long double s) {
+            long double value = c[degree];
+            for (int i = degree - 1; i >= 0; --i)
+                value = value * s + c[i];
+            return value;
+        }
+
+        // The largest |c[i] s^i|, the scale of the rounding error of polynomial_value at s.
+        inline long double polynomial_term_scale(const long double* c, const int degree, const long double s) {
+            long double scale = 0.0L, power = 1.0L;
+            for (int i = 0; i <= degree; ++i, power *= s) {
+                const long double term = std::fabs(c[i] * power);
+                if (term > scale)
+                    scale = term;
+            }
+            return scale;
+        }
+
+        // The points of (lo, hi), ascending, where c[0] + c[1] s + ... + c[degree] s^degree (degree <= 4) passes
+        // from above margin times its largest term to at or below it, or back. The sign changes of its derivative
+        // split (lo, hi) into pieces on which it is monotone, so each piece holds at most one; bisection keeps its
+        // last side above.
+        inline int polynomial_sign_changes(const long double* c, const int degree, const long double lo,
+                                           const long double hi, const long double margin, long double* changes) {
+            if (degree <= 0)
+                return 0;
+            long double derivative[4];
+            for (int i = 1; i <= degree; ++i)
+                derivative[i - 1] = i * c[i];
+            long double bounds[6];
+            int count = 0;
+            bounds[count++] = lo;
+            count += polynomial_sign_changes(derivative, degree - 1, lo, hi, 0.0L, bounds + count);
+            bounds[count++] = hi;
+            const auto above = [&](const long double s) {
+                return polynomial_value(c, degree, s) > margin * polynomial_term_scale(c, degree, s);
+            };
+            int found = 0;
+            for (int i = 0; i + 1 < count; ++i) {
+                long double a = bounds[i], b = bounds[i + 1];
+                const bool positive = above(a);
+                if (positive == above(b))
+                    continue;
+                for (int j = 0; j < 200; ++j) {
+                    const long double mid = 0.5L * (a + b);
+                    if (mid <= a || mid >= b)
+                        break;
+                    (above(mid) == positive ? a : b) = mid;
+                }
+                changes[found++] = positive ? a : b;
+            }
+            return found;
+        }
+    } // namespace detail
+
     // The angle off the axis at which the radial polynomial of a fisheye, theta (1 + k1 theta^2 + k2 theta^4 +
     // k3 theta^6 + k4 theta^8), stops increasing, or pi if it increases all the way: beyond it the lens folds rays
-    // back onto radii it already holds. The slope is scanned from the axis for its first sign change, so a later
-    // turning point is never taken for it, and the crossing is refined by bisection. k holds k1..k4.
+    // back onto radii it already holds. Its slope is the quartic 1 + 3 k1 s + 5 k2 s^2 + 7 k3 s^3 + 9 k4 s^4 in
+    // s = theta^2. The first point of [0, pi^2] where it is not above 1e-12 of its largest term is isolated in
+    // extended precision through the roots of its derivatives: no turning point between samples is missed, no
+    // later one is taken for it, and a near-tangent minimum whose sign rounding could hide counts as a fold.
+    // k holds k1..k4.
     inline double fisheye_radial_limit(const float* k) {
-        constexpr double pi = 3.14159265358979323846;
-        const auto slope = [k](const double theta) {
-            const double s = theta * theta;
-            return 1.0 + s * (3.0 * k[0] + s * (5.0 * k[1] + s * (7.0 * k[2] + s * 9.0 * k[3])));
-        };
-        constexpr int steps = 4096;
-        for (int i = 1; i <= steps; ++i) {
-            double hi = pi * i / steps;
-            if (slope(hi) > 0.0)
-                continue;
-            double lo = pi * (i - 1) / steps;
-            for (int j = 0; j < 64; ++j) {
-                const double mid = 0.5 * (lo + hi);
-                (slope(mid) > 0.0 ? lo : hi) = mid;
-            }
-            return lo;
-        }
-        return pi;
+        constexpr long double pi = 3.14159265358979323846264338327950288L;
+        const long double slope[5] = {1.0L, 3.0L * k[0], 5.0L * k[1], 7.0L * k[2], 9.0L * k[3]};
+        long double changes[4];
+        if (detail::polynomial_sign_changes(slope, 4, 0.0L, pi * pi, 1e-12L, changes) == 0)
+            return static_cast<double>(pi);
+        return static_cast<double>(std::sqrt(changes[0]));
     }
 
 } // namespace lfs::core

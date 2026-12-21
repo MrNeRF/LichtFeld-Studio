@@ -5,6 +5,7 @@
 #pragma once
 
 #include "fused_adam_types.h"
+#include "native_projection.cuh"
 #include "rasterization_config.h"
 #include <cstddef> // Added for size_t
 #include <cstdint>
@@ -55,6 +56,8 @@ namespace fast_lfs::rasterization {
         // The forward's dilation factor; the backward differentiates the same kernel.
         float dilation_scale = 1.0f;
         bool surface_depth = false;
+        // The forward's lens; the backward replays its projection.
+        NativeLens lens{};
         uint64_t frame_id = 0;
         // The stream all of this context's kernels/allocations are ordered on;
         // releases (sorted indices, arena frame, helper buffers) must use it.
@@ -113,7 +116,8 @@ namespace fast_lfs::rasterization {
         float* max_screen_share_ptr = nullptr,
         float dilation_scale = 1.0f,
         bool surface_depth = false,
-        bool radial_sort = false); // Order by squared distance to the camera centre (split views).
+        bool radial_sort = false, // Order by squared distance to the camera centre (split views).
+        const NativeLens& lens = {});
 
     void release_forward_context(const ForwardContext& forward_ctx);
 

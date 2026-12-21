@@ -163,9 +163,10 @@ namespace fast_lfs::rasterization::detail {
             geom_adam.mrnf_fold = args.fused_adam.mrnf_fold;
             geom_adam.mrnf_noise = args.fused_adam.mrnf_noise;
 
-            auto launch_sparse_geom = [&]<bool MIP_FILTER, bool HAS_COLOR_MEAN_GRAD>() {
+            auto launch_sparse_geom = [&]<bool MIP_FILTER, bool HAS_COLOR_MEAN_GRAD, typename... NativeLensArg>(
+                                          const NativeLensArg&... native_lens) {
                 if (report_geom_loss) {
-                    kernels::backward::preprocess_backward_sparse_geom_cu<MIP_FILTER, HAS_COLOR_MEAN_GRAD, true>
+                    kernels::backward::preprocess_backward_sparse_geom_cu<MIP_FILTER, HAS_COLOR_MEAN_GRAD, true, NativeLensArg...>
                         <<<sparse_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
                             args.means, args.scales_raw, args.rotations_raw, args.w2c, args.cam_position,
                             args.raw_opacities, args.active_block_flag, args.active_block_ids,
@@ -178,10 +179,11 @@ namespace fast_lfs::rasterization::detail {
                             (args.densification_error_map == nullptr && args.densification_type == DensificationType::None) ? args.densification_error : nullptr,
                             static_cast<uint>(args.n_primitives),
                             args.w_f, args.h_f, args.fx, args.fy, args.clip_left, args.clip_right,
-                            args.clip_top, args.clip_bottom, args.dilation_scale, args.surface_depth, geom_adam, args.rebound);
+                            args.clip_top, args.clip_bottom, args.dilation_scale, args.surface_depth, geom_adam, args.rebound,
+                            native_lens...);
                     LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.preprocess_backward_sparse_geom");
                 } else {
-                    kernels::backward::preprocess_backward_sparse_geom_cu<MIP_FILTER, HAS_COLOR_MEAN_GRAD, false>
+                    kernels::backward::preprocess_backward_sparse_geom_cu<MIP_FILTER, HAS_COLOR_MEAN_GRAD, false, NativeLensArg...>
                         <<<sparse_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
                             args.means, args.scales_raw, args.rotations_raw, args.w2c, args.cam_position,
                             args.raw_opacities, args.active_block_flag, args.active_block_ids,
@@ -194,21 +196,29 @@ namespace fast_lfs::rasterization::detail {
                             (args.densification_error_map == nullptr && args.densification_type == DensificationType::None) ? args.densification_error : nullptr,
                             static_cast<uint>(args.n_primitives),
                             args.w_f, args.h_f, args.fx, args.fy, args.clip_left, args.clip_right,
-                            args.clip_top, args.clip_bottom, args.dilation_scale, args.surface_depth, geom_adam, args.rebound);
+                            args.clip_top, args.clip_bottom, args.dilation_scale, args.surface_depth, geom_adam, args.rebound,
+                            native_lens...);
                     LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.preprocess_backward_sparse_geom");
                 }
             };
+            auto launch_sparse_geom_for_filter = [&](const auto&... native_lens) {
+                if (args.mip_filter) {
+                    if (args.active_sh_bases > 1)
+                        launch_sparse_geom.template operator()<true, true>(native_lens...);
+                    else
+                        launch_sparse_geom.template operator()<true, false>(native_lens...);
+                } else {
+                    if (args.active_sh_bases > 1)
+                        launch_sparse_geom.template operator()<false, true>(native_lens...);
+                    else
+                        launch_sparse_geom.template operator()<false, false>(native_lens...);
+                }
+            };
             if (sparse_grid == 0u) {
-            } else if (args.mip_filter) {
-                if (args.active_sh_bases > 1)
-                    launch_sparse_geom.template operator()<true, true>();
-                else
-                    launch_sparse_geom.template operator()<true, false>();
+            } else if (args.lens.kind == ProjectionKind::Fisheye) {
+                launch_sparse_geom_for_filter(args.lens);
             } else {
-                if (args.active_sh_bases > 1)
-                    launch_sparse_geom.template operator()<false, true>();
-                else
-                    launch_sparse_geom.template operator()<false, false>();
+                launch_sparse_geom_for_filter();
             }
         }
 

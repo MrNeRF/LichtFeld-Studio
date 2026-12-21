@@ -218,8 +218,7 @@ namespace lfs::training {
             load_params.decode_float = !exact_uint8;
             load_params.skip_blob_cache = true;
             load_params.cuda_stream = lfs::core::getCurrentCUDAStream();
-            if (params.optimization.undistort && camera.is_undistort_prepared() &&
-                !score_distorted_grid(params))
+            if (camera.is_undistort_prepared() && !score_distorted_grid(params))
                 load_params.undistort = &camera.undistort_params();
             return load_params;
         }
@@ -707,7 +706,8 @@ namespace lfs::training {
     namespace {
         core::Tensor geometry_mask(const EvaluationMaskSources& sources, const core::Camera& camera,
                                    const EvaluationRenderGeometry& geometry, cudaStream_t stream,
-                                   const core::UndistortParams* lens = nullptr) {
+                                   const core::UndistortParams* lens = nullptr,
+                                   const fast_lfs::rasterization::NativeLens* native_lens = nullptr) {
             const auto R = camera.R().cpu().contiguous().to_vector();
             const auto T = camera.T().cpu().contiguous().to_vector();
             const MeshMaskCamera grid{
@@ -719,6 +719,7 @@ namespace lfs::training {
                 lens ? lens->src_width : geometry.width,
                 lens ? lens->src_height : geometry.height};
             if (const auto* mesh = sources.mesh) {
+                assert(native_lens == nullptr);
                 auto coverage = lens
                                     ? rasterize_mesh_coverage(mesh->vertices, mesh->indices, grid,
                                                               core::inverse_distortion_sample_map(*lens, stream), *lens, mesh->z_near, stream)
@@ -728,6 +729,8 @@ namespace lfs::training {
                 return coverage;
             }
             const auto& points = *sources.points;
+            if (native_lens)
+                return splat_point_coverage(points.means, grid, points.radius, points.close, *native_lens, stream);
             return splat_point_coverage(points.means, grid, points.radius, points.close, lens, stream);
         }
 
@@ -854,9 +857,9 @@ namespace lfs::training {
         std::optional<lfs::core::UndistortParams> scaled_undistort;
         std::unique_ptr<lfs::io::PipelinedImageLoader> fallback_image_loader;
         try {
-            const bool undistorted_reference =
-                params.optimization.undistort && camera.is_undistort_prepared() &&
-                !score_distorted_grid(params);
+            // A prepared camera trains and renders in its undistorted grid whatever --undistort says, so it is
+            // scored in that grid, or warped back into its source lens.
+            const bool undistorted_reference = camera.is_undistort_prepared() && !score_distorted_grid(params);
             if (cached_inputs) {
                 inputs = *cached_inputs;
                 if (!inputs.gt_image.is_valid() || inputs.source_width <= 0 ||
@@ -890,7 +893,7 @@ namespace lfs::training {
                 }
             }
 
-            if (params.optimization.undistort && camera.is_undistort_prepared()) {
+            if (camera.is_undistort_prepared()) {
                 scaled_undistort = lfs::core::prepare_undistort_params(
                     camera.undistort_params(), inputs.source_width, inputs.source_height,
                     params.dataset.resize_factor, params.dataset.max_width);
@@ -962,7 +965,8 @@ namespace lfs::training {
             const bool native_gut_evaluation = distorted_evaluation && params.optimization.gut;
             const bool warp_to_distorted = distorted_evaluation && !native_gut_evaluation;
             // Geometric masks follow the lens the scored image was taken with: the source lens when
-            // evaluating distorted images, and the camera's own lens when GUT renders it without --undistort.
+            // evaluating distorted images, and the camera's own lens when GUT renders it without
+            // --undistort. Native FastGS projects them through its own lens below.
             std::optional<lfs::core::UndistortParams> mask_lens;
             if (distorted_evaluation) {
                 mask_lens = scaled_undistort;
@@ -1051,6 +1055,20 @@ namespace lfs::training {
                     .undistorted = false};
             }
 
+            // FastGS renders an unrectified fisheye through its native lens: pixels without a ray in its lens domain
+            // are not scored, and point masks project through the same lens.
+            std::optional<fast_lfs::rasterization::NativeLens> native_lens;
+            if (!params.optimization.gut && !parent && !scaled_undistort && renders_through_calibrated_lens(camera)) {
+                auto lens = resolve_fastgs_lens(camera);
+                if (!lens)
+                    return std::move(lens).error();
+                native_lens = *lens;
+                if (mesh)
+                    return evaluation_error("mesh evaluation masks need pinhole views; evaluate fisheye cameras "
+                                            "with them under --undistort or --gut",
+                                            LFS_SOURCE_SITE_CURRENT());
+            }
+
             const cudaStream_t consumer = lfs::core::getCurrentCUDAStream();
             // The rasterizers hand out per-thread output buffers that the next render overwrites, so the splat mask
             // renders before the scored image and keeps only its coverage. Same camera and rasterizer as the scored
@@ -1119,6 +1137,8 @@ namespace lfs::training {
                 }
             } else if (parent) {
                 validity_mask = parent->stitched.validity;
+            } else if (native_lens) {
+                validity_mask = native_lens_validity(camera, *native_lens, consumer);
             }
             if (validity_mask.is_valid()) {
                 const auto validity_float = validity_mask.to(lfs::core::DataType::Float32);
@@ -1193,7 +1213,7 @@ namespace lfs::training {
                 coverage = parent->stitched.coverage.to(core::DataType::UInt8);
             else if (!parent && (points || mesh))
                 coverage = geometry_mask(mask_sources, camera, geometry, rendered->output.image.stream(),
-                                         mask_lens ? &*mask_lens : nullptr);
+                                         mask_lens ? &*mask_lens : nullptr, native_lens ? &*native_lens : nullptr);
             if (coverage.is_valid()) {
                 metric_mask = validity_mask.is_valid()
                                   ? (coverage.to(core::DataType::Float32) * validity_mask.to(core::DataType::Float32))
@@ -1238,7 +1258,7 @@ namespace lfs::training {
                 .metric_mask = std::move(metric_mask),
                 .validity_mask = std::move(validity_mask),
                 .render_geometry = geometry,
-                .validity_mask_applied = parent || warp_to_distorted || corner_wedges.has_value(),
+                .validity_mask_applied = parent || warp_to_distorted || native_lens || corner_wedges.has_value(),
                 .erode_ssim_mask = parent || warp_to_distorted || mesh != nullptr || points != nullptr || mask_folder != nullptr ||
                                    mask_splat != nullptr || corner_wedges.has_value() ||
                                    lfs::core::param::is_eval_mask_depth(params.optimization.eval_mask),
@@ -1988,7 +2008,7 @@ namespace lfs::training {
         std::unordered_map<int, ParentRender> groups;
         for (size_t i = 0; i < val_dataset_size; ++i) {
             auto* cam = val_dataset->get_camera(i);
-            if (_params.optimization.undistort && score_distorted_grid(_params) && cam->is_undistort_prepared() && is_view(cam->undistort_params())) {
+            if (score_distorted_grid(_params) && cam->is_undistort_prepared() && is_view(cam->undistort_params())) {
                 auto& group = groups[cam->photograph_uid()];
                 group.source = &source;
                 group.siblings.push_back(cam);
@@ -2059,9 +2079,7 @@ namespace lfs::training {
             const bool erode_ssim_mask = prepared->erode_ssim_mask;
             const bool user_mask_applied = prepared->user_mask_applied;
             const auto prepared_validity = prepared->validity_mask;
-            const bool distorted_coordinates =
-                _params.optimization.undistort && cam->is_undistort_prepared() &&
-                score_distorted_grid(_params);
+            const bool distorted_coordinates = cam->is_undistort_prepared() && score_distorted_grid(_params);
             view.height = static_cast<int>(gt_image.shape()[1]);
             view.width = static_cast<int>(gt_image.shape()[2]);
             view.validity_mask_applied = prepared->validity_mask_applied;
@@ -2458,9 +2476,14 @@ namespace lfs::training {
                         auto T_cpu = cam->T().cpu().contiguous();
                         const float* const R = R_cpu.ptr<float>();
                         const float* const T = T_cpu.ptr<float>();
-                        // GUT renders radial depth for non-pinhole lenses it rasterizes natively.
-                        const bool radial_depth = parent || (_params.optimization.gut && !render_geometry.undistorted &&
-                                                             cam->camera_model_type() != lfs::core::CameraModelType::PINHOLE);
+                        // GUT renders radial depth for non-pinhole lenses it rasterizes natively, FastGS for
+                        // the fisheye lenses it projects natively; their rays may lie behind the image plane.
+                        const bool radial_depth =
+                            parent ||
+                            (!render_geometry.undistorted &&
+                             (_params.optimization.gut
+                                  ? cam->camera_model_type() != lfs::core::CameraModelType::PINHOLE
+                                  : renders_through_calibrated_lens(*cam)));
                         // Observed pixels live in the distorted source image; the undistorted
                         // render is sampled at the point's projection through its own camera.
                         std::vector<DepthAbsRelSample> samples;

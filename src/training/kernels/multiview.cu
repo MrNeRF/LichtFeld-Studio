@@ -259,6 +259,40 @@ namespace lfs::training {
         }
     } // namespace
 
+    namespace {
+        __global__ void lens_rays(float* rays, uint8_t* validity, const UndistortParams lens, const float limit,
+                                  const int x0, const int y0, const int width, const int height) {
+            const size_t output_width = static_cast<size_t>(width);
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= output_width * static_cast<size_t>(height))
+                return;
+            float3 d;
+            const bool valid = parent::unproject(lens, static_cast<float>(x0) + static_cast<float>(i % output_width) + .5f,
+                                                 static_cast<float>(y0) + static_cast<float>(i / output_width) + .5f,
+                                                 limit, d);
+            if (validity)
+                validity[i] = valid;
+            if (!rays)
+                return;
+            if (!valid)
+                d = make_float3(nanf(""), nanf(""), nanf(""));
+            rays[3 * i] = d.x;
+            rays[3 * i + 1] = d.y;
+            rays[3 * i + 2] = d.z;
+        }
+    } // namespace
+
+    void launch_lens_rays(float* rays, uint8_t* validity, const UndistortParams& lens, const float limit, const int x,
+                          const int y, const int width, const int height, cudaStream_t stream) {
+        if (width <= 0 || height <= 0)
+            return;
+        const size_t blocks = (static_cast<size_t>(width) * static_cast<size_t>(height) + kThreadsPerBlock - 1) /
+                              kThreadsPerBlock;
+        lens_rays<<<static_cast<unsigned int>(blocks), static_cast<unsigned int>(kThreadsPerBlock), 0, stream>>>(
+            rays, validity, lens, limit, x, y, width, height);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.lens_rays");
+    }
+
     FaceWeights face_weights(std::span<const UndistortParams> lenses, int index, float domain_area,
                              int x, int y, int width, int height) {
         validate_lens_group(lenses, "face_weights");

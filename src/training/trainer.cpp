@@ -1413,6 +1413,7 @@ namespace lfs::training {
         cropbox_roi_rows_ = {};
         cropbox_camera_centres_ = {};
         roi_camera_rays_ = {};
+        native_lens_validity_.clear();
         depth_loss_scalar_ = {};
         depth_loss_grad_ = {};
         depth_loss_grad_alpha_ = {};
@@ -9077,8 +9078,10 @@ namespace lfs::training {
     }
 
     BackgroundSH& Trainer::ensure_skybox() {
-        if (!skybox_)
+        if (!skybox_) {
             skybox_ = std::make_unique<BackgroundSH>();
+            skybox_->set_gut_lens_domain(params_.optimization.gut);
+        }
         return *skybox_;
     }
 
@@ -9337,6 +9340,7 @@ namespace lfs::training {
             lidar_enclosed_random_bg_.store(false, std::memory_order_release);
             if (was_restored_enclosed && !skybox_) {
                 auto new_sky = std::make_unique<BackgroundSH>();
+                new_sky->set_gut_lens_domain(params_.optimization.gut);
                 const auto summary = new_sky->fit_parallax_prior(
                     train_dataset_->get_cameras(), /*retain_mv_thumbs=*/false, sky_source_masks(params_.optimization));
                 bool disable_nullspace_reg = summary.narrow_sky;
@@ -9781,9 +9785,24 @@ namespace lfs::training {
                             .detection = LFS_SOURCE_SITE_CURRENT(),
                         });
                     }
-                } else if (!params_.optimization.undistort || !cam->is_undistort_prepared()) {
-                    if (cam->radial_distortion().numel() != 0 ||
-                        cam->tangential_distortion().numel() != 0) {
+                } else if (!params_.optimization.undistort && renders_through_calibrated_lens(*cam)) {
+                    if (params_.optimization.surface_consistent_depth) {
+                        return lfs::make_error(lfs::ErrorInit{
+                            .code = lfs::ErrorCode::InvalidArgument,
+                            .domain = lfs::ErrorDomain::Training,
+                            .user_message = params_.optimization.headless
+                                                ? "Surface-consistent depth needs pinhole views. Use --undistort or --gut to train fisheye cameras with it."
+                                                : "Surface-consistent depth needs pinhole views. Enable Undistort or GUT in the Training panel to train fisheye cameras with it.",
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        });
+                    }
+                } else if (!cam->is_undistort_prepared()) {
+                    // A pinhole is distorted exactly when FastGS cannot project it, so all-zero coefficients train.
+                    const bool distorted = cam->camera_model_type() == core::CameraModelType::PINHOLE
+                                               ? !resolve_fastgs_lens(*cam).has_value()
+                                               : cam->radial_distortion().numel() != 0 ||
+                                                     cam->tangential_distortion().numel() != 0;
+                    if (distorted) {
                         return lfs::make_error(lfs::ErrorInit{
                             .code = lfs::ErrorCode::InvalidArgument,
                             .domain = lfs::ErrorDomain::Training,
@@ -10722,6 +10741,29 @@ namespace lfs::training {
                     RenderOutput output;
                     std::optional<FastRasterizeContext> fast_ctx;
                     std::optional<GsplatRasterizeContext> gsplat_ctx;
+                    // Unit rays of a FastGS render through a native lens, whose depth is the ray distance.
+                    bool fastgs_lens_rays_ready = false;
+                    const auto fastgs_lens_rays = [&](const cudaStream_t stream) -> const float* {
+                        if (!fast_ctx || fast_ctx->forward_ctx.lens.kind == fast_lfs::rasterization::ProjectionKind::Pinhole)
+                            return nullptr;
+                        if (!fastgs_lens_rays_ready) {
+                            const lfs::core::TensorShape rays_shape{
+                                static_cast<size_t>(fast_ctx->height), static_cast<size_t>(fast_ctx->width), 3};
+                            if (!roi_camera_rays_.is_valid() || roi_camera_rays_.shape() != rays_shape)
+                                roi_camera_rays_ = lfs::core::Tensor::empty(rays_shape, lfs::core::Device::CUDA);
+                            const cudaStream_t render_stream = output.image.stream();
+                            if (roi_camera_rays_.stream() != render_stream)
+                                roi_camera_rays_.set_stream(render_stream);
+                            const auto& lens = fast_ctx->forward_ctx.lens;
+                            lfs::training::launch_lens_rays(roi_camera_rays_.ptr<float>(), nullptr,
+                                                            native_lens_params(*cam, lens), lens.theta_limit,
+                                                            fast_ctx->tile_x_offset, fast_ctx->tile_y_offset,
+                                                            fast_ctx->width, fast_ctx->height, render_stream);
+                            fastgs_lens_rays_ready = true;
+                        }
+                        roi_camera_rays_.sync_to_stream(stream);
+                        return roi_camera_rays_.ptr<float>();
+                    };
 
                     // A camera inside the crop box weights its pixels by the surface they show, which
                     // needs the rendered depth.
@@ -10740,8 +10782,7 @@ namespace lfs::training {
                         skybox_->has_sky_prior() &&
                         (cam->is_undistort_prepared() ||
                          cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE ||
-                         (step_params.gut && (cam->camera_model_type() == lfs::core::CameraModelType::FISHEYE ||
-                                              cam->camera_model_type() == lfs::core::CameraModelType::THIN_PRISM_FISHEYE)));
+                         renders_through_calibrated_lens(*cam));
                     {
                         LFS_VRAM_SCOPE("train.rasterize_forward");
                         LOG_VRAM_DIFF("train.rasterize_forward");
@@ -11046,6 +11087,8 @@ namespace lfs::training {
                                     gsplat_ctx->thin_prism_ptr, roi_stream);
                                 roi_rays = roi_camera_rays_.ptr<float>();
                             }
+                        } else {
+                            roi_rays = fastgs_lens_rays(roi_stream);
                         }
                         const bool roi_surface = roi_surface_weights && output.depth.is_valid() &&
                                                  output.alpha.is_valid() &&
@@ -11138,6 +11181,19 @@ namespace lfs::training {
                         roi_weight = roi_weight.is_valid() ? roi_weight * face.validity : face.validity;
                         if (color_variance.weight > 0)
                             color_variance.pixel_weight = roi_weight * face.measure;
+                    }
+                    // Pixels without a ray in the native lens domain take no loss and no depth gradient, nor count in
+                    // the reported ROI loss; the photograph still holds content there, which splats reaching them
+                    // could only fit through the fold.
+                    const auto native_validity =
+                        fast_ctx ? native_lens_validity_.render_validity(*cam, *fast_ctx, output.image.stream())
+                                 : lfs::core::Tensor{};
+                    if (native_validity.is_valid()) {
+                        roi_weight = roi_weight.is_valid() ? roi_weight * native_validity : native_validity;
+                        if (roi_report_weight.is_valid())
+                            roi_report_weight = roi_report_weight * native_validity;
+                        if (color_variance.weight > 0.0f)
+                            color_variance.pixel_weight = roi_weight;
                     }
                     current_phase = StepPhase::Loss;
                     if (in_controller_phase) {
@@ -12165,6 +12221,13 @@ namespace lfs::training {
                                 }
                             }
                         }
+                        if (run_fastgs_gaussian_backward && native_validity.is_valid()) {
+                            zconc_valid_mask_tile = zconc_valid_mask_tile.is_valid()
+                                                        ? (zconc_valid_mask_tile * native_validity).contiguous()
+                                                        : native_validity;
+                            zconc_valid_mask_tile.sync_to_stream(output.image.stream());
+                            fused_extra_gradients.valid_pixel_mask = zconc_valid_mask_tile.ptr<float>();
+                        }
 
                         lfs::core::Tensor cached_mono_depth_tile;
                         int cached_mono_depth_h = 0;
@@ -12809,7 +12872,8 @@ namespace lfs::training {
                                                 normal_prior_depth_weight_now,
                                                 normal_stream,
                                                 normal_pixel_weight,
-                                                gsplat_ctx ? gsplat_ctx->camera_rays.ptr<float>() : nullptr,
+                                                gsplat_ctx ? gsplat_ctx->camera_rays.ptr<float>()
+                                                           : fastgs_lens_rays(normal_stream),
                                                 normal_wrap_x,
                                                 normal_confidence);
                                             tile_loss = tile_loss + normal_prior_depth_scalar_;
@@ -12935,7 +12999,8 @@ namespace lfs::training {
                                     step_params.normal_consistency_weight,
                                     consistency_stream,
                                     consistency_pixel_weight,
-                                    gsplat_ctx ? gsplat_ctx->camera_rays.ptr<float>() : nullptr,
+                                    gsplat_ctx ? gsplat_ctx->camera_rays.ptr<float>()
+                                               : fastgs_lens_rays(consistency_stream),
                                     consistency_wrap_x);
 
                                 tile_loss = tile_loss + normal_consistency_scalar_;

@@ -85,15 +85,9 @@ namespace lfs::training::parent {
 
     // Derivative in the angular plane, including tangential and prism terms.
     __host__ __device__ inline Jacobian jacobian(const UndistortParams& p, float u, float v) {
-        const float* k = p.distortion;
-        const float r = u * u + v * v;
-        const float radial = 1 + r * (k[0] + r * (k[1] + r * (k[2] + r * k[3])));
-        const float dr = 2 * (k[0] + r * (2 * k[1] + r * (3 * k[2] + 4 * r * k[3])));
-        const float tx = 2 * (k[6] + 2 * r * k[7]), ty = 2 * (k[8] + 2 * r * k[9]);
-        const float cross = dr * u * v + 2 * (k[4] * u + k[5] * v);
-        return {radial + dr * u * u + 2 * k[4] * v + (6 * k[5] + tx) * u,
-                cross + tx * v, cross + ty * u,
-                radial + dr * v * v + 2 * k[5] * u + (6 * k[4] + ty) * v};
+        Jacobian j;
+        core::detail::thin_prism_fisheye_jacobian(p.distortion, u, v, j.xx, j.xy, j.yx, j.yy);
+        return j;
     }
 
     // Angular plane area per steradian is theta / sin(theta). The sensor

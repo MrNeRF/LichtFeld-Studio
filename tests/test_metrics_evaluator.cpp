@@ -1686,6 +1686,114 @@ TEST(MetricsEvaluatorMeshMask, CoverageSelectsTheEvaluatedPixels) {
     std::filesystem::remove_all(tmp);
 }
 
+namespace {
+    // k1 = -0.08 folds at 2.0412 rad, 1.3608 focal lengths off the centre: past it the corners have no ray.
+    Camera native_fisheye_camera(const std::filesystem::path& image_path, const int size) {
+        return Camera(Tensor::eye(3, Device::CUDA), Tensor::from_vector({0.0f, 0.0f, 4.0f}, lfs::core::TensorShape({3}), Device::CUDA),
+                      28.0f, 28.0f, 0.5f * size, 0.5f * size,
+                      Tensor::from_vector({-0.08f}, lfs::core::TensorShape({1}), Device::CPU), Tensor(),
+                      CameraModelType::FISHEYE, image_path.filename().string(), image_path, {}, size, size, 0);
+    }
+
+    lfs::Result<lfs::training::EvaluationRenderResult> render_zeros(Camera& render_camera, float) {
+        lfs::training::RenderOutput output;
+        output.image = Tensor::zeros({size_t{3}, static_cast<size_t>(render_camera.image_height()),
+                                      static_cast<size_t>(render_camera.image_width())},
+                                     Device::CUDA);
+        return lfs::training::EvaluationRenderResult{.output = std::move(output)};
+    }
+} // namespace
+
+// Catches a native FastGS fisheye scored on pixels its lens has no ray for, or reported as unrestricted.
+TEST(MetricsEvaluator, NativeFisheyeScoresOnlyPixelsWithARay) {
+    ensure_image_loader();
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_eval_native_validity";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    constexpr int kSize = 64;
+    const auto image_path = tmp / "gt.png";
+    write_rgb_png(image_path, 128, 128, 128, kSize, kSize);
+    auto camera = native_fisheye_camera(image_path, kSize);
+    const auto lens = lfs::training::resolve_fastgs_lens(camera);
+    ASSERT_TRUE(lens.has_value());
+    const auto expected = lfs::training::native_lens_validity(camera, *lens, nullptr).cpu().to_vector_uint8();
+    ASSERT_GT(std::count(expected.begin(), expected.end(), uint8_t{0}), 100);
+
+    const auto prepared = prepare_evaluation_view(camera, make_eval_params(tmp / "out"), render_zeros);
+    ASSERT_TRUE(prepared.has_value()) << prepared.error().detail();
+    EXPECT_TRUE(prepared->validity_mask_applied);
+    EXPECT_EQ(prepared->validity_mask.cpu().to_vector_uint8(), expected);
+    EXPECT_EQ(prepared->metric_mask.cpu().to_vector_uint8(), expected);
+    std::filesystem::remove_all(tmp);
+}
+
+// Catches a mesh mask rasterized through a perspective grid for a fisheye that FastGS projects natively.
+TEST(MetricsEvaluatorMeshMask, NativeFisheyeIsAnExplicitError) {
+    ensure_image_loader();
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_eval_native_mesh_mask";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    constexpr int kSize = 64;
+    const auto image_path = tmp / "gt.png";
+    write_rgb_png(image_path, 128, 128, 128, kSize, kSize);
+    auto camera = native_fisheye_camera(image_path, kSize);
+    const auto mesh = lfs::training::make_evaluation_box(
+        lfs::training::axis_aligned_box_corners({-1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f}, {0.0f, 0.0f, 0.0f}), false);
+
+    const auto prepared =
+        prepare_evaluation_view(camera, make_eval_params(tmp / "out"), render_zeros, nullptr, nullptr, {.mesh = &mesh});
+    std::filesystem::remove_all(tmp);
+    ASSERT_FALSE(prepared.has_value());
+    EXPECT_NE(prepared.error().detail().find("mesh evaluation masks need pinhole views"), std::string::npos)
+        << prepared.error().detail();
+}
+
+// Catches a prepared camera evaluated against its distorted photograph when --undistort is off, although it trains
+// and renders in its undistorted grid.
+TEST(MetricsEvaluatorUndistort, PreparedCameraIsScoredLikeItTrainsWithoutTheUndistortFlag) {
+    ensure_image_loader();
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_eval_prepared_without_flag";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    constexpr int kW = 64;
+    constexpr int kH = 48;
+    std::vector<uint8_t> pixels(static_cast<size_t>(kW) * kH * 3);
+    for (size_t i = 0; i < pixels.size(); ++i)
+        pixels[i] = static_cast<uint8_t>((7 * i + i / 97) & 255);
+    const auto image_path = tmp / "gt.png";
+    write_u8_hwc_png(image_path, pixels, kH, kW);
+    auto camera = make_distorted_eval_camera(image_path, {}, kW, kH);
+
+    for (const auto space : {lfs::core::param::EvalSpace::Undistorted, lfs::core::param::EvalSpace::Distorted}) {
+        auto flagged = make_eval_params(tmp / "out");
+        flagged.optimization.undistort = true;
+        flagged.optimization.eval_space = space;
+        auto unflagged = flagged;
+        unflagged.optimization.undistort = false;
+        const auto with_flag = prepare_evaluation_view(*camera, flagged, render_zeros);
+        const auto without_flag = prepare_evaluation_view(*camera, unflagged, render_zeros);
+        ASSERT_TRUE(with_flag.has_value()) << with_flag.error().detail();
+        ASSERT_TRUE(without_flag.has_value()) << without_flag.error().detail();
+        const auto& expected = with_flag->render_geometry;
+        const auto& actual = without_flag->render_geometry;
+        EXPECT_EQ(expected.undistorted, space == lfs::core::param::EvalSpace::Undistorted);
+        EXPECT_EQ(actual.undistorted, expected.undistorted);
+        EXPECT_EQ(actual.width, expected.width);
+        EXPECT_EQ(actual.height, expected.height);
+        EXPECT_EQ(actual.fx, expected.fx);
+        EXPECT_EQ(actual.fy, expected.fy);
+        EXPECT_EQ(actual.cx, expected.cx);
+        EXPECT_EQ(actual.cy, expected.cy);
+        EXPECT_EQ(without_flag->validity_mask_applied, with_flag->validity_mask_applied);
+        const auto expected_gt = with_flag->inputs.gt_image.cpu().contiguous();
+        const auto actual_gt = without_flag->inputs.gt_image.cpu().contiguous();
+        ASSERT_EQ(actual_gt.shape(), expected_gt.shape());
+        ASSERT_EQ(actual_gt.bytes(), expected_gt.bytes());
+        EXPECT_EQ(std::memcmp(actual_gt.data_ptr(), expected_gt.data_ptr(), actual_gt.bytes()), 0);
+    }
+    std::filesystem::remove_all(tmp);
+}
+
 TEST(MetricsEvaluatorGeom, RotatedPriorReportsKnownAngle) {
     if (!torch::cuda::is_available()) {
         GTEST_SKIP() << "CUDA not available";

@@ -1,0 +1,270 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+
+#pragma once
+
+#include "core/distortion_model.hpp"
+
+#include <cmath>
+#include <type_traits>
+
+#if defined(__CUDACC__)
+#define LFS_NATIVE_HD __host__ __device__ __forceinline__
+#else
+#define LFS_NATIVE_HD inline
+#endif
+
+// Native lens projection at the FastGS projected-record boundary: pi(P) = c + F D(B(P)) and
+// J = F J_D J_B. B is the equidistant base B(P) = theta (x, y) / r with theta = atan2(r, z), so rays
+// past 90 degrees project; D is the packed fisheye polynomial with its tangential and thin-prism terms.
+namespace fast_lfs::rasterization {
+
+    enum class ProjectionKind : int {
+        Pinhole = 0,
+        Fisheye = 1,
+    };
+
+    // distortion is packed as core::packCameraDistortion: k1 k2 k3 k4 p1 p2 sx1 sx2 sy1 sy2.
+    // Rays at or past theta_limit, radians off the optical axis, do not project.
+    struct NativeLens {
+        ProjectionKind kind = ProjectionKind::Pinhole;
+        int num_distortion = 0;
+        float distortion[12] = {};
+        float theta_limit = 0.0f;
+        bool has_prism_or_tangential = false;
+    };
+    static_assert(std::is_trivially_copyable_v<NativeLens>);
+
+    // Kernels take their lens as an optional trailing parameter pack: empty for pinhole projection, which keeps the
+    // pinhole entry points and their parameter banks exactly as they were, or one NativeLens for the native ones.
+    template <typename... NativeLensArg>
+    inline constexpr bool native_lens_pack_v =
+        sizeof...(NativeLensArg) <= 1 && (std::is_same_v<NativeLensArg, NativeLens> && ...);
+    template <typename... NativeLensArg>
+    inline constexpr ProjectionKind projection_kind_v =
+        sizeof...(NativeLensArg) == 0 ? ProjectionKind::Pinhole : ProjectionKind::Fisheye;
+
+    namespace native {
+
+        // Below s = (r / z)^2 = 1/16 the base terms come from their seven-term axis series, whose
+        // truncation stays under float precision there; the closed forms cancel towards the axis.
+        inline constexpr double kAxisSeriesLimit = 0.0625;
+
+        template <typename S>
+        LFS_NATIVE_HD bool finite(const S v) {
+#if defined(__CUDA_ARCH__)
+            return isfinite(v);
+#else
+            return std::isfinite(v);
+#endif
+        }
+
+        // P = |P| u with u the unit direction. On the unit sphere beta = theta / r, gamma = d(beta)/dr / r and
+        // delta = d(gamma)/dr / r are O(1); J_B(P) = J_B(u) / |P| and its second derivatives scale with 1 / |P|^2,
+        // so the factors stay in float range at every scene scale. With r and z of u,
+        // J_B(u) = beta [I 0] + gamma (ux, uy)^T (ux, uy, 0) - (ux, uy)^T (0, 0, 1).
+        template <typename S>
+        struct Projection {
+            S ux, uy, uz;
+            S beta, gamma, delta, inv_depth;
+            S a, b;
+            S jd_xx, jd_xy, jd_yx, jd_yy;
+            S mean_x, mean_y;
+            S j[6];
+            S depth;
+            bool valid;
+        };
+
+        template <typename S>
+        LFS_NATIVE_HD void load_distortion(const NativeLens& lens, S (&k)[10]) {
+            for (int i = 0; i < 10; ++i)
+                k[i] = static_cast<S>(lens.distortion[i]);
+        }
+
+        template <typename S>
+        LFS_NATIVE_HD void base_jacobian(const Projection<S>& p, S (&jb)[6]) {
+            const S gxy = p.ux * p.uy * p.gamma;
+            jb[0] = (p.beta + p.ux * p.ux * p.gamma) * p.inv_depth;
+            jb[1] = gxy * p.inv_depth;
+            jb[2] = -p.ux * p.inv_depth;
+            jb[3] = gxy * p.inv_depth;
+            jb[4] = (p.beta + p.uy * p.uy * p.gamma) * p.inv_depth;
+            jb[5] = -p.uy * p.inv_depth;
+        }
+
+        template <typename S>
+        LFS_NATIVE_HD Projection<S> project(const NativeLens& lens,
+                                            const S fx, const S fy, const S cx, const S cy,
+                                            const S x, const S y, const S z) {
+            using std::atan2;
+            using std::sqrt;
+            Projection<S> p{};
+            p.mean_x = cx;
+            p.mean_y = cy;
+            const S d2 = x * x + y * y + z * z;
+            if (!(d2 > S(0) && finite(d2)))
+                return p;
+            p.depth = sqrt(d2);
+            p.inv_depth = S(1) / p.depth;
+            p.ux = x * p.inv_depth;
+            p.uy = y * p.inv_depth;
+            p.uz = z * p.inv_depth;
+            const S r2 = p.ux * p.ux + p.uy * p.uy;
+            if (r2 == S(0) && p.uz <= S(0))
+                return p;
+            const S r = sqrt(r2);
+            const S theta = atan2(r, p.uz);
+            if (!(theta < static_cast<S>(lens.theta_limit)))
+                return p;
+            // Resolved limits stay below 0.999 pi, so the closed forms see r >= sin(0.001 pi) behind the image plane
+            // and r > 0.24 in front of the series edge.
+            if (p.uz > S(0) && r2 <= static_cast<S>(kAxisSeriesLimit) * (p.uz * p.uz)) {
+                const S s = r2 / (p.uz * p.uz);
+                const S iz = S(1) / p.uz;
+                const S iz3 = iz * iz * iz;
+                p.beta = iz * (S(1) + s * (S(-1.0 / 3) + s * (S(1.0 / 5) + s * (S(-1.0 / 7) + s * (S(1.0 / 9) + s * (S(-1.0 / 11) + s * S(1.0 / 13)))))));
+                p.gamma = iz3 * (S(-2.0 / 3) + s * (S(4.0 / 5) + s * (S(-6.0 / 7) + s * (S(8.0 / 9) + s * (S(-10.0 / 11) + s * (S(12.0 / 13) + s * S(-14.0 / 15)))))));
+                p.delta = iz3 * iz * iz * (S(8.0 / 5) + s * (S(-24.0 / 7) + s * (S(48.0 / 9) + s * (S(-80.0 / 11) + s * (S(120.0 / 13) + s * (S(-168.0 / 15) + s * S(224.0 / 17)))))));
+            } else {
+                p.beta = theta / r;
+                p.gamma = (p.uz - p.beta) / r2;
+                p.delta = -(S(2) * p.uz + S(3) * p.gamma) / r2;
+            }
+            p.a = p.beta * p.ux;
+            p.b = p.beta * p.uy;
+
+            S k[10];
+            load_distortion(lens, k);
+            S dx, dy;
+            lfs::core::detail::thin_prism_fisheye_from_theta_point(p.a, p.b, k, 10, dx, dy);
+            lfs::core::detail::thin_prism_fisheye_jacobian(k, p.a, p.b, p.jd_xx, p.jd_xy, p.jd_yx, p.jd_yy);
+            const S t = p.a * p.a + p.b * p.b;
+            const S h = S(1) + t * (k[0] + t * (k[1] + t * (k[2] + t * k[3])));
+            const S dh = k[0] + t * (S(2) * k[1] + t * (S(3) * k[2] + S(4) * t * k[3]));
+            const S radial_slope = h + S(2) * t * dh;
+            const S jd_det = p.jd_xx * p.jd_yy - p.jd_xy * p.jd_yx;
+            if (!(finite(radial_slope) && radial_slope > S(0) && finite(jd_det) && jd_det > S(0)))
+                return p;
+
+            S jb[6];
+            base_jacobian(p, jb);
+            const S m00 = fx * p.jd_xx, m01 = fx * p.jd_xy, m10 = fy * p.jd_yx, m11 = fy * p.jd_yy;
+            S j[6];
+            for (int c = 0; c < 3; ++c) {
+                j[c] = m00 * jb[c] + m01 * jb[3 + c];
+                j[3 + c] = m10 * jb[c] + m11 * jb[3 + c];
+            }
+            const S mean_x = cx + fx * dx, mean_y = cy + fy * dy;
+            bool valid = finite(mean_x) && finite(mean_y);
+            for (int i = 0; i < 6; ++i)
+                valid = valid && finite(j[i]);
+            if (!valid)
+                return p;
+            p.mean_x = mean_x;
+            p.mean_y = mean_y;
+            for (int i = 0; i < 6; ++i)
+                p.j[i] = j[i];
+            p.valid = true;
+            return p;
+        }
+
+        // Contracts dL/dJ_D (g00 g01; g10 g11) with the second derivatives of the distortion at (a, b).
+        template <typename S>
+        LFS_NATIVE_HD void distortion_jacobian_vjp(const S (&k)[10], const S a, const S b,
+                                                   const S g00, const S g01, const S g10, const S g11,
+                                                   S& grad_a, S& grad_b) {
+            const S t = a * a + b * b;
+            const S dh = k[0] + t * (S(2) * k[1] + t * (S(3) * k[2] + S(4) * t * k[3]));
+            const S ddh = S(2) * k[1] + t * (S(6) * k[2] + S(12) * t * k[3]);
+            const S tx = k[6] + S(2) * t * k[7];
+            const S ty = k[8] + S(2) * t * k[9];
+            const S c_ab = S(2) * b * dh + S(4) * a * a * b * ddh + S(2) * k[4];
+            const S c_ba = S(2) * a * dh + S(4) * a * b * b * ddh + S(2) * k[5];
+            const S dxx_da = S(6) * a * dh + S(4) * a * a * a * ddh + S(6) * k[5] + S(2) * tx + S(8) * a * a * k[7];
+            const S dxx_db = c_ab + S(8) * a * b * k[7];
+            const S dxy_db = c_ba + S(2) * tx + S(8) * b * b * k[7];
+            const S dyx_da = c_ab + S(2) * ty + S(8) * a * a * k[9];
+            const S dyx_db = c_ba + S(8) * a * b * k[9];
+            const S dyy_db = S(6) * b * dh + S(4) * b * b * b * ddh + S(6) * k[4] + S(2) * ty + S(8) * b * b * k[9];
+            grad_a = g00 * dxx_da + g01 * dxx_db + g10 * dyx_da + g11 * dyx_db;
+            grad_b = g00 * dxx_db + g01 * dxy_db + g10 * dyx_db + g11 * dyy_db;
+        }
+
+        // Gradient of a loss in (mean, J, |P|) with respect to the camera-space point P:
+        // J^T dL/dmean + <dL/dJ, dJ/dP> + dL/d|P| u, with dJ/dP through J_D and J_B. The second derivatives of J_B
+        // are contracted on the unit sphere and scaled by 1 / |P|^2 last.
+        template <typename S>
+        LFS_NATIVE_HD void project_vjp(const NativeLens& lens, const Projection<S>& p, const S fx, const S fy,
+                                       const S grad_mean_x, const S grad_mean_y, const S (&grad_j)[6],
+                                       const S grad_depth, S& grad_x, S& grad_y, S& grad_z) {
+            grad_x = grad_y = grad_z = S(0);
+            if (!p.valid)
+                return;
+            const S ux = p.ux, uy = p.uy, uz = p.uz;
+            S jb[6];
+            base_jacobian(p, jb);
+            const S m00 = fx * p.jd_xx, m01 = fx * p.jd_xy, m10 = fy * p.jd_yx, m11 = fy * p.jd_yy;
+            S g_base[6];
+            for (int c = 0; c < 3; ++c) {
+                g_base[c] = m00 * grad_j[c] + m10 * grad_j[3 + c];
+                g_base[3 + c] = m01 * grad_j[c] + m11 * grad_j[3 + c];
+            }
+            const S g00 = fx * (grad_j[0] * jb[0] + grad_j[1] * jb[1] + grad_j[2] * jb[2]);
+            const S g01 = fx * (grad_j[0] * jb[3] + grad_j[1] * jb[4] + grad_j[2] * jb[5]);
+            const S g10 = fy * (grad_j[3] * jb[0] + grad_j[4] * jb[1] + grad_j[5] * jb[2]);
+            const S g11 = fy * (grad_j[3] * jb[3] + grad_j[4] * jb[4] + grad_j[5] * jb[5]);
+
+            S k[10];
+            load_distortion(lens, k);
+            S grad_a, grad_b;
+            distortion_jacobian_vjp(k, p.a, p.b, g00, g01, g10, g11, grad_a, grad_b);
+            const S gdx = fx * grad_mean_x, gdy = fy * grad_mean_y;
+            grad_a += p.jd_xx * gdx + p.jd_yx * gdy;
+            grad_b += p.jd_xy * gdx + p.jd_yy * gdy;
+
+            const S trace = g_base[0] + g_base[4];
+            const S cross = g_base[1] + g_base[3];
+            const S quad = ux * ux * g_base[0] + ux * uy * cross + uy * uy * g_base[4];
+            const S axial = ux * g_base[2] + uy * g_base[5];
+            const S radial = p.gamma * trace + p.delta * quad + S(2) * axial;
+            const S inv_depth2 = p.inv_depth * p.inv_depth;
+            grad_x = jb[0] * grad_a + jb[3] * grad_b + grad_depth * ux +
+                     (ux * radial + p.gamma * (S(2) * ux * g_base[0] + uy * cross) - g_base[2]) * inv_depth2;
+            grad_y = jb[1] * grad_a + jb[4] * grad_b + grad_depth * uy +
+                     (uy * radial + p.gamma * (ux * cross + S(2) * uy * g_base[4]) - g_base[5]) * inv_depth2;
+            grad_z = jb[2] * grad_a + jb[5] * grad_b + grad_depth * uz +
+                     (S(2) * (quad + uz * axial) - trace) * inv_depth2;
+        }
+
+#if defined(__CUDACC__)
+        // Row (j0, j1, j2) of the camera-space Jacobian times the world-to-camera rotation.
+        __device__ __forceinline__ float3 jw_row(const float j0, const float j1, const float j2,
+                                                 const float4 w2c_r1, const float4 w2c_r2, const float4 w2c_r3) {
+            return make_float3(j0 * w2c_r1.x + j1 * w2c_r2.x + j2 * w2c_r3.x,
+                               j0 * w2c_r1.y + j1 * w2c_r2.y + j2 * w2c_r3.y,
+                               j0 * w2c_r1.z + j1 * w2c_r2.z + j2 * w2c_r3.z);
+        }
+
+        __device__ __forceinline__ float3 mean3d_cam_grad(
+            const NativeLens& lens, const Projection<float>& projection, const float fx, const float fy,
+            const float2 grad_mean2d, const float grad_depth, const float3 grad_jw_r1, const float3 grad_jw_r2,
+            const float4 w2c_r1, const float4 w2c_r2, const float4 w2c_r3) {
+            const float grad_j[6] = {
+                w2c_r1.x * grad_jw_r1.x + w2c_r1.y * grad_jw_r1.y + w2c_r1.z * grad_jw_r1.z,
+                w2c_r2.x * grad_jw_r1.x + w2c_r2.y * grad_jw_r1.y + w2c_r2.z * grad_jw_r1.z,
+                w2c_r3.x * grad_jw_r1.x + w2c_r3.y * grad_jw_r1.y + w2c_r3.z * grad_jw_r1.z,
+                w2c_r1.x * grad_jw_r2.x + w2c_r1.y * grad_jw_r2.y + w2c_r1.z * grad_jw_r2.z,
+                w2c_r2.x * grad_jw_r2.x + w2c_r2.y * grad_jw_r2.y + w2c_r2.z * grad_jw_r2.z,
+                w2c_r3.x * grad_jw_r2.x + w2c_r3.y * grad_jw_r2.y + w2c_r3.z * grad_jw_r2.z};
+            float3 grad;
+            project_vjp<float>(lens, projection, fx, fy, grad_mean2d.x, grad_mean2d.y, grad_j, grad_depth,
+                               grad.x, grad.y, grad.z);
+            return grad;
+        }
+#endif
+
+    } // namespace native
+} // namespace fast_lfs::rasterization
+
+#undef LFS_NATIVE_HD

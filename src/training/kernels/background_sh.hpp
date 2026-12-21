@@ -23,13 +23,15 @@ namespace lfs::training::kernels {
         int width = 0;
         int height = 0;
         int model = 0; // lfs::core::CameraModelType
-        // Calibration of a native fisheye or thin-prism fisheye: the packed lens coefficients, the angle below which
-        // both the physical lens and GUT see rays, and GUT's own max_angle for exact inverse-domain parity.
+        // Calibration of a native fisheye or thin-prism fisheye: the packed lens coefficients and the angle below
+        // which its rasterizer sees rays. Under GUT that is the physical fold clamped to GUT's max_angle, and pixels
+        // also pass GUT's own inverse for exact parity; under FastGS it is the native lens limit, and nothing more.
         float distortion[12]{};
         int num_distortion = 0;
         float radial_limit = 0.0f;
         float gut_max_angle = 0.0f;
         bool calibrated = false;
+        bool native_lens_domain = false;
     };
 
     // Whether the intrinsics give finite rays. Models that divide by the focal lengths need them positive and finite.
@@ -160,7 +162,7 @@ namespace lfs::training::kernels {
             return true;
         float3 d;
         if (!(camera.radial_limit > 0.0f) ||
-            !gut_fisheye_unproject_valid(camera, px, py) ||
+            (!camera.native_lens_domain && !gut_fisheye_unproject_valid(camera, px, py)) ||
             !parent::unproject(calibrated_lens(camera), static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f,
                                camera.radial_limit, d))
             return false;

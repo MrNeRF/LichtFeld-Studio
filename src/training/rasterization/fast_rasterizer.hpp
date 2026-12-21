@@ -11,11 +11,14 @@
 #include "core/splat_data.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/render_output.hpp"
+#include <array>
+#include <cstdint>
 #include <expected>
 #include <optional>
 #include <rasterization_api.h>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace lfs::training {
     // Forward pass context - holds intermediate buffers needed for backward
@@ -256,6 +259,50 @@ namespace lfs::training {
     [[nodiscard]] fast_lfs::rasterization::FusedAdamSettings make_fastgs_fused_adam_settings(
         const FastGSFusedAdamState& optimizer_fused,
         const FastGSFusedExtraGradients& fused_extra_gradients = {});
+
+    // An unrectified fisheye or thin-prism fisheye camera renders through its calibrated lens in both
+    // rasterizers; undistorted views through their pinhole intrinsics.
+    [[nodiscard]] bool renders_through_calibrated_lens(const lfs::core::Camera& camera) noexcept;
+
+    // The lens FastGS projects the camera through, and the lens domain its rays, sky, supervision and evaluation
+    // share: pinhole for an undistorted view and for a pinhole without distortion, the validated native calibration
+    // limited to its unfolded angles for a fisheye or thin-prism fisheye, and an error for every other camera.
+    [[nodiscard]] std::expected<fast_lfs::rasterization::NativeLens, lfs::Error> resolve_fastgs_lens(
+        const lfs::core::Camera& camera);
+
+    // Source-lens parameters of a resolved native lens at the camera's current intrinsics, for parent::unproject.
+    [[nodiscard]] lfs::core::UndistortParams native_lens_params(const lfs::core::Camera& camera,
+                                                                const fast_lfs::rasterization::NativeLens& lens);
+
+    // Calibrated pixel validity [H, W] UInt8 of a resolved native lens at the camera's current size: 1 where the
+    // pixel centre has a ray below the lens limit.
+    [[nodiscard]] lfs::core::Tensor native_lens_validity(const lfs::core::Camera& camera,
+                                                         const fast_lfs::rasterization::NativeLens& lens,
+                                                         cudaStream_t stream);
+
+    // native_lens_validity of the few calibrations a run trains, each computed once; beyond kCapacity the least
+    // recently used one makes room.
+    class NativeLensValidityCache {
+    public:
+        [[nodiscard]] lfs::core::Tensor get(const lfs::core::Camera& camera,
+                                            const fast_lfs::rasterization::NativeLens& lens, cudaStream_t stream);
+        // The pixels of a FastGS render that have a ray, as Float32 [h, w] over its tile: the cached validity of a
+        // render through a native lens, or an invalid tensor for a pinhole render, all of whose pixels have one.
+        [[nodiscard]] lfs::core::Tensor render_validity(const lfs::core::Camera& camera,
+                                                        const FastRasterizeContext& ctx, cudaStream_t stream);
+        void clear() noexcept { entries_.clear(); }
+
+    private:
+        static constexpr size_t kCapacity = 8;
+        using Key = std::array<float, 17>;
+        struct Entry {
+            Key key{};
+            lfs::core::Tensor validity;
+            std::uint64_t used = 0;
+        };
+        std::vector<Entry> entries_;
+        std::uint64_t clock_ = 0;
+    };
 
     // Explicit forward pass - returns render output and context for backward
     // Optional tile parameters for memory-efficient training (tile_width/height=0 means full image)
