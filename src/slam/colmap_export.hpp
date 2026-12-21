@@ -66,6 +66,8 @@ namespace lfs::slam {
         const Snapshot& state,
         bool use_tracked_trajectory = true);
 
+    void validateDatasetExportDestination(const Snapshot& state, const std::filesystem::path& output_dir);
+
     void exportColmapDataset(const Snapshot& state,
                              const std::filesystem::path& output_dir,
                              size_t max_points = kDefaultColmapExportMaxPoints,

@@ -3552,7 +3552,131 @@ TEST(SlamQualityPolish, InMemoryHandoffPreservesDenseMetricLidarCloudAndVisualSi
     ASSERT_TRUE(loaded_vis.has_value());
     EXPECT_EQ(loaded_vis->means.shape()[0], 2u);
 
+    const auto staging = root / "persistent";
+    fs::create_directory(staging);
+    const auto persisted = lfs::slam::buildLoadedSceneFromSnapshot(snap, staging, {}, {}, nullptr, {}, true);
+    EXPECT_EQ(persisted.point_count, handoff.point_count);
+    for (const auto* name : {"cameras.bin", "images.bin", "points3D.bin", "points3D.ply", "points3D_visual.ply"})
+        EXPECT_TRUE(fs::is_regular_file(staging / "sparse" / "0" / name)) << name;
+    const auto points = lfs::io::read_colmap_point3D_binary_records(staging / "sparse" / "0" / "points3D.bin");
+    ASSERT_TRUE(points.has_value()) << points.error().format();
+    EXPECT_EQ(points->value.size(), handoff.point_count);
+
     fs::remove_all(root, ec);
+}
+
+namespace {
+    class PersistentSlamHandoffTest : public testing::Test {
+    protected:
+        void SetUp() override {
+            std::filesystem::create_directories(staging);
+            auto rgb = lfs::core::Tensor::empty({24, 32, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+            std::fill_n(rgb.ptr<uint8_t>(), 24 * 32 * 3, 150);
+            lfs::core::save_image_u8(jpeg, rgb, 90);
+            ASSERT_TRUE(lfs::core::save_png(png, rgb.ptr<uint8_t>(), 32, 24, 3, 8, 1));
+            const std::vector<uint8_t> pixels(16 * 12, 0);
+            ASSERT_TRUE(lfs::core::save_png(mask, pixels.data(), 16, 12, 1, 8, 1));
+
+            state.lens_count = 1;
+            state.image_width = 32;
+            state.image_height = 24;
+            state.fx = state.fy = 24.0;
+            state.cx = 16.0;
+            state.cy = 12.0;
+            lfs::slam::CameraSample first;
+            first.id = 1;
+            first.is_slam_keyframe = true;
+            first.source_image_path = png;
+            first.image_path = jpeg;
+            first.source_mask_path = mask;
+            first.image_width = 32;
+            first.image_height = 24;
+            first.rotation = glm::dmat3(1.0);
+            first.center = glm::dvec3(0.0);
+            auto second = first;
+            second.id = 2;
+            second.source_image_path = jpeg;
+            second.source_mask_path.clear();
+            second.center.x = 1.0;
+            state.cameras = {first, second};
+        }
+
+        void TearDown() override {
+            std::error_code error;
+            std::filesystem::remove_all(root, error);
+        }
+
+        const std::filesystem::path root = std::filesystem::temp_directory_path() /
+                                           std::format("lfs_persistent_handoff_{}",
+                                                       std::chrono::steady_clock::now().time_since_epoch().count());
+        const std::filesystem::path staging = root / "staging";
+        const std::filesystem::path png = root / "Frame.png";
+        const std::filesystem::path jpeg = root / "frame.jpg";
+        const std::filesystem::path mask = root / "input-mask.png";
+        lfs::slam::Snapshot state;
+    };
+} // namespace
+
+TEST_F(PersistentSlamHandoffTest, MaterializesOriginalEncodingsAndRebasesIndependentAssets) {
+    namespace fs = std::filesystem;
+    auto built = lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, {}, true);
+    auto& cameras = std::get<lfs::io::LoadedScene>(built.load_result.data).cameras;
+    ASSERT_EQ(cameras.size(), 2u);
+    const auto& first = cameras[0];
+    const auto& second = cameras[1];
+    EXPECT_EQ(first->image_path().extension(), ".png");
+    EXPECT_EQ(second->image_path().extension(), ".jpg");
+    EXPECT_NE(first->image_path().stem(), second->image_path().stem());
+    EXPECT_FALSE(fs::equivalent(first->image_path(), png));
+    EXPECT_FALSE(fs::equivalent(second->image_path(), jpeg));
+    EXPECT_TRUE(fs::is_regular_file(first->mask_path()));
+    ASSERT_TRUE(fs::is_regular_file(staging / "masks" / second->image_path().stem().concat(".png")));
+    EXPECT_EQ(fs::file_size(first->image_path()), fs::file_size(png));
+    EXPECT_EQ(fs::file_size(second->image_path()), fs::file_size(jpeg));
+
+    const auto published = root / "published";
+    fs::rename(staging, published);
+    for (const auto& camera : cameras)
+        camera->rebase_asset_paths(staging, published);
+    fs::remove(png);
+    fs::remove(jpeg);
+    fs::remove(mask);
+    EXPECT_EQ(first->image_path().parent_path(), published / "images");
+    EXPECT_EQ(first->mask_path().parent_path(), published / "masks");
+    EXPECT_TRUE(fs::is_regular_file(first->image_path()));
+    EXPECT_TRUE(fs::is_regular_file(second->image_path()));
+    EXPECT_TRUE(fs::is_regular_file(first->mask_path()));
+}
+
+TEST_F(PersistentSlamHandoffTest, FailsBeforeSparseModelWhenGeneratedMaskCannotBeWritten) {
+    using lfs::slam::DatasetExportPhase;
+    const auto block_mask = [&](DatasetExportPhase phase, size_t done, size_t) {
+        if (phase == DatasetExportPhase::Masks && done == 0)
+            std::filesystem::create_directories(staging / "masks" / "frame.png");
+    };
+    EXPECT_THROW(lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, block_mask, true),
+                 std::runtime_error);
+    EXPECT_FALSE(std::filesystem::exists(staging / "sparse" / "0" / "images.bin"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(mask));
+}
+
+TEST_F(PersistentSlamHandoffTest, MaterializesRelativeSourceSymlink) {
+    namespace fs = std::filesystem;
+    const auto link = root / "relative.png";
+    std::error_code error;
+    fs::create_symlink(png.filename(), link, error);
+    if (error)
+        GTEST_SKIP() << "Cannot create a relative symlink: " << error.message();
+    state.cameras.front().source_image_path = link;
+
+    const auto built = lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, {}, true);
+    const auto& processed = std::get<lfs::io::LoadedScene>(built.load_result.data).cameras;
+    ASSERT_EQ(processed.size(), 2u);
+    const auto saved = processed.front()->image_path();
+    EXPECT_FALSE(fs::is_symlink(saved));
+    EXPECT_FALSE(fs::equivalent(saved, png));
+    fs::remove(png);
+    EXPECT_TRUE(fs::is_regular_file(saved));
 }
 
 TEST(SlamColmapExport, MonoRadialK3ExportsFullOpenCvModel) {

@@ -38,6 +38,7 @@
 #include <mutex>
 #include <numeric>
 #include <queue>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tbb/blocked_range.h>
@@ -480,19 +481,19 @@ namespace lfs::slam {
 
         bool isPathInsideOrEqual(const std::filesystem::path& candidate,
                                  const std::filesystem::path& target_dir) {
-            if (candidate.empty() || target_dir.empty())
-                return false;
-            std::error_code ec1, ec2;
-            const auto norm_cand = lfs::core::native_fs::weakly_canonical(candidate, ec1);
-            const auto norm_dir = lfs::core::native_fs::weakly_canonical(target_dir, ec2);
-            if (ec1 || ec2 || norm_cand.empty() || norm_dir.empty())
-                return false;
-            const auto rel = norm_cand.lexically_relative(norm_dir);
-            if (rel.empty())
-                return false;
-            if (rel == ".")
-                return true;
-            return *rel.begin() != "..";
+            auto part = candidate.begin();
+            for (const auto& target : target_dir) {
+                if (part == candidate.end())
+                    return false;
+#ifdef _WIN32
+                if (CompareStringOrdinal(part->c_str(), -1, target.c_str(), -1, TRUE) != CSTR_EQUAL)
+#else
+                if (*part != target)
+#endif
+                    return false;
+                ++part;
+            }
+            return true;
         }
 
         void clearDirectoryEntries(const std::filesystem::path& dir) {
@@ -885,7 +886,8 @@ namespace lfs::slam {
             return visual_exported.size();
         }
 
-        void stageImageFile(const std::filesystem::path& source, const std::filesystem::path& destination) {
+        void stageImageFile(const std::filesystem::path& source, const std::filesystem::path& destination,
+                            const bool allow_hardlink = true) {
             std::error_code ec;
             if (lfs::core::native_fs::equivalent(source, destination, ec))
                 return;
@@ -893,9 +895,11 @@ namespace lfs::slam {
             if (lfs::core::native_fs::exists(destination, ec))
                 lfs::core::native_fs::remove(destination, ec);
             ec.clear();
-            lfs::core::native_fs::create_hard_link(source, destination, ec);
-            if (!ec)
-                return;
+            if (allow_hardlink && !lfs::core::native_fs::is_symlink(source, ec) && !ec) {
+                lfs::core::native_fs::create_hard_link(source, destination, ec);
+                if (!ec)
+                    return;
+            }
             ec.clear();
             lfs::core::native_fs::copy_file(source, destination,
                                             std::filesystem::copy_options::overwrite_existing, ec);
@@ -904,6 +908,20 @@ namespace lfs::slam {
                                                      core::path_to_utf8(source),
                                                      core::path_to_utf8(destination),
                                                      ec.message()));
+        }
+
+        void stageAllValidMask(const std::filesystem::path& destination, const int width, const int height,
+                               std::unordered_map<uint64_t, std::filesystem::path>& cache,
+                               const bool allow_hardlink = true) {
+            const uint64_t key = (uint64_t(uint32_t(width)) << 32) | uint32_t(height);
+            if (const auto it = cache.find(key); it != cache.end()) {
+                stageImageFile(it->second, destination, allow_hardlink);
+                return;
+            }
+            const std::vector<uint8_t> full_valid(static_cast<size_t>(width) * static_cast<size_t>(height), 255);
+            if (!core::save_png(destination, full_valid.data(), width, height, 1, 8, 1))
+                throw std::runtime_error(LOCF("capture.export_mask_write_failed", core::path_to_utf8(destination)));
+            cache.emplace(key, destination);
         }
 
         template <typename Fn>
@@ -2210,47 +2228,103 @@ namespace lfs::slam {
         return proposal;
     }
 
+    static io::ColmapBinaryImageRecord sparseImageRecord(const ColmapImage& image, const uint32_t camera_id) {
+        return {.image_id = image.id, .camera_id = camera_id, .qvec = image.qvec, .tvec = image.tvec, .name = image.name};
+    }
+
     static void writeSparseModel(const std::filesystem::path& sparse_dir,
                                  const std::vector<io::ColmapBinaryCameraRecord>& cameras,
-                                 const std::vector<ColmapImage>& images,
+                                 const std::vector<io::ColmapBinaryImageRecord>& images,
                                  const std::vector<ColmapPoint3D>& points, const bool binary,
                                  const bool has_normals, const bool has_reflectivity) {
         lfs::core::native_fs::create_directories(sparse_dir);
-        std::vector<io::ColmapBinaryImageRecord> image_records;
-        image_records.reserve(images.size());
-        for (const auto& img : images) {
-            image_records.push_back(io::ColmapBinaryImageRecord{
-                .image_id = img.id,
-                .camera_id = img.camera_id,
-                .qvec = img.qvec,
-                .tvec = img.tvec,
-                .name = img.name,
-            });
-        }
-        std::vector<io::ColmapBinaryPoint3DRecord> point_records;
-        point_records.reserve(points.size());
-        for (const auto& pt : points) {
-            point_records.push_back(io::ColmapBinaryPoint3DRecord{
-                .point3D_id = pt.id,
-                .xyz = pt.xyz,
-                .rgb = pt.rgb,
-                .error = 0.0,
-            });
-        }
+        const auto point_at = [&](const size_t index) {
+            const auto& pt = points[index];
+            return io::ColmapBinaryPoint3DRecord{.point3D_id = pt.id, .xyz = pt.xyz, .rgb = pt.rgb};
+        };
         if (binary) {
             if (const auto res = io::write_colmap_cameras_binary(sparse_dir / "cameras.bin", cameras); !res)
                 throw std::runtime_error(res.error().format());
-            if (const auto res = io::write_colmap_images_binary(sparse_dir / "images.bin", image_records); !res)
+            if (const auto res = io::write_colmap_images_binary(sparse_dir / "images.bin", images); !res)
                 throw std::runtime_error(res.error().format());
-            if (const auto res = io::write_colmap_points3D_binary(sparse_dir / "points3D.bin", point_records); !res)
+            if (const auto res = io::write_colmap_points3D_binary(sparse_dir / "points3D.bin", points.size(), point_at); !res)
                 throw std::runtime_error(res.error().format());
         } else {
-            io::write_colmap_sparse_text(sparse_dir, cameras, image_records, point_records);
+            io::write_colmap_sparse_text(sparse_dir, cameras, images, points.size(), point_at);
         }
 
         if (!points.empty() && (has_normals || has_reflectivity)) {
             savePointCloudPly(sparse_dir / "points3D.ply", points, has_normals,
                               has_reflectivity);
+        }
+    }
+
+    void validateDatasetExportDestination(const Snapshot& state, const std::filesystem::path& output_dir) {
+        if (output_dir.empty())
+            throw std::invalid_argument("COLMAP export output directory is empty");
+        const auto absolute = [](const std::filesystem::path& path) {
+            std::error_code error;
+            auto result = lfs::core::native_fs::display_path(
+                std::filesystem::absolute(lfs::core::native_fs::native_path(path), error));
+            if (error)
+                throw std::filesystem::filesystem_error("Cannot resolve export path", path, error);
+            return result;
+        };
+        const auto root = absolute(output_dir);
+        const auto reject_redirect = [](const std::filesystem::path& path) {
+#ifdef _WIN32
+            const auto attributes = GetFileAttributesW(lfs::core::native_fs::native_path(path).c_str());
+            const bool redirected = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+            std::error_code error;
+            const bool redirected = lfs::core::native_fs::is_symlink(path, error);
+#endif
+            if (redirected)
+                throw std::runtime_error(LOCF("capture.export_redirected_destination", core::path_to_utf8(path)));
+        };
+        reject_redirect(root);
+        const std::array targets{root / "images", root / "masks", root / "sparse"};
+        std::array<std::filesystem::path, targets.size()> resolved_targets;
+        for (size_t i = 0; i < targets.size(); ++i) {
+            reject_redirect(targets[i]);
+            resolved_targets[i] = lfs::core::native_fs::weakly_canonical(targets[i]);
+        }
+        std::unordered_set<std::filesystem::path> checked;
+        const auto check = [&](const std::filesystem::path& source) {
+            if (source.empty() || !checked.insert(source).second)
+                return;
+            const auto absolute_source = absolute(source);
+            const auto logical_source = absolute_source.lexically_normal();
+            const auto resolved_source = lfs::core::native_fs::weakly_canonical(absolute_source);
+            for (size_t i = 0; i < targets.size(); ++i) {
+                if (isPathInsideOrEqual(logical_source, targets[i].lexically_normal()) ||
+                    isPathInsideOrEqual(resolved_source, resolved_targets[i])) {
+                    throw std::runtime_error(std::format(
+                        "Refusing to export COLMAP dataset into '{}': output directory overlaps input/staged file '{}'",
+                        core::path_to_utf8(output_dir), core::path_to_utf8(source)));
+                }
+            }
+        };
+        const auto check_samples = [&](const auto& samples) {
+            for (const auto& sample : samples) {
+                check(sample.source_image_path);
+                check(sample.source_mask_path);
+                check(sample.source_video_path);
+                check(sample.image_path);
+            }
+        };
+        check(state.source_video_path);
+        for (const auto& source : state.source_video_paths)
+            check(source);
+        check_samples(state.displayCameras());
+        check_samples(state.depth_cameras);
+        check_samples(state.tracked_rig_cameras);
+        check_samples(state.trajectory);
+        if (state.trajectory_history) {
+            for (const auto& pose : *state.trajectory_history) {
+                check(pose.source_image_path);
+                check(pose.source_mask_path);
+            }
         }
     }
 
@@ -2569,22 +2643,7 @@ namespace lfs::slam {
         const auto images_dir = output_dir / "images";
         const auto masks_dir = output_dir / "masks";
         const auto sparse_dir = output_dir / "sparse" / "0";
-        const std::array<std::filesystem::path, 3> protected_targets = {images_dir, masks_dir, sparse_dir};
-        for (const auto& img : images) {
-            const std::array<const std::filesystem::path*, 4> source_paths = {
-                &img.source_image_path, &img.staged_path, &img.source_video_path, &img.source_mask_path};
-            for (const auto* src : source_paths) {
-                if (src->empty())
-                    continue;
-                for (const auto& target : protected_targets) {
-                    if (isPathInsideOrEqual(*src, target)) {
-                        throw std::runtime_error(std::format(
-                            "Refusing to export COLMAP dataset into '{}': output directory overlaps input/staged file '{}'",
-                            core::path_to_utf8(output_dir), core::path_to_utf8(*src)));
-                    }
-                }
-            }
-        }
+        validateDatasetExportDestination(state, output_dir);
         clearDirectoryEntries(images_dir);
         clearDirectoryEntries(masks_dir);
         clearDirectoryEntries(sparse_dir);
@@ -2851,18 +2910,7 @@ namespace lfs::slam {
                 if (lfs::core::native_fs::exists(mask_dest, ec))
                     continue;
                 const auto& cam = cameras[img.camera_id - 1];
-                const int mw = static_cast<int>(cam.width);
-                const int mh = static_cast<int>(cam.height);
-                const uint64_t dim_key = (uint64_t(uint32_t(mw)) << 32) | uint32_t(mh);
-                auto it = white_mask_cache.find(dim_key);
-                if (it != white_mask_cache.end()) {
-                    stageImageFile(it->second, mask_dest);
-                } else {
-                    std::vector<uint8_t> full_valid(static_cast<size_t>(mw) * static_cast<size_t>(mh), 255);
-                    if (!core::save_png(mask_dest, full_valid.data(), mw, mh, 1, 8, 1))
-                        throw std::runtime_error("Cannot write mask " + core::path_to_utf8(mask_dest));
-                    white_mask_cache.emplace(dim_key, mask_dest);
-                }
+                stageAllValidMask(mask_dest, static_cast<int>(cam.width), static_cast<int>(cam.height), white_mask_cache);
             }
         }
         if (report_masks)
@@ -3110,7 +3158,11 @@ namespace lfs::slam {
             }
         }
 
-        writeSparseModel(sparse_dir, cameras, images, exported_points, options.binary,
+        std::vector<io::ColmapBinaryImageRecord> image_records;
+        image_records.reserve(images.size());
+        for (const auto& img : images)
+            image_records.push_back(sparseImageRecord(img, img.camera_id));
+        writeSparseModel(sparse_dir, cameras, image_records, exported_points, options.binary,
                          exported_any_normals, exported_any_reflectivity);
 
         // Optional Zone-B far-field visual landmarks sidecar (sparse/0/points3D_visual.ply):
@@ -3492,6 +3544,18 @@ namespace lfs::slam {
         std::vector<io::ColmapBinaryCameraRecord> cam_records;
         std::vector<ColmapImage> images;
         std::unordered_set<std::string> seen_names;
+        const auto stem_less = [](const std::filesystem::path& a, const std::filesystem::path& b) {
+#ifdef _WIN32
+            return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+#else
+            return std::lexicographical_compare(a.native().begin(), a.native().end(),
+                                                b.native().begin(), b.native().end(),
+                                                [](unsigned char lhs, unsigned char rhs) {
+                                                    return std::tolower(lhs) < std::tolower(rhs);
+                                                });
+#endif
+        };
+        std::set<std::filesystem::path, decltype(stem_less)> seen_stems(stem_less);
         images.reserve(candidates.size());
 
         for (const auto* sample : candidates) {
@@ -3664,6 +3728,19 @@ namespace lfs::slam {
                 const std::string prefix = std::format("clip{:02}_", sample->source_video_index);
                 if (!filename.starts_with(prefix))
                     filename = prefix + filename;
+            }
+            if (persist_dataset && !filename.empty()) {
+                auto named = core::utf8_to_path(filename);
+                if (file_exists(sample->source_image_path) && sample->source_image_path.has_extension())
+                    named.replace_extension(sample->source_image_path.extension());
+                const auto stem = named.stem();
+                const auto extension = named.extension();
+                for (size_t suffix = 2; !seen_stems.insert(named.stem()).second; ++suffix) {
+                    named = stem;
+                    named += core::utf8_to_path(std::format("_{}", suffix));
+                    named += extension;
+                }
+                filename = core::path_to_utf8(named);
             }
             if (!filename.empty() && seen_names.contains(filename)) {
                 filename = std::format("frame_{:012}_{}.jpg",
@@ -3877,7 +3954,7 @@ namespace lfs::slam {
         std::vector<std::shared_ptr<core::Camera>> out_cameras;
         out_cameras.reserve(images.size());
         std::vector<io::ColmapBinaryCameraRecord> persistent_cameras;
-        std::vector<ColmapImage> persistent_images;
+        std::vector<io::ColmapBinaryImageRecord> persistent_images;
         std::map<std::tuple<uint32_t, int, int>, uint32_t> persistent_camera_ids;
         glm::dvec3 cam_centroid(0.0);
         glm::dvec3 cam_min(std::numeric_limits<double>::infinity());
@@ -3925,6 +4002,16 @@ namespace lfs::slam {
                 decoded.cy *= sy;
             }
 
+            std::string published_name = img.name;
+            if (persist_dataset) {
+                auto named = core::utf8_to_path(img.name);
+                named.replace_extension(resolved_image_path.extension());
+                published_name = core::path_to_utf8(named);
+                if (!img.source_mask_path.empty() && !file_exists(img.source_mask_path))
+                    throw std::runtime_error(std::format("{}: {}", LOC("io.mask_decode_failed"),
+                                                         core::path_to_utf8(img.source_mask_path)));
+            }
+
             // Materialize mask lazily (O(1) temporary RAM) guaranteeing exact mask_w == actual_w && mask_h == actual_h.
             std::filesystem::path resolved_mask_path;
             const bool has_tensor_mask = img.valid_mask.is_valid() || img.secondary_valid_mask.is_valid();
@@ -3968,10 +4055,17 @@ namespace lfs::slam {
                         resolved_mask_path = mdir / (core::utf8_to_path(img.name).stem().concat(".png"));
                         if (core::save_png(resolved_mask_path, resized.data(), actual_w, actual_h, 1, 8, 1))
                             ++result.mask_count;
+                        else if (persist_dataset)
+                            throw std::runtime_error(LOCF("capture.export_mask_write_failed",
+                                                          core::path_to_utf8(resolved_mask_path)));
                         else
                             resolved_mask_path.clear();
-                    } else if (data) {
-                        core::free_image(data);
+                    } else {
+                        if (data)
+                            core::free_image(data);
+                        if (persist_dataset)
+                            throw std::runtime_error(std::format("{}: {}", LOC("io.mask_decode_failed"),
+                                                                 core::path_to_utf8(img.source_mask_path)));
                     }
                 }
             } else if (has_tensor_mask) {
@@ -4012,6 +4106,9 @@ namespace lfs::slam {
                             if (core::save_png(resolved_mask_path, eroded.data(), actual_w, actual_h, 1, 8, 1)) {
                                 mask_cache[key] = resolved_mask_path;
                                 ++result.mask_count;
+                            } else if (persist_dataset) {
+                                throw std::runtime_error(LOCF("capture.export_mask_write_failed",
+                                                              core::path_to_utf8(resolved_mask_path)));
                             } else {
                                 resolved_mask_path.clear();
                             }
@@ -4024,14 +4121,14 @@ namespace lfs::slam {
                 const auto& root = ensure_cache_dir();
                 const auto image_dir = root / "images";
                 lfs::core::native_fs::create_directories(image_dir);
-                const auto image_path = image_dir / core::utf8_to_path(img.name);
-                stageImageFile(resolved_image_path, image_path);
+                const auto image_path = image_dir / core::utf8_to_path(published_name);
+                stageImageFile(resolved_image_path, image_path, /*allow_hardlink=*/false);
                 resolved_image_path = image_path;
                 if (!resolved_mask_path.empty()) {
                     const auto masks_dir = root / "masks";
                     lfs::core::native_fs::create_directories(masks_dir);
                     const auto mask_path = masks_dir / core::utf8_to_path(img.name).stem().concat(".png");
-                    stageImageFile(resolved_mask_path, mask_path);
+                    stageImageFile(resolved_mask_path, mask_path, /*allow_hardlink=*/false);
                     resolved_mask_path = mask_path;
                 }
 
@@ -4073,12 +4170,8 @@ namespace lfs::slam {
                     }
                     persistent_cameras.push_back(std::move(record));
                 }
-                auto& persistent_image = persistent_images.emplace_back();
-                persistent_image.id = img.id;
-                persistent_image.camera_id = camera_it->second;
-                persistent_image.qvec = img.qvec;
-                persistent_image.tvec = img.tvec;
-                persistent_image.name = img.name;
+                auto& record = persistent_images.emplace_back(sparseImageRecord(img, camera_it->second));
+                record.name = published_name;
             }
 
             const glm::dquat q(img.qvec[0], img.qvec[1], img.qvec[2], img.qvec[3]);
@@ -4107,7 +4200,7 @@ namespace lfs::slam {
                 decoded.radial,
                 decoded.tangential,
                 decoded.type,
-                img.name,
+                published_name,
                 resolved_image_path,
                 resolved_mask_path,
                 actual_w,
@@ -4120,6 +4213,18 @@ namespace lfs::slam {
         }
         if (report_masks)
             report(DatasetExportPhase::Masks, images.size(), images.size());
+
+        if (persist_dataset && result.mask_count > 0) {
+            const auto masks_dir = ensure_cache_dir() / "masks";
+            std::unordered_map<uint64_t, std::filesystem::path> white_mask_cache;
+            for (const auto& camera : out_cameras) {
+                if (camera->has_mask())
+                    continue;
+                auto mask_name = core::utf8_to_path(camera->image_name()).filename().replace_extension(".png");
+                stageAllValidMask(masks_dir / mask_name, camera->camera_width(), camera->camera_height(),
+                                  white_mask_cache, /*allow_hardlink=*/false);
+            }
+        }
 
         if (out_cameras.size() < 2) {
             throw std::runtime_error(

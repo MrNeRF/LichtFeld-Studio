@@ -8,8 +8,10 @@
 #include "io/error.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <span>
 #include <string>
@@ -65,11 +67,22 @@ namespace lfs::io {
         const std::filesystem::path& path,
         std::span<const ColmapBinaryPoint3DRecord> points);
 
+    [[nodiscard]] LFS_IO_API Result<void> write_colmap_points3D_binary(
+        const std::filesystem::path& path, size_t count,
+        const std::function<ColmapBinaryPoint3DRecord(size_t)>& point_at);
+
     // Write COLMAP text metadata into an existing sparse-model directory.
     LFS_IO_API void write_colmap_sparse_text(
         const std::filesystem::path& directory,
         std::span<const ColmapBinaryCameraRecord> cameras,
         std::span<const ColmapBinaryImageRecord> images,
         std::span<const ColmapBinaryPoint3DRecord> points);
+
+    LFS_IO_API void write_colmap_sparse_text(
+        const std::filesystem::path& directory,
+        std::span<const ColmapBinaryCameraRecord> cameras,
+        std::span<const ColmapBinaryImageRecord> images,
+        size_t point_count,
+        const std::function<ColmapBinaryPoint3DRecord(size_t)>& point_at);
 
 } // namespace lfs::io

@@ -4563,9 +4563,10 @@ namespace lfs::io {
         return {};
     }
 
-    Result<void> write_colmap_points3D_binary(
+    template <typename PointAt>
+    static Result<void> write_colmap_points3D_binary_impl(
         const std::filesystem::path& path,
-        const std::span<const ColmapBinaryPoint3DRecord> points) {
+        const size_t count, const PointAt& point_at) {
         std::ofstream stream(lfs::core::native_fs::native_path(path), std::ios::trunc | std::ios::binary);
         if (!stream.is_open()) {
             return make_error(ErrorCode::WRITE_FAILURE,
@@ -4573,8 +4574,9 @@ namespace lfs::io {
                               path);
         }
 
-        write_pod<uint64_t>(stream, static_cast<uint64_t>(points.size()));
-        for (const auto& point : points) {
+        write_pod<uint64_t>(stream, static_cast<uint64_t>(count));
+        for (size_t i = 0; i < count; ++i) {
+            const auto& point = point_at(i);
             write_pod<uint64_t>(stream, point.point3D_id);
             write_pod<double>(stream, point.xyz[0]);
             write_pod<double>(stream, point.xyz[1]);
@@ -4602,6 +4604,18 @@ namespace lfs::io {
                               path);
         }
         return {};
+    }
+
+    Result<void> write_colmap_points3D_binary(
+        const std::filesystem::path& path,
+        const std::span<const ColmapBinaryPoint3DRecord> points) {
+        return write_colmap_points3D_binary_impl(path, points.size(), [&](size_t i) -> const auto& { return points[i]; });
+    }
+
+    Result<void> write_colmap_points3D_binary(
+        const std::filesystem::path& path, const size_t count,
+        const std::function<ColmapBinaryPoint3DRecord(size_t)>& point_at) {
+        return write_colmap_points3D_binary_impl(path, count, point_at);
     }
 
     void write_cameras_binary_file(const fs::path& path,
@@ -4763,11 +4777,11 @@ namespace lfs::io {
         finalize_colmap_output(stream, path);
     }
 
-    void write_colmap_sparse_text(
+    static void write_colmap_sparse_text_impl(
         const std::filesystem::path& directory,
         const std::span<const ColmapBinaryCameraRecord> cameras,
         const std::span<const ColmapBinaryImageRecord> images,
-        const std::span<const ColmapBinaryPoint3DRecord> points) {
+        const auto& points) {
         std::vector<const ColmapBinaryCameraRecord*> ordered_cameras;
         ordered_cameras.reserve(cameras.size());
         for (const auto& camera : cameras)
@@ -4779,6 +4793,24 @@ namespace lfs::io {
         write_cameras_text_file(directory / "cameras.txt", entries);
         write_images_text_file(directory / "images.txt", images);
         write_points3D_text_file(directory / "points3D.txt", points);
+    }
+
+    void write_colmap_sparse_text(
+        const std::filesystem::path& directory,
+        const std::span<const ColmapBinaryCameraRecord> cameras,
+        const std::span<const ColmapBinaryImageRecord> images,
+        const std::span<const ColmapBinaryPoint3DRecord> points) {
+        write_colmap_sparse_text_impl(directory, cameras, images, points);
+    }
+
+    void write_colmap_sparse_text(
+        const std::filesystem::path& directory,
+        const std::span<const ColmapBinaryCameraRecord> cameras,
+        const std::span<const ColmapBinaryImageRecord> images,
+        const size_t point_count,
+        const std::function<ColmapBinaryPoint3DRecord(size_t)>& point_at) {
+        const auto points = std::views::iota(size_t{0}, point_count) | std::views::transform(point_at);
+        write_colmap_sparse_text_impl(directory, cameras, images, points);
     }
 
     void remove_obsolete_sparse_files(const fs::path& output_sparse_path, const bool wrote_binary) {

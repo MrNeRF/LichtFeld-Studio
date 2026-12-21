@@ -7,6 +7,7 @@
 #include "py_tensor.hpp"
 #include "python/python_runtime.hpp"
 #include "slam/calibration.hpp"
+#include "slam/colmap_export.hpp"
 #include "visualizer/core/parameter_manager.hpp"
 #include "visualizer/scene/scene_manager.hpp"
 #include <chrono>
@@ -570,6 +571,11 @@ namespace lfs::python {
                         built = session.buildInMemoryDataset(cache_path, max_points, sel);
                     }
                     return applySlamHandoff(std::move(built)); }, nb::arg("image_cache_dir") = "", nb::arg("max_points") = size_t(0), nb::arg("frame_selection") = nb::none(), "Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.")
+            .def("_validate_dataset_destination", [](const slam::Session& session, const std::string& destination) {
+                    const auto state = session.snapshot();
+                    if (!state)
+                        throw std::runtime_error("No SLAM snapshot available to export");
+                    slam::validateDatasetExportDestination(*state, core::utf8_to_path(destination)); }, nb::arg("destination"))
             .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation, const std::optional<nb::callable>& progress, const std::string& staging_dir) {
                     const auto selection = parseFrameSelection(frame_selection);
                     auto prepared = std::make_shared<PreparedSlamHandoff>();
