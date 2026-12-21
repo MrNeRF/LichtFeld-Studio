@@ -10,8 +10,13 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 namespace lfs::vis::detail {
+
+    inline bool camera_has_training_mask(const std::shared_ptr<core::Camera>& camera) {
+        return camera && (camera->mask_asset_uuid().has_value() || camera->has_mask());
+    }
 
     inline bool dispatch_unused_camera_mask_notice(const core::Scene& scene,
                                                    const core::param::MaskMode mode,
@@ -19,7 +24,7 @@ namespace lfs::vis::detail {
         if (mode != core::param::MaskMode::None || !post_notice)
             return false;
         if (!std::ranges::any_of(scene.getAllCameras(), [](const auto& camera) {
-                return camera && camera->mask_asset_uuid().has_value();
+                return camera_has_training_mask(camera);
             }))
             return false;
         post_notice();

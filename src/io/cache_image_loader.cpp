@@ -599,7 +599,8 @@ namespace lfs::io {
 
     lfs::core::Tensor load_rgba_image_cpu_decoded(
         const std::filesystem::path& path, const int resize_factor, const int max_width, void* const cuda_stream,
-        const bool decode_16bit, const bool exact_mask_alpha, const MaskedImageFill* masked_fill) {
+        const bool decode_16bit, const bool exact_mask_alpha, const MaskedImageFill* masked_fill,
+        const lfs::core::MaskSampling mask_sampling, const bool invert_three_class_alpha) {
         using namespace lfs::core;
         const auto stream = static_cast<cudaStream_t>(cuda_stream);
         const auto finish = [&](const auto* data, const int width, const int height, const int channels) {
@@ -608,7 +609,25 @@ namespace lfs::io {
             auto staging = upload_hwc(data, width, height, channels, stream);
             if (masked_fill)
                 fill_masked_image(staging, *masked_fill, staging.stream());
-            return hwc_to_chw(staging, resize_factor, max_width, false, stream, exact_mask_alpha);
+            auto resized = hwc_to_chw(staging, resize_factor, max_width, false, stream, exact_mask_alpha);
+            if (mask_sampling == MaskSampling::Continuous)
+                return resized;
+
+            const auto [target_width, target_height] =
+                resized_image_dimensions(width, height, resize_factor, max_width);
+            auto alpha = target_width == width && target_height == height
+                             ? resized.slice(0, 3, 4).squeeze(0).contiguous()
+                             : hwc_to_chw(
+                                   staging.slice(2, 3, 4).contiguous(), 1, 0, false, stream, exact_mask_alpha)
+                                   .squeeze(0);
+            if (invert_three_class_alpha) {
+                alpha.sync_to_stream(stream);
+                cuda::launch_mask_invert(
+                    alpha.template ptr<float>(), alpha.shape()[0], alpha.shape()[1], stream);
+            }
+            alpha = lanczos_resize_grayscale(
+                alpha, target_height, target_width, 2, stream, false, mask_sampling);
+            return Tensor::cat({resized.slice(0, 0, 3), alpha.unsqueeze(0)}, 0).contiguous();
         };
         if (decode_16bit) {
             auto [data, width, height, channels] = load_image_with_alpha_u16(path, 1, 0);

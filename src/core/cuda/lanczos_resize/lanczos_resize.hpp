@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "core/cuda/undistort/undistort.hpp"
 #include "core/tensor.hpp"
 
 namespace lfs::core {
@@ -43,7 +44,8 @@ namespace lfs::core {
         int output_w,
         int kernel_size = 2,
         cudaStream_t cuda_stream = nullptr,
-        bool normalize_mask = false);
+        bool normalize_mask = false,
+        MaskSampling sampling = MaskSampling::Continuous);
 
     /**
      * High-quality Lanczos resampling for planar 3-channel float images on GPU

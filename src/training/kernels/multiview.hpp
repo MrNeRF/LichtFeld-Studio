@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "core/cuda/undistort/undistort.hpp"
+#include <array>
 #include <span>
 
 namespace lfs::training {
@@ -26,6 +27,9 @@ namespace lfs::training {
     struct SourceImage {
         core::Tensor rgb, raw, alpha, depth, normal, validity, coverage;
         double pairs = 0, raw_error = 0, corrected_error = 0, valid_rays = 0, covered = 0, rejected_rays = 0;
+        double masked_pairs = 0;
+        std::array<double, 3> masked_raw_error{};
+        std::array<double, 3> masked_corrected_error{};
     };
-    SourceImage stitch_faces(std::span<const FaceImage> images);
+    SourceImage stitch_faces(std::span<const FaceImage> images, const core::Tensor& evaluation_mask = {});
 } // namespace lfs::training

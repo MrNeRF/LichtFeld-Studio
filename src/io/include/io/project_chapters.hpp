@@ -538,6 +538,9 @@ namespace lfs::io::project {
 
         // Preserve CLI step locks across in-process replace-load, never in PRMS.
         std::optional<std::string> cli_step_locked_strategy;
+        // Per temporal_auto_roles entry. In-process replace-load only, never serialized;
+        // PRMS restores every role as explicit.
+        std::array<bool, temporal_auto_roles.size()> mask_mode_explicit{true, true, true};
         std::string active_strategy = std::string(lfs::core::param::kStrategyMRNF);
         lfs::core::param::OptimizationParameters mcmc_session;
         lfs::core::param::OptimizationParameters mrnf_session;

@@ -333,6 +333,19 @@ class TestOptimizationParams:
         strategy_info = params.prop_info("strategy")
         assert strategy_info["needs_restart"] is True
 
+    def test_mask_preprocessing_properties_need_restart(self, lf):
+        """Mask preprocessing is frozen while a loader runs; direct setters share set()."""
+        params = lf.optimization_params()
+        for prop in ("mask_mode", "invert_masks", "mask_threshold", "use_alpha_as_mask"):
+            assert params.prop_info(prop)["needs_restart"] is True
+
+        original = params.invert_masks
+        try:
+            params.invert_masks = not original
+            assert params.invert_masks is (not original)
+        finally:
+            params.invert_masks = original
+
     def test_unknown_property_raises(self, lf):
         """Accessing unknown property should raise RuntimeError."""
         params = lf.optimization_params()

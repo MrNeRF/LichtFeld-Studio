@@ -611,17 +611,19 @@ namespace lfs::core {
         int target_width = source_width;
         int target_height = source_height;
         if (resize_factor == 2 || resize_factor == 4 || resize_factor == 8) {
-            target_width = std::max(1, target_width / resize_factor);
-            target_height = std::max(1, target_height / resize_factor);
+            target_width = (std::max)(1, target_width / resize_factor);
+            target_height = (std::max)(1, target_height / resize_factor);
         } else if (resize_factor > 1) {
             LOG_ERROR("load_image: unsupported resize factor {}", resize_factor);
         }
         if (max_width > 0 && (target_width > max_width || target_height > max_width)) {
             if (target_width > target_height) {
-                target_height = std::max(1, max_width * target_height / target_width);
+                target_height = (std::max)(
+                    1, static_cast<int>(static_cast<std::int64_t>(max_width) * target_height / target_width));
                 target_width = max_width;
             } else {
-                target_width = std::max(1, max_width * target_width / target_height);
+                target_width = (std::max)(
+                    1, static_cast<int>(static_cast<std::int64_t>(max_width) * target_width / target_height));
                 target_height = max_width;
             }
         }

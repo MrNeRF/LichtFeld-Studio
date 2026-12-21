@@ -360,12 +360,14 @@ namespace lfs::core::param {
                        "Attention mask behavior during training")
             .locale("training_params.mask_mode")
             .tooltip("training.tooltip.mask_mode")
+            .flags(PROP_NEEDS_RESTART)
             .all_strategies()
             .bool_prop(&OptimizationParameters::invert_masks,
                        "invert_masks", "Invert Masks", d.invert_masks,
                        "Swap object and background in masks")
             .locale("training_params.invert_masks")
             .tooltip("training.tooltip.invert_masks")
+            .flags(PROP_NEEDS_RESTART)
             .all_strategies()
             .float_prop(&OptimizationParameters::mask_threshold,
                         "mask_threshold", "Mask Threshold", d.mask_threshold, 0.0f, 1.0f,
@@ -374,6 +376,7 @@ namespace lfs::core::param {
             .tooltip("training.tooltip.mask_threshold")
             .precision(3)
             .ui_step(0.05)
+            .flags(PROP_NEEDS_RESTART)
             .all_strategies()
             .float_prop(&OptimizationParameters::mask_opacity_penalty_weight,
                         "mask_opacity_penalty_weight", "Penalty Weight", d.mask_opacity_penalty_weight, 0.0f, 10.0f,
@@ -396,6 +399,7 @@ namespace lfs::core::param {
                        "Use alpha channel from RGBA images as mask source")
             .locale("training_params.use_alpha_as_mask")
             .tooltip("training.tooltip.use_alpha_as_mask")
+            .flags(PROP_NEEDS_RESTART)
             .all_strategies()
             .bool_prop(&OptimizationParameters::use_depth_loss,
                        "use_depth_loss", "Use Depth Loss", d.use_depth_loss,

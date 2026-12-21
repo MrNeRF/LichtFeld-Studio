@@ -70,6 +70,7 @@
 #include "lfs/training/vram_ledger.hpp"
 #include "lidar/lidar_mono_fusion.hpp"
 #include "losses/losses.hpp"
+#include "mask_policy.hpp"
 #include "metrics/eval_mask.hpp"
 #include "noise_infill.hpp"
 #include "normal_auto_generate.hpp"
@@ -1599,13 +1600,14 @@ namespace lfs::training {
             group.mode = opt.mask_mode;
             return;
         }
-        const bool bands = opt.mask_mode == MaskMode::SegmentAndIgnore;
+        const bool bands = mask_sampling_for(opt.mask_mode) == MaskSampling::ThreeClass;
+        const bool invert_masks = training_inverts_masks(opt.mask_mode, opt.invert_masks);
         std::vector<uint64_t> revisions;
         revisions.reserve(group.cameras.size());
         for (auto* view : group.cameras)
             revisions.push_back(view->mask_revision());
         if (group.mask_revisions == revisions && group.mode == opt.mask_mode && group.threshold == opt.mask_threshold &&
-            group.invert == opt.invert_masks && group.use_alpha == opt.use_alpha_as_mask)
+            group.invert == invert_masks && group.use_alpha == opt.use_alpha_as_mask)
             return;
 
         // Hash a shared file-backed source mask so identical static camera masks
@@ -1641,13 +1643,13 @@ namespace lfs::training {
                         std::memcpy(&threshold_bits, &opt.mask_threshold, sizeof(threshold_bits));
                         cache_key.emplace(group.lens_group_id, h1, h2, total_bytes,
                                           static_cast<int>(opt.mask_mode), threshold_bits,
-                                          opt.invert_masks, opt.use_alpha_as_mask);
+                                          invert_masks, opt.use_alpha_as_mask);
                         if (const auto found = parent_mask_area_cache_.find(*cache_key);
                             found != parent_mask_area_cache_.end()) {
                             group.retained_scale = found->second;
                             group.mode = opt.mask_mode;
                             group.threshold = opt.mask_threshold;
-                            group.invert = opt.invert_masks;
+                            group.invert = invert_masks;
                             group.use_alpha = opt.use_alpha_as_mask;
                             group.mask_revisions = std::move(revisions);
                             return;
@@ -1686,12 +1688,14 @@ namespace lfs::training {
                         src = src.squeeze(0);
                     else if (src.ndim() == 3 && src.shape()[2] == 1)
                         src = src.squeeze(2);
-                    if (opt.invert_masks)
+                    if (invert_masks)
                         src = Tensor::full(src.shape(), 1.0f, src.device()) - src;
                     const auto scaled = prepare_undistort_params(
                         view.undistort_params(), static_cast<int>(src.shape()[1]), static_cast<int>(src.shape()[0]),
                         params_.dataset.resize_factor, params_.dataset.max_width);
-                    mask = undistort_mask_area(src, scaled, stream);
+                    mask = undistort_mask_area(
+                        src, scaled, stream,
+                        mask_sampling_for(opt.mask_mode));
                     if (!bands && opt.mask_threshold > 0)
                         mask = cuda::threshold_mask(mask, final_threshold);
                 }
@@ -1723,9 +1727,11 @@ namespace lfs::training {
                     view.undistort_params(), static_cast<int>(source_file_mask.shape()[1]),
                     static_cast<int>(source_file_mask.shape()[0]),
                     params_.dataset.resize_factor, params_.dataset.max_width);
-                mask = undistort_mask_area(source_file_mask, scaled, stream);
+                mask = undistort_mask_area(
+                    source_file_mask, scaled, stream,
+                    mask_sampling_for(opt.mask_mode));
                 cuda::quantize_mask_to_byte_grid(mask, false);
-                if (opt.invert_masks)
+                if (invert_masks)
                     mask = Tensor::full(mask.shape(), 1.0f, mask.device()) - mask;
                 if (!bands && opt.mask_threshold > 0)
                     mask = cuda::threshold_mask(mask, final_threshold);
@@ -1738,8 +1744,10 @@ namespace lfs::training {
                                 .contiguous();
                 const auto scaled = prepare_undistort_params(view.undistort_params(), alpha.shape()[1], alpha.shape()[0],
                                                              params_.dataset.resize_factor, params_.dataset.max_width);
-                mask = undistort_mask_area(alpha, scaled, stream);
-                if (opt.invert_masks)
+                mask = undistort_mask_area(
+                    alpha, scaled, stream,
+                    mask_sampling_for(opt.mask_mode));
+                if (invert_masks)
                     mask = mask * (-1.f) + 1.f;
                 if (!bands && opt.mask_threshold > 0)
                     mask = mask.ge(opt.mask_threshold);
@@ -1758,7 +1766,7 @@ namespace lfs::training {
             parent_mask_area_cache_.emplace(*cache_key, group.retained_scale);
         group.mode = opt.mask_mode;
         group.threshold = opt.mask_threshold;
-        group.invert = opt.invert_masks;
+        group.invert = invert_masks;
         group.use_alpha = opt.use_alpha_as_mask;
         group.mask_revisions = std::move(revisions);
     }
@@ -2572,10 +2580,10 @@ namespace lfs::training {
             return std::unexpected(std::string(refreshed.error().user_message()));
         }
 
-        // Segment and ignore does not support mask invert
-        if (opt.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore && opt.invert_masks) {
+        const bool effective_invert = training_inverts_masks(opt.mask_mode, opt.invert_masks);
+        if (effective_invert != opt.invert_masks) {
             LOG_WARN("invert_masks is ignored in SegmentAndIgnore mode (would scramble the mask bands)");
-            params_.optimization.invert_masks = false;
+            params_.optimization.invert_masks = effective_invert;
         }
 
         // AlphaConsistent evaluation does not use masks. With eval_all, the
@@ -6099,6 +6107,58 @@ namespace lfs::training {
         training_complete_ = false;
     }
 
+    void Trainer::preserve_active_mask_preprocessing(
+        lfs::core::param::TrainingParameters& update) const {
+        if (!mask_preprocessing_active_)
+            return;
+
+        auto& opt = update.optimization;
+        const auto& current = params_.optimization;
+        const bool changed =
+            opt.mask_mode != current.mask_mode ||
+            opt.invert_masks != current.invert_masks ||
+            opt.mask_threshold != current.mask_threshold ||
+            opt.use_alpha_as_mask != current.use_alpha_as_mask;
+        if (!changed)
+            return;
+
+        opt.mask_mode = current.mask_mode;
+        opt.invert_masks = current.invert_masks;
+        opt.mask_threshold = current.mask_threshold;
+        opt.use_alpha_as_mask = current.use_alpha_as_mask;
+        LOG_WARN("Mask settings are fixed while training runs; reset training to change them");
+    }
+
+    std::optional<lfs::core::param::TrainingParameters> Trainer::consume_pending_params_locked(
+        bool& bg_image_path_changed,
+        bool& bg_setting_changed,
+        bool& mask_setting_changed,
+        std::string& validation_error) {
+        if (!pending_params_) {
+            return std::nullopt;
+        }
+        auto update = std::move(pending_params_);
+        pending_params_.reset();
+        preserve_active_popspa_parameters(*update);
+        preserve_active_mask_preprocessing(*update);
+        validation_error = update->validate();
+        if (!validation_error.empty()) {
+            return std::nullopt;
+        }
+        bg_image_path_changed =
+            update->optimization.bg_image_path != params_.optimization.bg_image_path;
+        bg_setting_changed =
+            update->optimization.bg_mode != params_.optimization.bg_mode ||
+            update->optimization.bg_color != params_.optimization.bg_color;
+        mask_setting_changed =
+            update->optimization.mask_mode != params_.optimization.mask_mode ||
+            update->optimization.invert_masks != params_.optimization.invert_masks ||
+            update->optimization.mask_threshold != params_.optimization.mask_threshold ||
+            update->optimization.use_alpha_as_mask != params_.optimization.use_alpha_as_mask;
+        params_ = *update;
+        return update;
+    }
+
     void Trainer::setParams(const lfs::core::param::TrainingParameters& params) {
         if (const auto validation_error = params.validate(); !validation_error.empty()) {
             LOG_ERROR("Rejected invalid training parameter update: {}", validation_error);
@@ -6108,31 +6168,29 @@ namespace lfs::training {
         auto accepted = with_colors_only(params);
         accepted.optimization.bg_modulation =
             (accepted.optimization.bg_mode == lfs::core::param::BackgroundMode::Modulation);
+        std::optional<lfs::core::param::TrainingParameters> update;
         bool bg_image_path_changed = false;
         bool bg_setting_changed = false;
         bool mask_setting_changed = false;
+        std::string validation_error;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
-            const auto& current = pending_params_ ? *pending_params_ : params_;
-            if (is_running_.load(std::memory_order_acquire)) {
-                pending_params_ = accepted;
+            pending_params_ = std::move(accepted);
+            // A running trainer installs the update at its next safe point.
+            if (is_running_.load(std::memory_order_acquire))
                 return;
-            }
-            preserve_active_popspa_parameters(accepted);
-            bg_image_path_changed =
-                accepted.optimization.bg_image_path != current.optimization.bg_image_path;
-            bg_setting_changed =
-                accepted.optimization.bg_mode != current.optimization.bg_mode ||
-                accepted.optimization.bg_color != current.optimization.bg_color;
-            mask_setting_changed =
-                accepted.optimization.mask_mode != current.optimization.mask_mode ||
-                accepted.optimization.invert_masks != current.optimization.invert_masks ||
-                accepted.optimization.mask_threshold != current.optimization.mask_threshold ||
-                accepted.optimization.use_alpha_as_mask != current.optimization.use_alpha_as_mask;
-            params_ = accepted;
-            pending_params_.reset();
+            // Stopped-state check and installation remain atomic under params_mutex_.
+            update = consume_pending_params_locked(
+                bg_image_path_changed, bg_setting_changed, mask_setting_changed, validation_error);
         }
-        apply_param_side_effects(accepted, bg_image_path_changed, bg_setting_changed, mask_setting_changed);
+        if (!validation_error.empty()) {
+            LOG_ERROR("Rejected invalid training parameter update after preserving active settings: {}",
+                      validation_error);
+            return;
+        }
+        if (update) {
+            apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed, mask_setting_changed);
+        }
     }
 
     void Trainer::set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer) {
@@ -6146,27 +6204,20 @@ namespace lfs::training {
         bool bg_image_path_changed = false;
         bool bg_setting_changed = false;
         bool mask_setting_changed = false;
+        std::string validation_error;
         {
             std::lock_guard<std::mutex> lock(params_mutex_);
-            if (!pending_params_) {
-                return;
-            }
-            update = std::move(pending_params_);
-            pending_params_.reset();
-            preserve_active_popspa_parameters(*update);
-            bg_image_path_changed =
-                update->optimization.bg_image_path != params_.optimization.bg_image_path;
-            bg_setting_changed =
-                update->optimization.bg_mode != params_.optimization.bg_mode ||
-                update->optimization.bg_color != params_.optimization.bg_color;
-            mask_setting_changed =
-                update->optimization.mask_mode != params_.optimization.mask_mode ||
-                update->optimization.invert_masks != params_.optimization.invert_masks ||
-                update->optimization.mask_threshold != params_.optimization.mask_threshold ||
-                update->optimization.use_alpha_as_mask != params_.optimization.use_alpha_as_mask;
-            params_ = *update;
+            update = consume_pending_params_locked(
+                bg_image_path_changed, bg_setting_changed, mask_setting_changed, validation_error);
         }
-        apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed, mask_setting_changed);
+        if (!validation_error.empty()) {
+            LOG_ERROR("Rejected invalid training parameter update after preserving active settings: {}",
+                      validation_error);
+            return;
+        }
+        if (update) {
+            apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed, mask_setting_changed);
+        }
     }
 
     void Trainer::apply_param_side_effects(
@@ -8704,7 +8755,9 @@ namespace lfs::training {
         const ThinStructureMapKey key{camera_uid, height, width, edge_weight_preprocessing_generation_,
                                       masked ? photometric_mask.data_ptr() : nullptr, mask_mode,
                                       masked ? params_.optimization.mask_threshold : 0.0f,
-                                      masked && params_.optimization.invert_masks};
+                                      masked && training_inverts_masks(
+                                                    params_.optimization.mask_mode,
+                                                    params_.optimization.invert_masks)};
         if (thin_structure_map_key_ == key) {
             thin_structure_map_buffer_.sync_to_stream(image.stream());
             return thin_structure_map_buffer_;
@@ -9065,7 +9118,9 @@ namespace lfs::training {
             use_ignore_masks,
             params_.dataset.resize_factor,
             params_.dataset.max_width,
-            params_.optimization.invert_masks,
+            training_inverts_masks(
+                params_.optimization.mask_mode,
+                params_.optimization.invert_masks),
             params_.optimization.mask_threshold,
             training_stream_,
             48,
@@ -9312,8 +9367,11 @@ namespace lfs::training {
         auto mask = !composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0
                         ? pipelined_mask_
                         : camera.load_and_get_mask(params_.dataset.resize_factor, params_.dataset.max_width,
-                                                   opt.invert_masks, opt.mask_threshold,
-                                                   opt.mask_mode != MaskMode::SegmentAndIgnore);
+                                                   training_inverts_masks(opt.mask_mode, opt.invert_masks),
+                                                   opt.mask_threshold,
+                                                   binarizes_mask(opt.mask_mode),
+                                                   true,
+                                                   mask_sampling_for(opt.mask_mode));
         if (!mask.is_valid() || mask.numel() == 0)
             return std::nullopt;
         return BackgroundSHMask{.mask = std::move(mask),
@@ -9722,7 +9780,7 @@ namespace lfs::training {
                                 return cam->load_and_get_mask(
                                     params_.dataset.resize_factor,
                                     params_.dataset.max_width,
-                                    step_params.invert_masks,
+                                    training_inverts_masks(step_params.mask_mode, step_params.invert_masks),
                                     step_params.mask_threshold,
                                     /*binarize=*/true);
                             };
@@ -10279,9 +10337,13 @@ namespace lfs::training {
                                     : cam->load_and_get_mask(
                                           params_.dataset.resize_factor,
                                           params_.dataset.max_width,
-                                          params_.optimization.invert_masks,
+                                          training_inverts_masks(
+                                              mask_mode,
+                                              params_.optimization.invert_masks),
                                           params_.optimization.mask_threshold,
-                                          mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore);
+                                          binarizes_mask(mask_mode),
+                                          true,
+                                          mask_sampling_for(mask_mode));
                         }
                         edge_weight_map = get_edge_weight_map(source_gt, photometric_mask);
                         edge_weight_scoring_active_ = true;
@@ -10994,9 +11056,11 @@ namespace lfs::training {
                                     mask = cam->load_and_get_mask(
                                         params_.dataset.resize_factor,
                                         params_.dataset.max_width,
-                                        step_params.invert_masks,
+                                        training_inverts_masks(step_params.mask_mode, step_params.invert_masks),
                                         step_params.mask_threshold,
-                                        step_params.mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore);
+                                        binarizes_mask(step_params.mask_mode),
+                                        true,
+                                        mask_sampling_for(step_params.mask_mode));
                                 }
                             }
                             const auto structure_map = prepare_target(corrected_image, mask, use_mask);
@@ -11109,9 +11173,11 @@ namespace lfs::training {
                                 mask_tile = cam->load_and_get_mask(
                                     params_.dataset.resize_factor,
                                     params_.dataset.max_width,
-                                    step_params.invert_masks,
+                                    training_inverts_masks(step_params.mask_mode, step_params.invert_masks),
                                     step_params.mask_threshold,
-                                    step_params.mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore);
+                                    binarizes_mask(step_params.mask_mode),
+                                    true,
+                                    mask_sampling_for(step_params.mask_mode));
                             }
                         }
                         const bool grid_active_this_iter =
@@ -14752,10 +14818,14 @@ namespace lfs::training {
                     LOG_WARN("Mask refresh before training run reported: {}", refreshed.error().user_message());
                 }
                 aux_pipeline_config.fill_masked_rgb = true;
-                aux_pipeline_config.mask_keep_high_band = params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore;
-                aux_pipeline_config.invert_masks = params_.optimization.invert_masks;
+                aux_pipeline_config.mask_keep_high_band =
+                    mask_sampling_for(params_.optimization.mask_mode) == lfs::core::MaskSampling::ThreeClass;
+                aux_pipeline_config.invert_masks = training_inverts_masks(
+                    params_.optimization.mask_mode,
+                    params_.optimization.invert_masks);
                 aux_pipeline_config.mask_threshold = params_.optimization.mask_threshold;
-                if (params_.optimization.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) {
+                aux_pipeline_config.mask_mode = params_.optimization.mask_mode;
+                if (!binarizes_mask(params_.optimization.mask_mode)) {
                     aux_pipeline_config.mask_threshold = 0.0f;
                 }
                 if (params_.optimization.use_alpha_as_mask && alpha_available) {
@@ -14897,6 +14967,14 @@ namespace lfs::training {
                          groups->size(), train_dataset_->size());
                 camera_groups = std::move(groups);
             }
+            {
+                std::lock_guard lock(params_mutex_);
+                mask_preprocessing_active_ = true;
+            }
+            auto mask_preprocessing_guard = makeScopeGuard([this]() {
+                std::lock_guard lock(params_mutex_);
+                mask_preprocessing_active_ = false;
+            });
             auto train_dataloader = create_infinite_pipelined_dataloader(
                 train_dataset_,
                 pipelined_config,

@@ -18,6 +18,7 @@
 #include "licht_test_support.hpp"
 #include "training/components/calibration_correction.hpp"
 #include "training/dataset.hpp"
+#include "training/kernels/parent_projection.cuh"
 #include "training/metrics/eval_image_labels.hpp"
 #include "training/metrics/eval_mask.hpp"
 #include "training/metrics/metrics.hpp"
@@ -356,6 +357,67 @@ TEST(GeomMetricHelpers, ParentFrameNormalAndDirectDepthAbsRel) {
     const auto relative = median_depth_absrel(cpu_hw({8.f}, 1, 1), {{.5f, .5f, 10.f}});
     ASSERT_TRUE(relative);
     EXPECT_FLOAT_EQ(*relative, 0.2f);
+}
+
+TEST(GeomMetricHelpers, AccumulatedDepthAbsRelDividesByAlpha) {
+    const auto depth = cpu_hw({5.0f}, 1, 1);
+    const auto alpha = cpu_hw({0.5f}, 1, 1);
+    const std::vector<lfs::training::DepthAbsRelSample> samples{{0.5f, 0.5f, 10.0f}};
+
+    const auto normalized = median_depth_absrel(depth, samples, alpha);
+    const auto unnormalized = median_depth_absrel(depth, samples);
+    ASSERT_TRUE(normalized.has_value());
+    ASSERT_TRUE(unnormalized.has_value());
+    EXPECT_FLOAT_EQ(*normalized, 0.0f);
+    EXPECT_FLOAT_EQ(*unnormalized, 0.5f);
+}
+
+TEST(GeomMetricHelpers, AccumulatedDepthAndAlphaUseTheSameBilinearFootprint) {
+    const auto depth = cpu_hw({2.5f, 7.5f, 2.5f, 7.5f}, 2, 2);
+    const auto alpha = cpu_hw({0.25f, 0.75f, 0.25f, 0.75f}, 2, 2);
+    const auto absrel = median_depth_absrel(depth, {{1.0f, 1.0f, 10.0f}}, alpha);
+
+    ASSERT_TRUE(absrel.has_value());
+    EXPECT_FLOAT_EQ(*absrel, 0.0f);
+}
+
+TEST(GeomMetricHelpers, AccumulatedDepthSupportsPartiallyEmptyFootprint) {
+    const auto depth = cpu_hw({0.0f, 10.0f, 0.0f, 10.0f}, 2, 2);
+    const auto alpha = cpu_hw({0.0f, 1.0f, 0.0f, 1.0f}, 2, 2);
+    const auto absrel = median_depth_absrel(depth, {{1.0f, 1.0f, 10.0f}}, alpha);
+
+    ASSERT_TRUE(absrel.has_value());
+    EXPECT_NEAR(*absrel, 0.0f, 1.0e-6f);
+}
+
+TEST(GeomMetricHelpers, AccumulatedDepthIgnoresZeroWeightEmptyTaps) {
+    const auto depth = cpu_hw({10.0f, 0.0f, 0.0f, 0.0f}, 2, 2);
+    const auto alpha = cpu_hw({1.0f, 0.0f, 0.0f, 0.0f}, 2, 2);
+    const auto absrel = median_depth_absrel(depth, {{0.5f, 0.5f, 10.0f}}, alpha);
+
+    ASSERT_TRUE(absrel.has_value());
+    EXPECT_FLOAT_EQ(*absrel, 0.0f);
+}
+
+TEST(GeomMetricHelpers, AccumulatedDepthIgnoresZeroWeightNonfiniteTaps) {
+    const float invalid = std::numeric_limits<float>::quiet_NaN();
+    const auto depth = cpu_hw({10.0f, invalid, 0.0f, 0.0f}, 2, 2);
+    const auto alpha = cpu_hw({1.0f, invalid, 0.0f, 0.0f}, 2, 2);
+    const auto absrel = median_depth_absrel(depth, {{0.5f, 0.5f, 10.0f}}, alpha);
+
+    ASSERT_TRUE(absrel.has_value());
+    EXPECT_FLOAT_EQ(*absrel, 0.0f);
+}
+
+TEST(GeomMetricHelpers, DirectDepthStillRejectsZeroWeightEmptyTaps) {
+    const auto depth = cpu_hw({10.0f, 0.0f, 0.0f, 0.0f}, 2, 2);
+    EXPECT_FALSE(median_depth_absrel(depth, {{0.5f, 0.5f, 10.0f}}).has_value());
+}
+
+TEST(GeomMetricHelpers, ZeroAlphaSkipsAllDepthSamples) {
+    const auto depth = cpu_hw({10.0f, 10.0f, 10.0f, 10.0f}, 2, 2);
+    const auto alpha = cpu_hw({0.0f, 0.0f, 0.0f, 0.0f}, 2, 2);
+    EXPECT_FALSE(median_depth_absrel(depth, {{1.0f, 1.0f, 10.0f}}, alpha).has_value());
 }
 
 TEST(GeomMetricHelpers, MatchingNormalsYieldZeroAngle) {
@@ -1748,6 +1810,141 @@ TEST(MetricsEvaluatorGeom, NativeFisheyeGutAbsRelUsesRadialDepth) {
     ASSERT_TRUE(metrics.valid);
     ASSERT_TRUE(metrics.depth_absrel.has_value());
     EXPECT_LT(*metrics.depth_absrel, 0.05f);
+
+    std::filesystem::remove_all(tmp);
+}
+
+TEST(MetricsEvaluatorGeom, NativeFisheyeGutPartialAlphaNormalizesAccumulatedRadialDepth) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    ensure_image_loader();
+
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_geom_metrics_fisheye_alpha_depth";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    constexpr int kSize = 64;
+    constexpr float kFocal = 32.0f;
+    constexpr float kAlpha = 0.5f;
+    const float radial_depth = std::sqrt(41.0f);
+    const auto image_path = tmp / "gt.png";
+    write_rgb_png(image_path, 128, 128, 128, kSize, kSize);
+
+    auto R = Tensor::eye(3, Device::CUDA);
+    auto T = Tensor::from_vector({0.0f, 0.0f, 4.0f}, {3}, Device::CUDA);
+    auto cam = std::make_shared<Camera>(
+        R, T, kFocal, kFocal, 0.5f * kSize, 0.5f * kSize,
+        Tensor(), Tensor(), CameraModelType::FISHEYE,
+        image_path.filename().string(), image_path, std::filesystem::path{},
+        kSize, kSize, 0);
+    const float theta = std::atan2(4.0f, 5.0f);
+    cam->set_sfm_observations({Camera::SfmObservation{
+        .u = 0.5f * kSize + kFocal * theta,
+        .v = 0.5f * kSize,
+        .x = 4.0f,
+        .y = 0.0f,
+        .z = 1.0f}});
+    auto dataset = std::make_shared<CameraDataset>(
+        std::vector<std::shared_ptr<Camera>>{cam}, DatasetConfig{}, CameraDataset::Split::ALL);
+
+    lfs::training::EvaluationViewSource source;
+    source.depth_is_alpha_accumulated = true;
+    source.render = [radial_depth](Camera&, Camera& render_camera, float)
+        -> lfs::Result<lfs::training::EvaluationRenderResult> {
+        const auto height = static_cast<size_t>(render_camera.image_height());
+        const auto width = static_cast<size_t>(render_camera.image_width());
+        lfs::training::RenderOutput output;
+        output.image = Tensor::full({size_t{3}, height, width}, 0.5f, Device::CUDA);
+        output.alpha = Tensor::full({size_t{1}, height, width}, kAlpha, Device::CUDA);
+        output.depth = Tensor::full({size_t{1}, height, width}, kAlpha * radial_depth, Device::CUDA);
+        return lfs::training::EvaluationRenderResult{.output = std::move(output)};
+    };
+
+    auto params = make_eval_params(tmp / "out");
+    params.optimization.gut = true;
+    std::filesystem::create_directories(params.dataset.output_path);
+    MetricsEvaluator evaluator(params);
+    const auto metrics = evaluator.evaluate_views(
+        1, dataset, source, Tensor::zeros({3}, Device::CUDA));
+    ASSERT_TRUE(metrics.valid);
+    ASSERT_TRUE(metrics.depth_absrel.has_value());
+    EXPECT_LT(*metrics.depth_absrel, 1.0e-6f);
+
+    std::filesystem::remove_all(tmp);
+}
+
+TEST(MetricsEvaluatorGeom, StitchedParentAbsRelNormalizesAccumulatedRadialDepth) {
+    if (!torch::cuda::is_available()) {
+        GTEST_SKIP() << "CUDA not available";
+    }
+    ensure_image_loader();
+
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_geom_metrics_parent_depth";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    constexpr int kW = 64;
+    constexpr int kH = 32;
+    constexpr float kAlpha = 0.5f;
+    constexpr float kRadius = 5.0f;
+    const auto image_path = tmp / "gt.png";
+    write_rgb_png(image_path, 128, 128, 128, kH, kW);
+
+    Camera photograph(
+        Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+        0, 0, 0, 0, Tensor{}, Tensor{}, CameraModelType::EQUIRECTANGULAR,
+        image_path.filename().string(), image_path, std::filesystem::path{}, kW, kH, 0);
+    const auto plan = lfs::core::plan_camera_views_default(photograph);
+    ASSERT_FALSE(plan.empty());
+    constexpr float kSampleU = 0.5f * kW + 0.5f;
+    constexpr float kSampleV = 0.5f * kH + 0.5f;
+    float3 direction{};
+    ASSERT_TRUE(lfs::training::parent::unproject(
+        plan.front().params, kSampleU, kSampleV,
+        lfs::core::fisheye_radial_limit(plan.front().params.distortion), direction));
+    photograph.set_sfm_observations({Camera::SfmObservation{
+        .u = kSampleU,
+        .v = kSampleV,
+        .x = kRadius * direction.x,
+        .y = kRadius * direction.y,
+        .z = kRadius * direction.z}});
+
+    auto views = lfs::core::make_camera_views(photograph, plan, 10);
+    auto dataset = std::make_shared<CameraDataset>(views, DatasetConfig{}, CameraDataset::Split::ALL);
+    lfs::training::EvaluationViewSource source;
+    source.depth_is_alpha_accumulated = true;
+    source.render = [](Camera& view, Camera& camera, float)
+        -> lfs::Result<lfs::training::EvaluationRenderResult> {
+        const auto& lens = view.undistort_params();
+        const int width = camera.image_width();
+        const int height = camera.image_height();
+        std::vector<float> accumulated(static_cast<size_t>(width) * height);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                const auto ray = lfs::training::parent::ray(lens, x + 0.5f, y + 0.5f);
+                accumulated[static_cast<size_t>(y) * width + x] =
+                    kAlpha * kRadius / std::sqrt(ray.x * ray.x + ray.y * ray.y + ray.z * ray.z);
+            }
+        }
+        lfs::training::RenderOutput output;
+        output.image = Tensor::full({3, static_cast<size_t>(height), static_cast<size_t>(width)},
+                                    0.5f, Device::CUDA);
+        output.alpha = Tensor::full({static_cast<size_t>(height), static_cast<size_t>(width)},
+                                    kAlpha, Device::CUDA);
+        output.depth = Tensor::from_vector(
+            accumulated, {static_cast<size_t>(height), static_cast<size_t>(width)}, Device::CUDA);
+        return lfs::training::EvaluationRenderResult{.output = std::move(output)};
+    };
+
+    auto params = make_eval_params(tmp / "out");
+    params.optimization.undistort = true;
+    params.optimization.eval_space = lfs::core::param::EvalSpace::Distorted;
+    std::filesystem::create_directories(params.dataset.output_path);
+    MetricsEvaluator evaluator(params);
+    const auto metrics = evaluator.evaluate_views(
+        1, dataset, source, Tensor::zeros({3}, Device::CUDA));
+    ASSERT_TRUE(metrics.valid);
+    ASSERT_TRUE(metrics.depth_absrel.has_value());
+    EXPECT_LT(*metrics.depth_absrel, 0.01f);
 
     std::filesystem::remove_all(tmp);
 }

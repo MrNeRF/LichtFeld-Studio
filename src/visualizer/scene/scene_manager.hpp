@@ -284,7 +284,7 @@ namespace lfs::vis {
         core::NodeId getActiveSelectionCropPolygonId() const;
 
         std::expected<void, std::string> loadDataset(const std::filesystem::path& path,
-                                                     const lfs::core::param::TrainingParameters& params);
+                                                     lfs::core::param::TrainingParameters& params);
 
         // Import COLMAP cameras only (no images required)
         // Loads cameras from sparse folder and displays frustums without needing image files
@@ -300,7 +300,7 @@ namespace lfs::vis {
         // The LoadResult comes from background thread, scene modification happens on main thread
         std::expected<void, std::string> applyLoadedDataset(
             const std::filesystem::path& path,
-            const lfs::core::param::TrainingParameters& params,
+            lfs::core::param::TrainingParameters& params,
             lfs::io::LoadResult&& load_result,
             bool* storage_adopted = nullptr);
 

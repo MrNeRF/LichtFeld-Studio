@@ -19,17 +19,36 @@ namespace lfs::training::parent {
     __host__ __device__ inline float project(const UndistortParams& p, float3 d, float2& pixel) {
         const auto* r = p.view_rotation;
         const float z = r[2] * d.x + r[5] * d.y + r[8] * d.z;
-        if (z > 0) {
+        if (z > 0 && z <= FLT_MAX) {
             pixel = {p.dst_cx + p.dst_fx * (r[0] * d.x + r[3] * d.y + r[6] * d.z) / z,
                      p.dst_cy + p.dst_fy * (r[1] * d.x + r[4] * d.y + r[7] * d.z) / z};
+        } else {
+            pixel = {FLT_MAX, FLT_MAX};
         }
         return z;
+    }
+
+    __host__ __device__ inline bool projection_in_chart(
+        const UndistortParams& lens, const float z, const float2 pixel) {
+        return z > 0 && z <= FLT_MAX &&
+               pixel.x >= 0 && pixel.x < lens.dst_width &&
+               pixel.y >= 0 && pixel.y < lens.dst_height;
     }
 
     // Round trips through two chart intrinsics perturb equal depths by a
     // few float ulps. Keep the first chart for such ties on both paths.
     __host__ __device__ inline bool dominates(float z, float previous) {
         return z > previous * (1.f + 8 * FLT_EPSILON);
+    }
+
+    __host__ __device__ inline float chart_support(const UndistortParams& lens, float2 pixel, float cosine) {
+        const float margin = fminf(fminf(pixel.x, lens.dst_width - pixel.x),
+                                   fminf(pixel.y, lens.dst_height - pixel.y));
+        const float context = fminf(10.f, .04f * fminf(lens.dst_fx, lens.dst_fy));
+        const float t = fminf(1.f, fmaxf(0.f, (margin - context) * .2f));
+        const float z2 = cosine * cosine;
+        const float z4 = z2 * z2;
+        return t * t * (3 - 2 * t) * (z4 * z4);
     }
 
     // Reserve up to ten pixels of filter context. Fade in over the next
@@ -44,19 +63,14 @@ namespace lfs::training::parent {
             const auto& p = lenses[j];
             float2 q;
             const float z = project(p, direction, q);
-            if (z <= 0 || q.x < 0 || q.y < 0 || q.x >= p.dst_width || q.y >= p.dst_height)
+            if (!projection_in_chart(p, z, q))
                 continue;
             if (dominates(z, depth)) {
                 best = j;
                 depth = z;
             }
-            const float margin = fminf(fminf(q.x, p.dst_width - q.x), fminf(q.y, p.dst_height - q.y));
-            const float context = fminf(10.f, .04f * fminf(p.dst_fx, p.dst_fy));
-            const float t = fminf(1.f, fmaxf(0.f, (margin - context) * .2f));
-            const float z2 = (z * inv_norm) * (z * inv_norm);
-            const float z4 = z2 * z2;
             // Bias toward the maximum-depth chart used for evaluation.
-            const float support = t * t * (3 - 2 * t) * (z4 * z4);
+            const float support = chart_support(p, q, z * inv_norm);
             mass += support;
             if (j == face)
                 weight = support;
@@ -99,7 +113,11 @@ namespace lfs::training::parent {
     // Damped Newton on the positive-Jacobian branch. Accept only after
     // reprojection, including on the last iteration near a turning point.
     __host__ __device__ inline bool unproject(const UndistortParams& p, float x, float y, float limit, float3& d) {
+        if (!(p.src_fx > 0 && p.src_fx <= FLT_MAX && p.src_fy > 0 && p.src_fy <= FLT_MAX))
+            return false;
         const float a = (x - p.src_cx) / p.src_fx, b = (y - p.src_cy) / p.src_fy;
+        if (!(a >= -FLT_MAX && a <= FLT_MAX && b >= -FLT_MAX && b <= FLT_MAX))
+            return false;
         if (periodic(p)) {
             d = {sinf(a) * cosf(b), sinf(b), cosf(a) * cosf(b)};
             return true;

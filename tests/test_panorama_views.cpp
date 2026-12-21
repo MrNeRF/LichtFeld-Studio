@@ -13,12 +13,15 @@
 #include "training/dataset.hpp"
 #include "training/depth_anchor/depth_anchor_cache.hpp"
 #include "training/kernels/background_sh.hpp"
+#include "training/kernels/multiview.hpp"
 #include "training/kernels/parent_projection.cuh"
 #include "training/normal_auto_generate.hpp"
 #include "training/popspa_cameras.hpp"
 #include "training/strategies/strategy_factory.hpp"
 #include "training/trainer.hpp"
+#include <bit>
 #include <chrono>
+#include <cuda_runtime.h>
 #include <format>
 #include <glm/geometric.hpp>
 #include <glm/vec3.hpp>
@@ -27,6 +30,8 @@
 #include <limits>
 #include <numbers>
 #include <random>
+#include <stdexcept>
+#include <string>
 
 namespace lfs::training {
     struct TrainerCameraLossTestAccess {
@@ -127,6 +132,11 @@ namespace {
     using namespace lfs::core;
     constexpr float pi = std::numbers::pi_v<float>;
 
+    bool cuda_test_device_available() {
+        int device_count = 0;
+        return cudaGetDeviceCount(&device_count) == cudaSuccess && device_count > 0;
+    }
+
     std::shared_ptr<Camera> prior_panorama(const std::filesystem::path& image_path, int width = 128, int height = 64) {
         return std::make_shared<Camera>(
             Tensor::from_vector({0.f, -1.f, 0.f, 1.f, 0.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CPU),
@@ -136,6 +146,26 @@ namespace {
 
     std::vector<PinholeView> panorama_plan(int width, int height) {
         return plan_camera_views(*prior_panorama({}, width, height), 0);
+    }
+
+    UndistortParams seam_test_lens(const float chart_center_x) {
+        return UndistortParams{
+            .src_fx = 120.0f,
+            .src_fy = 120.0f,
+            .src_cx = 64.0f,
+            .src_cy = 32.0f,
+            .dst_fx = 4.0f,
+            .dst_fy = 4.0f,
+            .dst_cx = chart_center_x,
+            .dst_cy = 2.0f,
+            .src_width = 128,
+            .src_height = 64,
+            .dst_width = 8,
+            .dst_height = 4,
+            .model_type = CameraModelType::PINHOLE,
+            .distortion = {},
+            .num_distortion = 0,
+        };
     }
 
     Tensor direction_panorama(const int width, const int height) {
@@ -1055,6 +1085,94 @@ namespace {
         EXPECT_GE(loader.get_stats().hot_path_hits, 4u);
     }
 
+    TEST(PanoramaViews, StitchAndFaceWeightsRejectInvalidLensAndLaunchGrids) {
+        using namespace lfs::training;
+        const auto base = seam_test_lens(4.0f);
+        const auto expect_lens_rejection = [](const UndistortParams& lens) {
+            const std::array images{FaceImage{.lens = lens}};
+            EXPECT_THROW(stitch_faces(images), std::invalid_argument);
+            const std::array lenses{lens};
+            EXPECT_THROW(face_weights(lenses, 0, 0.0f, 0, 0, 1, 1), std::invalid_argument);
+            EXPECT_THROW(parent_domain_area(lenses), std::invalid_argument);
+        };
+
+        for (const float focal : {-1.0f, 0.0f,
+                                  std::numeric_limits<float>::quiet_NaN(),
+                                  std::numeric_limits<float>::infinity()}) {
+            auto lens = base;
+            lens.src_fx = focal;
+            expect_lens_rejection(lens);
+            lens = base;
+            lens.dst_fy = focal;
+            expect_lens_rejection(lens);
+        }
+
+        auto lens = base;
+        lens.src_width = 0;
+        expect_lens_rejection(lens);
+        lens = base;
+        lens.dst_height = -1;
+        expect_lens_rejection(lens);
+        lens = base;
+        lens.dst_cx = std::numeric_limits<float>::quiet_NaN();
+        expect_lens_rejection(lens);
+
+        const std::array valid_lenses{base};
+        EXPECT_THROW(face_weights(valid_lenses, 0, 0.0f, 0, 0, 0, 1), std::invalid_argument);
+        EXPECT_THROW(face_weights(valid_lenses, 0, 0.0f, 0, 0, 1'000'000, 1'000'000), std::invalid_argument);
+
+        auto oversized_destination = base;
+        oversized_destination.dst_width = 1'000'000;
+        oversized_destination.dst_height = 1'000'000;
+        const std::array oversized_lenses{oversized_destination};
+        EXPECT_THROW(parent_domain_area(oversized_lenses), std::invalid_argument);
+
+        auto oversized_source = base;
+        oversized_source.src_width = 1'000'000;
+        oversized_source.src_height = 1'000'000;
+        const std::array oversized_images{FaceImage{.lens = oversized_source}};
+        try {
+            stitch_faces(oversized_images);
+            FAIL() << "Oversized source grid was accepted";
+        } catch (const std::invalid_argument& error) {
+            EXPECT_STREQ(error.what(), "stitch_faces: launch grid exceeds CUDA grid x limit");
+        }
+
+        auto mismatched_source = base;
+        ++mismatched_source.src_width;
+        const std::array mismatched_images{
+            FaceImage{.lens = base}, FaceImage{.lens = mismatched_source}};
+        EXPECT_THROW(stitch_faces(mismatched_images), std::invalid_argument);
+    }
+
+    TEST(PanoramaViews, ProjectionPredicateRejectsNonfiniteValues) {
+        using namespace lfs::training;
+        const auto lens = seam_test_lens(4.0f);
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float infinity = std::numeric_limits<float>::infinity();
+        EXPECT_TRUE(parent::projection_in_chart(lens, 1.0f, {1.0f, 1.0f}));
+        EXPECT_FALSE(parent::projection_in_chart(lens, nan, {1.0f, 1.0f}));
+        EXPECT_FALSE(parent::projection_in_chart(lens, infinity, {1.0f, 1.0f}));
+        EXPECT_FALSE(parent::projection_in_chart(lens, 1.0f, {nan, 1.0f}));
+        EXPECT_FALSE(parent::projection_in_chart(lens, 1.0f, {1.0f, infinity}));
+
+        float2 pixel{};
+        EXPECT_FALSE(parent::project(lens, {0.0f, 0.0f, nan}, pixel) > 0.0f);
+        EXPECT_EQ(pixel.x, (std::numeric_limits<float>::max)());
+        EXPECT_EQ(pixel.y, (std::numeric_limits<float>::max)());
+        EXPECT_EQ(parent::project(lens, {0.0f, 0.0f, infinity}, pixel), infinity);
+        EXPECT_EQ(pixel.x, (std::numeric_limits<float>::max)());
+        EXPECT_EQ(pixel.y, (std::numeric_limits<float>::max)());
+
+        auto periodic_lens = lens;
+        periodic_lens.model_type = CameraModelType::EQUIRECTANGULAR;
+        float3 direction{};
+        periodic_lens.src_fx = 0.0f;
+        EXPECT_FALSE(parent::unproject(periodic_lens, 1.0f, 1.0f, 1.0f, direction));
+        periodic_lens.src_fx = lens.src_fx;
+        EXPECT_FALSE(parent::unproject(periodic_lens, infinity, 1.0f, 1.0f, direction));
+    }
+
     TEST(PanoramaViews, DirectionOwnershipAndSolidAngle) {
         using namespace lfs::training;
         std::vector<UndistortParams> lenses;
@@ -1123,6 +1241,254 @@ namespace {
         EXPECT_LT(result.corrected_error / result.pairs, .003);
         EXPECT_GT(result.raw_error / result.pairs, .2);
         EXPECT_LT((signal - result.rgb).abs().max().item<float>(), .002f);
+    }
+
+    TEST(PanoramaViews, StitchBlendsOverlappingChartsBySupport) {
+        using namespace lfs::training;
+        constexpr float kFirst = 0.2f;
+        constexpr float kSecond = 0.8f;
+        constexpr float kFirstRaw = 0.1f;
+        constexpr float kSecondRaw = 0.4f;
+        const std::array lenses{seam_test_lens(4.0f), seam_test_lens(3.0f)};
+        std::vector<FaceImage> images;
+        for (size_t index = 0; index < lenses.size(); ++index) {
+            const auto& lens = lenses[index];
+            const auto shape = TensorShape({3, static_cast<size_t>(lens.dst_height),
+                                            static_cast<size_t>(lens.dst_width)});
+            images.push_back({lens,
+                              Tensor::full(shape, index == 0 ? kFirst : kSecond, Device::CUDA),
+                              Tensor::full(shape, index == 0 ? kFirstRaw : kSecondRaw, Device::CUDA)});
+        }
+
+        const auto result = stitch_faces(images);
+        constexpr int kX = 64;
+        constexpr int kY = 32;
+        float3 direction{};
+        ASSERT_TRUE(parent::unproject(
+            lenses[0], kX + 0.5f, kY + 0.5f,
+            fisheye_radial_limit(lenses[0].distortion), direction));
+        const float inverse_norm = 1.0f / std::sqrt(
+                                              direction.x * direction.x + direction.y * direction.y +
+                                              direction.z * direction.z);
+        std::array<float, 2> supports{};
+        for (size_t index = 0; index < lenses.size(); ++index) {
+            float2 pixel{};
+            const float z = parent::project(lenses[index], direction, pixel);
+            supports[index] = parent::chart_support(lenses[index], pixel, z * inverse_norm);
+            ASSERT_GT(supports[index], 0.0f);
+        }
+        const float expected = (supports[0] * kFirst + supports[1] * kSecond) /
+                               (supports[0] + supports[1]);
+        const auto output = result.rgb.cpu().contiguous().to_vector();
+        const float actual = output[static_cast<size_t>(kY) * lenses[0].src_width + kX];
+        EXPECT_GT(actual, kFirst);
+        EXPECT_LT(actual, kSecond);
+        EXPECT_NEAR(actual, expected, 1.0e-5f);
+
+        const double expected_pairs = lenses[0].src_width * lenses[0].src_height;
+        EXPECT_EQ(result.pairs, expected_pairs);
+        EXPECT_NEAR(result.raw_error / result.pairs, 3.0 * std::abs(kSecondRaw - kFirstRaw), 1.0e-5);
+        EXPECT_NEAR(result.corrected_error / result.pairs, 3.0 * std::abs(kSecond - kFirst), 1.0e-5);
+    }
+
+    TEST(PanoramaViews, StitchFallsBackToDominantChartWhenSupportVanishes) {
+        using namespace lfs::training;
+        auto lens = seam_test_lens(4.0f);
+        lens.dst_fx = 20.0f;
+        lens.dst_fy = 20.0f;
+        constexpr int kX = 64;
+        constexpr int kY = 32;
+        float3 direction{};
+        ASSERT_TRUE(parent::unproject(
+            lens, kX + 0.5f, kY + 0.5f,
+            fisheye_radial_limit(lens.distortion), direction));
+        float2 pixel{};
+        ASSERT_GT(parent::project(lens, direction, pixel), 0.0f);
+        lens.dst_cx += 0.5f - pixel.x;
+        lens.dst_cy += 2.0f - pixel.y;
+        const std::array lenses{lens, lens};
+        constexpr float kDominantValue = 0.1234567f;
+        std::vector<FaceImage> images;
+        for (size_t index = 0; index < lenses.size(); ++index) {
+            const auto shape = TensorShape({3, static_cast<size_t>(lens.dst_height),
+                                            static_cast<size_t>(lens.dst_width)});
+            images.push_back({lenses[index],
+                              Tensor::full(shape, index == 0 ? kDominantValue : 0.9f, Device::CUDA)});
+        }
+
+        const float inverse_norm = 1.0f / std::sqrt(
+                                              direction.x * direction.x + direction.y * direction.y +
+                                              direction.z * direction.z);
+        for (const auto& chart : lenses) {
+            float2 chart_pixel{};
+            const float z = parent::project(chart, direction, chart_pixel);
+            EXPECT_EQ(parent::chart_support(chart, chart_pixel, z * inverse_norm), 0.0f);
+        }
+        const auto output = stitch_faces(images).rgb.cpu().contiguous().to_vector();
+        const float actual = output[static_cast<size_t>(kY) * lens.src_width + kX];
+        EXPECT_EQ(std::bit_cast<std::uint32_t>(actual),
+                  std::bit_cast<std::uint32_t>(kDominantValue));
+    }
+
+    TEST(PanoramaViews, StitchIgnoresZeroSupportInvalidAuxiliaryPlanes) {
+        if (!cuda_test_device_available())
+            GTEST_SKIP() << "CUDA not available";
+        using namespace lfs::training;
+        constexpr int kX = 64;
+        constexpr int kY = 32;
+        std::array lenses{seam_test_lens(4.0f), seam_test_lens(4.0f)};
+        float3 direction{};
+        ASSERT_TRUE(parent::unproject(
+            lenses[0], kX + 0.5f, kY + 0.5f,
+            fisheye_radial_limit(lenses[0].distortion), direction));
+        const std::array target_x{4.0f, 0.1f};
+        for (size_t index = 0; index < lenses.size(); ++index) {
+            float2 pixel{};
+            ASSERT_GT(parent::project(lenses[index], direction, pixel), 0.0f);
+            lenses[index].dst_cx += target_x[index] - pixel.x;
+            lenses[index].dst_cy += 2.0f - pixel.y;
+        }
+        const float inverse_norm = 1.0f / std::sqrt(
+                                              direction.x * direction.x + direction.y * direction.y +
+                                              direction.z * direction.z);
+        for (size_t index = 0; index < lenses.size(); ++index) {
+            float2 pixel{};
+            const float z = parent::project(lenses[index], direction, pixel);
+            ASSERT_TRUE(parent::projection_in_chart(lenses[index], z, pixel));
+            const float support = parent::chart_support(lenses[index], pixel, z * inverse_norm);
+            if (index == 0)
+                ASSERT_GT(support, 0.0f);
+            else
+                ASSERT_EQ(support, 0.0f);
+        }
+
+        const size_t chart_pixels = static_cast<size_t>(lenses[0].dst_width) * lenses[0].dst_height;
+        const TensorShape rgb_shape{3, static_cast<size_t>(lenses[0].dst_height),
+                                    static_cast<size_t>(lenses[0].dst_width)};
+        const TensorShape scalar_shape{static_cast<size_t>(lenses[0].dst_height),
+                                       static_cast<size_t>(lenses[0].dst_width)};
+        std::vector<float> unit_x(3 * chart_pixels, 0.0f);
+        std::fill_n(unit_x.begin(), chart_pixels, 1.0f);
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const float infinity = std::numeric_limits<float>::infinity();
+        const FaceImage first{
+            .lens = lenses[0],
+            .rgb = Tensor::full(rgb_shape, 0.25f, Device::CUDA),
+            .alpha = Tensor::full(scalar_shape, 0.6f, Device::CUDA),
+            .depth = Tensor::full(scalar_shape, 4.0f, Device::CUDA),
+            .normal = Tensor::from_vector(unit_x, rgb_shape, Device::CUDA)};
+        const FaceImage second{
+            .lens = lenses[1],
+            .rgb = Tensor::full(rgb_shape, 0.75f, Device::CUDA),
+            .alpha = Tensor::full(scalar_shape, nan, Device::CUDA),
+            .depth = Tensor::full(scalar_shape, infinity, Device::CUDA),
+            .normal = Tensor::full(rgb_shape, nan, Device::CUDA)};
+        const std::array baseline_images{first};
+        const std::array combined_images{first, second};
+        const auto baseline = stitch_faces(baseline_images);
+        const auto combined = stitch_faces(combined_images);
+        const size_t source_pixels = static_cast<size_t>(lenses[0].src_width) * lenses[0].src_height;
+        const size_t selected = static_cast<size_t>(kY) * lenses[0].src_width + kX;
+        const auto expect_selected_exact = [&](const Tensor& expected_tensor,
+                                               const Tensor& actual_tensor,
+                                               const size_t channels) {
+            const auto expected = expected_tensor.cpu().contiguous().to_vector();
+            const auto actual = actual_tensor.cpu().contiguous().to_vector();
+            ASSERT_EQ(actual.size(), expected.size());
+            for (size_t channel = 0; channel < channels; ++channel) {
+                const size_t offset = channel * source_pixels + selected;
+                ASSERT_LT(offset, actual.size());
+                EXPECT_TRUE(std::isfinite(actual[offset]));
+                EXPECT_EQ(std::bit_cast<std::uint32_t>(actual[offset]),
+                          std::bit_cast<std::uint32_t>(expected[offset]));
+            }
+        };
+        expect_selected_exact(baseline.rgb, combined.rgb, 3);
+        expect_selected_exact(baseline.alpha, combined.alpha, 1);
+        expect_selected_exact(baseline.depth, combined.depth, 1);
+        expect_selected_exact(baseline.normal, combined.normal, 3);
+    }
+
+    TEST(PanoramaViews, StitchNormalNormalizationUsesWeightedMeanAtTinySupport) {
+        if (!cuda_test_device_available())
+            GTEST_SKIP() << "CUDA not available";
+        using namespace lfs::training;
+        constexpr int kX = 64;
+        constexpr int kY = 32;
+        auto lens = seam_test_lens(4.0f);
+        float3 direction{};
+        ASSERT_TRUE(parent::unproject(
+            lens, kX + 0.5f, kY + 0.5f,
+            fisheye_radial_limit(lens.distortion), direction));
+        float2 pixel{};
+        ASSERT_GT(parent::project(lens, direction, pixel), 0.0f);
+        lens.dst_cx += 0.16009f - pixel.x;
+        lens.dst_cy += 2.0f - pixel.y;
+        const float z = parent::project(lens, direction, pixel);
+        const float inverse_norm = 1.0f / std::sqrt(
+                                              direction.x * direction.x + direction.y * direction.y +
+                                              direction.z * direction.z);
+        const float support = parent::chart_support(lens, pixel, z * inverse_norm);
+        ASSERT_GT(support, 0.0f);
+        ASSERT_LT(support, 1.0e-8f);
+
+        const size_t chart_pixels = static_cast<size_t>(lens.dst_width) * lens.dst_height;
+        std::vector<float> unit_x(3 * chart_pixels, 0.0f);
+        std::fill_n(unit_x.begin(), chart_pixels, 1.0f);
+        const TensorShape shape{3, static_cast<size_t>(lens.dst_height),
+                                static_cast<size_t>(lens.dst_width)};
+        const std::array images{FaceImage{
+            .lens = lens,
+            .rgb = Tensor::full(shape, 0.5f, Device::CUDA),
+            .normal = Tensor::from_vector(unit_x, shape, Device::CUDA)}};
+        const auto output = stitch_faces(images).normal.cpu().contiguous().to_vector();
+        const size_t source_pixels = static_cast<size_t>(lens.src_width) * lens.src_height;
+        const size_t selected = static_cast<size_t>(kY) * lens.src_width + kX;
+        EXPECT_NEAR(output[selected], 1.0f, 1.0e-6f);
+        EXPECT_NEAR(output[source_pixels + selected], 0.0f, 1.0e-6f);
+        EXPECT_NEAR(output[2 * source_pixels + selected], 0.0f, 1.0e-6f);
+    }
+
+    TEST(PanoramaViews, StitchReportsUserMaskedSeamStatistics) {
+        using namespace lfs::training;
+        constexpr int kWidth = 128;
+        constexpr int kHeight = 64;
+        const std::array lenses{seam_test_lens(4.0f), seam_test_lens(3.0f)};
+        std::vector<FaceImage> images;
+        for (size_t index = 0; index < lenses.size(); ++index) {
+            const auto shape = TensorShape({3, static_cast<size_t>(lenses[index].dst_height),
+                                            static_cast<size_t>(lenses[index].dst_width)});
+            images.push_back({lenses[index],
+                              Tensor::full(shape, index == 0 ? 0.2f : 0.8f, Device::CUDA),
+                              Tensor::full(shape, index == 0 ? 0.1f : 0.4f, Device::CUDA)});
+        }
+        std::vector<int> selected(static_cast<size_t>(kWidth) * kHeight);
+        for (int y = 0; y < kHeight / 2; ++y)
+            std::fill_n(selected.begin() + static_cast<size_t>(y) * kWidth, kWidth, 1);
+        const auto byte_mask = Tensor::from_vector(
+                                   selected, {static_cast<size_t>(kHeight), static_cast<size_t>(kWidth)}, Device::CUDA)
+                                   .to(DataType::UInt8);
+        const std::array masks{
+            byte_mask,
+            byte_mask.to(DataType::Bool),
+            byte_mask.to(DataType::Float32).unsqueeze(0)};
+
+        for (const auto& mask : masks) {
+            const auto result = stitch_faces(images, mask);
+            EXPECT_EQ(result.masked_pairs, result.pairs / 2.0);
+            for (int channel = 0; channel < 3; ++channel) {
+                EXPECT_NEAR(result.masked_raw_error[channel] / result.masked_pairs, 0.3, 1.0e-6);
+                EXPECT_NEAR(result.masked_corrected_error[channel] / result.masked_pairs, 0.6, 1.0e-6);
+            }
+        }
+
+        const auto empty_mask = Tensor::zeros(
+            {static_cast<size_t>(kHeight), static_cast<size_t>(kWidth)},
+            Device::CUDA, DataType::UInt8);
+        const auto empty = stitch_faces(images, empty_mask);
+        EXPECT_EQ(empty.masked_pairs, 0.0);
+        EXPECT_EQ(empty.masked_raw_error, (std::array<double, 3>{}));
+        EXPECT_EQ(empty.masked_corrected_error, (std::array<double, 3>{}));
     }
 
     TEST(PanoramaViews, PeriodicGridWrapsBothValuesAndGradients) {

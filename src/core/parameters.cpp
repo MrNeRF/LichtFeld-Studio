@@ -1892,10 +1892,10 @@ namespace lfs::core {
                     }
                 }
                 apply_optimization_json_overlay(params.optimization, opt_json, true);
-                if (params.temporal_training) {
-                    params.overrides.optimization_json = opt_json.dump();
+                // Records the keys the file sets, so callers can tell them from defaults.
+                params.overrides.optimization_json = opt_json.dump();
+                if (params.temporal_training)
                     params.apply_temporal_defaults();
-                }
 
                 if (json.contains("dataset")) {
                     if (!json["dataset"].is_object()) {

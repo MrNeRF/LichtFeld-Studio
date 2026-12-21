@@ -114,6 +114,7 @@ namespace lfs::io {
     struct MaskParams {
         bool invert = false;    // Invert mask values (1.0 - mask)
         float threshold = 0.0f; // Binary threshold: >= threshold → 1.0, else → 0.0
+        lfs::core::MaskSampling sampling = lfs::core::MaskSampling::Continuous;
     };
 
     struct ImageRequest {
@@ -571,7 +572,8 @@ namespace lfs::io {
         // Auxiliary image pairing helpers
         std::string make_mask_cache_key(
             const std::filesystem::path& path,
-            const LoadParams& params) const;
+            const LoadParams& params,
+            lfs::core::MaskSampling sampling) const;
         void try_complete_pair(
             size_t sequence_id,
             std::uint64_t loader_generation,

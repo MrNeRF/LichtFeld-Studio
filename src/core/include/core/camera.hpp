@@ -31,6 +31,13 @@ namespace lfs::core {
         Eval
     };
 
+    struct PriorCacheKey {
+        int resize_factor;
+        int max_width;
+        bool undistorted;
+        bool operator==(const PriorCacheKey&) const = default;
+    };
+
     class LFS_CORE_API Camera {
     public:
         Camera() = default;
@@ -82,7 +89,8 @@ namespace lfs::core {
         // Load mask from disk, process it, and return it (cached)
         Tensor load_and_get_mask(int resize_factor = -1, int max_width = 0,
                                  bool invert_mask = false, float mask_threshold = 0.5f, bool binarize = true,
-                                 bool apply_undistortion = true);
+                                 bool apply_undistortion = true,
+                                 MaskSampling sampling = MaskSampling::Continuous);
 
         [[nodiscard]] bool has_cached_mask() const;
         // The next load_and_get_mask loads and processes the mask again.
@@ -90,10 +98,13 @@ namespace lfs::core {
 
         // Same processing as load_and_get_mask for an explicit mask file, without caching.
         Tensor load_mask_file(const std::filesystem::path& path, int resize_factor, int max_width,
-                              bool invert_mask, float mask_threshold, bool binarize, bool apply_undistortion) const;
+                              bool invert_mask, float mask_threshold, bool binarize, bool apply_undistortion,
+                              MaskSampling sampling = MaskSampling::Continuous) const;
 
         // Load depth map from disk, convert to [H,W] float32 [0,1], and return it (cached)
         Tensor load_and_get_depth(int resize_factor = -1, int max_width = 0);
+        // Read without publishing into the training cache.
+        Tensor read_depth_prior(int resize_factor = -1, int max_width = 0) const;
 
         // Dataset-level normal-prior decode settings resolved by the trainer's
         // startup probe. Must be consistent across calls (the cache stores the
@@ -105,6 +116,14 @@ namespace lfs::core {
             // Prior-world -> reconstruction-world rotation (row-major); the
             // camera's world-to-camera rotation is applied on top.
             std::array<float, 9> world_rotation{1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+            bool operator==(const NormalPriorDecode&) const = default;
+        };
+
+        struct NormalPriorCacheKey {
+            PriorCacheKey prior;
+            bool apply_undistortion;
+            NormalPriorDecode decode;
+            bool operator==(const NormalPriorCacheKey&) const = default;
         };
 
         // Load normal map from disk, decode unit normals as [3,H,W]
@@ -112,21 +131,18 @@ namespace lfs::core {
         Tensor load_and_get_normal(int resize_factor, int max_width,
                                    const NormalPriorDecode& decode,
                                    bool apply_undistortion = true);
+        // Read without publishing into the training cache.
+        Tensor read_normal_prior(int resize_factor, int max_width,
+                                 const NormalPriorDecode& decode,
+                                 bool apply_undistortion = true) const;
 
         // Quantization step of the depth prior's file encoding in target units
         // (1/255 for 8-bit, 1/65535 for 16-bit, 0 for float). Header probe on
         // first call, cached.
         float depth_prior_quantization_step();
 
-        void release_depth_cache() {
-            _cached_depth = Tensor();
-            _depth_loaded = false;
-        }
-
-        void release_normal_cache() {
-            _cached_normal = Tensor();
-            _normal_loaded = false;
-        }
+        void release_depth_cache();
+        void release_normal_cache();
 
         // Attach an in-memory mask (skips file load). Expected (H,W) or
         // (1,H,W) at the image's on-disk resolution; dtype uint8 [0,255] or
@@ -186,12 +202,33 @@ namespace lfs::core {
         Tensor tangential_distortion() const noexcept { return _tangential_distortion; }
         CameraModelType camera_model_type() const noexcept { return _camera_model_type; }
         const std::string& image_name() const noexcept { return _image_name; }
+        // image_path(), is_undistort_prepared() and undistort_params() read without locking and serve the
+        // thread that edits the scene. Other threads read the same state through source_state().
         const std::filesystem::path& image_path() const noexcept { return _image_path; }
         // Replace a preview source at the same resolution without changing calibration.
-        void set_image_path(std::filesystem::path path) { _image_path = std::move(path); }
+        void set_image_path(std::filesystem::path path);
+
+        // One consistent copy of the source files, pose and calibration. The generation changes with every
+        // replacement of the image path or the undistortion.
+        struct SourceState {
+            std::uint64_t generation = 0;
+            bool has_image = true;
+            std::filesystem::path image_path;
+            std::filesystem::path depth_path;
+            std::filesystem::path normal_path;
+            int camera_width = 0;
+            int camera_height = 0;
+            int source_image_width = 0;
+            int source_image_height = 0;
+            bool undistort_prepared = false;
+            UndistortParams undistort_params{};
+            Tensor R;
+            Tensor T;
+        };
+        [[nodiscard]] SourceState source_state() const;
         std::filesystem::path mask_path() const;
-        const std::filesystem::path& depth_path() const noexcept { return _depth_path; }
-        const std::filesystem::path& normal_path() const noexcept { return _normal_path; }
+        std::filesystem::path depth_path() const;
+        std::filesystem::path normal_path() const;
         void set_depth_path(std::filesystem::path path);
         void set_normal_path(std::filesystem::path path);
         // A project mask retains its cache-file lease independently of the document.
@@ -244,33 +281,25 @@ namespace lfs::core {
 
         // Rewrites image/mask/depth/normal paths that live under old_root to the same
         // relative location under new_root. Paths outside old_root are left unchanged.
-        // Sidecar caches and in-memory masks (set_mask_tensor) are not cleared: a
-        // dataset relocation keeps the same files, and injected masks do not originate
-        // from _mask_path.
+        // In-memory masks do not originate from _mask_path. Rebased priors are reloaded
+        // because the new root may contain different files.
         void rebase_asset_paths(const std::filesystem::path& old_root,
                                 const std::filesystem::path& new_root);
         bool has_in_memory_mask() const;
         Tensor raw_mask_tensor() const;
         std::uint64_t mask_revision() const;
         bool has_mask() const;
-        bool has_depth() const noexcept {
-            return !_depth_path.empty() && lfs::core::native_fs::exists(_depth_path);
-        }
-        bool has_normal() const noexcept {
-            return !_normal_path.empty() && lfs::core::native_fs::exists(_normal_path);
-        }
+        bool has_depth() const;
+        bool has_normal() const;
         // A prior file's size as the dataset loader read it at admission; 0 x 0 when
         // unknown. Changing the file's path forgets it.
         struct PriorSize {
             int width = 0;
             int height = 0;
         };
-        PriorSize depth_prior_size() const noexcept { return _depth_prior_size; }
-        PriorSize normal_prior_size() const noexcept { return _normal_prior_size; }
-        void set_prior_sizes(const PriorSize depth, const PriorSize normal) noexcept {
-            _depth_prior_size = depth;
-            _normal_prior_size = normal;
-        }
+        PriorSize depth_prior_size() const;
+        PriorSize normal_prior_size() const;
+        void set_prior_sizes(PriorSize depth, PriorSize normal);
         bool has_alpha() const noexcept { return _has_alpha; }
         void set_has_alpha(bool v) noexcept { _has_alpha = v; }
         // Set at dataset load when the bound image file is absent. Independent of
@@ -345,9 +374,17 @@ namespace lfs::core {
         std::string _image_name;
         std::filesystem::path _image_path;
         Tensor read_mask_image(const std::filesystem::path& path, int resize_factor, int max_width,
-                               bool apply_undistortion) const;
+                               bool invert_mask, bool apply_undistortion, MaskSampling sampling,
+                               const SourceState& source, cudaStream_t stream) const;
         Tensor finish_mask(Tensor mask, int resize_factor, int max_width, bool invert_mask, float mask_threshold,
-                           bool binarize, bool apply_undistortion) const;
+                           bool binarize, bool apply_undistortion, MaskSampling sampling,
+                           const SourceState& source, cudaStream_t stream) const;
+        [[nodiscard]] SourceState source_state_locked() const;
+        [[nodiscard]] cudaStream_t camera_stream() const;
+        // A publishing read fills the training cache; any other read leaves it untouched.
+        Tensor depth_prior(int resize_factor, int max_width, bool publish) const;
+        Tensor normal_prior(int resize_factor, int max_width, const NormalPriorDecode& decode,
+                            bool apply_undistortion, bool publish) const;
         std::filesystem::path _mask_path;
         std::filesystem::path _depth_path;
         std::filesystem::path _normal_path;
@@ -382,6 +419,7 @@ namespace lfs::core {
         float _cached_mask_threshold = 0.5f;
         bool _cached_mask_binarize = true;
         bool _cached_mask_was_undistorted = false;
+        MaskSampling _cached_mask_sampling = MaskSampling::Continuous;
         // Raw, pre-supplied in-memory mask (used by direct-scene plugins) —
         // takes precedence over _mask_path when set. Processed on first use.
         Tensor _in_memory_mask_raw;
@@ -389,14 +427,30 @@ namespace lfs::core {
         std::optional<Uuid> _mask_asset_uuid;
         std::shared_ptr<const void> _mask_asset_owner;
 
-        // Depth caching (processed depth stored on GPU)
-        Tensor _cached_depth;
-        bool _depth_loaded = false;
-        float _depth_quantization_step = -1.0f;
+        // Guards the source state (image path, calibration, undistortion, pose, prior paths) and the prior
+        // caches shared by training, loading and preview threads.
+        mutable std::mutex _prior_mutex;
+        std::uint64_t _source_generation = 0;
 
-        // Normal caching (decoded camera-space normals stored on GPU)
-        Tensor _cached_normal;
-        bool _normal_loaded = false;
+        // A load started before the last invalidation does not publish its result.
+        template <typename Key>
+        struct PriorCache {
+            Tensor tensor;
+            std::optional<Key> key;
+            std::uint64_t generation = 0;
+            void clear() {
+                tensor = Tensor();
+                key.reset();
+            }
+            void invalidate() {
+                clear();
+                ++generation;
+            }
+        };
+        // Processed depth and decoded camera-space normals stored on GPU.
+        mutable PriorCache<PriorCacheKey> _depth_cache;
+        float _depth_quantization_step = -1.0f;
+        mutable PriorCache<NormalPriorCacheKey> _normal_cache;
 
         // Undistortion state
         bool _undistort_precomputed = false;
@@ -404,8 +458,9 @@ namespace lfs::core {
         UndistortDestination _undistort_destination = UndistortDestination::Calibration;
         UndistortParams _undistort_params{};
 
-        // CUDA stream for async operations
-        cudaStream_t _stream = nullptr;
+        // CUDA stream for async operations.
+        mutable std::mutex _stream_mutex;
+        mutable cudaStream_t _stream = nullptr;
 
         std::vector<SfmObservation> _sfm_observations;
         std::shared_ptr<const SfmObservationSource> _sfm_observation_source;

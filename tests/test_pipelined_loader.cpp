@@ -1084,6 +1084,29 @@ TEST_F(PipelinedImageLoaderTest, MaskCacheHitPreservesInvertAndThresholdSemantic
     EXPECT_EQ(uncached.get_stats().spill_cache_entries, 0u);
 }
 
+TEST_F(PipelinedImageLoaderTest, RejectsThreeClassInversionAtRequestIntake) {
+    PipelinedImageLoader loader(config());
+
+    auto sidecar = request(1, 0, false);
+    sidecar.mask_path = mask_path_;
+    sidecar.mask_params.invert = true;
+    sidecar.mask_params.sampling = MaskSampling::ThreeClass;
+    EXPECT_THROW(loader.prefetch({sidecar}), std::invalid_argument);
+
+    auto in_memory = request(2, 0, false);
+    in_memory.rgb_mask = Tensor::zeros({2, 2}, Device::CPU);
+    in_memory.mask_params.invert = true;
+    in_memory.mask_params.sampling = MaskSampling::ThreeClass;
+    EXPECT_THROW(loader.prefetch({in_memory}), std::invalid_argument);
+
+    auto alpha = request(3, 0, false);
+    alpha.extract_alpha_as_mask = true;
+    alpha.alpha_mask_params.invert = true;
+    alpha.alpha_mask_params.sampling = MaskSampling::ThreeClass;
+    EXPECT_THROW(loader.prefetch({alpha}), std::invalid_argument);
+    EXPECT_EQ(loader.in_flight_count(), 0u);
+}
+
 TEST_F(PipelinedImageLoaderTest, MultipleRequestsPreserveIdsAndOptionalMask) {
     PipelinedImageLoader loader(config());
     loader.prefetch({request(11, 96, false), request(12, 96, true)});

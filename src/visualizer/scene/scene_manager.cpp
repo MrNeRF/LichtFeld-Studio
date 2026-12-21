@@ -38,6 +38,7 @@
 #include "scene/point_cloud_merge.hpp"
 #include "scene/viewer_splat_quantize.hpp"
 #include "tools/unified_tool_registry.hpp"
+#include "training/camera_training_notice.hpp"
 #include "training/checkpoint.hpp"
 #include "training/components/ppisp.hpp"
 #include "training/components/ppisp_controller.hpp"
@@ -868,6 +869,32 @@ namespace lfs::vis {
                 point_count += static_cast<size_t>(node->point_cloud->size());
             }
             return point_count;
+        }
+
+        void applyDatasetMaskDefault(
+            const core::Scene& scene,
+            core::param::TrainingParameters& params,
+            std::optional<core::param::TrainingParameters>& cached_params,
+            ParameterManager* const parameter_manager) {
+            const bool has_masks = std::ranges::any_of(scene.getAllCameras(), [](const auto& camera) {
+                return detail::camera_has_training_mask(camera);
+            });
+            if (has_masks && !params.overrides.has_optimization_key("mask_mode") &&
+                params.optimization.mask_mode == core::param::MaskMode::None) {
+                // Validate the complete caller configuration (matching Trainer::setParams) before mutating either copy.
+                auto proposed = params;
+                proposed.optimization.mask_mode = core::param::MaskMode::Ignore;
+                if (const auto error = proposed.validate(); !error.empty()) {
+                    LOG_DEBUG("Dataset mask default blocked by parameter validation: {}", error);
+                } else if (!parameter_manager) {
+                    params.optimization.mask_mode = core::param::MaskMode::Ignore;
+                    LOG_INFO("Dataset masks detected; default mask mode changed to ignore");
+                } else if (parameter_manager->applyDatasetMaskDefault(true)) {
+                    params.optimization.mask_mode = core::param::MaskMode::Ignore;
+                }
+            }
+            if (cached_params)
+                cached_params->optimization.mask_mode = params.optimization.mask_mode;
         }
 
         [[nodiscard]] std::shared_ptr<core::PointCloud> buildMergedVisiblePointCloud(
@@ -4355,7 +4382,7 @@ namespace lfs::vis {
 
     std::expected<void, std::string> SceneManager::applyLoadedDataset(
         const std::filesystem::path& path,
-        const lfs::core::param::TrainingParameters& params,
+        lfs::core::param::TrainingParameters& params,
         lfs::io::LoadResult&& load_result,
         bool* const storage_adopted) {
         LOG_TIMER("SceneManager::applyLoadedDataset");
@@ -4449,9 +4476,12 @@ namespace lfs::vis {
                 return std::unexpected(apply_result.error());
             }
 
-            if (scene_.hasTrainingData(dataset_params.temporal_training)) {
-                if (dataset_params.temporal_training)
-                    dataset_params.apply_temporal_defaults();
+            const bool has_training_data = scene_.hasTrainingData(dataset_params.temporal_training);
+            if (has_training_data && dataset_params.temporal_training)
+                dataset_params.apply_temporal_defaults();
+            applyDatasetMaskDefault(scene_, dataset_params, cached_params_, services().paramsOrNull());
+
+            if (has_training_data) {
                 auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
                 trainer->setParams(dataset_params);
 
@@ -4470,6 +4500,7 @@ namespace lfs::vis {
 
             showDatasetPointCloud();
 
+            params.optimization.mask_mode = dataset_params.optimization.mask_mode;
             return {};
 
         } catch (const std::exception& e) {
@@ -4479,7 +4510,7 @@ namespace lfs::vis {
     }
 
     std::expected<void, std::string> SceneManager::loadDataset(const std::filesystem::path& path,
-                                                               const lfs::core::param::TrainingParameters& params) {
+                                                               lfs::core::param::TrainingParameters& params) {
         LOG_TIMER("SceneManager::loadDataset");
 
         // Emit start event for progress tracking
@@ -4519,6 +4550,8 @@ namespace lfs::vis {
                     .num_images = result ? scene_.getAllCameras().size() : 0,
                     .num_points = 0}
                     .emit();
+                if (result)
+                    params.optimization.mask_mode = dataset_params.optimization.mask_mode;
                 return result;
             }
 
@@ -4594,6 +4627,8 @@ namespace lfs::vis {
                         .num_images = result ? scene_.getAllCameras().size() : 0,
                         .num_points = result ? num_pts : 0}
                         .emit();
+                    if (result)
+                        params.optimization.mask_mode = dataset_params.optimization.mask_mode;
                     return result;
                 }
             }
@@ -4654,6 +4689,8 @@ namespace lfs::vis {
                 return std::unexpected(load_result.error());
             }
 
+            applyDatasetMaskDefault(scene_, dataset_params, cached_params_, services().paramsOrNull());
+
             // Create Trainer from Scene
             auto trainer = std::make_unique<lfs::training::Trainer>(scene_);
             trainer->setParams(dataset_params);
@@ -4689,6 +4726,7 @@ namespace lfs::vis {
             // Switch to point cloud rendering mode by default for datasets
             showDatasetPointCloud();
 
+            params.optimization.mask_mode = dataset_params.optimization.mask_mode;
             return {};
 
         } catch (const std::exception& e) {

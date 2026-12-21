@@ -686,6 +686,7 @@ namespace lfs::training {
         friend struct TrainerThinStructureTestAccess;
         friend struct TrainerGradientResidualTestAccess;
         friend struct TrainerMaskSupervisionTestAccess;
+        friend struct TrainerMaskPolicyTestAccess;
         friend struct TrainerBlurTolerantSsimTestAccess;
         friend struct TrainerBackgroundTestAccess;
 
@@ -751,6 +752,12 @@ namespace lfs::training {
         AdamOptimizer& active_gaussian_optimizer();
         [[nodiscard]] lfs::core::param::OptimizationParameters popspa_step_parameters() const;
         void preserve_active_popspa_parameters(lfs::core::param::TrainingParameters& update) const;
+        void preserve_active_mask_preprocessing(lfs::core::param::TrainingParameters& update) const;
+        std::optional<lfs::core::param::TrainingParameters> consume_pending_params_locked(
+            bool& bg_image_path_changed,
+            bool& bg_setting_changed,
+            bool& mask_setting_changed,
+            std::string& validation_error);
         void consume_popspa_project_snapshot(int completed_iteration);
         std::expected<void, std::string> initialize_camera_loss_heatmap(
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
@@ -1051,6 +1058,8 @@ namespace lfs::training {
         mutable std::mutex params_mutex_;
         lfs::core::param::TrainingParameters params_;
         std::optional<lfs::core::param::TrainingParameters> pending_params_;
+        // Guarded by params_mutex_; the local loader owns this policy while set.
+        bool mask_preprocessing_active_ = false;
         lfs::io::MaskDiscoveryCache mask_discovery_cache_;
         lfs::core::SplatTensorAllocator splat_tensor_allocator_;
 

@@ -5,6 +5,7 @@
 #include "core/events.hpp"
 #include "core/scene.hpp"
 #include "gui/rml_toast_overlay.hpp"
+#include "licht_test_support.hpp"
 #include "operation/undo_entry.hpp"
 #include "scene/scene_manager.hpp"
 #include "training/camera_training_notice.hpp"
@@ -15,6 +16,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 
 namespace {
@@ -178,5 +180,40 @@ TEST_F(CameraTrainingNoticeGpuTest, StoredMasksWarnOnlyWhenMaskingIsDisabled) {
         EXPECT_FALSE(lfs::vis::detail::dispatch_unused_camera_mask_notice(scene, mode, post));
     EXPECT_EQ(notices, 0u);
     EXPECT_TRUE(lfs::vis::detail::dispatch_unused_camera_mask_notice(scene, MaskMode::None, post));
+    EXPECT_EQ(notices, 1u);
+}
+
+TEST_F(CameraTrainingNoticeGpuTest, DiskMaskWithoutStoredAssetWarnsWhenMaskingIsDisabled) {
+    using lfs::core::param::MaskMode;
+    lfs::test::licht::TemporaryDirectory temporary("lfs-camera-mask-notice");
+    const auto mask_path = temporary.path / "mask.png";
+    std::ofstream(mask_path, std::ios::binary).put('\0');
+
+    lfs::core::Scene scene;
+    const auto camera = make_camera();
+    camera->set_mask_path(mask_path);
+    ASSERT_FALSE(camera->mask_asset_uuid().has_value());
+    ASSERT_TRUE(camera->has_mask());
+    scene.addCamera("frame.png", scene.addGroup("Cameras"), camera);
+
+    std::size_t notices = 0;
+    EXPECT_TRUE(lfs::vis::detail::dispatch_unused_camera_mask_notice(
+        scene, MaskMode::None, [&] { ++notices; }));
+    EXPECT_EQ(notices, 1u);
+}
+
+TEST_F(CameraTrainingNoticeGpuTest, InMemoryMaskWarnsWhenMaskingIsDisabled) {
+    using lfs::core::param::MaskMode;
+    lfs::core::Scene scene;
+    const auto camera = make_camera();
+    camera->set_mask_tensor(lfs::core::Tensor::ones(
+        {64, 64}, lfs::core::Device::CPU, lfs::core::DataType::UInt8));
+    ASSERT_FALSE(camera->mask_asset_uuid().has_value());
+    ASSERT_TRUE(camera->has_mask());
+    scene.addCamera("frame.png", scene.addGroup("Cameras"), camera);
+
+    std::size_t notices = 0;
+    EXPECT_TRUE(lfs::vis::detail::dispatch_unused_camera_mask_notice(
+        scene, MaskMode::None, [&] { ++notices; }));
     EXPECT_EQ(notices, 1u);
 }
