@@ -770,16 +770,20 @@ class SlamHandoffMixin:
         )
         return True
 
+    def _choose_dataset_destination(self) -> Path | None:
+        parent = lf.ui.open_folder_dialog()
+        if parent:
+            _, name = _capture_dataset_location(self.capture_path)
+            return Path(parent) / name
+        return None
+
     def export_dataset(self) -> None:
         if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
             return
-        parent = lf.ui.open_folder_dialog()
-        if not parent:
+        target = self._choose_dataset_destination()
+        if target is None:
             return
-
         frame_sel = self.frame_selection_dict()
-        _, name = _capture_dataset_location(self.capture_path)
-        target = Path(parent) / name
 
         def start(*, exact_path: bool = False, overwrite: bool = False) -> None:
             self.error = ""
@@ -932,9 +936,15 @@ class SlamHandoffMixin:
             if not candidate.exists():
                 return candidate
 
-    def train(self, output_dir: str | None = None, *, overwrite: bool = False) -> None:
+    def train(self, output_dir: str | None = None, *, overwrite: bool = False, choose_destination: bool = False) -> None:
         if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
             return
+        picked_destination = choose_destination and not (output_dir or self._cli_output_path)
+        if picked_destination:
+            target = self._choose_dataset_destination()
+            if target is None:
+                return
+            output_dir = str(target)
         # Ensure SAM preview worker is closed and polled down to idle before training begins.
         self.sam.close()
         self.error = ""
@@ -966,15 +976,15 @@ class SlamHandoffMixin:
             self.status[5] = "running"
             self.touch()
             return
-        if not overwrite and not output_dir and self._cli_output_path:
-            requested = Path(self._cli_output_path)
+        if not overwrite and (picked_destination or (not output_dir and self._cli_output_path)):
+            requested = Path(output_dir or self._cli_output_path)
             scene_generation = self._handoff_scene_generation
 
             def launch(*, exact_path: bool, do_overwrite: bool) -> None:
                 self.error = ""
                 self.exported_dataset_dir = ""
                 self._handoff_scene_generation = scene_generation
-                self._export_for_training(None, frame_sel, exact_path=exact_path, overwrite=do_overwrite)
+                self._export_for_training(output_dir, frame_sel, exact_path=exact_path, overwrite=do_overwrite)
 
             if self._prompt_existing_export_destination(
                 requested,

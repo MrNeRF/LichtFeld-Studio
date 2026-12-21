@@ -318,7 +318,7 @@ class CaptureRailPanel(Panel):
             "toggle_vis_slam_mask": lambda: st().toggle_visual_option("show_slam_mask"),
             "toggle_fs_sharp": lambda: st().toggle_frame_sel_sharp_only(),
             "toggle_fs_spatial": lambda: st().toggle_frame_sel_spatial(),
-            "train": lambda: st().train(),
+            "train": lambda: st().train(choose_destination=True),
             "export_dataset": lambda: st().export_dataset(),
             "open_training_tab": lambda: st().open_training_tab(),
         }

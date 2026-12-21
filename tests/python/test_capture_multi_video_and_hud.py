@@ -825,14 +825,17 @@ def test_explicit_colmap_export_rejects_an_existing_destination(capture_modules,
     assert list(tmp_path.iterdir()) == [target]
 
 
-def test_train_with_existing_cli_output_prompts_for_overwrite_or_suffixed_folder(
-    capture_modules, monkeypatch, tmp_path,
+@pytest.mark.parametrize("pick_destination", [False, True])
+def test_train_with_existing_output_prompts_for_overwrite_or_suffixed_folder(
+    capture_modules, monkeypatch, tmp_path, pick_destination,
 ):
     module = capture_modules.controller
     ctrl = module.CaptureController()
     ctrl.slam_phase = "done"
     ctrl.handoff_phase = "ready"
-    existing = tmp_path / "output"
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    existing = tmp_path / ("walk_capture_dataset" if pick_destination else "output")
+    suffixed = existing.with_name(f"{existing.name}_2")
     existing.mkdir()
     (existing / "sparse").mkdir()
     (existing / "sparse" / "stale.bin").write_text("old-sparse", encoding="utf-8")
@@ -840,7 +843,10 @@ def test_train_with_existing_cli_output_prompts_for_overwrite_or_suffixed_folder
     (existing / "masks" / "stale.png").write_text("old-mask", encoding="utf-8")
     sentinel = existing / "keep.txt"
     sentinel.write_text("unchanged", encoding="utf-8")
-    ctrl._cli_output_path = str(existing)
+    if not pick_destination:
+        ctrl._cli_output_path = str(existing)
+    choose_folder = Mock(return_value=None)
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", choose_folder, raising=False)
     monkeypatch.setattr(ctrl, "frame_selection_dict", lambda: None)
     monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
     monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
@@ -856,13 +862,18 @@ def test_train_with_existing_cli_output_prompts_for_overwrite_or_suffixed_folder
     ctrl.session = SimpleNamespace(export_colmap=write_dataset)
 
     try:
-        ctrl.train()
+        if pick_destination:
+            ctrl.train(choose_destination=True)
+            assert ctrl.export_future is None
+            confirm.assert_not_called()
+            choose_folder.return_value = str(tmp_path)
+        ctrl.train(choose_destination=pick_destination)
         confirm.assert_called_once()
         title, message, buttons, respond = confirm.call_args.args
         assert title == "capture.stage_dataset_export"
         assert str(existing) in message
-        assert str(tmp_path / "output_2") in message
-        assert buttons == ["export.overwrite", "Use output_2", "common.cancel"]
+        assert str(suffixed) in message
+        assert buttons == ["export.overwrite", f"Use {suffixed.name}", "common.cancel"]
 
         # Cancel leaves everything untouched.
         respond(buttons[2])
@@ -874,13 +885,13 @@ def test_train_with_existing_cli_output_prompts_for_overwrite_or_suffixed_folder
         assert ctrl.export_future is not None
         exported = ctrl.export_future.result(timeout=5)
         ctrl._poll_handoff()
-        assert Path(exported) == tmp_path / "output_2"
-        assert (tmp_path / "output_2" / "sparse" / "fresh.bin").is_file()
+        assert Path(exported) == suffixed
+        assert (suffixed / "sparse" / "fresh.bin").is_file()
         assert (existing / "sparse" / "stale.bin").is_file()
 
         # Overwrite replaces sparse/images and clears stale masks while keeping unrelated files.
         ctrl.handoff_phase = "ready"
-        ctrl.train()
+        ctrl.train(choose_destination=pick_destination)
         _, _, buttons, respond = confirm.call_args.args
         respond(buttons[0])
         assert ctrl.export_future is not None
