@@ -2580,22 +2580,17 @@ namespace fast_lfs::rasterization::kernels {
         const float a = conic.x;
         const float b = conic.y;
         const float c = conic.z;
-        const float det = fmaxf(__fmaf_rn(a, c, -__fmul_rn(b, b)), 1e-20f);
-        const float ym = __fmul_rn(__fdividef(-b, c),
-                                   sqrtf(fmaxf(__fdividef(__fmul_rn(c, radius_sq), det), 0.0f)));
+        const float det = fmaxf(a * c - b * b, 1e-20f);
+        const float ym = -b / c * sqrtf(fmaxf(c * radius_sq / det, 0.0f));
 
         const float v0 = fminf(fmaxf(-ym, y0), y1);
         const float v1 = fminf(fmaxf(ym, y0), y1);
-        const auto discriminant = [&](const float v, const float bv) {
-            const float edge = __fmaf_rn(__fmul_rn(c, v), v, -radius_sq);
-            return fmaxf(__fmaf_rn(-a, edge, __fmul_rn(bv, bv)), 0.0f);
-        };
-        const float bv0 = __fmul_rn(-b, v0);
-        const float bv1 = __fmul_rn(-b, v1);
+        const float bv0 = -b * v0;
+        const float bv1 = -b * v1;
 
-        const float inv_a = __fdividef(1.0f, a);
-        const float x0 = __fmul_rn(inv_a, __fsub_rn(bv0, sqrtf(discriminant(v0, bv0))));
-        const float x1 = __fmul_rn(inv_a, __fadd_rn(bv1, sqrtf(discriminant(v1, bv1))));
+        const float inv_a = 1.0f / a;
+        const float x0 = __fmul_rn(inv_a, bv0 - sqrtf(fmaxf(bv0 * bv0 - a * (c * v0 * v0 - radius_sq), 0.0f)));
+        const float x1 = __fmul_rn(inv_a, bv1 + sqrtf(fmaxf(bv1 * bv1 - a * (c * v1 * v1 - radius_sq), 0.0f)));
         return make_float2(x0, x1);
     }
 
@@ -2651,9 +2646,10 @@ namespace fast_lfs::rasterization::kernels {
     // Outside the ushort range of packed tile bounds. Never emitted as a tile.
     inline constexpr uint kInvalidTile = ~0u;
 
-    // Count and emission use the same rounding before converting ellipse
-    // endpoints to tile indices. A different FMA contraction can move an
-    // endpoint across a tile boundary. scan_along_x walks tile rows.
+    // Per-row (or per-column) ellipse walk used by both the count path and
+    // create_instances emit. Float math is verbatim on both sides so the
+    // kFastGSForwardStatusInstanceWriteMismatch check cannot fire from a
+    // count/emit divergence. scan_along_x: walk tile rows, span in x.
     template <bool CHECK_RANGE = false>
     __device__ __forceinline__ uint2 ellipse_touched_tile_span(
         const float3& conic,
@@ -2664,8 +2660,8 @@ namespace fast_lfs::rasterization::kernels {
         const uint cross_min,
         const uint cross_max) {
         const auto span = [&](const float2 bound, const float mean, const uint tile_size) {
-            const float lo = __fadd_rn(bound.x, mean);
-            const float hi = __fadd_rn(bound.y, mean);
+            const float lo = bound.x + mean;
+            const float hi = bound.y + mean;
             if constexpr (CHECK_RANGE) {
                 if (!native::tile_span_in_int_range(lo, hi, tile_size))
                     return make_uint2(kInvalidTile, 0u);
