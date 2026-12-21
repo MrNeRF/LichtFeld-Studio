@@ -7127,6 +7127,8 @@ namespace lfs::training {
         }
         if (project_writer_in_flight_.load(
                 std::memory_order_acquire)) {
+            if (retried_if_refused)
+                return;
             LOG_INFO(
                 "Coalescing .licht snapshot request at iteration {} "
                 "because the prior project writer is still active",

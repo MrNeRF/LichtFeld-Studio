@@ -567,7 +567,7 @@ namespace {
             std::conditional_t<RecordFootprint,
                                std::pair<image_codecs::DecodeFootprint, image_codecs::DecodeFootprint>,
                                EmptyFootprint>;
-        [[no_unique_address]] FootprintStorage decode_footprint{};
+        FootprintStorage decode_footprint{};
         image_codecs::DecodeTarget target{3, sample_type, nullptr, allocate_image_buffer, nullptr,
                                           dct_target_width};
         if constexpr (RecordFootprint) {

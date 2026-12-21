@@ -643,7 +643,7 @@ namespace lfs::core {
         if (sampling == MaskSampling::ThreeClass) {
             constexpr int kMaxGridYExtent = 65535 * BLOCK_Y;
             if (output_w > INT_MAX - BLOCK_X || output_h > kMaxGridYExtent) {
-                LOG_ERROR("lanczos_resize_grayscale: output dimensions {}x{} exceed CUDA launch limits",
+                LOG_ERROR("lanczos_resize_grayscale: output dimensions %dx%d exceed CUDA launch limits",
                           output_w, output_h);
                 return {};
             }
