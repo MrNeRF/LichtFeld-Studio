@@ -3706,7 +3706,8 @@ TEST_F(PersistentSlamHandoffTest, WritesTheIntrinsicsUsedByTheInMemoryCamera) {
     EXPECT_EQ(memory.front()->camera_width(), 32);
     EXPECT_EQ(memory.front()->camera_height(), 24);
     EXPECT_FLOAT_EQ(memory.front()->focal_x(), 24.0f);
-    EXPECT_FLOAT_EQ(memory.front()->center_y(), 11.0f);
+    // The SLAM principal point is expressed at pixel centers.
+    EXPECT_FLOAT_EQ(memory.front()->center_y(), (22.0f + 0.5f) * 0.5f);
     for (size_t i = 0; i < saved.size(); ++i) {
         EXPECT_EQ(saved[i]->camera_width(), memory[i]->camera_width());
         EXPECT_EQ(saved[i]->camera_height(), memory[i]->camera_height());
