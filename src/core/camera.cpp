@@ -473,7 +473,6 @@ namespace lfs::core {
           _image_name(other._image_name),
           _mask_path(other.mask_path()),
           _has_alpha(other._has_alpha),
-          _has_image(other._has_image),
           _split(other._split),
           _image_width(other._image_width),
           _image_height(other._image_height),
@@ -492,6 +491,7 @@ namespace lfs::core {
         _sfm_observation_count = other._sfm_observation_count;
         {
             const std::lock_guard lock(other._prior_mutex);
+            _has_image = other._has_image;
             _FoVx = other._FoVx;
             _FoVy = other._FoVy;
             _focal_x = other._focal_x;
@@ -735,10 +735,30 @@ namespace lfs::core {
         }
     }
 
-    void Camera::set_image_path(std::filesystem::path path) {
+    void Camera::set_image_source(std::filesystem::path path, const bool has_image) {
         const std::lock_guard lock(_prior_mutex);
+        if (_image_path == path && _has_image == has_image)
+            return;
         _image_path = std::move(path);
+        _has_image = has_image;
         ++_source_generation;
+        _depth_cache.invalidate();
+        _normal_cache.invalidate();
+    }
+
+    bool Camera::has_image() const {
+        const std::lock_guard lock(_prior_mutex);
+        return _has_image;
+    }
+
+    void Camera::set_has_image(const bool has_image) {
+        const std::lock_guard lock(_prior_mutex);
+        if (_has_image == has_image)
+            return;
+        _has_image = has_image;
+        ++_source_generation;
+        _depth_cache.invalidate();
+        _normal_cache.invalidate();
     }
 
     std::filesystem::path Camera::depth_path() const {

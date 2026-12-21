@@ -858,6 +858,8 @@ namespace lfs::core {
         // the image names of cameras whose files are currently missing.
         std::vector<std::string> revalidateCameraImagePresence();
         [[nodiscard]] bool setCameraImageAvailable(NodeId camera_id, bool available);
+        // Points the camera at another photograph, available when the path is not empty.
+        void setCameraImageSource(NodeId camera_id, std::filesystem::path image_path);
         [[nodiscard]] size_t getActiveCameraCount() const;
         [[nodiscard]] size_t getActiveTrainingViewCount(bool undistort) const;
         [[nodiscard]] size_t getProspectiveTrainingViewCount(

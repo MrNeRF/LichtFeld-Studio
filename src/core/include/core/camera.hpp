@@ -205,11 +205,11 @@ namespace lfs::core {
         // image_path(), is_undistort_prepared() and undistort_params() read without locking and serve the
         // thread that edits the scene. Other threads read the same state through source_state().
         const std::filesystem::path& image_path() const noexcept { return _image_path; }
-        // Replace a preview source at the same resolution without changing calibration.
-        void set_image_path(std::filesystem::path path);
+        // Replace a preview source and its availability at once, at the same resolution and calibration.
+        void set_image_source(std::filesystem::path path, bool has_image);
 
         // One consistent copy of the source files, pose and calibration. The generation changes with every
-        // replacement of the image path or the undistortion.
+        // replacement of the image path, its availability or the undistortion.
         struct SourceState {
             std::uint64_t generation = 0;
             bool has_image = true;
@@ -305,8 +305,8 @@ namespace lfs::core {
         // Set at dataset load when the bound image file is absent. Independent of
         // scene-graph training_enabled (user disable). Dummy/test cameras keep the
         // default true even if image_path does not exist.
-        bool has_image() const noexcept { return _has_image; }
-        void set_has_image(bool v) noexcept { _has_image = v; }
+        bool has_image() const;
+        void set_has_image(bool has_image);
         CameraSplit split() const noexcept { return _split; }
         void set_split(const CameraSplit split) noexcept {
             assert((split == CameraSplit::Train || split == CameraSplit::Eval) && "Camera split must be Train or Eval");

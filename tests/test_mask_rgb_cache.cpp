@@ -220,6 +220,38 @@ TEST_F(MaskRgbCache, IgnoredSourceColorsCannotChangeColdHotOrSpilledTargets) {
     }
 }
 
+TEST_F(MaskRgbCache, ZeroThresholdKeepsInMemoryMasksContinuous) {
+    std::vector<uint8_t> pixels(width * height * 3, 128);
+    const auto image_path = temp.path / "continuous.png";
+    ASSERT_TRUE(save_png(image_path, pixels.data(), width, height, 3, 8, 0));
+    for (const auto mode : {lfs::core::param::MaskMode::Ignore, lfs::core::param::MaskMode::Segment}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        auto camera = std::make_shared<Camera>(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 110.f,
+                                               110.f, width / 2.f, height / 2.f, Tensor{}, Tensor{},
+                                               CameraModelType::PINHOLE, "continuous.png", image_path,
+                                               std::filesystem::path{}, width, height, 0);
+        auto host_mask = Tensor::empty({height, width}, Device::CPU, DataType::UInt8);
+        std::fill_n(host_mask.ptr<uint8_t>(), width * height, uint8_t{64});
+        camera->set_mask_tensor(std::move(host_mask));
+        auto dataset = std::make_shared<lfs::training::CameraDataset>(
+            std::vector<std::shared_ptr<Camera>>{camera}, lfs::training::DatasetConfig{});
+        lfs::training::PipelinedAuxiliaryImageConfig auxiliary;
+        auxiliary.load_masks = true;
+        auxiliary.mask_mode = mode;
+        auxiliary.mask_threshold = 0.0f;
+        lfs::training::PipelinedDataLoader<lfs::training::InfiniteRandomSampler> loader(
+            dataset, lfs::training::InfiniteRandomSampler(1, 7), config(), auxiliary);
+        const auto ready = loader.next();
+        ASSERT_TRUE(ready);
+        ASSERT_TRUE(ready->mask);
+        const auto values = ready->mask->to(DataType::Float32).cpu().to_vector();
+        ASSERT_FALSE(values.empty());
+        EXPECT_TRUE(std::all_of(values.begin(), values.end(),
+                                [](const float value) { return std::abs(value - 64.f / 255.f) < 1e-3f; }))
+            << "a zero threshold must not binarize the mask";
+    }
+}
+
 namespace {
     void MaskRgbCache::check_memory_precedence() {
         const auto dir = temp.path / "memory-precedence";

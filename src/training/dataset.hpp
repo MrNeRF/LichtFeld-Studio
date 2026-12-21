@@ -669,7 +669,7 @@ namespace lfs::training {
                     // Direct-scene plugins attach masks as in-memory tensors
                     // via Camera::set_mask_tensor — load_and_get_mask returns
                     // the processed-and-cached tensor (skips file I/O).
-                    const bool binarize = binarizes_mask(aux_config_.mask_mode);
+                    const bool binarize = binarizes_mask(aux_config_.mask_mode, aux_config_.mask_threshold);
                     auto m = cam->load_and_get_mask(
                         dataset_->get_resize_factor(),
                         dataset_->get_max_width(),
@@ -780,7 +780,7 @@ namespace lfs::training {
 
             request.fill_masked_rgb = aux_config_.fill_masked_rgb;
             request.mask_keep_high_band = aux_config_.mask_keep_high_band;
-            const bool binarize = binarizes_mask(aux_config_.mask_mode);
+            const bool binarize = binarizes_mask(aux_config_.mask_mode, aux_config_.mask_threshold);
             const auto mask_sampling = mask_sampling_for(aux_config_.mask_mode);
             const bool invert_masks =
                 training_inverts_masks(aux_config_.mask_mode, aux_config_.invert_masks);

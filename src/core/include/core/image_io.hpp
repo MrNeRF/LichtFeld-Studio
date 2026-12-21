@@ -60,10 +60,21 @@ namespace lfs::core {
     load_image_thumbnail(std::filesystem::path p, int max_width,
                          bool* used_exif_thumbnail = nullptr);
 
+    // Full-resolution pixels each preview pixel reads, as inclusive [first, last] ranges per preview column and row:
+    // the bilinear taps of the final resample, widened to the whole JPEG blocks a DCT-scaled decode reads.
+    struct PreviewFootprint {
+        int source_width = 0;
+        int source_height = 0;
+        std::vector<std::array<int, 2>> columns;
+        std::vector<std::array<int, 2>> rows;
+
+        bool operator==(const PreviewFootprint&) const = default;
+    };
+
     // Loads an RGB preview downscaled to max_width using libjpeg DCT scaling on
     // the full image (never an EXIF thumbnail, so framing matches camera rays).
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>
-    load_image_dct_preview(std::filesystem::path p, int max_width);
+    load_image_dct_preview(std::filesystem::path p, int max_width, PreviewFootprint* footprint = nullptr);
 
     // Same libjpeg DCT-scaled RGB preview directly from an in-memory JPEG/image buffer.
     LFS_CORE_API std::tuple<unsigned char*, int, int, int>

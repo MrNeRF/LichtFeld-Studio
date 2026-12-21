@@ -21,6 +21,7 @@
 #include <cstring>
 #include <cuda_runtime.h>
 #include <filesystem>
+#include <fstream>
 #include <glm/glm.hpp>
 #include <gtest/gtest.h>
 #include <limits>
@@ -2535,6 +2536,10 @@ namespace lfs::training {
         static ThumbnailSnapshot populate_thumbnails(BackgroundSH& background,
                                                      const std::vector<ParallaxViewInput>& views) {
             background.populate_multiview_thumbs(views);
+            return thumbnails(background);
+        }
+
+        static ThumbnailSnapshot thumbnails(const BackgroundSH& background) {
             ThumbnailSnapshot snapshot;
             if (background.mv_thumb_count_ == 0)
                 return snapshot;
@@ -2564,22 +2569,221 @@ namespace lfs::training {
             return background.sfm_points_.is_valid() ? background.sfm_points_.cpu().contiguous().to_vector()
                                                      : std::vector<float>{};
         }
-
-        struct ResidualDomain {
-            int width = 0;
-            int height = 0;
-            float el_min = 0.0f;
-            bool complete = false;
-            bool prior_gate = false;
-        };
-
-        static ResidualDomain residual_domain(const BackgroundSH& background) {
-            return {background.res_width_, background.res_height_, background.res_el_min_,
-                    background.confidence_.is_valid(), background.res_use_prior_gate_};
-        }
     };
 
 } // namespace lfs::training
+
+namespace {
+
+    using lfs::training::SourceMaskPolicy;
+
+    constexpr int kCrownRows = 12;
+    constexpr int kCrownCols = 24;
+
+    // The upper left of every make_outdoor_views view is open sky; masked tree crowns hide it here.
+    std::vector<ParallaxViewInput> with_crowns(std::vector<ParallaxViewInput> views, const bool foliage,
+                                               const bool masked) {
+        for (auto& view : views) {
+            if (masked)
+                view.valid.assign(static_cast<size_t>(view.width * view.height), 1u);
+            for (int y = 0; y < kCrownRows; ++y)
+                for (int x = 0; x < kCrownCols; ++x) {
+                    const size_t pixel = static_cast<size_t>(y * view.width + x);
+                    if (masked)
+                        view.valid[pixel] = 0u;
+                    if (foliage) {
+                        const float tex = ((x ^ y) & 1) ? 0.07f : -0.07f;
+                        view.rgb_hwc[pixel * 3 + 0] = 0.20f + tex;
+                        view.rgb_hwc[pixel * 3 + 1] = 0.24f + tex;
+                        view.rgb_hwc[pixel * 3 + 2] = 0.18f + tex;
+                    }
+                }
+        }
+        return views;
+    }
+
+    struct FittedPrior {
+        std::vector<float> probability;
+        std::vector<float> coefficients;
+        int views_used = 0;
+    };
+
+    FittedPrior fitted(const BackgroundSH& sky, const lfs::training::ParallaxFitSummary& summary) {
+        return {lfs::training::BackgroundSHTestAccess::prior_probability(sky), sky.coefficient_values(),
+                summary.views_used};
+    }
+
+    FittedPrior fit_views(const std::vector<ParallaxViewInput>& views) {
+        BackgroundSH sky(3);
+        const auto summary = sky.fit_parallax_prior_from_views(views);
+        return fitted(sky, summary);
+    }
+
+    std::shared_ptr<Camera> camera_on_disk(const ParallaxViewInput& view, const std::filesystem::path& image,
+                                           const std::filesystem::path& mask, const int uid) {
+        std::vector<float> rotation(view.rotation_w2c.begin(), view.rotation_w2c.end());
+        std::vector<float> translation(3);
+        for (int r = 0; r < 3; ++r)
+            translation[r] = -static_cast<float>(view.rotation_w2c[r * 3 + 0] * view.cam_center[0] +
+                                                 view.rotation_w2c[r * 3 + 1] * view.cam_center[1] +
+                                                 view.rotation_w2c[r * 3 + 2] * view.cam_center[2]);
+        return std::make_shared<Camera>(
+            Tensor::from_vector(rotation, {3, 3}, Device::CPU), Tensor::from_vector(translation, {3}, Device::CPU),
+            static_cast<float>(view.fx), static_cast<float>(view.fy), static_cast<float>(view.cx),
+            static_cast<float>(view.cy), Tensor{}, Tensor{}, CameraModelType::PINHOLE, image.filename().string(), image,
+            mask, view.width, view.height, uid);
+    }
+
+    void save_rgb(const ParallaxViewInput& view, const std::filesystem::path& path) {
+        std::vector<uint8_t> bytes(view.rgb_hwc.size());
+        for (size_t i = 0; i < bytes.size(); ++i)
+            bytes[i] = static_cast<uint8_t>(std::lround(std::clamp(view.rgb_hwc[i], 0.0f, 1.0f) * 255.0f));
+        ASSERT_TRUE(lfs::core::save_png(path, bytes.data(), view.width, view.height, 3, 8, 1));
+    }
+
+} // namespace
+
+// Catches ignored source pixels that vote in the parallax prior: masked foliage must leave the prior exactly as
+// the masked sky behind it does.
+TEST(BackgroundShTest, ParallaxPriorNeverReadsIgnoredSourcePixels) {
+    const auto views = make_outdoor_views(24, 48, 36);
+    const auto masked_sky = fit_views(with_crowns(views, /*foliage=*/false, /*masked=*/true));
+    const auto masked_foliage = fit_views(with_crowns(views, /*foliage=*/true, /*masked=*/true));
+    ASSERT_FALSE(masked_sky.probability.empty());
+    EXPECT_EQ(masked_foliage.probability, masked_sky.probability);
+    EXPECT_EQ(masked_foliage.coefficients, masked_sky.coefficients);
+
+    // Control: unmasked, the same foliage changes the prior.
+    const auto open_sky = fit_views(views);
+    const auto open_foliage = fit_views(with_crowns(views, /*foliage=*/true, /*masked=*/false));
+    EXPECT_TRUE(open_foliage.probability != open_sky.probability ||
+                open_foliage.coefficients != open_sky.coefficients);
+}
+
+TEST(BackgroundShTest, ParallaxPriorReadsIgnoreMasksFromFilesAndMemory) {
+    const auto views = make_outdoor_views(24, 48, 36);
+    const auto foliage = with_crowns(views, /*foliage=*/true, /*masked=*/false);
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_sky_prior_mask_test";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+
+    const int w = views.front().width, h = views.front().height;
+    std::vector<uint8_t> kept(static_cast<size_t>(w * h), 255u);
+    for (int y = 0; y < kCrownRows; ++y)
+        for (int x = 0; x < kCrownCols; ++x)
+            kept[static_cast<size_t>(y * w + x)] = 0u;
+    const auto mask_path = tmp / "crowns.png";
+    ASSERT_TRUE(lfs::core::save_png(mask_path, kept.data(), w, h, 1, 8, 1));
+    const auto broken_mask_path = tmp / "broken.png";
+    std::ofstream(broken_mask_path, std::ios::binary) << "not an image";
+    auto ignored = Tensor::empty({static_cast<size_t>(h), static_cast<size_t>(w)}, Device::CPU, DataType::UInt8);
+    for (size_t i = 0; i < kept.size(); ++i)
+        ignored.ptr<uint8_t>()[i] = static_cast<uint8_t>(255u - kept[i]);
+
+    std::vector<std::shared_ptr<Camera>> sky_files, foliage_files, foliage_memory, broken_masks;
+    for (size_t i = 0; i < views.size(); ++i) {
+        const auto sky_image = tmp / ("sky_" + std::to_string(i) + ".png");
+        const auto foliage_image = tmp / ("foliage_" + std::to_string(i) + ".png");
+        ASSERT_NO_FATAL_FAILURE(save_rgb(views[i], sky_image));
+        ASSERT_NO_FATAL_FAILURE(save_rgb(foliage[i], foliage_image));
+        const int uid = static_cast<int>(i);
+        sky_files.push_back(camera_on_disk(views[i], sky_image, mask_path, uid));
+        foliage_files.push_back(camera_on_disk(foliage[i], foliage_image, mask_path, uid));
+        foliage_memory.push_back(camera_on_disk(foliage[i], foliage_image, {}, uid));
+        foliage_memory.back()->set_mask_tensor(ignored);
+        broken_masks.push_back(camera_on_disk(foliage[i], foliage_image, broken_mask_path, uid));
+    }
+
+    const SourceMaskPolicy ignore{.ignored_below = 0.5f};
+    const auto fit_cameras = [](const std::vector<std::shared_ptr<Camera>>& cameras, const SourceMaskPolicy& masks) {
+        BackgroundSH sky(3);
+        const auto summary = sky.fit_parallax_prior(cameras, /*retain_mv_thumbs=*/true, masks);
+        return fitted(sky, summary);
+    };
+    const auto file_sky = fit_cameras(sky_files, ignore);
+    const auto file_foliage = fit_cameras(foliage_files, ignore);
+    const auto memory_foliage = fit_cameras(foliage_memory, {.ignored_below = 0.5f, .invert = true});
+    const auto broken = fit_cameras(broken_masks, ignore);
+    const auto unmasked_foliage = fit_cameras(foliage_files, {});
+    std::filesystem::remove_all(tmp);
+
+    ASSERT_EQ(file_sky.views_used, static_cast<int>(views.size()));
+    EXPECT_EQ(file_foliage.probability, file_sky.probability);
+    EXPECT_EQ(file_foliage.coefficients, file_sky.coefficients);
+    EXPECT_EQ(memory_foliage.probability, file_sky.probability);
+    EXPECT_EQ(memory_foliage.coefficients, file_sky.coefficients);
+    EXPECT_EQ(broken.views_used, 0) << "a view whose mask fails to load is dropped, not trusted unmasked";
+    EXPECT_TRUE(unmasked_foliage.probability != file_sky.probability ||
+                unmasked_foliage.coefficients != file_sky.coefficients);
+}
+
+// The 160 -> 128 preview blends source columns 81 and 82 into preview column 65. Ignoring source columns 0..81 must
+// void preview column 65, or 62.5% ignored foliage votes there and feeds the gradient of column 66.
+TEST(BackgroundShTest, ParallaxPreviewValidityCoversEveryResampledSourcePixel) {
+    using lfs::training::BackgroundSHTestAccess;
+    constexpr int kSide = 160;
+    constexpr int kPreviewSide = 128;
+    constexpr int kIgnoredColumns = 82;
+    const auto views = make_outdoor_views(24, kSide, kSide);
+    auto foliage = views;
+    for (auto& view : foliage)
+        for (int y = 0; y < kSide; ++y)
+            for (int x = 0; x < kIgnoredColumns; ++x) {
+                const size_t pixel = static_cast<size_t>(y * kSide + x);
+                const float tex = ((x ^ y) & 1) ? 0.07f : -0.07f;
+                view.rgb_hwc[pixel * 3 + 0] = 0.20f + tex;
+                view.rgb_hwc[pixel * 3 + 1] = 0.24f + tex;
+                view.rgb_hwc[pixel * 3 + 2] = 0.18f + tex;
+            }
+
+    const auto tmp = std::filesystem::temp_directory_path() / "lfs_sky_prior_resampled_mask_test";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    std::vector<uint8_t> kept(static_cast<size_t>(kSide * kSide), 255u);
+    for (int y = 0; y < kSide; ++y)
+        for (int x = 0; x < kIgnoredColumns; ++x)
+            kept[static_cast<size_t>(y * kSide + x)] = 0u;
+    const auto mask_path = tmp / "left_columns.png";
+    ASSERT_TRUE(lfs::core::save_png(mask_path, kept.data(), kSide, kSide, 1, 8, 1));
+    std::vector<std::shared_ptr<Camera>> sky_files, foliage_files;
+    for (size_t i = 0; i < views.size(); ++i) {
+        const auto sky_image = tmp / ("sky_" + std::to_string(i) + ".png");
+        const auto foliage_image = tmp / ("foliage_" + std::to_string(i) + ".png");
+        ASSERT_NO_FATAL_FAILURE(save_rgb(views[i], sky_image));
+        ASSERT_NO_FATAL_FAILURE(save_rgb(foliage[i], foliage_image));
+        sky_files.push_back(camera_on_disk(views[i], sky_image, mask_path, static_cast<int>(i)));
+        foliage_files.push_back(camera_on_disk(foliage[i], foliage_image, mask_path, static_cast<int>(i)));
+    }
+
+    const SourceMaskPolicy ignore{.ignored_below = 0.5f};
+    BackgroundSH sky_bank(3);
+    BackgroundSH foliage_bank(3);
+    const auto masked_sky =
+        fitted(sky_bank, sky_bank.fit_parallax_prior(sky_files, /*retain_mv_thumbs=*/true, ignore));
+    const auto masked_foliage =
+        fitted(foliage_bank, foliage_bank.fit_parallax_prior(foliage_files, /*retain_mv_thumbs=*/true, ignore));
+    std::filesystem::remove_all(tmp);
+
+    ASSERT_EQ(masked_sky.views_used, static_cast<int>(views.size()));
+    EXPECT_EQ(masked_foliage.probability, masked_sky.probability);
+    EXPECT_EQ(masked_foliage.coefficients, masked_sky.coefficients);
+
+    const auto thumbnails = BackgroundSHTestAccess::thumbnails(foliage_bank);
+    ASSERT_FALSE(thumbnails.cameras.empty());
+    constexpr auto kChannels = static_cast<size_t>(lfs::training::kernels::kSfmThumbChannels);
+    for (const auto& camera : thumbnails.cameras) {
+        ASSERT_EQ(camera.width, kPreviewSide);
+        ASSERT_EQ(camera.height, kPreviewSide);
+        const auto alpha = [&](const int x, const int y) {
+            return thumbnails.rgb[camera.rgb_offset + static_cast<size_t>(y * kPreviewSide + x) * kChannels + 3u];
+        };
+        for (int y = 0; y < kPreviewSide; ++y) {
+            EXPECT_EQ(alpha(64, y), 0u);
+            EXPECT_EQ(alpha(65, y), 0u) << "row " << y << " blends 62.5% of ignored source column 81";
+            EXPECT_EQ(alpha(66, y), lfs::training::kernels::kSfmThumbValid) << "row " << y;
+        }
+    }
+}
 
 TEST(BackgroundShTest, SplitFisheyeThumbnailsSampleCalibratedSourcePreview) {
     using lfs::training::BackgroundSHTestAccess;
@@ -2823,8 +3027,9 @@ namespace {
         SfmGeomTestRun run(const std::vector<VerificationThumbnail>& thumbnails) const {
             namespace bsh_kernels = lfs::training::kernels;
             constexpr int kSide = 32;
-            std::vector<bsh_kernels::SfmThumbCamera> cameras;
-            std::vector<uint8_t> rgba;
+            lfs::training::BackgroundSHTestAccess::ThumbnailSnapshot bank;
+            auto& cameras = bank.cameras;
+            auto& rgba = bank.rgb;
             for (const auto& thumbnail : thumbnails) {
                 const auto rotation = look_at_w2c(thumbnail.center, target_ + thumbnail.look_offset);
                 bsh_kernels::SfmThumbCamera camera{};
@@ -2843,6 +3048,13 @@ namespace {
                 for (int pixel = 0; pixel < kSide * kSide; ++pixel)
                     rgba.insert(rgba.end(), {thumbnail.rgb[0], thumbnail.rgb[1], thumbnail.rgb[2], alpha});
             }
+            return run(bank);
+        }
+
+        SfmGeomTestRun run(const lfs::training::BackgroundSHTestAccess::ThumbnailSnapshot& thumbnails) const {
+            namespace bsh_kernels = lfs::training::kernels;
+            const auto& cameras = thumbnails.cameras;
+            const auto& rgba = thumbnails.rgb;
             std::vector<int32_t> words(cameras.size() * (sizeof(bsh_kernels::SfmThumbCamera) / sizeof(int32_t)));
             std::memcpy(words.data(), cameras.data(), cameras.size() * sizeof(bsh_kernels::SfmThumbCamera));
             const Tensor camera_tensor = Tensor::from_vector(words, {words.size()}, Device::CUDA).contiguous();
@@ -2856,6 +3068,8 @@ namespace {
             };
             return run_sfm_geom_labels(camera_, points_, photo_, {0.82f, 0.84f, 0.86f}, 1, true, &bank);
         }
+
+        const glm::dvec3& target() const { return target_; }
 
         static bool finite(const SfmGeomTestRun& run) { return run.has_flag(8, 8, 4u); }
         static bool open_aperture(const SfmGeomTestRun& run) { return run.has_flag(8, 8, 8u); }
@@ -3105,41 +3319,130 @@ TEST(BackgroundShTest, SfmSeedRejectionRebuildsIdenticalSupportForFreshStartAndR
     EXPECT_EQ(std::count(logits.begin(), logits.end() - 1, init_logit), static_cast<std::ptrdiff_t>(count - 1));
 }
 
-// Catches a resume that reconciles the residual domain by another rule than the one a fresh start allocates by.
-TEST(BackgroundShTest, ResumedResidualDomainReconcilesToFreshAllocation) {
+// Catches ignored photograph pixels that vote in the multiview aperture check: foliage a mask hides in three
+// photographs must not open a finite wall, on whole photographs or on the faces of a split one.
+TEST(BackgroundShTest, IgnoredSourcePixelsCastNoThumbnailVote) {
+    using lfs::training::BackgroundSHTestAccess;
+    const FiniteWallVerification wall;
+    ASSERT_TRUE(FiniteWallVerification::finite(wall.run()));
+    const auto views = [&](const uint8_t foliage_kept) {
+        constexpr int kSide = 32;
+        std::vector<ParallaxViewInput> result;
+        for (int i = 0; i < 4; ++i) {
+            const auto& center = kVerificationCenters[static_cast<size_t>(i)];
+            const auto& rgb = i < 3 ? kFoliage : kWall;
+            ParallaxViewInput view{.rotation_w2c = look_at_w2c(center, wall.target()),
+                                   .cam_center = {center.x, center.y, center.z},
+                                   .fx = 24.0,
+                                   .fy = 24.0,
+                                   .cx = 16.0,
+                                   .cy = 16.0,
+                                   .model = sky::kModelPinhole,
+                                   .width = kSide,
+                                   .height = kSide};
+            for (int pixel = 0; pixel < kSide * kSide; ++pixel)
+                for (const uint8_t channel : rgb)
+                    view.rgb_hwc.push_back(static_cast<float>(channel) / 255.0f);
+            view.valid.assign(static_cast<size_t>(kSide * kSide), i < 3 ? foliage_kept : uint8_t{1});
+            view.photograph_uid = 20 + i;
+            if (i == 0)
+                view.thumbnail_faces.push_back({.rotation_w2c = view.rotation_w2c,
+                                                .cam_center = view.cam_center,
+                                                .fx = 24.0,
+                                                .fy = 24.0,
+                                                .cx = 16.0,
+                                                .cy = 16.0,
+                                                .width = kSide,
+                                                .height = kSide});
+            result.push_back(std::move(view));
+        }
+        return result;
+    };
+
+    BackgroundSH ignored_bank(3);
+    const auto ignored = wall.run(BackgroundSHTestAccess::populate_thumbnails(ignored_bank, views(0u)));
+    EXPECT_TRUE(FiniteWallVerification::finite(ignored));
+    EXPECT_FALSE(FiniteWallVerification::open_aperture(ignored));
+
+    // Control: kept, the same foliage opens the wall.
+    BackgroundSH kept_bank(3);
+    const auto kept = wall.run(BackgroundSHTestAccess::populate_thumbnails(kept_bank, views(1u)));
+    EXPECT_FALSE(FiniteWallVerification::finite(kept));
+    EXPECT_TRUE(FiniteWallVerification::open_aperture(kept));
+}
+
+// Catches a fresh start and a resume that take the SfM support from different landmarks: the max_cap seed sample
+// can fall on either side of the 2048 support points the whole reconstruction has. A resume also keeps the
+// residual and Adam moments it restored, whatever the rebuilt support decides.
+TEST(BackgroundShTest, ResumeRebuildsFreshSupportAndKeepsRestoredResidual) {
     using lfs::training::BackgroundSHTestAccess;
     const std::vector<std::shared_ptr<Camera>> cameras{make_sfm_support_camera(0)};
+    const std::vector<std::array<float, 3>> centers{{0.0f, 0.0f, 0.0f}};
+    constexpr float kUnresolvedRadius = 20.0f;
+
     BackgroundSH fresh(3);
-    const auto points = make_spherical_sfm_support(fresh.up_axis(), /*include_zenith=*/false);
-    const Tensor means = Tensor::from_vector(points, {points.size() / 3, 3}, Device::CUDA);
-    fresh.set_sfm_support(cameras, means);
+    ASSERT_FALSE(fresh.fit_parallax_prior_from_views(make_outdoor_views(16, 48, 36)).closed_scene);
+    auto cloud = make_spherical_sfm_support(fresh.up_axis(), /*include_zenith=*/false);
+    cloud.insert(cloud.end(), {0.0f, 400.0f, 0.0f});
+    const size_t cloud_rows = cloud.size() / 3;
+    ASSERT_GT(cloud_rows, 2048u);
+    const Tensor reconstruction = Tensor::from_vector(cloud, {cloud_rows, 3}, Device::CUDA);
+    const auto seed_sample = [&](const size_t rows) {
+        std::vector<float> sample;
+        for (size_t j = 0; j < rows; ++j) {
+            const auto row = cloud.begin() + static_cast<std::ptrdiff_t>(3 * (j * cloud_rows / rows));
+            sample.insert(sample.end(), row, row + 3);
+        }
+        return Tensor::from_vector(sample, {rows, 3}, Device::CUDA);
+    };
+    for (const size_t rows : {size_t{2047}, size_t{2048}}) {
+        BackgroundSH sampled(3);
+        sampled.set_sfm_support(cameras, seed_sample(rows));
+        EXPECT_EQ(sampled.has_sfm_support(), rows >= 2048) << rows;
+    }
+
+    // Fresh start: the reconstruction prunes its own support; the model's seeds only lose their logits.
+    fresh.set_sfm_support(cameras, reconstruction);
     ASSERT_TRUE(fresh.has_sfm_support());
-    ASSERT_FALSE(fresh.is_sfm_enclosed());
+    EXPECT_EQ(fresh.reject_sfm_seeds(cameras, reconstruction, Tensor{}, centers, kUnresolvedRadius).unresolved, 1u);
+    const auto support = BackgroundSHTestAccess::sfm_support_points(fresh);
+    EXPECT_EQ(support.size(), (cloud_rows - 1) * 3);
+    const Tensor seeds = seed_sample(2047);
+    Tensor seed_opacity = Tensor::zeros({2047, 1}, Device::CUDA, DataType::Float32);
+    (void)fresh.reject_sfm_seeds(cameras, seeds, Tensor{}, centers, kUnresolvedRadius, &seed_opacity,
+                                 /*prune_support=*/false);
+    EXPECT_EQ(BackgroundSHTestAccess::sfm_support_points(fresh), support);
+
     fresh.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/32, /*warmup_start_step=*/0,
                               /*warmup_ramp_steps=*/1);
-    const auto expected = BackgroundSHTestAccess::residual_domain(fresh);
-    ASSERT_TRUE(expected.complete);
+    ASSERT_TRUE(fresh.has_residual_map());
+    const auto up = look_at_w2c(glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(0.0, -1.0, 1.0));
+    std::array<float, 9> up_rotation{};
+    for (size_t i = 0; i < up_rotation.size(); ++i)
+        up_rotation[i] = static_cast<float>(up[i]);
+    const auto sky_camera = make_camera(up_rotation, kW, kH);
+    for (int it = 0; it < 3; ++it) {
+        fresh.zero_grad();
+        fresh.backward(*sky_camera,
+                       Tensor::full({3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, -2.0f, Device::CUDA),
+                       Tensor::zeros({1, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA));
+        fresh.step();
+    }
+    std::stringstream saved(std::ios::in | std::ios::out | std::ios::binary);
+    fresh.serialize(saved);
+    const auto checkpoint = saved.str();
 
     BackgroundSH resumed(3);
-    resumed.enable_residual_map(/*use_prior_gate=*/true, /*width=*/64, /*height=*/16, /*warmup_start_step=*/0,
-                                /*warmup_ramp_steps=*/1);
-    ASSERT_TRUE(resumed.has_residual_map());
-    ASSERT_FALSE(BackgroundSHTestAccess::residual_domain(resumed).complete);
-    resumed.set_sfm_support(cameras, means);
-    resumed.reconcile_residual_map_domain(/*use_prior_gate=*/false, /*width=*/64, /*height=*/32);
-
-    const auto reconciled = BackgroundSHTestAccess::residual_domain(resumed);
-    EXPECT_EQ(reconciled.width, expected.width);
-    EXPECT_EQ(reconciled.height, expected.height);
-    EXPECT_EQ(reconciled.complete, expected.complete);
-    EXPECT_EQ(reconciled.prior_gate, expected.prior_gate);
-    EXPECT_FLOAT_EQ(reconciled.el_min, expected.el_min);
-
-    resumed.reconcile_residual_map_domain(/*use_prior_gate=*/true, /*width=*/64, /*height=*/32);
-    const auto gated = BackgroundSHTestAccess::residual_domain(resumed);
-    EXPECT_FALSE(gated.complete);
-    EXPECT_TRUE(gated.prior_gate);
-    EXPECT_FLOAT_EQ(gated.el_min, -0.04f);
+    std::istringstream restore(checkpoint, std::ios::binary);
+    resumed.adopt(BackgroundSH::deserialize(restore));
+    resumed.set_sfm_support(cameras, reconstruction);
+    (void)resumed.reject_sfm_seeds(cameras, reconstruction, Tensor{}, centers, kUnresolvedRadius);
+    resumed.build_multiview_thumbs(cameras);
+    EXPECT_EQ(BackgroundSHTestAccess::sfm_support_points(resumed), support);
+    EXPECT_EQ(resumed.is_sfm_enclosed(), fresh.is_sfm_enclosed());
+    std::stringstream resaved(std::ios::in | std::ios::out | std::ios::binary);
+    resumed.serialize(resaved);
+    EXPECT_EQ(resaved.str(), checkpoint) << "the restored residual must survive the rebuilt support";
 }
 
 namespace {

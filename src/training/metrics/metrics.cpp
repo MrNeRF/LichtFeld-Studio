@@ -1346,6 +1346,13 @@ namespace lfs::training {
         return static_cast<float>(sum_deg / static_cast<double>(count));
     }
 
+    std::optional<float> rendered_point_depth(const float x, const float y, const float z, const bool radial_depth) {
+        const float depth = radial_depth ? std::sqrt(x * x + y * y + z * z) : z;
+        if (!std::isfinite(depth) || depth <= 1.0e-6f)
+            return std::nullopt;
+        return depth;
+    }
+
     std::optional<float> median_depth_absrel(
         const lfs::core::Tensor& rendered_depth,
         const std::vector<DepthAbsRelSample>& samples,
@@ -2459,15 +2466,15 @@ namespace lfs::training {
                         std::vector<DepthAbsRelSample> samples;
                         samples.reserve(observations.size());
                         for (const auto& observation : observations) {
-                            const float z = R[6] * observation.x + R[7] * observation.y +
-                                            R[8] * observation.z + T[2];
-                            if (!std::isfinite(z) || (!parent && z <= 1.0e-6f)) {
-                                continue;
-                            }
                             const float x = R[0] * observation.x + R[1] * observation.y +
                                             R[2] * observation.z + T[0];
                             const float y = R[3] * observation.x + R[4] * observation.y +
                                             R[5] * observation.z + T[1];
+                            const float z = R[6] * observation.x + R[7] * observation.y +
+                                            R[8] * observation.z + T[2];
+                            const auto depth = rendered_point_depth(x, y, z, radial_depth);
+                            if (!depth)
+                                continue;
                             if (render_geometry.undistorted) {
                                 samples.push_back(DepthAbsRelSample{
                                     .u = render_geometry.fx * x / z + render_geometry.cx,
@@ -2478,7 +2485,7 @@ namespace lfs::training {
                             samples.push_back(DepthAbsRelSample{
                                 .u = observation.u * u_scale,
                                 .v = observation.v * v_scale,
-                                .true_depth = radial_depth ? std::sqrt(x * x + y * y + z * z) : z});
+                                .true_depth = *depth});
                         }
                         const auto alpha = source.depth_is_alpha_accumulated
                                                ? squeeze_to_hw(r_output.alpha)

@@ -47,6 +47,22 @@ namespace lfs::training {
         bool segment_and_ignore = false;
     };
 
+    // Source-mask pixels whose kept value (after `invert`) is below `ignored_below` are ignored by training and
+    // never count as sky or foreground evidence. Zero loads no mask.
+    struct SourceMaskPolicy {
+        float ignored_below = 0.0f;
+        bool invert = false;
+        bool use_alpha = false;
+    };
+
+    // Per-splat multi-view sky-floater evidence of the open vote window, spent at refinement.
+    struct SkyVotes {
+        lfs::core::Tensor vis; // [N] CUDA Int32
+        lfs::core::Tensor sky; // [N] CUDA Int32
+        lfs::core::Tensor fg;  // [N] CUDA Int32
+        int views = 0;
+    };
+
     struct ParallaxThumbnailFace {
         std::array<double, 9> rotation_w2c{};
         std::array<double, 3> cam_center{};
@@ -73,6 +89,7 @@ namespace lfs::training {
         int width = 0;
         int height = 0;
         std::vector<float> rgb_hwc; // [height * width * 3] float32 in [0, 1]
+        std::vector<uint8_t> valid; // [height * width]: 0 where training ignores the pixel; empty when all count
         std::array<float, 12> distortion{};
         int num_distortion = 0;
         float fisheye_radial_limit = 0.0f;
@@ -149,13 +166,15 @@ namespace lfs::training {
             lfs::core::Tensor sky_prior_rgb;
             std::vector<float> sky_prior_p_cpu;
             std::vector<float> sky_prior_rgb_cpu;
+            SkyVotes sky_votes;
         };
 
         explicit BackgroundSH(int degree = kMaxDegree, BackgroundSHConfig config = {});
 
         ParallaxFitSummary fit_parallax_prior(
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-            bool retain_mv_thumbs = true);
+            bool retain_mv_thumbs = true,
+            const SourceMaskPolicy& masks = {});
         ParallaxFitSummary fit_parallax_prior_from_views(
             const std::vector<ParallaxViewInput>& views,
             bool retain_mv_thumbs = true);
@@ -195,7 +214,6 @@ namespace lfs::training {
         // Enables the directional infinity sky residual map on top of SH3.
         void enable_residual_map(bool use_prior_gate, int width = 1024, int height = 256,
                                  std::int64_t warmup_start_step = 2000, std::int64_t warmup_ramp_steps = 1000);
-        void reconcile_residual_map_domain(bool use_prior_gate, int width, int height);
 
         // Bakes gated residual G(d) * R_sky(d) into `snapshot` when active.
         void bake_residual_to_snapshot(lfs::core::SkyboxSHSnapshot& snapshot) const;
@@ -231,14 +249,17 @@ namespace lfs::training {
             const std::vector<std::shared_ptr<lfs::core::Camera>>* cameras = nullptr);
         // Rejects isolated (mean kNN spacing above `unresolved_radius`) and sky-triangulated seeds on a neutral
         // copy (0 kept, -10 rejected) and prunes the support with it, so a fresh start and a resume rebuild the
-        // same support whatever the model logits are. A fresh start passes its logits to receive the rejections.
+        // same support whatever the model logits are. A fresh start passes its logits to receive the rejections, and
+        // leaves the support alone when its seeds are a sample of the landmarks the support was built from.
         SfmSeedRejection reject_sfm_seeds(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
                                           const lfs::core::Tensor& means,
                                           const lfs::core::Tensor& sh0,
                                           std::span<const std::array<float, 3>> centers,
                                           float unresolved_radius,
-                                          lfs::core::Tensor* model_opacity = nullptr);
-        void build_multiview_thumbs(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
+                                          lfs::core::Tensor* model_opacity = nullptr,
+                                          bool prune_support = true);
+        void build_multiview_thumbs(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                    const SourceMaskPolicy& masks = {});
         void clear_multiview_thumbs() noexcept {
             mv_thumb_cams_ = {};
             mv_thumb_rgb_ = {};
@@ -330,6 +351,14 @@ namespace lfs::training {
         void set_coefficient_values(const std::vector<float>& coefficients);
         void set_prior_anchor(const std::vector<float>& c_init, const std::array<float, 3>& up_axis);
 
+        [[nodiscard]] SkyVotes& sky_votes() noexcept { return sky_votes_; }
+        [[nodiscard]] const SkyVotes& sky_votes() const noexcept { return sky_votes_; }
+        // Sized to `splat_count`; a window that no view has voted in yet starts from zero.
+        SkyVotes& prepare_sky_votes(size_t splat_count);
+        // The open vote window has its own checkpoint block, so builds without it still read the sky.
+        void serialize_sky_votes(std::ostream& os) const;
+        [[nodiscard]] static SkyVotes deserialize_sky_votes(std::istream& is, size_t splat_count);
+
         void serialize(std::ostream& os) const;
         [[nodiscard]] static DecodedRecord deserialize_record(std::istream& is);
         [[nodiscard]] static State state_from_record(DecodedRecord&& record);
@@ -357,6 +386,7 @@ namespace lfs::training {
         lfs::core::Tensor sky_prior_rgb_;
         std::vector<float> sky_prior_p_cpu_;
         std::vector<float> sky_prior_rgb_cpu_;
+        SkyVotes sky_votes_;
         // Immutable SfM evidence, independent of the opacity and position optimizer.
         size_t sfm_view_count_ = 0;
         size_t sfm_photo_count_ = 0;

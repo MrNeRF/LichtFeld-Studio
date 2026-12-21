@@ -1353,10 +1353,6 @@ namespace lfs::training {
         core::Tensor sfm_fg_seal_mask_;
         core::Tensor sfm_fg_bwd_mask_;
         core::Tensor sfm_seal_depth_buffer_;
-        core::Tensor sky_vote_vis_;
-        core::Tensor sky_vote_sky_;
-        core::Tensor sky_vote_fg_;
-        int sky_vote_views_ = 0;
         // Whether the sky votes retire floaters this step.
         [[nodiscard]] bool sky_floater_prune_due(int iter, bool refining,
                                                  const core::param::OptimizationParameters& opt) const;

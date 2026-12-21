@@ -7,6 +7,7 @@
 #include "core/camera.hpp"
 #include "core/camera_lens_geometry.hpp"
 #include "core/cuda/initial_scales.hpp"
+#include "core/cuda/mask_normalization.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
@@ -14,6 +15,7 @@
 #include "core/skybox_sh_snapshot.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
+#include "io/cache_image_loader.hpp"
 #include "kernels/background_sh.hpp"
 #include "kernels/background_sh_math.hpp"
 #include "kernels/parent_projection.cuh"
@@ -24,6 +26,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <glm/glm.hpp>
 #include <istream>
 #include <limits>
@@ -258,7 +261,7 @@ namespace lfs::training {
             const double fx, const double fy, const double cx, const double cy,
             const int model, const float* distortion, const int num_distortion,
             const float radial_limit, const int width, const int height,
-            const float* rgb_hwc, const UpFrame& frame) {
+            const float* rgb_hwc, const uint8_t* valid, const UpFrame& frame) {
             CameraBinSummary summary;
             summary.cam_center = cam_center;
             const bool needs_focal = model != sky::kModelOrtho && model != sky::kModelEquirectangular;
@@ -291,6 +294,12 @@ namespace lfs::training {
 
             for (int y = 0; y < height; ++y) {
                 for (int x = 0; x < width; ++x) {
+                    // An ignored pixel never votes, nor does its color through a neighbor's gradient.
+                    const size_t pixel = static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x);
+                    if (valid && (!valid[pixel] || (x > 0 && x + 1 < width && (!valid[pixel - 1] || !valid[pixel + 1])) ||
+                                  (y > 0 && y + 1 < height &&
+                                   (!valid[pixel - static_cast<size_t>(width)] || !valid[pixel + static_cast<size_t>(width)]))))
+                        continue;
                     double cam_dir[3];
                     if (calibrated_fisheye) {
                         float3 calibrated_dir{};
@@ -315,7 +324,7 @@ namespace lfs::training {
                         r_w2c[1] * cam_dir[0] + r_w2c[4] * cam_dir[1] + r_w2c[7] * cam_dir[2],
                         r_w2c[2] * cam_dir[0] + r_w2c[5] * cam_dir[1] + r_w2c[8] * cam_dir[2]));
 
-                    const size_t base = (static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)) * 3;
+                    const size_t base = pixel * 3;
                     const glm::dvec3 rgb(rgb_hwc[base + 0], rgb_hwc[base + 1], rgb_hwc[base + 2]);
                     if ((valid_pixel_idx++ & 15u) == 0u)
                         summary.val_samples.push_back(static_cast<float>(std::max({rgb.r, rgb.g, rgb.b})));
@@ -850,10 +859,13 @@ namespace lfs::training {
                 const auto& v = views[view_idx];
                 if (v.width <= 0 || v.height <= 0 || v.rgb_hwc.size() < static_cast<size_t>(v.width * v.height * 3))
                     continue;
+                LFS_ASSERT_MSG(v.valid.empty() || v.valid.size() == static_cast<size_t>(v.width * v.height),
+                               "parallax view validity must hold one byte per pixel");
                 summaries[idx] = bin_single_view(
                     v.rotation_w2c, {v.cam_center[0], v.cam_center[1], v.cam_center[2]},
                     v.fx, v.fy, v.cx, v.cy, v.model, v.distortion.data(), v.num_distortion,
-                    radial_limits[view_idx], v.width, v.height, v.rgb_hwc.data(), candidate_frame);
+                    radial_limits[view_idx], v.width, v.height, v.rgb_hwc.data(),
+                    v.valid.empty() ? nullptr : v.valid.data(), candidate_frame);
             }
             return solve_parallax_bins(summaries, candidate_frame, r_orb, degree_);
         };
@@ -957,10 +969,79 @@ namespace lfs::training {
     }
 
     namespace {
+        template <typename Body>
+        void parallel_for(const size_t count, const Body& body) {
+            const size_t num_workers =
+                std::min<size_t>(4, std::max<size_t>(1, std::min<size_t>(count, std::thread::hardware_concurrency())));
+            std::atomic<size_t> next{0};
+            const auto worker = [&] {
+                for (size_t i = next++; i < count; i = next++)
+                    body(i);
+            };
+            if (num_workers <= 1) {
+                worker();
+                return;
+            }
+            std::vector<std::thread> threads;
+            threads.reserve(num_workers);
+            for (size_t t = 0; t < num_workers; ++t)
+                threads.emplace_back(worker);
+            for (auto& t : threads)
+                t.join();
+        }
+
+        // A preview pixel is kept only when no ignored mask pixel lies under a full-resolution pixel it reads.
+        std::vector<uint8_t> kept_preview_pixels(const lfs::core::Tensor& mask, const lfs::core::PreviewFootprint& footprint,
+                                                 const SourceMaskPolicy& masks) {
+            const int mask_height = static_cast<int>(mask.shape()[0]);
+            const int mask_width = static_cast<int>(mask.shape()[1]);
+            const float* values = mask.ptr<float>();
+            // The mask spans the image at its own resolution.
+            const auto mask_range = [](const std::array<int, 2>& range, const int source, const int size) {
+                const auto first = static_cast<int>(static_cast<int64_t>(range[0]) * size / source);
+                const auto end = static_cast<int>((static_cast<int64_t>(range[1] + 1) * size + source - 1) / source);
+                return std::array<int, 2>{first, std::min(end, size) - 1};
+            };
+            const size_t width = footprint.columns.size();
+            const size_t height = footprint.rows.size();
+            std::vector<std::array<int, 2>> mask_columns(width);
+            for (size_t x = 0; x < width; ++x)
+                mask_columns[x] = mask_range(footprint.columns[x], footprint.source_width, mask_width);
+
+            // ignored_under[row * width + x]: mask row `row` holds an ignored pixel under preview column x.
+            std::vector<uint8_t> ignored_under(static_cast<size_t>(mask_height) * width);
+            std::vector<int> ignored_before(static_cast<size_t>(mask_width) + 1, 0);
+            for (int row = 0; row < mask_height; ++row) {
+                const float* row_values = values + static_cast<size_t>(row) * static_cast<size_t>(mask_width);
+                for (int x = 0; x < mask_width; ++x) {
+                    const float value = masks.invert ? 1.0f - row_values[x] : row_values[x];
+                    ignored_before[static_cast<size_t>(x) + 1] =
+                        ignored_before[static_cast<size_t>(x)] + (value < masks.ignored_below ? 1 : 0);
+                }
+                for (size_t x = 0; x < width; ++x)
+                    ignored_under[static_cast<size_t>(row) * width + x] =
+                        ignored_before[static_cast<size_t>(mask_columns[x][1]) + 1] >
+                        ignored_before[static_cast<size_t>(mask_columns[x][0])];
+            }
+
+            std::vector<uint8_t> kept(width * height, 1u);
+            for (size_t y = 0; y < height; ++y) {
+                const auto [first, last] = mask_range(footprint.rows[y], footprint.source_height, mask_height);
+                for (int row = first; row <= last; ++row)
+                    for (size_t x = 0; x < width; ++x)
+                        if (ignored_under[static_cast<size_t>(row) * width + x])
+                            kept[y * width + x] = 0u;
+            }
+            return kept;
+        }
+
         std::vector<ParallaxViewInput> decode_parallax_views(
-            const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+            const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras, const SourceMaskPolicy& masks) {
             struct CameraJob {
                 std::filesystem::path image_path;
+                lfs::core::Tensor memory_mask;
+                std::filesystem::path mask_path;
+                bool alpha_mask = false;
                 std::array<double, 9> r_w2c{};
                 glm::dvec3 cam_center{0.0};
                 double fx = 0.0, fy = 0.0, cx = 0.0, cy = 0.0;
@@ -995,6 +1076,13 @@ namespace lfs::training {
                     r_view[i] = static_cast<double>(r_vec[i]);
 
                 CameraJob job{.image_path = cam->image_path()};
+                if (masks.ignored_below > 0.0f) {
+                    job.memory_mask = cam->raw_mask_tensor();
+                    if (!job.memory_mask.is_valid() && cam->has_mask())
+                        job.mask_path = cam->mask_path();
+                    job.alpha_mask = !job.memory_mask.is_valid() && job.mask_path.empty() && masks.use_alpha &&
+                                     cam->has_alpha();
+                }
                 job.photograph_uid = cam->photograph_uid();
                 // Camera center -R^T * T is invariant under view rotation V (R_view = V^T R_src, T_view = V^T T_src).
                 for (int j = 0; j < 3; ++j)
@@ -1080,63 +1168,128 @@ namespace lfs::training {
 
             const auto selected = select_parallax_indices(jobs.size());
             std::vector<ParallaxViewInput> decoded(selected.size());
-            std::atomic<size_t> next_index{0};
-            const size_t num_workers = std::min<size_t>(
-                4, std::max<size_t>(1, std::min<size_t>(selected.size(), std::thread::hardware_concurrency())));
-
-            auto worker = [&]() {
-                constexpr float kInv255 = 1.0f / 255.0f;
-                for (;;) {
-                    const size_t slot = next_index.fetch_add(1, std::memory_order_relaxed);
-                    if (slot >= selected.size())
-                        break;
-                    const auto& job = jobs[selected[slot]];
-                    try {
-                        auto [raw_u8, w, h, ch] = lfs::core::load_image_dct_preview(job.image_path, kParallaxMaxWidth);
-                        if (!raw_u8 || w <= 0 || h <= 0 || ch < 3) {
-                            if (raw_u8)
-                                lfs::core::free_image(raw_u8);
-                            continue;
-                        }
-                        const size_t n_elems = static_cast<size_t>(w) * static_cast<size_t>(h) * 3;
-                        auto& out = decoded[slot];
-                        out.rotation_w2c = job.r_w2c;
-                        out.cam_center = {job.cam_center.x, job.cam_center.y, job.cam_center.z};
-                        const double sx = static_cast<double>(w) / static_cast<double>(job.ref_width);
-                        const double sy = static_cast<double>(h) / static_cast<double>(job.ref_height);
-                        out.fx = job.fx * sx;
-                        out.fy = job.fy * sy;
-                        out.cx = job.cx * sx;
-                        out.cy = job.cy * sy;
-                        out.model = job.model;
-                        out.has_distortion = job.has_distortion;
-                        out.width = w;
-                        out.height = h;
-                        out.rgb_hwc.resize(n_elems);
-                        for (size_t i = 0; i < n_elems; ++i)
-                            out.rgb_hwc[i] = static_cast<float>(raw_u8[i]) * kInv255;
-                        out.distortion = job.distortion;
-                        out.num_distortion = job.num_distortion;
-                        out.fisheye_radial_limit = job.fisheye_radial_limit;
-                        out.photograph_uid = job.photograph_uid;
-                        out.thumbnail_faces = job.thumbnail_faces;
-                        lfs::core::free_image(raw_u8);
-                    } catch (const std::exception& e) {
-                        LOG_DEBUG("Sky parallax prior: skipping '{}': {}", lfs::core::path_to_utf8(job.image_path), e.what());
+            std::vector<size_t> footprint_of_slot;
+            size_t masked_slots = 0;
+            if (masks.ignored_below > 0.0f) {
+                for (const size_t idx : selected) {
+                    const auto& job = jobs[idx];
+                    if (job.memory_mask.is_valid() || !job.mask_path.empty() || job.alpha_mask)
+                        ++masked_slots;
+                }
+                if (masked_slots > 0) {
+                    footprint_of_slot.assign(selected.size(), selected.size());
+                    size_t next_fp = 0;
+                    for (size_t slot = 0; slot < selected.size(); ++slot) {
+                        const auto& job = jobs[selected[slot]];
+                        if (job.memory_mask.is_valid() || !job.mask_path.empty() || job.alpha_mask)
+                            footprint_of_slot[slot] = next_fp++;
                     }
                 }
-            };
-
-            if (num_workers <= 1) {
-                worker();
-            } else {
-                std::vector<std::thread> threads;
-                threads.reserve(num_workers);
-                for (size_t t = 0; t < num_workers; ++t)
-                    threads.emplace_back(worker);
-                for (auto& t : threads)
-                    t.join();
             }
+            std::vector<lfs::core::PreviewFootprint> footprints(masked_slots);
+            parallel_for(selected.size(), [&](const size_t slot) {
+                constexpr float kInv255 = 1.0f / 255.0f;
+                const auto& job = jobs[selected[slot]];
+                lfs::core::PreviewFootprint* slot_fp =
+                    (!footprint_of_slot.empty() && footprint_of_slot[slot] < footprints.size())
+                        ? &footprints[footprint_of_slot[slot]]
+                        : nullptr;
+                try {
+                    auto [raw_u8, w, h, ch] = lfs::core::load_image_dct_preview(
+                        job.image_path, kParallaxMaxWidth, slot_fp);
+                    if (!raw_u8 || w <= 0 || h <= 0 || ch < 3) {
+                        if (raw_u8)
+                            lfs::core::free_image(raw_u8);
+                        return;
+                    }
+                    const size_t n_elems = static_cast<size_t>(w) * static_cast<size_t>(h) * 3;
+                    auto& out = decoded[slot];
+                    out.rotation_w2c = job.r_w2c;
+                    out.cam_center = {job.cam_center.x, job.cam_center.y, job.cam_center.z};
+                    const double sx = static_cast<double>(w) / static_cast<double>(job.ref_width);
+                    const double sy = static_cast<double>(h) / static_cast<double>(job.ref_height);
+                    out.fx = job.fx * sx;
+                    out.fy = job.fy * sy;
+                    out.cx = job.cx * sx;
+                    out.cy = job.cy * sy;
+                    out.model = job.model;
+                    out.has_distortion = job.has_distortion;
+                    out.width = w;
+                    out.height = h;
+                    out.rgb_hwc.resize(n_elems);
+                    for (size_t i = 0; i < n_elems; ++i)
+                        out.rgb_hwc[i] = static_cast<float>(raw_u8[i]) * kInv255;
+                    out.distortion = job.distortion;
+                    out.num_distortion = job.num_distortion;
+                    out.fisheye_radial_limit = job.fisheye_radial_limit;
+                    out.photograph_uid = job.photograph_uid;
+                    out.thumbnail_faces = job.thumbnail_faces;
+                    lfs::core::free_image(raw_u8);
+                } catch (const std::exception& e) {
+                    LOG_DEBUG("Sky parallax prior: skipping '{}': {}", lfs::core::path_to_utf8(job.image_path), e.what());
+                }
+            });
+            if (!(masks.ignored_below > 0.0f))
+                return decoded;
+
+            std::unordered_map<std::string, std::vector<size_t>> slots_by_mask;
+            for (size_t slot = 0; slot < selected.size(); ++slot) {
+                const auto& job = jobs[selected[slot]];
+                if (decoded[slot].width <= 0)
+                    continue;
+                if (job.memory_mask.is_valid())
+                    slots_by_mask[std::format("memory:{}", job.memory_mask.data_ptr())].push_back(slot);
+                else if (!job.mask_path.empty())
+                    slots_by_mask["file:" + lfs::core::path_to_utf8(job.mask_path)].push_back(slot);
+                else if (job.alpha_mask)
+                    slots_by_mask["alpha:" + lfs::core::path_to_utf8(job.image_path)].push_back(slot);
+            }
+            std::vector<const std::vector<size_t>*> mask_groups;
+            mask_groups.reserve(slots_by_mask.size());
+            for (const auto& [source, slots] : slots_by_mask)
+                mask_groups.push_back(&slots);
+            parallel_for(mask_groups.size(), [&](const size_t group) {
+                const auto& slots = *mask_groups[group];
+                const auto& job = jobs[selected[slots.front()]];
+                try {
+                    lfs::core::Tensor mask;
+                    if (job.memory_mask.is_valid()) {
+                        mask = job.memory_mask.cuda().contiguous();
+                        mask = mask.dtype() == lfs::core::DataType::UInt8 ? lfs::core::cuda::normalize_mask_bytes(mask)
+                                                                          : mask.to(lfs::core::DataType::Float32);
+                    } else if (!job.mask_path.empty()) {
+                        mask = lfs::io::load_mask_image_cpu_decoded(job.mask_path, lfs::io::LoadParams{});
+                    } else {
+                        mask = lfs::io::load_rgba_image_cpu_decoded(job.image_path, 1, 0).slice(0, 3, 4);
+                    }
+                    if (mask.ndim() == 3 && mask.shape()[0] == 1)
+                        mask = mask.squeeze(0);
+                    else if (mask.ndim() == 3 && mask.shape()[2] == 1)
+                        mask = mask.squeeze(2);
+                    if (mask.ndim() != 2 || mask.numel() == 0)
+                        throw std::runtime_error("mask is not a single-channel image");
+                    mask = mask.cpu().contiguous();
+                    std::vector<uint8_t> kept;
+                    const lfs::core::PreviewFootprint* kept_footprint = nullptr;
+                    for (const size_t slot : slots) {
+                        auto& view = decoded[slot];
+                        const auto& footprint = footprints[footprint_of_slot[slot]];
+                        LFS_ASSERT_MSG(footprint.columns.size() == static_cast<size_t>(view.width) &&
+                                           footprint.rows.size() == static_cast<size_t>(view.height),
+                                       "a masked preview needs the footprint of every pixel");
+                        if (!kept_footprint || footprint != *kept_footprint) {
+                            kept = kept_preview_pixels(mask, footprint, masks);
+                            kept_footprint = &footprint;
+                        }
+                        view.valid = kept;
+                    }
+                } catch (const std::exception& e) {
+                    LOG_WARN("Sky parallax prior: skipping {} view(s) of '{}', their mask failed to load: {}",
+                             slots.size(), lfs::core::path_to_utf8(job.image_path), e.what());
+                    for (const size_t slot : slots)
+                        decoded[slot] = {};
+                }
+            });
             return decoded;
         }
 
@@ -1212,6 +1365,9 @@ namespace lfs::training {
             const size_t i10 = (row0 + static_cast<size_t>(x1)) * 3u;
             const size_t i01 = (row1 + static_cast<size_t>(x0)) * 3u;
             const size_t i11 = (row1 + static_cast<size_t>(x1)) * 3u;
+            if (!source.valid.empty() && !(source.valid[i00 / 3u] && source.valid[i10 / 3u] &&
+                                           source.valid[i01 / 3u] && source.valid[i11 / 3u]))
+                return false;
             for (int c = 0; c < 3; ++c) {
                 const float top = std::lerp(source.rgb_hwc[i00 + static_cast<size_t>(c)],
                                             source.rgb_hwc[i10 + static_cast<size_t>(c)], tx);
@@ -1389,7 +1545,8 @@ namespace lfs::training {
                         const float value = std::clamp(source.rgb_hwc[p * 3u + c], 0.0f, 1.0f);
                         rgba_blob[base_offset + p * kChannels + c] = static_cast<uint8_t>(std::lround(value * 255.0f));
                     }
-                    rgba_blob[base_offset + p * kChannels + 3u] = kernels::kSfmThumbValid;
+                    rgba_blob[base_offset + p * kChannels + 3u] =
+                        source.valid.empty() || source.valid[p] ? kernels::kSfmThumbValid : uint8_t{0};
                 }
             }
         }
@@ -1404,17 +1561,19 @@ namespace lfs::training {
                  photograph_ids.size() + unknown_photographs, cam_meta.size());
     }
 
-    void BackgroundSH::build_multiview_thumbs(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
+    void BackgroundSH::build_multiview_thumbs(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                              const SourceMaskPolicy& masks) {
         if (closed_black_) {
             clear_multiview_thumbs();
             return;
         }
-        populate_multiview_thumbs(decode_parallax_views(cameras));
+        populate_multiview_thumbs(decode_parallax_views(cameras, masks));
     }
 
     ParallaxFitSummary BackgroundSH::fit_parallax_prior(
-        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras, const bool retain_mv_thumbs) {
-        return fit_parallax_prior_from_views(decode_parallax_views(cameras), retain_mv_thumbs);
+        const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras, const bool retain_mv_thumbs,
+        const SourceMaskPolicy& masks) {
+        return fit_parallax_prior_from_views(decode_parallax_views(cameras, masks), retain_mv_thumbs);
     }
 
     float BackgroundSH::residual_strength() const noexcept {
@@ -1563,30 +1722,6 @@ namespace lfs::training {
         completed_residual_ = {};
         completion_scratch_ = {};
         res_baked_scratch_ = {};
-    }
-
-    void BackgroundSH::reconcile_residual_map_domain(const bool use_prior_gate, const int width, const int height) {
-        if (!has_residual_map() || width <= 0 || height <= 0 || width > 4096 || height > 2048)
-            return;
-        const auto h = static_cast<size_t>(height);
-        const auto w = static_cast<size_t>(width);
-        const bool complete = residual_domain_complete(use_prior_gate, width, height);
-        const float expected_el_min = complete ? -static_cast<float>(kPi * 0.5) : -0.04f;
-        const bool compatible =
-            res_width_ == width && res_height_ == height && res_use_prior_gate_ == use_prior_gate &&
-            confidence_.is_valid() == complete && std::abs(res_el_min_ - expected_el_min) <= 1e-6f &&
-            res_state_.shape() == lfs::core::TensorShape{3, h, w, 3};
-        if (compatible)
-            return;
-
-        const int old_width = res_width_;
-        const int old_height = res_height_;
-        const bool old_complete = confidence_.is_valid();
-        const bool old_prior_gate = res_use_prior_gate_;
-        allocate_residual_domain(use_prior_gate, width, height);
-        LOG_INFO("Reinitialized resumed sky residual domain: {}x{} complete={} prior_gate={} -> {}x{} complete={} prior_gate={}",
-                 old_width, old_height, old_complete, old_prior_gate,
-                 res_width_, res_height_, complete, res_use_prior_gate_);
     }
 
     void BackgroundSH::complete_sphere(Tensor& result, bool bake) const {
@@ -1861,8 +1996,9 @@ namespace lfs::training {
                 it->second = static_cast<float>(lfs::core::fisheye_radial_limit(k.data()));
             fold = it->second;
         }
-        // GUT also stops at its polynomial fold (20-iter Newton for k4 != 0, analytic root for k4 == 0)
-        // clamped to pi and the farthest sensor corner angle (Cameras.cuh).
+        // Exact host copy of OpenCVFisheyeCameraModel's max_angle in gsplat Cameras.cuh
+        // (compute_opencv_fisheye_max_angle for k4 == 0, 20-iteration Newton otherwise, clamped to pi and the
+        // farthest sensor corner); Cameras.cuh pulls in CUDA and GLM, so it is not shared. Change both together.
         const auto compute_gut_max_angle = [&](const std::array<float, 12>& coeff) -> float {
             const float k1 = coeff[0], k2 = coeff[1], k3 = coeff[2], k4 = coeff[3];
             float gut_fold = std::numeric_limits<float>::max();
@@ -2227,7 +2363,8 @@ namespace lfs::training {
                                                     const Tensor& sh0,
                                                     const std::span<const std::array<float, 3>> centers,
                                                     const float unresolved_radius,
-                                                    Tensor* const model_opacity) {
+                                                    Tensor* const model_opacity,
+                                                    const bool prune_support) {
         SfmSeedRejection result;
         if (!means.is_valid() || means.ndim() != 2 || means.shape()[0] == 0)
             return result;
@@ -2245,7 +2382,7 @@ namespace lfs::training {
             result.sky = filter_sfm_sky_init_points(means, sh0, rejection, centers, capture_radius);
         if (result.unresolved + result.sky == 0)
             return result;
-        if (has_sfm_support())
+        if (has_sfm_support() && prune_support)
             prune_sfm_support_by_opacity(rejection, &cameras);
         if (model_opacity)
             model_opacity->masked_fill_((rejection < 0.0f).reshape(model_opacity->shape()), -10.0f);
@@ -2908,6 +3045,7 @@ namespace lfs::training {
         sfm_geom_plane_z_ = {};
         sfm_geom_dome_ = {};
         sfm_geom_gain_ = {};
+        sky_votes_ = {};
         clear_multiview_thumbs();
         {
             const std::lock_guard lock(lens_fold_mutex_);
@@ -3267,6 +3405,43 @@ namespace lfs::training {
         return state_from_record(deserialize_record(is));
     }
 
+    SkyVotes& BackgroundSH::prepare_sky_votes(const size_t splat_count) {
+        auto& votes = sky_votes_;
+        const auto sized = [splat_count](const Tensor& field) {
+            return field.is_valid() && field.numel() == splat_count;
+        };
+        if (!sized(votes.vis) || !sized(votes.sky) || !sized(votes.fg)) {
+            votes.vis = Tensor::zeros({splat_count}, Device::CUDA, DataType::Int32);
+            votes.sky = Tensor::zeros({splat_count}, Device::CUDA, DataType::Int32);
+            votes.fg = Tensor::zeros({splat_count}, Device::CUDA, DataType::Int32);
+            votes.views = 0;
+        } else if (votes.views == 0) {
+            votes.vis.zero_();
+            votes.sky.zero_();
+            votes.fg.zero_();
+        }
+        return votes;
+    }
+
+    void BackgroundSH::serialize_sky_votes(std::ostream& os) const {
+        write_value(os, static_cast<std::int32_t>(sky_votes_.views));
+        os << sky_votes_.vis << sky_votes_.sky << sky_votes_.fg;
+    }
+
+    SkyVotes BackgroundSH::deserialize_sky_votes(std::istream& is, const size_t splat_count) {
+        SkyVotes votes;
+        votes.views = read_value<std::int32_t>(is, "sky vote views");
+        if (votes.views <= 0)
+            throw std::runtime_error("sky vote window is empty");
+        for (Tensor* const field : {&votes.vis, &votes.sky, &votes.fg}) {
+            is >> *field;
+            if (!is || field->dtype() != DataType::Int32 || field->shape() != lfs::core::TensorShape{splat_count})
+                throw std::runtime_error("sky votes do not match the splats");
+            *field = field->cuda().contiguous();
+        }
+        return votes;
+    }
+
     void BackgroundSH::adopt(State&& state) noexcept {
         sfm_view_count_ = 0;
         sfm_photo_count_ = 0;
@@ -3281,6 +3456,7 @@ namespace lfs::training {
         sfm_geom_plane_z_ = {};
         sfm_geom_dome_ = {};
         sfm_geom_gain_ = {};
+        sky_votes_ = std::move(state.sky_votes);
         clear_multiview_thumbs();
         {
             const std::lock_guard lock(lens_fold_mutex_);

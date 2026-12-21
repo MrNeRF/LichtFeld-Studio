@@ -376,6 +376,36 @@ TEST(MaskPolicyTest, TrainingNeverInvertsThreeClassMasks) {
     EXPECT_TRUE(lfs::training::training_inverts_masks(MaskMode::AlphaConsistent, true));
 }
 
+TEST(MaskPolicyTest, AlphaConsistentSupervisesUnfilledRgb) {
+    using lfs::core::param::MaskMode;
+    EXPECT_FALSE(lfs::training::fills_masked_rgb(MaskMode::AlphaConsistent));
+    EXPECT_FALSE(lfs::training::fills_masked_rgb(MaskMode::None));
+    EXPECT_TRUE(lfs::training::fills_masked_rgb(MaskMode::Ignore));
+    EXPECT_TRUE(lfs::training::fills_masked_rgb(MaskMode::Segment));
+    EXPECT_TRUE(lfs::training::fills_masked_rgb(MaskMode::SegmentAndIgnore));
+}
+
+TEST(MaskPolicyTest, ZeroThresholdKeepsMasksContinuous) {
+    using lfs::core::param::MaskMode;
+    EXPECT_FALSE(lfs::training::binarizes_mask(MaskMode::Ignore, 0.0f));
+    EXPECT_FALSE(lfs::training::binarizes_mask(MaskMode::Segment, 0.0f));
+    EXPECT_TRUE(lfs::training::binarizes_mask(MaskMode::Ignore, 0.5f));
+    EXPECT_TRUE(lfs::training::binarizes_mask(MaskMode::Segment, 0.25f));
+    EXPECT_FALSE(lfs::training::binarizes_mask(MaskMode::SegmentAndIgnore, 0.5f));
+    EXPECT_FALSE(lfs::training::binarizes_mask(MaskMode::AlphaConsistent, 0.5f));
+}
+
+TEST(MaskPolicyTest, IgnoredSourcePixelsFollowTheTrainingThreshold) {
+    using lfs::core::param::MaskMode;
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::Ignore, 0.3f), 0.3f);
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::Ignore, 0.0f), 0.5f);
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::SegmentAndIgnore, 0.3f),
+                    lfs::core::kMaskIgnoreSegmentThreshold);
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::Segment, 0.5f), 0.0f);
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::AlphaConsistent, 0.5f), 0.0f);
+    EXPECT_FLOAT_EQ(lfs::training::ignored_below(MaskMode::None, 0.5f), 0.0f);
+}
+
 TEST(TrainerMaskPolicyTest, LoaderPolicyFreezesDirectAndPendingMaskUpdates) {
     using lfs::core::param::MaskMode;
     using Access = lfs::training::TrainerMaskPolicyTestAccess;

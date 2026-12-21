@@ -55,8 +55,9 @@ namespace lfs::training::kernels {
         return lens;
     }
 
-    // Exact mirror of gsplat Cameras.cuh's radial/thin-prism inverse validity check so BackgroundSH never accepts a
-    // pixel center that GUT rejects (including nonzero thin-prism terms and k4 fallback behavior).
+    // Exact mirror of image_point_to_camera_ray's validity in gsplat Cameras.cuh (OpenCVFisheyeCameraModel and
+    // ThinPrismFisheyeCameraModel) so BackgroundSH never accepts a pixel center that GUT rejects (including nonzero
+    // thin-prism terms and k4 fallback behavior). Change both together.
     __host__ __device__ inline bool gut_fisheye_unproject_valid(const BackgroundShCamera& camera, const int px,
                                                                 const int py) {
         const float max_angle = camera.gut_max_angle;

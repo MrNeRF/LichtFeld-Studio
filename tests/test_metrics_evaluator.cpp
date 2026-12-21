@@ -63,6 +63,7 @@ using lfs::training::mean_normal_angle_deg;
 using lfs::training::median_depth_absrel;
 using lfs::training::MetricsEvaluator;
 using lfs::training::prepare_evaluation_view;
+using lfs::training::rendered_point_depth;
 
 namespace {
 
@@ -357,6 +358,16 @@ TEST(GeomMetricHelpers, ParentFrameNormalAndDirectDepthAbsRel) {
     const auto relative = median_depth_absrel(cpu_hw({8.f}, 1, 1), {{.5f, .5f, 10.f}});
     ASSERT_TRUE(relative);
     EXPECT_FLOAT_EQ(*relative, 0.2f);
+}
+
+// GUT renders a native fisheye at radial depth, which also covers the rays behind its image plane.
+TEST(GeomMetricHelpers, RadialDepthKeepsRearRaysOfWideLenses) {
+    EXPECT_EQ(rendered_point_depth(0.0f, 3.0f, -4.0f, true).value_or(0.0f), 5.0f);
+    EXPECT_EQ(rendered_point_depth(0.0f, 3.0f, 4.0f, true).value_or(0.0f), 5.0f);
+    EXPECT_FALSE(rendered_point_depth(0.0f, 3.0f, -4.0f, false));
+    EXPECT_EQ(rendered_point_depth(1.0f, 0.0f, 2.0f, false).value_or(0.0f), 2.0f);
+    EXPECT_FALSE(rendered_point_depth(0.0f, 0.0f, 0.0f, true));
+    EXPECT_FALSE(rendered_point_depth(std::numeric_limits<float>::quiet_NaN(), 0.0f, 1.0f, true));
 }
 
 TEST(GeomMetricHelpers, AccumulatedDepthAbsRelDividesByAlpha) {

@@ -1984,8 +1984,11 @@ namespace lfs::training {
             LOG_INFO("Created training model with {} gaussians", model->size());
         }
         auto install = makeGraphInstall(context, std::move(model));
+        // The skysphere takes its SfM support from the whole reconstruction, not the max_cap seed sample, so a
+        // resume rebuilds the same support.
         install.keep_initial_point_cloud =
-            evalMaskNeedsInitialPoints(params) || params.optimization.use_lidar_priors;
+            evalMaskNeedsInitialPoints(params) || params.optimization.use_lidar_priors ||
+            params.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere;
         return std::optional<TrainingModelGraphInstall>{std::move(install)};
     }
 

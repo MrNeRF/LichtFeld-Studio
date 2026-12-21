@@ -501,6 +501,42 @@ namespace lfs::core::image_codecs {
                 error = "JPEG target channel mismatch";
                 return false;
             }
+            if (target.footprint_x && target.footprint_y && cinfo.scale_denom > 1) {
+                // A component whose scaled IDCT leaves it short of the MCU is upsampled; libjpeg fancy upsampling
+                // reads the neighboring MCU only when enabled and the component's scaled DCT size exceeds 1 (1x1 uses
+                // nearest replication), affecting decoded pixels within half a chroma stride of an MCU edge.
+                int reach_x = 0;
+                int reach_y = 0;
+                if (cinfo.do_fancy_upsampling) {
+                    for (int c = 0; c < cinfo.num_components; ++c) {
+                        const auto& component = cinfo.comp_info[c];
+#if JPEG_LIB_VERSION >= 70
+                        const int scaled_x = component.DCT_h_scaled_size;
+                        const int scaled_y = component.DCT_v_scaled_size;
+                        const int min_x = cinfo.min_DCT_h_scaled_size;
+                        const int min_y = cinfo.min_DCT_v_scaled_size;
+#else
+                        const int scaled_x = component.DCT_scaled_size;
+                        const int scaled_y = component.DCT_scaled_size;
+                        const int min_x = cinfo.min_DCT_scaled_size;
+                        const int min_y = cinfo.min_DCT_scaled_size;
+#endif
+                        const int comp_x = component.h_samp_factor * scaled_x;
+                        const int full_x = cinfo.max_h_samp_factor * min_x;
+                        if (scaled_x > 1 && comp_x > 0 && comp_x < full_x)
+                            reach_x = std::max(reach_x, std::max(1, (full_x + 2 * comp_x - 1) / (2 * comp_x)));
+                        const int comp_y = component.v_samp_factor * scaled_y;
+                        const int full_y = cinfo.max_v_samp_factor * min_y;
+                        if (scaled_y > 1 && comp_y > 0 && comp_y < full_y)
+                            reach_y = std::max(reach_y, std::max(1, (full_y + 2 * comp_y - 1) / (2 * comp_y)));
+                    }
+                }
+                const auto scale = static_cast<int>(cinfo.scale_denom);
+                const auto source_width = static_cast<int>(cinfo.image_width);
+                const auto source_height = static_cast<int>(cinfo.image_height);
+                *target.footprint_x = {source_width, scale, DCTSIZE * cinfo.max_h_samp_factor, reach_x};
+                *target.footprint_y = {source_height, scale, DCTSIZE * cinfo.max_v_samp_factor, reach_y};
+            }
             const auto width = static_cast<int>(cinfo.output_width);
             const auto height = static_cast<int>(cinfo.output_height);
             const auto row_bytes = static_cast<std::size_t>(width) * target.channels;

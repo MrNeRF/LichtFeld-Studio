@@ -158,10 +158,11 @@ namespace lfs::training {
         static void vote(Trainer& trainer, const std::vector<int>& vis, const std::vector<int>& sky_hits,
                          const std::vector<int>& fg, const int views) {
             const core::TensorShape shape{vis.size()};
-            trainer.sky_vote_vis_ = core::Tensor::from_vector(vis, shape, core::Device::CUDA);
-            trainer.sky_vote_sky_ = core::Tensor::from_vector(sky_hits, shape, core::Device::CUDA);
-            trainer.sky_vote_fg_ = core::Tensor::from_vector(fg, shape, core::Device::CUDA);
-            trainer.sky_vote_views_ = views;
+            auto& votes = trainer.skybox_->sky_votes();
+            votes.vis = core::Tensor::from_vector(vis, shape, core::Device::CUDA);
+            votes.sky = core::Tensor::from_vector(sky_hits, shape, core::Device::CUDA);
+            votes.fg = core::Tensor::from_vector(fg, shape, core::Device::CUDA);
+            votes.views = views;
         }
         static void take(Trainer& trainer, std::unique_ptr<IStrategy>& strategy, std::unique_ptr<BackgroundSH>& sky) {
             strategy = std::move(trainer.strategy_);
@@ -174,7 +175,7 @@ namespace lfs::training {
         static void spend(Trainer& trainer, const int iter, const bool refining) {
             trainer.spend_sky_votes(iter, refining, trainer.params_.optimization);
         }
-        static int views(const Trainer& trainer) { return trainer.sky_vote_views_; }
+        static int views(const Trainer& trainer) { return trainer.skybox_->sky_votes().views; }
     };
 
     struct TrainerDepthAnchorTestAccess {

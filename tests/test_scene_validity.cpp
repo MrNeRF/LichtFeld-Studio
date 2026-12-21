@@ -2388,6 +2388,44 @@ namespace lfs::python {
         EXPECT_EQ(changes.size(), 1u);
     }
 
+    TEST_F(SceneValidityTest, CameraImageSourceMovesPathAndAvailabilityTogether) {
+        core::Scene scene;
+        const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 1);
+        const auto camera = scene.addCamera("Camera", group, make_test_camera());
+        const auto* const node = scene.getNodeById(camera);
+        ASSERT_NE(node, nullptr);
+        const auto initial_generation = scene.cameraTrainingGeneration();
+        std::vector<core::events::state::SceneChanged> changes;
+        auto handler = core::events::state::SceneChanged::when(
+            [&](const auto& event) { changes.push_back(event); });
+        (void)handler;
+
+        scene.setCameraImageSource(camera, "frames/000001.png");
+        auto source = node->camera->source_state();
+        EXPECT_EQ(source.image_path, std::filesystem::path("frames/000001.png"));
+        EXPECT_TRUE(source.has_image);
+        EXPECT_EQ(node->image_path, "frames/000001.png");
+        EXPECT_TRUE(changes.empty()) << "the camera had an image before";
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation);
+
+        scene.setCameraImageSource(camera, {});
+        source = node->camera->source_state();
+        EXPECT_TRUE(source.image_path.empty());
+        EXPECT_FALSE(source.has_image);
+        EXPECT_TRUE(node->image_path.empty());
+        ASSERT_EQ(changes.size(), 1u);
+        EXPECT_EQ(changes.front().mutation_flags,
+                  static_cast<std::uint32_t>(
+                      core::Scene::MutationType::CAMERA_IMAGE_AVAILABILITY_CHANGED));
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation + 1);
+        EXPECT_EQ(scene.getActiveTrainingViewCount(false), 0u);
+
+        scene.setCameraImageSource(camera, "frames/000002.png");
+        EXPECT_TRUE(node->camera->has_image());
+        EXPECT_EQ(changes.size(), 2u);
+        EXPECT_EQ(scene.cameraTrainingGeneration(), initial_generation + 2);
+    }
+
     TEST_F(SceneValidityTest, ExactCameraTrainingFlagsValidateBeforeOneMutation) {
         core::Scene scene;
         const auto group = scene.addCameraGroup("Training", core::NULL_NODE, 3);

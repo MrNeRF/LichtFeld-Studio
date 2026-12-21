@@ -2212,12 +2212,8 @@ namespace lfs::vis {
                     setCameraFrustumStyle(camera_node->camera,
                                           {.scale = 0.0f, .color = color, .always_visible = false});
                 }
-                if (camera_node->camera->image_path() != pose.image_path) {
-                    camera_node->camera->set_image_path(pose.image_path);
-                    camera_node->image_path = core::path_to_utf8(pose.image_path);
-                    static_cast<void>(scene->setCameraImageAvailable(
-                        camera_node->id, !pose.image_path.empty()));
-                }
+                if (camera_node->camera->image_path() != pose.image_path)
+                    scene->setCameraImageSource(camera_node->id, pose.image_path);
                 glm::mat4 world(1.0f);
                 for (int j = 0; j < 3; ++j) {
                     world[3][j] = static_cast<float>(pose.center[j]);
@@ -2463,10 +2459,7 @@ namespace lfs::vis {
                         proposed_camera_nodes_[pose.id] = cam_node->uuid;
                         geometry_changed = true;
                     } else if (cam_node->camera && cam_node->camera->image_path() != img_path) {
-                        cam_node->camera->set_image_path(img_path);
-                        cam_node->image_path = core::path_to_utf8(img_path);
-                        static_cast<void>(scene->setCameraImageAvailable(
-                            cam_node->id, !img_path.empty()));
+                        scene->setCameraImageSource(cam_node->id, img_path);
                     }
                     glm::mat4 world(1.0f);
                     for (int j = 0; j < 3; ++j) {

@@ -3135,6 +3135,142 @@ namespace {
         std::filesystem::remove_all(output, ignored);
     }
 
+    // A fresh start used to take the SfM support from the max_cap seed sample (below 2048 points, so none), a
+    // resume from the whole reconstruction; the resume then reallocated the residual it had restored.
+    TEST_F(ProjectCheckpointTrainerInstall, SkysphereResumeRebuildsFreshSupportAndKeepsRestoredResidual) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
+        if (!std::filesystem::is_directory(dataset / TEST_IMAGES))
+            GTEST_SKIP() << "bicycle dataset is required for the real Trainer resume contract";
+        const auto output = std::filesystem::temp_directory_path() /
+                            std::format("lfs_sky_resume_support_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        std::filesystem::create_directories(output);
+        const auto checkpoint = output / "sky.resume";
+
+        lfs::core::param::TrainingParameters params;
+        params.dataset.data_path = dataset;
+        params.dataset.images = TEST_IMAGES;
+        params.dataset.max_width = 64;
+        params.dataset.output_path = output;
+        params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
+        params.optimization.iterations = 2;
+        params.optimization.sh_degree = 0;
+        params.optimization.headless = true;
+        params.optimization.max_cap = 1000;
+        params.optimization.start_refine = 0;
+        params.optimization.stop_refine = 0;
+
+        const auto serialized_sky = [](const lfs::training::Trainer& trainer) {
+            std::ostringstream out(std::ios::binary);
+            trainer.getSkybox()->serialize(out);
+            return out.str();
+        };
+        std::string fresh_sky;
+        {
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            ASSERT_TRUE(trainer.train());
+            ASSERT_LT(trainer.get_strategy().get_model().size(), 2048);
+            ASSERT_NE(trainer.getSkybox(), nullptr);
+            EXPECT_TRUE(trainer.getSkybox()->has_sfm_support()) << "the support comes from the whole reconstruction";
+            ASSERT_TRUE(trainer.getSkybox()->has_residual_map());
+            fresh_sky = serialized_sky(trainer);
+            auto wrote = Access::write_checkpoint(trainer, checkpoint, 2);
+            ASSERT_TRUE(wrote) << wrote.error();
+            trainer.shutdown();
+        }
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+        params.resume_checkpoint = checkpoint;
+        params.cli_iterations_set = true;
+        lfs::training::Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(params));
+        ASSERT_TRUE(trainer.train());
+        ASSERT_NE(trainer.getSkybox(), nullptr);
+        EXPECT_TRUE(trainer.getSkybox()->has_sfm_support());
+        EXPECT_EQ(serialized_sky(trainer), fresh_sky) << "the restored residual must survive the rebuilt support";
+        trainer.shutdown();
+        std::error_code ignored;
+        std::filesystem::remove_all(output, ignored);
+    }
+
+    // Without the reconstruction a fresh start took its SfM support from the model's 2048+ seeds, which a resume
+    // cannot recover, so the resumed run trained a different sky than the run it continued.
+    TEST_F(ProjectCheckpointTrainerInstall, SkysphereWithoutReconstructionHasNoSfmSupportFreshOrResumed) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
+        if (!std::filesystem::is_directory(dataset / TEST_IMAGES))
+            GTEST_SKIP() << "bicycle dataset is required for the real Trainer resume contract";
+        const auto output = std::filesystem::temp_directory_path() /
+                            std::format("lfs_sky_no_reconstruction_{}", std::chrono::steady_clock::now().time_since_epoch().count());
+        const auto no_reconstruction = output / "no_reconstruction";
+        std::filesystem::create_directories(no_reconstruction);
+        const auto checkpoint = output / "sky.resume";
+
+        lfs::core::param::TrainingParameters params;
+        params.dataset.data_path = dataset;
+        params.dataset.images = TEST_IMAGES;
+        params.dataset.max_width = 64;
+        params.dataset.output_path = output;
+        params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+        params.optimization.bg_mode = lfs::core::param::BackgroundMode::Skysphere;
+        params.optimization.iterations = 2;
+        params.optimization.sh_degree = 0;
+        params.optimization.headless = true;
+        params.optimization.max_cap = 4096;
+        params.optimization.start_refine = 0;
+        params.optimization.stop_refine = 0;
+        // The scene drops its initial cloud and the trainer's dataset folder holds no reconstruction to reload.
+        const auto without_reconstruction = [&](lfs::core::Scene& scene) {
+            scene.setInitialPointCloud(nullptr);
+            auto trainer_params = params;
+            trainer_params.dataset.data_path = no_reconstruction;
+            return trainer_params;
+        };
+        const auto serialized_sky = [](const lfs::training::Trainer& trainer) {
+            std::ostringstream out(std::ios::binary);
+            trainer.getSkybox()->serialize(out);
+            return out.str();
+        };
+
+        std::string fresh_sky;
+        {
+            lfs::core::Scene scene;
+            ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(lfs::training::initializeTrainingModel(params, scene));
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(without_reconstruction(scene)));
+            ASSERT_TRUE(trainer.train());
+            ASSERT_GE(trainer.get_strategy().get_model().size(), 2048) << "enough seeds to build a support from";
+            ASSERT_NE(trainer.getSkybox(), nullptr);
+            EXPECT_FALSE(trainer.getSkybox()->has_sfm_support()) << "a resume cannot rebuild a support from seeds";
+            fresh_sky = serialized_sky(trainer);
+            auto wrote = Access::write_checkpoint(trainer, checkpoint, 2);
+            ASSERT_TRUE(wrote) << wrote.error();
+            trainer.shutdown();
+        }
+
+        lfs::core::Scene scene;
+        ASSERT_TRUE(lfs::training::loadTrainingDataIntoScene(params, scene));
+        auto resume_params = without_reconstruction(scene);
+        resume_params.resume_checkpoint = checkpoint;
+        resume_params.cli_iterations_set = true;
+        lfs::training::Trainer trainer(scene);
+        ASSERT_TRUE(trainer.initialize(resume_params));
+        ASSERT_TRUE(trainer.train());
+        ASSERT_NE(trainer.getSkybox(), nullptr);
+        EXPECT_FALSE(trainer.getSkybox()->has_sfm_support());
+        EXPECT_EQ(serialized_sky(trainer), fresh_sky);
+        trainer.shutdown();
+        std::error_code ignored;
+        std::filesystem::remove_all(output, ignored);
+    }
+
     TEST_F(ProjectCheckpointTrainerInstall,
            GuiContextSnapshotWithUpsertedBackgroundNodeSavesAndReplacesCleanly) {
         const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";
@@ -6098,6 +6234,53 @@ namespace {
             std::istringstream snap_in(damaged, std::ios::binary);
             EXPECT_FALSE(lfs::training::load_checkpoint_skybox(snap_in, damaged.size(), hdr).has_value());
         }
+    }
+
+    TEST(CheckpointSkyboxTest, OpenSkyVoteWindowRoundTripsAndOlderFilesStartItOver) {
+        using lfs::core::param::BackgroundMode;
+        SkyboxCheckpoints fixture;
+        const std::vector<int> vis{5, 6, 7, 8}, sky_hits{4, 0, 6, 1}, fg{0, 4, 1, 2};
+        auto& votes = fixture.sky.sky_votes();
+        votes.vis = lfs::core::Tensor::from_vector(vis, {4}, lfs::core::Device::CUDA);
+        votes.sky = lfs::core::Tensor::from_vector(sky_hits, {4}, lfs::core::Device::CUDA);
+        votes.fg = lfs::core::Tensor::from_vector(fg, {4}, lfs::core::Device::CUDA);
+        votes.views = 23;
+        const auto bytes = fixture.write_with(false, BackgroundMode::Skysphere);
+
+        lfs::training::BackgroundSH restored(0);
+        ASSERT_TRUE(fixture.load_with(bytes, nullptr, &restored).iteration.has_value());
+        const auto& restored_votes = restored.sky_votes();
+        EXPECT_EQ(restored_votes.views, 23);
+        EXPECT_EQ(restored_votes.vis.device(), lfs::core::Device::CUDA);
+        EXPECT_EQ(restored_votes.vis.cpu().to_vector_int(), vis);
+        EXPECT_EQ(restored_votes.sky.cpu().to_vector_int(), sky_hits);
+        EXPECT_EQ(restored_votes.fg.cpu().to_vector_int(), fg);
+
+        // A damaged window starts over; the sky it belongs to still loads.
+        auto damaged = bytes;
+        const auto votes_at = damaged.rfind(std::string("VSFL", 4));
+        ASSERT_NE(votes_at, std::string::npos);
+        std::memset(damaged.data() + votes_at + sizeof(uint32_t) + sizeof(uint64_t), 0, sizeof(int32_t));
+        lfs::training::BackgroundSH damaged_restore(0);
+        ASSERT_TRUE(fixture.load_with(damaged, nullptr, &damaged_restore).iteration.has_value());
+        EXPECT_EQ(damaged_restore.step_count(), 7);
+        EXPECT_EQ(damaged_restore.sky_votes().views, 0);
+
+        // Files without the block, from older builds or without an open window, load an empty window.
+        votes = {};
+        const auto without = fixture.write_with(false, BackgroundMode::Skysphere);
+        EXPECT_LT(without.size(), bytes.size());
+        lfs::training::BackgroundSH older(0);
+        older.sky_votes().views = 9;
+        ASSERT_TRUE(fixture.load_with(without, nullptr, &older).iteration.has_value());
+        EXPECT_EQ(older.step_count(), 7);
+        EXPECT_EQ(older.sky_votes().views, 0);
+        EXPECT_FALSE(older.sky_votes().vis.is_valid());
+
+        // Votes counted for other splats than the checkpoint holds are not saved.
+        votes.vis = votes.sky = votes.fg = lfs::core::Tensor::zeros({3}, lfs::core::Device::CUDA, lfs::core::DataType::Int32);
+        votes.views = 5;
+        EXPECT_EQ(fixture.write_with(false, BackgroundMode::Skysphere).size(), without.size());
     }
 
     TEST(CheckpointSkyboxTest, RoundTripsFullResolutionResidualMapAndSkyPriorMidAndPreWarmup) {

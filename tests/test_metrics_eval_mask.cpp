@@ -404,6 +404,67 @@ TEST(CameraPriorCache, DepthReloadsForEveryKeyAndKeepsTensorAndKeyTogether) {
     EXPECT_EQ(state.depth_calls, 9) << "a preview read must not evict the training cache";
 }
 
+// Catches a preview source swap that readers on other threads see half done, or that keeps the priors of the
+// photograph it replaced.
+TEST(CameraPriorCache, ImageSourceSwapsPathAndAvailabilityTogether) {
+    UniqueTempDir tmp("lfs_image_source_swap");
+    const auto image_path = tmp.path() / "image.png";
+    const auto next_image_path = tmp.path() / "next.png";
+    const auto depth_path = tmp.path() / "depth.bin";
+    write_rgb_png(image_path, 8, 12);
+    write_rgb_png(next_image_path, 8, 12);
+    write_placeholder(depth_path);
+    PriorLoaderState state{.depth_path = depth_path};
+    RestoreCacheImageLoader reset_loader;
+    lfs::core::set_image_loader([&state](const lfs::core::ImageLoadParams& params) {
+        return state.load(params);
+    });
+
+    auto camera = make_camera(image_path, {}, 12, 8, Tensor(), depth_path);
+    const auto initial = camera->source_state();
+    ASSERT_TRUE(initial.has_image);
+    expect_tensor_shape(camera->load_and_get_depth(-1, 0), {8, 12});
+    ASSERT_EQ(state.depth_calls, 1);
+
+    camera->set_image_source(image_path, true);
+    EXPECT_EQ(camera->source_state().generation, initial.generation);
+    expect_tensor_shape(camera->load_and_get_depth(-1, 0), {8, 12});
+    EXPECT_EQ(state.depth_calls, 1) << "an unchanged source keeps its priors";
+
+    camera->set_image_source(next_image_path, true);
+    auto source = camera->source_state();
+    EXPECT_EQ(source.image_path, next_image_path);
+    EXPECT_TRUE(source.has_image);
+    EXPECT_GT(source.generation, initial.generation);
+    expect_tensor_shape(camera->load_and_get_depth(-1, 0), {8, 12});
+    EXPECT_EQ(state.depth_calls, 2) << "another photograph invalidates the priors of the last";
+
+    const auto available_generation = source.generation;
+    camera->set_has_image(false);
+    source = camera->source_state();
+    EXPECT_FALSE(source.has_image);
+    EXPECT_FALSE(camera->has_image());
+    EXPECT_GT(source.generation, available_generation);
+    expect_tensor_shape(camera->load_and_get_depth(-1, 0), {8, 12});
+    EXPECT_EQ(state.depth_calls, 3);
+
+    camera->set_image_source({}, false);
+    std::atomic<bool> stop{false};
+    std::atomic<size_t> torn{0};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            const auto snapshot = camera->source_state();
+            if (snapshot.has_image == snapshot.image_path.empty())
+                ++torn;
+        }
+    });
+    for (int i = 0; i < 2000; ++i)
+        camera->set_image_source(i % 2 ? next_image_path : std::filesystem::path{}, i % 2 == 1);
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    EXPECT_EQ(torn.load(), 0u);
+}
+
 TEST(CameraPriorCache, NormalReloadsForEveryKeyDecodeAndPoseDependency) {
     if (!cuda_available())
         GTEST_SKIP() << "CUDA not available";

@@ -411,6 +411,10 @@ namespace lfs::training {
         float true_depth = 0.0f;
     };
 
+    // Depth of a camera-space point as the renderer writes it. Radial depth (GUT on native lenses) also covers
+    // points behind the image plane, which a fisheye wider than 180 degrees sees.
+    [[nodiscard]] std::optional<float> rendered_point_depth(float x, float y, float z, bool radial_depth);
+
     [[nodiscard]] std::optional<float> median_depth_absrel(
         const lfs::core::Tensor& rendered_depth,
         const std::vector<DepthAbsRelSample>& samples,
