@@ -353,7 +353,9 @@ namespace lfs::training::kernels {
             PureSSIM,
             Decoupled,
             MaskedFused,
-            MaskedDecoupled
+            MaskedDecoupled,
+            Blur,
+            MaskedBlur
         };
 
         LossWorkspaceArena() {
@@ -430,6 +432,7 @@ namespace lfs::training::kernels {
         // an allocator is bound takes new bytes; without one, every call returns the same block.
         [[nodiscard]] char* take_step_scratch(size_t bytes, const char* operation);
 
+        void ensure_blur_outputs(const std::vector<size_t>& shape, bool masked);
         FusedL1SSIMWorkspace& ensure_fused(const std::vector<size_t>& shape);
         SSIMWorkspace& ensure_pure_ssim(const std::vector<size_t>& shape);
         DecoupledFusedL1SSIMWorkspace& ensure_decoupled(const std::vector<size_t>& shape);
@@ -470,9 +473,9 @@ namespace lfs::training::kernels {
         [[nodiscard]] lfs::core::Tensor partial_view(size_t& offset, const std::vector<size_t>& shape);
         void bind_fused(const std::vector<size_t>& shape);
         void bind_pure_ssim(const std::vector<size_t>& shape);
-        void bind_decoupled(const std::vector<size_t>& shape);
+        void bind_decoupled(const std::vector<size_t>& shape, bool partials = true);
         void bind_masked_fused(const std::vector<size_t>& shape);
-        void bind_masked_decoupled(const std::vector<size_t>& shape);
+        void bind_masked_decoupled(const std::vector<size_t>& shape, bool partials = true);
 
         // UInt8 blob: exact on variant switches, same-variant shape high-water.
         lfs::core::Tensor storage_;
@@ -581,10 +584,12 @@ namespace lfs::training::kernels {
     // workspace holds the gradient and the maps the densification error reads: ssim_map the sharp
     // branch's channel-mean SSIM, cs_map the channel-mean contrast-structure term of the blend,
     // w0 cs(x, y) + w1 cs(G x, y) with w0, w1 the soft-maximum weights.
+    // Zero selects four bands at 4 MP and above. One forces full-frame scratch.
     BlurTolerantResult blur_tolerant_loss(const lfs::core::Tensor& corrected, const lfs::core::Tensor& raw,
                                           const lfs::core::Tensor& target, const lfs::core::Tensor& weight,
                                           float ssim_weight, float blur_sigma, LossWorkspaceArena& arena,
-                                          float denominator = 0.0f, const lfs::core::Tensor& validity = {});
+                                          float denominator = 0.0f, const lfs::core::Tensor& validity = {},
+                                          int bands = 0);
 
     // Fused SSIM map → error map: error_map[i] = max(0, 1 - mean_c(ssim_map[c, i])), squared on request.
     // Replaces .neg().add(1).mean({1}).squeeze(0).clamp_min(0).contiguous() chain

@@ -92,6 +92,11 @@ namespace lfs::core {
                                  bool apply_undistortion = true,
                                  MaskSampling sampling = MaskSampling::Continuous);
 
+        // Read through existing entries without retaining a newly decoded training mask.
+        Tensor read_mask_prior(int resize_factor, int max_width, bool invert_mask, float mask_threshold,
+                               bool binarize, bool apply_undistortion = true,
+                               MaskSampling sampling = MaskSampling::Continuous);
+
         [[nodiscard]] bool has_cached_mask() const;
         // The next load_and_get_mask loads and processes the mask again.
         void release_cached_mask();
@@ -373,6 +378,8 @@ namespace lfs::core {
         // Image info
         std::string _image_name;
         std::filesystem::path _image_path;
+        Tensor mask_prior(int resize_factor, int max_width, bool invert_mask, float mask_threshold,
+                          bool binarize, bool apply_undistortion, MaskSampling sampling, bool publish);
         Tensor read_mask_image(const std::filesystem::path& path, int resize_factor, int max_width,
                                bool invert_mask, bool apply_undistortion, MaskSampling sampling,
                                const SourceState& source, cudaStream_t stream) const;

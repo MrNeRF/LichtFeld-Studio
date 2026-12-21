@@ -998,6 +998,16 @@ namespace lfs::core {
                                      const bool invert_mask, const float mask_threshold,
                                      const bool binarize, const bool apply_undistortion,
                                      const MaskSampling sampling) {
+        return mask_prior(resize_factor, max_width, invert_mask, mask_threshold, binarize, apply_undistortion, sampling, true);
+    }
+
+    Tensor Camera::read_mask_prior(int resize_factor, int max_width, bool invert_mask, float mask_threshold,
+                                   bool binarize, bool apply_undistortion, MaskSampling sampling) {
+        return mask_prior(resize_factor, max_width, invert_mask, mask_threshold, binarize, apply_undistortion, sampling, false);
+    }
+
+    Tensor Camera::mask_prior(int resize_factor, int max_width, bool invert_mask, float mask_threshold,
+                              bool binarize, bool apply_undistortion, MaskSampling sampling, bool publish) {
         Tensor raw;
         std::filesystem::path path;
         std::uint64_t revision = 0;
@@ -1100,6 +1110,8 @@ namespace lfs::core {
                            apply_undistortion && raw.is_valid(), sampling, source, stream);
         LOG_DEBUG("Loaded mask for {}: [{},{}]", _image_name, mask.shape()[0], mask.shape()[1]);
 
+        if (!publish)
+            return mask;
         const std::lock_guard lock(_mask_mutex);
         if (_mask_revision == revision) {
             _cached_mask = mask;

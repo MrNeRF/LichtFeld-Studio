@@ -127,6 +127,7 @@ namespace fast_lfs::rasterization {
     // context. Its memory is reused by backward_raw, so nothing allocated from it
     // may be read after that begins.
     std::function<char*(size_t)> begin_loss_phase(const ForwardContext& forward_ctx);
+    size_t fixed_arena_bytes(const ForwardContext& forward_ctx);
     size_t loss_phase_available_bytes(const ForwardContext& forward_ctx);
 
     // Read-only device buffers for correctness captures. Their lifetime is the

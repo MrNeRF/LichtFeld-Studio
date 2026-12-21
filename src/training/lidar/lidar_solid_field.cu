@@ -1785,7 +1785,7 @@ namespace lfs::training {
             return false;
 
         stream = stream ? stream : core::getCurrentCUDAStream();
-        ensure_work_buffers(width, height, stream);
+        auto* scratch = ensure_work_buffers(width, height, stream);
 
         const size_t H = static_cast<size_t>(height);
         const size_t W = static_cast<size_t>(width);
@@ -1812,20 +1812,23 @@ namespace lfs::training {
             full_width, full_height);
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
-        auto* zbuf_solid = reinterpret_cast<uint32_t*>(zbuf_u32_.ptr<int32_t>());
-        auto* zbuf_porous = reinterpret_cast<uint32_t*>(zbuf_porous_u32_.ptr<int32_t>());
-        auto* zbuf_porous_far = reinterpret_cast<uint32_t*>(zbuf_porous_far_u32_.ptr<int32_t>());
-        auto* ray_ptr = reinterpret_cast<float4*>(ray_lut_.ptr<float>());
+        auto* ray_ptr = reinterpret_cast<float4*>(scratch);
+        auto* zbuf_solid = reinterpret_cast<uint32_t*>(scratch + 4 * num_pixels);
+        auto* solid_min_h = scratch + 7 * num_pixels;
+        auto* solid_max_h = solid_min_h + num_pixels;
+        auto* zbuf_porous = zbuf_solid + num_pixels;
+        auto* zbuf_porous_far = zbuf_porous + num_pixels;
+        auto* visual_barrier = reinterpret_cast<uint8_t*>(solid_max_h + num_pixels);
 
         build_ray_lut_and_clear_solid_zbuf_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
-            cp, ray_ptr, zbuf_solid, zbuf_porous, zbuf_porous_far, visual_barrier_u8_.ptr<uint8_t>());
+            cp, ray_ptr, zbuf_solid, zbuf_porous, zbuf_porous_far, visual_barrier);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_label_clear");
 
         if (visual_point_count_ > 0 && visual_points_.is_valid()) {
             const int vis_blocks = static_cast<int>((visual_point_count_ + kThreads - 1) / kThreads);
             splat_visual_barrier_kernel<<<vis_blocks, kThreads, 0, stream>>>(
                 visual_points_.ptr<float>(), visual_point_count_, w2c, cp,
-                visual_barrier_u8_.ptr<uint8_t>());
+                visual_barrier);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.visual_barrier_splat");
         }
 
@@ -1839,7 +1842,7 @@ namespace lfs::training {
         const int r_e = std::clamp(cp.erosion_px + 1, 2, 4);
         const int r_hole = std::clamp(static_cast<int>(std::lround(0.025f * cp.f_eff)), 12, 32);
         solid_minmax_h_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
-            zbuf_solid, solid_min_h_.ptr<float>(), solid_max_h_.ptr<float>(), width, height, r_e);
+            zbuf_solid, solid_min_h, solid_max_h, width, height, r_e);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_label_minmax_h");
 
         float ux = up_axis[0], uy = up_axis[1], uz = up_axis[2];
@@ -1873,9 +1876,9 @@ namespace lfs::training {
 
         finalize_solid_labels_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
             zbuf_solid, zbuf_porous, zbuf_porous_far,
-            solid_min_h_.ptr<float>(), solid_max_h_.ptr<float>(),
+            solid_min_h, solid_max_h,
             ray_ptr, w2c, cp, r_e, r_hole, ux, uy, uz,
-            visual_barrier_u8_.ptr<uint8_t>(),
+            visual_barrier,
             photo_ptr,
             fg_render_mask_out.ptr<uint8_t>(),
             fg_sky_bwd_mask_out.ptr<uint8_t>(),
@@ -1901,7 +1904,7 @@ namespace lfs::training {
             return false;
 
         stream = stream ? stream : core::getCurrentCUDAStream();
-        ensure_work_buffers(width, height, stream);
+        auto* scratch = ensure_work_buffers(width, height, stream);
 
         const size_t H = static_cast<size_t>(height);
         const size_t W = static_cast<size_t>(width);
@@ -1918,8 +1921,10 @@ namespace lfs::training {
             full_width, full_height);
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
-        auto* zbuf_solid = reinterpret_cast<uint32_t*>(zbuf_u32_.ptr<int32_t>());
-        auto* ray_ptr = reinterpret_cast<float4*>(ray_lut_.ptr<float>());
+        auto* ray_ptr = reinterpret_cast<float4*>(scratch);
+        auto* zbuf_solid = reinterpret_cast<uint32_t*>(scratch + 4 * num_pixels);
+        auto* solid_min_h = scratch + 7 * num_pixels;
+        auto* solid_max_h = solid_min_h + num_pixels;
 
         build_ray_lut_and_clear_solid_zbuf_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
             cp, ray_ptr, zbuf_solid, nullptr, nullptr, nullptr);
@@ -1934,12 +1939,12 @@ namespace lfs::training {
 
         const int r_e = std::clamp(cp.erosion_px + 1, 2, 4);
         solid_minmax_h_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
-            zbuf_solid, solid_min_h_.ptr<float>(), solid_max_h_.ptr<float>(), width, height, r_e);
+            zbuf_solid, solid_min_h, solid_max_h, width, height, r_e);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_depth_minmax_h");
 
         finalize_solid_labels_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
             zbuf_solid, nullptr, nullptr,
-            solid_min_h_.ptr<float>(), solid_max_h_.ptr<float>(),
+            solid_min_h, solid_max_h,
             ray_ptr, w2c, cp, r_e, /*r_hole=*/0, 0.0f, -1.0f, 0.0f,
             nullptr, nullptr,
             nullptr, nullptr, nullptr,

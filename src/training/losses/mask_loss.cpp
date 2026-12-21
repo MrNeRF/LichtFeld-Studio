@@ -11,32 +11,18 @@
 
 namespace lfs::training::losses {
 
-    void MaskPreprocessWorkspace::ensure_size(const size_t H, const size_t W) {
-        if (H == 0 || W == 0) {
-            return;
-        }
-        if (allocated_h == H && allocated_w == W &&
-            photometric_weight.is_valid() &&
-            grad_alpha.is_valid() && loss_scalar.is_valid() &&
-            reduce_temp.is_valid()) {
-            return;
-        }
-        photometric_weight = lfs::core::Tensor::empty(
-            {H, W}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        grad_alpha = lfs::core::Tensor::empty(
-            {H, W}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        loss_scalar = lfs::core::Tensor::empty(
-            {1}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        reduce_temp = lfs::core::Tensor::empty(
-            {1024}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        // Re-allocate censored buffers lazily only if censored clipping is actually invoked.
-        censored_weight = {};
-        censored_loss_scalar = {};
-        allocated_h = H;
-        allocated_w = W;
-    }
-
     namespace {
+        void ensure_plane(core::Tensor& plane, size_t height, size_t width) {
+            if (!plane.is_valid() || plane.shape()[0] != height || plane.shape()[1] != width)
+                plane = core::Tensor::empty({height, width}, core::Device::CUDA);
+        }
+
+        void ensure_reduction(MaskPreprocessWorkspace& ws, core::Tensor& scalar) {
+            if (!ws.reduce_temp.is_valid())
+                ws.reduce_temp = core::Tensor::empty({1024}, core::Device::CUDA);
+            if (!scalar.is_valid())
+                scalar = core::Tensor::empty({1}, core::Device::CUDA);
+        }
 
         [[nodiscard]] std::pair<size_t, size_t> hw2(const lfs::core::Tensor& t) {
             LFS_ASSERT_MSG(t.is_valid() && t.ndim() == 2, "mask preprocess expects 2D tensor");
@@ -52,6 +38,11 @@ namespace lfs::training::losses {
         }
 
     } // namespace
+
+    void MaskPreprocessWorkspace::ensure_size(size_t height, size_t width) {
+        if (height && width)
+            ensure_plane(photometric_weight, height, width);
+    }
 
     lfs::core::Tensor fuse_photometric_mask_weight(
         MaskPreprocessWorkspace& ws,
@@ -141,7 +132,8 @@ namespace lfs::training::losses {
                 "ROI must match alpha");
         }
 
-        ws.ensure_size(H, W);
+        ensure_plane(ws.grad_alpha, H, W);
+        ensure_reduction(ws, ws.loss_scalar);
         const auto mode = segment_and_ignore
                               ? lfs::training::kernels::MaskOpacityMode::SegmentAndIgnore
                               : lfs::training::kernels::MaskOpacityMode::BinaryGt0;
@@ -204,7 +196,8 @@ namespace lfs::training::losses {
                 "ROI must match alpha");
         }
 
-        ws.ensure_size(H, W);
+        ensure_plane(ws.grad_alpha, H, W);
+        ensure_reduction(ws, ws.loss_scalar);
         const float* roi = roi_ptr_or_null(roi_weight);
 
         if (mask.dtype() == lfs::core::DataType::Float32) {
@@ -249,12 +242,7 @@ namespace lfs::training::losses {
         LFS_ASSERT_MSG(gt_image.device() == lfs::core::Device::CUDA, "GT image must be CUDA");
         const size_t H = gt_image.shape()[1];
         const size_t W = gt_image.shape()[2];
-        ws.ensure_size(H, W);
-        if (!ws.censored_weight.is_valid() || ws.censored_weight.shape()[0] != H ||
-            ws.censored_weight.shape()[1] != W) {
-            ws.censored_weight = lfs::core::Tensor::empty(
-                {H, W}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        }
+        ensure_plane(ws.censored_weight, H, W);
 
         const auto gt_contig = gt_image.is_contiguous() ? gt_image : gt_image.contiguous();
         lfs::core::Tensor base_contig;
@@ -307,11 +295,7 @@ namespace lfs::training::losses {
 
         const size_t H = corrected.shape()[1];
         const size_t W = corrected.shape()[2];
-        ws.ensure_size(H, W);
-        if (!ws.censored_loss_scalar.is_valid()) {
-            ws.censored_loss_scalar = lfs::core::Tensor::empty(
-                {1}, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-        }
+        ensure_reduction(ws, ws.censored_loss_scalar);
 
         const auto corr_contig = corrected.is_contiguous() ? corrected : corrected.contiguous();
         const auto gt_contig = gt_image.is_contiguous() ? gt_image : gt_image.contiguous();

@@ -137,6 +137,7 @@ namespace lfs::training {
         // Planned before any refine was measured (a run resumed near the
         // limit); measured refines take over as this decays.
         constexpr size_t kDefaultRefineTransientBytesPerGaussian = 64;
+        std::atomic<size_t> g_fixed_arena_bytes{0};
         std::atomic<size_t> g_refine_transient_per_gaussian{kDefaultRefineTransientBytesPerGaussian};
         std::atomic<bool> g_refine_window_open{false};
         std::atomic<size_t> g_refine_window_start{0};
@@ -403,6 +404,23 @@ namespace lfs::training {
 
     } // namespace
 
+    void reset_fixed_arena_bytes() {
+        g_fixed_arena_bytes.store(0, std::memory_order_relaxed);
+    }
+
+    void observe_fixed_arena_bytes(const size_t bytes) {
+        auto peak = g_fixed_arena_bytes.load(std::memory_order_relaxed);
+        while (bytes > peak && !g_fixed_arena_bytes.compare_exchange_weak(peak, bytes, std::memory_order_relaxed)) {}
+    }
+
+    double marginal_gaussian_bytes(const size_t rows, const size_t ledger_bytes, const size_t additional_per_row,
+                                   const size_t arena_bytes, const size_t fixed_bytes) {
+        const size_t variable = arena_bytes - std::min(arena_bytes, fixed_bytes);
+        return (static_cast<double>(ledger_bytes) + kArenaViewVariance * static_cast<double>(variable)) /
+                   static_cast<double>(rows) +
+               static_cast<double>(kStrategyBytesPerGaussian + additional_per_row);
+    }
+
     size_t vram_growth_limit(const lfs::core::SplatData& splat_data,
                              const AdamOptimizer* optimizer,
                              const size_t transient_bytes_per_gaussian,
@@ -433,11 +451,9 @@ namespace lfs::training {
         const size_t transient = std::max({transient_bytes_per_gaussian,
                                            g_refine_transient_per_gaussian.load(std::memory_order_relaxed),
                                            refine_window_transient_bytes() / n});
-        const double per_gaussian =
-            static_cast<double>(ledger.total_bytes) / static_cast<double>(n) +
-            static_cast<double>(kStrategyBytesPerGaussian) +
-            static_cast<double>(additional_state_bytes_per_gaussian) +
-            kArenaViewVariance * static_cast<double>(arena_bytes) / static_cast<double>(n);
+        // Fixed pixels remain charged through free memory and the full recommit below.
+        const double per_gaussian = marginal_gaussian_bytes(n, ledger.total_bytes, additional_state_bytes_per_gaussian,
+                                                            arena_bytes, g_fixed_arena_bytes.load(std::memory_order_relaxed));
 
         // The arena's growth headroom is needed while it commits in forward;
         // a refine's transient comes after, with the arena already grown. The
@@ -514,9 +530,13 @@ namespace lfs::training {
         size_t total_bytes = 0;
         (void)cudaMemGetInfo(&free_bytes, &total_bytes);
         size_t arena_bytes = 0;
+        size_t arena_peak = 0;
         if (auto* arena = lfs::core::GlobalArenaManager::instance().try_get_arena()) {
-            arena_bytes = arena->get_memory_info().arena_capacity;
+            const auto info = arena->get_memory_info();
+            arena_bytes = info.arena_capacity;
+            arena_peak = std::max(arena_bytes + info.recommit_bytes, info.peak_usage);
         }
+        const size_t fixed = std::min(arena_peak, g_fixed_arena_bytes.load(std::memory_order_relaxed));
         const size_t state_bytes = compute_training_state_ledger(splat_data, optimizer).total_bytes;
         // Every per-Gaussian buffer (model, optimizer, strategy) is direct storage.
         const size_t direct_bytes = std::max(lfs::core::Tensor::cuda_direct_storage_live_bytes(), state_bytes);
@@ -527,11 +547,13 @@ namespace lfs::training {
         const size_t step_headroom = lfs::core::RasterizerMemoryArena::growth_headroom_bytes(total_bytes);
         const size_t refine_plan = g_refine_transient_per_gaussian.load(std::memory_order_relaxed) * n;
         LOG_INFO("VRAM limits densification at {} Gaussians (+{} of {} requested): Gaussians {:.2f} GiB "
-                 "({:.2f} GiB model and optimizer), rasterizer {:.2f} GiB, tensor pool {:.2f} GiB, "
+                 "({:.2f} GiB model and optimizer), rasterizer {:.2f} GiB "
+                 "(fixed_arena {:.2f} GiB, variable_arena {:.2f} GiB), tensor pool {:.2f} GiB, "
                  "other {:.2f} GiB, free {:.2f} GiB (keeps the larger of {:.2f} GiB step headroom and "
                  "{:.2f} GiB refine peak, plus {:.2f} GiB reserve)",
                  n, granted, requested, static_cast<double>(direct_bytes) / kGiB,
                  static_cast<double>(state_bytes) / kGiB, static_cast<double>(arena_bytes) / kGiB,
+                 static_cast<double>(fixed) / kGiB, static_cast<double>(arena_peak - fixed) / kGiB,
                  static_cast<double>(pool_bytes) / kGiB,
                  static_cast<double>(used_bytes - std::min(used_bytes, accounted)) / kGiB,
                  static_cast<double>(free_bytes) / kGiB, static_cast<double>(step_headroom) / kGiB,

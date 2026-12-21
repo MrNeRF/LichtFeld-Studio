@@ -11,7 +11,7 @@
 
 namespace lfs::training::losses {
 
-    /// Grow-only workspace for ROI/segment mask preprocess (allocation-free steady state).
+    /// Lazy workspace for ROI/segment mask preprocess (allocation-free steady state).
     struct MaskPreprocessWorkspace {
         lfs::core::Tensor photometric_weight;   // [H,W] Float32
         lfs::core::Tensor censored_weight;      // [H,W] Float32
@@ -19,10 +19,9 @@ namespace lfs::training::losses {
         lfs::core::Tensor loss_scalar;          // [1] Float32
         lfs::core::Tensor censored_loss_scalar; // [1] Float32
         lfs::core::Tensor reduce_temp;          // [1024] Float32
-        size_t allocated_h = 0;
-        size_t allocated_w = 0;
 
-        void ensure_size(size_t H, size_t W);
+        // Reserve the photometric plane alone. Alpha and clipping have independent lifetimes.
+        void ensure_size(size_t height, size_t width);
     };
 
     struct MaskOpacityPenalty {

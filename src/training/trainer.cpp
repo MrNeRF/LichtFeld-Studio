@@ -235,7 +235,7 @@ namespace lfs::training {
         constexpr int INVISIBLE_ITERATION_LIMIT = 1000;
         // Datasets with at most this share of non-JPEG images take the JPEG hot path.
         constexpr float NON_JPEG_THRESHOLD = 0.1f;
-        constexpr size_t JPEG_HOT_DECODER_POOL_SIZE = 1;
+        constexpr size_t JPEG_HOT_DECODER_POOL_SIZE = 2;
 
         [[nodiscard]] std::optional<std::string_view> first_non_finite_parameter(
             const lfs::core::SplatData& model) {
@@ -1250,6 +1250,7 @@ namespace lfs::training {
 
         struct PipelineMemoryEstimate {
             size_t max_slot_bytes = 0;
+            size_t max_rgb_bytes = 0;
         };
 
         [[nodiscard]] PipelineMemoryEstimate estimatePipelineMemory(
@@ -1284,6 +1285,8 @@ namespace lfs::training {
                     bytes_per_pixel = lfs::core::saturating_add(bytes_per_pixel, sizeof(float));
                 }
                 const size_t pixels = lfs::core::saturating_multiply(width, height);
+                const size_t rgb_bytes = lfs::core::saturating_multiply(pixels, config.use_16bit_color ? size_t{12} : size_t{3});
+                estimate.max_rgb_bytes = std::max(estimate.max_rgb_bytes, rgb_bytes);
                 size_t slot_bytes = lfs::core::saturating_multiply(pixels, bytes_per_pixel);
                 if (aux_config.load_depths && cam->has_depth()) {
                     slot_bytes = lfs::core::saturating_add(
@@ -1320,56 +1323,24 @@ namespace lfs::training {
                 return config;
             }
 
-            constexpr size_t JPEG_HOT_OUTPUT_QUEUE_SIZE = 2;
-            const float non_jpeg_ratio = dataset ? dataset->get_non_jpeg_ratio() : 0.0f;
-            if (non_jpeg_ratio <= NON_JPEG_THRESHOLD) {
-                if (config.output_queue_size > JPEG_HOT_OUTPUT_QUEUE_SIZE) {
-                    config.output_queue_size = JPEG_HOT_OUTPUT_QUEUE_SIZE;
-                }
-                if (config.decoder_pool_size > JPEG_HOT_DECODER_POOL_SIZE) {
-                    config.decoder_pool_size = JPEG_HOT_DECODER_POOL_SIZE;
-                }
-            }
-
-            const bool has_heavy_sidecars = aux_config.load_depths || aux_config.load_normals;
-            constexpr size_t MIN_PIPELINE_BUDGET_BYTES = 64ULL * 1024 * 1024;
-            const size_t max_pipeline_budget_bytes =
-                has_heavy_sidecars ? (1024ULL * 1024 * 1024) : (128ULL * 1024 * 1024);
-            const size_t free_divisor = has_heavy_sidecars ? 16 : 64;
-            const size_t target_pipeline_budget = std::max<size_t>(
-                1,
-                std::min(
-                    free_bytes / 2,
-                    std::clamp(free_bytes / free_divisor, MIN_PIPELINE_BUDGET_BYTES, max_pipeline_budget_bytes)));
-
-            config.prefetch_count = std::max<size_t>(1, config.prefetch_count);
-            const size_t recommended_prefetch = std::min(
-                config.prefetch_count,
-                std::max<size_t>(1, target_pipeline_budget / estimate.max_slot_bytes));
-
-            if (recommended_prefetch < config.prefetch_count) {
-                LOG_INFO(
-                    "Reducing image pipeline depth {} -> {} (largest slot {:.1f} MB, free VRAM {:.1f} GB)",
-                    config.prefetch_count,
-                    recommended_prefetch,
-                    estimate.max_slot_bytes / (1024.0 * 1024.0),
-                    free_bytes / (1024.0 * 1024.0 * 1024.0));
-                config.prefetch_count = recommended_prefetch;
-            }
-
-            config.jpeg_batch_size = std::min(
-                config.jpeg_batch_size,
-                std::max<size_t>(1, config.prefetch_count));
-            config.output_queue_size = std::min(
-                config.output_queue_size,
-                std::max<size_t>(1, config.prefetch_count / 2));
-            config.decoder_pool_size = std::min(
-                std::max<size_t>(1, config.decoder_pool_size),
-                std::max<size_t>(1, config.jpeg_batch_size));
-            config.decode_frame_ring_capacity = std::clamp<size_t>(
-                config.prefetch_count + 2,
-                4,
-                lfs::io::DECODE_FRAME_RING_CAPACITY);
+            // Budget the largest cold slots, including staging. The loader reserves
+            // two extra ring positions for handoff and enforces a minimum target of two.
+            constexpr size_t MiB = 1024 * 1024;
+            const size_t budget = std::min<size_t>(free_bytes / 16, 1024 * MiB);
+            const size_t handoff = lfs::core::saturating_multiply(estimate.max_rgb_bytes, size_t{2});
+            const size_t slots = (budget - std::min(budget, handoff)) / estimate.max_slot_bytes;
+            const size_t target = std::clamp<size_t>(
+                std::min(config.prefetch_count, slots), 2, lfs::io::DECODE_FRAME_RING_CAPACITY - 2);
+            config.prefetch_count = target;
+            config.decode_frame_ring_capacity = target + 2;
+            // If even the minimum ring is over budget, serialize cold decode staging.
+            config.jpeg_batch_size = std::clamp<size_t>(config.jpeg_batch_size, 1, slots < 2 ? size_t{1} : target);
+            config.decoder_pool_size = std::clamp<size_t>(config.decoder_pool_size, 1, config.jpeg_batch_size);
+            config.output_queue_size = std::min<size_t>(target, 2);
+            LOG_INFO("Image pipeline: target={}, ring={}, batch={}, decoder_pool={}, queue={}, "
+                     "largest slot {:.1f} MiB, budget {} MiB",
+                     target, config.decode_frame_ring_capacity, config.jpeg_batch_size, config.decoder_pool_size,
+                     config.output_queue_size, static_cast<double>(estimate.max_slot_bytes) / MiB, budget / MiB);
 
             return config;
         }
@@ -2796,8 +2767,9 @@ namespace lfs::training {
 
         if (has_roi_weight) {
             LFS_ASSERT_MSG(
-                roi_weight.dtype() == DataType::Float32 && roi_weight.ndim() == 2,
-                "crop box ROI weight must be a 2D Float32 tensor");
+                roi_weight.ndim() == 2 && (roi_weight.dtype() == DataType::Float32 ||
+                                           (!has_user_mask && roi_weight.dtype() == DataType::UInt8)),
+                "Expected a 2D float ROI or standalone binary lens mask");
         }
 
         const bool user_masks_photometric =
@@ -5381,6 +5353,7 @@ namespace lfs::training {
 
             // Re-initialize strategy with new parameters
             strategy_->set_training_dataset(train_dataset_);
+            reset_fixed_arena_bytes();
             strategy_->initialize(get_runtime_optimization_params());
             apply_frozen_ranges_to_optimizer(
                 splat,
@@ -9512,12 +9485,12 @@ namespace lfs::training {
             return std::nullopt;
         auto mask = !composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0
                         ? pipelined_mask_
-                        : camera.load_and_get_mask(params_.dataset.resize_factor, params_.dataset.max_width,
-                                                   training_inverts_masks(opt.mask_mode, opt.invert_masks),
-                                                   opt.mask_threshold,
-                                                   binarizes_mask(opt.mask_mode, opt.mask_threshold),
-                                                   true,
-                                                   mask_sampling_for(opt.mask_mode));
+                        : camera.read_mask_prior(params_.dataset.resize_factor, params_.dataset.max_width,
+                                                 training_inverts_masks(opt.mask_mode, opt.invert_masks),
+                                                 opt.mask_threshold,
+                                                 binarizes_mask(opt.mask_mode, opt.mask_threshold),
+                                                 true,
+                                                 mask_sampling_for(opt.mask_mode));
         if (!mask.is_valid() || mask.numel() == 0)
             return std::nullopt;
         return BackgroundSHMask{.mask = std::move(mask),
@@ -9650,6 +9623,7 @@ namespace lfs::training {
         }
 
         lfs::core::GlobalArenaManager::instance().get_arena().full_reset();
+        reset_fixed_arena_bytes();
         if (auto loader = getActiveImageLoader())
             loader->reclaim_idle_decoded_frames();
         lfs::core::Tensor::trim_memory_pool();
@@ -9933,7 +9907,7 @@ namespace lfs::training {
                                     pipelined_mask_.numel() > 0) {
                                     return pipelined_mask_;
                                 }
-                                return cam->load_and_get_mask(
+                                return cam->read_mask_prior(
                                     params_.dataset.resize_factor,
                                     params_.dataset.max_width,
                                     training_inverts_masks(step_params.mask_mode, step_params.invert_masks),
@@ -10439,7 +10413,7 @@ namespace lfs::training {
                             photometric_mask =
                                 !composite_target_alpha_ && pipelined_mask_.is_valid() && pipelined_mask_.numel() > 0
                                     ? pipelined_mask_
-                                    : cam->load_and_get_mask(
+                                    : cam->read_mask_prior(
                                           params_.dataset.resize_factor,
                                           params_.dataset.max_width,
                                           training_inverts_masks(
@@ -10914,7 +10888,9 @@ namespace lfs::training {
 
                     // The loss scratch that is dead before the backward reuses the forward's sort space
                     // above the retained outputs; the backward rewinds over it.
-                    const auto release_loss_scratch = [this] {
+                    const auto release_loss_scratch = [this, &fast_ctx] {
+                        if (fast_ctx && loss_step_scratch_)
+                            observe_fixed_arena_bytes(fast_lfs::rasterization::fixed_arena_bytes(fast_ctx->forward_ctx));
                         loss_step_scratch_ = {};
                         thin_structure_workspace_.release_step_scratch();
                         photometric_loss_.arena().release_step_scratch();
@@ -11145,19 +11121,30 @@ namespace lfs::training {
                     // Pixels without a ray in the native lens domain take no loss and no depth gradient, nor count in
                     // the reported ROI loss; the photograph still holds content there, which splats reaching them
                     // could only fit through the fold.
-                    const auto native_validity =
+                    auto native_validity =
                         fast_ctx ? (native_lens_validity_
                                         ? native_lens_validity_
                                         : (native_lens_validity_ = std::make_unique<NativeLensValidityCache>()))
-                                       ->render_validity(*cam, *fast_ctx, output.image.stream())
+                                       ->render_validity(*cam, *fast_ctx, output.image.stream(), core::DataType::UInt8)
                                  : lfs::core::Tensor{};
+                    const bool use_mask = step_params.mask_mode != core::param::MaskMode::None &&
+                                          (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
                     if (native_validity.is_valid()) {
+                        // SSIM, clipping, structure and residual kernels consume 0/1 bytes directly.
+                        if (use_mask || roi_weight.is_valid() || roi_report_weight.is_valid() ||
+                            color_variance.weight > 0.f)
+                            native_validity = native_validity.to(core::DataType::Float32);
                         roi_weight = roi_weight.is_valid() ? roi_weight * native_validity : native_validity;
                         if (roi_report_weight.is_valid())
                             roi_report_weight = roi_report_weight * native_validity;
                         if (color_variance.weight > 0.0f)
                             color_variance.pixel_weight = roi_weight;
                     }
+                    const auto float_roi = [&]() -> const core::Tensor& {
+                        if (roi_weight.is_valid() && roi_weight.dtype() != core::DataType::Float32)
+                            roi_weight = roi_weight.to(core::DataType::Float32);
+                        return roi_weight;
+                    };
                     current_phase = StepPhase::Loss;
                     if (in_controller_phase) {
                         // Controller phase: forward through ISP with controller params, photometric loss,
@@ -11199,15 +11186,13 @@ namespace lfs::training {
                         {
                             LFS_VRAM_SCOPE("train.photometric_loss");
                             LOG_VRAM_DIFF("train.photometric_loss");
-                            const bool use_mask = step_params.mask_mode != lfs::core::param::MaskMode::None &&
-                                                  (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
                             lfs::core::Tensor mask;
                             if (use_mask) {
                                 if (!composite_target_alpha_ && pipelined_mask_.is_valid() &&
                                     pipelined_mask_.numel() > 0) {
                                     mask = pipelined_mask_;
                                 } else {
-                                    mask = cam->load_and_get_mask(
+                                    mask = cam->read_mask_prior(
                                         params_.dataset.resize_factor,
                                         params_.dataset.max_width,
                                         training_inverts_masks(step_params.mask_mode, step_params.invert_masks),
@@ -11316,15 +11301,13 @@ namespace lfs::training {
                         const bool grid_on = bilateral_grid_ && opt.bilateral_grid_active();
                         const bool ppisp_on = ppisp_ && opt.ppisp_active();
                         const int ppisp_uid = ppisp_on ? ppisp_frame_uid(*cam) : cam->uid();
-                        const bool use_mask = step_params.mask_mode != lfs::core::param::MaskMode::None &&
-                                              (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
                         lfs::core::Tensor mask_tile;
                         if (use_mask) {
                             if (!composite_target_alpha_ && pipelined_mask_.is_valid() &&
                                 pipelined_mask_.numel() > 0) {
                                 mask_tile = pipelined_mask_;
                             } else {
-                                mask_tile = cam->load_and_get_mask(
+                                mask_tile = cam->read_mask_prior(
                                     params_.dataset.resize_factor,
                                     params_.dataset.max_width,
                                     training_inverts_masks(step_params.mask_mode, step_params.invert_masks),
@@ -11611,7 +11594,7 @@ namespace lfs::training {
                             if (ppisp_on) {
                                 if (lidar_priors_active_ && !ppisp_frozen) {
                                     ppisp_->warm_start_exposure_from_render(
-                                        ppisp_uid, output.image, gt_tile, output.alpha, mask_tile, roi_weight,
+                                        ppisp_uid, output.image, gt_tile, output.alpha, mask_tile, float_roi(),
                                         opt.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore,
                                         appearance_gate);
                                 }
@@ -11734,7 +11717,7 @@ namespace lfs::training {
                             if (!roi_weight.is_valid()) {
                                 return nullptr;
                             }
-                            roi_weight.sync_to_stream(stream);
+                            float_roi().sync_to_stream(stream);
                             return roi_weight.ptr<float>();
                         };
 
@@ -12155,15 +12138,15 @@ namespace lfs::training {
 
                         // Mask-gate ALL zconc_backward terms (depth coherence, LiDAR LOS carving,
                         // solid/band_tau sealing, and sky carving) on ignored pixels.
-                        if (run_fastgs_gaussian_backward && use_mask && mask_tile.is_valid() &&
-                            output.alpha.is_valid() &&
+                        const bool needs_depth_mask = run_fastgs_gaussian_backward &&
+                                                      (fused_extra_gradients.depth_coherence_reg_weight > 0.f ||
+                                                       fused_extra_gradients.lidar_los_weight > 0.f ||
+                                                       fused_extra_gradients.lidar_solid_weight > 0.f ||
+                                                       fused_extra_gradients.lidar_band_weight > 0.f);
+                        if (needs_depth_mask && use_mask && mask_tile.is_valid() && output.alpha.is_valid() &&
                             (step_params.mask_mode == lfs::core::param::MaskMode::Ignore ||
                              step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
-                             step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) &&
-                            (fused_extra_gradients.depth_coherence_reg_weight > 0.0f ||
-                             fused_extra_gradients.lidar_los_weight > 0.0f ||
-                             fused_extra_gradients.lidar_solid_weight > 0.0f ||
-                             fused_extra_gradients.lidar_band_weight > 0.0f)) {
+                             step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore)) {
                             const int tx = fast_ctx ? fast_ctx->tile_x_offset : 0;
                             const int ty = fast_ctx ? fast_ctx->tile_y_offset : 0;
                             const int proj_h = static_cast<int>(output.alpha.shape()[output.alpha.ndim() - 2]);
@@ -12208,7 +12191,9 @@ namespace lfs::training {
                                 }
                             }
                         }
-                        if (run_fastgs_gaussian_backward && native_validity.is_valid()) {
+                        if (needs_depth_mask && native_validity.is_valid()) {
+                            if (native_validity.dtype() == core::DataType::UInt8)
+                                native_validity = float_roi();
                             zconc_valid_mask_tile = zconc_valid_mask_tile.is_valid()
                                                         ? (zconc_valid_mask_tile * native_validity).contiguous()
                                                         : native_validity;
@@ -12294,7 +12279,7 @@ namespace lfs::training {
                                 target_depth = pipelined_depth_;
                                 depth_own_size = pipelined_depth_own_size_;
                             } else if (cam->has_depth()) {
-                                target_depth = cam->load_and_get_depth(
+                                target_depth = cam->read_depth_prior(
                                     params_.dataset.resize_factor,
                                     params_.dataset.max_width);
                             }
@@ -12584,7 +12569,7 @@ namespace lfs::training {
                                 target_normal = pipelined_normal_;
                                 normal_own_size = pipelined_normal_own_size_;
                             } else if (normal_prior_usable_ && cam->has_normal()) {
-                                target_normal = cam->load_and_get_normal(
+                                target_normal = cam->read_normal_prior(
                                     params_.dataset.resize_factor,
                                     params_.dataset.max_width,
                                     lfs::core::Camera::NormalPriorDecode{
@@ -12592,10 +12577,6 @@ namespace lfs::training {
                                         normal_prior_flip_yz_,
                                         normal_prior_world_space_,
                                         normal_prior_world_rotation_});
-                                // Per-camera GPU caching of [3,H,W] priors accumulates
-                                // unbounded VRAM on large datasets; the fallback path
-                                // re-decodes instead (the pipelined loader is the fast path).
-                                cam->release_normal_cache();
                             }
 
                             if (target_normal.is_valid() && target_normal.numel() > 0) {
@@ -13110,7 +13091,14 @@ namespace lfs::training {
                         // box is seen, including the background behind it, not where pixels are ignored.
                         if (tile_error_map.is_valid() && roi_weight.is_valid() &&
                             tile_error_map.numel() == roi_weight.numel()) {
-                            tile_error_map.mul_(roi_weight.reshape(tile_error_map.shape()));
+                            if (roi_weight.dtype() == core::DataType::UInt8) {
+                                kernels::launch_zero_where_photometric_weight_is_zero_u8(
+                                    tile_error_map.ptr<float>(), roi_weight.ptr<uint8_t>(),
+                                    static_cast<int>(roi_weight.shape()[0]), static_cast<int>(roi_weight.shape()[1]),
+                                    kernels::MaskPhotoMode::BinaryGt0);
+                            } else {
+                                tile_error_map.mul_(roi_weight.reshape(tile_error_map.shape()));
+                            }
                         }
 
                         if (tile_error_map.is_valid() && params_.optimization.densify_structure_weight > 0.0f) {
@@ -13122,7 +13110,7 @@ namespace lfs::training {
                         const lfs::core::Tensor* boost_valid_mask =
                             saved_mask_for_error.is_valid() ? &saved_mask_for_error : nullptr;
                         const lfs::core::Tensor* boost_roi_weight =
-                            roi_weight.is_valid() ? &roi_weight : nullptr;
+                            roi_weight.is_valid() && (lidar_solid_labels_valid || sfm_seal_labels_valid) ? &float_roi() : nullptr;
                         if (tile_error_map.is_valid() && lidar_solid_labels_valid &&
                             step_params.lidar_solid_field && step_params.lidar_solid_opacity > 0.0f &&
                             output.alpha.is_valid()) {
@@ -13381,7 +13369,7 @@ namespace lfs::training {
                                           std::max(0.0f, 1.0f - step_params.lambda_dssim) /
                                           static_cast<float>(norm_pixels)
                                     : 0.0f;
-                            const lfs::core::Tensor& raw_support = view_lens ? owned_support : roi_weight;
+                            const lfs::core::Tensor& raw_support = view_lens ? owned_support : float_roi();
                             const bool support_ok =
                                 !raw_support.is_valid() ||
                                 (raw_support.device() == lfs::core::Device::CUDA &&
@@ -14777,7 +14765,7 @@ namespace lfs::training {
             // threads with zero GPU codec overhead; high-res/16-bit/sidecar
             // datasets keep nvImageCodec with a slim ring.
             lfs::io::PipelinedLoaderConfig pipelined_config;
-            pipelined_config.jpeg_batch_size = 2;
+            pipelined_config.jpeg_batch_size = JPEG_HOT_DECODER_POOL_SIZE;
             pipelined_config.prefetch_count = 3;
             pipelined_config.output_queue_size = 1;
             pipelined_config.io_threads = 2;

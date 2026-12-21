@@ -549,6 +549,10 @@ namespace fast_lfs::rasterization {
         return forward_ctx.phase_arena->allocator(FastGSPhaseArena::Phase::Loss);
     }
 
+    size_t fixed_arena_bytes(const ForwardContext& ctx) {
+        return ctx.per_tile_buffers_size + (ctx.phase_arena ? ctx.phase_arena->loss_peak_bytes() : 0);
+    }
+
     size_t loss_phase_available_bytes(const ForwardContext& forward_ctx) {
         if (!forward_ctx.success || !forward_ctx.phase_arena) {
             return 0;

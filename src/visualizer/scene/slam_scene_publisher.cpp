@@ -2134,6 +2134,12 @@ namespace lfs::vis {
                     if (auto* sparse_node = scene->getNodeByUuid(points_))
                         depth_node->centroid = sparse_node->centroid;
                 }
+                // The final exact snapshot replaces the live cloud's growable storage.
+                if (s->phase == slam::SlamPhase::Finished) {
+                    depth_source_ = {};
+                    depth_colors_source_ = {};
+                    depth_normals_source_ = {};
+                }
                 depth_source_ = s->depth_points;
                 depth_colors_source_ = s->depth_colors;
                 depth_normals_source_ = s->depth_normals;

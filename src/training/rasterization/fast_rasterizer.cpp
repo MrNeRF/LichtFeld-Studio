@@ -453,7 +453,7 @@ namespace lfs::training {
     }
 
     core::Tensor NativeLensValidityCache::render_validity(const core::Camera& camera, const FastRasterizeContext& ctx,
-                                                          const cudaStream_t stream) {
+                                                          const cudaStream_t stream, const core::DataType dtype) {
         if (ctx.forward_ctx.lens.kind == ProjectionKind::Pinhole)
             return {};
         assert(ctx.width > 0 && ctx.height > 0 && ctx.tile_x_offset >= 0 && ctx.tile_y_offset >= 0);
@@ -462,7 +462,7 @@ namespace lfs::training {
         return get(camera, ctx.forward_ctx.lens, stream)
             .slice(0, ctx.tile_y_offset, ctx.tile_y_offset + ctx.height)
             .slice(1, ctx.tile_x_offset, ctx.tile_x_offset + ctx.width)
-            .to(core::DataType::Float32)
+            .to(dtype)
             .contiguous();
     }
 

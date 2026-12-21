@@ -386,7 +386,7 @@ namespace lfs::training {
                                  const core::Tensor& linearity,
                                  const core::Tensor& major_axis);
         void rebuild_bridge_hash(cudaStream_t stream);
-        void ensure_work_buffers(int width, int height, cudaStream_t stream);
+        [[nodiscard]] float* ensure_work_buffers(int width, int height, cudaStream_t stream);
         void ensure_sweep_buffers(int width, int height, cudaStream_t stream);
         void ensure_freespace_buffers(size_t num_splats, cudaStream_t stream);
 
@@ -471,22 +471,8 @@ namespace lfs::training {
         core::Tensor zone_b_supported_mask_; // [N] bool (live Zone-B splats anchored by visual support hash)
         core::Tensor splat_zone_flags_;      // [N] uint8 (bits 0-1: zone cls 0=Asolid,1=Aporous,2=Bsupp,3=Bunsupp; bits 2-7: step_q)
 
-        // Reusable per-frame GPU scratch buffers (resized lazily to H*W).
-        int scratch_w_ = 0;
-        int scratch_h_ = 0;
-        core::Tensor ray_lut_;             // [H * W * 4] float32 (dx, dy, dz, valid)
-        core::Tensor zbuf_u32_;            // [H * W]     int32 (reinterpreted as uint32 float bits)
-        core::Tensor zbuf_porous_u32_;     // [H * W]     int32 (reinterpreted as uint32 float bits)
-        core::Tensor zbuf_porous_far_u32_; // [H * W]     int32 (atomicMax planar porous depth behind bars)
-        core::Tensor solid_min_h_;         // [H * W]     float32 (separable solid-depth erosion min)
-        core::Tensor solid_max_h_;         // [H * W]     float32 (separable solid-depth erosion max)
-        core::Tensor accum_w_;             // [H * W]     float32
-        core::Tensor accum_depth_;         // [H * W]     float32
-        core::Tensor accum_nrm_w_;         // [H * W]     float32
-        core::Tensor accum_nrm_;           // [3 * H * W] float32
-        core::Tensor fg_cov_raw_;          // [H * W]     uint8
-        core::Tensor fg_cov_dil_;          // [H * W]     uint8
-        core::Tensor visual_barrier_u8_;   // [H * W]     uint8
+        // Shared by serialized projection calls. Outputs and depth-only sweeps live separately.
+        core::Tensor projection_scratch_;
 
         // Compact scratch buffers for depth-only free-space sweeps.
         int sweep_w_ = 0;

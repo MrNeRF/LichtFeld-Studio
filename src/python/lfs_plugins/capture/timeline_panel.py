@@ -2317,7 +2317,7 @@ class CaptureTimelinePanel(Panel):
         parts = ["Drag timeline to scrub", "I / O = In / Out"]
         x_key = mk._capture_shortcut("CAPTURE_EXCLUDE_SPAN")
         if x_key:
-            parts.append(f"{x_key} = {cls._tr('keymap.action.capture_exclude_span', 'Exclude')}")
+            parts.append(f"{x_key} = {cls._tr('input_settings.action.capture_exclude_span', 'Exclude')}")
         return " · ".join(parts)
 
     @classmethod

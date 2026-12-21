@@ -466,3 +466,13 @@ TEST(LazyDirectStorage, ReclaimKeepsLiveRowsInPartialFinalPage) {
     tensor.fill_(1.0f);
     EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
+
+TEST(VramGrowth, FixedImageScratchDoesNotScaleWithSH1Rows) {
+    constexpr size_t rows = 480000;
+    constexpr size_t fixed = 3840ULL * 3840 * 76;
+    constexpr size_t variable = rows * 64;
+    const double cost = lfs::training::marginal_gaussian_bytes(rows, rows * 155, 0, fixed + variable, fixed);
+    EXPECT_NEAR(cost, 254.2, 1e-6);
+    EXPECT_GT(1'000'000'000.0 / cost, 3'900'000);
+    EXPECT_EQ(lfs::training::marginal_gaussian_bytes(rows, rows * 155, 0, fixed - 1, fixed), 187.0);
+}

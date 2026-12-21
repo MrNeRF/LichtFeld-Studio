@@ -299,3 +299,28 @@ TEST(BlurTolerantSsim, SharedAngularScaleChangesContinuously) {
     EXPECT_NEAR(sigma(1500), .75f, 1.e-6f);
     EXPECT_FLOAT_EQ(sigma(4000), 1.5f);
 }
+
+TEST(BlurTolerantSsim, FourBandsPreserveGlobalLossAndBothGradients) {
+    constexpr size_t H = 231, W = 117;
+    const auto image = random_image(H, W, 11);
+    const auto raw = random_image(H, W, 12);
+    const auto target = box_blurred(raw);
+    const auto mask = fixed_values(0, H, W, 42, 0.1f, 1.8f, true);
+    for (int mode = 0; mode < 3; ++mode) {
+        SCOPED_TRACE(mode);
+        const auto weight = mode ? mask : Tensor{};
+        const auto validity = mode == 2 ? mask.gt(0.f).to(DataType::Float32) : Tensor{};
+        LossWorkspaceArena full, bands;
+        const auto run = [&](LossWorkspaceArena& arena, int count) {
+            return blur_tolerant_loss(image, raw, target, weight, 0.22f, 1.5f, arena, 0.f, validity, count);
+        };
+        const auto a = run(full, 1);
+        const auto b = run(bands, 4);
+        EXPECT_LT(bands.allocated_bytes(), full.allocated_bytes());
+        EXPECT_EQ(a.mask_sum_value, b.mask_sum_value);
+        expect_identical(a.loss, b.loss);
+        expect_identical(a.grad_corrected, b.grad_corrected);
+        ASSERT_TRUE(a.raw && b.raw);
+        expect_identical(a.raw->precomputed, b.raw->precomputed);
+    }
+}

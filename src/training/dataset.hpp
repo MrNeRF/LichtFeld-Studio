@@ -667,10 +667,9 @@ namespace lfs::training {
                     example.mask = std::move(*ready.mask);
                 } else if (aux_config_.load_masks && cam->has_in_memory_mask()) {
                     // Direct-scene plugins attach masks as in-memory tensors
-                    // via Camera::set_mask_tensor — load_and_get_mask returns
-                    // the processed-and-cached tensor (skips file I/O).
+                    // via Camera::set_mask_tensor. Keep only the raw source on the camera.
                     const bool binarize = binarizes_mask(aux_config_.mask_mode, aux_config_.mask_threshold);
-                    auto m = cam->load_and_get_mask(
+                    auto m = cam->read_mask_prior(
                         dataset_->get_resize_factor(),
                         dataset_->get_max_width(),
                         training_inverts_masks(aux_config_.mask_mode, aux_config_.invert_masks),
@@ -686,7 +685,7 @@ namespace lfs::training {
                     example.depth = std::move(*ready.depth);
                     example.depth_own_size = ready.depth_own_size;
                 } else if (pending_meta.requested_depth && aux_config_.load_depths && cam->has_depth()) {
-                    auto depth = cam->load_and_get_depth(
+                    auto depth = cam->read_depth_prior(
                         dataset_->get_resize_factor(),
                         dataset_->get_max_width());
                     if (depth.is_valid()) {

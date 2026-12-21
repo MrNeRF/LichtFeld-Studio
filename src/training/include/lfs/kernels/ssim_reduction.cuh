@@ -8,6 +8,11 @@
 
 namespace lfs::training::kernels {
 
+    // Full-image normalization for banded gradients, using the masked mean reduction order.
+    template <typename MaskT>
+    void launch_ssim_mask_sum(const MaskT* mask, float* temp, float* result,
+                              int N, int C, int H, int W, cudaStream_t stream);
+
     /**
      * @brief Fused mean reduction for SSIM map with optional valid padding
      *

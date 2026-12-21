@@ -3091,7 +3091,10 @@ namespace lfs::training {
         seeds.means = means;
         seeds.colors = colors;
         seeds.log_scales = log_scales;
-        return append_blob_seeds(std::move(seeds));
+        const size_t added = append_blob_seeds(std::move(seeds));
+        if (added > 0)
+            ensure_mean_step_far_mask();
+        return added;
     }
 
     size_t MRNF::replace_lowest_opacity_with_seeds(const std::vector<float>& means,
@@ -3255,6 +3258,7 @@ namespace lfs::training {
             }
         }
         if (total_inserted > 0) {
+            ensure_mean_step_far_mask();
             LOG_INFO("MRNF: injected {} sealed-foreground void seeds", total_inserted);
         }
         return total_inserted;

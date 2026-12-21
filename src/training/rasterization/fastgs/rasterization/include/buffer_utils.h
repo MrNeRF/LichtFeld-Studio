@@ -9,6 +9,7 @@
 #include "helper_math.h"
 #include "rasterization_config.h"
 #include "utils.h"
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cuda_fp16.h>
@@ -318,6 +319,8 @@ namespace fast_lfs::rasterization {
             return capacity_ > cursor_ ? capacity_ - cursor_ : 0;
         }
 
+        [[nodiscard]] size_t loss_peak_bytes() const noexcept { return loss_peak_bytes_; }
+
         char* retain_prefix(const void* source, size_t size) {
             LFS_DEBUG_ASSERT_MSG(started_ && phase_ == Phase::Forward,
                                  "FastGS retained prefix requires the forward phase");
@@ -373,6 +376,8 @@ namespace fast_lfs::rasterization {
             }
             char* result = base_ + cursor_;
             cursor_ += aligned;
+            if (expected_phase == Phase::Loss)
+                loss_peak_bytes_ = std::max(loss_peak_bytes_, cursor_ - retained_bytes_);
             return result;
         }
 
@@ -394,6 +399,7 @@ namespace fast_lfs::rasterization {
         size_t capacity_ = 0;
         size_t cursor_ = 0;
         size_t retained_bytes_ = 0;
+        size_t loss_peak_bytes_ = 0;
         Phase phase_ = Phase::Forward;
         bool started_ = false;
         bool poison_ = false;

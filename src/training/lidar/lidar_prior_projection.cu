@@ -939,39 +939,17 @@ namespace lfs::training {
         sweep_h_ = height;
     }
 
-    void LidarPriorProjector::ensure_work_buffers(const int width, const int height, const cudaStream_t stream) {
-        if (scratch_w_ == width && scratch_h_ == height && ray_lut_.is_valid()) {
-            return;
+    float* LidarPriorProjector::ensure_work_buffers(const int width, const int height, const cudaStream_t stream) {
+        // Rays (4) and z (1), then either six accumulation planes or
+        // four solid-label planes and a byte barrier. Coverage uses two byte planes alone.
+        const size_t words = 11 * static_cast<size_t>(width) * height;
+        if (projection_scratch_.numel() < words) {
+            projection_scratch_ = {};
+            projection_scratch_ = core::Tensor::empty_exact({words}, core::DataType::Float32);
         }
-        const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
-        ray_lut_ = core::Tensor::empty({num_pixels * 4}, core::Device::CUDA, core::DataType::Float32);
-        zbuf_u32_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
-        zbuf_porous_u32_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
-        zbuf_porous_far_u32_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
-        solid_min_h_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Float32);
-        solid_max_h_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Float32);
-        accum_w_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Float32);
-        accum_depth_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Float32);
-        accum_nrm_w_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Float32);
-        accum_nrm_ = core::Tensor::empty({num_pixels * 3}, core::Device::CUDA, core::DataType::Float32);
-        fg_cov_raw_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::UInt8);
-        fg_cov_dil_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::UInt8);
-        visual_barrier_u8_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::UInt8);
-        ray_lut_.set_stream(stream);
-        zbuf_u32_.set_stream(stream);
-        zbuf_porous_u32_.set_stream(stream);
-        zbuf_porous_far_u32_.set_stream(stream);
-        solid_min_h_.set_stream(stream);
-        solid_max_h_.set_stream(stream);
-        accum_w_.set_stream(stream);
-        accum_depth_.set_stream(stream);
-        accum_nrm_w_.set_stream(stream);
-        accum_nrm_.set_stream(stream);
-        fg_cov_raw_.set_stream(stream);
-        fg_cov_dil_.set_stream(stream);
-        visual_barrier_u8_.set_stream(stream);
-        scratch_w_ = width;
-        scratch_h_ = height;
+        // Rehoming bridges the previous stream before the next write, even on a size hit.
+        projection_scratch_.set_stream(stream);
+        return projection_scratch_.ptr<float>();
     }
 
     void LidarPriorProjector::ensure_freespace_buffers(const size_t num_splats, const cudaStream_t stream) {
@@ -1018,7 +996,7 @@ namespace lfs::training {
             return false;
 
         stream = stream ? stream : core::getCurrentCUDAStream();
-        ensure_work_buffers(width, height, stream);
+        auto* scratch = ensure_work_buffers(width, height, stream);
 
         const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
         if (!depth_out.is_valid() || depth_out.ndim() != 2 ||
@@ -1060,13 +1038,17 @@ namespace lfs::training {
 
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
-        auto* zbuf_ptr = reinterpret_cast<uint32_t*>(zbuf_u32_.ptr<int32_t>());
-        auto* ray_ptr = reinterpret_cast<float4*>(ray_lut_.ptr<float>());
+        auto* ray_ptr = reinterpret_cast<float4*>(scratch);
+        auto* zbuf_ptr = reinterpret_cast<uint32_t*>(scratch + 4 * num_pixels);
+        auto* accum_w = scratch + 5 * num_pixels;
+        auto* accum_depth = accum_w + num_pixels;
+        auto* accum_nrm_w = accum_depth + num_pixels;
+        auto* accum_nrm = accum_nrm_w + num_pixels;
 
         build_ray_lut_and_clear_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
             cp, ray_ptr, zbuf_ptr,
-            accum_w_.ptr<float>(), accum_depth_.ptr<float>(),
-            accum_nrm_w_.ptr<float>(), accum_nrm_.ptr<float>());
+            accum_w, accum_depth,
+            accum_nrm_w, accum_nrm);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.ray_lut");
 
         const uint8_t* point_solid_ptr =
@@ -1076,21 +1058,21 @@ namespace lfs::training {
         surfel_splat_kernel<false><<<point_blocks, kThreads, 0, stream>>>(
             positions_.ptr<float>(), normals_.ptr<float>(), normal_weights_.ptr<float>(), surfel_oriented_ptr,
             radii_.ptr<float>(), point_solid_ptr, count_, w2c, cp, ray_ptr, zbuf_ptr, nullptr, nullptr,
-            accum_w_.ptr<float>(), accum_depth_.ptr<float>(),
-            accum_nrm_w_.ptr<float>(), accum_nrm_.ptr<float>());
+            accum_w, accum_depth,
+            accum_nrm_w, accum_nrm);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.zpass");
 
         surfel_splat_kernel<true><<<point_blocks, kThreads, 0, stream>>>(
             positions_.ptr<float>(), normals_.ptr<float>(), normal_weights_.ptr<float>(), surfel_oriented_ptr,
             radii_.ptr<float>(), point_solid_ptr, count_, w2c, cp, ray_ptr, zbuf_ptr, nullptr, nullptr,
-            accum_w_.ptr<float>(), accum_depth_.ptr<float>(),
-            accum_nrm_w_.ptr<float>(), accum_nrm_.ptr<float>());
+            accum_w, accum_depth,
+            accum_nrm_w, accum_nrm);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.accum");
 
         finalize_surfel_maps_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
             zbuf_ptr,
-            accum_w_.ptr<float>(), accum_depth_.ptr<float>(),
-            accum_nrm_w_.ptr<float>(), accum_nrm_.ptr<float>(),
+            accum_w, accum_depth,
+            accum_nrm_w, accum_nrm,
             depth_out.ptr<float>(), normal_out.ptr<float>(), normal_conf_ptr,
             width, height, cp.erosion_px, cp.f_eff, cp.wrap_x);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.finalize");
@@ -1218,7 +1200,7 @@ namespace lfs::training {
             return false;
 
         stream = stream ? stream : core::getCurrentCUDAStream();
-        ensure_work_buffers(width, height, stream);
+        auto* scratch = ensure_work_buffers(width, height, stream);
 
         const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
         if (!fg_mask_out.is_valid() || fg_mask_out.ndim() != 2 ||
@@ -1231,9 +1213,9 @@ namespace lfs::training {
                 core::Device::CUDA, core::DataType::UInt8);
         }
         fg_mask_out.set_stream(stream);
-        fg_cov_raw_.set_stream(stream);
-        fg_cov_dil_.set_stream(stream);
-        LFS_CUDA_CHECK(cudaMemsetAsync(fg_cov_raw_.ptr<uint8_t>(), 0, num_pixels, stream));
+        auto* fg_cov_raw = reinterpret_cast<uint8_t*>(scratch);
+        auto* fg_cov_dil = fg_cov_raw + num_pixels;
+        LFS_CUDA_CHECK(cudaMemsetAsync(fg_cov_raw, 0, num_pixels, stream));
 
         const ProjectorCameraParams cp = build_camera_params(
             cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false,
@@ -1242,19 +1224,19 @@ namespace lfs::training {
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
 
         splat_fg_coverage_kernel<<<point_blocks, kThreads, 0, stream>>>(
-            positions_.ptr<float>(), radii_.ptr<float>(), count_, w2c, cp, fg_cov_raw_.ptr<uint8_t>());
+            positions_.ptr<float>(), radii_.ptr<float>(), count_, w2c, cp, fg_cov_raw);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.fg_cov_splat");
 
         // Asymmetric separable closing (dilate r=3, erode r=8): bridges internal <=6px wall gaps while
         // pulling outer silhouettes 5px strictly INSIDE roofs/spires/branches (zero white roof halo!).
         morph_u8_1d_kernel<true, true, 3><<<pixel_blocks, kThreads, 0, stream>>>(
-            fg_cov_raw_.ptr<uint8_t>(), fg_cov_dil_.ptr<uint8_t>(), width, height);
+            fg_cov_raw, fg_cov_dil, width, height);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.fg_cov_dilate_h");
         morph_u8_1d_kernel<false, true, 3><<<pixel_blocks, kThreads, 0, stream>>>(
-            fg_cov_dil_.ptr<uint8_t>(), fg_mask_out.ptr<uint8_t>(), width, height);
+            fg_cov_dil, fg_mask_out.ptr<uint8_t>(), width, height);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.fg_cov_dilate_v");
         morph_u8_1d_kernel<true, false, 10><<<pixel_blocks, kThreads, 0, stream>>>(
-            fg_mask_out.ptr<uint8_t>(), fg_cov_dil_.ptr<uint8_t>(), width, height);
+            fg_mask_out.ptr<uint8_t>(), fg_cov_dil, width, height);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.fg_cov_erode_h");
 
         float ux = up_axis[0], uy = up_axis[1], uz = up_axis[2];
@@ -1280,7 +1262,7 @@ namespace lfs::training {
             photo_ptr = photo_c.ptr<float>();
         }
         erode_v_and_horizon_fg_mask_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
-            fg_cov_dil_.ptr<uint8_t>(), w2c, cp, ux, uy, uz, photo_ptr, fg_mask_out.ptr<uint8_t>());
+            fg_cov_dil, w2c, cp, ux, uy, uz, photo_ptr, fg_mask_out.ptr<uint8_t>());
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.fg_mask_finalize");
         return true;
     }

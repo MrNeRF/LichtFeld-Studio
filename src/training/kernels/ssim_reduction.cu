@@ -208,7 +208,8 @@ namespace lfs::training::kernels {
             if (threadIdx.x == 0) {
                 const float normalized_mask_sum =
                     mask_sum * static_cast<float>(N) * static_cast<float>(C) + SSIM_EPSILON;
-                loss_result[0] = loss_sum / normalized_mask_sum;
+                if (loss_result)
+                    loss_result[0] = loss_sum / normalized_mask_sum;
                 mask_sum_result[0] = normalized_mask_sum;
             }
         }
@@ -221,6 +222,21 @@ namespace lfs::training::kernels {
                 result[0] = sum / denominator;
         }
     } // namespace
+
+    template <typename MaskT>
+    void launch_ssim_mask_sum(const MaskT* mask, float* temp, float* result,
+                              int N, int C, int H, int W, cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        const int blocks = reduction_num_blocks(static_cast<size_t>(H) * W);
+        mask_sum_kernel<<<blocks, REDUCTION_BLOCK_SIZE, 0, stream>>>(mask, temp, H, W);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.mask_sum");
+        final_masked_mean_reduce_kernel<<<1, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            nullptr, temp, nullptr, result, 0, blocks, N, C);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.mask_denominator");
+    }
+
+    template void launch_ssim_mask_sum(const float*, float*, float*, int, int, int, int, cudaStream_t);
+    template void launch_ssim_mask_sum(const uint8_t*, float*, float*, int, int, int, int, cudaStream_t);
 
     void launch_fused_ssim_mean_device(
         const float* ssim_map,
