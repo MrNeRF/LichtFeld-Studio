@@ -470,6 +470,9 @@ namespace lfs::core {
             ++stats_.num_deallocs;
             publish_stats_locked();
 
+            if (allocation.quarantined) {
+                return;
+            }
             // Retired streams were drained in release_stream() and may already
             // be destroyed handles: recording on them is driver-side UAF. The
             // registry is shared, so a recycled handle that re-entered the API
@@ -593,7 +596,9 @@ namespace lfs::core {
         std::lock_guard lock(mutex_);
         if (const auto ref_it = g_extra_stream_refs.find(stream); ref_it != g_extra_stream_refs.end()) {
             for (auto& [ptr, info] : allocated_blocks_) {
-                std::erase(info.extra_streams, stream);
+                if (std::erase(info.extra_streams, stream) > 0 && status != cudaSuccess) {
+                    info.quarantined = true;
+                }
             }
             g_extra_stream_refs.erase(ref_it);
         }

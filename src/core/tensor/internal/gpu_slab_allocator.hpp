@@ -105,7 +105,12 @@ namespace lfs::core {
         void quarantine_stream(cudaStream_t stream) {
             for (auto& lists : free_lists_) {
                 std::lock_guard<std::mutex> lock(lists.mutex);
-                lists.per_stream.erase(stream);
+                auto it = lists.per_stream.find(stream);
+                if (it == lists.per_stream.end()) {
+                    continue;
+                }
+                lists.count.fetch_sub(it->second.size(), std::memory_order_release);
+                lists.per_stream.erase(it);
             }
         }
 

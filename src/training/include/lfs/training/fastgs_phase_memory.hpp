@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <array>
+#include <algorithm>
 #include <cstddef>
 
 namespace lfs::training {
@@ -18,48 +18,36 @@ namespace lfs::training {
         size_t backward_scratch_bytes = 0;
     };
 
-    // Optimizer-scoped envelope preserving the worst frame-consistent observation
-    // for each arena phase so a subsequent low-visibility view never erases an
-    // earlier high-instance frame's growth forecast.
+    // Optimizer-scoped upper envelope across all observed frames: retains the
+    // worst fixed overhead alongside the worst per-row variable slopes so a
+    // subsequent low-visibility or mixed-resolution frame can never underestimate
+    // post-growth arena demand at any candidate row count.
     struct FastGSPhaseEnvelope {
-        std::array<FastGSPhaseMemory, 3> frames{};
+        bool has_sample = false;
+        double max_tile_bytes = 0.0;
+        double max_loss_scratch_bytes = 0.0;
+        double max_persistent_per_row = 0.0;
+        double max_forward_per_row = 0.0;
+        double max_retained_per_row = 0.0;
+        double max_backward_per_row = 0.0;
 
         void record(const FastGSPhaseMemory& sample) noexcept {
             if (!sample.rows)
                 return;
-            const auto update = [&](FastGSPhaseMemory& slot, const double candidate_score, const double current_score) {
-                if (!slot.rows || candidate_score >= current_score)
-                    slot = sample;
-            };
             const double inv_n = 1.0 / static_cast<double>(sample.rows);
-            const auto score_fwd = [](const FastGSPhaseMemory& m) {
-                if (!m.rows)
-                    return -1.0;
-                return static_cast<double>(m.persistent_primitive_bytes + m.forward_scratch_bytes) /
-                       static_cast<double>(m.rows);
-            };
-            const auto score_loss = [](const FastGSPhaseMemory& m) {
-                if (!m.rows)
-                    return -1.0;
-                return static_cast<double>(m.persistent_primitive_bytes + m.retained_prefix_bytes) /
-                           static_cast<double>(m.rows) +
-                       static_cast<double>(m.tile_bytes + m.loss_scratch_bytes) * 1e-12;
-            };
-            const auto score_bwd = [](const FastGSPhaseMemory& m) {
-                if (!m.rows)
-                    return -1.0;
-                return static_cast<double>(m.persistent_primitive_bytes + m.retained_prefix_bytes +
-                                           m.backward_scratch_bytes) /
-                       static_cast<double>(m.rows);
-            };
-            (void)inv_n;
-            update(frames[0], score_fwd(sample), score_fwd(frames[0]));
-            update(frames[1], score_loss(sample), score_loss(frames[1]));
-            update(frames[2], score_bwd(sample), score_bwd(frames[2]));
+            has_sample = true;
+            max_tile_bytes = std::max(max_tile_bytes, static_cast<double>(sample.tile_bytes));
+            max_loss_scratch_bytes = std::max(max_loss_scratch_bytes, static_cast<double>(sample.loss_scratch_bytes));
+            max_persistent_per_row =
+                std::max(max_persistent_per_row, static_cast<double>(sample.persistent_primitive_bytes) * inv_n);
+            max_forward_per_row =
+                std::max(max_forward_per_row, static_cast<double>(sample.forward_scratch_bytes) * inv_n);
+            max_retained_per_row =
+                std::max(max_retained_per_row, static_cast<double>(sample.retained_prefix_bytes) * inv_n);
+            max_backward_per_row =
+                std::max(max_backward_per_row, static_cast<double>(sample.backward_scratch_bytes) * inv_n);
         }
 
-        [[nodiscard]] bool empty() const noexcept {
-            return frames[0].rows == 0 && frames[1].rows == 0 && frames[2].rows == 0;
-        }
+        [[nodiscard]] bool empty() const noexcept { return !has_sample; }
     };
 } // namespace lfs::training

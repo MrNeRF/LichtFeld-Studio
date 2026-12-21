@@ -756,6 +756,12 @@ namespace fast_lfs::rasterization::kernels::forward {
                         current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
                 }
                 if (current_write_offset != write_offset_end) {
+                    if constexpr (NATIVE) {
+                        for (uint slot = current_write_offset; slot < write_offset_end; ++slot) {
+                            instance_keys[slot] = make_instance_key<Key>(~0u, depth_key);
+                            instance_primitive_indices[slot] = primitive_idx;
+                        }
+                    }
                     report_forward_status(
                         status,
                         kFastGSForwardStatusInstanceWriteMismatch,

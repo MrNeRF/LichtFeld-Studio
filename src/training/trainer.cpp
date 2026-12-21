@@ -1290,8 +1290,11 @@ namespace lfs::training {
                 size_t slot_bytes = lfs::core::saturating_multiply(pixels, bytes_per_pixel);
                 if (cam->is_undistort_prepared()) {
                     // CPU/GPU undistortion stages full-resolution float32 HWC alongside CHW (24 B/px).
-                    const size_t src_w = static_cast<size_t>(std::max(cam->camera_width(), cam->image_width()));
-                    const size_t src_h = static_cast<size_t>(std::max(cam->camera_height(), cam->image_height()));
+                    const auto& up = cam->undistort_params();
+                    const size_t src_w = static_cast<size_t>(
+                        std::max({up.src_width, cam->camera_width(), cam->image_width()}));
+                    const size_t src_h = static_cast<size_t>(
+                        std::max({up.src_height, cam->camera_height(), cam->image_height()}));
                     const size_t src_pixels = lfs::core::saturating_multiply(src_w, src_h);
                     slot_bytes = lfs::core::saturating_add(
                         slot_bytes, lfs::core::saturating_multiply(src_pixels, size_t{24}));

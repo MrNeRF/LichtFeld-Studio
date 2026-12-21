@@ -416,11 +416,14 @@ namespace lfs::training {
     }
 
     double forecast_arena_bytes(const FastGSPhaseEnvelope& envelope, const size_t rows) {
-        double peak = 0.0;
-        for (const auto& frame : envelope.frames) {
-            peak = std::max(peak, forecast_arena_bytes(frame, rows));
-        }
-        return peak;
+        if (envelope.empty())
+            return 0.0;
+        const double r = static_cast<double>(rows);
+        const double retained = envelope.max_retained_per_row * r;
+        return envelope.max_tile_bytes + envelope.max_persistent_per_row * r +
+               std::max({envelope.max_forward_per_row * r,
+                         retained + envelope.max_loss_scratch_bytes,
+                         retained + envelope.max_backward_per_row * r});
     }
 
     double marginal_gaussian_bytes(const size_t rows, const size_t ledger_bytes, const size_t additional_per_row,

@@ -616,7 +616,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                         static_cast<uint>(n_instances), support...);
                     LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.create_instances");
                 };
-                if (tiles.bits && lens.kind != ProjectionKind::Pinhole)
+                if (lens.kind != ProjectionKind::Pinhole)
                     emit(tiles);
                 else
                     emit();

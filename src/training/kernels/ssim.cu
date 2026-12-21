@@ -5,6 +5,7 @@
 #include "core/cuda_error.hpp"
 #include "core/cuda_safe_format.hpp"
 #include "core/memory_pressure.hpp"
+#include "core/tensor/internal/cuda_event_pool.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "lfs/kernels/loss_tensor_contract.hpp"
 #include "lfs/kernels/ssim.cuh"
@@ -2842,7 +2843,7 @@ namespace lfs::training::kernels {
                        raw.precomputed.data_ptr() != grad_out.data_ptr());
             const auto producer_stream = raw.precomputed.stream();
             grad_out.copy_from(raw.precomputed);
-            const auto copy_stream = lfs::core::getCurrentCUDAStream();
+            const auto copy_stream = grad_out.stream();
             if (producer_stream != copy_stream && !lfs::core::bridgeStreams(copy_stream, producer_stream))
                 throw std::runtime_error("CUDA decoupled raw gradient stream synchronization failed");
             return;

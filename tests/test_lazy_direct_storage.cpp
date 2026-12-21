@@ -488,10 +488,12 @@ TEST(VramGrowth, PhasePeakCanSwitchAfterGrowth) {
     m.backward_scratch_bytes = 900;
     EXPECT_EQ(forecast_arena_bytes(m, 20), 2400);
 
-    // Subsequent low-visibility frame must not erase an earlier heavy frame in the envelope.
+    // Subsequent low-visibility or mixed-resolution frame must not underestimate growth.
     FastGSPhaseEnvelope env;
-    env.record({.rows = 10, .forward_scratch_bytes = 900});
+    env.record({.rows = 10, .tile_bytes = 310, .forward_scratch_bytes = 700});
+    env.record({.rows = 10, .tile_bytes = 129, .forward_scratch_bytes = 870});
+    EXPECT_GE(forecast_arena_bytes(env, 15) - forecast_arena_bytes(env, 10), 435.0 - 1e-6);
     env.record({.rows = 10, .forward_scratch_bytes = 100});
-    EXPECT_EQ(forecast_arena_bytes(env, 15), 1350);
-    EXPECT_NEAR(marginal_gaussian_bytes(10, 0, 0, env, 5), 32 + 1.05 * 90, 1e-6);
+    EXPECT_GE(forecast_arena_bytes(env, 15), 1615.0 - 1e-6);
+    EXPECT_NEAR(marginal_gaussian_bytes(10, 0, 0, env, 5), 32 + 1.05 * 87, 1e-6);
 }

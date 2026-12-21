@@ -209,6 +209,7 @@ namespace lfs::core {
             size_t size{0};
             Backend backend{Backend::CudaHost};
             std::vector<cudaStream_t> extra_streams;
+            bool quarantined{false};
         };
 
         // Cache of free blocks organized by size
