@@ -6571,6 +6571,11 @@ namespace lfs::training {
         std::vector<std::byte> preview_png,
         std::optional<ProjectSnapshotDocumentContext>
             document_context) {
+        return enqueue_project_save(std::move(path), std::move(preview_png), std::move(document_context), std::nullopt);
+    }
+
+    std::uint64_t Trainer::enqueue_project_save(std::filesystem::path path, std::vector<std::byte> preview_png,
+                                                std::optional<ProjectSnapshotDocumentContext> document_context, std::optional<int> scheduled_iteration) {
         if (path.empty()) {
             if (auto bound = bound_project_path()) {
                 path = std::move(*bound);
@@ -6580,15 +6585,10 @@ namespace lfs::training {
             std::lock_guard lock(project_snapshot_mutex_);
             const auto request_id =
                 next_project_snapshot_request_id_++;
-            last_project_writer_error_ =
-                "No project destination is bound for this trainer";
-            LOG_ERROR(
-                "Cannot save project snapshot: {}",
-                last_project_writer_error_);
-            last_failed_project_request_id_ =
-                std::max(
-                    last_failed_project_request_id_,
-                    request_id);
+            if (scheduled_iteration)
+                scheduled_save_ = ScheduledSave{request_id, *scheduled_iteration, path};
+            fail_project_request_locked(request_id, "No project destination is bound for this trainer");
+            LOG_ERROR("Cannot save project snapshot: {}", last_project_writer_error_);
             return request_id;
         }
         attach_live_document_context(document_context);
@@ -6597,27 +6597,18 @@ namespace lfs::training {
         std::lock_guard lock(project_snapshot_mutex_);
         const auto request_id =
             next_project_snapshot_request_id_++;
+        if (scheduled_iteration)
+            scheduled_save_ = ScheduledSave{request_id, *scheduled_iteration, path};
         if (!chapters) {
             const auto message =
                 lfs::format_for_developer(
                     chapters.error());
-            last_project_writer_error_ = message;
-            LOG_ERROR(
-                "Cannot reserve .licht snapshot identity: {}",
-                message);
-            last_failed_project_request_id_ =
-                std::max(
-                    last_failed_project_request_id_,
-                    request_id);
+            fail_project_request_locked(request_id, message, chapters.error());
+            LOG_ERROR("Cannot reserve .licht snapshot identity: {}", message);
             return request_id;
         }
         if (requested_project_request_id_) {
-            last_failed_project_request_id_ =
-                std::max(
-                    last_failed_project_request_id_,
-                    *requested_project_request_id_);
-            last_project_writer_error_ =
-                "A newer project snapshot request replaced the pending request";
+            supersede_project_request_locked(*requested_project_request_id_);
         }
         (*chapters)->document_context =
             std::move(document_context);
@@ -6671,24 +6662,14 @@ namespace lfs::training {
             master_path.empty() ||
             base_explicit_commit_uuid.is_nil() ||
             autosave_sequence == 0) {
-            last_project_writer_error_ =
-                chapters
-                    ? "Autosave request has an invalid master binding"
-                    : lfs::format_for_developer(
-                          chapters.error());
-            last_failed_project_request_id_ =
-                std::max(
-                    last_failed_project_request_id_,
-                    request_id);
+            if (!chapters)
+                fail_project_request_locked(request_id, lfs::format_for_developer(chapters.error()), chapters.error());
+            else
+                fail_project_request_locked(request_id, "Autosave request has an invalid master binding");
             return request_id;
         }
         if (requested_project_request_id_) {
-            last_failed_project_request_id_ =
-                std::max(
-                    last_failed_project_request_id_,
-                    *requested_project_request_id_);
-            last_project_writer_error_ =
-                "A newer project snapshot request replaced the pending request";
+            supersede_project_request_locked(*requested_project_request_id_);
         }
         (*chapters)->document_context =
             std::move(document_context);
@@ -6740,7 +6721,7 @@ namespace lfs::training {
         std::lock_guard lock(
             project_snapshot_mutex_);
         fail_project_request_locked(
-            request_id, message);
+            request_id, message, reason);
         if (requested_project_request_id_ &&
             *requested_project_request_id_ ==
                 request_id) {
@@ -6834,6 +6815,7 @@ namespace lfs::training {
         }
         std::lock_guard lock(project_snapshot_mutex_);
         result.last_path = last_project_snapshot_path_;
+        result.writer_failed_before_publish = writer_failed_before_publish_;
         result.last_writer_error =
             last_project_writer_error_;
         result.last_writer_typed_error =
@@ -6912,24 +6894,32 @@ namespace lfs::training {
             "The pending project snapshot was abandoned before capture");
     }
 
-    void Trainer::fail_project_request_locked(
-        const std::uint64_t request_id,
-        const std::string_view message) {
-        if (request_id == 0) {
-            // Synchronous and scheduled saves have no tracked request ID.
-            last_project_writer_error_ = message;
-            return;
+    std::optional<Trainer::ScheduledSaveFailure> Trainer::take_scheduled_save_failure() {
+        std::lock_guard lock(project_snapshot_mutex_);
+        return std::exchange(scheduled_save_failure_, std::nullopt);
+    }
+
+    void Trainer::supersede_project_request_locked(std::uint64_t request_id) {
+        constexpr auto message = "A newer project snapshot request replaced the pending request";
+        fail_project_request_locked(request_id, message, project_snapshot_error(lfs::ErrorCode::Cancelled, message, LFS_SOURCE_SITE_CURRENT()));
+    }
+
+    void Trainer::fail_project_request_locked(std::uint64_t request_id, std::string_view message, std::optional<lfs::Error> error) {
+        if (request_id != 0) {
+            if (last_completed_project_request_id_ >= request_id || last_failed_project_request_id_ >= request_id)
+                return;
+            last_failed_project_request_id_ = request_id;
         }
-        if (last_completed_project_request_id_ >=
-                request_id ||
-            last_failed_project_request_id_ >=
-                request_id) {
-            return;
+        if (!error) {
+            error = project_snapshot_error(lfs::ErrorCode::Internal, std::string(message), LFS_SOURCE_SITE_CURRENT());
         }
-        last_failed_project_request_id_ =
-            std::max(last_failed_project_request_id_,
-                     request_id);
         last_project_writer_error_ = message;
+        last_project_writer_typed_error_ = error;
+        if (scheduled_save_ && scheduled_save_->request_id == request_id) {
+            if (error->code() != lfs::ErrorCode::Cancelled)
+                scheduled_save_failure_ = ScheduledSaveFailure{request_id, scheduled_save_->iteration, std::move(scheduled_save_->destination), *error};
+            scheduled_save_.reset();
+        }
     }
 
     void Trainer::clear_prepared_project_request() {
@@ -7094,25 +7084,6 @@ namespace lfs::training {
                 request_id);
             return;
         }
-        if (!project_snapshot_service_ || !strategy_ ||
-            !scene_) {
-            {
-                std::lock_guard lock(
-                    project_snapshot_mutex_);
-                fail_project_request_locked(
-                    request_id,
-                    "Trainer has no snapshot service, strategy, or scene");
-                if (prestaged_project_request_id_ ==
-                    request_id) {
-                    prestaged_project_chapters_.reset();
-                    prestaged_project_request_id_ = 0;
-                }
-            }
-            LOG_ERROR(
-                "Cannot prepare .licht training snapshot: "
-                "trainer has no snapshot service, strategy, or scene");
-            return;
-        }
         if (project_writer_in_flight_.load(
                 std::memory_order_acquire)) {
             LOG_INFO(
@@ -7123,9 +7094,7 @@ namespace lfs::training {
             if (requested_project_request_id_ &&
                 *requested_project_request_id_ !=
                     request_id) {
-                fail_project_request_locked(
-                    request_id,
-                    "A newer project snapshot request replaced the dequeued request");
+                supersede_project_request_locked(request_id);
                 return;
             }
             requested_project_path_ = requested_path;
@@ -7143,26 +7112,6 @@ namespace lfs::training {
         }
 
         auto path = requested_path;
-        if (path.empty()) {
-            LOG_ERROR(
-                "No project destination is bound for this trainer");
-            std::lock_guard lock(project_snapshot_mutex_);
-            fail_project_request_locked(
-                request_id,
-                "No project destination is bound for this trainer");
-            return;
-        }
-        if (path.extension() != ".licht") {
-            LOG_ERROR(
-                "Project snapshot destination must end in .licht: {}",
-                lfs::core::path_to_utf8(path));
-            std::lock_guard lock(project_snapshot_mutex_);
-            fail_project_request_locked(
-                request_id,
-                "Project snapshot destination must end in .licht");
-            return;
-        }
-
         if (request_id == 0)
             reserve_project_hook_chapters();
         lfs::core::Uuid snapshot_uuid;
@@ -7176,9 +7125,10 @@ namespace lfs::training {
             const auto& reserved = cli_capture ? popspa_cli_project_chapters_ : prestaged_project_chapters_;
             if (!reserved || (!cli_capture && prestaged_project_request_id_ != request_id) ||
                 reserved->snapshot_uuid.is_nil()) {
-                fail_project_request_locked(
-                    request_id,
-                    "Snapshot UUID was not reserved for this request");
+                if (request_id && requested_project_path_)
+                    supersede_project_request_locked(request_id);
+                else if (!retried_if_refused)
+                    fail_project_request_locked(request_id, "Snapshot UUID was not reserved for this request");
                 LOG_ERROR(
                     "Cannot prepare .licht snapshot: snapshot UUID "
                     "was not reserved before the optimizer safe point");
@@ -7187,6 +7137,38 @@ namespace lfs::training {
             snapshot_uuid = reserved->snapshot_uuid;
             standalone = reserved->standalone;
         }
+
+        const auto refuse = [&](const lfs::Error& error) {
+            const auto message =
+                lfs::format_for_developer(
+                    error);
+            LOG_ERROR(
+                "Failed to prepare .licht training snapshot "
+                "at iteration {}: {}",
+                capture_iteration, message);
+            if (retried_if_refused)
+                return;
+            queue_refused_save(
+                save_hook_context(capture_iteration, snapshot_uuid, path, standalone, write_kind),
+                save_error_text(error));
+            std::lock_guard lock(project_snapshot_mutex_);
+            if (requested_project_path_ && request_id)
+                supersede_project_request_locked(request_id);
+            else
+                fail_project_request_locked(request_id, message, error);
+            if (prestaged_project_request_id_ ==
+                request_id) {
+                prestaged_project_chapters_.reset();
+                prestaged_project_request_id_ = 0;
+            }
+        };
+        if (!project_snapshot_service_ || !strategy_ || !scene_)
+            return refuse(project_snapshot_error(lfs::ErrorCode::FailedPrecondition,
+                                                 "Trainer has no snapshot service, strategy, or scene", LFS_SOURCE_SITE_CURRENT()));
+        if (path.empty() || path.extension() != ".licht")
+            return refuse(project_snapshot_error(lfs::ErrorCode::InvalidArgument,
+                                                 path.empty() ? "No project destination is bound for this trainer" : "Project snapshot destination must end in .licht",
+                                                 LFS_SOURCE_SITE_CURRENT()));
 
         const auto checkpoint_params =
             params_for_project_snapshot();
@@ -7218,34 +7200,13 @@ namespace lfs::training {
         };
         auto prepared =
             project_snapshot_service_->prepare(request);
-        if (!prepared) {
-            const auto message =
-                lfs::format_for_developer(
-                    prepared.error());
-            LOG_ERROR(
-                "Failed to prepare .licht training snapshot "
-                "at iteration {}: {}",
-                capture_iteration, message);
-            if (!retried_if_refused) {
-                queue_refused_save(
-                    save_hook_context(capture_iteration, snapshot_uuid, path, standalone, write_kind),
-                    save_error_text(prepared.error()));
-            }
-            std::lock_guard lock(project_snapshot_mutex_);
-            last_project_writer_typed_error_ =
-                prepared.error();
-            fail_project_request_locked(
-                request_id, message);
-            if (prestaged_project_request_id_ ==
-                request_id) {
-                prestaged_project_chapters_.reset();
-                prestaged_project_request_id_ = 0;
-            }
-            return;
-        }
+        if (!prepared)
+            return refuse(prepared.error());
 
         {
             std::lock_guard lock(project_snapshot_mutex_);
+            if (request_id && (last_failed_project_request_id_ >= request_id || last_completed_project_request_id_ >= request_id))
+                return;
             last_project_writer_error_.clear();
             last_project_writer_typed_error_.reset();
         }
@@ -7267,7 +7228,7 @@ namespace lfs::training {
     }
 
     void Trainer::consume_requested_project_snapshot(
-        const int iteration) {
+        const int iteration, const std::optional<std::uint64_t> only_request) {
         join_finished_project_writer();
         std::optional<std::filesystem::path>
             requested_project_path;
@@ -7287,6 +7248,8 @@ namespace lfs::training {
         {
             std::lock_guard lock(
                 project_snapshot_mutex_);
+            if (only_request && only_request != requested_project_request_id_)
+                return;
             if (requested_project_path_) {
                 requested_project_path =
                     std::move(
@@ -7383,10 +7346,8 @@ namespace lfs::training {
 
     void Trainer::capture_project_snapshot_at_safe_point(
         const int iteration) {
-        if (!prepared_project_snapshot_ ||
-            !project_snapshot_service_) {
+        if (!prepared_project_snapshot_)
             return;
-        }
         if (prepared_project_iteration_ != iteration) {
             LOG_WARN(
                 "Prepared .licht snapshot iteration {} reached "
@@ -7409,15 +7370,16 @@ namespace lfs::training {
                 prestaged_project_request_id_ = 0;
             }
         }
-        if (!chapters) {
-            LOG_ERROR(
-                "Cannot capture .licht snapshot: snapshot UUID "
-                "was not reserved before the optimizer safe point");
+        if (!chapters || !project_snapshot_service_) {
+            const auto message = chapters ? "Snapshot service unavailable for the prepared request" : "Snapshot UUID was not reserved for the prepared request";
+            LOG_ERROR("Cannot capture .licht snapshot: {}", message);
+            queue_refused_save(save_hook_context(iteration, prepared_project_snapshot_->snapshot_uuid(), prepared_project_path_, chapters && chapters->standalone, prepared_project_write_kind_), message);
             std::lock_guard lock(
                 project_snapshot_mutex_);
-            fail_project_request_locked(
-                prepared_project_request_id_,
-                "Snapshot UUID was not reserved for the prepared request");
+            if (requested_project_path_ && prepared_project_request_id_)
+                supersede_project_request_locked(prepared_project_request_id_);
+            else
+                fail_project_request_locked(prepared_project_request_id_, message);
             clear_prepared_project_request();
             return;
         }
@@ -7436,11 +7398,9 @@ namespace lfs::training {
             LOG_ERROR(
                 "Prepared GPU snapshot UUID does not match "
                 "the pre-staged CPU chapters");
-            std::lock_guard lock(
-                project_snapshot_mutex_);
-            fail_project_request_locked(
-                prepared_project_request_id_,
-                "Prepared GPU/CPU snapshot UUID mismatch");
+            queue_refused_save(save_hook_context(iteration, snapshot_uuid, prepared_project_path_, chapters->standalone, prepared_project_write_kind_), "Prepared GPU/CPU snapshot UUID mismatch");
+            std::lock_guard lock(project_snapshot_mutex_);
+            fail_project_request_locked(prepared_project_request_id_, "Prepared GPU/CPU snapshot UUID mismatch");
             clear_prepared_project_request();
             return;
         }
@@ -7753,86 +7713,42 @@ namespace lfs::training {
                 prepared_project_autosave_sequence_,
                 0);
         prepared_project_iteration_ = 0;
-        if (!pending) {
-            const auto message =
-                lfs::format_for_developer(
-                    pending.error());
-            const bool requires_replan =
-                pending.error().code() ==
-                    lfs::ErrorCode::
-                        FailedPrecondition &&
-                pending.error().detail().find(
-                    "layout changed") !=
-                    std::string_view::npos;
-            if (requires_replan) {
-                LOG_WARN(
-                    "Replanning .licht snapshot at iteration {}: "
-                    "reason={}",
-                    iteration, message);
-            } else {
-                LOG_ERROR(
-                    "Failed to capture .licht training snapshot "
-                    "at iteration {}: {}",
-                    iteration, message);
-            }
-            // The last save has no later point to be retried at.
-            bool given_up = saving_model_.load(std::memory_order_acquire);
+        if (!pending || cpu_state->snapshot_uuid != snapshot_uuid || cpu_state->iteration != iteration) {
+            const auto error = !pending ? pending.error() : project_snapshot_error(lfs::ErrorCode::ContractViolation, "Snapshot CPU-state UUID/iteration proof failed", LFS_SOURCE_SITE_CURRENT());
+            const auto message = lfs::format_for_developer(error);
+            const bool may_replan = error.code() == lfs::ErrorCode::FailedPrecondition &&
+                                    error.retryability() == lfs::Retryability::Retryable &&
+                                    !chapters->layout_replan_used && !chapters->standalone &&
+                                    is_running_.load(std::memory_order_acquire) && !saving_model_.load(std::memory_order_acquire) &&
+                                    !stop_requested_.load(std::memory_order_acquire) &&
+                                    pending_snapshot_finish_reason_ == lfs::io::project::TrainingFinishReason::None;
+            bool requeued = false;
             {
-                std::lock_guard lock(
-                    project_snapshot_mutex_);
-                last_project_writer_error_ = message;
-                last_project_writer_typed_error_ =
-                    pending.error();
-                // A topology-changing step may invalidate a preplanned
-                // layout. Coalesce and replan at the next post-step point.
-                if (chapters->standalone) {
-                    // A standalone file names its iteration: not retried later.
-                    given_up = true;
-                } else if (!requested_project_path_) {
+                std::lock_guard lock(project_snapshot_mutex_);
+                const bool terminal = request_id && (last_completed_project_request_id_ >= request_id || last_failed_project_request_id_ >= request_id);
+                if (may_replan && !terminal && !requested_project_path_) {
+                    chapters->layout_replan_used = true;
                     requested_project_path_ = path;
-                    requested_project_preview_png_ =
-                        std::move(preview_png);
-                    requested_project_request_id_ =
-                        request_id;
-                    requested_project_write_kind_ =
-                        write_kind;
-                    requested_project_base_commit_uuid_ =
-                        base_explicit_commit_uuid;
-                    requested_project_autosave_sequence_ =
-                        autosave_sequence;
-                    prestaged_project_chapters_ =
-                        chapters;
-                    prestaged_project_request_id_ =
-                        request_id;
+                    requested_project_preview_png_ = std::move(preview_png);
+                    requested_project_request_id_ = request_id;
+                    requested_project_write_kind_ = write_kind;
+                    requested_project_base_commit_uuid_ = base_explicit_commit_uuid;
+                    requested_project_autosave_sequence_ = autosave_sequence;
+                    prestaged_project_chapters_ = chapters;
+                    prestaged_project_request_id_ = request_id;
+                    requeued = true;
+                } else if (requested_project_path_ && request_id) {
+                    supersede_project_request_locked(request_id);
                 } else {
-                    fail_project_request_locked(
-                        request_id,
-                        "A newer project snapshot request replaced the failed capture");
-                    given_up = true;
+                    fail_project_request_locked(request_id, message, error);
                 }
             }
-            // A capture retried later is told of when it is retried.
-            if (given_up) {
-                queue_refused_save(
-                    save_hook_context(iteration, snapshot_uuid, path, chapters->standalone, write_kind),
-                    save_error_text(pending.error()));
+            if (requeued) {
+                LOG_WARN("Replanning .licht snapshot once at iteration {}: {}", iteration, message);
+                return;
             }
-            return;
-        }
-        if (cpu_state->snapshot_uuid !=
-                snapshot_uuid ||
-            cpu_state->iteration != iteration) {
-            LOG_ERROR(
-                "Snapshot CPU-state UUID/iteration proof failed");
-            std::lock_guard lock(
-                project_snapshot_mutex_);
-            last_project_writer_error_ =
-                "Snapshot CPU-state UUID/iteration proof failed";
-            last_project_writer_typed_error_.reset();
-            last_failed_project_request_id_ =
-                std::max(
-                    last_failed_project_request_id_,
-                    request_id);
+            LOG_ERROR("Failed to capture .licht training snapshot at iteration {}: {}", iteration, message);
+            queue_refused_save(save_hook_context(iteration, snapshot_uuid, path, chapters->standalone, write_kind), save_error_text(error));
             return;
         }
 
@@ -8694,16 +8610,19 @@ namespace lfs::training {
                         std::lock_guard lock(
                             project_snapshot_mutex_);
                         // A standalone file is not the project being trained.
-                        if (!chapters->standalone)
+                        if (!chapters->standalone) {
                             last_project_snapshot_path_ = path;
+                            writer_failed_before_publish_ = !writer_result && written_generation == 0;
+                        }
                         if (writer_result) {
-                            last_project_writer_error_
-                                .clear();
-                            last_project_writer_typed_error_.reset();
-                            last_completed_project_request_id_ =
-                                std::max(
-                                    last_completed_project_request_id_,
-                                    request_id);
+                            if (scheduled_save_ && scheduled_save_->request_id == request_id)
+                                scheduled_save_.reset();
+                            if (!request_id || last_failed_project_request_id_ < request_id) {
+                                last_project_writer_error_.clear();
+                                last_project_writer_typed_error_.reset();
+                            }
+                            if (last_failed_project_request_id_ < request_id)
+                                last_completed_project_request_id_ = std::max(last_completed_project_request_id_, request_id);
                             last_completed_was_autosave_ =
                                 write_kind ==
                                 ProjectSnapshotWriteKind::
@@ -8713,16 +8632,7 @@ namespace lfs::training {
                                     autosave_sequence;
                             }
                         } else {
-                            last_project_writer_error_ =
-                                lfs::format_for_developer(
-                                    writer_result
-                                        .error());
-                            last_project_writer_typed_error_ =
-                                writer_result.error();
-                            last_failed_project_request_id_ =
-                                std::max(
-                                    last_failed_project_request_id_,
-                                    request_id);
+                            fail_project_request_locked(request_id, lfs::format_for_developer(writer_result.error()), writer_result.error());
                             if (chapters->standalone)
                                 record_project_at_iteration_failure_locked(chapters->iteration, path,
                                                                            last_project_writer_error_);
@@ -8760,6 +8670,7 @@ namespace lfs::training {
                            0, path, std::chrono::steady_clock::now()));
             const std::lock_guard lock(
                 project_snapshot_mutex_);
+            writer_failed_before_publish_ = true;
             fail_project_request_locked(
                 request_id, error.what());
             LOG_ERROR(
@@ -14099,10 +14010,10 @@ namespace lfs::training {
                             } else {
                                 model_write_lock.unlock();
                             }
-                            static_cast<void>(
-                                request_project_save(
-                                    *step_project_path));
-                            consume_requested_project_snapshot(iter);
+                            const auto boundary = enqueue_project_save(*step_project_path, {}, {}, iter);
+                            consume_requested_project_snapshot(iter, boundary);
+                            // Service a layout retry before pruning, without consuming a newer save.
+                            consume_requested_project_snapshot(iter, boundary);
                             if (need_exclusive) {
                                 lock.lock();
                                 if (scene_) {
@@ -14234,9 +14145,7 @@ namespace lfs::training {
                                 wait_for_project_writer();
                                 consume_requested_project_snapshot(iter);
                                 wait_for_project_writer();
-                                static_cast<void>(
-                                    request_project_save(
-                                        *step_project_path));
+                                enqueue_project_save(*step_project_path, {}, {}, iter);
                             } else {
                                 LOG_DEBUG(
                                     "Skipping step-boundary project save at iteration {}: trainer-initiated saves are not authorized",
@@ -15594,6 +15503,7 @@ namespace lfs::training {
                 drain_requested_project_snapshot = requested_project_path_.has_value();
             }
             if (drain_requested_project_snapshot) {
+                wait_for_project_writer();
                 if (strategy_ && terminal_iteration > 0) {
                     fast_rasterize_flush_lazy_adam(
                         strategy_->get_model(), strategy_->get_optimizer(), terminal_iteration,
@@ -15704,6 +15614,7 @@ namespace lfs::training {
                                 .detection = LFS_SOURCE_SITE_CURRENT(),
                             }));
                         }
+                        terminal_error = std::move(*terminal_error).with_context(kTerminalSaveOperation, LFS_SOURCE_SITE_CURRENT());
                         // A headless process exits after a failed save and would take the trained model with it.
                         auto fallback = getParams();
                         if (fallback.optimization.headless) {
@@ -15736,14 +15647,9 @@ namespace lfs::training {
                               lfs::core::path_to_utf8(*terminal_project_path),
                               e.what());
                 } else {
-                    append_terminal_error(lfs::make_error(lfs::ErrorInit{
-                        .code = lfs::ErrorCode::Internal,
-                        .domain = lfs::ErrorDomain::Training,
-                        .user_message = "Terminal training save failed.",
-                        .detail = std::format("Terminal save threw at iteration {}: {}",
-                                              terminal_iteration, e.what()),
-                        .detection = LFS_SOURCE_SITE_CURRENT(),
-                    }));
+                    auto failure = project_snapshot_error(lfs::ErrorCode::Internal,
+                                                          std::format("Terminal save threw at iteration {}: {}", terminal_iteration, e.what()), LFS_SOURCE_SITE_CURRENT());
+                    append_terminal_error(std::move(failure).with_context(kTerminalSaveOperation, LFS_SOURCE_SITE_CURRENT()));
                 }
             }
             pending_snapshot_finish_reason_ =
@@ -16044,9 +15950,10 @@ namespace lfs::training {
         auto chapters =
             reserve_project_snapshot_chapters();
         if (!chapters) {
-            return std::unexpected(
-                lfs::format_for_developer(
-                    chapters.error()));
+            const auto message = lfs::format_for_developer(chapters.error());
+            std::lock_guard lock(project_snapshot_mutex_);
+            fail_project_request_locked(0, message, chapters.error());
+            return std::unexpected(message);
         }
         if (document_context &&
             pending_snapshot_finish_reason_ !=

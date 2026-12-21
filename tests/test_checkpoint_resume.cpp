@@ -81,6 +81,91 @@ namespace lfs::training {
     };
 
     struct TrainerRetryTestAccess {
+        enum class Capture { Repeat,
+                             Once,
+                             NonLayout,
+                             Finished,
+                             Terminal,
+                             Standalone,
+                             Stopping,
+                             Fresh };
+        static void exercise_capture(Trainer& trainer, const std::filesystem::path& path, Capture mode) {
+            std::vector<std::pair<ControlHook, HookContext>> hooks;
+            lfs::event::ScopedHandler listener;
+            for (auto hook : {ControlHook::SaveStart, ControlHook::SaveEnd})
+                listener.subscribe_hook(hook, [&, hook](const HookContext& ctx) { hooks.emplace_back(hook, ctx); });
+            trainer.is_running_ = mode != Capture::Finished;
+            trainer.saving_model_ = mode == Capture::Terminal;
+            trainer.stop_requested_ = mode == Capture::Stopping;
+            const bool retry = mode == Capture::Repeat || mode == Capture::Once || mode == Capture::Fresh;
+            const int requests = mode == Capture::Fresh ? 2 : 1;
+            for (int i = 0; i < requests; ++i) {
+                const auto id = trainer.request_project_save(path);
+                ASSERT_TRUE(trainer.prestaged_project_chapters_);
+                const auto uuid = trainer.prestaged_project_chapters_->snapshot_uuid;
+                trainer.prestaged_project_chapters_->standalone = mode == Capture::Standalone;
+                const auto refuse = [&] {
+                    ASSERT_EQ(trainer.requested_project_request_id_, id);
+                    trainer.requested_project_path_.reset();
+                    trainer.requested_project_request_id_.reset();
+                    trainer.prepare_project_snapshot_at_safe_point(0, path, {}, id);
+                    ASSERT_TRUE(trainer.prepared_project_snapshot_);
+                    // Keep both allocations alive until capture has compared the witness.
+                    auto& means = trainer.strategy_->get_model().means();
+                    auto original = std::move(means);
+                    means = mode == Capture::NonLayout ? core::Tensor::zeros({0, 3}, core::Device::CUDA) : original.clone();
+                    trainer.capture_project_snapshot_at_safe_point(0);
+                    means = std::move(original);
+                    trainer.run_save_hooks();
+                };
+                refuse();
+                if (retry) {
+                    auto pending = trainer.get_project_snapshot_metrics();
+                    ASSERT_TRUE(pending.request_pending);
+                    EXPECT_FALSE(pending.writer_in_flight);
+                    EXPECT_LT(pending.last_failed_request_id, id);
+                    EXPECT_FALSE(pending.last_writer_typed_error);
+                    ASSERT_TRUE(trainer.prestaged_project_chapters_);
+                    EXPECT_EQ(trainer.prestaged_project_chapters_->snapshot_uuid, uuid);
+                    EXPECT_TRUE(trainer.prestaged_project_chapters_->layout_replan_used);
+                    EXPECT_TRUE(hooks.empty());
+                    if (mode == Capture::Once) {
+                        trainer.consume_requested_project_snapshot(0);
+                        trainer.wait_for_project_writer();
+                    } else
+                        refuse();
+                }
+                for (int step = 1; step <= 3; ++step)
+                    trainer.consume_requested_project_snapshot(step);
+                trainer.run_save_hooks();
+                const auto metrics = trainer.get_project_snapshot_metrics();
+                EXPECT_FALSE(metrics.writer_in_flight);
+                EXPECT_FALSE(metrics.request_pending);
+                if (mode == Capture::Once) {
+                    EXPECT_EQ(metrics.last_completed_request_id, id) << metrics.last_writer_error;
+                    EXPECT_FALSE(metrics.last_writer_typed_error);
+                } else {
+                    EXPECT_EQ(metrics.last_failed_request_id, id);
+                    EXPECT_LT(metrics.last_completed_request_id, id);
+                    ASSERT_TRUE(metrics.last_writer_typed_error);
+                    EXPECT_EQ(metrics.last_writer_typed_error->retryability(), mode == Capture::NonLayout ? Retryability::NotRetryable : Retryability::Retryable);
+                    EXPECT_FALSE(std::filesystem::exists(path));
+                }
+                ASSERT_EQ(hooks.size(), 2u);
+                EXPECT_EQ(hooks[0].first, ControlHook::SaveStart);
+                EXPECT_EQ(hooks[1].first, ControlHook::SaveEnd);
+                for (const auto& entry : hooks) {
+                    ASSERT_TRUE(entry.second.save);
+                    EXPECT_EQ(entry.second.save->snapshot_id, uuid.to_string());
+                }
+                EXPECT_EQ(hooks.back().second.save->ok, mode == Capture::Once);
+                hooks.clear();
+            }
+            trainer.is_running_ = false;
+            trainer.saving_model_ = false;
+            trainer.stop_requested_ = false;
+        }
+
         static lfs::core::param::OptimizationParameters runtime_optimization_params(const Trainer& trainer) {
             return trainer.get_runtime_optimization_params();
         }
@@ -2957,9 +3042,26 @@ namespace {
         }
     }
 
+    lfs::core::param::TrainingParameters make_tiny_headless_params(const std::filesystem::path& output_path, int iterations);
+
     class ProjectCheckpointTrainerInstall
         : public ::testing::Test {
     protected:
+        using Capture = lfs::training::TrainerRetryTestAccess::Capture;
+        void checkCapture(Capture mode) {
+            using namespace lfs::training;
+            lfs::test::licht::TemporaryDirectory temp;
+            auto params = make_tiny_headless_params(temp.path, 1);
+            params.optimization.enable_eval = false;
+            lfs::core::Scene scene;
+            ASSERT_TRUE(loadTrainingDataIntoScene(params, scene));
+            ASSERT_TRUE(initializeTrainingModel(params, scene));
+            Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            grant_headless_project_saves(trainer, params);
+            TrainerRetryTestAccess::exercise_capture(trainer, temp.path / "capture.licht", mode);
+            trainer.shutdown();
+        }
         void TearDown() override {
             lfs::training::TrainingSnapshotService::
                 reset_process_pinned_d2h_calibration_for_testing();
@@ -2981,6 +3083,24 @@ namespace {
             return condition();
         }
     };
+
+    TEST_F(ProjectCheckpointTrainerInstall, PersistentLayoutMismatchStopsAfterOneReplan) { checkCapture(Capture::Repeat); }
+
+    TEST_F(ProjectCheckpointTrainerInstall, NonReplanCaptureFailureTerminalizesImmediately) { checkCapture(Capture::NonLayout); }
+
+    TEST_F(ProjectCheckpointTrainerInstall, ReplanThenSuccessEmitsExactlyOneSaveHookPair) { checkCapture(Capture::Once); }
+
+    TEST_F(ProjectCheckpointTrainerInstall, ExhaustedReplanEmitsExactlyOneFailedSaveHookPair) { checkCapture(Capture::Repeat); }
+
+    TEST_F(ProjectCheckpointTrainerInstall, FinishedTrainerCaptureFailureNeverRequeues) { checkCapture(Capture::Finished); }
+
+    TEST_F(ProjectCheckpointTrainerInstall, TerminalAndStandaloneFailuresNeverRequeue) {
+        checkCapture(Capture::Terminal);
+        checkCapture(Capture::Standalone);
+        checkCapture(Capture::Stopping);
+    }
+
+    TEST_F(ProjectCheckpointTrainerInstall, NewRequestGetsFreshReplanBudget) { checkCapture(Capture::Fresh); }
 
     TEST_F(ProjectCheckpointTrainerInstall, POPSpaMidPhaseSnapshotSurvivesRegularPhaseSave) {
         const auto dataset = std::filesystem::path(TEST_DATA_DIR) / "bicycle";

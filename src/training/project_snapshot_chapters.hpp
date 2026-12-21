@@ -97,6 +97,7 @@ namespace lfs::training {
             document_context;
         // Write a new project holding only this checkpoint, never appending to an existing file.
         bool standalone = false;
+        bool layout_replan_used = false;
     };
 
     // Detached source of truth captured inside the optimizer safe-point.

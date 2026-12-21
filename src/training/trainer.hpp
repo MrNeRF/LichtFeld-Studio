@@ -70,6 +70,7 @@ namespace lfs::core {
 
 namespace lfs::vis {
     class StoredSessionResetTest;
+    struct SaveRecoveryTestAccess;
     class VisualizerImplResetTest_TrainingSnapshotCleanupTerminalizesProjectWrite_Test;
     class VisualizerImplResetTest_TrainingSnapshotPrepareFailureTerminalizesProjectWrite_Test;
     class VisualizerImplResetTest_TrainingSnapshotSupersedeTerminalizesOldAndCompletesNew_Test;
@@ -196,6 +197,15 @@ namespace lfs::training {
             std::uint64_t last_used = 0;
         };
 
+        static constexpr const char* kTerminalSaveOperation = "project.terminal_save";
+        struct ScheduledSaveFailure {
+            std::uint64_t request_id;
+            int iteration;
+            std::filesystem::path destination;
+            lfs::Error error;
+        };
+        [[nodiscard]] std::optional<ScheduledSaveFailure> take_scheduled_save_failure();
+
         struct ProjectSnapshotRuntimeMetrics {
             TrainingSnapshotServiceMetrics capture;
             std::filesystem::path last_path;
@@ -213,6 +223,7 @@ namespace lfs::training {
             bool step_regression_gate_evaluated = false;
             bool step_regression_within_gate = false;
             bool writer_in_flight = false;
+            bool writer_failed_before_publish = false;
             bool request_pending = false;
             std::uint64_t
                 last_completed_request_id = 0;
@@ -584,6 +595,7 @@ namespace lfs::training {
 
     private:
         friend class lfs::vis::StoredSessionResetTest;
+        friend struct lfs::vis::SaveRecoveryTestAccess;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotCleanupTerminalizesProjectWrite_Test;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotPrepareFailureTerminalizesProjectWrite_Test;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotSupersedeTerminalizesOldAndCompletesNew_Test;
@@ -972,7 +984,7 @@ namespace lfs::training {
         [[nodiscard]] lfs::Result<void>
         initialize_project_snapshot_service();
         void capture_project_snapshot_at_safe_point(int iteration);
-        void consume_requested_project_snapshot(int iteration);
+        void consume_requested_project_snapshot(int iteration, std::optional<std::uint64_t> only_request = {});
         // What the save hooks are told of one save as it starts.
         [[nodiscard]] HookContext save_hook_context(
             int iteration, const lfs::core::Uuid& snapshot_uuid,
@@ -1005,9 +1017,12 @@ namespace lfs::training {
         void join_finished_project_writer();
         void wait_for_project_writer();
         void finish_project_writer();
+        std::uint64_t enqueue_project_save(std::filesystem::path path, std::vector<std::byte> preview_png,
+                                           std::optional<ProjectSnapshotDocumentContext> document_context, std::optional<int> scheduled_iteration);
+        void supersede_project_request_locked(std::uint64_t request_id);
         void fail_project_request_locked(
             std::uint64_t request_id,
-            std::string_view message);
+            std::string_view message, std::optional<lfs::Error> error = {});
         void abandon_pending_project_requests(
             std::string_view reason);
         void clear_prepared_project_request();
@@ -1212,6 +1227,15 @@ namespace lfs::training {
         TrainingStepRegressionTracker
             project_step_regression_;
         std::filesystem::path last_project_snapshot_path_;
+        // Step saves drain the previous writer before enqueueing another.
+        struct ScheduledSave {
+            std::uint64_t request_id;
+            int iteration;
+            std::filesystem::path destination;
+        };
+        std::optional<ScheduledSave> scheduled_save_;
+        std::optional<ScheduledSaveFailure> scheduled_save_failure_;
+        bool writer_failed_before_publish_ = false;
         std::string last_project_writer_error_;
         std::optional<lfs::Error>
             last_project_writer_typed_error_;
