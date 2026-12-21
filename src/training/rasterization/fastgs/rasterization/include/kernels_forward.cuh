@@ -136,7 +136,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         float* __restrict__ max_screen_share,
         const NativeLensArg... lens) {
         static_assert(native_lens_pack_v<NativeLensArg...>);
-        constexpr ProjectionKind KIND = projection_kind_v<NativeLensArg...>;
+        constexpr bool NATIVE = native_lens_v<NativeLensArg...>;
         static_assert(config::block_size_preprocess == 256, "single-pass preprocess assumes 256-thread blocks");
         const uint tid = threadIdx.x;
         const uint lane = tid & 31u;
@@ -159,11 +159,13 @@ namespace fast_lfs::rasterization::kernels::forward {
         const float3 mean3d = active ? means[primitive_idx] : make_float3(0.0f, 0.0f, 0.0f);
         float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
         [[maybe_unused]] float3 cam_point;
-        if constexpr (KIND != ProjectionKind::Pinhole) {
+        if constexpr (NATIVE) {
             cam_point = make_float3(w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
                                     w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w,
                                     depth);
-            depth = length(cam_point);
+            // A fisheye culls and orders by ray distance, a distorted perspective by camera z.
+            if (((lens.kind == ProjectionKind::Fisheye) && ...))
+                depth = length(cam_point);
         }
         if (!isfinite(mean3d.x) || !isfinite(mean3d.y) || !isfinite(mean3d.z) ||
             depth < near_ || depth > far_) {
@@ -213,7 +215,7 @@ namespace fast_lfs::rasterization::kernels::forward {
                     j22 * w2c_r2.x + j23 * w2c_r3.x,
                     j22 * w2c_r2.y + j23 * w2c_r3.y,
                     j22 * w2c_r2.z + j23 * w2c_r3.z);
-                if constexpr (KIND != ProjectionKind::Pinhole) {
+                if constexpr (NATIVE) {
                     const auto projection = native::project<float>(
                         lens..., fx, fy, cx, cy, cam_point.x, cam_point.y, cam_point.z);
                     if (!projection.valid)
@@ -303,7 +305,7 @@ namespace fast_lfs::rasterization::kernels::forward {
                         if (det < config::min_cov2d_determinant) {
                             active = false;
                         }
-                        if constexpr (KIND != ProjectionKind::Pinhole) {
+                        if constexpr (NATIVE) {
                             if (!isfinite(det))
                                 active = false;
                         }
@@ -318,8 +320,17 @@ namespace fast_lfs::rasterization::kernels::forward {
                         const float power_threshold_factor = sqrtf(2.0f * power_threshold);
                         const float extent_x = fmaxf(power_threshold_factor * sqrtf(cov2d.x) - 0.5f, 0.0f);
                         const float extent_y = fmaxf(power_threshold_factor * sqrtf(cov2d.z) - 0.5f, 0.0f);
-                        screen_bounds = compute_screen_tile_bounds(
-                            mean2d, extent_x, extent_y, grid_width, grid_height);
+                        if constexpr (NATIVE) {
+                            if (!native::valid_ellipse_diagonals(cov2d.x, cov2d.z, conic.x, conic.z))
+                                active = false;
+                            screen_bounds = active
+                                                ? compute_screen_tile_bounds<true>(mean2d, extent_x, extent_y,
+                                                                                   min(grid_width, 65535u), min(grid_height, 65535u))
+                                                : make_uint4(0u, 0u, 0u, 0u);
+                        } else {
+                            screen_bounds = compute_screen_tile_bounds(
+                                mean2d, extent_x, extent_y, grid_width, grid_height);
+                        }
                         const uint n_touched_tiles_max =
                             (screen_bounds.y - screen_bounds.x) * (screen_bounds.w - screen_bounds.z);
                         if (n_touched_tiles_max == 0u) {
@@ -327,7 +338,7 @@ namespace fast_lfs::rasterization::kernels::forward {
                         }
 
                         if (__ballot_sync(0xffffffffu, active) != 0u) {
-                            n_touched_tiles = compute_exact_n_touched_tiles(
+                            n_touched_tiles = compute_exact_n_touched_tiles<NATIVE>(
                                 mean2d, conic, screen_bounds, power_threshold, active);
                             if (n_touched_tiles == 0u) {
                                 active = false;
@@ -337,7 +348,7 @@ namespace fast_lfs::rasterization::kernels::forward {
                                 extent_y_full = power_threshold_factor * sqrtf(cov2d.z);
                                 if (primitive_depth_planes != nullptr) {
                                     depth_plane = make_float3(inv_depth, 0.0f, 0.0f);
-                                    if (KIND == ProjectionKind::Pinhole && surface_depth) {
+                                    if (!NATIVE && surface_depth) {
                                         const float3 d_world = mean3d - cam_position[0];
                                         const float3 d_local = make_float3(
                                             rotation.m11 * d_world.x + rotation.m21 * d_world.y + rotation.m31 * d_world.z,
@@ -510,10 +521,11 @@ namespace fast_lfs::rasterization::kernels::forward {
             static_cast<ushort>(screen_bounds.z),
             static_cast<ushort>(screen_bounds.w));
 
-        const int px_min = max(0, __float2int_rd(mean2d.x - extent_x_full - 0.5f));
-        const int py_min = max(0, __float2int_rd(mean2d.y - extent_y_full - 0.5f));
-        const int px_max = max(px_min, __float2int_ru(mean2d.x + extent_x_full - 0.5f) + 1);
-        const int py_max = max(py_min, __float2int_ru(mean2d.y + extent_y_full - 0.5f) + 1);
+        const auto edge = [](float value) { return NATIVE ? native::clamp_box_edge(value) : value; };
+        const int px_min = max(0, __float2int_rd(edge(mean2d.x - extent_x_full - 0.5f)));
+        const int py_min = max(0, __float2int_rd(edge(mean2d.y - extent_y_full - 0.5f)));
+        const int px_max = max(px_min, __float2int_ru(edge(mean2d.x + extent_x_full - 0.5f)) + 1);
+        const int py_max = max(py_min, __float2int_ru(edge(mean2d.y + extent_y_full - 0.5f)) + 1);
         PackedMeanBBox packed{};
         packed.mean2d = mean2d;
         packed.pixel_bbox = make_ushort4(
@@ -530,8 +542,8 @@ namespace fast_lfs::rasterization::kernels::forward {
             sh_value_bounds, sh_value_n_cells, sh_value_bits);
         projected[work_idx].color = make_float4(sh_color, 0.0f);
         // Split views of one photograph share its centre, so squared distance to it orders their common
-        // Gaussians identically under every face rotation, as it orders rays through a native lens that
-        // reach behind the image plane. depth stays camera Z for pinhole projection, the ray distance otherwise.
+        // Gaussians identically under every face rotation, as it orders rays through a fisheye that reach
+        // behind the image plane. depth stays camera Z for perspective projection, the ray distance for a fisheye.
         const float3 sort_delta = mean3d - cam_position[0];
         primitive_depth_keys[work_idx] = depth_sort_key(radial_sort ? dot(sort_delta, sort_delta) : depth);
         primitive_depths[work_idx] = depth;

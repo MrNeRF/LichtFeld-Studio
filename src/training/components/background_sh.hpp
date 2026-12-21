@@ -93,8 +93,9 @@ namespace lfs::training {
         std::array<float, 12> distortion{};
         int num_distortion = 0;
         float fisheye_radial_limit = 0.0f;
-        // The fisheye renders through the lens FastGS resolved: distortion and fisheye_radial_limit are its packed
-        // calibration and theta_limit, and its pixels take calibrated rays even without coefficients.
+        // The view renders through the lens FastGS resolved: distortion and fisheye_radial_limit are its packed
+        // calibration and domain_limit, an angle for a fisheye and a radius of (x / z, y / z) for a distorted
+        // pinhole, and its pixels take calibrated rays even without coefficients.
         bool native_lens_domain = false;
         int photograph_uid = -1;
         std::vector<ParallaxThumbnailFace> thumbnail_faces;
@@ -193,7 +194,8 @@ namespace lfs::training {
         void zero_grad();
         void reset();
         // Calibrated fisheyes see the lens domain of the rasterizer that renders them: GUT's own inverse domain, the
-        // default, or under FastGS the native lens domain of resolve_fastgs_lens.
+        // default, or under FastGS the native lens domain of resolve_fastgs_lens. Under FastGS a distorted pinhole is
+        // calibrated too; GUT keeps its ideal rays.
         void set_gut_lens_domain(const bool gut) noexcept { gut_lens_domain_ = gut; }
         // Initializes an active, learnable uniform SH prior above the black-lock threshold
         // (used when the user explicitly requests a skybox on a scene with weak/undetected sky).

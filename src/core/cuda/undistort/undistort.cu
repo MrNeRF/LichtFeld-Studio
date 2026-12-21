@@ -1356,47 +1356,8 @@ namespace lfs::core {
         const auto rad_vec = coefficients(radial);
         const auto tan_vec = coefficients(tangential);
 
-        switch (model) {
-        case CameraModelType::PINHOLE: {
-            if (rad_vec.size() > 3 && rad_vec.size() != 6) {
-                throw std::invalid_argument(
-                    "Pinhole distortion requires at most three polynomial radial coefficients or six rational radial coefficients");
-            }
-            if (!tan_vec.empty() && tan_vec.size() != 2) {
-                throw std::invalid_argument(
-                    "Pinhole distortion supports exactly two tangential coefficients");
-            }
-            break;
-        }
-
-        case CameraModelType::FISHEYE:
-            if (rad_vec.size() > 4) {
-                throw std::invalid_argument(
-                    "Fisheye distortion supports at most four radial coefficients");
-            }
-            if (std::any_of(tan_vec.begin(), tan_vec.end(), [](const float value) {
-                    return value != 0.0f;
-                })) {
-                throw std::invalid_argument(
-                    "Fisheye distortion does not support tangential coefficients");
-            }
-            break;
-
-        case CameraModelType::THIN_PRISM_FISHEYE: {
-            if (rad_vec.size() > 4 || tan_vec.size() > 6) {
-                throw std::invalid_argument(
-                    "Thin prism fisheye distortion supports four radial and six tangential or prism coefficients");
-            }
-            break;
-        }
-
-        default:
-            if (!rad_vec.empty() || !tan_vec.empty()) {
-                throw std::invalid_argument(
-                    "Distortion coefficients are unsupported by this camera model");
-            }
-            break;
-        }
+        if (const char* error = undistortion_layout_error(model, rad_vec, tan_vec))
+            throw std::invalid_argument(error);
 
         params.num_distortion = packCameraDistortion(model, rad_vec, tan_vec, std::span(params.distortion));
 

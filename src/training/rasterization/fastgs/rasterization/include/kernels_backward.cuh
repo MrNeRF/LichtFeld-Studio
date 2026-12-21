@@ -467,8 +467,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint shN_value_bits,
         const NativeLensArg... lens) {
         static_assert(native_lens_pack_v<NativeLensArg...>);
-        constexpr ProjectionKind KIND = projection_kind_v<NativeLensArg...>;
-        static_assert(KIND == ProjectionKind::Pinhole || !CAMERA_GRAD, "camera gradients are pinhole only");
+        constexpr bool NATIVE = native_lens_v<NativeLensArg...>;
+        static_assert(!NATIVE || !CAMERA_GRAD, "camera gradients are pinhole only");
         (void)cx;
         (void)cy;
         auto primitive_idx = cg::this_grid().thread_rank();
@@ -773,7 +773,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 j22 * w2c_r2.y + j23 * w2c_r3.y,
                 j22 * w2c_r2.z + j23 * w2c_r3.z);
             [[maybe_unused]] native::Projection<float> projection;
-            if constexpr (KIND != ProjectionKind::Pinhole) {
+            if constexpr (NATIVE) {
                 projection = native::project<float>(
                     lens..., fx, fy, 0.0f, 0.0f,
                     w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
@@ -806,7 +806,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             const DepthPlaneBackwardOut depth_plane_bwd =
                 (grad_depth_plane != nullptr)
                     ? accumulate_depth_plane_backward(
-                          grad_depth_plane[work_idx], KIND == ProjectionKind::Pinhole && surface_depth, depth_safe,
+                          grad_depth_plane[work_idx], !NATIVE && surface_depth, depth_safe,
                           mean3d, cam_position[0],
                           w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
                           projected[work_idx].conic_opacity, kernel_size)
@@ -920,7 +920,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             const float factor_x = 1.0f + static_cast<float>(valid_x);
             const float factor_y = 1.0f + static_cast<float>(valid_y);
             dL_dmean3d_cam.z += (j11 * (factor_x * tx * dL_dj13 - dL_dj11) + j22 * (factor_y * ty * dL_dj23 - dL_dj22)) * inv_depth;
-            if constexpr (KIND != ProjectionKind::Pinhole)
+            if constexpr (NATIVE)
                 dL_dmean3d_cam = native::mean3d_cam_grad(lens..., projection, fx, fy, dL_dmean2d, dL_ddepth,
                                                          dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3);
 
@@ -1890,7 +1890,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const SparseReboundState rebound,
         const NativeLensArg... lens) {
         static_assert(native_lens_pack_v<NativeLensArg...>);
-        constexpr ProjectionKind KIND = projection_kind_v<NativeLensArg...>;
+        constexpr bool NATIVE = native_lens_v<NativeLensArg...>;
         const uint bidx = (active_block_ids != nullptr) ? active_block_ids[blockIdx.x] : blockIdx.x;
         if (active_block_ids == nullptr && active_block_flag != nullptr && active_block_flag[bidx] == 0u)
             return;
@@ -2078,7 +2078,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 j22 * w2c_r2.y + j23 * w2c_r3.y,
                 j22 * w2c_r2.z + j23 * w2c_r3.z);
             [[maybe_unused]] native::Projection<float> projection;
-            if constexpr (KIND != ProjectionKind::Pinhole) {
+            if constexpr (NATIVE) {
                 projection = native::project<float>(
                     lens..., fx, fy, 0.0f, 0.0f,
                     w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
@@ -2111,7 +2111,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             const DepthPlaneBackwardOut depth_plane_bwd =
                 (grad_depth_plane != nullptr)
                     ? accumulate_depth_plane_backward(
-                          grad_depth_plane[work_idx], KIND == ProjectionKind::Pinhole && surface_depth, depth_safe,
+                          grad_depth_plane[work_idx], !NATIVE && surface_depth, depth_safe,
                           mean3d, cam_pos,
                           w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
                           projected[work_idx].conic_opacity, kernel_size)
@@ -2200,7 +2200,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             const float factor_y = 1.0f + static_cast<float>(valid_y);
             dL_dmean3d_cam.z +=
                 (j11 * (factor_x * tx * dL_dj13 - dL_dj11) + j22 * (factor_y * ty * dL_dj23 - dL_dj22)) * inv_depth;
-            if constexpr (KIND != ProjectionKind::Pinhole)
+            if constexpr (NATIVE)
                 dL_dmean3d_cam = native::mean3d_cam_grad(lens..., projection, fx, fy, dL_dmean2d, dL_ddepth,
                                                          dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3);
 

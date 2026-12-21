@@ -1605,7 +1605,7 @@ TEST(MetricsEvaluatorUndistort, PointMaskFollowsTheNativeGutLens) {
                   Tensor(), CameraModelType::PINHOLE, "gt.png", image_path, {}, kW, kH, 0);
     const auto native_lens = mask_of(native, true, false);
     EXPECT_EQ(native_lens, source_lens);
-    EXPECT_NE(mask_of(native, false, false), source_lens) << "the lens no longer moves these points";
+    EXPECT_EQ(mask_of(native, false, false), source_lens) << "FastGS projects these points through the same lens";
     std::filesystem::remove_all(tmp);
 }
 

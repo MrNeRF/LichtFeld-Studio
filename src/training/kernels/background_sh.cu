@@ -896,12 +896,18 @@ namespace lfs::training::kernels {
         constexpr uint8_t kCellOverhead = 2u;
         constexpr uint8_t kCellFiniteF = 4u;
         constexpr uint8_t kCellOpenAperture = 8u;
+        // Unsupported in-frame cell holding two or more distant landmarks low over the horizon.
+        constexpr uint8_t kCellLandscape = 16u;
         constexpr uint32_t kPatchValidSupport = 1u << 27;
 
         // Project frozen SfM landmarks into a resolution-scaled 2x-extent depth-buffered support grid,
         // plus near-top / near-bottom off-frame edge bins so close-up walls still see their roofline.
+        // Landmarks past max_finite_depth stay out of that grid. In frame they count as distant landscape
+        // in landscape_hits instead, out to 4x max_finite_depth at elevations up to +3 degrees, fading back
+        // to max_finite_depth by +5 degrees.
         __global__ void __launch_bounds__(kThreads) project_support_field_kernel(
             BackgroundShCamera cam,
+            float3 up,
             const float* __restrict__ points,
             const int count,
             const int sup_px,
@@ -912,7 +918,8 @@ namespace lfs::training::kernels {
             const float max_finite_depth,
             uint32_t* __restrict__ sup_count,
             uint32_t* __restrict__ sup_zmin_bits,
-            uint32_t* __restrict__ edge_hits) {
+            uint32_t* __restrict__ edge_hits,
+            float* __restrict__ landscape_hits) {
             __shared__ float m[12];
             if (threadIdx.x < 12)
                 m[threadIdx.x] = cam.world_to_camera[threadIdx.x];
@@ -925,14 +932,36 @@ namespace lfs::training::kernels {
             const float y = points[3 * i + 1];
             const float z = points[3 * i + 2];
             constexpr float min_depth = 1e-3f;
+            const float X = m[0] * x + m[1] * y + m[2] * z + m[3];
+            const float Y = m[4] * x + m[5] * y + m[6] * z + m[7];
             const float depth = m[8] * x + m[9] * y + m[10] * z + m[11];
-            if (!(depth > min_depth) || !isfinite(depth) ||
-                (max_finite_depth > 0.0f && depth > max_finite_depth))
+            if (!(depth > min_depth) || !isfinite(depth))
                 return;
             const float inv_d = 1.0f / depth;
-            const float u = cam.fx * (m[0] * x + m[1] * y + m[2] * z + m[3]) * inv_d + cam.cx;
-            const float v = cam.fy * (m[4] * x + m[5] * y + m[6] * z + m[7]) * inv_d + cam.cy;
+            const float u = cam.fx * X * inv_d + cam.cx;
+            const float v = cam.fy * Y * inv_d + cam.cy;
             const float inv_sup = 1.0f / static_cast<float>(sup_px);
+            if (max_finite_depth > 0.0f && depth > max_finite_depth) {
+                if (!(u >= 0.0f && u < static_cast<float>(cam.width) && v >= 0.0f && v < static_cast<float>(cam.height)))
+                    return;
+                const float d2 = X * X + Y * Y + depth * depth;
+                const float far_limit = 4.0f * max_finite_depth;
+                if (!isfinite(d2) || d2 > far_limit * far_limit)
+                    return;
+                const float local[3] = {X, Y, depth};
+                float world[3];
+                sky::world_direction<float>(m, local, world);
+                const float el = (world[0] * up.x + world[1] * up.y + world[2] * up.z) * rsqrtf(d2);
+                constexpr float sin3 = 0.05233596f;
+                constexpr float sin5 = 0.08715574f;
+                const float limit = max_finite_depth * (4.0f - 3.0f * smoothstep_f(sin3, sin5, el));
+                if (d2 <= limit * limit) {
+                    const int sx = min(scols - 1, static_cast<int>(u * inv_sup));
+                    const int sy = min(srows - 1, static_cast<int>(v * inv_sup));
+                    atomicAdd(&landscape_hits[sy * scols + sx], 1.0f);
+                }
+                return;
+            }
             const int scols_ex = scols + 2 * off_x;
             const int srows_ex = srows + 2 * off_y;
             const float gx_f = floorf(u * inv_sup) + static_cast<float>(off_x);
@@ -970,6 +999,7 @@ namespace lfs::training::kernels {
             const uint32_t* __restrict__ sup_count,
             const uint32_t* __restrict__ sup_zmin_bits,
             const uint32_t* __restrict__ edge_hits,
+            const float* __restrict__ landscape_hits,
             uint8_t* __restrict__ cell_flags,
             float* __restrict__ cell_plane_z) {
             __shared__ float m[12];
@@ -1005,6 +1035,10 @@ namespace lfs::training::kernels {
 
             const bool has_sup = sup_count[gy * scols_ex + gx] > 0u;
             uint8_t flags = has_sup ? kCellSupport : 0u;
+            // Distant landscape only tightens the neutral band: it never enters the support counts, depths and
+            // edge bins behind direct support, overhead protection and plane fitting.
+            if (!has_sup && landscape_hits[idx] >= 2.0f)
+                flags |= kCellLandscape;
 
             auto is_finite_cell = [&](const int cx_g, const int cy_g) -> bool {
                 const int gidx = cy_g * scols_ex + cx_g;
@@ -2239,6 +2273,7 @@ namespace lfs::training::kernels {
             bool finite_interior = false;
             bool open_aperture = false;
             bool near_open_aperture = false;
+            bool landscape = false;
             if (cell_flags != nullptr) {
                 const int sx = min(bx / sup_scale, scols - 1);
                 const int sy = min(by / sup_scale, srows - 1);
@@ -2246,6 +2281,7 @@ namespace lfs::training::kernels {
                 has_sfm_support = (fl & kCellSupport) != 0u;
                 finite_interior = (fl & kCellFiniteF) != 0u;
                 open_aperture = (fl & kCellOpenAperture) != 0u;
+                landscape = (fl & kCellLandscape) != 0u;
                 if (open_aperture) {
                     near_open_aperture = true;
                 } else if (has_sfm_support) {
@@ -2335,7 +2371,9 @@ namespace lfs::training::kernels {
             // Inside supported cells or planar finite interiors F (that are not verified open sky),
             // tighten the neutral band from 15% to 12% so smooth white/cream plaster walls exit the
             // 128 photometric nullspace and seal as foreground (255), while real clouds/sky stay neutral.
-            const bool finite_protected = has_sfm_support || (finite_interior && seeds[cell].w == 0.f);
+            // Distant landscape tightens it too, unless the ray is open sky or an open aperture.
+            const bool finite_protected = has_sfm_support || (finite_interior && seeds[cell].w == 0.f) ||
+                                          (landscape && !open_aperture && !open);
             const float ref_cost = (refine || cell_flags != nullptr) ? fminf(cost, distance(sky)) : cost;
             const float neutral_thresh =
                 (near_open_aperture && above_horizon) ? 0.04f : (finite_protected ? 0.0144f : 0.0225f);
@@ -2750,10 +2788,12 @@ namespace lfs::training::kernels {
             float depth;
             if (!project_camera_point(camera, make_float3(cx_cam, cy_cam, cz_cam), pixel, depth) || !(depth > 0.5f))
                 return;
+            // Bounds in float first: a rational lens projects finite pixels far past the int range.
+            if (!(pixel.x >= 2.0f && pixel.x < static_cast<float>(camera.width - 2) && pixel.y >= 2.0f &&
+                  pixel.y < static_cast<float>(camera.height - 2)))
+                return;
             const int px = static_cast<int>(floorf(pixel.x));
             const int py = static_cast<int>(floorf(pixel.y));
-            if (px < 2 || px >= camera.width - 2 || py < 2 || py >= camera.height - 2)
-                return;
 
             const size_t img_n = static_cast<size_t>(camera.width) * static_cast<size_t>(camera.height);
             const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(camera.width) + static_cast<size_t>(px);
@@ -3190,18 +3230,23 @@ namespace lfs::training::kernels {
             LFS_CUDA_CHECK(cudaMemsetAsync(geom->sup_zmin_bits, 0x7f, ex_cells * sizeof(uint32_t), stream));
             LFS_CUDA_CHECK(cudaMemsetAsync(geom->edge_hits, 0, static_cast<size_t>(2 * geom->scols) * sizeof(uint32_t), stream));
             LFS_CUDA_CHECK(cudaMemsetAsync(geom->gain_hist, 0, 128u * sizeof(uint32_t), stream));
+            // The landscape counts borrow the head of scratch: scols <= cols and srows <= rows, and patch_info
+            // is first written by candidate_patches_and_gain_kernel, after the finite field read them.
+            const int scells = geom->scols * geom->srows;
+            float* landscape_hits = scratch;
+            LFS_CUDA_CHECK(cudaMemsetAsync(landscape_hits, 0, static_cast<size_t>(scells) * sizeof(float), stream));
             if (count > 0 && points != nullptr) {
                 project_support_field_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
-                    camera, points, count, kSupportPatch * geom->sup_scale,
+                    camera, up, points, count, kSupportPatch * geom->sup_scale,
                     geom->scols, geom->srows, geom->off_x, geom->off_y, geom->max_finite_depth,
-                    geom->sup_count, geom->sup_zmin_bits, geom->edge_hits);
+                    geom->sup_count, geom->sup_zmin_bits, geom->edge_hits, landscape_hits);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.project_field");
             }
-            const int scells = geom->scols * geom->srows;
             compute_finite_field_kernel<<<(scells + 255) / 256, 256, 0, stream>>>(
                 camera, up, kSupportPatch * geom->sup_scale,
                 geom->scols, geom->srows, geom->off_x, geom->off_y, geom->max_finite_depth,
-                geom->sup_count, geom->sup_zmin_bits, geom->edge_hits, geom->cell_flags, geom->cell_plane_z);
+                geom->sup_count, geom->sup_zmin_bits, geom->edge_hits, landscape_hits, geom->cell_flags,
+                geom->cell_plane_z);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.finite_field");
 
             const SfmSkyPriorGrid prior_val = prior ? *prior : SfmSkyPriorGrid{};

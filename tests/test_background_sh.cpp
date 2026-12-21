@@ -1511,6 +1511,11 @@ namespace {
             const int index = (sy + off_y) * scols_ex + sx + off_x;
             return static_cast<uint32_t>(geom_u32.ptr<int32_t>()[index]);
         }
+        // Landmarks counted in the off-frame band above (top) or below the image, per support column.
+        uint32_t edge_hits(bool top, int sx) const {
+            const int extended = scols_ex * (srows + 2 * off_y);
+            return static_cast<uint32_t>(geom_u32.ptr<int32_t>()[2 * extended + (top ? 0 : scols) + sx]);
+        }
         bool seeded(int bx, int by) const {
             return scratch.ptr<float>()[4 * (cols * rows + by * cols + bx) + 3] > 0.0f;
         }
@@ -2194,6 +2199,241 @@ TEST(BackgroundShTest, SfmGeometryCapsSupportAtTheProducer) {
     EXPECT_TRUE(uncapped_negative.has_flag(8, 8, 1u));
 }
 
+namespace {
+
+    // Level 256x256 view whose horizon (el = 0, world up = -y) is image row 132: support row 7 spans
+    // about +4.4 to +0.9 degrees (cell centre +2.7, still seeded), support row 8 about +0.9 to -2.6.
+    lfs::training::kernels::BackgroundShCamera make_horizon_geom_cam(const Tensor& w2c) {
+        auto cam = make_upward_geom_cam(w2c, 256, 256);
+        cam.cy = 132.0f;
+        return cam;
+    }
+
+    // Landmarks at `distance` from the camera, elevation `el_deg` above the horizon, in image column `u`.
+    void add_landmarks_at_elevation(std::vector<float>& pts, const lfs::training::kernels::BackgroundShCamera& cam,
+                                    const float u, const float el_deg, const float distance, const int count = 2) {
+        const double el = static_cast<double>(el_deg) * 3.14159265358979323846 / 180.0;
+        const double a = (static_cast<double>(u) - cam.cx) / cam.fx;
+        const double z = std::cos(el) * distance / std::sqrt(1.0 + a * a);
+        const float point[3] = {static_cast<float>(a * z), static_cast<float>(-std::sin(el) * distance),
+                                static_cast<float>(z)};
+        for (int i = 0; i < count; ++i)
+            pts.insert(pts.end(), point, point + 3);
+    }
+
+    // Overcast sky above row 128, hazy distant terrain below: 0.69 grey sits 13.8% RMS (relative cost
+    // 0.0189) from the 0.8 sky seeds, inside the band between the 12% foreground and 15% neutral limits.
+    std::vector<float> make_hazy_horizon_photo() {
+        return make_patch_rgb_photo(256, 256, [](int, int y) {
+            const float v = y < 128 ? 0.8f : 0.69f;
+            return std::array<float, 3>{v, v, v};
+        });
+    }
+
+    constexpr uint8_t kLandscapeFlag = 16u;
+    constexpr float kLandscapeMaxFiniteDepth = 10.0f; // 8 r_cap
+    constexpr float kLandscapeRCap = kLandscapeMaxFiniteDepth / 8.0f;
+
+} // namespace
+
+TEST(BackgroundShTest, SfmGeometryDistantLandscapeTightensForegroundWithoutSupportPlanesOrSkyBlocking) {
+    const Tensor w2c = Tensor::from_vector(
+        std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
+    const auto cam = make_horizon_geom_cam(w2c);
+    const auto photo = make_hazy_horizon_photo();
+    const std::array<float, 3> dome{0.8f, 0.8f, 0.8f};
+
+    // A ridge of landmark pairs at 20 r_cap, +2 degrees (support row 7, open sky in the photo) and
+    // -1 degree (support row 8, hazy terrain), across support columns 4..11.
+    std::vector<float> pts;
+    for (int sx = 4; sx < 12; ++sx) {
+        const float u = (static_cast<float>(sx) + 0.5f) * static_cast<float>(lfs::training::kernels::kSupportPatch);
+        add_landmarks_at_elevation(pts, cam, u, 2.0f, 20.0f * kLandscapeRCap);
+        add_landmarks_at_elevation(pts, cam, u, -1.0f, 20.0f * kLandscapeRCap);
+    }
+    const auto base = run_sfm_geom_labels(cam, {0.0f, 0.0f, -1.0f}, photo, dome, 1, true, nullptr, -1.0f,
+                                          kLandscapeMaxFiniteDepth);
+    const auto land = run_sfm_geom_labels(cam, pts, photo, dome, 1, true, nullptr, -1.0f,
+                                          kLandscapeMaxFiniteDepth);
+
+    for (int sy = 0; sy < land.srows; ++sy) {
+        for (int sx = 0; sx < land.scols; ++sx) {
+            const bool ridge = sx >= 4 && sx < 12 && (sy == 7 || sy == 8);
+            EXPECT_EQ(land.has_flag(sx, sy, kLandscapeFlag), ridge) << "cell (" << sx << "," << sy << ")";
+            EXPECT_FALSE(base.has_flag(sx, sy, kLandscapeFlag));
+            // No direct support, overhead, finite interior, aperture or plane comes from distant landmarks.
+            const int cell = sy * land.scols + sx;
+            EXPECT_EQ(land.flags.ptr<uint8_t>()[cell] & ~kLandscapeFlag, base.flags.ptr<uint8_t>()[cell]);
+            EXPECT_EQ(land.plane_z.ptr<float>()[cell], base.plane_z.ptr<float>()[cell]);
+            EXPECT_EQ(land.support_count(sx, sy), 0u);
+        }
+    }
+
+    const auto* land_lbl = land.labels.ptr<float>();
+    const auto* base_lbl = base.labels.ptr<float>();
+    // Hazy terrain under the ridge: neutral (0) without the landmarks, sealed foreground (-1) with them.
+    for (int y = 130; y < 142; ++y) {
+        for (int x = 4 * 16 + 2; x < 12 * 16 - 2; ++x) {
+            const size_t idx = static_cast<size_t>(y * 256 + x);
+            EXPECT_FLOAT_EQ(base_lbl[idx], 0.0f) << "(" << x << "," << y << ")";
+            EXPECT_FLOAT_EQ(land_lbl[idx], -1.0f) << "(" << x << "," << y << ")";
+        }
+    }
+    // Open sky over the ridge stays open: every sky pixel keeps its label, including carved open sky
+    // inside the landscape cells of support row 7.
+    int open_in_ridge = 0;
+    for (int y = 0; y < 128; ++y) {
+        for (int x = 0; x < 256; ++x) {
+            const size_t idx = static_cast<size_t>(y * 256 + x);
+            EXPECT_EQ(land_lbl[idx], base_lbl[idx]) << "(" << x << "," << y << ")";
+            open_in_ridge += (y >= 112 && x >= 4 * 16 && x < 12 * 16 && land_lbl[idx] == -2.0f) ? 1 : 0;
+        }
+    }
+    EXPECT_GT(open_in_ridge, 0);
+}
+
+TEST(BackgroundShTest, SfmGeometryLandscapeRejectsHighElevationFarOutliersAndSingletons) {
+    const Tensor w2c = Tensor::from_vector(
+        std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
+    const auto cam = make_horizon_geom_cam(w2c);
+    const auto photo = make_hazy_horizon_photo();
+    const std::array<float, 3> dome{0.8f, 0.8f, 0.8f};
+    const auto column = [](int sx) {
+        return (static_cast<float>(sx) + 0.5f) * static_cast<float>(lfs::training::kernels::kSupportPatch);
+    };
+
+    std::vector<float> pts;
+    // +7 degrees at 20 r_cap (support row 6): past +5 degrees the reach is back to max_finite_depth.
+    for (int sx = 2; sx < 6; ++sx)
+        add_landmarks_at_elevation(pts, cam, column(sx), 7.0f, 20.0f * kLandscapeRCap);
+    // On the horizon at 40 r_cap (support row 8): beyond the 4x max_finite_depth = 32 r_cap bound.
+    for (int sx = 7; sx < 11; ++sx)
+        add_landmarks_at_elevation(pts, cam, column(sx), 0.0f, 40.0f * kLandscapeRCap);
+    // One landmark per cell on the horizon at 20 r_cap: two are required.
+    for (int sx = 12; sx < 15; ++sx)
+        add_landmarks_at_elevation(pts, cam, column(sx), 0.0f, 20.0f * kLandscapeRCap, 1);
+
+    const auto base = run_sfm_geom_labels(cam, {0.0f, 0.0f, -1.0f}, photo, dome, 1, true, nullptr, -1.0f,
+                                          kLandscapeMaxFiniteDepth);
+    const auto run = run_sfm_geom_labels(cam, pts, photo, dome, 1, true, nullptr, -1.0f,
+                                         kLandscapeMaxFiniteDepth);
+    for (int cell = 0; cell < run.scols * run.srows; ++cell)
+        EXPECT_EQ(run.flags.ptr<uint8_t>()[cell], base.flags.ptr<uint8_t>()[cell]) << "cell " << cell;
+    const auto* lbl = run.labels.ptr<float>();
+    const auto* base_lbl = base.labels.ptr<float>();
+    for (size_t i = 0; i < 256u * 256u; ++i)
+        EXPECT_EQ(lbl[i], base_lbl[i]) << "pixel " << i;
+}
+
+TEST(BackgroundShTest, SfmGeometryLandscapeReachFollowsWorldElevation) {
+    const auto photo = make_hazy_horizon_photo();
+    const std::array<float, 3> dome{0.8f, 0.8f, 0.8f};
+    const auto column = [](int sx) {
+        return (static_cast<float>(sx) + 0.5f) * static_cast<float>(lfs::training::kernels::kSupportPatch);
+    };
+
+    // +4 degrees is mid transition band, where the reach eases from 4x to 1x max_finite_depth and is 20 r_cap:
+    // 18 r_cap counts there and 22 r_cap does not, both in support row 7.
+    {
+        const Tensor w2c = Tensor::from_vector(
+            std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
+        const auto cam = make_horizon_geom_cam(w2c);
+        std::vector<float> pts;
+        for (const int sx : {6, 7})
+            add_landmarks_at_elevation(pts, cam, column(sx), 4.0f, 18.0f * kLandscapeRCap);
+        for (const int sx : {8, 9})
+            add_landmarks_at_elevation(pts, cam, column(sx), 4.0f, 22.0f * kLandscapeRCap);
+        const auto run = run_sfm_geom_labels(cam, pts, photo, dome, 1, true, nullptr, -1.0f,
+                                             kLandscapeMaxFiniteDepth);
+        for (int sy = 0; sy < run.srows; ++sy)
+            for (int sx = 0; sx < run.scols; ++sx)
+                EXPECT_EQ(run.has_flag(sx, sy, kLandscapeFlag), sy == 7 && (sx == 6 || sx == 7))
+                    << "cell (" << sx << "," << sy << ")";
+    }
+
+    // Elevation is measured from the world horizon, not the optical axis. Pitched up 8 degrees and turned
+    // 30 degrees, this camera sees landmarks at 20 r_cap and +2 degrees six degrees below its axis and counts them,
+    // and those at +7 degrees one degree below it and does not.
+    {
+        constexpr double deg = 3.14159265358979323846 / 180.0;
+        const double cp = std::cos(8.0 * deg), sp = std::sin(8.0 * deg);
+        const double cy = std::cos(30.0 * deg), sy = std::sin(30.0 * deg);
+        // Camera to world R_y(yaw) R_x(pitch) with world up -y; world to camera is its transpose.
+        const double c2w[3][3] = {{cy, sy * sp, sy * cp}, {0.0, cp, -sp}, {-sy, cy * sp, cy * cp}};
+        std::vector<float> rows(16, 0.0f);
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                rows[4 * r + c] = static_cast<float>(c2w[c][r]);
+        rows[15] = 1.0f;
+        const Tensor w2c = Tensor::from_vector(rows, {4, 4}, Device::CUDA);
+        const auto cam = make_horizon_geom_cam(w2c);
+        std::vector<float> pts;
+        std::vector<std::pair<int, int>> counted;
+        const auto add = [&](const double el_deg, const double heading_deg) {
+            const double el = el_deg * deg, heading = heading_deg * deg, d = 20.0 * kLandscapeRCap;
+            const double world[3] = {d * std::sin(heading) * std::cos(el), -d * std::sin(el),
+                                     d * std::cos(heading) * std::cos(el)};
+            double local[3] = {};
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    local[r] += c2w[c][r] * world[c];
+            const double u = cam.fx * local[0] / local[2] + cam.cx, v = cam.fy * local[1] / local[2] + cam.cy;
+            const double side = lfs::training::kernels::kSupportPatch;
+            ASSERT_TRUE(u > side && u < 256.0 - side && v > side && v < 256.0 - side) << u << ',' << v;
+            ASSERT_GT(std::min({std::fmod(u, side), side - std::fmod(u, side), std::fmod(v, side),
+                                side - std::fmod(v, side)}),
+                      0.5)
+                << "landmark within half a pixel of a cell edge at " << u << ',' << v;
+            for (int i = 0; i < 2; ++i)
+                for (const double w : world)
+                    pts.push_back(static_cast<float>(w));
+            if (el_deg < 3.0)
+                counted.emplace_back(static_cast<int>(u / side), static_cast<int>(v / side));
+        };
+        add(2.0, 24.0);
+        add(2.0, 27.0);
+        add(7.0, 33.0);
+        add(7.0, 36.0);
+        ASSERT_EQ(counted.size(), 2u);
+        const auto run = run_sfm_geom_labels(cam, pts, photo, dome, 1, true, nullptr, -1.0f,
+                                             kLandscapeMaxFiniteDepth);
+        for (int row = 0; row < run.srows; ++row)
+            for (int col = 0; col < run.scols; ++col)
+                EXPECT_EQ(run.has_flag(col, row, kLandscapeFlag),
+                          std::ranges::find(counted, std::pair{col, row}) != counted.end())
+                    << "cell (" << col << "," << row << ")";
+    }
+}
+
+TEST(BackgroundShTest, SfmGeometryOffFrameDistantLandmarksStayOutOfEdgeBins) {
+    // The horizon of this level view lies 40 pixels above its top edge, inside the off-frame band whose
+    // landmarks vote for a roofline. Distant landmarks there count neither as landscape nor in that band;
+    // near landmarks beside them still do.
+    const Tensor w2c = Tensor::from_vector(
+        std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
+    auto cam = make_horizon_geom_cam(w2c);
+    cam.cy = -40.0f;
+    const auto column = [](int sx) {
+        return (static_cast<float>(sx) + 0.5f) * static_cast<float>(lfs::training::kernels::kSupportPatch);
+    };
+    std::vector<float> pts;
+    for (int sx = 2; sx < 6; ++sx)
+        add_landmarks_at_elevation(pts, cam, column(sx), 0.0f, 20.0f * kLandscapeRCap);
+    for (int sx = 10; sx < 14; ++sx)
+        add_landmarks_at_elevation(pts, cam, column(sx), 0.0f, 0.6f * kLandscapeMaxFiniteDepth);
+    const auto run = run_sfm_geom_labels(cam, pts, make_hazy_horizon_photo(), {0.8f, 0.8f, 0.8f}, 1, true, nullptr,
+                                         -1.0f, kLandscapeMaxFiniteDepth);
+    for (int sx = 0; sx < run.scols; ++sx) {
+        const uint32_t near = sx >= 10 && sx < 14 ? 2u : 0u;
+        EXPECT_EQ(run.edge_hits(true, sx), near) << "column " << sx;
+        EXPECT_EQ(run.edge_hits(false, sx), 0u) << "column " << sx;
+        // v = -40 is support row -3 of the extended grid.
+        EXPECT_EQ(run.support_count(sx, -3), near) << "column " << sx;
+        for (int sy = 0; sy < run.srows; ++sy)
+            EXPECT_FALSE(run.has_flag(sx, sy, kLandscapeFlag)) << "cell (" << sx << "," << sy << ")";
+    }
+}
+
 TEST(BackgroundShTest, SfmGeometryZenithViewSkipsDirectionalOverheadScan) {
     const Tensor w2c = Tensor::from_vector(
         std::vector<float>{1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
@@ -2477,6 +2717,37 @@ TEST(BackgroundShTest, PruningBelowMinimumClearsSfmSupport) {
     // Retaining stale support here would keep both public predicates true.
     EXPECT_FALSE(sky_bg.has_sfm_support());
     EXPECT_FALSE(sky_bg.is_sfm_enclosed());
+}
+
+TEST(BackgroundShTest, NativeDistortedPerspectivesKeepTheSphericalPrior) {
+    // The per-view support classifier projects landmarks through ideal pinhole intrinsics and skips the views FastGS
+    // renders through a calibrated lens. A distorted pinhole FastGS renders natively therefore builds no support, whose
+    // seed rejection and disabled nullspace regularization would come without its protection; under GUT, which keeps
+    // its ideal rays, it does, as plain pinholes do.
+    const auto distorted = [](const int uid) {
+        return std::make_shared<Camera>(
+            Tensor::from_vector(std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0, 1}, {3, 3}, Device::CPU),
+            Tensor::zeros({3}, Device::CPU), 48.0f, 48.0f, 32.0f, 32.0f,
+            Tensor::from_vector(std::vector<float>{-0.12f, 0.03f}, {2}, Device::CPU), Tensor{},
+            CameraModelType::PINHOLE, "distorted_" + std::to_string(uid), std::filesystem::path{},
+            std::filesystem::path{}, 64, 64, uid);
+    };
+    const std::vector<std::shared_ptr<Camera>> native{distorted(0), distorted(1)};
+    const std::vector<std::shared_ptr<Camera>> mixed{make_sfm_support_camera(0), distorted(1)};
+    const std::vector<std::shared_ptr<Camera>> plain{make_sfm_support_camera(0), make_sfm_support_camera(1)};
+    ASSERT_TRUE(lfs::training::renders_through_calibrated_lens(*native.front()));
+
+    const auto support = [](const std::vector<std::shared_ptr<Camera>>& cameras, const bool gut) {
+        BackgroundSH sky(3);
+        sky.set_gut_lens_domain(gut);
+        const auto points = make_spherical_sfm_support(sky.up_axis(), /*include_zenith=*/false);
+        sky.set_sfm_support(cameras, Tensor::from_vector(points, {points.size() / 3, 3}, Device::CUDA));
+        return sky.has_sfm_support();
+    };
+    EXPECT_FALSE(support(native, false));
+    EXPECT_FALSE(support(mixed, false));
+    EXPECT_TRUE(support(plain, false));
+    EXPECT_TRUE(support(native, true));
 }
 
 TEST(BackgroundShTest, PriorAgreementModeDisablesBrightnessOnlySkyFallback) {
@@ -3943,7 +4214,7 @@ TEST(BackgroundShTest, FastGSFisheyeSkySharesTheNativeLensDomain) {
     const auto view = BackgroundSHTestAccess::sky_camera(fast_sky, *camera);
     ASSERT_TRUE(view.calibrated);
     EXPECT_TRUE(view.native_lens_domain);
-    EXPECT_EQ(view.radial_limit, lens->theta_limit);
+    EXPECT_EQ(view.radial_limit, lens->domain_limit);
     ASSERT_TRUE(sky_kernels::project_camera_point(view, make_float3(2.0f * ray.x, 2.0f * ray.y, 2.0f * ray.z), pixel,
                                                   depth));
     EXPECT_NEAR(pixel.x, 949.833f, 1e-3f);
@@ -3953,7 +4224,7 @@ TEST(BackgroundShTest, FastGSFisheyeSkySharesTheNativeLensDomain) {
     // A pixel has a sky ray exactly where FastGS's validity mask has one; centres within half a pixel of the image
     // radius at the limit are left to rounding.
     const auto validity = lfs::training::native_lens_validity(*camera, *lens, nullptr).cpu().to_vector_uint8();
-    const double limit = lens->theta_limit;
+    const double limit = lens->domain_limit;
     const double edge = 500.0 * limit * (1.0 + static_cast<double>(lens->distortion[0]) * limit * limit);
     int differ = 0, unreached = 0;
     for (int y = 0; y < size; y += 3) {
@@ -4014,17 +4285,17 @@ TEST(BackgroundShTest, ParallaxFittingSharesTheFastGSLensDomain) {
     const auto prism = ring(CameraModelType::THIN_PRISM_FISHEYE, {0.0f, 0.0f, -0.3f, -0.3f});
     const auto prism_lens = lfs::training::resolve_fastgs_lens(*prism.front());
     ASSERT_TRUE(prism_lens.has_value());
-    ASSERT_LT(prism_lens->theta_limit, 1.2f);
+    ASSERT_LT(prism_lens->domain_limit, 1.2f);
     const auto equidistant = ring(CameraModelType::FISHEYE, {});
     const auto equidistant_lens = lfs::training::resolve_fastgs_lens(*equidistant.front());
     ASSERT_TRUE(equidistant_lens.has_value());
-    ASSERT_GT(equidistant_lens->theta_limit, 0.99f * static_cast<float>(kPi));
+    ASSERT_GT(equidistant_lens->domain_limit, 0.99f * static_cast<float>(kPi));
     for (const auto& [cameras, lens] : {std::pair{&prism, &*prism_lens}, std::pair{&equidistant, &*equidistant_lens}}) {
         const auto views = BackgroundSHTestAccess::parallax_views(fast_sky, *cameras);
         ASSERT_EQ(views.size(), cameras->size());
         for (const auto& view : views) {
             EXPECT_TRUE(view.native_lens_domain);
-            EXPECT_EQ(view.fisheye_radial_limit, lens->theta_limit);
+            EXPECT_EQ(view.fisheye_radial_limit, lens->domain_limit);
             EXPECT_EQ(view.num_distortion, lens->num_distortion);
             EXPECT_TRUE(std::equal(view.distortion.begin(), view.distortion.end(), std::begin(lens->distortion)));
         }

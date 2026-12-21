@@ -215,7 +215,7 @@ namespace fast_lfs::rasterization::detail {
                 }
             };
             if (sparse_grid == 0u) {
-            } else if (args.lens.kind == ProjectionKind::Fisheye) {
+            } else if (args.lens.kind != ProjectionKind::Pinhole) {
                 launch_sparse_geom_for_filter(args.lens);
             } else {
                 launch_sparse_geom_for_filter();

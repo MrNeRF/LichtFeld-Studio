@@ -1055,8 +1055,8 @@ namespace lfs::training {
                     .undistorted = false};
             }
 
-            // FastGS renders an unrectified fisheye through its native lens: pixels without a ray in its lens domain
-            // are not scored, and point masks project through the same lens.
+            // FastGS renders an unrectified fisheye or distorted pinhole through its native lens: pixels without a ray
+            // in its lens domain are not scored, and point masks project through the same lens.
             std::optional<fast_lfs::rasterization::NativeLens> native_lens;
             if (!params.optimization.gut && !parent && !scaled_undistort && renders_through_calibrated_lens(camera)) {
                 auto lens = resolve_fastgs_lens(camera);
@@ -1064,8 +1064,8 @@ namespace lfs::training {
                     return std::move(lens).error();
                 native_lens = *lens;
                 if (mesh)
-                    return evaluation_error("mesh evaluation masks need pinhole views; evaluate fisheye cameras "
-                                            "with them under --undistort or --gut",
+                    return evaluation_error("mesh evaluation masks need pinhole views; evaluate fisheye or distorted "
+                                            "cameras with them under --undistort or --gut",
                                             LFS_SOURCE_SITE_CURRENT());
             }
 
@@ -2478,12 +2478,12 @@ namespace lfs::training {
                         const float* const T = T_cpu.ptr<float>();
                         // GUT renders radial depth for non-pinhole lenses it rasterizes natively, FastGS for
                         // the fisheye lenses it projects natively; their rays may lie behind the image plane.
+                        // Pinholes render camera z, distorted or not.
                         const bool radial_depth =
                             parent ||
                             (!render_geometry.undistorted &&
-                             (_params.optimization.gut
-                                  ? cam->camera_model_type() != lfs::core::CameraModelType::PINHOLE
-                                  : renders_through_calibrated_lens(*cam)));
+                             cam->camera_model_type() != lfs::core::CameraModelType::PINHOLE &&
+                             (_params.optimization.gut || renders_through_calibrated_lens(*cam)));
                         // Observed pixels live in the distorted source image; the undistorted
                         // render is sampled at the point's projection through its own camera.
                         std::vector<DepthAbsRelSample> samples;

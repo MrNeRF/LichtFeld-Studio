@@ -26,6 +26,8 @@ namespace lfs::training::kernels {
         // Calibration of a native fisheye or thin-prism fisheye: the packed lens coefficients and the angle below
         // which its rasterizer sees rays. Under GUT that is the physical fold clamped to GUT's max_angle, and pixels
         // also pass GUT's own inverse for exact parity; under FastGS it is the native lens limit, and nothing more.
+        // Under FastGS a pinhole with an OpenCV lens is calibrated too: the NativeLens coefficients and its radius
+        // limit of (x / z, y / z).
         float distortion[12]{};
         int num_distortion = 0;
         float radial_limit = 0.0f;
@@ -145,8 +147,8 @@ namespace lfs::training::kernels {
         return true;
     }
 
-    // Camera-axis direction through the centre of pixel (px, py) and whether the lens sees it. A calibrated fisheye
-    // inverts its lens and rejects pixels off its unfolded branch or past its limit, which still get the ideal ray, so
+    // Camera-axis direction through the centre of pixel (px, py) and whether the lens sees it. A calibrated lens
+    // inverts itself and rejects pixels off its unfolded branch or past its limit, which still get the ideal ray, so
     // renders stay finite; every other camera keeps the ideal ray of camera_ray. Degenerate intrinsics give the axis.
     __host__ __device__ inline bool calibrated_camera_ray(const BackgroundShCamera& camera, const int px, const int py,
                                                           float dir[3]) {
@@ -173,14 +175,25 @@ namespace lfs::training::kernels {
     }
 
     // Continuous pixel position (pixel centres at +0.5) and depth of a camera-space point, the inverse of
-    // calibrated_camera_ray. A pinhole needs finite positive z and gives z as depth. A calibrated fisheye gives the ray
-    // distance and accepts points behind its optical plane, which lenses beyond 180 degrees see, but rejects the rear
-    // axis, directions past its limit and directions with a degenerate Jacobian.
+    // calibrated_camera_ray. A pinhole needs finite positive z and gives z as depth; a calibrated one also rejects
+    // points past its radial limit or on a fold of its lens. A calibrated fisheye gives the ray distance and accepts
+    // points behind its optical plane, which lenses beyond 180 degrees see, but rejects the rear axis, directions
+    // past its limit and directions with a degenerate Jacobian.
     __host__ __device__ inline bool project_camera_point(const BackgroundShCamera& camera, const float3 p,
                                                          float2& pixel, float& depth) {
         if (!finite_intrinsics(camera))
             return false;
-        if (camera.calibrated) {
+        if (camera.calibrated && camera.model == background_sh::kModelPinhole) {
+            depth = p.z;
+            if (!(p.z > 0.0f && p.z <= FLT_MAX))
+                return false;
+            const float a = p.x / p.z, b = p.y / p.z;
+            float x, y, xx, xy, yy;
+            if (!(a * a + b * b < camera.radial_limit * camera.radial_limit) ||
+                !core::detail::opencv_lens(camera.distortion, a, b, x, y, xx, xy, yy))
+                return false;
+            pixel = {camera.fx * x + camera.cx, camera.fy * y + camera.cy};
+        } else if (camera.calibrated) {
             depth = sqrtf(p.x * p.x + p.y * p.y + p.z * p.z);
             if (!(depth > 0.0f && depth <= FLT_MAX))
                 return false;
@@ -371,7 +384,7 @@ namespace lfs::training::kernels {
         uint32_t* sup_count = nullptr;     // [srows_ex * scols_ex]
         uint32_t* sup_zmin_bits = nullptr; // [srows_ex * scols_ex]
         uint32_t* edge_hits = nullptr;     // [2 * scols]: [0..scols) top off-frame, [scols..2*scols) bottom off-frame
-        uint8_t* cell_flags = nullptr;     // [srows * scols]: bit0=sup, bit1=overhead, bit2=F, bit3=open_aperture
+        uint8_t* cell_flags = nullptr;     // [srows * scols]: bit0=sup, bit1=overhead, bit2=F, bit3=open_aperture, bit4=landscape
         float* cell_plane_z = nullptr;     // [srows * scols]: fitted plane depth (>0 where bit2=F)
         float4* patch_dome = nullptr;      // [rows * cols]: (sr, sg, sb, packed p_max / chroma_ok)
         uint32_t* gain_hist = nullptr;     // [128]: [0..63] unclipped dome-matching, [64..127] clipped fallback

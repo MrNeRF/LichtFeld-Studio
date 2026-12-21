@@ -8,6 +8,7 @@
 #include "core/distortion_model.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
+#include "core/native_lens.hpp"
 #include "core/path_utils.hpp"
 #include "core/sh_value_quant.hpp"
 #include "core/splat_exportable_storage.hpp"
@@ -283,79 +284,6 @@ namespace lfs::training {
         using fast_lfs::rasterization::NativeLens;
         using fast_lfs::rasterization::ProjectionKind;
 
-        constexpr double kPi = 3.14159265358979323846;
-
-        // The smallest angle off the axis below limit at which det J_D of the thin-prism lens stops being positive,
-        // where it starts folding rays back over rays it already holds. Unlike the radial fold this is sampled:
-        // 180 azimuths, 1024 angles each and the fold found so far, the first non-positive sample refined by
-        // bisection. A fold narrower than the grid can be missed; the device keeps rejecting every point whose own
-        // det J_D is not positive.
-        double prism_fold(const std::array<float, 12>& k, const double limit) {
-            std::array<double, 10> kd{};
-            std::copy_n(k.begin(), kd.size(), kd.begin());
-            const auto determinant = [&kd](const double theta, const double cos_az, const double sin_az) {
-                double xx, xy, yx, yy;
-                core::detail::thin_prism_fisheye_jacobian(kd.data(), theta * cos_az, theta * sin_az, xx, xy, yx, yy);
-                return xx * yy - xy * yx;
-            };
-            constexpr int azimuths = 180;
-            constexpr int steps = 1024;
-            double fold = limit;
-            for (int a = 0; a < azimuths; ++a) {
-                const double azimuth = 2.0 * kPi * a / azimuths;
-                const double cos_az = std::cos(azimuth), sin_az = std::sin(azimuth);
-                for (int i = 1; i <= steps; ++i) {
-                    double hi = std::min(limit * i / steps, fold);
-                    if (determinant(hi, cos_az, sin_az) > 0.0) {
-                        if (hi < fold)
-                            continue;
-                        break;
-                    }
-                    double lo = limit * (i - 1) / steps;
-                    for (int j = 0; j < 64; ++j) {
-                        const double mid = 0.5 * (lo + hi);
-                        (determinant(mid, cos_az, sin_az) > 0.0 ? lo : hi) = mid;
-                    }
-                    fold = lo;
-                    break;
-                }
-            }
-            return fold;
-        }
-
-        // Fold of the packed lens: the exact radial fold and, with prism or tangential terms, the sampled
-        // azimuthal Jacobian fold below it. Cached per calibration so renders never repeat the solve.
-        double lens_fold(const std::array<float, 12>& k, const bool prism) {
-            static std::mutex mutex;
-            static std::map<std::array<float, 10>, double> folds;
-            std::array<float, 10> key{};
-            std::copy_n(k.begin(), key.size(), key.begin());
-            {
-                const std::lock_guard lock(mutex);
-                if (const auto it = folds.find(key); it != folds.end())
-                    return it->second;
-            }
-            const double radial = core::fisheye_radial_limit(k.data());
-            const double fold = prism ? prism_fold(k, radial) : radial;
-            const std::lock_guard lock(mutex);
-            return folds.try_emplace(key, fold).first->second;
-        }
-
-        // Host copy of a camera's coefficient tensor; false when it is not a float vector of at most max entries.
-        bool coefficient_values(const core::Tensor& tensor, const size_t max, std::array<float, 8>& values,
-                                size_t& count) {
-            values.fill(0.0f);
-            count = 0;
-            if (!tensor.is_valid() || tensor.numel() == 0)
-                return true;
-            if (tensor.dtype() != core::DataType::Float32 || tensor.numel() > max)
-                return false;
-            const auto host = (tensor.device() == core::Device::CPU ? tensor : tensor.cpu()).contiguous();
-            count = host.numel();
-            std::copy_n(host.ptr<float>(), count, values.begin());
-            return true;
-        }
-
         lfs::Error lens_error(const core::Camera& camera, const std::string& reason) {
             return lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::InvalidArgument,
@@ -384,69 +312,25 @@ namespace lfs::training {
         }
     } // namespace
 
-    bool renders_through_calibrated_lens(const core::Camera& camera) noexcept {
+    bool renders_through_calibrated_lens(const core::Camera& camera) {
+        if (camera.is_undistort_prepared())
+            return false;
         const auto model = camera.camera_model_type();
-        return !camera.is_undistort_prepared() &&
-               (model == core::CameraModelType::FISHEYE || model == core::CameraModelType::THIN_PRISM_FISHEYE);
+        if (model == core::CameraModelType::FISHEYE || model == core::CameraModelType::THIN_PRISM_FISHEYE)
+            return true;
+        const auto lens = core::resolve_native_lens(camera);
+        return lens && lens->kind == ProjectionKind::DistortedPerspective;
     }
 
     std::expected<NativeLens, lfs::Error> resolve_fastgs_lens(const core::Camera& camera) {
-        NativeLens lens;
-        if (camera.is_undistort_prepared())
-            return lens;
-        const auto model = camera.camera_model_type();
-        std::array<float, 8> radial{}, tangential{};
-        size_t radial_count = 0, tangential_count = 0;
-        if (model == core::CameraModelType::PINHOLE) {
-            const bool plain = coefficient_values(camera.radial_distortion(), radial.size(), radial, radial_count) &&
-                               coefficient_values(camera.tangential_distortion(), tangential.size(), tangential,
-                                                  tangential_count) &&
-                               std::ranges::all_of(radial, [](const float v) { return v == 0.0f; }) &&
-                               std::ranges::all_of(tangential, [](const float v) { return v == 0.0f; });
-            if (plain)
-                return lens;
-            return std::unexpected(lens_error(camera, "its pinhole lens is distorted; undistort it or render it with GUT"));
-        }
-        if (!renders_through_calibrated_lens(camera))
-            return std::unexpected(lens_error(
-                camera, "FastGS projects pinhole, fisheye and thin-prism fisheye cameras only; undistort it or "
-                        "render it with GUT"));
-        const bool thin_prism = model == core::CameraModelType::THIN_PRISM_FISHEYE;
-        if (!coefficient_values(camera.radial_distortion(), 4, radial, radial_count))
-            return std::unexpected(lens_error(camera, "it needs at most four float radial coefficients (k1 k2 k3 k4)"));
-        if (!coefficient_values(camera.tangential_distortion(), thin_prism ? 6 : 8, tangential, tangential_count))
-            return std::unexpected(lens_error(
-                camera, "it needs at most six float tangential and prism coefficients (p1 p2 sx1 sy1 sx2 sy2)"));
-        if (!thin_prism && std::any_of(tangential.begin(), tangential.end(), [](const float v) { return v != 0.0f; }))
-            return std::unexpected(lens_error(camera, "an OpenCV fisheye lens has no tangential coefficients"));
-
-        std::array<float, 12> k{};
-        lens.num_distortion = core::packCameraDistortion(
-            model, std::span<const float>(radial.data(), radial_count),
-            std::span<const float>(tangential.data(), tangential_count), std::span<float, 12>(k));
-        const auto [fx, fy, cx, cy] = camera.get_intrinsics();
-        if (!std::ranges::all_of(k, [](const float v) { return std::isfinite(v); }) ||
-            !(std::isfinite(fx) && fx > 0.0f && std::isfinite(fy) && fy > 0.0f) ||
-            !std::isfinite(cx) || !std::isfinite(cy) || camera.image_width() <= 0 || camera.image_height() <= 0)
-            return std::unexpected(lens_error(camera, "its calibration is not finite"));
-
-        lens.kind = ProjectionKind::Fisheye;
-        lens.has_prism_or_tangential = std::any_of(k.begin() + 4, k.end(), [](const float v) { return v != 0.0f; });
-        std::copy(k.begin(), k.end(), lens.distortion);
-        // The physical lens domain only: whether a splat inside it reaches the image is decided by its
-        // covariance footprint, since tangential and prism terms can carry rays past any radial corner bound
-        // back onto the sensor.
-        const double limit = std::min(lens_fold(k, lens.has_prism_or_tangential), 0.999 * kPi);
-        lens.theta_limit = static_cast<float>(limit);
-        if (static_cast<double>(lens.theta_limit) > limit)
-            lens.theta_limit = std::nextafter(lens.theta_limit, 0.0f);
-        if (!(lens.theta_limit > 0.0f))
-            return std::unexpected(lens_error(camera, "its distortion folds at the optical axis"));
-        return lens;
+        auto lens = core::resolve_native_lens(camera);
+        if (!lens)
+            return std::unexpected(lens_error(camera, lens.error()));
+        return *lens;
     }
 
     core::UndistortParams native_lens_params(const core::Camera& camera, const NativeLens& lens) {
-        assert(lens.kind == ProjectionKind::Fisheye);
+        assert(lens.kind != ProjectionKind::Pinhole);
         const auto [fx, fy, cx, cy] = camera.get_intrinsics();
         core::UndistortParams params{};
         params.src_fx = fx;
@@ -467,7 +351,7 @@ namespace lfs::training {
             {static_cast<size_t>(params.src_height), static_cast<size_t>(params.src_width)}, core::Device::CUDA,
             core::DataType::UInt8);
         validity.set_stream(stream);
-        launch_lens_rays(nullptr, validity.ptr<uint8_t>(), params, lens.theta_limit, 0, 0, params.src_width,
+        launch_lens_rays(nullptr, validity.ptr<uint8_t>(), params, lens.domain_limit, 0, 0, params.src_width,
                          params.src_height, stream);
         return validity;
     }
@@ -476,8 +360,8 @@ namespace lfs::training {
                                               const cudaStream_t stream) {
         const auto [fx, fy, cx, cy] = camera.get_intrinsics();
         Key key{fx, fy, cx, cy, static_cast<float>(camera.image_width()), static_cast<float>(camera.image_height()),
-                lens.theta_limit};
-        std::copy_n(lens.distortion, 10, key.begin() + 7);
+                lens.domain_limit, static_cast<float>(lens.kind)};
+        std::copy_n(lens.distortion, 10, key.begin() + 8);
         ++clock_;
         auto it = std::ranges::find(entries_, key, &Entry::key);
         if (it == entries_.end()) {
@@ -743,12 +627,12 @@ namespace lfs::training {
                 .code = lfs::ErrorCode::InvalidArgument,
                 .domain = lfs::ErrorDomain::Rendering,
                 .user_message = "Surface-consistent depth needs a pinhole or undistorted camera; "
-                                "FastGS renders this fisheye camera through its lens.",
+                                "FastGS renders this camera through its distorted lens.",
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         }
         const bool radial_sort =
-            native_lens ||
+            lens->kind == ProjectionKind::Fisheye ||
             (viewpoint_camera.is_undistort_prepared() && lfs::core::is_view(viewpoint_camera.undistort_params()));
 
         const int n_primitives = checked_dim_to_int(canonical_means.shape()[0], "n_primitives");

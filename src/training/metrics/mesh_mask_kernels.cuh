@@ -51,8 +51,8 @@ namespace lfs::training {
         const lfs::core::UndistortParams* distortion = nullptr,
         cudaStream_t stream = nullptr);
 
-    // The same for a camera FastGS renders through a native lens: points project from their camera-space direction,
-    // past 90 degrees too, and count only inside its lens domain.
+    // The same for a camera FastGS renders through a native lens: points project as native::project projects them,
+    // past 90 degrees through a fisheye, and count only inside its lens domain.
     [[nodiscard]] lfs::core::Tensor splat_point_coverage(
         const lfs::core::Tensor& means,
         const MeshMaskCamera& camera,

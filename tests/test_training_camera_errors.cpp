@@ -75,15 +75,29 @@ namespace {
     protected:
         Scene scene;
 
+        static std::shared_ptr<Camera> make_camera(const CameraModelType model, Tensor radial, Tensor tangential) {
+            return std::make_shared<Camera>(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 100.0f,
+                                            100.0f, 32.0f, 32.0f, std::move(radial), std::move(tangential), model,
+                                            "camera.png", std::filesystem::path{}, std::filesystem::path{}, 64, 64, 0);
+        }
+
+        // A COLMAP OPENCV pinhole lens, k1 k2 p1 p2, which FastGS projects without undistorting its images.
+        static std::shared_ptr<Camera> opencv_camera() {
+            return make_camera(CameraModelType::PINHOLE, Tensor::from_vector({-0.05f, 0.01f}, {2}, Device::CPU),
+                               Tensor::from_vector({0.001f, -0.001f}, {2}, Device::CPU));
+        }
+
         void check(bool headless, bool radial, bool tangential, CameraModelType model,
                    std::string_view expected, std::string_view expected_key = {},
                    bool gut = false, bool undistort = false, bool surface_consistent_depth = false) {
-            auto camera = std::make_shared<Camera>(
-                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
-                100.0f, 100.0f, 32.0f, 32.0f,
-                radial ? Tensor::full({4}, 0.01f, Device::CPU) : Tensor{},
-                tangential ? Tensor::full({2}, 0.01f, Device::CPU) : Tensor{},
-                model, "camera.png", std::filesystem::path{}, std::filesystem::path{}, 64, 64, 0);
+            check(make_camera(model, radial ? Tensor::full({4}, 0.01f, Device::CPU) : Tensor{},
+                              tangential ? Tensor::full({2}, 0.01f, Device::CPU) : Tensor{}),
+                  headless, expected, expected_key, gut, undistort, surface_consistent_depth);
+        }
+
+        void check(const std::shared_ptr<Camera>& camera, bool headless, std::string_view expected,
+                   std::string_view expected_key = {}, bool gut = false, bool undistort = false,
+                   bool surface_consistent_depth = false) {
             scene.addCamera("camera.png", scene.addGroup("Cameras"), camera);
             lfs::training::Trainer trainer(scene);
             const auto result = lfs::training::TrainerCameraErrorTestAccess::step(
@@ -120,7 +134,8 @@ namespace {
     }
 
     TEST_F(TrainingCameraErrors, GuiTangentialDistortionPointsToPanel) {
-        check(false, false, true, CameraModelType::PINHOLE,
+        // OpenCV has no third tangential coefficient, so FastGS cannot project this lens.
+        check(make_camera(CameraModelType::PINHOLE, Tensor{}, Tensor::full({3}, 0.01f, Device::CPU)), false,
               "Distorted images detected. Enable GUT or Undistort in the Training panel to train on cameras with distortion.", "messages.err_distorted_images");
     }
 
@@ -146,8 +161,29 @@ namespace {
 
     TEST_F(TrainingCameraErrors, NativeFisheyeRejectsSurfaceConsistentDepth) {
         check(true, true, false, CameraModelType::FISHEYE,
-              "Surface-consistent depth needs pinhole views. Use --undistort or --gut to train fisheye cameras with it.",
+              "Surface-consistent depth needs pinhole views. Use --undistort or --gut to train fisheye or distorted cameras with it.",
               {}, false, false, true);
+    }
+
+    TEST_F(TrainingCameraErrors, NativeOpenCvPinholeRejectsSurfaceConsistentDepth) {
+        check(opencv_camera(), true,
+              "Surface-consistent depth needs pinhole views. Use --undistort or --gut to train fisheye or distorted cameras with it.",
+              {}, false, false, true);
+    }
+
+    TEST_F(TrainingCameraErrors, UnpreparedOpenCvPinholeUnderUndistortIsRejected) {
+        check(opencv_camera(), true,
+              "Distorted images detected. Use --gut or --undistort to train on cameras with distortion.", {}, false, true);
+    }
+
+    TEST_F(TrainingCameraErrors, OpenCvPinholeTrainsThroughItsLens) {
+        const auto camera = opencv_camera();
+        const auto lens = lfs::training::resolve_fastgs_lens(*camera);
+        ASSERT_TRUE(lens.has_value());
+        EXPECT_EQ(lens->kind, fast_lfs::rasterization::ProjectionKind::DistortedPerspective);
+        scene.addCamera("camera.png", scene.addGroup("Cameras"), camera);
+        lfs::training::Trainer trainer(scene);
+        EXPECT_EQ(lfs::training::TrainerCameraErrorTestAccess::camera_check_error(trainer, *camera, false), "");
     }
 
     TEST_F(TrainingCameraErrors, UnpreparedUndistortionStillRejectsDistortion) {

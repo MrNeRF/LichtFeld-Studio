@@ -692,9 +692,12 @@ namespace lfs::training {
                               LFS_SOURCE_SITE_CURRENT());
         for (const auto& group : groups) {
             for (const auto& camera : group.drawn) {
-                if (camera->camera_model_type() != core::CameraModelType::PINHOLE && !camera->is_undistort_prepared())
+                // Camera gradients follow the plain pinhole projection only.
+                const auto lens = resolve_fastgs_lens(*camera);
+                if (!lens || lens->kind != fast_lfs::rasterization::ProjectionKind::Pinhole)
                     return pose_error(lfs::ErrorCode::Unsupported,
-                                      std::format("--pose-opt needs pinhole cameras or --undistort ('{}' is not a pinhole camera)",
+                                      std::format("--pose-opt needs pinhole cameras without distortion or --undistort "
+                                                  "('{}' is not one)",
                                                   camera->image_name()),
                                       LFS_SOURCE_SITE_CURRENT());
             }

@@ -276,6 +276,8 @@ namespace lfs::training {
                 return;
             if (!valid)
                 d = make_float3(nanf(""), nanf(""), nanf(""));
+            else if (lens.model_type == core::CameraModelType::PINHOLE)
+                d = make_float3(d.x / d.z, d.y / d.z, 1.f);
             rays[3 * i] = d.x;
             rays[3 * i + 1] = d.y;
             rays[3 * i + 2] = d.z;

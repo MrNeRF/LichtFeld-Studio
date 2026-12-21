@@ -448,7 +448,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
         else
             launch_preprocess_for_bases.template operator()<16>(native_lens...);
     };
-    if (lens.kind == ProjectionKind::Fisheye)
+    if (lens.kind != ProjectionKind::Pinhole)
         launch_preprocess_for_sh(lens);
     else
         launch_preprocess_for_sh();

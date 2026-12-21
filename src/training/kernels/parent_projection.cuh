@@ -104,8 +104,27 @@ namespace lfs::training::parent {
         return fmaxf(0.f, det) * p.src_fx * p.src_fy * (r > 0 ? scale * hypotf(r, d.z) : 1.f);
     }
 
+    // The lens unproject inverts at (u, v) and its Jacobian; true on the
+    // unfolded branch. Forced inline so its callers keep the lens parameters
+    // out of local memory.
+    __host__ __device__ __forceinline__ bool lens_at(const UndistortParams& p, const bool perspective, const float u,
+                                                     const float v, float& f, float& g, Jacobian& j) {
+        if (perspective) {
+            const bool unfolded = core::detail::opencv_lens(p.distortion, u, v, f, g, j.xx, j.xy, j.yy);
+            j.yx = j.xy;
+            return unfolded;
+        }
+        j = jacobian(p, u, v);
+        core::detail::thin_prism_fisheye_from_theta_point(u, v, p.distortion, p.num_distortion, f, g);
+        return j.determinant() > 0;
+    }
+
     // Damped Newton on the positive-Jacobian branch. Accept only after
     // reprojection, including on the last iteration near a turning point.
+    // A fisheye inverts its lens to the angular point, |(u, v)| = theta below
+    // limit. A PINHOLE, its distortion packed k1..k6 p1 p2 as NativeLens, to
+    // the perspective point (u, v) = (x / z, y / z), its radius below limit.
+    // Either gives the unit ray.
     __host__ __device__ inline bool unproject(const UndistortParams& p, float x, float y, float limit, float3& d) {
         if (!(p.src_fx > 0 && p.src_fx <= FLT_MAX && p.src_fy > 0 && p.src_fy <= FLT_MAX))
             return false;
@@ -116,23 +135,27 @@ namespace lfs::training::parent {
             d = {sinf(a) * cosf(b), sinf(b), cosf(a) * cosf(b)};
             return true;
         }
+        const bool perspective = p.model_type == core::CameraModelType::PINHOLE;
         const float scale = fminf(1.f, .9f * limit / fmaxf(hypotf(a, b), 1.e-8f));
-        float u = a * scale, v = b * scale;
-        for (int i = 0; i < 12 && !(jacobian(p, u, v).determinant() > 0); ++i) {
+        float u = a * scale, v = b * scale, f, g;
+        Jacobian j;
+        for (int i = 0; i < 12 && !lens_at(p, perspective, u, v, f, g, j); ++i) {
             u *= .5f;
             v *= .5f;
         }
         for (int i = 0; i < 32; ++i) {
-            const auto j = jacobian(p, u, v);
-            const float det = j.determinant();
-            if (!(det > 0))
+            if (!lens_at(p, perspective, u, v, f, g, j))
                 return false;
-            float f, g;
-            core::detail::thin_prism_fisheye_from_theta_point(u, v, p.distortion, p.num_distortion, f, g);
+            const float det = j.determinant();
             f -= a;
             g -= b;
             const float error = f * f + g * g;
             if (error < 2.5e-13f) {
+                if (perspective) {
+                    const float n = 1.f / sqrtf(u * u + v * v + 1.f);
+                    d = {u * n, v * n, n};
+                    return u * u + v * v < limit * limit;
+                }
                 const float t = hypotf(u, v);
                 const float s = t > 0 ? sinf(t) / t : 1.f;
                 d = {s * u, s * v, cosf(t)};
@@ -144,9 +167,9 @@ namespace lfs::training::parent {
             bool accepted = false;
             for (int k = 0; k < 16; ++k, step *= .5f) {
                 const float m = u - step * du, n = v - step * dv;
-                if (m * m + n * n >= limit * limit || !(jacobian(p, m, n).determinant() > 0))
+                Jacobian jm;
+                if (m * m + n * n >= limit * limit || !lens_at(p, perspective, m, n, f, g, jm))
                     continue;
-                core::detail::thin_prism_fisheye_from_theta_point(m, n, p.distortion, p.num_distortion, f, g);
                 if ((f - a) * (f - a) + (g - b) * (g - b) < error) {
                     u = m;
                     v = n;

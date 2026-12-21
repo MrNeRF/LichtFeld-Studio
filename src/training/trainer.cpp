@@ -36,6 +36,7 @@
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
 #include "core/native_fs.hpp"
+#include "core/native_lens.hpp"
 #include "core/number_format.hpp"
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
@@ -488,8 +489,23 @@ namespace lfs::training {
                 const auto lens = preprocessing::make_lens_camera(*raw.cam);
                 view.normals.reserve(raw.samples.size());
                 view.rays.reserve(raw.samples.size());
+                // Normal maps sit on the photograph's grid: through a fisheye or distorted pinhole lens each sample
+                // faces along its calibrated inverse ray, not the ideal pinhole ray (x, y, 1). A distorted pinhole
+                // FastGS projects inverts on the unfolded lens domain it renders, where gsplat's OpenCV solve can
+                // settle on a folded ray.
                 std::vector<float> lens_rays;
-                if (raw.cam->camera_model_type() != core::CameraModelType::PINHOLE) {
+                if (const auto native = core::resolve_native_lens(*raw.cam);
+                    native && native->kind == core::ProjectionKind::DistortedPerspective) {
+                    const auto params = native_lens_params(*raw.cam, *native);
+                    lens_rays.reserve(3 * raw.samples.size());
+                    for (const auto& s : raw.samples) {
+                        float3 d;
+                        if (!parent::unproject(params, s.u * params.src_width, s.v * params.src_height,
+                                               native->domain_limit, d))
+                            d.x = d.y = d.z = std::numeric_limits<float>::quiet_NaN();
+                        lens_rays.insert(lens_rays.end(), {d.x, d.y, d.z});
+                    }
+                } else if (raw.cam->camera_model_type() != core::CameraModelType::PINHOLE || raw.cam->has_distortion()) {
                     std::vector<float> xy;
                     xy.reserve(2 * raw.samples.size());
                     for (const auto& s : raw.samples)
@@ -9706,15 +9722,20 @@ namespace lfs::training {
                             .code = lfs::ErrorCode::InvalidArgument,
                             .domain = lfs::ErrorDomain::Training,
                             .user_message = params_.optimization.headless
-                                                ? "Surface-consistent depth needs pinhole views. Use --undistort or --gut to train fisheye cameras with it."
-                                                : "Surface-consistent depth needs pinhole views. Enable Undistort or GUT in the Training panel to train fisheye cameras with it.",
+                                                ? "Surface-consistent depth needs pinhole views. Use --undistort or --gut to train fisheye or distorted cameras with it."
+                                                : "Surface-consistent depth needs pinhole views. Enable Undistort or GUT in the Training panel to train fisheye or distorted cameras with it.",
                             .detection = LFS_SOURCE_SITE_CURRENT(),
                         });
                     }
                 } else if (!cam->is_undistort_prepared()) {
-                    // A pinhole is distorted exactly when FastGS cannot project it, so all-zero coefficients train.
+                    // A pinhole is distorted unless FastGS projects it as a plain pinhole, so all-zero coefficients
+                    // train; without undistortion the OpenCV lenses it projects took the branch above.
+                    const auto plain_pinhole = [&] {
+                        const auto lens = resolve_fastgs_lens(*cam);
+                        return lens && lens->kind == fast_lfs::rasterization::ProjectionKind::Pinhole;
+                    };
                     const bool distorted = cam->camera_model_type() == core::CameraModelType::PINHOLE
-                                               ? !resolve_fastgs_lens(*cam).has_value()
+                                               ? !plain_pinhole()
                                                : cam->radial_distortion().numel() != 0 ||
                                                      cam->tangential_distortion().numel() != 0;
                     if (distorted) {
@@ -10656,7 +10677,7 @@ namespace lfs::training {
                     RenderOutput output;
                     std::optional<FastRasterizeContext> fast_ctx;
                     std::optional<GsplatRasterizeContext> gsplat_ctx;
-                    // Unit rays of a FastGS render through a native lens, whose depth is the ray distance.
+                    // Rays of a FastGS render through a native lens, scaled to its depth (launch_lens_rays).
                     bool fastgs_lens_rays_ready = false;
                     const auto fastgs_lens_rays = [&](const cudaStream_t stream) -> const float* {
                         if (!fast_ctx || fast_ctx->forward_ctx.lens.kind == fast_lfs::rasterization::ProjectionKind::Pinhole)
@@ -10671,13 +10692,18 @@ namespace lfs::training {
                                 roi_camera_rays_.set_stream(render_stream);
                             const auto& lens = fast_ctx->forward_ctx.lens;
                             lfs::training::launch_lens_rays(roi_camera_rays_.ptr<float>(), nullptr,
-                                                            native_lens_params(*cam, lens), lens.theta_limit,
+                                                            native_lens_params(*cam, lens), lens.domain_limit,
                                                             fast_ctx->tile_x_offset, fast_ctx->tile_y_offset,
                                                             fast_ctx->width, fast_ctx->height, render_stream);
                             fastgs_lens_rays_ready = true;
                         }
                         roi_camera_rays_.sync_to_stream(stream);
                         return roi_camera_rays_.ptr<float>();
+                    };
+                    // A FastGS render as a plain pinhole, the projection the pinhole-only priors below assume.
+                    const auto fastgs_pinhole_render = [&] {
+                        return fast_ctx &&
+                               fast_ctx->forward_ctx.lens.kind == fast_lfs::rasterization::ProjectionKind::Pinhole;
                     };
 
                     // A camera inside the crop box weights its pixels by the surface they show, which
@@ -11344,9 +11370,7 @@ namespace lfs::training {
                         if (in_void_seed_window && !step_params.geometry_frozen() &&
                             pending_void_log_scales_.size() < 512 && !in_popspa &&
                             !in_sparsification && fast_ctx.has_value() && fast_ctx->tile_x_offset == 0 &&
-                            fast_ctx->tile_y_offset == 0 &&
-                            (cam->is_undistort_prepared() ||
-                             cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE) &&
+                            fast_ctx->tile_y_offset == 0 && fastgs_pinhole_render() &&
                             (sfm_seal_labels_valid || lidar_solid_labels_valid) &&
                             output.alpha.is_valid() && output.depth.is_valid() &&
                             output.alpha.numel() == output.depth.numel()) {
@@ -11847,7 +11871,8 @@ namespace lfs::training {
                                     proj_stream, tx, ty, cam->image_width(), cam->image_height());
                             }
                             if (fastgs_path && !in_popspa && !in_sparsification &&
-                                cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE) {
+                                cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE &&
+                                fastgs_pinhole_render()) {
                                 const float los_view_weight = temporal_fastgs ? view_weight : 1.0f;
                                 bool set_lidar_ray_grid = false;
                                 const bool los_using_solid_depth =
@@ -11928,9 +11953,7 @@ namespace lfs::training {
                             }
                         } else if (run_fastgs_gaussian_backward && !lidar_solid_labels_valid && sfm_seal_labels_valid &&
                                    skybox_ && !skybox_->has_sfm_support() &&
-                                   !in_popspa && !in_sparsification &&
-                                   (cam->is_undistort_prepared() ||
-                                    cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE) &&
+                                   !in_popspa && !in_sparsification && fastgs_pinhole_render() &&
                                    sfm_seal_depth_buffer_.is_valid() && output.alpha.is_valid()) {
                             constexpr int kSfmSealStartIter = 1500;
                             constexpr int kSfmSealFullIter = 4500;
@@ -12002,9 +12025,7 @@ namespace lfs::training {
                             step_params.lidar_solid_field && lidar_prior_projector_->has_solid_field() &&
                             step_params.lidar_solid_opacity > 0.0f &&
                             !(lidar_solid_labels_valid && fused_extra_gradients.lidar_solid_weight > 0.0f) &&
-                            (cam->is_undistort_prepared() ||
-                             cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE) &&
-                            output.alpha.is_valid()) {
+                            fastgs_pinhole_render() && output.alpha.is_valid()) {
                             constexpr int kBandStartIter = 1500;
                             constexpr int kBandFullIter = 4500;
                             const bool sfm_seal_this_iter =

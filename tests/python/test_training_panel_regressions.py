@@ -3529,6 +3529,52 @@ def test_distorted_images_skipped_if_already_undistorted_or_gut(training_panel_m
     assert len(started) == 1
 
 
+@pytest.mark.parametrize(
+    ("needs_handling", "can_undistort", "strategy", "offered"),
+    [
+        (False, True, "mcmc", None),
+        (True, True, "mcmc", ("btn_undistort", "btn_gut")),
+        (True, False, "mcmc", ("btn_gut",)),
+        (True, False, "igs+", ()),
+    ],
+    ids=["native_lens_trains_as_is", "undistortable_lens", "malformed_calibration", "malformed_calibration_igs"],
+)
+def test_distortion_prompt_offers_only_the_fallbacks_the_scene_supports(
+    training_panel_module, monkeypatch, needs_handling, can_undistort, strategy, offered
+):
+    # The scene answers from FastGS's lens resolver and undistortion's coefficient layouts: a fisheye or OpenCV
+    # pinhole FastGS renders as it is trains without a prompt, and a calibration undistortion would reject is never
+    # offered Undistort.
+    module = training_panel_module
+    panel = module.TrainingPanel()
+    panel._handle = _HandleStub()
+    params = _ParamsStub()
+    params.strategy = strategy
+    monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
+    scene = SimpleNamespace(
+        has_active_distorted_cameras=lambda: needs_handling,
+        can_undistort_active_cameras=lambda: can_undistort,
+    )
+    monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
+    started = []
+    monkeypatch.setattr(module.lf, "start_training", lambda: started.append(True))
+    dialogs = []
+    monkeypatch.setattr(module.lf.ui, "confirm_dialog", lambda *args, **kwargs: dialogs.append(args))
+
+    panel._check_distortion_and_start()
+
+    if offered is None:
+        assert dialogs == []
+        assert started == [True]
+        assert (params.undistort, params.gut) == (False, False)
+        return
+    assert started == []
+    assert len(dialogs) == 1
+    buttons = dialogs[0][2]
+    labels = [module.tr(f"training.distorted_warning.{name}") for name in offered]
+    assert buttons == labels + [module.tr("training.conflict.btn_cancel")]
+
+
 def test_mask_mode_control_refreshes_scene_sidecars(training_panel_module, monkeypatch):
     module = training_panel_module
     panel = module.TrainingPanel()

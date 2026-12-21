@@ -260,13 +260,13 @@ namespace lfs::training {
         const FastGSFusedAdamState& optimizer_fused,
         const FastGSFusedExtraGradients& fused_extra_gradients = {});
 
-    // An unrectified fisheye or thin-prism fisheye camera renders through its calibrated lens in both
-    // rasterizers; undistorted views through their pinhole intrinsics.
-    [[nodiscard]] bool renders_through_calibrated_lens(const lfs::core::Camera& camera) noexcept;
+    // An unrectified fisheye or thin-prism fisheye camera, or an unrectified pinhole whose OpenCV lens FastGS
+    // projects, renders through its calibrated lens in both rasterizers; undistorted views and plain pinholes
+    // through their pinhole intrinsics.
+    [[nodiscard]] bool renders_through_calibrated_lens(const lfs::core::Camera& camera);
 
     // The lens FastGS projects the camera through, and the lens domain its rays, sky, supervision and evaluation
-    // share: pinhole for an undistorted view and for a pinhole without distortion, the validated native calibration
-    // limited to its unfolded angles for a fisheye or thin-prism fisheye, and an error for every other camera.
+    // share: core::resolve_native_lens, its reason an error naming the camera.
     [[nodiscard]] std::expected<fast_lfs::rasterization::NativeLens, lfs::Error> resolve_fastgs_lens(
         const lfs::core::Camera& camera);
 
@@ -294,7 +294,7 @@ namespace lfs::training {
 
     private:
         static constexpr size_t kCapacity = 8;
-        using Key = std::array<float, 17>;
+        using Key = std::array<float, 18>;
         struct Entry {
             Key key{};
             lfs::core::Tensor validity;

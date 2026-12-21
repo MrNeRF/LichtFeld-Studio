@@ -7,6 +7,7 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
+#include "core/native_lens.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
 #include "core/transform_utils.hpp"
@@ -1088,10 +1089,10 @@ namespace lfs::python {
     }
 
     namespace {
+        // FastGS renders pinholes, their OpenCV lenses, fisheyes and thin-prism fisheyes as they are; every other
+        // camera needs Undistort or GUT.
         bool camera_needs_distortion_handling(const core::Camera& cam) {
-            return cam.radial_distortion().numel() != 0 ||
-                   cam.tangential_distortion().numel() != 0 ||
-                   cam.camera_model_type() != core::CameraModelType::PINHOLE;
+            return !core::fastgs_projects_natively(cam);
         }
     } // namespace
 
@@ -1118,12 +1119,28 @@ namespace lfs::python {
             }
             if (camera_needs_distortion_handling(*cam)) {
                 has_any = true;
-                if (!cam->has_distortion() && cam->camera_model_type() != core::CameraModelType::EQUIRECTANGULAR) {
+                if (!core::undistortion_supports(*cam)) {
                     return false;
                 }
             }
         }
         return has_any;
+    }
+
+    bool PyScene::has_active_native_non_pinhole_cameras() const {
+        if (!scene_) {
+            return false;
+        }
+        for (const auto& cam : scene_->getActiveCameras()) {
+            if (!cam) {
+                continue;
+            }
+            const auto lens = core::resolve_native_lens(*cam);
+            if (lens && lens->kind != core::ProjectionKind::Pinhole) {
+                return true;
+            }
+        }
+        return false;
     }
 
     namespace {
@@ -2300,8 +2317,9 @@ Returns:
             .def_prop_ro("active_camera_count", &PyScene::active_camera_count, "Number of cameras enabled for training")
             .def("active_training_view_count", &PyScene::active_training_view_count, nb::arg("undistort") = false, "Effective number of training views after optional undistort pinhole expansion")
             .def("get_active_cameras", &PyScene::get_active_cameras, "Get camera nodes enabled for training")
-            .def("has_active_distorted_cameras", &PyScene::has_active_distorted_cameras, "Check if any active camera enabled for training has distortion or non-pinhole model")
-            .def("can_undistort_active_cameras", &PyScene::can_undistort_active_cameras, "Check if all active cameras needing distortion handling can be undistorted")
+            .def("has_active_distorted_cameras", &PyScene::has_active_distorted_cameras, "Check if any active camera enabled for training needs Undistort or GUT because FastGS cannot render its lens as it is")
+            .def("can_undistort_active_cameras", &PyScene::can_undistort_active_cameras, "Check if all active cameras needing Undistort or GUT can be undistorted")
+            .def("has_active_native_non_pinhole_cameras", &PyScene::has_active_native_non_pinhole_cameras, "Check if FastGS renders any active camera through its fisheye or distorted pinhole lens rather than as a plain pinhole, which surface-consistent depth and pose optimization do not support")
             // Training data
             .def("has_training_data", &PyScene::has_training_data, "Check if training dataset is loaded")
             .def_prop_rw("is_point_cloud_modified", &PyScene::is_point_cloud_modified, &PyScene::set_point_cloud_modified, "Whether the point cloud has been modified since loading")

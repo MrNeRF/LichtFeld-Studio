@@ -270,12 +270,14 @@ namespace lfs::training {
                 return summary;
 
             const bool is_fisheye = (model == sky::kModelFisheye || model == sky::kModelThinPrismFisheye);
-            const bool calibrated_fisheye = is_fisheye && distortion && radial_limit > 0.0f;
+            // A native fisheye or distorted perspective lens, whose rays parent::unproject inverts.
+            const bool calibrated =
+                (is_fisheye || model == sky::kModelPinhole) && distortion && radial_limit > 0.0f;
             const double fisheye_max_theta = 0.49 * kPi;
             constexpr double kSmoothGradThreshSq = 0.022 * 0.022;
 
             lfs::core::UndistortParams lens{};
-            if (calibrated_fisheye) {
+            if (calibrated) {
                 lens.src_fx = static_cast<float>(fx);
                 lens.src_fy = static_cast<float>(fy);
                 lens.src_cx = static_cast<float>(cx);
@@ -302,7 +304,7 @@ namespace lfs::training {
                                    (!valid[pixel - static_cast<size_t>(width)] || !valid[pixel + static_cast<size_t>(width)]))))
                         continue;
                     double cam_dir[3];
-                    if (calibrated_fisheye) {
+                    if (calibrated) {
                         float3 calibrated_dir{};
                         if (!parent::unproject(lens, static_cast<float>(x) + 0.5f,
                                                static_cast<float>(y) + 0.5f, radial_limit, calibrated_dir))
@@ -846,8 +848,10 @@ namespace lfs::training {
         std::vector<float> radial_limits(views.size(), 0.0f);
         for (size_t i = 0; i < views.size(); ++i) {
             const auto& v = views[i];
-            if ((v.model == sky::kModelFisheye || v.model == sky::kModelThinPrismFisheye) &&
-                (v.num_distortion > 0 || v.native_lens_domain)) {
+            if (v.native_lens_domain) {
+                radial_limits[i] = v.fisheye_radial_limit;
+            } else if ((v.model == sky::kModelFisheye || v.model == sky::kModelThinPrismFisheye) &&
+                       v.num_distortion > 0) {
                 radial_limits[i] = v.fisheye_radial_limit > 0.0f
                                        ? v.fisheye_radial_limit
                                        : static_cast<float>(lfs::core::fisheye_radial_limit(v.distortion.data()));
@@ -1139,7 +1143,7 @@ namespace lfs::training {
                         continue;
                     std::copy(std::begin(lens->distortion), std::end(lens->distortion), job.distortion.begin());
                     job.num_distortion = lens->num_distortion;
-                    job.fisheye_radial_limit = lens->theta_limit;
+                    job.fisheye_radial_limit = lens->domain_limit;
                     job.native_lens_domain = true;
                 }
             }
@@ -1989,7 +1993,10 @@ namespace lfs::training {
                                          .width = camera.image_width(),
                                          .height = camera.image_height(),
                                          .model = model};
-        if (model != sky::kModelFisheye && model != sky::kModelThinPrismFisheye)
+        // GUT keeps the ideal rays of a distorted pinhole; FastGS renders it through its OpenCV lens.
+        const bool native_perspective =
+            model == sky::kModelPinhole && !gut_lens_domain_ && renders_through_calibrated_lens(camera);
+        if (!native_perspective && model != sky::kModelFisheye && model != sky::kModelThinPrismFisheye)
             return view;
         view.calibrated = true;
         if (!gut_lens_domain_) {
@@ -1999,7 +2006,7 @@ namespace lfs::training {
                 return view; // no limit: the lens sees nothing
             std::copy(std::begin(lens->distortion), std::end(lens->distortion), view.distortion);
             view.num_distortion = lens->num_distortion;
-            view.radial_limit = lens->theta_limit;
+            view.radial_limit = lens->domain_limit;
             return view;
         }
         // Cameras hold their coefficients in host tensors, so packing them copies at most twelve floats.
@@ -2227,13 +2234,15 @@ namespace lfs::training {
             means.shape()[0] < 2048 || means.device() != Device::CUDA || means.dtype() != DataType::Float32)
             return;
 
-        // The support projection uses the actual pinhole training grid, including
-        // split, undistorted views. Other camera models retain the spherical prior.
+        // The support projection uses the actual pinhole training grid, including split, undistorted views, through
+        // ideal pinhole intrinsics: exactly the views the per-view classifier runs on. Fisheyes and the distorted
+        // pinholes FastGS renders through their lenses retain the spherical prior.
         std::unordered_set<int> seen;
         std::vector<const lfs::core::Camera*> photographs;
         for (const auto& camera : cameras) {
-            if (!camera || (!camera->is_undistort_prepared() &&
-                            camera->camera_model_type() != lfs::core::CameraModelType::PINHOLE))
+            if (!camera)
+                return;
+            if (const auto view = sky_camera(*camera); view.model != sky::kModelPinhole || view.calibrated)
                 return;
             if (seen.insert(camera->photograph_uid()).second)
                 photographs.push_back(camera.get());
@@ -2499,7 +2508,8 @@ namespace lfs::training {
         }
         make_home(seal_depth_out, stream);
 
-        if (has_sfm_support() && view.model == sky::kModelPinhole) {
+        // The SfM support field projects landmarks through ideal pinhole intrinsics.
+        if (has_sfm_support() && view.model == sky::kModelPinhole && !view.calibrated) {
             constexpr size_t side = kernels::kSupportPatch;
             const size_t cols = (width + side - 1) / side;
             const size_t rows = (height + side - 1) / side;
@@ -2661,8 +2671,9 @@ namespace lfs::training {
         if (!means.is_valid() || !raw_opacities.is_valid() || !seal_depth.is_valid() || !fg_bwd.is_valid() ||
             !vis_cnt.is_valid() || !sky_cnt.is_valid() || !fg_cnt.is_valid())
             return;
+        // The vote kernel projects through ideal pinhole intrinsics.
         const auto view = sky_camera(camera);
-        if (view.model != sky::kModelPinhole)
+        if (view.model != sky::kModelPinhole || view.calibrated)
             return;
         const size_t n = static_cast<size_t>(means.shape()[0]);
         const size_t img_pix = static_cast<size_t>(view.width) * static_cast<size_t>(view.height);
@@ -2819,7 +2830,8 @@ namespace lfs::training {
             corr_render_chw.ndim() != 3 || corr_render_chw.shape()[0] != 3 ||
             photo_chw.ndim() != 3 || photo_chw.shape()[0] != 3)
             return false;
-        // Pinholes and calibrated native fisheyes, whose GUT and FastGS depth is the ray distance the kernel compares.
+        // Pinholes and calibrated native lenses, whose GUT and FastGS depth (camera z through a perspective lens, the
+        // ray distance through a fisheye) project_camera_point gives the kernel to compare.
         const auto view = sky_camera(camera);
         if (view.model != sky::kModelPinhole && !view.calibrated)
             return false;
