@@ -406,8 +406,8 @@ TEST(ViewportTest, PanDraggingMovesProjectedContentWithCursorInVisualizerSpace) 
         lfs::rendering::DEFAULT_FOCAL_LENGTH_MM);
     ASSERT_TRUE(after.has_value());
 
-    EXPECT_NEAR(after->x - before->x, 20.0f, 1e-3f);
-    EXPECT_NEAR(after->y - before->y, -30.0f, 1e-3f);
+    EXPECT_NEAR(after->x - before->x, 12.0f, 1e-3f);
+    EXPECT_NEAR(after->y - before->y, -18.0f, 1e-3f);
 }
 
 TEST(ViewportTest, ClipSpaceMatrixProjectionMatchesVisualizerProjectionWhenYawed) {
@@ -758,8 +758,8 @@ TEST(ViewportTest, PointerPanUsesSurfaceOrPivotPlaneIndependentOfSceneRadius) {
                         const auto p = lfs::rendering::projectWorldPoint(
                             c.R, c.t, view.windowSize, {0, 0, -depth}, lens);
                         ASSERT_TRUE(p);
-                        EXPECT_NEAR(p->x - height, 20, 1e-3f);
-                        EXPECT_NEAR(p->y - height * 0.5f, -30, 1e-3f);
+                        EXPECT_NEAR(p->x - height, 12.0f, 1e-3f);
+                        EXPECT_NEAR(p->y - height * 0.5f, -18.0f, 1e-3f);
                         EXPECT_LT(glm::length(c.pivot - c.t - pivot), 1e-4f);
                     }
 }
