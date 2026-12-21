@@ -4619,8 +4619,7 @@ namespace lfs::vis::project {
             else
                 shader_restore_warning(viewer, {std::string(restored.error().user_message())});
         }
-        if (auto* trainer =
-                viewer.getTrainerManager()) {
+        if (auto* trainer = viewer.getTrainerManager(); trainer && prepared.restore_metrics) {
             trainer->restoreProjectMetrics(
                 prepared.chapters.metrics);
         }

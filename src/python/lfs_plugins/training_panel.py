@@ -133,7 +133,7 @@ def _training_session_state():
     return state if isinstance(state, dict) else {}
 
 
-def _restore_stored_session_if_needed(then_start=False):
+def _restore_stored_session_then_start():
     session = _training_session_state()
     if session.get("restoring"):
         return True
@@ -142,8 +142,31 @@ def _restore_stored_session_if_needed(then_start=False):
     restore = getattr(lf, "restore_training_session", None)
     if not callable(restore):
         return False
-    restore(then_start)
+    restore(True)
     return True
+
+
+def _presents_stored_session(session):
+    """Without a live trainer, an un-hydrated stored session owns the counters."""
+    return bool(
+        not RuntimeState.has_trainer.value
+        and session.get("available")
+        and not session.get("hydrated")
+    )
+
+
+def _display_iteration(session):
+    """One owner supplies the counters: a live trainer, including zero after Reset,
+    or else the stored session, without runtime fallback."""
+    if _presents_stored_session(session):
+        return int(session.get("iteration") or 0)
+    return RuntimeState.iteration.value
+
+
+def _display_max_iterations(session):
+    if _presents_stored_session(session):
+        return int(session.get("max_iterations") or 0)
+    return RuntimeState.max_iterations.value
 
 
 DEPTH_LOSS_MODE_VALUES = ("ssi", "ssi-disparity", "ssi-depth", "metric")
@@ -560,12 +583,9 @@ class TrainingPanel(Panel):
             if session.get("restoring"):
                 n = int(session.get("iteration") or 0)
                 return tr("training_panel.loading_session").replace("{n}", f"{n:,}")
-            it = RuntimeState.iteration.value
-            if it <= 0:
-                it = int(session.get("iteration") or 0)
             return (
                 tr("training_panel.resume_training")
-                if it > 0
+                if _display_iteration(session) > 0
                 else tr("training_panel.start_training")
             )
 
@@ -645,18 +665,8 @@ class TrainingPanel(Panel):
                     return "restoring"
                 if session.get("error"):
                     return "error"
-            if (
-                not RuntimeState.has_trainer.value
-                and session.get("available")
-                and not session.get("hydrated")
-            ):
-                if value in (
-                    "idle",
-                    "ready",
-                    "",
-                    None,
-                ):
-                    return "completed" if session.get("completed") else "paused"
+            if _presents_stored_session(session) and value in ("idle", "ready", "", None):
+                return "completed" if session.get("completed") else "paused"
             return value
 
         def _iteration():
@@ -1407,12 +1417,7 @@ class TrainingPanel(Panel):
                     + tr("training_panel.session_restore_failed")
                 )
             state = RuntimeState.trainer_state.value
-            if (
-                not RuntimeState.has_trainer.value
-                and session.get("available")
-                and not session.get("hydrated")
-                and state in ("idle", "ready", "", None)
-            ):
+            if _presents_stored_session(session) and state in ("idle", "ready", "", None):
                 state = "completed" if session.get("completed") else "paused"
             it = RuntimeState.iteration.value
             if state == "stopping" and lf.trainer_saving_model():
@@ -1432,16 +1437,9 @@ class TrainingPanel(Panel):
             return f"{tr('status.mode')} {labels.get(state, tr('status.unknown'))}"
 
         def _status_iteration():
-            it = RuntimeState.iteration.value
-            has_trainer = RuntimeState.has_trainer.value
-            session = _training_session_state() if not has_trainer or it <= 0 else {}
-            if it <= 0:
-                it = int(session.get("iteration") or 0)
-            if (
-                not has_trainer
-                and session.get("available")
-                and not session.get("hydrated")
-            ):
+            session = {} if RuntimeState.has_trainer.value else _training_session_state()
+            it = _display_iteration(session)
+            if _presents_stored_session(session):
                 # Restored counters are not iterations performed in this sampling window.
                 _rate_tracker.clear()
                 return f"{tr('status.iteration')} {it:,}"
@@ -1474,12 +1472,8 @@ class TrainingPanel(Panel):
 
         def _progress_text():
             session = _training_session_state()
-            it = RuntimeState.iteration.value
-            if it <= 0:
-                it = int(session.get("iteration") or 0)
-            mx = RuntimeState.max_iterations.value
-            if mx <= 0:
-                mx = int(session.get("max_iterations") or 0)
+            it = _display_iteration(session)
+            mx = _display_max_iterations(session)
             return f"{it:,}/{mx:,}" if mx > 0 else ""
 
         def _error_message():
@@ -1879,8 +1873,9 @@ class TrainingPanel(Panel):
         return dirty
 
     def _update_progress(self):
-        it = RuntimeState.iteration.value
-        mx = RuntimeState.max_iterations.value
+        session = {} if RuntimeState.has_trainer.value else _training_session_state()
+        it = _display_iteration(session)
+        mx = _display_max_iterations(session)
         frac = it / mx if mx > 0 and it > 0 else 0.0
         if frac != self._last_progress_frac:
             self._last_progress_frac = frac
@@ -2936,7 +2931,7 @@ class TrainingPanel(Panel):
         elif action == "resume":
             if _training_session_state().get("restoring"):
                 return
-            _restore_stored_session_if_needed(then_start=True)
+            _restore_stored_session_then_start()
             lf.resume_training()
         elif action == "stop":
             lf.stop_training()
@@ -3069,8 +3064,8 @@ class TrainingPanel(Panel):
                 self._refresh_save_steps_model(params)
 
     def _action_reset(self):
+        # Reset replaces the trainer from the dataset; it never hydrates the stored checkpoint.
         def _reset(_stop_training):
-            _restore_stored_session_if_needed()
             lf.reset_training()
 
         confirm_discard_work_then(
@@ -3082,7 +3077,7 @@ class TrainingPanel(Panel):
     def _action_start(self):
         if _training_session_state().get("restoring"):
             return
-        if _restore_stored_session_if_needed(then_start=True):
+        if _restore_stored_session_then_start():
             return
         params = lf.optimization_params()
 

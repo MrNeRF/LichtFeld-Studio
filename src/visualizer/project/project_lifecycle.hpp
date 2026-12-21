@@ -38,6 +38,7 @@ namespace lfs::vis {
     }
     class VisualizerImpl;
     class CollisionProjectOpenTest;
+    class StoredSessionResetTest;
     class PayloadRecaptureTest;
     class StoredSessionRestoreTest_CompletionPublishesOnViewerThread_Test;
     class VisualizerImplResetTest_AsyncViewerTrainingStartCanBeCanceledBeforeInitialization_Test;
@@ -377,6 +378,35 @@ namespace lfs::vis::project {
         trainingStartOverwriteConflict();
         [[nodiscard]] lfs::Result<void>
         prepareForEditModeTransition();
+        // Adopts the trainer's completed snapshots, and refuses while its project
+        // writer still owns the next durable generation. Edit Mode releases the
+        // trainer only after this succeeds.
+        [[nodiscard]] lfs::Result<void>
+        prepareForTrainerRelease();
+        // Restore may be requested outside the viewer thread. Hold this admission
+        // through Reset publication, or through the launch of a restore worker.
+        class TrainingAdmission {
+        public:
+            explicit TrainingAdmission(ProjectLifecycle& owner) : flag_(owner.training_admission_), admitted_(!flag_.test_and_set()) {}
+            TrainingAdmission(const TrainingAdmission&) = delete;
+            ~TrainingAdmission() {
+                if (admitted_)
+                    flag_.clear();
+            }
+            explicit operator bool() const { return admitted_; }
+
+        private:
+            std::atomic_flag& flag_;
+            bool admitted_;
+        };
+
+        struct PreparedTrainingSnapshot {
+            std::shared_ptr<lfs::io::project::ProjectDocument> document;
+            std::filesystem::path path;
+            std::uint64_t count = 0;
+        };
+        [[nodiscard]] lfs::Result<PreparedTrainingSnapshot> prepareTrainerReplacement();
+        void commitTrainingSnapshot(PreparedTrainingSnapshot prepared, bool replacing = false);
 
         struct TrainingSessionState {
             bool available = false;
@@ -392,9 +422,26 @@ namespace lfs::vis::project {
         [[nodiscard]] TrainingSessionState
         trainingSessionState() const;
         [[nodiscard]] lfs::Result<void>
-        restoreTrainingSession(bool then_start = false,
-                               bool then_reset = false);
+        restoreTrainingSession(bool then_start = false);
+        // Restore continuations queued for the abandoned session no longer run.
         void abandonStoredTrainingSession();
+        // An opened project's display hydration, which captures its stored
+        // training session on completion, is still running.
+        [[nodiscard]] bool hydrationInFlight() const;
+
+        // What Reset rebuilds a fresh trainer from. Never hydrates the stored
+        // checkpoint trainer or changes the stored session.
+        struct TrainingResetSource {
+            std::filesystem::path path; // dataset root, or the temporal capture manifest
+            // After the project's dataset moved, the live cameras still name moved_from
+            // while the reloaded ones name moved_to. Both are empty otherwise.
+            std::filesystem::path moved_from;
+            std::filesystem::path moved_to;
+            // Settings the live cameras were split and scheduled with.
+            lfs::core::param::TrainingParameters params;
+        };
+        [[nodiscard]] lfs::Result<TrainingResetSource>
+        resolveTrainingResetSource() const;
 
         [[nodiscard]] std::optional<std::filesystem::path>
         pendingDatasetRelocationPath() const;
@@ -404,6 +451,7 @@ namespace lfs::vis::project {
 
     private:
         friend class lfs::vis::CollisionProjectOpenTest;
+        friend class lfs::vis::StoredSessionResetTest;
         friend class lfs::vis::VisualizerImplResetTest_ActiveProjectPreviewWritePreservesEditsAndQueuesSave_Test;
         friend class lfs::vis::VisualizerImplResetTest_AsyncTrainingBindReturnsBeforeSlowWriteAndCoalescesStarts_Test;
         friend class lfs::vis::VisualizerImplResetTest_AsyncTrainingBindFailureDoesNotStart_Test;
@@ -762,6 +810,10 @@ namespace lfs::vis::project {
         };
         [[nodiscard]] lfs::Result<void>
         adoptCompletedTrainingSnapshot(TrainingSnapshotAdoption reason = TrainingSnapshotAdoption::Automatic);
+
+        template <typename SnapshotMetrics>
+        [[nodiscard]] lfs::Result<void>
+        prepareTrainingSnapshot(const SnapshotMetrics& metrics, TrainingSnapshotAdoption reason, PreparedTrainingSnapshot& prepared);
         [[nodiscard]] lfs::Result<void>
         bindUntitledSessionToMaster(
             const std::filesystem::path& destination,
@@ -898,6 +950,7 @@ namespace lfs::vis::project {
         std::uint64_t autosave_sequence_ = 0;
         bool autosave_memory_warning_published_ = false;
         std::optional<std::filesystem::path> autosave_disk_full_destination_;
+        std::atomic_flag training_admission_{};
         std::atomic<bool> pending_training_start_active_{false};
         std::function<lfs::Result<void>()> pending_training_start_;
         std::weak_ptr<lfs::io::project::ProjectDocument> pending_training_document_;
@@ -918,6 +971,9 @@ namespace lfs::vis::project {
         ProjectWritePurpose
             project_write_purpose_ =
                 ProjectWritePurpose::None;
+        // Pin the trainer through viewer-side settlement, including the interval
+        // after its writer finishes and before the waiter is joined.
+        std::shared_ptr<lfs::training::Trainer> training_write_owner_;
         std::jthread project_write_thread_;
         std::mutex pending_splat_capture_mutex_;
         std::vector<CompletedSplatCapture>
@@ -996,7 +1052,12 @@ namespace lfs::vis::project {
         std::atomic<bool> training_session_hydrated_{false};
         std::atomic<bool> training_session_restoring_{false};
         std::atomic<bool> restore_then_start_{false};
-        std::atomic<bool> restore_then_reset_{false};
+        // Viewer thread. Advances when the stored session is abandoned.
+        std::uint64_t training_session_generation_ = 0;
+        // The project and stored session a continuation was queued for are current.
+        [[nodiscard]] bool storedSessionCurrent(std::uint64_t epoch, std::uint64_t session) const;
+        // Resume resolves the stored checkpoint's dataset with its own dataset path.
+        std::filesystem::path stored_dataset_hint_;
         mutable std::mutex training_session_mutex_;
         std::string training_session_error_;
         int stored_max_iterations_ = 0;

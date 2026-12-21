@@ -63,6 +63,15 @@ namespace lfs::vis {
 namespace lfs::vis {
     class DataLoadingService;
 
+    // Borrowed only for the synchronous replacement. The document and trainer
+    // become current together, before any Ready or scene load notification.
+    struct PreparedTrainingReset {
+        project::ProjectLifecycle& lifecycle;
+        project::ProjectLifecycle::PreparedTrainingSnapshot snapshot;
+        bool preserve_schedule;
+        std::function<std::expected<void, std::string>(core::Scene&)> prepare_scene;
+    };
+
     namespace shaders {
         class ShaderService;
     } // namespace shaders
@@ -334,6 +343,7 @@ namespace lfs::vis {
         friend class gui::GuiManager;
         friend class project::ProjectLifecycle;
         friend class CollisionProjectOpenTest;
+        friend class StoredSessionResetTest;
         friend void installSessionTestInputController(VisualizerImpl& viewer);
         friend class McpSceneExportTest_ShutdownCancelsAndDrainsActiveArchive_Test;
         friend class VisualizerImplResetTest_AprilTagJobShutdownSettlesPendingRequestWaiter_Test;

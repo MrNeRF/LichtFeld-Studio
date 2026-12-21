@@ -646,27 +646,35 @@ namespace lfs::vis {
         return true;
     }
 
-    void ParameterManager::bindTrainingDataset(const core::param::DatasetConfig& dataset, const bool temporal, const bool restoring_project) {
+    void ParameterManager::bindTrainingDataset(core::param::DatasetConfig dataset, const bool temporal, const bool restoring_project, const bool default_mask) {
+        auto temporal_path = temporal ? dataset.data_path : std::filesystem::path{};
         std::lock_guard lock(params_mutex_);
         // Project hydration binds its restored presets to the relocated dataset on first use.
         // Resetting the same trainer retains its manual choices.
         if ((!temporal || temporal_auto_dataset_ != dataset.data_path) &&
             !(restoring_project && temporal && temporal_auto_dataset_.empty())) {
-            bool restored_any = false;
+            // Decode every prior schedule before changing any live preset.
+            std::vector<std::pair<size_t, core::param::OptimizationParameters>> restored;
             for (size_t i = 0; i < temporal_auto_.size(); ++i) {
                 if (const auto& source = temporal_auto_[i].source) {
-                    restore_step_schedule(getCurrentParams(io::project::temporal_auto_roles[i]), *source);
-                    restored_any = true;
+                    auto& candidate = restored.emplace_back(i, getCurrentParams(io::project::temporal_auto_roles[i])).second;
+                    restore_step_schedule(candidate, *source);
                 }
             }
+            for (auto& [i, candidate] : restored)
+                getCurrentParams(io::project::temporal_auto_roles[i]) = std::move(candidate);
             if (!restoring_project && temporal_auto_ != io::project::TemporalAutoStates{})
                 markDirty();
-            if (restored_any)
+            if (!restored.empty())
                 bumpScheduleRevision();
             temporal_auto_ = {};
         }
-        temporal_auto_dataset_ = temporal ? dataset.data_path : std::filesystem::path{};
-        dataset_config_ = dataset;
+        if (default_mask) {
+            getActiveParams().mask_mode = core::param::MaskMode::Ignore;
+            markDirty();
+        }
+        temporal_auto_dataset_ = std::move(temporal_path);
+        dataset_config_ = std::move(dataset);
     }
 
     bool ParameterManager::temporalAutoManual() const {
@@ -806,7 +814,7 @@ namespace lfs::vis {
         return params;
     }
 
-    bool ParameterManager::applyDatasetMaskDefault(const bool dataset_has_masks) {
+    bool ParameterManager::applyDatasetMaskDefault(const bool dataset_has_masks, const bool preview) {
         if (const auto result = ensureLoaded(); !result) {
             LOG_ERROR("Failed to load params: {}", result.error());
             return false;
@@ -826,6 +834,8 @@ namespace lfs::vis {
             return false;
         }
 
+        if (preview)
+            return true;
         active = std::move(proposed);
         markDirty();
         LOG_INFO("Dataset masks detected; default mask mode changed to ignore");

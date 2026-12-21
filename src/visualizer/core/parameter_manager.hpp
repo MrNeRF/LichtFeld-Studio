@@ -108,7 +108,7 @@ namespace lfs::vis {
             const StepScheduleState& expected_current,
             const StepScheduleState& target);
 
-        void bindTrainingDataset(const core::param::DatasetConfig& dataset, bool temporal, bool restoring_project = false);
+        void bindTrainingDataset(core::param::DatasetConfig dataset, bool temporal, bool restoring_project = false, bool default_mask = false);
         [[nodiscard]] bool temporalAutoManual() const;
         [[nodiscard]] PreparedAutoScale prepareAutoScaleSteps(
             size_t image_count, std::optional<size_t> temporal_distinct_times = std::nullopt,
@@ -120,7 +120,7 @@ namespace lfs::vis {
             const std::filesystem::path& data_path,
             const std::filesystem::path& output_path) const;
 
-        [[nodiscard]] bool applyDatasetMaskDefault(bool dataset_has_masks);
+        [[nodiscard]] bool applyDatasetMaskDefault(bool dataset_has_masks, bool preview = false);
 
         [[nodiscard]] bool isLoaded() const { return loaded_; }
 

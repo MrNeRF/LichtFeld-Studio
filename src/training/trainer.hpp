@@ -69,6 +69,7 @@ namespace lfs::core {
 }
 
 namespace lfs::vis {
+    class StoredSessionResetTest;
     class VisualizerImplResetTest_TrainingSnapshotCleanupTerminalizesProjectWrite_Test;
     class VisualizerImplResetTest_TrainingSnapshotPrepareFailureTerminalizesProjectWrite_Test;
     class VisualizerImplResetTest_TrainingSnapshotSupersedeTerminalizesOldAndCompletesNew_Test;
@@ -260,7 +261,8 @@ namespace lfs::training {
             bool defer_initial_publication = false);
 
         // A staged checkpoint keeps the model and camera objects when the
-        // graph is transferred to the live scene.
+        // graph is transferred to the live scene. A trainer not yet initialized
+        // only moves its scene binding.
         void adoptRestoredScene(lfs::core::Scene& scene);
         void publishInitialTrainingState(bool reporting_best_effort = false);
 
@@ -401,7 +403,7 @@ namespace lfs::training {
             std::lock_guard<std::mutex> lock(params_mutex_);
             return params_;
         }
-        void setParams(const lfs::core::param::TrainingParameters& params);
+        bool setParams(const lfs::core::param::TrainingParameters& params);
 
         // The viewer publishes the training crop box from the thread that owns the scene, so the
         // training thread never reads scene nodes while they are being edited. Without a
@@ -581,6 +583,7 @@ namespace lfs::training {
         void shutdown();
 
     private:
+        friend class lfs::vis::StoredSessionResetTest;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotCleanupTerminalizesProjectWrite_Test;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotPrepareFailureTerminalizesProjectWrite_Test;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotSupersedeTerminalizesOldAndCompletesNew_Test;

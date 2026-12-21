@@ -623,7 +623,8 @@ namespace lfs::vis {
         }
     }
 
-    std::expected<void, std::string> DataLoadingService::loadDataset(const std::filesystem::path& path) {
+    std::expected<void, std::string> DataLoadingService::loadDataset(const std::filesystem::path& path,
+                                                                     const lfs::core::CameraSplitByIdentity* const split) {
         LOG_TIMER("LoadDataset");
 
         LOG_INFO("Loading dataset from: {}", lfs::core::path_to_utf8(path));
@@ -636,7 +637,7 @@ namespace lfs::vis {
 
         // Load through scene manager (it emits DatasetLoadCompleted event on success/failure)
         LOG_DEBUG("Passing dataset to scene manager with parameters");
-        return scene_manager_->loadDataset(path, params_);
+        return scene_manager_->loadDataset(path, params_, split);
     }
 
     bool DataLoadingService::clearScene() {

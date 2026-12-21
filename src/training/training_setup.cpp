@@ -2155,7 +2155,8 @@ namespace lfs::training {
     std::expected<void, std::string> applyLoadResultToScene(
         const lfs::core::param::TrainingParameters& params,
         lfs::core::Scene& scene,
-        lfs::io::LoadResult&& load_result) {
+        lfs::io::LoadResult&& load_result,
+        const lfs::core::CameraSplitByIdentity* const split) {
 
         return std::visit([&](auto&& data) -> std::expected<void, std::string> {
             using T = std::decay_t<decltype(data)>;
@@ -2217,18 +2218,30 @@ namespace lfs::training {
 
                 auto cameras = data.cameras;
                 const bool hold_out = params.optimization.holds_out_eval_images();
-                const int test_every = effectiveEvaluationStride(params, cameras.size());
-                if (hold_out && !params.resume_checkpoint) {
-                    std::sort(cameras.begin(), cameras.end(), [](const auto& lhs, const auto& rhs) {
-                        if (lhs->image_name() != rhs->image_name())
-                            return lhs->image_name() < rhs->image_name();
-                        return lhs->uid() < rhs->uid();
+                if (hold_out && (!params.resume_checkpoint || split)) {
+                    std::stable_sort(cameras.begin(), cameras.end(), [](const auto& lhs, const auto& rhs) {
+                        return core::CameraReloadIdentities::less(*lhs, *rhs);
                     });
                 }
+                std::vector<lfs::core::CameraSplit> kept_split;
+                if (hold_out && split && split->size() == cameras.size()) {
+                    lfs::core::CameraReloadIdentities identities;
+                    for (const auto& camera : cameras) {
+                        const auto found = split->find(identities.next(*camera, camera->image_path()));
+                        if (found == split->end()) {
+                            kept_split.clear();
+                            break;
+                        }
+                        kept_split.push_back(found->second);
+                    }
+                }
+                const bool keep_split = !kept_split.empty();
+                const int test_every = keep_split ? 1 : effectiveEvaluationStride(params, cameras.size());
 
                 size_t train_count = 0, val_count = 0, mask_count = 0;
                 for (size_t i = 0; i < cameras.size(); ++i) {
-                    const bool is_val = hold_out && (i % static_cast<size_t>(test_every)) == 0;
+                    const bool is_val = keep_split ? kept_split[i] == lfs::core::CameraSplit::Eval
+                                                   : hold_out && (i % static_cast<size_t>(test_every)) == 0;
                     cameras[i]->set_split(is_val ? lfs::core::CameraSplit::Eval : lfs::core::CameraSplit::Train);
                     is_val ? ++val_count : ++train_count;
                     if (cameras[i]->has_mask())
@@ -2239,19 +2252,17 @@ namespace lfs::training {
                 const auto train_cameras_id = scene.addCameraGroup(
                     "Training", cameras_group_id, train_count);
 
-                for (size_t i = 0; i < cameras.size(); ++i) {
-                    if (!hold_out || (i % test_every) != 0) {
-                        scene.addCamera(cameras[i]->image_name(), train_cameras_id, cameras[i]);
-                    }
+                for (const auto& camera : cameras) {
+                    if (camera->split() == lfs::core::CameraSplit::Train)
+                        scene.addCamera(camera->image_name(), train_cameras_id, camera);
                 }
 
-                if (hold_out && val_count > 0) {
+                if (val_count > 0) {
                     const auto val_cameras_id = scene.addCameraGroup(
                         "Validation", cameras_group_id, val_count);
-                    for (size_t i = 0; i < cameras.size(); ++i) {
-                        if ((i % test_every) == 0) {
-                            scene.addCamera(cameras[i]->image_name(), val_cameras_id, cameras[i]);
-                        }
+                    for (const auto& camera : cameras) {
+                        if (camera->split() == lfs::core::CameraSplit::Eval)
+                            scene.addCamera(camera->image_name(), val_cameras_id, camera);
                     }
                 }
 

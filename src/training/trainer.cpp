@@ -5013,10 +5013,12 @@ namespace lfs::training {
     } // namespace
 
     void Trainer::adoptRestoredScene(lfs::core::Scene& scene) {
-        assert(scene_ && scene.getTrainingModel() == &strategy_->get_model());
+        assert(scene_ && (!strategy_ || scene.getTrainingModel() == &strategy_->get_model()));
         scene_->setLiveModelMutex(nullptr);
         scene_ = &scene;
         scene_->setLiveModelMutex(&render_mutex_);
+        if (!staged_initialization_)
+            return;
         staged_initialization_ = false;
         activateInitializationGlobals();
         configureTrainingImageCache();
@@ -6347,10 +6349,10 @@ namespace lfs::training {
         return update;
     }
 
-    void Trainer::setParams(const lfs::core::param::TrainingParameters& params) {
+    bool Trainer::setParams(const lfs::core::param::TrainingParameters& params) {
         if (const auto validation_error = params.validate(); !validation_error.empty()) {
             LOG_ERROR("Rejected invalid training parameter update: {}", validation_error);
-            return;
+            return false;
         }
 
         auto accepted = with_colors_only(params);
@@ -6366,7 +6368,7 @@ namespace lfs::training {
             pending_params_ = std::move(accepted);
             // A running trainer installs the update at its next safe point.
             if (is_running_.load(std::memory_order_acquire))
-                return;
+                return true;
             // Stopped-state check and installation remain atomic under params_mutex_.
             update = consume_pending_params_locked(
                 bg_image_path_changed, bg_setting_changed, mask_setting_changed, validation_error);
@@ -6374,11 +6376,12 @@ namespace lfs::training {
         if (!validation_error.empty()) {
             LOG_ERROR("Rejected invalid training parameter update after preserving active settings: {}",
                       validation_error);
-            return;
+            return false;
         }
         if (update) {
             apply_param_side_effects(*update, bg_image_path_changed, bg_setting_changed, mask_setting_changed);
         }
+        return true;
     }
 
     void Trainer::set_lpips_weights_preparer(std::function<std::optional<core::nn::WeightFile>()> preparer) {

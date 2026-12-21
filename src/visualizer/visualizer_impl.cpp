@@ -1613,36 +1613,6 @@ namespace lfs::vis {
                 LOG_WARN("Cannot reset: no dataset");
                 return;
             }
-            if (project_lifecycle_ &&
-                (!trainer_manager_ ||
-                 !trainer_manager_->hasTrainer())) {
-                const auto session =
-                    project_lifecycle_->trainingSessionState();
-                if (session.available && !session.hydrated) {
-                    if (auto restored =
-                            project_lifecycle_
-                                ->restoreTrainingSession(
-                                    false, true);
-                        !restored) {
-                        LOG_ERROR(
-                            "Failed to restore training session before reset: {}",
-                            lfs::format_for_developer(
-                                restored.error()));
-                    }
-                    return;
-                }
-            }
-            if (trainer_manager_ &&
-                (trainer_manager_->isTrainingActive() || trainer_manager_->isCompletionPending())) {
-                trainer_manager_->suppressCompletionNotification();
-                if (pending_training_action_ == PendingTrainingAction::None) {
-                    pending_training_action_ = PendingTrainingAction::Reset;
-                }
-                if (trainer_manager_->canStop()) {
-                    trainer_manager_->stopTraining();
-                }
-                return;
-            }
             performReset();
         });
 
@@ -5599,33 +5569,80 @@ namespace lfs::vis {
     }
 
     void VisualizerImpl::performReset() {
-        assert(scene_manager_ && scene_manager_->hasDataset());
+        assert(scene_manager_ && scene_manager_->hasDataset() && project_lifecycle_);
 
-        const auto& previous_params = data_loader_->getParameters();
-        const auto* trainer = trainer_manager_ ? trainer_manager_->getTrainer() : nullptr;
-        const auto& source_params = trainer ? trainer->getParams() : previous_params;
-        const bool temporal = source_params.temporal_training;
-        const auto path = temporal ? source_params.dataset.data_path : scene_manager_->getDatasetPath();
-        if (path.empty()) {
-            LOG_ERROR("Cannot reset: empty path");
+        const auto report_failure = [](lfs::Error error) {
+            LOG_ERROR("Reset failed: {}", lfs::format_for_developer(error));
+            lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
+                .error = std::move(error).with_context("training.reset", LFS_SOURCE_SITE_CURRENT()),
+                .surface = lfs::ErrorSurface::Toast,
+                .actions = {},
+                .operation_id = lfs::OperationId::generate(),
+            });
+        };
+        // Reset rebuilds from the dataset and never hydrates a stored checkpoint. The stored
+        // session, trainer and loader settings change only once the replacement is in place.
+        project::ProjectLifecycle::TrainingAdmission admission(*project_lifecycle_);
+        if (!admission)
+            return;
+        if (isTrainingStartPending())
+            return;
+        // The restore worker would install the old trainer into the reset scene, and
+        // hydration would capture the stored session Reset abandons.
+        if (project_lifecycle_ && (project_lifecycle_->trainingSessionState().restoring ||
+                                   project_lifecycle_->hydrationInFlight())) {
+            LOG_WARN("Cannot reset while the project's stored training session is loading");
             return;
         }
+        // A checkpoint paused before its first step stays intact until its replacement is ready.
+        if (trainer_manager_ && !trainer_manager_->isPausedBeforeFirstStep() &&
+            (trainer_manager_->isTrainingActive() || trainer_manager_->isCompletionPending())) {
+            trainer_manager_->suppressCompletionNotification();
+            if (pending_training_action_ == PendingTrainingAction::None) {
+                pending_training_action_ = PendingTrainingAction::Reset;
+            }
+            if (trainer_manager_->canStop()) {
+                trainer_manager_->stopTraining();
+            }
+            return;
+        }
+        auto snapshot = project_lifecycle_->prepareTrainerReplacement();
+        if (!snapshot) {
+            report_failure(snapshot.error());
+            return;
+        }
+        auto source = project_lifecycle_->resolveTrainingResetSource();
+        if (!source) {
+            report_failure(source.error());
+            return;
+        }
+        PreparedTrainingReset replacement{*project_lifecycle_, std::move(*snapshot), project_lifecycle_->trainingSessionState().available, {}};
+        const auto previous_params = data_loader_->getParameters();
+        const bool temporal = source->params.temporal_training;
+        const auto& path = source->path;
 
         const auto preserved_camera = viewport_.camera;
         const auto init_path = previous_params.init_path;
-        std::optional<lfs::core::param::TrainingParameters> reset_params;
+        auto reset_params = source->params;
         if (auto* const param_mgr = services().paramsOrNull(); param_mgr && param_mgr->ensureLoaded()) {
             reset_params = param_mgr->createForDataset(path, {});
-            reset_params->temporal_training = temporal;
+            reset_params.temporal_training = temporal;
             if (trainer_manager_) {
-                reset_params->dataset = trainer_manager_->getEditableDatasetParams();
-                reset_params->dataset.data_path = path;
-                reset_params->init_path = init_path;
-                reset_params->add_splat_paths = previous_params.add_splat_paths;
-                reset_params->add_splat_freeze = previous_params.add_splat_freeze;
-                reset_params->freeze_lr_scale = previous_params.freeze_lr_scale;
-                reset_params->exclude_frozen_add_splats_from_export = previous_params.exclude_frozen_add_splats_from_export;
+                reset_params.dataset = trainer_manager_->getEditableDatasetParams();
+                reset_params.dataset.data_path = path;
+                reset_params.init_path = init_path;
+                reset_params.add_splat_paths = previous_params.add_splat_paths;
+                reset_params.add_splat_freeze = previous_params.add_splat_freeze;
+                reset_params.freeze_lr_scale = previous_params.freeze_lr_scale;
+                reset_params.exclude_frozen_add_splats_from_export = previous_params.exclude_frozen_add_splats_from_export;
             }
+        }
+
+        if (temporal)
+            reset_params.apply_temporal_defaults();
+        if (const auto error = reset_params.validate(); !error.empty()) {
+            LOG_ERROR("Reset rejected invalid training parameters: {}", error);
+            return;
         }
 
         const auto restore_camera = [this, &preserved_camera]() {
@@ -5647,12 +5664,17 @@ namespace lfs::vis {
         if (trainer_manager_)
             schedule_suspension.emplace(
                 trainer_manager_->suspendAutoScheduleReconciliation(/*defer_ready_publication=*/true));
+        const auto finish_reset = [&] {
+            data_loader_->setParameters(reset_params);
+            schedule_suspension.reset();
+            restore_camera();
+        };
 
         // These options change the loaded dataset rather than the next training run.
-        const bool reload_for_dataset_options = !temporal && reset_params &&
-                                                (reset_params->dataset.min_track_length != previous_params.dataset.min_track_length ||
-                                                 reset_params->dataset.images != previous_params.dataset.images ||
-                                                 reset_params->dataset.centralize_dataset != previous_params.dataset.centralize_dataset);
+        const bool reload_for_dataset_options = !temporal &&
+                                                (reset_params.dataset.min_track_length != previous_params.dataset.min_track_length ||
+                                                 reset_params.dataset.images != previous_params.dataset.images ||
+                                                 reset_params.dataset.centralize_dataset != previous_params.dataset.centralize_dataset);
         struct CameraMask {
             core::Uuid asset;
             std::filesystem::path path;
@@ -5662,7 +5684,9 @@ namespace lfs::vis {
             node.camera->set_mask_path(mask.path, mask.asset, mask.owner);
             node.mask_path = core::path_to_utf8(mask.path);
         };
-        if (trainer_manager_ && reset_params && !reload_for_dataset_options) {
+        // A checkpoint paused before its first step has no dataset seed to reset in place.
+        if (trainer_manager_ && !reload_for_dataset_options &&
+            !trainer_manager_->isPausedBeforeFirstStep()) {
             auto& scene = scene_manager_->getScene();
             std::vector<std::pair<core::Uuid, CameraMask>> missing_masks;
             for (const auto* node : scene.getNodes()) {
@@ -5679,7 +5703,7 @@ namespace lfs::vis {
                 }
                 missing_masks.emplace_back(node->uuid, CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
             }
-            if (const auto reset = trainer_manager_->resetFromCurrentDataset(*reset_params)) {
+            if (const auto reset = trainer_manager_->resetFromCurrentDataset(reset_params, replacement)) {
                 if (*reset) {
                     if (!missing_masks.empty()) {
                         core::Scene::Transaction transaction(scene);
@@ -5694,8 +5718,7 @@ namespace lfs::vis {
                     scene_manager_->showDatasetPointCloud();
                     // Undo entries from the old training graph cannot be replayed after reset.
                     op::undoHistory().clear();
-                    data_loader_->setParameters(*reset_params);
-                    restore_camera();
+                    finish_reset();
                 } else {
                     LOG_ERROR("Reset could not restore the training source while preserving the scene");
                     lfs::ErrorBus::instance().publish(makeFrameNotification(
@@ -5709,149 +5732,102 @@ namespace lfs::vis {
         }
 
         const auto preserved_transforms = collectResetTransforms(scene_manager_->getScene());
-        struct CameraTrainingBaseIdentity {
-            std::filesystem::path image_path;
-            std::string image_name;
-            std::optional<double> capture_seconds;
-            int camera_id = 0;
-
-            auto operator<=>(const CameraTrainingBaseIdentity&) const = default;
+        // A moved project's live cameras still name the dataset root it was saved with.
+        const auto reload_image_path = [&source](const core::Camera& camera) {
+            auto image = camera.image_path().lexically_normal();
+            if (source->moved_from.empty())
+                return image;
+            const auto relative = image.lexically_relative(source->moved_from);
+            if (relative.empty() || *relative.begin() == "..")
+                return image;
+            return (source->moved_to / relative).lexically_normal();
         };
-        struct CameraTrainingIdentity {
-            CameraTrainingBaseIdentity base;
-            size_t occurrence = 0;
-
-            auto operator<=>(const CameraTrainingIdentity&) const = default;
+        const auto ordered_cameras = [](const core::Scene& scene) {
+            std::vector<const core::SceneNode*> nodes;
+            for (const auto* node : scene.getNodes()) {
+                if (node && node->type == core::NodeType::CAMERA && node->camera && !node->isExternalPreview())
+                    nodes.push_back(node);
+            }
+            std::stable_sort(nodes.begin(), nodes.end(), [](const auto* a, const auto* b) {
+                return core::CameraReloadIdentities::less(*a->camera, *b->camera);
+            });
+            return nodes;
         };
-        std::map<CameraTrainingIdentity, bool> preserved_training_flags;
-        std::map<CameraTrainingBaseIdentity, size_t> training_occurrences;
-        size_t preserved_disabled_count = 0;
-        for (const auto* node : scene_manager_->getScene().getNodes()) {
-            if (!node || node->type != core::NodeType::CAMERA || !node->camera ||
-                node->isExternalPreview())
-                continue;
-            CameraTrainingBaseIdentity base{
-                .image_path = node->camera->image_path().lexically_normal(),
-                .image_name = node->camera->image_name(),
-                .capture_seconds = node->camera->capture_seconds(),
-                .camera_id = node->camera->camera_id(),
-            };
-            const auto occurrence = training_occurrences[base]++;
-            preserved_training_flags.insert_or_assign(
-                CameraTrainingIdentity{.base = std::move(base), .occurrence = occurrence},
-                node->training_enabled);
+        core::CameraSplitByIdentity preserved_split;
+        std::set<core::CameraReloadIdentity> disabled;
+        std::map<core::CameraReloadIdentity, CameraMask> masks;
+        core::CameraReloadIdentities identities;
+        for (const auto* node : ordered_cameras(scene_manager_->getScene())) {
+            const auto identity = identities.next(*node->camera, reload_image_path(*node->camera));
+            preserved_split.emplace(identity, node->camera->split());
             if (!node->training_enabled)
-                ++preserved_disabled_count;
-        }
-        // Reloading the source dataset reconstructs cameras, but project-only
-        // masks belong to those images, not to the newly generated node UUIDs.
-        std::map<std::filesystem::path, CameraMask> preserved_masks;
-        for (const auto* node : scene_manager_->getScene().getNodes()) {
-            if (!node || !node->camera || !node->camera->mask_asset_uuid())
+                disabled.insert(identity);
+            if (!node->camera->mask_asset_uuid())
                 continue;
             const auto asset = *node->camera->mask_asset_uuid();
             auto materialized = project_lifecycle_->materializeCameraMask(asset);
             if (!materialized) {
-                LOG_ERROR("Reset could not preserve camera mask: {}", lfs::format_for_developer(materialized.error()));
+                report_failure(materialized.error());
                 return;
             }
-            preserved_masks.insert_or_assign(node->camera->image_path().lexically_normal(), CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
+            masks.emplace(identity, CameraMask{asset, std::move(materialized->path), std::move(materialized->owner)});
         }
 
-        if (reset_params)
-            data_loader_->setParameters(*reset_params);
+        // The saved split survives unchanged evaluation settings. Changed settings apply the
+        // editable stride as given, as an explicit stride would.
+        const bool keep_split = (reset_params.optimization.holds_out_eval_images() ==
+                                     source->params.optimization.holds_out_eval_images() &&
+                                 reset_params.dataset.test_every == source->params.dataset.test_every);
+        if (!keep_split) {
+            core::param::merge_explicit_json_overlay(
+                reset_params.overrides.dataset_json,
+                std::format(R"({{"test_every":{}}})", reset_params.dataset.test_every));
+        }
+        const auto* const split = keep_split && !temporal ? &preserved_split : nullptr;
 
-        auto result = data_loader_->loadDataset(path);
-        if (!result && reset_params && init_path && !init_path->empty()) {
-            // A failed training initialization can leave an invalid init path
-            // in the editable parameters. Reset must still reconstruct the
-            // dataset/trainer, while preserving that setting for the UI.
-            LOG_WARN("Reset reload with initialization file '{}' failed; retrying without it",
-                     *init_path);
-            auto retry_params = *reset_params;
-            retry_params.init_path.reset();
-            data_loader_->setParameters(retry_params);
-            result = data_loader_->loadDataset(path);
-            data_loader_->setParameters(*reset_params);
+        replacement.prepare_scene = [&](core::Scene& scene) -> std::expected<void, std::string> {
+            core::Scene::Transaction transaction(scene);
+            for (const auto& [name, transform] : preserved_transforms) {
+                if (scene.getNode(name))
+                    scene.setNodeTransform(name, transform);
+            }
+            core::CameraReloadIdentities restored;
+            std::vector<core::Scene::CameraTrainingFlag> flags;
+            size_t bound = 0;
+            for (const auto* node : ordered_cameras(scene)) {
+                const auto key = restored.next(*node->camera, node->camera->image_path());
+                if (disabled.contains(key))
+                    flags.push_back({.camera_id = node->id, .enabled = false});
+                if (const auto mask = masks.find(key); mask != masks.end()) {
+                    bind_mask(*scene.getNodeByUuid(node->uuid), mask->second);
+                    if (node->camera->mask_asset_uuid() != mask->second.asset ||
+                        node->camera->mask_path() != mask->second.path)
+                        return std::unexpected("Reset could not bind a project camera mask");
+                    ++bound;
+                }
+            }
+            if (flags.size() != disabled.size() || bound != masks.size())
+                return std::unexpected("Reset could not match all disabled or masked cameras");
+            if (!flags.empty()) {
+                if (const auto result = scene.setCameraTrainingFlags(flags); !result)
+                    return std::unexpected(std::string(cameraTrainingMaskErrorName(result.error())));
+            }
+            return {};
+        };
+
+        auto result = scene_manager_->loadDataset(path, reset_params, split, &replacement);
+        if (!result && init_path && !init_path->empty()) {
+            auto retry = reset_params;
+            retry.init_path.reset();
+            result = scene_manager_->loadDataset(path, retry, split, &replacement);
+            reset_params.optimization.mask_mode = retry.optimization.mask_mode;
         }
         if (!result) {
             LOG_ERROR("Reset reload failed: {}", result.error());
             restore_camera();
             return;
         }
-
-        if (!preserved_transforms.empty()) {
-            auto& scene = scene_manager_->getScene();
-            for (const auto& [name, transform] : preserved_transforms) {
-                if (scene.getNode(name)) {
-                    scene.setNodeTransform(name, transform);
-                }
-            }
-        }
-
-        if (!preserved_masks.empty()) {
-            auto& scene = scene_manager_->getScene();
-            core::Scene::Transaction transaction(scene);
-            bool restored = false;
-            for (auto* node : scene.getNodes()) {
-                if (!node || !node->camera)
-                    continue;
-                const auto found = preserved_masks.find(node->camera->image_path().lexically_normal());
-                if (found == preserved_masks.end())
-                    continue;
-                bind_mask(*scene.getNodeByUuid(node->uuid), found->second);
-                restored = true;
-            }
-            if (restored)
-                scene.notifyMutation(core::Scene::MutationType::CAMERA_MASK_CHANGED);
-        }
-
-        if (preserved_disabled_count > 0) {
-            auto& scene = scene_manager_->getScene();
-            std::map<CameraTrainingBaseIdentity, size_t> restored_occurrences;
-            std::vector<core::Scene::CameraTrainingFlag> restored_flags;
-            size_t matched_disabled_count = 0;
-            for (const auto* node : scene.getNodes()) {
-                if (!node || node->type != core::NodeType::CAMERA || !node->camera ||
-                    node->isExternalPreview())
-                    continue;
-                CameraTrainingBaseIdentity base{
-                    .image_path = node->camera->image_path().lexically_normal(),
-                    .image_name = node->camera->image_name(),
-                    .capture_seconds = node->camera->capture_seconds(),
-                    .camera_id = node->camera->camera_id(),
-                };
-                const auto occurrence = restored_occurrences[base]++;
-                const auto found = preserved_training_flags.find(
-                    CameraTrainingIdentity{.base = std::move(base), .occurrence = occurrence});
-                if (found != preserved_training_flags.end()) {
-                    if (!found->second)
-                        ++matched_disabled_count;
-                    if (node->training_enabled != found->second) {
-                        restored_flags.push_back({
-                            .camera_id = node->id,
-                            .enabled = found->second,
-                        });
-                    }
-                }
-            }
-            if (matched_disabled_count < preserved_disabled_count) {
-                LOG_WARN("Reset could not match {} disabled camera(s) after reload",
-                         preserved_disabled_count - matched_disabled_count);
-            }
-            if (!restored_flags.empty()) {
-                core::Scene::Transaction transaction(scene);
-                const auto restored = scene.setCameraTrainingFlags(restored_flags);
-                if (!restored) {
-                    LOG_ERROR(
-                        "Reset could not restore the camera training mask: {}",
-                        cameraTrainingMaskErrorName(restored.error()));
-                }
-            }
-        }
-
-        schedule_suspension.reset();
-        restore_camera();
+        finish_reset();
     }
 
     void VisualizerImpl::handleLoadConfigFile(const std::filesystem::path& path) {

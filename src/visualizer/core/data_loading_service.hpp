@@ -8,6 +8,7 @@
 #include "core/events.hpp"
 #include "core/export.hpp"
 #include "core/parameters.hpp"
+#include "core/scene.hpp"
 #include "sequencer/sequencer_controller.hpp"
 #include <deque>
 #include <expected>
@@ -50,7 +51,8 @@ namespace lfs::vis {
         std::expected<void, std::string> loadSplatFile(const std::filesystem::path& path);
         std::expected<void, std::string> loadSplatFiles(
             const std::vector<std::filesystem::path>& paths);
-        std::expected<void, std::string> loadDataset(const std::filesystem::path& path);
+        std::expected<void, std::string> loadDataset(const std::filesystem::path& path,
+                                                     const lfs::core::CameraSplitByIdentity* split = nullptr);
         std::expected<void, std::string> loadCheckpointForTraining(
             const std::filesystem::path& checkpoint_path,
             const std::filesystem::path& dataset_path = {},
