@@ -6641,6 +6641,21 @@ namespace lfs::vis::project {
                 }
                 cleanupRecoverySession();
                 resetMaintenanceClocks();
+                if (project_write_purpose_ == ProjectWritePurpose::ExplicitSave ||
+                    project_write_purpose_ == ProjectWritePurpose::SaveAs ||
+                    project_write_purpose_ == ProjectWritePurpose::CloseSave) {
+                    if (auto* trainer = viewer_.getTrainer()) {
+                        const auto completed =
+                            trainer->get_project_snapshot_metrics().capture.completed_snapshots;
+                        resetAdoptedSnapshotCountOnServiceRestart(completed);
+                        if (const auto superseded =
+                                trainer->acknowledge_superseded_unpublished_writer_failure(
+                                    adopted_training_snapshot_count_)) {
+                            adopted_training_snapshot_count_ =
+                                std::max(adopted_training_snapshot_count_, *superseded);
+                        }
+                    }
+                }
                 bindTrainerSnapshotTarget();
             } else if (
                 project_write_purpose_ ==

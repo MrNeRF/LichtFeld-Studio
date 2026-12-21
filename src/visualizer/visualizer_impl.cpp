@@ -5791,7 +5791,15 @@ namespace lfs::vis {
         }
         const auto* const split = keep_split && !temporal ? &preserved_split : nullptr;
 
-        replacement.prepare_scene = [&](core::Scene& scene) -> std::expected<void, std::string> {
+        replacement.prepare_scene = [&](core::Scene& scene) -> lfs::Status {
+            const auto prepare_error = [](const std::string_view message) {
+                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::FailedPrecondition,
+                    .domain = lfs::ErrorDomain::Training,
+                    .user_message = std::string(message),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            };
             core::Scene::Transaction transaction(scene);
             for (const auto& [name, transform] : preserved_transforms) {
                 if (scene.getNode(name))
@@ -5808,15 +5816,15 @@ namespace lfs::vis {
                     bind_mask(*scene.getNodeByUuid(node->uuid), mask->second);
                     if (node->camera->mask_asset_uuid() != mask->second.asset ||
                         node->camera->mask_path() != mask->second.path)
-                        return std::unexpected("Reset could not bind a project camera mask");
+                        return prepare_error("Reset could not bind a project camera mask");
                     ++bound;
                 }
             }
             if (flags.size() != disabled.size() || bound != masks.size())
-                return std::unexpected("Reset could not match all disabled or masked cameras");
+                return prepare_error("Reset could not match all disabled or masked cameras");
             if (!flags.empty()) {
                 if (const auto result = scene.setCameraTrainingFlags(flags); !result)
-                    return std::unexpected(std::string(cameraTrainingMaskErrorName(result.error())));
+                    return prepare_error(cameraTrainingMaskErrorName(result.error()));
             }
             return {};
         };

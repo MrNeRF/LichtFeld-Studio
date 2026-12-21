@@ -1862,7 +1862,8 @@ namespace lfs::training {
                         lp.cuda_stream = nullptr;
                         return io::load_mask_image_cpu_decoded(path, lp);
                     } catch (...) {
-                        return core::Tensor{}; // update_mask_area decodes it again and reports the failure
+                        // LFS-CENSUS-OK(empty-catch): update_mask_area decodes it again and reports the failure.
+                        return core::Tensor{};
                     }
                 });
             }
@@ -6882,6 +6883,30 @@ namespace lfs::training {
         result.last_completed_was_autosave =
             last_completed_was_autosave_;
         return result;
+    }
+
+    std::optional<std::uint64_t>
+    Trainer::acknowledge_superseded_unpublished_writer_failure(
+        const std::uint64_t adopted_snapshots) {
+        std::lock_guard lock(project_snapshot_mutex_);
+        if (is_running_.load(std::memory_order_acquire) ||
+            project_writer_in_flight_.load(std::memory_order_acquire) ||
+            requested_project_path_.has_value() ||
+            prepared_project_snapshot_.has_value()) {
+            return std::nullopt;
+        }
+        const std::uint64_t completed =
+            project_snapshot_service_ ? project_snapshot_service_->metrics().completed_snapshots : 0;
+        if (completed > adopted_snapshots && !writer_failed_before_publish_) {
+            return std::nullopt;
+        }
+        if (!writer_failed_before_publish_ && last_project_writer_error_.empty()) {
+            return std::nullopt;
+        }
+        writer_failed_before_publish_ = false;
+        last_project_writer_error_.clear();
+        last_project_writer_typed_error_.reset();
+        return completed;
     }
 
     void Trainer::join_finished_project_writer() {

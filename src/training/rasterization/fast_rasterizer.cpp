@@ -284,7 +284,7 @@ namespace lfs::training {
         using fast_lfs::rasterization::NativeLens;
         using fast_lfs::rasterization::ProjectionKind;
 
-        lfs::Error lens_error(const core::Camera& camera, const std::string& reason) {
+        lfs::Error lens_error(const core::Camera& camera, const std::string_view reason) {
             return lfs::make_error(lfs::ErrorInit{
                 .code = lfs::ErrorCode::InvalidArgument,
                 .domain = lfs::ErrorDomain::Rendering,

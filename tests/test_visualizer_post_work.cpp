@@ -17480,10 +17480,15 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         ASSERT_TRUE(viewer.projectOpen(master, ProjectSwitchDisposition::DiscardChanges));
         ASSERT_TRUE(waitForHydrationComplete(viewer, test.mutex(), test.queue()));
         test.failWriter(master);
+        EXPECT_FALSE(test.lifecycle.prepareTrainerReplacement());
         const auto recovered = temporary_.path / "recovered.licht";
         ASSERT_TRUE(viewer.projectSaveAs(recovered, false));
         ASSERT_TRUE(pumpUntil(test.mutex(), test.queue(), [&] { return !viewer.jobs().anyRunning(JobType::ProjectWrite); }));
         EXPECT_TRUE(std::filesystem::exists(recovered));
+        EXPECT_TRUE(test.lifecycle.prepareTrainerReplacement());
+        const auto metrics = viewer.getTrainer()->get_project_snapshot_metrics();
+        EXPECT_FALSE(metrics.writer_failed_before_publish);
+        EXPECT_TRUE(metrics.last_writer_error.empty());
     }
 
     TEST_F(VisualizerImplResetTest, ScheduledTrainingSaveFailureSurfacesExactlyOnce) {

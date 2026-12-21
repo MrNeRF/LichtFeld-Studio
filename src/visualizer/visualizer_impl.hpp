@@ -69,7 +69,7 @@ namespace lfs::vis {
         project::ProjectLifecycle& lifecycle;
         project::ProjectLifecycle::PreparedTrainingSnapshot snapshot;
         bool preserve_schedule;
-        std::function<std::expected<void, std::string>(core::Scene&)> prepare_scene;
+        std::function<lfs::Status(core::Scene&)> prepare_scene;
     };
 
     namespace shaders {

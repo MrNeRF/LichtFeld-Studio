@@ -660,12 +660,13 @@ namespace lfs::core {
                 detail::ThreeClassAreaResizeCUDA<uint8_t><<<tile_grid, block, 0, cuda_stream>>>(
                     input_h, input_w, output_h, output_w,
                     quadrature_x, quadrature_y, source.ptr<uint8_t>(), output.ptr<float>());
+                LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Three-class mask resize kernel launch");
             } else {
                 detail::ThreeClassAreaResizeCUDA<float><<<tile_grid, block, 0, cuda_stream>>>(
                     input_h, input_w, output_h, output_w,
                     quadrature_x, quadrature_y, source.ptr<float>(), output.ptr<float>());
+                LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Three-class mask resize kernel launch");
             }
-            LFS_CUDA_CHECK_MSG(cudaGetLastError(), "Three-class mask resize kernel launch");
             LFS_CUDA_CHECK_MSG(cudaStreamSynchronize(cuda_stream), "Three-class mask resize completion");
             return output;
         }

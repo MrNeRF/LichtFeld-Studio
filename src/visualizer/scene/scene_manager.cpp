@@ -4479,7 +4479,7 @@ namespace lfs::vis {
             stage.scene->installRestoreSelectionState({});
             if (reset) {
                 if (auto result = reset->prepare_scene(*stage.scene); !result)
-                    return result;
+                    return std::unexpected(std::string(result.error().user_message()));
             }
             const bool trainable = stage.scene->hasTrainingData(dataset_params.temporal_training);
             if (!trainable && reset)

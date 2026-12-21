@@ -589,6 +589,9 @@ namespace lfs::training {
             lfs::core::SplatData* preloaded_model = nullptr);
         [[nodiscard]] ProjectSnapshotRuntimeMetrics
         get_project_snapshot_metrics() const;
+        [[nodiscard]] std::optional<std::uint64_t>
+        acknowledge_superseded_unpublished_writer_failure(
+            std::uint64_t adopted_snapshots);
 
         // Orderly shutdown - GPU sync, wait for async saves, release resources. Idempotent.
         void shutdown();

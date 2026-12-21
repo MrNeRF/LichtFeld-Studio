@@ -725,13 +725,12 @@ namespace lfs::training::kernels {
                 reinterpret_cast<ColorPPISPParams*>(grad_color_params),
                 reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx,
                 restoring_highlight_clamp, gate);
+            LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP backward kernel launch failed");
         };
         if (gate.seal)
             launch.template operator()<true>();
         else
             launch.template operator()<false>();
-
-        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP backward kernel launch failed");
     }
 
     void launch_ppisp_adam_update(float* params, float* exp_avg, float* exp_avg_sq, const float* grad, int num_elements,

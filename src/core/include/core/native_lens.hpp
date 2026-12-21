@@ -16,7 +16,7 @@
 #include <map>
 #include <mutex>
 #include <span>
-#include <string>
+#include <string_view>
 #include <utility>
 
 // The lenses FastGS projects without undistorting their images. One resolver serves the rasterizer that projects
@@ -126,7 +126,7 @@ namespace lfs::core {
     // OPENCV or FULL_OPENCV coefficients (k1 k2 k3 or k1..k6, and none or both of p1 p2) is a DistortedPerspective, a
     // fisheye or thin-prism fisheye a Fisheye. Equirectangular and orthographic cameras, coefficients that are no float
     // vector in a layout undistortion takes, non-finite calibrations and lenses folding at their axis are not projected.
-    inline std::expected<NativeLens, std::string> resolve_native_lens(const Camera& camera) {
+    inline std::expected<NativeLens, std::string_view> resolve_native_lens(const Camera& camera) {
         NativeLens lens;
         const auto model = camera.camera_model_type();
         const bool prepared = camera.is_undistort_prepared();
