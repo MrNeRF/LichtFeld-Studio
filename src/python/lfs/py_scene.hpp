@@ -655,6 +655,7 @@ namespace lfs::python {
         std::vector<PySceneNode> get_active_cameras();
         bool has_active_distorted_cameras() const;
         bool can_undistort_active_cameras() const;
+        bool can_use_gut_active_cameras() const;
         bool has_active_native_non_pinhole_cameras() const;
 
         // Training data

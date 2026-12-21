@@ -4339,3 +4339,105 @@ TEST(BackgroundShTest, ParallaxFittingSharesTheFastGSLensDomain) {
     });
     EXPECT_GT(fast_only, 0);
 }
+
+TEST(BackgroundShTest, CalibratedNativeSkyFloaterVotes) {
+    using lfs::training::BackgroundSHTestAccess;
+    constexpr size_t W = 128, H = 128;
+    const std::array<float, 3> cap_center{0.0f, 0.0f, 0.0f};
+    const auto seal = Tensor::full({H, W}, -2.0f, Device::CUDA, DataType::Float32);
+
+    // 1) Calibrated FISHEYE and THIN_PRISM_FISHEYE: 95 deg behind-plane sky floater, above-horizon
+    //    FG splat, occluded splat behind rendered radial depth, and rear-axis abstention.
+    for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
+        BackgroundSH sky_bg(3);
+        sky_bg.set_gut_lens_domain(false);
+        const auto camera = native_fisheye(model);
+        const auto view = BackgroundSHTestAccess::sky_camera(sky_bg, *camera);
+        ASSERT_TRUE(view.calibrated);
+
+        const float sky_ang = static_cast<float>(95.0 * kPi / 180.0);
+        const float fg_ang = static_cast<float>(40.0 * kPi / 180.0);
+        const float3 p_sky{0.0f, -40.0f * std::sin(sky_ang), 40.0f * std::cos(sky_ang)};
+        const float3 p_fg{4.0f, -10.0f * std::sin(fg_ang), 10.0f * std::cos(fg_ang)};
+        const float3 p_occ{12.0f, -30.0f * std::sin(fg_ang), 30.0f * std::cos(fg_ang)};
+        float2 fg_px{};
+        float fg_depth = 0.0f;
+        ASSERT_TRUE(sky_kernels::project_camera_point(view, p_fg, fg_px, fg_depth));
+        const int gx = static_cast<int>(std::floor(fg_px.x));
+        const int gy = static_cast<int>(std::floor(fg_px.y));
+
+        std::vector<uint8_t> fg_bwd(W * H, 0u);
+        std::vector<float> alpha(W * H, 0.2f), depth(W * H, 0.2f * 50.0f);
+        for (int dy = -2; dy <= 2; ++dy) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                const int x = gx + dx, y = gy + dy;
+                if (x >= 0 && x < static_cast<int>(W) && y >= 0 && y < static_cast<int>(H)) {
+                    const size_t idx = static_cast<size_t>(y) * W + static_cast<size_t>(x);
+                    fg_bwd[idx] = 255u;
+                    alpha[idx] = 0.9f;
+                    depth[idx] = 0.9f * fg_depth;
+                }
+            }
+        }
+        const auto means = Tensor::from_vector(
+            std::vector<float>{p_sky.x, p_sky.y, p_sky.z, p_fg.x, p_fg.y, p_fg.z, p_occ.x, p_occ.y, p_occ.z, 0.0f, 0.0f, -10.0f},
+            {4, 3}, Device::CUDA);
+        const auto op = Tensor::from_vector(std::vector<float>{2.0f, 2.0f, 2.0f, 2.0f}, {4}, Device::CUDA);
+        const auto fg_t = Tensor::from_blob(fg_bwd.data(), {H, W}, Device::CPU, DataType::UInt8).cuda();
+        const auto alpha_t = Tensor::from_vector(alpha, {H, W}, Device::CUDA);
+        const auto depth_t = Tensor::from_vector(depth, {H, W}, Device::CUDA);
+        auto vis = Tensor::zeros({4}, Device::CUDA, DataType::Int32);
+        auto sky_v = Tensor::zeros({4}, Device::CUDA, DataType::Int32);
+        auto fg_v = Tensor::zeros({4}, Device::CUDA, DataType::Int32);
+        sky_bg.accumulate_sky_floater_votes(means, op, Tensor{}, Tensor{}, *camera, seal, fg_t, alpha_t, depth_t,
+                                            cap_center, 0.0f, vis, sky_v, fg_v);
+        EXPECT_EQ(vis.cpu().to_vector_int(), (std::vector<int>{1, 1, 0, 0}));
+        EXPECT_EQ(sky_v.cpu().to_vector_int(), (std::vector<int>{1, 0, 0, 0}));
+        EXPECT_EQ(fg_v.cpu().to_vector_int(), (std::vector<int>{0, 1, 0, 0}));
+    }
+
+    // 2) Calibrated DistortedPerspective (OpenCV pinhole under FastGS): sky vote, FG vote, and z-depth occlusion.
+    BackgroundSH p_sky_bg(3);
+    p_sky_bg.set_gut_lens_domain(false);
+    auto opencv_cam = std::make_shared<Camera>(
+        Tensor::eye(3, Device::CUDA), Tensor::zeros({3}, Device::CUDA), 80.0f, 80.0f, 64.0f, 64.0f,
+        Tensor::from_vector(std::vector<float>{-0.12f, 0.03f}, {2}, Device::CPU),
+        Tensor::from_vector(std::vector<float>{0.001f, -0.001f}, {2}, Device::CPU),
+        CameraModelType::PINHOLE, "opencv_sky_votes", "", std::filesystem::path{}, static_cast<int>(W),
+        static_cast<int>(H), 0);
+    const auto p_view = BackgroundSHTestAccess::sky_camera(p_sky_bg, *opencv_cam);
+    ASSERT_TRUE(p_view.calibrated && p_view.model == sky::kModelPinhole);
+    const float3 ps{-2.0f, -6.0f, 20.0f}, pf{3.0f, -3.0f, 10.0f}, po{9.0f, -9.0f, 30.0f};
+    float2 pfg_px{};
+    float pfg_z = 0.0f;
+    ASSERT_TRUE(sky_kernels::project_camera_point(p_view, pf, pfg_px, pfg_z));
+    EXPECT_NEAR(pfg_z, 10.0f, 1e-4f);
+    std::vector<uint8_t> fg_bwd(W * H, 0u);
+    std::vector<float> alpha(W * H, 0.1f), depth(W * H, 0.1f * 50.0f);
+    const int px0 = static_cast<int>(std::floor(pfg_px.x)), py0 = static_cast<int>(std::floor(pfg_px.y));
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            const int x = px0 + dx, y = py0 + dy;
+            if (x >= 0 && x < static_cast<int>(W) && y >= 0 && y < static_cast<int>(H)) {
+                const size_t idx = static_cast<size_t>(y) * W + static_cast<size_t>(x);
+                fg_bwd[idx] = 255u;
+                alpha[idx] = 0.9f;
+                depth[idx] = 0.9f * pfg_z;
+            }
+        }
+    }
+    const auto means = Tensor::from_vector(
+        std::vector<float>{ps.x, ps.y, ps.z, pf.x, pf.y, pf.z, po.x, po.y, po.z}, {3, 3}, Device::CUDA);
+    const auto op = Tensor::from_vector(std::vector<float>{2.0f, 2.0f, 2.0f}, {3}, Device::CUDA);
+    auto vis = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
+    auto sky_v = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
+    auto fg_v = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
+    p_sky_bg.accumulate_sky_floater_votes(means, op, Tensor{}, Tensor{}, *opencv_cam, seal,
+                                          Tensor::from_blob(fg_bwd.data(), {H, W}, Device::CPU, DataType::UInt8).cuda(),
+                                          Tensor::from_vector(alpha, {H, W}, Device::CUDA),
+                                          Tensor::from_vector(depth, {H, W}, Device::CUDA),
+                                          cap_center, 0.0f, vis, sky_v, fg_v);
+    EXPECT_EQ(vis.cpu().to_vector_int(), (std::vector<int>{1, 1, 0}));
+    EXPECT_EQ(sky_v.cpu().to_vector_int(), (std::vector<int>{1, 0, 0}));
+    EXPECT_EQ(fg_v.cpu().to_vector_int(), (std::vector<int>{0, 1, 0}));
+}

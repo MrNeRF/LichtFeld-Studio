@@ -997,6 +997,7 @@
     "button.remove": "Usuń",
     "distorted_warning.title": "Wykryto zniekształcone obrazy",
     "distorted_warning.message": "Wykryto zniekształcone obrazy. Włącz korekcję zniekształceń lub GUT, aby trenować z kamerami ze zniekształceniami.",
+    "distorted_warning.unsupported": "Jedna z aktywnych kamer ma nieobsługiwany model lub nieprawidłową kalibrację. Sprawdź ogniskowe i współczynniki zniekształceń lub wyłącz kamerę na czas treningu.",
     "distorted_warning.btn_undistort": "Korekcja zniekształceń",
     "distorted_warning.btn_gut": "GUT",
     "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",

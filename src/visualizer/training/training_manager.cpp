@@ -203,7 +203,6 @@ namespace lfs::vis {
         void refreshCameraEvaluationSplit(
             std::vector<std::shared_ptr<lfs::core::Camera>> cameras,
             const core::param::TrainingParameters& params) {
-            const bool hold_out = params.optimization.holds_out_eval_images();
             std::erase_if(cameras, [](const auto& camera) {
                 return !camera || !camera->has_image();
             });
@@ -215,15 +214,12 @@ namespace lfs::vis {
                     return lhs->uid() < rhs->uid();
                 });
 
-            const auto split_interval = static_cast<size_t>(std::max(1, params.dataset.test_every));
-            size_t eval_count = 0;
-            for (size_t i = 0; i < cameras.size(); ++i) {
-                const bool is_eval = hold_out && (i % split_interval) == 0;
-                cameras[i]->set_split(
-                    is_eval ? lfs::core::CameraSplit::Eval
-                            : lfs::core::CameraSplit::Train);
-                eval_count += is_eval;
-            }
+            lfs::training::assignEvaluationSplit(
+                params, cameras, std::max(1, params.dataset.test_every));
+            const size_t eval_count = static_cast<size_t>(std::ranges::count_if(
+                cameras, [](const auto& camera) {
+                    return camera->split() == lfs::core::CameraSplit::Eval;
+                }));
 
             LOG_INFO(
                 "Refreshed camera evaluation split: {} train, {} val images",

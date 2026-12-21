@@ -215,8 +215,9 @@ namespace fast_lfs::rasterization::kernels::forward {
                     j22 * w2c_r2.x + j23 * w2c_r3.x,
                     j22 * w2c_r2.y + j23 * w2c_r3.y,
                     j22 * w2c_r2.z + j23 * w2c_r3.z);
+                [[maybe_unused]] native::Projection<float> projection;
                 if constexpr (NATIVE) {
-                    const auto projection = native::project<float>(
+                    projection = native::project<float>(
                         lens..., fx, fy, cx, cy, cam_point.x, cam_point.y, cam_point.z);
                     if (!projection.valid)
                         active = false;
@@ -348,7 +349,14 @@ namespace fast_lfs::rasterization::kernels::forward {
                                 extent_y_full = power_threshold_factor * sqrtf(cov2d.z);
                                 if (primitive_depth_planes != nullptr) {
                                     depth_plane = make_float3(inv_depth, 0.0f, 0.0f);
-                                    if (!NATIVE && surface_depth) {
+                                    if constexpr (NATIVE) {
+                                        native::SurfacePlane plane;
+                                        if (surface_depth && native::surface_plane(
+                                                                 lens..., projection, mean3d - cam_position[0], rotation, variance,
+                                                                 w2c_r1, w2c_r2, w2c_r3, cov2d, make_float4(conic, output_opacity),
+                                                                 kernel_size, plane))
+                                            depth_plane = make_float3(inv_depth, plane.slope.x, plane.slope.y);
+                                    } else if (surface_depth) {
                                         const float3 d_world = mean3d - cam_position[0];
                                         const float3 d_local = make_float3(
                                             rotation.m11 * d_world.x + rotation.m21 * d_world.y + rotation.m31 * d_world.z,

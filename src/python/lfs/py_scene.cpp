@@ -1127,6 +1127,26 @@ namespace lfs::python {
         return has_any;
     }
 
+    bool PyScene::can_use_gut_active_cameras() const {
+        if (!scene_)
+            return false;
+        const auto cameras = scene_->getActiveCameras();
+        return !cameras.empty() && std::ranges::all_of(cameras, [](const auto& cam) {
+            if (!cam || cam->camera_model_type() == core::CameraModelType::ORTHO)
+                return false;
+            if (cam->is_undistort_prepared())
+                return core::fastgs_projects_natively(*cam);
+            if (!core::undistortion_supports(*cam))
+                return false;
+            // gsplat uploads thin-prism tensors at exactly four coefficients each.
+            if (cam->camera_model_type() == core::CameraModelType::THIN_PRISM_FISHEYE) {
+                const auto valid = [](const core::Tensor& t) { return t.numel() == 0 || t.numel() == 4; };
+                return valid(cam->radial_distortion()) && valid(cam->tangential_distortion());
+            }
+            return true;
+        });
+    }
+
     bool PyScene::has_active_native_non_pinhole_cameras() const {
         if (!scene_) {
             return false;
@@ -2319,7 +2339,8 @@ Returns:
             .def("get_active_cameras", &PyScene::get_active_cameras, "Get camera nodes enabled for training")
             .def("has_active_distorted_cameras", &PyScene::has_active_distorted_cameras, "Check if any active camera enabled for training needs Undistort or GUT because FastGS cannot render its lens as it is")
             .def("can_undistort_active_cameras", &PyScene::can_undistort_active_cameras, "Check if all active cameras needing Undistort or GUT can be undistorted")
-            .def("has_active_native_non_pinhole_cameras", &PyScene::has_active_native_non_pinhole_cameras, "Check if FastGS renders any active camera through its fisheye or distorted pinhole lens rather than as a plain pinhole, which surface-consistent depth and pose optimization do not support")
+            .def("can_use_gut_active_cameras", &PyScene::can_use_gut_active_cameras, "Check whether GUT supports every active camera and its calibration")
+            .def("has_active_native_non_pinhole_cameras", &PyScene::has_active_native_non_pinhole_cameras, "Check if FastGS renders any active camera through its fisheye or distorted pinhole lens")
             // Training data
             .def("has_training_data", &PyScene::has_training_data, "Check if training dataset is loaded")
             .def_prop_rw("is_point_cloud_modified", &PyScene::is_point_cloud_modified, &PyScene::set_point_cloud_modified, "Whether the point cloud has been modified since loading")

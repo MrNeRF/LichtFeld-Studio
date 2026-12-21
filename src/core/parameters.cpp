@@ -1243,8 +1243,7 @@ namespace lfs::core {
             if (auto error = validate_strategy_backend(*this); !error.empty())
                 return error;
             if (gut && pose_opt)
-                return "pose_opt needs the standard rasterizer and cannot be combined with GUT "
-                       "(train distorted cameras with --undistort instead)";
+                return "pose_opt requires FastGS and cannot be combined with GUT";
             if (use_exposure_correction &&
                 (use_bilateral_grid || use_ppisp || ppisp_use_controller || ppisp_freeze_from_sidecar)) {
                 return "use_exposure_correction cannot be combined with use_bilateral_grid, "
@@ -1637,7 +1636,7 @@ namespace lfs::core {
             if (canonical == kTrainingProfileLidar) {
                 training_profile = std::string(kTrainingProfileLidar);
                 gut = false;
-                undistort = true;
+                undistort = false;
                 bg_mode = BackgroundMode::Skysphere;
                 bg_modulation = false;
                 flat_init = true;

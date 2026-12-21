@@ -75,19 +75,18 @@ namespace lfs::training::kernels {
                 return;
             }
 
-            // Elastic dual-lens coupling path: rigid rotation (shared 3-DoF rho) + exact lever-arm torque
-            // o_eff x (W g_c) + optional shared inter-lens translation calibration (shared_trans) and
-            // bounded per-rig secondary translation micro-slack (sec_trans) for rolling-shutter motion.
+            // Only slot 1 learns calibration and per-frame translation. Fixed secondaries (slot 2)
+            // use the measured transform, including its lever arm in the pose pullback.
             const uint8_t slot = draw_lens_slot[step.draw];
-            const bool is_sec = (slot == 1u);
-            const bool use_rho = (is_sec && shared_rho != nullptr);
+            const bool elastic = (slot == 1u);
+            const bool use_rho = (elastic && shared_rho != nullptr);
             const float* F_draw = draw_to_owner + 9 * step.draw;
             const float* R_lens = lens_to_owner + 9 * step.draw;
             const float* o_draw = draw_offset + 3 * step.draw;
             float* sec_row = (sec_trans != nullptr) ? (sec_trans + row * 3) : nullptr;
 
             float o_eff[3] = {o_draw[0], o_draw[1], o_draw[2]};
-            if (is_sec) {
+            if (elastic) {
                 if (shared_trans != nullptr) {
                     o_eff[0] += shared_trans[0];
                     o_eff[1] += shared_trans[1];
@@ -157,7 +156,7 @@ namespace lfs::training::kernels {
             // => dL/d(o_eff)[r] = -owner_gradient[r,3] + (W_owner * g_c)[r].
             float grad_oe[3] = {0.0f, 0.0f, 0.0f};
             bool grad_oe_finite = false;
-            if (is_sec) {
+            if (elastic) {
                 for (int r = 0; r < 3; ++r) {
                     grad_oe[r] = -owner_gradient[r * 4 + 3] +
                                  cur_owner[r * 4 + 0] * grad_cam_position[0] +
@@ -212,7 +211,7 @@ namespace lfs::training::kernels {
                 shared_step[0] = ts;
             }
 
-            if (is_sec && grad_oe_finite && step.lr_shared_trans > 0.0f && shared_trans != nullptr &&
+            if (elastic && grad_oe_finite && step.lr_shared_trans > 0.0f && shared_trans != nullptr &&
                 shared_trans_m != nullptr && shared_trans_v != nullptr && shared_trans_step != nullptr) {
                 const float tst = shared_trans_step[0] + 1.0f;
                 const float b1 = 1.0f - powf(step.beta1, tst);
@@ -233,7 +232,7 @@ namespace lfs::training::kernels {
                 shared_trans_step[0] = tst;
             }
 
-            if (is_sec && grad_oe_finite && step.lr_sec_trans > 0.0f && sec_row != nullptr &&
+            if (elastic && grad_oe_finite && step.lr_sec_trans > 0.0f && sec_row != nullptr &&
                 sec_trans_m != nullptr && sec_trans_v != nullptr && sec_trans_step != nullptr) {
                 const float ts2 = sec_trans_step[row] + 1.0f;
                 const float b1 = 1.0f - powf(step.beta1, ts2);
@@ -260,9 +259,9 @@ namespace lfs::training::kernels {
             camera_pose::compose(start, off, owner_pose, owner_center);
             for (int i = 0; i < step.draw_count; ++i) {
                 const int d = step.first_draw + i;
-                const bool d_sec = (draw_lens_slot[d] == 1u);
+                const bool elastic_draw = (draw_lens_slot[d] == 1u);
                 float d_off[3] = {draw_offset[3 * d + 0], draw_offset[3 * d + 1], draw_offset[3 * d + 2]};
-                if (d_sec) {
+                if (elastic_draw) {
                     if (shared_trans != nullptr) {
                         d_off[0] += shared_trans[0];
                         d_off[1] += shared_trans[1];
@@ -280,7 +279,7 @@ namespace lfs::training::kernels {
                     lens_to_owner + 9 * d,
                     d_off,
                     shared_rho,
-                    d_sec,
+                    elastic_draw,
                     w2c + 16 * i,
                     cam_position + 3 * i);
             }

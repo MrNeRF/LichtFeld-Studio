@@ -3661,6 +3661,7 @@ namespace lfs::training {
 
         auto projector = std::make_unique<LidarPriorProjector>();
         LidarPriorProjector::Config proj_cfg{};
+        proj_cfg.native_lens_domain = !params_.optimization.gut;
         if (!projector->initialize(lidar_cloud->means, lidar_cloud->normals, proj_cfg, lidar_cloud->reflectivity)) {
             LOG_WARN("Failed to initialize LiDAR prior projector from seed point cloud; falling back to sidecar priors");
             return;
@@ -4396,7 +4397,8 @@ namespace lfs::training {
                     [](std::size_t file, std::size_t total) {
                         if (file == 1 || file == total || file % 256 == 0)
                             LOG_INFO("Depth anchors: checking depth file {}/{}", file, total);
-                    });
+                    },
+                    !params_.optimization.gut);
                 fingerprint_ms += phase_ms(start);
             }
             nvtxRangePush("depth_anchors/read_sidecar");
@@ -4462,7 +4464,8 @@ namespace lfs::training {
                     [](std::size_t started, std::size_t total) {
                         if (started == 1 || started == total || started % 256 == 0)
                             LOG_INFO("Depth anchors: fitting photograph {}/{}", started, total);
-                    });
+                    },
+                    !params_.optimization.gut);
             }
             source_ms = phase_ms(compute_start);
             if (!sidecar.empty() && !writeDepthAnchorSidecar(sidecar, raw, fingerprint)) {
@@ -4899,6 +4902,12 @@ namespace lfs::training {
     }
 
     namespace {
+        bool has_native_lens(const std::vector<std::shared_ptr<core::Camera>>& cameras) {
+            return std::ranges::any_of(cameras, [](const auto& camera) {
+                return renders_through_calibrated_lens(*camera);
+            });
+        }
+
         std::vector<std::array<float, 3>> deduplicated_camera_centers(
             const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
             std::unordered_set<int> photographs;
@@ -5209,15 +5218,7 @@ namespace lfs::training {
                                 return lhs->image_name() < rhs->image_name();
                             return lhs->uid() < rhs->uid();
                         });
-                    const int test_every = effectiveEvaluationStride(params, source_cameras.size());
-                    for (size_t i = 0; i < source_cameras.size(); ++i) {
-                        const bool is_val =
-                            hold_out &&
-                            (i % static_cast<size_t>(test_every)) == 0;
-                        source_cameras[i]->set_split(
-                            is_val ? lfs::core::CameraSplit::Eval
-                                   : lfs::core::CameraSplit::Train);
-                    }
+                    assignEvaluationSplit(params, source_cameras);
                 }
 
                 if (params.optimization.enable_eval && params.optimization.eval_all) {
@@ -5535,9 +5536,10 @@ namespace lfs::training {
                         return std::unexpected(std::string(held_out.error().user_message()));
                     held_out_pose_groups_ = std::move(*held_out);
                 }
+                const bool couple_rigs = params.optimization.use_lidar_priors || has_native_lens(train_dataset_->get_cameras());
                 auto refinement = CameraPoseRefinement::create(std::move(*train),
                                                                static_cast<int>(params.optimization.iterations),
-                                                               params.optimization.use_lidar_priors);
+                                                               couple_rigs);
                 if (!refinement)
                     return std::unexpected(std::string(refinement.error().user_message()));
                 pose_refinement_ = std::move(refinement).value();
@@ -9743,20 +9745,10 @@ namespace lfs::training {
                             .detection = LFS_SOURCE_SITE_CURRENT(),
                         });
                     }
-                } else if (!params_.optimization.undistort && renders_through_calibrated_lens(*cam)) {
-                    if (params_.optimization.surface_consistent_depth) {
-                        return lfs::make_error(lfs::ErrorInit{
-                            .code = lfs::ErrorCode::InvalidArgument,
-                            .domain = lfs::ErrorDomain::Training,
-                            .user_message = params_.optimization.headless
-                                                ? "Surface-consistent depth needs pinhole views. Use --undistort or --gut to train fisheye or distorted cameras with it."
-                                                : "Surface-consistent depth needs pinhole views. Enable Undistort or GUT in the Training panel to train fisheye or distorted cameras with it.",
-                            .detection = LFS_SOURCE_SITE_CURRENT(),
-                        });
-                    }
-                } else if (!cam->is_undistort_prepared()) {
+                } else if (!cam->is_undistort_prepared() &&
+                           (params_.optimization.undistort || !renders_through_calibrated_lens(*cam))) {
                     // A pinhole is distorted unless FastGS projects it as a plain pinhole, so all-zero coefficients
-                    // train; without undistortion the OpenCV lenses it projects took the branch above.
+                    // train; calibrated native lenses bypass this check.
                     const auto plain_pinhole = [&] {
                         const auto lens = resolve_fastgs_lens(*cam);
                         return lens && lens->kind == fast_lfs::rasterization::ProjectionKind::Pinhole;
@@ -11397,7 +11389,7 @@ namespace lfs::training {
                         if (in_void_seed_window && !step_params.geometry_frozen() &&
                             pending_void_log_scales_.size() < 512 && !in_popspa &&
                             !in_sparsification && fast_ctx.has_value() && fast_ctx->tile_x_offset == 0 &&
-                            fast_ctx->tile_y_offset == 0 && fastgs_pinhole_render() &&
+                            fast_ctx->tile_y_offset == 0 &&
                             (sfm_seal_labels_valid || lidar_solid_labels_valid) &&
                             output.alpha.is_valid() && output.depth.is_valid() &&
                             output.alpha.numel() == output.depth.numel()) {
@@ -11456,6 +11448,13 @@ namespace lfs::training {
                                     const uint8_t* gp_u8 = gt_is_u8 ? gt_cpu.ptr<uint8_t>() : nullptr;
                                     const auto [fx, fy, cx, cy] = cam->get_intrinsics();
                                     assert(vw == cam->image_width() && vh == cam->image_height());
+                                    const auto& void_lens = fast_ctx->forward_ctx.lens;
+                                    const bool void_native_lens =
+                                        void_lens.kind != fast_lfs::rasterization::ProjectionKind::Pinhole;
+                                    const bool void_fisheye =
+                                        void_lens.kind == fast_lfs::rasterization::ProjectionKind::Fisheye;
+                                    const core::UndistortParams void_lens_params =
+                                        void_native_lens ? native_lens_params(*cam, void_lens) : core::UndistortParams{};
                                     const bool solid_depth_along_ray =
                                         cam->is_undistort_prepared() &&
                                         lfs::core::keeps_ray_distance(cam->undistort_params());
@@ -11484,15 +11483,35 @@ namespace lfs::training {
                                         const int x = void_cells[ci].first;
                                         const int y = void_cells[ci].second;
                                         const size_t pidx = static_cast<size_t>(y) * vw + x;
-                                        const float rx = (static_cast<float>(x) + 0.5f - cx) / fx;
-                                        const float ry = (static_cast<float>(y) + 0.5f - cy) / fy;
-                                        const float rz = 1.0f;
+                                        float rx = (static_cast<float>(x) + 0.5f - cx) / fx;
+                                        float ry = (static_cast<float>(y) + 0.5f - cy) / fy;
+                                        float rz = 1.0f;
+                                        if (void_native_lens) {
+                                            float3 ray_dir{};
+                                            if (!parent::unproject(void_lens_params, static_cast<float>(x) + 0.5f,
+                                                                   static_cast<float>(y) + 0.5f,
+                                                                   void_lens.domain_limit, ray_dir))
+                                                continue;
+                                            if (void_fisheye) {
+                                                // Native fisheye depths (both LiDAR solid and FastGS render) are
+                                                // radial distances ||p_cam|| along the unit ray.
+                                                rx = ray_dir.x;
+                                                ry = ray_dir.y;
+                                                rz = ray_dir.z;
+                                            } else {
+                                                if (!(ray_dir.z > 1e-4f))
+                                                    continue;
+                                                rx = ray_dir.x / ray_dir.z;
+                                                ry = ray_dir.y / ray_dir.z;
+                                                rz = 1.0f;
+                                            }
+                                        }
                                         float d_seed = 0.0f;
                                         bool has_verified_lidar_depth = false;
                                         if (lidar_sdp != nullptr) {
                                             const float sd = lidar_sdp[pidx];
                                             if (std::isfinite(sd) && sd > 0.25f && sd < 20000.0f) {
-                                                d_seed = solid_depth_along_ray
+                                                d_seed = (!void_native_lens && solid_depth_along_ray)
                                                              ? sd / std::sqrt(rx * rx + ry * ry + 1.0f)
                                                              : sd;
                                                 has_verified_lidar_depth = true;
@@ -11897,9 +11916,7 @@ namespace lfs::training {
                                     trans_exp_ptr, mask_tile, lidar_depth_buffer_,
                                     proj_stream, tx, ty, cam->image_width(), cam->image_height());
                             }
-                            if (fastgs_path && !in_popspa && !in_sparsification &&
-                                cam->camera_model_type() == lfs::core::CameraModelType::PINHOLE &&
-                                fastgs_pinhole_render()) {
+                            if (fastgs_path && fast_ctx && !in_popspa && !in_sparsification) {
                                 const float los_view_weight = temporal_fastgs ? view_weight : 1.0f;
                                 bool set_lidar_ray_grid = false;
                                 const bool los_using_solid_depth =
@@ -11969,8 +11986,9 @@ namespace lfs::training {
                                 }
                                 if (set_lidar_ray_grid) {
                                     const auto los_ray_grid = depth_prior_ray_grid(*cam, tx, ty);
+                                    // Only prepared views need radial-to-z conversion. Native fisheyes compare ranges.
+                                    fused_extra_gradients.lidar_depth_is_radial = los_ray_grid.has_value();
                                     if (los_ray_grid) {
-                                        fused_extra_gradients.lidar_depth_is_radial = true;
                                         fused_extra_gradients.lidar_ray_fx = los_ray_grid->fx;
                                         fused_extra_gradients.lidar_ray_fy = los_ray_grid->fy;
                                         fused_extra_gradients.lidar_ray_cx = los_ray_grid->cx;
@@ -11980,7 +11998,7 @@ namespace lfs::training {
                             }
                         } else if (run_fastgs_gaussian_backward && !lidar_solid_labels_valid && sfm_seal_labels_valid &&
                                    skybox_ && !skybox_->has_sfm_support() &&
-                                   !in_popspa && !in_sparsification && fastgs_pinhole_render() &&
+                                   !in_popspa && !in_sparsification && fast_ctx &&
                                    sfm_seal_depth_buffer_.is_valid() && output.alpha.is_valid()) {
                             constexpr int kSfmSealStartIter = 1500;
                             constexpr int kSfmSealFullIter = 4500;
@@ -12052,7 +12070,7 @@ namespace lfs::training {
                             step_params.lidar_solid_field && lidar_prior_projector_->has_solid_field() &&
                             step_params.lidar_solid_opacity > 0.0f &&
                             !(lidar_solid_labels_valid && fused_extra_gradients.lidar_solid_weight > 0.0f) &&
-                            fastgs_pinhole_render() && output.alpha.is_valid()) {
+                            fast_ctx && output.alpha.is_valid()) {
                             constexpr int kBandStartIter = 1500;
                             constexpr int kBandFullIter = 4500;
                             const bool sfm_seal_this_iter =
@@ -12127,6 +12145,9 @@ namespace lfs::training {
                         // Enable conservative tangential gap-closing band_tau -> grad_conic strictly
                         // on measured LiDAR solid wall pixels (never on sentinels, sky, or masked pixels).
                         if (run_fastgs_gaussian_backward &&
+                            // The band conic term shares RGB's pose input. Keep scalar penalties on native pose steps.
+                            (fastgs_pinhole_render() || !fused_extra_gradients.grad_w2c ||
+                             !fused_extra_gradients.value_only_geometry_grad) &&
                             ((lidar_solid_labels_valid && fused_extra_gradients.lidar_solid_weight > 0.0f) ||
                              fused_extra_gradients.lidar_band_weight > 0.0f)) {
                             fused_extra_gradients.lidar_band_conic_scale = 0.5f;
@@ -14453,7 +14474,7 @@ namespace lfs::training {
                               .skybox = (skybox_active() && skybox_)
                                             ? skybox_.get()
                                             : nullptr,
-                              .couple_rigs = pose_refinement_->is_rig_coupled(),
+                              .couple_rigs = pose_refinement_->is_rig_coupled() || has_native_lens(val_dataset_->get_cameras()),
                               .shared_rho = pose_refinement_->shared_rho(),
                               .shared_trans = pose_refinement_->shared_trans(),
                           });

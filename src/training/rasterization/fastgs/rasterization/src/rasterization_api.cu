@@ -644,11 +644,6 @@ namespace fast_lfs::rasterization {
             outputs.error_message = "Invalid edge-score inputs in backward_raw";
             return outputs;
         }
-        if (forward_ctx.lens.kind != ProjectionKind::Pinhole && grad_w2c_ptr != nullptr) {
-            release_forward_context(forward_ctx);
-            outputs.error_message = "FastGS camera gradients support pinhole projection only";
-            return outputs;
-        }
 
         try {
             // Validate required inputs using pure CUDA validation

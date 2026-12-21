@@ -10,6 +10,7 @@
 #include <type_traits>
 
 #if defined(__CUDACC__)
+#include "rasterization_config.h"
 #define LFS_NATIVE_HD __host__ __device__ __forceinline__
 #else
 #define LFS_NATIVE_HD inline
@@ -54,6 +55,19 @@ namespace fast_lfs::rasterization {
                                                    const float conic_x, const float conic_z) {
             return cov_xx > 0.0f && cov_yy > 0.0f && finite(cov_xx) && finite(cov_yy) &&
                    conic_x > 0.0f && conic_z > 0.0f && finite(conic_x) && finite(conic_z);
+        }
+
+        // -Q G Q, Q = inverse covariance. Fold the scale into the normalized inverse
+        // determinant: 1/(s det(C/s)) = 1/(det(C)/s). Reuse the forward determinant
+        // to avoid cancellation after normalization. Neither s nor 1/det is squared.
+        template <typename Vec3>
+        LFS_NATIVE_HD Vec3 inverse_covariance_grad(float a, float b, float c, float det, Vec3 g) {
+            const float s = fmaxf(fmaxf(fabsf(a), fabsf(b)), fabsf(c));
+            const float inv = 1.f / (det / s);
+            const float x = (c / s) * inv, y = -(b / s) * inv, z = (a / s) * inv;
+            const float u = x * g.x + y * g.y, v = x * g.y + y * g.z;
+            return {-(u * x + v * y), -(u * y + v * z),
+                    -((y * g.x + z * g.y) * y + (y * g.y + z * g.z) * z)};
         }
 
         // Pixel and tile boxes are packed as ushorts. Leave room on both sides for closed-edge rounding.
@@ -293,6 +307,114 @@ namespace fast_lfs::rasterization {
         }
 
 #if defined(__CUDACC__)
+        struct SparseLens {
+            NativeLens calibration;
+            bool value_only;
+        };
+
+        // Columns of [d J; n^T]^-1. Normalize the pixel rows independently so the
+        // conditioning test is relative to focal length, including at the horizon.
+        struct RayDifferential {
+            float3 n, du, dv, normal;
+        };
+
+        __device__ __forceinline__ bool finite3(float3 v) {
+            return finite(v.x) && finite(v.y) && finite(v.z);
+        }
+
+        __device__ __forceinline__ bool ray_differential(const Projection<float>& p, bool radial, RayDifferential& r) {
+            r.n = radial ? make_float3(p.ux, p.uy, p.uz) : make_float3(0.f, 0.f, 1.f);
+            float3 u = p.depth * make_float3(p.j[0], p.j[1], p.j[2]);
+            float3 v = p.depth * make_float3(p.j[3], p.j[4], p.j[5]);
+            const float su = fmaxf(fabsf(u.x), fmaxf(fabsf(u.y), fabsf(u.z)));
+            const float sv = fmaxf(fabsf(v.x), fmaxf(fabsf(v.y), fabsf(v.z)));
+            if (!(su > 0 && sv > 0 && finite(su) && finite(sv)))
+                return false;
+            u = u / su;
+            v = v / sv;
+            const float3 cofactor = cross(v, r.n);
+            const float det = dot(u, cofactor);
+            if (!(fabsf(det) * fminf(su, sv) > 1e-5f * fmaxf(su, sv)))
+                return false;
+            r.du = (cofactor / det) / su;
+            r.dv = (cross(r.n, u) / det) / sv;
+            r.normal = cross(u, v) / det;
+            return finite3(r.du) && finite3(r.dv) && finite3(r.normal);
+        }
+
+        template <class Matrix>
+        __device__ __forceinline__ float3 rotate(const Matrix& m, float3 x) {
+            return make_float3(m.m11 * x.x + m.m12 * x.y + m.m13 * x.z,
+                               m.m21 * x.x + m.m22 * x.y + m.m23 * x.z,
+                               m.m31 * x.x + m.m32 * x.y + m.m33 * x.z);
+        }
+
+        template <class Matrix>
+        __device__ __forceinline__ float3 rotate_transpose(const Matrix& m, float3 x) {
+            return make_float3(m.m11 * x.x + m.m21 * x.y + m.m31 * x.z,
+                               m.m12 * x.x + m.m22 * x.y + m.m32 * x.z,
+                               m.m13 * x.x + m.m23 * x.y + m.m33 * x.z);
+        }
+
+        __device__ __forceinline__ float2 apply_symmetric(float3 c, float2 x) {
+            return make_float2(c.x * x.x + c.y * x.y, c.y * x.x + c.z * x.y);
+        }
+
+        struct SurfacePlane {
+            RayDifferential ray;
+            float3 inv_var, m, q;
+            float2 raw, h, slope, ch;
+            float inv_kappa, lambda, quad, threshold, limit;
+            bool limited;
+        };
+
+        // Recompute the same branch in backward. A valid zero slope still has a derivative.
+        template <class Matrix>
+        __device__ __forceinline__ bool surface_plane(
+            const NativeLens& lens, const Projection<float>& p, float3 x, const Matrix& rotation,
+            float3 variance, float4 w0, float4 w1, float4 w2, float3 c, float4 ho, float kernel,
+            SurfacePlane& s) {
+            if (!ray_differential(p, lens.kind == ProjectionKind::Fisheye, s.ray))
+                return false;
+            const float3 u = rotate_transpose(rotation, x);
+            s.inv_var = make_float3(1.f / fmaxf(variance.x, 1e-12f), 1.f / fmaxf(variance.y, 1e-12f), 1.f / fmaxf(variance.z, 1e-12f));
+            s.m = s.inv_var * u;
+            const float kappa = dot(u, s.m);
+            if (!(finite(kappa) && kappa > 1e-20f))
+                return false;
+            s.inv_kappa = 1.f / kappa;
+            s.q = rotate(rotation, s.m) * s.inv_kappa;
+            const float3 qc = make_float3(dot(make_float3(w0), s.q), dot(make_float3(w1), s.q), dot(make_float3(w2), s.q));
+            s.raw = make_float2(dot(qc, s.ray.du), dot(qc, s.ray.dv));
+            s.lambda = dot(qc, s.ray.normal);
+            const float3 conic = make_float3(ho);
+            if (!(finite3(c) && finite3(conic) && c.x > 0 && c.z > 0 && conic.x > 0 && conic.z > 0 && finite(s.lambda)))
+                return false;
+            s.h = s.raw - kernel * apply_symmetric(conic, s.raw);
+            s.ch = apply_symmetric(c, s.h);
+            s.quad = dot(s.h, s.ch);
+            // Near singular ellipses lose the small eigenvalue in float. Reject
+            // footprints whose rounded conic cannot reliably bound the slope.
+            if (c.y * c.y > 0.999f * c.x * c.z || conic.y * conic.y > 0.999f * conic.x * conic.z) {
+                const double det = double(c.x) * c.z - double(c.y) * c.y;
+                const double inv_det = double(conic.x) * conic.z - double(conic.y) * conic.y;
+                if (!(det > 1e-5 * double(c.x) * c.z && inv_det > 1e-5 * double(conic.x) * conic.z))
+                    return false;
+                const double a = double(c.x) * s.h.x + double(c.y) * s.h.y;
+                const double b = double(c.y) * s.h.x + double(c.z) * s.h.y;
+                s.ch = make_float2(float(a), float(b));
+                s.quad = float(a * s.h.x + b * s.h.y);
+            }
+            s.threshold = 2.f * logf(ho.w * config::min_alpha_threshold_rcp);
+            const float rho = p.depth * sqrtf(s.threshold * s.quad);
+            if (!(s.threshold >= 0 && s.quad >= 0 && finite(rho)) || (s.quad == 0 && (s.h.x != 0 || s.h.y != 0)))
+                return false;
+            s.limited = rho > 0.5f;
+            s.limit = s.limited ? 0.5f / rho : 1.f;
+            s.slope = s.limit * s.h;
+            return finite(s.slope.x) && finite(s.slope.y);
+        }
+
         // Row (j0, j1, j2) of the camera-space Jacobian times the world-to-camera rotation.
         __device__ __forceinline__ float3 jw_row(const float j0, const float j1, const float j2,
                                                  const float4 w2c_r1, const float4 w2c_r2, const float4 w2c_r3) {
@@ -304,14 +426,14 @@ namespace fast_lfs::rasterization {
         __device__ __forceinline__ float3 mean3d_cam_grad(
             const NativeLens& lens, const Projection<float>& projection, const float fx, const float fy,
             const float2 grad_mean2d, const float grad_depth, const float3 grad_jw_r1, const float3 grad_jw_r2,
-            const float4 w2c_r1, const float4 w2c_r2, const float4 w2c_r3) {
+            const float4 w2c_r1, const float4 w2c_r2, const float4 w2c_r3, float3 jac0 = {}, float3 jac1 = {}) {
             const float grad_j[6] = {
-                w2c_r1.x * grad_jw_r1.x + w2c_r1.y * grad_jw_r1.y + w2c_r1.z * grad_jw_r1.z,
-                w2c_r2.x * grad_jw_r1.x + w2c_r2.y * grad_jw_r1.y + w2c_r2.z * grad_jw_r1.z,
-                w2c_r3.x * grad_jw_r1.x + w2c_r3.y * grad_jw_r1.y + w2c_r3.z * grad_jw_r1.z,
-                w2c_r1.x * grad_jw_r2.x + w2c_r1.y * grad_jw_r2.y + w2c_r1.z * grad_jw_r2.z,
-                w2c_r2.x * grad_jw_r2.x + w2c_r2.y * grad_jw_r2.y + w2c_r2.z * grad_jw_r2.z,
-                w2c_r3.x * grad_jw_r2.x + w2c_r3.y * grad_jw_r2.y + w2c_r3.z * grad_jw_r2.z};
+                w2c_r1.x * grad_jw_r1.x + w2c_r1.y * grad_jw_r1.y + w2c_r1.z * grad_jw_r1.z + jac0.x,
+                w2c_r2.x * grad_jw_r1.x + w2c_r2.y * grad_jw_r1.y + w2c_r2.z * grad_jw_r1.z + jac0.y,
+                w2c_r3.x * grad_jw_r1.x + w2c_r3.y * grad_jw_r1.y + w2c_r3.z * grad_jw_r1.z + jac0.z,
+                w2c_r1.x * grad_jw_r2.x + w2c_r1.y * grad_jw_r2.y + w2c_r1.z * grad_jw_r2.z + jac1.x,
+                w2c_r2.x * grad_jw_r2.x + w2c_r2.y * grad_jw_r2.y + w2c_r2.z * grad_jw_r2.z + jac1.y,
+                w2c_r3.x * grad_jw_r2.x + w2c_r3.y * grad_jw_r2.y + w2c_r3.z * grad_jw_r2.z + jac1.z};
             float3 grad;
             project_vjp<float>(lens, projection, fx, fy, grad_mean2d.x, grad_mean2d.y, grad_j, grad_depth,
                                grad.x, grad.y, grad.z);

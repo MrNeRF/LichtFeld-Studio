@@ -35,6 +35,10 @@ namespace lfs::training {
     [[nodiscard]] int effectiveEvaluationStride(
         const core::param::TrainingParameters& params, size_t camera_count);
 
+    void assignEvaluationSplit(const core::param::TrainingParameters& params,
+                               std::span<const std::shared_ptr<core::Camera>> cameras,
+                               std::optional<int> explicit_stride = std::nullopt);
+
     class Trainer;
 
     struct PreservedRoiIdentity {

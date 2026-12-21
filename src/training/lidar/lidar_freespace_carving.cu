@@ -822,6 +822,7 @@ namespace lfs::training {
             vcp.model = static_cast<int>(::CameraModelType::EQUIRECTANGULAR);
             vcp.width = kVirtW;
             vcp.height = kVirtH;
+            vcp.f_eff = static_cast<float>(kVirtW) / 6.2831853f;
             vcp.min_depth = config_.min_depth;
             vcp.max_depth = config_.max_depth;
             vcp.min_view_cos = 0.05f;

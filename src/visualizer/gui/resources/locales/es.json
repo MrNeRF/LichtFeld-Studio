@@ -997,6 +997,7 @@
     "button.remove": "Quitar",
     "distorted_warning.title": "Imágenes distorsionadas detectadas",
     "distorted_warning.message": "Se detectaron imágenes distorsionadas. Activa Corregir distorsión o GUT para entrenar con cámaras con distorsión.",
+    "distorted_warning.unsupported": "Una cámara activa tiene un modelo no compatible o una calibración no válida. Comprueba las distancias focales y los coeficientes de distorsión o desactiva la cámara para el entrenamiento.",
     "distorted_warning.btn_undistort": "Corregir distorsión",
     "distorted_warning.btn_gut": "GUT",
     "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",

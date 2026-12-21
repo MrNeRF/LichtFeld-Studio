@@ -8,7 +8,10 @@
 namespace fast_lfs::rasterization::detail {
 
     void launch_dense_preprocess_native_mip(const DensePreprocessBackwardArgs& args) {
-        launch_dense_preprocess_for_sh<true, false, false>(args, args.lens);
+        if (args.grad_w2c)
+            launch_dense_preprocess_for_sh<true, false, true>(args, args.lens);
+        else
+            launch_dense_preprocess_for_sh<true, false, false>(args, args.lens);
     }
 
 } // namespace fast_lfs::rasterization::detail

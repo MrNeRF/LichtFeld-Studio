@@ -65,7 +65,7 @@ namespace lfs::training {
     }
 
     // The camera's lens as the GPU projection models it; pinhole once undistortion is prepared.
-    [[nodiscard]] kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam);
+    [[nodiscard]] kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam, bool native = true);
     [[nodiscard]] kernels::DepthCameraProjection photograph_projection(const lfs::core::Camera& cam);
 
     [[nodiscard]] std::optional<kernels::DepthRayGrid> depth_prior_ray_grid(
@@ -78,7 +78,7 @@ namespace lfs::training {
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
         int resize_factor,
         int max_width,
-        const DepthAnchorProgress& progress = {});
+        const DepthAnchorProgress& progress = {}, bool native = true);
 
     // Fingerprints the fit's seed geometry, camera observations, intrinsics,
     // pose, and depth-file metadata and content. Startup only: the cloud is
@@ -89,7 +89,7 @@ namespace lfs::training {
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
         int resize_factor,
         int max_width,
-        const DepthAnchorProgress& progress = {});
+        const DepthAnchorProgress& progress = {}, bool native = true);
 
     [[nodiscard]] inline DepthAnchorFingerprint computeAnchorFingerprint(
         const std::uint64_t seed_fingerprint,

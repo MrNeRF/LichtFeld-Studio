@@ -48,11 +48,12 @@ namespace lfs::training {
         }
 
         // A step whose stop was already requested returns Stop once the camera passed its checks.
-        static std::string camera_check_error(Trainer& trainer, core::Camera& camera, const bool undistort) {
+        static std::string camera_check_error(Trainer& trainer, core::Camera& camera, const bool undistort, bool surface = false) {
             trainer.params_.optimization.headless = true;
             trainer.params_.optimization.gut = false;
             trainer.params_.optimization.undistort = undistort;
             Trainer::CameraBatch batch;
+            trainer.params_.optimization.surface_consistent_depth = surface;
             batch.completed = 1;
             std::stop_source stop;
             stop.request_stop();
@@ -159,16 +160,13 @@ namespace {
               "Use --gut or --undistort to train on cameras with non-pinhole model.", {}, false, true);
     }
 
-    TEST_F(TrainingCameraErrors, NativeFisheyeRejectsSurfaceConsistentDepth) {
-        check(true, true, false, CameraModelType::FISHEYE,
-              "Surface-consistent depth needs pinhole views. Use --undistort or --gut to train fisheye or distorted cameras with it.",
-              {}, false, false, true);
-    }
-
-    TEST_F(TrainingCameraErrors, NativeOpenCvPinholeRejectsSurfaceConsistentDepth) {
-        check(opencv_camera(), true,
-              "Surface-consistent depth needs pinhole views. Use --undistort or --gut to train fisheye or distorted cameras with it.",
-              {}, false, false, true);
+    TEST_F(TrainingCameraErrors, NativeLensesAcceptSurfaceConsistentDepth) {
+        const auto group = scene.addGroup("Cameras");
+        const auto cameras = std::array{opencv_camera(), make_camera(CameraModelType::FISHEYE, Tensor::zeros({4}, Device::CPU), {})};
+        scene.addCamera("camera.png", group, cameras.front());
+        lfs::training::Trainer trainer(scene);
+        for (const auto& camera : cameras)
+            EXPECT_EQ(lfs::training::TrainerCameraErrorTestAccess::camera_check_error(trainer, *camera, false, true), "");
     }
 
     TEST_F(TrainingCameraErrors, UnpreparedOpenCvPinholeUnderUndistortIsRejected) {
@@ -192,16 +190,19 @@ namespace {
     }
 
     TEST_F(TrainingCameraErrors, ZeroPinholeCoefficientsTrainAsFastGSProjectsThem) {
-        auto camera = std::make_shared<Camera>(
-            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 100.0f, 100.0f, 32.0f, 32.0f,
-            Tensor::zeros({4}, Device::CPU), Tensor::zeros({2}, Device::CPU), CameraModelType::PINHOLE, "camera.png",
-            std::filesystem::path{}, std::filesystem::path{}, 64, 64, 0);
-        ASSERT_TRUE(lfs::training::resolve_fastgs_lens(*camera).has_value());
-        scene.addCamera("camera.png", scene.addGroup("Cameras"), camera);
-        lfs::training::Trainer trainer(scene);
-        for (const bool undistort : {false, true})
-            EXPECT_EQ(lfs::training::TrainerCameraErrorTestAccess::camera_check_error(trainer, *camera, undistort), "")
-                << "undistort=" << undistort;
+        for (const size_t radial_n : {size_t{2}, size_t{6}}) {
+            auto camera = std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 100.0f, 100.0f, 32.0f, 32.0f,
+                Tensor::zeros({radial_n}, Device::CPU), Tensor::zeros({2}, Device::CPU), CameraModelType::PINHOLE,
+                "camera.png", std::filesystem::path{}, std::filesystem::path{}, 64, 64, 0);
+            ASSERT_TRUE(lfs::training::resolve_fastgs_lens(*camera).has_value());
+            Scene test_scene;
+            test_scene.addCamera("camera.png", test_scene.addGroup("Cameras"), camera);
+            lfs::training::Trainer trainer(test_scene);
+            for (const bool undistort : {false, true})
+                EXPECT_EQ(lfs::training::TrainerCameraErrorTestAccess::camera_check_error(trainer, *camera, undistort), "")
+                    << "radial=" << radial_n << " undistort=" << undistort;
+        }
     }
 
     TEST_F(TrainingCameraErrors, GutOrthoRejectionIsUnchanged) {

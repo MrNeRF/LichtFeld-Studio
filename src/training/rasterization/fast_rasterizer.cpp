@@ -329,6 +329,84 @@ namespace lfs::training {
         return *lens;
     }
 
+    namespace {
+        // Bound non-folding DistortedPerspective lenses (whose physical domain_limit can reach 100,
+        // i.e. 89.4 deg off-axis) to a generous margin around the camera's unprojected sensor perimeter
+        // so grazing splats straddling z = 0 far outside the frustum cannot stretch across the image
+        // with O(1/z^3) gradients. Always uses full camera dimensions so tiled renders stay invariant.
+        NativeLens tighten_distorted_perspective_render_domain(const core::Camera& camera, NativeLens lens) {
+            if (lens.kind != ProjectionKind::DistortedPerspective || !(lens.domain_limit > 2.0f))
+                return lens;
+            const auto [fx_f, fy_f, cx_f, cy_f] = camera.get_intrinsics();
+            const double fx = fx_f, fy = fy_f, cx = cx_f, cy = cy_f;
+            const double w = static_cast<double>(camera.image_width());
+            const double h = static_cast<double>(camera.image_height());
+            const double limit = static_cast<double>(lens.domain_limit);
+            const double limit2 = limit * limit;
+            double k[8]{};
+            for (int i = 0; i < 8; ++i)
+                k[i] = static_cast<double>(lens.distortion[i]);
+
+            constexpr int kEdgeSteps = 16;
+            double max_r = 0.0;
+            auto sample = [&](const double px, const double py) -> bool {
+                const double a = (px - cx) / fx;
+                const double b = (py - cy) / fy;
+                const double scale = std::min(1.0, 0.9 * limit / std::max(std::hypot(a, b), 1e-8));
+                double u = a * scale, v = b * scale;
+                double f = 0.0, g = 0.0, xx = 0.0, xy = 0.0, yy = 0.0;
+                for (int i = 0; i < 12 && !core::detail::opencv_lens(k, u, v, f, g, xx, xy, yy); ++i) {
+                    u *= 0.5;
+                    v *= 0.5;
+                }
+                for (int it = 0; it < 32; ++it) {
+                    if (!core::detail::opencv_lens(k, u, v, f, g, xx, xy, yy))
+                        return false;
+                    const double df = f - a, dg = g - b;
+                    const double err = df * df + dg * dg;
+                    if (err < 1e-18) {
+                        const double r2 = u * u + v * v;
+                        if (!(r2 < limit2))
+                            return false;
+                        max_r = std::max(max_r, std::sqrt(r2));
+                        return true;
+                    }
+                    const double det = xx * yy - xy * xy;
+                    const double du = (yy * df - xy * dg) / det;
+                    const double dv = (xx * dg - xy * df) / det;
+                    double step = std::min(1.0, 0.5 / std::max(std::hypot(du, dv), 1e-12));
+                    bool accepted = false;
+                    for (int ls = 0; ls < 16; ++ls, step *= 0.5) {
+                        const double m = u - step * du, n = v - step * dv;
+                        double fm = 0.0, gm = 0.0, mxx = 0.0, mxy = 0.0, myy = 0.0;
+                        if (m * m + n * n >= limit2 || !core::detail::opencv_lens(k, m, n, fm, gm, mxx, mxy, myy))
+                            continue;
+                        if ((fm - a) * (fm - a) + (gm - b) * (gm - b) < err) {
+                            u = m;
+                            v = n;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    if (!accepted)
+                        return false;
+                }
+                return false;
+            };
+            for (int i = 0; i <= kEdgeSteps; ++i) {
+                const double t = static_cast<double>(i) / static_cast<double>(kEdgeSteps);
+                if (!sample(t * w, 0.0) || !sample(t * w, h) || !sample(0.0, t * h) || !sample(w, t * h))
+                    return lens;
+            }
+            if (std::isfinite(max_r) && max_r > 0.0) {
+                const float render_limit = static_cast<float>(std::max(1.5, 1.5 * max_r + 0.5));
+                if (render_limit < lens.domain_limit)
+                    lens.domain_limit = render_limit;
+            }
+            return lens;
+        }
+    } // namespace
+
     core::UndistortParams native_lens_params(const core::Camera& camera, const NativeLens& lens) {
         assert(lens.kind != ProjectionKind::Pinhole);
         const auto [fx, fy, cx, cy] = camera.get_intrinsics();
@@ -621,18 +699,9 @@ namespace lfs::training {
         const auto lens = resolve_fastgs_lens(viewpoint_camera);
         if (!lens)
             return std::unexpected(lens.error());
-        const bool native_lens = lens->kind != ProjectionKind::Pinhole;
-        if (native_lens && surface_depth) {
-            return std::unexpected(lfs::make_error(lfs::ErrorInit{
-                .code = lfs::ErrorCode::InvalidArgument,
-                .domain = lfs::ErrorDomain::Rendering,
-                .user_message = "Surface-consistent depth needs a pinhole or undistorted camera; "
-                                "FastGS renders this camera through its distorted lens.",
-                .detection = LFS_SOURCE_SITE_CURRENT(),
-            }));
-        }
+        const NativeLens render_lens = tighten_distorted_perspective_render_domain(viewpoint_camera, *lens);
         const bool radial_sort =
-            lens->kind == ProjectionKind::Fisheye ||
+            render_lens.kind == ProjectionKind::Fisheye ||
             (viewpoint_camera.is_undistort_prepared() && lfs::core::is_view(viewpoint_camera.undistort_params()));
 
         const int n_primitives = checked_dim_to_int(canonical_means.shape()[0], "n_primitives");
@@ -784,7 +853,7 @@ namespace lfs::training {
                 dilation_scale * fastgs_dilation_ablation(),
                 surface_depth,
                 radial_sort,
-                *lens);
+                render_lens);
         } catch (const std::exception& e) {
             // Dump all input data for debugging
             dump_crash_data(

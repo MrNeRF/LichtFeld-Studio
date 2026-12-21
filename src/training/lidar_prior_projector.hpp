@@ -34,6 +34,7 @@ namespace lfs::training {
         // masonry classification and normal supervision, while matte returns in (0, threshold) stay bit-identical.
         float retroreflector_threshold = 0.98f;
         float zero_intensity_planarity_guard = 0.75f;
+        bool native_lens_domain = false;
     };
 
     struct ShellAdamParam {

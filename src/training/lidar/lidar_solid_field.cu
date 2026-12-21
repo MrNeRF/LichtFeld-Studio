@@ -130,6 +130,7 @@ namespace lfs::training {
             if (!project_camera_point(cam, p_c, u, v))
                 return;
 
+            const float f_eff = surfel_focal(cam, p_c, dist_c);
             const float proj_denom = (cam.model == static_cast<int>(::CameraModelType::PINHOLE))
                                          ? fmaxf(p_c.z, cam.min_depth)
                                          : dist_c;
@@ -159,7 +160,7 @@ namespace lfs::training {
 
                     const float r_world = fminf(fmaxf(1.15f * radii[i], 0.022f), 0.25f);
                     const float r_world2 = r_world * r_world;
-                    const int r_py = min(cam.max_splat_px, max(1, static_cast<int>(ceilf(cam.f_eff * r_world / proj_denom))));
+                    const int r_py = min(cam.max_splat_px, max(1, static_cast<int>(ceilf(f_eff * r_world / proj_denom))));
                     const float cos_lat = cam.wrap_x ? equirect_cos_lat(p_c, dist_c) : 1.0f;
                     const int r_px = cam.wrap_x
                                          ? equirect_x_radius(cam.f_eff, r_world, proj_denom, cos_lat, cam.max_splat_px)
@@ -210,7 +211,7 @@ namespace lfs::training {
                                       ? fminf(fmaxf(0.75f * radii[i], 0.018f), 0.10f)
                                       : fminf(fmaxf(0.50f * radii[i], 0.008f), 0.030f);
             const int max_r = is_solid ? cam.max_splat_px : min(cam.max_splat_px, 6);
-            const int r_py = min(max_r, max(1, static_cast<int>(ceilf(cam.f_eff * r_world / proj_denom))));
+            const int r_py = min(max_r, max(1, static_cast<int>(ceilf(f_eff * r_world / proj_denom))));
             const float cos_lat = cam.wrap_x ? equirect_cos_lat(p_c, dist_c) : 1.0f;
             const int r_px = cam.wrap_x
                                  ? equirect_x_radius(cam.f_eff, r_world, proj_denom, cos_lat, max_r)

@@ -91,28 +91,6 @@ namespace lfs::training {
             return {th * (v[0] < 0.0 ? -ax : ax), th * (v[1] < 0.0 ? -ay : ay), th * (v[2] < 0.0 ? -az : az)};
         }
 
-        // Parses "<prefix>_lens1[.<ext>]" (slot 0) or "<prefix>_lens2[.<ext>]" (slot 1).
-        bool parse_dual_lens_name(const std::string& image_name, std::string& prefix_out, int& slot_out) {
-            const auto slash = image_name.find_last_of("/\\");
-            const size_t dir_end = (slash == std::string::npos) ? 0 : (slash + 1);
-            const auto dot = image_name.find_last_of('.');
-            const size_t stem_end = (dot != std::string::npos && dot > dir_end) ? dot : image_name.size();
-            const std::string_view stem(image_name.data() + dir_end, stem_end - dir_end);
-            constexpr std::string_view kLens1 = "_lens1";
-            constexpr std::string_view kLens2 = "_lens2";
-            if (stem.size() > kLens1.size() && stem.ends_with(kLens1)) {
-                prefix_out = image_name.substr(0, dir_end + stem.size() - kLens1.size());
-                slot_out = 0;
-                return true;
-            }
-            if (stem.size() > kLens2.size() && stem.ends_with(kLens2)) {
-                prefix_out = image_name.substr(0, dir_end + stem.size() - kLens2.size());
-                slot_out = 1;
-                return true;
-            }
-            return false;
-        }
-
         // Computes R_21 = W1 W2^T (lens2 -> lens1) and o_2 = W1 (c2 - c1) in lens1 frame.
         bool compute_relative_lens_transform(const float w2c1[16], const float w2c2[16],
                                              std::array<float, 9>& R_21_out, std::array<float, 3>& o_2_out) {
@@ -279,6 +257,33 @@ namespace lfs::training {
         }
     } // namespace
 
+    std::vector<std::pair<size_t, size_t>> dual_lens_pairs(
+        size_t count, const std::function<std::string_view(size_t)>& image_name) {
+        struct Slots {
+            std::optional<size_t> first, second;
+        };
+        std::unordered_map<std::string_view, Slots> frames;
+        for (size_t i = 0; i < count; ++i) {
+            auto stem = image_name(i);
+            const auto start = stem.find_last_of("/\\") + 1;
+            const auto dot = stem.find_last_of('.');
+            if (dot > start)
+                stem = stem.substr(0, dot);
+            constexpr size_t suffix = std::string_view("_lens1").size();
+            if (stem.size() <= start + suffix || !(stem.ends_with("_lens1") || stem.ends_with("_lens2")))
+                continue;
+            auto& frame = frames[stem.substr(0, stem.size() - suffix)];
+            auto& slot = stem.back() == '1' ? frame.first : frame.second;
+            if (!slot)
+                slot = i;
+        }
+        std::vector<std::pair<size_t, size_t>> pairs;
+        for (const auto& [name, frame] : frames)
+            if (frame.first && frame.second)
+                pairs.emplace_back(*frame.first, *frame.second);
+        return pairs;
+    }
+
     CameraPoseOffsets::CameraPoseOffsets(std::vector<core::CameraViewGroup> groups,
                                          const bool couple_rigs,
                                          const std::array<float, 3> initial_shared_rho,
@@ -310,29 +315,12 @@ namespace lfs::training {
         std::unordered_map<size_t, CandidatePair> accepted_pairs;
 
         if (couple_rigs && groups.size() >= 2) {
-            struct RigSlots {
-                std::optional<size_t> lens1;
-                std::optional<size_t> lens2;
-            };
-            std::unordered_map<std::string, RigSlots> by_prefix;
-            by_prefix.reserve(groups.size());
-            for (size_t i = 0; i < groups.size(); ++i) {
-                std::string prefix;
-                int slot = -1;
-                if (!parse_dual_lens_name(groups[i].photograph->image_name(), prefix, slot))
-                    continue;
-                auto& entry = by_prefix[prefix];
-                if (slot == 0 && !entry.lens1)
-                    entry.lens1 = i;
-                else if (slot == 1 && !entry.lens2)
-                    entry.lens2 = i;
-            }
-
+            const auto pairs = dual_lens_pairs(groups.size(), [&](size_t i) -> std::string_view {
+                return groups[i].photograph->image_name();
+            });
             std::vector<CandidatePair> candidates;
-            for (const auto& [prefix, slots] : by_prefix) {
-                if (!slots.lens1 || !slots.lens2)
-                    continue;
-                CandidatePair cand{.idx1 = *slots.lens1, .idx2 = *slots.lens2};
+            for (auto [first, second] : pairs) {
+                CandidatePair cand{.idx1 = first, .idx2 = second};
                 if (compute_relative_lens_transform(input_poses[cand.idx1].data(), input_poses[cand.idx2].data(),
                                                     cand.R_21, cand.o_2)) {
                     candidates.push_back(cand);
@@ -409,6 +397,12 @@ namespace lfs::training {
             if (paired_partner[i] >= 0) {
                 const size_t j = static_cast<size_t>(paired_partner[i]);
                 const auto& pair = accepted_pairs.at(i);
+                const auto native = [](const auto& group) {
+                    return std::ranges::any_of(group.drawn, [](const auto& camera) {
+                        return renders_through_calibrated_lens(*camera);
+                    });
+                };
+                const bool fixed = native(groups[i]) || native(groups[j]);
                 row_group.drawn.insert(row_group.drawn.end(), groups[j].drawn.begin(), groups[j].drawn.end());
                 row_members.push_back(MemberPhoto{
                     .photograph = groups[j].photograph,
@@ -417,7 +411,7 @@ namespace lfs::training {
                     .start_center = input_centers[j],
                     .lens_to_owner = pair.R_21,
                     .offset_in_owner = pair.o_2,
-                    .lens_slot = 1u,
+                    .lens_slot = static_cast<uint8_t>(fixed ? 2 : 1),
                 });
             }
 
@@ -504,11 +498,12 @@ namespace lfs::training {
         adam.draw_count = static_cast<int>(drawn.size());
         adam.lr_rotation = lr_rotation;
         adam.lr_translation = lr_translation;
-        adam.lr_shared_rot = rigid_coupled_ ? lr_shared_rot : 0.0f;
+        const bool elastic = draw_lens_slot_host_[draw] == 1u;
+        adam.lr_shared_rot = elastic ? lr_shared_rot : 0.0f;
         adam.max_shared_rot = kMaxSharedRotRad;
-        adam.lr_shared_trans = rigid_coupled_ ? lr_shared_trans : 0.0f;
+        adam.lr_shared_trans = elastic ? lr_shared_trans : 0.0f;
         adam.max_shared_trans = kMaxSharedTransMeters;
-        adam.lr_sec_trans = rigid_coupled_ ? lr_sec_trans : 0.0f;
+        adam.lr_sec_trans = elastic ? lr_sec_trans : 0.0f;
         adam.max_sec_trans = kMaxSecTransMeters;
         adam.sec_trans_spring = kSecTransSpring;
         stream = stream ? stream : core::getCurrentCUDAStream();
@@ -692,14 +687,8 @@ namespace lfs::training {
                               LFS_SOURCE_SITE_CURRENT());
         for (const auto& group : groups) {
             for (const auto& camera : group.drawn) {
-                // Camera gradients follow the plain pinhole projection only.
-                const auto lens = resolve_fastgs_lens(*camera);
-                if (!lens || lens->kind != fast_lfs::rasterization::ProjectionKind::Pinhole)
-                    return pose_error(lfs::ErrorCode::Unsupported,
-                                      std::format("--pose-opt needs pinhole cameras without distortion or --undistort "
-                                                  "('{}' is not one)",
-                                                  camera->image_name()),
-                                      LFS_SOURCE_SITE_CURRENT());
+                if (const auto lens = resolve_fastgs_lens(*camera); !lens)
+                    return lens.error();
             }
         }
         return std::make_unique<CameraPoseRefinement>(std::move(groups), iterations, couple_rigs);
@@ -710,7 +699,7 @@ namespace lfs::training {
                                                const bool couple_rigs)
         : offsets_(std::move(groups), couple_rigs),
           iterations_(iterations),
-          start_(couple_rigs ? iterations / 15 : iterations / 10),
+          start_(offsets_.is_rig_coupled() ? iterations / 15 : iterations / 10),
           hold_(iterations / 2),
           halvings_(kDefaultHalvings),
           couple_rigs_(couple_rigs) {
@@ -909,6 +898,13 @@ namespace lfs::training {
                 if (weight.is_valid() && (weight.ndim() != 2 || weight.shape()[0] != target.shape()[1] ||
                                           weight.shape()[1] != target.shape()[2]))
                     throw std::runtime_error(std::format("the mask of '{}' does not match its image", camera->image_name()));
+                const auto lens = resolve_fastgs_lens(*copy);
+                if (!lens)
+                    throw std::runtime_error(lfs::format_for_developer(lens.error()));
+                if (lens->kind != core::ProjectionKind::Pinhole) {
+                    auto valid = native_lens_validity(*copy, *lens, target.stream()).to(core::DataType::Float32);
+                    weight = weight.is_valid() ? (weight * valid).contiguous() : std::move(valid);
+                }
                 targets.push_back(std::move(target));
                 weights.push_back(std::move(weight));
                 if (camera == member.photograph)

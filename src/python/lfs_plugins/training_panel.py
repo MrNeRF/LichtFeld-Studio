@@ -3130,28 +3130,28 @@ class TrainingPanel(Panel):
         else:
             self._check_distortion_and_start()
 
-    def _scene_has_active_distorted_cameras(self):
-        scene = lf.get_scene()
-        if scene is None:
-            return False
-        return scene.has_active_distorted_cameras()
-
-    def _scene_can_undistort_active_cameras(self):
-        scene = lf.get_scene()
-        if scene is None:
-            return False
-        return scene.can_undistort_active_cameras()
-
     def _check_distortion_and_start(self):
         params = lf.optimization_params()
+        scene = lf.get_scene()
         if (
             params is not None
             and params.has_params()
             and not (params.undistort or params.gut)
-            and self._scene_has_active_distorted_cameras()
+            and scene is not None
+            and scene.has_active_distorted_cameras()
         ):
-            can_undistort = self._scene_can_undistort_active_cameras()
-            can_gut = params.strategy != "igs+"
+            can_undistort = scene.can_undistort_active_cameras()
+            can_gut = (
+                params.strategy != "igs+"
+                and not getattr(params, "pose_opt", False)
+                and not getattr(params, "color_variance_weight", 0)
+                and scene.can_use_gut_active_cameras()
+            )
+            if not (can_undistort or can_gut):
+                lf.ui.message_dialog(
+                    tr("status.error"), tr("training.distorted_warning.unsupported"), style="error"
+                )
+                return
             btn_undistort = tr("training.distorted_warning.btn_undistort")
             btn_gut = tr("training.distorted_warning.btn_gut")
             btn_cancel = tr("training.conflict.btn_cancel")

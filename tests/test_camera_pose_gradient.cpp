@@ -18,6 +18,7 @@
 #include "training/kernels/camera_pose_math.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/fast_rasterizer.hpp"
+#include "training/training_setup.hpp"
 
 #include <algorithm>
 #include <array>
@@ -93,11 +94,12 @@ namespace {
         return w2c;
     }
 
-    Camera make_camera(const Pose& w2c) {
+    Camera make_camera(const Pose& w2c, CameraModelType type = CameraModelType::PINHOLE, bool native = false) {
         auto R = Tensor::from_vector({w2c[0], w2c[1], w2c[2], w2c[4], w2c[5], w2c[6], w2c[8], w2c[9], w2c[10]},
                                      {3, 3}, Device::CPU);
         auto T = Tensor::from_vector({w2c[3], w2c[7], w2c[11]}, {3}, Device::CPU);
-        return Camera(R, T, 70.0f, 70.0f, kWidth / 2.0f, kHeight / 2.0f, Tensor(), Tensor(), CameraModelType::PINHOLE,
+        return Camera(R, T, 70.0f, 70.0f, kWidth / 2.0f, kHeight / 2.0f, native ? Tensor::from_vector({.02f, -.004f}, {2}, Device::CPU) : Tensor{},
+                      type == CameraModelType::THIN_PRISM_FISHEYE ? Tensor::from_vector({.002f, -.003f, .004f, .001f, -.005f, .003f}, {6}, Device::CPU) : Tensor{}, type,
                       "pose_gradient", "", std::filesystem::path{}, kWidth, kHeight, 0);
     }
 
@@ -239,6 +241,69 @@ TEST(CameraPoseGradientTest, TrainingBackwardNormalGradientMatchesFiniteDifferen
     const auto analytic = offset_gradient(grad_w2c, grad_cam_position);
 
     expect_matches_finite_differences(analytic, {}, normal_w, kWideSplats);
+}
+
+TEST(CameraPoseGradientTest, NativeColourNormalAndSurfacePose) {
+    if (!cuda_available())
+        GTEST_SKIP();
+    const auto w = weights();
+    const std::vector<float> depth(w.begin(), w.begin() + kWidth * kHeight);
+    auto bg = Tensor::full({3}, .3f, Device::CUDA);
+    auto rgb = Tensor::from_vector(w, {3, kHeight, kWidth}, Device::CUDA);
+    auto dz = Tensor::from_vector(depth, {kHeight, kWidth}, Device::CUDA);
+    for (auto type : {CameraModelType::PINHOLE, CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
+        for (bool mip : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << int(type) << " mip " << mip);
+            auto model = make_scene(kWideSplats);
+            auto render = [&](Camera& camera) {
+                return fast_rasterize_forward(camera, model, bg, 0, 0, 0, 0, mip, {}, true, true, 1.f, false, nullptr, true);
+            };
+            auto gradient = [&](bool isolated, bool geometry) {
+                auto camera = make_camera(start_pose(), type, true);
+                auto f = render(camera).value();
+                AdamOptimizer opt(model, {.lr = 0.f});
+                opt.allocate_gradients();
+                opt.zero_grad(1);
+                auto gw = Tensor::zeros({16}, Device::CUDA), gc = Tensor::zeros({3}, Device::CUDA);
+                FastGSFusedExtraGradients extra;
+                extra.grad_w2c = gw.ptr<float>();
+                extra.grad_cam_position = gc.ptr<float>();
+                extra.value_only_geometry_grad = isolated;
+                fast_rasterize_backward(f.second, rgb, model, opt, {}, {}, DensificationType::None, 1, extra,
+                                        geometry ? dz : Tensor{}, geometry ? rgb : Tensor{}, true);
+                return std::pair{offset_gradient(gw, gc), opt.get_grad(ParamType::Opacity).cpu().to_vector()};
+            };
+            const auto [isolated, opacity] = gradient(true, true);
+            const auto [colour, rgb_opacity] = gradient(false, false);
+            ASSERT_EQ(opacity.size(), rgb_opacity.size());
+            for (size_t i = 0; i < opacity.size(); ++i)
+                EXPECT_NEAR(opacity[i], rgb_opacity[i], 1e-4f * (1 + std::abs(rgb_opacity[i])));
+            for (int k = 0; k < 6; ++k)
+                EXPECT_NEAR(isolated[k], colour[k], 1e-4f * (1 + std::abs(colour[k])));
+            const auto analytic = gradient(false, true).first;
+            for (float g : analytic)
+                EXPECT_TRUE(std::isfinite(g));
+            // MIP's determinant ratio is detached. Only compare full finite differences without MIP.
+            if (mip)
+                continue;
+            auto loss = [&](int k, float delta) {
+                std::array<float, 6> off{};
+                off[k] = delta;
+                auto camera = make_camera(offset_pose(off), type, true);
+                auto f = render(camera).value();
+                return dot(f.first.image, w) + dot(f.first.normal, w) + dot(f.first.depth, depth);
+            };
+            std::array<double, 6> numeric{};
+            double scale = 0;
+            for (int k = 0; k < 6; ++k) {
+                numeric[k] = (loss(k, .001f) - loss(k, -.001f)) / .002;
+                scale = std::max(scale, std::abs(numeric[k]));
+            }
+            ASSERT_GT(scale, .001);
+            for (int k = 0; k < 6; ++k)
+                EXPECT_NEAR(analytic[k], numeric[k], .03 * (scale + std::abs(numeric[k]))) << k;
+        }
+    }
 }
 
 TEST(CameraPoseGradientTest, TrainingBackwardSurfaceDepthGradientMatchesFiniteDifferences) {
@@ -975,10 +1040,10 @@ TEST(CameraPoseOffsetsTest, RigidDualLensCouplingMovesRestoresAndWritesBothLense
     cp::compose_rigid_draw(w2c1.data(), c1, I9, R_21, o_2, static_cast<const float*>(nullptr), false, w2c2.data(), c2);
     const double init_baseline = std::hypot(c2[0] - c1[0], c2[1] - c1[1], c2[2] - c1[2]);
 
-    const auto make_named_cam = [&](const Pose& p, const std::string& name, const int uid) {
+    const auto make_named_cam = [&](const Pose& p, const std::string& name, const int uid, CameraModelType type = CameraModelType::PINHOLE) {
         const auto base = make_camera(p);
         return std::make_shared<Camera>(base.R(), base.T(), 70, 70, kWidth / 2, kHeight / 2, Tensor{}, Tensor{},
-                                        CameraModelType::PINHOLE, name, temp.path / name, std::filesystem::path{},
+                                        type, name, temp.path / name, std::filesystem::path{},
                                         kWidth, kHeight, uid, 1);
     };
     const auto cam1 = make_named_cam(w2c1, "rig_000000000010_lens1.jpg", 101);
@@ -1040,4 +1105,56 @@ TEST(CameraPoseOffsetsTest, RigidDualLensCouplingMovesRestoresAndWritesBothLense
     EXPECT_FALSE(std::getline(in, extra_row));
     EXPECT_TRUE(row1.starts_with("rig_000000000010_lens1.jpg\t2\t"));
     EXPECT_TRUE(row2.starts_with("rig_000000000010_lens2.jpg\t2\t"));
+
+    // A fixed pair must ignore even nonzero calibration inherited from elastic rows.
+    auto a = make_named_cam(w2c1, "clip_10_lens1.jpg", 201, CameraModelType::FISHEYE);
+    auto b = make_named_cam(w2c2, "clip_10_lens2.jpg", 202, CameraModelType::FISHEYE);
+    CameraPoseOffsets fixed({{a, {a}}, {b, {b}}}, true, {.01f, 0, 0}, {.002f, 0, 0});
+    ASSERT_TRUE(fixed.is_rig_coupled());
+    upload_pose_gradient(fixed, grad2, {.5f, .2f, -.1f});
+    fixed.step(*b, .001f, .001f, nullptr, .01f, .01f, .01f);
+    const auto state = fixed.download();
+    EXPECT_EQ(state.shared_step, 0);
+    EXPECT_EQ(state.shared_trans[0], .002f);
+    EXPECT_EQ(state.sec_trans, std::vector<float>(3, 0));
+    for (bool commit : {false, true}) {
+        if (commit)
+            fixed.commit(state);
+        const auto pose = a->world_view_transform().cpu().to_vector();
+        const auto second = b->world_view_transform().cpu().to_vector();
+        Pose expected{};
+        float center[3];
+        cp::compose_rigid_draw(pose.data(), c1, I9, R_21, o_2, static_cast<const float*>(nullptr), false, expected.data(), center);
+        for (int i = 0; i < 12; ++i)
+            EXPECT_NEAR(second[i], expected[i], 2e-6);
+    }
+}
+
+TEST(CameraPoseOffsetsTest, EvaluationStrideKeepsNativeRigFramesCoupled) {
+    if (!cuda_available())
+        GTEST_SKIP() << "CUDA not available";
+    param::TrainingParameters params;
+    params.optimization.enable_eval = params.optimization.pose_opt = true;
+    params.dataset.test_every = 2;
+    std::vector<std::shared_ptr<Camera>> cameras;
+    for (int i = 0; i < 8; ++i) {
+        auto pose = start_pose();
+        pose[3] += (i % 2) * .04f;
+        const auto base = make_camera(pose);
+        const auto name = std::format("frame_{}_lens{}.jpg", i / 2, 1 + i % 2);
+        cameras.push_back(std::make_shared<Camera>(base.R(), base.T(), 70, 70, 32, 24, Tensor{}, Tensor{},
+                                                   CameraModelType::FISHEYE, name, name, std::filesystem::path{},
+                                                   kWidth, kHeight, i, 1));
+    }
+    assignEvaluationSplit(params, cameras);
+    std::vector<CameraViewGroup> train, val;
+    for (size_t i = 0; i < cameras.size(); ++i) {
+        const auto& cam = cameras[i];
+        ASSERT_EQ(cam->split(), i % 4 < 2 ? CameraSplit::Eval : CameraSplit::Train);
+        (cam->split() == CameraSplit::Eval ? val : train).push_back({cam, {cam}});
+    }
+    for (auto* groups : {&train, &val}) {
+        CameraPoseOffsets offsets(std::move(*groups), true);
+        EXPECT_EQ(offsets.coupled_rig_count(), 2u);
+    }
 }

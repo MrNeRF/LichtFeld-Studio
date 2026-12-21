@@ -715,9 +715,8 @@ class SlamHandoffMixin:
                 elif getattr(params, "training_profile", "sfm") == "lidar":
                     params.apply_training_profile("sfm")
             params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
-            # Safe until the cameras load; _configure_lens_params_for_handoff then trains natively when it can.
             params.gut = False
-            params.undistort = True
+            params.undistort = False
             params.pose_opt = True
             solid_bg = getattr(getattr(lf, "BackgroundMode", None), "SOLID_COLOR", None)
             if solid_bg is not None:
@@ -730,16 +729,11 @@ class SlamHandoffMixin:
         scene = lf.get_scene()
         if not params or not params.has_params() or scene is None:
             return
-        if not scene.get_active_cameras() or scene.has_active_distorted_cameras():
-            return
-        # Surface-consistent depth (the LiDAR profile) and pose optimization need pinhole views: a profile asking
-        # for the former keeps undistorting fisheyes and distorted pinholes.
-        native_lens = scene.has_active_native_non_pinhole_cameras()
-        if native_lens and getattr(params, "surface_consistent_depth", False):
-            return
-        params.gut = False
-        params.undistort = False
-        params.pose_opt = not native_lens
+        params.undistort = (
+            bool(scene.get_active_cameras())
+            and scene.has_active_distorted_cameras()
+            and scene.can_undistort_active_cameras()
+        )
 
     def _prompt_existing_export_destination(
         self,

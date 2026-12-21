@@ -960,44 +960,44 @@ def test_capture_handoff_reconciles_auto_steps_scaler_without_clobbering_iterati
     assert ctrl.handoff_counts["iterations"] == 173300
 
 
+def test_slam_handoff_disables_undistortion_before_load(capture_modules, tmp_path):
+    lf = capture_modules.lf
+    params = SimpleNamespace(has_params=lambda: True, undistort=True)
+    lf.optimization_params = lambda: params
+    lf.MaskMode = SimpleNamespace(NONE="none")
+    lf.BackgroundMode = SimpleNamespace(SOLID_COLOR="solid")
+    lf.get_render_settings = lambda: None
+    snapshot = []
+    lf.load_file = lambda *args, **kwargs: snapshot.append((params.undistort, params.pose_opt))
+    panel = Mock(_export_dataset_dir=tmp_path)
+    capture_modules.legacy.SlamPanel._poll_export_3dgs(panel)
+    assert snapshot == [(False, True)]
+
+
 @pytest.mark.parametrize(
-    ("needs_undistort", "coefficients", "native_lens", "surface_depth", "expected"),
+    ("loaded", "needs_handling", "can_undistort", "expected"),
     [
-        (False, (False, False), False, False, (False, False, True)),
-        (False, (True, True), False, False, (False, False, True)),
-        (False, (False, True), True, False, (False, False, False)),
-        (False, (False, True), True, True, (False, True, True)),
-        (False, (False, False), False, True, (False, False, True)),
-        (True, (True, False), False, False, (False, True, True)),
-        (False, (), False, False, (False, True, True)),
+        (True, False, True, False),
+        (False, False, False, False),
+        (True, True, True, True),
+        (True, True, False, False),
     ],
-    ids=[
-        "plain_pinholes",
-        "all_zero_opencv_coefficients",
-        "native_distorted_lens",
-        "surface_depth_keeps_undistort_for_native_lens",
-        "surface_depth_with_plain_pinholes",
-        "needs_undistort",
-        "no_cameras",
-    ],
+    ids=["native", "no_cameras", "needs_undistort", "invalid_calibration"],
 )
 def test_capture_handoff_trains_native_lenses_without_undistort(
-    capture_modules, monkeypatch, needs_undistort, coefficients, native_lens, surface_depth, expected
+    capture_modules, monkeypatch, loaded, needs_handling, can_undistort, expected
 ):
     module = capture_modules.controller
     ctrl = module.CaptureController()
-    params = SimpleNamespace(
-        has_params=lambda: True, gut=False, undistort=True, pose_opt=True, surface_consistent_depth=surface_depth
-    )
-    # Pose optimization follows the lens kind the scene resolves, not whether a camera carries coefficient
-    # tensors: all-zero OpenCV coefficients render as a plain pinhole.
+    params = SimpleNamespace(has_params=lambda: True, gut=True, undistort=True, pose_opt=False)
     scene = SimpleNamespace(
-        get_active_cameras=lambda: [SimpleNamespace(has_distortion=flag) for flag in coefficients],
-        has_active_distorted_cameras=lambda: needs_undistort,
-        has_active_native_non_pinhole_cameras=lambda: native_lens,
+        get_active_cameras=lambda: [object()] if loaded else [],
+        has_active_distorted_cameras=lambda: needs_handling,
+        can_undistort_active_cameras=lambda: can_undistort,
     )
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params, raising=False)
     monkeypatch.setattr(module.lf, "get_scene", lambda: scene, raising=False)
+    monkeypatch.setattr(module.lf, "MaskMode", SimpleNamespace(NONE="none"), raising=False)
     order = []
     monkeypatch.setattr(
         ctrl,
@@ -1010,16 +1010,18 @@ def test_capture_handoff_trains_native_lenses_without_undistort(
     ctrl.final_bounds = None
     ctrl.settle = {"t0": 0.0, "framed_at": None, "rechecked": False}
 
+    ctrl._configure_training_params_for_handoff(has_masks=False)
+    assert params.undistort is False
     ctrl._settle_view()
 
     # The lens choice lands before the automatic schedule counts the training views.
-    assert order == [expected]
+    assert order == [(False, expected, True)]
     assert ctrl.handoff_phase == "handed_off"
 
 
 @pytest.mark.parametrize(
     ("source_kind", "expected"),
-    [("lidar_rig_mcap", (False, True, True, True)), ("video", (False, False, False, False))],
+    [("lidar_rig_mcap", (False, False, True, True)), ("video", (False, False, True, False))],
     ids=["lidar_profile", "sfm_profile"],
 )
 def test_capture_handoff_lidar_profile_on_native_fisheyes_stays_trainable(
@@ -1061,8 +1063,6 @@ def test_capture_handoff_lidar_profile_on_native_fisheyes_stays_trainable(
     ctrl._configure_lens_params_for_handoff()
 
     assert (params.gut, params.undistort, params.pose_opt, params.surface_consistent_depth) == expected
-    # The trainer rejects surface-consistent depth through a fisheye or distorted pinhole lens.
-    assert not (params.surface_consistent_depth and not params.undistort and not params.gut)
 
 
 def test_reset_prevents_publication_of_a_pending_export(capture_modules, monkeypatch, tmp_path):

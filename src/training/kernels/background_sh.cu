@@ -2617,21 +2617,27 @@ namespace lfs::training::kernels {
             const float cx_cam = s_w2c[0] * mx + s_w2c[1] * my + s_w2c[2] * mz + s_w2c[3];
             const float cy_cam = s_w2c[4] * mx + s_w2c[5] * my + s_w2c[6] * mz + s_w2c[7];
             const float cz_cam = s_w2c[8] * mx + s_w2c[9] * my + s_w2c[10] * mz + s_w2c[11];
-            if (!(cz_cam > 0.5f))
+            float2 pixel;
+            float depth;
+            if (!project_camera_point(camera, make_float3(cx_cam, cy_cam, cz_cam), pixel, depth) || !(depth > 0.5f))
                 return;
-
-            const float inv_z = 1.0f / cz_cam;
-            const int px = static_cast<int>(floorf(camera.fx * cx_cam * inv_z + camera.cx));
-            const int py = static_cast<int>(floorf(camera.fy * cy_cam * inv_z + camera.cy));
-            if (px < 2 || px >= camera.width - 2 || py < 2 || py >= camera.height - 2)
+            if (!(pixel.x >= 2.0f && pixel.x < static_cast<float>(camera.width - 2) && pixel.y >= 2.0f &&
+                  pixel.y < static_cast<float>(camera.height - 2)))
                 return;
+            const int px = static_cast<int>(floorf(pixel.x));
+            const int py = static_cast<int>(floorf(pixel.y));
 
             const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(camera.width) + static_cast<size_t>(px);
+            if (camera.calibrated) {
+                float pixel_ray[3];
+                if (!calibrated_camera_ray(camera, px, py, pixel_ray))
+                    return;
+            }
             if (rendered_alpha != nullptr && rendered_depth != nullptr) {
                 const float ra = rendered_alpha[pidx];
                 if (ra > 0.50f) {
                     const float rd = rendered_depth[pidx] / ra;
-                    if (isfinite(rd) && rd > 0.1f && cz_cam > 1.35f * rd + 0.5f)
+                    if (isfinite(rd) && rd > 0.1f && depth > 1.35f * rd + 0.5f)
                         return; // occluded behind nearer foreground geometry
                 }
             }
@@ -3384,7 +3390,8 @@ namespace lfs::training::kernels {
         uint32_t* sky_cnt,
         uint32_t* fg_cnt,
         cudaStream_t stream) {
-        if (num_splats == 0 || camera.model != sky::kModelPinhole || means == nullptr || raw_opacities == nullptr ||
+        if (num_splats == 0 || (camera.model != sky::kModelPinhole && !camera.calibrated) ||
+            means == nullptr || raw_opacities == nullptr ||
             seal_depth == nullptr || fg_bwd == nullptr || cam_center == nullptr || vis_cnt == nullptr ||
             sky_cnt == nullptr || fg_cnt == nullptr)
             return;

@@ -11,8 +11,10 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -24,6 +26,10 @@ namespace lfs::core {
 namespace lfs::training {
 
     struct FastGSFusedExtraGradients;
+
+    // Pair the first _lens1 and _lens2 for each directory-qualified frame stem.
+    [[nodiscard]] std::vector<std::pair<size_t, size_t>> dual_lens_pairs(
+        size_t count, const std::function<std::string_view(size_t)>& image_name);
 
     // A pose offset per photograph (or coupled rigid multi-lens rig) from its pose at construction, refined by Adam from
     // the rasterizer's camera gradient (kernels/camera_pose_math.hpp). After each step the camera draws its refined pose;
@@ -37,7 +43,7 @@ namespace lfs::training {
             std::array<float, 3> start_center{};
             std::array<float, 9> lens_to_owner{1, 0, 0, 0, 1, 0, 0, 0, 1};
             std::array<float, 3> offset_in_owner{0, 0, 0};
-            uint8_t lens_slot = 0; // 0 = anchor/lens1 or singleton, 1 = coupled secondary lens (lens2)
+            uint8_t lens_slot = 0; // 0 = owner, 1 = elastic secondary, 2 = fixed secondary
         };
 
         explicit CameraPoseOffsets(std::vector<core::CameraViewGroup> groups,
@@ -128,10 +134,10 @@ namespace lfs::training {
     };
 
     // --pose-opt: refines every training camera's pose during the run. No offset moves for the first 10% of the run
-    // (or 1/15 when coupled under --profile lidar); the rate is full until hold, then halves smoothly to the end.
+    // (or 1/15 for coupled rigs); the rate is full until hold, then halves smoothly to the end.
     class CameraPoseRefinement {
     public:
-        // Fails unless every camera is drawn with the pinhole projection (pinhole, or undistorted).
+        // Every drawn view must have a resolved FastGS lens.
         static lfs::Result<std::unique_ptr<CameraPoseRefinement>> create(
             std::vector<core::CameraViewGroup> groups, int iterations, bool couple_rigs = false);
         CameraPoseRefinement(std::vector<core::CameraViewGroup> groups, int iterations, bool couple_rigs = false);

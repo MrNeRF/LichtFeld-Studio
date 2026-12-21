@@ -117,7 +117,7 @@ namespace lfs::core {
             int* const source_width, int* const source_height) {
             int width = 0;
             int height = 0;
-            if (source.has_image) {
+            if (source.has_image && !source.image_path.empty()) {
                 const auto image_info = get_image_info(source.image_path);
                 width = std::get<0>(image_info);
                 height = std::get<1>(image_info);

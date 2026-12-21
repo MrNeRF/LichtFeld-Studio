@@ -3274,6 +3274,7 @@ def test_distorted_images_shows_prompt_and_handles_undistort(training_panel_modu
     scene = SimpleNamespace(
         has_active_distorted_cameras=lambda: True,
         can_undistort_active_cameras=lambda: True,
+        can_use_gut_active_cameras=lambda: True,
     )
     monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
 
@@ -3316,6 +3317,7 @@ def test_distorted_undistort_reconcile_failure_does_not_start(
         lambda: SimpleNamespace(
             has_active_distorted_cameras=lambda: True,
             can_undistort_active_cameras=lambda: True,
+            can_use_gut_active_cameras=lambda: True,
         ),
     )
     started = []
@@ -3357,6 +3359,7 @@ def test_distorted_images_shows_prompt_and_handles_gut(training_panel_module, mo
     scene = SimpleNamespace(
         has_active_distorted_cameras=lambda: True,
         can_undistort_active_cameras=lambda: True,
+        can_use_gut_active_cameras=lambda: True,
     )
     monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
 
@@ -3391,6 +3394,7 @@ def test_distorted_images_shows_prompt_and_handles_cancel(training_panel_module,
     scene = SimpleNamespace(
         has_active_distorted_cameras=lambda: True,
         can_undistort_active_cameras=lambda: True,
+        can_use_gut_active_cameras=lambda: True,
     )
     monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
 
@@ -3426,6 +3430,7 @@ def test_distorted_images_without_undistort_support_offer_only_gut(training_pane
     scene = SimpleNamespace(
         has_active_distorted_cameras=lambda: True,
         can_undistort_active_cameras=lambda: False,
+        can_use_gut_active_cameras=lambda: True,
     )
     monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
 
@@ -3462,6 +3467,7 @@ def test_distorted_images_igs_strategy_offers_only_undistort(training_panel_modu
     scene = SimpleNamespace(
         has_active_distorted_cameras=lambda: True,
         can_undistort_active_cameras=lambda: True,
+        can_use_gut_active_cameras=lambda: True,
     )
     monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
 
@@ -3494,6 +3500,7 @@ def test_distorted_images_skipped_if_already_undistorted_or_gut(training_panel_m
     scene = SimpleNamespace(
         has_active_distorted_cameras=lambda: True,
         can_undistort_active_cameras=lambda: True,
+        can_use_gut_active_cameras=lambda: True,
     )
     monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
 
@@ -3530,39 +3537,46 @@ def test_distorted_images_skipped_if_already_undistorted_or_gut(training_panel_m
 
 
 @pytest.mark.parametrize(
-    ("needs_handling", "can_undistort", "strategy", "offered"),
+    ("needs_handling", "can_undistort", "can_gut", "pose_opt", "offered"),
     [
-        (False, True, "mcmc", None),
-        (True, True, "mcmc", ("btn_undistort", "btn_gut")),
-        (True, False, "mcmc", ("btn_gut",)),
-        (True, False, "igs+", ()),
+        (False, True, True, False, None),
+        (True, True, True, False, ("btn_undistort", "btn_gut")),
+        (True, True, False, False, ("btn_undistort",)),
+        (True, True, True, True, ("btn_undistort",)),
+        (True, False, False, False, ()),
+        (True, False, False, True, ()),
     ],
-    ids=["native_lens_trains_as_is", "undistortable_lens", "malformed_calibration", "malformed_calibration_igs"],
+    ids=["native", "both", "mixed_thin_prism", "pose_opt", "ortho", "malformed_calibration"],
 )
 def test_distortion_prompt_offers_only_the_fallbacks_the_scene_supports(
-    training_panel_module, monkeypatch, needs_handling, can_undistort, strategy, offered
+    training_panel_module, monkeypatch, needs_handling, can_undistort, can_gut, pose_opt, offered
 ):
-    # The scene answers from FastGS's lens resolver and undistortion's coefficient layouts: a fisheye or OpenCV
-    # pinhole FastGS renders as it is trains without a prompt, and a calibration undistortion would reject is never
-    # offered Undistort.
     module = training_panel_module
     panel = module.TrainingPanel()
     panel._handle = _HandleStub()
     params = _ParamsStub()
-    params.strategy = strategy
+    params.pose_opt = pose_opt
     monkeypatch.setattr(module.lf, "optimization_params", lambda: params)
     scene = SimpleNamespace(
         has_active_distorted_cameras=lambda: needs_handling,
         can_undistort_active_cameras=lambda: can_undistort,
+        can_use_gut_active_cameras=lambda: can_gut,
     )
     monkeypatch.setattr(module.lf, "get_scene", lambda: scene)
     started = []
     monkeypatch.setattr(module.lf, "start_training", lambda: started.append(True))
+    errors = []
+    monkeypatch.setattr(module.lf.ui, "message_dialog", lambda title, msg, **kw: errors.append(msg), raising=False)
     dialogs = []
     monkeypatch.setattr(module.lf.ui, "confirm_dialog", lambda *args, **kwargs: dialogs.append(args))
 
     panel._check_distortion_and_start()
 
+    if offered == ():
+        assert errors == [module.tr("training.distorted_warning.unsupported")]
+        assert not dialogs and not started
+        return
+    assert not errors
     if offered is None:
         assert dialogs == []
         assert started == [True]

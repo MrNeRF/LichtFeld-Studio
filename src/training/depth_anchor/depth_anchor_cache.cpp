@@ -6,6 +6,7 @@
 
 #include "core/camera.hpp"
 #include "core/logger.hpp"
+#include "core/native_lens.hpp"
 #include "core/tensor.hpp"
 #include "io/atomic_output.hpp"
 
@@ -22,6 +23,7 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 
@@ -135,10 +137,21 @@ namespace lfs::training {
         return p;
     }
 
-    kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam) {
+    core::NativeLens kernels::resolve_depth_lens(const core::Camera& camera) {
+        const auto lens = core::resolve_native_lens(camera);
+        if (!lens)
+            throw std::invalid_argument(std::string(lens.error()));
+        return *lens;
+    }
+
+    kernels::DepthCameraProjection depth_camera_projection(const lfs::core::Camera& cam, const bool native) {
         if (cam.is_undistort_prepared())
             return {.pinhole_ray_distance = lfs::core::keeps_ray_distance(cam.undistort_params())};
-        return photograph_projection(cam);
+        auto projection = photograph_projection(cam);
+        // Standalone preprocessing also handles photographs outside the FastGS lens set.
+        if (native)
+            projection.native = core::resolve_native_lens(cam).value_or(core::NativeLens{});
+        return projection;
     }
 
     std::optional<kernels::DepthRayGrid> depth_prior_ray_grid(
@@ -160,7 +173,7 @@ namespace lfs::training {
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
         const int resize_factor,
         const int max_width,
-        const DepthAnchorProgress& progress) {
+        const DepthAnchorProgress& progress, const bool native) {
 
         RawDepthAnchorMap anchors;
         if (!means_in.is_valid() || means_in.ndim() != 2 || means_in.shape()[0] == 0) {
@@ -324,7 +337,7 @@ namespace lfs::training {
             // visibility-filtered projection of the full cloud instead of dropping supervision.
             const auto& observations = cam->sfm_observations();
             const cudaStream_t stream = prior.stream();
-            const auto proj = depth_camera_projection(*cam);
+            const auto proj = depth_camera_projection(*cam, native);
             const auto collect_from = [&](const lfs::core::Tensor& pts, const size_t count,
                                           const kernels::DepthAnchorCollectOptions opts) {
                 pts.sync_to_stream(stream);
@@ -417,7 +430,7 @@ namespace lfs::training {
         const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
         const int resize_factor,
         const int max_width,
-        const DepthAnchorProgress& progress) {
+        const DepthAnchorProgress& progress, const bool native) {
         DepthAnchorFingerprint fingerprint;
         fingerprint.version = kSchemaVersion;
 
@@ -450,8 +463,13 @@ namespace lfs::training {
             const auto [eff_w, eff_h] = effective_depth_dimensions(*cam, resize_factor, max_width);
             hash_scalar(hash, eff_w);
             hash_scalar(hash, eff_h);
-            const auto projection = depth_camera_projection(*cam);
+            const auto projection = depth_camera_projection(*cam, native);
             hash_scalar(hash, projection.model);
+            if (projection.native.kind != core::ProjectionKind::Pinhole) {
+                hash_scalar(hash, projection.native.domain_limit);
+                for (float v : projection.native.distortion)
+                    hash_scalar(hash, v);
+            }
             if (projection.pinhole_ray_distance) {
                 hash_scalar(hash, projection.pinhole_ray_distance);
                 const auto& params = cam->undistort_params();

@@ -2671,9 +2671,10 @@ namespace lfs::training {
         if (!means.is_valid() || !raw_opacities.is_valid() || !seal_depth.is_valid() || !fg_bwd.is_valid() ||
             !vis_cnt.is_valid() || !sky_cnt.is_valid() || !fg_cnt.is_valid())
             return;
-        // The vote kernel projects through ideal pinhole intrinsics.
+        // Pinholes and calibrated native lenses, whose GUT and FastGS depth (camera z through a perspective lens, the
+        // ray distance through a fisheye) project_camera_point gives the kernel to compare.
         const auto view = sky_camera(camera);
-        if (view.model != sky::kModelPinhole || view.calibrated)
+        if (view.model != sky::kModelPinhole && !view.calibrated)
             return;
         const size_t n = static_cast<size_t>(means.shape()[0]);
         const size_t img_pix = static_cast<size_t>(view.width) * static_cast<size_t>(view.height);

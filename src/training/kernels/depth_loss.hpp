@@ -3,13 +3,21 @@
 
 #pragma once
 
+#include "core/camera_types.h"
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <vector>
 
+namespace lfs::core {
+    class Camera;
+}
+
 namespace lfs::training::kernels {
+
+    // Host bridge for CUDA translation units compiled without std::expected.
+    [[nodiscard]] core::NativeLens resolve_depth_lens(const core::Camera& camera);
 
     enum class DepthPriorType : int {
         Auto = 0,
@@ -111,6 +119,7 @@ namespace lfs::training::kernels {
         float tangential[2] = {};
         float thin_prism[4] = {};
         bool pinhole_ray_distance = false;
+        core::NativeLens native{};
     };
 
     struct DepthAnchorCollectOptions {

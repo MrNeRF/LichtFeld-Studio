@@ -361,6 +361,7 @@ class SlamPanel(Panel):
         self._export_executor = None
         self._export_future = None
         self._export_dataset_dir = None
+        self._pending_training_dir = None
         self._settings_expanded = False
         self._visuals_expanded = False
         self._state = {}
@@ -602,6 +603,7 @@ class SlamPanel(Panel):
             self._export_executor = None
         self._export_future = None
         self._export_dataset_dir = None
+        self._pending_training_dir = None
         if self._bounds_executor:
             self._bounds_executor.shutdown(wait=False, cancel_futures=True)
             self._bounds_executor = None
@@ -624,6 +626,14 @@ class SlamPanel(Panel):
     def on_update(self, doc):
         project_changed = self._refresh_project_availability()
         self._poll_export_3dgs()
+        if self._pending_training_dir is not None:
+            scene = lf.get_scene()
+            cameras = scene.get_active_cameras() if scene else []
+            if cameras and Path(cameras[0].image_path).is_relative_to(self._pending_training_dir):
+                from .capture.handoff import SlamHandoffMixin
+
+                SlamHandoffMixin._configure_lens_params_for_handoff()
+                self._pending_training_dir = None
         if self._clear_preview_decorators:
             for name in ("slam-preview", "slam-preview-right"):
                 element = doc.get_element_by_id(name)
@@ -1367,6 +1377,7 @@ class SlamPanel(Panel):
         dataset_dir = self._export_dataset_dir
         self._export_future = None
         self._export_dataset_dir = None
+        self._pending_training_dir = None
         try:
             future.result()
             if dataset_dir is not None:
@@ -1381,7 +1392,7 @@ class SlamPanel(Panel):
                     has_masks = (dataset_dir / "masks").is_dir() and any((dataset_dir / "masks").iterdir())
                     params.mask_mode = lf.MaskMode.IGNORE if has_masks else lf.MaskMode.NONE
                     params.gut = False
-                    params.undistort = True
+                    params.undistort = False
                     params.pose_opt = True
                     params.bg_mode = lf.BackgroundMode.SOLID_COLOR
                 lf.load_file(
@@ -1391,6 +1402,7 @@ class SlamPanel(Panel):
                     discard_changes=True,
                     preserve_view=True,
                 )
+                self._pending_training_dir = dataset_dir
         except Exception as error:
             if dataset_dir is None:
                 lf.log.error(f"Camera Tracking export from the previous project failed: {error}")

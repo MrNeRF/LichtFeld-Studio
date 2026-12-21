@@ -997,6 +997,7 @@
     "button.remove": "削除",
     "distorted_warning.title": "歪みのある画像が検出されました",
     "distorted_warning.message": "歪みのある画像が検出されました。歪みのあるカメラで学習するには、歪み補正またはGUTを有効にしてください。",
+    "distorted_warning.unsupported": "有効なカメラに未対応のモデルまたは無効なキャリブレーションがあります。焦点距離と歪み係数を確認するか、そのカメラをトレーニングから除外してください。",
     "distorted_warning.btn_undistort": "歪み補正",
     "distorted_warning.btn_gut": "GUT",
     "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",

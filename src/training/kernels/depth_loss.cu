@@ -1,6 +1,8 @@
 /* SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "background_sh.hpp"
+
 #include "../rasterization/gsplat/Cameras.cuh"
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
@@ -513,6 +515,24 @@ namespace lfs::training::kernels {
         // pixel, and appends (prior value, camera-space depth) pairs.
         __device__ float2 project_anchor(const DepthCameraProjection& p, float x, float y, float z,
                                          float fx, float fy, float cx, float cy, int w, int h) {
+            if (p.native.kind != core::ProjectionKind::Pinhole) {
+                BackgroundShCamera camera{.fx = fx, .fy = fy, .cx = cx, .cy = cy, .width = w, .height = h, .model = p.model};
+                camera.calibrated = camera.native_lens_domain = true;
+                camera.radial_limit = p.native.domain_limit;
+                camera.num_distortion = p.native.num_distortion;
+                for (int i = 0; i < camera.num_distortion; ++i)
+                    camera.distortion[i] = p.native.distortion[i];
+                float2 uv;
+                float depth;
+                if (!project_camera_point(camera, make_float3(x, y, z), uv, depth))
+                    return make_float2(-1.f, -1.f);
+                // A valid continuous projection can land in a pixel whose centre is beyond the fold.
+                float3 ray;
+                if (!parent::unproject(calibrated_lens(camera), floorf(uv.x) + .5f, floorf(uv.y) + .5f,
+                                       camera.radial_limit, ray))
+                    return make_float2(-1.f, -1.f);
+                return uv;
+            }
             const glm::vec3 point(x, y, z);
             if (p.model == CameraModelType::EQUIRECTANGULAR) {
                 EquirectangularCameraModel::Parameters k{};

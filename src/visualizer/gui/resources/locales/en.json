@@ -1006,6 +1006,7 @@
     "button.remove": "Remove",
     "distorted_warning.title": "Distorted Images Detected",
     "distorted_warning.message": "Distorted images detected. Enable Undistort or GUT to train on cameras with distortion.",
+    "distorted_warning.unsupported": "An active camera has an unsupported model or invalid calibration. Check the focal lengths and distortion coefficients, or disable the camera for training.",
     "distorted_warning.btn_undistort": "Undistort",
     "distorted_warning.btn_gut": "GUT",
     "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",

@@ -208,6 +208,58 @@ namespace {
         EXPECT_NEAR(std::exp(scaling.cpu().ptr<float>()[8]), 0.06f, 1e-5f);
     }
 
+    TEST(LidarFlatProfileTest, NativeTiltedPlaneSharesFastGSDepthAndNormals) {
+        std::vector<float> points, normals;
+        for (int y = -16; y <= 16; ++y)
+            for (int x = -16; x <= 16; ++x) {
+                points.insert(points.end(), {3 + .04f * x, .04f * y, 4 + .01f * x});
+                normals.insert(normals.end(), {.2425356f, 0, -.9701425f});
+            }
+        LidarPriorProjector projector;
+        const size_t n = points.size() / 3;
+        ASSERT_TRUE(projector.initialize(Tensor::from_vector(points, {n, 3}, Device::CUDA),
+                                         Tensor::from_vector(normals, {n, 3}, Device::CUDA), {.min_radius = .12f, .native_lens_domain = true}));
+        auto bg = Tensor::zeros({3}, Device::CUDA);
+        constexpr int side = 160, idx = 80 * side + 110;
+        for (auto type : {CameraModelType::PINHOLE, CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
+            SCOPED_TRACE(int(type));
+            const bool pinhole = type == CameraModelType::PINHOLE;
+            const auto radial = pinhole ? Tensor::from_vector({.03f, -.01f, .002f, .01f, -.002f, .001f}, {6}, Device::CPU)
+                                        : Tensor::from_vector({-.2f, .01f, 0.f, 0.f}, {4}, Device::CPU);
+            const auto prism = type == CameraModelType::THIN_PRISM_FISHEYE ? Tensor::from_vector({.001f, -.002f, .003f, -.001f, .04f, -.03f}, {6}, Device::CPU) : Tensor{};
+            auto camera_at = [&](float cx, float cy) {
+                return Camera(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 120, 120, cx, cy,
+                              radial, prism, type, "tilt.png", {}, {}, side, side, 0);
+            };
+            const auto lens = resolve_fastgs_lens(camera_at(80, 80)).value();
+            const auto p = fast_lfs::rasterization::native::project(lens, 120.f, 120.f, 0.f, 0.f, 3.f, 0.f, 4.f);
+            ASSERT_TRUE(p.valid);
+            auto camera = camera_at(110.5f - p.mean_x, 80.5f - p.mean_y);
+            Tensor depth, normal;
+            ASSERT_TRUE(projector.project(camera, side, side, depth, normal));
+            auto model = SplatData(0, Tensor::from_vector({3.f, 0.f, 4.f}, {1, 3}, Device::CUDA), Tensor::zeros({1, 1, 3}, Device::CUDA),
+                                   Tensor::zeros({1, 0, 3}, Device::CUDA), Tensor::from_vector({-2.f, -2.f, -7.f}, {1, 3}, Device::CUDA),
+                                   Tensor::from_vector({.9925076f, 0.f, -.1221833f, 0.f}, {1, 4}, Device::CUDA), Tensor::full({1}, 1.f, Device::CUDA), 1.f);
+            auto f = fast_rasterize_forward(camera, model, bg, 0, 0, 0, 0, false, {}, true, true, 0.f, false, nullptr, true);
+            ASSERT_TRUE(f);
+            const auto d = depth.cpu().to_vector(), a = f->first.alpha.cpu().to_vector(), z = f->first.depth.cpu().to_vector();
+            const auto lidar_n = normal.cpu().to_vector(), splat_n = f->first.normal.cpu().to_vector();
+            EXPECT_NEAR(d[idx], pinhole ? 4.f : 5.f, 1e-3f);
+            EXPECT_NEAR(lidar_n[idx + 2 * side * side], -.9701425f, 1e-3f);
+            for (int k = 0; k < 3; ++k)
+                EXPECT_NEAR(lidar_n[idx + k * side * side], splat_n[idx + k * side * side] / a[idx], 1e-3f);
+            for (int i : {idx - 1, idx, idx + 1}) {
+                ASSERT_GT(a[i], .1f);
+                EXPECT_NEAR(z[i] / a[i], d[i], .002f);
+            }
+            const auto valid = native_lens_validity(camera, lens, depth.stream()).cpu();
+            ASSERT_TRUE(valid.ptr<uint8_t>()[idx]);
+            for (int i = 0; i < side * side; ++i)
+                if (!valid.ptr<uint8_t>()[i])
+                    ASSERT_EQ(d[i], 0.f);
+        }
+    }
+
     TEST(LidarFlatProfileTest, LidarPriorProjectorPinholeOcclusionAndSky) {
         // Front wall at z=2.0 covering left half (x in [-0.6, 0.0]), back wall at z=4.0 covering full width.
         std::vector<float> pts;
@@ -587,7 +639,7 @@ namespace {
         const auto lidar = param::OptimizationParameters::lidar_defaults();
         EXPECT_EQ(lidar.training_profile, "lidar");
         EXPECT_FALSE(lidar.gut);
-        EXPECT_TRUE(lidar.undistort);
+        EXPECT_FALSE(lidar.undistort);
         EXPECT_TRUE(lidar.flat_init);
         EXPECT_GT(lidar.max_flatness_ratio, 0.0f);
         EXPECT_LT(lidar.max_flatness_ratio, 1.0f);

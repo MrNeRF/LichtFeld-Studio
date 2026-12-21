@@ -223,9 +223,7 @@ namespace lfs::training {
                 r_world = fminf(r_world, cam.near_max_radius);
             }
             const float r_world2 = r_world * r_world;
-            const float f_eff = (cam.model == static_cast<int>(::CameraModelType::EQUIRECTANGULAR))
-                                    ? (static_cast<float>(cam.width) / 6.2831853f)
-                                    : fmaxf(cam.fx, cam.fy);
+            const float f_eff = surfel_focal(cam, p_c, dist_c);
             const float proj_denom = (cam.model == static_cast<int>(::CameraModelType::PINHOLE))
                                          ? fmaxf(p_c.z, cam.min_depth)
                                          : dist_c;
@@ -485,7 +483,7 @@ namespace lfs::training {
             const float proj_denom = (cam.model == static_cast<int>(::CameraModelType::PINHOLE))
                                          ? fmaxf(p_c.z, cam.min_depth)
                                          : dist_c;
-            const int r_px = min(24, max(1, static_cast<int>(ceilf(cam.f_eff * r_world / proj_denom))));
+            const int r_px = min(24, max(1, static_cast<int>(ceilf(surfel_focal(cam, p_c, dist_c) * r_world / proj_denom))));
             const int cx = static_cast<int>(floorf(u));
             const int cy = static_cast<int>(floorf(v));
             const int x0 = max(0, cx - r_px);

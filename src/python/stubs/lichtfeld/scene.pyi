@@ -882,9 +882,12 @@ class Scene:
         Check if all active cameras needing Undistort or GUT can be undistorted
         """
 
+    def can_use_gut_active_cameras(self) -> bool:
+        """Check whether GUT supports every active camera and its calibration"""
+
     def has_active_native_non_pinhole_cameras(self) -> bool:
         """
-        Check if FastGS renders any active camera through its fisheye or distorted pinhole lens rather than as a plain pinhole, which surface-consistent depth and pose optimization do not support
+        Check if FastGS renders any active camera through its fisheye or distorted pinhole lens
         """
 
     def has_training_data(self) -> bool:

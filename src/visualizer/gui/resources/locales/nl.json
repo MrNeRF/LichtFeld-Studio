@@ -997,6 +997,7 @@
     "button.remove": "Verwijderen",
     "distorted_warning.title": "Vervormde beelden gedetecteerd",
     "distorted_warning.message": "Vervormde beelden gedetecteerd. Schakel Vervorming corrigeren of GUT in om te trainen met camera’s met vervorming.",
+    "distorted_warning.unsupported": "Een actieve camera heeft een niet-ondersteund model of een ongeldige kalibratie. Controleer de brandpuntsafstanden en vervormingscoëfficiënten of schakel de camera uit voor training.",
     "distorted_warning.btn_undistort": "Vervorming corrigeren",
     "distorted_warning.btn_gut": "GUT",
     "tooltip.opt.depth_loss_mode.metric": "Exact metric depth in meters (scale=1, shift=0), e.g. GPU-projected LiDAR depth",
