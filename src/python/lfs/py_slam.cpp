@@ -575,6 +575,7 @@ namespace lfs::python {
                     const auto state = session.snapshot();
                     if (!state)
                         throw std::runtime_error("No SLAM snapshot available to export");
+                    nb::gil_scoped_release release;
                     slam::validateDatasetExportDestination(*state, core::utf8_to_path(destination)); }, nb::arg("destination"))
             .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation, const std::optional<nb::callable>& progress, const std::string& staging_dir) {
                     const auto selection = parseFrameSelection(frame_selection);
