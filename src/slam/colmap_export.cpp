@@ -2259,7 +2259,8 @@ namespace lfs::slam {
         }
     }
 
-    void validateDatasetExportDestination(const Snapshot& state, const std::filesystem::path& output_dir) {
+    static void validateExportDestination(const Snapshot& state, const std::filesystem::path& output_dir,
+                                          const bool reject_root_redirect) {
         if (output_dir.empty())
             throw std::invalid_argument("COLMAP export output directory is empty");
         const auto absolute = [](const std::filesystem::path& path) {
@@ -2273,8 +2274,19 @@ namespace lfs::slam {
         const auto root = absolute(output_dir);
         const auto reject_redirect = [](const std::filesystem::path& path) {
 #ifdef _WIN32
-            const auto attributes = GetFileAttributesW(lfs::core::native_fs::native_path(path).c_str());
-            const bool redirected = attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
+            const auto native = lfs::core::native_fs::native_path(path);
+            const auto attributes = GetFileAttributesW(native.c_str());
+            bool redirected = false;
+            if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                WIN32_FIND_DATAW entry{};
+                const auto search = FindFirstFileW(native.c_str(), &entry);
+                if (search == INVALID_HANDLE_VALUE)
+                    throw std::filesystem::filesystem_error(
+                        "Cannot inspect export path", path, std::error_code(GetLastError(), std::system_category()));
+                FindClose(search);
+                // Cloud placeholders use reparse tags too, but do not redirect this name.
+                redirected = IsReparseTagNameSurrogate(entry.dwReserved0);
+            }
 #else
             std::error_code error;
             const bool redirected = lfs::core::native_fs::is_symlink(path, error);
@@ -2282,14 +2294,15 @@ namespace lfs::slam {
             if (redirected)
                 throw std::runtime_error(LOCF("capture.export_redirected_destination", core::path_to_utf8(path)));
         };
-        reject_redirect(root);
-        reject_redirect(root / "sparse" / "0");
+        if (reject_root_redirect)
+            reject_redirect(root);
         const std::array targets{root / "images", root / "masks", root / "sparse"};
         std::array<std::filesystem::path, targets.size()> resolved_targets;
         for (size_t i = 0; i < targets.size(); ++i) {
             reject_redirect(targets[i]);
             resolved_targets[i] = lfs::core::native_fs::weakly_canonical(targets[i]);
         }
+        reject_redirect(root / "sparse" / "0");
         std::unordered_set<std::filesystem::path> checked;
         const auto check = [&](const std::filesystem::path& source) {
             if (source.empty() || !checked.insert(source).second)
@@ -2327,6 +2340,10 @@ namespace lfs::slam {
                 check(pose.source_mask_path);
             }
         }
+    }
+
+    void validateDatasetExportDestination(const Snapshot& state, const std::filesystem::path& output_dir) {
+        validateExportDestination(state, output_dir, true);
     }
 
     void exportColmapDataset(const Snapshot& state,
@@ -2644,7 +2661,9 @@ namespace lfs::slam {
         const auto images_dir = output_dir / "images";
         const auto masks_dir = output_dir / "masks";
         const auto sparse_dir = output_dir / "sparse" / "0";
-        validateDatasetExportDestination(state, output_dir);
+        // Direct export historically accepts a root alias. Managed children may
+        // still be cleared, so reject redirects there and check resolved overlaps.
+        validateExportDestination(state, output_dir, false);
         clearDirectoryEntries(images_dir);
         clearDirectoryEntries(masks_dir);
         clearDirectoryEntries(sparse_dir);

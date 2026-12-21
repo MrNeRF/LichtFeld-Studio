@@ -10,7 +10,7 @@ import json
 import sys
 from concurrent.futures import CancelledError
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -1068,6 +1068,18 @@ def test_capture_prepares_before_publication_and_keeps_saved_path_on_load_failur
     monkeypatch.setattr(module.lf.ui, "open_folder_dialog", lambda: str(tmp_path), raising=False)
     monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
     apply_dataset = Mock(side_effect=RuntimeError("Could not load scene"))
+    ui_thread = get_ident()
+    cleanup_threads = []
+    schedule_cleanup = ctrl._schedule_handoff_cleanup
+
+    def observe_cleanup(cleanup, *args):
+        def run():
+            cleanup_threads.append(get_ident())
+            cleanup(*args)
+
+        schedule_cleanup(run)
+
+    monkeypatch.setattr(ctrl, "_schedule_handoff_cleanup", observe_cleanup)
 
     def prepare(_selection, _generation, *, progress, staging_dir):
         staging = Path(staging_dir)
@@ -1092,6 +1104,7 @@ def test_capture_prepares_before_publication_and_keeps_saved_path_on_load_failur
         ctrl.pool.shutdown(wait=True)
 
     ctrl.session.export_colmap.assert_not_called()
+    assert cleanup_threads and ui_thread not in cleanup_threads
     if scene_changes:
         apply_dataset.assert_not_called()
         assert old_image.read_bytes() == b"old"

@@ -1102,13 +1102,33 @@ class SlamHandoffMixin:
                 and (lf.slam._scene_epoch() != self._handoff_scene_generation
                      or (self._handoff_session is not None and self.session is not self._handoff_session)))
 
+    def _cancel_pending_handoff(self) -> None:
+        future = getattr(self, "handoff_future", None)
+        if future is None:
+            return
+        self.handoff_future = None
+        if not future.cancel() and getattr(self, "_handoff_destination", None) is not None:
+            future.add_done_callback(self._discard_prepared_handoff)
+
+    def _discard_prepared_handoff(self, future) -> None:
+        if future.cancelled() or future.exception() is not None:
+            return
+        _, publication = future.result()
+        if publication is not None:
+            self._schedule_handoff_cleanup(publication[1].cleanup)
+
+    def _schedule_handoff_cleanup(self, cleanup, *args) -> None:
+        try:
+            self.pool.submit(cleanup, *args)
+        except RuntimeError:
+            # The executor is shutting down. Release the staging/backup here.
+            cleanup(*args)
+
     def _discard_stale_handoff(self) -> None:
-        if self.handoff_future is not None:
-            self.handoff_future.cancel()
-            self.handoff_future = None
         if self.dataset_export_cancel is not None:
             self.dataset_export_cancel.set()
             self.dataset_export_cancel = None
+        self._cancel_pending_handoff()
         self.export_future = None
         self.dataset_export_progress = self._shown_export_progress = None
         self._export_phase_timing = None
@@ -1157,21 +1177,18 @@ class SlamHandoffMixin:
                 apply_dataset, publication = future.result()
                 if publication is not None:
                     destination, temp, overwrite = publication
-                    with temp as staging:
+                    try:
                         if self._handoff_scene_stale() or cancel.is_set():
                             raise CancelledError()
                         saved_path, backup = self._publish_dataset(
-                            Path(staging), destination, cancel=cancel, exact_path=True, overwrite=overwrite,
+                            Path(temp.name), destination, cancel=cancel, exact_path=True, overwrite=overwrite,
                             validate=lambda path: self.session._validate_dataset_destination(str(path)),
                         )
+                    finally:
+                        self._schedule_handoff_cleanup(temp.cleanup)
                     self.exported_dataset_dir = saved_path
                     if backup is not None:
-                        try:
-                            self.pool.submit(self._clean_export_backup, backup)
-                        except RuntimeError as error:
-                            log = getattr(lf, "log", None)
-                            if log is not None:
-                                log.warn(f"Capture export backup retained at '{backup}': {error}")
+                        self._schedule_handoff_cleanup(self._clean_export_backup, backup)
                 self._configure_training_params_for_handoff(has_masks=False)
                 result = apply_dataset(saved_path) if saved_path is not None else apply_dataset()
                 if saved_path is not None and result is None:

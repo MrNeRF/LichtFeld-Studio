@@ -3677,10 +3677,13 @@ TEST_F(PersistentSlamHandoffTest, AcceptsParentAliasButRejectsDestinationAndSpar
     const auto destination = alias / "new_dataset";
     EXPECT_NO_THROW(lfs::slam::validateDatasetExportDestination(state, destination));
     EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, alias), std::runtime_error);
+    ASSERT_NO_THROW(lfs::slam::exportColmapDataset(state, alias, 100));
+    EXPECT_TRUE(fs::is_regular_file(output_parent / "sparse" / "0" / "images.bin"));
     fs::create_directories(destination / "sparse");
     fs::create_directory_symlink(staging, destination / "sparse" / "0", error);
     ASSERT_FALSE(error) << error.message();
     EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, destination), std::runtime_error);
+    EXPECT_THROW(lfs::slam::exportColmapDataset(state, destination, 100), std::runtime_error);
     EXPECT_TRUE(fs::is_empty(staging));
 }
 

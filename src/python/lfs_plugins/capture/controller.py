@@ -115,12 +115,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def reset(self) -> None:
         self._cancel_source_open()
-        pending_handoff = getattr(self, "handoff_future", None)
-        if pending_handoff is not None:
-            pending_handoff.cancel()
         export_cancel = getattr(self, "dataset_export_cancel", None)
         if export_cancel is not None:
             export_cancel.set()
+        self._cancel_pending_handoff()
         cloud = getattr(self, "_jobs", {}).get("cloud")
         if cloud is not None:
             cloud.cancel()
