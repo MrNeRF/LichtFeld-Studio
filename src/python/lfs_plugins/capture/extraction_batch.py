@@ -230,8 +230,6 @@ class ExtractionBatch:
             progress.current = Path(key).name
             lf.ui.request_redraw()
             try:
-                if extract is not None:
-                    dest.mkdir(parents=True, exist_ok=True)
                 if dest.exists() and next(dest.iterdir(), None) is not None:
                     raise FileExistsError(f'{occupied} · {dest}')
                 if extract is None:
@@ -257,5 +255,4 @@ class ExtractionBatch:
                     selected_frames=composite_frames.get(key))
                 if not keep_going:
                     break
-            control.reset_progress()
-            progress.completed += 1
+            progress.finish_clip_progress()

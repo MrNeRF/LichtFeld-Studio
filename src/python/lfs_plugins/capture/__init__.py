@@ -51,7 +51,7 @@ def open_capture(
     path: str | Sequence[str] = "",
     auto_start: bool = False,
     output_path: str = "",
-    initial_stage: int = 1,
+    initial_stage: int | None = None,
     calibration_path: str = "",
     mask_paths: Sequence[str] = (),
     *,
@@ -65,8 +65,6 @@ def open_capture(
     st = controller_mod.get_extractor() if extraction else controller_mod.get()
     st.ensure_hooks()
     try:
-        other_preview = "lfs.capture_preview" if extraction else "lfs.frame_extractor_preview"
-        lf.ui.set_panel_enabled(other_preview, False)
         lf.ui.set_panel_enabled(st.rail_panel_id, True)
         lf.ui.set_main_panel_active_tab(st.rail_panel_id)
     except Exception:
@@ -78,7 +76,7 @@ def open_capture(
     if path or calibration_path or mask_paths:
         st.open(
             path,
-            initial_stage=initial_stage,
+            initial_stage=initial_stage if initial_stage is not None else (2 if extraction else 1),
             auto_start=auto_start,
             output_path=output_path,
             calibration_path=calibration_path,
@@ -111,7 +109,7 @@ def pick_capture_paths() -> list[str]:
 
 def open_for_extraction(path: str | Sequence[str] = "") -> bool:
     """Open the three-stage extraction flow, preserving the independent extraction session."""
-    return open_capture(path=path, initial_stage=2, extraction=True)
+    return open_capture(path=path, extraction=True)
 
 
 def reset_for_new_project() -> None:

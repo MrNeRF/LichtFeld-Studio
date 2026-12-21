@@ -167,22 +167,17 @@ namespace lfs::slam {
         };
         std::string error, warning;
         bool reviewed_destination = false;
-        const auto rollback = [&] {
-            const auto remove = [](const std::filesystem::path& path) {
-                std::error_code error;
-                core::native_fs::remove(path, error);
-                if (error)
-                    LOG_WARN("Cannot clean up reviewed export path '{}': {}", core::path_to_utf8(path), error.message());
-            };
-            for (const auto& frame : frames) {
-                remove(preprocessing::video_mask_path(output, frame.path.filename()));
-                remove(frame.path);
-            }
+        const auto remove_output = [](const std::filesystem::path& path) {
+            std::error_code error;
+            core::native_fs::remove(path, error);
+            if (error)
+                LOG_WARN("Cannot clean up reviewed export path '{}': {}", core::path_to_utf8(path), error.message());
+        };
+        const auto remove_empty_output = [&] {
             if (job.generate_metadata)
-                remove(job.output_dir / "extraction_metadata.json");
-            remove(job.output_dir);
-            remove(preprocessing::video_mask_path(output, {}).parent_path());
-            frames.clear();
+                remove_output(job.output_dir / "extraction_metadata.json");
+            remove_output(job.output_dir);
+            remove_output(preprocessing::video_mask_path(output, {}).parent_path());
         };
         try {
             if (masks.has_value()) {
@@ -197,16 +192,20 @@ namespace lfs::slam {
             if (result == io::ExtractionOutcome::Failed)
                 throw std::runtime_error(error);
             if (reviewed_destination && result == io::ExtractionOutcome::Cancelled && frames.empty())
-                rollback();
-            std::ranges::stable_sort(frames, [](const auto& a, const auto& b) {
-                return a.timestamp != b.timestamp ? a.timestamp < b.timestamp : a.source_frame < b.source_frame;
-            });
+                remove_empty_output();
         } catch (const std::exception& e) {
-            // LFS-CENSUS-OK(empty-catch): Roll back the output and propagate the failure to the export caller.
-            if (reviewed_destination)
-                rollback();
+            // LFS-CENSUS-OK(empty-catch): Return the failure with the successfully written frames.
+            if (reviewed_destination) {
+                if (frames.empty())
+                    remove_empty_output();
+                else if (mask_failed.load() && job.generate_metadata)
+                    remove_output(job.output_dir / "extraction_metadata.json");
+            }
             return {std::move(frames), {}, e.what()};
         }
+        std::ranges::stable_sort(frames, [](const auto& a, const auto& b) {
+            return a.timestamp != b.timestamp ? a.timestamp < b.timestamp : a.source_frame < b.source_frame;
+        });
         if (tonemap_unavailable) {
             if (!warning.empty())
                 warning += " · ";

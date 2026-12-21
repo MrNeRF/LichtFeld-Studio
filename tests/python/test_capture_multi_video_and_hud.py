@@ -536,6 +536,31 @@ def test_capture_and_extraction_keep_independent_sessions(capture_modules, monke
     assert extractor.source is clip and extractor.stage == controllers.OUTPUT
 
 
+def test_extraction_video_drop_enters_range(capture_modules, monkeypatch):
+    controllers = capture_modules.controller
+    package = importlib.import_module(controllers.__package__)
+    extractor = controllers.get_extractor()
+    monkeypatch.setattr(extractor, "open", Mock())
+
+    assert package.open_capture("clip.osv", append_videos=True, extraction=True)
+
+    assert extractor.open.call_args.kwargs["initial_stage"] == 2
+    assert extractor.open.call_args.kwargs["append_videos"] is True
+
+
+def test_extraction_progress_preserves_completed_clip_fraction(capture_modules):
+    extraction = capture_modules.controller.get_extractor().extraction
+    extraction.control = SimpleNamespace(progress=1.0)
+    extraction.control.reset_progress = lambda: setattr(extraction.control, "progress", 0.0)
+    extraction.total = 3
+
+    assert extraction.progress_fraction() == pytest.approx(1 / 3)
+    extraction.finish_clip_progress()
+    assert extraction.progress_fraction() == pytest.approx(1 / 3)
+    extraction.control.progress = 0.5
+    assert extraction.progress_fraction() == pytest.approx(0.5)
+
+
 def test_extraction_keeps_trim_without_inheriting_tracking_density(capture_modules):
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = Mock()
