@@ -2646,7 +2646,7 @@ namespace {
 // Catches ignored source pixels that vote in the parallax prior: masked foliage must leave the prior exactly as
 // the masked sky behind it does.
 TEST(BackgroundShTest, ParallaxPriorNeverReadsIgnoredSourcePixels) {
-    const auto views = make_outdoor_views(24, 48, 36);
+    const auto views = make_outdoor_views(60, 48, 36);
     const auto masked_sky = fit_views(with_crowns(views, /*foliage=*/false, /*masked=*/true));
     const auto masked_foliage = fit_views(with_crowns(views, /*foliage=*/true, /*masked=*/true));
     ASSERT_FALSE(masked_sky.probability.empty());
@@ -2661,7 +2661,7 @@ TEST(BackgroundShTest, ParallaxPriorNeverReadsIgnoredSourcePixels) {
 }
 
 TEST(BackgroundShTest, ParallaxPriorReadsIgnoreMasksFromFilesAndMemory) {
-    const auto views = make_outdoor_views(24, 48, 36);
+    const auto views = make_outdoor_views(60, 48, 36);
     const auto foliage = with_crowns(views, /*foliage=*/true, /*masked=*/false);
     const auto tmp = std::filesystem::temp_directory_path() / "lfs_sky_prior_mask_test";
     std::filesystem::remove_all(tmp);
@@ -2724,7 +2724,7 @@ TEST(BackgroundShTest, ParallaxPreviewValidityCoversEveryResampledSourcePixel) {
     constexpr int kSide = 160;
     constexpr int kPreviewSide = 128;
     constexpr int kIgnoredColumns = 82;
-    const auto views = make_outdoor_views(24, kSide, kSide);
+    const auto views = make_outdoor_views(60, kSide, kSide);
     auto foliage = views;
     for (auto& view : foliage)
         for (int y = 0; y < kSide; ++y)
