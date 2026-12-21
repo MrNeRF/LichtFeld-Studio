@@ -48,16 +48,20 @@ namespace lfs::training {
         }
 
         // A step whose stop was already requested returns Stop once the camera passed its checks.
-        static std::string camera_check_error(Trainer& trainer, core::Camera& camera, const bool undistort, bool surface = false) {
+        static std::string camera_check_error(const std::shared_ptr<core::Camera>& camera, const bool undistort,
+                                              const bool surface_consistent_depth = false) {
+            core::Scene s;
+            s.addCamera("camera.png", s.addGroup("Cameras"), camera);
+            Trainer trainer(s);
             trainer.params_.optimization.headless = true;
             trainer.params_.optimization.gut = false;
             trainer.params_.optimization.undistort = undistort;
+            trainer.params_.optimization.surface_consistent_depth = surface_consistent_depth;
             Trainer::CameraBatch batch;
-            trainer.params_.optimization.surface_consistent_depth = surface;
             batch.completed = 1;
             std::stop_source stop;
             stop.request_stop();
-            const auto result = trainer.train_step(1, &camera, {}, batch, stop.get_token());
+            const auto result = trainer.train_step(1, camera.get(), {}, batch, stop.get_token());
             if (!result)
                 return std::string(result.error().user_message());
             return *result == Trainer::StepDisposition::Stop ? std::string{} : "the step ran";
@@ -99,8 +103,9 @@ namespace {
         void check(const std::shared_ptr<Camera>& camera, bool headless, std::string_view expected,
                    std::string_view expected_key = {}, bool gut = false, bool undistort = false,
                    bool surface_consistent_depth = false) {
-            scene.addCamera("camera.png", scene.addGroup("Cameras"), camera);
-            lfs::training::Trainer trainer(scene);
+            Scene test_scene;
+            test_scene.addCamera("camera.png", test_scene.addGroup("Cameras"), camera);
+            lfs::training::Trainer trainer(test_scene);
             const auto result = lfs::training::TrainerCameraErrorTestAccess::step(
                 trainer, *camera, headless, gut, undistort, surface_consistent_depth);
             ASSERT_FALSE(result.has_value());
@@ -155,54 +160,42 @@ namespace {
               "Use --gut or --undistort to train on cameras with non-pinhole model.");
     }
 
-    TEST_F(TrainingCameraErrors, UnpreparedFisheyeUnderUndistortIsRejected) {
+    TEST_F(TrainingCameraErrors, UnpreparedNativeLensesRejectedUnderUndistort) {
         check(true, false, false, CameraModelType::FISHEYE,
               "Use --gut or --undistort to train on cameras with non-pinhole model.", {}, false, true);
-    }
-
-    TEST_F(TrainingCameraErrors, NativeLensesAcceptSurfaceConsistentDepth) {
-        const auto group = scene.addGroup("Cameras");
-        const auto cameras = std::array{opencv_camera(), make_camera(CameraModelType::FISHEYE, Tensor::zeros({4}, Device::CPU), {})};
-        scene.addCamera("camera.png", group, cameras.front());
-        lfs::training::Trainer trainer(scene);
-        for (const auto& camera : cameras)
-            EXPECT_EQ(lfs::training::TrainerCameraErrorTestAccess::camera_check_error(trainer, *camera, false, true), "");
-    }
-
-    TEST_F(TrainingCameraErrors, UnpreparedOpenCvPinholeUnderUndistortIsRejected) {
         check(opencv_camera(), true,
               "Distorted images detected. Use --gut or --undistort to train on cameras with distortion.", {}, false, true);
     }
 
-    TEST_F(TrainingCameraErrors, OpenCvPinholeTrainsThroughItsLens) {
-        const auto camera = opencv_camera();
-        const auto lens = lfs::training::resolve_fastgs_lens(*camera);
-        ASSERT_TRUE(lens.has_value());
-        EXPECT_EQ(lens->kind, fast_lfs::rasterization::ProjectionKind::DistortedPerspective);
-        scene.addCamera("camera.png", scene.addGroup("Cameras"), camera);
-        lfs::training::Trainer trainer(scene);
-        EXPECT_EQ(lfs::training::TrainerCameraErrorTestAccess::camera_check_error(trainer, *camera, false), "");
+    TEST_F(TrainingCameraErrors, NativeLensesAcceptSurfaceConsistentDepth) {
+        using Access = lfs::training::TrainerCameraErrorTestAccess;
+        for (const auto& cam : {make_camera(CameraModelType::FISHEYE, Tensor::full({4}, 0.01f, Device::CPU), {}),
+                                make_camera(CameraModelType::THIN_PRISM_FISHEYE, Tensor::full({4}, 0.01f, Device::CPU),
+                                            Tensor::full({4}, 0.001f, Device::CPU)),
+                                opencv_camera()}) {
+            EXPECT_EQ(Access::camera_check_error(cam, false, true), "");
+        }
+    }
+
+    TEST_F(TrainingCameraErrors, SupportedNativePinholeLensesPassCameraChecks) {
+        using Access = lfs::training::TrainerCameraErrorTestAccess;
+        const auto opencv = opencv_camera();
+        ASSERT_TRUE(lfs::training::resolve_fastgs_lens(*opencv).has_value());
+        EXPECT_EQ(lfs::training::resolve_fastgs_lens(*opencv)->kind, fast_lfs::rasterization::ProjectionKind::DistortedPerspective);
+        EXPECT_EQ(Access::camera_check_error(opencv, false), "");
+
+        for (const size_t radial_n : {size_t{2}, size_t{6}}) {
+            const auto zero_opencv = make_camera(CameraModelType::PINHOLE, Tensor::zeros({radial_n}, Device::CPU), Tensor::zeros({2}, Device::CPU));
+            ASSERT_TRUE(lfs::training::resolve_fastgs_lens(*zero_opencv).has_value());
+            EXPECT_EQ(lfs::training::resolve_fastgs_lens(*zero_opencv)->kind, fast_lfs::rasterization::ProjectionKind::Pinhole);
+            for (const bool undistort : {false, true})
+                EXPECT_EQ(Access::camera_check_error(zero_opencv, undistort), "") << "radial=" << radial_n << " undistort=" << undistort;
+        }
     }
 
     TEST_F(TrainingCameraErrors, UnpreparedUndistortionStillRejectsDistortion) {
         check(true, true, false, CameraModelType::PINHOLE,
               "Distorted images detected. Use --gut or --undistort to train on cameras with distortion.", {}, false, true);
-    }
-
-    TEST_F(TrainingCameraErrors, ZeroPinholeCoefficientsTrainAsFastGSProjectsThem) {
-        for (const size_t radial_n : {size_t{2}, size_t{6}}) {
-            auto camera = std::make_shared<Camera>(
-                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 100.0f, 100.0f, 32.0f, 32.0f,
-                Tensor::zeros({radial_n}, Device::CPU), Tensor::zeros({2}, Device::CPU), CameraModelType::PINHOLE,
-                "camera.png", std::filesystem::path{}, std::filesystem::path{}, 64, 64, 0);
-            ASSERT_TRUE(lfs::training::resolve_fastgs_lens(*camera).has_value());
-            Scene test_scene;
-            test_scene.addCamera("camera.png", test_scene.addGroup("Cameras"), camera);
-            lfs::training::Trainer trainer(test_scene);
-            for (const bool undistort : {false, true})
-                EXPECT_EQ(lfs::training::TrainerCameraErrorTestAccess::camera_check_error(trainer, *camera, undistort), "")
-                    << "radial=" << radial_n << " undistort=" << undistort;
-        }
     }
 
     TEST_F(TrainingCameraErrors, GutOrthoRejectionIsUnchanged) {

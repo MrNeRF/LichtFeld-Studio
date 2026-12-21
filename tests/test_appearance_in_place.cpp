@@ -217,168 +217,73 @@ TEST(AppearanceInPlace, ExposureCorrectionChainMatchesAllocatingChainOnRealImage
     EXPECT_EQ(host(render_grad), expected);
 }
 
-// Fails if the seal lookup ignores tile offsets, if alpha-saturated or unsealed pixels are excluded, or if gating
-// changes the RGB gradient that continues to the rasterizer.
-TEST(AppearanceInPlace, PpispSealGateMatchesZeroedUpstreamAndPreservesRgbGradient) {
-    const auto frames = real_frames();
-    if (frames.empty())
-        GTEST_SKIP() << "no quarter-resolution images in " << TEST_DATA_DIR;
-    const auto full_image = load_chw(frames[0]);
-    ASSERT_TRUE(full_image.is_valid()) << frames[0];
-
-    constexpr int tile_height = 4;
-    constexpr int tile_width = 5;
-    constexpr int full_height = 8;
-    constexpr int full_width = 9;
-    constexpr int tile_x_offset = 3;
-    constexpr int tile_y_offset = 2;
-    const auto image = full_image.slice(1, 0, tile_height).slice(2, 0, tile_width).contiguous();
+// Fails if the seal lookup ignores tile offsets, excludes alpha-saturated/unsealed pixels, alters the RGB gradient,
+// or if raw launchers/wrappers accept a seal without alpha or a tile overrunning seal bounds.
+TEST(AppearanceInPlace, PpispSealGateMatchesZeroedUpstreamAndRejectsInvalidGates) {
+    constexpr int tile_h = 4, tile_w = 5, full_h = 8, full_w = 9, off_x = 3, off_y = 2;
+    const auto image = wave({3, tile_h, tile_w}, 1.0f).add_(0.5f);
     const auto grad_output = wave(image.shape(), 17.0f);
-
-    std::vector<float> seal_values(static_cast<size_t>(full_height * full_width), 0.0f);
-    const auto seal_pixel = [&](const int x, const int y) {
-        seal_values[static_cast<size_t>((y + tile_y_offset) * full_width + x + tile_x_offset)] = 1.0f;
-    };
-    seal_pixel(0, 0);
-    seal_pixel(4, 1);
-    seal_pixel(2, 2);
-    seal_pixel(1, 3);
-    const auto seal = Tensor::from_vector(
-                          seal_values, {size_t{full_height}, size_t{full_width}}, Device::CUDA)
-                          .to(DataType::UInt8);
-
-    std::vector<float> alpha_values(static_cast<size_t>(tile_height * tile_width), 0.2f);
-    alpha_values[0] = 0.4f;
-    alpha_values[static_cast<size_t>(tile_width + 4)] = kSealSolidAlpha - 0.001f;
-    alpha_values[static_cast<size_t>(2 * tile_width + 2)] = kSealSolidAlpha;
-    alpha_values[static_cast<size_t>(3 * tile_width + 1)] = 0.0f;
-    const auto alpha = Tensor::from_vector(
-        alpha_values, {size_t{tile_height}, size_t{tile_width}}, Device::CUDA);
-    const AppearanceGradientGate gate{
-        .seal = seal.ptr<uint8_t>(),
-        .alpha = alpha.ptr<float>(),
-        .full_width = full_width,
-        .full_height = full_height,
-        .tile_x_offset = tile_x_offset,
-        .tile_y_offset = tile_y_offset};
+    std::vector<float> seal_values(static_cast<size_t>(full_h * full_w), 0.0f);
+    for (const auto [x, y] : {std::pair{0, 0}, {4, 1}, {2, 2}, {1, 3}})
+        seal_values[static_cast<size_t>((y + off_y) * full_w + x + off_x)] = 1.0f;
+    const auto seal = Tensor::from_vector(seal_values, {size_t{full_h}, size_t{full_w}}, Device::CUDA).to(DataType::UInt8);
+    std::vector<float> alpha_values(static_cast<size_t>(tile_h * tile_w), 0.2f);
+    for (const auto [idx, val] : {std::pair{0, 0.4f}, {tile_w + 4, kSealSolidAlpha - 0.001f}, {2 * tile_w + 2, kSealSolidAlpha}, {3 * tile_w + 1, 0.0f}})
+        alpha_values[static_cast<size_t>(idx)] = val;
+    const auto alpha = Tensor::from_vector(alpha_values, {size_t{tile_h}, size_t{tile_w}}, Device::CUDA);
+    const AppearanceGradientGate gate{seal.ptr<uint8_t>(), alpha.ptr<float>(), full_w, full_h, off_x, off_y};
 
     PPISP ppisp(100);
     ppisp.register_frame(0, 0);
     ppisp.finalize();
     ppisp.exposure_params().add_(wave(ppisp.exposure_params().shape(), 3.0f));
     ppisp.color_params().add_(wave(ppisp.color_params().shape(), 7.0f));
+    auto rgb_ungated = grad_output.clone(), rgb_gated = grad_output.clone();
+    ppisp.backward_in_place(image, rgb_ungated, 0, 0);
+    ppisp.backward_in_place(image, rgb_gated, 0, 0, gate);
+    EXPECT_EQ(host(rgb_gated), host(rgb_ungated));
 
-    ppisp.zero_grad();
-    auto rgb_grad_ungated = grad_output.clone();
-    ppisp.backward_in_place(image, rgb_grad_ungated, 0, 0);
-    ppisp.zero_grad();
-    auto rgb_grad_gated = grad_output.clone();
-    ppisp.backward_in_place(image, rgb_grad_gated, 0, 0, gate);
-    EXPECT_EQ(host(rgb_grad_gated), host(rgb_grad_ungated));
-
-    struct BackwardResult {
-        Tensor rgb;
-        std::vector<Tensor> params;
+    const auto backward = [&](const Tensor& incoming, const AppearanceGradientGate g = {}) {
+        Tensor rgb = Tensor::empty(image.shape(), Device::CUDA);
+        std::vector<Tensor> p{Tensor::zeros(ppisp.exposure_params().shape(), Device::CUDA), Tensor::zeros(ppisp.vignetting_params().shape(), Device::CUDA),
+                              Tensor::zeros(ppisp.color_params().shape(), Device::CUDA), Tensor::zeros(ppisp.crf_params().shape(), Device::CUDA)};
+        launch_ppisp_backward_chw(ppisp.exposure_params().ptr<float>(), ppisp.vignetting_params().ptr<float>(), ppisp.color_params().ptr<float>(),
+                                  ppisp.crf_params().ptr<float>(), image.ptr<float>(), incoming.ptr<float>(), p[0].ptr<float>(), p[1].ptr<float>(),
+                                  p[2].ptr<float>(), p[3].ptr<float>(), rgb.ptr<float>(), tile_h, tile_w, 1, 1, 0, 0, nullptr, true, g);
+        return std::pair{std::move(rgb), std::move(p)};
     };
-    const auto backward = [&](const Tensor& incoming, const AppearanceGradientGate parameter_gate = {}) {
-        BackwardResult result{
-            .rgb = Tensor::empty(image.shape(), Device::CUDA),
-            .params = {
-                Tensor::zeros(ppisp.exposure_params().shape(), Device::CUDA),
-                Tensor::zeros(ppisp.vignetting_params().shape(), Device::CUDA),
-                Tensor::zeros(ppisp.color_params().shape(), Device::CUDA),
-                Tensor::zeros(ppisp.crf_params().shape(), Device::CUDA)}};
-        launch_ppisp_backward_chw(
-            ppisp.exposure_params().ptr<float>(), ppisp.vignetting_params().ptr<float>(),
-            ppisp.color_params().ptr<float>(), ppisp.crf_params().ptr<float>(), image.ptr<float>(),
-            incoming.ptr<float>(), result.params[0].ptr<float>(), result.params[1].ptr<float>(),
-            result.params[2].ptr<float>(), result.params[3].ptr<float>(), result.rgb.ptr<float>(),
-            tile_height, tile_width, 1, 1, 0, 0, nullptr, true, parameter_gate);
-        return result;
-    };
-
     auto expected_values = host(grad_output);
-    constexpr int excluded[] = {0, tile_width + 4, 3 * tile_width + 1};
-    for (const int pixel : excluded) {
-        for (int channel = 0; channel < 3; ++channel)
-            expected_values[static_cast<size_t>(channel * tile_height * tile_width + pixel)] = 0.0f;
-    }
-    const auto expected_upstream = Tensor::from_vector(expected_values, image.shape(), Device::CUDA);
-    const auto ungated = backward(grad_output);
-    const auto gated = backward(grad_output, gate);
-    const auto expected = backward(expected_upstream);
-    EXPECT_EQ(host(gated.rgb), host(ungated.rgb));
+    for (const int pixel : {0, tile_w + 4, 3 * tile_w + 1})
+        for (int c = 0; c < 3; ++c)
+            expected_values[static_cast<size_t>(c * tile_h * tile_w + pixel)] = 0.0f;
+    const auto [ungated_rgb, ungated_params] = backward(grad_output);
+    const auto [gated_rgb, gated_params] = backward(grad_output, gate);
+    const auto [_, expected_params] = backward(Tensor::from_vector(expected_values, image.shape(), Device::CUDA));
+    EXPECT_EQ(host(gated_rgb), host(ungated_rgb));
 
-    bool excluded_contribution_was_nonzero = false;
-    for (size_t i = 0; i < gated.params.size(); ++i) {
-        const auto actual_values = host(gated.params[i]);
-        const auto expected_param_values = host(expected.params[i]);
+    bool excluded_nonzero = false;
+    for (size_t i = 0; i < gated_params.size(); ++i) {
+        const auto actual = host(gated_params[i]), expected = host(expected_params[i]);
         float scale = 1.0f;
-        for (const float value : expected_param_values)
-            scale = std::max(scale, std::abs(value));
-        EXPECT_LT(max_abs_diff(actual_values, expected_param_values), 1e-6f * scale) << "parameter " << i;
-        excluded_contribution_was_nonzero |= max_abs_diff(actual_values, host(ungated.params[i])) > 1e-6f;
+        for (const float v : expected)
+            scale = std::max(scale, std::abs(v));
+        EXPECT_LT(max_abs_diff(actual, expected), 1e-6f * scale) << "parameter " << i;
+        excluded_nonzero |= max_abs_diff(actual, host(ungated_params[i])) > 1e-6f;
     }
-    EXPECT_TRUE(excluded_contribution_was_nonzero);
-}
+    EXPECT_TRUE(excluded_nonzero);
 
-// Fails if a raw PPISP launcher or the warm-start trusts a seal without alpha or a tile that overruns the seal row:
-// release builds would then read the missing alpha or the next seal row on the device.
-TEST(AppearanceInPlace, PpispLaunchersRejectIncompleteSealGate) {
-    const auto frames = real_frames();
-    if (frames.empty())
-        GTEST_SKIP() << "no quarter-resolution images in " << TEST_DATA_DIR;
-    const auto full_image = load_chw(frames[0]);
-    ASSERT_TRUE(full_image.is_valid()) << frames[0];
-
-    constexpr int height = 4;
-    constexpr int width = 6;
-    const auto image = full_image.slice(1, 0, height).slice(2, 0, width).contiguous();
-    const auto seal = Tensor::zeros({size_t{height + 1}, size_t{width}}, Device::CUDA, DataType::UInt8);
-    const auto alpha = Tensor::ones({size_t{height}, size_t{width}}, Device::CUDA);
-    const AppearanceGradientGate missing_alpha{
-        .seal = seal.ptr<uint8_t>(),
-        .full_width = width,
-        .full_height = height + 1};
-    const AppearanceGradientGate overrunning_cols{
-        .seal = seal.ptr<uint8_t>(),
-        .alpha = alpha.ptr<float>(),
-        .full_width = width,
-        .full_height = height + 1,
-        .tile_x_offset = 1};
-    const AppearanceGradientGate overrunning_rows{
-        .seal = seal.ptr<uint8_t>(),
-        .alpha = alpha.ptr<float>(),
-        .full_width = width,
-        .full_height = height + 1,
-        .tile_y_offset = 2};
-
-    PPISP ppisp(100);
-    ppisp.register_frame(0, 0);
-    ppisp.finalize();
-    std::vector<Tensor> param_grads{Tensor::zeros(ppisp.exposure_params().shape(), Device::CUDA),
-                                    Tensor::zeros(ppisp.vignetting_params().shape(), Device::CUDA),
-                                    Tensor::zeros(ppisp.color_params().shape(), Device::CUDA),
-                                    Tensor::zeros(ppisp.crf_params().shape(), Device::CUDA)};
-    auto rgb_grad = Tensor::zeros(image.shape(), Device::CUDA);
     auto exposure = Tensor::zeros(ppisp.exposure_params().shape(), Device::CUDA);
     auto warm_started = Tensor::zeros(ppisp.exposure_params().shape(), Device::CUDA, DataType::Int32);
-    for (const auto& gate : {missing_alpha, overrunning_cols, overrunning_rows}) {
-        EXPECT_THROW(launch_ppisp_backward_chw(
-                         ppisp.exposure_params().ptr<float>(), ppisp.vignetting_params().ptr<float>(),
-                         ppisp.color_params().ptr<float>(), ppisp.crf_params().ptr<float>(), image.ptr<float>(),
-                         rgb_grad.ptr<float>(), param_grads[0].ptr<float>(), param_grads[1].ptr<float>(),
-                         param_grads[2].ptr<float>(), param_grads[3].ptr<float>(), rgb_grad.ptr<float>(), height,
-                         width, 1, 1, 0, 0, nullptr, true, gate),
+    for (const AppearanceGradientGate& bad : {
+             AppearanceGradientGate{.seal = seal.ptr<uint8_t>(), .full_width = full_w, .full_height = full_h},
+             AppearanceGradientGate{.seal = seal.ptr<uint8_t>(), .alpha = alpha.ptr<float>(), .full_width = full_w, .full_height = full_h, .tile_x_offset = 5},
+             AppearanceGradientGate{.seal = seal.ptr<uint8_t>(), .alpha = alpha.ptr<float>(), .full_width = full_w, .full_height = full_h, .tile_y_offset = 5}}) {
+        EXPECT_THROW((void)backward(rgb_ungated, bad), std::runtime_error);
+        EXPECT_THROW(launch_ppisp_warm_start_exposure_f32(image.ptr<float>(), image.ptr<float>(), alpha.ptr<float>(), nullptr, nullptr, nullptr, false,
+                                                          exposure.ptr<float>(), warm_started.ptr<int32_t>(), nullptr, 0, tile_h * tile_w, tile_w, 1, 0.80f, 3.5f, nullptr, bad),
                      std::runtime_error);
-        EXPECT_THROW(launch_ppisp_warm_start_exposure_f32(
-                         image.ptr<float>(), image.ptr<float>(), alpha.ptr<float>(), nullptr, nullptr, nullptr,
-                         false, exposure.ptr<float>(), warm_started.ptr<int32_t>(), nullptr, 0, height * width,
-                         width, 1, 0.80f, 3.5f, nullptr, gate),
-                     std::runtime_error);
-        EXPECT_THROW(ppisp.backward_in_place(image, rgb_grad, 0, 0, gate), std::runtime_error);
-        EXPECT_THROW(ppisp.warm_start_exposure_from_render(0, image, image, alpha, {}, {}, false, gate),
-                     std::runtime_error);
+        EXPECT_THROW(ppisp.backward_in_place(image, rgb_ungated, 0, 0, bad), std::runtime_error);
+        EXPECT_THROW(ppisp.warm_start_exposure_from_render(0, image, image, alpha, {}, {}, false, bad), std::runtime_error);
     }
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }

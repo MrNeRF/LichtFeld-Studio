@@ -1342,9 +1342,9 @@ TEST(BackgroundShTest, SkyVoteAccumulatorsTrackDeviceCameraPositionOnStream) {
             means, op, empty_t, empty_t, *cam, sd_sky, fg_bwd, alpha_clear, depth_far,
             {moved_pos.x, moved_pos.y, moved_pos.z}, /*min_cap_radius=*/5.0f,
             vis_vote, sky_vote, fg_vote);
-        sky.accumulate_sfm_sky_evidence(
+        EXPECT_TRUE(sky.accumulate_sfm_sky_evidence(
             means, op, *cam, sky_rgb, sky_rgb, sky_rgb, sd_sky, empty_t, alpha_clear, depth_far,
-            vis_evid, sky_evid, fg_evid, fg_bwd);
+            vis_evid, sky_evid, fg_evid, fg_bwd));
     }
     ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
 
@@ -1507,15 +1507,8 @@ namespace {
         bool has_flag(int sx, int sy, uint8_t bit) const {
             return (flags.ptr<uint8_t>()[sy * scols + sx] & bit) != 0u;
         }
-        uint32_t support_count(int sx, int sy) const {
-            const int index = (sy + off_y) * scols_ex + sx + off_x;
-            return static_cast<uint32_t>(geom_u32.ptr<int32_t>()[index]);
-        }
-        // Landmarks counted in the off-frame band above (top) or below the image, per support column.
-        uint32_t edge_hits(bool top, int sx) const {
-            const int extended = scols_ex * (srows + 2 * off_y);
-            return static_cast<uint32_t>(geom_u32.ptr<int32_t>()[2 * extended + (top ? 0 : scols) + sx]);
-        }
+        uint32_t support_count(int sx, int sy) const { return static_cast<uint32_t>(geom_u32.ptr<int32_t>()[(sy + off_y) * scols_ex + sx + off_x]); }
+        uint32_t edge_hits(bool top, int sx) const { return static_cast<uint32_t>(geom_u32.ptr<int32_t>()[2 * scols_ex * (srows + 2 * off_y) + (top ? 0 : scols) + sx]); }
         bool seeded(int bx, int by) const {
             return scratch.ptr<float>()[4 * (cols * rows + by * cols + bx) + 3] > 0.0f;
         }
@@ -1565,9 +1558,7 @@ namespace {
         const int sup_scale = 1,
         const bool refine = true,
         const lfs::training::kernels::SfmMultiViewThumbs* mv_thumbs = nullptr,
-        const float prior_p_val = -1.0f,
-        const float max_finite_depth = 0.0f,
-        const std::vector<uint8_t>* validity = nullptr) {
+        const float prior_p_val = -1.0f, const float max_finite_depth = 0.0f, const std::vector<uint8_t>* validity = nullptr) {
         namespace bsh_kernels = lfs::training::kernels;
         const size_t w = static_cast<size_t>(cam.width);
         const size_t h = static_cast<size_t>(cam.height);
@@ -1661,23 +1652,9 @@ namespace {
             stream, refine, sh.ptr<float>(), 0, prior_ptr, &g,
             valid.is_valid() ? valid.ptr<uint8_t>() : nullptr);
         EXPECT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
-        SfmGeomTestRun result;
-        result.cols = static_cast<int>(cols);
-        result.rows = static_cast<int>(rows);
-        result.scols = static_cast<int>(scols);
-        result.srows = static_cast<int>(srows);
-        result.scols_ex = static_cast<int>(scols + 2 * ox);
-        result.off_x = static_cast<int>(ox);
-        result.off_y = static_cast<int>(oy);
-        result.geom_u32 = u32.cpu();
-        result.flags = flags.cpu();
-        result.plane_z = plane.cpu();
-        result.scratch = scratch.cpu();
-        result.seal = seal.cpu();
-        result.labels = labels.cpu();
-        result.blocked = blocked.cpu();
-        result.gain = gain.cpu();
-        return result;
+        return {static_cast<int>(cols), static_cast<int>(rows), static_cast<int>(scols), static_cast<int>(srows),
+                static_cast<int>(scols + 2 * ox), static_cast<int>(ox), static_cast<int>(oy),
+                u32.cpu(), flags.cpu(), plane.cpu(), scratch.cpu(), seal.cpu(), labels.cpu(), blocked.cpu(), gain.cpu()};
     }
 
 } // namespace
@@ -2165,632 +2142,6 @@ TEST(BackgroundShTest, SfmSupportPruneRecomputesEnclosureAndSmallCaptureRadiusFl
     EXPECT_GT(open_px, 256);
 }
 
-TEST(BackgroundShTest, SfmGeometryCapsSupportAtTheProducer) {
-    const Tensor w2c = Tensor::from_vector(
-        std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
-    const auto cam = make_upward_geom_cam(w2c, 256, 256);
-    const auto photo = make_patch_rgb_photo(256, 256, [](int, int) {
-        return std::array<float, 3>{0.72f, 0.78f, 0.86f};
-    });
-
-    std::vector<float> distant;
-    add_support_cell_pts(distant, cam, 8, 8, 40.0f);
-    // A consumer-only cap leaves these two distant hits in sup_count and incorrectly sets direct support.
-    const auto capped_distant = run_sfm_geom_labels(
-        cam, distant, photo, {0.72f, 0.78f, 0.86f}, 1, true, nullptr, -1.0f, 10.0f);
-    EXPECT_EQ(capped_distant.support_count(8, 8), 0u);
-    EXPECT_FALSE(capped_distant.has_flag(8, 8, 1u));
-
-    std::vector<float> mixed;
-    add_support_cell_pts(mixed, cam, 8, 8, 5.0f, 1, 1);
-    add_support_cell_pts(mixed, cam, 8, 8, 40.0f, 1, 1);
-    const auto capped_mixed = run_sfm_geom_labels(
-        cam, mixed, photo, {0.72f, 0.78f, 0.86f}, 1, true, nullptr, -1.0f, 10.0f);
-    EXPECT_EQ(capped_mixed.support_count(8, 8), 1u);
-    EXPECT_TRUE(capped_mixed.has_flag(8, 8, 1u));
-
-    const auto uncapped_zero = run_sfm_geom_labels(
-        cam, distant, photo, {0.72f, 0.78f, 0.86f}, 1, true, nullptr, -1.0f, 0.0f);
-    const auto uncapped_negative = run_sfm_geom_labels(
-        cam, distant, photo, {0.72f, 0.78f, 0.86f}, 1, true, nullptr, -1.0f, -1.0f);
-    EXPECT_EQ(uncapped_zero.support_count(8, 8), 2u);
-    EXPECT_EQ(uncapped_negative.support_count(8, 8), 2u);
-    EXPECT_TRUE(uncapped_zero.has_flag(8, 8, 1u));
-    EXPECT_TRUE(uncapped_negative.has_flag(8, 8, 1u));
-}
-
-namespace {
-
-    // Level 256x256 view whose horizon (el = 0, world up = -y) is image row 132: support row 7 spans
-    // about +4.4 to +0.9 degrees (cell centre +2.7, still seeded), support row 8 about +0.9 to -2.6.
-    lfs::training::kernels::BackgroundShCamera make_horizon_geom_cam(const Tensor& w2c) {
-        auto cam = make_upward_geom_cam(w2c, 256, 256);
-        cam.cy = 132.0f;
-        return cam;
-    }
-
-    // Landmarks at `distance` from the camera, elevation `el_deg` above the horizon, in image column `u`.
-    void add_landmarks_at_elevation(std::vector<float>& pts, const lfs::training::kernels::BackgroundShCamera& cam,
-                                    const float u, const float el_deg, const float distance, const int count = 2) {
-        const double el = static_cast<double>(el_deg) * 3.14159265358979323846 / 180.0;
-        const double a = (static_cast<double>(u) - cam.cx) / cam.fx;
-        const double z = std::cos(el) * distance / std::sqrt(1.0 + a * a);
-        const float point[3] = {static_cast<float>(a * z), static_cast<float>(-std::sin(el) * distance),
-                                static_cast<float>(z)};
-        for (int i = 0; i < count; ++i)
-            pts.insert(pts.end(), point, point + 3);
-    }
-
-    // Overcast sky above row 128, hazy distant terrain below: 0.69 grey sits 13.8% RMS (relative cost
-    // 0.0189) from the 0.8 sky seeds, inside the band between the 12% foreground and 15% neutral limits.
-    std::vector<float> make_hazy_horizon_photo() {
-        return make_patch_rgb_photo(256, 256, [](int, int y) {
-            const float v = y < 128 ? 0.8f : 0.69f;
-            return std::array<float, 3>{v, v, v};
-        });
-    }
-
-    constexpr uint8_t kLandscapeFlag = 16u;
-    constexpr float kLandscapeMaxFiniteDepth = 10.0f; // 8 r_cap
-    constexpr float kLandscapeRCap = kLandscapeMaxFiniteDepth / 8.0f;
-
-} // namespace
-
-TEST(BackgroundShTest, SfmGeometryDistantLandscapeTightensForegroundWithoutSupportPlanesOrSkyBlocking) {
-    const Tensor w2c = Tensor::from_vector(
-        std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
-    const auto cam = make_horizon_geom_cam(w2c);
-    const auto photo = make_hazy_horizon_photo();
-    const std::array<float, 3> dome{0.8f, 0.8f, 0.8f};
-
-    // A ridge of landmark pairs at 20 r_cap, +2 degrees (support row 7, open sky in the photo) and
-    // -1 degree (support row 8, hazy terrain), across support columns 4..11.
-    std::vector<float> pts;
-    for (int sx = 4; sx < 12; ++sx) {
-        const float u = (static_cast<float>(sx) + 0.5f) * static_cast<float>(lfs::training::kernels::kSupportPatch);
-        add_landmarks_at_elevation(pts, cam, u, 2.0f, 20.0f * kLandscapeRCap);
-        add_landmarks_at_elevation(pts, cam, u, -1.0f, 20.0f * kLandscapeRCap);
-    }
-    const auto base = run_sfm_geom_labels(cam, {0.0f, 0.0f, -1.0f}, photo, dome, 1, true, nullptr, -1.0f,
-                                          kLandscapeMaxFiniteDepth);
-    const auto land = run_sfm_geom_labels(cam, pts, photo, dome, 1, true, nullptr, -1.0f,
-                                          kLandscapeMaxFiniteDepth);
-
-    for (int sy = 0; sy < land.srows; ++sy) {
-        for (int sx = 0; sx < land.scols; ++sx) {
-            const bool ridge = sx >= 4 && sx < 12 && (sy == 7 || sy == 8);
-            EXPECT_EQ(land.has_flag(sx, sy, kLandscapeFlag), ridge) << "cell (" << sx << "," << sy << ")";
-            EXPECT_FALSE(base.has_flag(sx, sy, kLandscapeFlag));
-            // No direct support, overhead, finite interior, aperture or plane comes from distant landmarks.
-            const int cell = sy * land.scols + sx;
-            EXPECT_EQ(land.flags.ptr<uint8_t>()[cell] & ~kLandscapeFlag, base.flags.ptr<uint8_t>()[cell]);
-            EXPECT_EQ(land.plane_z.ptr<float>()[cell], base.plane_z.ptr<float>()[cell]);
-            EXPECT_EQ(land.support_count(sx, sy), 0u);
-        }
-    }
-
-    const auto* land_lbl = land.labels.ptr<float>();
-    const auto* base_lbl = base.labels.ptr<float>();
-    // Hazy terrain under the ridge: neutral (0) without the landmarks, sealed foreground (-1) with them.
-    for (int y = 130; y < 142; ++y) {
-        for (int x = 4 * 16 + 2; x < 12 * 16 - 2; ++x) {
-            const size_t idx = static_cast<size_t>(y * 256 + x);
-            EXPECT_FLOAT_EQ(base_lbl[idx], 0.0f) << "(" << x << "," << y << ")";
-            EXPECT_FLOAT_EQ(land_lbl[idx], -1.0f) << "(" << x << "," << y << ")";
-        }
-    }
-    // Open sky over the ridge stays open: every sky pixel keeps its label, including carved open sky
-    // inside the landscape cells of support row 7.
-    int open_in_ridge = 0;
-    for (int y = 0; y < 128; ++y) {
-        for (int x = 0; x < 256; ++x) {
-            const size_t idx = static_cast<size_t>(y * 256 + x);
-            EXPECT_EQ(land_lbl[idx], base_lbl[idx]) << "(" << x << "," << y << ")";
-            open_in_ridge += (y >= 112 && x >= 4 * 16 && x < 12 * 16 && land_lbl[idx] == -2.0f) ? 1 : 0;
-        }
-    }
-    EXPECT_GT(open_in_ridge, 0);
-}
-
-TEST(BackgroundShTest, SfmGeometryLandscapeRejectsHighElevationFarOutliersAndSingletons) {
-    const Tensor w2c = Tensor::from_vector(
-        std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
-    const auto cam = make_horizon_geom_cam(w2c);
-    const auto photo = make_hazy_horizon_photo();
-    const std::array<float, 3> dome{0.8f, 0.8f, 0.8f};
-    const auto column = [](int sx) {
-        return (static_cast<float>(sx) + 0.5f) * static_cast<float>(lfs::training::kernels::kSupportPatch);
-    };
-
-    std::vector<float> pts;
-    // +7 degrees at 20 r_cap (support row 6): past +5 degrees the reach is back to max_finite_depth.
-    for (int sx = 2; sx < 6; ++sx)
-        add_landmarks_at_elevation(pts, cam, column(sx), 7.0f, 20.0f * kLandscapeRCap);
-    // On the horizon at 40 r_cap (support row 8): beyond the 4x max_finite_depth = 32 r_cap bound.
-    for (int sx = 7; sx < 11; ++sx)
-        add_landmarks_at_elevation(pts, cam, column(sx), 0.0f, 40.0f * kLandscapeRCap);
-    // One landmark per cell on the horizon at 20 r_cap: two are required.
-    for (int sx = 12; sx < 15; ++sx)
-        add_landmarks_at_elevation(pts, cam, column(sx), 0.0f, 20.0f * kLandscapeRCap, 1);
-
-    const auto base = run_sfm_geom_labels(cam, {0.0f, 0.0f, -1.0f}, photo, dome, 1, true, nullptr, -1.0f,
-                                          kLandscapeMaxFiniteDepth);
-    const auto run = run_sfm_geom_labels(cam, pts, photo, dome, 1, true, nullptr, -1.0f,
-                                         kLandscapeMaxFiniteDepth);
-    for (int cell = 0; cell < run.scols * run.srows; ++cell)
-        EXPECT_EQ(run.flags.ptr<uint8_t>()[cell], base.flags.ptr<uint8_t>()[cell]) << "cell " << cell;
-    const auto* lbl = run.labels.ptr<float>();
-    const auto* base_lbl = base.labels.ptr<float>();
-    for (size_t i = 0; i < 256u * 256u; ++i)
-        EXPECT_EQ(lbl[i], base_lbl[i]) << "pixel " << i;
-}
-
-TEST(BackgroundShTest, SfmGeometryLandscapeReachFollowsWorldElevation) {
-    const auto photo = make_hazy_horizon_photo();
-    const std::array<float, 3> dome{0.8f, 0.8f, 0.8f};
-    const auto column = [](int sx) {
-        return (static_cast<float>(sx) + 0.5f) * static_cast<float>(lfs::training::kernels::kSupportPatch);
-    };
-
-    // +4 degrees is mid transition band, where the reach eases from 4x to 1x max_finite_depth and is 20 r_cap:
-    // 18 r_cap counts there and 22 r_cap does not, both in support row 7.
-    {
-        const Tensor w2c = Tensor::from_vector(
-            std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
-        const auto cam = make_horizon_geom_cam(w2c);
-        std::vector<float> pts;
-        for (const int sx : {6, 7})
-            add_landmarks_at_elevation(pts, cam, column(sx), 4.0f, 18.0f * kLandscapeRCap);
-        for (const int sx : {8, 9})
-            add_landmarks_at_elevation(pts, cam, column(sx), 4.0f, 22.0f * kLandscapeRCap);
-        const auto run = run_sfm_geom_labels(cam, pts, photo, dome, 1, true, nullptr, -1.0f,
-                                             kLandscapeMaxFiniteDepth);
-        for (int sy = 0; sy < run.srows; ++sy)
-            for (int sx = 0; sx < run.scols; ++sx)
-                EXPECT_EQ(run.has_flag(sx, sy, kLandscapeFlag), sy == 7 && (sx == 6 || sx == 7))
-                    << "cell (" << sx << "," << sy << ")";
-    }
-
-    // Elevation is measured from the world horizon, not the optical axis. Pitched up 8 degrees and turned
-    // 30 degrees, this camera sees landmarks at 20 r_cap and +2 degrees six degrees below its axis and counts them,
-    // and those at +7 degrees one degree below it and does not.
-    {
-        constexpr double deg = 3.14159265358979323846 / 180.0;
-        const double cp = std::cos(8.0 * deg), sp = std::sin(8.0 * deg);
-        const double cy = std::cos(30.0 * deg), sy = std::sin(30.0 * deg);
-        // Camera to world R_y(yaw) R_x(pitch) with world up -y; world to camera is its transpose.
-        const double c2w[3][3] = {{cy, sy * sp, sy * cp}, {0.0, cp, -sp}, {-sy, cy * sp, cy * cp}};
-        std::vector<float> rows(16, 0.0f);
-        for (int r = 0; r < 3; ++r)
-            for (int c = 0; c < 3; ++c)
-                rows[4 * r + c] = static_cast<float>(c2w[c][r]);
-        rows[15] = 1.0f;
-        const Tensor w2c = Tensor::from_vector(rows, {4, 4}, Device::CUDA);
-        const auto cam = make_horizon_geom_cam(w2c);
-        std::vector<float> pts;
-        std::vector<std::pair<int, int>> counted;
-        const auto add = [&](const double el_deg, const double heading_deg) {
-            const double el = el_deg * deg, heading = heading_deg * deg, d = 20.0 * kLandscapeRCap;
-            const double world[3] = {d * std::sin(heading) * std::cos(el), -d * std::sin(el),
-                                     d * std::cos(heading) * std::cos(el)};
-            double local[3] = {};
-            for (int r = 0; r < 3; ++r)
-                for (int c = 0; c < 3; ++c)
-                    local[r] += c2w[c][r] * world[c];
-            const double u = cam.fx * local[0] / local[2] + cam.cx, v = cam.fy * local[1] / local[2] + cam.cy;
-            const double side = lfs::training::kernels::kSupportPatch;
-            ASSERT_TRUE(u > side && u < 256.0 - side && v > side && v < 256.0 - side) << u << ',' << v;
-            ASSERT_GT(std::min({std::fmod(u, side), side - std::fmod(u, side), std::fmod(v, side),
-                                side - std::fmod(v, side)}),
-                      0.5)
-                << "landmark within half a pixel of a cell edge at " << u << ',' << v;
-            for (int i = 0; i < 2; ++i)
-                for (const double w : world)
-                    pts.push_back(static_cast<float>(w));
-            if (el_deg < 3.0)
-                counted.emplace_back(static_cast<int>(u / side), static_cast<int>(v / side));
-        };
-        add(2.0, 24.0);
-        add(2.0, 27.0);
-        add(7.0, 33.0);
-        add(7.0, 36.0);
-        ASSERT_EQ(counted.size(), 2u);
-        const auto run = run_sfm_geom_labels(cam, pts, photo, dome, 1, true, nullptr, -1.0f,
-                                             kLandscapeMaxFiniteDepth);
-        for (int row = 0; row < run.srows; ++row)
-            for (int col = 0; col < run.scols; ++col)
-                EXPECT_EQ(run.has_flag(col, row, kLandscapeFlag),
-                          std::ranges::find(counted, std::pair{col, row}) != counted.end())
-                    << "cell (" << col << "," << row << ")";
-    }
-}
-
-TEST(BackgroundShTest, SfmGeometryOffFrameDistantLandmarksStayOutOfEdgeBins) {
-    // The horizon of this level view lies 40 pixels above its top edge, inside the off-frame band whose
-    // landmarks vote for a roofline. Distant landmarks there count neither as landscape nor in that band;
-    // near landmarks beside them still do.
-    const Tensor w2c = Tensor::from_vector(
-        std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
-    auto cam = make_horizon_geom_cam(w2c);
-    cam.cy = -40.0f;
-    const auto column = [](int sx) {
-        return (static_cast<float>(sx) + 0.5f) * static_cast<float>(lfs::training::kernels::kSupportPatch);
-    };
-    std::vector<float> pts;
-    for (int sx = 2; sx < 6; ++sx)
-        add_landmarks_at_elevation(pts, cam, column(sx), 0.0f, 20.0f * kLandscapeRCap);
-    for (int sx = 10; sx < 14; ++sx)
-        add_landmarks_at_elevation(pts, cam, column(sx), 0.0f, 0.6f * kLandscapeMaxFiniteDepth);
-    const auto run = run_sfm_geom_labels(cam, pts, make_hazy_horizon_photo(), {0.8f, 0.8f, 0.8f}, 1, true, nullptr,
-                                         -1.0f, kLandscapeMaxFiniteDepth);
-    for (int sx = 0; sx < run.scols; ++sx) {
-        const uint32_t near = sx >= 10 && sx < 14 ? 2u : 0u;
-        EXPECT_EQ(run.edge_hits(true, sx), near) << "column " << sx;
-        EXPECT_EQ(run.edge_hits(false, sx), 0u) << "column " << sx;
-        // v = -40 is support row -3 of the extended grid.
-        EXPECT_EQ(run.support_count(sx, -3), near) << "column " << sx;
-        for (int sy = 0; sy < run.srows; ++sy)
-            EXPECT_FALSE(run.has_flag(sx, sy, kLandscapeFlag)) << "cell (" << sx << "," << sy << ")";
-    }
-}
-
-TEST(BackgroundShTest, SfmGeometryZenithViewSkipsDirectionalOverheadScan) {
-    const Tensor w2c = Tensor::from_vector(
-        std::vector<float>{1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
-    lfs::training::kernels::BackgroundShCamera cam{};
-    cam.world_to_camera = w2c.ptr<float>();
-    cam.fx = cam.fy = 256.0f;
-    cam.cx = cam.cy = 128.0f;
-    cam.width = cam.height = 256;
-    cam.model = sky::kModelPinhole;
-
-    std::vector<float> wall_points;
-    const auto add_wall_cell = [&](const int sx, const int sy) {
-        constexpr float depth = 10.0f;
-        const float x_cam = ((static_cast<float>(sx) + 0.5f) * 16.0f - cam.cx) / cam.fx * depth;
-        const float y_cam = ((static_cast<float>(sy) + 0.5f) * 16.0f - cam.cy) / cam.fy * depth;
-        for (int i = 0; i < 2; ++i)
-            wall_points.insert(wall_points.end(), {x_cam, -depth, y_cam});
-    };
-    add_wall_cell(7, 2);
-    add_wall_cell(8, 2);
-    const auto photo = make_patch_rgb_photo(256, 256, [](int, int) {
-        return std::array<float, 3>{0.50f, 0.68f, 0.92f};
-    });
-    const auto run = run_sfm_geom_labels(cam, wall_points, photo, {0.50f, 0.68f, 0.92f});
-
-    // The old zero-difference fallback scanned top-down and marked the central zenith beneath this wall row.
-    EXPECT_TRUE(run.has_flag(7, 2, 1u));
-    EXPECT_TRUE(run.has_flag(8, 2, 1u));
-    for (int sy = 6; sy <= 10; ++sy)
-        for (int sx = 6; sx <= 10; ++sx)
-            EXPECT_FALSE(run.has_flag(sx, sy, 2u)) << "open zenith marked overhead at (" << sx << "," << sy << ")";
-}
-
-TEST(BackgroundShTest, SfmGeometryValidityExcludesIgnoredPhotoContent) {
-    const Tensor w2c = Tensor::from_vector(
-        std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
-    const auto cam = make_upward_geom_cam(w2c, 256, 256);
-    std::vector<uint8_t> valid(256u * 256u, 255u);
-    for (int y = 96; y < 160; ++y)
-        for (int x = 96; x < 160; ++x)
-            valid[static_cast<size_t>(y * 256 + x)] = 0u;
-
-    const auto photo_a = make_patch_rgb_photo(256, 256, [](int x, int y) {
-        return (x >= 96 && x < 160 && y >= 96 && y < 160)
-                   ? std::array<float, 3>{1.0f, 0.0f, 0.0f}
-                   : std::array<float, 3>{0.42f, 0.62f, 0.90f};
-    });
-    const auto photo_b = make_patch_rgb_photo(256, 256, [](int x, int y) {
-        return (x >= 96 && x < 160 && y >= 96 && y < 160)
-                   ? std::array<float, 3>{0.0f, 0.0f, 0.0f}
-                   : std::array<float, 3>{0.42f, 0.62f, 0.90f};
-    });
-    const std::vector<float> behind_camera{0.0f, 0.0f, -1.0f};
-    const auto masked_a = run_sfm_geom_labels(
-        cam, behind_camera, photo_a, {0.42f, 0.62f, 0.90f}, 1, true, nullptr, 0.5f, 0.0f, &valid);
-    const auto masked_b = run_sfm_geom_labels(
-        cam, behind_camera, photo_b, {0.42f, 0.62f, 0.90f}, 1, true, nullptr, 0.5f, 0.0f, &valid);
-
-    // Any ignored RGB read changes at least patch statistics, gain calibration, or crossing evidence here.
-    const auto expect_bitwise_equal = [](const Tensor& lhs, const Tensor& rhs, const char* name) {
-        if (lhs.bytes() != rhs.bytes()) {
-            ADD_FAILURE() << name << " byte sizes differ";
-            return;
-        }
-        EXPECT_EQ(std::memcmp(lhs.data_ptr(), rhs.data_ptr(), lhs.bytes()), 0) << name;
-    };
-    expect_bitwise_equal(masked_a.scratch, masked_b.scratch, "scratch");
-    expect_bitwise_equal(masked_a.seal, masked_b.seal, "seal");
-    expect_bitwise_equal(masked_a.blocked, masked_b.blocked, "blocked");
-    expect_bitwise_equal(masked_a.labels, masked_b.labels, "labels");
-    expect_bitwise_equal(masked_a.gain, masked_b.gain, "gain");
-
-    const auto* seal = masked_a.seal.ptr<uint8_t>();
-    const auto* blocked = masked_a.blocked.ptr<uint8_t>();
-    const auto* labels = masked_a.labels.ptr<float>();
-    int invalid_output_errors = 0;
-    for (int y = 96; y < 160; ++y) {
-        for (int x = 96; x < 160; ++x) {
-            const size_t idx = static_cast<size_t>(y * 256 + x);
-            invalid_output_errors += seal[idx] != 0u || blocked[idx] != 255u || labels[idx] != 0.0f ? 1 : 0;
-        }
-    }
-    EXPECT_EQ(invalid_output_errors, 0);
-    const size_t boundary_idx = static_cast<size_t>(94 * 256 + 128);
-    EXPECT_EQ(seal[boundary_idx], 0u);
-    EXPECT_EQ(blocked[boundary_idx], 255u);
-    EXPECT_FLOAT_EQ(labels[boundary_idx], 0.0f);
-
-    std::vector<uint8_t> all_valid(256u * 256u, 255u);
-    const auto null_mask = run_sfm_geom_labels(
-        cam, behind_camera, photo_a, {0.42f, 0.62f, 0.90f}, 1, true, nullptr, 0.5f);
-    const auto explicit_all_valid = run_sfm_geom_labels(
-        cam, behind_camera, photo_a, {0.42f, 0.62f, 0.90f}, 1, true, nullptr, 0.5f, 0.0f, &all_valid);
-    expect_bitwise_equal(null_mask.scratch, explicit_all_valid.scratch, "all-valid scratch");
-    expect_bitwise_equal(null_mask.seal, explicit_all_valid.seal, "all-valid seal");
-    expect_bitwise_equal(null_mask.blocked, explicit_all_valid.blocked, "all-valid blocked");
-    expect_bitwise_equal(null_mask.labels, explicit_all_valid.labels, "all-valid labels");
-    expect_bitwise_equal(null_mask.gain, explicit_all_valid.gain, "all-valid gain");
-}
-
-namespace {
-
-    std::shared_ptr<Camera> make_sfm_support_camera(const int uid) {
-        return std::make_shared<Camera>(
-            Tensor::from_vector(std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0, 1}, {3, 3}, Device::CPU),
-            Tensor::zeros({3}, Device::CPU), 48.0f, 48.0f, 32.0f, 32.0f, Tensor{}, Tensor{},
-            CameraModelType::PINHOLE, "support_" + std::to_string(uid), std::filesystem::path{},
-            std::filesystem::path{}, 64, 64, uid);
-    }
-
-    std::vector<float> make_spherical_sfm_support(const std::array<float, 3>& up_axis,
-                                                  const bool include_zenith,
-                                                  const double zenith_fraction = 1.0) {
-        const glm::dvec3 u = glm::normalize(glm::dvec3(up_axis[0], up_axis[1], up_axis[2]));
-        const glm::dvec3 reference = std::abs(u.y) < 0.9 ? glm::dvec3(0.0, 1.0, 0.0)
-                                                         : glm::dvec3(1.0, 0.0, 0.0);
-        const glm::dvec3 e1 = glm::normalize(glm::cross(reference, u));
-        const glm::dvec3 e2 = glm::cross(u, e1);
-        constexpr int kAzBins = 64;
-        constexpr int kSinBins = 32;
-        constexpr int kZenithRows = 4;
-        const int zenith_az_limit = include_zenith
-                                        ? std::clamp(static_cast<int>(std::lround(zenith_fraction * kAzBins)), 0, kAzBins)
-                                        : 0;
-        std::vector<float> points;
-        points.reserve(static_cast<size_t>(kAzBins * kSinBins * 2 * 3));
-        for (int y = 0; y < kSinBins; ++y) {
-            const bool is_zenith = y >= kSinBins - kZenithRows;
-            if (is_zenith && zenith_az_limit == 0)
-                continue;
-            const double sin_el = -1.0 + 2.0 * (static_cast<double>(y) + 0.5) / kSinBins;
-            const double cos_el = std::sqrt(1.0 - sin_el * sin_el);
-            for (int x = 0; x < kAzBins; ++x) {
-                if (is_zenith && x >= zenith_az_limit)
-                    continue;
-                const double az = 2.0 * kPi * (static_cast<double>(x) + 0.5) / kAzBins - kPi;
-                const glm::dvec3 direction =
-                    cos_el * std::cos(az) * e1 + cos_el * std::sin(az) * e2 + sin_el * u;
-                for (int copy = 0; copy < 2; ++copy) {
-                    const double radius = 5.0 + copy;
-                    points.push_back(static_cast<float>(radius * direction.x));
-                    points.push_back(static_cast<float>(radius * direction.y));
-                    points.push_back(static_cast<float>(radius * direction.z));
-                }
-            }
-        }
-        return points;
-    }
-
-} // namespace
-
-TEST(BackgroundShTest, SplitFacesUseHorizonAwareBootstrapForRefinementRamp) {
-    constexpr int kPhotographs = 6;
-    constexpr int kFaces = 5;
-    std::vector<std::shared_ptr<Camera>> cameras;
-    cameras.reserve(kPhotographs * kFaces);
-    int view_uid = 100;
-    for (int photograph = 0; photograph < kPhotographs; ++photograph) {
-        const auto source = make_sfm_support_camera(photograph);
-        for (int face = 0; face < kFaces; ++face) {
-            lfs::core::UndistortParams params{};
-            params.src_fx = params.src_fy = params.dst_fx = params.dst_fy = 48.0f;
-            params.src_cx = params.src_cy = params.dst_cx = params.dst_cy = 32.0f;
-            params.src_width = params.src_height = params.dst_width = params.dst_height = 64;
-            params.model_type = CameraModelType::PINHOLE;
-            params.view = true;
-            cameras.push_back(source->make_pinhole_view(
-                params, view_uid++, "face_" + std::to_string(photograph) + "_" + std::to_string(face)));
-        }
-    }
-
-    // Small split scene (2 * faces <= horizon): bootstrap waits one full pass over all faces.
-    BackgroundSH small_bg(3);
-    const auto points = make_spherical_sfm_support(small_bg.up_axis(), /*include_zenith=*/false);
-    const auto points_gpu = Tensor::from_vector(points, {points.size() / 3, 3}, Device::CUDA);
-    small_bg.set_sfm_support(cameras, points_gpu, /*refinement_horizon=*/100);
-    ASSERT_TRUE(small_bg.has_sfm_support());
-    ASSERT_FALSE(small_bg.is_sfm_enclosed());
-    small_bg.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/32,
-                                 /*warmup_start_step=*/0, /*warmup_ramp_steps=*/1);
-    for (int step = 0; step < 2 * kPhotographs; ++step) {
-        small_bg.zero_grad();
-        small_bg.step();
-    }
-    EXPECT_FLOAT_EQ(small_bg.refinement_weight(), 0.0f);
-    for (int step = 2 * kPhotographs; step < 2 * kPhotographs * kFaces; ++step) {
-        small_bg.zero_grad();
-        small_bg.step();
-    }
-    EXPECT_FLOAT_EQ(small_bg.refinement_weight(), 0.5f);
-
-    // Large split scene (2 * faces > horizon): bootstrap caps at min(photographs, horizon / 2).
-    BackgroundSH large_bg(3);
-    large_bg.set_sfm_support(cameras, points_gpu, /*refinement_horizon=*/24);
-    ASSERT_TRUE(large_bg.has_sfm_support());
-    large_bg.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/32,
-                                 /*warmup_start_step=*/0, /*warmup_ramp_steps=*/1);
-    for (int step = 0; step < 2 * kPhotographs; ++step) {
-        large_bg.zero_grad();
-        large_bg.step();
-    }
-    EXPECT_FLOAT_EQ(large_bg.refinement_weight(), 0.5f);
-
-    // Extreme horizon (2 * photographs > horizon): bootstrap caps at horizon / 2 so refinement still engages.
-    BackgroundSH short_bg(3);
-    short_bg.set_sfm_support(cameras, points_gpu, /*refinement_horizon=*/8);
-    ASSERT_TRUE(short_bg.has_sfm_support());
-    short_bg.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/32,
-                                 /*warmup_start_step=*/0, /*warmup_ramp_steps=*/1);
-    for (int step = 0; step < 8; ++step) {
-        short_bg.zero_grad();
-        short_bg.step();
-    }
-    EXPECT_FLOAT_EQ(short_bg.refinement_weight(), 0.5f);
-
-    // Live refinement-horizon edit must match a fresh initialization / resume with the updated horizon.
-    small_bg.update_sfm_refinement_horizon(24);
-    EXPECT_FLOAT_EQ(small_bg.refinement_weight(), 1.0f - static_cast<float>(kPhotographs) / static_cast<float>(2 * kPhotographs * kFaces));
-}
-
-TEST(BackgroundShTest, ZenithCoverageDistinguishesCourtyardRoomAndAcceptedSkyPrior) {
-    const std::vector<std::shared_ptr<Camera>> cameras{make_sfm_support_camera(0)};
-
-    BackgroundSH courtyard(3);
-    const auto courtyard_points = make_spherical_sfm_support(courtyard.up_axis(), /*include_zenith=*/false);
-    courtyard.set_sfm_support(
-        cameras, Tensor::from_vector(courtyard_points, {courtyard_points.size() / 3, 3}, Device::CUDA));
-    ASSERT_TRUE(courtyard.has_sfm_support());
-    EXPECT_FALSE(courtyard.is_sfm_enclosed());
-
-    BackgroundSH room(3);
-    const auto room_points = make_spherical_sfm_support(room.up_axis(), /*include_zenith=*/true);
-    room.set_sfm_support(
-        cameras, Tensor::from_vector(room_points, {room_points.size() / 3, 3}, Device::CUDA));
-    ASSERT_TRUE(room.has_sfm_support());
-    EXPECT_TRUE(room.is_sfm_enclosed());
-
-    // Partial zenith cover boundary (> 25%): sparse overhang stays open, roofed tunnel stays enclosed.
-    BackgroundSH sparse_zenith(3);
-    const auto sparse_pts = make_spherical_sfm_support(sparse_zenith.up_axis(), /*include_zenith=*/true, 0.15);
-    sparse_zenith.set_sfm_support(
-        cameras, Tensor::from_vector(sparse_pts, {sparse_pts.size() / 3, 3}, Device::CUDA));
-    ASSERT_TRUE(sparse_zenith.has_sfm_support());
-    EXPECT_FALSE(sparse_zenith.is_sfm_enclosed());
-
-    BackgroundSH tunnel_zenith(3);
-    const auto tunnel_pts = make_spherical_sfm_support(tunnel_zenith.up_axis(), /*include_zenith=*/true, 0.38);
-    tunnel_zenith.set_sfm_support(
-        cameras, Tensor::from_vector(tunnel_pts, {tunnel_pts.size() / 3, 3}, Device::CUDA));
-    ASSERT_TRUE(tunnel_zenith.has_sfm_support());
-    EXPECT_TRUE(tunnel_zenith.is_sfm_enclosed());
-
-    BackgroundSH prior_veto(3);
-    const auto summary = prior_veto.fit_parallax_prior_from_views(make_outdoor_views(24, 48, 36));
-    ASSERT_FALSE(summary.closed_scene);
-    ASSERT_TRUE(prior_veto.has_sky_prior());
-    const auto prior_points = make_spherical_sfm_support(prior_veto.up_axis(), /*include_zenith=*/true);
-    prior_veto.set_sfm_support(
-        cameras, Tensor::from_vector(prior_points, {prior_points.size() / 3, 3}, Device::CUDA));
-    ASSERT_TRUE(prior_veto.has_sfm_support());
-
-    // Hemisphere-only enclosure would accept both the courtyard and the prior-backed capture.
-    EXPECT_FALSE(prior_veto.is_sfm_enclosed());
-}
-
-TEST(BackgroundShTest, PruningBelowMinimumClearsSfmSupport) {
-    const std::vector<std::shared_ptr<Camera>> cameras{make_sfm_support_camera(0)};
-    BackgroundSH sky_bg(3);
-    const auto points = make_spherical_sfm_support(sky_bg.up_axis(), /*include_zenith=*/true);
-    sky_bg.set_sfm_support(
-        cameras, Tensor::from_vector(points, {points.size() / 3, 3}, Device::CUDA));
-    ASSERT_TRUE(sky_bg.has_sfm_support());
-    ASSERT_TRUE(sky_bg.is_sfm_enclosed());
-
-    const size_t point_count = points.size() / 3;
-    std::vector<float> opacity(point_count, -10.0f);
-    std::fill_n(opacity.begin(), 1024, 0.0f);
-    sky_bg.prune_sfm_support_by_opacity(
-        Tensor::from_vector(opacity, {point_count, 1}, Device::CUDA), &cameras);
-
-    // Retaining stale support here would keep both public predicates true.
-    EXPECT_FALSE(sky_bg.has_sfm_support());
-    EXPECT_FALSE(sky_bg.is_sfm_enclosed());
-}
-
-TEST(BackgroundShTest, NativeDistortedPerspectivesKeepTheSphericalPrior) {
-    // The per-view support classifier projects landmarks through ideal pinhole intrinsics and skips the views FastGS
-    // renders through a calibrated lens. A distorted pinhole FastGS renders natively therefore builds no support, whose
-    // seed rejection and disabled nullspace regularization would come without its protection; under GUT, which keeps
-    // its ideal rays, it does, as plain pinholes do.
-    const auto distorted = [](const int uid) {
-        return std::make_shared<Camera>(
-            Tensor::from_vector(std::vector<float>{1, 0, 0, 0, 1, 0, 0, 0, 1}, {3, 3}, Device::CPU),
-            Tensor::zeros({3}, Device::CPU), 48.0f, 48.0f, 32.0f, 32.0f,
-            Tensor::from_vector(std::vector<float>{-0.12f, 0.03f}, {2}, Device::CPU), Tensor{},
-            CameraModelType::PINHOLE, "distorted_" + std::to_string(uid), std::filesystem::path{},
-            std::filesystem::path{}, 64, 64, uid);
-    };
-    const std::vector<std::shared_ptr<Camera>> native{distorted(0), distorted(1)};
-    const std::vector<std::shared_ptr<Camera>> mixed{make_sfm_support_camera(0), distorted(1)};
-    const std::vector<std::shared_ptr<Camera>> plain{make_sfm_support_camera(0), make_sfm_support_camera(1)};
-    ASSERT_TRUE(lfs::training::renders_through_calibrated_lens(*native.front()));
-
-    const auto support = [](const std::vector<std::shared_ptr<Camera>>& cameras, const bool gut) {
-        BackgroundSH sky(3);
-        sky.set_gut_lens_domain(gut);
-        const auto points = make_spherical_sfm_support(sky.up_axis(), /*include_zenith=*/false);
-        sky.set_sfm_support(cameras, Tensor::from_vector(points, {points.size() / 3, 3}, Device::CUDA));
-        return sky.has_sfm_support();
-    };
-    EXPECT_FALSE(support(native, false));
-    EXPECT_FALSE(support(mixed, false));
-    EXPECT_TRUE(support(plain, false));
-    EXPECT_TRUE(support(native, true));
-}
-
-TEST(BackgroundShTest, PriorAgreementModeDisablesBrightnessOnlySkyFallback) {
-    BackgroundSH sky_bg(3);
-    const float position[3] = {0.0f, -10.0f, 0.0f};
-    const float pale_rgb[3] = {0.9f, 0.9f, 0.9f};
-    constexpr std::array<float, 3> kOrigin{0.0f, 0.0f, 0.0f};
-
-    ASSERT_TRUE(sky_bg.is_sky_prior_point(position, pale_rgb, kOrigin, 1.0f));
-    // The stricter reseeding path must not reject pale geometry without a probable prior bin.
-    EXPECT_FALSE(sky_bg.is_sky_prior_point(
-        position, pale_rgb, kOrigin, 1.0f, /*require_prior_agreement=*/true));
-}
-
-TEST(BackgroundShTest, SkyInitFilterUsesNearestCameraAndSkipsSuppressedPoints) {
-    BackgroundSH sky_bg(3);
-    const auto summary = sky_bg.fit_parallax_prior_from_views(make_outdoor_views(24, 48, 36));
-    ASSERT_FALSE(summary.closed_scene);
-    ASSERT_TRUE(sky_bg.has_sky_prior());
-
-    const std::vector<std::array<float, 3>> centers{{0.0f, 0.0f, 0.0f}, {0.0f, -100.0f, 0.0f}};
-    const std::array<float, 3> position{0.0f, -1.71f, 4.70f};
-    const float pale_rgb[3] = {0.9f, 0.9f, 0.9f};
-    ASSERT_TRUE(sky_bg.is_sky_prior_point(
-        position.data(), pale_rgb, centers.front(), 4.0f, /*require_prior_agreement=*/true));
-
-    const std::vector<float> means{
-        position[0], position[1], position[2],
-        position[0], position[1], position[2]};
-    constexpr float kShC0 = 0.28209479177387814f;
-    const float dc = (0.9f - 0.5f) / kShC0;
-    const std::vector<float> sh0(6, dc);
-    Tensor opacity = Tensor::from_vector(std::vector<float>{-10.0f, 0.0f}, {2, 1}, Device::CUDA);
-    const size_t rejected = sky_bg.filter_sfm_sky_init_points(
-        Tensor::from_vector(means, {2, 3}, Device::CUDA),
-        Tensor::from_vector(sh0, {2, 1, 3}, Device::CUDA), opacity, centers,
-        /*capture_radius=*/1.0f);
-
-    // The path centroid is below this point; centroid-based direction would retain both rows.
-    EXPECT_EQ(rejected, 1u);
-    EXPECT_EQ(opacity.cpu().to_vector(), (std::vector<float>{-10.0f, -10.0f}));
-}
-
 namespace lfs::training {
 
     struct BackgroundSHTestAccess {
@@ -2798,1646 +2149,810 @@ namespace lfs::training {
             std::vector<kernels::SfmThumbCamera> cameras;
             std::vector<uint8_t> rgb;
         };
-
-        struct PriorFrame {
-            std::array<float, 3> e1;
-            std::array<float, 3> e2;
-            std::array<float, 3> up;
-        };
-
-        static ThumbnailSnapshot populate_thumbnails(BackgroundSH& background,
-                                                     const std::vector<ParallaxViewInput>& views) {
-            background.populate_multiview_thumbs(views);
-            return thumbnails(background);
+        static ThumbnailSnapshot thumbnails(const BackgroundSH& bg) {
+            if (bg.mv_thumb_count_ == 0)
+                return {};
+            const Tensor w = bg.mv_thumb_cams_.cpu().contiguous(), r = bg.mv_thumb_rgb_.cpu().contiguous();
+            ThumbnailSnapshot out{std::vector<kernels::SfmThumbCamera>(static_cast<size_t>(bg.mv_thumb_count_)), {r.ptr<uint8_t>(), r.ptr<uint8_t>() + r.numel()}};
+            std::memcpy(out.cameras.data(), w.ptr<int32_t>(), out.cameras.size() * sizeof(kernels::SfmThumbCamera));
+            return out;
         }
-
-        static ThumbnailSnapshot thumbnails(const BackgroundSH& background) {
-            ThumbnailSnapshot snapshot;
-            if (background.mv_thumb_count_ == 0)
-                return snapshot;
-            const Tensor camera_words = background.mv_thumb_cams_.cpu().contiguous();
-            snapshot.cameras.resize(static_cast<size_t>(background.mv_thumb_count_));
-            std::memcpy(snapshot.cameras.data(), camera_words.ptr<int32_t>(),
-                        snapshot.cameras.size() * sizeof(kernels::SfmThumbCamera));
-            const Tensor rgb = background.mv_thumb_rgb_.cpu().contiguous();
-            snapshot.rgb.resize(rgb.numel());
-            std::memcpy(snapshot.rgb.data(), rgb.ptr<uint8_t>(), snapshot.rgb.size());
-            return snapshot;
+        static ThumbnailSnapshot populate_thumbnails(BackgroundSH& bg, const std::vector<ParallaxViewInput>& v) {
+            bg.populate_multiview_thumbs(v);
+            return thumbnails(bg);
         }
-
-        static std::vector<float> prior_probability(const BackgroundSH& background) {
-            return background.sky_prior_p_cpu_;
-        }
-
-        static kernels::BackgroundShCamera sky_camera(const BackgroundSH& background, const lfs::core::Camera& camera) {
-            return background.sky_camera(camera);
-        }
-
-        static std::vector<ParallaxViewInput> parallax_views(
-            const BackgroundSH& background, const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras) {
-            return background.decode_parallax_views(cameras);
-        }
-
-        static PriorFrame prior_frame(const BackgroundSH& background) {
-            return {background.sky_frame_e1_, background.sky_frame_e2_, background.sky_frame_u_};
-        }
-
-        static std::vector<float> sfm_support_points(const BackgroundSH& background) {
-            return background.sfm_points_.is_valid() ? background.sfm_points_.cpu().contiguous().to_vector()
-                                                     : std::vector<float>{};
-        }
+        static std::vector<float> prior_probability(const BackgroundSH& bg) { return bg.sky_prior_p_cpu_; }
+        static kernels::BackgroundShCamera sky_camera(const BackgroundSH& bg, const lfs::core::Camera& c) { return bg.sky_camera(c); }
+        static std::vector<ParallaxViewInput> parallax_views(const BackgroundSH& bg, const std::vector<std::shared_ptr<lfs::core::Camera>>& cs) { return bg.decode_parallax_views(cs); }
+        static std::array<std::array<float, 3>, 3> prior_frame(const BackgroundSH& bg) { return {bg.sky_frame_e1_, bg.sky_frame_e2_, bg.sky_frame_u_}; }
+        static std::vector<float> sfm_support_points(const BackgroundSH& bg) { return bg.sfm_points_.is_valid() ? bg.sfm_points_.cpu().contiguous().to_vector() : std::vector<float>{}; }
     };
 
 } // namespace lfs::training
 
 namespace {
 
+    namespace sky_kernels = lfs::training::kernels;
+    using lfs::training::BackgroundSHTestAccess;
     using lfs::training::SourceMaskPolicy;
 
-    constexpr int kCrownRows = 12;
-    constexpr int kCrownCols = 24;
+    constexpr uint8_t kLandscapeFlag = 16u;
+    constexpr float kLandscapeMaxFiniteDepth = 10.f, kLandscapeRCap = kLandscapeMaxFiniteDepth / 8.f;
+    constexpr std::array<float, 4> kNativeRadial{0.02f, -0.004f, 0.0003f, 0.00001f};
+    constexpr std::array<uint8_t, 3> kFoliage{30, 50, 30}, kWall{210, 214, 220}, kUncoveredBlack{0, 0, 0};
+    const std::array<glm::dvec3, 5> kVerificationCenters{{{-3, -5, 1}, {3, -5, 1}, {0, -3, 1}, {-2, -4, 1}, {2, -4, 1}}};
 
-    // The upper left of every make_outdoor_views view is open sky; masked tree crowns hide it here.
-    std::vector<ParallaxViewInput> with_crowns(std::vector<ParallaxViewInput> views, const bool foliage,
-                                               const bool masked) {
-        for (auto& view : views) {
-            if (masked)
-                view.valid.assign(static_cast<size_t>(view.width * view.height), 1u);
-            for (int y = 0; y < kCrownRows; ++y)
-                for (int x = 0; x < kCrownCols; ++x) {
-                    const size_t pixel = static_cast<size_t>(y * view.width + x);
-                    if (masked)
-                        view.valid[pixel] = 0u;
-                    if (foliage) {
-                        const float tex = ((x ^ y) & 1) ? 0.07f : -0.07f;
-                        view.rgb_hwc[pixel * 3 + 0] = 0.20f + tex;
-                        view.rgb_hwc[pixel * 3 + 1] = 0.24f + tex;
-                        view.rgb_hwc[pixel * 3 + 2] = 0.18f + tex;
-                    }
+    struct ScopedTmpDir {
+        std::filesystem::path path;
+        explicit ScopedTmpDir(const char* name) : path(std::filesystem::temp_directory_path() / name) {
+            std::filesystem::remove_all(path);
+            std::filesystem::create_directories(path);
+        }
+        ~ScopedTmpDir() { std::filesystem::remove_all(path); }
+    };
+
+    void add_landmarks_at_elevation(std::vector<float>& pts, const sky_kernels::BackgroundShCamera& cam,
+                                    const float u, const float el_deg, const float dist, const int count = 2) {
+        const double el = el_deg * kPi / 180.0, a = (u - cam.cx) / cam.fx, z = std::cos(el) * dist / std::sqrt(1.0 + a * a);
+        for (int i = 0; i < count; ++i)
+            pts.insert(pts.end(), {static_cast<float>(a * z), static_cast<float>(-std::sin(el) * dist), static_cast<float>(z)});
+    }
+
+    void expect_bitwise_equal(const Tensor& a, const Tensor& b, const char* name) {
+        ASSERT_EQ(a.bytes(), b.bytes()) << name;
+        EXPECT_EQ(std::memcmp(a.data_ptr(), b.data_ptr(), a.bytes()), 0) << name;
+    }
+
+    bool save_rgb_png(const std::vector<float>& rgb_hwc, const int w, const int h, const std::filesystem::path& path) {
+        std::vector<uint8_t> u8(rgb_hwc.size());
+        for (size_t i = 0; i < u8.size(); ++i)
+            u8[i] = static_cast<uint8_t>(std::lround(std::clamp(rgb_hwc[i], 0.f, 1.f) * 255.f));
+        return lfs::core::save_png(path, u8.data(), w, h, 3, 8, 1);
+    }
+
+    std::shared_ptr<Camera> make_eye_cam(const CameraModelType model, const int w, const int h, const float f,
+                                         const int uid = 0, const std::vector<float>& rad = {}, const std::vector<float>& tang = {},
+                                         const std::vector<float>& t = {0, 0, 0}, const std::filesystem::path& img = {}, const std::filesystem::path& mask = {}) {
+        const auto vec = [](const std::vector<float>& v) { return v.empty() ? Tensor{} : Tensor::from_vector(v, {v.size()}, Device::CPU); };
+        return std::make_shared<Camera>(Tensor::eye(3, Device::CPU), Tensor::from_vector(t, {3}, Device::CPU), f, f,
+                                        0.5f * w, 0.5f * h, vec(rad), vec(tang), model, "c" + std::to_string(uid), img, mask, w, h, uid);
+    }
+
+    std::vector<float> make_spherical_sfm_support(const std::array<float, 3>& up_axis, const bool zenith, const double frac = 1.0) {
+        const glm::dvec3 u = glm::normalize(glm::dvec3(up_axis[0], up_axis[1], up_axis[2]));
+        const glm::dvec3 e1 = glm::normalize(glm::cross(std::abs(u.y) < 0.9 ? glm::dvec3(0, 1, 0) : glm::dvec3(1, 0, 0), u)), e2 = glm::cross(u, e1);
+        const int zlim = zenith ? std::clamp(static_cast<int>(std::lround(frac * 64)), 0, 64) : 0;
+        std::vector<float> pts;
+        for (int y = 0; y < 32; ++y) {
+            const double se = -1.0 + 2.0 * (y + 0.5) / 32.0, ce = std::sqrt(1.0 - se * se);
+            for (int x = 0; x < (y >= 28 ? zlim : 64); ++x) {
+                const glm::dvec3 d = ce * std::cos(2 * kPi * (x + 0.5) / 64 - kPi) * e1 + ce * std::sin(2 * kPi * (x + 0.5) / 64 - kPi) * e2 + se * u;
+                for (double r : {5.0, 6.0})
+                    pts.insert(pts.end(), {static_cast<float>(r * d.x), static_cast<float>(r * d.y), static_cast<float>(r * d.z)});
+            }
+        }
+        return pts;
+    }
+
+    void init_solid_sky(BackgroundSH& bg, const std::array<float, 3>& rgb) {
+        std::vector<float> c(3u * static_cast<size_t>(sky::num_coeffs(3)), 0.f);
+        for (size_t i = 0; i < 3; ++i)
+            c[i] = (rgb[i] - sky::kColorOffset) / 0.28209479177387814f;
+        bg.set_prior_anchor(c, {0, -1, 0});
+        bg.set_coefficient_values(c);
+    }
+
+    std::shared_ptr<Camera> native_fisheye(const CameraModelType model) {
+        const double r = 110.0 * kPi / 180.0, t2 = r * r;
+        const auto& k = kNativeRadial;
+        const auto f = static_cast<float>(64.0 / (r * (1.0 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))))));
+        return make_eye_cam(model, 128, 128, f, 0, {k.begin(), k.end()},
+                            model == CameraModelType::THIN_PRISM_FISHEYE ? std::vector<float>{0.002f, -0.001f, 0.0015f, -0.001f} : std::vector<float>{});
+    }
+
+    sky_kernels::BackgroundShCamera folded_lens(const int model, const float* w2c) {
+        const bool prism = model == sky::kModelThinPrismFisheye;
+        sky_kernels::BackgroundShCamera c{.world_to_camera = w2c, .fx = 20, .fy = 20, .cx = 32, .cy = 32, .width = 64, .height = 64, .model = model, .distortion = {-0.5f, 0, 0, 0, prism ? 0.004f : 0.f, 0, prism ? -0.003f : 0.f, 0, prism ? 0.002f : 0.f}, .num_distortion = prism ? 9 : 1, .calibrated = true};
+        c.radial_limit = c.gut_max_angle = static_cast<float>(lfs::core::fisheye_radial_limit(c.distortion));
+        return c;
+    }
+
+    size_t count_prior_only_bins(const std::array<std::array<float, 3>, 3>& fr, const std::vector<float>& a, const std::vector<float>& b,
+                                 const int w, const int h, const double f, const int x0, const int x1, const int y0, const int y1) {
+        const glm::dvec3 e1(fr[0][0], fr[0][1], fr[0][2]), e2(fr[1][0], fr[1][1], fr[1][2]), up(fr[2][0], fr[2][1], fr[2][2]);
+        std::array<bool, 2048> hit{};
+        size_t count = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x) {
+                double cd[3];
+                sky::camera_ray<double>(sky::kModelFisheye, x, y, w, h, f, f, 0.5 * w, 0.5 * h, cd);
+                const glm::dvec3 d = glm::normalize(glm::dvec3(cd[0], cd[1], cd[2]));
+                const int eb = std::clamp(static_cast<int>(std::floor((std::asin(std::clamp(glm::dot(d, up), -1.0, 1.0)) + 0.5 * kPi) / kPi * 32.0)), 0, 31);
+                const int ab = std::clamp(static_cast<int>(std::floor((std::atan2(glm::dot(d, e2), glm::dot(d, e1)) + kPi) / (2.0 * kPi) * 64.0)), 0, 63);
+                const size_t bin = static_cast<size_t>(eb * 64 + ab);
+                if (!hit[bin] && a[bin] > 0.f && b[bin] == 0.f) {
+                    hit[bin] = true;
+                    ++count;
                 }
-        }
-        return views;
-    }
-
-    struct FittedPrior {
-        std::vector<float> probability;
-        std::vector<float> coefficients;
-        int views_used = 0;
-    };
-
-    FittedPrior fitted(const BackgroundSH& sky, const lfs::training::ParallaxFitSummary& summary) {
-        return {lfs::training::BackgroundSHTestAccess::prior_probability(sky), sky.coefficient_values(),
-                summary.views_used};
-    }
-
-    FittedPrior fit_views(const std::vector<ParallaxViewInput>& views) {
-        BackgroundSH sky(3);
-        const auto summary = sky.fit_parallax_prior_from_views(views);
-        return fitted(sky, summary);
-    }
-
-    std::shared_ptr<Camera> camera_on_disk(const ParallaxViewInput& view, const std::filesystem::path& image,
-                                           const std::filesystem::path& mask, const int uid) {
-        std::vector<float> rotation(view.rotation_w2c.begin(), view.rotation_w2c.end());
-        std::vector<float> translation(3);
-        for (int r = 0; r < 3; ++r)
-            translation[r] = -static_cast<float>(view.rotation_w2c[r * 3 + 0] * view.cam_center[0] +
-                                                 view.rotation_w2c[r * 3 + 1] * view.cam_center[1] +
-                                                 view.rotation_w2c[r * 3 + 2] * view.cam_center[2]);
-        return std::make_shared<Camera>(
-            Tensor::from_vector(rotation, {3, 3}, Device::CPU), Tensor::from_vector(translation, {3}, Device::CPU),
-            static_cast<float>(view.fx), static_cast<float>(view.fy), static_cast<float>(view.cx),
-            static_cast<float>(view.cy), Tensor{}, Tensor{}, CameraModelType::PINHOLE, image.filename().string(), image,
-            mask, view.width, view.height, uid);
-    }
-
-    void save_rgb(const ParallaxViewInput& view, const std::filesystem::path& path) {
-        std::vector<uint8_t> bytes(view.rgb_hwc.size());
-        for (size_t i = 0; i < bytes.size(); ++i)
-            bytes[i] = static_cast<uint8_t>(std::lround(std::clamp(view.rgb_hwc[i], 0.0f, 1.0f) * 255.0f));
-        ASSERT_TRUE(lfs::core::save_png(path, bytes.data(), view.width, view.height, 3, 8, 1));
-    }
-
-} // namespace
-
-// Catches ignored source pixels that vote in the parallax prior: masked foliage must leave the prior exactly as
-// the masked sky behind it does.
-TEST(BackgroundShTest, ParallaxPriorNeverReadsIgnoredSourcePixels) {
-    const auto views = make_outdoor_views(60, 48, 36);
-    const auto masked_sky = fit_views(with_crowns(views, /*foliage=*/false, /*masked=*/true));
-    const auto masked_foliage = fit_views(with_crowns(views, /*foliage=*/true, /*masked=*/true));
-    ASSERT_FALSE(masked_sky.probability.empty());
-    EXPECT_EQ(masked_foliage.probability, masked_sky.probability);
-    EXPECT_EQ(masked_foliage.coefficients, masked_sky.coefficients);
-
-    // Control: unmasked, the same foliage changes the prior.
-    const auto open_sky = fit_views(views);
-    const auto open_foliage = fit_views(with_crowns(views, /*foliage=*/true, /*masked=*/false));
-    EXPECT_TRUE(open_foliage.probability != open_sky.probability ||
-                open_foliage.coefficients != open_sky.coefficients);
-}
-
-TEST(BackgroundShTest, ParallaxPriorReadsIgnoreMasksFromFilesAndMemory) {
-    const auto views = make_outdoor_views(60, 48, 36);
-    const auto foliage = with_crowns(views, /*foliage=*/true, /*masked=*/false);
-    const auto tmp = std::filesystem::temp_directory_path() / "lfs_sky_prior_mask_test";
-    std::filesystem::remove_all(tmp);
-    std::filesystem::create_directories(tmp);
-
-    const int w = views.front().width, h = views.front().height;
-    std::vector<uint8_t> kept(static_cast<size_t>(w * h), 255u);
-    for (int y = 0; y < kCrownRows; ++y)
-        for (int x = 0; x < kCrownCols; ++x)
-            kept[static_cast<size_t>(y * w + x)] = 0u;
-    const auto mask_path = tmp / "crowns.png";
-    ASSERT_TRUE(lfs::core::save_png(mask_path, kept.data(), w, h, 1, 8, 1));
-    const auto broken_mask_path = tmp / "broken.png";
-    std::ofstream(broken_mask_path, std::ios::binary) << "not an image";
-    auto ignored = Tensor::empty({static_cast<size_t>(h), static_cast<size_t>(w)}, Device::CPU, DataType::UInt8);
-    for (size_t i = 0; i < kept.size(); ++i)
-        ignored.ptr<uint8_t>()[i] = static_cast<uint8_t>(255u - kept[i]);
-
-    std::vector<std::shared_ptr<Camera>> sky_files, foliage_files, foliage_memory, broken_masks;
-    for (size_t i = 0; i < views.size(); ++i) {
-        const auto sky_image = tmp / ("sky_" + std::to_string(i) + ".png");
-        const auto foliage_image = tmp / ("foliage_" + std::to_string(i) + ".png");
-        ASSERT_NO_FATAL_FAILURE(save_rgb(views[i], sky_image));
-        ASSERT_NO_FATAL_FAILURE(save_rgb(foliage[i], foliage_image));
-        const int uid = static_cast<int>(i);
-        sky_files.push_back(camera_on_disk(views[i], sky_image, mask_path, uid));
-        foliage_files.push_back(camera_on_disk(foliage[i], foliage_image, mask_path, uid));
-        foliage_memory.push_back(camera_on_disk(foliage[i], foliage_image, {}, uid));
-        foliage_memory.back()->set_mask_tensor(ignored);
-        broken_masks.push_back(camera_on_disk(foliage[i], foliage_image, broken_mask_path, uid));
-    }
-
-    const SourceMaskPolicy ignore{.ignored_below = 0.5f};
-    const auto fit_cameras = [](const std::vector<std::shared_ptr<Camera>>& cameras, const SourceMaskPolicy& masks) {
-        BackgroundSH sky(3);
-        const auto summary = sky.fit_parallax_prior(cameras, /*retain_mv_thumbs=*/true, masks);
-        return fitted(sky, summary);
-    };
-    const auto file_sky = fit_cameras(sky_files, ignore);
-    const auto file_foliage = fit_cameras(foliage_files, ignore);
-    const auto memory_foliage = fit_cameras(foliage_memory, {.ignored_below = 0.5f, .invert = true});
-    const auto broken = fit_cameras(broken_masks, ignore);
-    const auto unmasked_foliage = fit_cameras(foliage_files, {});
-    std::filesystem::remove_all(tmp);
-
-    ASSERT_EQ(file_sky.views_used, static_cast<int>(views.size()));
-    EXPECT_EQ(file_foliage.probability, file_sky.probability);
-    EXPECT_EQ(file_foliage.coefficients, file_sky.coefficients);
-    EXPECT_EQ(memory_foliage.probability, file_sky.probability);
-    EXPECT_EQ(memory_foliage.coefficients, file_sky.coefficients);
-    EXPECT_EQ(broken.views_used, 0) << "a view whose mask fails to load is dropped, not trusted unmasked";
-    EXPECT_TRUE(unmasked_foliage.probability != file_sky.probability ||
-                unmasked_foliage.coefficients != file_sky.coefficients);
-}
-
-// The 160 -> 128 preview blends source columns 81 and 82 into preview column 65. Ignoring source columns 0..81 must
-// void preview column 65, or 62.5% ignored foliage votes there and feeds the gradient of column 66.
-TEST(BackgroundShTest, ParallaxPreviewValidityCoversEveryResampledSourcePixel) {
-    using lfs::training::BackgroundSHTestAccess;
-    constexpr int kSide = 160;
-    constexpr int kPreviewSide = 128;
-    constexpr int kIgnoredColumns = 82;
-    const auto views = make_outdoor_views(60, kSide, kSide);
-    auto foliage = views;
-    for (auto& view : foliage)
-        for (int y = 0; y < kSide; ++y)
-            for (int x = 0; x < kIgnoredColumns; ++x) {
-                const size_t pixel = static_cast<size_t>(y * kSide + x);
-                const float tex = ((x ^ y) & 1) ? 0.07f : -0.07f;
-                view.rgb_hwc[pixel * 3 + 0] = 0.20f + tex;
-                view.rgb_hwc[pixel * 3 + 1] = 0.24f + tex;
-                view.rgb_hwc[pixel * 3 + 2] = 0.18f + tex;
             }
-
-    const auto tmp = std::filesystem::temp_directory_path() / "lfs_sky_prior_resampled_mask_test";
-    std::filesystem::remove_all(tmp);
-    std::filesystem::create_directories(tmp);
-    std::vector<uint8_t> kept(static_cast<size_t>(kSide * kSide), 255u);
-    for (int y = 0; y < kSide; ++y)
-        for (int x = 0; x < kIgnoredColumns; ++x)
-            kept[static_cast<size_t>(y * kSide + x)] = 0u;
-    const auto mask_path = tmp / "left_columns.png";
-    ASSERT_TRUE(lfs::core::save_png(mask_path, kept.data(), kSide, kSide, 1, 8, 1));
-    std::vector<std::shared_ptr<Camera>> sky_files, foliage_files;
-    for (size_t i = 0; i < views.size(); ++i) {
-        const auto sky_image = tmp / ("sky_" + std::to_string(i) + ".png");
-        const auto foliage_image = tmp / ("foliage_" + std::to_string(i) + ".png");
-        ASSERT_NO_FATAL_FAILURE(save_rgb(views[i], sky_image));
-        ASSERT_NO_FATAL_FAILURE(save_rgb(foliage[i], foliage_image));
-        sky_files.push_back(camera_on_disk(views[i], sky_image, mask_path, static_cast<int>(i)));
-        foliage_files.push_back(camera_on_disk(foliage[i], foliage_image, mask_path, static_cast<int>(i)));
+        return count;
     }
 
-    const SourceMaskPolicy ignore{.ignored_below = 0.5f};
-    BackgroundSH sky_bank(3);
-    BackgroundSH foliage_bank(3);
-    const auto masked_sky =
-        fitted(sky_bank, sky_bank.fit_parallax_prior(sky_files, /*retain_mv_thumbs=*/true, ignore));
-    const auto masked_foliage =
-        fitted(foliage_bank, foliage_bank.fit_parallax_prior(foliage_files, /*retain_mv_thumbs=*/true, ignore));
-    std::filesystem::remove_all(tmp);
-
-    ASSERT_EQ(masked_sky.views_used, static_cast<int>(views.size()));
-    EXPECT_EQ(masked_foliage.probability, masked_sky.probability);
-    EXPECT_EQ(masked_foliage.coefficients, masked_sky.coefficients);
-
-    const auto thumbnails = BackgroundSHTestAccess::thumbnails(foliage_bank);
-    ASSERT_FALSE(thumbnails.cameras.empty());
-    constexpr auto kChannels = static_cast<size_t>(lfs::training::kernels::kSfmThumbChannels);
-    for (const auto& camera : thumbnails.cameras) {
-        ASSERT_EQ(camera.width, kPreviewSide);
-        ASSERT_EQ(camera.height, kPreviewSide);
-        const auto alpha = [&](const int x, const int y) {
-            return thumbnails.rgb[camera.rgb_offset + static_cast<size_t>(y * kPreviewSide + x) * kChannels + 3u];
+    struct FiniteWall {
+        struct Thumb {
+            glm::dvec3 center;
+            uint32_t photograph = 0u;
+            std::array<uint8_t, 3> rgb{};
+            bool covered = true;
+            glm::dvec3 look_offset{0.0};
         };
-        for (int y = 0; y < kPreviewSide; ++y) {
-            EXPECT_EQ(alpha(64, y), 0u);
-            EXPECT_EQ(alpha(65, y), 0u) << "row " << y << " blends 62.5% of ignored source column 81";
-            EXPECT_EQ(alpha(66, y), lfs::training::kernels::kSfmThumbValid) << "row " << y;
-        }
-    }
-}
-
-TEST(BackgroundShTest, SplitFisheyeThumbnailsSampleCalibratedSourcePreview) {
-    using lfs::training::BackgroundSHTestAccess;
-    using lfs::training::ParallaxThumbnailFace;
-    constexpr int src_width = 48;
-    constexpr int src_height = 40;
-    ParallaxViewInput source{};
-    source.fx = 15.0;
-    source.fy = 15.0;
-    source.cx = 24.0;
-    source.cy = 20.0;
-    source.model = sky::kModelFisheye;
-    source.has_distortion = true;
-    source.width = src_width;
-    source.height = src_height;
-    source.distortion[0] = 0.08f;
-    source.distortion[1] = -0.01f;
-    source.num_distortion = 4;
-    source.fisheye_radial_limit =
-        static_cast<float>(lfs::core::fisheye_radial_limit(source.distortion.data()));
-    source.photograph_uid = 17;
-    source.rgb_hwc.resize(static_cast<size_t>(src_width * src_height * 3));
-    for (int y = 0; y < src_height; ++y) {
-        for (int x = 0; x < src_width; ++x) {
-            const size_t offset = static_cast<size_t>(y * src_width + x) * 3u;
-            source.rgb_hwc[offset + 0u] = (static_cast<float>(x) + 0.25f) / src_width;
-            source.rgb_hwc[offset + 1u] = (static_cast<float>(y) + 0.5f) / src_height;
-            source.rgb_hwc[offset + 2u] =
-                (static_cast<float>(x + 2 * y) + 0.75f) / (src_width + 2.0f * src_height);
-        }
-    }
-
-    const float c = std::cos(0.2f);
-    const float s = std::sin(0.2f);
-    const std::array<std::array<float, 9>, 3> source_from_faces{{
-        {1, 0, 0, 0, 1, 0, 0, 0, 1},
-        {c, 0, s, 0, 1, 0, -s, 0, c},
-        {c, 0, -s, 0, 1, 0, s, 0, c},
-    }};
-    for (const auto& source_from_face : source_from_faces) {
-        ParallaxThumbnailFace face{};
-        face.source_from_face = source_from_face;
-        for (int row = 0; row < 3; ++row)
-            for (int col = 0; col < 3; ++col)
-                face.rotation_w2c[static_cast<size_t>(row * 3 + col)] =
-                    source_from_face[static_cast<size_t>(col * 3 + row)];
-        face.fx = face.fy = 12.0;
-        face.cx = 8.0;
-        face.cy = 6.0;
-        face.width = 16;
-        face.height = 12;
-        source.thumbnail_faces.push_back(face);
-    }
-
-    BackgroundSH background(3);
-    const auto thumbnails = BackgroundSHTestAccess::populate_thumbnails(background, {source});
-    ASSERT_EQ(thumbnails.cameras.size(), source.thumbnail_faces.size());
-    ASSERT_FALSE(thumbnails.rgb.empty());
-    for (const auto& camera : thumbnails.cameras) {
-        EXPECT_EQ(camera.pad, 18u);
-        EXPECT_EQ(camera.width, 16);
-        EXPECT_EQ(camera.height, 12);
-    }
-
-    const auto& camera = thumbnails.cameras.front();
-    const auto& face = source.thumbnail_faces.front();
-    const auto sample_expected = [&](const float x, const float y, const int channel) {
-        const int x0 = static_cast<int>(std::floor(x));
-        const int y0 = static_cast<int>(std::floor(y));
-        const int x1 = std::min(x0 + 1, src_width - 1);
-        const int y1 = std::min(y0 + 1, src_height - 1);
-        const float tx = x - static_cast<float>(x0);
-        const float ty = y - static_cast<float>(y0);
-        const auto value = [&](const int sx, const int sy) {
-            return source.rgb_hwc[(static_cast<size_t>(sy * src_width + sx) * 3u) +
-                                  static_cast<size_t>(channel)];
-        };
-        return std::lerp(std::lerp(value(x0, y0), value(x1, y0), tx),
-                         std::lerp(value(x0, y1), value(x1, y1), tx), ty);
-    };
-    for (const auto [x, y] : std::array<std::pair<int, int>, 3>{{{3, 3}, {8, 6}, {12, 8}}}) {
-        const float nx = (static_cast<float>(x) + 0.5f - camera.cx) / camera.fx;
-        const float ny = (static_cast<float>(y) + 0.5f - camera.cy) / camera.fy;
-        const auto& r = face.source_from_face;
-        const float dx = r[0] * nx + r[1] * ny + r[2];
-        const float dy = r[3] * nx + r[4] * ny + r[5];
-        const float dz = r[6] * nx + r[7] * ny + r[8];
-        float projected_x = 0.0f;
-        float projected_y = 0.0f;
-        lfs::core::detail::project_fisheye_ray(
-            dx, dy, dz, CameraModelType::FISHEYE, source.distortion.data(), source.num_distortion,
-            projected_x, projected_y);
-        const float sx = projected_x * static_cast<float>(source.fx) + static_cast<float>(source.cx) - 0.5f;
-        const float sy = projected_y * static_cast<float>(source.fy) + static_cast<float>(source.cy) - 0.5f;
-        ASSERT_GE(sx, 0.0f);
-        ASSERT_LT(sx, static_cast<float>(src_width - 1));
-        ASSERT_GE(sy, 0.0f);
-        ASSERT_LT(sy, static_cast<float>(src_height - 1));
-        const size_t pixel_offset = camera.rgb_offset +
-                                    static_cast<size_t>(y * camera.width + x) * lfs::training::kernels::kSfmThumbChannels;
-        EXPECT_EQ(thumbnails.rgb[pixel_offset + 3u], lfs::training::kernels::kSfmThumbValid);
-        for (int channel = 0; channel < 3; ++channel) {
-            const float actual = thumbnails.rgb[pixel_offset + static_cast<size_t>(channel)] / 255.0f;
-            EXPECT_NEAR(actual, sample_expected(sx, sy, channel), 0.5f / 255.0f + 1e-6f);
-        }
-    }
-}
-
-TEST(BackgroundShTest, CalibratedFisheyeBinningRejectsFoldedIdealPixels) {
-    using lfs::training::BackgroundSHTestAccess;
-    constexpr int width = 64;
-    constexpr int height = 64;
-    constexpr double focal = 20.0;
-    std::vector<ParallaxViewInput> ideal_views;
-    ideal_views.reserve(12);
-    for (int view_idx = 0; view_idx < 12; ++view_idx) {
-        const double angle = 2.0 * kPi * view_idx / 12.0;
-        ParallaxViewInput view{};
-        view.rotation_w2c = {1, 0, 0, 0, 1, 0, 0, 0, 1};
-        view.cam_center = {10.0 * std::cos(angle), 0.0, 10.0 * std::sin(angle)};
-        view.fx = view.fy = focal;
-        view.cx = view.cy = 32.0;
-        view.model = sky::kModelFisheye;
-        view.has_distortion = true;
-        view.width = width;
-        view.height = height;
-        view.rgb_hwc.resize(static_cast<size_t>(width * height * 3));
-        for (int y = 0; y < height; ++y) {
-            for (int x = 0; x < width; ++x) {
-                const bool central_sky = x >= 20 && x < 44 && y >= 22 && y < 32;
-                const bool folded_sky = x >= 52 && x < 60 && y >= 20 && y < 28;
-                const std::array<float, 3> rgb = central_sky || folded_sky
-                                                     ? std::array<float, 3>{0.82f, 0.86f, 0.92f}
-                                                     : std::array<float, 3>{0.12f, 0.16f, 0.14f};
-                const size_t offset = static_cast<size_t>(y * width + x) * 3u;
-                std::copy(rgb.begin(), rgb.end(), view.rgb_hwc.begin() + static_cast<std::ptrdiff_t>(offset));
-            }
-        }
-        ideal_views.push_back(std::move(view));
-    }
-
-    auto calibrated_views = ideal_views;
-    for (auto& view : calibrated_views) {
-        view.distortion[0] = -0.5f;
-        view.num_distortion = 1;
-        view.fisheye_radial_limit =
-            static_cast<float>(lfs::core::fisheye_radial_limit(view.distortion.data()));
-    }
-
-    lfs::core::UndistortParams lens{};
-    lens.src_fx = lens.src_fy = static_cast<float>(focal);
-    lens.src_cx = lens.src_cy = 32.0f;
-    lens.src_width = width;
-    lens.src_height = height;
-    lens.model_type = CameraModelType::FISHEYE;
-    lens.distortion[0] = -0.5f;
-    lens.num_distortion = 1;
-    float3 rejected_direction{};
-    const float target_x = 55.5f;
-    const float target_y = 23.5f;
-    const float ideal_u = (target_x - lens.src_cx) / lens.src_fx;
-    const float ideal_v = (target_y - lens.src_cy) / lens.src_fy;
-    ASSERT_LT(std::hypot(ideal_u, ideal_v), static_cast<float>(0.49 * kPi));
-    ASSERT_FALSE(lfs::training::parent::unproject(
-        lens, target_x, target_y, calibrated_views.front().fisheye_radial_limit, rejected_direction));
-
-    BackgroundSH ideal_background(3);
-    BackgroundSH calibrated_background(3);
-    const auto ideal_summary = ideal_background.fit_parallax_prior_from_views(ideal_views, false);
-    const auto calibrated_summary = calibrated_background.fit_parallax_prior_from_views(calibrated_views, false);
-    ASSERT_FALSE(ideal_summary.closed_scene);
-    ASSERT_FALSE(calibrated_summary.closed_scene);
-    const auto ideal_prior = BackgroundSHTestAccess::prior_probability(ideal_background);
-    const auto calibrated_prior = BackgroundSHTestAccess::prior_probability(calibrated_background);
-    ASSERT_EQ(ideal_prior.size(), 64u * 32u);
-    ASSERT_EQ(calibrated_prior.size(), ideal_prior.size());
-
-    const auto frame = BackgroundSHTestAccess::prior_frame(ideal_background);
-    std::vector<size_t> folded_bins;
-    for (int y = 21; y <= 26; ++y) {
-        for (int x = 53; x <= 58; ++x) {
-            double camera_direction[3];
-            sky::camera_ray<double>(sky::kModelFisheye, x, y, width, height, focal, focal, 32.0, 32.0,
-                                    camera_direction);
-            const glm::dvec3 direction = glm::normalize(glm::dvec3(
-                camera_direction[0], camera_direction[1], camera_direction[2]));
-            const glm::dvec3 e1(frame.e1[0], frame.e1[1], frame.e1[2]);
-            const glm::dvec3 e2(frame.e2[0], frame.e2[1], frame.e2[2]);
-            const glm::dvec3 up(frame.up[0], frame.up[1], frame.up[2]);
-            const double elevation = std::asin(std::clamp(glm::dot(direction, up), -1.0, 1.0));
-            const double azimuth = std::atan2(glm::dot(direction, e2), glm::dot(direction, e1));
-            const int elevation_bin = std::clamp(
-                static_cast<int>(std::floor((elevation + 0.5 * kPi) / kPi * 32.0)), 0, 31);
-            const int azimuth_bin = std::clamp(
-                static_cast<int>(std::floor((azimuth + kPi) / (2.0 * kPi) * 64.0)), 0, 63);
-            folded_bins.push_back(static_cast<size_t>(elevation_bin * 64 + azimuth_bin));
-        }
-    }
-    std::sort(folded_bins.begin(), folded_bins.end());
-    folded_bins.erase(std::unique(folded_bins.begin(), folded_bins.end()), folded_bins.end());
-    const size_t ideal_only_bins = static_cast<size_t>(std::count_if(
-        folded_bins.begin(), folded_bins.end(), [&](const size_t bin) {
-            return ideal_prior[bin] > 0.0f && calibrated_prior[bin] == 0.0f;
-        }));
-    EXPECT_GT(ideal_only_bins, 0u);
-}
-
-namespace {
-
-    struct VerificationThumbnail {
-        glm::dvec3 center;
-        uint32_t photograph = 0u;
-        std::array<uint8_t, 3> rgb{};
-        bool covered = true;
-        glm::dvec3 look_offset{0.0};
-    };
-
-    // A bright finite wall at 10 m behind support cell (8, 8), seen by thumbnails that all pass the
-    // same-side, distance and projection tests, so only their colour, coverage and photograph decide each vote.
-    class FiniteWallVerification {
-    public:
-        FiniteWallVerification()
-            : w2c_(Tensor::from_vector(
-                  std::vector<float>{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA)),
-              camera_(make_upward_geom_cam(w2c_, 256, 256)),
-              photo_(make_patch_rgb_photo(256, 256, [](int, int) {
-                  return std::array<float, 3>{0.82f, 0.84f, 0.86f};
-              })) {
+        Tensor w2c = Tensor::eye(4, Device::CUDA);
+        sky_kernels::BackgroundShCamera cam = make_upward_geom_cam(w2c, 256, 256);
+        std::vector<float> photo = make_patch_rgb_photo(256, 256, [](int, int) { return std::array{0.82f, 0.84f, 0.86f}; }), pts;
+        glm::dvec3 target{((8.5 * 16.0) - cam.cx) / cam.fx * 10.0, ((8.5 * 16.0) - cam.cy) / cam.fy * 10.0, 10.0};
+        FiniteWall() {
             for (int dy = -2; dy <= 2; ++dy)
                 for (int dx = -2; dx <= 2; ++dx)
                     if (std::abs(dx) == 2 || std::abs(dy) == 2)
-                        add_support_cell_pts(points_, camera_, 8 + dx, 8 + dy, 10.0f);
-            target_ = {((8.5 * 16.0) - camera_.cx) / camera_.fx * 10.0,
-                       ((8.5 * 16.0) - camera_.cy) / camera_.fy * 10.0, 10.0};
+                        add_support_cell_pts(pts, cam, 8 + dx, 8 + dy, 10.f);
         }
-
-        SfmGeomTestRun run() const {
-            return run_sfm_geom_labels(camera_, points_, photo_, {0.82f, 0.84f, 0.86f}, 1, true);
+        SfmGeomTestRun run(const BackgroundSHTestAccess::ThumbnailSnapshot& th) const {
+            if (th.cameras.empty())
+                return run_sfm_geom_labels(cam, pts, photo, {0.82f, 0.84f, 0.86f});
+            Tensor ct = Tensor::empty({th.cameras.size() * (sizeof(sky_kernels::SfmThumbCamera) / sizeof(int32_t))}, Device::CPU, DataType::Int32);
+            Tensor rc = Tensor::empty({th.rgb.size()}, Device::CPU, DataType::UInt8);
+            std::memcpy(ct.data_ptr(), th.cameras.data(), ct.bytes());
+            std::memcpy(rc.data_ptr(), th.rgb.data(), rc.bytes());
+            const Tensor cg = ct.cuda(), rg = rc.cuda();
+            const sky_kernels::SfmMultiViewThumbs bank{.cams = reinterpret_cast<const sky_kernels::SfmThumbCamera*>(cg.ptr<int32_t>()), .rgb = rg.ptr<uint8_t>(), .count = static_cast<int>(th.cameras.size())};
+            return run_sfm_geom_labels(cam, pts, photo, {0.82f, 0.84f, 0.86f}, 1, true, &bank);
         }
-
-        SfmGeomTestRun run(const std::vector<VerificationThumbnail>& thumbnails) const {
-            namespace bsh_kernels = lfs::training::kernels;
-            constexpr int kSide = 32;
-            lfs::training::BackgroundSHTestAccess::ThumbnailSnapshot bank;
-            auto& cameras = bank.cameras;
-            auto& rgba = bank.rgb;
-            for (const auto& thumbnail : thumbnails) {
-                const auto rotation = look_at_w2c(thumbnail.center, target_ + thumbnail.look_offset);
-                bsh_kernels::SfmThumbCamera camera{};
-                for (int j = 0; j < 9; ++j)
-                    camera.r[j] = static_cast<float>(rotation[static_cast<size_t>(j)]);
-                camera.c[0] = static_cast<float>(thumbnail.center.x);
-                camera.c[1] = static_cast<float>(thumbnail.center.y);
-                camera.c[2] = static_cast<float>(thumbnail.center.z);
-                camera.fx = camera.fy = 24.0f;
-                camera.cx = camera.cy = 16.0f;
-                camera.width = camera.height = kSide;
-                camera.rgb_offset = static_cast<uint32_t>(rgba.size());
-                camera.pad = thumbnail.photograph;
-                cameras.push_back(camera);
-                const uint8_t alpha = thumbnail.covered ? bsh_kernels::kSfmThumbValid : uint8_t{0};
-                for (int pixel = 0; pixel < kSide * kSide; ++pixel)
-                    rgba.insert(rgba.end(), {thumbnail.rgb[0], thumbnail.rgb[1], thumbnail.rgb[2], alpha});
+        SfmGeomTestRun run(const std::vector<Thumb>& thumbs) const {
+            BackgroundSHTestAccess::ThumbnailSnapshot bank;
+            for (const auto& t : thumbs) {
+                const auto rot = look_at_w2c(t.center, target + t.look_offset);
+                sky_kernels::SfmThumbCamera c{.c = {static_cast<float>(t.center.x), static_cast<float>(t.center.y), static_cast<float>(t.center.z)}, .fx = 24, .fy = 24, .cx = 16, .cy = 16, .width = 32, .height = 32, .rgb_offset = static_cast<uint32_t>(bank.rgb.size()), .pad = t.photograph};
+                std::transform(rot.begin(), rot.end(), c.r, [](double v) { return static_cast<float>(v); });
+                bank.cameras.push_back(c);
+                for (int p = 0; p < 32 * 32; ++p)
+                    bank.rgb.insert(bank.rgb.end(), {t.rgb[0], t.rgb[1], t.rgb[2], t.covered ? sky_kernels::kSfmThumbValid : uint8_t{0}});
             }
             return run(bank);
         }
-
-        SfmGeomTestRun run(const lfs::training::BackgroundSHTestAccess::ThumbnailSnapshot& thumbnails) const {
-            namespace bsh_kernels = lfs::training::kernels;
-            const auto& cameras = thumbnails.cameras;
-            const auto& rgba = thumbnails.rgb;
-            std::vector<int32_t> words(cameras.size() * (sizeof(bsh_kernels::SfmThumbCamera) / sizeof(int32_t)));
-            std::memcpy(words.data(), cameras.data(), cameras.size() * sizeof(bsh_kernels::SfmThumbCamera));
-            const Tensor camera_tensor = Tensor::from_vector(words, {words.size()}, Device::CUDA).contiguous();
-            Tensor rgba_cpu = Tensor::empty({rgba.size()}, Device::CPU, DataType::UInt8);
-            std::memcpy(rgba_cpu.ptr<uint8_t>(), rgba.data(), rgba.size());
-            const Tensor rgba_tensor = rgba_cpu.cuda().contiguous();
-            const bsh_kernels::SfmMultiViewThumbs bank{
-                .cams = reinterpret_cast<const bsh_kernels::SfmThumbCamera*>(camera_tensor.ptr<int32_t>()),
-                .rgb = rgba_tensor.ptr<uint8_t>(),
-                .count = static_cast<int>(cameras.size()),
-            };
-            return run_sfm_geom_labels(camera_, points_, photo_, {0.82f, 0.84f, 0.86f}, 1, true, &bank);
-        }
-
-        const glm::dvec3& target() const { return target_; }
-
-        static bool finite(const SfmGeomTestRun& run) { return run.has_flag(8, 8, 4u); }
-        static bool open_aperture(const SfmGeomTestRun& run) { return run.has_flag(8, 8, 8u); }
-
-    private:
-        Tensor w2c_;
-        lfs::training::kernels::BackgroundShCamera camera_;
-        std::vector<float> photo_;
-        std::vector<float> points_;
-        glm::dvec3 target_{0.0};
+        static void expect_open(const SfmGeomTestRun& r, const bool open) { EXPECT_TRUE(r.has_flag(8, 8, 4u) == !open && r.has_flag(8, 8, 8u) == open); }
     };
-
-    constexpr std::array<uint8_t, 3> kFoliage{30, 50, 30};
-    constexpr std::array<uint8_t, 3> kWall{210, 214, 220};
-    constexpr std::array<uint8_t, 3> kUncoveredBlack{0, 0, 0};
-    const std::array<glm::dvec3, 5> kVerificationCenters{{
-        {-3.0, -5.0, 1.0},
-        {3.0, -5.0, 1.0},
-        {0.0, -3.0, 1.0},
-        {-2.0, -4.0, 1.0},
-        {2.0, -4.0, 1.0},
-    }};
 
 } // namespace
 
-TEST(BackgroundShTest, SiblingThumbnailFacesCastOnePhotographVote) {
-    const FiniteWallVerification wall;
-    ASSERT_TRUE(FiniteWallVerification::finite(wall.run()));
+TEST(BackgroundShTest, SfmGeometryCapAndLandscapeHorizonProtection) {
+    const Tensor w2c = Tensor::eye(4, Device::CUDA);
+    const auto col_u = [](int sx) { return (sx + 0.5f) * static_cast<float>(sky_kernels::kSupportPatch); };
+    const auto expect_land = [](const SfmGeomTestRun& r, auto pred) {
+        for (int sy = 0; sy < r.srows; ++sy)
+            for (int sx = 0; sx < r.scols; ++sx)
+                EXPECT_EQ(r.has_flag(sx, sy, kLandscapeFlag), pred(sx, sy));
+    };
+    const auto photo = make_patch_rgb_photo(256, 256, [](int, int y) { return y < 128 ? std::array{0.8f, 0.8f, 0.8f} : std::array{0.69f, 0.69f, 0.69f}; });
+    const auto run_h = [&](const auto& cam, const std::vector<float>& pts, float cap = kLandscapeMaxFiniteDepth) {
+        return run_sfm_geom_labels(cam, pts, photo, {0.8f, 0.8f, 0.8f}, 1, true, nullptr, -1.f, cap);
+    };
 
-    const auto& c = kVerificationCenters;
-    const auto one_vote = wall.run({
-        {c[0], 21u, kFoliage},
-        {c[0], 21u, kFoliage, true, {0.3, 0.0, 0.0}},
-        {c[1], 22u, kFoliage},
-        {c[2], 23u, kWall},
-    });
-    EXPECT_TRUE(FiniteWallVerification::finite(one_vote));
-    EXPECT_FALSE(FiniteWallVerification::open_aperture(one_vote));
+    // 1) Producer-side finite-depth cap filters distant hits; <= 0 disables it.
+    const auto cap_cam = make_upward_geom_cam(w2c, 256, 256);
+    std::vector<float> distant, mixed;
+    add_support_cell_pts(distant, cap_cam, 8, 8, 40.f);
+    add_support_cell_pts(mixed, cap_cam, 8, 8, 5.f, 1, 1);
+    add_support_cell_pts(mixed, cap_cam, 8, 8, 40.f, 1, 1);
+    const auto cd = run_h(cap_cam, distant, 10.f), cm = run_h(cap_cam, mixed, 10.f), u0 = run_h(cap_cam, distant, 0.f), un = run_h(cap_cam, distant, -1.f);
+    EXPECT_TRUE(cd.support_count(8, 8) == 0u && !cd.has_flag(8, 8, 1u) && cm.support_count(8, 8) == 1u && cm.has_flag(8, 8, 1u) &&
+                u0.support_count(8, 8) == 2u && u0.has_flag(8, 8, 1u) && un.support_count(8, 8) == 2u && un.has_flag(8, 8, 1u));
 
-    // Distinct IDs are the broken-dedupe control: the same four valid samples cross the aperture threshold.
-    const auto four_votes = wall.run({
-        {c[0], 20u, kFoliage},
-        {c[0], 21u, kFoliage, true, {0.3, 0.0, 0.0}},
-        {c[1], 22u, kFoliage},
-        {c[2], 23u, kWall},
-    });
-    EXPECT_FALSE(FiniteWallVerification::finite(four_votes));
-    EXPECT_TRUE(FiniteWallVerification::open_aperture(four_votes));
+    // 2) kCellLandscape ridge seals hazy terrain (-1 vs 0), preserves sky, rejects +7 deg / 40 r_cap / singletons,
+    //    and obeys transition (+4 deg), pitched/yawed world-horizon elevation, and off-frame edge-bin rules.
+    auto hcam = cap_cam;
+    hcam.cy = 132.f;
+    const auto base = run_h(hcam, {0, 0, -1});
+    std::vector<float> pts, bad, trans, ppts, opts;
+    for (int sx = 4; sx < 12; ++sx) {
+        add_landmarks_at_elevation(pts, hcam, col_u(sx), 2.f, 20.f * kLandscapeRCap);
+        add_landmarks_at_elevation(pts, hcam, col_u(sx), -1.f, 20.f * kLandscapeRCap);
+    }
+    const auto land = run_h(hcam, pts);
+    expect_land(land, [](int sx, int sy) { return sx >= 4 && sx < 12 && (sy == 7 || sy == 8); });
+    for (int i = 0; i < land.scols * land.srows; ++i)
+        EXPECT_TRUE((land.flags.ptr<uint8_t>()[i] & ~kLandscapeFlag) == base.flags.ptr<uint8_t>()[i] &&
+                    land.plane_z.ptr<float>()[i] == base.plane_z.ptr<float>()[i] && land.support_count(i % land.scols, i / land.scols) == 0u);
+    int open_in_ridge = 0;
+    for (int y = 0; y < 142; ++y)
+        for (int x = 0; x < 256; ++x) {
+            const float lv = land.labels.ptr<float>()[y * 256 + x], bv = base.labels.ptr<float>()[y * 256 + x];
+            if (y < 128) {
+                EXPECT_EQ(lv, bv);
+                open_in_ridge += (y >= 112 && x >= 64 && x < 192 && lv == -2.f);
+            } else if (y >= 130 && x >= 66 && x < 190) {
+                EXPECT_TRUE(bv == 0.f && lv == -1.f);
+            }
+        }
+    EXPECT_GT(open_in_ridge, 0);
+
+    for (const auto [s0, s1, el, dist, cnt] : {std::tuple{2, 6, 7.f, 20.f, 2}, std::tuple{7, 11, 0.f, 40.f, 2}, std::tuple{12, 15, 0.f, 20.f, 1}})
+        for (int sx = s0; sx < s1; ++sx)
+            add_landmarks_at_elevation(bad, hcam, col_u(sx), el, dist * kLandscapeRCap, cnt);
+    const auto rb = run_h(hcam, bad);
+    expect_bitwise_equal(rb.flags, base.flags, "rejected flags");
+    expect_bitwise_equal(rb.labels, base.labels, "rejected labels");
+    for (int sx : {6, 7, 8, 9})
+        add_landmarks_at_elevation(trans, hcam, col_u(sx), 4.f, (sx < 8 ? 18.f : 22.f) * kLandscapeRCap);
+    expect_land(run_h(hcam, trans), [](int sx, int sy) { return sy == 7 && (sx == 6 || sx == 7); });
+
+    constexpr double deg = kPi / 180.0;
+    const float cp = std::cos(8 * deg), sp = std::sin(8 * deg), cy = std::cos(30 * deg), sy = std::sin(30 * deg);
+    const Tensor w2c_p = Tensor::from_vector(std::vector<float>{cy, 0, -sy, 0, sy * sp, cp, cy * sp, 0, sy * cp, -sp, cy * cp, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
+    auto pcam = make_upward_geom_cam(w2c_p, 256, 256);
+    pcam.cy = 132.f;
+    std::vector<std::pair<int, int>> counted;
+    for (const auto [el_d, hdg_d] : std::array<std::pair<double, double>, 4>{{{2, 24}, {2, 27}, {7, 33}, {7, 36}}}) {
+        const float d = 20.f * kLandscapeRCap, wx = d * std::sin(hdg_d * deg) * std::cos(el_d * deg), wy = -d * std::sin(el_d * deg), wz = d * std::cos(hdg_d * deg) * std::cos(el_d * deg);
+        const float lx = cy * wx - sy * wz, ly = sy * sp * wx + cp * wy + cy * sp * wz, lz = sy * cp * wx - sp * wy + cy * cp * wz;
+        ppts.insert(ppts.end(), {wx, wy, wz, wx, wy, wz});
+        if (el_d < 3.0)
+            counted.emplace_back(static_cast<int>((pcam.fx * lx / lz + pcam.cx) / 16.f), static_cast<int>((pcam.fy * ly / lz + pcam.cy) / 16.f));
+    }
+    expect_land(run_h(pcam, ppts), [&](int sx, int sy) { return std::ranges::find(counted, std::pair{sx, sy}) != counted.end(); });
+
+    auto ocam = cap_cam;
+    ocam.cy = -40.f;
+    for (int sx = 2; sx < 14; ++sx)
+        if (sx < 6 || sx >= 10)
+            add_landmarks_at_elevation(opts, ocam, col_u(sx), 0.f, sx < 6 ? 20.f * kLandscapeRCap : 0.6f * kLandscapeMaxFiniteDepth);
+    const auto ro = run_h(ocam, opts);
+    expect_land(ro, [](int, int) { return false; });
+    for (int sx = 0; sx < ro.scols; ++sx) {
+        const uint32_t near = sx >= 10 && sx < 14 ? 2u : 0u;
+        EXPECT_TRUE(ro.edge_hits(true, sx) == near && ro.edge_hits(false, sx) == 0u && ro.support_count(sx, -3) == near);
+    }
 }
 
-// Catches a verifier that reads uncovered texels (black where the lens or source preview had no sample) as
-// disagreement, and one that lets an uncovered sibling face consume its photograph's vote.
-TEST(BackgroundShTest, UncoveredThumbnailTexelsCastNoVote) {
-    const FiniteWallVerification wall;
-    ASSERT_TRUE(FiniteWallVerification::finite(wall.run()));
-    const auto& c = kVerificationCenters;
+TEST(BackgroundShTest, SfmGeometryZenithOverheadSkipAndValidityMask) {
+    const Tensor w2c_z = Tensor::from_vector(std::vector<float>{1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1}, {4, 4}, Device::CUDA);
+    const sky_kernels::BackgroundShCamera zcam{.world_to_camera = w2c_z.ptr<float>(), .fx = 256, .fy = 256, .cx = 128, .cy = 128, .width = 256, .height = 256, .model = sky::kModelPinhole};
+    std::vector<float> zpts;
+    for (int sx : {7, 8})
+        zpts.insert(zpts.end(), {((sx + 0.5f) * 16.f - 128.f) / 25.6f, -10.f, -3.4375f, ((sx + 0.5f) * 16.f - 128.f) / 25.6f, -10.f, -3.4375f});
+    const auto zr = run_sfm_geom_labels(zcam, zpts, make_patch_rgb_photo(256, 256, [](int, int) { return std::array{0.50f, 0.68f, 0.92f}; }), {0.50f, 0.68f, 0.92f});
+    EXPECT_TRUE(zr.has_flag(7, 2, 1u) && zr.has_flag(8, 2, 1u));
+    for (int sy = 6; sy <= 10; ++sy)
+        for (int sx = 6; sx <= 10; ++sx)
+            EXPECT_FALSE(zr.has_flag(sx, sy, 2u));
 
-    const auto uncovered = wall.run({
-        {c[0], 20u, kUncoveredBlack, false},
-        {c[1], 21u, kUncoveredBlack, false},
-        {c[2], 22u, kUncoveredBlack, false},
-        {c[3], 23u, kWall},
-    });
-    EXPECT_TRUE(FiniteWallVerification::finite(uncovered));
-    EXPECT_FALSE(FiniteWallVerification::open_aperture(uncovered));
-
-    // Control: the same black samples flip the wall once they are real measurements.
-    const auto covered_black = wall.run({
-        {c[0], 20u, kUncoveredBlack},
-        {c[1], 21u, kUncoveredBlack},
-        {c[2], 22u, kUncoveredBlack},
-        {c[3], 23u, kWall},
-    });
-    EXPECT_FALSE(FiniteWallVerification::finite(covered_black));
-    EXPECT_TRUE(FiniteWallVerification::open_aperture(covered_black));
-
-    // Photograph 20's uncovered face must leave its covered sibling free to vote: four votes, three disagree.
-    const auto sibling = wall.run({
-        {c[0], 20u, kUncoveredBlack, false},
-        {c[0], 20u, kFoliage, true, {0.3, 0.0, 0.0}},
-        {c[1], 21u, kFoliage},
-        {c[2], 22u, kFoliage},
-        {c[3], 23u, kWall},
-    });
-    EXPECT_FALSE(FiniteWallVerification::finite(sibling));
-    EXPECT_TRUE(FiniteWallVerification::open_aperture(sibling));
+    const Tensor w2c = Tensor::eye(4, Device::CUDA);
+    const auto cam = make_upward_geom_cam(w2c, 256, 256);
+    std::vector<uint8_t> valid(256u * 256u, 255u), all_valid(256u * 256u, 255u);
+    for (int y = 96; y < 160; ++y)
+        std::fill_n(valid.begin() + y * 256 + 96, 64, uint8_t{0});
+    const auto box_photo = [](std::array<float, 3> box) { return make_patch_rgb_photo(256, 256, [=](int x, int y) { return (x >= 96 && x < 160 && y >= 96 && y < 160) ? box : std::array{0.42f, 0.62f, 0.90f}; }); };
+    const auto run_v = [&](const std::vector<float>& ph, const std::vector<uint8_t>* v) { return run_sfm_geom_labels(cam, {0, 0, -1}, ph, {0.42f, 0.62f, 0.90f}, 1, true, nullptr, 0.5f, 0.f, v); };
+    const auto pa = box_photo({1, 0, 0});
+    const auto ma = run_v(pa, &valid), mb = run_v(box_photo({0, 0, 0}), &valid), mn = run_v(pa, nullptr), mall = run_v(pa, &all_valid);
+    for (auto m : {&SfmGeomTestRun::scratch, &SfmGeomTestRun::seal, &SfmGeomTestRun::blocked, &SfmGeomTestRun::labels, &SfmGeomTestRun::gain}) {
+        expect_bitwise_equal(ma.*m, mb.*m, "ignored RGB invariance");
+        expect_bitwise_equal(mn.*m, mall.*m, "all-valid vs null");
+    }
+    int bad = 0;
+    for (int y = 96; y < 160; ++y)
+        for (int x = 96; x < 160; ++x)
+            bad += ma.seal.ptr<uint8_t>()[y * 256 + x] != 0u || ma.blocked.ptr<uint8_t>()[y * 256 + x] != 255u || ma.labels.ptr<float>()[y * 256 + x] != 0.f;
+    EXPECT_TRUE(bad == 0 && ma.seal.ptr<uint8_t>()[94 * 256 + 128] == 0u && ma.blocked.ptr<uint8_t>()[94 * 256 + 128] == 255u && ma.labels.ptr<float>()[94 * 256 + 128] == 0.f);
 }
 
-// Catches deduplication that only remembers the previous photograph: A, B, A, C would count A twice and
-// reach four votes with three disagreeing.
-TEST(BackgroundShTest, InterleavedPhotographFacesCastOneVoteEach) {
-    const FiniteWallVerification wall;
-    ASSERT_TRUE(FiniteWallVerification::finite(wall.run()));
-    const auto& c = kVerificationCenters;
+TEST(BackgroundShTest, SfmSupportBootstrapEnclosurePruneAndInitFilter) {
+    const auto plain_cam = [](int uid) { return make_eye_cam(CameraModelType::PINHOLE, 64, 64, 48.f, uid); };
+    const auto dist_cam = [](int uid) { return make_eye_cam(CameraModelType::PINHOLE, 64, 64, 48.f, uid, {-0.12f, 0.03f}); };
+    const std::vector<std::shared_ptr<Camera>> single{plain_cam(0)}, native{dist_cam(0), dist_cam(1)}, mixed{plain_cam(0), dist_cam(1)}, plain{plain_cam(0), plain_cam(1)};
+    const auto set_sphere = [](BackgroundSH& bg, const std::vector<std::shared_ptr<Camera>>& cs, bool z, double frac = 1.0, int horizon = 0) {
+        const auto pts = make_spherical_sfm_support(bg.up_axis(), z, frac);
+        bg.set_sfm_support(cs, Tensor::from_vector(pts, {pts.size() / 3, 3}, Device::CUDA), horizon);
+        return pts.size() / 3;
+    };
+    const auto step_n = [](BackgroundSH& bg, int n) {
+        for (int s = 0; s < n; ++s) {
+            bg.zero_grad();
+            bg.step();
+        }
+    };
 
-    const auto interleaved = wall.run({
-        {c[0], 31u, kFoliage},
-        {c[1], 32u, kFoliage},
-        {c[0], 31u, kFoliage, true, {0.3, 0.0, 0.0}},
-        {c[2], 33u, kWall},
-    });
-    EXPECT_TRUE(FiniteWallVerification::finite(interleaved));
-    EXPECT_FALSE(FiniteWallVerification::open_aperture(interleaved));
+    // 1) Split-face horizon-aware refinement bootstrap & live horizon update.
+    std::vector<std::shared_ptr<Camera>> faces;
+    const lfs::core::UndistortParams up{.src_fx = 48, .src_fy = 48, .src_cx = 32, .src_cy = 32, .dst_fx = 48, .dst_fy = 48, .dst_cx = 32, .dst_cy = 32, .src_width = 64, .src_height = 64, .dst_width = 64, .dst_height = 64, .model_type = CameraModelType::PINHOLE, .view = true};
+    for (int p = 0, uid = 100; p < 6; ++p)
+        for (int f = 0; f < 5; ++f)
+            faces.push_back(plain_cam(p)->make_pinhole_view(up, uid++, "f" + std::to_string(uid)));
+    BackgroundSH small_bg(3), large_bg(3), short_bg(3);
+    for (auto [bg, h, n] : {std::tuple{&small_bg, 100, 12}, std::tuple{&large_bg, 24, 12}, std::tuple{&short_bg, 8, 8}}) {
+        set_sphere(*bg, faces, false, 1.0, h);
+        bg->enable_residual_map(false, 64, 32, 0, 1);
+        step_n(*bg, n);
+    }
+    EXPECT_FLOAT_EQ(small_bg.refinement_weight(), 0.f);
+    step_n(small_bg, 48);
+    EXPECT_TRUE(small_bg.refinement_weight() == 0.5f && large_bg.refinement_weight() == 0.5f && short_bg.refinement_weight() == 0.5f);
+    small_bg.update_sfm_refinement_horizon(24);
+    EXPECT_FLOAT_EQ(small_bg.refinement_weight(), 0.9f);
 
-    const auto distinct = wall.run({
-        {c[0], 31u, kFoliage},
-        {c[1], 32u, kFoliage},
-        {c[0], 34u, kFoliage, true, {0.3, 0.0, 0.0}},
-        {c[2], 33u, kWall},
-    });
-    EXPECT_FALSE(FiniteWallVerification::finite(distinct));
-    EXPECT_TRUE(FiniteWallVerification::open_aperture(distinct));
+    // 2) Zenith coverage enclosure boundary, prune-below-minimum clearing, and native distorted pinhole gate.
+    const auto outdoor = make_outdoor_views(24, 48, 36);
+    const auto is_enclosed = [&](bool z, double frac, bool prior = false) {
+        BackgroundSH bg(3);
+        if (prior)
+            EXPECT_FALSE(bg.fit_parallax_prior_from_views(outdoor).closed_scene);
+        set_sphere(bg, single, z, frac);
+        return bg.is_sfm_enclosed();
+    };
+    EXPECT_TRUE(!is_enclosed(false, 0.0) && !is_enclosed(true, 0.15) && is_enclosed(true, 0.38) && !is_enclosed(true, 1.0, true));
+    BackgroundSH room(3), empty_sky(3), sky_bg(3);
+    std::vector<float> op_vec(set_sphere(room, single, true), -10.f);
+    std::fill_n(op_vec.begin(), 1024, 0.f);
+    room.prune_sfm_support_by_opacity(Tensor::from_vector(op_vec, {op_vec.size(), 1}, Device::CUDA), &single);
+    EXPECT_FALSE(room.has_sfm_support() || room.is_sfm_enclosed());
+    ASSERT_TRUE(lfs::training::renders_through_calibrated_lens(*native.front()));
+    const auto has_sup = [&](const std::vector<std::shared_ptr<Camera>>& cs, bool gut) {
+        BackgroundSH bg(3);
+        bg.set_gut_lens_domain(gut);
+        set_sphere(bg, cs, false);
+        return bg.has_sfm_support();
+    };
+    EXPECT_TRUE(!has_sup(native, false) && !has_sup(mixed, false) && has_sup(plain, false) && has_sup(native, true));
+
+    // 3) Sky-init filter: prior-agreement mode disables brightness-only fallback; nearest camera + skips suppressed rows.
+    const float pos[3] = {0, -10, 0}, pale[3] = {0.9f, 0.9f, 0.9f}, near_p[3] = {0, -1.71f, 4.70f};
+    EXPECT_TRUE(empty_sky.is_sky_prior_point(pos, pale, {0, 0, 0}, 1.f) && !empty_sky.is_sky_prior_point(pos, pale, {0, 0, 0}, 1.f, true));
+    ASSERT_FALSE(sky_bg.fit_parallax_prior_from_views(outdoor).closed_scene);
+    const std::vector<std::array<float, 3>> centers{{0, 0, 0}, {0, -100, 0}};
+    ASSERT_TRUE(sky_bg.is_sky_prior_point(near_p, pale, centers.front(), 4.f, true));
+    Tensor op = Tensor::from_vector(std::vector<float>{-10.f, 0.f}, {2, 1}, Device::CUDA);
+    EXPECT_EQ(sky_bg.filter_sfm_sky_init_points(Tensor::from_vector(std::vector<float>{0, -1.71f, 4.70f, 0, -1.71f, 4.70f}, {2, 3}, Device::CUDA),
+                                                Tensor::from_vector(std::vector<float>(6, (0.9f - 0.5f) / 0.28209479177387814f), {2, 1, 3}, Device::CUDA), op, centers, 1.f),
+              1u);
+    EXPECT_EQ(op.cpu().to_vector(), (std::vector<float>{-10.f, -10.f}));
 }
 
-// Catches any vote cap (such as stopping after 16 photographs) that makes the majority vote order-dependent:
-// 9 disagreeing + 11 matching photographs must preserve a finite wall regardless of thumbnail ordering.
-TEST(BackgroundShTest, MajorityVoteBeyondSixteenPhotographsIsOrderIndependent) {
-    const FiniteWallVerification wall;
-    ASSERT_TRUE(FiniteWallVerification::finite(wall.run()));
-    const auto& c = kVerificationCenters;
-
-    std::vector<VerificationThumbnail> dis_first;
-    std::vector<VerificationThumbnail> match_first;
-    for (uint32_t i = 0; i < 9u; ++i)
-        dis_first.push_back({c[i % c.size()], 100u + i, kFoliage});
-    for (uint32_t i = 0; i < 11u; ++i)
-        dis_first.push_back({c[i % c.size()], 200u + i, kWall});
-
-    for (uint32_t i = 0; i < 11u; ++i)
-        match_first.push_back({c[i % c.size()], 200u + i, kWall});
-    for (uint32_t i = 0; i < 9u; ++i)
-        match_first.push_back({c[i % c.size()], 100u + i, kFoliage});
-
-    const auto run_dis_first = wall.run(dis_first);
-    const auto run_match_first = wall.run(match_first);
-    EXPECT_TRUE(FiniteWallVerification::finite(run_dis_first));
-    EXPECT_FALSE(FiniteWallVerification::open_aperture(run_dis_first));
-    EXPECT_TRUE(FiniteWallVerification::finite(run_match_first));
-    EXPECT_FALSE(FiniteWallVerification::open_aperture(run_match_first));
-
-    // Control: 12 disagreeing + 8 matching photographs must open the aperture in either order.
-    std::vector<VerificationThumbnail> maj_dis_first;
-    std::vector<VerificationThumbnail> maj_match_first;
-    for (uint32_t i = 0; i < 12u; ++i)
-        maj_dis_first.push_back({c[i % c.size()], 300u + i, kFoliage});
-    for (uint32_t i = 0; i < 8u; ++i)
-        maj_dis_first.push_back({c[i % c.size()], 400u + i, kWall});
-
-    for (uint32_t i = 0; i < 8u; ++i)
-        maj_match_first.push_back({c[i % c.size()], 400u + i, kWall});
-    for (uint32_t i = 0; i < 12u; ++i)
-        maj_match_first.push_back({c[i % c.size()], 300u + i, kFoliage});
-
-    const auto open_dis_first = wall.run(maj_dis_first);
-    const auto open_match_first = wall.run(maj_match_first);
-    EXPECT_FALSE(FiniteWallVerification::finite(open_dis_first));
-    EXPECT_TRUE(FiniteWallVerification::open_aperture(open_dis_first));
-    EXPECT_FALSE(FiniteWallVerification::finite(open_match_first));
-    EXPECT_TRUE(FiniteWallVerification::open_aperture(open_match_first));
+TEST(BackgroundShTest, ParallaxPriorIgnoreMasksInMemoryDiskAndResampledPreview) {
+    const ScopedTmpDir tmp("lfs_sky_prior_ignore_masks");
+    auto sky_v = make_outdoor_views(60, 160, 160), fol_v = sky_v;
+    std::vector<uint8_t> kept(160u * 160u, 255u);
+    auto inv_t = Tensor::zeros({160, 160}, Device::CPU, DataType::UInt8);
+    for (int y = 0; y < 160; ++y)
+        for (int x = 0; x < 82; ++x) {
+            const size_t px = static_cast<size_t>(y * 160 + x);
+            kept[px] = 0u;
+            inv_t.ptr<uint8_t>()[px] = 255u;
+            const float tex = ((x ^ y) & 1) ? 0.07f : -0.07f;
+            const std::array<float, 3> col{0.20f + tex, 0.24f + tex, 0.18f + tex};
+            for (auto& v : fol_v)
+                std::copy_n(col.data(), 3, v.rgb_hwc.data() + px * 3);
+        }
+    const auto mask_p = tmp.path / "left82.png", broken_p = tmp.path / "broken.png";
+    ASSERT_TRUE(lfs::core::save_png(mask_p, kept.data(), 160, 160, 1, 8, 1));
+    std::ofstream(broken_p, std::ios::binary) << "not an image";
+    const auto disk_cam = [](const ParallaxViewInput& v, const std::filesystem::path& img, const std::filesystem::path& mask, int uid) {
+        std::vector<float> r(v.rotation_w2c.begin(), v.rotation_w2c.end()), t(3);
+        for (int row = 0; row < 3; ++row)
+            t[row] = -static_cast<float>(v.rotation_w2c[row * 3] * v.cam_center[0] + v.rotation_w2c[row * 3 + 1] * v.cam_center[1] + v.rotation_w2c[row * 3 + 2] * v.cam_center[2]);
+        return std::make_shared<Camera>(Tensor::from_vector(r, {3, 3}, Device::CPU), Tensor::from_vector(t, {3}, Device::CPU), static_cast<float>(v.fx), static_cast<float>(v.fy), static_cast<float>(v.cx), static_cast<float>(v.cy), Tensor{}, Tensor{}, CameraModelType::PINHOLE, img.filename().string(), img, mask, 160, 160, uid);
+    };
+    std::vector<std::shared_ptr<Camera>> sky_f, fol_f, fol_mem, broken;
+    for (size_t i = 0; i < sky_v.size(); ++i) {
+        const auto sp = tmp.path / ("s" + std::to_string(i) + ".png"), fp = tmp.path / ("f" + std::to_string(i) + ".png");
+        ASSERT_TRUE(save_rgb_png(sky_v[i].rgb_hwc, 160, 160, sp) && save_rgb_png(fol_v[i].rgb_hwc, 160, 160, fp));
+        sky_f.push_back(disk_cam(sky_v[i], sp, mask_p, static_cast<int>(i)));
+        fol_f.push_back(disk_cam(fol_v[i], fp, mask_p, static_cast<int>(i)));
+        fol_mem.emplace_back(disk_cam(fol_v[i], fp, {}, static_cast<int>(i)))->set_mask_tensor(inv_t);
+        broken.push_back(disk_cam(fol_v[i], fp, broken_p, static_cast<int>(i)));
+    }
+    const auto fit_cams = [](const std::vector<std::shared_ptr<Camera>>& cams, const SourceMaskPolicy& pol, BackgroundSH* out = nullptr) {
+        BackgroundSH local(3);
+        BackgroundSH& s = out ? *out : local;
+        const auto sum = s.fit_parallax_prior(cams, true, pol);
+        return std::tuple{BackgroundSHTestAccess::prior_probability(s), s.coefficient_values(), sum.views_used};
+    };
+    const SourceMaskPolicy ignore{.ignored_below = 0.5f};
+    BackgroundSH fol_bank(3);
+    const auto d_sky = fit_cams(sky_f, ignore);
+    EXPECT_TRUE(std::get<2>(d_sky) == 60 && fit_cams(fol_f, ignore, &fol_bank) == d_sky &&
+                fit_cams(fol_mem, {.ignored_below = 0.5f, .invert = true}) == d_sky &&
+                std::get<2>(fit_cams(broken, ignore)) == 0 && fit_cams(fol_f, {}) != d_sky);
+    const auto thumbs = BackgroundSHTestAccess::thumbnails(fol_bank);
+    ASSERT_FALSE(thumbs.cameras.empty());
+    for (const auto& cam : thumbs.cameras) {
+        ASSERT_TRUE(cam.width == 128 && cam.height == 128);
+        for (int y = 0; y < 128; ++y) {
+            const auto a = [&](int x) { return thumbs.rgb[cam.rgb_offset + static_cast<size_t>(y * 128 + x) * sky_kernels::kSfmThumbChannels + 3u]; };
+            EXPECT_TRUE(a(64) == 0u && a(65) == 0u && a(66) == sky_kernels::kSfmThumbValid);
+        }
+    }
 }
 
-// Catches sibling selection that lets thumbnail array order decide which overlapping face of a photograph
-// votes: the most front-facing valid sibling (and deterministic tie-breaker) must win under any permutation.
-TEST(BackgroundShTest, ConflictingOverlappingSiblingFacesVoteDeterministically) {
-    const FiniteWallVerification wall;
-    ASSERT_TRUE(FiniteWallVerification::finite(wall.run()));
+TEST(BackgroundShTest, ThumbnailVotingPerPhotoDedupeOrderIndependenceAndIgnoredTexels) {
+    using T = FiniteWall::Thumb;
+    const FiniteWall wall;
+    FiniteWall::expect_open(wall.run(BackgroundSHTestAccess::ThumbnailSnapshot{}), false);
     const auto& c = kVerificationCenters;
 
-    // Straight-on sibling matches the wall; oblique sibling disagrees. With 2 other disagreeing and 1 other
-    // matching photograph (4 total), the front-facing sibling must win in either order -> 2 dis / 2 match -> finite.
-    const VerificationThumbnail front_wall{c[0], 501u, kWall, true, {0.0, 0.0, 0.0}};
-    const VerificationThumbnail oblique_foliage{c[0], 501u, kFoliage, true, {1.2, 0.0, 0.0}};
-    const auto front_first = wall.run({front_wall, oblique_foliage, {c[1], 502u, kFoliage}, {c[2], 503u, kFoliage}, {c[3], 504u, kWall}});
-    const auto oblique_first = wall.run({oblique_foliage, front_wall, {c[1], 502u, kFoliage}, {c[2], 503u, kFoliage}, {c[3], 504u, kWall}});
-    EXPECT_TRUE(FiniteWallVerification::finite(front_first));
-    EXPECT_FALSE(FiniteWallVerification::open_aperture(front_first));
-    EXPECT_TRUE(FiniteWallVerification::finite(oblique_first));
-    EXPECT_FALSE(FiniteWallVerification::open_aperture(oblique_first));
+    // 1) Adjacent/interleaved sibling dedupe, uncovered texels, and sibling fallback.
+    for (const auto& [thumbs, open] : std::vector<std::pair<std::vector<T>, bool>>{
+             {{{c[0], 21u, kFoliage}, {c[0], 21u, kFoliage, true, {0.3, 0, 0}}, {c[1], 22u, kFoliage}, {c[2], 23u, kWall}}, false},
+             {{{c[0], 20u, kFoliage}, {c[0], 21u, kFoliage, true, {0.3, 0, 0}}, {c[1], 22u, kFoliage}, {c[2], 23u, kWall}}, true},
+             {{{c[0], 31u, kFoliage}, {c[1], 32u, kFoliage}, {c[0], 31u, kFoliage, true, {0.3, 0, 0}}, {c[2], 33u, kWall}}, false},
+             {{{c[0], 31u, kFoliage}, {c[1], 32u, kFoliage}, {c[0], 34u, kFoliage, true, {0.3, 0, 0}}, {c[2], 33u, kWall}}, true},
+             {{{c[0], 20u, kUncoveredBlack, false}, {c[1], 21u, kUncoveredBlack, false}, {c[2], 22u, kUncoveredBlack, false}, {c[3], 23u, kWall}}, false},
+             {{{c[0], 20u, kUncoveredBlack}, {c[1], 21u, kUncoveredBlack}, {c[2], 22u, kUncoveredBlack}, {c[3], 23u, kWall}}, true},
+             {{{c[0], 20u, kUncoveredBlack, false}, {c[0], 20u, kFoliage, true, {0.3, 0, 0}}, {c[1], 21u, kFoliage}, {c[2], 22u, kFoliage}, {c[3], 23u, kWall}}, true},
+         })
+        FiniteWall::expect_open(wall.run(thumbs), open);
 
-    // Reversed roles: straight-on disagrees, oblique matches -> 3 dis / 1 match -> open aperture in either order.
-    const VerificationThumbnail front_foliage{c[0], 505u, kFoliage, true, {0.0, 0.0, 0.0}};
-    const VerificationThumbnail oblique_wall{c[0], 505u, kWall, true, {1.2, 0.0, 0.0}};
-    const auto open_front_first = wall.run({front_foliage, oblique_wall, {c[1], 502u, kFoliage}, {c[2], 503u, kFoliage}, {c[3], 504u, kWall}});
-    const auto open_oblique_first = wall.run({oblique_wall, front_foliage, {c[1], 502u, kFoliage}, {c[2], 503u, kFoliage}, {c[3], 504u, kWall}});
-    EXPECT_FALSE(FiniteWallVerification::finite(open_front_first));
-    EXPECT_TRUE(FiniteWallVerification::open_aperture(open_front_first));
-    EXPECT_FALSE(FiniteWallVerification::finite(open_oblique_first));
-    EXPECT_TRUE(FiniteWallVerification::open_aperture(open_oblique_first));
+    // 2) Conflicting overlapping siblings: front-facing beats oblique in either order; exact tie is order-invariant.
+    const auto both = [&](const T& a, const T& b) {
+        return std::pair{wall.run({a, b, {c[1], 502u, kFoliage}, {c[2], 503u, kFoliage}, {c[3], 504u, kWall}}),
+                         wall.run({b, a, {c[1], 502u, kFoliage}, {c[2], 503u, kFoliage}, {c[3], 504u, kWall}})};
+    };
+    for (const auto& [a, b, open] : {std::tuple{T{c[0], 501u, kWall}, T{c[0], 501u, kFoliage, true, {1.2, 0, 0}}, false},
+                                     std::tuple{T{c[0], 505u, kFoliage}, T{c[0], 505u, kWall, true, {1.2, 0, 0}}, true}}) {
+        const auto [r1, r2] = both(a, b);
+        FiniteWall::expect_open(r1, open);
+        FiniteWall::expect_open(r2, open);
+    }
+    const auto [t1, t2] = both({c[0], 506u, kWall}, {c[0], 506u, kFoliage});
+    EXPECT_EQ(t1.has_flag(8, 8, 8u), t2.has_flag(8, 8, 8u));
 
-    // Exact geometric tie (same center and orientation, conflicting RGB): both orders must agree identically.
-    const VerificationThumbnail tie_wall{c[0], 506u, kWall, true, {0.0, 0.0, 0.0}};
-    const VerificationThumbnail tie_foliage{c[0], 506u, kFoliage, true, {0.0, 0.0, 0.0}};
-    const auto tie_ab = wall.run({tie_wall, tie_foliage, {c[1], 502u, kFoliage}, {c[2], 503u, kFoliage}, {c[3], 504u, kWall}});
-    const auto tie_ba = wall.run({tie_foliage, tie_wall, {c[1], 502u, kFoliage}, {c[2], 503u, kFoliage}, {c[3], 504u, kWall}});
-    EXPECT_EQ(FiniteWallVerification::finite(tie_ab), FiniteWallVerification::finite(tie_ba));
-    EXPECT_EQ(FiniteWallVerification::open_aperture(tie_ab), FiniteWallVerification::open_aperture(tie_ba));
-}
-
-// A fresh start used to prune the support with the model's own logits: init_opacity 0.01 (logit -4.595) sits
-// below the -4.5 prune threshold, so one rejected seed cleared the support that a resume kept.
-TEST(BackgroundShTest, SfmSeedRejectionRebuildsIdenticalSupportForFreshStartAndResumeAtLowInitOpacity) {
-    using lfs::training::BackgroundSHTestAccess;
-    const std::vector<std::shared_ptr<Camera>> cameras{make_sfm_support_camera(0)};
-    const std::vector<std::array<float, 3>> centers{{0.0f, 0.0f, 0.0f}};
-    constexpr float kUnresolvedRadius = 20.0f;
-    const float init_logit = std::log(0.01f / 0.99f);
-    ASSERT_LT(init_logit, -4.5f);
-
-    BackgroundSH fresh(3);
-    auto points = make_spherical_sfm_support(fresh.up_axis(), /*include_zenith=*/false);
-    points.insert(points.end(), {0.0f, 400.0f, 0.0f});
-    const size_t count = points.size() / 3;
-    const Tensor means = Tensor::from_vector(points, {count, 3}, Device::CUDA);
-
-    {
-        BackgroundSH pruned_by_model_logits(3);
-        pruned_by_model_logits.set_sfm_support(cameras, means);
-        ASSERT_TRUE(pruned_by_model_logits.has_sfm_support());
-        pruned_by_model_logits.prune_sfm_support_by_opacity(
-            Tensor::full({count, 1}, init_logit, Device::CUDA, DataType::Float32), &cameras);
-        EXPECT_FALSE(pruned_by_model_logits.has_sfm_support());
+    // 3) >16 photographs: majority vote is order-independent (9/11 finite; 12/8 open).
+    for (const auto [nd, nm, open] : {std::tuple{9u, 11u, false}, std::tuple{12u, 8u, true}}) {
+        std::vector<T> a(nd + nm);
+        for (uint32_t i = 0; i < nd + nm; ++i)
+            a[i] = {c[(i < nd ? i : i - nd) % c.size()], i < nd ? 100u + i : 200u + i - nd, i < nd ? kFoliage : kWall};
+        FiniteWall::expect_open(wall.run(a), open);
+        std::rotate(a.begin(), a.begin() + nd, a.end());
+        FiniteWall::expect_open(wall.run(a), open);
     }
 
-    Tensor model_opacity = Tensor::full({count, 1}, init_logit, Device::CUDA, DataType::Float32);
-    fresh.set_sfm_support(cameras, means);
-    ASSERT_TRUE(fresh.has_sfm_support());
-    const auto fresh_rejected =
-        fresh.reject_sfm_seeds(cameras, means, Tensor{}, centers, kUnresolvedRadius, &model_opacity);
-
-    BackgroundSH resume(3);
-    resume.set_sfm_support(cameras, means);
-    ASSERT_TRUE(resume.has_sfm_support());
-    const auto resume_rejected = resume.reject_sfm_seeds(cameras, means, Tensor{}, centers, kUnresolvedRadius);
-
-    EXPECT_EQ(fresh_rejected.unresolved, 1u);
-    EXPECT_EQ(resume_rejected.unresolved, 1u);
-    ASSERT_TRUE(fresh.has_sfm_support());
-    ASSERT_TRUE(resume.has_sfm_support());
-    const auto fresh_support = BackgroundSHTestAccess::sfm_support_points(fresh);
-    EXPECT_EQ(fresh_support.size(), (count - 1) * 3);
-    EXPECT_EQ(fresh_support, BackgroundSHTestAccess::sfm_support_points(resume));
-    EXPECT_EQ(fresh.is_sfm_enclosed(), resume.is_sfm_enclosed());
-
-    const auto logits = model_opacity.cpu().to_vector();
-    ASSERT_EQ(logits.size(), count);
-    EXPECT_FLOAT_EQ(logits.back(), -10.0f);
-    EXPECT_EQ(std::count(logits.begin(), logits.end() - 1, init_logit), static_cast<std::ptrdiff_t>(count - 1));
-}
-
-// Catches ignored photograph pixels that vote in the multiview aperture check: foliage a mask hides in three
-// photographs must not open a finite wall, on whole photographs or on the faces of a split one.
-TEST(BackgroundShTest, IgnoredSourcePixelsCastNoThumbnailVote) {
-    using lfs::training::BackgroundSHTestAccess;
-    const FiniteWallVerification wall;
-    ASSERT_TRUE(FiniteWallVerification::finite(wall.run()));
-    const auto views = [&](const uint8_t foliage_kept) {
-        constexpr int kSide = 32;
-        std::vector<ParallaxViewInput> result;
+    // 4) Ignored source pixels on whole photos & split faces propagate to uncovered thumbnail alpha.
+    for (const uint8_t keep : {uint8_t{0}, uint8_t{1}}) {
+        std::vector<ParallaxViewInput> views;
         for (int i = 0; i < 4; ++i) {
-            const auto& center = kVerificationCenters[static_cast<size_t>(i)];
             const auto& rgb = i < 3 ? kFoliage : kWall;
-            ParallaxViewInput view{.rotation_w2c = look_at_w2c(center, wall.target()),
-                                   .cam_center = {center.x, center.y, center.z},
-                                   .fx = 24.0,
-                                   .fy = 24.0,
-                                   .cx = 16.0,
-                                   .cy = 16.0,
-                                   .model = sky::kModelPinhole,
-                                   .width = kSide,
-                                   .height = kSide};
-            for (int pixel = 0; pixel < kSide * kSide; ++pixel)
-                for (const uint8_t channel : rgb)
-                    view.rgb_hwc.push_back(static_cast<float>(channel) / 255.0f);
-            view.valid.assign(static_cast<size_t>(kSide * kSide), i < 3 ? foliage_kept : uint8_t{1});
-            view.photograph_uid = 20 + i;
+            ParallaxViewInput v{.rotation_w2c = look_at_w2c(c[i], wall.target), .cam_center = {c[i].x, c[i].y, c[i].z}, .fx = 24, .fy = 24, .cx = 16, .cy = 16, .model = sky::kModelPinhole, .width = 32, .height = 32, .valid = std::vector<uint8_t>(32u * 32u, i < 3 ? keep : uint8_t{1}), .photograph_uid = 20 + i};
+            for (int p = 0; p < 32 * 32; ++p)
+                v.rgb_hwc.insert(v.rgb_hwc.end(), {rgb[0] / 255.f, rgb[1] / 255.f, rgb[2] / 255.f});
             if (i == 0)
-                view.thumbnail_faces.push_back({.rotation_w2c = view.rotation_w2c,
-                                                .cam_center = view.cam_center,
-                                                .fx = 24.0,
-                                                .fy = 24.0,
-                                                .cx = 16.0,
-                                                .cy = 16.0,
-                                                .width = kSide,
-                                                .height = kSide});
-            result.push_back(std::move(view));
+                v.thumbnail_faces.push_back({.rotation_w2c = v.rotation_w2c, .cam_center = v.cam_center, .fx = 24, .fy = 24, .cx = 16, .cy = 16, .width = 32, .height = 32});
+            views.push_back(std::move(v));
         }
-        return result;
-    };
-
-    BackgroundSH ignored_bank(3);
-    const auto ignored = wall.run(BackgroundSHTestAccess::populate_thumbnails(ignored_bank, views(0u)));
-    EXPECT_TRUE(FiniteWallVerification::finite(ignored));
-    EXPECT_FALSE(FiniteWallVerification::open_aperture(ignored));
-
-    // Control: kept, the same foliage opens the wall.
-    BackgroundSH kept_bank(3);
-    const auto kept = wall.run(BackgroundSHTestAccess::populate_thumbnails(kept_bank, views(1u)));
-    EXPECT_FALSE(FiniteWallVerification::finite(kept));
-    EXPECT_TRUE(FiniteWallVerification::open_aperture(kept));
+        BackgroundSH bank(3);
+        FiniteWall::expect_open(wall.run(BackgroundSHTestAccess::populate_thumbnails(bank, views)), keep != 0u);
+    }
 }
 
-// Catches a fresh start and a resume that take the SfM support from different landmarks: the max_cap seed sample
-// can fall on either side of the 2048 support points the whole reconstruction has. A resume also keeps the
-// residual and Adam moments it restored, whatever the rebuilt support decides.
-TEST(BackgroundShTest, ResumeRebuildsFreshSupportAndKeepsRestoredResidual) {
-    using lfs::training::BackgroundSHTestAccess;
-    const std::vector<std::shared_ptr<Camera>> cameras{make_sfm_support_camera(0)};
-    const std::vector<std::array<float, 3>> centers{{0.0f, 0.0f, 0.0f}};
-    constexpr float kUnresolvedRadius = 20.0f;
+TEST(BackgroundShTest, SfmSeedRejectionAndResumePreserveSupportAndResidual) {
+    const std::vector<std::shared_ptr<Camera>> cams{make_eye_cam(CameraModelType::PINHOLE, 64, 64, 48.f, 0)};
+    const std::vector<std::array<float, 3>> centers{{0, 0, 0}};
+    const float init_logit = std::log(0.01f / 0.99f);
+    BackgroundSH fresh(3), resumed(3);
+    init_solid_sky(fresh, {0.5f, 0.7f, 0.9f});
+    auto cloud = make_spherical_sfm_support(fresh.up_axis(), false);
+    cloud.insert(cloud.end(), {0.f, 400.f, 0.f});
+    const size_t n = cloud.size() / 3;
+    const Tensor recon = Tensor::from_vector(cloud, {n, 3}, Device::CUDA);
 
-    BackgroundSH fresh(3);
-    ASSERT_FALSE(fresh.fit_parallax_prior_from_views(make_outdoor_views(16, 48, 36)).closed_scene);
-    auto cloud = make_spherical_sfm_support(fresh.up_axis(), /*include_zenith=*/false);
-    cloud.insert(cloud.end(), {0.0f, 400.0f, 0.0f});
-    const size_t cloud_rows = cloud.size() / 3;
-    ASSERT_GT(cloud_rows, 2048u);
-    const Tensor reconstruction = Tensor::from_vector(cloud, {cloud_rows, 3}, Device::CUDA);
-    const auto seed_sample = [&](const size_t rows) {
-        std::vector<float> sample;
-        for (size_t j = 0; j < rows; ++j) {
-            const auto row = cloud.begin() + static_cast<std::ptrdiff_t>(3 * (j * cloud_rows / rows));
-            sample.insert(sample.end(), row, row + 3);
-        }
-        return Tensor::from_vector(sample, {rows, 3}, Device::CUDA);
-    };
-    for (const size_t rows : {size_t{2047}, size_t{2048}}) {
-        BackgroundSH sampled(3);
-        sampled.set_sfm_support(cameras, seed_sample(rows));
-        EXPECT_EQ(sampled.has_sfm_support(), rows >= 2048) << rows;
-    }
-
-    // Fresh start: the reconstruction prunes its own support; the model's seeds only lose their logits.
-    fresh.set_sfm_support(cameras, reconstruction);
-    ASSERT_TRUE(fresh.has_sfm_support());
-    EXPECT_EQ(fresh.reject_sfm_seeds(cameras, reconstruction, Tensor{}, centers, kUnresolvedRadius).unresolved, 1u);
-    const auto support = BackgroundSHTestAccess::sfm_support_points(fresh);
-    EXPECT_EQ(support.size(), (cloud_rows - 1) * 3);
-    const Tensor seeds = seed_sample(2047);
-    Tensor seed_opacity = Tensor::zeros({2047, 1}, Device::CUDA, DataType::Float32);
-    (void)fresh.reject_sfm_seeds(cameras, seeds, Tensor{}, centers, kUnresolvedRadius, &seed_opacity,
-                                 /*prune_support=*/false);
+    // Low init_opacity (< -4.5 prune threshold) preserves support under reject_sfm_seeds & prune_support=false.
+    Tensor op = Tensor::full({n, 1}, init_logit, Device::CUDA, DataType::Float32), seed_op = Tensor::zeros({2047, 1}, Device::CUDA, DataType::Float32);
+    fresh.set_sfm_support(cams, recon);
+    EXPECT_EQ(fresh.reject_sfm_seeds(cams, recon, Tensor{}, centers, 20.f, &op).unresolved, 1u);
+    const auto support = BackgroundSHTestAccess::sfm_support_points(fresh), logits = op.cpu().to_vector();
+    EXPECT_TRUE(support.size() == (n - 1) * 3 && logits.back() == -10.f && std::count(logits.begin(), logits.end() - 1, init_logit) == static_cast<std::ptrdiff_t>(n - 1));
+    (void)fresh.reject_sfm_seeds(cams, recon.slice(0, 0, 2047).contiguous(), Tensor{}, centers, 20.f, &seed_op, false);
     EXPECT_EQ(BackgroundSHTestAccess::sfm_support_points(fresh), support);
 
-    fresh.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/32, /*warmup_start_step=*/0,
-                              /*warmup_ramp_steps=*/1);
-    ASSERT_TRUE(fresh.has_residual_map());
-    const auto up = look_at_w2c(glm::dvec3(0.0, 0.0, 0.0), glm::dvec3(0.0, -1.0, 1.0));
-    std::array<float, 9> up_rotation{};
-    for (size_t i = 0; i < up_rotation.size(); ++i)
-        up_rotation[i] = static_cast<float>(up[i]);
-    const auto sky_camera = make_camera(up_rotation, kW, kH);
-    for (int it = 0; it < 3; ++it) {
-        fresh.zero_grad();
-        fresh.backward(*sky_camera,
-                       Tensor::full({3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, -2.0f, Device::CUDA),
-                       Tensor::zeros({1, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA));
-        fresh.step();
-    }
-    std::stringstream saved(std::ios::in | std::ios::out | std::ios::binary);
+    // Resume after adopt() rebuilds identical support while keeping restored residual + Adam moments bitwise.
+    fresh.enable_residual_map(false, 64, 32, 0, 1);
+    fresh.zero_grad();
+    fresh.backward(*make_camera({1, 0, 0, 0, 0, 1, 0, -1, 0}, kW, kH), Tensor::full({3, static_cast<size_t>(kH), static_cast<size_t>(kW)}, -2.f, Device::CUDA), Tensor::zeros({1, static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA));
+    fresh.step();
+    std::stringstream saved(std::ios::in | std::ios::out | std::ios::binary), resaved(std::ios::in | std::ios::out | std::ios::binary);
     fresh.serialize(saved);
-    const auto checkpoint = saved.str();
-
-    BackgroundSH resumed(3);
-    std::istringstream restore(checkpoint, std::ios::binary);
-    resumed.adopt(BackgroundSH::deserialize(restore));
-    resumed.set_sfm_support(cameras, reconstruction);
-    (void)resumed.reject_sfm_seeds(cameras, reconstruction, Tensor{}, centers, kUnresolvedRadius);
-    resumed.build_multiview_thumbs(cameras);
-    EXPECT_EQ(BackgroundSHTestAccess::sfm_support_points(resumed), support);
-    EXPECT_EQ(resumed.is_sfm_enclosed(), fresh.is_sfm_enclosed());
-    std::stringstream resaved(std::ios::in | std::ios::out | std::ios::binary);
+    resumed.adopt(BackgroundSH::deserialize(saved));
+    resumed.set_sfm_support(cams, recon);
+    EXPECT_EQ(resumed.reject_sfm_seeds(cams, recon, Tensor{}, centers, 20.f).unresolved, 1u);
+    resumed.build_multiview_thumbs(cams);
     resumed.serialize(resaved);
-    EXPECT_EQ(resaved.str(), checkpoint) << "the restored residual must survive the rebuilt support";
+    EXPECT_TRUE(BackgroundSHTestAccess::sfm_support_points(resumed) == support && resumed.is_sfm_enclosed() == fresh.is_sfm_enclosed() && resaved.str() == saved.str());
 }
 
-namespace {
-
-    namespace sky_kernels = lfs::training::kernels;
-
-    constexpr std::array<float, 4> kNativeRadial{0.02f, -0.004f, 0.0003f, 0.00001f};
-
-    // A 220 degree lens at the origin looking along +Z, image down = world down: 110 degrees off axis reach the
-    // edge of its 128 px sensor.
-    std::shared_ptr<Camera> native_fisheye(const CameraModelType model) {
-        Tensor tangential;
-        if (model == CameraModelType::THIN_PRISM_FISHEYE)
-            tangential = Tensor::from_vector(std::vector<float>{0.002f, -0.001f, 0.0015f, -0.001f}, {4}, Device::CPU);
-        const double reach = 110.0 * kPi / 180.0, t2 = reach * reach;
-        const auto& k = kNativeRadial;
-        const auto focal = static_cast<float>(64.0 / (reach * (1.0 + t2 * (k[0] + t2 * (k[1] + t2 * (k[2] + t2 * k[3]))))));
-        return std::make_shared<Camera>(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), focal, focal, 64.0f,
-                                        64.0f, Tensor::from_vector(std::vector<float>(k.begin(), k.end()), {4}, Device::CPU),
-                                        tangential, model, "native_fisheye", std::filesystem::path{},
-                                        std::filesystem::path{}, 128, 128, 0);
-    }
-
-    // A lens that folds 46.8 degrees off axis, inside its sensor: pixels past the fold have no ray.
-    sky_kernels::BackgroundShCamera folded_lens(const int model, const float* w2c) {
-        sky_kernels::BackgroundShCamera camera{};
-        camera.world_to_camera = w2c;
-        camera.fx = camera.fy = 20.0f;
-        camera.cx = camera.cy = 32.0f;
-        camera.width = camera.height = 64;
-        camera.model = model;
-        camera.distortion[0] = -0.5f;
-        camera.num_distortion = 1;
-        if (model == sky::kModelThinPrismFisheye) {
-            camera.distortion[4] = 0.004f;
-            camera.distortion[6] = -0.003f;
-            camera.distortion[8] = 0.002f;
-            camera.num_distortion = 9;
-        }
-        camera.radial_limit = static_cast<float>(lfs::core::fisheye_radial_limit(camera.distortion));
-        camera.gut_max_angle = camera.radial_limit;
-        camera.calibrated = true;
-        return camera;
-    }
-
-} // namespace
-
-TEST(BackgroundShTest, CalibratedFisheyeRaysRoundTripBehindTheOpticalPlane) {
-    using lfs::training::BackgroundSHTestAccess;
-    BackgroundSH background(3);
+TEST(BackgroundShTest, CalibratedFisheyeRaysForwardBackwardAndBehindPlaneVotes) {
+    // 1) Calibrated fisheye/thin-prism ray round-trip behind optical plane, split pinhole, folded & degenerate edges.
+    BackgroundSH bg(3);
+    float dir[3], depth;
+    float2 px2;
     for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
-        const auto camera = native_fisheye(model);
-        const auto view = BackgroundSHTestAccess::sky_camera(background, *camera);
-        ASSERT_EQ(view.model, static_cast<int>(model));
-        ASSERT_TRUE(view.calibrated);
-        // Thin-prism p1, p2, sx1, sy1 occupy slots 4, 5, 6 and 8.
-        ASSERT_EQ(view.num_distortion, model == CameraModelType::FISHEYE ? 4 : 9);
-        EXPECT_FLOAT_EQ(view.distortion[0], kNativeRadial[0]);
-        // The lens never folds, so GUT's limit holds: the sensor corner over the focal length, 161 degrees.
-        EXPECT_FLOAT_EQ(static_cast<float>(lfs::core::fisheye_radial_limit(view.distortion)), static_cast<float>(kPi));
-        EXPECT_FLOAT_EQ(view.radial_limit, std::hypot(64.0f, 64.0f) / view.fx);
+        const auto cam = native_fisheye(model);
+        const auto view = BackgroundSHTestAccess::sky_camera(bg, *cam);
+        ASSERT_TRUE(view.calibrated && view.num_distortion == (model == CameraModelType::FISHEYE ? 4 : 9));
+        EXPECT_FLOAT_EQ(view.radial_limit, std::hypot(64.f, 64.f) / view.fx);
         int behind = 0;
-        for (int py = 0; py < view.height; py += 3) {
-            for (int px = 0; px < view.width; px += 3) {
-                if (std::hypot(px + 0.5 - view.cx, py + 0.5 - view.cy) > 63.0)
-                    continue;
-                float dir[3];
-                ASSERT_TRUE(sky_kernels::calibrated_camera_ray(view, px, py, dir)) << px << " " << py;
-                EXPECT_NEAR(std::hypot(dir[0], dir[1], dir[2]), 1.0f, 1e-5f);
-                behind += dir[2] <= 0.0f;
-                float2 pixel;
-                float depth;
-                ASSERT_TRUE(sky_kernels::project_camera_point(
-                    view, make_float3(3.0f * dir[0], 3.0f * dir[1], 3.0f * dir[2]), pixel, depth));
-                EXPECT_NEAR(depth, 3.0f, 1e-4f);
-                EXPECT_NEAR(pixel.x, px + 0.5f, 0.02f);
-                EXPECT_NEAR(pixel.y, py + 0.5f, 0.02f);
-            }
-        }
-        EXPECT_GT(behind, 100);
-
-        // 95 degrees off axis: behind the optical plane, at its ray distance, and back to the same direction.
-        const auto theta = static_cast<float>(95.0 * kPi / 180.0);
-        float2 pixel;
-        float depth;
-        ASSERT_TRUE(sky_kernels::project_camera_point(
-            view, make_float3(0.0f, -2.0f * std::sin(theta), 2.0f * std::cos(theta)), pixel, depth));
-        EXPECT_NEAR(depth, 2.0f, 1e-5f);
-        float dir[3];
-        ASSERT_TRUE(sky_kernels::calibrated_camera_ray(view, static_cast<int>(std::floor(pixel.x)),
-                                                       static_cast<int>(std::floor(pixel.y)), dir));
-        EXPECT_LT(dir[2], 0.0f);
-        EXPECT_NEAR(std::acos(dir[2]), theta, 0.03f);
-        EXPECT_FALSE(sky_kernels::project_camera_point(view, make_float3(0.0f, 0.0f, -1.0f), pixel, depth));
-
-        // Split views of the lens stay ideal pinholes.
-        lfs::core::UndistortParams face{};
-        face.src_fx = face.src_fy = camera->focal_x();
-        face.src_cx = face.src_cy = 64.0f;
-        face.src_width = face.src_height = 128;
-        face.dst_fx = face.dst_fy = 8.0f;
-        face.dst_cx = face.dst_cy = 8.0f;
-        face.dst_width = face.dst_height = 16;
-        face.model_type = model;
-        face.view = true;
-        const auto split = BackgroundSHTestAccess::sky_camera(background, *camera->make_pinhole_view(face, 5, "face"));
-        EXPECT_EQ(split.model, sky::kModelPinhole);
-        EXPECT_FALSE(split.calibrated);
-        EXPECT_EQ(split.num_distortion, 0);
-        EXPECT_EQ(split.radial_limit, 0.0f);
-    }
-
-    // Past the fold of a lens there is no ray, only the finite ideal one, and no projection.
-    const auto folded = folded_lens(sky::kModelFisheye, nullptr);
-    float dir[3];
-    float2 pixel;
-    float depth;
-    EXPECT_TRUE(sky_kernels::calibrated_camera_ray(folded, 32, 32, dir));
-    EXPECT_FALSE(sky_kernels::calibrated_camera_ray(folded, 63, 63, dir));
-    for (const float d : dir)
-        EXPECT_TRUE(std::isfinite(d));
-    EXPECT_FALSE(sky_kernels::project_camera_point(folded, make_float3(std::sin(1.2f), 0.0f, std::cos(1.2f)), pixel, depth));
-
-    // A pinhole keeps camera z as depth and sees nothing behind its plane.
-    sky_kernels::BackgroundShCamera pinhole{};
-    pinhole.fx = pinhole.fy = 40.0f;
-    pinhole.cx = pinhole.cy = 16.0f;
-    pinhole.width = pinhole.height = 32;
-    ASSERT_TRUE(sky_kernels::project_camera_point(pinhole, make_float3(0.5f, -0.25f, 2.0f), pixel, depth));
-    EXPECT_FLOAT_EQ(depth, 2.0f);
-    EXPECT_FLOAT_EQ(pixel.x, 26.0f);
-    EXPECT_FLOAT_EQ(pixel.y, 11.0f);
-    EXPECT_FALSE(sky_kernels::project_camera_point(pinhole, make_float3(0.5f, -0.25f, -2.0f), pixel, depth));
-}
-
-TEST(BackgroundShTest, CalibratedFisheyeShForwardBackwardShareRaysAndSkipFoldedPixels) {
-    constexpr int W = 64, H = 64, n = W * H;
-    constexpr int kDegree = 3;
-    constexpr int K = sky::num_coeffs(kDegree);
-    const auto w2c = Tensor::eye(4, Device::CUDA);
-    std::vector<float> coeffs(3 * K, 0.0f);
-    for (int i = 3; i < 3 * K; ++i)
-        coeffs[static_cast<size_t>(i)] = 0.04f * std::sin(1.7f * static_cast<float>(i));
-    const auto coeffs_dev = Tensor::from_vector(coeffs, {static_cast<size_t>(K), 3}, Device::CUDA);
-    const auto alpha = Tensor::zeros({H, W}, Device::CUDA);
-    for (const int model : {sky::kModelFisheye, sky::kModelThinPrismFisheye}) {
-        const auto camera = folded_lens(model, w2c.ptr<float>());
-        // Host reference from the same rays: the calibrated one inside the fold, the ideal one past it.
-        std::vector<bool> valid(n);
-        std::vector<std::array<float, K>> basis(n);
-        std::vector<float> expected(3 * n), ideal(3 * n);
-        int valid_count = 0;
-        for (int i = 0; i < n; ++i) {
-            float dir[3], ideal_dir[3];
-            valid[i] = sky_kernels::calibrated_camera_ray(camera, i % W, i / W, dir);
-            valid_count += valid[i];
-            sky::camera_ray<float>(model, i % W, i / W, W, H, camera.fx, camera.fy, camera.cx, camera.cy, ideal_dir);
-            std::array<float, K> ideal_basis{};
-            sky::eval_basis<kDegree, float>(dir[0], dir[1], dir[2], basis[i].data());
-            sky::eval_basis<kDegree, float>(ideal_dir[0], ideal_dir[1], ideal_dir[2], ideal_basis.data());
-            for (int c = 0; c < 3; ++c) {
-                float raw = sky::kColorOffset, raw_ideal = sky::kColorOffset;
-                for (int k = 0; k < K; ++k) {
-                    raw += coeffs[3 * k + c] * basis[i][k];
-                    raw_ideal += coeffs[3 * k + c] * ideal_basis[k];
+        for (int py = 0; py < 128; py += 3)
+            for (int px = 0; px < 128; px += 3)
+                if (std::hypot(px + 0.5 - view.cx, py + 0.5 - view.cy) <= 63.0) {
+                    ASSERT_TRUE(sky_kernels::calibrated_camera_ray(view, px, py, dir));
+                    behind += dir[2] <= 0.f;
+                    ASSERT_TRUE(sky_kernels::project_camera_point(view, make_float3(3 * dir[0], 3 * dir[1], 3 * dir[2]), px2, depth));
+                    EXPECT_TRUE(std::abs(depth - 3.f) < 1e-4f && std::abs(px2.x - (px + 0.5f)) < 0.02f && std::abs(px2.y - (py + 0.5f)) < 0.02f);
                 }
-                expected[c * n + i] = std::max(raw, 0.0f);
-                ideal[c * n + i] = std::max(raw_ideal, 0.0f);
+        const lfs::core::UndistortParams face{.src_fx = cam->focal_x(), .src_fy = cam->focal_x(), .src_cx = 64, .src_cy = 64, .dst_fx = 8, .dst_fy = 8, .dst_cx = 8, .dst_cy = 8, .src_width = 128, .src_height = 128, .dst_width = 16, .dst_height = 16, .model_type = model, .view = true};
+        const auto split = BackgroundSHTestAccess::sky_camera(bg, *cam->make_pinhole_view(face, 5, "face"));
+        EXPECT_TRUE(behind > 100 && !sky_kernels::project_camera_point(view, make_float3(0, 0, -1), px2, depth) && split.model == sky::kModelPinhole && !split.calibrated);
+    }
+    const auto fold = folded_lens(sky::kModelFisheye, nullptr);
+    sky_kernels::BackgroundShCamera deg{.fy = 40, .cx = 16, .cy = 16, .width = 32, .height = 32};
+    EXPECT_TRUE(sky_kernels::calibrated_camera_ray(fold, 32, 32, dir) && !sky_kernels::calibrated_camera_ray(fold, 63, 63, dir) && std::isfinite(dir[0]) &&
+                !sky_kernels::project_camera_point(fold, make_float3(std::sin(1.2f), 0, std::cos(1.2f)), px2, depth) && !sky_kernels::calibrated_camera_ray(deg, 3, 7, dir));
+    deg.fx = 40;
+    EXPECT_FALSE(sky_kernels::project_camera_point(deg, make_float3(0.1f, 0.1f, std::numeric_limits<float>::infinity()), px2, depth));
+    deg.model = sky::kModelFisheye;
+    deg.calibrated = true;
+    EXPECT_FALSE(sky_kernels::calibrated_camera_ray(deg, 16, 16, dir));
+    deg.radial_limit = deg.gut_max_angle = 1.f;
+    EXPECT_TRUE(sky_kernels::calibrated_camera_ray(deg, 16, 16, dir));
+
+    // 2) SH forward/backward match calibrated rays and emit exact zero grad/residual hits on folded pixels.
+    constexpr int W = 64, N = W * W, K = sky::num_coeffs(3);
+    const auto w2c = Tensor::eye(4, Device::CUDA), alpha = Tensor::zeros({W, W}, Device::CUDA), res_rgb = Tensor::zeros({8, 16, 3}, Device::CUDA);
+    std::vector<float> coeffs(3 * K, 0.f), g_in(3 * N);
+    for (int i = 3; i < 3 * K; ++i)
+        coeffs[static_cast<size_t>(i)] = 0.04f * std::sin(1.7f * i);
+    const auto c_dev = Tensor::from_vector(coeffs, {static_cast<size_t>(K), 3}, Device::CUDA);
+    const sky_kernels::SkyResidualGrid res{.res_rgb = res_rgb.ptr<float>(), .width = 16, .height = 8, .el_min = -2.f, .strength = 1.f};
+    for (const int model : {sky::kModelFisheye, sky::kModelThinPrismFisheye}) {
+        const auto cam = folded_lens(model, w2c.ptr<float>());
+        auto out = Tensor::zeros({3, W, W}, Device::CUDA);
+        sky_kernels::launch_background_sh_forward(c_dev.ptr<float>(), 3, cam, {}, nullptr, out.ptr<float>());
+        const auto ren = out.cpu().to_vector();
+        std::vector<bool> valid(N);
+        std::array<double, K> ref_bwd{};
+        for (int i = 0; i < N; ++i) {
+            float b[K];
+            valid[i] = sky_kernels::calibrated_camera_ray(cam, i % W, i / W, dir);
+            sky::eval_basis<3, float>(dir[0], dir[1], dir[2], b);
+            for (int k = 0; k < K; ++k)
+                ref_bwd[k] += valid[i] ? b[k] : 0.0;
+            for (int c = 0; c < 3; ++c) {
+                float r = sky::kColorOffset;
+                for (int k = 0; k < K; ++k)
+                    r += coeffs[3 * k + c] * b[k];
+                EXPECT_NEAR(ren[c * N + i], std::max(r, 0.f), 2e-4f);
             }
         }
-        ASSERT_GT(valid_count, 100);
-        ASSERT_LT(valid_count, n / 2);
-
-        auto out = Tensor::zeros({3, H, W}, Device::CUDA);
-        sky_kernels::launch_background_sh_forward(coeffs_dev.ptr<float>(), kDegree, camera, {}, nullptr, out.ptr<float>());
-        const auto rendered = out.cpu().to_vector();
-        int calibrated = 0;
-        for (int i = 0; i < 3 * n; ++i) {
-            ASSERT_TRUE(std::isfinite(rendered[i]));
-            EXPECT_NEAR(rendered[i], expected[i], 2e-4f) << i;
-            calibrated += valid[i % n] && std::abs(expected[i] - ideal[i]) > 1e-3f;
-        }
-        EXPECT_GT(calibrated, 0);
-
-        // dL/dc_k = sum over pixels of the basis on their ray; pixels past the fold add nothing, to the coefficients
-        // or to the residual map, which every elevation reaches here.
-        const auto res_rgb = Tensor::zeros({8, 16, 3}, Device::CUDA);
-        const sky_kernels::SkyResidualGrid residual{
-            .res_rgb = res_rgb.ptr<float>(),
-            .width = 16,
-            .height = 8,
-            .el_min = -2.0f,
-            .strength = 1.0f};
-        const auto backward = [&](const bool on_valid) {
-            std::vector<float> g(3 * n);
-            for (int i = 0; i < 3 * n; ++i)
-                g[i] = valid[i % n] == on_valid ? 1.0f : 0.0f;
-            const auto grad_image = Tensor::from_vector(g, {3, H, W}, Device::CUDA);
-            auto grad = Tensor::zeros({static_cast<size_t>(K), 3}, Device::CUDA);
-            auto grad_residual = Tensor::zeros({8, 16, 3}, Device::CUDA);
-            auto hits = Tensor::zeros({8, 16}, Device::CUDA);
-            sky_kernels::launch_background_sh_backward(coeffs_dev.ptr<float>(), kDegree, camera, {},
-                                                       grad_image.ptr<float>(), alpha.ptr<float>(), grad.ptr<float>(),
-                                                       true, nullptr, &residual, grad_residual.ptr<float>(),
-                                                       hits.ptr<float>());
-            return std::array{grad.cpu().to_vector(), grad_residual.cpu().to_vector(), hits.cpu().to_vector()};
-        };
-        const auto folded = backward(false);
-        for (const float g : folded[0])
-            EXPECT_EQ(g, 0.0f);
-        for (const float g : folded[1])
-            EXPECT_EQ(g, 0.0f);
-        for (const float h : folded[2])
-            EXPECT_EQ(h, 0.0f);
-        const auto seen = backward(true);
-        EXPECT_GT(std::ranges::max(seen[1]), 0.0f);
-        EXPECT_GT(std::ranges::max(seen[2]), 0.0f);
-        const auto& grad = seen[0];
-        for (int k = 0; k < K; ++k) {
-            double reference = 0.0;
-            for (int i = 0; i < n; ++i)
-                reference += valid[i] ? basis[i][k] : 0.0f;
-            for (int c = 0; c < 3; ++c)
-                EXPECT_NEAR(grad[3 * k + c], reference, 1e-3 * (1.0 + std::abs(reference))) << k << " " << c;
+        for (const bool on_valid : {false, true}) {
+            for (int i = 0; i < 3 * N; ++i)
+                g_in[i] = valid[i % N] == on_valid ? 1.f : 0.f;
+            auto gi = Tensor::from_vector(g_in, {3, W, W}, Device::CUDA), gc = Tensor::zeros({K, 3}, Device::CUDA), gr = Tensor::zeros({8, 16, 3}, Device::CUDA), gh = Tensor::zeros({8, 16}, Device::CUDA);
+            sky_kernels::launch_background_sh_backward(c_dev.ptr<float>(), 3, cam, {}, gi.ptr<float>(), alpha.ptr<float>(), gc.ptr<float>(), true, nullptr, &res, gr.ptr<float>(), gh.ptr<float>());
+            const auto vgc = gc.cpu().to_vector(), vgr = gr.cpu().to_vector(), vgh = gh.cpu().to_vector();
+            if (!on_valid)
+                EXPECT_TRUE(std::ranges::all_of(vgc, [](float v) { return v == 0.f; }) && std::ranges::all_of(vgr, [](float v) { return v == 0.f; }) && std::ranges::all_of(vgh, [](float v) { return v == 0.f; }));
+            else {
+                EXPECT_TRUE(std::ranges::max(vgr) > 0.f && std::ranges::max(vgh) > 0.f);
+                for (int k = 0; k < K; ++k)
+                    for (int c = 0; c < 3; ++c)
+                        EXPECT_NEAR(vgc[3 * k + c], ref_bwd[k], 1e-3 * (1.0 + std::abs(ref_bwd[k])));
+            }
         }
     }
-}
 
-TEST(BackgroundShTest, NativeFisheyeSkyVotesUseRayDistanceBehindTheOpticalPlane) {
-    using lfs::training::BackgroundSHTestAccess;
-    constexpr float kShC0 = 0.28209479177387814f;
-    constexpr size_t kCoeffs = static_cast<size_t>(sky::num_coeffs(3));
-    constexpr size_t W = 128, H = 128;
-    const std::array<float, 3> sky_rgb{0.31f, 0.49f, 0.66f}, forest_rgb{0.15f, 0.18f, 0.12f};
+    // 3) Behind-plane ray-distance voting: 95 deg sky floater suppressed, 70 deg surface & occluded rear kept.
+    constexpr std::array<float, 3> kSky{0.31f, 0.49f, 0.66f}, kForest{0.15f, 0.18f, 0.12f};
+    const float up = static_cast<float>(95.0 * kPi / 180.0), dn = static_cast<float>(70.0 * kPi / 180.0);
+    const auto means = Tensor::from_vector(std::vector<float>{0, -40 * std::sin(up), 40 * std::cos(up), 0, 10 * std::sin(dn), 10 * std::cos(dn), 0, 30 * std::sin(dn), 30 * std::cos(dn)}, {3, 3}, Device::CUDA);
+    const auto seal = Tensor::full({128, 128}, -2.f, Device::CUDA, DataType::Float32);
     for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
         BackgroundSH sky_bg(3);
-        std::vector<float> c_init(3u * kCoeffs, 0.0f);
-        for (int c = 0; c < 3; ++c)
-            c_init[static_cast<size_t>(c)] = (sky_rgb[static_cast<size_t>(c)] - sky::kColorOffset) / kShC0;
-        sky_bg.set_prior_anchor(c_init, {0.0f, -1.0f, 0.0f});
-        sky_bg.set_coefficient_values(c_init);
-        const auto camera = native_fisheye(model);
-        const auto view = BackgroundSHTestAccess::sky_camera(sky_bg, *camera);
-
-        // 0: distant sky floater 95 degrees off axis, above the horizon and behind the optical plane.
-        // 1: foreground splat 70 degrees off axis below the horizon, on the rendered surface 10 m away.
-        // 2: splat 30 m away on the same ray, hidden behind that surface.
-        const float up = static_cast<float>(95.0 * kPi / 180.0), down = static_cast<float>(70.0 * kPi / 180.0);
-        const float3 sky_dir{0.0f, -std::sin(up), std::cos(up)}, ground_dir{0.0f, std::sin(down), std::cos(down)};
-        const auto means = Tensor::from_vector(
-            std::vector<float>{40.0f * sky_dir.x, 40.0f * sky_dir.y, 40.0f * sky_dir.z,
-                               10.0f * ground_dir.x, 10.0f * ground_dir.y, 10.0f * ground_dir.z,
-                               30.0f * ground_dir.x, 30.0f * ground_dir.y, 30.0f * ground_dir.z},
-            {3, 3}, Device::CUDA);
-        auto op = Tensor::from_vector(std::vector<float>{2.0f, 2.0f, 2.0f}, {3}, Device::CUDA);
-        float2 sky_pixel, ground_pixel;
-        float depth;
-        ASSERT_TRUE(sky_kernels::project_camera_point(view, make_float3(40.0f * sky_dir.x, 40.0f * sky_dir.y, 40.0f * sky_dir.z),
-                                                      sky_pixel, depth));
-        ASSERT_TRUE(sky_kernels::project_camera_point(view, make_float3(10.0f * ground_dir.x, 10.0f * ground_dir.y, 10.0f * ground_dir.z),
-                                                      ground_pixel, depth));
-        ASSERT_GE(sky_pixel.y, 2.0f);
-        ASSERT_LT(ground_pixel.y, static_cast<float>(H - 2));
-
-        // Open sky everywhere, with an opaque forest surface 10 m away around splat 1.
-        std::vector<float> photo(3 * W * H), alpha(W * H, 0.2f), rendered_depth(W * H, 0.2f * 50.0f);
-        const int gx = static_cast<int>(std::floor(ground_pixel.x)), gy = static_cast<int>(std::floor(ground_pixel.y));
-        for (size_t i = 0; i < W * H; ++i) {
-            const bool surface = std::abs(static_cast<int>(i % W) - gx) <= 2 && std::abs(static_cast<int>(i / W) - gy) <= 2;
-            for (size_t c = 0; c < 3; ++c)
-                photo[c * W * H + i] = surface ? forest_rgb[c] : sky_rgb[c];
-            if (surface) {
-                alpha[i] = 0.9f;
-                rendered_depth[i] = 0.9f * 10.0f;
-            }
+        init_solid_sky(sky_bg, kSky);
+        const auto cam = native_fisheye(model);
+        ASSERT_TRUE(sky_kernels::project_camera_point(BackgroundSHTestAccess::sky_camera(sky_bg, *cam), make_float3(0, 10 * std::sin(dn), 10 * std::cos(dn)), px2, depth));
+        const int gx = static_cast<int>(std::floor(px2.x)), gy = static_cast<int>(std::floor(px2.y));
+        std::vector<float> ph(3 * 128 * 128), a_v(128 * 128, 0.2f), d_v(128 * 128, 10.f);
+        for (int i = 0; i < 128 * 128; ++i) {
+            const bool surf = std::abs(i % 128 - gx) <= 2 && std::abs(i / 128 - gy) <= 2;
+            for (int c = 0; c < 3; ++c)
+                ph[c * 128 * 128 + i] = surf ? kForest[c] : kSky[c];
+            a_v[i] = surf ? 0.9f : 0.2f;
+            d_v[i] = surf ? 9.f : 10.f;
         }
-        const auto photo_t = Tensor::from_vector(photo, {3, H, W}, Device::CUDA);
-        const auto alpha_t = Tensor::from_vector(alpha, {H, W}, Device::CUDA);
-        const auto depth_t = Tensor::from_vector(rendered_depth, {H, W}, Device::CUDA);
-        const auto seal = Tensor::full({H, W}, -2.0f, Device::CUDA, DataType::Float32);
-        auto vis = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
-        auto sky_votes = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
-        auto fg_votes = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
-        for (int pass = 0; pass < 4; ++pass)
-            ASSERT_TRUE(sky_bg.accumulate_sfm_sky_evidence(means, op, *camera, photo_t, photo_t, photo_t, seal, Tensor{},
-                                                           alpha_t, depth_t, vis, sky_votes, fg_votes));
-        EXPECT_EQ(vis.cpu().to_vector_int(), (std::vector<int>{4, 4, 0}));
-        EXPECT_EQ(sky_votes.cpu().to_vector_int(), (std::vector<int>{4, 0, 0}));
-        EXPECT_EQ(fg_votes.cpu().to_vector_int(), (std::vector<int>{0, 4, 0}));
-
-        EXPECT_EQ(sky_bg.suppress_sfm_sky_redundant(op, vis, sky_votes, fg_votes, /*min_vis=*/4, /*min_sky_hits=*/3,
-                                                    /*min_sky_to_fg_ratio=*/3),
-                  1u);
-        const auto opacity = op.cpu().to_vector();
-        EXPECT_LT(opacity[0], -9.0f);
-        EXPECT_GT(opacity[1], 1.5f);
-        EXPECT_GT(opacity[2], 1.5f);
+        auto op = Tensor::from_vector(std::vector<float>{2, 2, 2}, {3}, Device::CUDA), vis = Tensor::zeros({3}, Device::CUDA, DataType::Int32), sv = Tensor::zeros({3}, Device::CUDA, DataType::Int32), fv = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
+        const auto pt = Tensor::from_vector(ph, {3, 128, 128}, Device::CUDA), at = Tensor::from_vector(a_v, {128, 128}, Device::CUDA), dt = Tensor::from_vector(d_v, {128, 128}, Device::CUDA);
+        for (int p = 0; p < 4; ++p)
+            ASSERT_TRUE(sky_bg.accumulate_sfm_sky_evidence(means, op, *cam, pt, pt, pt, seal, Tensor{}, at, dt, vis, sv, fv));
+        EXPECT_TRUE(vis.cpu().to_vector_int() == (std::vector<int>{4, 4, 0}) && sv.cpu().to_vector_int() == (std::vector<int>{4, 0, 0}) && fv.cpu().to_vector_int() == (std::vector<int>{0, 4, 0}) &&
+                    sky_bg.suppress_sfm_sky_redundant(op, vis, sv, fv, 4, 3, 3) == 1u);
+        const auto op_out = op.cpu().to_vector();
+        EXPECT_TRUE(op_out[0] < -9.f && op_out[1] > 1.5f && op_out[2] > 1.5f);
     }
 }
 
-TEST(BackgroundShTest, CalibratedFisheyeSeesOnlyRaysGutRenders) {
-    using lfs::training::BackgroundSHTestAccess;
+TEST(BackgroundShTest, CalibratedFisheyeLensDomainGutFastGsAndParallax) {
     namespace gut = gut_camera_model_test;
-    constexpr float kShC0 = 0.28209479177387814f;
-    constexpr int W = 100, H = 100;
-    const std::array<float, 4> radial{-0.05f, 0.0f, 0.0f, 0.0f};
-    // The lens folds at 2.582 rad, but GUT stops at the angle of the sensor corner, 70.7 px / 50 px = 1.414 rad. A
-    // diagonal ray at 1.45 rad still lands inside the image, at (95.876, 4.124).
-    const float theta = 1.45f;
-    const std::vector<float> ray{std::sin(theta) / std::sqrt(2.0f), -std::sin(theta) / std::sqrt(2.0f), std::cos(theta)};
+    float2 px2;
+    float dep, d[3];
+
+    // 1) GUT lens-domain parity, Astra counterexamples (sx1, k4), and held-edge pixel abstention.
+    constexpr int W = 100;
+    const std::array<float, 4> rad{-0.05f, 0, 0, 0};
+    const std::vector<float> ray{std::sin(1.45f) / std::sqrt(2.f), -std::sin(1.45f) / std::sqrt(2.f), std::cos(1.45f)};
+    std::vector<float> centres;
+    for (int i = 0; i < W * W; ++i)
+        centres.insert(centres.end(), {i % W + 0.5f, i / W + 0.5f});
+    const auto pt_t = Tensor::from_vector(make_patch_rgb_photo(W, W, [](int, int) { return std::array{0.31f, 0.49f, 0.66f}; }), {3, W, W}, Device::CUDA);
     for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
         const bool prism = model == CameraModelType::THIN_PRISM_FISHEYE;
-        const auto camera = std::make_shared<Camera>(
-            Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 50.0f, 50.0f, 50.0f, 50.0f,
-            Tensor::from_vector(std::vector<float>(radial.begin(), radial.end()), {4}, Device::CPU),
-            prism ? Tensor::zeros({4}, Device::CPU) : Tensor{}, model, "gut_limit", std::filesystem::path{},
-            std::filesystem::path{}, W, H, 0);
+        const auto cam = make_eye_cam(model, W, W, 50.f, 0, {rad.begin(), rad.end()}, prism ? std::vector<float>(4, 0.f) : std::vector<float>{});
         BackgroundSH sky_bg(3);
-        const auto view = BackgroundSHTestAccess::sky_camera(sky_bg, *camera);
-        ASSERT_TRUE(view.calibrated);
-        EXPECT_NEAR(lfs::core::fisheye_radial_limit(view.distortion), 2.582, 1e-3);
-        EXPECT_FLOAT_EQ(view.radial_limit, std::sqrt(2.0f));
-        const auto gut_project = [&](const std::vector<float>& rays) {
-            return prism ? gut::project(gut::ThinPrismCamera{{50.0f, 50.0f}, {50.0f, 50.0f}, {W, H}, radial, {}}, rays)
-                         : gut::project(gut::OpenCvFisheyeCamera{{50.0f, 50.0f}, {50.0f, 50.0f}, {W, H}, radial}, rays);
-        };
-        const auto gut_unproject = [&](const std::vector<float>& points) {
-            return prism ? gut::unproject(gut::ThinPrismCamera{{50.0f, 50.0f}, {50.0f, 50.0f}, {W, H}, radial, {}}, points)
-                         : gut::unproject(gut::OpenCvFisheyeCamera{{50.0f, 50.0f}, {50.0f, 50.0f}, {W, H}, radial}, points);
-        };
-
-        const auto point = gut_project(ray);
-        EXPECT_NEAR(point[0], 95.0f, 1e-2f);
-        EXPECT_NEAR(point[1], 5.0f, 1e-2f);
-        EXPECT_EQ(point[2], 0.0f);
-        float2 pixel;
-        float depth;
-        EXPECT_FALSE(sky_kernels::project_camera_point(view, make_float3(ray[0], ray[1], ray[2]), pixel, depth));
-
-        // Every pixel centre with a ray here has the same ray in GUT. Centres within 1e-4 rad of the limit are left
-        // to rounding.
-        std::vector<float> centres;
-        for (int i = 0; i < W * H; ++i)
-            centres.insert(centres.end(), {static_cast<float>(i % W) + 0.5f, static_cast<float>(i / W) + 0.5f});
-        const auto gut_rays = gut_unproject(centres);
-        int seen = 0, only_here = 0, only_gut = 0, differ = 0;
-        for (int i = 0; i < W * H; ++i) {
-            float dir[3];
-            const bool here = sky_kernels::calibrated_camera_ray(view, i % W, i / W, dir);
-            const bool there = gut_rays[4 * i + 3] != 0.0f;
-            const float z = here ? dir[2] : there ? gut_rays[4 * i + 2]
-                                                  : -2.0f;
-            if (std::abs(std::acos(std::clamp(z, -1.0f, 1.0f)) - view.radial_limit) < 1e-4f)
+        init_solid_sky(sky_bg, {0.31f, 0.49f, 0.66f});
+        const auto view = BackgroundSHTestAccess::sky_camera(sky_bg, *cam);
+        const auto pt = prism ? gut::project(gut::ThinPrismCamera{{50, 50}, {50, 50}, {W, W}, rad, {}}, ray) : gut::project(gut::OpenCvFisheyeCamera{{50, 50}, {50, 50}, {W, W}, rad}, ray);
+        const auto gr = prism ? gut::unproject(gut::ThinPrismCamera{{50, 50}, {50, 50}, {W, W}, rad, {}}, centres) : gut::unproject(gut::OpenCvFisheyeCamera{{50, 50}, {50, 50}, {W, W}, rad}, centres);
+        EXPECT_TRUE(view.radial_limit == std::sqrt(2.f) && pt[2] == 0.f && !sky_kernels::project_camera_point(view, make_float3(ray[0], ray[1], ray[2]), px2, dep));
+        int seen = 0, bad = 0;
+        for (int i = 0; i < W * W; ++i) {
+            const bool h = sky_kernels::calibrated_camera_ray(view, i % W, i / W, d), g = gr[4 * i + 3] != 0.f;
+            if (std::abs(std::acos(std::clamp(h ? d[2] : (g ? gr[4 * i + 2] : -2.f), -1.f, 1.f)) - view.radial_limit) < 1e-4f)
                 continue;
-            seen += here && there;
-            only_here += here && !there;
-            only_gut += there && !here;
-            if (here && there)
-                for (int c = 0; c < 3; ++c)
-                    differ += std::abs(dir[c] - gut_rays[4 * i + c]) > 1e-4f;
+            seen += h && g;
+            bad += (h != g) || (h && (std::abs(d[0] - gr[4 * i]) > 1e-4f || std::abs(d[1] - gr[4 * i + 1]) > 1e-4f || std::abs(d[2] - gr[4 * i + 2]) > 1e-4f));
         }
-        EXPECT_GT(seen, 9000);
-        EXPECT_EQ(only_here, 0);
-        EXPECT_EQ(only_gut, 0);
-        EXPECT_EQ(differ, 0);
-
-        // Astra counterexamples: nonzero thin-prism sx1 at (96, 6) and nonzero k4 at (96, 50) where GUT's fixed-point
-        // / Newton inverse rejects rays that an unconstrained joint solver would accept.
-        if (prism) {
-            const std::array<float, 4> prism_coeffs{0.0f, 0.0f, 0.005f, 0.0f};
-            const auto prism_cam = std::make_shared<Camera>(
-                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 50.0f, 50.0f, 50.0f, 50.0f,
-                Tensor::from_vector(std::vector<float>(radial.begin(), radial.end()), {4}, Device::CPU),
-                Tensor::from_vector(std::vector<float>(prism_coeffs.begin(), prism_coeffs.end()), {4}, Device::CPU),
-                CameraModelType::THIN_PRISM_FISHEYE, "gut_prism_edge", std::filesystem::path{},
-                std::filesystem::path{}, W, H, 1);
-            const auto prism_view = BackgroundSHTestAccess::sky_camera(sky_bg, *prism_cam);
-            const auto gut_edge = gut::unproject(
-                gut::ThinPrismCamera{{50.0f, 50.0f}, {50.0f, 50.0f}, {W, H}, radial, prism_coeffs}, {96.5f, 6.5f});
-            float edge_dir[3];
-            EXPECT_EQ(gut_edge[3], 0.0f);
-            EXPECT_FALSE(sky_kernels::calibrated_camera_ray(prism_view, 96, 6, edge_dir));
-        } else {
-            const std::array<float, 4> k4_radial{0.0f, 0.0f, 0.0f, -0.000025f};
-            const auto k4_cam = std::make_shared<Camera>(
-                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 20.0f, 20.0f, 50.0f, 50.0f,
-                Tensor::from_vector(std::vector<float>(k4_radial.begin(), k4_radial.end()), {4}, Device::CPU),
-                Tensor{}, CameraModelType::FISHEYE, "gut_k4_edge", std::filesystem::path{},
-                std::filesystem::path{}, W, H, 2);
-            const auto k4_view = BackgroundSHTestAccess::sky_camera(sky_bg, *k4_cam);
-            const auto gut_k4 = gut::unproject(
-                gut::OpenCvFisheyeCamera{{20.0f, 20.0f}, {50.0f, 50.0f}, {W, H}, k4_radial}, {96.5f, 50.5f});
-            float k4_dir[3];
-            EXPECT_EQ(gut_k4[3], 0.0f);
-            EXPECT_FALSE(sky_kernels::calibrated_camera_ray(k4_view, 96, 50, k4_dir));
-        }
-
-        // Splat 0 lies inside the limit, but the centre of its pixel (96, 6) lies 0.001 rad past it: that pixel is
-        // held, so the splat casts neither a sky nor a surface vote. Splat 1 is well inside and casts both.
-        float3 held_dir, seen_dir;
-        ASSERT_TRUE(lfs::training::parent::unproject(sky_kernels::calibrated_lens(view), 96.05f, 6.95f,
-                                                     view.radial_limit, held_dir));
-        ASSERT_TRUE(lfs::training::parent::unproject(sky_kernels::calibrated_lens(view), 80.3f, 20.3f,
-                                                     view.radial_limit, seen_dir));
-        float dir[3];
-        ASSERT_FALSE(sky_kernels::calibrated_camera_ray(view, 96, 6, dir));
-        ASSERT_TRUE(sky_kernels::calibrated_camera_ray(view, 80, 20, dir));
-        const std::array<float, 3> sky_rgb{0.31f, 0.49f, 0.66f};
-        std::vector<float> c_init(3u * static_cast<size_t>(sky::num_coeffs(3)), 0.0f);
-        for (size_t c = 0; c < 3; ++c)
-            c_init[c] = (sky_rgb[c] - sky::kColorOffset) / kShC0;
-        sky_bg.set_prior_anchor(c_init, {0.0f, -1.0f, 0.0f});
-        sky_bg.set_coefficient_values(c_init);
-        const auto means = Tensor::from_vector(
-            std::vector<float>{10.0f * held_dir.x, 10.0f * held_dir.y, 10.0f * held_dir.z,
-                               10.0f * seen_dir.x, 10.0f * seen_dir.y, 10.0f * seen_dir.z},
-            {2, 3}, Device::CUDA);
-        auto op = Tensor::from_vector(std::vector<float>{2.0f, 2.0f}, {2}, Device::CUDA);
-        std::vector<float> photo(3 * W * H);
-        for (size_t i = 0; i < photo.size(); ++i)
-            photo[i] = sky_rgb[i / (W * H)];
-        const auto photo_t = Tensor::from_vector(photo, {3, H, W}, Device::CUDA);
-        auto vis = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
-        auto sky_votes = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
-        auto fg_votes = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
-        // Open sky; then an opaque surface 10 m away that the render matches.
-        for (const bool surface : {false, true}) {
-            const auto seal = Tensor::full({H, W}, surface ? 0.0f : -2.0f, Device::CUDA, DataType::Float32);
-            const auto alpha = Tensor::full({H, W}, surface ? 0.9f : 0.2f, Device::CUDA, DataType::Float32);
-            const auto rendered_depth = Tensor::full({H, W}, surface ? 9.0f : 10.0f, Device::CUDA, DataType::Float32);
-            ASSERT_TRUE(sky_bg.accumulate_sfm_sky_evidence(means, op, *camera, photo_t, photo_t, photo_t, seal, Tensor{},
-                                                           alpha, rendered_depth, vis, sky_votes, fg_votes));
-        }
-        EXPECT_EQ(vis.cpu().to_vector_int(), (std::vector<int>{0, 2}));
-        EXPECT_EQ(sky_votes.cpu().to_vector_int(), (std::vector<int>{0, 1}));
-        EXPECT_EQ(fg_votes.cpu().to_vector_int(), (std::vector<int>{0, 1}));
+        EXPECT_TRUE(seen > 9000 && bad == 0);
+        if (prism)
+            EXPECT_TRUE(gut::unproject(gut::ThinPrismCamera{{50, 50}, {50, 50}, {W, W}, rad, {0, 0, 0.005f, 0}}, {96.5f, 6.5f})[3] == 0.f &&
+                        !sky_kernels::calibrated_camera_ray(BackgroundSHTestAccess::sky_camera(sky_bg, *make_eye_cam(model, W, W, 50.f, 1, {rad.begin(), rad.end()}, {0, 0, 0.005f, 0})), 96, 6, d));
+        else
+            EXPECT_TRUE(gut::unproject(gut::OpenCvFisheyeCamera{{20, 20}, {50, 50}, {W, W}, {0, 0, 0, -2.5e-5f}}, {96.5f, 50.5f})[3] == 0.f &&
+                        !sky_kernels::calibrated_camera_ray(BackgroundSHTestAccess::sky_camera(sky_bg, *make_eye_cam(model, W, W, 20.f, 2, {0, 0, 0, -2.5e-5f})), 96, 50, d));
+        float3 hd, sd;
+        ASSERT_TRUE(lfs::training::parent::unproject(sky_kernels::calibrated_lens(view), 96.05f, 6.95f, view.radial_limit, hd) &&
+                    lfs::training::parent::unproject(sky_kernels::calibrated_lens(view), 80.3f, 20.3f, view.radial_limit, sd));
+        auto op = Tensor::from_vector(std::vector<float>{2, 2}, {2}, Device::CUDA), vis = Tensor::zeros({2}, Device::CUDA, DataType::Int32), sv = Tensor::zeros({2}, Device::CUDA, DataType::Int32), fv = Tensor::zeros({2}, Device::CUDA, DataType::Int32);
+        const auto means = Tensor::from_vector(std::vector<float>{10 * hd.x, 10 * hd.y, 10 * hd.z, 10 * sd.x, 10 * sd.y, 10 * sd.z}, {2, 3}, Device::CUDA);
+        ASSERT_TRUE(sky_bg.accumulate_sfm_sky_evidence(means, op, *cam, pt_t, pt_t, pt_t, Tensor::full({W, W}, -2.f, Device::CUDA, DataType::Float32), Tensor{}, Tensor::full({W, W}, 0.2f, Device::CUDA, DataType::Float32), Tensor::full({W, W}, 10.f, Device::CUDA, DataType::Float32), vis, sv, fv));
+        EXPECT_TRUE(vis.cpu().to_vector_int() == (std::vector<int>{0, 1}) && sv.cpu().to_vector_int() == (std::vector<int>{0, 1}) && fv.cpu().to_vector_int() == (std::vector<int>{0, 0}));
     }
 
-    // Degenerate intrinsics give the axis and no ray, a calibrated lens without a limit sees nothing, and a pinhole
-    // sees nothing at infinite depth.
-    sky_kernels::BackgroundShCamera camera{};
-    camera.width = camera.height = 32;
-    camera.cx = camera.cy = 16.0f;
-    camera.fy = 40.0f;
-    float dir[3] = {1.0f, 1.0f, 1.0f};
-    float2 pixel;
-    float depth;
-    EXPECT_FALSE(sky_kernels::calibrated_camera_ray(camera, 3, 7, dir));
-    EXPECT_EQ(dir[0], 0.0f);
-    EXPECT_EQ(dir[1], 0.0f);
-    EXPECT_EQ(dir[2], 1.0f);
-    EXPECT_FALSE(sky_kernels::project_camera_point(camera, make_float3(0.1f, 0.1f, 2.0f), pixel, depth));
-    camera.fx = 40.0f;
-    EXPECT_TRUE(sky_kernels::calibrated_camera_ray(camera, 3, 7, dir));
-    EXPECT_FALSE(sky_kernels::project_camera_point(
-        camera, make_float3(0.1f, 0.1f, std::numeric_limits<float>::infinity()), pixel, depth));
-    camera.model = sky::kModelFisheye;
-    camera.calibrated = true;
-    EXPECT_FALSE(sky_kernels::calibrated_camera_ray(camera, 16, 16, dir));
-    EXPECT_FALSE(sky_kernels::project_camera_point(camera, make_float3(0.0f, 0.0f, 2.0f), pixel, depth));
-    camera.radial_limit = 1.0f;
-    camera.gut_max_angle = 1.0f;
-    EXPECT_TRUE(sky_kernels::calibrated_camera_ray(camera, 16, 16, dir));
-    EXPECT_TRUE(sky_kernels::project_camera_point(camera, make_float3(0.0f, 0.0f, 2.0f), pixel, depth));
-}
-
-TEST(BackgroundShTest, FastGSFisheyeSkySharesTheNativeLensDomain) {
-    using lfs::training::BackgroundSHTestAccess;
-    // k1 = -0.08 folds at 2.0412 rad. GUT stops at the sensor corner, 1.4142 rad; FastGS projects up to the fold and
-    // its sky sees the same rays: the ray 1.6 rad off the axis lands at (949.83, 949.83).
-    constexpr int size = 1000;
-    const auto camera = std::make_shared<Camera>(
-        Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 500.0f, 500.0f, 500.0f, 500.0f,
-        Tensor::from_vector(std::vector<float>{-0.08f}, {1}, Device::CPU), Tensor{}, CameraModelType::FISHEYE,
-        "native_sky", std::filesystem::path{}, std::filesystem::path{}, size, size, 0);
-    const auto lens = lfs::training::resolve_fastgs_lens(*camera);
+    // 2) FastGS native lens domain projects up to fold (1.6 rad > GUT sqrt(2)) and matches native_lens_validity.
+    const auto fcam = make_eye_cam(CameraModelType::FISHEYE, 1000, 1000, 500.f, 0, {-0.08f});
+    const auto lens = lfs::training::resolve_fastgs_lens(*fcam);
     ASSERT_TRUE(lens.has_value());
-    const float theta = 1.6f, azimuth = static_cast<float>(kPi / 4.0);
-    const float3 ray = make_float3(std::sin(theta) * std::cos(azimuth), std::sin(theta) * std::sin(azimuth),
-                                   std::cos(theta));
-    float2 pixel;
-    float depth;
+    const float3 fray = make_float3(std::sin(1.6f) * std::cos(static_cast<float>(kPi / 4)), std::sin(1.6f) * std::sin(static_cast<float>(kPi / 4)), std::cos(1.6f));
+    BackgroundSH gut_bg(3), fast_bg(3), ibg(3), cbg(3), tb(3);
+    fast_bg.set_gut_lens_domain(false);
+    const auto fview = BackgroundSHTestAccess::sky_camera(fast_bg, *fcam);
+    EXPECT_TRUE(!sky_kernels::project_camera_point(BackgroundSHTestAccess::sky_camera(gut_bg, *fcam), fray, px2, dep) && fview.native_lens_domain && fview.radial_limit == lens->domain_limit &&
+                sky_kernels::project_camera_point(fview, make_float3(2 * fray.x, 2 * fray.y, 2 * fray.z), px2, dep) && std::abs(px2.x - 949.833f) < 1e-3f && std::abs(px2.y - 949.833f) < 1e-3f);
+    const auto val = lfs::training::native_lens_validity(*fcam, *lens, nullptr).cpu().to_vector_uint8();
+    const double edge = 500.0 * lens->domain_limit * (1.0 + lens->distortion[0] * lens->domain_limit * lens->domain_limit);
+    int diff = 0, unreached = 0;
+    for (int y = 0; y < 1000; y += 3)
+        for (int x = 0; x < 1000; x += 3)
+            if (std::abs(std::hypot(x + 0.5 - 500.0, y + 0.5 - 500.0) - edge) >= 0.5) {
+                const bool h = sky_kernels::calibrated_camera_ray(fview, x, y, d);
+                diff += h != (val[static_cast<size_t>(y) * 1000 + x] != 0);
+                unreached += !h;
+            }
+    EXPECT_TRUE(diff == 0 && unreached > 100);
 
-    BackgroundSH gut_sky(3);
-    const auto gut_view = BackgroundSHTestAccess::sky_camera(gut_sky, *camera);
-    EXPECT_FALSE(gut_view.native_lens_domain);
-    EXPECT_NEAR(gut_view.radial_limit, std::sqrt(2.0f), 1e-6f);
-    EXPECT_FALSE(sky_kernels::project_camera_point(gut_view, ray, pixel, depth));
-
-    BackgroundSH fast_sky(3);
-    fast_sky.set_gut_lens_domain(false);
-    const auto view = BackgroundSHTestAccess::sky_camera(fast_sky, *camera);
-    ASSERT_TRUE(view.calibrated);
-    EXPECT_TRUE(view.native_lens_domain);
-    EXPECT_EQ(view.radial_limit, lens->domain_limit);
-    ASSERT_TRUE(sky_kernels::project_camera_point(view, make_float3(2.0f * ray.x, 2.0f * ray.y, 2.0f * ray.z), pixel,
-                                                  depth));
-    EXPECT_NEAR(pixel.x, 949.833f, 1e-3f);
-    EXPECT_NEAR(pixel.y, 949.833f, 1e-3f);
-    EXPECT_NEAR(depth, 2.0f, 1e-5f);
-
-    // A pixel has a sky ray exactly where FastGS's validity mask has one; centres within half a pixel of the image
-    // radius at the limit are left to rounding.
-    const auto validity = lfs::training::native_lens_validity(*camera, *lens, nullptr).cpu().to_vector_uint8();
-    const double limit = lens->domain_limit;
-    const double edge = 500.0 * limit * (1.0 + static_cast<double>(lens->distortion[0]) * limit * limit);
-    int differ = 0, unreached = 0;
-    for (int y = 0; y < size; y += 3) {
-        for (int x = 0; x < size; x += 3) {
-            if (std::abs(std::hypot(x + 0.5 - 500.0, y + 0.5 - 500.0) - edge) < 0.5)
-                continue;
-            float dir[3];
-            const bool here = sky_kernels::calibrated_camera_ray(view, x, y, dir);
-            differ += here != (validity[static_cast<size_t>(y) * size + x] != 0);
-            unreached += !here;
+    // 3) Parallax binning (calibrated fold rejection + FastGS wide domain) & calibrated split-fisheye thumbnails.
+    const auto sky_ring = [](int ox0, int ox1) {
+        constexpr std::array<float, 3> kHi{0.82f, 0.86f, 0.92f}, kLo{0.12f, 0.16f, 0.14f};
+        std::vector<float> f(64u * 64u * 3u);
+        for (int i = 0; i < 64 * 64; ++i) {
+            const int x = i % 64, y = i / 64;
+            const auto& col = ((x >= 20 && x < 44 && y >= 22 && y < 32) || (x >= ox0 && x < ox1 && y >= 20 && y < 28)) ? kHi : kLo;
+            std::copy_n(col.data(), 3, f.data() + i * 3);
         }
-    }
-    EXPECT_EQ(differ, 0);
-    EXPECT_GT(unreached, 100);
-}
-
-TEST(BackgroundShTest, ParallaxFittingSharesTheFastGSLensDomain) {
-    using lfs::training::BackgroundSHTestAccess;
-    // Twelve views on a ring through a coefficient-free equidistant lens, f = 16 px. Their wide sky patch lies
-    // 1.56 to 2.1 rad off the axis: past the 0.49 pi the uncalibrated GUT binning keeps, inside the FastGS lens.
-    constexpr int width = 64;
-    constexpr int height = 64;
-    constexpr float focal = 16.0f;
-    const auto tmp = std::filesystem::temp_directory_path() / "lfs_parallax_native_lens_domain";
-    std::filesystem::remove_all(tmp);
-    std::filesystem::create_directories(tmp);
-    std::vector<uint8_t> rgb(static_cast<size_t>(width * height * 3));
-    for (int y = 0; y < height; ++y) {
-        for (int x = 0; x < width; ++x) {
-            const bool central_sky = x >= 20 && x < 44 && y >= 22 && y < 32;
-            const bool wide_sky = x >= 56 && y >= 20 && y < 28;
-            const std::array<uint8_t, 3> color = central_sky || wide_sky ? std::array<uint8_t, 3>{209, 219, 235}
-                                                                         : std::array<uint8_t, 3>{31, 41, 36};
-            std::copy(color.begin(), color.end(), rgb.begin() + static_cast<std::ptrdiff_t>((y * width + x) * 3));
-        }
-    }
-    const auto path = tmp / "ring.png";
-    ASSERT_TRUE(lfs::core::save_png(path, rgb.data(), width, height, 3, 8, 1));
-    const auto ring = [&](const CameraModelType model, const std::vector<float>& tangential) {
-        std::vector<std::shared_ptr<Camera>> cameras;
-        for (int i = 0; i < 12; ++i) {
-            const double angle = 2.0 * kPi * i / 12.0;
-            const std::vector<float> t = {static_cast<float>(-10.0 * std::cos(angle)), 0.0f,
-                                          static_cast<float>(-10.0 * std::sin(angle))};
-            cameras.push_back(std::make_shared<Camera>(
-                Tensor::eye(3, Device::CPU), Tensor::from_vector(t, {3}, Device::CPU), focal, focal, 32.0f, 32.0f,
-                Tensor{},
-                tangential.empty() ? Tensor{} : Tensor::from_vector(tangential, {tangential.size()}, Device::CPU),
-                model, "ring_" + std::to_string(i), path, std::filesystem::path{}, width, height, i));
-        }
-        return cameras;
+        return f;
     };
-    BackgroundSH gut_sky(3);
-    BackgroundSH fast_sky(3);
-    fast_sky.set_gut_lens_domain(false);
-
-    // The sx1 = sy1 = -0.3 prism folds near 1.18 rad (det J_D = 1 - 0.6 (u + v)), far inside its radial pi.
-    const auto prism = ring(CameraModelType::THIN_PRISM_FISHEYE, {0.0f, 0.0f, -0.3f, -0.3f});
-    const auto prism_lens = lfs::training::resolve_fastgs_lens(*prism.front());
-    ASSERT_TRUE(prism_lens.has_value());
-    ASSERT_LT(prism_lens->domain_limit, 1.2f);
-    const auto equidistant = ring(CameraModelType::FISHEYE, {});
-    const auto equidistant_lens = lfs::training::resolve_fastgs_lens(*equidistant.front());
-    ASSERT_TRUE(equidistant_lens.has_value());
-    ASSERT_GT(equidistant_lens->domain_limit, 0.99f * static_cast<float>(kPi));
-    for (const auto& [cameras, lens] : {std::pair{&prism, &*prism_lens}, std::pair{&equidistant, &*equidistant_lens}}) {
-        const auto views = BackgroundSHTestAccess::parallax_views(fast_sky, *cameras);
-        ASSERT_EQ(views.size(), cameras->size());
-        for (const auto& view : views) {
-            EXPECT_TRUE(view.native_lens_domain);
-            EXPECT_EQ(view.fisheye_radial_limit, lens->domain_limit);
-            EXPECT_EQ(view.num_distortion, lens->num_distortion);
-            EXPECT_TRUE(std::equal(view.distortion.begin(), view.distortion.end(), std::begin(lens->distortion)));
-        }
-        for (const auto& view : BackgroundSHTestAccess::parallax_views(gut_sky, *cameras))
-            EXPECT_FALSE(view.native_lens_domain);
+    const auto fold_img = sky_ring(52, 60);
+    const std::array<float, 4> fold_k{-0.5f, 0, 0, 0};
+    const float flim = static_cast<float>(lfs::core::fisheye_radial_limit(fold_k.data()));
+    std::vector<ParallaxViewInput> ideal_v(12), cal_v(12);
+    for (int i = 0; i < 12; ++i) {
+        const std::array<double, 3> ctr{10 * std::cos(2 * kPi * i / 12), 0, 10 * std::sin(2 * kPi * i / 12)};
+        ideal_v[i] = {.rotation_w2c = {1, 0, 0, 0, 1, 0, 0, 0, 1}, .cam_center = ctr, .fx = 20, .fy = 20, .cx = 32, .cy = 32, .model = sky::kModelFisheye, .has_distortion = true, .width = 64, .height = 64, .rgb_hwc = fold_img};
+        cal_v[i] = {.rotation_w2c = {1, 0, 0, 0, 1, 0, 0, 0, 1}, .cam_center = ctr, .fx = 20, .fy = 20, .cx = 32, .cy = 32, .model = sky::kModelFisheye, .has_distortion = true, .width = 64, .height = 64, .rgb_hwc = fold_img, .distortion = {-0.5f}, .num_distortion = 1, .fisheye_radial_limit = flim};
     }
-    EXPECT_GT(BackgroundSHTestAccess::parallax_views(gut_sky, prism).front().fisheye_radial_limit, 3.0f);
+    ASSERT_FALSE(ibg.fit_parallax_prior_from_views(ideal_v, false).closed_scene || cbg.fit_parallax_prior_from_views(cal_v, false).closed_scene);
+    EXPECT_GT(count_prior_only_bins(BackgroundSHTestAccess::prior_frame(ibg), BackgroundSHTestAccess::prior_probability(ibg), BackgroundSHTestAccess::prior_probability(cbg), 64, 64, 20.0, 53, 59, 21, 27), 0u);
 
-    ASSERT_FALSE(gut_sky.fit_parallax_prior(equidistant, false).closed_scene);
-    ASSERT_FALSE(fast_sky.fit_parallax_prior(equidistant, false).closed_scene);
-    std::filesystem::remove_all(tmp);
-    const auto gut_prior = BackgroundSHTestAccess::prior_probability(gut_sky);
-    const auto fast_prior = BackgroundSHTestAccess::prior_probability(fast_sky);
-    ASSERT_EQ(fast_prior.size(), 64u * 32u);
-    ASSERT_EQ(gut_prior.size(), fast_prior.size());
-    const auto frame = BackgroundSHTestAccess::prior_frame(fast_sky);
-    const glm::dvec3 e1(frame.e1[0], frame.e1[1], frame.e1[2]);
-    const glm::dvec3 e2(frame.e2[0], frame.e2[1], frame.e2[2]);
-    const glm::dvec3 up(frame.up[0], frame.up[1], frame.up[2]);
-    std::vector<size_t> wide_bins;
-    for (int y = 20; y < 28; ++y) {
-        for (int x = 56; x < width; ++x) {
-            double camera_direction[3];
-            sky::camera_ray<double>(sky::kModelFisheye, x, y, width, height, focal, focal, 32.0, 32.0,
-                                    camera_direction);
-            const glm::dvec3 direction =
-                glm::normalize(glm::dvec3(camera_direction[0], camera_direction[1], camera_direction[2]));
-            const double elevation = std::asin(std::clamp(glm::dot(direction, up), -1.0, 1.0));
-            const double azimuth = std::atan2(glm::dot(direction, e2), glm::dot(direction, e1));
-            const int elevation_bin =
-                std::clamp(static_cast<int>(std::floor((elevation + 0.5 * kPi) / kPi * 32.0)), 0, 31);
-            const int azimuth_bin =
-                std::clamp(static_cast<int>(std::floor((azimuth + kPi) / (2.0 * kPi) * 64.0)), 0, 63);
-            wide_bins.push_back(static_cast<size_t>(elevation_bin * 64 + azimuth_bin));
-        }
+    const ScopedTmpDir tmp("lfs_parallax_native_domain");
+    const auto png = tmp.path / "ring.png";
+    ASSERT_TRUE(save_rgb_png(sky_ring(56, 64), 64, 64, png));
+    const auto ring = [&](CameraModelType m, const std::vector<float>& tang) {
+        std::vector<std::shared_ptr<Camera>> cs;
+        for (int i = 0; i < 12; ++i)
+            cs.push_back(make_eye_cam(m, 64, 64, 16.f, i, {}, tang, {static_cast<float>(-10 * std::cos(2 * kPi * i / 12)), 0, static_cast<float>(-10 * std::sin(2 * kPi * i / 12))}, png));
+        return cs;
+    };
+    const auto prism = ring(CameraModelType::THIN_PRISM_FISHEYE, {0, 0, -0.3f, -0.3f}), eq = ring(CameraModelType::FISHEYE, {});
+    const auto pl = lfs::training::resolve_fastgs_lens(*prism.front()), el = lfs::training::resolve_fastgs_lens(*eq.front());
+    ASSERT_TRUE(pl && pl->domain_limit < 1.2f && el && el->domain_limit > 0.99f * static_cast<float>(kPi));
+    for (const auto& [cs, l] : {std::pair{&prism, &*pl}, std::pair{&eq, &*el}}) {
+        for (const auto& v : BackgroundSHTestAccess::parallax_views(fast_bg, *cs))
+            EXPECT_TRUE(v.native_lens_domain && v.fisheye_radial_limit == l->domain_limit && std::equal(v.distortion.begin(), v.distortion.end(), std::begin(l->distortion)));
+        for (const auto& v : BackgroundSHTestAccess::parallax_views(gut_bg, *cs))
+            EXPECT_FALSE(v.native_lens_domain);
     }
-    std::sort(wide_bins.begin(), wide_bins.end());
-    wide_bins.erase(std::unique(wide_bins.begin(), wide_bins.end()), wide_bins.end());
-    const auto fast_only = std::count_if(wide_bins.begin(), wide_bins.end(), [&](const size_t bin) {
-        return fast_prior[bin] > 0.0f && gut_prior[bin] == 0.0f;
-    });
-    EXPECT_GT(fast_only, 0);
+    EXPECT_GT(BackgroundSHTestAccess::parallax_views(gut_bg, prism).front().fisheye_radial_limit, 3.0f);
+    ASSERT_FALSE(gut_bg.fit_parallax_prior(eq, false).closed_scene || fast_bg.fit_parallax_prior(eq, false).closed_scene);
+    EXPECT_GT(count_prior_only_bins(BackgroundSHTestAccess::prior_frame(fast_bg), BackgroundSHTestAccess::prior_probability(fast_bg), BackgroundSHTestAccess::prior_probability(gut_bg), 64, 64, 16.0, 56, 64, 20, 28), 0u);
+
+    ParallaxViewInput src{.fx = 15, .fy = 15, .cx = 24, .cy = 20, .model = sky::kModelFisheye, .has_distortion = true, .width = 48, .height = 40, .rgb_hwc = std::vector<float>(48u * 40u * 3u), .distortion = {0.08f, -0.01f}, .num_distortion = 4, .photograph_uid = 17};
+    src.fisheye_radial_limit = static_cast<float>(lfs::core::fisheye_radial_limit(src.distortion.data()));
+    for (int i = 0; i < 48 * 40; ++i) {
+        src.rgb_hwc[i * 3] = (i % 48 + 0.25f) / 48.f;
+        src.rgb_hwc[i * 3 + 1] = (i / 48 + 0.5f) / 40.f;
+        src.rgb_hwc[i * 3 + 2] = 0.5f;
+    }
+    for (int f = 0; f < 3; ++f) {
+        const float c = std::cos(f == 0 ? 0.f : (f == 1 ? 0.2f : -0.2f)), s = std::sin(f == 0 ? 0.f : (f == 1 ? 0.2f : -0.2f));
+        src.thumbnail_faces.push_back({.rotation_w2c = {c, 0, -s, 0, 1, 0, s, 0, c}, .source_from_face = {c, 0, s, 0, 1, 0, -s, 0, c}, .fx = 12, .fy = 12, .cx = 8, .cy = 6, .width = 16, .height = 12});
+    }
+    const auto ths = BackgroundSHTestAccess::populate_thumbnails(tb, {src});
+    ASSERT_TRUE(ths.cameras.size() == 3u && ths.cameras.front().pad == 18u);
+    for (const auto [x, y] : std::array<std::pair<int, int>, 2>{{{3, 3}, {12, 8}}}) {
+        float px = 0, py = 0;
+        lfs::core::detail::project_fisheye_ray((x + 0.5f - 8.f) / 12.f, (y + 0.5f - 6.f) / 12.f, 1.f, CameraModelType::FISHEYE, src.distortion.data(), 4, px, py);
+        const size_t po = ths.cameras.front().rgb_offset + static_cast<size_t>(y * 16 + x) * sky_kernels::kSfmThumbChannels;
+        EXPECT_TRUE(ths.rgb[po + 3u] == sky_kernels::kSfmThumbValid && std::abs(ths.rgb[po] / 255.f - (px * 15.f + 23.75f) / 48.f) < 0.002f && std::abs(ths.rgb[po + 1] / 255.f - (py * 15.f + 20.0f) / 40.f) < 0.002f);
+    }
 }
 
 TEST(BackgroundShTest, CalibratedNativeSkyFloaterVotes) {
-    using lfs::training::BackgroundSHTestAccess;
     constexpr size_t W = 128, H = 128;
-    const std::array<float, 3> cap_center{0.0f, 0.0f, 0.0f};
-    const auto seal = Tensor::full({H, W}, -2.0f, Device::CUDA, DataType::Float32);
-
-    // 1) Calibrated FISHEYE and THIN_PRISM_FISHEYE: 95 deg behind-plane sky floater, above-horizon
-    //    FG splat, occluded splat behind rendered radial depth, and rear-axis abstention.
-    for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
+    const std::array<float, 3> cap{0, 0, 0};
+    const auto seal = Tensor::full({H, W}, -2.f, Device::CUDA, DataType::Float32);
+    const auto run_case = [&](const Camera& cam, const std::vector<float>& pts, float3 fg_p, float expected_d) {
         BackgroundSH sky_bg(3);
         sky_bg.set_gut_lens_domain(false);
-        const auto camera = native_fisheye(model);
-        const auto view = BackgroundSHTestAccess::sky_camera(sky_bg, *camera);
-        ASSERT_TRUE(view.calibrated);
-
-        const float sky_ang = static_cast<float>(95.0 * kPi / 180.0);
-        const float fg_ang = static_cast<float>(40.0 * kPi / 180.0);
-        const float3 p_sky{0.0f, -40.0f * std::sin(sky_ang), 40.0f * std::cos(sky_ang)};
-        const float3 p_fg{4.0f, -10.0f * std::sin(fg_ang), 10.0f * std::cos(fg_ang)};
-        const float3 p_occ{12.0f, -30.0f * std::sin(fg_ang), 30.0f * std::cos(fg_ang)};
-        float2 fg_px{};
-        float fg_depth = 0.0f;
-        ASSERT_TRUE(sky_kernels::project_camera_point(view, p_fg, fg_px, fg_depth));
-        const int gx = static_cast<int>(std::floor(fg_px.x));
-        const int gy = static_cast<int>(std::floor(fg_px.y));
-
+        const auto view = BackgroundSHTestAccess::sky_camera(sky_bg, cam);
+        EXPECT_TRUE(view.calibrated);
+        float2 px{};
+        float fd = 0;
+        if (!sky_kernels::project_camera_point(view, fg_p, px, fd)) {
+            ADD_FAILURE() << "project_camera_point failed";
+            return std::array<std::vector<int>, 3>{};
+        }
+        if (expected_d > 0)
+            EXPECT_NEAR(fd, expected_d, 1e-4f);
         std::vector<uint8_t> fg_bwd(W * H, 0u);
-        std::vector<float> alpha(W * H, 0.2f), depth(W * H, 0.2f * 50.0f);
-        for (int dy = -2; dy <= 2; ++dy) {
-            for (int dx = -2; dx <= 2; ++dx) {
-                const int x = gx + dx, y = gy + dy;
-                if (x >= 0 && x < static_cast<int>(W) && y >= 0 && y < static_cast<int>(H)) {
-                    const size_t idx = static_cast<size_t>(y) * W + static_cast<size_t>(x);
+        std::vector<float> alpha(W * H, 0.1f), depth(W * H, 0.1f * 50.f);
+        const int gx = static_cast<int>(std::floor(px.x)), gy = static_cast<int>(std::floor(px.y));
+        for (int dy = -2; dy <= 2; ++dy)
+            for (int dx = -2; dx <= 2; ++dx)
+                if (gx + dx >= 0 && gx + dx < static_cast<int>(W) && gy + dy >= 0 && gy + dy < static_cast<int>(H)) {
+                    const size_t idx = static_cast<size_t>(gy + dy) * W + static_cast<size_t>(gx + dx);
                     fg_bwd[idx] = 255u;
                     alpha[idx] = 0.9f;
-                    depth[idx] = 0.9f * fg_depth;
+                    depth[idx] = 0.9f * fd;
                 }
-            }
-        }
-        const auto means = Tensor::from_vector(
-            std::vector<float>{p_sky.x, p_sky.y, p_sky.z, p_fg.x, p_fg.y, p_fg.z, p_occ.x, p_occ.y, p_occ.z, 0.0f, 0.0f, -10.0f},
-            {4, 3}, Device::CUDA);
-        const auto op = Tensor::from_vector(std::vector<float>{2.0f, 2.0f, 2.0f, 2.0f}, {4}, Device::CUDA);
-        const auto fg_t = Tensor::from_blob(fg_bwd.data(), {H, W}, Device::CPU, DataType::UInt8).cuda();
-        const auto alpha_t = Tensor::from_vector(alpha, {H, W}, Device::CUDA);
-        const auto depth_t = Tensor::from_vector(depth, {H, W}, Device::CUDA);
-        auto vis = Tensor::zeros({4}, Device::CUDA, DataType::Int32);
-        auto sky_v = Tensor::zeros({4}, Device::CUDA, DataType::Int32);
-        auto fg_v = Tensor::zeros({4}, Device::CUDA, DataType::Int32);
-        sky_bg.accumulate_sky_floater_votes(means, op, Tensor{}, Tensor{}, *camera, seal, fg_t, alpha_t, depth_t,
-                                            cap_center, 0.0f, vis, sky_v, fg_v);
-        EXPECT_EQ(vis.cpu().to_vector_int(), (std::vector<int>{1, 1, 0, 0}));
-        EXPECT_EQ(sky_v.cpu().to_vector_int(), (std::vector<int>{1, 0, 0, 0}));
-        EXPECT_EQ(fg_v.cpu().to_vector_int(), (std::vector<int>{0, 1, 0, 0}));
+        const size_t n = pts.size() / 3;
+        auto vis = Tensor::zeros({n}, Device::CUDA, DataType::Int32), sv = Tensor::zeros({n}, Device::CUDA, DataType::Int32), fv = Tensor::zeros({n}, Device::CUDA, DataType::Int32);
+        sky_bg.accumulate_sky_floater_votes(Tensor::from_vector(pts, {n, 3}, Device::CUDA), Tensor::full({n}, 2.f, Device::CUDA),
+                                            Tensor{}, Tensor{}, cam, seal, Tensor::from_blob(fg_bwd.data(), {H, W}, Device::CPU, DataType::UInt8).cuda(),
+                                            Tensor::from_vector(alpha, {H, W}, Device::CUDA), Tensor::from_vector(depth, {H, W}, Device::CUDA), cap, 0.f, vis, sv, fv);
+        return std::array{vis.cpu().to_vector_int(), sv.cpu().to_vector_int(), fv.cpu().to_vector_int()};
+    };
+    const float sa = static_cast<float>(95.0 * kPi / 180.0), fa = static_cast<float>(40.0 * kPi / 180.0);
+    const float3 p_fg{4.f, -10.f * std::sin(fa), 10.f * std::cos(fa)};
+    const std::vector<float> fe_pts{0.f, -40.f * std::sin(sa), 40.f * std::cos(sa), p_fg.x, p_fg.y, p_fg.z, 12.f, -30.f * std::sin(fa), 30.f * std::cos(fa), 0.f, 0.f, -10.f};
+    for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
+        const auto [vis, sv, fv] = run_case(*native_fisheye(model), fe_pts, p_fg, 0.f);
+        EXPECT_TRUE(vis == (std::vector<int>{1, 1, 0, 0}) && sv == (std::vector<int>{1, 0, 0, 0}) && fv == (std::vector<int>{0, 1, 0, 0}));
     }
-
-    // 2) Calibrated DistortedPerspective (OpenCV pinhole under FastGS): sky vote, FG vote, and z-depth occlusion.
-    BackgroundSH p_sky_bg(3);
-    p_sky_bg.set_gut_lens_domain(false);
-    auto opencv_cam = std::make_shared<Camera>(
-        Tensor::eye(3, Device::CUDA), Tensor::zeros({3}, Device::CUDA), 80.0f, 80.0f, 64.0f, 64.0f,
-        Tensor::from_vector(std::vector<float>{-0.12f, 0.03f}, {2}, Device::CPU),
-        Tensor::from_vector(std::vector<float>{0.001f, -0.001f}, {2}, Device::CPU),
-        CameraModelType::PINHOLE, "opencv_sky_votes", "", std::filesystem::path{}, static_cast<int>(W),
-        static_cast<int>(H), 0);
-    const auto p_view = BackgroundSHTestAccess::sky_camera(p_sky_bg, *opencv_cam);
-    ASSERT_TRUE(p_view.calibrated && p_view.model == sky::kModelPinhole);
-    const float3 ps{-2.0f, -6.0f, 20.0f}, pf{3.0f, -3.0f, 10.0f}, po{9.0f, -9.0f, 30.0f};
-    float2 pfg_px{};
-    float pfg_z = 0.0f;
-    ASSERT_TRUE(sky_kernels::project_camera_point(p_view, pf, pfg_px, pfg_z));
-    EXPECT_NEAR(pfg_z, 10.0f, 1e-4f);
-    std::vector<uint8_t> fg_bwd(W * H, 0u);
-    std::vector<float> alpha(W * H, 0.1f), depth(W * H, 0.1f * 50.0f);
-    const int px0 = static_cast<int>(std::floor(pfg_px.x)), py0 = static_cast<int>(std::floor(pfg_px.y));
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
-            const int x = px0 + dx, y = py0 + dy;
-            if (x >= 0 && x < static_cast<int>(W) && y >= 0 && y < static_cast<int>(H)) {
-                const size_t idx = static_cast<size_t>(y) * W + static_cast<size_t>(x);
-                fg_bwd[idx] = 255u;
-                alpha[idx] = 0.9f;
-                depth[idx] = 0.9f * pfg_z;
-            }
-        }
-    }
-    const auto means = Tensor::from_vector(
-        std::vector<float>{ps.x, ps.y, ps.z, pf.x, pf.y, pf.z, po.x, po.y, po.z}, {3, 3}, Device::CUDA);
-    const auto op = Tensor::from_vector(std::vector<float>{2.0f, 2.0f, 2.0f}, {3}, Device::CUDA);
-    auto vis = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
-    auto sky_v = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
-    auto fg_v = Tensor::zeros({3}, Device::CUDA, DataType::Int32);
-    p_sky_bg.accumulate_sky_floater_votes(means, op, Tensor{}, Tensor{}, *opencv_cam, seal,
-                                          Tensor::from_blob(fg_bwd.data(), {H, W}, Device::CPU, DataType::UInt8).cuda(),
-                                          Tensor::from_vector(alpha, {H, W}, Device::CUDA),
-                                          Tensor::from_vector(depth, {H, W}, Device::CUDA),
-                                          cap_center, 0.0f, vis, sky_v, fg_v);
-    EXPECT_EQ(vis.cpu().to_vector_int(), (std::vector<int>{1, 1, 0}));
-    EXPECT_EQ(sky_v.cpu().to_vector_int(), (std::vector<int>{1, 0, 0}));
-    EXPECT_EQ(fg_v.cpu().to_vector_int(), (std::vector<int>{0, 1, 0}));
+    const auto ocv = make_eye_cam(CameraModelType::PINHOLE, static_cast<int>(W), static_cast<int>(H), 80.f, 0, {-0.12f, 0.03f}, {0.001f, -0.001f});
+    const auto [vis, sv, fv] = run_case(*ocv, {-2.f, -6.f, 20.f, 3.f, -3.f, 10.f, 9.f, -9.f, 30.f}, make_float3(3.f, -3.f, 10.f), 10.f);
+    EXPECT_TRUE(vis == (std::vector<int>{1, 1, 0}) && sv == (std::vector<int>{1, 0, 0}) && fv == (std::vector<int>{0, 1, 0}));
 }

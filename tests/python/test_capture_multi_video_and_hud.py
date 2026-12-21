@@ -995,18 +995,17 @@ def test_capture_handoff_trains_native_lenses_without_undistort(
         has_active_distorted_cameras=lambda: needs_handling,
         can_undistort_active_cameras=lambda: can_undistort,
     )
-    monkeypatch.setattr(module.lf, "optimization_params", lambda: params, raising=False)
-    monkeypatch.setattr(module.lf, "get_scene", lambda: scene, raising=False)
-    monkeypatch.setattr(module.lf, "MaskMode", SimpleNamespace(NONE="none"), raising=False)
+    for attr, val in (
+        ("optimization_params", lambda: params),
+        ("get_scene", lambda: scene),
+        ("get_render_settings", lambda: None),
+        ("MaskMode", SimpleNamespace(NONE="none")),
+    ):
+        monkeypatch.setattr(module.lf, attr, val, raising=False)
     order = []
-    monkeypatch.setattr(
-        ctrl,
-        "_set_iteration_budget",
-        lambda: order.append((params.gut, params.undistort, params.pose_opt)),
-    )
+    monkeypatch.setattr(ctrl, "_set_iteration_budget", lambda: order.append((params.gut, params.undistort, params.pose_opt)))
     for name in ("loaded_bounds", "open_training_tab", "touch"):
         monkeypatch.setattr(ctrl, name, lambda: None)
-    monkeypatch.setattr(module.lf, "get_render_settings", lambda: None, raising=False)
     ctrl.final_bounds = None
     ctrl.settle = {"t0": 0.0, "framed_at": None, "rechecked": False}
 
@@ -1014,7 +1013,6 @@ def test_capture_handoff_trains_native_lenses_without_undistort(
     assert params.undistort is False
     ctrl._settle_view()
 
-    # The lens choice lands before the automatic schedule counts the training views.
     assert order == [(False, expected, True)]
     assert ctrl.handoff_phase == "handed_off"
 
@@ -1030,34 +1028,26 @@ def test_capture_handoff_lidar_profile_on_native_fisheyes_stays_trainable(
     module = capture_modules.controller
     ctrl = module.CaptureController()
     ctrl.source_kind = source_kind
-
-    class Params:
-        gut = True
-        undistort = False
-        pose_opt = False
-        surface_consistent_depth = False
-        training_profile = "sfm"
-        mask_mode = None
-        bg_mode = None
-
-        def has_params(self):
-            return True
-
-        def apply_training_profile(self, name):
-            # As parameters.cpp: the LiDAR profile turns surface-consistent depth on.
-            self.training_profile = name
-            self.surface_consistent_depth = name == "lidar"
-
-    params = Params()
+    params = SimpleNamespace(
+        has_params=lambda: True, gut=True, undistort=False, pose_opt=False,
+        surface_consistent_depth=False, training_profile="sfm", mask_mode=None, bg_mode=None,
+    )
+    params.apply_training_profile = lambda name: (
+        setattr(params, "training_profile", name),
+        setattr(params, "surface_consistent_depth", name == "lidar"),
+    )
     scene = SimpleNamespace(
-        get_active_cameras=lambda: [SimpleNamespace(has_distortion=True), SimpleNamespace(has_distortion=True)],
+        get_active_cameras=lambda: [SimpleNamespace(has_distortion=True)] * 2,
         has_active_distorted_cameras=lambda: False,
         has_active_native_non_pinhole_cameras=lambda: True,
     )
-    monkeypatch.setattr(module.lf, "optimization_params", lambda: params, raising=False)
-    monkeypatch.setattr(module.lf, "get_scene", lambda: scene, raising=False)
-    monkeypatch.setattr(module.lf, "get_render_settings", lambda: None, raising=False)
-    monkeypatch.setattr(module.lf, "MaskMode", SimpleNamespace(IGNORE="ignore", NONE="none"), raising=False)
+    for attr, val in (
+        ("optimization_params", lambda: params),
+        ("get_scene", lambda: scene),
+        ("get_render_settings", lambda: None),
+        ("MaskMode", SimpleNamespace(IGNORE="ignore", NONE="none")),
+    ):
+        monkeypatch.setattr(module.lf, attr, val, raising=False)
 
     ctrl._configure_training_params_for_handoff(has_masks=False)
     ctrl._configure_lens_params_for_handoff()
