@@ -1358,10 +1358,11 @@ namespace lfs::slam {
         const size_t nlenses = std::max<size_t>(1, lensCount());
         size_t done = 0;
         const auto images = preprocessing::video_frames_directory(output_dir, masks != nullptr);
-        if (masks) {
+        const auto make_output_directories = [&] {
             core::native_fs::create_directories(images);
-            core::native_fs::create_directories(output_dir / "masks");
-        }
+            if (masks)
+                core::native_fs::create_directories(preprocessing::video_mask_path(output_dir, {}).parent_path());
+        };
         std::vector<core::Tensor> circles(masks ? nlenses : 0);
         const auto write_mask = [&](const size_t lens, const uint64_t frame,
                                     const std::filesystem::path& path, const int w, const int h) {
@@ -1435,7 +1436,7 @@ namespace lfs::slam {
                 if (split != impl_->split_video_tracks.end())
                     Impl::validateSplitVideoSource(split->second);
             }
-            core::native_fs::create_directories(output_dir);
+            make_output_directories();
             const auto export_resolved_colors = impl_->resolvedColorTable(resolved_color);
 
             for (size_t ci = 0; ci < impl_->clips.size(); ++ci) {
@@ -1550,10 +1551,9 @@ namespace lfs::slam {
             total += selected_per_lens[l].size();
             max_selected_len = std::max(max_selected_len, selected_per_lens[l].size());
         }
-        core::native_fs::create_directories(output_dir);
-        if (total == 0)
+        if (require_complete && total == 0)
             return res;
-
+        make_output_directories();
         const bool want_png = (format == "png" || format == "PNG");
         for (size_t k = 0; k < max_selected_len; ++k) {
             if (cancel && cancel())

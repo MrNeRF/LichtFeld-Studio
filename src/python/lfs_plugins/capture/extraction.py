@@ -6,6 +6,7 @@ from array import array
 from bisect import bisect_left, bisect_right
 from _lfs_path_io import Path
 import math
+from threading import Lock
 
 import lichtfeld as lf
 
@@ -75,6 +76,7 @@ class Extraction:
         self.control = None
         self.open_cancellation = None
         self.future = None
+        self._progress_lock = Lock()
         self.completed = 0
         self.current = self._displayed = ""
         self.total = 0
@@ -580,10 +582,16 @@ class Extraction:
         self.future.add_done_callback(lambda _: lf.ui.request_redraw())
         s.touch()
 
+    def finish_clip_progress(self):
+        with self._progress_lock:
+            self.control.reset_progress()
+            self.completed += 1
+
     def progress_fraction(self):
-        if self.control is None or not self.total:
-            return 0.0
-        return min(1.0, (self.completed + self.control.progress) / self.total)
+        with self._progress_lock:
+            if self.control is None or not self.total:
+                return 0.0
+            return min(1.0, (self.completed + self.control.progress) / self.total)
 
     def percent(self):
         return f"{self.progress_fraction():.0%}"
