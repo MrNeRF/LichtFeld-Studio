@@ -301,19 +301,23 @@ TEST_F(MaskResizedCache, SemanticResizeMatchesNonContiguousAndCrossStreamInputs)
 }
 
 TEST_F(MaskResizedCache, SemanticResizeMaterializesDeferredStridedView) {
-    // A deferred permutation advertises dense storage and materializes as a strided view.
-    std::vector<float> values(24);
+    // A deferred permutation (large enough to exceed the 4 KiB eager threshold)
+    // advertises dense storage and materializes as a strided view.
+    constexpr size_t kRows = 64;
+    constexpr size_t kCols = 96;
+    std::vector<float> values(kRows * kCols);
     for (size_t i = 0; i < values.size(); ++i)
         values[i] = static_cast<float>(std::array<uint8_t, 3>{0, 128, 255}[i % 3]) / 255.0f;
     std::vector<float> halves(values.size());
     std::transform(values.begin(), values.end(), halves.begin(), [](const float value) { return value * 0.5f; });
-    const auto deferred = Tensor::from_vector(halves, {4, 6}, Device::CUDA).mul(2.0f).permute({1, 0});
+    const auto deferred = Tensor::from_vector(halves, {kRows, kCols}, Device::CUDA).mul(2.0f).permute({1, 0});
     ASSERT_TRUE(deferred.is_deferred());
     const auto expected = lanczos_resize_grayscale(
-        Tensor::from_vector(values, {4, 6}, Device::CUDA).transpose(0, 1).contiguous(),
-        3, 2, 2, nullptr, false, MaskSampling::ThreeClass);
+        Tensor::from_vector(values, {kRows, kCols}, Device::CUDA).transpose(0, 1).contiguous(),
+        static_cast<int>(kCols / 2), static_cast<int>(kRows / 2), 2, nullptr, false, MaskSampling::ThreeClass);
     const auto actual = lanczos_resize_grayscale(
-        deferred, 3, 2, 2, nullptr, false, MaskSampling::ThreeClass);
+        deferred, static_cast<int>(kCols / 2), static_cast<int>(kRows / 2), 2, nullptr, false,
+        MaskSampling::ThreeClass);
     EXPECT_EQ(normalized_mask_bytes(actual), normalized_mask_bytes(expected));
 }
 

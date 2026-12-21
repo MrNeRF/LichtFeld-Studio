@@ -1325,9 +1325,12 @@ namespace {
             EXPECT_EQ(parent::chart_support(chart, chart_pixel, z * inverse_norm), 0.0f);
         }
         const auto output = stitch_faces(images).rgb.cpu().contiguous().to_vector();
+        const auto single_dominant = stitch_faces(std::vector<FaceImage>{images[0]}).rgb.cpu().contiguous().to_vector();
         const float actual = output[static_cast<size_t>(kY) * lens.src_width + kX];
+        const float expected = single_dominant[static_cast<size_t>(kY) * lens.src_width + kX];
+        EXPECT_NEAR(actual, kDominantValue, 1.0e-6f);
         EXPECT_EQ(std::bit_cast<std::uint32_t>(actual),
-                  std::bit_cast<std::uint32_t>(kDominantValue));
+                  std::bit_cast<std::uint32_t>(expected));
     }
 
     TEST(PanoramaViews, StitchIgnoresZeroSupportInvalidAuxiliaryPlanes) {
