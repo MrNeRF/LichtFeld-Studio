@@ -4509,7 +4509,7 @@
     "start_slam": "Start SLAM",
     "stop_slam": "Stop SLAM",
     "prepare_training": "Prepare for Training",
-    "prepare_training_hint": "Replace the current scene with this dataset and open Training.",
+    "prepare_training_hint": "Choose where to save this dataset, then replace the current scene and open Training.",
     "exporting_scene": "Preparing training scene…",
     "range_in": "In",
     "range_out": "Out",

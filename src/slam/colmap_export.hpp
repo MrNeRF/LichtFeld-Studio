@@ -89,5 +89,6 @@ namespace lfs::slam {
         const PointCloudPruneOptions& prune_options = {},
         const DatasetFrameSelectionOptions& frame_selection = {},
         std::unordered_map<uint32_t, float>* sharpness_cache = nullptr,
-        const DatasetExportProgress& progress = {});
+        const DatasetExportProgress& progress = {},
+        bool persist_dataset = false);
 } // namespace lfs::slam

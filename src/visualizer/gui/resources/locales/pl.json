@@ -4509,7 +4509,7 @@
     "start_slam": "Start SLAM",
     "stop_slam": "Zatrzymaj SLAM",
     "prepare_training": "Przygotuj do trenowania",
-    "prepare_training_hint": "Zastępuje bieżącą scenę tym zbiorem danych i otwiera kartę Trening.",
+    "prepare_training_hint": "Wybierz miejsce zapisu zbioru danych, aby zastąpić bieżącą scenę i otworzyć kartę Trening.",
     "exporting_scene": "Przygotowywanie sceny do trenowania…",
     "range_in": "In",
     "range_out": "Out",

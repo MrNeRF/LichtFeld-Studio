@@ -4509,7 +4509,7 @@
     "start_slam": "Start SLAM",
     "stop_slam": "Arresta SLAM",
     "prepare_training": "Prepara per il training",
-    "prepare_training_hint": "Sostituisce la scena corrente con questo dataset e apre il pannello Training.",
+    "prepare_training_hint": "Scegli dove salvare il dataset, poi sostituisci la scena corrente e apri il pannello Training.",
     "exporting_scene": "Preparazione della scena per l’addestramento…",
     "range_in": "In",
     "range_out": "Out",

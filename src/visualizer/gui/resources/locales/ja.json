@@ -4509,7 +4509,7 @@
     "start_slam": "Start SLAM",
     "stop_slam": "SLAM を停止",
     "prepare_training": "学習の準備",
-    "prepare_training_hint": "現在のシーンをこのデータセットに置き換えて、学習タブを開きます。",
+    "prepare_training_hint": "データセットの保存先を選択すると、現在のシーンが置き換わり、学習タブが開きます。",
     "exporting_scene": "学習用のシーンを準備中…",
     "range_in": "In",
     "range_out": "Out",

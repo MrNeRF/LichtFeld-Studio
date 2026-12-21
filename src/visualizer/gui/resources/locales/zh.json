@@ -4509,7 +4509,7 @@
     "start_slam": "Start SLAM",
     "stop_slam": "停止 SLAM",
     "prepare_training": "准备训练",
-    "prepare_training_hint": "将当前场景替换为此数据集并打开训练选项卡。",
+    "prepare_training_hint": "选择数据集的保存位置，然后替换当前场景并打开训练选项卡。",
     "exporting_scene": "正在准备训练场景…",
     "range_in": "In",
     "range_out": "Out",

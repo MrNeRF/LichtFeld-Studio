@@ -2210,6 +2210,50 @@ namespace lfs::slam {
         return proposal;
     }
 
+    static void writeSparseModel(const std::filesystem::path& sparse_dir,
+                                 const std::vector<io::ColmapBinaryCameraRecord>& cameras,
+                                 const std::vector<ColmapImage>& images,
+                                 const std::vector<ColmapPoint3D>& points, const bool binary,
+                                 const bool has_normals, const bool has_reflectivity) {
+        lfs::core::native_fs::create_directories(sparse_dir);
+        std::vector<io::ColmapBinaryImageRecord> image_records;
+        image_records.reserve(images.size());
+        for (const auto& img : images) {
+            image_records.push_back(io::ColmapBinaryImageRecord{
+                .image_id = img.id,
+                .camera_id = img.camera_id,
+                .qvec = img.qvec,
+                .tvec = img.tvec,
+                .name = img.name,
+            });
+        }
+        std::vector<io::ColmapBinaryPoint3DRecord> point_records;
+        point_records.reserve(points.size());
+        for (const auto& pt : points) {
+            point_records.push_back(io::ColmapBinaryPoint3DRecord{
+                .point3D_id = pt.id,
+                .xyz = pt.xyz,
+                .rgb = pt.rgb,
+                .error = 0.0,
+            });
+        }
+        if (binary) {
+            if (const auto res = io::write_colmap_cameras_binary(sparse_dir / "cameras.bin", cameras); !res)
+                throw std::runtime_error(res.error().format());
+            if (const auto res = io::write_colmap_images_binary(sparse_dir / "images.bin", image_records); !res)
+                throw std::runtime_error(res.error().format());
+            if (const auto res = io::write_colmap_points3D_binary(sparse_dir / "points3D.bin", point_records); !res)
+                throw std::runtime_error(res.error().format());
+        } else {
+            io::write_colmap_sparse_text(sparse_dir, cameras, image_records, point_records);
+        }
+
+        if (!points.empty() && (has_normals || has_reflectivity)) {
+            savePointCloudPly(sparse_dir / "points3D.ply", points, has_normals,
+                              has_reflectivity);
+        }
+    }
+
     void exportColmapDataset(const Snapshot& state,
                              const std::filesystem::path& output_dir,
                              const size_t max_points,
@@ -3066,42 +3110,8 @@ namespace lfs::slam {
             }
         }
 
-        std::vector<io::ColmapBinaryImageRecord> image_records;
-        image_records.reserve(images.size());
-        for (const auto& img : images) {
-            image_records.push_back(io::ColmapBinaryImageRecord{
-                .image_id = img.id,
-                .camera_id = img.camera_id,
-                .qvec = img.qvec,
-                .tvec = img.tvec,
-                .name = img.name,
-            });
-        }
-        std::vector<io::ColmapBinaryPoint3DRecord> point_records;
-        point_records.reserve(exported_points.size());
-        for (const auto& pt : exported_points) {
-            point_records.push_back(io::ColmapBinaryPoint3DRecord{
-                .point3D_id = pt.id,
-                .xyz = pt.xyz,
-                .rgb = pt.rgb,
-                .error = 0.0,
-            });
-        }
-        if (options.binary) {
-            if (const auto res = io::write_colmap_cameras_binary(sparse_dir / "cameras.bin", cameras); !res)
-                throw std::runtime_error(res.error().format());
-            if (const auto res = io::write_colmap_images_binary(sparse_dir / "images.bin", image_records); !res)
-                throw std::runtime_error(res.error().format());
-            if (const auto res = io::write_colmap_points3D_binary(sparse_dir / "points3D.bin", point_records); !res)
-                throw std::runtime_error(res.error().format());
-        } else {
-            io::write_colmap_sparse_text(sparse_dir, cameras, image_records, point_records);
-        }
-
-        if (!exported_points.empty() && (exported_any_normals || exported_any_reflectivity)) {
-            savePointCloudPly(sparse_dir / "points3D.ply", exported_points, exported_any_normals,
-                              exported_any_reflectivity);
-        }
+        writeSparseModel(sparse_dir, cameras, images, exported_points, options.binary,
+                         exported_any_normals, exported_any_reflectivity);
 
         // Optional Zone-B far-field visual landmarks sidecar (sparse/0/points3D_visual.ply):
         // keeps points3D.bin/ply 100% LiDAR-only while giving --profile lidar 6..120m visual anchors.
@@ -3434,7 +3444,15 @@ namespace lfs::slam {
         const PointCloudPruneOptions& prune_options,
         const DatasetFrameSelectionOptions& frame_selection,
         std::unordered_map<uint32_t, float>* sharpness_cache,
-        const DatasetExportProgress& progress) {
+        const DatasetExportProgress& progress, const bool persist_dataset) {
+        if (persist_dataset) {
+            std::error_code ec;
+            if (image_cache_dir.empty() ||
+                lfs::core::native_fs::directory_iterator(image_cache_dir, ec) != std::filesystem::directory_iterator{} ||
+                ec) {
+                throw std::invalid_argument("Persistent SLAM handoff requires an empty staging directory");
+            }
+        }
         const auto began = std::chrono::steady_clock::now();
         const auto report = [&](DatasetExportPhase phase, size_t done = 0, size_t total = 0) {
             if (progress)
@@ -3858,6 +3876,9 @@ namespace lfs::slam {
 
         std::vector<std::shared_ptr<core::Camera>> out_cameras;
         out_cameras.reserve(images.size());
+        std::vector<io::ColmapBinaryCameraRecord> persistent_cameras;
+        std::vector<ColmapImage> persistent_images;
+        std::map<std::tuple<uint32_t, int, int>, uint32_t> persistent_camera_ids;
         glm::dvec3 cam_centroid(0.0);
         glm::dvec3 cam_min(std::numeric_limits<double>::infinity());
         glm::dvec3 cam_max(-std::numeric_limits<double>::infinity());
@@ -3872,7 +3893,7 @@ namespace lfs::slam {
         for (size_t i = 0; i < images.size(); ++i) {
             const auto& img = images[i];
             const auto& cam_rec = cam_records[img.camera_id - 1];
-            const auto& resolved_image_path = resolved_image_paths[i];
+            auto& resolved_image_path = resolved_image_paths[i];
             if (resolved_image_path.empty() || !file_exists(resolved_image_path))
                 continue;
 
@@ -3997,6 +4018,67 @@ namespace lfs::slam {
                         }
                     }
                 }
+            }
+
+            if (persist_dataset) {
+                const auto& root = ensure_cache_dir();
+                const auto image_dir = root / "images";
+                lfs::core::native_fs::create_directories(image_dir);
+                const auto image_path = image_dir / core::utf8_to_path(img.name);
+                stageImageFile(resolved_image_path, image_path);
+                resolved_image_path = image_path;
+                if (!resolved_mask_path.empty()) {
+                    const auto masks_dir = root / "masks";
+                    lfs::core::native_fs::create_directories(masks_dir);
+                    const auto mask_path = masks_dir / core::utf8_to_path(img.name).stem().concat(".png");
+                    stageImageFile(resolved_mask_path, mask_path);
+                    resolved_mask_path = mask_path;
+                }
+
+                const auto [camera_it, inserted] = persistent_camera_ids.try_emplace(
+                    std::tuple{img.camera_id, actual_w, actual_h},
+                    static_cast<uint32_t>(persistent_cameras.size() + 1));
+                if (inserted) {
+                    auto record = cam_rec;
+                    record.camera_id = camera_it->second;
+                    record.width = actual_w;
+                    record.height = actual_h;
+                    if (record.width != cam_rec.width || record.height != cam_rec.height) {
+                        switch (record.model_id) {
+                        case 0:
+                            record.model_id = 1;
+                            record.params = {decoded.fx, decoded.fy, decoded.cx, decoded.cy};
+                            break;
+                        case 2:
+                        case 3:
+                            record.model_id = 4;
+                            record.params = {decoded.fx, decoded.fy, decoded.cx, decoded.cy, cam_rec.params[3],
+                                             cam_rec.model_id == 3 ? cam_rec.params[4] : 0.0, 0.0, 0.0};
+                            break;
+                        case 1:
+                        case 4:
+                        case 5:
+                        case 6:
+                        case 10:
+                            record.params[0] = decoded.fx;
+                            record.params[1] = decoded.fy;
+                            record.params[2] = decoded.cx;
+                            record.params[3] = decoded.cy;
+                            break;
+                        default:
+                            record.model_id = 1;
+                            record.params = {decoded.fx, decoded.fy, decoded.cx, decoded.cy};
+                            break;
+                        }
+                    }
+                    persistent_cameras.push_back(std::move(record));
+                }
+                auto& persistent_image = persistent_images.emplace_back();
+                persistent_image.id = img.id;
+                persistent_image.camera_id = camera_it->second;
+                persistent_image.qvec = img.qvec;
+                persistent_image.tvec = img.tvec;
+                persistent_image.name = img.name;
             }
 
             const glm::dquat q(img.qvec[0], img.qvec[1], img.qvec[2], img.qvec[3]);
@@ -4260,6 +4342,12 @@ namespace lfs::slam {
                 }
             }
 
+            if (persist_dataset && !selected.empty()) {
+                for (size_t i = 0; i < selected.size(); ++i)
+                    selected[i].id = static_cast<uint64_t>(i + 1);
+                writeSparseModel(ensure_cache_dir() / "sparse" / "0", persistent_cameras, persistent_images,
+                                 selected, true, any_normals, any_reflectivity);
+            }
             const size_t m = selected.size();
             if (m > 0) {
                 pc->means = core::Tensor::empty({m, 3}, core::Device::CPU, core::DataType::Float32);
@@ -4291,6 +4379,11 @@ namespace lfs::slam {
                 }
             }
             result.point_count = m;
+        }
+
+        if (persist_dataset && result.point_count == 0) {
+            writeSparseModel(ensure_cache_dir() / "sparse" / "0", persistent_cameras, persistent_images,
+                             {}, true, false, false);
         }
 
         auto scene_center = core::Tensor::from_vector(
