@@ -86,7 +86,7 @@ namespace lfs::vis::gui {
     }
 
     std::optional<state::DiskSpaceSaveFailed> projectDiskSpaceFailure(const state::TrainingCompleted& e) {
-        if (e.success || e.user_stopped)
+        if (e.success || e.user_stopped || e.project_save_failed)
             return std::nullopt;
         std::string message = e.error_info ? e.error_info->message : e.error.value_or("");
         if (!lfs::core::is_disk_space_save_error(message))
@@ -102,8 +102,8 @@ namespace lfs::vis::gui {
 
     std::optional<lfs::ErrorNotification>
     translateTrainingCompleted(const state::TrainingCompleted& e) {
-        if (projectDiskSpaceFailure(e)) {
-            return std::nullopt; // the native disk-space modal offers Retry and Change Location
+        if (e.project_save_failed || projectDiskSpaceFailure(e)) {
+            return std::nullopt; // ProjectLifecycle owns recovery, including intentional stops.
         }
         if (e.user_stopped) {
             return std::nullopt; // a user-initiated Stop is not a failure
@@ -223,8 +223,8 @@ namespace lfs::vis::gui {
 
     std::optional<lfs::ErrorNotification>
     translateDiskSpaceSaveFailed(const state::DiskSpaceSaveFailed& e) {
-        if (e.is_disk_space_error) {
-            return std::nullopt; // the native GuiManager rich disk-space modal owns this case
+        if (e.is_disk_space_error || e.is_project_save) {
+            return std::nullopt; // ProjectLifecycle handles projects, GuiManager handles exports.
         }
         std::string message = LOCF("runtime.export_failed", e.error);
         return makeNotification(lfs::ErrorCode::Internal, lfs::ErrorDomain::IO, lfs::Severity::Error,

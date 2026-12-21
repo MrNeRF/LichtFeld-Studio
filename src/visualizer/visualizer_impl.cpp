@@ -18,6 +18,7 @@
 #include "core/logger.hpp"
 #include "core/memory_pressure.hpp"
 #include "core/path_utils.hpp"
+#include "core/resource_messages.hpp"
 #include "core/services.hpp"
 #include "core/skybox_shell.hpp"
 #include "gui/error_event_bridge.hpp"
@@ -1692,15 +1693,39 @@ namespace lfs::vis {
                 }
             });
 
+        state::DiskSpaceSaveFailed::when([this](const auto& event) {
+            if (!event.is_project_save)
+                return;
+            auto recover = [this, event] {
+                if (!project_lifecycle_)
+                    return;
+                lfs::SmallFields fields;
+                fields.add("required_bytes", static_cast<std::uint64_t>(event.required_bytes));
+                fields.add("available_bytes", static_cast<std::uint64_t>(event.available_bytes));
+                auto cause = lfs::make_error(lfs::ErrorInit{
+                    .code = event.is_disk_space_error ? lfs::ErrorCode::ResourceExhausted : lfs::ErrorCode::Unavailable,
+                    .domain = lfs::ErrorDomain::IO,
+                    .user_message = event.is_disk_space_error ? lfs::core::DISK_SPACE_SAVE_ERROR_MESSAGE : "",
+                    .detail = event.error,
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                    .fields = std::move(fields),
+                });
+                const auto master = projectGetDisplayInfo().path;
+                project_lifecycle_->publishSaveFailure(cause, {.destination = event.path, .save_as = !event.path.empty() && master != event.path});
+            };
+            if (isOnViewerThread())
+                recover();
+            else
+                (void)postWork({.run = std::move(recover), .cancel = {}});
+        });
+
         cmd::ProjectSave::when(
-            [this, publish_project_error](const auto& command) {
+            [this](const auto& command) {
                 project_save_started_ = false;
                 auto has_path = projectHasPath();
                 if (!has_path) {
-                    publish_project_error(
-                        "Save Project",
-                        has_path.error(),
-                        gui::error_op::kSave);
+                    if (project_lifecycle_)
+                        project_lifecycle_->publishSaveFailure(has_path.error(), {.regenerate_preview = command.regenerate_preview});
                     return;
                 }
                 if (!*has_path) {
@@ -1715,10 +1740,8 @@ namespace lfs::vis {
                                 path,
                                 command.regenerate_preview);
                         !saved) {
-                        publish_project_error(
-                            "Save Project",
-                            saved.error(),
-                            gui::error_op::kSave);
+                        if (project_lifecycle_)
+                            project_lifecycle_->publishSaveFailure(saved.error(), {.destination = path, .save_as = true, .regenerate_preview = command.regenerate_preview, .replace_approved = true});
                         return;
                     }
                     project_save_started_ = true;
@@ -1727,17 +1750,15 @@ namespace lfs::vis {
                 if (auto saved = projectSave(
                         command.regenerate_preview);
                     !saved) {
-                    publish_project_error(
-                        "Save Project",
-                        saved.error(),
-                        gui::error_op::kSave);
+                    if (project_lifecycle_)
+                        project_lifecycle_->publishSaveFailure(saved.error(), {.regenerate_preview = command.regenerate_preview});
                     return;
                 }
                 project_save_started_ = true;
             });
 
         cmd::ProjectSaveAs::when(
-            [this, publish_project_error](
+            [this](
                 const auto& command) {
                 project_save_started_ = false;
                 auto path = command.path;
@@ -1769,10 +1790,8 @@ namespace lfs::vis {
                                            path, true,
                                            command.fresh_training_start);
                     !saved) {
-                    publish_project_error(
-                        "Save Project As",
-                        saved.error(),
-                        gui::error_op::kSave);
+                    if (project_lifecycle_)
+                        project_lifecycle_->publishSaveFailure(saved.error(), {.destination = path, .save_as = true, .replace_approved = command.path.empty(), .fresh_training_start = command.fresh_training_start});
                     return;
                 }
                 project_save_started_ = true;
@@ -1904,11 +1923,9 @@ namespace lfs::vis {
                 }
                 if (auto saved = projectSave(false);
                     !saved) {
-                    publish_project_error(
-                        "Save Project",
-                        saved.error(),
-                        gui::error_op::kSave);
                     abandonSaveAndExitAttempt();
+                    if (project_lifecycle_)
+                        project_lifecycle_->publishSaveFailure(saved.error(), {.regenerate_preview = false});
                     return;
                 }
                 if (gui_manager_) {
@@ -3924,21 +3941,15 @@ namespace lfs::vis {
                 return false;
             case project::ProjectLifecycle::
                 CloseSaveStatus::Failed: {
-                const auto detail =
-                    project_lifecycle_
-                        ->closeSaveError();
-                lfs::ErrorBus::instance().publish(
-                    makeFrameNotification(
-                        lfs::ErrorCode::Unavailable,
-                        lfs::ErrorDomain::IO,
-                        lfs::Severity::Error,
-                        lfs::ErrorSurface::Toast,
-                        "The project could not be saved before exit.",
-                        detail,
-                        {},
-                        LFS_SOURCE_SITE_CURRENT(),
-                        gui::error_op::kSave));
-                break;
+                const auto detail = project_lifecycle_->closeSaveError();
+                abandonSaveAndExitAttempt();
+                project_lifecycle_->publishSaveFailure(lfs::make_error(lfs::ErrorInit{
+                                                           .code = lfs::ErrorCode::Unavailable,
+                                                           .domain = lfs::ErrorDomain::IO,
+                                                           .detail = detail,
+                                                           .detection = LFS_SOURCE_SITE_CURRENT()}),
+                                                       {.regenerate_preview = false});
+                return false;
             }
             case project::ProjectLifecycle::
                 CloseSaveStatus::NeedsPrompt:
@@ -5268,14 +5279,9 @@ namespace lfs::vis {
         if (auto saved =
                 projectSaveAsFromDialog(path, false);
             !saved) {
-            lfs::Error contextual = saved.error();
-            lfs::ErrorBus::instance().publish(lfs::ErrorNotification{
-                .error = std::move(contextual).with_context(gui::error_op::kSave, LFS_SOURCE_SITE_CURRENT()),
-                .surface = lfs::ErrorSurface::Toast,
-                .actions = {},
-                .operation_id = lfs::OperationId::generate(),
-            });
             abandonSaveAndExitAttempt();
+            if (project_lifecycle_)
+                project_lifecycle_->publishSaveFailure(saved.error(), {.destination = path, .save_as = true, .regenerate_preview = false, .replace_approved = true});
             return;
         }
         if (gui_manager_) {

@@ -342,6 +342,8 @@ namespace lfs::vis {
         friend class AlignDepthIntegrationTest;
         friend class gui::GuiManager;
         friend class project::ProjectLifecycle;
+        friend class TrainerManager;
+        friend struct SaveRecoveryTestAccess;
         friend class CollisionProjectOpenTest;
         friend class StoredSessionResetTest;
         friend void installSessionTestInputController(VisualizerImpl& viewer);
@@ -390,8 +392,8 @@ namespace lfs::vis {
         friend class VisualizerImplResetTest_ScratchDirectoryFollowsProjectLocationPreference_Test;
         friend class VisualizerImplResetTest_ScratchDirectoryFallsBackToRootWhenProjectLocationUnusable_Test;
         friend class VisualizerImplResetTest_StartupRecoveryScansRootAndProjectLocationScratch_Test;
-        friend class VisualizerImplResetTest_UntitledAutosaveDiskFullToastNamesFolder_Test;
-        friend class VisualizerImplResetTest_AutosaveDiskFullToastShowsOncePerFailureStreak_Test;
+        friend class VisualizerImplResetTest_UntitledAutosaveDiskFullModalNamesFolder_Test;
+        friend class VisualizerImplResetTest_AutosaveDiskFullModalShowsOncePerFailureStreak_Test;
         friend class VisualizerImplResetTest_ScratchLocationProbeRunsOffCallingThread_Test;
         friend class VisualizerImplResetTest_ProjectCreateWhileTrainingPromptsWithCreatePath_Test;
         friend class VisualizerImplResetTest_ProjectCreateStopTrainingDefersWithoutBinding_Test;

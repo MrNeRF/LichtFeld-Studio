@@ -2779,10 +2779,8 @@ namespace lfs::vis {
                 .run = [viewer = viewer_] {
                     if (auto saved = viewer->projectSave(true);
                         !saved) {
-                        LOG_ERROR(
-                            "Project save failed: {}",
-                            lfs::format_for_developer(
-                                saved.error()));
+                        if (viewer->project_lifecycle_)
+                            viewer->project_lifecycle_->publishSaveFailure(saved.error());
                     }
                 },
                 .cancel = {},
@@ -2937,6 +2935,11 @@ namespace lfs::vis {
                     }
                 }
             }
+            const bool project_save_failed = completion.typed_error && std::ranges::any_of(completion.typed_error->frames(), [](const auto& frame) {
+                                                 return frame.operation == lfs::training::Trainer::kTerminalSaveOperation;
+                                             });
+            if (project_save_failed && viewer_ && viewer_->project_lifecycle_)
+                viewer_->project_lifecycle_->publishSaveFailure(*completion.typed_error);
             state::TrainingCompleted{
                 .iteration = completion.iteration,
                 .final_loss = completion.final_loss,
@@ -2949,7 +2952,8 @@ namespace lfs::vis {
                                   ? std::optional(core::to_wire_error(*completion.typed_error))
                                   : std::nullopt,
                 .suppress_notification = suppress_completion_notification_.exchange(false, std::memory_order_relaxed),
-                .error_message_key = std::move(error_message_key)}
+                .error_message_key = std::move(error_message_key),
+                .project_save_failed = project_save_failed}
                 .emit();
         };
 

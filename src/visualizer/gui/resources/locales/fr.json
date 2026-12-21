@@ -3102,6 +3102,7 @@
     "success": "Associations de fichiers enregistrées avec succès."
   },
   "error_actions": {
+    "save_elsewhere": "Enregistrer ailleurs...",
     "retry": "Réessayer",
     "choose_path": "Choisir l'emplacement...",
     "open_log": "Ouvrir le journal",
@@ -3403,6 +3404,9 @@
     "environment_map_failed": "Impossible de lire la carte d’environnement « {} ». L’environnement précédent a été conservé.",
     "training_save_no_memory": "Échec de l'enregistrement du projet : {}",
     "autosave_deferred_no_memory": "L’enregistrement automatique est en pause : mémoire libre insuffisante. Il reprendra dès que de la mémoire sera libérée.",
+    "project_save_recovery": "Impossible d’enregistrer le projet dans « {} ». Vos dernières modifications n’ont pas été enregistrées.",
+    "autosave_recovery": "Impossible d’enregistrer automatiquement le projet dans « {} ». Vos dernières modifications sont toujours en mémoire.",
+    "save_recovery_continue": "Si vous continuez sans enregistrer, les avertissements de sauvegarde automatique seront masqués jusqu’au prochain enregistrement réussi.",
     "autosave_no_disk_space": "Pas assez d'espace disque pour enregistrer automatiquement le projet dans « {} ».",
     "training_init_unavailable": "Le fichier d'initialisation de l'entraînement \"{}\" est indisponible ; l'entraînement part du nuage de points restauré.",
     "scene_filter": "Filtre : \"{}\"",

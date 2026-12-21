@@ -65,6 +65,7 @@ namespace lfs::vis {
     class VisualizerImplResetTest_FailedNewProjectKeepsRecoveredSessionTemp_Test;
     class VisualizerImplResetTest_RecoveredCloseDeletesTempAfterDocumentTeardown_Test;
     class VisualizerImplResetTest_ProjectWriteSettlementCompletesBeforeNextDocumentWrite_Test;
+    struct SaveRecoveryTestAccess;
     class VisualizerImplResetTest_TrainingSnapshotCleanupTerminalizesProjectWrite_Test;
     class VisualizerImplResetTest_TrainingSnapshotPrepareFailureTerminalizesProjectWrite_Test;
     class VisualizerImplResetTest_TrainingSnapshotSupersedeTerminalizesOldAndCompletesNew_Test;
@@ -164,8 +165,8 @@ namespace lfs::vis {
     class VisualizerImplResetTest_ScratchDirectoryFollowsProjectLocationPreference_Test;
     class VisualizerImplResetTest_ScratchDirectoryFallsBackToRootWhenProjectLocationUnusable_Test;
     class VisualizerImplResetTest_StartupRecoveryScansRootAndProjectLocationScratch_Test;
-    class VisualizerImplResetTest_UntitledAutosaveDiskFullToastNamesFolder_Test;
-    class VisualizerImplResetTest_AutosaveDiskFullToastShowsOncePerFailureStreak_Test;
+    class VisualizerImplResetTest_UntitledAutosaveDiskFullModalNamesFolder_Test;
+    class VisualizerImplResetTest_AutosaveDiskFullModalShowsOncePerFailureStreak_Test;
     class VisualizerImplResetTest_ScratchLocationProbeRunsOffCallingThread_Test;
     class VisualizerImplResetTest_ProjectCreateWhileTrainingPromptsWithCreatePath_Test;
     class VisualizerImplResetTest_RecoveredScratchSaveStillRefusesAndStaysOutOfMru_Test;
@@ -219,6 +220,15 @@ namespace lfs::vis::project {
         const lfs::core::Uuid& project_uuid,
         const std::filesystem::path& path);
 
+    struct SaveIntent {
+        std::filesystem::path destination{};
+        bool autosave = false;
+        bool save_as = false;
+        bool regenerate_preview = true;
+        bool replace_approved = false;
+        bool fresh_training_start = false;
+    };
+
     class LFS_VIS_API ProjectLifecycle {
     public:
         friend class lfs::vis::StoredSessionRestoreTest_CompletionPublishesOnViewerThread_Test;
@@ -235,6 +245,7 @@ namespace lfs::vis::project {
             std::optional<std::filesystem::path>
                 settings_path = std::nullopt);
         ~ProjectLifecycle();
+        void publishSaveFailure(const lfs::Error& cause, SaveIntent intent = {});
 
         ProjectLifecycle(const ProjectLifecycle&) = delete;
         ProjectLifecycle& operator=(const ProjectLifecycle&) = delete;
@@ -404,6 +415,7 @@ namespace lfs::vis::project {
             std::shared_ptr<lfs::io::project::ProjectDocument> document;
             std::filesystem::path path;
             std::uint64_t count = 0;
+            bool adopted = false;
         };
         [[nodiscard]] lfs::Result<PreparedTrainingSnapshot> prepareTrainerReplacement();
         void commitTrainingSnapshot(PreparedTrainingSnapshot prepared, bool replacing = false);
@@ -477,6 +489,7 @@ namespace lfs::vis::project {
         friend class lfs::vis::VisualizerImplResetTest_FailedNewProjectKeepsRecoveredSessionTemp_Test;
         friend class lfs::vis::VisualizerImplResetTest_RecoveredCloseDeletesTempAfterDocumentTeardown_Test;
         friend class lfs::vis::VisualizerImplResetTest_ProjectWriteSettlementCompletesBeforeNextDocumentWrite_Test;
+        friend struct lfs::vis::SaveRecoveryTestAccess;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotCleanupTerminalizesProjectWrite_Test;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotPrepareFailureTerminalizesProjectWrite_Test;
         friend class lfs::vis::VisualizerImplResetTest_TrainingSnapshotSupersedeTerminalizesOldAndCompletesNew_Test;
@@ -576,8 +589,8 @@ namespace lfs::vis::project {
         friend class lfs::vis::VisualizerImplResetTest_ScratchDirectoryFollowsProjectLocationPreference_Test;
         friend class lfs::vis::VisualizerImplResetTest_ScratchDirectoryFallsBackToRootWhenProjectLocationUnusable_Test;
         friend class lfs::vis::VisualizerImplResetTest_StartupRecoveryScansRootAndProjectLocationScratch_Test;
-        friend class lfs::vis::VisualizerImplResetTest_UntitledAutosaveDiskFullToastNamesFolder_Test;
-        friend class lfs::vis::VisualizerImplResetTest_AutosaveDiskFullToastShowsOncePerFailureStreak_Test;
+        friend class lfs::vis::VisualizerImplResetTest_UntitledAutosaveDiskFullModalNamesFolder_Test;
+        friend class lfs::vis::VisualizerImplResetTest_AutosaveDiskFullModalShowsOncePerFailureStreak_Test;
         friend class lfs::vis::VisualizerImplResetTest_ScratchLocationProbeRunsOffCallingThread_Test;
         friend class lfs::vis::VisualizerImplResetTest_ProjectCreateWhileTrainingPromptsWithCreatePath_Test;
         friend class lfs::vis::VisualizerImplResetTest_RecoveredScratchSaveStillRefusesAndStaysOutOfMru_Test;
@@ -772,6 +785,9 @@ namespace lfs::vis::project {
         prepareTrainingStartProject(bool wait_for_write);
         void refreshStorageStats();
         void resetMaintenanceClocks();
+        void resetSaveRecovery();
+        void retryFailedSave(const SaveIntent& intent);
+        void attemptAutosave();
         void clearAutosaveFailureBackoff();
         void scheduleAutosaveFailureBackoff();
         [[nodiscard]] bool
@@ -949,7 +965,10 @@ namespace lfs::vis::project {
         bool autosave_quiesce_logged_ = false;
         std::uint64_t autosave_sequence_ = 0;
         bool autosave_memory_warning_published_ = false;
-        std::optional<std::filesystem::path> autosave_disk_full_destination_;
+        std::optional<std::filesystem::path> autosave_failure_destination_;
+        bool autosave_failure_prompts_suppressed_ = false;
+        std::shared_ptr<int> recovery_actions_;
+        SaveIntent project_write_intent_;
         std::atomic_flag training_admission_{};
         std::atomic<bool> pending_training_start_active_{false};
         std::function<lfs::Result<void>()> pending_training_start_;

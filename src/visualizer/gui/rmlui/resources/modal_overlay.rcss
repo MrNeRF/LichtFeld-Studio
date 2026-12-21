@@ -67,6 +67,7 @@ body {
 
 .modal-button-row {
     display: flex;
+    flex-wrap: wrap;
     gap: 8dp;
     justify-content: center;
 }

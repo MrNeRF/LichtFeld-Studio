@@ -3102,6 +3102,7 @@
     "success": "ファイルの関連付けが正常に登録されました。"
   },
   "error_actions": {
+    "save_elsewhere": "別の場所に保存...",
     "retry": "再試行",
     "choose_path": "場所を選択...",
     "open_log": "ログを開く",
@@ -3403,6 +3404,9 @@
     "environment_map_failed": "環境マップ「{}」を読み込めませんでした。前の環境を保持しました。",
     "training_save_no_memory": "プロジェクトを保存できませんでした: {}",
     "autosave_deferred_no_memory": "自動保存は一時停止中です: 空きメモリが不足しています。メモリが解放されると自動保存を再開します。",
+    "project_save_recovery": "プロジェクトを「{}」に保存できませんでした。最新の変更は保存されていません。",
+    "autosave_recovery": "プロジェクトを「{}」に自動保存できませんでした。最新の変更はメモリに残っています。",
+    "save_recovery_continue": "保存せずに続行すると、次に保存が成功するまで自動保存の警告は表示されません。",
     "autosave_no_disk_space": "「{}」にプロジェクトを自動保存するためのディスク容量が不足しています。",
     "training_init_unavailable": "学習初期化ファイル \"{}\" を利用できません。復元された点群から学習を開始します。",
     "scene_filter": "フィルター：\"{}\"",

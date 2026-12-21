@@ -792,6 +792,65 @@ namespace {
 
 } // namespace
 
+TEST(GuiErrorConsumerTest, SaveRecoveryInvokesAllThreeActions) {
+    std::vector<lfs::core::ModalRequest> modals;
+    modals.reserve(2);
+    lfs::vis::gui::GuiErrorConsumer consumer({.modal = [&](lfs::core::ModalRequest m) { modals.push_back(std::move(m)); }, .toast = {}, .status = {}});
+    auto notification = consumerNotification(makeError(lfs::ErrorCode::Unavailable, lfs::ErrorDomain::IO, "save", lfs::vis::gui::error_op::kSave), lfs::ErrorSurface::Modal);
+    using Kind = lfs::ErrorActionKind;
+    std::vector<Kind> invoked;
+    const std::vector<Kind> kinds{Kind::ChoosePath, Kind::Retry, Kind::Dismiss};
+    for (auto kind : kinds)
+        notification.actions.push_back({kind, std::to_string(notification.actions.size()), [&, kind](lfs::OperationId id) {
+                                            EXPECT_TRUE(id.has_value());
+                                            invoked.push_back(kind);
+                                        }});
+    consumer.on_error(notification, {});
+    ASSERT_EQ(modals.size(), 1u);
+    auto& modal = modals.front();
+    ASSERT_EQ(modal.buttons.size(), 4u);
+    if (modal.on_cancel)
+        modal.on_cancel();
+    modal.on_result({});
+    modal.on_result({.button_label = modal.buttons.back().label});
+    EXPECT_TRUE(invoked.empty());
+    ASSERT_EQ(modals.size(), 2u);
+    EXPECT_EQ(modals.back().width_dp, 640);
+    for (size_t i = 0; i < kinds.size(); ++i)
+        modal.on_result({.button_label = modal.buttons[i].label});
+    EXPECT_EQ(invoked, kinds);
+}
+
+TEST(GuiErrorConsumerTest, SnapshotFailureUsesSaveFailedTitle) {
+    EXPECT_EQ(consumerTitle(makeError(lfs::ErrorCode::FailedPrecondition, lfs::ErrorDomain::IO, "snapshot", lfs::vis::gui::error_op::kSave)),
+              std::string(lichtfeld::Strings::ErrorModal::SAVE_FAILED));
+}
+
+TEST(ErrorEventBridgeTest, ProjectDiskFailureHasSingleRecoveryOwner) {
+    using namespace lfs::core::events;
+    state::TrainingCompleted failure{};
+    failure.error = "There is not enough disk space to save the project.";
+    const auto disk = lfs::vis::gui::projectDiskSpaceFailure(failure);
+    ASSERT_TRUE(disk);
+    EXPECT_TRUE(disk->is_project_save);
+    EXPECT_FALSE(lfs::vis::gui::translateTrainingCompleted(failure));
+    EXPECT_FALSE(lfs::vis::gui::translateDiskSpaceSaveFailed(*disk));
+    failure.project_save_failed = true;
+    EXPECT_FALSE(lfs::vis::gui::projectDiskSpaceFailure(failure));
+    failure.user_stopped = true;
+    failure.error = "snapshot failure";
+    EXPECT_FALSE(lfs::vis::gui::translateTrainingCompleted(failure));
+}
+
+TEST(ErrorEventBridgeTest, ExportDiskFailureRetainsNativeHandler) {
+    lfs::core::events::state::DiskSpaceSaveFailed disk{};
+    disk.is_disk_space_error = true;
+    ASSERT_FALSE(disk.is_project_save);
+    EXPECT_FALSE(lfs::vis::gui::translateDiskSpaceSaveFailed(disk));
+    disk.is_disk_space_error = false;
+    EXPECT_TRUE(lfs::vis::gui::translateDiskSpaceSaveFailed(disk));
+}
+
 TEST(GuiErrorConsumerTest, AppSaveMapsToSaveFailedTitle) {
     EXPECT_EQ(consumerTitle(makeError(lfs::ErrorCode::Unavailable, lfs::ErrorDomain::App, "save",
                                       lfs::vis::gui::error_op::kSave)),

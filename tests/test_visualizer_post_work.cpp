@@ -206,11 +206,15 @@ namespace {
         : public lfs::NativeErrorConsumer {
     public:
         std::vector<std::string> user_messages;
+        std::vector<lfs::ErrorSurface> surfaces;
+        std::vector<std::vector<lfs::ErrorAction>> actions;
 
         void on_error(
             const lfs::ErrorNotification& notification,
             const lfs::ErrorDeliveryInfo&) noexcept override {
             try {
+                surfaces.push_back(notification.surface);
+                actions.push_back(notification.actions);
                 user_messages.emplace_back(
                     std::string(
                         notification.error.user_message()));
@@ -17243,8 +17247,262 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         lfs::vis::clearProjectLocationPreference();
     }
 
+    struct SaveRecoveryTestAccess {
+        using Lifecycle = project::ProjectLifecycle;
+        using Purpose = Lifecycle::ProjectWritePurpose;
+        VisualizerImpl& viewer;
+        Lifecycle& lifecycle;
+        CapturingErrorConsumer consumer;
+        decltype(lfs::ErrorBus::instance().subscribe(consumer)) subscription;
+        explicit SaveRecoveryTestAccess(VisualizerImpl& viewer)
+            : viewer(viewer), lifecycle(*viewer.project_lifecycle_), subscription(lfs::ErrorBus::instance().subscribe(consumer)) {
+            EXPECT_TRUE(viewer.getParameterManager()->ensureLoaded());
+        }
+
+        static lfs::Error failure() {
+            return lfs::make_error(lfs::ErrorInit{.code = lfs::ErrorCode::Unavailable, .domain = lfs::ErrorDomain::Training, .detail = "private snapshot diagnostics", .detection = LFS_SOURCE_SITE_CURRENT()});
+        }
+        void fail(project::SaveIntent intent = {}) {
+            lifecycle.publishSaveFailure(failure(), std::move(intent));
+        }
+        void invoke(lfs::ErrorActionKind kind) {
+            ASSERT_FALSE(consumer.actions.empty());
+            const auto actions = consumer.actions.back();
+            const auto found = std::ranges::find(actions, kind, &lfs::ErrorAction::kind);
+            ASSERT_NE(found, actions.end());
+            found->on_invoke(lfs::OperationId::generate());
+        }
+        bool suppressed() const { return lifecycle.autosave_failure_prompts_suppressed_; }
+        auto& queue() { return viewer.work_queue_; }
+        auto& mutex() { return viewer.work_queue_mutex_; }
+        void expectRetry(const std::filesystem::path& path, bool approved) {
+            EXPECT_EQ(lifecycle.project_write_destination_, path);
+            EXPECT_TRUE(lifecycle.project_write_intent_.save_as);
+            EXPECT_EQ(lifecycle.project_write_intent_.replace_approved, approved);
+            EXPECT_FALSE(lifecycle.project_write_intent_.regenerate_preview);
+        }
+        void expectLightAutosave() {
+            EXPECT_EQ(lifecycle.project_write_purpose_, Purpose::Autosave);
+            EXPECT_EQ(lifecycle.autosave_failure_backoff_seconds_, 0u);
+            EXPECT_EQ(lifecycle.project_write_destination_, lifecycle.scratch_autosave_path_);
+            EXPECT_FALSE(lifecycle.hasSourcePath());
+        }
+        void failCloseWrite() {
+            lifecycle.markApplicationClosePending();
+            lifecycle.scene_dirty_.store(true);
+            lifecycle.close_save_state_.store(Lifecycle::CloseSaveState::Saving);
+            const auto job = viewer.jobs().init(JobType::ProjectWrite, "Close");
+            ASSERT_TRUE(job);
+            lifecycle.project_write_job_ = *job;
+            lifecycle.project_write_purpose_ = Purpose::CloseSave;
+            const auto error = failure();
+            std::async(std::launch::async, [&] {
+                viewer.jobs().work(*job);
+                viewer.jobs().finishWork(*job, false, lfs::format_for_developer(error), error.code(), error);
+            }).get();
+            lifecycle.settleProjectWrite();
+            EXPECT_FALSE(lifecycle.application_close_pending_);
+            EXPECT_EQ(lifecycle.close_save_state_.load(), Lifecycle::CloseSaveState::Idle);
+            invoke(lfs::ErrorActionKind::Dismiss);
+            EXPECT_TRUE(lifecycle.scene_dirty_.load());
+            EXPECT_FALSE(lifecycle.close_discard_requested_);
+        }
+
+        lfs::training::Trainer& installTrainer() {
+            auto& scene = viewer.getScene();
+            viewer.getTrainerManager()->setTrainer(std::make_unique<lfs::training::Trainer>(scene));
+            return *viewer.getTrainer();
+        }
+        void failScheduled(const std::filesystem::path& path) {
+            auto& trainer = installTrainer();
+            // A missing training model fails reservation before the first safe point.
+            const auto id = trainer.enqueue_project_save(path, {}, {}, 17);
+            ASSERT_EQ(trainer.get_project_snapshot_metrics().last_failed_request_id, id);
+            lifecycle.updateMaintenance();
+            lifecycle.updateMaintenance();
+            EXPECT_FALSE(trainer.take_scheduled_save_failure());
+        }
+        void failWriter(const std::filesystem::path& path) {
+            auto& trainer = installTrainer();
+            trainer.last_project_snapshot_path_ = path;
+            trainer.last_project_writer_error_ = "writer failed before publication";
+            trainer.writer_failed_before_publish_ = true;
+            trainer.project_snapshot_service_->testing_advance_completed_snapshots(1);
+            ASSERT_FALSE(lifecycle.adoptCompletedTrainingSnapshot());
+            ASSERT_TRUE(lifecycle.adoptCompletedTrainingSnapshot(Lifecycle::TrainingSnapshotAdoption::BeforeExplicitSave));
+            EXPECT_EQ(lifecycle.adopted_training_snapshot_count_, 0u);
+        }
+        void refuseCapture(const std::filesystem::path& path) {
+            auto& scene = viewer.getScene();
+            scene.addCamera("camera.png", scene.addGroup("Cameras"), make_project_request_test_camera());
+            scene.setTrainingModelNode(scene.addSplat("Model", lfs::test::licht::make_splat(2)));
+            auto& trainer = installTrainer();
+            trainer.strategy_ = std::make_unique<lfs::training::MCMC>(*scene.getTrainingModel());
+            auto opt = lfs::core::param::OptimizationParameters::mcmc_defaults();
+            opt.max_cap = 2;
+            opt.sh_degree = 0;
+            trainer.strategy_->initialize(opt);
+            ASSERT_TRUE(trainer.initialize_project_snapshot_service());
+            const auto id = trainer.request_project_save(path);
+            ASSERT_TRUE(lifecycle.startTrainingWrite(Purpose::TrainingExplicitSave, id, path, 0, 0));
+            {
+                std::lock_guard lock(trainer.project_snapshot_mutex_);
+                trainer.requested_project_request_id_.reset();
+                trainer.requested_project_path_.reset();
+            }
+            trainer.prepare_project_snapshot_at_safe_point(0, path, {}, id);
+            ASSERT_TRUE(trainer.prepared_project_snapshot_);
+            auto& means = trainer.strategy_->get_model().means();
+            auto original = std::move(means);
+            means = original.clone();
+            trainer.capture_project_snapshot_at_safe_point(0);
+            means = std::move(original);
+            EXPECT_EQ(trainer.get_project_snapshot_metrics().last_failed_request_id, id);
+        }
+    };
+
+    TEST_F(VisualizerImplResetTest, TrainingSnapshotCaptureFailureTerminalizesProjectWrite) {
+        if (!cuda_device_available())
+            GTEST_SKIP();
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        ASSERT_NO_FATAL_FAILURE(test.refuseCapture(temporary_.path / "capture.licht"));
+        ASSERT_TRUE(pumpUntil(test.mutex(), test.queue(), [&] { return !viewer.jobs().anyRunning(JobType::ProjectWrite); }));
+        ASSERT_EQ(test.consumer.actions.size(), 1u);
+        EXPECT_EQ(test.consumer.actions.front().size(), 3u);
+    }
+
+    TEST_F(VisualizerImplResetTest, SaveFailureOffersThreeRecoveryActions) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail();
+        ASSERT_EQ(test.consumer.surfaces.size(), 1u);
+        EXPECT_EQ(test.consumer.surfaces.front(), lfs::ErrorSurface::Modal);
+        EXPECT_EQ(test.consumer.user_messages.front().find("private snapshot diagnostics"), std::string::npos);
+        const auto& actions = test.consumer.actions.front();
+        ASSERT_EQ(actions.size(), 3u);
+        EXPECT_EQ(actions[0].kind, lfs::ErrorActionKind::ChoosePath);
+        EXPECT_EQ(actions[1].kind, lfs::ErrorActionKind::Retry);
+        EXPECT_EQ(actions[2].kind, lfs::ErrorActionKind::Dismiss);
+    }
+
+    TEST_F(VisualizerImplResetTest, SaveElsewhereDispatchesProjectSaveAs) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail();
+        lfs::event::EventBridge::instance().clear_all();
+        int count = 0;
+        lfs::core::events::cmd::ProjectSaveAs::when([&](const auto& e) {++count;EXPECT_TRUE(e.path.empty()); });
+        test.invoke(lfs::ErrorActionKind::ChoosePath);
+        EXPECT_EQ(count, 1);
+    }
+
+    TEST_F(VisualizerImplResetTest, RetryPreservesFailedSaveAsDestinationAndApproval) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        for (bool approved : {false, true}) {
+            const auto path = temporary_.path / (approved ? "replace.licht" : "new.licht");
+            test.fail({.destination = path, .save_as = true, .regenerate_preview = false, .replace_approved = approved});
+            test.invoke(lfs::ErrorActionKind::Retry);
+            test.expectRetry(path, approved);
+            ASSERT_TRUE(pumpUntil(test.mutex(), test.queue(), [&] { return !viewer.jobs().anyRunning(JobType::ProjectWrite); }));
+            EXPECT_TRUE(std::filesystem::exists(path));
+        }
+    }
+
+    TEST_F(VisualizerImplResetTest, AutosaveRetryRemainsLightOnly) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        ASSERT_NE(viewer.getScene().addGroup("Unsaved"), lfs::core::NULL_NODE);
+        test.fail({.destination = temporary_.path / "scratch.licht", .autosave = true});
+        test.invoke(lfs::ErrorActionKind::Retry);
+        test.expectLightAutosave();
+        ASSERT_TRUE(pumpUntil(test.mutex(), test.queue(), [&] { return !viewer.jobs().anyRunning(JobType::ProjectWrite); }));
+        EXPECT_FALSE(test.lifecycle.hasSourcePath());
+    }
+
+    TEST_F(VisualizerImplResetTest, ContinueSuppressesAutomaticPromptsButAllowsManualSave) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail({.autosave = true});
+        test.invoke(lfs::ErrorActionKind::Dismiss);
+        test.fail({.destination = "other.licht", .autosave = true});
+        EXPECT_EQ(test.consumer.actions.size(), 1u);
+        test.fail();
+        EXPECT_EQ(test.consumer.actions.size(), 2u);
+        EXPECT_TRUE(test.suppressed());
+    }
+
+    TEST_F(VisualizerImplResetTest, SuccessfulSaveRearmsAutosaveRecovery) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail({.autosave = true});
+        test.invoke(lfs::ErrorActionKind::Dismiss);
+        ASSERT_TRUE(viewer.projectSaveAs(temporary_.path / "recovered.licht", false));
+        ASSERT_TRUE(pumpUntil(test.mutex(), test.queue(), [&] { return !viewer.jobs().anyRunning(JobType::ProjectWrite); }));
+        EXPECT_FALSE(test.suppressed());
+        test.invoke(lfs::ErrorActionKind::Dismiss);
+        EXPECT_FALSE(test.suppressed());
+        test.fail({.autosave = true});
+        EXPECT_EQ(test.consumer.actions.size(), 2u);
+    }
+
+    TEST_F(VisualizerImplResetTest, CancelledSaveAsPreservesSuppression) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail();
+        test.invoke(lfs::ErrorActionKind::Dismiss);
+        test.fail();
+        lfs::event::EventBridge::instance().clear_all();
+        test.invoke(lfs::ErrorActionKind::ChoosePath);
+        EXPECT_TRUE(test.suppressed());
+        EXPECT_FALSE(test.lifecycle.hasSourcePath());
+    }
+
+    TEST_F(VisualizerImplResetTest, RecoveryActionIgnoredAfterProjectSwitch) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.fail({.destination = temporary_.path / "old.licht", .save_as = true});
+        ASSERT_TRUE(test.lifecycle.newProject(ProjectSwitchDisposition::DiscardChanges));
+        test.invoke(lfs::ErrorActionKind::Dismiss);
+        test.invoke(lfs::ErrorActionKind::Retry);
+        EXPECT_FALSE(test.suppressed());
+        EXPECT_FALSE(viewer.jobs().anyRunning(JobType::ProjectWrite));
+    }
+
+    TEST_F(VisualizerImplResetTest, FailedWriterDoesNotBlockRecoverySaveAs) {
+        if (!cuda_device_available())
+            GTEST_SKIP();
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        const auto master = temporary_.path / "master.licht";
+        write_empty_project(master);
+        ASSERT_TRUE(viewer.projectOpen(master, ProjectSwitchDisposition::DiscardChanges));
+        ASSERT_TRUE(waitForHydrationComplete(viewer, test.mutex(), test.queue()));
+        test.failWriter(master);
+        const auto recovered = temporary_.path / "recovered.licht";
+        ASSERT_TRUE(viewer.projectSaveAs(recovered, false));
+        ASSERT_TRUE(pumpUntil(test.mutex(), test.queue(), [&] { return !viewer.jobs().anyRunning(JobType::ProjectWrite); }));
+        EXPECT_TRUE(std::filesystem::exists(recovered));
+    }
+
+    TEST_F(VisualizerImplResetTest, ScheduledTrainingSaveFailureSurfacesExactlyOnce) {
+        if (!cuda_device_available())
+            GTEST_SKIP();
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.failScheduled(temporary_.path / "scheduled.licht");
+        EXPECT_EQ(test.consumer.surfaces, std::vector{lfs::ErrorSurface::Modal});
+    }
+
+    TEST_F(VisualizerImplResetTest, CloseSaveRecoveryNeverDiscardsDirtyProject) {
+        VisualizerImpl viewer(projectOptions());
+        SaveRecoveryTestAccess test(viewer);
+        test.failCloseWrite();
+    }
+
     TEST_F(VisualizerImplResetTest,
-           UntitledAutosaveDiskFullToastNamesFolder) {
+           UntitledAutosaveDiskFullModalNamesFolder) {
         ASSERT_TRUE(lfs::event::LocalizationManager::getInstance().initialize(
             (std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/resources/locales").string()));
         struct LocaleReset {
@@ -17281,6 +17539,9 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
                                      lfs::ErrorCode::ResourceExhausted, full);
         }).get();
         lifecycle->settleProjectWrite();
+        ASSERT_FALSE(consumer.surfaces.empty());
+        EXPECT_EQ(consumer.surfaces.back(), lfs::ErrorSurface::Modal);
+        EXPECT_EQ(consumer.actions.back().size(), 3u);
         const auto folder = lfs::core::path_to_utf8(scratch.parent_path());
         EXPECT_TRUE(std::ranges::any_of(
             consumer.user_messages,
@@ -17291,7 +17552,7 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
     }
 
     TEST_F(VisualizerImplResetTest,
-           AutosaveDiskFullToastShowsOncePerFailureStreak) {
+           AutosaveDiskFullModalShowsOncePerFailureStreak) {
         ASSERT_TRUE(lfs::event::LocalizationManager::getInstance().initialize(
             (std::filesystem::path(PROJECT_ROOT_PATH) / "src/visualizer/gui/resources/locales").string()));
         struct LocaleReset {
@@ -17338,7 +17599,8 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         const auto other = lfs::io::project::scratch_autosave_path(
             lifecycle->scratchAutosaveDirectory(), lfs::core::generate_uuid_v4());
         const auto folder = lfs::core::path_to_utf8(scratch.parent_path());
-        const auto toasts = [&] {
+        const auto modals = [&] {
+            EXPECT_EQ(consumer.surfaces.back(), lfs::ErrorSurface::Modal);
             return std::ranges::count_if(consumer.user_messages, [&](const std::string& message) {
                 return message.find(folder) != std::string::npos;
             });
@@ -17347,15 +17609,15 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         settle_autosave(scratch, &full);
         settle_autosave(scratch, &full);
         settle_autosave(scratch, &full);
-        EXPECT_EQ(toasts(), 1);
+        EXPECT_EQ(modals(), 1);
         // A successful autosave ends the streak.
         settle_autosave(scratch, nullptr);
         settle_autosave(scratch, &full);
         settle_autosave(scratch, &full);
-        EXPECT_EQ(toasts(), 2);
+        EXPECT_EQ(modals(), 2);
         // So does a new destination.
         settle_autosave(other, &full);
-        EXPECT_EQ(toasts(), 3);
+        EXPECT_EQ(modals(), 3);
 
         const auto memory = lfs::make_error(lfs::ErrorInit{
             .code = lfs::ErrorCode::ResourceExhausted,

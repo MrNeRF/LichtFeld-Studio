@@ -3102,6 +3102,7 @@
     "success": "Skojarzenia plików zostały pomyślnie zarejestrowane."
   },
   "error_actions": {
+    "save_elsewhere": "Zapisz w innym miejscu...",
     "retry": "Ponów",
     "choose_path": "Wybierz lokalizację...",
     "open_log": "Otwórz dziennik",
@@ -3403,6 +3404,9 @@
     "environment_map_failed": "Nie można odczytać mapy środowiska „{}”. Zachowano poprzednie środowisko.",
     "training_save_no_memory": "Nie udało się zapisać projektu: {}",
     "autosave_deferred_no_memory": "Autozapis został wstrzymany: za mało wolnej pamięci. Zostanie wznowiony, gdy pamięć zostanie zwolniona.",
+    "project_save_recovery": "Nie udało się zapisać projektu w „{}”. Ostatnie zmiany nie zostały zapisane.",
+    "autosave_recovery": "Nie udało się automatycznie zapisać projektu w „{}”. Ostatnie zmiany są nadal w pamięci.",
+    "save_recovery_continue": "Jeśli zdecydujesz się kontynuować bez zapisywania, ostrzeżenia o automatycznym zapisie zostaną wyciszone do następnego udanego zapisu.",
     "autosave_no_disk_space": "Za mało miejsca na dysku, aby automatycznie zapisać projekt w „{}”.",
     "training_init_unavailable": "Plik inicjalizacji treningu \"{}\" jest niedostępny; trening rozpocznie się od przywróconej chmury punktów.",
     "scene_filter": "Filtr: \"{}\"",

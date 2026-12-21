@@ -3102,6 +3102,7 @@
     "success": "파일 연결이 성공적으로 등록되었습니다."
   },
   "error_actions": {
+    "save_elsewhere": "다른 위치에 저장...",
     "retry": "다시 시도",
     "choose_path": "위치 선택...",
     "open_log": "로그 열기",
@@ -3403,6 +3404,9 @@
     "environment_map_failed": "환경 맵 \"{}\"을(를) 읽을 수 없습니다. 이전 환경이 유지되었습니다.",
     "training_save_no_memory": "프로젝트를 저장하지 못했습니다: {}",
     "autosave_deferred_no_memory": "자동 저장이 일시 중지되었습니다: 여유 메모리가 부족합니다. 메모리가 확보되면 자동 저장이 재개됩니다.",
+    "project_save_recovery": "프로젝트를 “{}”에 저장할 수 없습니다. 최근 변경 사항이 저장되지 않았습니다.",
+    "autosave_recovery": "프로젝트를 “{}”에 자동 저장할 수 없습니다. 최근 변경 사항은 메모리에 남아 있습니다.",
+    "save_recovery_continue": "저장하지 않고 계속하면 다음에 저장이 성공할 때까지 자동 저장 경고가 표시되지 않습니다.",
     "autosave_no_disk_space": "\"{}\"에 프로젝트를 자동 저장할 디스크 공간이 부족합니다.",
     "training_init_unavailable": "학습 초기화 파일 \"{}\"을(를) 사용할 수 없습니다. 복원된 포인트 클라우드에서 학습을 시작합니다.",
     "scene_filter": "필터: \"{}\"",
