@@ -747,6 +747,7 @@ class SlamHandoffMixin:
         if not requested.exists() or not callable(confirm):
             return False
         next_target = self._next_available_path(requested)
+        session = self.session
         tr = lf.ui.tr
         overwrite_label = tr("export.overwrite")
         new_folder_label = f"Use {next_target.name}"
@@ -754,6 +755,7 @@ class SlamHandoffMixin:
         def on_confirm(button):
             if (self.loading or self.slam_phase != "done"
                     or self.handoff_phase not in ("ready", "error")
+                    or self.session is not session
                     or (scene_generation is not None and lf.slam._scene_epoch() != scene_generation)):
                 return
             if button == overwrite_label:
@@ -939,21 +941,27 @@ class SlamHandoffMixin:
     def train(self, output_dir: str | None = None, *, overwrite: bool = False, choose_destination: bool = False) -> None:
         if self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error"):
             return
+        session = self.session
+        scene_generation = lf.slam._scene_epoch()
         picked_destination = choose_destination and not (output_dir or self._cli_output_path)
         if picked_destination:
             target = self._choose_dataset_destination()
-            if target is None:
+            if (target is None or self.session is not session or lf.slam._scene_epoch() != scene_generation
+                    or self.loading or self.slam_phase != "done" or self.handoff_phase not in ("ready", "error")):
                 return
             output_dir = str(target)
-        # Ensure SAM preview worker is closed and polled down to idle before training begins.
-        self.sam.close()
-        self.error = ""
-        self.exported_dataset_dir = ""
-        self._handoff_scene_generation = lf.slam._scene_epoch()
+
+        def begin_handoff() -> None:
+            self.sam.close()
+            self.error = ""
+            self.exported_dataset_dir = ""
+            self._handoff_scene_generation = scene_generation
+
         explicit_export = bool(output_dir or self._cli_output_path)
-        frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
-        prepare = getattr(self.session, "_prepare_handoff", None)
+        prepare = getattr(session, "_prepare_handoff", None)
         if not explicit_export and callable(prepare):
+            begin_handoff()
+            frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
             progress_state = [None]
 
             def report(phase, completed, total):
@@ -976,16 +984,14 @@ class SlamHandoffMixin:
             self.status[5] = "running"
             self.touch()
             return
+
+        def launch(*, exact_path: bool | None = None, do_overwrite: bool = overwrite) -> None:
+            begin_handoff()
+            frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
+            self._export_for_training(output_dir, frame_sel, exact_path=exact_path, overwrite=do_overwrite)
+
         if not overwrite and (picked_destination or (not output_dir and self._cli_output_path)):
             requested = Path(output_dir or self._cli_output_path)
-            scene_generation = self._handoff_scene_generation
-
-            def launch(*, exact_path: bool, do_overwrite: bool) -> None:
-                self.error = ""
-                self.exported_dataset_dir = ""
-                self._handoff_scene_generation = scene_generation
-                self._export_for_training(output_dir, frame_sel, exact_path=exact_path, overwrite=do_overwrite)
-
             if self._prompt_existing_export_destination(
                 requested,
                 on_overwrite=lambda: launch(exact_path=True, do_overwrite=True),
@@ -993,7 +999,7 @@ class SlamHandoffMixin:
                 scene_generation=scene_generation,
             ):
                 return
-        self._export_for_training(output_dir, frame_sel, overwrite=overwrite)
+        launch()
 
     def _export_for_training(
         self, output_dir, frame_sel, *, exact_path: bool | None = None, overwrite: bool = False,

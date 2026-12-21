@@ -860,6 +860,8 @@ def test_train_with_existing_output_prompts_for_overwrite_or_suffixed_folder(
         (Path(path) / "images").mkdir()
 
     ctrl.session = SimpleNamespace(export_colmap=write_dataset)
+    ctrl.sam.close = Mock()
+    ctrl.error = "previous error"
 
     try:
         if pick_destination:
@@ -867,7 +869,9 @@ def test_train_with_existing_output_prompts_for_overwrite_or_suffixed_folder(
             assert ctrl.export_future is None
             confirm.assert_not_called()
             choose_folder.return_value = str(tmp_path)
-        ctrl.train(choose_destination=pick_destination)
+        ctrl.train(choose_destination=True)
+        if not pick_destination:
+            choose_folder.assert_not_called()
         confirm.assert_called_once()
         title, message, buttons, respond = confirm.call_args.args
         assert title == "capture.stage_dataset_export"
@@ -879,6 +883,9 @@ def test_train_with_existing_output_prompts_for_overwrite_or_suffixed_folder(
         respond(buttons[2])
         assert ctrl.export_future is None
         assert ctrl.handoff_phase == "ready"
+        assert ctrl._handoff_scene_generation is None
+        assert ctrl.error == "previous error"
+        ctrl.sam.close.assert_not_called()
 
         # Suffixed folder writes output_2 without mutating existing output.
         respond(buttons[1])
@@ -906,6 +913,39 @@ def test_train_with_existing_output_prompts_for_overwrite_or_suffixed_folder(
     assert not (existing / "masks").exists()
     assert sentinel.read_text(encoding="utf-8") == "unchanged"
     assert module.lf.load_file.call_args.args == (str(existing),)
+
+
+@pytest.mark.parametrize("scene_changes", [False, True])
+def test_capture_training_picker_revalidates_scene_before_export(capture_modules, monkeypatch, tmp_path, scene_changes):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    ctrl.session = SimpleNamespace(_prepare_handoff=Mock())
+    ctrl.sam.close = Mock()
+    ctrl._start_colmap_export = Mock()
+    generation = 1
+    monkeypatch.setattr(module.lf.slam, "_scene_epoch", lambda: generation)
+
+    def pick():
+        nonlocal generation
+        if scene_changes:
+            generation += 1
+        return str(tmp_path)
+
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", pick, raising=False)
+    ctrl.train(choose_destination=True)
+    ctrl.session._prepare_handoff.assert_not_called()
+    if scene_changes:
+        ctrl.sam.close.assert_not_called()
+        ctrl._start_colmap_export.assert_not_called()
+        assert ctrl._handoff_scene_generation is None
+    else:
+        ctrl.sam.close.assert_called_once()
+        ctrl._start_colmap_export.assert_called_once()
+        assert ctrl._start_colmap_export.call_args.args[0] == tmp_path / "walk_capture_dataset"
+        assert ctrl._start_colmap_export.call_args.kwargs["exact_path"] is True
 
 
 def test_export_dataset_overwrite_replaces_existing_destination(capture_modules, monkeypatch, tmp_path):
