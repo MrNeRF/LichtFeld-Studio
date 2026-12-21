@@ -1413,7 +1413,8 @@ namespace lfs::training {
         cropbox_roi_rows_ = {};
         cropbox_camera_centres_ = {};
         roi_camera_rays_ = {};
-        native_lens_validity_.clear();
+        if (native_lens_validity_)
+            native_lens_validity_->clear();
         depth_loss_scalar_ = {};
         depth_loss_grad_ = {};
         depth_loss_grad_alpha_ = {};
@@ -11186,7 +11187,10 @@ namespace lfs::training {
                     // the reported ROI loss; the photograph still holds content there, which splats reaching them
                     // could only fit through the fold.
                     const auto native_validity =
-                        fast_ctx ? native_lens_validity_.render_validity(*cam, *fast_ctx, output.image.stream())
+                        fast_ctx ? (native_lens_validity_
+                                        ? native_lens_validity_
+                                        : (native_lens_validity_ = std::make_unique<NativeLensValidityCache>()))
+                                       ->render_validity(*cam, *fast_ctx, output.image.stream())
                                  : lfs::core::Tensor{};
                     if (native_validity.is_valid()) {
                         roi_weight = roi_weight.is_valid() ? roi_weight * native_validity : native_validity;

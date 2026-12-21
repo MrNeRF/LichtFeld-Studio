@@ -39,7 +39,6 @@
 #include "optimizer/scheduler.hpp"
 #include "progress.hpp"
 #include "project_snapshot_chapters.hpp"
-#include "rasterization/fast_rasterizer.hpp"
 #include "strategies/istrategy.hpp"
 #include "training_cropbox_mask.hpp"
 #include "training_snapshot_service.hpp"
@@ -110,6 +109,7 @@ namespace lfs::vis::project {
 
 namespace lfs::training {
     class AdamOptimizer;
+    class NativeLensValidityCache;
     struct TrainerBilateralGridTestAccess;
     struct TrainerHoldoutAppearanceTestAccess;
     struct TrainerRetryTestAccess;
@@ -1257,7 +1257,7 @@ namespace lfs::training {
         core::Tensor cropbox_roi_rows_;
         core::Tensor cropbox_camera_centres_;
         core::Tensor roi_camera_rays_;
-        NativeLensValidityCache native_lens_validity_;
+        std::unique_ptr<NativeLensValidityCache> native_lens_validity_;
         core::Tensor depth_loss_scalar_;
         core::Tensor depth_loss_grad_;
         core::Tensor depth_loss_grad_alpha_;
