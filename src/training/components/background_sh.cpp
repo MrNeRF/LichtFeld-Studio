@@ -2302,7 +2302,7 @@ namespace lfs::training {
                 .srows = srows,
                 .off_x = off_x,
                 .off_y = off_y,
-                .max_finite_depth = 0.0f,
+                .max_finite_depth = (sfm_capture_radius_ > 0.0f) ? 8.0f * sfm_capture_radius_ : 0.0f,
                 .sup_count = u32_base,
                 .sup_zmin_bits = u32_base + ex_cells,
                 .edge_hits = u32_base + 2u * ex_cells,

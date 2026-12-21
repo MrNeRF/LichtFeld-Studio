@@ -888,7 +888,7 @@ namespace lfs::training::kernels {
             const float x = points[3 * i];
             const float y = points[3 * i + 1];
             const float z = points[3 * i + 2];
-            const float min_depth = (max_finite_depth > 0.0f) ? fminf(0.2f, 1e-3f * max_finite_depth) : 1e-3f;
+            constexpr float min_depth = 1e-3f;
             const float depth = m[8] * x + m[9] * y + m[10] * z + m[11];
             if (!(depth > min_depth) || !isfinite(depth) ||
                 (max_finite_depth > 0.0f && depth > max_finite_depth))
@@ -1135,7 +1135,7 @@ namespace lfs::training::kernels {
                         const float a = (dw1 * dv2 - dw2 * dv1) * inv_det;
                         const float b = (du1 * dw2 - du2 * dw1) * inv_det;
                         const float c = w0 - a * u0 - b * v0;
-                        if (!(c > 0.0f) || (max_finite_depth > 0.0f && c * max_finite_depth < 1.0f))
+                        if (!(c > 0.0f))
                             continue;
                         uint32_t mask = 0u;
                         int cnt = 0;
@@ -1181,7 +1181,7 @@ namespace lfs::training::kernels {
                             const float a = static_cast<float>((c00 * r0 + c01 * r1 + c02 * r2) * inv_d);
                             const float b = static_cast<float>((c01 * r0 + c11 * r1 + c12 * r2) * inv_d);
                             const float c = static_cast<float>((c02 * r0 + c12 * r1 + c22 * r2) * inv_d);
-                            if (c > 0.0f && (max_finite_depth <= 0.0f || c * max_finite_depth >= 1.0f)) {
+                            if (c > 0.0f) {
                                 uint32_t k_mask = 0u;
                                 int good_cnt = 0;
                                 for (int h = 0; h < nh; ++h) {
@@ -1233,7 +1233,6 @@ namespace lfs::training::kernels {
             const int rows,
             const int scols,
             const int srows,
-            const float max_finite_depth,
             const float4* __restrict__ patch_info,
             const float* __restrict__ cell_plane_z,
             const SfmMultiViewThumbs mv,
@@ -1249,7 +1248,7 @@ namespace lfs::training::kernels {
             const uint8_t flags = cell_flags[idx];
             if ((flags & kCellFiniteF) == 0u)
                 return;
-            const float min_depth = (max_finite_depth > 0.0f) ? fminf(0.2f, 1e-3f * max_finite_depth) : 1e-3f;
+            constexpr float min_depth = 1e-3f;
             const float min_dist2 = min_depth * min_depth;
             const float z_p = cell_plane_z[idx];
             if (!(z_p > min_depth) || !isfinite(z_p))
@@ -3183,7 +3182,7 @@ namespace lfs::training::kernels {
                                "SfM multiview thumbnail bank exceeds kMaxSfmThumbCount");
                 verify_finite_apertures_kernel<<<(scells + 255) / 256, 256, 0, stream>>>(
                     camera, kSupportPatch * geom->sup_scale, geom->sup_scale, cols, rows,
-                    geom->scols, geom->srows, geom->max_finite_depth,
+                    geom->scols, geom->srows,
                     patch_info, geom->cell_plane_z, geom->mv_thumbs, geom->cell_flags);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.verify_apertures");
             }
