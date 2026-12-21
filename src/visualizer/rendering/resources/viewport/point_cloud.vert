@@ -258,24 +258,26 @@ void main() {
         color = vec3(dot(color, vec3(0.2126, 0.7152, 0.0722)) * DEPTH_FILTER_BRIGHTNESS);
     }
 
-    uint selection_group = 0u;
-    if ((PC_FLAGS & FLAG_HAS_SELECTION) != 0) {
-        selection_group = min((selection_mask[mask_idx >> 2u] >> ((mask_idx & 3u) * 8u)) & 0xFFu, SELECTION_GROUP_MAX);
-    }
-    bool is_committed = selection_group > 0u;
-    bool is_preview = false;
-    if ((PC_FLAGS & FLAG_HAS_PREVIEW) != 0) {
-        bool in_preview = ((preview_selection_mask[mask_idx >> 2u] >> ((mask_idx & 3u) * 8u)) & 0xFFu) != 0u;
-        bool add_preview = (PC_FLAGS & FLAG_PREVIEW_ADD) != 0;
-        is_preview = (in_preview && !is_committed && add_preview) ||
-                     (in_preview && is_committed && !add_preview);
-    }
-    if (is_preview) {
-        color = mix(color, selection_colors[SELECTION_PREVIEW_COLOR_INDEX].xyz, SELECTION_PREVIEW_BLEND);
-        diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_PREVIEW_SCALE), 1.5, max_size);
-    } else if (is_committed) {
-        color = mix(color, selection_colors[selection_group].xyz, SELECTION_COMMITTED_BLEND);
-        diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_COMMITTED_SCALE), 1.5, max_size);
+    if (!dim) {
+        uint selection_group = 0u;
+        if ((PC_FLAGS & FLAG_HAS_SELECTION) != 0) {
+            selection_group = min((selection_mask[mask_idx >> 2u] >> ((mask_idx & 3u) * 8u)) & 0xFFu, SELECTION_GROUP_MAX);
+        }
+        bool is_committed = selection_group > 0u;
+        bool is_preview = false;
+        if ((PC_FLAGS & FLAG_HAS_PREVIEW) != 0) {
+            bool in_preview = ((preview_selection_mask[mask_idx >> 2u] >> ((mask_idx & 3u) * 8u)) & 0xFFu) != 0u;
+            bool add_preview = (PC_FLAGS & FLAG_PREVIEW_ADD) != 0;
+            is_preview = (in_preview && !is_committed && add_preview) ||
+                         (in_preview && is_committed && !add_preview);
+        }
+        if (is_preview) {
+            color = mix(color, selection_colors[SELECTION_PREVIEW_COLOR_INDEX].xyz, SELECTION_PREVIEW_BLEND);
+            diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_PREVIEW_SCALE), 1.5, max_size);
+        } else if (is_committed) {
+            color = mix(color, selection_colors[selection_group].xyz, SELECTION_COMMITTED_BLEND);
+            diameter_px = clamp(max(diameter_px + 2.0, diameter_px * SELECTION_COMMITTED_SCALE), 1.5, max_size);
+        }
     }
 
     gl_Position = clip;

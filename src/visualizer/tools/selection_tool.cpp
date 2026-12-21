@@ -227,11 +227,28 @@ namespace lfs::vis::tools {
     }
 
     void SelectionTool::storeDepthFilterRange(const float depth_near, const float depth_far,
-                                              const float frustum_half_width, const bool signed_near) {
+                                              const std::optional<float> frustum_half_width,
+                                              const bool signed_near) {
         const auto range = clampDepthFilterRange(depth_near, depth_far, signed_near);
         depth_near_ = range.depth_near;
         depth_far_ = range.depth_far;
-        depth_box_half_width_ = sanitizeDepthFilterHalfWidth(frustum_half_width);
+        if (frustum_half_width.has_value()) {
+            depth_box_half_width_ = sanitizeDepthFilterHalfWidth(*frustum_half_width);
+        } else {
+            depth_box_half_width_.reset();
+        }
+    }
+
+    void SelectionTool::setDepthFilterPanelRange(const bool enabled,
+                                                 const float depth_near,
+                                                 const float depth_far) {
+        storeDepthFilterRange(depth_near, depth_far, depth_box_half_width_, orthographicView());
+        depth_filter_enabled_ = enabled;
+        if (!tool_context_ || !isEnabled() ||
+            preserve_restored_render_state_) {
+            return;
+        }
+        applySelectionFilterSettings(*tool_context_);
     }
 
     void SelectionTool::setDepthFilterRange(const bool enabled,
@@ -254,16 +271,20 @@ namespace lfs::vis::tools {
     // Project restore runs before the saved projection is live, so the range keeps its sign
     // here. depthFilterVolume() still starts a perspective range at the eye.
     void SelectionTool::restoreDepthFilterRange(const float depth_near, const float depth_far,
-                                                const float frustum_half_width) {
-        storeDepthFilterRange(depth_near, depth_far, frustum_half_width, true);
+                                                const float frustum_half_width, const bool auto_box) {
+        const std::optional<float> width =
+            auto_box ? std::nullopt : std::optional<float>(sanitizeDepthFilterHalfWidth(frustum_half_width));
+        storeDepthFilterRange(depth_near, depth_far, width, true);
     }
 
     void SelectionTool::restoreDepthFilterBox(const glm::vec3& box_min, const glm::vec3& box_max) {
         // The filter frame looks down -Z. Boxes from before that convention held the range on +Z.
         const bool legacy_positive_z = box_min.z >= 0.0f && box_max.z > 0.0f;
-        restoreDepthFilterRange(legacy_positive_z ? box_min.z : -box_max.z,
-                                legacy_positive_z ? box_max.z : -box_min.z,
-                                0.0f);
+        const float near_depth = legacy_positive_z ? box_min.z : -box_max.z;
+        const float far_depth = legacy_positive_z ? box_max.z : -box_min.z;
+        const std::optional<float> explicit_width =
+            depthFilterSpansViewport(box_min, box_max) ? std::optional<float>(0.0f) : std::nullopt;
+        storeDepthFilterRange(near_depth, far_depth, explicit_width, true);
     }
 
     void SelectionTool::adjustDepthFar(const float scale) {
@@ -307,9 +328,35 @@ namespace lfs::vis::tools {
 
     DepthFilterVolume SelectionTool::depthFilterVolume(const ToolContext& ctx,
                                                        const bool orthographic) const {
-        const auto [aspect, panel_width_fraction] = depthFilterBoxLayout(ctx, filter_panel_);
-        return makeDepthFilterVolume(depth_near_, depth_far_, orthographic,
-                                     depth_box_half_width_, aspect, panel_width_fraction);
+        if (depth_box_half_width_.has_value()) {
+            const auto [aspect, panel_width_fraction] = depthFilterBoxLayout(ctx, filter_panel_);
+            return makeDepthFilterVolume(depth_near_, depth_far_, orthographic,
+                                         *depth_box_half_width_, aspect, panel_width_fraction);
+        }
+        const auto& bounds = ctx.getViewportBounds();
+        glm::vec2 panel_size{bounds.width, bounds.height};
+        const float full_aspect = (bounds.height > 0.0f) ? std::max(bounds.width / bounds.height, 0.1f) : 1.0f;
+        float focal_length_mm = lfs::rendering::DEFAULT_FOCAL_LENGTH_MM;
+        bool equirectangular = false;
+        float effective_ortho_scale = lfs::rendering::DEFAULT_ORTHO_SCALE;
+        if (const auto* const rm = ctx.getRenderingManager()) {
+            const auto settings = rm->getSettings();
+            focal_length_mm = settings.focal_length_mm;
+            equirectangular = settings.equirectangular;
+            const Viewport* owner_vp = &ctx.getViewport();
+            if (const auto info = rm->resolveViewerPanel(ctx.getViewport(),
+                                                         {bounds.x, bounds.y},
+                                                         {bounds.width, bounds.height},
+                                                         std::nullopt, filter_panel_)) {
+                panel_size = {info->width, info->height};
+                if (info->viewport) {
+                    owner_vp = info->viewport;
+                }
+            }
+            effective_ortho_scale = owner_vp->effectiveOrthoScale(settings.ortho_scale);
+        }
+        return makeAutoDepthFilterVolume(depth_near_, depth_far_, orthographic, equirectangular,
+                                         focal_length_mm, panel_size, full_aspect, effective_ortho_scale);
     }
 
     void SelectionTool::applySelectionFilterSettings(const ToolContext& ctx) const {

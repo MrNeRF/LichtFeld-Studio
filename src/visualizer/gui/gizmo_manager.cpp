@@ -135,6 +135,7 @@ namespace lfs::vis::gui {
             Viewport* viewport = nullptr;
             glm::vec2 pos{0.0f};
             glm::vec2 size{0.0f};
+            float axis_gizmo_top_clearance = 0.0f;
 
             [[nodiscard]] bool valid() const {
                 return viewport != nullptr && size.x > 0.0f && size.y > 0.0f;
@@ -265,7 +266,9 @@ namespace lfs::vis::gui {
             if (!panel.valid()) {
                 return std::nullopt;
             }
-            return buildViewportGizmoLayout(panel.viewport->getRotationMatrix(), panel.pos, panel.size,
+            const glm::vec2 gizmo_pos{panel.pos.x, panel.pos.y + panel.axis_gizmo_top_clearance};
+            const glm::vec2 gizmo_size{panel.size.x, std::max(0.0f, panel.size.y - panel.axis_gizmo_top_clearance)};
+            return buildViewportGizmoLayout(panel.viewport->getRotationMatrix(), gizmo_pos, gizmo_size,
                                             viewportGizmoUiScale());
         }
 
@@ -289,6 +292,8 @@ namespace lfs::vis::gui {
                 return panels;
             }
 
+            const float top_clearance =
+                viewer->getGuiManager() ? viewer->getGuiManager()->splitTopBarClearance() : 0.0f;
             if (const auto left_panel = rendering_manager->resolveViewerPanel(
                     viewer->getViewport(),
                     viewport_pos, viewport_size, std::nullopt, SplitViewPanelId::Left);
@@ -298,6 +303,7 @@ namespace lfs::vis::gui {
                     .viewport = left_panel->viewport,
                     .pos = {left_panel->x, left_panel->y},
                     .size = {left_panel->width, left_panel->height},
+                    .axis_gizmo_top_clearance = top_clearance,
                 });
             }
 
@@ -310,6 +316,7 @@ namespace lfs::vis::gui {
                     .viewport = right_panel->viewport,
                     .pos = {right_panel->x, right_panel->y},
                     .size = {right_panel->width, right_panel->height},
+                    .axis_gizmo_top_clearance = top_clearance,
                 });
             }
 

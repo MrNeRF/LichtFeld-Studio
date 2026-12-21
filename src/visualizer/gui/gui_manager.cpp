@@ -1556,13 +1556,19 @@ namespace lfs::vis::gui {
                 }
             }
 
+            const float top_clearance =
+                (rendering_manager.isIndependentSplitViewActive() && viewer.getGuiManager())
+                    ? viewer.getGuiManager()->splitTopBarClearance()
+                    : 0.0f;
             bool hover_taken = false;
             for (const auto& panel : panels) {
                 if (!panel.valid()) {
                     continue;
                 }
+                const glm::vec2 gizmo_pos{panel.pos.x, panel.pos.y + top_clearance};
+                const glm::vec2 gizmo_size{panel.size.x, std::max(0.0f, panel.size.y - top_clearance)};
                 const auto layout = buildViewportGizmoLayout(panel.viewport->getRotationMatrix(),
-                                                             panel.pos, panel.size, ui_scale);
+                                                             gizmo_pos, gizmo_size, ui_scale);
                 if (!layout) {
                     continue;
                 }
@@ -4546,11 +4552,10 @@ namespace lfs::vis::gui {
             addProjectedOverlayLine(params, panel, settings, a, b, glm::vec4(1.0f, 1.0f, 1.0f, 0.95f), 3.0f);
         }
 
-        // Depth filter guide. A finite camera-aligned box is drawn as that exact box. When the
-        // selection volume spans the whole viewport, the owning perspective/equirectangular panel
-        // still draws a 3D reference wireframe box between near and far so depth edits remain
-        // visible in 3D, an orthographic owner gets a crisp border (near and far coincide along
-        // parallel rays), and any other split panel sees the owner's full view volume.
+        // Depth filter guide. A finite box (including the GUI's automatic depth box) draws the
+        // exact 8 stored corners in every panel so outline, dimming, and selection match 1:1.
+        // An explicit whole-viewport slab draws only a crisp border on its owning panel rather
+        // than inventing a smaller finite wireframe that disagrees with the unbounded shader slab.
         void appendDepthFilterGuide(VulkanViewportPassParams& params,
                                     const VulkanGuidePanelTarget& panel,
                                     const RenderSettings& settings,
@@ -4568,74 +4573,25 @@ namespace lfs::vis::gui {
                 return;
             }
 
-            if (owner == &panel) {
-                if (panel.size.x <= 0.0f || panel.size.y <= 0.0f)
-                    return;
-                const bool panel_equirect = panel.camera_override
-                                                ? panel.camera_override->equirectangular
-                                                : settings.equirectangular;
-                const bool panel_ortho = !panel.camera_override && settings.orthographic && !panel_equirect;
-                if (panel_ortho) {
-                    constexpr float kInsetPx = 3.0f;
-                    const glm::vec2 lo = panel.pos + glm::vec2(kInsetPx);
-                    const glm::vec2 hi = panel.pos + panel.size - glm::vec2(kInsetPx);
-                    if (hi.x <= lo.x || hi.y <= lo.y)
-                        return;
-                    const std::array corners{lo, glm::vec2(hi.x, lo.y), hi, glm::vec2(lo.x, hi.y)};
-                    const lfs::rendering::OverlayClipRect clip{.min = panel.pos, .max = panel.pos + panel.size};
-                    for (size_t i = 0; i < corners.size(); ++i) {
-                        const auto& a = corners[i];
-                        const auto& b = corners[(i + 1) % corners.size()];
-                        appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
-                                               glm::vec4(0.0f, 0.0f, 0.0f, 0.75f), 4.0f, 0.0f, 0.0f, clip);
-                        appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
-                                               glm::vec4(1.0f, 1.0f, 1.0f, 0.90f), 2.0f, 0.0f, 0.0f, clip);
-                    }
-                    return;
-                }
-
-                const auto range = depthFilterRangeOfBox(settings.depth_filter_min, settings.depth_filter_max);
-                const float near_depth = std::max(range.depth_near, 0.0f);
-                const float far_depth = std::max(range.depth_far, near_depth + kDepthFilterMinRange);
-                const float panel_aspect = panel.size.x / panel.size.y;
-                const float full_aspect =
-                    (params.viewport_size.y > 0.0f) ? (params.viewport_size.x / params.viewport_size.y) : panel_aspect;
-                const float tan_half_fov =
-                    panel_equirect ? 0.0f : std::tan(lfs::rendering::focalLengthToVFovRad(settings.focal_length_mm) * 0.5f);
-                const glm::vec2 half_extents =
-                    depthFilterOwnerGuideHalfExtents(far_depth, panel_aspect, full_aspect, tan_half_fov);
-                draw(boxCorners(glm::vec3(-half_extents, -far_depth),
-                                glm::vec3(half_extents, -near_depth),
-                                filter_to_world));
+            if (owner != &panel || panel.size.x <= 0.0f || panel.size.y <= 0.0f) {
                 return;
             }
-            if (!owner || owner == &panel || owner->size.x <= 0.0f || owner->size.y <= 0.0f)
-                return;
 
-            const auto range = depthFilterRangeOfBox(settings.depth_filter_min, settings.depth_filter_max);
-            const float aspect = owner->size.x / owner->size.y;
-            const bool orthographic = settings.orthographic && !settings.equirectangular;
-            const float ortho_half_height =
-                0.5f * owner->size.y / owner->viewport->effectiveOrthoScale(settings.ortho_scale);
-            const float tan_half_fov = std::tan(lfs::rendering::focalLengthToVFovRad(settings.focal_length_mm) * 0.5f);
-            // Half extents of the owner's view at a depth. A perspective view starts at the eye.
-            const auto rect = [&](const float depth) {
-                const float half_height = orthographic ? ortho_half_height : depth * tan_half_fov;
-                return glm::vec3(half_height * aspect, half_height, depth);
-            };
-            const auto near_rect = rect(orthographic ? range.depth_near : std::max(range.depth_near, 0.0f));
-            const auto far_rect = rect(range.depth_far);
-            std::array<glm::vec3, 8> corners{};
-            const std::array signs{glm::vec2(-1.0f, -1.0f), glm::vec2(1.0f, -1.0f), glm::vec2(1.0f, 1.0f),
-                                   glm::vec2(-1.0f, 1.0f)};
-            for (size_t i = 0; i < signs.size(); ++i) {
-                const auto place = [&](const glm::vec3& r) {
-                    return glm::vec3(filter_to_world * glm::vec4(signs[i].x * r.x, signs[i].y * r.y, -r.z, 1.0f));
-                };
-                corners[i] = place(far_rect);
-                corners[i + 4] = place(near_rect);
+            constexpr float kInsetPx = 3.0f;
+            const glm::vec2 lo = panel.pos + glm::vec2(kInsetPx);
+            const glm::vec2 hi = panel.pos + panel.size - glm::vec2(kInsetPx);
+            if (hi.x <= lo.x || hi.y <= lo.y)
+                return;
+            const std::array corners{lo, glm::vec2(hi.x, lo.y), hi, glm::vec2(lo.x, hi.y)};
+            const lfs::rendering::OverlayClipRect clip{.min = panel.pos, .max = panel.pos + panel.size};
+            for (size_t i = 0; i < corners.size(); ++i) {
+                const auto& a = corners[i];
+                const auto& b = corners[(i + 1) % corners.size()];
+                appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
+                                       glm::vec4(0.0f, 0.0f, 0.0f, 0.75f), 4.0f, 0.0f, 0.0f, clip);
+                appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
+                                       glm::vec4(1.0f, 1.0f, 1.0f, 0.90f), 2.0f, 0.0f, 0.0f, clip);
             }
-            draw(corners);
         }
 
         void appendCropAndFilterOverlays(VulkanViewportPassParams& params,

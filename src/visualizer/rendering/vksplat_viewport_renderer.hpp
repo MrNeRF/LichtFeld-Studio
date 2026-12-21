@@ -227,6 +227,35 @@ namespace lfs::vis {
         // Keeps a pending reservation alive and reports whether the next render
         // could claim the arena without waiting.
         [[nodiscard]] bool pollArenaHandoff();
+        // Non-blocking admission preflight for both passive training previews
+        // and explicit navigation/edit requests. Harvests completed GPU
+        // timestamps, reserves/renews the handoff token, withdraws obsolete
+        // owed turns when training is paused or idle past grace, and reports
+        // whether the arena can be claimed immediately.
+        [[nodiscard]] bool pollOrReserveArenaForRender(bool is_explicit_edit,
+                                                       bool trainer_actively_running = true);
+        // Coordinates a multi-panel split-view render during live training as a
+        // single shared-scratch arena turn so the left panel cannot starve the
+        // right panel behind its own GPU release event.
+        class ScopedSharedScratchGroup {
+        public:
+            ScopedSharedScratchGroup() = default;
+            explicit ScopedSharedScratchGroup(VksplatViewportRenderer* owner) noexcept;
+            ~ScopedSharedScratchGroup();
+            ScopedSharedScratchGroup(const ScopedSharedScratchGroup&) = delete;
+            ScopedSharedScratchGroup& operator=(const ScopedSharedScratchGroup&) = delete;
+            ScopedSharedScratchGroup(ScopedSharedScratchGroup&& other) noexcept;
+            ScopedSharedScratchGroup& operator=(ScopedSharedScratchGroup&&) = delete;
+
+        private:
+            VksplatViewportRenderer* owner_ = nullptr;
+        };
+        [[nodiscard]] ScopedSharedScratchGroup scopedSharedScratchGroup() noexcept {
+            return ScopedSharedScratchGroup(this);
+        }
+        // Opportunistically collects completed Vulkan GPU timestamp slots so
+        // viewer GPU turn cost updates without waiting for the 13-slot ring wrap.
+        void harvestCompletedGpuTimings();
         // Reserves the arena and waits, holding no lock, until the next render can
         // claim it or the timeout passes.
         [[nodiscard]] bool waitForArenaHandoff(std::chrono::milliseconds timeout);
@@ -714,6 +743,39 @@ namespace lfs::vis {
         mutable std::array<ReadbackSlotResources, ReadbackTicketRing::kRingSize> readback_slots_{};
         mutable VkSemaphore readback_timeline_ = VK_NULL_HANDLE;
         mutable std::uint64_t next_readback_ticket_ = 0;
+        struct PendingSharedScratchTiming {
+            VkSemaphore signal_semaphore = VK_NULL_HANDLE;
+            std::uint64_t completion_value = 0;
+            std::uint64_t arena_generation = 0;
+            std::uint64_t turn_id = 0;
+            bool is_turn_final = true;
+        };
+        static constexpr std::size_t kPendingTimingCapacity = 32;
+        // Allocation-free fixed ring declared before renderer_ so timer
+        // callbacks fired during teardown see live storage and post-submit
+        // recording is strictly noexcept.
+        std::array<PendingSharedScratchTiming, kPendingTimingCapacity> pending_shared_scratch_timings_{};
+        std::size_t pending_timing_head_ = 0;
+        std::size_t pending_timing_count_ = 0;
+        std::uint64_t shared_scratch_turn_serial_ = 0;
+        std::uint64_t active_timing_turn_id_ = 0;
+        double active_timing_turn_ms_ = 0.0;
+        void recordSharedScratchTiming(VkSemaphore signal_semaphore,
+                                       std::uint64_t completion_value,
+                                       std::uint64_t arena_generation,
+                                       std::uint64_t turn_id,
+                                       bool is_turn_final) noexcept;
+        void clearPendingSharedScratchTimings() noexcept {
+            pending_timing_head_ = 0;
+            pending_timing_count_ = 0;
+            active_timing_turn_id_ = 0;
+            active_timing_turn_ms_ = 0.0;
+        }
+        std::size_t pending_group_scratch_bytes_ = 0;
+        struct SharedScratchGroupState;
+        std::unique_ptr<SharedScratchGroupState> shared_scratch_group_;
+        void beginSharedScratchGroup() noexcept;
+        void endSharedScratchGroup() noexcept;
         VulkanGSRenderer renderer_;
         VulkanGSPipelineBuffers buffers_;
         struct LodUploadSignature {
@@ -902,6 +964,10 @@ namespace lfs::vis {
         // render-complete timeline value at which they become safe to free.
         std::vector<std::pair<std::uint64_t, VulkanContext::ExternalBuffer>>
             retired_scratch_buffers_;
+        // Shared-scratch blocks whose Vulkan drain failed (timeout/quarantine),
+        // retained until process exit so orphaned GPU DMA never hits freed pages.
+        std::vector<std::pair<std::shared_ptr<lfs::core::ExportableBlock>, VulkanContext::ExternalBuffer>>
+            quarantined_scratch_buffers_;
         // Private VMA scratch buffers awaiting the same timeline retirement.
         std::vector<std::pair<std::uint64_t, _VulkanBuffer>> retired_private_scratch_buffers_;
 
@@ -927,6 +993,7 @@ namespace lfs::vis {
 
         cudaStream_t render_stream_ = nullptr;
         std::uint64_t arena_handoff_token_ = 0;
+        std::chrono::steady_clock::time_point handoff_wait_started_at_{};
         bool camera_navigating_ = false;
 
         std::function<void(std::uint64_t)> live_submit_callback_;
@@ -951,6 +1018,10 @@ namespace lfs::vis {
         // Async RAD page streaming: decoded pages are packed and copied on the
         // engine's own thread/stream; render frames only publish completions.
         CudaTimelineHandoff lod_engine_timeline_{};
+        std::uint64_t pending_lod_engine_wait_value_ = 0;
+        std::uint64_t submitted_lod_engine_wait_value_ = 0;
+        std::array<std::uint64_t, kInputRingSize> pending_lod_resident_wait_values_{};
+        std::array<std::uint64_t, kInputRingSize> submitted_lod_resident_wait_values_{};
         LodUploadEngine lod_upload_engine_;
         std::uint64_t lod_upload_log_batches_ = 0;
         bool lod_upload_log_converged_ = false;

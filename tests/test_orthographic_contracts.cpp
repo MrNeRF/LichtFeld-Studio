@@ -844,6 +844,51 @@ namespace lfs::vis {
         EXPECT_GE(aerial.y, 0.06f * 200.0f * kTanHalfFov35mm - 1e-5f);
     }
 
+    TEST(DepthFilterContract, AutoDepthFilterVolumeMatchesFiniteBoxInPerspectiveAndOrthographic) {
+        constexpr glm::vec2 kPanelSize{1600.0f, 900.0f};
+        constexpr float kAspect = 16.0f / 9.0f;
+
+        const auto persp = makeAutoDepthFilterVolume(
+            0.0f, 6.0f, /*orthographic=*/false, /*equirectangular=*/false,
+            35.0f, kPanelSize, kAspect, 100.0f);
+        EXPECT_FALSE(depthFilterSpansViewport(persp.box_min, persp.box_max));
+        EXPECT_NEAR(persp.box_max.x, kDefaultDepthFilterGuideHalfWidth, 1e-4f);
+        EXPECT_NEAR(persp.box_max.y, kDefaultDepthFilterGuideHalfWidth / kAspect, 1e-4f);
+        EXPECT_FLOAT_EQ(persp.box_min.z, -6.0f);
+        EXPECT_FLOAT_EQ(persp.box_max.z, 0.0f);
+
+        const auto ortho = makeAutoDepthFilterVolume(
+            -3.0f, 5.0f, /*orthographic=*/true, /*equirectangular=*/false,
+            35.0f, kPanelSize, kAspect, /*effective_ortho_scale=*/200.0f);
+        EXPECT_FALSE(depthFilterSpansViewport(ortho.box_min, ortho.box_max));
+        EXPECT_NEAR(ortho.box_max.x, (1600.0f - 6.0f) / 400.0f, 1e-4f);
+        EXPECT_NEAR(ortho.box_max.y, (900.0f - 6.0f) / 400.0f, 1e-4f);
+        EXPECT_FLOAT_EQ(ortho.box_min.z, -5.0f);
+        EXPECT_FLOAT_EQ(ortho.box_max.z, 3.0f);
+
+        // SelectionTool defaults to automatic finite sizing and preserves it through panel range edits.
+        RenderingManager rm;
+        Viewport vp(1600, 900);
+        ToolContext ctx(&rm, nullptr, &vp, nullptr);
+        tools::SelectionTool tool;
+        ASSERT_TRUE(tool.initialize(ctx));
+        tool.setEnabled(true);
+        EXPECT_TRUE(tool.usesAutoDepthBox());
+        tool.setDepthFilterPanelRange(true, 0.5f, 8.0f);
+        EXPECT_TRUE(tool.usesAutoDepthBox());
+        const auto applied = rm.getSettings();
+        EXPECT_TRUE(applied.depth_filter_enabled);
+        EXPECT_FALSE(depthFilterSpansViewport(applied.depth_filter_min, applied.depth_filter_max));
+        EXPECT_FLOAT_EQ(applied.depth_filter_min.z, -8.0f);
+        EXPECT_FLOAT_EQ(applied.depth_filter_max.z, -0.5f);
+
+        // Explicit API slab width (0.0f) still creates an unbounded viewport slab.
+        tool.setDepthFilterRange(true, 0.5f, 8.0f, 0.0f);
+        EXPECT_FALSE(tool.usesAutoDepthBox());
+        EXPECT_TRUE(depthFilterSpansViewport(rm.getSettings().depth_filter_min, rm.getSettings().depth_filter_max));
+        tool.shutdown();
+    }
+
     TEST(DepthFilterContract, SignedDepthScrollIsInvertibleAcrossNegativeZeroAndPositive) {
         constexpr float kUp = 1.1f;
         constexpr float kDown = 1.0f / kUp;

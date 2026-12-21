@@ -241,24 +241,23 @@ namespace lfs::vis {
                 arena_->set_rendering_active(true);
                 render_pending_ = true;
                 try {
-                    // The UI thread barely waits for training: while the trainer
-                    // holds the frame, or its last frame still runs on the GPU,
-                    // this declines. Active waiters in the rendering manager
-                    // reserve the next available window before retrying.
-                    // An unbounded wait would deadlock on refining iterations,
-                    // where the trainer holds the frame while blocked on the
-                    // exclusive render lock our caller's shared lock excludes.
+                    // Strictly non-blocking claim: the caller preflights arena
+                    // readiness before entering the model-read epoch. Waiting
+                    // here would stall the GUI thread or deadlock on refining
+                    // iterations where training holds the arena while wanting
+                    // the exclusive render lock our caller's shared lock excludes.
                     const auto token = handoff_token ? *handoff_token : 0;
-                    auto frame_id = arena_->try_begin_render_frame_for(1, token);
+                    auto frame_id = arena_->try_begin_render_frame(token);
                     if (!frame_id) {
-                        // Explicit edits reserve while actively waiting; parked
-                        // passive previews reserve in queueSharedScratchRetry.
+                        // Callers park and retry non-blockingly via
+                        // queueSharedScratchRetry / pollParkedArenaRetry.
                         throw std::runtime_error("rasterizer arena is busy");
                     }
                     if (handoff_token && token != 0) {
                         *handoff_token = 0;
                     }
                     frame_id_ = *frame_id;
+                    arena_generation_ = arena_->turn_budget_generation();
                     frame_active_ = true;
                     // The guard claims the same offset-zero epoch as FastGS.
                     // The arena assertion covers the existing CUDA-event or
@@ -305,11 +304,22 @@ namespace lfs::vis {
                 }
             }
 
+            void abandonExternalBacking(const void* device_ptr) const noexcept {
+                if (arena_ && frame_active_ && device_ptr != nullptr) {
+                    arena_->abandon_external_backing_for_frame(frame_id_, device_ptr);
+                }
+            }
+
+            [[nodiscard]] std::uint64_t arenaGeneration() const noexcept {
+                return arena_generation_;
+            }
+
         private:
             lfs::core::RasterizerMemoryArena* arena_ = nullptr;
             lfs::core::RasterizerMemoryArena::RenderHandoffToken* handoff_token_ = nullptr;
             bool camera_navigating_ = false;
             std::uint64_t frame_id_ = 0;
+            std::uint64_t arena_generation_ = 0;
             bool frame_active_ = false;
             bool render_pending_ = false;
         };
@@ -2106,12 +2116,139 @@ namespace lfs::vis {
         }
     }
 
+    struct VksplatViewportRenderer::SharedScratchGroupState {
+        static constexpr std::size_t kMaxSubmissions = 8;
+        std::size_t depth = 0;
+        std::optional<RasterizerArenaRenderGuard> guard;
+        std::uint64_t last_submitted_value = 0;
+        std::uint64_t arena_generation = 0;
+        std::uint64_t turn_id = 0;
+        bool backing_abandoned = false;
+        std::array<std::pair<VkSemaphore, std::uint64_t>, kMaxSubmissions> submitted_timings{};
+        std::size_t submitted_count = 0;
+
+        void recordTimingSubmission(const VkSemaphore semaphore,
+                                    const std::uint64_t value) noexcept {
+            if (semaphore == VK_NULL_HANDLE || value == 0) {
+                return;
+            }
+            if (submitted_count < kMaxSubmissions) {
+                submitted_timings[submitted_count++] = {semaphore, value};
+            } else {
+                submitted_timings[kMaxSubmissions - 1u] = {semaphore, value};
+            }
+        }
+
+        void recordSubmission(const VkSemaphore render_semaphore,
+                              const std::uint64_t completion_value) noexcept {
+            last_submitted_value = completion_value;
+            recordTimingSubmission(render_semaphore, completion_value);
+        }
+    };
+
+    VksplatViewportRenderer::ScopedSharedScratchGroup::ScopedSharedScratchGroup(
+        VksplatViewportRenderer* const owner) noexcept
+        : owner_(owner) {
+        if (owner_) {
+            owner_->beginSharedScratchGroup();
+        }
+    }
+
+    VksplatViewportRenderer::ScopedSharedScratchGroup::ScopedSharedScratchGroup(
+        ScopedSharedScratchGroup&& other) noexcept
+        : owner_(std::exchange(other.owner_, nullptr)) {}
+
+    VksplatViewportRenderer::ScopedSharedScratchGroup::~ScopedSharedScratchGroup() {
+        if (owner_) {
+            owner_->endSharedScratchGroup();
+        }
+    }
+
+    void VksplatViewportRenderer::beginSharedScratchGroup() noexcept {
+        if (!shared_scratch_group_) {
+            try {
+                shared_scratch_group_ = std::make_unique<SharedScratchGroupState>();
+            } catch (const std::exception& e) {
+                LOG_ERROR("VkSplat shared scratch group allocation failed: {}", e.what());
+                return;
+            } catch (...) {
+                LOG_ERROR("VkSplat shared scratch group allocation failed with an unknown error");
+                return;
+            }
+        }
+        ++shared_scratch_group_->depth;
+    }
+
+    void VksplatViewportRenderer::endSharedScratchGroup() noexcept {
+        if (!shared_scratch_group_ || shared_scratch_group_->depth == 0) {
+            return;
+        }
+        --shared_scratch_group_->depth;
+        if (shared_scratch_group_->depth > 0) {
+            return;
+        }
+        auto& group = *shared_scratch_group_;
+        if (group.guard) {
+            if (!group.backing_abandoned &&
+                group.last_submitted_value != 0 &&
+                render_complete_cuda_.handle() != nullptr) {
+                group.guard->awaitVulkanRelease(
+                    render_complete_cuda_.handle(),
+                    group.last_submitted_value,
+                    render_stream_);
+            }
+            if (!group.backing_abandoned && group.submitted_count > 0) {
+                const std::uint64_t turn_id =
+                    group.turn_id != 0 ? group.turn_id : ++shared_scratch_turn_serial_;
+                for (std::size_t i = 0; i < group.submitted_count; ++i) {
+                    recordSharedScratchTiming(
+                        group.submitted_timings[i].first,
+                        group.submitted_timings[i].second,
+                        group.arena_generation,
+                        turn_id,
+                        /*is_turn_final=*/i + 1u == group.submitted_count);
+                }
+            }
+            group.guard.reset();
+        }
+        group.last_submitted_value = 0;
+        group.arena_generation = 0;
+        group.turn_id = 0;
+        group.backing_abandoned = false;
+        group.submitted_count = 0;
+    }
+
+    void VksplatViewportRenderer::recordSharedScratchTiming(
+        const VkSemaphore signal_semaphore,
+        const std::uint64_t completion_value,
+        const std::uint64_t arena_generation,
+        const std::uint64_t turn_id,
+        const bool is_turn_final) noexcept {
+        if (signal_semaphore == VK_NULL_HANDLE || completion_value == 0) {
+            return;
+        }
+        if (pending_timing_count_ == kPendingTimingCapacity) {
+            pending_timing_head_ = (pending_timing_head_ + 1u) % kPendingTimingCapacity;
+            --pending_timing_count_;
+        }
+        const std::size_t tail = (pending_timing_head_ + pending_timing_count_) % kPendingTimingCapacity;
+        pending_shared_scratch_timings_[tail] = PendingSharedScratchTiming{
+            .signal_semaphore = signal_semaphore,
+            .completion_value = completion_value,
+            .arena_generation = arena_generation,
+            .turn_id = turn_id,
+            .is_turn_final = is_turn_final,
+        };
+        ++pending_timing_count_;
+    }
+
     void VksplatViewportRenderer::requestArenaHandoff() {
         auto& arena = lfs::core::GlobalArenaManager::instance().get_arena();
         arena_handoff_token_ = arena.request_render_handoff(arena_handoff_token_);
     }
 
     void VksplatViewportRenderer::cancelArenaHandoff() {
+        handoff_wait_started_at_ = {};
         if (arena_handoff_token_ == 0) {
             return;
         }
@@ -2130,9 +2267,50 @@ namespace lfs::vis {
         camera_navigating_ = navigating;
     }
 
+    void VksplatViewportRenderer::harvestCompletedGpuTimings() {
+        if (!initialized_) {
+            return;
+        }
+        renderer_.harvestCompletedTimestamps();
+    }
+
     bool VksplatViewportRenderer::pollArenaHandoff() {
+        harvestCompletedGpuTimings();
         renewArenaHandoff();
         return lfs::core::GlobalArenaManager::instance().get_arena().render_frame_ready(arena_handoff_token_);
+    }
+
+    bool VksplatViewportRenderer::pollOrReserveArenaForRender(
+        const bool is_explicit_edit,
+        const bool trainer_actively_running) {
+        harvestCompletedGpuTimings();
+        auto& arena = lfs::core::GlobalArenaManager::instance().get_arena();
+        arena_handoff_token_ = arena.request_render_handoff(arena_handoff_token_);
+        if (arena_handoff_token_ == 0) {
+            handoff_wait_started_at_ = {};
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (!trainer_actively_running) {
+            // A paused trainer cannot run owed training turns; reclaim them
+            // immediately so passive and explicit refreshes never starve.
+            arena.withdraw_render_handoff_training_frames(arena_handoff_token_);
+            handoff_wait_started_at_ = {};
+        } else {
+            if (handoff_wait_started_at_ == std::chrono::steady_clock::time_point{}) {
+                handoff_wait_started_at_ = now;
+            } else if (now - handoff_wait_started_at_ >= kNavigationTrainingGrace) {
+                // Reclaim owed training turns only when training is idle; an
+                // active trainer retains its owed turns.
+                arena.withdraw_render_handoff_training_frames(arena_handoff_token_);
+            }
+            (void)is_explicit_edit;
+        }
+        const bool ready = arena.render_frame_ready(arena_handoff_token_);
+        if (ready) {
+            handoff_wait_started_at_ = {};
+        }
+        return ready;
     }
 
     bool VksplatViewportRenderer::waitForArenaHandoff(const std::chrono::milliseconds timeout) {
@@ -2391,6 +2569,28 @@ namespace lfs::vis {
         // Arena boundary callbacks take sync_mutex_ before readback_mutex_. Keep
         // cancellation in that same order so reset cannot invert the pair.
         cancelArenaHandoff();
+        clearPendingSharedScratchTimings();
+        pending_group_scratch_bytes_ = 0;
+        pending_lod_engine_wait_value_ = 0;
+        submitted_lod_engine_wait_value_ = 0;
+        pending_lod_resident_wait_values_.fill(0);
+        submitted_lod_resident_wait_values_.fill(0);
+        if (shared_scratch_group_) {
+            if (shared_scratch_group_->guard &&
+                shared_scratch_group_->last_submitted_value != 0 &&
+                render_complete_cuda_.handle() != nullptr) {
+                shared_scratch_group_->guard->awaitVulkanRelease(
+                    render_complete_cuda_.handle(),
+                    shared_scratch_group_->last_submitted_value,
+                    render_stream_);
+            }
+            shared_scratch_group_->guard.reset();
+            shared_scratch_group_->last_submitted_value = 0;
+            shared_scratch_group_->arena_generation = 0;
+            shared_scratch_group_->turn_id = 0;
+            shared_scratch_group_->submitted_count = 0;
+            shared_scratch_group_->depth = 0;
+        }
         std::lock_guard<std::mutex> readback_lock(readback_mutex_);
         retainPublishedSplitImages(VK_NULL_HANDLE, VK_NULL_HANDLE);
         live_submit_callback_ = {};
@@ -3609,9 +3809,8 @@ namespace lfs::vis {
             return std::unexpected(std::format("VkSplat LOD page upload signal failed: {}",
                                                timeline.cuda_semaphore.lastError()));
         }
-        renderer_.addTimelineWait(timeline.vk_semaphore.semaphore,
-                                  signal_value,
-                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        pending_lod_resident_wait_values_[ring_slot] =
+            std::max(pending_lod_resident_wait_values_[ring_slot], signal_value);
         lod_page_cache_.completeUploads(completed_uploads);
         const auto& page_snapshot = lod_page_cache_.snapshot();
         LOG_INFO("vksplat.lod_page_upload source=resident pages={} splats={} resident_chunks={} physical_pages={} generation={}",
@@ -4495,6 +4694,26 @@ namespace lfs::vis {
     void VksplatViewportRenderer::releaseScratchOnIdle(const bool release_shared,
                                                        const bool allow_shared_reclaim) {
         cancelArenaHandoff();
+        clearPendingSharedScratchTimings();
+        if (release_shared) {
+            pending_group_scratch_bytes_ = 0;
+        }
+        if (shared_scratch_group_) {
+            if (shared_scratch_group_->guard &&
+                shared_scratch_group_->last_submitted_value != 0 &&
+                render_complete_cuda_.handle() != nullptr) {
+                shared_scratch_group_->guard->awaitVulkanRelease(
+                    render_complete_cuda_.handle(),
+                    shared_scratch_group_->last_submitted_value,
+                    render_stream_);
+            }
+            shared_scratch_group_->guard.reset();
+            shared_scratch_group_->last_submitted_value = 0;
+            shared_scratch_group_->arena_generation = 0;
+            shared_scratch_group_->turn_id = 0;
+            shared_scratch_group_->submitted_count = 0;
+            shared_scratch_group_->depth = 0;
+        }
         std::lock_guard<std::mutex> readback_lock(readback_mutex_);
         if (context_ == nullptr) {
             return;
@@ -5219,7 +5438,7 @@ namespace lfs::vis {
             renderer_.setCpuTimerCallback([](const std::string_view name, const double ms) {
                 LOG_PERF("{} took {:.2f}ms", name, ms);
             });
-            renderer_.addTimerCallback([](const std::vector<std::pair<size_t, double>>& updates) {
+            renderer_.addTimerCallback([this](const std::vector<std::pair<size_t, double>>& updates) {
                 for (size_t stage = 0; stage < updates.size() && stage < PerfTimer::stage_count(); ++stage) {
                     const auto [count, seconds] = updates[stage];
                     if (count == 0)
@@ -5228,6 +5447,60 @@ namespace lfs::vis {
                              PerfTimer::stage_name(stage),
                              seconds * 1000.0,
                              count);
+                }
+                const auto [signal_sem, signal_val] = renderer_.activeTimerCallbackSignal();
+                const VkSemaphore retire_sem = renderer_.bufferRetireTimeline();
+                if (signal_sem == VK_NULL_HANDLE || signal_val == 0 ||
+                    (signal_sem != render_complete_timeline_ && signal_sem != retire_sem)) {
+                    return;
+                }
+                std::optional<PendingSharedScratchTiming> matched_timing;
+                std::size_t write_offset = 0;
+                for (std::size_t i = 0; i < pending_timing_count_; ++i) {
+                    const auto entry =
+                        pending_shared_scratch_timings_[(pending_timing_head_ + i) % kPendingTimingCapacity];
+                    if (entry.signal_semaphore == signal_sem && entry.completion_value <= signal_val) {
+                        if (entry.completion_value == signal_val) {
+                            matched_timing = entry;
+                        }
+                        continue;
+                    }
+                    pending_shared_scratch_timings_[(pending_timing_head_ + write_offset) % kPendingTimingCapacity] =
+                        entry;
+                    ++write_offset;
+                }
+                pending_timing_count_ = write_offset;
+                if (pending_timing_count_ == 0) {
+                    pending_timing_head_ = 0;
+                }
+                if (matched_timing.has_value()) {
+                    double batch_ms = 0.0;
+                    if (updates.size() > static_cast<size_t>(PerfTimer::ViewportFrame) &&
+                        updates[PerfTimer::ViewportFrame].first > 0) {
+                        batch_ms = updates[PerfTimer::ViewportFrame].second * 1000.0;
+                    } else {
+                        for (size_t stage = 0; stage < updates.size() && stage < PerfTimer::stage_count(); ++stage) {
+                            if (stage == static_cast<size_t>(PerfTimer::ViewportFrame) || updates[stage].first == 0) {
+                                continue;
+                            }
+                            batch_ms += updates[stage].second * 1000.0;
+                        }
+                    }
+                    if (active_timing_turn_id_ != matched_timing->turn_id) {
+                        active_timing_turn_id_ = matched_timing->turn_id;
+                        active_timing_turn_ms_ = 0.0;
+                    }
+                    active_timing_turn_ms_ += batch_ms;
+                    if (matched_timing->is_turn_final) {
+                        const double total_turn_ms = active_timing_turn_ms_;
+                        active_timing_turn_id_ = 0;
+                        active_timing_turn_ms_ = 0.0;
+                        if (total_turn_ms > 0.0) {
+                            if (auto* arena = lfs::core::GlobalArenaManager::instance().try_get_arena()) {
+                                arena->record_viewer_gpu_time(total_turn_ms, matched_timing->arena_generation);
+                            }
+                        }
+                    }
                 }
             });
 
@@ -9262,6 +9535,24 @@ namespace lfs::vis {
         }
 
         std::expected<InputBindingResult, std::string> input_binding = InputBindingResult{};
+        // Discard transient per-frame waits if preparation aborts before
+        // DeviceGuard enters a command batch. Persistent LOD upload waits are
+        // tracked separately in pending_lod_*_wait_value_ and re-attached on the
+        // next batch until vkQueueSubmit actually consumes them.
+        bool command_batch_entered = false;
+        const auto pending_wait_cleanup = ScopeExit([&] {
+            if (!command_batch_entered) {
+                for (const auto& timeline : upload_timelines_) {
+                    renderer_.discardPendingTimelineWaitsFor(timeline.vk_semaphore.semaphore);
+                }
+                renderer_.discardPendingTimelineWaitsFor(
+                    overlay_upload_timelines_[ring_slot].vk_semaphore.semaphore);
+                renderer_.discardPendingTimelineWaitsFor(lod_engine_timeline_.vk_semaphore.semaphore);
+                if (vulkan_render_complete_timeline_ != VK_NULL_HANDLE) {
+                    renderer_.discardPendingTimelineWaitsFor(vulkan_render_complete_timeline_);
+                }
+            }
+        });
         if (lod_page_inputs_active) {
             if (auto ok = ensureLodPageInputStorage(context,
                                                     splat_data,
@@ -9284,9 +9575,9 @@ namespace lfs::vis {
                 }
                 lod_page_cache_.completeUploads(published);
                 if (published_pages > 0) {
-                    renderer_.addTimelineWait(lod_engine_timeline_.vk_semaphore.semaphore,
-                                              lod_upload_engine_.lastPublishedSignalValue(),
-                                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                    pending_lod_engine_wait_value_ =
+                        std::max(pending_lod_engine_wait_value_,
+                                 lod_upload_engine_.lastPublishedSignalValue());
                     logLodUploadProgress(published_pages);
                 }
             }
@@ -9680,6 +9971,10 @@ namespace lfs::vis {
                 completion_value);
         };
 
+        const bool use_group_guard =
+            synchronize_input_upload && shared_scratch_group_ && shared_scratch_group_->depth > 0;
+        auto& active_shared_guard =
+            use_group_guard ? shared_scratch_group_->guard : shared_arena_guard;
         if (synchronize_input_upload) {
             // A busy training arena makes this frame fall back to the cached viewport.
             // Do not resize output images until this render is guaranteed to proceed.
@@ -9687,55 +9982,101 @@ namespace lfs::vis {
             const std::size_t required_shared_scratch =
                 estimateSharedScratchBytes(active_splat_count, visible_capacity, higs_active,
                                            wave_capacity, image_width, image_height);
+            if (!use_group_guard) {
+                pending_group_scratch_bytes_ = 0;
+            }
             shared_scratch_attempt_id = ++shared_scratch_attempt_serial_;
             // Refresh an owned lease at the actual admission point. Frame
             // preparation can be variable, while the trainer pause remains
             // bounded if this retry is abandoned before reaching here.
             renewArenaHandoff();
-            if (auto ok = ensureSharedScratchArena(context, required_shared_scratch); ok) {
-                try {
-                    if (!shared_arena_guard) {
-                        shared_arena_guard.emplace(&arena_handoff_token_, camera_navigating_);
-                    }
-                    // Pause can detach after ensureSharedScratchArena checked
-                    // installation but before this frame acquired ownership.
-                    // Never bind the retained block against an unrelated arena.
-                    if (!lfs::core::GlobalArenaManager::instance().get_arena().using_external_backing(
-                            shared_scratch_.block->device_ptr)) {
-                        shared_scratch_.installed_in_training_arena = false;
-                        shared_arena_guard.reset();
-                        return std::unexpected("VkSplat shared scratch training rasterizer arena is busy");
-                    }
-                    // Now that the render owns the arena frame (training is
-                    // excluded), it is safe to re-import the block if training grew
-                    // it in place since the last frame — the handle/size are stable.
-                    if (auto rok = reimportSharedScratchIfGrown(context); !rok) {
-                        shared_arena_guard.reset();
-                        return std::unexpected(rok.error());
-                    }
-                    bindSharedScratchBuffers(active_splat_count, visible_capacity, higs_active,
-                                             wave_capacity, image_width, image_height);
-                    shared_scratch_bound = true;
-                    LOG_PERF("vksplat.memory.shared_scratch required={}MiB capacity={}MiB wave_capacity={} sort_region_elems={} splats={}",
-                             required_shared_scratch >> 20,
-                             shared_scratch_.bytes >> 20,
-                             wave_capacity,
-                             sort_region_elems,
-                             active_splat_count);
-                } catch (const std::exception& e) {
-                    if (context_)
-                        context_->noteFailure(e);
-                    shared_arena_guard.reset();
-                    detachSharedScratchBuffers();
+
+            // Never attempt external backing growth while a split group already
+            // holds the arena frame (growth waits for active_frames_ == 0 and
+            // would self-stall). Remember the larger requirement and grow before
+            // acquiring the grouped guard on the next attempt.
+            if (use_group_guard && active_shared_guard) {
+                if (!shared_scratch_.block || shared_scratch_.bytes < required_shared_scratch) {
+                    pending_group_scratch_bytes_ =
+                        std::max(pending_group_scratch_bytes_, required_shared_scratch);
                     return std::unexpected(std::format(
-                        "VkSplat shared scratch activation failed: {}; reason={}",
+                        "{}; reason=VkSplat shared scratch training rasterizer arena is busy (deferred split growth to {}MiB)",
                         shared_scratch_context(),
-                        e.what()));
+                        (pending_group_scratch_bytes_ + (1u << 20) - 1u) >> 20));
                 }
             } else {
-                return std::unexpected(std::format("{}; reason={}",
-                                                   shared_scratch_context(),
-                                                   ok.error()));
+                const std::size_t ensure_bytes =
+                    use_group_guard
+                        ? std::max(required_shared_scratch, pending_group_scratch_bytes_)
+                        : required_shared_scratch;
+                if (auto ok = ensureSharedScratchArena(context, ensure_bytes); !ok) {
+                    return std::unexpected(std::format("{}; reason={}",
+                                                       shared_scratch_context(),
+                                                       ok.error()));
+                }
+                if (shared_scratch_.bytes >= pending_group_scratch_bytes_) {
+                    pending_group_scratch_bytes_ = 0;
+                }
+            }
+
+            // Group teardown exclusively owns releasing a grouped guard so an
+            // activation error on a later split panel can never drop the arena
+            // guard before awaitVulkanRelease() covers an already-submitted panel.
+            const auto release_guard_on_activation_error = [&]() noexcept {
+                if (!use_group_guard) {
+                    active_shared_guard.reset();
+                }
+            };
+            try {
+                if (!active_shared_guard) {
+                    active_shared_guard.emplace(&arena_handoff_token_, camera_navigating_);
+                    if (use_group_guard) {
+                        shared_scratch_group_->arena_generation = active_shared_guard->arenaGeneration();
+                        shared_scratch_group_->turn_id = ++shared_scratch_turn_serial_;
+                    }
+                }
+                // Pause can detach after ensureSharedScratchArena checked
+                // installation but before this frame acquired ownership.
+                // Never bind the retained block against an unrelated arena.
+                if (!lfs::core::GlobalArenaManager::instance().get_arena().using_external_backing(
+                        shared_scratch_.block->device_ptr)) {
+                    shared_scratch_.installed_in_training_arena = false;
+                    release_guard_on_activation_error();
+                    return std::unexpected("VkSplat shared scratch training rasterizer arena is busy");
+                }
+                // Now that the render owns the arena frame (training is
+                // excluded), it is safe to re-import the block if training grew
+                // it in place since the last frame — the handle/size are stable.
+                if (auto rok = reimportSharedScratchIfGrown(context); !rok) {
+                    release_guard_on_activation_error();
+                    return std::unexpected(rok.error());
+                }
+                bindSharedScratchBuffers(active_splat_count, visible_capacity, higs_active,
+                                         wave_capacity, image_width, image_height);
+                shared_scratch_bound = true;
+                // Order a second split-view panel strictly after the first
+                // panel's compute work on the same shared scratch block.
+                if (use_group_guard && shared_scratch_group_->last_submitted_value != 0 &&
+                    vulkan_render_complete_timeline_ != VK_NULL_HANDLE) {
+                    renderer_.addTimelineWait(vulkan_render_complete_timeline_,
+                                              shared_scratch_group_->last_submitted_value,
+                                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                }
+                LOG_PERF("vksplat.memory.shared_scratch required={}MiB capacity={}MiB wave_capacity={} sort_region_elems={} splats={}",
+                         required_shared_scratch >> 20,
+                         shared_scratch_.bytes >> 20,
+                         wave_capacity,
+                         sort_region_elems,
+                         active_splat_count);
+            } catch (const std::exception& e) {
+                if (context_)
+                    context_->noteFailure(e);
+                release_guard_on_activation_error();
+                detachSharedScratchBuffers();
+                return std::unexpected(std::format(
+                    "VkSplat shared scratch activation failed: {}; reason={}",
+                    shared_scratch_context(),
+                    e.what()));
             }
         }
 
@@ -9783,9 +10124,124 @@ namespace lfs::vis {
         const bool reuse_stochastic_tiles = reuse_stochastic_projection && projection_cache.tiles.has_value();
         LOG_PERF("vksplat.stochastic.projection_reuse={} samples={} wave_count={}",
                  reuse_stochastic_projection, stochastic_frame.samples, projection_cache.wave_count);
+        // Attach any outstanding LOD publication waits right before entering
+        // the command batch; synchronize our watermark against the pipeline's
+        // actually submitted wait values on every exit (including mid-batch
+        // growth splits that submit before a later recording failure).
+        const VkSemaphore buffer_retire_timeline = renderer_.bufferRetireTimeline();
+        const std::uint64_t retire_signal_before_batch =
+            renderer_.lastSubmittedTimelineSignalValue(buffer_retire_timeline);
+        const std::uint64_t attached_lod_engine_wait =
+            (lod_engine_timeline_.vk_semaphore.semaphore != VK_NULL_HANDLE &&
+             pending_lod_engine_wait_value_ > submitted_lod_engine_wait_value_)
+                ? pending_lod_engine_wait_value_
+                : 0u;
+        std::array<std::uint64_t, kInputRingSize> attached_lod_resident_waits{};
+        for (std::size_t i = 0; i < kInputRingSize; ++i) {
+            if (upload_timelines_[i].vk_semaphore.semaphore != VK_NULL_HANDLE &&
+                pending_lod_resident_wait_values_[i] > submitted_lod_resident_wait_values_[i]) {
+                attached_lod_resident_waits[i] = pending_lod_resident_wait_values_[i];
+            }
+        }
+        const auto sync_submitted_lod_waits = [&]() noexcept {
+            if (lod_engine_timeline_.vk_semaphore.semaphore != VK_NULL_HANDLE) {
+                submitted_lod_engine_wait_value_ = std::max(
+                    submitted_lod_engine_wait_value_,
+                    renderer_.lastSubmittedTimelineWaitValue(lod_engine_timeline_.vk_semaphore.semaphore));
+            }
+            for (std::size_t i = 0; i < kInputRingSize; ++i) {
+                if (upload_timelines_[i].vk_semaphore.semaphore != VK_NULL_HANDLE) {
+                    submitted_lod_resident_wait_values_[i] = std::max(
+                        submitted_lod_resident_wait_values_[i],
+                        renderer_.lastSubmittedTimelineWaitValue(upload_timelines_[i].vk_semaphore.semaphore));
+                }
+            }
+        };
+        const auto retire_orphaned_growth_split_work = [&]() noexcept {
+            const std::uint64_t retire_after =
+                renderer_.lastSubmittedTimelineSignalValue(buffer_retire_timeline);
+            if (retire_after <= retire_signal_before_batch) {
+                return;
+            }
+            // Mid-batch buffer growth submitted an earlier half of this frame
+            // on buffer_retire_timeline_ before recording aborted without
+            // submitting render_complete_timeline_. Drain pending batches so
+            // shared scratch cannot be handed back to CUDA while that GPU work
+            // is still reading it. If draining fails (timeout/quarantine),
+            // detach and retain the shared scratch block so CUDA allocates a
+            // fresh private arena and never overwrites live Vulkan DMA pages.
+            const auto abandon_shared_scratch = [&]() noexcept {
+                if (!active_shared_guard || !shared_scratch_.block) {
+                    return;
+                }
+                if (shared_scratch_bound) {
+                    detachSharedScratchBuffers();
+                    shared_scratch_bound = false;
+                }
+                active_shared_guard->abandonExternalBacking(shared_scratch_.block->device_ptr);
+                shared_scratch_.installed_in_training_arena = false;
+                if (use_group_guard) {
+                    shared_scratch_group_->backing_abandoned = true;
+                }
+                try {
+                    quarantined_scratch_buffers_.emplace_back(
+                        std::move(shared_scratch_.block),
+                        shared_scratch_.imported_buffer);
+                } catch (...) {
+                    LOG_ERROR("VkSplat failed to record quarantined scratch block; leaving block detached");
+                }
+                shared_scratch_.block.reset();
+                shared_scratch_.imported_buffer = {};
+                shared_scratch_.bytes = 0;
+                ++shared_scratch_.generation;
+            };
+            try {
+                renderer_.waitForPendingBatch();
+            } catch (const std::exception& wait_err) {
+                if (context_)
+                    context_->noteFailure(wait_err);
+                LOG_ERROR("VkSplat failed to retire orphaned mid-batch split work (detaching shared scratch): {}",
+                          wait_err.what());
+                abandon_shared_scratch();
+            } catch (...) {
+                LOG_ERROR("VkSplat failed to retire orphaned mid-batch split work with an unknown error (detaching shared scratch)");
+                abandon_shared_scratch();
+            }
+        };
+        const auto record_submitted_batch_timings = [&](const std::uint64_t submitted_render_val) noexcept {
+            const std::uint64_t retire_after =
+                renderer_.lastSubmittedTimelineSignalValue(buffer_retire_timeline);
+            if (use_group_guard) {
+                for (std::uint64_t r = retire_signal_before_batch + 1u; r <= retire_after; ++r) {
+                    shared_scratch_group_->recordTimingSubmission(buffer_retire_timeline, r);
+                }
+                shared_scratch_group_->recordSubmission(render_complete_timeline_, submitted_render_val);
+            } else if (active_shared_guard) {
+                const std::uint64_t turn_id = ++shared_scratch_turn_serial_;
+                const std::uint64_t arena_gen = active_shared_guard->arenaGeneration();
+                for (std::uint64_t r = retire_signal_before_batch + 1u; r <= retire_after; ++r) {
+                    recordSharedScratchTiming(buffer_retire_timeline, r, arena_gen, turn_id,
+                                              /*is_turn_final=*/false);
+                }
+                recordSharedScratchTiming(render_complete_timeline_, submitted_render_val, arena_gen, turn_id,
+                                          /*is_turn_final=*/true);
+            }
+        };
         try {
             if (uniforms.stochastic_mode == 2u)
                 renderer_.prepareStochasticNoise();
+            if (attached_lod_engine_wait != 0) {
+                renderer_.addTimelineWait(lod_engine_timeline_.vk_semaphore.semaphore,
+                                          attached_lod_engine_wait,
+                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            }
+            for (std::size_t i = 0; i < kInputRingSize; ++i) {
+                if (attached_lod_resident_waits[i] != 0) {
+                    renderer_.addTimelineWait(upload_timelines_[i].vk_semaphore.semaphore,
+                                              attached_lod_resident_waits[i],
+                                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                }
+            }
             // Timer/guard ordering trick: the LOG_TIMER for batch_total is
             // declared FIRST so it destructs LAST. The DeviceGuard `batch`
             // destructs first at try-block exit, triggering endCommandBatch().
@@ -9803,6 +10259,7 @@ namespace lfs::vis {
                                      completion_value,
                                      vulkan_render_complete_timeline_,
                                      completion_value);
+            command_batch_entered = true;
             {
                 LOG_TIMER("vksplat.render.record");
                 PerfTimer::Timer<PerfTimer::ViewportFrame> gpu_frame_timer(&renderer_);
@@ -10125,21 +10582,33 @@ namespace lfs::vis {
         } catch (const std::exception& e) {
             if (context_)
                 context_->noteFailure(e);
+            sync_submitted_lod_waits();
             // Recording failures cancel without reserving a value. A rare
             // post-submit bookkeeping failure is distinguished by the pipeline's
             // host-side submission record, so neither path waits on the GPU.
             if (renderer_.wasTimelineSignalSubmitted(render_complete_timeline_, completion_value)) {
                 last_submitted_render_value_ = completion_value;
-                if (shared_arena_guard) {
-                    shared_arena_guard->awaitVulkanRelease(render_complete_cuda_.handle(), completion_value, render_stream_);
+                if (active_shared_guard) {
+                    if (use_group_guard) {
+                        record_submitted_batch_timings(completion_value);
+                    } else {
+                        active_shared_guard->awaitVulkanRelease(render_complete_cuda_.handle(), completion_value, render_stream_);
+                    }
                 }
                 if (live_submit_callback_) {
                     live_submit_callback_(completion_value);
                 }
+                if (active_shared_guard && !use_group_guard) {
+                    record_submitted_batch_timings(completion_value);
+                }
+            } else {
+                retire_orphaned_growth_split_work();
             }
             return std::unexpected(std::format("VkSplat forward pass failed: {}", e.what()));
         }
+        sync_submitted_lod_waits();
         if (!renderer_.wasTimelineSignalSubmitted(render_complete_timeline_, completion_value)) {
+            retire_orphaned_growth_split_work();
             return std::unexpected(std::format(
                 "VkSplat forward pass completed recording without submitting its timeline signal "
                 "(timeline={:#x}, candidate_value={}, last_submitted_value={})",
@@ -10148,19 +10617,26 @@ namespace lfs::vis {
                 last_submitted_render_value_));
         }
         // The batch (and its timeline signal) is submitted; hand the release to
-        // the arena and the trainer before the guard/locks let them reuse the
-        // scratch this batch still reads.
+        // the arena and the trainer before optional timing bookkeeping or guard
+        // teardown lets training reuse the scratch this batch still reads.
         last_submitted_render_value_ = completion_value;
         last_render_used_macro_chain_ = higs_active;
         resident_depth_wave_armed_ = armed_depth_waves;
         resident_depth_wave_capacity_ = wave_capacity;
         resident_sort_bits_ = depth_wave_sort_bits;
         resident_projection_custom_ = custom.active;
-        if (shared_arena_guard) {
-            shared_arena_guard->awaitVulkanRelease(render_complete_cuda_.handle(), completion_value, render_stream_);
+        if (active_shared_guard) {
+            if (use_group_guard) {
+                record_submitted_batch_timings(completion_value);
+            } else {
+                active_shared_guard->awaitVulkanRelease(render_complete_cuda_.handle(), completion_value, render_stream_);
+            }
         }
         if (live_submit_callback_) {
             live_submit_callback_(completion_value);
+        }
+        if (active_shared_guard && !use_group_guard) {
+            record_submitted_batch_timings(completion_value);
         }
         logVramBreakdownIfChanged("render");
         if (!compose_status) {

@@ -142,25 +142,35 @@ namespace {
         void layout(bool split, float scale = 1.0f, float divider = 0.5f, int width = 920, int height = 840) {
             scale_ = scale;
             width_ = width;
+            height_ = height;
             divider_ = divider;
+            split_ = split;
             context_->SetDensityIndependentPixelRatio(scale);
             context_->SetDimensions({int(width * scale), int(height * scale)});
             const float primary_width = width * scale * (split ? divider : 1.0f);
             overlay_.setToolbarPanels(0, primary_width, 5 * scale, split,
                                       primary_width, width * scale - primary_width);
             context_->Update();
+            if (split && lfs::vis::gui::ViewportDepthLayoutTestAccess::updateOverlayPanels(overlay_)) {
+                context_->Update();
+            }
         }
         Rml::Element* panel() { return document_->GetElementById("depth-panel"); }
         float top() { return panel()->GetAbsoluteOffset(Rml::BoxArea::Border).y; }
         void expectClearOfGizmo() {
             const auto pos = panel()->GetAbsoluteOffset(Rml::BoxArea::Border);
             const auto size = panel()->GetBox().GetSize(Rml::BoxArea::Border);
+            const float clearance = overlay_.splitTopBarClearance();
             const float right = width_ * scale_ * divider_ - 10 * scale_;
             const float left = right - lfs::vis::gui::VIEWPORT_AXIS_WIDGET_SIZE * scale_;
+            const float gizmo_top = clearance + 10 * scale_;
+            const float gizmo_bottom = gizmo_top + lfs::vis::gui::VIEWPORT_AXIS_WIDGET_SIZE * scale_;
             EXPECT_TRUE(pos.x + size.x <= left || pos.x >= right ||
-                        pos.y >= (10 + lfs::vis::gui::VIEWPORT_AXIS_WIDGET_SIZE) * scale_ || pos.y + size.y <= 10 * scale_);
-            // The top (+Y) circle must fall through to the viewport, not the depth field.
-            EXPECT_NE(context_->GetElementAtPoint({right - lfs::vis::gui::VIEWPORT_AXIS_WIDGET_SIZE * 0.5f * scale_, 25 * scale_}), panel());
+                        pos.y >= gizmo_bottom || pos.y + size.y <= gizmo_top);
+            // The top (+Y) circle of the shifted axis gizmo must fall through to the viewport.
+            EXPECT_NE(context_->GetElementAtPoint({right - lfs::vis::gui::VIEWPORT_AXIS_WIDGET_SIZE * 0.5f * scale_,
+                                                   clearance + 25 * scale_}),
+                      panel());
         }
         DepthLayoutRenderer renderer_;
         lfs::vis::gui::RmlViewportOverlay overlay_;
@@ -170,6 +180,8 @@ namespace {
         float scale_ = 1.0f;
         float divider_ = 0.5f;
         int width_ = 920;
+        int height_ = 840;
+        bool split_ = false;
     };
 
     struct OverlayKeyListener : Rml::EventListener {
@@ -259,24 +271,34 @@ namespace {
 
     TEST_F(ViewportDepthLayoutTest, SelectionAndTransformBarsAlsoLeaveAxisMarkersReachable) {
         auto* bar = document_->GetElementById("depth-view-block");
-        bar->SetId("shared-bar-test");
-        for (const auto* classes : {"viewport-selection-overlay", "viewport-transform-overlay"}) {
+        for (const auto& [id, classes] :
+             std::array<std::pair<const char*, const char*>, 2>{
+                 {{"selection-block", "viewport-selection-overlay"},
+                  {"transform-block", "viewport-transform-overlay"}}}) {
+            bar->SetId(id);
             bar->SetClassNames(classes);
             for (const float scale : {1.0f, 1.5f, 2.0f}) {
                 SCOPED_TRACE(classes);
                 SCOPED_TRACE(scale);
                 layout(true, scale);
+                EXPECT_FLOAT_EQ(top(), 5 * scale);
+                EXPECT_GT(overlay_.splitTopBarClearance(), 0.0f);
                 expectClearOfGizmo();
                 layout(false, scale);
                 EXPECT_FLOAT_EQ(top(), 5 * scale);
+                EXPECT_FLOAT_EQ(overlay_.splitTopBarClearance(), 0.0f);
             }
         }
     }
 
     TEST_F(ViewportDepthLayoutTest, SharedBarsAvoidCenteredToolRailsAtHighUiScale) {
         auto* bar = document_->GetElementById("depth-view-block");
-        for (const auto* classes : {"viewport-depth-overlay", "viewport-selection-overlay", "viewport-transform-overlay"}) {
-            bar->SetId(std::string(classes) == "viewport-depth-overlay" ? "depth-view-block" : "shared-bar-test");
+        for (const auto& [id, classes] :
+             std::array<std::pair<const char*, const char*>, 3>{
+                 {{"depth-view-block", "viewport-depth-overlay"},
+                  {"selection-block", "viewport-selection-overlay"},
+                  {"transform-block", "viewport-transform-overlay"}}}) {
+            bar->SetId(id);
             bar->SetClassNames(classes);
             layout(true, 1.5f, 0.5f, 800, 668);
             auto* rail = document_->GetElementById("secondary-utility-toolbar");
@@ -284,22 +306,11 @@ namespace {
             const auto rail_size = rail->GetBox().GetSize(Rml::BoxArea::Border);
             const auto bar_pos = panel()->GetAbsoluteOffset(Rml::BoxArea::Border);
             const auto bar_size = panel()->GetBox().GetSize(Rml::BoxArea::Border);
+            EXPECT_FLOAT_EQ(bar_pos.y, 5 * 1.5f);
             EXPECT_TRUE(bar_pos.x + bar_size.x <= rail_pos.x || bar_pos.x >= rail_pos.x + rail_size.x ||
                         bar_pos.y + bar_size.y <= rail_pos.y || bar_pos.y >= rail_pos.y + rail_size.y);
             EXPECT_LE(bar_pos.y + bar_size.y, 668 * 1.5f);
             expectClearOfGizmo();
-
-            auto* content = document_->GetElementById("viewport-content");
-            for (const auto* corner : {"has-left-dock-corner", "has-right-dock-corner"}) {
-                SCOPED_TRACE(classes);
-                SCOPED_TRACE(corner);
-                content->SetClass(corner, true);
-                context_->Update();
-                EXPECT_LE(top() + panel()->GetBox().GetSize(Rml::BoxArea::Border).y, (668 - 28) * 1.5f);
-                content->SetClass(corner, false);
-                context_->Update();
-                EXPECT_FLOAT_EQ(top(), bar_pos.y);
-            }
         }
     }
 
@@ -333,15 +344,20 @@ namespace {
         }
     }
 
-    TEST_F(ViewportDepthLayoutTest, SharedBottomBarsRestoreTheirSymmetricInset) {
+    TEST_F(ViewportDepthLayoutTest, SharedSplitTopBarsKeepSymmetricInset) {
         auto* bar = document_->GetElementById("depth-view-block");
-        for (const char* classes : {"viewport-transform-overlay", "viewport-selection-overlay", "viewport-depth-overlay"}) {
+        for (const auto& [id, classes] :
+             std::array<std::pair<const char*, const char*>, 3>{
+                 {{"transform-block", "viewport-transform-overlay"},
+                  {"selection-block", "viewport-selection-overlay"},
+                  {"depth-view-block", "viewport-depth-overlay"}}}) {
+            bar->SetId(id);
             bar->SetClassNames(classes);
-            bar->SetId(std::string(classes) == "viewport-depth-overlay" ? "depth-view-block" : "shared-bottom-test");
             for (const float scale : {1.0f, 1.5f, 2.0f}) {
                 layout(true, scale, 0.5f, 1240);
                 const auto position = bar->GetAbsoluteOffset(Rml::BoxArea::Border);
                 const auto size = bar->GetBox().GetSize(Rml::BoxArea::Border);
+                EXPECT_FLOAT_EQ(top(), 5 * scale);
                 EXPECT_NEAR(position.x, 12 * scale, 0.1f);
                 EXPECT_NEAR(1240 * scale - position.x - size.x, 12 * scale, 0.1f);
                 layout(false, scale, 0.5f, 1240);
@@ -645,7 +661,7 @@ namespace {
             markup, rmlSourceUrl(path));
         ASSERT_NE(real_document, nullptr);
         real_document->Show();
-        for (const char* inactive : {"selection_depth_mode_active", "transform_show_rotate", "transform_show_scale"})
+        for (const char* inactive : {"transform_show_rotate", "transform_show_scale"})
             if (auto* element = real_document->QuerySelector(std::format("[data-if='{}']", inactive)))
                 element->SetProperty("display", "none");
         lfs::vis::gui::ViewportDepthLayoutTestAccess::attach(overlay_, real_document);

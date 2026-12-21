@@ -279,6 +279,29 @@ def test_selection_depth_panel_keeps_the_whole_viewport_range(selection_controls
     assert state.depth_calls[-1] == (True, 0.25, 4.0, 0.0)
 
 
+def test_selection_depth_panel_prefers_panel_range_setter(selection_controls_module, monkeypatch):
+    module, state = selection_controls_module
+    lf_stub = sys.modules["lichtfeld"]
+    panel_calls = []
+
+    def _set_panel_range(enabled, near, far):
+        state.depth_enabled = bool(enabled)
+        state.depth_near = float(near)
+        state.depth_far = float(far)
+        panel_calls.append((state.depth_enabled, state.depth_near, state.depth_far))
+
+    monkeypatch.setattr(lf_stub.selection, "set_depth_filter_panel_range", _set_panel_range, raising=False)
+    panel = module.SelectionControlsController()
+    model = _DataModelStub()
+
+    panel.bind_model(model)
+    panel.update(_DocumentStub())
+
+    model.bound_events["selection_action"](None, None, ["toggle_depth"])
+    assert panel_calls[-1] == (True, 0.25, 7.5)
+    assert state.depth_calls == []
+
+
 def test_selection_depth_near_is_signed_only_in_orthographic(selection_controls_module, monkeypatch):
     module, state = selection_controls_module
     lf_stub = sys.modules["lichtfeld"]

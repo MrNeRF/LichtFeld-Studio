@@ -286,7 +286,7 @@ namespace lfs::rendering::pcraster {
             const bool committed = group != 0;
             const bool in_preview = params.preview_mask && params.preview_mask[idx] != 0;
             const bool preview = in_preview && (params.preview_additive ? !committed : committed);
-            if (params.selection_colors && (committed || preview)) {
+            if (!dim && params.selection_colors && (committed || preview)) {
                 const float* tint = params.selection_colors + 4 * (preview ? SELECTION_PREVIEW_COLOR_INDEX : group);
                 const float blend = preview ? SELECTION_PREVIEW_BLEND : SELECTION_COMMITTED_BLEND;
                 r += (tint[0] - r) * blend;

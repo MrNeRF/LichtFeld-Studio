@@ -11,6 +11,7 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "memory_arena.hpp"
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <limits>
@@ -122,9 +123,9 @@ namespace lfs::core {
         release_event_ = other.release_event_;
         release_pending_ = other.release_pending_;
         release_stream_failed_ = other.release_stream_failed_;
-        release_submitted_at_ = other.release_submitted_at_;
         std::copy(std::begin(other.viewer_turn_ring_), std::end(other.viewer_turn_ring_), viewer_turn_ring_);
         viewer_turn_count_ = other.viewer_turn_count_;
+        turn_budget_generation_ = other.turn_budget_generation_;
         training_step_ms_ = other.training_step_ms_;
         viewer_record_ms_ = other.viewer_record_ms_;
         last_training_begin_ = other.last_training_begin_;
@@ -181,9 +182,9 @@ namespace lfs::core {
             release_event_ = other.release_event_;
             release_pending_ = other.release_pending_;
             release_stream_failed_ = other.release_stream_failed_;
-            release_submitted_at_ = other.release_submitted_at_;
             std::copy(std::begin(other.viewer_turn_ring_), std::end(other.viewer_turn_ring_), viewer_turn_ring_);
             viewer_turn_count_ = other.viewer_turn_count_;
+            turn_budget_generation_ = other.turn_budget_generation_;
             training_step_ms_ = other.training_step_ms_;
             viewer_record_ms_ = other.viewer_record_ms_;
             last_training_begin_ = other.last_training_begin_;
@@ -379,12 +380,26 @@ namespace lfs::core {
         return stats;
     }
 
-    void RasterizerMemoryArena::update_viewer_turn_cost(const double turn_ms) {
+    uint64_t RasterizerMemoryArena::turn_budget_generation() const {
         std::lock_guard<std::mutex> lock(stats_mutex_);
-        viewer_turn_ring_[viewer_turn_count_ % 5u] = turn_ms;
-        ++viewer_turn_count_;
-        last_tenant_was_training_ = false;
-        lfs::diagnostics::VramProfiler::instance().setGauge("viewer.turn_ms", turn_ms);
+        return turn_budget_generation_;
+    }
+
+    void RasterizerMemoryArena::record_viewer_gpu_time(const double gpu_ms,
+                                                       const uint64_t expected_generation) {
+        if (!std::isfinite(gpu_ms) || gpu_ms <= 0.0) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(stats_mutex_);
+            if (expected_generation != 0 && expected_generation != turn_budget_generation_) {
+                return;
+            }
+            viewer_turn_ring_[viewer_turn_count_ % 5u] = gpu_ms;
+            ++viewer_turn_count_;
+        }
+        lfs::diagnostics::VramProfiler::instance().setGauge("viewer.turn_ms", gpu_ms);
+        LOG_PERF("arena.viewer_turn_gpu took %.3fms", gpu_ms);
     }
 
     void RasterizerMemoryArena::cancel_render_handoff(const RenderHandoffToken token) {
@@ -436,6 +451,11 @@ namespace lfs::core {
         }
     }
 
+    std::optional<uint64_t> RasterizerMemoryArena::try_begin_render_frame(
+        const RenderHandoffToken token) {
+        return begin_frame_impl(nullptr, true, std::nullopt, token, true);
+    }
+
     std::optional<uint64_t> RasterizerMemoryArena::try_begin_render_frame_for(
         const uint32_t timeout_ms, const RenderHandoffToken token) {
         return begin_frame_impl(nullptr, true, timeout_ms, token, true);
@@ -446,10 +466,12 @@ namespace lfs::core {
         if (active_frames_ != 0) {
             return false;
         }
-        const bool other_reservation =
-            render_handoff_token_ != 0 && render_handoff_token_ != token &&
-            render_handoff_deadline_ > std::chrono::steady_clock::now();
-        return !other_reservation && !previous_frame_still_running();
+        const bool handoff_active =
+            render_handoff_token_ != 0 && render_handoff_deadline_ > std::chrono::steady_clock::now();
+        if (handoff_active && (render_handoff_token_ != token || training_turns_owed_ != 0)) {
+            return false;
+        }
+        return !previous_frame_still_running();
     }
 
     bool RasterizerMemoryArena::release_event_pending_locked() const {
@@ -537,11 +559,6 @@ namespace lfs::core {
                                 LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
             return;
         }
-        if (!release_pending_) {
-            // A chained batch (selection overlay after the forward pass) keeps
-            // the first submit time: the turn cost is the whole viewer turn.
-            release_submitted_at_ = std::chrono::steady_clock::now();
-        }
         release_pending_ = true;
     }
 
@@ -553,19 +570,16 @@ namespace lfs::core {
         release_event_ = event;
         release_stream_ = viewer_stream;
         release_pending_ = event != nullptr;
-        release_submitted_at_ = std::chrono::steady_clock::now();
     }
 
     bool RasterizerMemoryArena::wait_release_event() {
         cudaEvent_t event = nullptr;
-        std::chrono::steady_clock::time_point submitted_at{};
         {
             std::lock_guard<std::mutex> lock(last_frame_event_mutex_);
             if (!release_pending_ || !release_event_) {
                 return false;
             }
             event = release_event_;
-            submitted_at = release_submitted_at_;
         }
         // Bounded by the viewer batch itself. The event may be re-recorded by a
         // chained viewer submit meanwhile; the caller re-checks afterwards.
@@ -575,8 +589,6 @@ namespace lfs::core {
                                 "fallback=semaphore wait on the tenant stream",
                                 LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
         }
-        const double turn_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submitted_at).count();
         bool consumed = false;
         {
             std::lock_guard<std::mutex> lock(last_frame_event_mutex_);
@@ -588,7 +600,6 @@ namespace lfs::core {
             if (release_pending_ && release_event_ == event &&
                 cudaEventQuery(release_event_) == cudaSuccess) {
                 release_pending_ = false;
-                release_submitted_at_ = {};
                 last_frame_gpu_complete_ = true;
                 // The imported-timeline wait is already satisfied; drop the
                 // semaphore so the tenant stream does not wait it again.
@@ -596,10 +607,6 @@ namespace lfs::core {
                 external_release_value_ = 0;
                 consumed = true;
             }
-        }
-        if (consumed) {
-            update_viewer_turn_cost(turn_ms);
-            LOG_PERF("arena.viewer_turn took %.3fms", turn_ms);
         }
         return consumed;
     }
@@ -667,7 +674,6 @@ namespace lfs::core {
         uint64_t release_value = 0;
         bool chain_ok = false;
         cudaEvent_t previous_frame_event = nullptr;
-        std::optional<double> sampled_turn_ms;
         if (!stream) {
             // Streamless tenants host-wait on any pending viewer release.
             (void)wait_release_event();
@@ -677,16 +683,10 @@ namespace lfs::core {
             if (stream && release_pending_ && release_event_) {
                 const cudaError_t q = cudaEventQuery(release_event_);
                 if (q == cudaSuccess) {
-                    const double turn_ms =
-                        std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - release_submitted_at_)
-                            .count();
                     release_pending_ = false;
-                    release_submitted_at_ = {};
                     last_frame_gpu_complete_ = true;
                     external_release_semaphore_ = nullptr;
                     external_release_value_ = 0;
-                    sampled_turn_ms = turn_ms;
                 } else if (q == cudaErrorNotReady) {
                     // Chain the training stream GPU-side behind the viewer's
                     // release event so the training thread never drains the
@@ -704,14 +704,6 @@ namespace lfs::core {
                             LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
                     }
                 }
-            } else if (stream && !release_pending_ && release_event_ &&
-                       release_submitted_at_ != std::chrono::steady_clock::time_point{} &&
-                       cudaEventQuery(release_event_) == cudaSuccess) {
-                sampled_turn_ms =
-                    std::chrono::duration<double, std::milli>(
-                        std::chrono::steady_clock::now() - release_submitted_at_)
-                        .count();
-                release_submitted_at_ = {};
             }
             release_semaphore = external_release_semaphore_;
             release_value = external_release_value_;
@@ -736,10 +728,6 @@ namespace lfs::core {
                     }
                 }
             }
-        }
-        if (sampled_turn_ms.has_value()) {
-            update_viewer_turn_cost(*sampled_turn_ms);
-            LOG_PERF("arena.viewer_turn took %.3fms", *sampled_turn_ms);
         }
 
         if (release_semaphore != nullptr && release_value != 0) {
@@ -1360,6 +1348,10 @@ namespace lfs::core {
             training_step_ms_ = 0.0;
             last_training_begin_ = {};
             last_tenant_was_training_ = false;
+            ++turn_budget_generation_;
+            if (turn_budget_generation_ == 0) {
+                turn_budget_generation_ = 1;
+            }
         }
 
         {
@@ -1605,6 +1597,33 @@ namespace lfs::core {
         frame_contexts_.clear();
         sync_lock.unlock();
         sync_cv_.notify_all();
+    }
+
+    void RasterizerMemoryArena::abandon_external_backing_for_frame(
+        const uint64_t frame_id, const void* device_ptr) noexcept {
+        std::scoped_lock lock(sync_mutex_, arena_mutex_, frame_mutex_);
+        if (active_frames_ != 1 || frame_contexts_.find(frame_id) == frame_contexts_.end()) {
+            return;
+        }
+        for (auto it = device_arenas_.begin(); it != device_arenas_.end();) {
+            if (!it->second) {
+                it = device_arenas_.erase(it);
+                continue;
+            }
+            auto& arena = *it->second;
+            const bool matches =
+                arena.external_backing &&
+                (device_ptr == nullptr || arena.fallback_buffer == device_ptr);
+            if (!matches) {
+                ++it;
+                continue;
+            }
+            // Orphaned Vulkan GPU work may still be reading this backing after
+            // a timeout/quarantine. Detach it from CUDA reuse and retain its
+            // owner until process exit instead of freeing live DMA pages.
+            (void)it->second.release();
+            it = device_arenas_.erase(it);
+        }
     }
 
     bool RasterizerMemoryArena::grow_external_backing(const void* device_ptr, size_t new_size,

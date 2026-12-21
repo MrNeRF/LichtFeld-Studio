@@ -204,6 +204,7 @@ namespace lfs::core {
         double viewer_record_ms_ = 0.0;
         double viewer_turn_ring_[5] = {};
         uint32_t viewer_turn_count_ = 0;
+        uint64_t turn_budget_generation_ = 1;
 
         // Completion event of the most recent stream-aware frame. Invalid when
         // the last frame was legacy (no stream) — the next begin then falls back
@@ -230,7 +231,6 @@ namespace lfs::core {
         cudaEvent_t release_event_ = nullptr;
         bool release_pending_ = false;
         bool release_stream_failed_ = false;
-        std::chrono::steady_clock::time_point release_submitted_at_{};
 
     public:
         // Constructors
@@ -304,7 +304,7 @@ namespace lfs::core {
 
         // Measured turn costs, for the viewer's cadence budget.
         struct TurnStats {
-            // Median of the last five viewer turns (submit → GPU completion).
+            // Median of the last five completed viewer GPU frames (ms).
             double viewer_turn_ms = 0.0;
             // CPU recording also excludes training from the shared arena.
             double viewer_record_ms = 0.0;
@@ -312,10 +312,20 @@ namespace lfs::core {
             double training_step_ms = 0.0;
         };
         [[nodiscard]] TurnStats turn_stats() const;
+        [[nodiscard]] uint64_t turn_budget_generation() const;
+        // Records a completed viewer GPU frame duration (ms) from Vulkan
+        // timestamps. Does not disturb training-step tenant accounting. When
+        // expected_generation is nonzero, samples from a previous arena session
+        // (before full_reset) are ignored.
+        void record_viewer_gpu_time(double gpu_ms, uint64_t expected_generation = 0);
         // Test seam: registers an already-recorded event as the pending viewer
         // release, standing in for the imported Vulkan timeline. Owns the event;
         // the optional viewer stream remains owned by the caller.
         void set_release_event_for_testing(cudaEvent_t event, cudaStream_t viewer_stream = nullptr);
+        // Strictly non-blocking render claim: returns nullopt immediately when
+        // the arena is held, another reservation is active, training turns are
+        // owed, or the previous GPU frame is still running.
+        std::optional<uint64_t> try_begin_render_frame(RenderHandoffToken token = 0);
         // Host-waits for GPU work only within timeout_ms: while the previous
         // CUDA frame is still running on the GPU it polls that frame, then
         // declines like a busy arena, and the caller's reservation keeps the
@@ -323,8 +333,9 @@ namespace lfs::core {
         std::optional<uint64_t> try_begin_render_frame_for(
             uint32_t timeout_ms, RenderHandoffToken token = 0);
         // True when a render holding this reservation could begin now without
-        // waiting: no frame is active, no other reservation is live, and the
-        // previous CUDA frame has finished on the GPU.
+        // waiting: no frame is active, no other reservation is live, no
+        // training turns are owed for this reservation, and the previous GPU
+        // frame has finished.
         [[nodiscard]] bool render_frame_ready(RenderHandoffToken token = 0) const;
         void end_frame(uint64_t frame_id, bool from_rendering = false) { end_frame(frame_id, nullptr, from_rendering); }
         void end_frame(uint64_t frame_id, cudaStream_t stream, bool from_rendering = false);
@@ -395,6 +406,10 @@ namespace lfs::core {
                                    uint32_t timeout_ms = 0,
                                    ExternalGrowFailure* failure = nullptr);
         void clear_external_backing(const void* device_ptr = nullptr);
+        // Detach and intentionally retain an external backing while this render
+        // frame still holds exclusive arena ownership (used when Vulkan fails
+        // to drain orphaned work so CUDA can never reuse live DMA pages).
+        void abandon_external_backing_for_frame(uint64_t frame_id, const void* device_ptr) noexcept;
         [[nodiscard]] bool using_external_backing(const void* device_ptr = nullptr) const;
 
         Statistics get_statistics() const;
@@ -433,12 +448,10 @@ namespace lfs::core {
         // True while a viewer batch registered through await_external_release is
         // still running on the GPU. Caller holds last_frame_event_mutex_.
         [[nodiscard]] bool release_event_pending_locked() const;
-        // Host-waits the pending viewer release event, records the turn cost and
-        // clears the pending state. Returns false when nothing was pending.
-        // Must not be called with sync_mutex_ held.
+        // Host-waits the pending viewer release event and clears the pending
+        // state. Returns false when nothing was pending. Must not be called
+        // with sync_mutex_ held.
         bool wait_release_event();
-        // Update the completed-turn history without holding a CUDA event lock.
-        void update_viewer_turn_cost(double turn_ms);
         bool install_external_backing_impl(ExternalBacking backing, bool wait, uint32_t timeout_ms = 0);
         char* allocate_internal(Arena& arena, size_t size, uint64_t frame_id,
                                 const char* label);

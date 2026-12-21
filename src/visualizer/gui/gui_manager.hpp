@@ -196,6 +196,12 @@ namespace lfs::vis {
             // Viewport region access
             glm::vec2 getViewportPos() const;
             glm::vec2 getViewportSize() const;
+            [[nodiscard]] float splitTopBarClearance() const noexcept {
+                return rml_viewport_overlay_.splitTopBarClearance();
+            }
+            [[nodiscard]] float splitDividerTopClearance() const noexcept {
+                return rml_viewport_overlay_.effectiveSplitDividerClearance();
+            }
             glm::vec2 getSceneRenderViewportPos() const;
             glm::vec2 getSceneRenderViewportSize() const;
             void commitUiVisibilityTransitionIfFrameReady(bool frame_ready);

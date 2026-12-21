@@ -1876,23 +1876,25 @@ namespace lfs::vis {
         };
     }
 
-    // Camera and edit changes retry on the next frame. A passive training refresh
-    // parks instead, so the idle preview draws only once its render can proceed.
+    // Park busy shared-scratch retries (both passive SPLATS refreshes and
+    // explicit camera/edit requests) so the GUI thread stays non-blocking and
+    // resumes as soon as the 4 ms arena poll sees a ready window.
     void RenderingManager::queueSharedScratchRetry(const DirtyMask retry_dirty) {
-        if ((retry_dirty & ~DirtyFlag::SPLATS) == 0) {
-            // A parked preview is an active waiter polled every 4 ms. Preserve
-            // its reservation; only camera retries drop the standing lease.
-            if (retry_dirty != 0 && vksplat_viewport_renderer_)
-                vksplat_viewport_renderer_->requestArenaHandoff();
-            parked_arena_retry_ |= retry_dirty;
+        if (retry_dirty == 0) {
             return;
         }
-        dirty_mask_.fetch_or(retry_dirty, std::memory_order_relaxed);
+        if (vksplat_viewport_renderer_) {
+            vksplat_viewport_renderer_->requestArenaHandoff();
+        }
+        parked_arena_retry_ |= retry_dirty;
     }
 
     // The configured preview rate is an upper bound; the measured viewer turn
     // stretches the interval so training keeps kIdlePreviewTrainingShare.
     float RenderingManager::trainingRefreshIntervalSec() const {
+        if (vksplat_viewport_renderer_) {
+            vksplat_viewport_renderer_->harvestCompletedGpuTimings();
+        }
         const auto* const arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
         const auto stats = arena ? arena->turn_stats() : lfs::core::RasterizerMemoryArena::TurnStats{};
         const double viewer_turn_ms = stats.viewer_turn_ms + stats.viewer_record_ms;
@@ -1936,8 +1938,13 @@ namespace lfs::vis {
     }
 
     void RenderingManager::pollParkedArenaRetry() {
-        if (parked_arena_retry_ == 0 ||
-            (vksplat_viewport_renderer_ && !vksplat_viewport_renderer_->pollArenaHandoff())) {
+        if (parked_arena_retry_ == 0) {
+            return;
+        }
+        const bool is_explicit_edit = (parked_arena_retry_ & ~DirtyFlag::SPLATS) != 0;
+        if (vksplat_viewport_renderer_ &&
+            !vksplat_viewport_renderer_->pollOrReserveArenaForRender(
+                is_explicit_edit, last_trainer_actively_running_)) {
             return;
         }
         dirty_mask_.fetch_or(std::exchange(parked_arena_retry_, 0), std::memory_order_relaxed);
@@ -2448,6 +2455,9 @@ namespace lfs::vis {
         last_navigation_rotation_ = context.viewport.camera.R;
         last_navigation_translation_ = context.viewport.camera.t;
         navigation_pose_valid_ = true;
+        if (vksplat_viewport_renderer_) {
+            vksplat_viewport_renderer_->harvestCompletedGpuTimings();
+        }
         auto* arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
         const double viewer_turn_ms = arena ? arena->turn_stats().viewer_turn_ms : 0.0;
         const bool rest_only = is_training && navigationRendersOnlyAtRest(viewer_turn_ms);
@@ -2460,8 +2470,8 @@ namespace lfs::vis {
             static bool warned = false;
             if (!warned) {
                 warned = true;
-                LOG_WARN("Viewer frames take {:.0f} ms on the GPU (interactive budget {:.0f} ms): "
-                         "the viewport updates when the camera rests; GPU memory is probably oversubscribed",
+                LOG_WARN("Viewport GPU rendering takes {:.0f} ms median (interactive budget {:.0f} ms): "
+                         "deferring navigation previews until the camera rests",
                          viewer_turn_ms, kInteractiveViewerBudgetMs);
             }
             if (arena)
@@ -2488,13 +2498,6 @@ namespace lfs::vis {
         // This also applies without a cached frame: model growth can hold the
         // exclusive lock while waiting for chunk binding on this viewer thread.
         const bool training_try_lock = is_training;
-        if (is_training && vksplat_viewport_renderer_ &&
-            (dirty_mask_.load(std::memory_order_relaxed) & ~DirtyFlag::SPLATS) != 0) {
-            // Explicit edits (camera, selection, visibility, settings) actively wait
-            // for a fresh frame. Only passive SPLATS refreshes park. No model
-            // lock is held, so a refining trainer can take the exclusive one.
-            (void)vksplat_viewport_renderer_->waitForArenaHandoff(kNavigationArenaWait);
-        }
         auto render_lock = acquireLiveModelRenderLock(scene_manager, training_try_lock);
         const bool render_lock_contended = training_try_lock && !render_lock.has_value() &&
                                            scene_manager && scene_manager->getTrainerManager() &&
@@ -2848,6 +2851,24 @@ namespace lfs::vis {
             if (!vksplat_viewport_renderer_) {
                 vksplat_viewport_renderer_ = std::make_unique<VksplatViewportRenderer>();
             }
+            // Non-blocking shared-scratch admission preflight BEFORE entering
+            // the model-read epoch or preparing inputs. Restricted to Gaussian
+            // VkSplat paths so point-cloud mode never reserves training scratch.
+            const bool trainer_actively_running = trainer_manager && trainer_manager->isRunning();
+            last_trainer_actively_running_ = trainer_actively_running;
+            if (!context.offscreen_capture && !frame_settings.point_cloud_mode &&
+                has_visible_gaussian_model) {
+                const bool is_explicit_edit = (frame_dirty & ~DirtyFlag::SPLATS) != 0;
+                if (!vksplat_viewport_renderer_->pollOrReserveArenaForRender(
+                        is_explicit_edit, trainer_actively_running)) {
+                    const DirtyMask retry_dirty = vksplatSharedScratchRetryDirty(frame_dirty);
+                    queueSharedScratchRetry(retry_dirty);
+                    LOG_PERF("renderVulkanFrame: shared scratch busy (non-blocking park, retry_dirty=0x{:x})",
+                             retry_dirty);
+                    render_lock.reset();
+                    return has_cached_viewport_output ? cached_frame_result() : VulkanFrameResult{};
+                }
+            }
             if (const auto ok = vksplat_viewport_renderer_->ensureHandshakeReady(*context.vulkan_context); !ok) {
                 LOG_WARN("VkSplat handshake pre-init skipped: {}", ok.error());
             }
@@ -2868,23 +2889,20 @@ namespace lfs::vis {
             live_trainer = trainer_manager->getTrainer();
         }
         // Held shared until all CPU/GPU frame preparation and readback paths exit.
-        // Passive preview: try_to_lock so a mid-step optimizer exclusive does not stall
-        // the UI; retain last splat image and retry on the next cadence tick.
+        // Always try_to_lock during live training so a mid-step optimizer
+        // exclusive never stalls the UI thread.
         std::optional<std::shared_lock<std::shared_mutex>> model_read_lock;
         if (live_trainer) {
             std::shared_lock<std::shared_mutex> candidate(
                 live_trainer->getModelAccessMutex(), std::try_to_lock);
             if (!candidate.owns_lock()) {
-                if (has_cached_viewport_output) {
-                    if (frame_dirty != 0) {
-                        dirty_mask_.fetch_or(frame_dirty, std::memory_order_relaxed);
-                    }
-                    LOG_PERF("renderVulkanFrame: model-access lock contended (retaining cached splat)");
-                    render_lock.reset();
-                    return cached_frame_result();
+                if (frame_dirty != 0) {
+                    dirty_mask_.fetch_or(frame_dirty, std::memory_order_relaxed);
                 }
-                // No cache yet — block once for the first published frame.
-                candidate = std::shared_lock<std::shared_mutex>(live_trainer->getModelAccessMutex());
+                LOG_PERF("renderVulkanFrame: model-access lock contended (non-blocking defer, has_cache={})",
+                         has_cached_viewport_output);
+                render_lock.reset();
+                return has_cached_viewport_output ? cached_frame_result() : VulkanFrameResult{};
             }
             model_read_lock.emplace(std::move(candidate));
         }
@@ -4458,10 +4476,17 @@ namespace lfs::vis {
                     }
                     return render_panel_image(viewport, size, panel, visible, nullptr, &transforms, output, &request);
                 };
+                const auto shared_scratch_group =
+                    (synchronize_vksplat_input_upload && vksplat_viewport_renderer_)
+                        ? vksplat_viewport_renderer_->scopedSharedScratchGroup()
+                        : VksplatViewportRenderer::ScopedSharedScratchGroup{};
                 auto left = render_panel(SplitViewPanelId::Left, context.viewport,
                                          VksplatViewportRenderer::OutputSlot::SplitLeft);
-                auto right = render_panel(SplitViewPanelId::Right, wipe ? context.viewport : split_view_service_.secondaryViewport(),
-                                          VksplatViewportRenderer::OutputSlot::SplitRight);
+                decltype(left) right =
+                    left ? render_panel(SplitViewPanelId::Right,
+                                        wipe ? context.viewport : split_view_service_.secondaryViewport(),
+                                        VksplatViewportRenderer::OutputSlot::SplitRight)
+                         : std::unexpected(left.error());
                 if (left && right) {
                     pending_split_view.enabled = true;
                     pending_split_view.split_position = frame_settings.split_position;
@@ -4604,13 +4629,20 @@ namespace lfs::vis {
                                                              error_context);
                         return mesh_background_panel();
                     };
+                    const auto shared_scratch_group =
+                        (synchronize_vksplat_input_upload && vksplat_viewport_renderer_)
+                            ? vksplat_viewport_renderer_->scopedSharedScratchGroup()
+                            : VksplatViewportRenderer::ScopedSharedScratchGroup{};
                     auto left = render_comparison_node(left_node, left_layout, SplitViewPanelId::Left,
                                                        left_visibility, left_model, left_transform_override,
                                                        VksplatViewportRenderer::OutputSlot::SplitLeft);
-                    auto right = render_comparison_node(right_node, right_layout, SplitViewPanelId::Right,
-                                                        right_visibility, right_model, right_transform_override,
-                                                        VksplatViewportRenderer::OutputSlot::SplitRight);
-                    if (left && right) {
+                    std::optional<lfs::Result<RenderedPanel>> right;
+                    if (left) {
+                        right.emplace(render_comparison_node(right_node, right_layout, SplitViewPanelId::Right,
+                                                             right_visibility, right_model, right_transform_override,
+                                                             VksplatViewportRenderer::OutputSlot::SplitRight));
+                    }
+                    if (left && right && *right) {
                         pending_split_view.enabled = true;
                         pending_split_view.split_position = frame_settings.split_position;
                         pending_split_view.background = frame_settings.background_color;
@@ -4618,12 +4650,12 @@ namespace lfs::vis {
                         pending_split_view.left = make_split_panel(
                             *left, left_layout.panel.start_position, left_layout.panel.end_position, false);
                         pending_split_view.right = make_split_panel(
-                            *right, right_layout.panel.start_position, right_layout.panel.end_position, false);
+                            **right, right_layout.panel.start_position, right_layout.panel.end_position, false);
                         pending_split_view.left.texcoord_scale = left_layout.texcoord_scale;
                         pending_split_view.left.texcoord_offset = left_layout.texcoord_offset;
                         pending_split_view.right.texcoord_scale = right_layout.texcoord_scale;
                         pending_split_view.right.texcoord_offset = right_layout.texcoord_offset;
-                        rendered_metadata = makeSplitMetadata(left->metadata, right->metadata, frame_settings.split_position);
+                        rendered_metadata = makeSplitMetadata(left->metadata, (*right)->metadata, frame_settings.split_position);
                         rendered_split_info = SplitViewInfo{
                             .enabled = true,
                             .mode_label = "Split View",
@@ -4636,7 +4668,8 @@ namespace lfs::vis {
                         render_error = std::format(
                             "Node comparison panel rendering failed (left: {}; right: {})",
                             left ? "ok" : lfs::format_for_developer(left.error()),
-                            right ? "ok" : lfs::format_for_developer(right.error()));
+                            !right ? "skipped after left panel failure"
+                                   : (*right ? "ok" : lfs::format_for_developer(right->error())));
                     }
                 }
             }

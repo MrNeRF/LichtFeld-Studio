@@ -2453,6 +2453,7 @@ namespace lfs::vis::project {
             {"depth_near", state.depth_near},
             {"depth_far", state.depth_far},
             {"depth_box_half_width", state.depth_box_half_width},
+            {"depth_box_auto", state.depth_box_auto},
             {"filter_panel", state.filter_panel == SplitViewPanelId::Right ? "right" : "left"},
             {"restrict_to_selected_nodes", state.restrict_to_selected_nodes},
         };
@@ -2472,6 +2473,8 @@ namespace lfs::vis::project {
         }
         state.depth_box_half_width = sanitizeDepthFilterHalfWidth(
             scalar<float>(selection_json, "depth_box_half_width").value_or(0.0f));
+        state.depth_box_auto =
+            scalar<bool>(selection_json, "depth_box_auto").value_or(false);
         const auto filter_panel = scalar<std::string>(selection_json, "filter_panel");
         state.filter_panel =
             (filter_panel && *filter_panel == "right") ? SplitViewPanelId::Right : SplitViewPanelId::Left;
@@ -2492,6 +2495,7 @@ namespace lfs::vis::project {
         // viewport. A box is restored as saved only where the tool does not produce it:
         // a finite box an API caller set up, or a volume enabled without the tool.
         const bool box_from_range =
+            !tool_state.depth_box_auto &&
             tool_state.depth_box_half_width <= 0.0f &&
             (tool_state.depth_filter || !saved_settings.depth_filter_enabled);
         if (box_from_range) {
@@ -3024,6 +3028,7 @@ namespace lfs::vis::project {
                       .depth_near = selection_tool ? selection_tool->getDepthNear() : 0.0f,
                       .depth_far = selection_tool ? selection_tool->getDepthFar() : kDefaultDepthFilterFar,
                       .depth_box_half_width = selection_tool ? selection_tool->getDepthFrustumHalfWidth() : 0.0f,
+                      .depth_box_auto = selection_tool && selection_tool->usesAutoDepthBox(),
                       .filter_panel = selection_tool ? selection_tool->getFilterPanel() : SplitViewPanelId::Left,
                       .restrict_to_selected_nodes = !selection_tool || selection_tool->restrictToSelectedNodes(),
                   })},
@@ -4310,7 +4315,8 @@ namespace lfs::vis::project {
                         scalar<float>(*selection, "depth_far").has_value();
                     if (has_depth_range) {
                         selection_tool->restoreDepthFilterRange(
-                            tool_state.depth_near, tool_state.depth_far, tool_state.depth_box_half_width);
+                            tool_state.depth_near, tool_state.depth_far,
+                            tool_state.depth_box_half_width, tool_state.depth_box_auto);
                     }
                     if (render_json != root.end()) {
                         if (auto settings =
@@ -4328,6 +4334,7 @@ namespace lfs::vis::project {
                             tool_state.depth_near = selection_tool->getDepthNear();
                             tool_state.depth_far = selection_tool->getDepthFar();
                             tool_state.depth_box_half_width = selection_tool->getDepthFrustumHalfWidth();
+                            tool_state.depth_box_auto = selection_tool->usesAutoDepthBox();
                             tool_state.filter_panel = selection_tool->getFilterPanel();
                             rendering->updateSettings(restoreSelectionDepthFilterRenderSettings(
                                 rendering->getSettings(), *settings, tool_state));

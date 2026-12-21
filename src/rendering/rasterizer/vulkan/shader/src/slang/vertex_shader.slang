@@ -429,7 +429,7 @@ SplatActiveState compute_splat_active_state(
                       local.y >= vmin.y && local.y <= vmax.y &&
                       local.z >= vmin.z && local.z <= vmax.z;
         if (!inside) {
-            overlay_flags |= OVERLAY_FLAG_NONSELECTABLE;
+            overlay_flags |= (OVERLAY_FLAG_NONSELECTABLE | OVERLAY_FLAG_DEPTH_REJECTED);
             if (overlay_enabled(view_flags.y)) {
                 active = false;
             } else {

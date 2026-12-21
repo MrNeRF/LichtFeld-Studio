@@ -436,12 +436,16 @@ class SelectionControlsController:
         self._depth_far = _clamp(far, self._depth_near + _DEPTH_GAP, _DEPTH_MAX)
 
         try:
-            lf.selection.set_depth_filter_range(
-                self._depth_enabled,
-                self._depth_near,
-                self._depth_far,
-                self._depth_box_half_width,
-            )
+            panel_setter = getattr(lf.selection, "set_depth_filter_panel_range", None)
+            if callable(panel_setter):
+                panel_setter(self._depth_enabled, self._depth_near, self._depth_far)
+            else:
+                lf.selection.set_depth_filter_range(
+                    self._depth_enabled,
+                    self._depth_near,
+                    self._depth_far,
+                    self._depth_box_half_width,
+                )
         except Exception as exc:
             self._report_error(
                 str(exc).strip()

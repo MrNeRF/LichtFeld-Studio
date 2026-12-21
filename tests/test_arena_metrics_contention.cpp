@@ -1440,7 +1440,8 @@ TEST_F(ArenaMetricsContentionTest, TrainingBeginWaitsForTheViewerBatchOutsideThe
     EXPECT_TRUE(training_began.load(std::memory_order_acquire));
 
     const auto stats = arena.turn_stats();
-    EXPECT_GE(stats.viewer_turn_ms, 50.0) << "the viewer turn was not measured";
+    EXPECT_DOUBLE_EQ(stats.viewer_turn_ms, 0.0)
+        << "host-side release wait latency must not contaminate GPU viewer_turn_ms";
     EXPECT_TRUE(arena.render_frame_ready()) << "the release stayed pending after it completed";
 
     arena.set_release_event_for_testing(nullptr);
@@ -1722,21 +1723,89 @@ TEST_F(ArenaMetricsContentionTest, OwedStepDoesNotSpendTheViewersClaimLease) {
 
 TEST_F(ArenaMetricsContentionTest, FullResetDropsThePreviousSessionsTurnBudget) {
     RasterizerMemoryArena arena;
-    cudaEvent_t release = nullptr;
-    ASSERT_EQ(cudaEventCreateWithFlags(&release, cudaEventDisableTiming), cudaSuccess);
-    ASSERT_EQ(cudaEventRecord(release), cudaSuccess);
-    arena.set_release_event_for_testing(release);
-    arena.drain_external_release();
-    ASSERT_GT(arena.turn_stats().viewer_turn_ms, 0.0);
+    const auto old_gen = arena.turn_budget_generation();
+    arena.record_viewer_gpu_time(42.0, old_gen);
+    ASSERT_DOUBLE_EQ(arena.turn_stats().viewer_turn_ms, 42.0);
     arena.owe_training_frames(5);
     const auto token = arena.request_render_handoff();
     arena.full_reset();
+    EXPECT_NE(arena.turn_budget_generation(), old_gen);
     EXPECT_DOUBLE_EQ(arena.turn_stats().viewer_turn_ms, 0.0);
     EXPECT_DOUBLE_EQ(arena.turn_stats().viewer_record_ms, 0.0);
+    // Stale GPU timestamps harvested from a previous session must be ignored.
+    arena.record_viewer_gpu_time(700.0, old_gen);
+    EXPECT_DOUBLE_EQ(arena.turn_stats().viewer_turn_ms, 0.0);
+    // Valid GPU timestamps for the new session still update the budget.
+    arena.record_viewer_gpu_time(12.5, arena.turn_budget_generation());
+    EXPECT_DOUBLE_EQ(arena.turn_stats().viewer_turn_ms, 12.5);
     EXPECT_FALSE(arena.has_render_handoff(token));
     const auto frame = arena.try_begin_frame(false);
     ASSERT_TRUE(frame);
     arena.end_frame(*frame, false);
+}
+
+TEST_F(ArenaMetricsContentionTest, DelayedReleaseObservationDoesNotInflateGpuTime) {
+    using namespace std::chrono_literals;
+    RasterizerMemoryArena arena;
+    cudaStream_t viewer_stream = nullptr;
+    cudaStream_t training_stream = nullptr;
+    ASSERT_EQ(cudaStreamCreateWithFlags(&viewer_stream, cudaStreamNonBlocking), cudaSuccess);
+    ASSERT_EQ(cudaStreamCreateWithFlags(&training_stream, cudaStreamNonBlocking), cudaSuccess);
+    cudaEvent_t release = nullptr;
+    ASSERT_EQ(cudaEventCreateWithFlags(&release, cudaEventDisableTiming), cudaSuccess);
+
+    const auto gen = arena.turn_budget_generation();
+    const auto viewer_frame = arena.try_begin_render_frame();
+    ASSERT_TRUE(viewer_frame.has_value());
+    ASSERT_EQ(cudaEventRecord(release, viewer_stream), cudaSuccess);
+    arena.set_release_event_for_testing(release, viewer_stream);
+    arena.end_frame(*viewer_frame, true);
+    ASSERT_EQ(cudaStreamSynchronize(viewer_stream), cudaSuccess);
+
+    // Record the real GPU duration, then delay training observation by 80 ms.
+    arena.record_viewer_gpu_time(11.5, gen);
+    std::this_thread::sleep_for(80ms);
+
+    const auto step = arena.begin_frame(training_stream, false);
+    arena.end_frame(step, training_stream, false);
+    EXPECT_DOUBLE_EQ(arena.turn_stats().viewer_turn_ms, 11.5)
+        << "delayed host observation must not inflate viewer GPU turn time";
+
+    arena.set_release_event_for_testing(nullptr);
+    ASSERT_EQ(cudaStreamDestroy(training_stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamDestroy(viewer_stream), cudaSuccess);
+}
+
+TEST_F(ArenaMetricsContentionTest, ViewerGpuTimingDoesNotCorruptTrainingStepAccounting) {
+    using namespace std::chrono_literals;
+    RasterizerMemoryArena arena;
+    const auto gen = arena.turn_budget_generation();
+    const auto first = arena.begin_frame(nullptr, false);
+    std::this_thread::sleep_for(15ms);
+    arena.end_frame(first, nullptr, false);
+    // A delayed Vulkan timestamp callback arrives between two consecutive training steps.
+    arena.record_viewer_gpu_time(9.0, gen);
+    const auto second = arena.begin_frame(nullptr, false);
+    arena.end_frame(second, nullptr, false);
+    EXPECT_GT(arena.turn_stats().training_step_ms, 0.0)
+        << "delayed viewer GPU timing callback cleared last_tenant_was_training_";
+}
+
+TEST_F(ArenaMetricsContentionTest, RenderFrameReadyReflectsOwedTrainingTurnsAndNonBlockingClaim) {
+    RasterizerMemoryArena arena;
+    arena.owe_training_frames(1);
+    const auto token = arena.request_render_handoff();
+    ASSERT_NE(token, 0u);
+    EXPECT_FALSE(arena.render_frame_ready(token))
+        << "render_frame_ready must be false while training turns are owed for this token";
+    EXPECT_FALSE(arena.try_begin_render_frame(token).has_value());
+    const auto step = arena.try_begin_frame(nullptr, false);
+    ASSERT_TRUE(step.has_value());
+    arena.end_frame(*step, nullptr, false);
+    EXPECT_TRUE(arena.render_frame_ready(token));
+    const auto render = arena.try_begin_render_frame(token);
+    ASSERT_TRUE(render.has_value());
+    arena.end_frame(*render, true);
 }
 
 TEST_F(ArenaMetricsContentionTest, ViewerRetainsOwnershipOfItsReleaseStream) {

@@ -1075,10 +1075,12 @@ namespace lfs::vis {
         }
 
         constexpr float SPLITTER_HIT_HALF_WIDTH = 12.0f;
+        const float top_clearance =
+            services().guiOrNull() ? services().guiOrNull()->splitDividerTopClearance() : 0.0f;
         const float content_left = viewport_bounds_.x + content_bounds.x;
         return x >= content_left &&
                x < content_left + content_bounds.width &&
-               y >= viewport_bounds_.y &&
+               y >= viewport_bounds_.y + top_clearance &&
                y < viewport_bounds_.y + viewport_bounds_.height &&
                std::abs(x - *cached_split_divider_screen_x_) < SPLITTER_HIT_HALF_WIDTH;
     }
@@ -1317,7 +1319,9 @@ namespace lfs::vis {
             if (isInViewport(x, y) && isIndependentSplitViewActive()) {
                 const SplitViewPanelId panel = splitPanelForScreenX(x);
                 focusSplitPanel(panel);
-                if (selection_tool_) {
+                // Keep the depth box anchored to the pane that enabled it so inspecting or
+                // selecting from the secondary split pane does not snap the box onto that camera.
+                if (selection_tool_ && !selection_tool_->isDepthFilterEnabled()) {
                     selection_tool_->setFilterPanel(panel);
                 }
             }

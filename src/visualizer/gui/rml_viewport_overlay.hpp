@@ -135,6 +135,20 @@ namespace lfs::vis::gui {
         // Continuous RmlUi demand is reported by needsAnimationFrame().
         [[nodiscard]] std::optional<double> nextScheduledUpdateDelay() const;
         [[nodiscard]] bool blocksPointer(double screen_x, double screen_y) const;
+        [[nodiscard]] bool isSplitViewActive() const noexcept { return show_secondary_toolbar_; }
+        // Height in physical pixels reserved by the active shared top bar in
+        // independent split view so both axis gizmos, navigation buttons, and
+        // vertical tool rails sit cleanly below it.
+        [[nodiscard]] float splitTopBarClearance() const noexcept {
+            return show_secondary_toolbar_ ? split_top_bar_clearance_ : 0.0f;
+        }
+        // Effective top clearance shared by split-divider rendering, overlap
+        // measurement, and pointer hit-testing.
+        [[nodiscard]] float effectiveSplitDividerClearance() const noexcept {
+            return split_divider_overlay_.visible
+                       ? std::max(split_divider_toolbar_clearance_, splitTopBarClearance())
+                       : 0.0f;
+        }
 
     private:
         struct SourceTransportListener final : Rml::EventListener {
@@ -245,6 +259,9 @@ namespace lfs::vis::gui {
         float applied_secondary_toolbar_width_ = -1.0f;
         bool toolbar_roots_dirty_ = true;
         bool toolbar_rail_layout_dirty_ = true;
+        bool overlay_panel_layout_dirty_ = true;
+        float split_top_bar_clearance_ = 0.0f;
+        float applied_toolbar_top_clearance_ = -1.0f;
         float last_toolbar_dpi_ = 0.0f;
         bool toolbar_position_preference_dirty_ = true;
         std::string viewport_toolbar_position_ = "centered";

@@ -172,11 +172,43 @@ namespace lfs::python {
             }
         }
 
+        // Actual positive finite half-width of a depth box (including macro
+        // automatic boxes narrower than 0.05), or 0 for a full-viewport slab.
+        float actual_finite_depth_filter_half_width(const vis::RenderSettings& settings) {
+            if (vis::depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max)) {
+                return 0.0f;
+            }
+            const float half_width = settings.depth_filter_max.x;
+            return (std::isfinite(half_width) && half_width > 0.0f) ? half_width : 0.0f;
+        }
+
         // Half width of a finite depth box, 0 for a range across the whole viewport.
         float depth_filter_half_width(const vis::RenderSettings& settings) {
             return vis::depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max)
                        ? 0.0f
                        : vis::sanitizeDepthFilterHalfWidth(settings.depth_filter_max.x);
+        }
+
+        void apply_python_depth_filter_panel_range(const bool enabled,
+                                                   const float depth_near,
+                                                   const float depth_far) {
+            auto* const tool = get_selection_tool();
+            if (tool) {
+                tool->setDepthFilterPanelRange(enabled, depth_near, depth_far);
+            }
+            if (!tool || !tool->isEnabled()) {
+                if (auto* const rm = get_rm()) {
+                    auto settings = rm->getSettings();
+                    const float width =
+                        tool ? tool->getDepthFrustumHalfWidth() : depth_filter_half_width(settings);
+                    configure_depth_filter(
+                        settings, enabled, depth_near, depth_far, width,
+                        tool ? tool->getFilterPanel() : settings.depth_filter_panel);
+                    rm->updateSettings(settings);
+                    rm->markDirty(vis::DirtyFlag::SELECTION, vis::FrameReason::Selection);
+                }
+            }
+            lfs::python::markProjectSessionChapterCommitted("VIEW");
         }
 
         void apply_python_depth_filter(const bool enabled, const float depth_near,
@@ -204,10 +236,16 @@ namespace lfs::python {
         std::tuple<bool, float, float, float> read_python_depth_filter_range() {
             const auto* const tool = get_selection_tool();
             if (tool && tool->isEnabled()) {
+                float half_width = tool->getDepthFrustumHalfWidth();
+                if (tool->usesAutoDepthBox()) {
+                    if (auto* const rm = get_rm()) {
+                        half_width = actual_finite_depth_filter_half_width(rm->getSettings());
+                    }
+                }
                 return {tool->isDepthFilterEnabled(),
                         tool->getDepthNear(),
                         tool->getDepthFar(),
-                        tool->getDepthFrustumHalfWidth()};
+                        half_width};
             }
             if (auto* const rm = get_rm()) {
                 const auto settings = rm->getSettings();
@@ -215,7 +253,7 @@ namespace lfs::python {
                 return {settings.depth_filter_enabled,
                         range.depth_near,
                         range.depth_far,
-                        depth_filter_half_width(settings)};
+                        actual_finite_depth_filter_half_width(settings)};
             }
             if (tool) {
                 return {tool->isDepthFilterEnabled(),
@@ -438,6 +476,12 @@ namespace lfs::python {
             nb::arg("enabled"), nb::arg("depth_near") = 0.0f, nb::arg("depth_far") = 100.0f, nb::arg("frustum_half_width") = 0.0f, "Set the selection depth filter range (near, far) along the view axis, across the whole viewport. "
                                                                                                                                    "An orthographic view accepts a negative near. A positive frustum_half_width limits the filter "
                                                                                                                                    "to a box of that half width instead.");
+
+        sel.def(
+            "set_depth_filter_panel_range", [](bool enabled, float depth_near, float depth_far) {
+                apply_python_depth_filter_panel_range(enabled, depth_near, depth_far);
+            },
+            nb::arg("enabled"), nb::arg("depth_near") = 0.0f, nb::arg("depth_far") = 6.0f, "Update selection depth filter enabled/near/far from the GUI while preserving its sizing mode.");
 
         sel.def(
             "get_depth_filter", []() -> std::tuple<bool, float, float> {

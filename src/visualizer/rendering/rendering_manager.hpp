@@ -1226,6 +1226,7 @@ namespace lfs::vis {
         std::optional<std::string> import_render_result_;
         StaleFrameGuard vksplat_stale_frame_guard_;
         DirtyMask parked_arena_retry_ = 0;
+        bool last_trainer_actively_running_ = false;
         // Over-budget navigation: render when the camera has rested.
         bool camera_settle_pending_ = false;
         glm::mat3 last_navigation_rotation_{1.0f};

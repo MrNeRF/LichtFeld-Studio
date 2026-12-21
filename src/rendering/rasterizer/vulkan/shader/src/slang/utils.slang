@@ -1315,6 +1315,7 @@ uint higs_replay_mask_base(Uniforms uniforms) {
 static const uint OVERLAY_FLAG_DIM = 1;
 static const uint OVERLAY_FLAG_NONSELECTABLE = 2;
 static const uint OVERLAY_FLAG_OUTLINE_SELECTED = 4;
+static const uint OVERLAY_FLAG_DEPTH_REJECTED = 8;
 
 static const uint SELECTION_PREVIEW_FLAG = 0x80;
 static const uint SELECTION_GROUP_MASK = 0x7F;
@@ -1523,7 +1524,7 @@ uint selection_status(
     uint preview_byte,
     OverlayUniformState state)
 {
-    if (state.saturation_preview) {
+    if (state.saturation_preview || (flags & OVERLAY_FLAG_DEPTH_REJECTED) != 0u) {
         return 0u;
     }
     bool selectable = (flags & OVERLAY_FLAG_NONSELECTABLE) == 0u;
