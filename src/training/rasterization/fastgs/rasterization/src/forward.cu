@@ -26,6 +26,34 @@ namespace {
     static_assert(sizeof(raster::InstanceKey) == sizeof(uint64_t));
     static_assert(sizeof(raster::InstanceKey) == 8);
 
+    // Both blend variants consume these indirections. Check them before either
+    // launch, while the ordered list is immutable and no block barriers are live.
+    __global__ void validateNativeLensBlend(const uint2* ranges, const uint* order, const uint* indices,
+                                            const uint* work, uint tiles, uint instances, uint primitives, uint visible,
+                                            raster::FastGSForwardStatus* status) {
+        const uint tile = order ? order[blockIdx.x] : blockIdx.x;
+        if (tile >= tiles) {
+            if (!threadIdx.x)
+                raster::report_fastgs_status(status, raster::kFastGSForwardStatusTileIndexOutOfRange,
+                                             blockIdx.x, tile, tile, {}, tiles, tile);
+            return;
+        }
+        const auto range = ranges[tile];
+        if (range.x > range.y || range.y > instances) {
+            if (!threadIdx.x)
+                raster::report_fastgs_status(status, raster::kFastGSForwardStatusTileInstanceRangeOutOfRange,
+                                             blockIdx.x, tile, range.x, {}, instances, range.y);
+            return;
+        }
+        for (uint i = range.x + threadIdx.x; i < range.y; i += blockDim.x) {
+            const uint primitive = indices[i];
+            const uint slot = primitive < primitives ? work[primitive] : ~0u;
+            if (slot >= visible)
+                raster::report_fastgs_status(status, raster::kFastGSForwardStatusPrimitiveIndexOutOfRange,
+                                             primitive, tile, i, make_uint4(range.x, range.y, primitives, visible), visible, slot);
+        }
+    }
+
     constexpr size_t kCubWorkspaceAlignment = 256;
     static_assert((kCubWorkspaceAlignment & (kCubWorkspaceAlignment - 1)) == 0);
 
@@ -506,6 +534,9 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
         n_instances = checked_fastgs_instance_count(
             h_scan.n_instances, static_cast<uint64_t>(n_primitives), n_tiles_u64);
 
+        // Signed blend batch offsets include padded lanes beyond the last instance.
+        if (lens.kind != ProjectionKind::Pinhole && n_instances > std::numeric_limits<int>::max() - config::block_size_blend_forward)
+            throw std::overflow_error("FastGS native blend batch offset overflow");
         if (n_instances > 0) {
             auto sort_instances = [&]<typename Key, bool DepthOrdered>(const uint* depth_work_order, const int sort_end_bit) {
                 FastGSSortWorkspace<Key> sort_workspace;
@@ -563,6 +594,11 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                     sort_workspace.primitive_indices_current(),
                     sort_workspace.primitive_indices_alternate());
 
+                if (lens.kind != ProjectionKind::Pinhole && lfs::core::cuda_sync_debug_enabled()) {
+                    // In diagnostic sync mode, poison sort inputs so any short emit is caught cleanly.
+                    LFS_CUDA_CHECK(cudaMemsetAsync(keys.Current(), 0, n * sizeof(Key), stream));
+                    LFS_CUDA_CHECK(cudaMemsetAsync(primitive_indices.Current(), 0xff, n * sizeof(uint), stream));
+                }
                 auto emit = [&](auto... support) {
                     kernels::forward::create_instances_cu<Key, DepthOrdered><<<div_round_up(n_visible, config::block_size_create_instances), config::block_size_create_instances, 0, stream>>>(
                         per_primitive_buffers.n_touched_tiles,
@@ -776,6 +812,18 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                 per_tile_buffers.tile_ids_in, per_tile_buffers.tile_order,
                 n_tiles, 0, count_bits, stream),
             "FastGS forward tile LPT sort");
+    }
+
+    if (lens.kind != ProjectionKind::Pinhole && n_instances > 0 && lfs::core::cuda_sync_debug_enabled()) {
+        validateNativeLensBlend<<<n_tiles_u32, 128, 0, stream>>>(
+            per_tile_buffers.instance_ranges, use_tile_lpt ? per_tile_buffers.tile_order : nullptr,
+            sorted_primitive_indices, primitive_work_indices, n_tiles_u32, n_instances, n_primitives, n_visible, forward_status);
+        LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.validate_native_blend");
+        FastGSForwardStatus status{};
+        LFS_CUDA_CHECK(cudaMemcpyAsync(&status, forward_status, sizeof(status), cudaMemcpyDeviceToHost, stream));
+        LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (status.flags)
+            throw std::runtime_error(format_fastgs_forward_status(status, "native blend", n_primitives, n_tiles_u64));
     }
 
     auto launch_blend = [&]<bool RENDER_NORMAL, bool RENDER_DEPTH>() {

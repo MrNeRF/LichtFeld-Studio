@@ -78,7 +78,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
-#ifdef WIN32
+#ifdef _WIN32
 #include <windows.h>
 #endif
 
@@ -1495,12 +1495,27 @@ namespace lfs::vis {
         actions.push_back(lfs::ErrorAction{.kind = lfs::ErrorActionKind::Dismiss});
         lfs::ErrorBus::instance().publish(makeFrameNotification(
             code, lfs::ErrorDomain::Vulkan, lfs::Severity::Fatal, lfs::ErrorSurface::Modal,
-            LOC(body_key), std::move(detail), std::move(actions), LFS_SOURCE_SITE_CURRENT()));
+            LOC(body_key), detail, std::move(actions), LFS_SOURCE_SITE_CURRENT()));
 
-        if (auto* window = window_manager_ ? window_manager_->getWindow() : nullptr)
-            SDL_SetWindowTitle(window, LOC(device_lost ? ErrModalKeys::RENDERER_DEVICE_LOST
-                                                       : ErrModalKeys::RENDERER_STALLED));
-        lfs::core::flush_diagnostics_noexcept();
+        const std::string message = std::string(LOC(body_key)) + "\n" + detail;
+        core::write_crash_diagnostic(message);
+        core::flush_diagnostics_noexcept();
+        auto* window = window_manager_ ? window_manager_->getWindow() : nullptr;
+        if (!window || std::exchange(renderer_dead_dialog_shown_, true))
+            return;
+
+        const char* title = LOC(device_lost ? ErrModalKeys::RENDERER_DEVICE_LOST : ErrModalKeys::RENDERER_STALLED);
+        SDL_SetWindowTitle(window, title);
+        auto path = core::crash_diagnostic_path();
+        if (path.empty())
+            path = core::Logger::default_log_file_path();
+        const auto body = message + "\n\n" + path;
+#ifdef _WIN32
+        MessageBoxW(nullptr, core::utf8_to_wstring(body).c_str(), core::utf8_to_wstring(title).c_str(), MB_ICONERROR | MB_OK);
+#else
+        if (SDL_GetDisplayForWindow(window))
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, body.c_str(), window);
+#endif
     }
 
     void VisualizerImpl::onFrameCompleted() noexcept {
@@ -3335,7 +3350,9 @@ namespace lfs::vis {
         if (startup_phase_ == StartupPhase::Failed || startup_phase_ == StartupPhase::Cancelled)
             return;
 
-        if (auto* const ctx = window_manager_ ? window_manager_->getVulkanContext() : nullptr)
+        if (core::cuda_device_lost())
+            applyFrameStateEffects(frame_state_.on_renderer_terminal(RendererTerminalState::DeviceLost));
+        else if (auto* const ctx = window_manager_ ? window_manager_->getVulkanContext() : nullptr)
             applyFrameStateEffects(frame_state_.on_renderer_terminal(ctx->rendererTerminalState()));
         if (frame_state_.state() == FrameStateMachine::State::RendererDead) {
             atmosphere_animation_demand_.release();
@@ -3845,6 +3862,9 @@ namespace lfs::vis {
 #endif
             return true;
         };
+
+        if (frame_state_.state() == FrameStateMachine::State::RendererDead)
+            return finish_close();
 
         // ForceExit / Discard: skip save. If training is still
         // running, stop and wait (terminal write may still run as

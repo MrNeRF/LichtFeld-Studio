@@ -377,8 +377,11 @@ namespace fast_lfs::rasterization {
                     return fail("OUT_OF_MEMORY: Failed to allocate tile buffers from arena", true);
                 }
 
-                std::function<char*(size_t)> per_primitive_buffers_func =
-                    per_primitive_allocator;
+                // Include work maps, active blocks, visible indices and optional depth/normal planes.
+                const auto per_primitive_buffers_func = [&](size_t bytes) {
+                    phase_arena->account_primitive(bytes);
+                    return per_primitive_allocator(bytes);
+                };
                 std::function<char*(size_t)> per_tile_buffers_func =
                     [&per_tile_buffers_blob](size_t /*size*/) -> char* {
                     return per_tile_buffers_blob;
@@ -566,8 +569,12 @@ namespace fast_lfs::rasterization {
         return forward_ctx.phase_arena->allocator(FastGSPhaseArena::Phase::Loss);
     }
 
-    size_t fixed_arena_bytes(const ForwardContext& ctx) {
-        return ctx.per_tile_buffers_size + (ctx.phase_arena ? ctx.phase_arena->loss_peak_bytes() : 0);
+    lfs::training::FastGSPhaseMemory phase_memory(const ForwardContext& ctx) {
+        if (!ctx.phase_arena)
+            return {};
+        auto memory = ctx.phase_arena->memory();
+        memory.tile_bytes = ctx.per_tile_buffers_size;
+        return memory;
     }
 
     size_t loss_phase_available_bytes(const ForwardContext& forward_ctx) {

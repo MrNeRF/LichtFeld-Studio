@@ -323,6 +323,10 @@ namespace lfs::core {
 
     } // namespace
 
+    std::string crash_diagnostic_path() {
+        return path_to_utf8(g_crash_log_path);
+    }
+
     void write_crash_diagnostic(const std::string_view text) noexcept {
         try {
             const std::lock_guard lock(g_crash_log_mutex);

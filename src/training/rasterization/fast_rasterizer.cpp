@@ -424,7 +424,7 @@ namespace lfs::training {
         return params;
     }
 
-    static kernels::CameraRays native_rays(const core::Camera& camera, const NativeLens& lens, cudaStream_t stream) {
+    static kernels::CameraSupport native_support(const core::Camera& camera, const NativeLens& lens, cudaStream_t stream) {
         const auto [fx, fy, cx, cy] = camera.get_intrinsics();
         kernels::BackgroundShCamera view{.fx = fx,
                                          .fy = fy,
@@ -438,47 +438,26 @@ namespace lfs::training {
                                          .calibrated = true,
                                          .native_lens_domain = true};
         std::copy_n(lens.distortion, 12, view.distortion);
-        return kernels::cache_camera_rays(view, stream);
+        return kernels::cache_camera_support(view, stream);
     }
 
     core::Tensor native_lens_validity(const core::Camera& camera, const NativeLens& lens, const cudaStream_t stream) {
-        const auto params = native_lens_params(camera, lens);
-        auto validity = core::Tensor::empty(
-            {static_cast<size_t>(params.src_height), static_cast<size_t>(params.src_width)}, core::Device::CUDA,
-            core::DataType::UInt8);
-        validity.set_stream(stream);
-        const auto rays = native_rays(camera, lens, stream);
-        kernels::ray_validity(rays.storage.get(), validity.ptr<uint8_t>(), validity.numel(), stream);
-        return validity;
+        const auto support = native_support(camera, lens, stream);
+        if (!support.pixel_validity)
+            return {};
+        return core::Tensor::from_external_owner(
+            support.pixel_validity.get(), {static_cast<size_t>(camera.image_height()), static_cast<size_t>(camera.image_width())},
+            core::Device::CUDA, core::DataType::UInt8, support.pixel_validity, 0, stream, "camera.support");
     }
 
-    core::Tensor NativeLensValidityCache::get(const core::Camera& camera, const NativeLens& lens,
-                                              const cudaStream_t stream) {
-        const auto [fx, fy, cx, cy] = camera.get_intrinsics();
-        Key key{fx, fy, cx, cy, static_cast<float>(camera.image_width()), static_cast<float>(camera.image_height()),
-                lens.domain_limit, static_cast<float>(lens.kind)};
-        std::copy_n(lens.distortion, 10, key.begin() + 8);
-        ++clock_;
-        auto it = std::ranges::find(entries_, key, &Entry::key);
-        if (it == entries_.end()) {
-            if (entries_.size() == kCapacity)
-                entries_.erase(std::ranges::min_element(entries_, {}, &Entry::used));
-            entries_.push_back({key, native_lens_validity(camera, lens, stream), 0});
-            it = std::prev(entries_.end());
-        }
-        it->used = clock_;
-        it->validity.sync_to_stream(stream);
-        return it->validity;
-    }
-
-    core::Tensor NativeLensValidityCache::render_validity(const core::Camera& camera, const FastRasterizeContext& ctx,
-                                                          const cudaStream_t stream, const core::DataType dtype) {
+    core::Tensor native_render_validity(const core::Camera& camera, const FastRasterizeContext& ctx,
+                                        const cudaStream_t stream, const core::DataType dtype) {
         if (ctx.forward_ctx.lens.kind == ProjectionKind::Pinhole)
             return {};
         assert(ctx.width > 0 && ctx.height > 0 && ctx.tile_x_offset >= 0 && ctx.tile_y_offset >= 0);
         assert(ctx.tile_x_offset + ctx.width <= camera.image_width() &&
                ctx.tile_y_offset + ctx.height <= camera.image_height());
-        return get(camera, ctx.forward_ctx.lens, stream)
+        return native_lens_validity(camera, ctx.forward_ctx.lens, stream)
             .slice(0, ctx.tile_y_offset, ctx.tile_y_offset + ctx.height)
             .slice(1, ctx.tile_x_offset, ctx.tile_x_offset + ctx.width)
             .to(dtype)
@@ -833,14 +812,14 @@ namespace lfs::training {
                 shN_ptr = gaussian_model.shN().ptr<float>();
             }
             const unsigned shN_bits = (shN_q16 || shN_f16) ? 16u : 0u;
-            kernels::CameraRays rays;
+            kernels::CameraSupport support;
             fast_lfs::rasterization::NativeLensTiles tiles;
             // A misaligned crop can straddle four support tiles. Keep all its instances conservatively.
             if (render_lens.kind != ProjectionKind::Pinhole && tile_x_offset % 16 == 0 && tile_y_offset % 16 == 0 &&
                 tile_x_offset >= 0 && tile_y_offset >= 0 && tile_x_offset <= full_width - width &&
                 tile_y_offset <= full_height - height) {
-                rays = native_rays(viewpoint_camera, render_lens, raster_stream);
-                tiles = {rays.active_tiles, static_cast<unsigned>((full_width + 15) / 16),
+                support = native_support(viewpoint_camera, render_lens, raster_stream);
+                tiles = {support.active_tiles, static_cast<unsigned>((full_width + 15) / 16),
                          static_cast<unsigned>(tile_x_offset / 16), static_cast<unsigned>(tile_y_offset / 16)};
             }
             forward_ctx = fast_lfs::rasterization::forward_raw(
@@ -1358,6 +1337,10 @@ namespace lfs::training {
             fused_extra_gradients.post_backward_hook,
             depth_coherence);
 
+        if (backward_result.success) {
+            optimizer.phase_memory = fast_lfs::rasterization::phase_memory(ctx.forward_ctx);
+            optimizer.phase_memory.rows = static_cast<size_t>(n_primitives);
+        }
         ctx.mark_forward_context_released();
         for (size_t i = 0; i < captured_count; ++i)
             captured_gradients[i]->set_stream(backward_stream);

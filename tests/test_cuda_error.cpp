@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/cuda_error.hpp"
+#include "core/cuda_error_typed.hpp"
 #include "core/device_fault.hpp"
 #include "core/failure_report.hpp"
 #include "core/logger.hpp"
@@ -63,6 +64,23 @@ namespace {
             lfs::core::reset_cuda_diagnostics_for_testing();
         }
     };
+
+    TEST_F(CudaErrorDiagnostics, DeviceLossIsSeparateFromRuntimeShutdown) {
+        using namespace lfs::core;
+        mark_cuda_device_lost(cudaErrorMemoryAllocation);
+        mark_cuda_device_lost(cudaErrorInitializationError);
+        EXPECT_FALSE(cuda_device_lost());
+        mark_cuda_device_lost(cudaErrorIllegalAddress);
+        mark_cuda_device_lost(cudaSuccess);
+        EXPECT_TRUE(cuda_device_lost());
+        EXPECT_FALSE(is_cuda_unavailable_error(cudaErrorIllegalAddress));
+        EXPECT_FALSE(cuda_is_unavailable());
+
+        reset_cuda_diagnostics_for_testing();
+        EXPECT_EQ(cuda_status_to_error_code(cudaErrorLaunchFailure), lfs::ErrorCode::DeviceLost);
+        EXPECT_TRUE(cuda_device_lost());
+        EXPECT_FALSE(cuda_is_unavailable());
+    }
 
     TEST_F(CudaErrorDiagnostics, CudaErrorClassifier) {
         EXPECT_TRUE(lfs::core::is_cuda_unavailable_error(cudaErrorInitializationError));

@@ -511,6 +511,18 @@ TEST_F(MaskedSSIMWindowTest, DISABLED_LossBenchmark) {
     }
 }
 
+TEST_F(MaskedSSIMWindowTest, IndependentCenterKeepsL1WithoutWindowSupport) {
+    const auto image = Tensor::ones({3, H, W}, Device::CUDA);
+    const auto target = Tensor::zeros_like(image);
+    const auto centers = Tensor::ones({H, W}, Device::CUDA);
+    const auto validity = Tensor::zeros_like(centers);
+    LossWorkspaceArena arena;
+    const auto result = blur_tolerant_loss(image, {}, target, centers, .25f, .65f, arena, 3.f * P, validity);
+    EXPECT_NEAR(result.loss.item<float>(), .75f, 1.e-5f);
+    for (float g : result.grad_corrected.to_vector())
+        ASSERT_NEAR(g, .75f / (3 * P), 1.e-8f);
+}
+
 TEST_F(MaskedSSIMWindowTest, ConstantBordersAndContextOnlyNeighbours) {
     const auto a = Tensor::full({3, H, W}, .5f, Device::CUDA);
     const auto b = Tensor::full({3, H, W}, .6f, Device::CUDA);

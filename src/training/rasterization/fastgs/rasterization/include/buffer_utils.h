@@ -7,6 +7,7 @@
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "helper_math.h"
+#include "lfs/training/fastgs_phase_memory.hpp"
 #include "rasterization_config.h"
 #include "utils.h"
 #include <algorithm>
@@ -305,6 +306,7 @@ namespace fast_lfs::rasterization {
                         "cudaMemsetAsync(FastGS phase poison)");
                 }
             }
+            observe(phase, requested - retained_bytes_);
             phase_ = phase;
             cursor_ = retained_bytes_;
         }
@@ -319,7 +321,14 @@ namespace fast_lfs::rasterization {
             return capacity_ > cursor_ ? capacity_ - cursor_ : 0;
         }
 
-        [[nodiscard]] size_t loss_peak_bytes() const noexcept { return loss_peak_bytes_; }
+        void account_primitive(size_t bytes) {
+            const auto aligned = align_size(bytes);
+            if (aligned > std::numeric_limits<size_t>::max() - memory_.persistent_primitive_bytes)
+                throw std::overflow_error("FastGS persistent storage overflow");
+            memory_.persistent_primitive_bytes += aligned;
+        }
+
+        [[nodiscard]] auto memory() const noexcept { return memory_; }
 
         char* retain_prefix(const void* source, size_t size) {
             LFS_DEBUG_ASSERT_MSG(started_ && phase_ == Phase::Forward,
@@ -336,6 +345,7 @@ namespace fast_lfs::rasterization {
                     cudaMemcpyAsync(base_, source, size, cudaMemcpyDeviceToDevice, stream_),
                     "cudaMemcpyAsync(FastGS retained sorted indices)");
             }
+            memory_.retained_prefix_bytes = aligned;
             retained_bytes_ = aligned;
             cursor_ = aligned;
             return base_;
@@ -376,8 +386,7 @@ namespace fast_lfs::rasterization {
             }
             char* result = base_ + cursor_;
             cursor_ += aligned;
-            if (expected_phase == Phase::Loss)
-                loss_peak_bytes_ = std::max(loss_peak_bytes_, cursor_ - retained_bytes_);
+            observe(expected_phase, cursor_ - retained_bytes_);
             return result;
         }
 
@@ -399,7 +408,13 @@ namespace fast_lfs::rasterization {
         size_t capacity_ = 0;
         size_t cursor_ = 0;
         size_t retained_bytes_ = 0;
-        size_t loss_peak_bytes_ = 0;
+        lfs::training::FastGSPhaseMemory memory_;
+        void observe(Phase phase, size_t bytes) {
+            auto& peak = phase == Phase::Forward ? memory_.forward_scratch_bytes
+                         : phase == Phase::Loss  ? memory_.loss_scratch_bytes
+                                                 : memory_.backward_scratch_bytes;
+            peak = std::max(peak, bytes);
+        }
         Phase phase_ = Phase::Forward;
         bool started_ = false;
         bool poison_ = false;

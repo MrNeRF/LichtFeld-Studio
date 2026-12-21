@@ -484,7 +484,8 @@ namespace lfs::core {
             void* ptr = victim->second.back();
             victim->second.pop_back();
             lists.count.fetch_sub(1, std::memory_order_release);
-            bridgeStreams(victim->first, stream);
+            if (!bridgeStreams(victim->first, stream))
+                return nullptr;
             stats_.steal_count.fetch_add(1, std::memory_order_relaxed);
             return ptr;
         }

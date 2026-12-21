@@ -65,6 +65,35 @@ namespace {
                                                        kRadial, prism ? std::span<const float>(kPrism) : std::span<const float>(), std::span<float, 12>(l.distortion));
         return l;
     }
+    TEST(FastGSNativeProjection, RadialDispatchUsesCoefficients) {
+        using namespace fast_lfs::rasterization;
+        for (int i = 4; i < 12; ++i) {
+            auto lens = make_lens(false);
+            lens.distortion[i] = 1.e-6f;
+            dispatch_native_lens(lens, false, []<class T>(const T& selected) {
+                EXPECT_TRUE((std::is_same_v<T, NativeLens>));
+                EXPECT_TRUE(selected.has_prism_or_tangential);
+            });
+        }
+    }
+
+    TEST(FastGSNativeRender, SupportDoesNotAllocateRays) {
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
+            GTEST_SKIP();
+        kernels::clear_camera_ray_cache();
+        kernels::BackgroundShCamera view{.fx = 12.f, .fy = 12.f, .cx = 8.f, .cy = 8.f, .width = 16, .height = 16, .model = static_cast<int>(CameraModelType::FISHEYE), .radial_limit = 1.5f, .calibrated = true, .native_lens_domain = true};
+        const auto support = kernels::cache_camera_support(view, nullptr);
+        ASSERT_TRUE(support.active_tiles && support.pixel_validity);
+        EXPECT_EQ(support.ray_bytes, 0u);
+        const auto rays = kernels::cache_camera_rays(view, nullptr);
+        ASSERT_TRUE(rays.storage);
+        const auto again = kernels::cache_camera_support(view, nullptr);
+        EXPECT_EQ(support.pixel_validity, again.pixel_validity);
+        EXPECT_EQ(again.ray_bytes, 16 * 16 * sizeof(uint32_t));
+        kernels::clear_camera_ray_cache();
+    }
+
     Camera make_camera(CameraModelType m, const std::vector<float>& r, const std::vector<float>& t, float fx = 50,
                        float fy = 50, float cx = 50, float cy = 50, int w = 100, int h = 100, Device d = Device::CPU, float yaw = 0) {
         const float c = std::cos(yaw), s = std::sin(yaw);
@@ -562,18 +591,17 @@ namespace {
                 ASSERT_TRUE(q.valid);
                 worst = std::max(worst, std::hypot(q.mean_x - (x + 0.5), q.mean_y - (y + 0.5)));
             }
-            NativeLensValidityCache cache;
             auto refit = l;
             refit.domain_limit = 1.5f;
-            const auto first = cache.get(cam, l, nullptr), narrow = cache.get(cam, refit, nullptr);
+            const auto first = native_lens_validity(cam, l, nullptr), narrow = native_lens_validity(cam, refit, nullptr);
             const auto nv = narrow.cpu().to_vector_uint8();
-            EXPECT_TRUE(outside == 0 && unreached > 1000 && worst < 0.02 && cache.get(cam, l, nullptr).data_ptr() == first.data_ptr() &&
+            EXPECT_TRUE(outside == 0 && unreached > 1000 && worst < 0.02 && native_lens_validity(cam, l, nullptr).data_ptr() == first.data_ptr() &&
                         narrow.data_ptr() != first.data_ptr() && nv[949 * sz + 949] == 0 && nv[500 * sz + 500] == 1);
             FastRasterizeContext ctx;
             ctx.forward_ctx.lens = l;
             for (const auto& [x0, y0, w, h] : {std::array{0, 0, sz, sz}, std::array{688, 640, 312, 360}}) {
                 ctx.tile_x_offset = x0, ctx.tile_y_offset = y0, ctx.width = w, ctx.height = h;
-                const auto gate = cache.render_validity(cam, ctx, nullptr);
+                const auto gate = native_render_validity(cam, ctx, nullptr);
                 const auto vals = gate.cpu().to_vector();
                 int diff = 0, zeros = 0;
                 for (int i = 0; i < w * h; ++i)
@@ -581,7 +609,7 @@ namespace {
                 EXPECT_TRUE(gate.dtype() == DataType::Float32 && gate.shape() == TensorShape({size_t(h), size_t(w)}) && diff == 0 && zeros > 100);
             }
             ctx.forward_ctx.lens = NativeLens{};
-            EXPECT_FALSE(cache.render_validity(cam, ctx, nullptr).is_valid());
+            EXPECT_FALSE(native_render_validity(cam, ctx, nullptr).is_valid());
         }
     }
 

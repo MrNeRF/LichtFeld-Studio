@@ -814,6 +814,31 @@ namespace lfs::vis {
         EXPECT_FLOAT_EQ(finite.box_max.z, 0.0f);
     }
 
+    TEST(DepthFilterContract, OwnerPerspectiveGuideBoxUsesClassicExtentsAndStaysVisibleAtExtremes) {
+        constexpr float kAspect16x9 = 16.0f / 9.0f;
+        constexpr float kTanHalfFov35mm = 12.0f / 35.0f;
+
+        // Standard depth (e.g. default 6 m or 9.71 m): exact classic 1.35 m half-width so
+        // dragging near/far visibly shifts the 3D planes in perspective.
+        const auto standard = depthFilterOwnerGuideHalfExtents(9.71f, kAspect16x9, kAspect16x9, kTanHalfFov35mm);
+        EXPECT_NEAR(standard.x, kDefaultDepthFilterGuideHalfWidth, 1e-5f);
+        EXPECT_NEAR(standard.y, kDefaultDepthFilterGuideHalfWidth / kAspect16x9, 1e-5f);
+
+        // Split-view owning panel halves the panel width while keeping the same height.
+        const auto split = depthFilterOwnerGuideHalfExtents(6.0f, 0.5f * kAspect16x9, kAspect16x9, kTanHalfFov35mm);
+        EXPECT_NEAR(split.x, 0.5f * kDefaultDepthFilterGuideHalfWidth, 1e-5f);
+        EXPECT_NEAR(split.y, kDefaultDepthFilterGuideHalfWidth / kAspect16x9, 1e-5f);
+
+        // Close macro depth stays strictly inside the viewport instead of clipping off-screen.
+        const auto macro = depthFilterOwnerGuideHalfExtents(0.8f, kAspect16x9, kAspect16x9, kTanHalfFov35mm);
+        EXPECT_LE(macro.y, 0.85f * 0.8f * kTanHalfFov35mm + 1e-5f);
+        EXPECT_GE(macro.y, kDepthFilterMinBoxHalfExtent);
+
+        // Extreme far depth never collapses below a legible fraction of the viewport.
+        const auto aerial = depthFilterOwnerGuideHalfExtents(200.0f, kAspect16x9, kAspect16x9, kTanHalfFov35mm);
+        EXPECT_GE(aerial.y, 0.06f * 200.0f * kTanHalfFov35mm - 1e-5f);
+    }
+
     TEST(DepthFilterContract, SignedDepthScrollIsInvertibleAcrossNegativeZeroAndPositive) {
         constexpr float kUp = 1.1f;
         constexpr float kDown = 1.0f / kUp;

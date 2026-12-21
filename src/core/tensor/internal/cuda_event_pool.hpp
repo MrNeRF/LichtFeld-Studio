@@ -68,6 +68,6 @@ namespace lfs::core {
     // touching the driver. The driver reuses handle values: a caller holding
     // a live stream goes through waitForCUDAStream (or a guard, set_stream,
     // the pools), which drops the handle from the registry first.
-    LFS_CORE_API void bridgeStreams(cudaStream_t from, cudaStream_t to);
+    [[nodiscard]] LFS_CORE_API bool bridgeStreams(cudaStream_t from, cudaStream_t to);
 
 } // namespace lfs::core

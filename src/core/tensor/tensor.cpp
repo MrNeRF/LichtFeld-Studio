@@ -894,7 +894,8 @@ namespace lfs::core {
             } else if (state_->stream != stream) {
                 // Rehoming changes where future writes occur. Preserve prior writes
                 // from the old home before changing allocator ownership metadata.
-                bridgeStreams(state_->stream, stream);
+                if (!bridgeStreams(state_->stream, stream))
+                    throw std::runtime_error("CUDA tensor stream synchronization failed");
                 if (!has_external_storage() && data_ != nullptr) {
                     CudaMemoryPool::instance().rehome_stream(data_owner_.get(), stream);
                 }
@@ -944,7 +945,8 @@ namespace lfs::core {
         if (execution_stream == home) {
             return;
         }
-        bridgeStreams(home, execution_stream);
+        if (!bridgeStreams(home, execution_stream))
+            throw std::runtime_error("CUDA tensor stream synchronization failed");
         record_stream(execution_stream);
     }
 
@@ -960,6 +962,8 @@ namespace lfs::core {
     }
 
     void Tensor::trim_memory_pool() {
+        if (cuda_device_lost())
+            return;
         // Like shutdown_memory_pool(), never initialize CUDA just to trim:
         // a pool that no allocation has built holds nothing to release.
         if (CudaMemoryPool* pool = try_live_cuda_memory_pool()) {

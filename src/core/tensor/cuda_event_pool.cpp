@@ -23,7 +23,7 @@ namespace lfs::core {
             }
         }
 
-        void synchronize_stream_bridge_source(cudaStream_t from,
+        bool synchronize_stream_bridge_source(cudaStream_t from,
                                               cudaStream_t to,
                                               const std::string_view reason) {
             const cudaError_t sync_status = cudaStreamSynchronize(from);
@@ -37,6 +37,7 @@ namespace lfs::core {
                 // (cudaPeekAtLastError) does not misattribute this failure.
                 (void)cudaGetLastError();
             }
+            return sync_status == cudaSuccess;
         }
     } // namespace
 
@@ -119,33 +120,31 @@ namespace lfs::core {
         g_force_event_acquire_failure_for_testing.store(enabled, std::memory_order_release);
     }
 
-    void bridgeStreams(cudaStream_t from, cudaStream_t to) {
+    bool bridgeStreams(cudaStream_t from, cudaStream_t to) {
         if (from == to) {
-            return;
+            return true;
         }
         if (from != nullptr) {
             if (is_stream_retired(from)) {
                 // release_stream synchronized the stream before retiring it, so
                 // there is no pending work to order against.
                 warn_bridge_skipped_once(from, to, "source stream retired before destruction");
-                return;
+                return true;
             }
             cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
             const cudaError_t capture_status = cudaStreamIsCapturing(from, &capture);
             if (capture_status != cudaSuccess) {
                 (void)cudaGetLastError();
-                if (capture_status == cudaErrorInvalidResourceHandle ||
-                    capture_status == cudaErrorContextIsDestroyed) {
-                    warn_bridge_skipped_once(from, to, "source stream handle invalid (already destroyed?)");
-                    return;
+                mark_cuda_device_lost(capture_status);
+                if (capture_status == cudaErrorInvalidResourceHandle || capture_status == cudaErrorContextIsDestroyed) {
+                    warn_bridge_skipped_once(from, to, "invalid source stream");
+                    return false;
                 }
-                synchronize_stream_bridge_source(from, to, "capture status query failed");
-                return;
+                return synchronize_stream_bridge_source(from, to, "capture status query failed");
             }
             if (capture != cudaStreamCaptureStatusNone) {
                 // Cannot record events into an active capture without joining it.
-                synchronize_stream_bridge_source(from, to, "source stream is capturing");
-                return;
+                return synchronize_stream_bridge_source(from, to, "source stream is capturing");
             }
         }
 
@@ -172,11 +171,11 @@ namespace lfs::core {
             }
             CudaEventPool::instance().release(edge);
             if (record_status == cudaSuccess && wait_status == cudaSuccess) {
-                return;
+                return true;
             }
         }
 
-        synchronize_stream_bridge_source(from, to, "event edge unavailable or failed");
+        return synchronize_stream_bridge_source(from, to, "event edge unavailable or failed");
     }
 
 } // namespace lfs::core

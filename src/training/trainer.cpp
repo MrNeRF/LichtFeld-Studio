@@ -1318,29 +1318,33 @@ namespace lfs::training {
 
             size_t free_bytes = 0;
             size_t total_bytes = 0;
-            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || free_bytes == 0 || total_bytes == 0) {
-                config.decoder_pool_size = std::min(config.decoder_pool_size, config.jpeg_batch_size);
-                return config;
+            if (const auto status = cudaMemGetInfo(&free_bytes, &total_bytes); status != cudaSuccess) {
+                core::mark_cuda_device_lost(status);
+                free_bytes = 0;
             }
 
-            // Budget the largest cold slots, including staging. The loader reserves
-            // two extra ring positions for handoff and enforces a minimum target of two.
+            // Charge the entire resident RGB ring (target + two handoff positions)
+            // separately from concurrent cold outputs, upload staging and sidecars.
             constexpr size_t MiB = 1024 * 1024;
-            const size_t budget = std::min<size_t>(free_bytes / 16, 1024 * MiB);
-            const size_t handoff = lfs::core::saturating_multiply(estimate.max_rgb_bytes, size_t{2});
-            const size_t slots = (budget - std::min(budget, handoff)) / estimate.max_slot_bytes;
+            const size_t budget = std::min<size_t>(free_bytes / 8, 512 * MiB);
+            const size_t handoff = core::saturating_multiply(estimate.max_rgb_bytes, 2);
+            const size_t slot = core::saturating_add(estimate.max_slot_bytes, estimate.max_rgb_bytes);
+            const size_t slots = (budget - std::min(budget, handoff)) / slot;
             const size_t target = std::clamp<size_t>(
-                std::min(config.prefetch_count, slots), 2, lfs::io::DECODE_FRAME_RING_CAPACITY - 2);
+                std::min(config.prefetch_count, slots), 1, lfs::io::DECODE_FRAME_RING_CAPACITY - 2);
             config.prefetch_count = target;
             config.decode_frame_ring_capacity = target + 2;
-            // If even the minimum ring is over budget, serialize cold decode staging.
-            config.jpeg_batch_size = std::clamp<size_t>(config.jpeg_batch_size, 1, slots < 2 ? size_t{1} : target);
+            config.cold_process_threads = std::min(config.cold_process_threads, target);
+            config.jpeg_batch_size = std::clamp<size_t>(config.jpeg_batch_size, 1, target);
             config.decoder_pool_size = std::clamp<size_t>(config.decoder_pool_size, 1, config.jpeg_batch_size);
             config.output_queue_size = std::min<size_t>(target, 2);
+            if (!slots)
+                LOG_WARN("Minimum image pipeline requires {:.1f} MiB, above {} MiB budget",
+                         static_cast<double>(core::saturating_add(handoff, slot)) / MiB, budget / MiB);
             LOG_INFO("Image pipeline: target={}, ring={}, batch={}, decoder_pool={}, queue={}, "
                      "largest slot {:.1f} MiB, budget {} MiB",
                      target, config.decode_frame_ring_capacity, config.jpeg_batch_size, config.decoder_pool_size,
-                     config.output_queue_size, static_cast<double>(estimate.max_slot_bytes) / MiB, budget / MiB);
+                     config.output_queue_size, static_cast<double>(slot) / MiB, budget / MiB);
 
             return config;
         }
@@ -1401,8 +1405,6 @@ namespace lfs::training {
         cropbox_roi_rows_ = {};
         cropbox_camera_centres_ = {};
         roi_camera_rays_ = {};
-        if (native_lens_validity_)
-            native_lens_validity_->clear();
         depth_loss_scalar_ = {};
         depth_loss_grad_ = {};
         depth_loss_grad_alpha_ = {};
@@ -5354,8 +5356,8 @@ namespace lfs::training {
 
             // Re-initialize strategy with new parameters
             strategy_->set_training_dataset(train_dataset_);
-            reset_fixed_arena_bytes();
             strategy_->initialize(get_runtime_optimization_params());
+            strategy_->get_optimizer().phase_memory = {};
             apply_frozen_ranges_to_optimizer(
                 splat,
                 strategy_->get_optimizer(),
@@ -9495,6 +9497,7 @@ namespace lfs::training {
                                                  mask_sampling_for(opt.mask_mode));
         if (!mask.is_valid() || mask.numel() == 0)
             return std::nullopt;
+        mask.sync_to_stream(training_stream_);
         return BackgroundSHMask{.mask = std::move(mask),
                                 .segment_and_ignore = opt.mask_mode == MaskMode::SegmentAndIgnore};
     }
@@ -9613,7 +9616,7 @@ namespace lfs::training {
         }
 
         lfs::core::GlobalArenaManager::instance().get_arena().full_reset();
-        reset_fixed_arena_bytes();
+        strategy_->get_optimizer().phase_memory = {};
         if (auto loader = getActiveImageLoader())
             loader->reclaim_idle_decoded_frames();
         lfs::core::Tensor::trim_memory_pool();
@@ -9901,12 +9904,15 @@ namespace lfs::training {
                                     pipelined_mask_.numel() > 0) {
                                     return pipelined_mask_;
                                 }
-                                return cam->read_mask_prior(
+                                auto mask = cam->read_mask_prior(
                                     params_.dataset.resize_factor,
                                     params_.dataset.max_width,
                                     training_inverts_masks(step_params.mask_mode, step_params.invert_masks),
                                     step_params.mask_threshold,
                                     /*binarize=*/true);
+                                if (mask.is_valid())
+                                    mask.sync_to_stream(training_stream_);
+                                return mask;
                             };
                             if (!skybox_mask && use_lidar_solid_sky_mask) {
                                 // Use LiDAR foreground masks to isolate skybox backward updates (so walls,
@@ -10424,6 +10430,8 @@ namespace lfs::training {
                                           true,
                                           mask_sampling_for(mask_mode));
                         }
+                        if (photometric_mask.is_valid())
+                            photometric_mask.sync_to_stream(training_stream_);
                         edge_weight_map = get_edge_weight_map(source_gt, photometric_mask);
                         edge_weight_scoring_active_ = true;
                     } else if (edge_weight_scoring_active_) {
@@ -10888,9 +10896,7 @@ namespace lfs::training {
 
                     // The loss scratch that is dead before the backward reuses the forward's sort space
                     // above the retained outputs; the backward rewinds over it.
-                    const auto release_loss_scratch = [this, &fast_ctx] {
-                        if (fast_ctx && loss_step_scratch_)
-                            observe_fixed_arena_bytes(fast_lfs::rasterization::fixed_arena_bytes(fast_ctx->forward_ctx));
+                    const auto release_loss_scratch = [this] {
                         loss_step_scratch_ = {};
                         thin_structure_workspace_.release_step_scratch();
                         photometric_loss_.arena().release_step_scratch();
@@ -11118,14 +11124,12 @@ namespace lfs::training {
                         if (color_variance.weight > 0)
                             color_variance.pixel_weight = roi_weight * face.measure;
                     }
+                    mask_preprocess_workspace_.censored_weight_valid_this_step = false;
                     // Pixels without a ray in the native lens domain take no loss and no depth gradient, nor count in
                     // the reported ROI loss; the photograph still holds content there, which splats reaching them
                     // could only fit through the fold.
                     auto native_validity =
-                        fast_ctx ? (native_lens_validity_
-                                        ? native_lens_validity_
-                                        : (native_lens_validity_ = std::make_unique<NativeLensValidityCache>()))
-                                       ->render_validity(*cam, *fast_ctx, output.image.stream(), core::DataType::UInt8)
+                        fast_ctx ? native_render_validity(*cam, *fast_ctx, output.image.stream(), core::DataType::UInt8)
                                  : lfs::core::Tensor{};
                     const bool use_mask = step_params.mask_mode != core::param::MaskMode::None &&
                                           (cam->has_mask() || (step_params.use_alpha_as_mask && cam->has_alpha()));
@@ -11202,6 +11206,8 @@ namespace lfs::training {
                                         mask_sampling_for(step_params.mask_mode));
                                 }
                             }
+                            if (mask.is_valid())
+                                mask.sync_to_stream(training_stream_);
                             const auto structure_map = prepare_target(corrected_image, mask, use_mask);
                             if (use_mask || roi_weight.is_valid() || structure_map.is_valid()) {
 
@@ -11317,6 +11323,8 @@ namespace lfs::training {
                                     mask_sampling_for(step_params.mask_mode));
                             }
                         }
+                        if (mask_tile.is_valid())
+                            mask_tile.sync_to_stream(training_stream_);
                         const bool grid_active_this_iter =
                             grid_on &&
                             (!exposure_correction ||
@@ -13136,7 +13144,7 @@ namespace lfs::training {
                             const lfs::core::Tensor* c_mask =
                                 boost_valid_mask
                                     ? boost_valid_mask
-                                    : (mask_preprocess_workspace_.censored_weight.is_valid() &&
+                                    : (mask_preprocess_workspace_.censored_weight_valid_this_step &&
                                                mask_preprocess_workspace_.censored_weight.numel() == tile_error_map.numel()
                                            ? &mask_preprocess_workspace_.censored_weight
                                            : nullptr);
@@ -13288,7 +13296,7 @@ namespace lfs::training {
                                     ? tile_raw_residual->pixel_weight
                                     : (boost_valid_mask
                                            ? *boost_valid_mask
-                                           : (mask_preprocess_workspace_.censored_weight.is_valid() &&
+                                           : (mask_preprocess_workspace_.censored_weight_valid_this_step &&
                                                       mask_preprocess_workspace_.censored_weight.numel() == tile_pixels
                                                   ? mask_preprocess_workspace_.censored_weight
                                                   : core::Tensor{}));
@@ -13467,13 +13475,9 @@ namespace lfs::training {
                                                 edge_weight_map.shape()[1] == static_cast<size_t>(fast_ctx->width),
                                             "cached edge-weight map dimensions must match FastGS context");
                                     }
-                                    // Topology-only locking (see post_backward/step above): the
-                                    // fused backward updates params in place; the interop
-                                    // semaphore orders those against the viewer's reads, so the
-                                    // render thread is only excluded on reallocation iterations.
-                                    std::unique_lock<std::shared_mutex> model_write_lock(render_mutex_, std::defer_lock);
-                                    if (strategy_->is_refining(iter))
-                                        model_write_lock.lock();
+                                    // Refinement excludes readers through the topology lock. In-place
+                                    // Adam writes need the same exclusion as the ordinary optimizer step.
+                                    std::unique_lock model_write_lock(strategy_->is_refining(iter) ? render_mutex_ : model_access_mutex_);
                                     if (temporal_fastgs && batch.size > 1) {
                                         raster_grad.mul_(view_weight);
                                         for (auto* grad : {&tile_grad_alpha, &tile_grad_depth, &tile_grad_normal, &tile_error_map}) {
@@ -13550,6 +13554,7 @@ namespace lfs::training {
                                         fused_extra_gradients.sky_render_alpha_h = 0;
                                         fused_extra_gradients.sky_render_alpha_w = 0;
                                     }
+                                    waitForModelReaders();
                                     fast_rasterize_backward(*fast_ctx, raster_grad, strategy_->get_model(),
                                                             gaussian_optimizer, tile_grad_alpha,
                                                             use_pixel_error_densification ? tile_error_map : lfs::core::Tensor{},
@@ -13570,9 +13575,7 @@ namespace lfs::training {
                                     if (fused_extra_gradients.edge_score_out != nullptr && !hook_ctx.edge_handled) {
                                         strategy_->on_edge_score_accumulated(iter);
                                     }
-                                    if (model_write_lock.owns_lock()) {
-                                        recordParamsReady();
-                                    }
+                                    recordParamsReady();
                                 } else {
                                     cleanup_tile_context();
                                 }
@@ -15524,6 +15527,7 @@ namespace lfs::training {
         if (callback_busy_.load()) {
             const auto callback_status = cudaStreamSynchronize(callback_stream_);
             if (callback_status != cudaSuccess) {
+                core::mark_cuda_device_lost(callback_status);
                 append_terminal_error(lfs::make_error(lfs::ErrorInit{
                     .code = lfs::ErrorCode::Internal,
                     .domain = lfs::ErrorDomain::Training,
@@ -15562,7 +15566,7 @@ namespace lfs::training {
                 std::lock_guard lock(project_snapshot_mutex_);
                 drain_requested_project_snapshot = requested_project_path_.has_value();
             }
-            if (drain_requested_project_snapshot) {
+            if (drain_requested_project_snapshot && !core::cuda_device_lost()) {
                 wait_for_project_writer();
                 if (strategy_ && terminal_iteration > 0) {
                     fast_rasterize_flush_lazy_adam(
@@ -15634,7 +15638,7 @@ namespace lfs::training {
             (user_stopped || terminal_error)
                 ? terminal_save_policy.on_stop_or_error
                 : terminal_save_policy.on_completion;
-        if (authorize_terminal_save &&
+        if (authorize_terminal_save && !core::cuda_device_lost() &&
             terminal_project_path) {
             saving_model_.store(true, std::memory_order_release);
             if (terminal_error) {
@@ -15717,7 +15721,8 @@ namespace lfs::training {
             saving_model_.store(false, std::memory_order_release);
         } else {
             const char* skip_reason =
-                authorize_terminal_save
+                core::cuda_device_lost() ? "CUDA device lost"
+                : authorize_terminal_save
                     ? "no project path is bound"
                 : user_stopped
                     ? "saves on user stop are not authorized"
@@ -15809,15 +15814,28 @@ namespace lfs::training {
             }));
         }
 
-        // B3: training has stopped or completed; the editor may remain alive.
-        release_training_transient_state_at_boundary();
-        resize_rasterizer_arena_at_boundary("B3 training end", true);
-        lfs::core::Tensor::trim_memory_pool();
-
+        // The CPU terminal transition must survive GPU teardown failures.
         auto& command_center = lfs::training::CommandCenter::instance();
         auto snapshot_guard = makeScopeGuard([&command_center, this]() {
             command_center.clear_snapshot(this);
         });
+        try {
+            if (core::cuda_device_lost()) {
+                kernels::clear_camera_ray_cache();
+            } else {
+                release_training_transient_state_at_boundary();
+                resize_rasterizer_arena_at_boundary("B3 training end", true);
+                lfs::core::Tensor::trim_memory_pool();
+            }
+        } catch (const std::exception& e) {
+            append_terminal_error(lfs::make_error(lfs::ErrorInit{
+                .code = core::cuda_device_lost() ? lfs::ErrorCode::DeviceLost : lfs::ErrorCode::Internal,
+                .domain = lfs::ErrorDomain::Training,
+                .user_message = "Training GPU cleanup failed.",
+                .detail = e.what(),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
         try {
             lfs::training::HookContext ctx{
                 .iteration = terminal_iteration,

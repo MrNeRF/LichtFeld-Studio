@@ -62,6 +62,7 @@ namespace lfs::core {
         std::atomic<uint64_t> g_breadcrumb_sequence{0};
         std::once_flag g_sync_debug_log_once;
         std::once_flag g_failure_report_provider_once;
+        std::atomic<cudaError_t> g_device_loss{cudaSuccess};
         std::atomic<bool> g_cuda_unavailable{false};
         std::atomic<int> g_last_cuda_check_failure{cudaSuccess};
         thread_local uint64_t g_lfs_launch_watermark = 0;
@@ -398,6 +399,7 @@ namespace lfs::core {
                                       const cudaError_t post_peek_error,
                                       const bool latch_unavailable) noexcept {
             try {
+                mark_cuda_device_lost(effective_error);
                 if (latch_unavailable && is_cuda_unavailable_error(effective_error)) {
                     if (!latch_cuda_unavailable(effective_error)) {
                         return;
@@ -651,6 +653,31 @@ namespace lfs::core {
         }
     }
 
+    bool cuda_device_lost() noexcept {
+        return g_device_loss.load(std::memory_order_relaxed) != cudaSuccess;
+    }
+
+    void mark_cuda_device_lost(const cudaError_t error) noexcept {
+        switch (error) {
+        case cudaErrorIllegalAddress:
+        case cudaErrorLaunchFailure:
+        case cudaErrorLaunchTimeout:
+        case cudaErrorECCUncorrectable:
+        case cudaErrorHardwareStackError:
+        case cudaErrorIllegalInstruction:
+        case cudaErrorMisalignedAddress:
+        case cudaErrorInvalidAddressSpace:
+        case cudaErrorInvalidPc:
+        case cudaErrorAssert: {
+            auto expected = cudaSuccess;
+            g_device_loss.compare_exchange_strong(expected, error, std::memory_order_relaxed);
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
     bool cuda_is_unavailable() noexcept {
         return g_cuda_unavailable.load(std::memory_order_relaxed);
     }
@@ -674,6 +701,7 @@ namespace lfs::core {
     }
 
     void reset_cuda_diagnostics_for_testing() noexcept {
+        g_device_loss.store(cudaSuccess, std::memory_order_relaxed);
         g_cuda_unavailable.store(false, std::memory_order_relaxed);
         g_last_cuda_check_failure.store(cudaSuccess, std::memory_order_relaxed);
         g_lfs_launch_watermark = 0;
@@ -730,6 +758,7 @@ namespace lfs::core {
         }
         const uint64_t first_sequence = g_lfs_launch_watermark + 1;
         g_lfs_launch_watermark = last_sequence;
+        mark_cuda_device_lost(effective);
         const cudaError_t predecessor = exchange_last_cuda_check_failure(effective);
         report_cuda_launch_check_failure(CudaFailureSeed{
             .native = effective,
@@ -747,6 +776,7 @@ namespace lfs::core {
                                    const char* tag,
                                    const SourceSite location,
                                    const uint64_t last_sequence) {
+        mark_cuda_device_lost(status);
         const cudaError_t predecessor = exchange_last_cuda_check_failure(status);
         report_cuda_await_failure(CudaFailureSeed{
             .native = status,

@@ -5,6 +5,7 @@
 #include "mask_loss.hpp"
 
 #include "core/assert.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "training/kernels/mask_preprocess.hpp"
 
 #include <cmath>
@@ -15,13 +16,19 @@ namespace lfs::training::losses {
         void ensure_plane(core::Tensor& plane, size_t height, size_t width) {
             if (!plane.is_valid() || plane.shape()[0] != height || plane.shape()[1] != width)
                 plane = core::Tensor::empty({height, width}, core::Device::CUDA);
+            if (plane.stream() != core::getCurrentCUDAStream())
+                plane.set_stream(core::getCurrentCUDAStream());
         }
 
         void ensure_reduction(MaskPreprocessWorkspace& ws, core::Tensor& scalar) {
             if (!ws.reduce_temp.is_valid())
                 ws.reduce_temp = core::Tensor::empty({1024}, core::Device::CUDA);
+            if (ws.reduce_temp.stream() != core::getCurrentCUDAStream())
+                ws.reduce_temp.set_stream(core::getCurrentCUDAStream());
             if (!scalar.is_valid())
                 scalar = core::Tensor::empty({1}, core::Device::CUDA);
+            if (scalar.stream() != core::getCurrentCUDAStream())
+                scalar.set_stream(core::getCurrentCUDAStream());
         }
 
         [[nodiscard]] std::pair<size_t, size_t> hw2(const lfs::core::Tensor& t) {
@@ -273,6 +280,7 @@ namespace lfs::training::losses {
                 base_f32, base_u8, gt_contig.ptr<float>(), ws.censored_weight.ptr<float>(),
                 static_cast<int>(H), static_cast<int>(W));
         }
+        ws.censored_weight_valid_this_step = true;
         return ws.censored_weight;
     }
 

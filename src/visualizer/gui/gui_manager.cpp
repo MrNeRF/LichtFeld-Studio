@@ -4542,14 +4542,15 @@ namespace lfs::vis::gui {
                                    const RenderSettings& settings,
                                    const glm::vec3& a,
                                    const glm::vec3& b) {
-            addProjectedOverlayLine(params, panel, settings, a, b, glm::vec4(0.0f, 0.0f, 0.0f, 0.85f), 5.0f);
-            addProjectedOverlayLine(params, panel, settings, a, b, glm::vec4(1.0f, 1.0f, 1.0f, 0.95f), 2.5f);
+            addProjectedOverlayLine(params, panel, settings, a, b, glm::vec4(0.0f, 0.0f, 0.0f, 0.85f), 6.0f);
+            addProjectedOverlayLine(params, panel, settings, a, b, glm::vec4(1.0f, 1.0f, 1.0f, 0.95f), 3.0f);
         }
 
-        // Depth filter guide. A finite camera-aligned box is drawn as a box. The ordinary
-        // filter is a depth range across the whole viewport: seen from its own camera it has
-        // no outline, so that panel gets a border, and another split camera sees the part of
-        // the owner's view volume between the near and far depth.
+        // Depth filter guide. A finite camera-aligned box is drawn as that exact box. When the
+        // selection volume spans the whole viewport, the owning perspective/equirectangular panel
+        // still draws a 3D reference wireframe box between near and far so depth edits remain
+        // visible in 3D, an orthographic owner gets a crisp border (near and far coincide along
+        // parallel rays), and any other split panel sees the owner's full view volume.
         void appendDepthFilterGuide(VulkanViewportPassParams& params,
                                     const VulkanGuidePanelTarget& panel,
                                     const RenderSettings& settings,
@@ -4568,21 +4569,44 @@ namespace lfs::vis::gui {
             }
 
             if (owner == &panel) {
-                constexpr float kInsetPx = 2.0f;
-                const glm::vec2 lo = panel.pos + glm::vec2(kInsetPx);
-                const glm::vec2 hi = panel.pos + panel.size - glm::vec2(kInsetPx);
-                if (hi.x <= lo.x || hi.y <= lo.y)
+                if (panel.size.x <= 0.0f || panel.size.y <= 0.0f)
                     return;
-                const std::array corners{lo, glm::vec2(hi.x, lo.y), hi, glm::vec2(lo.x, hi.y)};
-                const lfs::rendering::OverlayClipRect clip{.min = panel.pos, .max = panel.pos + panel.size};
-                for (size_t i = 0; i < corners.size(); ++i) {
-                    const auto& a = corners[i];
-                    const auto& b = corners[(i + 1) % corners.size()];
-                    appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
-                                           glm::vec4(0.0f, 0.0f, 0.0f, 0.35f), 3.0f, 0.0f, 0.0f, clip);
-                    appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
-                                           glm::vec4(1.0f, 1.0f, 1.0f, 0.55f), 1.5f, 0.0f, 0.0f, clip);
+                const bool panel_equirect = panel.camera_override
+                                                ? panel.camera_override->equirectangular
+                                                : settings.equirectangular;
+                const bool panel_ortho = !panel.camera_override && settings.orthographic && !panel_equirect;
+                if (panel_ortho) {
+                    constexpr float kInsetPx = 3.0f;
+                    const glm::vec2 lo = panel.pos + glm::vec2(kInsetPx);
+                    const glm::vec2 hi = panel.pos + panel.size - glm::vec2(kInsetPx);
+                    if (hi.x <= lo.x || hi.y <= lo.y)
+                        return;
+                    const std::array corners{lo, glm::vec2(hi.x, lo.y), hi, glm::vec2(lo.x, hi.y)};
+                    const lfs::rendering::OverlayClipRect clip{.min = panel.pos, .max = panel.pos + panel.size};
+                    for (size_t i = 0; i < corners.size(); ++i) {
+                        const auto& a = corners[i];
+                        const auto& b = corners[(i + 1) % corners.size()];
+                        appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
+                                               glm::vec4(0.0f, 0.0f, 0.0f, 0.75f), 4.0f, 0.0f, 0.0f, clip);
+                        appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
+                                               glm::vec4(1.0f, 1.0f, 1.0f, 0.90f), 2.0f, 0.0f, 0.0f, clip);
+                    }
+                    return;
                 }
+
+                const auto range = depthFilterRangeOfBox(settings.depth_filter_min, settings.depth_filter_max);
+                const float near_depth = std::max(range.depth_near, 0.0f);
+                const float far_depth = std::max(range.depth_far, near_depth + kDepthFilterMinRange);
+                const float panel_aspect = panel.size.x / panel.size.y;
+                const float full_aspect =
+                    (params.viewport_size.y > 0.0f) ? (params.viewport_size.x / params.viewport_size.y) : panel_aspect;
+                const float tan_half_fov =
+                    panel_equirect ? 0.0f : std::tan(lfs::rendering::focalLengthToVFovRad(settings.focal_length_mm) * 0.5f);
+                const glm::vec2 half_extents =
+                    depthFilterOwnerGuideHalfExtents(far_depth, panel_aspect, full_aspect, tan_half_fov);
+                draw(boxCorners(glm::vec3(-half_extents, -far_depth),
+                                glm::vec3(half_extents, -near_depth),
+                                filter_to_world));
                 return;
             }
             if (!owner || owner == &panel || owner->size.x <= 0.0f || owner->size.y <= 0.0f)

@@ -1570,8 +1570,14 @@ namespace lfs::core {
         // still read the backing, but the caller contract is to retire its import
         // timeline-deferred (vksplat retired_scratch_buffers_), and that import
         // reference keeps the physical pages alive after the owner drops CUDA's.
-        LFS_CUDA_CHECK_MSG(cudaDeviceSynchronize(),
-                           "clearing external RasterizerMemoryArena backing");
+        if (!cuda_device_lost()) {
+            const auto status = cudaDeviceSynchronize();
+            if (status != cudaSuccess) {
+                mark_cuda_device_lost(status);
+                ensure_cuda_success(status, "cudaDeviceSynchronize", "clearing external RasterizerMemoryArena backing",
+                                    LFS_SOURCE_SITE_CURRENT(), cuda_device_lost() ? CudaFailureDisposition::LogOnly : CudaFailureDisposition::Throw);
+            }
+        }
 
         std::scoped_lock lock(arena_mutex_, frame_mutex_);
         for (auto it = device_arenas_.begin(); it != device_arenas_.end();) {
@@ -1588,7 +1594,12 @@ namespace lfs::core {
                 continue;
             }
 
-            release_arena_storage(arena);
+            if (cuda_device_lost()) {
+                // DMA completion is unknown. Retain the import and its owner until process exit.
+                (void)it->second.release();
+            } else {
+                release_arena_storage(arena);
+            }
             it = device_arenas_.erase(it);
         }
         frame_contexts_.clear();

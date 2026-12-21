@@ -2232,6 +2232,11 @@ namespace lfs::training::kernels {
         const int W = static_cast<int>(img1.shape()[3]);
 
         workspace.ensure_size(img1.shape().dims());
+        const auto stream = lfs::core::getCurrentCUDAStream();
+        if (workspace.ssim_map.stream() != stream) {
+            workspace.ssim_map.set_stream(stream);
+            workspace.cs_map.set_stream(stream);
+        }
 
         const dim3 grid((W + BLOCK_X - 1) / BLOCK_X, (H + BLOCK_Y - 1) / BLOCK_Y, N);
         const dim3 block(BLOCK_X, BLOCK_Y);
@@ -2971,6 +2976,9 @@ namespace lfs::training::kernels {
             workspace.reduction_temp = lfs::core::Tensor::empty({2048}, lfs::core::Device::CUDA);
             workspace.loss = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             workspace.mask_sum = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
+        } else if (workspace.ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&workspace.ssim_map, &workspace.reduction_temp, &workspace.loss, &workspace.mask_sum})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
 
         const dim3 grid((W + BLOCK_X - 1) / BLOCK_X, (H + BLOCK_Y - 1) / BLOCK_Y, N);
@@ -3590,7 +3598,9 @@ namespace lfs::training::kernels {
             const int b = blockIdx.z, num_pix = H * W, pix = at.index(threadIdx.y, threadIdx.x);
             const bool in_image = at.inside(threadIdx.y, threadIdx.x);
             const float center = at.weight(threadIdx.y, threadIdx.x);
-            if (Masked && !__syncthreads_or(center != 0.0f)) { // the masked rule: no gradient crosses into the block
+            // Independent centre weights can contribute L1 even without a valid SSIM window.
+            const bool needs_l1 = Gradient && centers && sw < 1.f && in_image && centers[pix] != 0.f;
+            if (Masked && !__syncthreads_or(center != 0.f || needs_l1)) {
                 for (int c = 0; in_image && c < CH; ++c) {
                     const int q = Gradient ? (b * CH + c) * num_pix + pix : band.index(b * CH + c, pix, W);
                     if (!Gradient && sharp.wide)
@@ -3850,6 +3860,8 @@ namespace lfs::training::kernels {
             if (cs_map.is_valid() && cs_map.shape() == ssim_map.shape() &&
                 cs_map.dtype() == ssim_map.dtype() && cs_map.device() == ssim_map.device() &&
                 cs_map.is_contiguous()) {
+                if (cs_map.stream() != ssim_map.stream())
+                    cs_map.set_stream(ssim_map.stream());
                 return;
             }
             cs_map = ssim_map.device() == lfs::core::Device::CUDA
@@ -3875,6 +3887,9 @@ namespace lfs::training::kernels {
             reduction_temp = lfs::core::Tensor::empty({1024}, lfs::core::Device::CUDA);
             reduction_result = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             allocated_shape = shape;
+        } else if (ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&ssim_map, &dm_dmu1, &dm_dsigma1_sq, &dm_dsigma12, &dL_dmap, &dL_dimg1, &reduction_temp, &reduction_result})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
         ensure_independent_cs_map(cs_map, ssim_map);
     }
@@ -3897,6 +3912,9 @@ namespace lfs::training::kernels {
             reduction_temp = lfs::core::Tensor::empty({1024}, lfs::core::Device::CUDA);
             reduction_result = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             allocated_shape = shape;
+        } else if (ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&ssim_map, &dm_dmu1, &dm_dsigma1_sq, &dm_dsigma12, &grad_img, &reduction_temp, &reduction_result})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
         ensure_independent_cs_map(cs_map, ssim_map);
     }
@@ -3920,6 +3938,9 @@ namespace lfs::training::kernels {
             reduction_temp = lfs::core::Tensor::empty({1024}, lfs::core::Device::CUDA);
             reduction_result = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             allocated_shape = shape;
+        } else if (ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&ssim_map, &app_dm_dmu1, &raw_dm_dmu1, &raw_dm_dsigma1_sq, &raw_dm_dsigma12, &grad_corrected, &reduction_temp, &reduction_result})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
         ensure_independent_cs_map(cs_map, ssim_map);
     }
@@ -3943,6 +3964,9 @@ namespace lfs::training::kernels {
             masked_loss = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             mask_sum = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             allocated_shape = shape;
+        } else if (ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&ssim_map, &dm_dmu1, &dm_dsigma1_sq, &dm_dsigma12, &grad_img, &reduction_temp, &masked_loss, &mask_sum})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
         ensure_independent_cs_map(cs_map, ssim_map);
     }
@@ -3967,6 +3991,9 @@ namespace lfs::training::kernels {
             masked_loss = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             mask_sum = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
             allocated_shape = shape;
+        } else if (ssim_map.stream() != lfs::core::getCurrentCUDAStream()) {
+            for (auto* field : {&ssim_map, &app_dm_dmu1, &raw_dm_dmu1, &raw_dm_dsigma1_sq, &raw_dm_dsigma12, &grad_corrected, &reduction_temp, &masked_loss, &mask_sum})
+                field->set_stream(lfs::core::getCurrentCUDAStream());
         }
         ensure_independent_cs_map(cs_map, ssim_map);
     }
@@ -4109,6 +4136,11 @@ namespace lfs::training::kernels {
         const bool must_allocate = !storage_.is_valid() || variant_changed ||
                                    required_capacity > capacity_bytes_;
         if (!must_allocate) {
+            const auto stream = lfs::core::getCurrentCUDAStream();
+            if (storage_.stream() != stream) {
+                storage_.set_stream(stream);
+                clear_all_views(); // Rebind non-owning views with the new home.
+            }
             return;
         }
         // Variant switches, including moving the partials to or from the step
@@ -4251,10 +4283,9 @@ namespace lfs::training::kernels {
         if (step_fallback_.numel() < bytes) {
             step_fallback_ = {};
             step_fallback_ = lfs::core::Tensor::empty_exact({align_up_bytes(bytes)}, lfs::core::DataType::UInt8);
-            if (step_fallback_.stream() != lfs::core::getCurrentCUDAStream()) {
-                step_fallback_.set_stream(lfs::core::getCurrentCUDAStream());
-            }
         }
+        if (step_fallback_.stream() != lfs::core::getCurrentCUDAStream())
+            step_fallback_.set_stream(lfs::core::getCurrentCUDAStream());
         return static_cast<char*>(step_fallback_.data_ptr());
     }
 

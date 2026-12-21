@@ -5,6 +5,7 @@
 #include "core/export.hpp"
 
 #include <functional>
+#include <string>
 #include <string_view>
 
 namespace lfs::core {
@@ -16,6 +17,8 @@ namespace lfs::core {
     // Appends a handled failure to the non-rotating crash log. No-op until
     // crash handlers are installed; never throws or calls the regular logger.
     LFS_CORE_API void write_crash_diagnostic(std::string_view text) noexcept;
+
+    [[nodiscard]] LFS_CORE_API std::string crash_diagnostic_path();
 
     // Flushes the logger and any other flushable diagnostic sink. Swallows
     // all exceptions; safe to call before the logger has been initialized.

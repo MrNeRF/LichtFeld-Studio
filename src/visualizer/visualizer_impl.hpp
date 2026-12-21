@@ -794,6 +794,7 @@ namespace lfs::vis {
         // Frame exception boundary state (viewer thread only).
         friend class VisualizerImplResetTest_RendererDeadCancelsGpuWorkWithoutDrawing_Test;
         FrameStateMachine frame_state_;
+        bool renderer_dead_dialog_shown_ = false;
         uint64_t suppressed_frame_errors_ = 0;
         std::chrono::steady_clock::time_point last_frame_error_log_{};
 

@@ -1533,7 +1533,7 @@ namespace lfs::python {
             } else if (const int64_t s = nb::cast<int64_t>(stream); s != kDLPackNoSync) {
                 const cudaStream_t consumer = dlpack_stream_to_cuda(s);
                 if (consumer != home) {
-                    lfs::core::bridgeStreams(home, consumer);
+                    tensor_.sync_to_stream(consumer);
                 }
             }
         }

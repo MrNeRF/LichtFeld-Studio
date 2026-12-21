@@ -42,8 +42,8 @@ namespace lfs::training::kernels {
             u = copysignf(1.f - fabsf(v), u);
             v = copysignf(1.f - fabsf(old_u), v);
         }
-        const int x = static_cast<int>(floorf(u * 32767.f));
-        const int y = static_cast<int>(floorf(v * 32767.f));
+        const int x = static_cast<int>(floorf(fmaxf(-1.f, fminf(1.f, u)) * 32767.f));
+        const int y = static_cast<int>(floorf(fmaxf(-1.f, fminf(1.f, v)) * 32767.f));
         float best = 5.f;
         uint32_t result = kInvalidOctRay;
         for (int i = 0; i < 4; ++i) {
@@ -66,12 +66,17 @@ namespace lfs::training::kernels {
     struct BackgroundShCamera;
     struct CameraRays {
         std::shared_ptr<const uint32_t> storage;
+    };
+
+    struct CameraSupport {
+        std::shared_ptr<uint8_t> pixel_validity;
         const uint32_t* active_tiles = nullptr;
+        size_t ray_bytes = 0;
     };
 
     // Keep this lease through submission. The view points at the requested crop in full-frame storage.
     [[nodiscard]] CameraRays cache_camera_rays(BackgroundShCamera& view, cudaStream_t stream,
                                                int x = 0, int y = 0, int full_width = 0, int full_height = 0);
-    void ray_validity(const uint32_t* rays, uint8_t* valid, size_t pixels, cudaStream_t stream);
+    [[nodiscard]] CameraSupport cache_camera_support(const BackgroundShCamera& view, cudaStream_t stream);
     void clear_camera_ray_cache();
 } // namespace lfs::training::kernels

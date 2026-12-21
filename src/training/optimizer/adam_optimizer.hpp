@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/splat_data.hpp"
+#include "lfs/training/fastgs_phase_memory.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -146,6 +147,8 @@ namespace lfs::training {
         // Extra headroom learned from memory pressure over this optimizer's lifetime.
         void raise_vram_growth_reserve(size_t bytes);
         [[nodiscard]] size_t vram_growth_reserve() const { return vram_growth_reserve_.load(std::memory_order_relaxed); }
+
+        FastGSPhaseMemory phase_memory{};
 
         // Post-training refinement can update resident SH coefficients immediately.
         void step(int iteration, bool apply_sh_warmup = true);

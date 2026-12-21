@@ -810,7 +810,7 @@ namespace lfs::io {
             config_.decode_frame_ring_capacity = DECODE_FRAME_RING_CAPACITY;
         }
         config_.decode_frame_ring_capacity = std::clamp<size_t>(
-            config_.decode_frame_ring_capacity, 4, DECODE_FRAME_RING_CAPACITY);
+            config_.decode_frame_ring_capacity, 3, DECODE_FRAME_RING_CAPACITY);
         {
             const auto base = run_spill_base();
             std::error_code ec;
@@ -857,7 +857,7 @@ namespace lfs::io {
             std::lock_guard<std::mutex> lock(adaptive_mutex_);
             adaptive_max_target_ = config_.decode_frame_ring_capacity - 2;
             adaptive_target_ = std::clamp<size_t>(
-                config_.prefetch_count, 2, adaptive_max_target_);
+                config_.prefetch_count, 1, adaptive_max_target_);
         }
 
         ledger_.reserve(std::max(config_.prefetch_count, config_.output_queue_size) * 2);
@@ -869,7 +869,7 @@ namespace lfs::io {
         decoded_frame_ring_ = std::make_shared<DecodedFrameRing>(
             config_.decode_frame_ring_capacity, &running_);
         current_ring_capacity_ = std::clamp<size_t>(
-            adaptive_target_ + 2, 4, config_.decode_frame_ring_capacity);
+            adaptive_target_ + 2, 3, config_.decode_frame_ring_capacity);
         decoded_frame_ring_->set_capacity(current_ring_capacity_);
         if (nvcodec_available) {
             decode_hwc_workspace_.resize(config_.jpeg_batch_size);
@@ -1245,7 +1245,7 @@ namespace lfs::io {
                 return;
             const size_t safe_cap = std::clamp<size_t>(
                 std::max(target, active_outstanding) + 2,
-                4,
+                3,
                 config_.decode_frame_ring_capacity);
             if (safe_cap != current_ring_capacity_) {
                 current_ring_capacity_ = safe_cap;
@@ -1276,7 +1276,7 @@ namespace lfs::io {
             static_cast<size_t>(std::ceil(decode_latency_ema_ms_ /
                                           std::max(0.01, train_latency_ema_ms_))) +
                 2,
-            2,
+            1,
             adaptive_max_target_);
         size_t next = adaptive_target_;
         if (window_dl_wait_ms > 0.05) {
@@ -3281,7 +3281,7 @@ namespace lfs::io {
                 break;
             }
 
-            const size_t batch_limit = std::clamp<size_t>(adaptive_prefetch_target(), 2, 12);
+            const size_t batch_limit = std::clamp<size_t>(adaptive_prefetch_target(), 1, 12);
             while (batch.size() < std::min(config_.jpeg_batch_size, batch_limit)) {
                 if (auto item = hot_queue_.try_pop()) {
                     batch.push_back(std::move(*item));

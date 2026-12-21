@@ -493,7 +493,8 @@ namespace lfs::vis {
                 // the output's pending work, then hand the result back to the
                 // output stream. record_stream keeps the allocator from
                 // recycling the output before the cross-stream write retires.
-                lfs::core::bridgeStreams(output_stream, source_stream);
+                if (!lfs::core::bridgeStreams(output_stream, source_stream))
+                    return false;
 
                 if (const cudaError_t status = cudaMemcpyAsync(output.data_ptr(),
                                                                source.data_ptr(),
@@ -508,8 +509,7 @@ namespace lfs::vis {
                 }
                 output.record_stream(source_stream);
 
-                lfs::core::bridgeStreams(source_stream, output_stream);
-                return true;
+                return lfs::core::bridgeStreams(source_stream, output_stream);
             }
             output.copy_from(source);
             return true;

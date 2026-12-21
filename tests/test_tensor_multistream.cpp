@@ -1048,7 +1048,7 @@ TEST_F(TensorMultiStreamTest, DLPackExportBridgesHomeStreamOntoConsumer) {
     producer.close();
     ASSERT_EQ(cudaMemsetAsync(buffer, 0xCD, SLAB_BYTES, producer.get()), cudaSuccess);
 
-    bridgeStreams(producer.get(), consumer);
+    EXPECT_TRUE(bridgeStreams(producer.get(), consumer));
     ASSERT_EQ(cudaMemcpyAsync(host, buffer, SLAB_BYTES, cudaMemcpyDeviceToHost, consumer), cudaSuccess);
 
     producer.release();

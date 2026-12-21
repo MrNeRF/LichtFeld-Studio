@@ -280,30 +280,8 @@ namespace lfs::training {
                                                          const fast_lfs::rasterization::NativeLens& lens,
                                                          cudaStream_t stream);
 
-    // native_lens_validity of the few calibrations a run trains, each computed once; beyond kCapacity the least
-    // recently used one makes room.
-    class NativeLensValidityCache {
-    public:
-        [[nodiscard]] lfs::core::Tensor get(const lfs::core::Camera& camera,
-                                            const fast_lfs::rasterization::NativeLens& lens, cudaStream_t stream);
-        // The pixels of a FastGS render that have a ray, as Float32 or binary UInt8 [h, w]: the cached validity of a
-        // render through a native lens, or an invalid tensor for a pinhole render, all of whose pixels have one.
-        [[nodiscard]] lfs::core::Tensor render_validity(const lfs::core::Camera& camera,
-                                                        const FastRasterizeContext& ctx, cudaStream_t stream,
-                                                        core::DataType dtype = core::DataType::Float32);
-        void clear() noexcept { entries_.clear(); }
-
-    private:
-        static constexpr size_t kCapacity = 8;
-        using Key = std::array<float, 18>;
-        struct Entry {
-            Key key{};
-            lfs::core::Tensor validity;
-            std::uint64_t used = 0;
-        };
-        std::vector<Entry> entries_;
-        std::uint64_t clock_ = 0;
-    };
+    [[nodiscard]] core::Tensor native_render_validity(const core::Camera& camera, const FastRasterizeContext& ctx,
+                                                      cudaStream_t stream, core::DataType dtype = core::DataType::Float32);
 
     // Explicit forward pass - returns render output and context for backward
     // Optional tile parameters for memory-efficient training (tile_width/height=0 means full image)

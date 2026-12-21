@@ -65,11 +65,9 @@ namespace lfs::training {
     // subset; never a frozen or deleted row. None when they fit.
     [[nodiscard]] std::optional<lfs::core::Tensor> rows_over_cap(const lfs::core::SplatData& splat_data, int max_cap);
 
-    // Per-training-run high water across frames, including loss phase rewinds.
-    void reset_fixed_arena_bytes();
-    void observe_fixed_arena_bytes(size_t bytes);
+    [[nodiscard]] double forecast_arena_bytes(const FastGSPhaseMemory& memory, size_t rows);
     [[nodiscard]] double marginal_gaussian_bytes(size_t rows, size_t ledger_bytes, size_t additional_per_row,
-                                                 size_t arena_bytes, size_t fixed_bytes);
+                                                 const FastGSPhaseMemory& memory, size_t growth = 1);
 
     // Gaussians the device can still add without running the rasterizer out
     // of memory. Each new Gaussian costs its persistent state (parameters,

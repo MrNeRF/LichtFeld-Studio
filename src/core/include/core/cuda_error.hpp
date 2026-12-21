@@ -140,6 +140,9 @@ namespace lfs::core {
 
     // Unavailable-family errors are terminal for CUDA use in this process.
     LFS_CORE_API bool is_cuda_unavailable_error(cudaError_t error) noexcept;
+    // A poisoned context can still have outstanding DMA. Keep separate from runtime shutdown.
+    LFS_CORE_API bool cuda_device_lost() noexcept;
+    LFS_CORE_API void mark_cuda_device_lost(cudaError_t error) noexcept;
     LFS_CORE_API bool cuda_is_unavailable() noexcept;
     LFS_CORE_API bool latch_cuda_unavailable(cudaError_t error) noexcept;
 

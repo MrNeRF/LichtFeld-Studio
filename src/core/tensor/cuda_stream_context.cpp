@@ -102,7 +102,8 @@ namespace lfs::core {
             return status;
         }
         if (stream != nullptr && kind == cudaMemcpyDeviceToHost) {
-            bridgeStreams(stream, nullptr);
+            if (!bridgeStreams(stream, nullptr))
+                return cudaErrorUnknown;
         }
         const cudaError_t status = cudaMemcpy(dst, src, bytes, kind);
         return status;

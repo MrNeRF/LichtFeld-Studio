@@ -174,7 +174,10 @@ namespace lfs::core {
                 return nullptr;
             }
             if (block.stream != stream) {
-                bridgeStreams(block.stream, stream);
+                if (!bridgeStreams(block.stream, stream)) {
+                    publish_cache_bytes();
+                    return nullptr; // Undrained block is no longer reusable.
+                }
                 stats_.cross_stream_reuse.fetch_add(1, std::memory_order_relaxed);
             }
             stats_.cache_hits.fetch_add(1, std::memory_order_relaxed);
@@ -253,6 +256,8 @@ namespace lfs::core {
 
         // Stream-ordered release of exact-cached training blocks without a host sync.
         void trim_exact_cache() {
+            if (cuda_device_lost())
+                return;
             std::vector<ExactCachedBlock> dropped;
             {
                 std::lock_guard<std::mutex> lock(exact_mutex_);
@@ -295,16 +300,19 @@ namespace lfs::core {
                     }
                     const CachedBlock block = bucket.cache[pick];
                     bucket.cache.erase(bucket.cache.begin() + pick);
+                    bucket.cached_bytes -= bucket_size;
+                    bucket_bytes_cached_.fetch_sub(bucket_size, std::memory_order_relaxed);
+                    stats_.bytes_cached.fetch_sub(bucket_size, std::memory_order_relaxed);
                     if (block.stream != stream) {
-                        bridgeStreams(block.stream, stream);
+                        if (!bridgeStreams(block.stream, stream)) {
+                            publish_cache_bytes();
+                            return nullptr;
+                        }
                         stats_.cross_stream_reuse.fetch_add(1, std::memory_order_relaxed);
                     }
-                    bucket.cached_bytes -= bucket_size;
                     bucket.hits++;
                     bucket.last_hit_epoch = reuse_epoch_.fetch_add(1, std::memory_order_relaxed) + 1;
                     stats_.cache_hits.fetch_add(1, std::memory_order_relaxed);
-                    bucket_bytes_cached_.fetch_sub(bucket_size, std::memory_order_relaxed);
-                    stats_.bytes_cached.fetch_sub(bucket_size, std::memory_order_relaxed);
                     stats_.bytes_wasted.fetch_add(bucket_size - bytes, std::memory_order_relaxed);
                     account_live_allocation(bytes);
                     publish_cache_bytes();
@@ -380,24 +388,28 @@ namespace lfs::core {
             return true;
         }
 
-        void* allocate(size_t bytes, cudaStream_t stream = nullptr) {
+        void* allocate(size_t bytes, cudaStream_t stream = nullptr, cudaError_t* failure_status = nullptr) {
+            if (failure_status)
+                *failure_status = cudaSuccess;
             void* ptr = try_allocate_cached(bytes, stream);
             if (ptr)
                 return ptr;
 
             const size_t bucket_size = get_bucket_size(bytes);
             cudaError_t err = cudaMallocAsync(&ptr, bucket_size, stream);
-            if (err != cudaSuccess) {
+            if (err == cudaErrorMemoryAllocation) {
                 trim_cache();
                 err = cudaMallocAsync(&ptr, bucket_size, stream);
-                if (err != cudaSuccess) {
-                    ensure_cuda_success(err, "cudaMallocAsync(size bucket retry)",
-                                        ::lfs::core::detail::format_cuda_safe("bucket_bytes={}", bucket_size),
-                                        LFS_SOURCE_SITE_CURRENT(),
-                                        CudaFailureDisposition::LogOnly);
-                    cudaGetLastError(); // Clear sticky error state for clean recovery
-                    return nullptr;
-                }
+            }
+            if (err != cudaSuccess) {
+                if (failure_status)
+                    *failure_status = err;
+                ensure_cuda_success(err, "cudaMallocAsync(size bucket)",
+                                    ::lfs::core::detail::format_cuda_safe("bucket_bytes={}", bucket_size),
+                                    LFS_SOURCE_SITE_CURRENT(), CudaFailureDisposition::LogOnly);
+                if (err == cudaErrorMemoryAllocation)
+                    (void)cudaGetLastError();
+                return nullptr;
             }
             alloc_counter::record_site(alloc_counter::Site::PoolBucket);
             stats_.alloc_count.fetch_add(1, std::memory_order_relaxed);
@@ -458,6 +470,8 @@ namespace lfs::core {
         }
 
         void trim_cache() {
+            if (cuda_device_lost())
+                return;
             for (size_t i = 0; i < NUM_BUCKETS; ++i) {
                 std::lock_guard<std::mutex> lock(buckets_[i].mutex);
                 for (const CachedBlock& block : buckets_[i].cache) {

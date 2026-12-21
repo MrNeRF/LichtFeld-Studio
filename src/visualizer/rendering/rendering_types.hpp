@@ -46,6 +46,7 @@ namespace lfs::vis {
     inline constexpr float kDepthFilterMinRange = 0.01f;
     inline constexpr float kDepthFilterMaxDistance = 1000.0f;
     inline constexpr float kDepthFilterMinBoxHalfExtent = 0.05f;
+    inline constexpr float kDefaultDepthFilterGuideHalfWidth = 1.35f;
 
     struct DepthFilterRange {
         float depth_near = 0.0f;
@@ -163,6 +164,30 @@ namespace lfs::vis {
         constexpr float kThreshold = 0.5f * kDepthFilterUnboundedExtent;
         return box_min.x <= -kThreshold && box_min.y <= -kThreshold &&
                box_max.x >= kThreshold && box_max.y >= kThreshold;
+    }
+
+    // Camera-space lateral half-extents for the owning panel's 3D wireframe depth-box guide
+    // when the selection volume itself spans the whole viewport. Uses the classic 1.35 m
+    // reference box over normal perspective distances so adjusting near/far visibly shifts the
+    // planes in 3D, clamping smoothly only when the far face would escape the screen at macro
+    // range or collapse to a speck at extreme distance.
+    [[nodiscard]] inline glm::vec2 depthFilterOwnerGuideHalfExtents(const float depth_far,
+                                                                    const float panel_aspect,
+                                                                    const float full_aspect,
+                                                                    const float tan_half_fov) {
+        const float safe_panel_aspect =
+            (std::isfinite(panel_aspect) && panel_aspect > 0.0f) ? std::max(panel_aspect, 0.1f) : 1.0f;
+        const float safe_full_aspect =
+            (std::isfinite(full_aspect) && full_aspect > 0.0f) ? std::max(full_aspect, 0.1f) : safe_panel_aspect;
+        float half_height = kDefaultDepthFilterGuideHalfWidth / safe_full_aspect;
+        if (std::isfinite(depth_far) && depth_far > 0.0f && std::isfinite(tan_half_fov) && tan_half_fov > 0.0f) {
+            const float far_viewport_half_height = depth_far * tan_half_fov;
+            half_height = std::clamp(half_height,
+                                     0.06f * far_viewport_half_height,
+                                     0.85f * far_viewport_half_height);
+        }
+        half_height = std::max(half_height, kDepthFilterMinBoxHalfExtent);
+        return {std::max(half_height * safe_panel_aspect, kDepthFilterMinBoxHalfExtent), half_height};
     }
 
     enum class SplitViewMode {

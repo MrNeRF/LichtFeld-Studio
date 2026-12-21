@@ -32,9 +32,21 @@ namespace fast_lfs::rasterization {
     // Avoid carrying the surface-plane adjoint through ordinary colour and centre-depth training.
     struct CenterRadialNativeLens : RadialNativeLens {};
 
+    LFS_NATIVE_HD bool lens_is_radial_fisheye(const NativeLens& lens) {
+        if (lens.kind != ProjectionKind::Fisheye)
+            return false;
+        for (int i = 4; i < 12; ++i)
+            if (lens.distortion[i] != 0.f)
+                return false;
+        return true;
+    }
+
     template <class Launch>
-    inline void dispatch_native_lens(const NativeLens& lens, bool surface, Launch launch) {
-        if (lens.kind != ProjectionKind::Fisheye || lens.has_prism_or_tangential)
+    inline void dispatch_native_lens(NativeLens lens, bool surface, Launch launch) {
+        const bool radial = lens_is_radial_fisheye(lens);
+        if (lens.kind == ProjectionKind::Fisheye)
+            lens.has_prism_or_tangential = !radial;
+        if (!radial)
             launch(lens);
         else if (surface)
             launch(RadialNativeLens{lens});
