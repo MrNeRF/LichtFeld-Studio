@@ -2301,7 +2301,8 @@ namespace {
     }
 
     std::vector<float> make_spherical_sfm_support(const std::array<float, 3>& up_axis,
-                                                  const bool include_zenith) {
+                                                  const bool include_zenith,
+                                                  const double zenith_fraction = 1.0) {
         const glm::dvec3 u = glm::normalize(glm::dvec3(up_axis[0], up_axis[1], up_axis[2]));
         const glm::dvec3 reference = std::abs(u.y) < 0.9 ? glm::dvec3(0.0, 1.0, 0.0)
                                                          : glm::dvec3(1.0, 0.0, 0.0);
@@ -2310,14 +2311,20 @@ namespace {
         constexpr int kAzBins = 64;
         constexpr int kSinBins = 32;
         constexpr int kZenithRows = 4;
+        const int zenith_az_limit = include_zenith
+                                        ? std::clamp(static_cast<int>(std::lround(zenith_fraction * kAzBins)), 0, kAzBins)
+                                        : 0;
         std::vector<float> points;
         points.reserve(static_cast<size_t>(kAzBins * kSinBins * 2 * 3));
         for (int y = 0; y < kSinBins; ++y) {
-            if (!include_zenith && y >= kSinBins - kZenithRows)
+            const bool is_zenith = y >= kSinBins - kZenithRows;
+            if (is_zenith && zenith_az_limit == 0)
                 continue;
             const double sin_el = -1.0 + 2.0 * (static_cast<double>(y) + 0.5) / kSinBins;
             const double cos_el = std::sqrt(1.0 - sin_el * sin_el);
             for (int x = 0; x < kAzBins; ++x) {
+                if (is_zenith && x >= zenith_az_limit)
+                    continue;
                 const double az = 2.0 * kPi * (static_cast<double>(x) + 0.5) / kAzBins - kPi;
                 const glm::dvec3 direction =
                     cos_el * std::cos(az) * e1 + cos_el * std::sin(az) * e2 + sin_el * u;
@@ -2334,7 +2341,7 @@ namespace {
 
 } // namespace
 
-TEST(BackgroundShTest, SplitFacesUsePhotographCountForRefinementRamp) {
+TEST(BackgroundShTest, SplitFacesUseHorizonAwareBootstrapForRefinementRamp) {
     constexpr int kPhotographs = 6;
     constexpr int kFaces = 5;
     std::vector<std::shared_ptr<Camera>> cameras;
@@ -2354,21 +2361,53 @@ TEST(BackgroundShTest, SplitFacesUsePhotographCountForRefinementRamp) {
         }
     }
 
-    BackgroundSH sky_bg(3);
-    const auto points = make_spherical_sfm_support(sky_bg.up_axis(), /*include_zenith=*/false);
-    sky_bg.set_sfm_support(
-        cameras, Tensor::from_vector(points, {points.size() / 3, 3}, Device::CUDA));
-    ASSERT_TRUE(sky_bg.has_sfm_support());
-    ASSERT_FALSE(sky_bg.is_sfm_enclosed());
-    sky_bg.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/32,
-                               /*warmup_start_step=*/0, /*warmup_ramp_steps=*/1);
+    // Small split scene (2 * faces <= horizon): bootstrap waits one full pass over all faces.
+    BackgroundSH small_bg(3);
+    const auto points = make_spherical_sfm_support(small_bg.up_axis(), /*include_zenith=*/false);
+    const auto points_gpu = Tensor::from_vector(points, {points.size() / 3, 3}, Device::CUDA);
+    small_bg.set_sfm_support(cameras, points_gpu, /*refinement_horizon=*/100);
+    ASSERT_TRUE(small_bg.has_sfm_support());
+    ASSERT_FALSE(small_bg.is_sfm_enclosed());
+    small_bg.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/32,
+                                 /*warmup_start_step=*/0, /*warmup_ramp_steps=*/1);
     for (int step = 0; step < 2 * kPhotographs; ++step) {
-        sky_bg.zero_grad();
-        sky_bg.step();
+        small_bg.zero_grad();
+        small_bg.step();
     }
+    EXPECT_FLOAT_EQ(small_bg.refinement_weight(), 0.0f);
+    for (int step = 2 * kPhotographs; step < 2 * kPhotographs * kFaces; ++step) {
+        small_bg.zero_grad();
+        small_bg.step();
+    }
+    EXPECT_FLOAT_EQ(small_bg.refinement_weight(), 0.5f);
 
-    // A face-count denominator would still be before the ramp at this step.
-    EXPECT_FLOAT_EQ(sky_bg.refinement_weight(), 0.5f);
+    // Large split scene (2 * faces > horizon): bootstrap caps at min(photographs, horizon / 2).
+    BackgroundSH large_bg(3);
+    large_bg.set_sfm_support(cameras, points_gpu, /*refinement_horizon=*/24);
+    ASSERT_TRUE(large_bg.has_sfm_support());
+    large_bg.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/32,
+                                 /*warmup_start_step=*/0, /*warmup_ramp_steps=*/1);
+    for (int step = 0; step < 2 * kPhotographs; ++step) {
+        large_bg.zero_grad();
+        large_bg.step();
+    }
+    EXPECT_FLOAT_EQ(large_bg.refinement_weight(), 0.5f);
+
+    // Extreme horizon (2 * photographs > horizon): bootstrap caps at horizon / 2 so refinement still engages.
+    BackgroundSH short_bg(3);
+    short_bg.set_sfm_support(cameras, points_gpu, /*refinement_horizon=*/8);
+    ASSERT_TRUE(short_bg.has_sfm_support());
+    short_bg.enable_residual_map(/*use_prior_gate=*/false, /*width=*/64, /*height=*/32,
+                                 /*warmup_start_step=*/0, /*warmup_ramp_steps=*/1);
+    for (int step = 0; step < 8; ++step) {
+        short_bg.zero_grad();
+        short_bg.step();
+    }
+    EXPECT_FLOAT_EQ(short_bg.refinement_weight(), 0.5f);
+
+    // Live refinement-horizon edit must match a fresh initialization / resume with the updated horizon.
+    small_bg.update_sfm_refinement_horizon(24);
+    EXPECT_FLOAT_EQ(small_bg.refinement_weight(), 1.0f - static_cast<float>(kPhotographs) / static_cast<float>(2 * kPhotographs * kFaces));
 }
 
 TEST(BackgroundShTest, ZenithCoverageDistinguishesCourtyardRoomAndAcceptedSkyPrior) {
@@ -2387,6 +2426,21 @@ TEST(BackgroundShTest, ZenithCoverageDistinguishesCourtyardRoomAndAcceptedSkyPri
         cameras, Tensor::from_vector(room_points, {room_points.size() / 3, 3}, Device::CUDA));
     ASSERT_TRUE(room.has_sfm_support());
     EXPECT_TRUE(room.is_sfm_enclosed());
+
+    // Partial zenith cover boundary (> 25%): sparse overhang stays open, roofed tunnel stays enclosed.
+    BackgroundSH sparse_zenith(3);
+    const auto sparse_pts = make_spherical_sfm_support(sparse_zenith.up_axis(), /*include_zenith=*/true, 0.15);
+    sparse_zenith.set_sfm_support(
+        cameras, Tensor::from_vector(sparse_pts, {sparse_pts.size() / 3, 3}, Device::CUDA));
+    ASSERT_TRUE(sparse_zenith.has_sfm_support());
+    EXPECT_FALSE(sparse_zenith.is_sfm_enclosed());
+
+    BackgroundSH tunnel_zenith(3);
+    const auto tunnel_pts = make_spherical_sfm_support(tunnel_zenith.up_axis(), /*include_zenith=*/true, 0.38);
+    tunnel_zenith.set_sfm_support(
+        cameras, Tensor::from_vector(tunnel_pts, {tunnel_pts.size() / 3, 3}, Device::CUDA));
+    ASSERT_TRUE(tunnel_zenith.has_sfm_support());
+    EXPECT_TRUE(tunnel_zenith.is_sfm_enclosed());
 
     BackgroundSH prior_veto(3);
     const auto summary = prior_veto.fit_parallax_prior_from_views(make_outdoor_views(24, 48, 36));

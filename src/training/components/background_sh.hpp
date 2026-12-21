@@ -213,7 +213,11 @@ namespace lfs::training {
             bool require_prior_agreement = false) const;
 
         void set_sfm_support(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-                             const lfs::core::Tensor& means);
+                             const lfs::core::Tensor& means,
+                             size_t refinement_horizon = 0);
+        // Refreshes the bootstrap horizon after a live schedule edit so uninterrupted
+        // training and checkpoint resume compute identical refinement_weight().
+        void update_sfm_refinement_horizon(size_t refinement_horizon) noexcept;
         // Removes landmarks whose raw opacity was suppressed (e.g. isolated sky seeds) so they never
         // contribute false support or distort planar finite-surface enclosure.
         void prune_sfm_support_by_opacity(
@@ -234,12 +238,15 @@ namespace lfs::training {
             mv_thumb_rgb_ = {};
             mv_thumb_count_ = 0;
         }
-        // Bootstrap from visibility before refining occupancy. A repeat
-        // observation must not count as another independent point of view.
+        // Bootstrap from visibility before refining occupancy. Small split scenes
+        // wait one pass over all faces; large split scenes whose face count exceeds
+        // half the refinement horizon cap bootstrap at min(photographs, horizon / 2)
+        // so sealing and sky carving still engage before refinement ends.
         [[nodiscard]] float refinement_weight() const noexcept {
-            if (!confidence_.is_valid() || !sfm_view_count_ || step_ <= 0)
+            const size_t bootstrap = sfm_bootstrap_steps_ ? sfm_bootstrap_steps_ : sfm_view_count_;
+            if (!confidence_.is_valid() || !bootstrap || step_ <= 0)
                 return 0.f;
-            const float passes = static_cast<float>(step_) / static_cast<float>(sfm_view_count_);
+            const float passes = static_cast<float>(step_) / static_cast<float>(bootstrap);
             return passes > 1.f ? 1.f - 1.f / passes : 0.f;
         }
         [[nodiscard]] bool has_sfm_support() const noexcept { return sfm_points_.is_valid(); }
@@ -341,6 +348,9 @@ namespace lfs::training {
         std::vector<float> sky_prior_rgb_cpu_;
         // Immutable SfM evidence, independent of the opacity and position optimizer.
         size_t sfm_view_count_ = 0;
+        size_t sfm_photo_count_ = 0;
+        size_t sfm_bootstrap_steps_ = 0;
+        size_t sfm_refinement_horizon_ = 0;
         lfs::core::Tensor sfm_points_;
         float sfm_capture_radius_ = 0.0f;
         bool sfm_enclosed_ = false;

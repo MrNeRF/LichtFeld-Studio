@@ -5265,7 +5265,10 @@ namespace lfs::training {
                         if (eligible_for_sfm_support()) {
                             auto& model = strategy_->get_model();
                             const auto& cameras = train_dataset_->get_cameras();
-                            sky.set_sfm_support(cameras, model.means());
+                            const size_t refinement_horizon = static_cast<size_t>(
+                                std::max(0, std::min<int>(static_cast<int>(params_.optimization.iterations),
+                                                          static_cast<int>(params_.optimization.stop_refine))));
+                            sky.set_sfm_support(cameras, model.means(), refinement_horizon);
                             if (eligible_for_sfm_seed_rejection()) {
                                 const auto rejected = sky.reject_sfm_seeds(
                                     cameras, model.means(), model.sh0(), deduplicated_camera_centers(cameras),
@@ -6175,6 +6178,12 @@ namespace lfs::training {
             // Metrics render under render_mutex_ shared and read background_ directly.
             // Publish the parameter-dependent tensors as one exclusive update.
             const std::unique_lock<std::shared_mutex> render_lock(render_mutex_);
+            if (skybox_) {
+                const size_t refinement_horizon = static_cast<size_t>(
+                    std::max(0, std::min<int>(static_cast<int>(params.optimization.iterations),
+                                              static_cast<int>(params.optimization.stop_refine))));
+                skybox_->update_sfm_refinement_horizon(refinement_horizon);
+            }
             if (!params.optimization.calibration_correction)
                 calibration_correction_.reset();
             else if (initialized_ && !calibration_correction_) {
@@ -14432,7 +14441,10 @@ namespace lfs::training {
             if (cloud && cloud->means.is_valid()) {
                 const auto sfm_means = cloud->means.to(lfs::core::Device::CUDA).to(lfs::core::DataType::Float32);
                 const auto& cameras = train_dataset_->get_cameras();
-                skybox_->set_sfm_support(cameras, sfm_means);
+                const size_t refinement_horizon = static_cast<size_t>(
+                    std::max(0, std::min<int>(static_cast<int>(params_.optimization.iterations),
+                                              static_cast<int>(params_.optimization.stop_refine))));
+                skybox_->set_sfm_support(cameras, sfm_means, refinement_horizon);
                 if (skybox_->has_sfm_support() && eligible_for_sfm_seed_rejection()) {
                     const auto sfm_sh0 = point_cloud_sh0(*cloud);
                     if (!sfm_sh0.is_valid() && skybox_->has_sky_prior())

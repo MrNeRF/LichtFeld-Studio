@@ -1947,9 +1947,26 @@ namespace lfs::training {
             use_res ? res_hits_.ptr<float>() : nullptr);
     }
 
+    void BackgroundSH::update_sfm_refinement_horizon(const size_t refinement_horizon) noexcept {
+        sfm_refinement_horizon_ = refinement_horizon;
+        if (sfm_view_count_ == 0) {
+            sfm_bootstrap_steps_ = 0;
+            return;
+        }
+        const size_t photos = sfm_photo_count_ ? sfm_photo_count_ : sfm_view_count_;
+        sfm_bootstrap_steps_ =
+            (sfm_view_count_ == photos || refinement_horizon == 0 || sfm_view_count_ <= refinement_horizon / 2)
+                ? sfm_view_count_
+                : std::max<size_t>(1, std::min(photos, refinement_horizon / 2));
+    }
+
     void BackgroundSH::set_sfm_support(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
-                                       const Tensor& means) {
+                                       const Tensor& means,
+                                       const size_t refinement_horizon) {
         sfm_view_count_ = 0;
+        sfm_photo_count_ = 0;
+        sfm_bootstrap_steps_ = 0;
+        sfm_refinement_horizon_ = 0;
         sfm_points_ = {};
         sfm_capture_radius_ = 0.0f;
         sfm_enclosed_ = false;
@@ -2039,13 +2056,35 @@ namespace lfs::training {
             // Floor capture radius by landmark scale so near-rotational captures never disable F.
             sfm_capture_radius_ = static_cast<float>(std::max(cam_med, 0.25 * lm_med));
         }
-        sfm_enclosed_ = !has_sky_prior() && upper > half * views / 2 && lower > half * views / 2 &&
-                        zenith > az_bins * kZenithRows * views / 2;
-        sfm_view_count_ = photographs.size();
+        float sky_prior_coverage = 0.0f;
+        if (has_sky_prior() && sky_prior_p_cpu_.size() == static_cast<size_t>(kParallaxBins)) {
+            double weighted_sky = 0.0;
+            double total_omega = 0.0;
+            for (int j = 0; j < kParallaxElBins; ++j) {
+                const double el = (j + 0.5) / kParallaxElBins * kPi - 0.5 * kPi;
+                const double omega = std::cos(el);
+                for (int i = 0; i < kParallaxAzBins; ++i) {
+                    const size_t b = static_cast<size_t>(j * kParallaxAzBins + i);
+                    weighted_sky += omega * static_cast<double>(sky_prior_p_cpu_[b]);
+                    total_omega += omega;
+                }
+            }
+            if (total_omega > 0.0)
+                sky_prior_coverage = static_cast<float>(weighted_sky / total_omega);
+        }
+        // Only veto enclosure when the solid-angle sky prior confirms substantial open sky (>= 5% of sphere,
+        // matching the narrow-sky threshold in solve_sky_parallax_prior); predominantly roofed/tunnel captures
+        // (>50% upper/lower, >25% zenith) with only a narrow sky slit stay enclosed.
+        sfm_enclosed_ = sky_prior_coverage < 0.05f && upper > half * views / 2 && lower > half * views / 2 &&
+                        zenith > az_bins * kZenithRows * views / 4;
+        sfm_view_count_ = cameras.size();
+        sfm_photo_count_ = photographs.size();
+        update_sfm_refinement_horizon(refinement_horizon);
         sfm_points_ = means.clone().contiguous();
-        LOG_INFO("SfM solid angle coverage upper={:.3f} lower={:.3f} zenith={:.3f} enclosed={} r_cap={:.2f} from {} centers",
+        LOG_INFO("SfM solid angle coverage upper={:.3f} lower={:.3f} zenith={:.3f} enclosed={} r_cap={:.2f} bootstrap={} from {} centers",
                  double(upper) / (half * views), double(lower) / (half * views),
-                 double(zenith) / (az_bins * kZenithRows * views), sfm_enclosed_, sfm_capture_radius_, views);
+                 double(zenith) / (az_bins * kZenithRows * views), sfm_enclosed_, sfm_capture_radius_,
+                 sfm_bootstrap_steps_, views);
     }
 
     void BackgroundSH::prune_sfm_support_by_opacity(
@@ -2075,13 +2114,16 @@ namespace lfs::training {
         if (kept_n < n && kept_n >= 2048) {
             Tensor pruned = Tensor::from_vector(kept, {kept_n, 3}, Device::CUDA).contiguous();
             if (cameras != nullptr && !cameras->empty()) {
-                set_sfm_support(*cameras, pruned);
+                set_sfm_support(*cameras, pruned, sfm_refinement_horizon_);
             } else {
                 sfm_points_ = std::move(pruned);
             }
         } else if (kept_n < 2048) {
             sfm_points_ = {};
             sfm_view_count_ = 0;
+            sfm_photo_count_ = 0;
+            sfm_bootstrap_steps_ = 0;
+            sfm_refinement_horizon_ = 0;
             sfm_enclosed_ = false;
             sfm_capture_radius_ = 0.0f;
             LOG_WARN("Cleared SfM support after opacity pruning kept {} / {} landmarks", kept_n, n);
@@ -2260,7 +2302,7 @@ namespace lfs::training {
                 .srows = srows,
                 .off_x = off_x,
                 .off_y = off_y,
-                .max_finite_depth = sfm_capture_radius_ > 0.0f ? (8.0f * sfm_capture_radius_) : 0.0f,
+                .max_finite_depth = 0.0f,
                 .sup_count = u32_base,
                 .sup_zmin_bits = u32_base + ex_cells,
                 .edge_hits = u32_base + 2u * ex_cells,
@@ -2761,8 +2803,12 @@ namespace lfs::training {
 
     void BackgroundSH::reset() {
         sfm_view_count_ = 0;
+        sfm_photo_count_ = 0;
+        sfm_bootstrap_steps_ = 0;
+        sfm_refinement_horizon_ = 0;
         sfm_points_ = {};
         sfm_capture_radius_ = 0.0f;
+        sfm_enclosed_ = false;
         sfm_patch_scratch_ = {};
         sfm_geom_u32_ = {};
         sfm_geom_u8_ = {};
@@ -3126,8 +3172,12 @@ namespace lfs::training {
 
     void BackgroundSH::adopt(State&& state) noexcept {
         sfm_view_count_ = 0;
+        sfm_photo_count_ = 0;
+        sfm_bootstrap_steps_ = 0;
+        sfm_refinement_horizon_ = 0;
         sfm_points_ = {};
         sfm_capture_radius_ = 0.0f;
+        sfm_enclosed_ = false;
         sfm_patch_scratch_ = {};
         sfm_geom_u32_ = {};
         sfm_geom_u8_ = {};
