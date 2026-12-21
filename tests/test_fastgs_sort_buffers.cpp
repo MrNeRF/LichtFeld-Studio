@@ -169,6 +169,19 @@ TEST_F(FastGSSortBufferTest, StableTileSortMatchesFullDepthKeysAndOriginalIds) {
         ASSERT_EQ(pair.first->numel(), pair.second->numel());
         EXPECT_EQ(std::memcmp(pair.first->data_ptr(), pair.second->data_ptr(), pair.first->numel() * sizeof(float)), 0);
     }
+
+    // Disjoint-lifetime visible sort aliasing stays strictly below the legacy 4-array footprint.
+    fast_lfs::rasterization::set_sort_mode_for_testing(1);
+    auto large_splat = make_splat(131072);
+    large_splat->means().zero_();
+    auto large_res = fast_rasterize_forward(*camera_, *large_splat, bg_, 0, 0, 0, 0, false, {}, false, true);
+    ASSERT_TRUE(large_res) << lfs::format_for_developer(large_res.error());
+    const auto& large_raw = large_res->second.forward_ctx;
+    ASSERT_EQ(large_raw.n_visible, 131072);
+    const auto align256 = [](size_t b) { return (b + 255u) & ~size_t{255u}; };
+    const size_t key_bytes = align256(static_cast<size_t>(large_raw.n_visible) * sizeof(uint));
+    EXPECT_GE(large_raw.visible_sort_scratch_size, 2u * key_bytes);
+    EXPECT_LT(large_raw.visible_sort_scratch_size, 3u * key_bytes);
 }
 
 TEST_F(FastGSSortBufferTest, SortWorkspaceIsExactAndArenaOwned) {

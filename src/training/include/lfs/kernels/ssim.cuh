@@ -345,6 +345,13 @@ namespace lfs::training::kernels {
     // =========================================================================
     // LossWorkspaceArena — union storage for exclusive photometric workspaces
     // =========================================================================
+    enum class DensifyMap : uint8_t {
+        None,
+        Ssim,
+        ContrastStructure,
+        Both,
+    };
+
     class LossWorkspaceArena {
     public:
         enum class Kind : uint8_t {
@@ -379,6 +386,8 @@ namespace lfs::training::kernels {
                 active_kind_ = other.active_kind_;
                 active_shape_ = std::move(other.active_shape_);
                 active_step_partials_ = other.active_step_partials_;
+                active_blur_densify_map_ = other.active_blur_densify_map_;
+                want_cs_map_ = other.want_cs_map_;
                 step_scratch_ = std::move(other.step_scratch_);
                 step_fallback_ = std::move(other.step_fallback_);
                 fused_ = std::move(other.fused_);
@@ -395,6 +404,8 @@ namespace lfs::training::kernels {
                 other.active_kind_ = Kind::None;
                 other.active_shape_.clear();
                 other.active_step_partials_ = false;
+                other.active_blur_densify_map_ = DensifyMap::Both;
+                other.want_cs_map_ = true;
                 other.step_scratch_ = {};
                 other.fused_.arena = nullptr;
                 other.pure_ssim_.arena = nullptr;
@@ -407,6 +418,8 @@ namespace lfs::training::kernels {
 
         [[nodiscard]] size_t allocated_bytes() const { return capacity_bytes_ + step_fallback_.numel(); }
         [[nodiscard]] size_t required_bytes() const;
+        [[nodiscard]] size_t independent_cs_bytes() const;
+        [[nodiscard]] lfs::core::Tensor active_densify_map(bool contrast_structure) const;
         [[nodiscard]] Kind active_kind() const { return active_kind_; }
         [[nodiscard]] const std::vector<size_t>& active_shape() const { return active_shape_; }
 
@@ -419,7 +432,13 @@ namespace lfs::training::kernels {
                                                               bool step_partials = false);
         [[nodiscard]] static size_t masked_decoupled_layout_bytes(const std::vector<size_t>& shape,
                                                                   bool step_partials = false);
+        [[nodiscard]] static size_t blur_layout_bytes(const std::vector<size_t>& shape, bool masked,
+                                                      DensifyMap densify_map = DensifyMap::Both);
         [[nodiscard]] static size_t max_variant_bytes(const std::vector<size_t>& shape);
+
+        // Controls whether ordinary (non-blur) SSIM workspaces allocate an independent cs_map.
+        void set_want_cs_map(bool want);
+        [[nodiscard]] bool want_cs_map() const { return want_cs_map_; }
 
         // The fp16 dm_* partials are read only until the loss gradients are formed, including the
         // raw-render part. While a step allocator is bound, each step carves them from it and the
@@ -432,7 +451,8 @@ namespace lfs::training::kernels {
         // an allocator is bound takes new bytes; without one, every call returns the same block.
         [[nodiscard]] char* take_step_scratch(size_t bytes, const char* operation);
 
-        void ensure_blur_outputs(const std::vector<size_t>& shape, bool masked);
+        void ensure_blur_outputs(const std::vector<size_t>& shape, bool masked,
+                                 DensifyMap densify_map = DensifyMap::Both);
         FusedL1SSIMWorkspace& ensure_fused(const std::vector<size_t>& shape);
         SSIMWorkspace& ensure_pure_ssim(const std::vector<size_t>& shape);
         DecoupledFusedL1SSIMWorkspace& ensure_decoupled(const std::vector<size_t>& shape);
@@ -465,17 +485,20 @@ namespace lfs::training::kernels {
         friend struct MaskedDecoupledFusedL1SSIMWorkspace;
 
         void ensure_capacity_for(Kind kind, size_t bytes);
-        void replace_storage_exact(size_t bytes);
+        void replace_storage_exact(size_t bytes, bool clear_independent_cs = false);
         void clear_all_views();
+        void release_independent_cs_maps();
+        [[nodiscard]] bool has_arena_cs_map() const;
         [[nodiscard]] lfs::core::Tensor make_view(size_t& offset,
                                                   const std::vector<size_t>& shape,
                                                   lfs::core::DataType dtype);
         [[nodiscard]] lfs::core::Tensor partial_view(size_t& offset, const std::vector<size_t>& shape);
         void bind_fused(const std::vector<size_t>& shape);
         void bind_pure_ssim(const std::vector<size_t>& shape);
-        void bind_decoupled(const std::vector<size_t>& shape, bool partials = true);
+        void bind_decoupled(const std::vector<size_t>& shape);
         void bind_masked_fused(const std::vector<size_t>& shape);
-        void bind_masked_decoupled(const std::vector<size_t>& shape, bool partials = true);
+        void bind_masked_decoupled(const std::vector<size_t>& shape);
+        void bind_blur(const std::vector<size_t>& shape, bool masked, DensifyMap densify_map);
 
         // UInt8 blob: exact on variant switches, same-variant shape high-water.
         lfs::core::Tensor storage_;
@@ -483,6 +506,8 @@ namespace lfs::training::kernels {
         Kind active_kind_ = Kind::None;
         std::vector<size_t> active_shape_;
         bool active_step_partials_ = false;
+        DensifyMap active_blur_densify_map_ = DensifyMap::Both;
+        bool want_cs_map_ = true;
         std::function<char*(size_t)> step_scratch_;
         lfs::core::Tensor step_fallback_; // UInt8, take_step_scratch without a step allocator
 
@@ -584,12 +609,24 @@ namespace lfs::training::kernels {
     // workspace holds the gradient and the maps the densification error reads: ssim_map the sharp
     // branch's channel-mean SSIM, cs_map the channel-mean contrast-structure term of the blend,
     // w0 cs(x, y) + w1 cs(G x, y) with w0, w1 the soft-maximum weights.
-    // Zero selects four bands at 4 MP and above. One forces full-frame scratch.
+    [[nodiscard]] inline int blur_tolerant_band_count(const int height, const int width,
+                                                      const int requested_bands = 0) {
+        if (requested_bands > 0)
+            return requested_bands;
+        const size_t pixels = static_cast<size_t>(std::max(height, 0)) * static_cast<size_t>(std::max(width, 0));
+        if (pixels >= 8'000'000)
+            return 8;
+        if (pixels >= 4'000'000)
+            return 4;
+        return 1;
+    }
+
+    // Zero selects eight bands at 8 MP and above, four bands at 4 MP and above. One forces full-frame scratch.
     BlurTolerantResult blur_tolerant_loss(const lfs::core::Tensor& corrected, const lfs::core::Tensor& raw,
                                           const lfs::core::Tensor& target, const lfs::core::Tensor& weight,
                                           float ssim_weight, float blur_sigma, LossWorkspaceArena& arena,
                                           float denominator = 0.0f, const lfs::core::Tensor& validity = {},
-                                          int bands = 0);
+                                          int bands = 0, DensifyMap densify_map = DensifyMap::Both);
 
     // Fused SSIM map → error map: error_map[i] = max(0, 1 - mean_c(ssim_map[c, i])), squared on request.
     // Replaces .neg().add(1).mean({1}).squeeze(0).clamp_min(0).contiguous() chain
