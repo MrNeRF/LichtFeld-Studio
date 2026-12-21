@@ -778,7 +778,8 @@ namespace lfs::slam {
             const std::filesystem::path& image_cache_dir = {},
             size_t max_points = 0,
             const DatasetFrameSelectionOptions& frame_selection = {},
-            const DatasetExportProgress& progress = {}) const;
+            const DatasetExportProgress& progress = {},
+            bool persist_dataset = false) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;

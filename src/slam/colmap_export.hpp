@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <io/loader.hpp>
 #include <slam/session.hpp>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -66,6 +67,11 @@ namespace lfs::slam {
         const Snapshot& state,
         bool use_tracked_trajectory = true);
 
+    void validateDatasetExportDestination(
+        const Snapshot& state,
+        const std::filesystem::path& output_dir,
+        std::span<const std::filesystem::path> extra_protected_sources = {});
+
     void exportColmapDataset(const Snapshot& state,
                              const std::filesystem::path& output_dir,
                              size_t max_points = kDefaultColmapExportMaxPoints,
@@ -89,5 +95,6 @@ namespace lfs::slam {
         const PointCloudPruneOptions& prune_options = {},
         const DatasetFrameSelectionOptions& frame_selection = {},
         std::unordered_map<uint32_t, float>* sharpness_cache = nullptr,
-        const DatasetExportProgress& progress = {});
+        const DatasetExportProgress& progress = {},
+        bool persist_dataset = false);
 } // namespace lfs::slam

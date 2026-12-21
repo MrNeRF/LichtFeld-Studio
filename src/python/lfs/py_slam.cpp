@@ -7,6 +7,7 @@
 #include "py_tensor.hpp"
 #include "python/python_runtime.hpp"
 #include "slam/calibration.hpp"
+#include "slam/colmap_export.hpp"
 #include "visualizer/core/parameter_manager.hpp"
 #include "visualizer/scene/scene_manager.hpp"
 #include <chrono>
@@ -570,7 +571,19 @@ namespace lfs::python {
                         built = session.buildInMemoryDataset(cache_path, max_points, sel);
                     }
                     return applySlamHandoff(std::move(built)); }, nb::arg("image_cache_dir") = "", nb::arg("max_points") = size_t(0), nb::arg("frame_selection") = nb::none(), "Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.")
-            .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation, const std::optional<nb::callable>& progress) {
+            .def("_validate_dataset_destination", [](const slam::Session& session, const std::string& destination, const std::vector<std::string>& extra_sources) {
+                    const auto state = session.snapshot();
+                    if (!state)
+                        throw std::runtime_error("No SLAM snapshot available to export");
+                    std::vector<std::filesystem::path> protected_sources;
+                    protected_sources.reserve(extra_sources.size());
+                    for (const auto& source : extra_sources) {
+                        if (!source.empty())
+                            protected_sources.push_back(core::utf8_to_path(source));
+                    }
+                    nb::gil_scoped_release release;
+                    slam::validateDatasetExportDestination(*state, core::utf8_to_path(destination), protected_sources); }, nb::arg("destination"), nb::arg("extra_sources") = std::vector<std::string>{})
+            .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation, const std::optional<nb::callable>& progress, const std::string& staging_dir) {
                     const auto selection = parseFrameSelection(frame_selection);
                     auto prepared = std::make_shared<PreparedSlamHandoff>();
                     slam::DatasetExportProgress progress_cb;
@@ -594,25 +607,39 @@ namespace lfs::python {
                     }
                     {
                         nb::gil_scoped_release release;
-                        auto cache = core::native_fs::temp_directory_path() /
-                                     ("lichtfeld_slam_handoff_" + core::generate_uuid_v4().to_string());
-                        if (!core::native_fs::create_directory(cache))
-                            throw std::runtime_error("Could not reserve the SLAM handoff cache");
-                        prepared->owned_cache = std::move(cache);
-                        prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, 0, selection, progress_cb));
+                        if (staging_dir.empty()) {
+                            auto cache = core::native_fs::temp_directory_path() /
+                                         ("lichtfeld_slam_handoff_" + core::generate_uuid_v4().to_string());
+                            if (!core::native_fs::create_directory(cache))
+                                throw std::runtime_error("Could not reserve the SLAM handoff cache");
+                            prepared->owned_cache = std::move(cache);
+                            prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, 0, selection, progress_cb));
+                        } else {
+                            prepared->dataset.emplace(session.buildInMemoryDataset(
+                                validateSlamWorkDirectory(staging_dir), 0, selection, progress_cb, true));
+                        }
                     }
-                    return nb::cpp_function([prepared, scene_generation]() -> nb::object {
+                    return nb::cpp_function([prepared, scene_generation, persistent = !staging_dir.empty()](const std::string& destination) -> nb::object {
                         if (slamSceneEpoch() != scene_generation)
                             return nb::none();
                         if (!prepared->dataset)
                             throw std::runtime_error("SLAM handoff already consumed");
+                        if (persistent != !destination.empty())
+                            throw std::invalid_argument("A persistent SLAM handoff requires its published dataset folder");
                         auto built = std::move(*prepared->dataset);
                         prepared->dataset.reset();
+                        if (persistent) {
+                            const auto final_path = validateSlamWorkDirectory(destination);
+                            auto& scene = std::get<io::LoadedScene>(built.load_result.data);
+                            for (auto& camera : scene.cameras)
+                                camera->rebase_asset_paths(built.staging_root, final_path);
+                            built.staging_root = final_path;
+                        }
                         auto* storage_adopted = built.staging_root == prepared->owned_cache
                                                     ? &prepared->handed_to_scene
                                                     : nullptr;
                         return applySlamHandoff(std::move(built), storage_adopted);
-                    }); }, nb::arg("frame_selection"), nb::arg("scene_generation"), nb::arg("progress") = nb::none())
+                    }, nb::arg("destination") = ""); }, nb::arg("frame_selection"), nb::arg("scene_generation"), nb::arg("progress") = nb::none(), nb::kw_only(), nb::arg("staging_dir") = "")
             .def("trajectory", [](const slam::Session& session) {
                     nb::list result;
                     for (const auto& camera : session.snapshot()->trajectorySamples()) {

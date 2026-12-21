@@ -10,7 +10,7 @@ import json
 import sys
 from concurrent.futures import CancelledError
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -24,6 +24,12 @@ LOCALES = ROOT / "src" / "visualizer" / "gui" / "resources" / "locales"
 def capture_modules():
     package = ModuleType("_capture_mv_test")
     package.__path__ = [str(ROOT / "src" / "python" / "lfs_plugins")]
+    capture_strings = json.loads((LOCALES / "en.json").read_text(encoding="utf-8"))["capture"]
+    export_strings = {
+        f"capture.{key}": capture_strings[key]
+        for key in ("export_use_folder", "export_destination_exists", "export_redirected_destination",
+                    "export_restore_failed", "dataset_saved_training_failed")
+    }
     fake_lf = SimpleNamespace(
         has_scene=lambda: False,
         slam=SimpleNamespace(_scene_epoch=lambda: 1, _resolve_rig_calibration=lambda *_: {}),
@@ -31,7 +37,7 @@ def capture_modules():
             Panel=object,
             PanelSpace=SimpleNamespace(VIEWPORT_OVERLAY=0),
             request_redraw=lambda: None,
-            tr=lambda key: key,
+            tr=lambda key: export_strings.get(key, key),
             open_slam_capture_files_dialog=Mock(return_value=[]),
             open_slam_capture_file_dialog=Mock(return_value=""),
             open_video_file_dialog=Mock(return_value=""),
@@ -581,7 +587,7 @@ def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modul
         (Path(path) / "sparse").mkdir()
 
     export = Mock(side_effect=write_dataset)
-    studio.session = SimpleNamespace(export_colmap=export)
+    studio.session = SimpleNamespace(_validate_dataset_destination=Mock(), export_colmap=export)
     try:
         studio.export_dataset()
         assert studio.handoff_phase == "exporting"
@@ -767,7 +773,7 @@ def test_colmap_export_failure_does_not_publish_a_partial_dataset(capture_module
         (Path(path) / "images").mkdir()
         raise RuntimeError("decoder failed")
 
-    session = SimpleNamespace(export_colmap=broken_export)
+    session = SimpleNamespace(_validate_dataset_destination=Mock(), export_colmap=broken_export)
     with pytest.raises(RuntimeError, match="decoder failed"):
         module.CaptureController._export_colmap_dataset(session, target, None, binary=True, undistort=False)
     assert list(tmp_path.iterdir()) == []
@@ -794,7 +800,7 @@ def test_colmap_export_falls_back_only_when_the_default_parent_is_unwritable(
     def export(path, *_args, **_kwargs):
         (Path(path) / "sparse").mkdir()
 
-    session = SimpleNamespace(export_colmap=Mock(side_effect=export))
+    session = SimpleNamespace(_validate_dataset_destination=Mock(), export_colmap=Mock(side_effect=export))
     publish = capture_modules.controller.CaptureController._export_colmap_dataset
     with pytest.raises(PermissionError, match="read-only source"):
         publish(session, requested, None, binary=True, undistort=False, exact_path=True)
@@ -816,7 +822,7 @@ def test_explicit_colmap_export_rejects_an_existing_destination(capture_modules,
     target.mkdir()
     original = target / "keep.txt"
     original.write_text("unchanged", encoding="utf-8")
-    session = SimpleNamespace(export_colmap=Mock())
+    session = SimpleNamespace(_validate_dataset_destination=Mock(), export_colmap=Mock())
     publish = capture_modules.controller.CaptureController._export_colmap_dataset
     with pytest.raises(FileExistsError, match="Output folder already exists"):
         publish(session, target, None, binary=True, undistort=False, exact_path=True)
@@ -825,14 +831,18 @@ def test_explicit_colmap_export_rejects_an_existing_destination(capture_modules,
     assert list(tmp_path.iterdir()) == [target]
 
 
-def test_train_with_existing_cli_output_prompts_for_overwrite_or_suffixed_folder(
-    capture_modules, monkeypatch, tmp_path,
+@pytest.mark.parametrize("pick_destination", [False, True])
+@pytest.mark.parametrize("choice", ["cancel", "suffix", "overwrite", "suffix_taken"])
+def test_train_with_existing_output_prompts_for_overwrite_or_suffixed_folder(
+    capture_modules, monkeypatch, tmp_path, pick_destination, choice,
 ):
     module = capture_modules.controller
     ctrl = module.CaptureController()
     ctrl.slam_phase = "done"
     ctrl.handoff_phase = "ready"
-    existing = tmp_path / "output"
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    existing = tmp_path / ("walk_capture_dataset" if pick_destination else "output")
+    suffixed = existing.with_name(f"{existing.name}_2")
     existing.mkdir()
     (existing / "sparse").mkdir()
     (existing / "sparse" / "stale.bin").write_text("old-sparse", encoding="utf-8")
@@ -840,7 +850,10 @@ def test_train_with_existing_cli_output_prompts_for_overwrite_or_suffixed_folder
     (existing / "masks" / "stale.png").write_text("old-mask", encoding="utf-8")
     sentinel = existing / "keep.txt"
     sentinel.write_text("unchanged", encoding="utf-8")
-    ctrl._cli_output_path = str(existing)
+    if not pick_destination:
+        ctrl._cli_output_path = str(existing)
+    choose_folder = Mock(return_value=None)
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", choose_folder, raising=False)
     monkeypatch.setattr(ctrl, "frame_selection_dict", lambda: None)
     monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
     monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
@@ -853,48 +866,353 @@ def test_train_with_existing_cli_output_prompts_for_overwrite_or_suffixed_folder
         (Path(path) / "sparse" / "fresh.bin").write_text("new-sparse", encoding="utf-8")
         (Path(path) / "images").mkdir()
 
-    ctrl.session = SimpleNamespace(export_colmap=write_dataset)
+    ctrl.session = SimpleNamespace(_validate_dataset_destination=Mock(), export_colmap=write_dataset)
+    if pick_destination:
+        def prepare(_selection, _generation, *, progress, staging_dir):
+            write_dataset(staging_dir)
+            return lambda destination: {"staging_root": destination, "masks": 0}
+        ctrl.session._prepare_handoff = Mock(side_effect=prepare)
+        ctrl.session.export_colmap = Mock(side_effect=AssertionError("Persistent handoff must not export again"))
+    ctrl.sam.close = Mock()
+    ctrl.error = "previous error"
+
+    def finish():
+        future = ctrl.handoff_future if pick_destination else ctrl.export_future
+        assert future is not None
+        future.result(timeout=5)
+        ctrl._poll_handoff()
+        return Path(ctrl.dataset_dir)
 
     try:
-        ctrl.train()
+        if pick_destination:
+            ctrl.train(choose_destination=True)
+            assert ctrl.export_future is None
+            confirm.assert_not_called()
+            choose_folder.return_value = str(tmp_path)
+        ctrl.train(choose_destination=True)
+        if not pick_destination:
+            choose_folder.assert_not_called()
         confirm.assert_called_once()
         title, message, buttons, respond = confirm.call_args.args
         assert title == "capture.stage_dataset_export"
         assert str(existing) in message
-        assert str(tmp_path / "output_2") in message
-        assert buttons == ["export.overwrite", "Use output_2", "common.cancel"]
+        assert suffixed.name in message
+        assert buttons == ["export.overwrite", f"Use {suffixed.name}", "common.cancel"]
 
-        # Cancel leaves everything untouched.
-        respond(buttons[2])
-        assert ctrl.export_future is None
-        assert ctrl.handoff_phase == "ready"
+        if choice == "cancel":
+            respond(buttons[2])
+            assert ctrl.export_future is None
+            assert ctrl.handoff_future is None
+            assert ctrl.handoff_phase == "ready"
+            assert ctrl._handoff_scene_generation is None
+            assert ctrl.error == "previous error"
+            ctrl.sam.close.assert_not_called()
+            return
+        if choice == "suffix_taken":
+            suffixed.mkdir()
+            respond(buttons[1])
+            future = ctrl.handoff_future if pick_destination else ctrl.export_future
+            with pytest.raises(FileExistsError):
+                future.result(timeout=5)
+            ctrl._poll_handoff()
+            assert ctrl.handoff_phase == "error"
+            assert list(suffixed.iterdir()) == []
+            assert not existing.with_name(existing.name + "_3").exists()
+            assert sentinel.read_text(encoding="utf-8") == "unchanged"
+            return
+        if choice == "suffix":
+            respond(buttons[1])
+            assert finish() == suffixed
+            assert (suffixed / "sparse" / "fresh.bin").is_file()
+            assert (existing / "sparse" / "stale.bin").is_file()
+        else:
+            respond(buttons[0])
+            assert finish() == existing
+            assert (existing / "sparse" / "fresh.bin").is_file()
+            assert not (existing / "sparse" / "stale.bin").exists()
+            assert not (existing / "masks").exists()
+    finally:
+        ctrl.pool.shutdown(wait=True)
 
-        # Suffixed folder writes output_2 without mutating existing output.
-        respond(buttons[1])
-        assert ctrl.export_future is not None
-        exported = ctrl.export_future.result(timeout=5)
-        ctrl._poll_handoff()
-        assert Path(exported) == tmp_path / "output_2"
-        assert (tmp_path / "output_2" / "sparse" / "fresh.bin").is_file()
-        assert (existing / "sparse" / "stale.bin").is_file()
+    assert sentinel.read_text(encoding="utf-8") == "unchanged"
+    if pick_destination:
+        ctrl.session._prepare_handoff.assert_called_once()
+        ctrl.session.export_colmap.assert_not_called()
+        module.lf.load_file.assert_not_called()
+    else:
+        assert module.lf.load_file.call_args.args == (str(suffixed if choice == "suffix" else existing),)
 
-        # Overwrite replaces sparse/images and clears stale masks while keeping unrelated files.
-        ctrl.handoff_phase = "ready"
-        ctrl.train()
-        _, _, buttons, respond = confirm.call_args.args
-        respond(buttons[0])
-        assert ctrl.export_future is not None
-        overwritten = ctrl.export_future.result(timeout=5)
+
+@pytest.mark.parametrize("scene_changes", [False, True])
+def test_capture_training_picker_revalidates_scene_before_export(capture_modules, monkeypatch, tmp_path, scene_changes):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    ctrl.session = SimpleNamespace(_prepare_handoff=Mock())
+    ctrl.sam.close = Mock()
+    ctrl._start_memory_handoff = Mock()
+    generation = 1
+    monkeypatch.setattr(module.lf.slam, "_scene_epoch", lambda: generation)
+
+    def pick():
+        nonlocal generation
+        if scene_changes:
+            generation += 1
+        return str(tmp_path)
+
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", pick, raising=False)
+    ctrl.train(choose_destination=True)
+    ctrl.session._prepare_handoff.assert_not_called()
+    if scene_changes:
+        ctrl.sam.close.assert_not_called()
+        ctrl._start_memory_handoff.assert_not_called()
+        assert ctrl._handoff_scene_generation is None
+    else:
+        ctrl.sam.close.assert_called_once()
+        ctrl._start_memory_handoff.assert_called_once()
+        assert ctrl._start_memory_handoff.call_args.kwargs["target"] == tmp_path / "walk_capture_dataset"
+
+
+def test_capture_overwrite_keeps_backup_if_restore_fails(capture_modules, monkeypatch, tmp_path):
+    stage_dataset = capture_modules.controller.CaptureController._stage_dataset
+    path_type = sys.modules[stage_dataset.__module__].Path
+    target = tmp_path / "dataset"
+    old_images = target / "images"
+    old_images.mkdir(parents=True)
+    (old_images / "old.jpg").write_bytes(b"old")
+    (target / "keep.txt").write_text("unrelated", encoding="utf-8")
+    rename = path_type.rename
+
+    def fail_publish_and_restore(path, destination):
+        if path.name == "images" and path.parent.name.startswith(".lfs-colmap-"):
+            raise PermissionError("Blocked directory rename")
+        return rename(path, destination)
+
+    monkeypatch.setattr(path_type, "rename", fail_publish_and_restore)
+    with pytest.raises(OSError, match="Backup:"):
+        stage_dataset(path_type(target), lambda staging: (staging / "images").mkdir(), overwrite=True)
+
+    [backup] = tmp_path.glob(".lfs-colmap-old-*")
+    assert (backup / "images" / "old.jpg").read_bytes() == b"old"
+    assert (target / "keep.txt").read_text(encoding="utf-8") == "unrelated"
+
+
+def test_capture_persistent_handoff_failure_does_not_retry_elsewhere(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.session = SimpleNamespace(
+        _prepare_handoff=Mock(side_effect=OSError("Write failed")),
+        _validate_dataset_destination=Mock(),
+        export_colmap=Mock(),
+    )
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", lambda: str(tmp_path), raising=False)
+    try:
+        ctrl.train(choose_destination=True)
+        with pytest.raises(OSError, match="Write failed"):
+            ctrl.handoff_future.result(timeout=5)
         ctrl._poll_handoff()
     finally:
         ctrl.pool.shutdown(wait=True)
 
-    assert Path(overwritten) == existing
-    assert (existing / "sparse" / "fresh.bin").is_file()
-    assert not (existing / "sparse" / "stale.bin").exists()
-    assert not (existing / "masks").exists()
-    assert sentinel.read_text(encoding="utf-8") == "unchanged"
-    assert module.lf.load_file.call_args.args == (str(existing),)
+    assert ctrl.handoff_phase == "error"
+    ctrl.session.export_colmap.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+def test_capture_passes_destination_link_to_native_validation(capture_modules, tmp_path):
+    source = tmp_path / "source"
+    (source / "images").mkdir(parents=True)
+    original = source / "images" / "frame.jpg"
+    original.write_bytes(b"original")
+    destination = tmp_path / "destination"
+    try:
+        destination.symlink_to(source, target_is_directory=True)
+    except OSError as error:
+        pytest.skip(str(error))
+
+    writer = Mock()
+
+    def validate(path):
+        assert path == destination
+        assert path.is_symlink()
+        raise OSError("link or junction")
+
+    with pytest.raises(OSError, match="link or junction"):
+        capture_modules.controller.CaptureController._stage_dataset(
+            destination, writer, overwrite=True, validate=validate,
+        )
+    writer.assert_not_called()
+    assert original.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("scene_changes", [None, "epoch", "session"])
+def test_capture_prepares_before_publication_and_keeps_saved_path_on_load_failure(
+    capture_modules, monkeypatch, tmp_path, scene_changes,
+):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    target = tmp_path / "walk_capture_dataset"
+    (target / "images").mkdir(parents=True)
+    old_image = target / "images" / "old.jpg"
+    old_image.write_bytes(b"old")
+    generation = 1
+    monkeypatch.setattr(module.lf.slam, "_scene_epoch", lambda: generation)
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", lambda: str(tmp_path), raising=False)
+    monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
+    apply_dataset = Mock(side_effect=RuntimeError("Could not load scene"))
+    ui_thread = get_ident()
+    cleanup_threads = []
+    schedule_cleanup = ctrl._schedule_handoff_cleanup
+
+    def observe_cleanup(cleanup, *args):
+        def run():
+            cleanup_threads.append(get_ident())
+            cleanup(*args)
+
+        schedule_cleanup(run)
+
+    monkeypatch.setattr(ctrl, "_schedule_handoff_cleanup", observe_cleanup)
+
+    def prepare(_selection, _generation, *, progress, staging_dir):
+        staging = Path(staging_dir)
+        (staging / "images").mkdir()
+        (staging / "images" / "new.jpg").write_bytes(b"new")
+        return apply_dataset
+
+    ctrl.session = SimpleNamespace(
+        _prepare_handoff=prepare, _validate_dataset_destination=Mock(), export_colmap=Mock(),
+    )
+    try:
+        ctrl.train(choose_destination=True, overwrite=True)
+        ctrl.handoff_future.result(timeout=5)
+        assert old_image.read_bytes() == b"old"
+        assert not (target / "images" / "new.jpg").exists()
+        if scene_changes == "epoch":
+            generation += 1
+        elif scene_changes == "session":
+            ctrl.session = SimpleNamespace(**vars(ctrl.session))
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+    ctrl.session.export_colmap.assert_not_called()
+    assert cleanup_threads and ui_thread not in cleanup_threads
+    if scene_changes:
+        apply_dataset.assert_not_called()
+        assert old_image.read_bytes() == b"old"
+        assert ctrl.handoff_phase == "ready"
+        assert not list(tmp_path.glob(".lfs-colmap-*"))
+    else:
+        apply_dataset.assert_called_once_with(str(target))
+        assert ctrl.handoff_phase == "error"
+        assert ctrl.exported_dataset_dir == str(target)
+        assert str(target) in ctrl.error
+        assert (target / "images" / "new.jpg").read_bytes() == b"new"
+
+
+def test_capture_backup_cleanup_failure_keeps_successful_publication(capture_modules, monkeypatch, tmp_path):
+    stage_dataset = capture_modules.controller.CaptureController._stage_dataset
+    handoff = sys.modules[stage_dataset.__module__]
+    target = tmp_path / "dataset"
+    (target / "images").mkdir(parents=True)
+    (target / "images" / "old.jpg").write_bytes(b"old")
+    remove_tree = handoff.shutil.rmtree
+
+    def locked_backup(path, *args, **kwargs):
+        if Path(path).name.startswith(".lfs-colmap-old-"):
+            raise PermissionError("Backup is locked")
+        return remove_tree(path, *args, **kwargs)
+
+    monkeypatch.setattr(handoff.shutil, "rmtree", locked_backup)
+    assert stage_dataset(handoff.Path(target), lambda staging: (staging / "images").mkdir(), overwrite=True) == str(target)
+    [backup] = tmp_path.glob(".lfs-colmap-old-*")
+    assert (backup / "images" / "old.jpg").read_bytes() == b"old"
+    assert list((target / "images").iterdir()) == []
+
+
+def test_explicit_output_training_does_not_publish_after_scene_change_and_forwards_dropped_masks(
+    capture_modules, monkeypatch, tmp_path,
+):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    dropped_mask = tmp_path / "ext_mask.png"
+    dropped_mask.write_bytes(b"mask")
+    ctrl.dropped_mask_paths = [str(dropped_mask)]
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    target = tmp_path / "explicit_dataset"
+    (target / "images").mkdir(parents=True)
+    old_image = target / "images" / "old.jpg"
+    old_image.write_bytes(b"old")
+    generation = 1
+    monkeypatch.setattr(module.lf.slam, "_scene_epoch", lambda: generation)
+    monkeypatch.setattr(ctrl, "frame_selection_dict", lambda: None)
+    validate = Mock()
+
+    def write_export(staging, *_args, **_kwargs):
+        (Path(staging) / "images").mkdir()
+        (Path(staging) / "images" / "new.jpg").write_bytes(b"new")
+
+    ctrl.session = SimpleNamespace(_validate_dataset_destination=validate, export_colmap=write_export)
+    try:
+        ctrl.train(output_dir=str(target), overwrite=True)
+        ctrl.export_future.result(timeout=5)
+        # Worker prepared in staging only; destination is untouched before UI authorization.
+        assert old_image.read_bytes() == b"old"
+        assert not (target / "images" / "new.jpg").exists()
+        generation += 1
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+    assert old_image.read_bytes() == b"old"
+    assert not (target / "images" / "new.jpg").exists()
+    assert ctrl.handoff_phase == "ready"
+    assert not list(tmp_path.glob(".lfs-colmap-*"))
+    assert any(
+        len(call.args) >= 2 and str(dropped_mask) in call.args[1]
+        for call in validate.call_args_list
+    )
+
+
+def test_picker_handoff_cancellation_discards_cleanly_without_error_state(capture_modules, monkeypatch, tmp_path):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    ctrl.capture_path = str(tmp_path / "walk.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    target = tmp_path / "walk_capture_dataset"
+    monkeypatch.setattr(module.lf.ui, "open_folder_dialog", lambda: str(tmp_path), raising=False)
+    monkeypatch.setattr(ctrl, "frame_selection_dict", lambda: None)
+    apply_dataset = Mock()
+
+    def prepare(_selection, _generation, *, progress, staging_dir):
+        (Path(staging_dir) / "images").mkdir()
+        return apply_dataset
+
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare, _validate_dataset_destination=Mock(), export_colmap=Mock())
+    try:
+        ctrl.train(choose_destination=True)
+        ctrl.handoff_future.result(timeout=5)
+        ctrl.dataset_export_cancel.set()
+        ctrl._poll_handoff()
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+    assert ctrl.handoff_phase == "ready"
+    assert ctrl.error == ""
+    assert ctrl._handoff_session is None
+    assert not target.exists()
+    apply_dataset.assert_not_called()
 
 
 def test_export_dataset_overwrite_replaces_existing_destination(capture_modules, monkeypatch, tmp_path):
@@ -912,6 +1230,7 @@ def test_export_dataset_overwrite_replaces_existing_destination(capture_modules,
     confirm = Mock()
     monkeypatch.setattr(module.lf.ui, "confirm_dialog", confirm, raising=False)
     ctrl.session = SimpleNamespace(
+        _validate_dataset_destination=Mock(),
         export_colmap=lambda path, *_args, **_kwargs: (
             (Path(path) / "sparse").mkdir(),
             (Path(path) / "sparse" / "new.bin").write_text("new", encoding="utf-8"),
@@ -1070,7 +1389,7 @@ def test_reset_prevents_publication_of_a_pending_export(capture_modules, monkeyp
         started.set()
         assert release.wait(timeout=5)
 
-    studio.session = SimpleNamespace(export_colmap=write_dataset)
+    studio.session = SimpleNamespace(_validate_dataset_destination=Mock(), export_colmap=write_dataset)
     try:
         studio.export_dataset()
         future = studio.export_future
@@ -1112,6 +1431,7 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
 
     studio.session = SimpleNamespace(
         _prepare_handoff=Mock(side_effect=RuntimeError("handoff failed")),
+        _validate_dataset_destination=Mock(),
         export_colmap=write_dataset,
     )
     try:
@@ -1148,6 +1468,7 @@ def test_training_disk_fallback_accepts_scene_clear_by_apply(capture_modules, mo
 
     ctrl.session = SimpleNamespace(
         _prepare_handoff=Mock(return_value=rejected_apply),
+        _validate_dataset_destination=Mock(),
         export_colmap=lambda path, *_args, **_kwargs: (Path(path) / "sparse").mkdir(),
     )
     try:
@@ -1173,7 +1494,7 @@ def test_training_handoff_ignores_result_after_scene_switch(capture_modules, mon
     apply_dataset = Mock()
     prepare = Mock(return_value=apply_dataset, side_effect=RuntimeError("prepare failed") if fails else None)
     export = Mock()
-    ctrl.session = SimpleNamespace(_prepare_handoff=prepare, export_colmap=export)
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare, export_colmap=export, _validate_dataset_destination=Mock())
     try:
         ctrl.train()
         pending = ctrl.handoff_future
@@ -2792,6 +3113,8 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
                 return {"cameras": 12, "points": 5000, "masks": 4, "staging_root": str(tmp_path), "in_memory": True}
 
             return apply
+
+        _validate_dataset_destination = Mock()
 
         def export_colmap(self, out_dir, *_args, **_kwargs):
             export_calls.append(out_dir)
