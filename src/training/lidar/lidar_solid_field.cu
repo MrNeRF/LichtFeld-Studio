@@ -16,9 +16,8 @@ namespace lfs::training {
 
     namespace {
 
-        __global__ void build_ray_lut_and_clear_solid_zbuf_kernel(
+        __global__ void clear_solid_zbuf_kernel(
             const ProjectorCameraParams cam,
-            float4* __restrict__ ray_lut,
             uint32_t* __restrict__ zbuf_solid_u32,
             uint32_t* __restrict__ zbuf_porous_u32,
             uint32_t* __restrict__ zbuf_porous_far_u32,
@@ -27,9 +26,6 @@ namespace lfs::training {
             const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             if (idx >= num_pixels)
                 return;
-            const int px = static_cast<int>(idx % static_cast<size_t>(cam.width));
-            const int py = static_cast<int>(idx / static_cast<size_t>(cam.width));
-            ray_lut[idx] = compute_unit_camera_ray(cam, px, py);
             zbuf_solid_u32[idx] = kFltMaxBits;
             if (zbuf_porous_u32 != nullptr) {
                 zbuf_porous_u32[idx] = kFltMaxBits;
@@ -92,6 +88,7 @@ namespace lfs::training {
         // intersection at 1.15x radius for planar walls, tight disc for corners/sills) from
         // POROUS/THIN points (W1: tight 0.50x radius in [0.8, 3.0]cm <= 6px, plus atomicMax
         // background depth for planar sparse facades behind porous bars).
+        template <bool Direct>
         __global__ void splat_solid_and_porous_zbuf_kernel(
             const float* __restrict__ positions,
             const float* __restrict__ normals,
@@ -101,7 +98,6 @@ namespace lfs::training {
             const size_t num_points,
             const float* __restrict__ w2c,
             const ProjectorCameraParams cam,
-            const float4* __restrict__ ray_lut,
             uint32_t* __restrict__ zbuf_solid_u32,
             uint32_t* __restrict__ zbuf_porous_u32,
             uint32_t* __restrict__ zbuf_porous_far_u32) {
@@ -181,7 +177,7 @@ namespace lfs::training {
                         for (int px_raw = x0; px_raw <= x1; ++px_raw) {
                             const int px = cam.wrap_x ? wrap_col(px_raw, cam.width) : px_raw;
                             const size_t idx = row_off + static_cast<size_t>(px);
-                            const float4 ray = ray_lut[idx];
+                            const float4 ray = compute_unit_camera_ray<Direct>(cam, px, py);
                             if (ray.w < 0.5f)
                                 continue;
                             const float denom = ray.x * n_c.x + ray.y * n_c.y + ray.z * n_c.z;
@@ -302,13 +298,13 @@ namespace lfs::training {
         // - POROUS (above horizon): fg_render=0 (skybox), fg_bwd=255 (zero sky grad), behind_porous=0, solid_depth=0
         // - OPEN (above horizon): fg_render=0, fg_bwd=0, behind_porous=0, solid_depth=0
 
+        template <bool Direct>
         __global__ void finalize_solid_labels_kernel(
             const uint32_t* __restrict__ zbuf_solid_u32,
             const uint32_t* __restrict__ zbuf_porous_u32,
             const uint32_t* __restrict__ zbuf_porous_far_u32,
             const float* __restrict__ min_h,
             const float* __restrict__ max_h,
-            const float4* __restrict__ ray_lut,
             const float* __restrict__ w2c,
             const ProjectorCameraParams cam,
             const int r_e,
@@ -317,7 +313,7 @@ namespace lfs::training {
             const float up_y,
             const float up_z,
             const uint8_t* __restrict__ visual_barrier_u8,
-            const float* __restrict__ photo_chw,
+            kernels::PhotoCHW photo_chw,
             uint8_t* __restrict__ fg_render_mask_out,
             uint8_t* __restrict__ fg_sky_bwd_mask_out,
             uint8_t* __restrict__ behind_porous_mask_out,
@@ -470,7 +466,7 @@ namespace lfs::training {
                 return;
             }
 
-            const float4 rc = ray_lut[idx];
+            const float4 rc = compute_unit_camera_ray<Direct>(cam, px, py);
             bool below_horizon = true;
             if (rc.w >= 0.5f) {
                 const float dw_x = w2c[0] * rc.x + w2c[4] * rc.y + w2c[8] * rc.z;
@@ -896,7 +892,7 @@ namespace lfs::training {
             const float up_x,
             const float up_y,
             const float up_z,
-            const float* __restrict__ photo_chw,
+            kernels::PhotoCHW photo_chw,
             const float* __restrict__ sky_sh_coeffs,
             const int sky_sh_degree,
             const float* __restrict__ exposure_ev_ptr,
@@ -1564,14 +1560,7 @@ namespace lfs::training {
 
         stream = stream ? stream : core::getCurrentCUDAStream();
         core::Tensor photo_c;
-        if (photo_chw.dtype() == core::DataType::UInt8) {
-            photo_chw.sync_to_stream(stream);
-            const core::CUDAStreamGuard stream_guard(stream);
-            photo_c = photo_chw.to(core::DataType::Float32).mul_(1.0f / 255.0f).contiguous();
-        } else {
-            photo_c = photo_chw.is_contiguous() ? photo_chw : photo_chw.contiguous();
-            photo_c.sync_to_stream(stream);
-        }
+        const auto photo = prepare_photo(photo_chw, photo_c, stream);
         const core::Tensor sky_c = sky_sh_coeffs.is_contiguous() ? sky_sh_coeffs : sky_sh_coeffs.contiguous();
         sky_c.sync_to_stream(stream);
 
@@ -1608,7 +1597,7 @@ namespace lfs::training {
             uz = 0.0f;
         }
 
-        const ProjectorCameraParams cp = build_camera_params(
+        ProjectorCameraParams cp = build_camera_params(
             cam, width, height, tile_x_offset, tile_y_offset, config_, oriented_normals_,
             full_width, full_height);
         const int vox_blocks = static_cast<int>((num_fine_surfels_ + kThreads - 1) / kThreads);
@@ -1626,7 +1615,7 @@ namespace lfs::training {
                 w2c,
                 cp,
                 ux, uy, uz,
-                photo_c.ptr<float>(),
+                photo,
                 sky_c.ptr<float>(),
                 deg,
                 exposure_ev_ptr,
@@ -1645,7 +1634,7 @@ namespace lfs::training {
                 w2c,
                 cp,
                 ux, uy, uz,
-                photo_c.ptr<float>(),
+                photo,
                 sky_c.ptr<float>(),
                 deg,
                 exposure_ev_ptr,
@@ -1807,21 +1796,21 @@ namespace lfs::training {
         }
         solid_depth_out.set_stream(stream);
 
-        const ProjectorCameraParams cp = build_camera_params(
+        ProjectorCameraParams cp = build_camera_params(
             cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false,
             full_width, full_height);
+        const auto rays = kernels::cache_camera_rays(cp, stream, tile_x_offset, tile_y_offset, full_width, full_height);
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
-        auto* ray_ptr = reinterpret_cast<float4*>(scratch);
-        auto* zbuf_solid = reinterpret_cast<uint32_t*>(scratch + 4 * num_pixels);
-        auto* solid_min_h = scratch + 7 * num_pixels;
+        auto* zbuf_solid = reinterpret_cast<uint32_t*>(scratch);
+        auto* solid_min_h = scratch + 3 * num_pixels;
         auto* solid_max_h = solid_min_h + num_pixels;
         auto* zbuf_porous = zbuf_solid + num_pixels;
         auto* zbuf_porous_far = zbuf_porous + num_pixels;
         auto* visual_barrier = reinterpret_cast<uint8_t*>(solid_max_h + num_pixels);
 
-        build_ray_lut_and_clear_solid_zbuf_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
-            cp, ray_ptr, zbuf_solid, zbuf_porous, zbuf_porous_far, visual_barrier);
+        clear_solid_zbuf_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
+            cp, zbuf_solid, zbuf_porous, zbuf_porous_far, visual_barrier);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_label_clear");
 
         if (visual_point_count_ > 0 && visual_points_.is_valid()) {
@@ -1832,10 +1821,11 @@ namespace lfs::training {
             LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.visual_barrier_splat");
         }
 
-        splat_solid_and_porous_zbuf_kernel<<<point_blocks, kThreads, 0, stream>>>(
+        const auto splat = direct_rays(cp) ? splat_solid_and_porous_zbuf_kernel<true> : splat_solid_and_porous_zbuf_kernel<false>;
+        splat<<<point_blocks, kThreads, 0, stream>>>(
             positions_.ptr<float>(), normals_.ptr<float>(), radii_.ptr<float>(),
             planarity_.is_valid() ? planarity_.ptr<float>() : nullptr,
-            point_solid_.ptr<uint8_t>(), count_, w2c, cp, ray_ptr,
+            point_solid_.ptr<uint8_t>(), count_, w2c, cp,
             zbuf_solid, zbuf_porous, zbuf_porous_far);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_label_splat");
 
@@ -1858,28 +1848,21 @@ namespace lfs::training {
         }
 
         core::Tensor photo_c;
-        const float* photo_ptr = nullptr;
+        kernels::PhotoCHW photo;
         if (photo_chw.is_valid() && photo_chw.device() == core::Device::CUDA &&
             (photo_chw.dtype() == core::DataType::Float32 || photo_chw.dtype() == core::DataType::UInt8) &&
             photo_chw.ndim() == 3 && photo_chw.shape()[0] == 3 &&
             photo_chw.shape()[1] == H && photo_chw.shape()[2] == W) {
-            if (photo_chw.dtype() == core::DataType::UInt8) {
-                photo_chw.sync_to_stream(stream);
-                const core::CUDAStreamGuard stream_guard(stream);
-                photo_c = photo_chw.to(core::DataType::Float32).mul_(1.0f / 255.0f).contiguous();
-            } else {
-                photo_c = photo_chw.is_contiguous() ? photo_chw : photo_chw.contiguous();
-                photo_c.sync_to_stream(stream);
-            }
-            photo_ptr = photo_c.ptr<float>();
+            photo = prepare_photo(photo_chw, photo_c, stream);
         }
 
-        finalize_solid_labels_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
+        const auto finalize = direct_rays(cp) ? finalize_solid_labels_kernel<true> : finalize_solid_labels_kernel<false>;
+        finalize<<<pixel_blocks, kThreads, 0, stream>>>(
             zbuf_solid, zbuf_porous, zbuf_porous_far,
             solid_min_h, solid_max_h,
-            ray_ptr, w2c, cp, r_e, r_hole, ux, uy, uz,
+            w2c, cp, r_e, r_hole, ux, uy, uz,
             visual_barrier,
-            photo_ptr,
+            photo,
             fg_render_mask_out.ptr<uint8_t>(),
             fg_sky_bwd_mask_out.ptr<uint8_t>(),
             behind_porous_mask_out.ptr<uint8_t>(),
@@ -1916,24 +1899,25 @@ namespace lfs::training {
         }
         solid_depth_out.set_stream(stream);
 
-        const ProjectorCameraParams cp = build_camera_params(
+        ProjectorCameraParams cp = build_camera_params(
             cam, width, height, tile_x_offset, tile_y_offset, config_, /*oriented_normals=*/false,
             full_width, full_height);
+        const auto rays = kernels::cache_camera_rays(cp, stream, tile_x_offset, tile_y_offset, full_width, full_height);
         const int pixel_blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
         const int point_blocks = static_cast<int>((count_ + kThreads - 1) / kThreads);
-        auto* ray_ptr = reinterpret_cast<float4*>(scratch);
-        auto* zbuf_solid = reinterpret_cast<uint32_t*>(scratch + 4 * num_pixels);
-        auto* solid_min_h = scratch + 7 * num_pixels;
+        auto* zbuf_solid = reinterpret_cast<uint32_t*>(scratch);
+        auto* solid_min_h = scratch + 3 * num_pixels;
         auto* solid_max_h = solid_min_h + num_pixels;
 
-        build_ray_lut_and_clear_solid_zbuf_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
-            cp, ray_ptr, zbuf_solid, nullptr, nullptr, nullptr);
+        clear_solid_zbuf_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
+            cp, zbuf_solid, nullptr, nullptr, nullptr);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_depth_clear");
 
-        splat_solid_and_porous_zbuf_kernel<<<point_blocks, kThreads, 0, stream>>>(
+        const auto splat = direct_rays(cp) ? splat_solid_and_porous_zbuf_kernel<true> : splat_solid_and_porous_zbuf_kernel<false>;
+        splat<<<point_blocks, kThreads, 0, stream>>>(
             positions_.ptr<float>(), normals_.ptr<float>(), radii_.ptr<float>(),
             planarity_.is_valid() ? planarity_.ptr<float>() : nullptr,
-            point_solid_.ptr<uint8_t>(), count_, w2c, cp, ray_ptr,
+            point_solid_.ptr<uint8_t>(), count_, w2c, cp,
             zbuf_solid, nullptr, nullptr);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_depth_splat");
 
@@ -1942,10 +1926,11 @@ namespace lfs::training {
             zbuf_solid, solid_min_h, solid_max_h, width, height, r_e);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.solid_depth_minmax_h");
 
-        finalize_solid_labels_kernel<<<pixel_blocks, kThreads, 0, stream>>>(
+        const auto finalize = direct_rays(cp) ? finalize_solid_labels_kernel<true> : finalize_solid_labels_kernel<false>;
+        finalize<<<pixel_blocks, kThreads, 0, stream>>>(
             zbuf_solid, nullptr, nullptr,
             solid_min_h, solid_max_h,
-            ray_ptr, w2c, cp, r_e, /*r_hole=*/0, 0.0f, -1.0f, 0.0f,
+            w2c, cp, r_e, /*r_hole=*/0, 0.0f, -1.0f, 0.0f,
             nullptr, nullptr,
             nullptr, nullptr, nullptr,
             solid_depth_out.ptr<float>());
@@ -2296,8 +2281,9 @@ namespace lfs::training {
             if (skip_view)
                 continue;
 
-            const ProjectorCameraParams cp = build_camera_params(
+            ProjectorCameraParams cp = build_camera_params(
                 *cam, sw, sh, 0, 0, config_, /*oriented_normals=*/false);
+            const auto rays = kernels::cache_camera_rays(cp, stream);
             const size_t num_pixels = static_cast<size_t>(sw) * static_cast<size_t>(sh);
             const int blocks = static_cast<int>((num_pixels + kThreads - 1) / kThreads);
             count_valid_and_no_return_kernel<<<blocks, kThreads, 0, stream>>>(

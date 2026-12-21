@@ -8,10 +8,12 @@
 namespace fast_lfs::rasterization::detail {
 
     void launch_dense_preprocess_native_mip(const DensePreprocessBackwardArgs& args) {
-        if (args.grad_w2c)
-            launch_dense_preprocess_for_sh<true, false, true>(args, args.lens);
-        else
-            launch_dense_preprocess_for_sh<true, false, false>(args, args.lens);
+        dispatch_native_lens(args.lens, args.surface_depth && args.grad_depth_plane_helper, [&](const auto& lens) {
+            if (args.grad_w2c)
+                launch_dense_preprocess_for_sh<true, false, true>(args, lens);
+            else
+                launch_dense_preprocess_for_sh<true, false, false>(args, lens);
+        });
     }
 
 } // namespace fast_lfs::rasterization::detail

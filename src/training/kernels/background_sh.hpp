@@ -4,6 +4,7 @@
 #pragma once
 
 #include "background_sh_math.hpp"
+#include "camera_ray_cache.hpp"
 #include "parent_projection.cuh"
 
 #include <cfloat>
@@ -34,6 +35,8 @@ namespace lfs::training::kernels {
         float gut_max_angle = 0.0f;
         bool calibrated = false;
         bool native_lens_domain = false;
+        const uint32_t* ray_lut = nullptr;
+        int ray_stride = 0;
     };
 
     // Whether the intrinsics give finite rays. Models that divide by the focal lengths need them positive and finite.
@@ -152,6 +155,20 @@ namespace lfs::training::kernels {
     // renders stay finite; every other camera keeps the ideal ray of camera_ray. Degenerate intrinsics give the axis.
     __host__ __device__ inline bool calibrated_camera_ray(const BackgroundShCamera& camera, const int px, const int py,
                                                           float dir[3]) {
+        if (camera.ray_lut) {
+            float3 ray;
+            const int stride = camera.ray_stride ? camera.ray_stride : camera.width;
+            if (decode_oct_ray(camera.ray_lut[static_cast<size_t>(py) * stride + px], ray)) {
+                dir[0] = ray.x;
+                dir[1] = ray.y;
+                dir[2] = ray.z;
+                return true;
+            }
+            // The sky forward also shades invalid pixels with the ideal fallback direction.
+            background_sh::camera_ray<float>(camera.model, px, py, camera.width, camera.height, camera.fx, camera.fy,
+                                             camera.cx, camera.cy, dir);
+            return false;
+        }
         if (!finite_intrinsics(camera)) {
             dir[0] = 0.0f;
             dir[1] = 0.0f;
@@ -221,6 +238,23 @@ namespace lfs::training::kernels {
         const uint8_t* mask_u8 = nullptr;
         const uint8_t* sky_fg_bwd_mask = nullptr; // optional [H, W] UInt8: 0 = verified open sky, != 0 = FG/HOLD
         bool segment_and_ignore = false;
+        bool has_kept_solid = false;
+        float kept_solid[3]{};
+    };
+
+    // Non-owning contiguous RGB view. Byte samples use the same rounding as the float conversion.
+    struct PhotoCHW {
+        const float* f32 = nullptr;
+        const uint8_t* u8 = nullptr;
+
+        PhotoCHW(const float* p = nullptr) : f32(p) {}
+        PhotoCHW(const void* p, bool bytes)
+            : f32(bytes ? nullptr : static_cast<const float*>(p)), u8(bytes ? static_cast<const uint8_t*>(p) : nullptr) {}
+
+        __host__ __device__ explicit operator bool() const { return f32 || u8; }
+        __host__ __device__ float operator[](size_t i) const {
+            return u8 ? static_cast<float>(u8[i]) * (1.f / 255.f) : f32[i];
+        }
     };
 
     inline constexpr int kBackgroundShFloorSamples = 64;
@@ -397,7 +431,7 @@ namespace lfs::training::kernels {
 
     void launch_sfm_ray_labels(const BackgroundShCamera& camera, float3 up,
                                const float* points, int count, bool enclosed, float* scratch,
-                               const float* photo, uint8_t* raw, uint8_t* clear,
+                               PhotoCHW photo, uint8_t* raw, uint8_t* clear,
                                uint8_t* seal, uint8_t* blocked, float* labels, cudaStream_t stream,
                                bool refine = false, const float* sh_coeffs = nullptr, int sh_degree = 0,
                                const SfmSkyPriorGrid* prior = nullptr,
@@ -415,7 +449,7 @@ namespace lfs::training::kernels {
         int degree,
         const BackgroundShCamera& camera,
         const SfmSkyPriorGrid& prior,
-        const float* photo_chw,
+        PhotoCHW photo_chw,
         uint8_t* raw_scratch,
         uint8_t* clear_scratch,
         uint8_t* fg_seal_out,
@@ -484,7 +518,7 @@ namespace lfs::training::kernels {
         const SkyResidualGrid* residual,
         const float* raw_render_chw,
         const float* corr_render_chw,
-        const float* photo_chw,
+        PhotoCHW photo_chw,
         const float* seal_depth,
         const uint8_t* fg_bwd_mask,
         const float* valid_mask,

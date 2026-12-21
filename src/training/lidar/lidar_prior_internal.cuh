@@ -5,6 +5,7 @@
 
 #include "core/cuda/undistort/undistort.hpp"
 #include "core/cuda_error.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "kernels/background_sh.hpp"
 #include "kernels/depth_loss.hpp"
 #include "lidar_prior_projector.hpp"
@@ -829,18 +830,29 @@ namespace lfs::training::lidar_detail {
         return m < 0 ? m + width : m;
     }
 
+    // Compile the iterative camera models out of calibrated and plain pinhole splat loops.
+    inline bool direct_rays(const ProjectorCameraParams& cam) {
+        return cam.ray_lut || (cam.model == static_cast<int>(::CameraModelType::PINHOLE) &&
+                               !cam.calibrated && !cam.has_pinhole_distortion);
+    }
+
+    template <bool Direct = false>
     __device__ __forceinline__ float4 compute_unit_camera_ray(
-        const ProjectorCameraParams& cam,
-        const int px,
-        const int py) {
-        if (cam.calibrated) {
+        const ProjectorCameraParams& cam, const int px, const int py) {
+        if (cam.ray_lut) {
+            float3 ray;
+            if (!kernels::decode_oct_ray(cam.ray_lut[static_cast<size_t>(py) * cam.ray_stride + px], ray))
+                return make_float4(0.f, 0.f, 1.f, 0.f);
+            return make_float4(ray.x, ray.y, ray.z, 1.f);
+        }
+        if (!Direct && cam.calibrated) {
             float dir[3];
             const bool valid = kernels::calibrated_camera_ray(cam, px, py, dir);
             return make_float4(dir[0], dir[1], dir[2], valid ? 1.f : 0.f);
         }
         const glm::fvec2 uv{static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f};
-        if (cam.model == static_cast<int>(::CameraModelType::PINHOLE)) {
-            if (cam.has_pinhole_distortion) {
+        if (Direct || cam.model == static_cast<int>(::CameraModelType::PINHOLE)) {
+            if (!Direct && cam.has_pinhole_distortion) {
                 OpenCVPinholeCameraModel<>::Parameters k{};
                 k.resolution = {static_cast<uint32_t>(cam.width), static_cast<uint32_t>(cam.height)};
                 k.focal_length = {cam.fx, cam.fy};
@@ -1075,18 +1087,25 @@ namespace lfs::training::lidar_detail {
         return make_float3(nx, ny, nz);
     }
 
+    inline kernels::PhotoCHW prepare_photo(const core::Tensor& input, core::Tensor& storage, cudaStream_t stream) {
+        input.sync_to_stream(stream);
+        const core::CUDAStreamGuard guard(stream);
+        storage = input.is_contiguous() ? input : input.contiguous();
+        return {storage.data_ptr(), storage.dtype() == core::DataType::UInt8};
+    }
+
     // Photo-based sky predicate for LiDAR solid-label gating (no dependency on learned SH sky).
     // Returns true when the pixel sits in a locally smooth (5x5 luma std < 0.022), bright or bluish
     // non-warm patch consistent with real open sky, rejecting textured far buildings, trees, valleys,
     // and masonry behind ivy so BackgroundSH never absorbs far structure into a beige horizon.
     // Returns true when photo_chw is null for backward compatibility with geometry-only callers.
     __device__ __forceinline__ bool photo_is_sky_like(
-        const float* __restrict__ photo_chw,
+        kernels::PhotoCHW photo_chw,
         const int width,
         const int height,
         const int px,
         const int py) {
-        if (photo_chw == nullptr || width <= 0 || height <= 0)
+        if (!photo_chw || width <= 0 || height <= 0)
             return true;
         const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
         const size_t cidx = static_cast<size_t>(py) * static_cast<size_t>(width) + static_cast<size_t>(px);
@@ -1128,12 +1147,12 @@ namespace lfs::training::lidar_detail {
     // completeness from turning porous twig crowns into opaque frosted-white blobs while keeping
     // warm/dark far buildings sealed.
     __device__ __forceinline__ bool photo_pixel_has_sky_color(
-        const float* __restrict__ photo_chw,
+        kernels::PhotoCHW photo_chw,
         const int width,
         const int height,
         const int px,
         const int py) {
-        if (photo_chw == nullptr || width <= 0 || height <= 0 ||
+        if (!photo_chw || width <= 0 || height <= 0 ||
             px < 0 || py < 0 || px >= width || py >= height)
             return false;
         const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
@@ -1175,7 +1194,6 @@ namespace lfs::training::lidar_detail {
         size_t count,
         const float* w2c,
         const ProjectorCameraParams& cp,
-        float4* ray_lut,
         uint32_t* zbuf_u32,
         float* depth_out,
         cudaStream_t stream);

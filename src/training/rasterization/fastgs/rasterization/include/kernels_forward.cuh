@@ -340,7 +340,7 @@ namespace fast_lfs::rasterization::kernels::forward {
 
                         if (__ballot_sync(0xffffffffu, active) != 0u) {
                             n_touched_tiles = compute_exact_n_touched_tiles<NATIVE>(
-                                mean2d, conic, screen_bounds, power_threshold, active);
+                                mean2d, conic, screen_bounds, power_threshold, active, lens.tiles...);
                             if (n_touched_tiles == 0u) {
                                 active = false;
                             }
@@ -351,10 +351,8 @@ namespace fast_lfs::rasterization::kernels::forward {
                                     depth_plane = make_float3(inv_depth, 0.0f, 0.0f);
                                     if constexpr (NATIVE) {
                                         native::SurfacePlane plane;
-                                        if (surface_depth && native::surface_plane(
-                                                                 lens..., projection, mean3d - cam_position[0], rotation, variance,
-                                                                 w2c_r1, w2c_r2, w2c_r3, cov2d, make_float4(conic, output_opacity),
-                                                                 kernel_size, plane))
+                                        if ((!std::is_base_of_v<CenterRadialNativeLens, NativeLensArg> && ...) &&
+                                            surface_depth && native::surface_plane(lens..., projection, mean3d - cam_position[0], rotation, variance, w2c_r1, w2c_r2, w2c_r3, cov2d, make_float4(conic, output_opacity), kernel_size, plane))
                                             depth_plane = make_float3(inv_depth, plane.slope.x, plane.slope.y);
                                     } else if (surface_depth) {
                                         const float3 d_world = mean3d - cam_position[0];
@@ -563,7 +561,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         }
     }
 
-    template <typename Key>
+    template <bool NATIVE, typename Key>
     __device__ __forceinline__ void emit_ellipse_tile_span(
         const uint2 span,
         const uint scan_index,
@@ -574,8 +572,12 @@ namespace fast_lfs::rasterization::kernels::forward {
         uint& write_at,
         const uint write_end,
         Key* __restrict__ instance_keys,
-        uint* __restrict__ instance_primitive_indices) {
+        uint* __restrict__ instance_primitive_indices, NativeLensTiles tiles) {
         for (uint t = span.x; t < span.y && write_at < write_end; t++) {
+            if constexpr (NATIVE) {
+                if (!tiles.active(along_x, scan_index, t))
+                    continue;
+            }
             const uint tile_key = along_x ? (scan_index * grid_width + t) : (t * grid_width + scan_index);
             instance_keys[write_at] = make_instance_key<Key>(tile_key, depth_key);
             instance_primitive_indices[write_at] = primitive_idx;
@@ -586,7 +588,7 @@ namespace fast_lfs::rasterization::kernels::forward {
     // Long-tail primitives: 32 lanes cooperate over rows of one source lane
     // at a time. Isolated so the serial emit path does not inherit its
     // register footprint.
-    template <typename Key>
+    template <bool NATIVE, typename Key>
     __device__ __noinline__ void create_instances_coop_warp(
         const bool active,
         const uint n_scan,
@@ -605,7 +607,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         const uint4 diagnostic_bounds,
         Key* __restrict__ instance_keys,
         uint* __restrict__ instance_primitive_indices,
-        FastGSForwardStatus* __restrict__ status) {
+        FastGSForwardStatus* __restrict__ status, NativeLensTiles tiles) {
         const uint lane = threadIdx.x & 31u;
         for (int src = 0; src < 32; ++src) {
             const bool src_active = __shfl_sync(0xffffffffu, static_cast<unsigned>(active), src) != 0u;
@@ -638,14 +640,14 @@ namespace fast_lfs::rasterization::kernels::forward {
                 if (row < src_n_scan) {
                     span = ellipse_touched_tile_span(
                         src_conic, src_radius_sq, src_mean, src_along_x, scan_index, src_cross0, src_cross1);
-                    cnt = tile_span_count(span);
+                    cnt = supported_span_count<NATIVE>(span, src_along_x, scan_index, tiles);
                 }
                 const uint excl = warp_exclusive_scan_uint(cnt);
                 uint write_at = src_write + emitted_unclamped + excl;
                 if (row < src_n_scan) {
-                    emit_ellipse_tile_span(
+                    emit_ellipse_tile_span<NATIVE>(
                         span, scan_index, src_along_x, grid_width, src_dkey, src_prim,
-                        write_at, src_write_end, instance_keys, instance_primitive_indices);
+                        write_at, src_write_end, instance_keys, instance_primitive_indices, tiles);
                 }
                 emitted_unclamped += lfs::core::warp_ops::warp_reduce_sum(cnt);
             }
@@ -670,8 +672,8 @@ namespace fast_lfs::rasterization::kernels::forward {
     }
 
     // based on https://github.com/r4dl/StopThePop-Rasterization/blob/d8cad09919ff49b11be3d693d1e71fa792f559bb/cuda_rasterizer/stopthepop/stopthepop_common.cuh#L325
-    template <typename Key, bool DepthOrdered>
-    __global__ void create_instances_cu(
+    template <typename Key, bool DepthOrdered, bool NATIVE>
+    __device__ __forceinline__ void create_instances(
         const uint* __restrict__ primitive_n_touched_tiles,
         const uint* __restrict__ primitive_offsets,
         const uint* __restrict__ primitive_depth_keys,
@@ -684,7 +686,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         FastGSForwardStatus* __restrict__ status,
         const uint grid_width,
         const uint n_visible,
-        const uint max_instances) {
+        const uint max_instances, NativeLensTiles tiles) {
         uint idx = cg::this_grid().thread_rank();
 
         bool active = idx < n_visible;
@@ -743,9 +745,9 @@ namespace fast_lfs::rasterization::kernels::forward {
         if (__ballot_sync(0xffffffffu, active && !full_box) == 0u) {
             if (active) {
                 for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
-                    emit_ellipse_tile_span(
+                    emit_ellipse_tile_span<NATIVE>(
                         make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices);
+                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
                 }
                 if (current_write_offset != write_offset_end) {
                     report_forward_status(
@@ -775,17 +777,17 @@ namespace fast_lfs::rasterization::kernels::forward {
             if (active) {
                 if (full_box) {
                     for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
-                        emit_ellipse_tile_span(
+                        emit_ellipse_tile_span<NATIVE>(
                             make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices);
+                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
                     }
                 } else {
                     for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
                         const uint2 span = ellipse_touched_tile_span(
                             conic, radius_sq, mean2d_shifted, scan_along_x, scan_index, cross0, cross1);
-                        emit_ellipse_tile_span(
+                        emit_ellipse_tile_span<NATIVE>(
                             span, scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices);
+                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
                     }
                 }
                 if (current_write_offset != write_offset_end) {
@@ -803,9 +805,9 @@ namespace fast_lfs::rasterization::kernels::forward {
         } else {
             if (full_box) {
                 for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
-                    emit_ellipse_tile_span(
+                    emit_ellipse_tile_span<NATIVE>(
                         make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices);
+                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
                 }
                 if (current_write_offset != write_offset_end) {
                     report_forward_status(
@@ -819,11 +821,53 @@ namespace fast_lfs::rasterization::kernels::forward {
                         current_write_offset);
                 }
             }
-            create_instances_coop_warp(
+            create_instances_coop_warp<NATIVE>(
                 load_ellipse, load_ellipse ? n_scan : 0u, scan0, cross0, cross1, write_offset_end, current_write_offset,
                 primitive_idx, depth_key, scan_along_x, mean2d_shifted, conic, radius_sq,
-                grid_width, diagnostic_bounds, instance_keys, instance_primitive_indices, status);
+                grid_width, diagnostic_bounds, instance_keys, instance_primitive_indices, status, tiles);
         }
+    }
+
+    template <typename Key, bool DepthOrdered>
+    __global__ void create_instances_cu(
+        const uint* __restrict__ primitive_n_touched_tiles,
+        const uint* __restrict__ primitive_offsets,
+        const uint* __restrict__ primitive_depth_keys,
+        const ushort4* __restrict__ primitive_screen_bounds,
+        const ProjectedRecord* __restrict__ projected,
+        const uint* __restrict__ visible_primitive_indices,
+        const uint* __restrict__ depth_work_order,
+        Key* __restrict__ instance_keys,
+        uint* __restrict__ instance_primitive_indices,
+        FastGSForwardStatus* __restrict__ status,
+        const uint grid_width,
+        const uint n_visible,
+        const uint max_instances) {
+        create_instances<Key, DepthOrdered, false>(
+            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds, projected,
+            visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
+            n_visible, max_instances, {});
+    }
+
+    template <typename Key, bool DepthOrdered>
+    __global__ void create_instances_cu(
+        const uint* __restrict__ primitive_n_touched_tiles,
+        const uint* __restrict__ primitive_offsets,
+        const uint* __restrict__ primitive_depth_keys,
+        const ushort4* __restrict__ primitive_screen_bounds,
+        const ProjectedRecord* __restrict__ projected,
+        const uint* __restrict__ visible_primitive_indices,
+        const uint* __restrict__ depth_work_order,
+        Key* __restrict__ instance_keys,
+        uint* __restrict__ instance_primitive_indices,
+        FastGSForwardStatus* __restrict__ status,
+        const uint grid_width,
+        const uint n_visible,
+        const uint max_instances, NativeLensTiles tiles) {
+        create_instances<Key, DepthOrdered, true>(
+            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds, projected,
+            visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
+            n_visible, max_instances, tiles);
     }
 
     // Per-pixel background: CHW image if given, else solid color, else black.

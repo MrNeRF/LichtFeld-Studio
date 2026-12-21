@@ -2695,13 +2695,26 @@ namespace fast_lfs::rasterization::kernels {
         return inclusive - val;
     }
 
+    template <bool NATIVE>
+    __device__ __forceinline__ uint supported_span_count(uint2 span, bool along_x, uint scan, NativeLensTiles tiles) {
+        if constexpr (NATIVE) {
+            if (tiles.bits) {
+                uint count = 0;
+                for (uint t = span.x; t < span.y; ++t)
+                    count += tiles.active(along_x, scan, t);
+                return count;
+            }
+        }
+        return tile_span_count(span);
+    }
+
     template <bool NATIVE = false>
     __device__ inline uint compute_exact_n_touched_tiles(
         const float2& mean2d,
         const float3& conic,
         const uint4& screen_bounds,
         const float power_threshold,
-        const bool active) {
+        const bool active, NativeLensTiles tiles = {}) {
         if (!active)
             return 0;
 
@@ -2729,7 +2742,7 @@ namespace fast_lfs::rasterization::kernels {
                 if (span.x == kInvalidTile)
                     return 0;
             }
-            n_touched_tiles += tile_span_count(span);
+            n_touched_tiles += supported_span_count<NATIVE>(span, scan_along_x, scan_index, tiles);
         }
         return n_touched_tiles;
     }

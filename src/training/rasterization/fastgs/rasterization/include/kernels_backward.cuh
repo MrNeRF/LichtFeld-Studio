@@ -420,12 +420,15 @@ namespace fast_lfs::rasterization::kernels::backward {
         float opacity = 0;
     };
 
+    template <class Lens>
     __device__ __forceinline__ NativePlaneBackward native_plane_backward(
-        const NativeLens& lens, const native::Projection<float>& p, float3 grad, bool surface, float3 x,
+        const Lens& lens, const native::Projection<float>& p, float3 grad, bool surface, float3 x,
         float4 w0, float4 w1, float4 w2, const mat3x3& rotation, float3 scale, float3 variance, float3 cov,
         float4 ho, float kernel) {
         NativePlaneBackward out{};
         out.dL_ddepth = grad.x;
+        if constexpr (std::is_same_v<Lens, CenterRadialNativeLens>)
+            return out;
         native::SurfacePlane s;
         if (!surface || (grad.x == 0 && grad.y == 0 && grad.z == 0) ||
             !native::surface_plane(lens, p, x, rotation, variance, w0, w1, w2, cov, ho, kernel, s))
@@ -1991,7 +1994,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const SparseGeomAdamArgs geom_adam,
         const SparseReboundState rebound,
         const NativeLensArg... lens) {
-        static_assert(sizeof...(NativeLensArg) <= 1 && (std::is_same_v<NativeLensArg, native::SparseLens> && ...));
+        static_assert(sizeof...(NativeLensArg) <= 1 && (std::is_same_v<NativeLensArg, native::SparseLens<decltype(NativeLensArg::calibration)>> && ...));
         constexpr bool NATIVE = native_lens_v<NativeLensArg...>;
         const uint bidx = (active_block_ids != nullptr) ? active_block_ids[blockIdx.x] : blockIdx.x;
         if (active_block_ids == nullptr && active_block_flag != nullptr && active_block_flag[bidx] == 0u)

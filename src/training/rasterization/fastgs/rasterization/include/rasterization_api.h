@@ -117,7 +117,7 @@ namespace fast_lfs::rasterization {
         float dilation_scale = 1.0f,
         bool surface_depth = false,
         bool radial_sort = false, // Order by squared distance to the camera centre (split views).
-        const NativeLens& lens = {});
+        const NativeLens& lens = {}, const NativeLensTiles& tiles = {});
 
     void release_forward_context(const ForwardContext& forward_ctx);
 

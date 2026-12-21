@@ -7,6 +7,7 @@
 #include "core/distortion_model.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <type_traits>
 
 #if defined(__CUDACC__)
@@ -26,12 +27,44 @@ namespace fast_lfs::rasterization {
     using lfs::core::ProjectionKind;
     static_assert(std::is_trivially_copyable_v<NativeLens>);
 
+    // A type tag keeps the four-coefficient path separate in both passes.
+    struct RadialNativeLens : NativeLens {};
+    // Avoid carrying the surface-plane adjoint through ordinary colour and centre-depth training.
+    struct CenterRadialNativeLens : RadialNativeLens {};
+
+    template <class Launch>
+    inline void dispatch_native_lens(const NativeLens& lens, bool surface, Launch launch) {
+        if (lens.kind != ProjectionKind::Fisheye || lens.has_prism_or_tangential)
+            launch(lens);
+        else if (surface)
+            launch(RadialNativeLens{lens});
+        else
+            launch(CenterRadialNativeLens{RadialNativeLens{lens}});
+    }
+
+    struct NativeLensTiles {
+        const std::uint32_t* bits = nullptr;
+        unsigned stride = 0, x = 0, y = 0;
+
+        LFS_NATIVE_HD bool active(bool along_x, unsigned scan, unsigned cross) const {
+            if (!bits)
+                return true;
+            const unsigned i = (y + (along_x ? scan : cross)) * stride + x + (along_x ? cross : scan);
+            return (bits[i / 32] & (1u << (i % 32))) != 0;
+        }
+    };
+
+    template <class Lens>
+    struct ForwardNativeLens : Lens {
+        NativeLensTiles tiles;
+    };
+
     // Kernels take their lens as an optional trailing parameter pack: empty for pinhole projection, which keeps the
     // pinhole entry points and their parameter banks exactly as they were, or one NativeLens for the native ones,
     // whose kind selects the projection at run time.
     template <typename... NativeLensArg>
     inline constexpr bool native_lens_pack_v =
-        sizeof...(NativeLensArg) <= 1 && (std::is_same_v<NativeLensArg, NativeLens> && ...);
+        sizeof...(NativeLensArg) <= 1 && (std::is_base_of_v<NativeLens, NativeLensArg> && ...);
     template <typename... NativeLensArg>
     inline constexpr bool native_lens_v = sizeof...(NativeLensArg) == 1;
 
@@ -99,10 +132,10 @@ namespace fast_lfs::rasterization {
             bool valid;
         };
 
-        template <typename S>
-        LFS_NATIVE_HD void load_distortion(const NativeLens& lens, S (&k)[10]) {
+        template <typename S, class Lens>
+        LFS_NATIVE_HD void load_distortion(const Lens& lens, S (&k)[10]) {
             for (int i = 0; i < 10; ++i)
-                k[i] = static_cast<S>(lens.distortion[i]);
+                k[i] = std::is_base_of_v<RadialNativeLens, Lens> && i >= 4 ? S(0) : static_cast<S>(lens.distortion[i]);
         }
 
         template <typename S>
@@ -116,8 +149,8 @@ namespace fast_lfs::rasterization {
             jb[5] = -p.uy * p.inv_depth;
         }
 
-        template <typename S>
-        LFS_NATIVE_HD Projection<S> project(const NativeLens& lens,
+        template <typename S, class Lens>
+        LFS_NATIVE_HD Projection<S> project(const Lens& lens,
                                             const S fx, const S fy, const S cx, const S cy,
                                             const S x, const S y, const S z) {
             using std::atan2;
@@ -128,7 +161,7 @@ namespace fast_lfs::rasterization {
             S k[10];
             load_distortion(lens, k);
             S dx, dy;
-            if (lens.kind == ProjectionKind::DistortedPerspective) {
+            if (!std::is_base_of_v<RadialNativeLens, Lens> && lens.kind == ProjectionKind::DistortedPerspective) {
                 // B(P) = (x, y) / z with camera z as depth: J_B is base_jacobian with beta = 1, gamma = 0 and
                 // (ux, uy) = (a, b).
                 if (!(z > S(0) && finite(z)))
@@ -177,11 +210,19 @@ namespace fast_lfs::rasterization {
                 p.a = p.beta * p.ux;
                 p.b = p.beta * p.uy;
 
-                lfs::core::detail::thin_prism_fisheye_from_theta_point(p.a, p.b, k, 10, dx, dy);
-                lfs::core::detail::thin_prism_fisheye_jacobian(k, p.a, p.b, p.jd_xx, p.jd_xy, p.jd_yx, p.jd_yy);
+                constexpr bool radial = std::is_base_of_v<RadialNativeLens, Lens>;
+                lfs::core::detail::thin_prism_fisheye_from_theta_point(p.a, p.b, k, radial ? 4 : 10, dx, dy);
                 const S t = p.a * p.a + p.b * p.b;
                 const S h = S(1) + t * (k[0] + t * (k[1] + t * (k[2] + t * k[3])));
                 const S dh = k[0] + t * (S(2) * k[1] + t * (S(3) * k[2] + S(4) * t * k[3]));
+                if constexpr (radial) {
+                    const S dr = S(2) * dh;
+                    p.jd_xx = h + dr * p.a * p.a;
+                    p.jd_xy = p.jd_yx = dr * p.a * p.b;
+                    p.jd_yy = h + dr * p.b * p.b;
+                } else {
+                    lfs::core::detail::thin_prism_fisheye_jacobian(k, p.a, p.b, p.jd_xx, p.jd_xy, p.jd_yx, p.jd_yy);
+                }
                 const S radial_slope = h + S(2) * t * dh;
                 const S jd_det = p.jd_xx * p.jd_yy - p.jd_xy * p.jd_yx;
                 if (!(finite(radial_slope) && radial_slope > S(0) && finite(jd_det) && jd_det > S(0)))
@@ -238,8 +279,8 @@ namespace fast_lfs::rasterization {
         // J^T dL/dmean + <dL/dJ, dJ/dP> + dL/ddepth ddepth/dP, with dJ/dP through J_D and J_B and depth |P| for a
         // fisheye, z for a distorted perspective. The second derivatives of the fisheye J_B are contracted on the
         // unit sphere and scaled by 1 / |P|^2 last.
-        template <typename S>
-        LFS_NATIVE_HD void project_vjp(const NativeLens& lens, const Projection<S>& p, const S fx, const S fy,
+        template <typename S, class Lens>
+        LFS_NATIVE_HD void project_vjp(const Lens& lens, const Projection<S>& p, const S fx, const S fy,
                                        const S grad_mean_x, const S grad_mean_y, const S (&grad_j)[6],
                                        const S grad_depth, S& grad_x, S& grad_y, S& grad_z) {
             grad_x = grad_y = grad_z = S(0);
@@ -261,7 +302,7 @@ namespace fast_lfs::rasterization {
 
             S k[10];
             load_distortion(lens, k);
-            const bool perspective = lens.kind == ProjectionKind::DistortedPerspective;
+            const bool perspective = !std::is_base_of_v<RadialNativeLens, Lens> && lens.kind == ProjectionKind::DistortedPerspective;
             const S t = p.a * p.a + p.b * p.b;
             S dh, ddh;
             if (perspective) {
@@ -272,6 +313,8 @@ namespace fast_lfs::rasterization {
                 ddh = S(2) * k[1] + t * (S(6) * k[2] + S(12) * t * k[3]);
             }
             S grad_a, grad_b;
+            // The inlined Hessian contraction sees compile-time zero prism and tangential
+            // coefficients from load_distortion on both radial instantiations.
             distortion_jacobian_vjp(dh, ddh, perspective ? k[6] : k[4], perspective ? k[7] : k[5],
                                     perspective ? S(0) : k[6], perspective ? S(0) : k[7],
                                     perspective ? S(0) : k[8], perspective ? S(0) : k[9],
@@ -307,8 +350,9 @@ namespace fast_lfs::rasterization {
         }
 
 #if defined(__CUDACC__)
+        template <class Lens>
         struct SparseLens {
-            NativeLens calibration;
+            Lens calibration;
             bool value_only;
         };
 
@@ -423,8 +467,9 @@ namespace fast_lfs::rasterization {
                                j0 * w2c_r1.z + j1 * w2c_r2.z + j2 * w2c_r3.z);
         }
 
+        template <class Lens>
         __device__ __forceinline__ float3 mean3d_cam_grad(
-            const NativeLens& lens, const Projection<float>& projection, const float fx, const float fy,
+            const Lens& lens, const Projection<float>& projection, const float fx, const float fy,
             const float2 grad_mean2d, const float grad_depth, const float3 grad_jw_r1, const float3 grad_jw_r2,
             const float4 w2c_r1, const float4 w2c_r2, const float4 w2c_r3, float3 jac0 = {}, float3 jac1 = {}) {
             const float grad_j[6] = {

@@ -11,6 +11,7 @@
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "native_projection.cuh"
+#include "training/kernels/background_sh.hpp"
 #include "training/kernels/depth_loss.hpp"
 #include "training/kernels/mrnf_kernels.hpp"
 #include "training/kernels/multiview.hpp"
@@ -162,6 +163,78 @@ namespace {
         for (size_t i = 0; i < a.size(); ++i)
             s += a[i], x += a[i] * (i % w + 0.5), y += a[i] * (i / w + 0.5);
         return {x / s, y / s, s};
+    }
+
+    TEST(FastGSNativeProjection, OctRayRoundTrip) {
+        float3 q{};
+        EXPECT_FALSE(kernels::decode_oct_ray(0x80008000u, q));
+        EXPECT_EQ(kernels::encode_oct_ray({}), 0x80008000u);
+        double worst = 0;
+        for (int i = 0; i <= 100000; ++i) {
+            const double z = i / 50000. - 1., r = std::sqrt(1. - z * z), a = i * 2.399963229728653;
+            const float3 p{float(r * std::cos(a)), float(r * std::sin(a)), float(z)};
+            ASSERT_TRUE(kernels::decode_oct_ray(kernels::encode_oct_ray(p), q));
+            const double chord = std::hypot(p.x - q.x, p.y - q.y, p.z - q.z);
+            worst = std::max(worst, 2 * std::asin(chord * .5));
+        }
+        EXPECT_LT(worst, 5e-5);
+    }
+
+    TEST(FastGSNativeProjection, RadialMatchesGeneral) {
+        const auto l = make_lens(false);
+        for (double theta : {0., .01, .8, kPi / 2, 2.5}) {
+            const auto v = ray_at(theta, .71);
+            auto evaluate = [&](const auto& lens) {
+                const auto p = native::project<double>(lens, kFx, kFy, kCx, kCy, v[0], v[1], v[2]);
+                EXPECT_TRUE(p.valid);
+                double x, y, z;
+                native::project_vjp<double>(lens, p, kFx, kFy, .1, -.3, kGradJ, .4, x, y, z);
+                return std::array{p.mean_x, p.mean_y, p.j[0], p.j[1], p.j[2], p.j[3], p.j[4], p.j[5], x, y, z};
+            };
+            EXPECT_EQ(evaluate(l), evaluate(fast_lfs::rasterization::RadialNativeLens{l}));
+        }
+    }
+
+    TEST(FastGSNativeRender, DeadCornersPreserveValidPixelsAndGradients) {
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices)
+            GTEST_SKIP();
+        // The same 32x32 tile ellipse, once aligned and once with a one-pixel crop
+        // (the conservative unculled path). Shift cx to preserve every pixel ray.
+        constexpr int n = 512;
+        auto cam = make_camera(CameraModelType::FISHEYE, {-.08f}, {}, 180, 180, 256, 256, n, n, Device::CUDA);
+        auto ref = make_camera(CameraModelType::FISHEYE, {-.08f}, {}, 180, 180, 257, 256, n + 1, n, Device::CUDA);
+        const auto valid = native_lens_validity(cam, resolve_fastgs_lens(cam).value(), nullptr).cpu().to_vector_uint8();
+        std::vector<float> weights(3 * n * n);
+        for (size_t i = 0; i < weights.size(); ++i)
+            weights[i] = valid[i % valid.size()] * 1.e-6f;
+        auto run = [&](Camera& camera, int x) {
+            auto model = single_gaussian({0, 0, 1}, 1.f, 1.f);
+            auto bg = Tensor::zeros({3}, Device::CUDA);
+            AdamOptimizer opt(model, {.lr = 0, .param_lrs = {}});
+            opt.allocate_gradients();
+            opt.zero_grad(1);
+            auto [out, ctx] = fastgs_forward(camera, model, bg, false, true, 1.f, {x, 0, n, n});
+            const int count = ctx.forward_ctx.n_instances;
+            const auto rgb = out.image.cpu().to_vector();
+            fast_rasterize_backward(ctx, Tensor::from_vector(weights, {3, n, n}, Device::CUDA), model, opt,
+                                    {}, {}, DensificationType::None, 1, {}, {}, {}, true);
+            std::vector<float> grads;
+            for (auto type : {ParamType::Means, ParamType::Rotation, ParamType::Scaling, ParamType::Opacity, ParamType::Sh0}) {
+                const auto g = opt.get_grad(type).cpu().to_vector();
+                grads.insert(grads.end(), g.begin(), g.end());
+            }
+            return std::tuple{count, rgb, grads};
+        };
+        const auto [full, a, ga] = run(ref, 1);
+        const auto [culled, b, gb] = run(cam, 0);
+        ASSERT_LT(culled, full);
+        ASSERT_GT(culled, 0);
+        for (size_t i = 0; i < weights.size(); ++i)
+            if (weights[i])
+                ASSERT_EQ(a[i], b[i]);
+        for (size_t i = 0; i < ga.size(); ++i)
+            EXPECT_NEAR(ga[i], gb[i], 1e-6);
     }
 
     TEST(FastGSNativeProjection, DerivativesAndAxisHessianMatchCentralDifferences) {

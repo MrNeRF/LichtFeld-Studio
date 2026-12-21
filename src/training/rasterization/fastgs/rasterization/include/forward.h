@@ -119,6 +119,6 @@ namespace fast_lfs::rasterization {
         int visible_capacity_hint = 0,
         bool surface_depth = false,
         bool radial_sort = false,
-        const NativeLens& lens = {});
+        const NativeLens& lens = {}, const NativeLensTiles& tiles = {});
 
 } // namespace fast_lfs::rasterization

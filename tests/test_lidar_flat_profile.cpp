@@ -3754,6 +3754,13 @@ namespace {
 
         const auto r_cpu = fg_render.cpu();
         const auto b_cpu = fg_bwd.cpu();
+        const auto bytes = photo.mul(255.f).to(DataType::UInt8);
+        auto labels = [&](const Tensor& rgb) {
+            EXPECT_TRUE(proj.project_solid_labels(*cam, 128, 128, {0.f, -1.f, 0.f}, fg_render, fg_bwd,
+                                                  behind_porous, solid_depth, nullptr, 0, 0, rgb));
+            return std::pair{fg_render.cpu().to_vector_uint8(), fg_bwd.cpu().to_vector_uint8()};
+        };
+        EXPECT_EQ(labels(bytes), labels(bytes.to(DataType::Float32).mul_(1.f / 255.f)));
         // Smooth sky pixel at (64, 16) -> sky (0, 0).
         EXPECT_EQ(r_cpu.ptr<uint8_t>()[16 * 128 + 64], 0u);
         EXPECT_EQ(b_cpu.ptr<uint8_t>()[16 * 128 + 64], 0u);

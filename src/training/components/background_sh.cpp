@@ -2102,12 +2102,13 @@ namespace lfs::training {
     }
 
     void BackgroundSH::render(const lfs::core::Camera& camera, Tensor& out, const BackgroundSHMask* mask,
-                              const Tensor& kept_background) const {
-        const auto view = sky_camera(camera);
+                              const Tensor& kept_background, std::optional<std::array<float, 3>> kept_solid_rgb) const {
+        auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
         const lfs::core::TensorShape shape{3, height, width};
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const auto rays = kernels::cache_camera_rays(view, stream);
         if (!out.is_valid() || out.device() != Device::CUDA || out.shape() != shape ||
             out.dtype() != DataType::Float32 || !out.is_contiguous())
             out = Tensor::empty(shape, Device::CUDA, DataType::Float32);
@@ -2116,9 +2117,12 @@ namespace lfs::training {
         values_.sync_to_stream(stream);
 
         Tensor mask_storage, fg_bwd_storage;
-        const auto kernel_mask = sky_mask(mask, height, width, mask_storage, fg_bwd_storage, stream);
+        auto kernel_mask = sky_mask(mask, height, width, mask_storage, fg_bwd_storage, stream);
         Tensor kept;
-        if (kernel_mask.mask_f32 || kernel_mask.mask_u8) {
+        if (kept_solid_rgb) {
+            kernel_mask.has_kept_solid = true;
+            std::copy(kept_solid_rgb->begin(), kept_solid_rgb->end(), kernel_mask.kept_solid);
+        } else if (kernel_mask.mask_f32 || kernel_mask.mask_u8) {
             LFS_ASSERT_MSG(kept_background.is_valid() && kept_background.device() == Device::CUDA &&
                                kept_background.shape() == shape && kept_background.dtype() == DataType::Float32,
                            "a masked sky needs a CUDA [3, H, W] Float32 background for its kept pixels");
@@ -2152,7 +2156,7 @@ namespace lfs::training {
 
     void BackgroundSH::backward(const lfs::core::Camera& camera, const Tensor& grad_image, const Tensor& alpha,
                                 const BackgroundSHMask* mask) {
-        const auto view = sky_camera(camera);
+        auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
         const bool grad_shape_ok =
@@ -2167,6 +2171,7 @@ namespace lfs::training {
                            alpha.dtype() == DataType::Float32 && alpha_shape_ok,
                        "sky backward needs a CUDA [1, H, W] or [H, W] Float32 alpha of the render");
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const auto rays = kernels::cache_camera_rays(view, stream);
         camera.world_view_transform().sync_to_stream(stream);
         const Tensor grad_in = contiguous_on(grad_image, stream);
         const Tensor alpha_in = contiguous_on(alpha, stream);
@@ -2434,23 +2439,18 @@ namespace lfs::training {
             photo_chw.ndim() != 3 || photo_chw.shape()[0] != 3) {
             return false;
         }
-        const auto view = sky_camera(camera);
+        auto view = sky_camera(camera);
         const auto height = static_cast<size_t>(view.height);
         const auto width = static_cast<size_t>(view.width);
         if (height == 0 || width == 0 || photo_chw.shape()[1] != height || photo_chw.shape()[2] != width)
             return false;
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const auto rays = kernels::cache_camera_rays(view, stream);
         camera.world_view_transform().sync_to_stream(stream);
         values_.sync_to_stream(stream);
-        Tensor photo_in;
-        if (photo_chw.dtype() == DataType::UInt8) {
-            photo_chw.sync_to_stream(stream);
-            const lfs::core::CUDAStreamGuard stream_guard(stream);
-            photo_in = photo_chw.to(DataType::Float32).mul_(1.0f / 255.0f).contiguous();
-        } else {
-            photo_in = contiguous_on(photo_chw, stream);
-        }
+        const Tensor photo_in = contiguous_on(photo_chw, stream);
+        const kernels::PhotoCHW photo(photo_in.data_ptr(), photo_in.dtype() == DataType::UInt8);
 
         Tensor validity_u8;
         if (validity.is_valid() && validity.numel() > 0) {
@@ -2600,7 +2600,7 @@ namespace lfs::training {
             kernels::launch_sfm_ray_labels(
                 view, make_float3(up_axis_[0], up_axis_[1], up_axis_[2]),
                 sfm_points_.ptr<float>(), static_cast<int>(sfm_points_.shape()[0]), sfm_enclosed_,
-                sfm_patch_scratch_.ptr<float>(), photo_in.ptr<float>(), sfm_raw_scratch_.ptr<uint8_t>(),
+                sfm_patch_scratch_.ptr<float>(), photo, sfm_raw_scratch_.ptr<uint8_t>(),
                 sfm_clear_scratch_.ptr<uint8_t>(), fg_seal_out.ptr<uint8_t>(), fg_bwd_out.ptr<uint8_t>(),
                 seal_depth_out.ptr<float>(), stream, refinement_weight() > 0.f, sh_ptr, degree_, prior_ptr,
                 &geom, valid_ptr);
@@ -2646,7 +2646,7 @@ namespace lfs::training {
                 .strength = strength};
         }
         kernels::launch_build_sfm_sky_masks(
-            values_.ptr<float>(), degree_, view, prior, photo_in.ptr<float>(),
+            values_.ptr<float>(), degree_, view, prior, photo,
             sfm_raw_scratch_.ptr<uint8_t>(), sfm_clear_scratch_.ptr<uint8_t>(),
             fg_seal_out.ptr<uint8_t>(), fg_bwd_out.ptr<uint8_t>(), seal_depth_out.ptr<float>(), stream,
             use_res ? &res : nullptr, valid_ptr);
@@ -2673,7 +2673,7 @@ namespace lfs::training {
             return;
         // Pinholes and calibrated native lenses, whose GUT and FastGS depth (camera z through a perspective lens, the
         // ray distance through a fisheye) project_camera_point gives the kernel to compare.
-        const auto view = sky_camera(camera);
+        auto view = sky_camera(camera);
         if (view.model != sky::kModelPinhole && !view.calibrated)
             return;
         const size_t n = static_cast<size_t>(means.shape()[0]);
@@ -2690,6 +2690,7 @@ namespace lfs::training {
         if (!cam_pos.is_valid() || cam_pos.device() != Device::CUDA || cam_pos.numel() < 3)
             return;
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const auto rays = kernels::cache_camera_rays(view, stream);
         camera.world_view_transform().sync_to_stream(stream);
         cam_pos.sync_to_stream(stream);
         const float up_v[3] = {up_axis_[0], up_axis_[1], up_axis_[2]};
@@ -2833,7 +2834,7 @@ namespace lfs::training {
             return false;
         // Pinholes and calibrated native lenses, whose GUT and FastGS depth (camera z through a perspective lens, the
         // ray distance through a fisheye) project_camera_point gives the kernel to compare.
-        const auto view = sky_camera(camera);
+        auto view = sky_camera(camera);
         if (view.model != sky::kModelPinhole && !view.calibrated)
             return false;
         const size_t n = static_cast<size_t>(means.shape()[0]);
@@ -2867,6 +2868,7 @@ namespace lfs::training {
             (valid_mask.device() != Device::CUDA || valid_mask.numel() != img_pix))
             return false;
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const auto rays = kernels::cache_camera_rays(view, stream);
         camera.world_view_transform().sync_to_stream(stream);
         cam_pos.sync_to_stream(stream);
         const float up_v[3] = {up_axis_[0], up_axis_[1], up_axis_[2]};
@@ -2875,14 +2877,8 @@ namespace lfs::training {
         values_.sync_to_stream(stream);
         const Tensor raw_in = contiguous_on(raw_render_chw, stream);
         const Tensor corr_in = contiguous_on(corr_render_chw, stream);
-        Tensor photo_in;
-        if (photo_chw.dtype() == DataType::UInt8) {
-            photo_chw.sync_to_stream(stream);
-            const lfs::core::CUDAStreamGuard stream_guard(stream);
-            photo_in = photo_chw.to(DataType::Float32).mul_(1.0f / 255.0f).contiguous();
-        } else {
-            photo_in = contiguous_on(photo_chw, stream);
-        }
+        const Tensor photo_in = contiguous_on(photo_chw, stream);
+        const kernels::PhotoCHW photo(photo_in.data_ptr(), photo_in.dtype() == DataType::UInt8);
         const Tensor sd_c = contiguous_on(seal_depth, stream);
         const float* const sd_ptr = sd_c.ptr<float>();
         Tensor fg_bwd_c;
@@ -2934,7 +2930,7 @@ namespace lfs::training {
         kernels::launch_accumulate_sfm_sky_evidence(
             means_in.ptr<float>(), raw_opacities_in.ptr<float>(), n, view,
             values_.ptr<float>(), degree_, use_res ? &res : nullptr,
-            raw_in.ptr<float>(), corr_in.ptr<float>(), photo_in.ptr<float>(),
+            raw_in.ptr<float>(), corr_in.ptr<float>(), photo,
             sd_ptr, fg_bwd_ptr, vm_ptr, ra_ptr, rd_ptr, camera.cam_position_ptr(), up_v,
             reinterpret_cast<uint32_t*>(vis_cnt.ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(sky_cnt.ptr<int32_t>()),

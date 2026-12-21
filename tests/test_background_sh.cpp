@@ -185,6 +185,9 @@ TEST(BackgroundShTest, ForwardBackwardMatchCentralDifferencesMaskAndUpwardRecove
     const BackgroundSHMask mask{.mask = Tensor::from_vector(mask_v, {static_cast<size_t>(kH), static_cast<size_t>(kW)}, Device::CUDA),
                                 .segment_and_ignore = true};
     sky_bg.render(*cam, out, &mask, kept_bg);
+    Tensor solid;
+    sky_bg.render(*cam, solid, &mask, {}, std::array{0.123f, 0.123f, 0.123f});
+    EXPECT_EQ(solid.to_vector(), out.to_vector());
     const auto rendered = out.to_vector();
     const auto raw = host_raw(dirs, coeffs);
     for (size_t p = 0; p < n; ++p) {

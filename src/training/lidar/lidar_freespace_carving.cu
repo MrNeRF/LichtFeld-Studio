@@ -832,7 +832,6 @@ namespace lfs::training {
             vcp.use_radial_depth = true;
 
             auto* zbuf_ptr = reinterpret_cast<uint32_t*>(sweep_zbuf_u32_.ptr<int32_t>());
-            auto* ray_ptr = reinterpret_cast<float4*>(sweep_ray_lut_.ptr<float>());
 
             core::Tensor clear_dev = core::Tensor::zeros({near_cam_count_}, core::Device::CUDA, core::DataType::UInt8);
             clear_dev.set_stream(stream);
@@ -871,7 +870,7 @@ namespace lfs::training {
                     launch_project_depth_zbuf(
                         positions_.ptr<float>(), normals_.ptr<float>(), radii_.ptr<float>(),
                         point_solid_ptr, count_, virt_w2c_dev_.ptr<float>(), vcp,
-                        ray_ptr, zbuf_ptr, sweep_depth_.ptr<float>(), stream);
+                        zbuf_ptr, sweep_depth_.ptr<float>(), stream);
                     accumulate_freespace_kernel<false><<<blocks, kThreads, 0, stream>>>(
                         means.ptr<float>(), raw_opacities.ptr<float>(),
                         nullptr, nullptr,

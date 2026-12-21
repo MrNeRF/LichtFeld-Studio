@@ -15,6 +15,7 @@
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "lfs/training/sh_value_storage.hpp"
+#include "training/kernels/background_sh.hpp"
 #include "training/kernels/grad_alpha.hpp"
 #include "training/kernels/multiview.hpp"
 #include "training/rasterization/fastgs/rasterization/include/forward.h"
@@ -423,14 +424,31 @@ namespace lfs::training {
         return params;
     }
 
+    static kernels::CameraRays native_rays(const core::Camera& camera, const NativeLens& lens, cudaStream_t stream) {
+        const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+        kernels::BackgroundShCamera view{.fx = fx,
+                                         .fy = fy,
+                                         .cx = cx,
+                                         .cy = cy,
+                                         .width = camera.image_width(),
+                                         .height = camera.image_height(),
+                                         .model = static_cast<int>(camera.camera_model_type()),
+                                         .num_distortion = lens.num_distortion,
+                                         .radial_limit = lens.domain_limit,
+                                         .calibrated = true,
+                                         .native_lens_domain = true};
+        std::copy_n(lens.distortion, 12, view.distortion);
+        return kernels::cache_camera_rays(view, stream);
+    }
+
     core::Tensor native_lens_validity(const core::Camera& camera, const NativeLens& lens, const cudaStream_t stream) {
         const auto params = native_lens_params(camera, lens);
         auto validity = core::Tensor::empty(
             {static_cast<size_t>(params.src_height), static_cast<size_t>(params.src_width)}, core::Device::CUDA,
             core::DataType::UInt8);
         validity.set_stream(stream);
-        launch_lens_rays(nullptr, validity.ptr<uint8_t>(), params, lens.domain_limit, 0, 0, params.src_width,
-                         params.src_height, stream);
+        const auto rays = native_rays(camera, lens, stream);
+        kernels::ray_validity(rays.storage.get(), validity.ptr<uint8_t>(), validity.numel(), stream);
         return validity;
     }
 
@@ -449,6 +467,7 @@ namespace lfs::training {
             it = std::prev(entries_.end());
         }
         it->used = clock_;
+        it->validity.sync_to_stream(stream);
         return it->validity;
     }
 
@@ -814,6 +833,16 @@ namespace lfs::training {
                 shN_ptr = gaussian_model.shN().ptr<float>();
             }
             const unsigned shN_bits = (shN_q16 || shN_f16) ? 16u : 0u;
+            kernels::CameraRays rays;
+            fast_lfs::rasterization::NativeLensTiles tiles;
+            // A misaligned crop can straddle four support tiles. Keep all its instances conservatively.
+            if (render_lens.kind != ProjectionKind::Pinhole && tile_x_offset % 16 == 0 && tile_y_offset % 16 == 0 &&
+                tile_x_offset >= 0 && tile_y_offset >= 0 && tile_x_offset <= full_width - width &&
+                tile_y_offset <= full_height - height) {
+                rays = native_rays(viewpoint_camera, render_lens, raster_stream);
+                tiles = {rays.active_tiles, static_cast<unsigned>((full_width + 15) / 16),
+                         static_cast<unsigned>(tile_x_offset / 16), static_cast<unsigned>(tile_y_offset / 16)};
+            }
             forward_ctx = fast_lfs::rasterization::forward_raw(
                 means.ptr<float>(),
                 raw_scales.ptr<float>(),
@@ -853,7 +882,7 @@ namespace lfs::training {
                 dilation_scale * fastgs_dilation_ablation(),
                 surface_depth,
                 radial_sort,
-                render_lens);
+                render_lens, tiles);
         } catch (const std::exception& e) {
             // Dump all input data for debugging
             dump_crash_data(

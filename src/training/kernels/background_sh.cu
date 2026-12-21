@@ -214,7 +214,7 @@ namespace lfs::training::kernels {
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
                     const size_t at = static_cast<size_t>(c) * n + idx;
-                    out[at] = kept > 0.0f ? kept * kept_background[at] + (1.0f - kept) * color[c] : color[c];
+                    out[at] = kept > 0.0f ? kept * (mask.has_kept_solid ? mask.kept_solid[c] : kept_background[at]) + (1.0f - kept) * color[c] : color[c];
                 }
             }
         }
@@ -597,7 +597,7 @@ namespace lfs::training::kernels {
             const BackgroundShCamera camera,
             const SfmSkyPriorGrid prior,
             const SkyResidualGrid residual,
-            const float* __restrict__ photo_chw,
+            PhotoCHW photo_chw,
             const uint8_t* __restrict__ valid,
             uint8_t* __restrict__ raw_state_out,
             uint8_t* __restrict__ clear_sky_out) {
@@ -1507,7 +1507,7 @@ namespace lfs::training::kernels {
             const int sup_scale,
             const int scols,
             const int srows,
-            const float* __restrict__ photo,
+            PhotoCHW photo,
             const uint8_t* __restrict__ valid,
             float4* __restrict__ patch_info,
             float4* __restrict__ patch_dome,
@@ -2058,7 +2058,7 @@ namespace lfs::training::kernels {
         // (exposure-tolerant) so smooth foreground surfaces (e.g. painted metal or walls) never
         // self-seed as infinity sky.
         __global__ void infinity_seeds(BackgroundShCamera cam, float3 up, const float* hits,
-                                       const float* photo, const uint8_t* valid, float4* seeds,
+                                       PhotoCHW photo, const uint8_t* valid, float4* seeds,
                                        const float* sh_coeffs, int sh_degree, SfmSkyPriorGrid prior) {
             constexpr int side = kSupportPatch;
             const int bx = blockIdx.x, by = blockIdx.y, t = threadIdx.x;
@@ -2224,7 +2224,7 @@ namespace lfs::training::kernels {
         // sky contains information even when no whole patch sees through it.
         // Estimate coverage from the two local modes along a crossing.
         template <int Radius>
-        __device__ float crossing_alpha(const float* photo, const uint8_t* valid, int n, int i, int stride,
+        __device__ float crossing_alpha(PhotoCHW photo, const uint8_t* valid, int n, int i, int stride,
                                         float value, float background) {
             float lo = value, hi = value;
             int dark = 0, light = 0;
@@ -2253,7 +2253,7 @@ namespace lfs::training::kernels {
         // Local color propagation informs neutral uncertainty near boundaries.
         // Only directly observed, zero-support, non-finite-interior open-sky patches may emit clear sky,
         // and gap carving is restricted to zero-support rays above the horizon matching verified sky.
-        __global__ void label_rays(BackgroundShCamera cam, float3 up, const float* hits, const float* photo,
+        __global__ void label_rays(BackgroundShCamera cam, float3 up, const float* hits, PhotoCHW photo,
                                    const float4* seeds, const float4* nearby, int cols, int rows, uint8_t* raw,
                                    uint8_t* clear, bool refine,
                                    const uint8_t* cell_flags, int sup_scale, int scols, int srows,
@@ -2352,15 +2352,15 @@ namespace lfs::training::kernels {
             float contrast = 0.f;
             if (cost < 0.01f) {
                 for (int c = 0; c < 3; ++c) {
-                    const auto* channel = photo + c * n;
+                    const int offset = c * n;
                     const int il = y * w + max(0, x - 1);
                     const int ir = y * w + min(w - 1, x + 1);
                     const int iu = max(0, y - 1) * w + x;
                     const int id = min(h - 1, y + 1) * w + x;
                     const bool use_dx = valid == nullptr || (valid[il] != 0u && valid[ir] != 0u);
                     const bool use_dy = valid == nullptr || (valid[iu] != 0u && valid[id] != 0u);
-                    const float dx = use_dx ? channel[ir] - channel[il] : 0.0f;
-                    const float dy = use_dy ? channel[id] - channel[iu] : 0.0f;
+                    const float dx = use_dx ? photo[offset + ir] - photo[offset + il] : 0.0f;
+                    const float dy = use_dy ? photo[offset + id] - photo[offset + iu] : 0.0f;
                     contrast += dx * dx + dy * dy;
                 }
             }
@@ -2742,7 +2742,7 @@ namespace lfs::training::kernels {
             const SkyResidualGrid residual,
             const float* __restrict__ raw_render_chw,
             const float* __restrict__ corr_render_chw,
-            const float* __restrict__ photo_chw,
+            PhotoCHW photo_chw,
             const float* __restrict__ seal_depth,
             const uint8_t* __restrict__ fg_bwd_mask,
             const float* __restrict__ valid_mask,
@@ -2921,7 +2921,7 @@ namespace lfs::training::kernels {
         }
 
         using ClassifySfmKernel = void (*)(const float*, BackgroundShCamera, SfmSkyPriorGrid, SkyResidualGrid,
-                                           const float*, const uint8_t*, uint8_t*, uint8_t*);
+                                           PhotoCHW, const uint8_t*, uint8_t*, uint8_t*);
         constexpr ClassifySfmKernel kClassifySfmKernels[] = {
             classify_sfm_sky_raw_kernel<0>, classify_sfm_sky_raw_kernel<1>,
             classify_sfm_sky_raw_kernel<2>, classify_sfm_sky_raw_kernel<3>};
@@ -2936,7 +2936,7 @@ namespace lfs::training::kernels {
         static_assert(sizeof(kSuppressSkyKernels) / sizeof(kSuppressSkyKernels[0]) == sky::kMaxDegree + 1);
 
         using SfmEvidenceKernel = void (*)(const float*, const float*, size_t, BackgroundShCamera, const float*,
-                                           SkyResidualGrid, const float*, const float*, const float*, const float*,
+                                           SkyResidualGrid, const float*, const float*, PhotoCHW, const float*,
                                            const uint8_t*, const float*, const float*, const float*, const float*, float3,
                                            uint32_t*, uint32_t*, uint32_t*);
         constexpr SfmEvidenceKernel kSfmEvidenceKernels[] = {
@@ -2957,7 +2957,7 @@ namespace lfs::training::kernels {
         const SkyResidualGrid* residual) {
         check_inputs(coeffs, degree, camera);
         LFS_ASSERT_MSG(out != nullptr, "sky output must not be null");
-        LFS_ASSERT_MSG((mask.mask_f32 == nullptr && mask.mask_u8 == nullptr) || kept_background != nullptr,
+        LFS_ASSERT_MSG((mask.mask_f32 == nullptr && mask.mask_u8 == nullptr) || mask.has_kept_solid || kept_background != nullptr,
                        "a masked sky needs the background of its kept pixels");
         stream = resolve_stream(stream);
         const SkyResidualGrid res = residual ? *residual : SkyResidualGrid{};
@@ -3209,7 +3209,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_sfm_ray_labels(const BackgroundShCamera& camera, float3 up, const float* points,
-                               int count, bool enclosed, float* scratch, const float* photo,
+                               int count, bool enclosed, float* scratch, PhotoCHW photo,
                                uint8_t* raw, uint8_t* clear, uint8_t* seal, uint8_t* blocked,
                                float* labels, cudaStream_t stream, bool refine,
                                const float* sh_coeffs, int sh_degree, const SfmSkyPriorGrid* prior,
@@ -3338,7 +3338,7 @@ namespace lfs::training::kernels {
         const int degree,
         const BackgroundShCamera& camera,
         const SfmSkyPriorGrid& prior,
-        const float* photo_chw,
+        PhotoCHW photo_chw,
         uint8_t* raw_scratch,
         uint8_t* clear_scratch,
         uint8_t* fg_seal_out,
@@ -3350,7 +3350,7 @@ namespace lfs::training::kernels {
         check_inputs(coeffs, degree, camera);
         LFS_ASSERT_MSG(prior.p_sky != nullptr && prior.rgb_sky != nullptr && prior.az_bins > 0 && prior.el_bins > 0,
                        "SfM sky prior grid must not be null or empty");
-        LFS_ASSERT_MSG(photo_chw != nullptr && raw_scratch != nullptr && clear_scratch != nullptr &&
+        LFS_ASSERT_MSG(photo_chw && raw_scratch != nullptr && clear_scratch != nullptr &&
                            fg_seal_out != nullptr && fg_bwd_out != nullptr && seal_depth_out != nullptr,
                        "SfM sky mask buffers must not be null");
         stream = resolve_stream(stream);
@@ -3447,7 +3447,7 @@ namespace lfs::training::kernels {
         const SkyResidualGrid* residual,
         const float* raw_render_chw,
         const float* corr_render_chw,
-        const float* photo_chw,
+        PhotoCHW photo_chw,
         const float* seal_depth,
         const uint8_t* fg_bwd_mask,
         const float* valid_mask,
@@ -3461,7 +3461,7 @@ namespace lfs::training::kernels {
         cudaStream_t stream) {
         if (num_splats == 0 || (camera.model != sky::kModelPinhole && !camera.calibrated) ||
             means == nullptr || raw_opacities == nullptr ||
-            coeffs == nullptr || raw_render_chw == nullptr || corr_render_chw == nullptr || photo_chw == nullptr ||
+            coeffs == nullptr || raw_render_chw == nullptr || corr_render_chw == nullptr || !photo_chw ||
             cam_center == nullptr || rendered_alpha == nullptr || rendered_depth == nullptr ||
             vis_cnt == nullptr || sky_cnt == nullptr || fg_cnt == nullptr)
             return;

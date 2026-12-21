@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -185,7 +186,8 @@ namespace lfs::training {
 
         void render(const lfs::core::Camera& camera, lfs::core::Tensor& out,
                     const BackgroundSHMask* mask = nullptr,
-                    const lfs::core::Tensor& kept_background = {}) const;
+                    const lfs::core::Tensor& kept_background = {},
+                    std::optional<std::array<float, 3>> kept_solid_rgb = std::nullopt) const;
 
         void backward(const lfs::core::Camera& camera, const lfs::core::Tensor& grad_image,
                       const lfs::core::Tensor& alpha, const BackgroundSHMask* mask = nullptr);

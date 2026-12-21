@@ -286,7 +286,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     int visible_capacity_hint,
     bool surface_depth,
     bool radial_sort,
-    const NativeLens& lens) {
+    const NativeLens& lens, const NativeLensTiles& tiles) {
 
     const dim3 grid(div_round_up(width, config::tile_width), div_round_up(height, config::tile_height), 1);
     const uint64_t n_tiles_u64 = static_cast<uint64_t>(grid.x) * static_cast<uint64_t>(grid.y);
@@ -449,7 +449,9 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             launch_preprocess_for_bases.template operator()<16>(native_lens...);
     };
     if (lens.kind != ProjectionKind::Pinhole)
-        launch_preprocess_for_sh(lens);
+        dispatch_native_lens(lens, compute_surface_depth, [&]<class Lens>(const Lens& calibration) {
+            launch_preprocess_for_sh(ForwardNativeLens<Lens>{calibration, tiles});
+        });
     else
         launch_preprocess_for_sh();
     check_cuda_with_fastgs_status(cudaGetLastError(), "preprocess", forward_status, "preprocess", static_cast<uint64_t>(n_primitives), n_tiles_u64);
@@ -561,21 +563,27 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                     sort_workspace.primitive_indices_current(),
                     sort_workspace.primitive_indices_alternate());
 
-                kernels::forward::create_instances_cu<Key, DepthOrdered><<<div_round_up(n_visible, config::block_size_create_instances), config::block_size_create_instances, 0, stream>>>(
-                    per_primitive_buffers.n_touched_tiles,
-                    per_primitive_buffers.offset,
-                    per_primitive_buffers.depth_keys,
-                    per_primitive_buffers.screen_bounds,
-                    per_primitive_buffers.projected,
-                    visible_indices,
-                    depth_work_order,
-                    keys.Current(),
-                    primitive_indices.Current(),
-                    forward_status,
-                    grid.x,
-                    static_cast<uint>(n_visible),
-                    static_cast<uint>(n_instances));
-                LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.create_instances");
+                auto emit = [&](auto... support) {
+                    kernels::forward::create_instances_cu<Key, DepthOrdered><<<div_round_up(n_visible, config::block_size_create_instances), config::block_size_create_instances, 0, stream>>>(
+                        per_primitive_buffers.n_touched_tiles,
+                        per_primitive_buffers.offset,
+                        per_primitive_buffers.depth_keys,
+                        per_primitive_buffers.screen_bounds,
+                        per_primitive_buffers.projected,
+                        visible_indices,
+                        depth_work_order,
+                        keys.Current(),
+                        primitive_indices.Current(),
+                        forward_status,
+                        grid.x,
+                        static_cast<uint>(n_visible),
+                        static_cast<uint>(n_instances), support...);
+                    LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.create_instances");
+                };
+                if (tiles.bits && lens.kind != ProjectionKind::Pinhole)
+                    emit(tiles);
+                else
+                    emit();
                 check_cuda_with_fastgs_status(cudaGetLastError(), "create_instances", forward_status, "create_instances", static_cast<uint64_t>(n_primitives), n_tiles_u64);
                 sync_fastgs_phase_if_requested("create_instances", forward_status, "create_instances", static_cast<uint64_t>(n_primitives), n_tiles_u64);
 

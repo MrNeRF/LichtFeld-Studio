@@ -1372,6 +1372,7 @@ namespace lfs::training {
         // These tensors are recreated lazily by train_step. Keep the model,
         // optimizer, evaluator, and source background image for resume.
         bg_mix_buffer_ = {};
+        kernels::clear_camera_ray_cache();
         random_bg_buffer_ = {};
         solid_penalty_grad_alpha_ = {};
         skybox_bg_buffer_ = {};
@@ -6171,6 +6172,7 @@ namespace lfs::training {
         bg_mix_buffer_ = {};
         bg_image_base_ = {};
         bg_image_cache_.clear();
+        kernels::clear_camera_ray_cache();
         random_bg_buffer_ = {};
         solid_penalty_grad_alpha_ = {};
         pipelined_mask_ = {};
@@ -9500,17 +9502,8 @@ namespace lfs::training {
     lfs::core::Tensor Trainer::get_skybox_background_for_camera(const lfs::core::Camera& camera, const int iteration,
                                                                 const BackgroundSHMask* mask) {
         auto& skybox = ensure_skybox();
-        lfs::core::Tensor kept;
+        std::optional<std::array<float, 3>> solid;
         if (mask) {
-            // Coherent per-iteration stratified RGB cube corner {0,1}^3: E|b - c| = 0.50 for every GT color
-            // (including gray cobblestones, dark arches, and white valley clouds) with zero spatial
-            // cancellation across Gaussian footprints or blur-tolerant SSIM windows.
-            const int height = camera.image_height();
-            const int width = camera.image_width();
-            const lfs::core::TensorShape shape{3, static_cast<size_t>(height), static_cast<size_t>(width)};
-            if (!random_bg_buffer_.is_valid() || random_bg_buffer_.shape() != shape) {
-                random_bg_buffer_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA, lfs::core::DataType::Float32);
-            }
             // Stratified pair-shuffled achromatic extreme contrast {(0,0,0), (1,1,1)}: delivers the exact
             // same E[|b - c|] = 0.50 and E[(b - c)^2] >= 0.25 sealing gradient for EVERY RGB color (white fog,
             // mid-gray cobblestones, dark shadows) with zero chromatic (R-G/G-B) variance so distant hazy
@@ -9519,12 +9512,9 @@ namespace lfs::training {
             const uint32_t pair_hash = ((safe_iter >> 1u) * 747796405u + 2891336453u);
             const uint32_t flip = (pair_hash >> 24u) & 1u;
             const float bw = ((safe_iter & 1u) ^ flip) ? 1.0f : 0.0f;
-            random_bg_buffer_.set_stream(training_stream_);
-            kernels::launch_solid_color_background(
-                random_bg_buffer_.ptr<float>(), height, width, bw, bw, bw, training_stream_);
-            kept = random_bg_buffer_;
+            solid = std::array{bw, bw, bw};
         }
-        skybox.render(camera, skybox_bg_buffer_, mask, kept);
+        skybox.render(camera, skybox_bg_buffer_, mask, {}, solid);
         return skybox_bg_buffer_;
     }
 
@@ -9869,6 +9859,10 @@ namespace lfs::training {
                 bool closed_black_skybox = false;
                 bool has_external_skybox_mask = false;
                 const bool step_skybox_active = skybox_active();
+                if (step_skybox_active || effective_bg_mode(step_params) != lfs::core::param::BackgroundMode::Random)
+                    random_bg_buffer_ = {};
+                if (!step_skybox_active || rgba_solid_composite)
+                    skybox_bg_buffer_ = {};
                 if (step_skybox_active) {
                     LFS_VRAM_SCOPE("train.skybox_background");
                     LOG_VRAM_DIFF("train.skybox_background");
@@ -10020,6 +10014,12 @@ namespace lfs::training {
                     LOG_VRAM_DIFF("train.random_background");
                     bg_image = get_random_background_for_camera(cam->image_width(), cam->image_height(), iter);
                 }
+                if (!lidar_solid_labels_valid) {
+                    lidar_solid_depth_buffer_ = {};
+                    lidar_seal_depth_buffer_ = {};
+                }
+                if (!sfm_seal_labels_valid)
+                    sfm_seal_depth_buffer_ = {};
                 lfs::core::Tensor& bg = *bg_ptr;
 
                 // Per-camera maps cached from the target must not see a per-iteration background.
@@ -14445,6 +14445,9 @@ namespace lfs::training {
 
     EvalMetrics Trainer::evaluate_model(const int iteration, lfs::io::PipelinedImageLoader* image_loader,
                                         std::function<bool()> on_view_boundary) {
+        // Evaluation runs between steps. Do not retain both full-frame sky targets across phases.
+        skybox_bg_buffer_ = {};
+        auto release_eval_sky = makeScopeGuard([this] { eval_skybox_bg_buffer_ = {}; });
         // The training cameras moved with the model; score the held-out views from where they fit it best. The fit works
         // on copies of the cameras, so only apply() and restore() need the viewer out.
         std::optional<RefittedCameraPoses> refit;

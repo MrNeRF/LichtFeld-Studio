@@ -30,6 +30,9 @@ namespace fast_lfs::rasterization {
         thread_local std::string last_forward_error;
         thread_local std::string last_backward_error;
         // Host-only adaptive visible capacity hint for single-pass forward compaction (no GPU ownership).
+        thread_local float tl_native_ratio = 0.55f;
+        thread_local int tl_native_count = 0;
+        thread_local cudaStream_t tl_native_stream = nullptr;
         thread_local int tl_visible_cap_hint = 0;
         thread_local int tl_visible_cap_n_prim = 0;
         thread_local int tl_visible_low_streak = 0;
@@ -260,7 +263,7 @@ namespace fast_lfs::rasterization {
         float dilation_scale,
         bool surface_depth,
         bool radial_sort,
-        const NativeLens& lens) {
+        const NativeLens& lens, const NativeLensTiles& tiles) {
 
         if (stream == nullptr) {
             stream = lfs::core::getCurrentCUDAStream();
@@ -306,7 +309,16 @@ namespace fast_lfs::rasterization {
 
             constexpr int kSmallPrimitiveExactCap = 262144;
             int visible_cap = n_primitives;
-            if (n_primitives > kSmallPrimitiveExactCap) {
+            const bool native = lens.kind != ProjectionKind::Pinhole;
+            if (native) {
+                // Carry headroom through densification, reset on a new stream or a large scene change.
+                if (stream != tl_native_stream || std::abs(tl_native_count - n_primitives) > n_primitives / 4)
+                    tl_native_ratio = 0.55f;
+                tl_native_stream = stream;
+                tl_native_count = n_primitives;
+                visible_cap = std::min(n_primitives, std::max(kSmallPrimitiveExactCap,
+                                                              static_cast<int>(std::ceil(tl_native_ratio * static_cast<double>(n_primitives)))));
+            } else if (n_primitives > kSmallPrimitiveExactCap) {
                 if (tl_visible_cap_hint <= 0 || tl_visible_cap_n_prim != n_primitives) {
                     visible_cap = std::min(n_primitives, std::max(kSmallPrimitiveExactCap, (n_primitives * 11) / 20));
                     tl_visible_cap_hint = visible_cap;
@@ -413,10 +425,13 @@ namespace fast_lfs::rasterization {
                     visible_cap,
                     surface_depth,
                     radial_sort,
-                    lens);
+                    lens, tiles);
 
                 if (!forward_result.visible_capacity_overflow) {
-                    if (n_primitives > kSmallPrimitiveExactCap) {
+                    if (native) {
+                        const float target = 1.0625f * forward_result.n_visible / n_primitives;
+                        tl_native_ratio = std::clamp(std::max(target, tl_native_ratio * 0.998f), 0.55f, 1.0f);
+                    } else if (n_primitives > kSmallPrimitiveExactCap) {
                         if (forward_result.n_visible * 4 < visible_cap * 3) {
                             if (++tl_visible_low_streak >= 32) {
                                 const int shrunk = std::max(
@@ -441,9 +456,11 @@ namespace fast_lfs::rasterization {
                                   : n_primitives;
                 LOG_DEBUG("FastGS forward visible_cap overflow (attempt=%d, visible=%d, cap=%d, n_primitives=%d), retrying with cap=%d",
                           attempt + 1, needed, prev_cap, n_primitives, visible_cap);
-                tl_visible_cap_hint = visible_cap;
-                tl_visible_cap_n_prim = n_primitives;
-                tl_visible_low_streak = 0;
+                if (!native) {
+                    tl_visible_cap_hint = visible_cap;
+                    tl_visible_cap_n_prim = n_primitives;
+                    tl_visible_low_streak = 0;
+                }
             }
 
             // Verify allocations happened

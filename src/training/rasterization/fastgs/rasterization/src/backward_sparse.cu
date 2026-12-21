@@ -216,7 +216,9 @@ namespace fast_lfs::rasterization::detail {
             };
             if (sparse_grid == 0u) {
             } else if (args.lens.kind != ProjectionKind::Pinhole) {
-                launch_sparse_geom_for_filter(native::SparseLens{args.lens, args.fused_adam.value_only_geometry_grad});
+                dispatch_native_lens(args.lens, args.surface_depth && args.grad_depth_plane_helper, [&]<class Lens>(const Lens& lens) {
+                    launch_sparse_geom_for_filter(native::SparseLens<Lens>{lens, args.fused_adam.value_only_geometry_grad});
+                });
             } else {
                 launch_sparse_geom_for_filter();
             }

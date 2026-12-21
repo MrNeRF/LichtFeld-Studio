@@ -477,7 +477,6 @@ namespace lfs::training {
         // Compact scratch buffers for depth-only free-space sweeps.
         int sweep_w_ = 0;
         int sweep_h_ = 0;
-        core::Tensor sweep_ray_lut_;        // [sH * sW * 4] float32
         core::Tensor sweep_zbuf_u32_;       // [sH * sW]     int32
         core::Tensor sweep_zbuf_max_u32_;   // [sH * sW]     int32
         core::Tensor sweep_zbuf_solid_u32_; // [sH * sW]     int32 (non-porous SOLID occluders only)
