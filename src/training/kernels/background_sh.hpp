@@ -157,13 +157,17 @@ namespace lfs::training::kernels {
 
     inline constexpr int kSupportPatch = 16;
 
+    inline constexpr int kSfmThumbChannels = 4;
+    inline constexpr uint8_t kSfmThumbValid = 255; // alpha of texels the source photograph covers; others are 0
+    inline constexpr int kMaxSfmThumbCount = 256;
+
     struct SfmThumbCamera {
         float r[9]; // row-major R_w2c
         float c[3]; // camera center C_world
         float fx, fy, cx, cy;
         int width, height;
-        uint32_t rgb_offset; // byte offset into uint8_t HWC buffer
-        uint32_t pad;
+        uint32_t rgb_offset; // byte offset into uint8_t HWC RGBA buffer
+        uint32_t pad;        // photograph uid + 1; zero means unknown
     };
     static_assert(sizeof(SfmThumbCamera) == 80, "SfmThumbCamera must be 80 bytes");
 
@@ -204,7 +208,8 @@ namespace lfs::training::kernels {
                                uint8_t* seal, uint8_t* blocked, float* labels, cudaStream_t stream,
                                bool refine = false, const float* sh_coeffs = nullptr, int sh_degree = 0,
                                const SfmSkyPriorGrid* prior = nullptr,
-                               const SfmSupportGeometry* geom = nullptr);
+                               const SfmSupportGeometry* geom = nullptr,
+                               const uint8_t* valid = nullptr);
 
     void launch_sfm_ray_gradients(const float* labels, const float* alpha, float* rgb_grad,
                                   float* alpha_grad, float* error, int pixels, float repeat, cudaStream_t stream,
@@ -224,7 +229,8 @@ namespace lfs::training::kernels {
         uint8_t* fg_bwd_out,
         float* seal_depth_out,
         cudaStream_t stream = nullptr,
-        const SkyResidualGrid* residual = nullptr);
+        const SkyResidualGrid* residual = nullptr,
+        const uint8_t* valid = nullptr);
 
     // Accumulates per-splat multi-view sky/FG visibility votes for sky-floater pruning.
     void launch_accumulate_sky_floater_votes(

@@ -66,7 +66,8 @@ namespace lfs::training {
                                    const lfs::core::Tensor& grad_output,
                                    int image_idx, kernels::GridCoordinates coords = {});
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
-        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx, kernels::GridCoordinates coords = {});
+        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
+                               kernels::GridCoordinates coords = {}, kernels::AppearanceGradientGate gate = {});
 
         /// Compute TV loss for regularization (returns GPU tensor for async accumulation)
         lfs::core::Tensor tv_loss_gpu();
@@ -127,7 +128,8 @@ namespace lfs::training {
         void backward_into(const lfs::core::Tensor& rgb,
                            const lfs::core::Tensor& grad_output,
                            lfs::core::Tensor& grad_rgb,
-                           int image_idx, kernels::GridCoordinates coords = {});
+                           int image_idx, kernels::GridCoordinates coords = {},
+                           kernels::AppearanceGradientGate gate = {});
         void compute_bias_corrections(float& bc1_rcp, float& bc2_sqrt_rcp) const {
             const double bc1 = 1.0 - std::pow(config_.beta1, step_ + 1);
             const double bc2 = 1.0 - std::pow(config_.beta2, step_ + 1);

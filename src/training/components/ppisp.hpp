@@ -126,7 +126,8 @@ namespace lfs::training {
         void warm_start_exposure_from_render(int uid, const lfs::core::Tensor& raw_rgb, const lfs::core::Tensor& gt_rgb,
                                              const lfs::core::Tensor& alpha = {}, const lfs::core::Tensor& mask = {},
                                              const lfs::core::Tensor& roi_weight = {}, bool segment_and_ignore = false,
-                                             float damping = 0.80f, float max_abs_ev = 3.5f);
+                                             kernels::AppearanceGradientGate gate = {}, float damping = 0.80f,
+                                             float max_abs_ev = 3.5f);
 
         /// Per-frame exposure in EV (same units as the optimiser).
         [[nodiscard]] lfs::core::Tensor& exposure_params() { return exposure_params_; }
@@ -216,7 +217,8 @@ namespace lfs::training {
         lfs::core::Tensor backward(const lfs::core::Tensor& rgb, const lfs::core::Tensor& grad_output, int camera_id,
                                    int uid);
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
-        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid);
+        void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
+                               kernels::AppearanceGradientGate gate = {});
 
         /// Backward pass through ISP using controller-predicted params.
         /// Returns gradient w.r.t. controller_params [1,9] for controller backward.

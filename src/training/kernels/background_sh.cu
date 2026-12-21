@@ -597,6 +597,7 @@ namespace lfs::training::kernels {
             const SfmSkyPriorGrid prior,
             const SkyResidualGrid residual,
             const float* __restrict__ photo_chw,
+            const uint8_t* __restrict__ valid,
             uint8_t* __restrict__ raw_state_out,
             uint8_t* __restrict__ clear_sky_out) {
             constexpr int K = sky::num_coeffs(Degree);
@@ -618,6 +619,11 @@ namespace lfs::training::kernels {
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
                 const int x = static_cast<int>(idx % static_cast<size_t>(W));
                 const int y = static_cast<int>(idx / static_cast<size_t>(W));
+                if (valid != nullptr && valid[idx] == 0u) {
+                    raw_state_out[idx] = 128u;
+                    clear_sky_out[idx] = 0u;
+                    continue;
+                }
 
                 float cam[3];
                 sky::camera_ray<float>(camera.model, x, y, W, H, camera.fx, camera.fy, camera.cx, camera.cy, cam);
@@ -709,27 +715,31 @@ namespace lfs::training::kernels {
                 {
                     const size_t il = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(xm);
                     const size_t ir = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(xp);
-                    const float dxr = 0.5f * (photo_chw[ir] - photo_chw[il]);
-                    const float dxg = 0.5f * (photo_chw[n + ir] - photo_chw[n + il]);
-                    const float dxb = 0.5f * (photo_chw[2 * n + ir] - photo_chw[2 * n + il]);
                     const size_t iu = static_cast<size_t>(ym) * static_cast<size_t>(W) + static_cast<size_t>(x);
                     const size_t id = static_cast<size_t>(yp) * static_cast<size_t>(W) + static_cast<size_t>(x);
-                    const float dyr = 0.5f * (photo_chw[id] - photo_chw[iu]);
-                    const float dyg = 0.5f * (photo_chw[n + id] - photo_chw[n + iu]);
-                    const float dyb = 0.5f * (photo_chw[2 * n + id] - photo_chw[2 * n + iu]);
+                    const bool use_dx = valid == nullptr || (valid[il] != 0u && valid[ir] != 0u);
+                    const bool use_dy = valid == nullptr || (valid[iu] != 0u && valid[id] != 0u);
+                    const float dxr = use_dx ? 0.5f * (photo_chw[ir] - photo_chw[il]) : 0.0f;
+                    const float dxg = use_dx ? 0.5f * (photo_chw[n + ir] - photo_chw[n + il]) : 0.0f;
+                    const float dxb = use_dx ? 0.5f * (photo_chw[2 * n + ir] - photo_chw[2 * n + il]) : 0.0f;
+                    const float dyr = use_dy ? 0.5f * (photo_chw[id] - photo_chw[iu]) : 0.0f;
+                    const float dyg = use_dy ? 0.5f * (photo_chw[n + id] - photo_chw[n + iu]) : 0.0f;
+                    const float dyb = use_dy ? 0.5f * (photo_chw[2 * n + id] - photo_chw[2 * n + iu]) : 0.0f;
                     max_grad_sq = (dxr * dxr + dxg * dxg + dxb * dxb + dyr * dyr + dyg * dyg + dyb * dyb) / 3.0f;
                 }
                 if (x >= 2 && x + 2 < W && y >= 2 && y + 2 < H) {
                     const size_t il2 = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x - 2);
                     const size_t ir2 = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x + 2);
-                    const float dr2 = 0.5f * (photo_chw[ir2] - photo_chw[il2]);
-                    const float dg2 = 0.5f * (photo_chw[n + ir2] - photo_chw[n + il2]);
-                    const float db2 = 0.5f * (photo_chw[2 * n + ir2] - photo_chw[2 * n + il2]);
                     const size_t iu2 = static_cast<size_t>(y - 2) * static_cast<size_t>(W) + static_cast<size_t>(x);
                     const size_t id2 = static_cast<size_t>(y + 2) * static_cast<size_t>(W) + static_cast<size_t>(x);
-                    const float vr2 = 0.5f * (photo_chw[id2] - photo_chw[iu2]);
-                    const float vg2 = 0.5f * (photo_chw[n + id2] - photo_chw[n + iu2]);
-                    const float vb2 = 0.5f * (photo_chw[2 * n + id2] - photo_chw[2 * n + iu2]);
+                    const bool use_dx2 = valid == nullptr || (valid[il2] != 0u && valid[ir2] != 0u);
+                    const bool use_dy2 = valid == nullptr || (valid[iu2] != 0u && valid[id2] != 0u);
+                    const float dr2 = use_dx2 ? 0.5f * (photo_chw[ir2] - photo_chw[il2]) : 0.0f;
+                    const float dg2 = use_dx2 ? 0.5f * (photo_chw[n + ir2] - photo_chw[n + il2]) : 0.0f;
+                    const float db2 = use_dx2 ? 0.5f * (photo_chw[2 * n + ir2] - photo_chw[2 * n + il2]) : 0.0f;
+                    const float vr2 = use_dy2 ? 0.5f * (photo_chw[id2] - photo_chw[iu2]) : 0.0f;
+                    const float vg2 = use_dy2 ? 0.5f * (photo_chw[n + id2] - photo_chw[n + iu2]) : 0.0f;
+                    const float vb2 = use_dy2 ? 0.5f * (photo_chw[2 * n + id2] - photo_chw[2 * n + iu2]) : 0.0f;
                     const float g2 = (dr2 * dr2 + dg2 * dg2 + db2 * db2 + vr2 * vr2 + vg2 * vg2 + vb2 * vb2) / 3.0f;
                     max_grad_sq = fmaxf(max_grad_sq, 0.5f * g2);
                 }
@@ -795,6 +805,7 @@ namespace lfs::training::kernels {
         __global__ void __launch_bounds__(kThreads) seal_below_mountains_column_kernel(
             const BackgroundShCamera camera,
             const SfmSkyPriorGrid prior,
+            const uint8_t* __restrict__ valid,
             uint8_t* __restrict__ raw_state,
             uint8_t* __restrict__ clear_sky) {
             __shared__ float shared_w2c[12];
@@ -826,6 +837,11 @@ namespace lfs::training::kernels {
             for (int step = 0; step < H; ++step) {
                 const int y = y_start + step * y_step;
                 const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(W) + static_cast<size_t>(x);
+                if (valid != nullptr && valid[idx] == 0u) {
+                    consec_fg = 0;
+                    below_thick_fg = false;
+                    continue;
+                }
                 const uint8_t st = raw_state[idx];
                 if (st == 255u) {
                     if (++consec_fg >= 16)
@@ -844,6 +860,7 @@ namespace lfs::training::kernels {
         constexpr uint8_t kCellOverhead = 2u;
         constexpr uint8_t kCellFiniteF = 4u;
         constexpr uint8_t kCellOpenAperture = 8u;
+        constexpr uint32_t kPatchValidSupport = 1u << 27;
 
         // Project frozen SfM landmarks into a resolution-scaled 2x-extent depth-buffered support grid,
         // plus near-top / near-bottom off-frame edge bins so close-up walls still see their roofline.
@@ -873,7 +890,8 @@ namespace lfs::training::kernels {
             const float z = points[3 * i + 2];
             const float min_depth = (max_finite_depth > 0.0f) ? fminf(0.2f, 1e-3f * max_finite_depth) : 1e-3f;
             const float depth = m[8] * x + m[9] * y + m[10] * z + m[11];
-            if (!(depth > min_depth) || !isfinite(depth))
+            if (!(depth > min_depth) || !isfinite(depth) ||
+                (max_finite_depth > 0.0f && depth > max_finite_depth))
                 return;
             const float inv_d = 1.0f / depth;
             const float u = cam.fx * (m[0] * x + m[1] * y + m[2] * z + m[3]) * inv_d + cam.cx;
@@ -891,8 +909,7 @@ namespace lfs::training::kernels {
                 atomicAdd(&sup_count[gidx], 1u);
                 atomicMin(&sup_zmin_bits[gidx], __float_as_uint(depth));
             }
-            if ((max_finite_depth <= 0.0f || depth <= max_finite_depth) &&
-                u >= 0.0f && u < static_cast<float>(cam.width)) {
+            if (u >= 0.0f && u < static_cast<float>(cam.width)) {
                 const int sx = min(scols - 1, max(0, static_cast<int>(u * inv_sup)));
                 const float h_f = static_cast<float>(cam.height);
                 if (v >= -0.35f * h_f && v < 0.0f) {
@@ -920,8 +937,24 @@ namespace lfs::training::kernels {
             uint8_t* __restrict__ cell_flags,
             float* __restrict__ cell_plane_z) {
             __shared__ float m[12];
+            __shared__ int projected_up_inside;
             if (threadIdx.x < 12)
                 m[threadIdx.x] = cam.world_to_camera[threadIdx.x];
+            __syncthreads();
+
+            if (threadIdx.x == 0) {
+                const float up_x = m[0] * up.x + m[1] * up.y + m[2] * up.z;
+                const float up_y = m[4] * up.x + m[5] * up.y + m[6] * up.z;
+                const float up_z = m[8] * up.x + m[9] * up.y + m[10] * up.z;
+                projected_up_inside = 0;
+                if (up_z > 0.0f && isfinite(up_z)) {
+                    const float up_u = cam.fx * up_x / up_z + cam.cx;
+                    const float up_v = cam.fy * up_y / up_z + cam.cy;
+                    projected_up_inside = isfinite(up_u) && isfinite(up_v) &&
+                                          up_u >= 0.0f && up_u < static_cast<float>(cam.width) &&
+                                          up_v >= 0.0f && up_v < static_cast<float>(cam.height);
+                }
+            }
             __syncthreads();
 
             const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
@@ -964,10 +997,14 @@ namespace lfs::training::kernels {
             // landscape shots and 90-degree rolled portrait cameras). A connected roofline cell (>=1
             // adjacent perpendicular finite cell) counts as a solid roof eave (2 votes), while isolated
             // 1-cell SfM outliers require >=2 cells.
-            const float de_y = cell_elev(sx, 0) - cell_elev(sx, srows - 1);
-            const float de_x = cell_elev(0, sy) - cell_elev(scols - 1, sy);
+            float de_y = 0.0f;
+            float de_x = 0.0f;
+            if (!projected_up_inside) {
+                de_y = cell_elev(sx, 0) - cell_elev(sx, srows - 1);
+                de_x = cell_elev(0, sy) - cell_elev(scols - 1, sy);
+            }
             int above_cnt = 0;
-            if (fabsf(de_y) >= fabsf(de_x)) {
+            if (!projected_up_inside && fabsf(de_y) >= fabsf(de_x)) {
                 auto has_horiz_finite_neighbor = [&](const int cy_g) -> bool {
                     for (int dy = -1; dy <= 1; ++dy) {
                         const int ny = cy_g + dy;
@@ -995,7 +1032,7 @@ namespace lfs::training::kernels {
                             above_cnt += has_horiz_finite_neighbor(cy_g) ? 2 : 1;
                     }
                 }
-            } else {
+            } else if (!projected_up_inside) {
                 auto has_vert_finite_neighbor = [&](const int cx_g) -> bool {
                     for (int dx = -1; dx <= 1; ++dx) {
                         const int nx = cx_g + dx;
@@ -1272,58 +1309,112 @@ namespace lfs::training::kernels {
             const float max_dist = 3.5f * z_p;
             const float max_dist2 = max_dist * max_dist;
             constexpr float kInv255 = 1.0f / 255.0f;
+            static_assert(kMaxSfmThumbCount % 32 == 0, "kMaxSfmThumbCount must be a multiple of 32");
+            constexpr int kVoteBitWords = kMaxSfmThumbCount / 32;
+            uint32_t visited_cam_bits[kVoteBitWords] = {};
+            const int thumb_count = mv.count < kMaxSfmThumbCount ? mv.count : kMaxSfmThumbCount;
             int n_same = 0;
             int n_match = 0;
             int n_dis = 0;
-            for (int j = 0; j < mv.count; ++j) {
-                const SfmThumbCamera tc = mv.cams[j];
-                const float djx = Xx - tc.c[0];
-                const float djy = Xy - tc.c[1];
-                const float djz = Xz - tc.c[2];
-                const float dist2 = djx * djx + djy * djy + djz * djz;
-                if (!(dist2 > min_dist2) || dist2 > max_dist2)
+            for (int j = 0; j < thumb_count; ++j) {
+                if ((visited_cam_bits[j >> 5] & (1u << (j & 31))) != 0u)
                     continue;
-                const float cos_ang = (dix * djx + diy * djy + diz * djz) * rsqrtf(dist2);
-                if (cos_ang < 0.45f || cos_ang > 0.995f)
-                    continue;
-                const float pz = tc.r[6] * djx + tc.r[7] * djy + tc.r[8] * djz;
-                if (!(pz > min_depth))
-                    continue;
-                const float inv_pz = 1.0f / pz;
-                const float u_tex =
-                    tc.fx * (tc.r[0] * djx + tc.r[1] * djy + tc.r[2] * djz) * inv_pz + tc.cx - 0.5f;
-                const float v_tex =
-                    tc.fy * (tc.r[3] * djx + tc.r[4] * djy + tc.r[5] * djz) * inv_pz + tc.cy - 0.5f;
-                if (u_tex < 0.5f || u_tex >= static_cast<float>(tc.width) - 1.5f ||
-                    v_tex < 0.5f || v_tex >= static_cast<float>(tc.height) - 1.5f)
-                    continue;
-                const int x0 = static_cast<int>(floorf(u_tex));
-                const int y0 = static_cast<int>(floorf(v_tex));
-                const float fx_b = u_tex - static_cast<float>(x0);
-                const float fy_b = v_tex - static_cast<float>(y0);
-                const uint8_t* base = mv.rgb + tc.rgb_offset;
-                const int row_stride = tc.width * 3;
-                const int o00 = y0 * row_stride + x0 * 3;
-                const int o10 = o00 + 3;
-                const int o01 = o00 + row_stride;
-                const int o11 = o01 + 3;
-                const float w00 = (1.0f - fx_b) * (1.0f - fy_b) * kInv255;
-                const float w10 = fx_b * (1.0f - fy_b) * kInv255;
-                const float w01 = (1.0f - fx_b) * fy_b * kInv255;
-                const float w11 = fx_b * fy_b * kInv255;
-                const float sr = w00 * base[o00] + w10 * base[o10] + w01 * base[o01] + w11 * base[o11];
-                const float sg = w00 * base[o00 + 1] + w10 * base[o10 + 1] + w01 * base[o01 + 1] + w11 * base[o11 + 1];
-                const float sb = w00 * base[o00 + 2] + w10 * base[o10 + 2] + w01 * base[o01 + 2] + w11 * base[o11 + 2];
+                visited_cam_bits[j >> 5] |= (1u << (j & 31));
+                const uint32_t photo_id = mv.cams[j].pad;
+                const int k_end = photo_id != 0u ? thumb_count : (j + 1);
 
-                const float dr = sr - mn_r;
-                const float dg = sg - mn_g;
-                const float db = sb - mn_b;
+                bool have_best = false;
+                float best_front = -2.0f;
+                float best_margin = -1.0f;
+                float best_r = 0.0f;
+                float best_g = 0.0f;
+                float best_b = 0.0f;
+
+                for (int k = j; k < k_end; ++k) {
+                    const SfmThumbCamera tc = mv.cams[k];
+                    if (photo_id != 0u) {
+                        if (tc.pad != photo_id)
+                            continue;
+                        visited_cam_bits[k >> 5] |= (1u << (k & 31));
+                    }
+                    const float djx = Xx - tc.c[0];
+                    const float djy = Xy - tc.c[1];
+                    const float djz = Xz - tc.c[2];
+                    const float dist2 = djx * djx + djy * djy + djz * djz;
+                    if (!(dist2 > min_dist2) || dist2 > max_dist2)
+                        continue;
+                    const float inv_dist = rsqrtf(dist2);
+                    const float cos_ang = (dix * djx + diy * djy + diz * djz) * inv_dist;
+                    if (cos_ang < 0.45f || cos_ang > 0.995f)
+                        continue;
+                    const float pz = tc.r[6] * djx + tc.r[7] * djy + tc.r[8] * djz;
+                    if (!(pz > min_depth))
+                        continue;
+                    const float inv_pz = 1.0f / pz;
+                    const float u_tex =
+                        tc.fx * (tc.r[0] * djx + tc.r[1] * djy + tc.r[2] * djz) * inv_pz + tc.cx - 0.5f;
+                    const float v_tex =
+                        tc.fy * (tc.r[3] * djx + tc.r[4] * djy + tc.r[5] * djz) * inv_pz + tc.cy - 0.5f;
+                    if (u_tex < 0.5f || u_tex >= static_cast<float>(tc.width) - 1.5f ||
+                        v_tex < 0.5f || v_tex >= static_cast<float>(tc.height) - 1.5f)
+                        continue;
+                    const int x0 = static_cast<int>(floorf(u_tex));
+                    const int y0 = static_cast<int>(floorf(v_tex));
+                    const float fx_b = u_tex - static_cast<float>(x0);
+                    const float fy_b = v_tex - static_cast<float>(y0);
+                    const uint8_t* base = mv.rgb + tc.rgb_offset;
+                    const int row_stride = tc.width * kSfmThumbChannels;
+                    const int o00 = y0 * row_stride + x0 * kSfmThumbChannels;
+                    const int o10 = o00 + kSfmThumbChannels;
+                    const int o01 = o00 + row_stride;
+                    const int o11 = o01 + kSfmThumbChannels;
+                    if (base[o00 + 3] != kSfmThumbValid || base[o10 + 3] != kSfmThumbValid ||
+                        base[o01 + 3] != kSfmThumbValid || base[o11 + 3] != kSfmThumbValid)
+                        continue;
+                    const float w00 = (1.0f - fx_b) * (1.0f - fy_b) * kInv255;
+                    const float w10 = fx_b * (1.0f - fy_b) * kInv255;
+                    const float w01 = (1.0f - fx_b) * fy_b * kInv255;
+                    const float w11 = fx_b * fy_b * kInv255;
+                    const float sr = w00 * base[o00] + w10 * base[o10] + w01 * base[o01] + w11 * base[o11];
+                    const float sg =
+                        w00 * base[o00 + 1] + w10 * base[o10 + 1] + w01 * base[o01 + 1] + w11 * base[o11 + 1];
+                    const float sb =
+                        w00 * base[o00 + 2] + w10 * base[o10 + 2] + w01 * base[o01 + 2] + w11 * base[o11 + 2];
+
+                    // Deterministic order-independent representative across overlapping sibling faces:
+                    // prefer the most front-facing chart (largest pz / dist), then interior border margin,
+                    // then lexicographic RGB so any thumbnail permutation yields the identical vote.
+                    const float front = pz * inv_dist;
+                    const float margin = fminf(fminf(u_tex, static_cast<float>(tc.width - 1) - u_tex),
+                                               fminf(v_tex, static_cast<float>(tc.height - 1) - v_tex));
+                    const bool better =
+                        !have_best || front > best_front ||
+                        (front == best_front &&
+                         (margin > best_margin ||
+                          (margin == best_margin &&
+                           (sr > best_r || (sr == best_r && (sg > best_g || (sg == best_g && sb > best_b)))))));
+                    if (better) {
+                        have_best = true;
+                        best_front = front;
+                        best_margin = margin;
+                        best_r = sr;
+                        best_g = sg;
+                        best_b = sb;
+                    }
+                }
+                if (!have_best)
+                    continue;
+
+                const float dr = best_r - mn_r;
+                const float dg = best_g - mn_g;
+                const float db = best_b - mn_b;
                 const float raw_d2 = (dr * dr + dg * dg + db * db) * (1.0f / 3.0f);
-                const float s_sq = fmaxf(sr * sr + sg * sg + sb * sb, 1e-6f);
-                const float k_g = fminf(1.35f, fmaxf(0.75f, (sr * mn_r + sg * mn_g + sb * mn_b) / s_sq));
-                const float er = k_g * sr - mn_r;
-                const float eg = k_g * sg - mn_g;
-                const float eb = k_g * sb - mn_b;
+                const float s_sq = fmaxf(best_r * best_r + best_g * best_g + best_b * best_b, 1e-6f);
+                const float k_g =
+                    fminf(1.35f, fmaxf(0.75f, (best_r * mn_r + best_g * mn_g + best_b * mn_b) / s_sq));
+                const float er = k_g * best_r - mn_r;
+                const float eg = k_g * best_g - mn_g;
+                const float eb = k_g * best_b - mn_b;
                 const float exp_d2 = (er * er + eg * eg + eb * eb) * (1.0f / 3.0f);
 
                 ++n_same;
@@ -1348,6 +1439,7 @@ namespace lfs::training::kernels {
             const int scols,
             const int srows,
             const float* __restrict__ photo,
+            const uint8_t* __restrict__ valid,
             float4* __restrict__ patch_info,
             float4* __restrict__ patch_dome,
             uint32_t* __restrict__ gain_hist,
@@ -1364,9 +1456,16 @@ namespace lfs::training::kernels {
             const int x = bx * side + lx;
             const int y = by * side + ly;
             const int n = cam.width * cam.height;
+            const bool pixel_in_image = x < cam.width && y < cam.height;
+            const int i = y * cam.width + x;
+            const int valid_size = __syncthreads_count(
+                pixel_in_image && (valid == nullptr || valid[i] != 0u));
             const int sx = min(bx / sup_scale, scols - 1);
             const int sy = min(by / sup_scale, srows - 1);
             const uint8_t flags = cell_flags[sy * scols + sx];
+
+            __shared__ float4 pix_vals[side * side];
+            __shared__ float4 red_vals[side * side];
 
             const float* m = cam.world_to_camera;
             const float u = (static_cast<float>(bx * side) + 0.5f * static_cast<float>(side) - cam.cx) / cam.fx;
@@ -1381,18 +1480,20 @@ namespace lfs::training::kernels {
             if ((flags & kCellSupport) != 0u || el_sin <= 0.04f) {
                 if (t == 0) {
                     patch_info[cell] = {};
-                    patch_dome[cell] = {};
+                    uint32_t packed = 0u;
+                    if (valid != nullptr)
+                        packed = valid_size >= side * side / 2 ? kPatchValidSupport : 0u;
+                    patch_dome[cell] = make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(packed));
                 }
                 return;
             }
 
-            __shared__ float4 pix_vals[side * side];
-            __shared__ float4 red_vals[side * side];
             float4 a{};
-            if (x < cam.width && y < cam.height) {
-                const int i = y * cam.width + x;
-                const float r = photo[i], g = photo[i + n], b = photo[i + 2 * n];
-                a = make_float4(r, g, b, r * r + g * g + b * b);
+            if (pixel_in_image) {
+                if (valid == nullptr || valid[i] != 0u) {
+                    const float r = photo[i], g = photo[i + n], b = photo[i + 2 * n];
+                    a = make_float4(r, g, b, r * r + g * g + b * b);
+                }
             }
             pix_vals[t] = a;
             red_vals[t] = a;
@@ -1425,6 +1526,11 @@ namespace lfs::training::kernels {
                     for (int px = qx0; px < qx1; ++px) {
                         if (bx * side + px >= cam.width)
                             break;
+                        if (valid != nullptr) {
+                            const int pi = (by * side + py) * cam.width + bx * side + px;
+                            if (valid[pi] == 0u)
+                                continue;
+                        }
                         const float4 pv = pix_vals[py * side + px];
                         qr += pv.x;
                         qg += pv.y;
@@ -1440,7 +1546,9 @@ namespace lfs::training::kernels {
             if (t == 0) {
                 const int pw = min(side, cam.width - bx * side);
                 const int ph = min(side, cam.height - by * side);
-                const int size = pw * ph;
+                int size = pw * ph;
+                if (valid != nullptr)
+                    size = valid_size;
                 const float inv = size > 0 ? (1.0f / static_cast<float>(size)) : 0.0f;
                 float4 mean = red_vals[0];
                 mean.x *= inv;
@@ -1468,6 +1576,8 @@ namespace lfs::training::kernels {
 
                 float sr = 0.0f, sg = 0.0f, sb = 0.0f;
                 uint32_t packed = 0u;
+                if (valid != nullptr)
+                    packed = size >= side * side / 2 ? kPatchValidSupport : 0u;
                 if (ok) {
                     float p_max = 0.0f;
                     const bool has_prior = prior.p_sky != nullptr && prior.az_bins > 0 && prior.el_bins > 0;
@@ -1486,7 +1596,7 @@ namespace lfs::training::kernels {
                         }
                     }
                     const uint32_t p_bits = static_cast<uint32_t>(fminf(fmaxf(p_max, 0.0f), 1.0f) * 65535.0f + 0.5f);
-                    packed = p_bits & 0xffffu;
+                    packed |= p_bits & 0xffffu;
                     const bool prior_gate_ok = !has_prior || p_max > 0.01f || el_sin > 0.15f;
                     if (prior_gate_ok)
                         packed |= (1u << 29);
@@ -1617,6 +1727,7 @@ namespace lfs::training::kernels {
         __global__ void __launch_bounds__(kThreads) mark_anchors_and_links_kernel(
             const float4* __restrict__ patch_info,
             const float4* __restrict__ patch_dome,
+            const uint8_t* __restrict__ valid,
             const uint8_t* __restrict__ cell_flags,
             const float* __restrict__ photo_gain,
             const int cols,
@@ -1769,13 +1880,15 @@ namespace lfs::training::kernels {
                             }
                         }
                         const int nb = ny * cols + nx;
+                        const uint32_t nb_packed = __float_as_uint(patch_dome[nb].w);
+                        if (valid != nullptr && (nb_packed & kPatchValidSupport) == 0u)
+                            break;
                         const float4 b = patch_info[nb];
                         if (b.w > 0.0f) {
                             const uint8_t nb_fl = flags_at(nx, ny);
                             const bool nb_open_ap = (nb_fl & kCellOpenAperture) != 0u;
                             if (step > 1 && !(is_open_ap || nb_open_ap))
                                 break;
-                            const uint32_t nb_packed = __float_as_uint(patch_dome[nb].w);
                             const bool nb_prior_ok = !has_prior || ((nb_packed & (1u << 29)) != 0u);
                             const bool nb_sky_ok = !has_sh || ((nb_packed & (1u << 31)) != 0u);
                             const bool nb_f_blocks = (nb_fl & kCellFiniteF) != 0u;
@@ -1876,13 +1989,16 @@ namespace lfs::training::kernels {
         // (exposure-tolerant) so smooth foreground surfaces (e.g. painted metal or walls) never
         // self-seed as infinity sky.
         __global__ void infinity_seeds(BackgroundShCamera cam, float3 up, const float* hits,
-                                       const float* photo, float4* seeds,
+                                       const float* photo, const uint8_t* valid, float4* seeds,
                                        const float* sh_coeffs, int sh_degree, SfmSkyPriorGrid prior) {
             constexpr int side = kSupportPatch;
             const int bx = blockIdx.x, by = blockIdx.y, t = threadIdx.x;
             const int cell = by * gridDim.x + bx;
             const int x = bx * side + t % side, y = by * side + t / side;
             const int n = cam.width * cam.height, i = y * cam.width + x;
+            const bool pixel_in_image = x < cam.width && y < cam.height;
+            const int valid_size = __syncthreads_count(
+                pixel_in_image && (valid == nullptr || valid[i] != 0u));
             const float* m = cam.world_to_camera;
             const float u = (bx * side + side / 2 - cam.cx) / cam.fx;
             const float v = (by * side + side / 2 - cam.cy) / cam.fy;
@@ -1899,9 +2015,11 @@ namespace lfs::training::kernels {
             }
             __shared__ float4 values[side * side];
             float4 a{};
-            if (x < cam.width && y < cam.height) {
-                const float r = photo[i], g = photo[i + n], b = photo[i + 2 * n];
-                a = make_float4(r, g, b, r * r + g * g + b * b);
+            if (pixel_in_image) {
+                if (valid == nullptr || valid[i] != 0u) {
+                    const float r = photo[i], g = photo[i + n], b = photo[i + 2 * n];
+                    a = make_float4(r, g, b, r * r + g * g + b * b);
+                }
             }
             values[t] = a;
             __syncthreads();
@@ -1917,8 +2035,12 @@ namespace lfs::training::kernels {
                 __syncthreads();
             }
             if (t == 0) {
-                const int size = min(side, cam.width - bx * side) * min(side, cam.height - by * side);
-                const float inv = 1.f / size;
+                const int pw = min(side, cam.width - bx * side);
+                const int ph = min(side, cam.height - by * side);
+                int size = pw * ph;
+                if (valid != nullptr)
+                    size = valid_size;
+                const float inv = size > 0 ? 1.f / size : 0.f;
                 a.x *= inv;
                 a.y *= inv;
                 a.z *= inv;
@@ -2033,12 +2155,15 @@ namespace lfs::training::kernels {
         // sky contains information even when no whole patch sees through it.
         // Estimate coverage from the two local modes along a crossing.
         template <int Radius>
-        __device__ float crossing_alpha(const float* photo, int n, int i, int stride, float value, float background) {
+        __device__ float crossing_alpha(const float* photo, const uint8_t* valid, int n, int i, int stride,
+                                        float value, float background) {
             float lo = value, hi = value;
             int dark = 0, light = 0;
             static_assert(Radius <= 15);
             for (int j = -Radius; j <= Radius; ++j) {
                 const int p = i + j * stride;
+                if (valid != nullptr && valid[p] == 0u)
+                    return -1.f;
                 const float v = photo[p] + photo[p + n] + photo[p + 2 * n];
                 lo = fminf(lo, v);
                 hi = fmaxf(hi, v);
@@ -2063,11 +2188,16 @@ namespace lfs::training::kernels {
                                    const float4* seeds, const float4* nearby, int cols, int rows, uint8_t* raw,
                                    uint8_t* clear, bool refine,
                                    const uint8_t* cell_flags, int sup_scale, int scols, int srows,
-                                   const float* photo_gain) {
+                                   const float* photo_gain, const uint8_t* valid) {
             const int i = blockIdx.x * blockDim.x + threadIdx.x;
             const int w = cam.width, h = cam.height, n = w * h;
             if (i >= n)
                 return;
+            if (valid != nullptr && valid[i] == 0u) {
+                raw[i] = 128u;
+                clear[i] = 0u;
+                return;
+            }
             const int x = i % w, y = i / w, bx = x / kSupportPatch, by = y / kSupportPatch;
             const int cell = by * cols + bx;
             bool has_sfm_support = false;
@@ -2127,17 +2257,17 @@ namespace lfs::training::kernels {
             if (!finite_interior && sky.w > 0.f && x >= 6 && y >= 6 && x + 6 < w && y + 6 < h) {
                 const float background = sky.x + sky.y + sky.z;
                 const float value = r + g + b;
-                float coverage = crossing_alpha<6>(photo, n, i, 1, value, background);
+                float coverage = crossing_alpha<6>(photo, valid, n, i, 1, value, background);
                 if (coverage < 0.f)
-                    coverage = crossing_alpha<6>(photo, n, i, w, value, background);
+                    coverage = crossing_alpha<6>(photo, valid, n, i, w, value, background);
                 // Once initial visibility has been fitted, also check
                 // intervals as wide as a support patch. Missing the second
                 // transition at the fine scale is not evidence of a surface.
                 if (refine && coverage < 0.f && distance(sky) < 0.0225f &&
                     x >= 15 && y >= 15 && x + 15 < w && y + 15 < h) {
-                    coverage = crossing_alpha<15>(photo, n, i, 1, value, background);
+                    coverage = crossing_alpha<15>(photo, valid, n, i, 1, value, background);
                     if (coverage < 0.f)
-                        coverage = crossing_alpha<15>(photo, n, i, w, value, background);
+                        coverage = crossing_alpha<15>(photo, valid, n, i, w, value, background);
                 }
                 if (coverage >= 0.f) {
                     // Only an above-horizon, zero-support near-sky peak backed by nearby
@@ -2152,8 +2282,14 @@ namespace lfs::training::kernels {
             if (cost < 0.01f) {
                 for (int c = 0; c < 3; ++c) {
                     const auto* channel = photo + c * n;
-                    const float dx = channel[y * w + min(w - 1, x + 1)] - channel[y * w + max(0, x - 1)];
-                    const float dy = channel[min(h - 1, y + 1) * w + x] - channel[max(0, y - 1) * w + x];
+                    const int il = y * w + max(0, x - 1);
+                    const int ir = y * w + min(w - 1, x + 1);
+                    const int iu = max(0, y - 1) * w + x;
+                    const int id = min(h - 1, y + 1) * w + x;
+                    const bool use_dx = valid == nullptr || (valid[il] != 0u && valid[ir] != 0u);
+                    const bool use_dy = valid == nullptr || (valid[iu] != 0u && valid[id] != 0u);
+                    const float dx = use_dx ? channel[ir] - channel[il] : 0.0f;
+                    const float dy = use_dy ? channel[id] - channel[iu] : 0.0f;
                     contrast += dx * dx + dy * dy;
                 }
             }
@@ -2236,6 +2372,7 @@ namespace lfs::training::kernels {
         __global__ void __launch_bounds__(kThreads) finalize_sfm_sky_masks_kernel(
             const uint8_t* __restrict__ raw_state,
             const uint8_t* __restrict__ clear_sky,
+            const uint8_t* __restrict__ valid,
             uint8_t* __restrict__ fg_seal_out,
             uint8_t* __restrict__ fg_bwd_out,
             float* __restrict__ seal_depth_out,
@@ -2245,6 +2382,12 @@ namespace lfs::training::kernels {
             const size_t n = static_cast<size_t>(W) * static_cast<size_t>(H);
             const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n; idx += stride) {
+                if (valid != nullptr && valid[idx] == 0u) {
+                    fg_seal_out[idx] = 0u;
+                    fg_bwd_out[idx] = 255u;
+                    seal_depth_out[idx] = 0.0f;
+                    continue;
+                }
                 const int x = static_cast<int>(idx % static_cast<size_t>(W));
                 const int y = static_cast<int>(idx / static_cast<size_t>(W));
 
@@ -2258,7 +2401,13 @@ namespace lfs::training::kernels {
                 for (int ny = y0; ny <= y1 && (fg_eroded || !any_non_sky); ++ny) {
                     const size_t row = static_cast<size_t>(ny) * static_cast<size_t>(W);
                     for (int nx = x0; nx <= x1; ++nx) {
-                        const uint8_t v = raw_state[row + static_cast<size_t>(nx)];
+                        const size_t nidx = row + static_cast<size_t>(nx);
+                        if (valid != nullptr && valid[nidx] == 0u) {
+                            fg_eroded = false;
+                            any_non_sky = true;
+                            continue;
+                        }
+                        const uint8_t v = raw_state[nidx];
                         if (v != 255u)
                             fg_eroded = false;
                         if (v != 0u)
@@ -2278,9 +2427,17 @@ namespace lfs::training::kernels {
                 bool interior = fg_eroded;
                 if (supervise_edges && !fg_eroded && c == 255u) {
                     interior = true;
-                    for (int ny = max(0, y - 1); ny <= min(H - 1, y + 1); ++ny)
-                        for (int nx = max(0, x - 1); nx <= min(W - 1, x + 1); ++nx)
-                            interior &= raw_state[ny * W + nx] == 255u;
+                    for (int ny = max(0, y - 1); ny <= min(H - 1, y + 1); ++ny) {
+                        for (int nx = max(0, x - 1); nx <= min(W - 1, x + 1); ++nx) {
+                            const size_t nidx = static_cast<size_t>(ny) * static_cast<size_t>(W) +
+                                                static_cast<size_t>(nx);
+                            if (valid != nullptr && valid[nidx] == 0u) {
+                                interior = false;
+                                continue;
+                            }
+                            interior &= raw_state[nidx] == 255u;
+                        }
+                    }
                 }
                 if (supervise_edges)
                     fg_bwd_out[idx] = 255u;
@@ -2297,7 +2454,13 @@ namespace lfs::training::kernels {
                     for (int ny = cy0; ny <= cy1 && clear_eroded; ++ny) {
                         const size_t row = static_cast<size_t>(ny) * static_cast<size_t>(W);
                         for (int nx = cx0; nx <= cx1; ++nx) {
-                            const uint8_t cv = clear_sky[row + static_cast<size_t>(nx)];
+                            const size_t nidx = row + static_cast<size_t>(nx);
+                            if (valid != nullptr && valid[nidx] == 0u) {
+                                clear_eroded = false;
+                                bwd_eroded = false;
+                                break;
+                            }
+                            const uint8_t cv = clear_sky[nidx];
                             if (cv < min_clear) {
                                 clear_eroded = false;
                                 bwd_eroded = false;
@@ -2673,7 +2836,7 @@ namespace lfs::training::kernels {
         }
 
         using ClassifySfmKernel = void (*)(const float*, BackgroundShCamera, SfmSkyPriorGrid, SkyResidualGrid,
-                                           const float*, uint8_t*, uint8_t*);
+                                           const float*, const uint8_t*, uint8_t*, uint8_t*);
         constexpr ClassifySfmKernel kClassifySfmKernels[] = {
             classify_sfm_sky_raw_kernel<0>, classify_sfm_sky_raw_kernel<1>,
             classify_sfm_sky_raw_kernel<2>, classify_sfm_sky_raw_kernel<3>};
@@ -2965,7 +3128,7 @@ namespace lfs::training::kernels {
                                uint8_t* raw, uint8_t* clear, uint8_t* seal, uint8_t* blocked,
                                float* labels, cudaStream_t stream, bool refine,
                                const float* sh_coeffs, int sh_degree, const SfmSkyPriorGrid* prior,
-                               const SfmSupportGeometry* geom) {
+                               const SfmSupportGeometry* geom, const uint8_t* valid) {
         const int w = camera.width, h = camera.height;
         const int cols = (w + kSupportPatch - 1) / kSupportPatch, rows = (h + kSupportPatch - 1) / kSupportPatch;
         if (enclosed) {
@@ -3007,7 +3170,7 @@ namespace lfs::training::kernels {
             const bool has_prior = (prior_val.p_sky != nullptr && prior_val.az_bins > 0 && prior_val.el_bins > 0);
             candidate_patches_and_gain_kernel<<<dim3(cols, rows), kSupportPatch * kSupportPatch, 0, stream>>>(
                 camera, up, geom->cell_flags, geom->sup_scale, geom->scols, geom->srows,
-                photo, patch_info, geom->patch_dome, geom->gain_hist, sh_coeffs, sh_degree, prior_val);
+                photo, valid, patch_info, geom->patch_dome, geom->gain_hist, sh_coeffs, sh_degree, prior_val);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.candidates");
 
             compute_photo_gain_kernel<<<1, 64, 0, stream>>>(geom->gain_hist, geom->photo_gain);
@@ -3016,6 +3179,8 @@ namespace lfs::training::kernels {
             const bool has_mv_thumbs = (geom->cell_plane_z != nullptr && geom->mv_thumbs.cams != nullptr &&
                                         geom->mv_thumbs.rgb != nullptr && geom->mv_thumbs.count >= 3);
             if (has_mv_thumbs) {
+                LFS_ASSERT_MSG(geom->mv_thumbs.count <= kMaxSfmThumbCount,
+                               "SfM multiview thumbnail bank exceeds kMaxSfmThumbCount");
                 verify_finite_apertures_kernel<<<(scells + 255) / 256, 256, 0, stream>>>(
                     camera, kSupportPatch * geom->sup_scale, geom->sup_scale, cols, rows,
                     geom->scols, geom->srows, geom->max_finite_depth,
@@ -3024,7 +3189,7 @@ namespace lfs::training::kernels {
             }
 
             mark_anchors_and_links_kernel<<<(cols * rows + 255) / 256, 256, 0, stream>>>(
-                patch_info, geom->patch_dome, geom->cell_flags, geom->photo_gain,
+                patch_info, geom->patch_dome, valid, geom->cell_flags, geom->photo_gain,
                 cols, rows, geom->sup_scale, geom->scols, geom->srows, has_sh, has_prior,
                 geom->flood_links, geom->flood_a, geom->flood_b);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.anchors");
@@ -3041,7 +3206,7 @@ namespace lfs::training::kernels {
 
             label_rays<<<(w * h + 255) / 256, 256, 0, stream>>>(
                 camera, up, nullptr, photo, seeds, nearby, cols, rows, raw, clear, refine,
-                geom->cell_flags, geom->sup_scale, geom->scols, geom->srows, geom->photo_gain);
+                geom->cell_flags, geom->sup_scale, geom->scols, geom->srows, geom->photo_gain, valid);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.label");
         } else {
             auto* seeds = reinterpret_cast<float4*>(scratch);
@@ -3052,7 +3217,7 @@ namespace lfs::training::kernels {
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.project");
             const SfmSkyPriorGrid prior_val = prior ? *prior : SfmSkyPriorGrid{};
             infinity_seeds<<<dim3(cols, rows), kSupportPatch * kSupportPatch, 0, stream>>>(
-                camera, up, hits, photo, seeds, sh_coeffs, sh_degree, prior_val);
+                camera, up, hits, photo, valid, seeds, sh_coeffs, sh_degree, prior_val);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.seeds");
             consensus_seeds<<<(cols * rows + 255) / 256, 256, 0, stream>>>(seeds, nearby, cols, rows);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.consensus");
@@ -3062,11 +3227,11 @@ namespace lfs::training::kernels {
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.extend");
             label_rays<<<(w * h + 255) / 256, 256, 0, stream>>>(
                 camera, up, hits, photo, seeds, nearby, cols, rows, raw, clear, refine,
-                nullptr, 1, 0, 0, nullptr);
+                nullptr, 1, 0, 0, nullptr, valid);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels.label");
         }
         finalize_sfm_sky_masks_kernel<<<blocks_for(camera, kMaxForwardBlocks), kThreads, 0, stream>>>(
-            raw, clear, seal, blocked, labels, w, h, true);
+            raw, clear, valid, seal, blocked, labels, w, h, true);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.sfm_ray_labels");
     }
 
@@ -3090,7 +3255,8 @@ namespace lfs::training::kernels {
         uint8_t* fg_bwd_out,
         float* seal_depth_out,
         cudaStream_t stream,
-        const SkyResidualGrid* residual) {
+        const SkyResidualGrid* residual,
+        const uint8_t* valid) {
         check_inputs(coeffs, degree, camera);
         LFS_ASSERT_MSG(prior.p_sky != nullptr && prior.rgb_sky != nullptr && prior.az_bins > 0 && prior.el_bins > 0,
                        "SfM sky prior grid must not be null or empty");
@@ -3101,14 +3267,15 @@ namespace lfs::training::kernels {
         const SkyResidualGrid res = residual ? *residual : SkyResidualGrid{};
         const int blocks = blocks_for(camera, kMaxForwardBlocks);
         kClassifySfmKernels[degree]<<<blocks, kThreads, 0, stream>>>(
-            coeffs, camera, prior, res, photo_chw, raw_scratch, clear_scratch);
+            coeffs, camera, prior, res, photo_chw, valid, raw_scratch, clear_scratch);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_classify");
         const int col_blocks = (camera.width + kThreads - 1) / kThreads;
         seal_below_mountains_column_kernel<<<col_blocks, kThreads, 0, stream>>>(
-            camera, prior, raw_scratch, clear_scratch);
+            camera, prior, valid, raw_scratch, clear_scratch);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_seal_valley");
         finalize_sfm_sky_masks_kernel<<<blocks, kThreads, 0, stream>>>(
-            raw_scratch, clear_scratch, fg_seal_out, fg_bwd_out, seal_depth_out, camera.width, camera.height, false);
+            raw_scratch, clear_scratch, valid, fg_seal_out, fg_bwd_out, seal_depth_out,
+            camera.width, camera.height, false);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.background_sh.sfm_sky_finalize");
     }
 

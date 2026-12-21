@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "bilateral_coordinates.cuh"
+#include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "lfs/core/memory_ops.cuh"
 #include "ppisp_math_bwd.cuh"
@@ -648,7 +649,7 @@ namespace lfs::training::kernels {
     }
 
     // coeff_grad(const GridGradPixel&, float (&dL)[C]) fills dL/dcoefficient for one pixel.
-    template <int C, bool kCHW, bool Mapped, typename CoeffGrad>
+    template <int C, bool kCHW, bool Mapped, bool kGated, typename CoeffGrad>
     __device__ __forceinline__ void accumulate_slice_grid_grad(
         const float* __restrict__ rgb,
         const float* __restrict__ grad_output,
@@ -657,6 +658,7 @@ namespace lfs::training::kernels {
         const int h, const int w,
         const int fx_cap, const int fy_cap,
         const GridCoordinates coords,
+        const AppearanceGradientGate gate,
         CoeffGrad coeff_grad) {
         static_assert(2 * C <= 32, "one owner lane per coefficient and z corner");
         extern __shared__ float hist[];
@@ -797,7 +799,17 @@ namespace lfs::training::kernels {
                     s.fz = z - s.z0;
 
                     float dL[C];
-                    coeff_grad(s, dL);
+                    if constexpr (kGated) {
+                        if (appearance_parameters_trainable(gate, wi, hi, w)) {
+                            coeff_grad(s, dL);
+                        } else {
+#pragma unroll
+                            for (int c = 0; c < C; ++c)
+                                dL[c] = 0.0f;
+                        }
+                    } else {
+                        coeff_grad(s, dL);
+                    }
 #pragma unroll
                     for (int c = 0; c < C; ++c)
                         st[c * kGradStageStride + lane] = dL[c];
@@ -980,7 +992,7 @@ namespace lfs::training::kernels {
         }
     }
 
-    template <bool kCHW, bool Mapped>
+    template <bool kCHW, bool Mapped, bool kGated>
     __global__ void __launch_bounds__(kGradWarps * 32) bilateral_grid_slice_gridgrad_kernel(
         const float* __restrict__ rgb,
         const float* __restrict__ grad_output,
@@ -988,9 +1000,10 @@ namespace lfs::training::kernels {
         const int L, const int H, const int W,
         const int h, const int w,
         const int fx_cap, const int fy_cap,
-        const GridCoordinates coords) {
-        accumulate_slice_grid_grad<12, kCHW, Mapped>(
-            rgb, grad_output, grad_grid, L, H, W, h, w, fx_cap, fy_cap, coords,
+        const GridCoordinates coords,
+        const AppearanceGradientGate gate) {
+        accumulate_slice_grid_grad<12, kCHW, Mapped, kGated>(
+            rgb, grad_output, grad_grid, L, H, W, h, w, fx_cap, fy_cap, coords, gate,
             [](const GridGradPixel& s, float(&dL)[12]) {
 #pragma unroll
                 for (int ci = 0; ci < 12; ++ci) {
@@ -1101,7 +1114,7 @@ namespace lfs::training::kernels {
         }
     }
 
-    template <bool kCHW, bool Mapped>
+    template <bool kCHW, bool Mapped, bool kGated>
     __global__ void __launch_bounds__(kGradWarps * 32) bilateral_grid_slice_exposure_chroma_gridgrad_kernel(
         const float* __restrict__ grid,
         const float* __restrict__ rgb,
@@ -1111,9 +1124,10 @@ namespace lfs::training::kernels {
         const int h, const int w,
         const float* __restrict__ shared_offset,
         const int fx_cap, const int fy_cap,
-        const GridCoordinates coords) {
-        accumulate_slice_grid_grad<9, kCHW, Mapped>(
-            rgb, grad_output, grad_grid, L, H, W, h, w, fx_cap, fy_cap, coords,
+        const GridCoordinates coords,
+        const AppearanceGradientGate gate) {
+        accumulate_slice_grid_grad<9, kCHW, Mapped, kGated>(
+            rgb, grad_output, grad_grid, L, H, W, h, w, fx_cap, fy_cap, coords, gate,
             [=](const GridGradPixel& s, float(&dL)[9]) {
                 float sampled[9];
                 sample_exposure_chroma_grid_bwd(
@@ -1162,16 +1176,18 @@ namespace lfs::training::kernels {
         const float* grid, const float* rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         const int L, const int H, const int W, const int h, const int w,
-        const float* shared_offset, cudaStream_t stream, const GridCoordinates coords) {
+        const float* shared_offset, cudaStream_t stream, const GridCoordinates coords,
+        const AppearanceGradientGate gate) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        LFS_ASSERT_MSG(appearance_gradient_gate_valid(gate, w, h), "BilateralGrid appearance gate is incomplete");
         stream = resolve_stream(stream);
         const dim3 block(kBwdThreads, kBwdThreads);
         const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
         const GridGradLaunch gg = grid_grad_launch(12, L, H, W, h, w, coords.uv != nullptr);
-        const auto run = [&]<bool Mapped>() {
-            bilateral_grid_slice_gridgrad_kernel<kCHW, Mapped>
+        const auto run = [&]<bool Mapped, bool Gated>() {
+            bilateral_grid_slice_gridgrad_kernel<kCHW, Mapped, Gated>
                 <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
-                    rgb, grad_output, grad_grid, L, H, W, h, w, gg.fx_cap, gg.fy_cap, coords);
+                    rgb, grad_output, grad_grid, L, H, W, h, w, gg.fx_cap, gg.fy_cap, coords, gate);
             if constexpr (kCHW) {
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_chw");
             } else {
@@ -1186,10 +1202,16 @@ namespace lfs::training::kernels {
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_rgbgrad");
             }
         };
+        const auto run_mapped = [&]<bool Mapped>() {
+            if (gate.seal)
+                run.template operator()<Mapped, true>();
+            else
+                run.template operator()<Mapped, false>();
+        };
         if (coords.uv)
-            run.template operator()<true>();
+            run_mapped.template operator()<true>();
         else
-            run.template operator()<false>();
+            run_mapped.template operator()<false>();
     }
 
     template <bool kCHW>
@@ -1197,16 +1219,19 @@ namespace lfs::training::kernels {
         const float* grid, const float* rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         const int L, const int H, const int W, const int h, const int w,
-        const float* shared_offset, cudaStream_t stream, const GridCoordinates coords) {
+        const float* shared_offset, cudaStream_t stream, const GridCoordinates coords,
+        const AppearanceGradientGate gate) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        LFS_ASSERT_MSG(appearance_gradient_gate_valid(gate, w, h), "BilateralGrid appearance gate is incomplete");
         stream = resolve_stream(stream);
         const dim3 block(kBwdThreads, kBwdThreads);
         const dim3 pix_grid((w + kBwdThreads - 1) / kBwdThreads, (h + kBwdThreads - 1) / kBwdThreads);
         const GridGradLaunch gg = grid_grad_launch(9, L, H, W, h, w, coords.uv != nullptr);
-        const auto run = [&]<bool Mapped>() {
-            bilateral_grid_slice_exposure_chroma_gridgrad_kernel<kCHW, Mapped>
+        const auto run = [&]<bool Mapped, bool Gated>() {
+            bilateral_grid_slice_exposure_chroma_gridgrad_kernel<kCHW, Mapped, Gated>
                 <<<gg.blocks, kGradWarps * 32, gg.smem, stream>>>(
-                    grid, rgb, grad_output, grad_grid, L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap, coords);
+                    grid, rgb, grad_output, grad_grid, L, H, W, h, w, shared_offset, gg.fx_cap, gg.fy_cap, coords,
+                    gate);
             if constexpr (kCHW) {
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_chw");
             } else {
@@ -1221,10 +1246,16 @@ namespace lfs::training::kernels {
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_backward_exposure_chroma_rgbgrad");
             }
         };
+        const auto run_mapped = [&]<bool Mapped>() {
+            if (gate.seal)
+                run.template operator()<Mapped, true>();
+            else
+                run.template operator()<Mapped, false>();
+        };
         if (coords.uv)
-            run.template operator()<true>();
+            run_mapped.template operator()<true>();
         else
-            run.template operator()<false>();
+            run_mapped.template operator()<false>();
     }
 
     void launch_bilateral_grid_slice_backward(
@@ -1232,9 +1263,9 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords) {
+        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate) {
         dispatch_affine_backward<false>(grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset,
-                                        stream, coords);
+                                        stream, coords, gate);
     }
 
     void launch_bilateral_grid_slice_backward_chw(
@@ -1242,9 +1273,9 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords) {
+        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate) {
         dispatch_affine_backward<true>(grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w, shared_offset,
-                                       stream, coords);
+                                       stream, coords, gate);
     }
 
     void launch_bilateral_grid_slice_backward_exposure_chroma(
@@ -1252,9 +1283,9 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords) {
+        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate) {
         dispatch_exposure_chroma_backward<false>(grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w,
-                                                 shared_offset, stream, coords);
+                                                 shared_offset, stream, coords, gate);
     }
 
     void launch_bilateral_grid_slice_backward_exposure_chroma_chw(
@@ -1262,9 +1293,9 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords) {
+        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate) {
         dispatch_exposure_chroma_backward<true>(grid, rgb, grad_output, grad_grid, grad_rgb, L, H, W, h, w,
-                                                shared_offset, stream, coords);
+                                                shared_offset, stream, coords, gate);
     }
 
     __global__ void bilateral_grid_adam_update_kernel(

@@ -700,6 +700,8 @@ namespace lfs::training {
         void publish_skybox_snapshot(const std::optional<lfs::core::SkyboxShellBounds>& shell_bounds = std::nullopt);
         void clear_skybox_snapshot();
         [[nodiscard]] bool has_skybox_segment_masks() const;
+        [[nodiscard]] bool eligible_for_sfm_support() const;
+        [[nodiscard]] bool eligible_for_sfm_seed_rejection() const;
         void compute_sky_capture_volume();
         void resolve_skybox_state_after_load(bool saved_enclosed, bool had_skybox_block);
         void evaluate_lidar_enclosure_switch();

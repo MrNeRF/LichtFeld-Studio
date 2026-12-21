@@ -427,15 +427,17 @@ namespace lfs::training {
         return grad_rgb;
     }
 
-    void BilateralGrid::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx, kernels::GridCoordinates coords) {
+    void BilateralGrid::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
+                                          kernels::GridCoordinates coords, kernels::AppearanceGradientGate gate) {
         LFS_ASSERT(grad.is_contiguous());
-        backward_into(rgb, grad, grad, image_idx, coords);
+        backward_into(rgb, grad, grad, image_idx, coords, gate);
     }
 
     void BilateralGrid::backward_into(const lfs::core::Tensor& rgb,
                                       const lfs::core::Tensor& grad_output,
                                       lfs::core::Tensor& grad_rgb,
-                                      int image_idx, kernels::GridCoordinates coords) {
+                                      int image_idx, kernels::GridCoordinates coords,
+                                      kernels::AppearanceGradientGate gate) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::backward: image_idx out of range");
         }
@@ -444,6 +446,8 @@ namespace lfs::training {
         const ImageLayout grad_layout = validate_image_tensor(grad_output, "BilateralGrid::backward");
         if (rgb.shape() != grad_output.shape() || layout.chw != grad_layout.chw)
             throw std::invalid_argument("BilateralGrid::backward: rgb and grad_output shapes must match");
+        LFS_ASSERT_MSG(kernels::appearance_gradient_gate_valid(gate, layout.width, layout.height),
+                       "BilateralGrid appearance gate is incomplete");
 
         const auto rgb_cont = rgb.contiguous();
         const float* grid_ptr = device_slice(resident_grids_, resident_slot(image_idx));
@@ -457,7 +461,8 @@ namespace lfs::training {
         const bool chroma = parameterization_ == BilateralGridParameterization::ExposureChroma;
         const auto dispatch = [&](auto kernel) {
             kernel(grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(), grad_grid_ptr, grad_rgb.ptr<float>(),
-                   grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr, nullptr, coords);
+                   grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr, nullptr, coords,
+                   gate);
         };
         if (layout.chw && chroma)
             dispatch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw);

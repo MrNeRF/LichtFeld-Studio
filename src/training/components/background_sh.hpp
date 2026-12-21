@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <iosfwd>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace lfs::core {
@@ -40,6 +41,20 @@ namespace lfs::training {
         bool segment_and_ignore = false;
     };
 
+    struct ParallaxThumbnailFace {
+        std::array<double, 9> rotation_w2c{};
+        std::array<double, 3> cam_center{};
+        std::array<float, 9> source_from_face{1.0f, 0.0f, 0.0f,
+                                              0.0f, 1.0f, 0.0f,
+                                              0.0f, 0.0f, 1.0f};
+        double fx = 0.0;
+        double fy = 0.0;
+        double cx = 0.0;
+        double cy = 0.0;
+        int width = 0;
+        int height = 0;
+    };
+
     struct ParallaxViewInput {
         std::array<double, 9> rotation_w2c{};
         std::array<double, 3> cam_center{};
@@ -52,6 +67,11 @@ namespace lfs::training {
         int width = 0;
         int height = 0;
         std::vector<float> rgb_hwc; // [height * width * 3] float32 in [0, 1]
+        std::array<float, 12> distortion{};
+        int num_distortion = 0;
+        float fisheye_radial_limit = 0.0f;
+        int photograph_uid = -1;
+        std::vector<ParallaxThumbnailFace> thumbnail_faces;
     };
 
     struct ParallaxFitSummary {
@@ -62,6 +82,11 @@ namespace lfs::training {
         float stage2_sky_fraction = 0.0f;
         bool closed_scene = true;
         bool narrow_sky = false;
+    };
+
+    struct SfmSeedRejection {
+        size_t unresolved = 0;
+        size_t sky = 0;
     };
 
     // Real spherical-harmonics skybox up to degree 3 (16 RGB coefficients) fitted with Adam.
@@ -164,6 +189,7 @@ namespace lfs::training {
         // Enables the directional infinity sky residual map on top of SH3.
         void enable_residual_map(bool use_prior_gate, int width = 1024, int height = 256,
                                  std::int64_t warmup_start_step = 2000, std::int64_t warmup_ramp_steps = 1000);
+        void reconcile_residual_map_domain(bool use_prior_gate, int width, int height);
 
         // Bakes gated residual G(d) * R_sky(d) into `snapshot` when active.
         void bake_residual_to_snapshot(lfs::core::SkyboxSHSnapshot& snapshot) const;
@@ -174,8 +200,8 @@ namespace lfs::training {
             const lfs::core::Tensor& means,
             const lfs::core::Tensor& sh0,
             lfs::core::Tensor& raw_opacities,
-            const std::array<float, 3>& cam_centroid,
-            float r_orb) const;
+            std::span<const std::array<float, 3>> centers,
+            float capture_radius) const;
 
         // Returns true if a distant 3D point (e.g. visual Zone-B landmark) sits in parallax-verified sky
         // with sky/cloud color so it should be excluded from foreground support.
@@ -183,7 +209,8 @@ namespace lfs::training {
             const float pos[3],
             const float rgb[3],
             const std::array<float, 3>& origin,
-            float min_dist) const;
+            float min_dist,
+            bool require_prior_agreement = false) const;
 
         void set_sfm_support(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
                              const lfs::core::Tensor& means);
@@ -192,6 +219,15 @@ namespace lfs::training {
         void prune_sfm_support_by_opacity(
             const lfs::core::Tensor& opacity_raw,
             const std::vector<std::shared_ptr<lfs::core::Camera>>* cameras = nullptr);
+        // Rejects isolated (mean kNN spacing above `unresolved_radius`) and sky-triangulated seeds on a neutral
+        // copy (0 kept, -10 rejected) and prunes the support with it, so a fresh start and a resume rebuild the
+        // same support whatever the model logits are. A fresh start passes its logits to receive the rejections.
+        SfmSeedRejection reject_sfm_seeds(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras,
+                                          const lfs::core::Tensor& means,
+                                          const lfs::core::Tensor& sh0,
+                                          std::span<const std::array<float, 3>> centers,
+                                          float unresolved_radius,
+                                          lfs::core::Tensor* model_opacity = nullptr);
         void build_multiview_thumbs(const std::vector<std::shared_ptr<lfs::core::Camera>>& cameras);
         void clear_multiview_thumbs() noexcept {
             mv_thumb_cams_ = {};
@@ -215,7 +251,8 @@ namespace lfs::training {
                                  const lfs::core::Tensor& photo_chw,
                                  lfs::core::Tensor& fg_seal_out,
                                  lfs::core::Tensor& fg_bwd_out,
-                                 lfs::core::Tensor& seal_depth_out) const;
+                                 lfs::core::Tensor& seal_depth_out,
+                                 const lfs::core::Tensor& validity = {}) const;
 
         // Accumulates per-splat multi-view sky/FG visibility votes for sky-floater pruning.
         void accumulate_sky_floater_votes(
@@ -287,7 +324,10 @@ namespace lfs::training {
         void adopt(State&& state) noexcept;
 
     private:
+        friend struct BackgroundSHTestAccess;
         void populate_multiview_thumbs(const std::vector<ParallaxViewInput>& views);
+        [[nodiscard]] bool residual_domain_complete(bool use_prior_gate, int width, int height) const noexcept;
+        void allocate_residual_domain(bool use_prior_gate, int width, int height);
         int degree_ = kMaxDegree;
         std::int64_t step_ = 0;
         BackgroundSHConfig config_{};

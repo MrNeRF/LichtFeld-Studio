@@ -275,7 +275,8 @@ namespace lfs::training {
     void PPISP::warm_start_exposure_from_render(int uid, const lfs::core::Tensor& raw_rgb,
                                                 const lfs::core::Tensor& gt_rgb, const lfs::core::Tensor& alpha,
                                                 const lfs::core::Tensor& mask, const lfs::core::Tensor& roi_weight,
-                                                bool segment_and_ignore, float damping, float max_abs_ev) {
+                                                bool segment_and_ignore, kernels::AppearanceGradientGate gate,
+                                                float damping, float max_abs_ev) {
         if (!finalized_ || !is_known_frame(uid) || !raw_rgb.is_valid() || !gt_rgb.is_valid()) {
             return;
         }
@@ -298,6 +299,8 @@ namespace lfs::training {
         if (num_pixels <= 0) {
             return;
         }
+        LFS_ASSERT_MSG(kernels::appearance_gradient_gate_valid(gate, w, h),
+                       "PPISP warm-start appearance gate is incomplete");
 
         const auto raw_contig = raw_rgb.is_contiguous() ? raw_rgb : raw_rgb.contiguous();
         const auto gt_contig = gt_rgb.is_contiguous() ? gt_rgb : gt_rgb.contiguous();
@@ -342,12 +345,14 @@ namespace lfs::training {
             kernels::launch_ppisp_warm_start_exposure_u8(
                 raw_contig.ptr<float>(), gt_contig.ptr<uint8_t>(), alpha_ptr, mask_f32_ptr, mask_u8_ptr, roi_ptr,
                 segment_and_ignore, exposure_params_.ptr<float>(), exposure_warm_started_.ptr<int32_t>(),
-                exposure_steps_.ptr<int32_t>(), frame_idx, num_pixels, min_valid_pixels, damping, max_abs_ev, stream);
+                exposure_steps_.ptr<int32_t>(), frame_idx, num_pixels, w, min_valid_pixels, damping, max_abs_ev, stream,
+                gate);
         } else if (gt_contig.dtype() == lfs::core::DataType::Float32) {
             kernels::launch_ppisp_warm_start_exposure_f32(
                 raw_contig.ptr<float>(), gt_contig.ptr<float>(), alpha_ptr, mask_f32_ptr, mask_u8_ptr, roi_ptr,
                 segment_and_ignore, exposure_params_.ptr<float>(), exposure_warm_started_.ptr<int32_t>(),
-                exposure_steps_.ptr<int32_t>(), frame_idx, num_pixels, min_valid_pixels, damping, max_abs_ev, stream);
+                exposure_steps_.ptr<int32_t>(), frame_idx, num_pixels, w, min_valid_pixels, damping, max_abs_ev, stream,
+                gate);
         }
     }
 
@@ -939,7 +944,8 @@ namespace lfs::training {
         return grad_rgb;
     }
 
-    void PPISP::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid) {
+    void PPISP::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
+                                  kernels::AppearanceGradientGate gate) {
         assert(finalized_ && "Must call finalize() before backward_in_place()");
         LFS_ASSERT(grad.is_contiguous() && grad.shape() == rgb.shape());
         const int camera_idx = translate_camera(camera_id);
@@ -947,6 +953,9 @@ namespace lfs::training {
 
         const auto& shape = rgb.shape();
         assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
+        LFS_ASSERT_MSG(
+            kernels::appearance_gradient_gate_valid(gate, static_cast<int>(shape[2]), static_cast<int>(shape[1])),
+            "PPISP appearance gate is incomplete");
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         rgb.sync_to_stream(stream);
@@ -963,7 +972,7 @@ namespace lfs::training {
             crf_params_.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(), exposure_grad_.ptr<float>(),
             vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(), crf_grad_.ptr<float>(), grad.ptr<float>(),
             static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_, camera_idx, frame_idx,
-            stream, /*restoring_highlight_clamp=*/true);
+            stream, /*restoring_highlight_clamp=*/true, gate);
     }
 
     lfs::core::Tensor PPISP::backward_with_controller_params(const lfs::core::Tensor& rgb,
