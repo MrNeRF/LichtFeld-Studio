@@ -135,14 +135,15 @@ namespace lfs::slam {
                         const auto source_frame = first_frame + index;
                         if (!sparse_masks || masks->hasFrameMask(0, source_frame)) {
                             const auto valid = orientExportMask(*masks, source_frame, frame.width, frame.height, mask_rotation);
-                            if (!core::save_png(sidecar, valid.ptr<uint8_t>(), frame.width, frame.height, 1, 8, 1)) {
-                                std::error_code cleanup_error;
-                                core::native_fs::remove(sidecar, cleanup_error);
+                            if (!core::save_png(sidecar, valid.ptr<uint8_t>(), frame.width, frame.height, 1, 8, 1))
                                 throw std::runtime_error(LOC("image_preview.sam_write_failed"));
-                            }
                             ++written_masks;
                         }
                     } catch (const std::exception& e) {
+                        std::error_code cleanup_error;
+                        core::native_fs::remove(sidecar, cleanup_error);
+                        if (cleanup_error)
+                            LOG_WARN("Cannot remove partial mask '{}': {}", core::path_to_utf8(sidecar), cleanup_error.message());
                         mask_error = e.what();
                         LOG_ERROR("Reviewed mask export failed for '{}': {}", core::path_to_utf8(frame.path), mask_error);
                         mask_failed.store(true);

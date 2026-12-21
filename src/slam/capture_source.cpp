@@ -1408,12 +1408,14 @@ namespace lfs::slam {
 
         if (impl_->kind == CaptureSourceKind::Video && !impl_->clips.empty()) {
             const auto selected = selectFrames(range, 0);
+            if (require_complete && selected.empty())
+                return res;
             const auto& times = frameTimes(0);
             if (times.empty()) {
                 core::native_fs::create_directories(output_dir);
                 return res;
             }
-            if (require_complete && !selected.empty()) {
+            if (require_complete) {
                 for (size_t l = 0; l < nlenses; ++l) {
                     if (selected.back() >= frameCount(l))
                         throw std::runtime_error(std::format("{} ({}/{})", LOC("capture.err_export_read_frame"), selected.back(), l + 1));
