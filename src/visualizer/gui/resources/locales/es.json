@@ -4492,6 +4492,7 @@
     "export_use_folder": "Usar {name}",
     "export_destination_exists": "La carpeta {path} ya existe. ¿Quieres sobrescribir los archivos del conjunto de datos o usar {name}?",
     "export_mask_write_failed": "No se pudo escribir la máscara {}",
+    "export_restore_failed": "No se pudo restaurar la exportación anterior. Copia de seguridad: {path}",
     "export_redirected_destination": "El destino de exportación usa un enlace o un punto de unión: {}",
     "dataset_saved_training_failed": "Conjunto de datos guardado en {path}. No se pudo cargar para el entrenamiento: {error}",
     "dataset_exported": "Conjunto de datos exportado a {path}",

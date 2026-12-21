@@ -2283,6 +2283,7 @@ namespace lfs::slam {
                 throw std::runtime_error(LOCF("capture.export_redirected_destination", core::path_to_utf8(path)));
         };
         reject_redirect(root);
+        reject_redirect(root / "sparse" / "0");
         const std::array targets{root / "images", root / "masks", root / "sparse"};
         std::array<std::filesystem::path, targets.size()> resolved_targets;
         for (size_t i = 0; i < targets.size(); ++i) {
@@ -3315,7 +3316,8 @@ namespace lfs::slam {
             core::CameraModelType type = core::CameraModelType::PINHOLE;
         };
 
-        DecodedColmapModel decodeColmapCameraParams(const io::ColmapBinaryCameraRecord& cam) {
+        DecodedColmapModel decodeColmapCameraParams(const io::ColmapBinaryCameraRecord& cam,
+                                                    const bool require_supported_model = false) {
             DecodedColmapModel d;
             const auto& p = cam.params;
             auto make_f32_vec = [](const std::vector<float>& v) {
@@ -3399,6 +3401,8 @@ namespace lfs::slam {
                 d.type = core::CameraModelType::THIN_PRISM_FISHEYE;
                 break;
             default:
+                if (require_supported_model)
+                    throw std::runtime_error(std::format("Unsupported COLMAP camera model {}", cam.model_id));
                 d.fx = p.size() >= 1 ? float(p[0]) : float(cam.width);
                 d.fy = p.size() >= 2 ? float(p[1]) : d.fx;
                 d.cx = p.size() >= 3 ? float(p[2]) : 0.5f * float(cam.width);
@@ -3992,7 +3996,7 @@ namespace lfs::slam {
             if (actual_w <= 0 || actual_h <= 0)
                 continue;
 
-            auto decoded = decodeColmapCameraParams(cam_rec);
+            auto decoded = decodeColmapCameraParams(cam_rec, persist_dataset);
             if (actual_w != static_cast<int>(cam_rec.width) || actual_h != static_cast<int>(cam_rec.height)) {
                 const double sx = double(actual_w) / std::max(1.0, double(cam_rec.width));
                 const double sy = double(actual_h) / std::max(1.0, double(cam_rec.height));
@@ -4132,46 +4136,6 @@ namespace lfs::slam {
                     resolved_mask_path = mask_path;
                 }
 
-                const auto [camera_it, inserted] = persistent_camera_ids.try_emplace(
-                    std::tuple{img.camera_id, actual_w, actual_h},
-                    static_cast<uint32_t>(persistent_cameras.size() + 1));
-                if (inserted) {
-                    auto record = cam_rec;
-                    record.camera_id = camera_it->second;
-                    record.width = actual_w;
-                    record.height = actual_h;
-                    if (record.width != cam_rec.width || record.height != cam_rec.height) {
-                        switch (record.model_id) {
-                        case 0:
-                            record.model_id = 1;
-                            record.params = {decoded.fx, decoded.fy, decoded.cx, decoded.cy};
-                            break;
-                        case 2:
-                        case 3:
-                            record.model_id = 4;
-                            record.params = {decoded.fx, decoded.fy, decoded.cx, decoded.cy, cam_rec.params[3],
-                                             cam_rec.model_id == 3 ? cam_rec.params[4] : 0.0, 0.0, 0.0};
-                            break;
-                        case 1:
-                        case 4:
-                        case 5:
-                        case 6:
-                        case 10:
-                            record.params[0] = decoded.fx;
-                            record.params[1] = decoded.fy;
-                            record.params[2] = decoded.cx;
-                            record.params[3] = decoded.cy;
-                            break;
-                        default:
-                            record.model_id = 1;
-                            record.params = {decoded.fx, decoded.fy, decoded.cx, decoded.cy};
-                            break;
-                        }
-                    }
-                    persistent_cameras.push_back(std::move(record));
-                }
-                auto& record = persistent_images.emplace_back(sparseImageRecord(img, camera_it->second));
-                record.name = published_name;
             }
 
             const glm::dquat q(img.qvec[0], img.qvec[1], img.qvec[2], img.qvec[3]);
@@ -4207,6 +4171,15 @@ namespace lfs::slam {
                 actual_h,
                 static_cast<int>(out_cameras.size()),
                 static_cast<int>(img.camera_id));
+            if (persist_dataset) {
+                const auto [camera_it, inserted] = persistent_camera_ids.try_emplace(
+                    std::tuple{img.camera_id, actual_w, actual_h},
+                    static_cast<uint32_t>(persistent_cameras.size() + 1));
+                if (inserted)
+                    persistent_cameras.push_back(io::make_colmap_binary_camera_record(*cam_obj, camera_it->second));
+                auto& record = persistent_images.emplace_back(sparseImageRecord(img, camera_it->second));
+                record.name = published_name;
+            }
             out_cameras.push_back(std::move(cam_obj));
             if (report_masks)
                 report(DatasetExportPhase::Masks, i + 1, images.size());

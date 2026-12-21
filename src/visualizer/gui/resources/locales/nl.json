@@ -4492,6 +4492,7 @@
     "export_use_folder": "{name} gebruiken",
     "export_destination_exists": "De map {path} bestaat al. Wil je de datasetbestanden overschrijven of {name} gebruiken?",
     "export_mask_write_failed": "Masker {} kon niet worden geschreven",
+    "export_restore_failed": "De vorige export kon niet worden hersteld. Reservekopie: {path}",
     "export_redirected_destination": "De exportbestemming gebruikt een koppeling of verbindingspunt: {}",
     "dataset_saved_training_failed": "Dataset opgeslagen in {path}. Laden voor de training is mislukt: {error}",
     "dataset_exported": "Dataset geëxporteerd naar {path}",

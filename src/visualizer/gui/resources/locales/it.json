@@ -4492,6 +4492,7 @@
     "export_use_folder": "Usa {name}",
     "export_destination_exists": "La cartella {path} esiste già. Vuoi sovrascrivere i file del dataset o usare {name}?",
     "export_mask_write_failed": "Impossibile scrivere la maschera {}",
+    "export_restore_failed": "Impossibile ripristinare l'esportazione precedente. Copia di sicurezza: {path}",
     "export_redirected_destination": "La destinazione di esportazione usa un collegamento o una giunzione: {}",
     "dataset_saved_training_failed": "Dataset salvato in {path}. Impossibile caricarlo per il training: {error}",
     "dataset_exported": "Dataset esportato in {path}",

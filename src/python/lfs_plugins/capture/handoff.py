@@ -8,7 +8,6 @@ import errno
 import math
 import os
 import shutil
-import stat
 import time
 from concurrent.futures import CancelledError
 from itertools import count
@@ -820,44 +819,33 @@ class SlamHandoffMixin:
         )
 
     @staticmethod
-    def _reject_redirected_destination(path: Path) -> None:
-        for component in (path, *path.parents):
-            try:
-                status = component.lstat()
-            except FileNotFoundError:
-                continue
-            if stat.S_ISLNK(status.st_mode) or (
-                getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-            ):
-                raise OSError(lf.ui.tr("capture.export_redirected_destination").format(component))
-
-    @staticmethod
     def _prepare_dataset(
         requested: Path, write, *, cancel: Event | None = None, allow_work_root: bool = False,
         exact_path: bool = False, overwrite: bool = False, validate=None,
     ):
         if cancel is not None and cancel.is_set():
             raise CancelledError()
-        requested = requested.absolute()
-        SlamHandoffMixin._reject_redirected_destination(requested)
+        def reserve(target):
+            # Pin the physical parent, but keep the final component so the
+            # native validator can reject a linked destination root.
+            target = target.parent.resolve() / target.name
+            if validate is not None:
+                validate(target)
+            if overwrite:
+                if target.exists() and not target.is_dir():
+                    raise FileExistsError(f"Output path exists and is not a directory: {target}")
+            elif exact_path and os.path.lexists(target):
+                raise FileExistsError(f"Output folder already exists: {target}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            return target, TemporaryDirectory(prefix=".lfs-colmap-", dir=target.parent, ignore_cleanup_errors=True)
+
         try:
-            requested.parent.mkdir(parents=True, exist_ok=True)
-            temp = TemporaryDirectory(prefix=".lfs-colmap-", dir=requested.parent, ignore_cleanup_errors=True)
+            requested, temp = reserve(requested)
         except OSError as error:
             if not allow_work_root or not (isinstance(error, PermissionError) or error.errno == errno.EROFS):
                 raise
-            requested = Path(_work_root()).absolute() / "exports" / requested.name
-            SlamHandoffMixin._reject_redirected_destination(requested)
-            requested.parent.mkdir(parents=True, exist_ok=True)
-            temp = TemporaryDirectory(prefix=".lfs-colmap-", dir=requested.parent, ignore_cleanup_errors=True)
+            requested, temp = reserve(Path(_work_root()) / "exports" / requested.name)
         try:
-            if validate is not None:
-                validate(requested)
-            if overwrite:
-                if requested.exists() and not requested.is_dir():
-                    raise FileExistsError(f"Output path exists and is not a directory: {requested}")
-            elif exact_path and requested.exists():
-                raise FileExistsError(f"Output folder already exists: {requested}")
             prepared = write(Path(temp.name))
             if cancel is not None and cancel.is_set():
                 raise CancelledError()
@@ -876,20 +864,30 @@ class SlamHandoffMixin:
             exact_path=exact_path, overwrite=overwrite, validate=validate,
         )
         with temp as staging:
-            return SlamHandoffMixin._publish_dataset(
+            destination, backup = SlamHandoffMixin._publish_dataset(
                 Path(staging), requested, cancel=cancel, exact_path=exact_path,
                 overwrite=overwrite, progress=progress, validate=validate,
             )
+        if backup is not None:
+            SlamHandoffMixin._clean_export_backup(backup)
+        return destination
+
+    @staticmethod
+    def _clean_export_backup(backup: Path) -> None:
+        try:
+            shutil.rmtree(backup)
+        except OSError as error:
+            log = getattr(lf, "log", None)
+            if log is not None:
+                log.warn(f"Could not remove Capture export backup '{backup}': {error}")
 
     @staticmethod
     def _publish_dataset(
         staging: Path, requested: Path, *, cancel: Event | None = None,
         exact_path: bool = False, overwrite: bool = False, progress=None, validate=None,
-    ) -> str:
+    ) -> tuple[str, Path | None]:
         if progress is not None:
             progress(5, 0, 0)
-        SlamHandoffMixin._reject_redirected_destination(staging)
-        SlamHandoffMixin._reject_redirected_destination(requested)
         if validate is not None:
             validate(requested)
         if cancel is not None and cancel.is_set():
@@ -923,21 +921,14 @@ class SlamHandoffMixin:
                     for name in replaced:
                         (backup / name).rename(requested / name)
                 except OSError as restore_error:
-                    raise OSError(f"Could not restore the previous dataset. Backup: {backup}") from restore_error
-                shutil.rmtree(backup)
+                    raise OSError(lf.ui.tr("capture.export_restore_failed").format(path=backup)) from restore_error
+                SlamHandoffMixin._clean_export_backup(backup)
                 raise
-            try:
-                shutil.rmtree(backup)
-            except OSError as error:
-                log = getattr(lf, "log", None)
-                if log is not None:
-                    log.warn(f"Could not remove Capture export backup '{backup}': {error}")
-            return str(requested)
+            return str(requested), backup
         for index in count(1):
             if cancel is not None and cancel.is_set():
                 raise CancelledError()
             target = requested if index == 1 else requested.with_name(f"{requested.name}_{index}")
-            SlamHandoffMixin._reject_redirected_destination(target)
             if index != 1 and validate is not None:
                 validate(target)
             try:
@@ -955,7 +946,7 @@ class SlamHandoffMixin:
             except (OSError, CancelledError):
                 shutil.rmtree(target)
                 raise
-            return str(target)
+            return str(target), None
 
     def _start_colmap_export(
         self, target: Path, frame_sel, *, binary: bool, undistort: bool, export_only: bool = False,
@@ -1169,11 +1160,18 @@ class SlamHandoffMixin:
                     with temp as staging:
                         if self._handoff_scene_stale() or cancel.is_set():
                             raise CancelledError()
-                        saved_path = self._publish_dataset(
+                        saved_path, backup = self._publish_dataset(
                             Path(staging), destination, cancel=cancel, exact_path=True, overwrite=overwrite,
                             validate=lambda path: self.session._validate_dataset_destination(str(path)),
                         )
                     self.exported_dataset_dir = saved_path
+                    if backup is not None:
+                        try:
+                            self.pool.submit(self._clean_export_backup, backup)
+                        except RuntimeError as error:
+                            log = getattr(lf, "log", None)
+                            if log is not None:
+                                log.warn(f"Capture export backup retained at '{backup}': {error}")
                 self._configure_training_params_for_handoff(has_masks=False)
                 result = apply_dataset(saved_path) if saved_path is not None else apply_dataset()
                 if saved_path is not None and result is None:

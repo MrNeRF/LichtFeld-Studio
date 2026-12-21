@@ -4492,6 +4492,7 @@
     "export_use_folder": "Użyj {name}",
     "export_destination_exists": "Folder {path} już istnieje. Nadpisać pliki zbioru danych czy użyć {name}?",
     "export_mask_write_failed": "Nie udało się zapisać maski {}",
+    "export_restore_failed": "Nie udało się przywrócić poprzedniego eksportu. Kopia zapasowa: {path}",
     "export_redirected_destination": "Miejsce eksportu korzysta z łącza lub punktu połączenia: {}",
     "dataset_saved_training_failed": "Zbiór danych zapisano w {path}. Nie udało się go wczytać do treningu: {error}",
     "dataset_exported": "Zbiór danych wyeksportowano do {path}",

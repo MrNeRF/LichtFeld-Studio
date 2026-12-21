@@ -4492,6 +4492,7 @@
     "export_use_folder": "Use {name}",
     "export_destination_exists": "The folder {path} already exists. Overwrite its dataset files or use {name}?",
     "export_mask_write_failed": "Could not write mask {}",
+    "export_restore_failed": "Could not restore the previous export. Backup: {path}",
     "export_redirected_destination": "The export destination uses a link or junction: {}",
     "dataset_saved_training_failed": "Dataset saved to {path}. Could not load it for training: {error}",
     "dataset_exported": "Dataset exported to {path}",

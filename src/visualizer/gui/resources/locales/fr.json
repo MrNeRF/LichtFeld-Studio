@@ -4492,6 +4492,7 @@
     "export_use_folder": "Utiliser {name}",
     "export_destination_exists": "Le dossier {path} existe déjà. Écraser les fichiers du jeu de données ou utiliser {name} ?",
     "export_mask_write_failed": "Impossible d’écrire le masque {}",
+    "export_restore_failed": "Impossible de restaurer l'export précédent. Copie de sauvegarde : {path}",
     "export_redirected_destination": "La destination d’exportation utilise un lien ou une jonction : {}",
     "dataset_saved_training_failed": "Jeu de données enregistré dans {path}. Impossible de le charger pour l’entraînement : {error}",
     "dataset_exported": "Jeu de données exporté vers {path}",

@@ -4492,6 +4492,7 @@
     "export_use_folder": "{name} 사용",
     "export_destination_exists": "{path} 폴더가 이미 있습니다. 데이터세트 파일을 덮어쓰거나 {name}을(를) 사용하시겠습니까?",
     "export_mask_write_failed": "마스크 {}을(를) 쓸 수 없습니다",
+    "export_restore_failed": "이전 내보내기를 복원할 수 없습니다. 백업: {path}",
     "export_redirected_destination": "내보내기 대상에 링크 또는 연결 지점이 포함되어 있습니다: {}",
     "dataset_saved_training_failed": "데이터세트를 {path}에 저장했습니다. 학습용으로 불러올 수 없습니다: {error}",
     "dataset_exported": "데이터셋을 {path}에 내보냈습니다",

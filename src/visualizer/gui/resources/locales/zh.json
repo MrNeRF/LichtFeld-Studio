@@ -4492,6 +4492,7 @@
     "export_use_folder": "使用 {name}",
     "export_destination_exists": "文件夹 {path} 已存在。要覆盖其数据集文件，还是使用 {name}？",
     "export_mask_write_failed": "无法写入遮罩 {}",
+    "export_restore_failed": "无法恢复上次导出的内容。备份：{path}",
     "export_redirected_destination": "导出目标使用了链接或目录联接：{}",
     "dataset_saved_training_failed": "数据集已保存到 {path}。无法加载以进行训练：{error}",
     "dataset_exported": "数据集已导出到 {path}",

@@ -4492,6 +4492,7 @@
     "export_use_folder": "{name} を使用",
     "export_destination_exists": "フォルダー {path} は既に存在します。データセットのファイルを上書きしますか、それとも {name} を使用しますか？",
     "export_mask_write_failed": "マスク {} を書き込めませんでした",
+    "export_restore_failed": "前回のエクスポートを復元できませんでした。バックアップ: {path}",
     "export_redirected_destination": "エクスポート先にリンクまたはジャンクションが含まれています: {}",
     "dataset_saved_training_failed": "データセットを {path} に保存しました。トレーニング用に読み込めませんでした: {error}",
     "dataset_exported": "データセットを書き出しました: {path}",

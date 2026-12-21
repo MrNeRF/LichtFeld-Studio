@@ -3925,6 +3925,17 @@ namespace lfs::io {
         return record;
     }
 
+    ColmapBinaryCameraRecord make_colmap_binary_camera_record(const Camera& camera, const uint32_t camera_id) {
+        const auto record = make_colmap_camera_for_scene(camera);
+        return {
+            .camera_id = camera_id,
+            .model_id = record.model_id,
+            .width = static_cast<uint64_t>(record.width),
+            .height = static_cast<uint64_t>(record.height),
+            .params = std::vector<double>(record.params.begin(), record.params.end()),
+        };
+    }
+
     ColmapSparseModelData colmap_model_from_scene(const std::vector<ColmapCameraWriteData>& cameras) {
         ColmapSparseModelData model;
         model.source_binary = true;

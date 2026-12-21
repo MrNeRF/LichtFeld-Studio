@@ -27,7 +27,8 @@ def capture_modules():
     capture_strings = json.loads((LOCALES / "en.json").read_text(encoding="utf-8"))["capture"]
     export_strings = {
         f"capture.{key}": capture_strings[key]
-        for key in ("export_use_folder", "export_destination_exists", "export_redirected_destination", "dataset_saved_training_failed")
+        for key in ("export_use_folder", "export_destination_exists", "export_redirected_destination",
+                    "export_restore_failed", "dataset_saved_training_failed")
     }
     fake_lf = SimpleNamespace(
         has_scene=lambda: False,
@@ -1023,7 +1024,7 @@ def test_capture_persistent_handoff_failure_does_not_retry_elsewhere(capture_mod
     assert not list(tmp_path.iterdir())
 
 
-def test_capture_never_overwrites_a_redirected_destination(capture_modules, tmp_path):
+def test_capture_passes_destination_link_to_native_validation(capture_modules, tmp_path):
     source = tmp_path / "source"
     (source / "images").mkdir(parents=True)
     original = source / "images" / "frame.jpg"
@@ -1035,13 +1036,21 @@ def test_capture_never_overwrites_a_redirected_destination(capture_modules, tmp_
         pytest.skip(str(error))
 
     writer = Mock()
+
+    def validate(path):
+        assert path == destination
+        assert path.is_symlink()
+        raise OSError("link or junction")
+
     with pytest.raises(OSError, match="link or junction"):
-        capture_modules.controller.CaptureController._stage_dataset(destination, writer, overwrite=True)
+        capture_modules.controller.CaptureController._stage_dataset(
+            destination, writer, overwrite=True, validate=validate,
+        )
     writer.assert_not_called()
     assert original.read_bytes() == b"original"
 
 
-@pytest.mark.parametrize("scene_changes", [False, True])
+@pytest.mark.parametrize("scene_changes", [None, "epoch", "session"])
 def test_capture_prepares_before_publication_and_keeps_saved_path_on_load_failure(
     capture_modules, monkeypatch, tmp_path, scene_changes,
 ):
@@ -1074,8 +1083,10 @@ def test_capture_prepares_before_publication_and_keeps_saved_path_on_load_failur
         ctrl.handoff_future.result(timeout=5)
         assert old_image.read_bytes() == b"old"
         assert not (target / "images" / "new.jpg").exists()
-        if scene_changes:
+        if scene_changes == "epoch":
             generation += 1
+        elif scene_changes == "session":
+            ctrl.session = SimpleNamespace(**vars(ctrl.session))
         ctrl._poll_handoff()
     finally:
         ctrl.pool.shutdown(wait=True)

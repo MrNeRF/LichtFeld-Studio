@@ -4492,6 +4492,7 @@
     "export_use_folder": "{name} verwenden",
     "export_destination_exists": "Der Ordner {path} existiert bereits. Datensatzdateien überschreiben oder {name} verwenden?",
     "export_mask_write_failed": "Maske {} konnte nicht geschrieben werden",
+    "export_restore_failed": "Der vorherige Export konnte nicht wiederhergestellt werden. Sicherung: {path}",
     "export_redirected_destination": "Das Exportziel verwendet eine Verknüpfung oder einen Verzeichnisverweis: {}",
     "dataset_saved_training_failed": "Datensatz in {path} gespeichert. Laden für das Training fehlgeschlagen: {error}",
     "dataset_exported": "Datensatz nach {path} exportiert",

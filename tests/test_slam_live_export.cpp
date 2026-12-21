@@ -3665,6 +3665,58 @@ TEST_F(PersistentSlamHandoffTest, FailsBeforeSparseModelWhenGeneratedMaskCannotB
     EXPECT_TRUE(std::filesystem::is_regular_file(mask));
 }
 
+TEST_F(PersistentSlamHandoffTest, AcceptsParentAliasButRejectsDestinationAndSparseLinks) {
+    namespace fs = std::filesystem;
+    const auto output_parent = root / "output";
+    fs::create_directory(output_parent);
+    const auto alias = root / "alias";
+    std::error_code error;
+    fs::create_directory_symlink(output_parent, alias, error);
+    if (error)
+        GTEST_SKIP() << "Cannot create a directory symlink: " << error.message();
+    const auto destination = alias / "new_dataset";
+    EXPECT_NO_THROW(lfs::slam::validateDatasetExportDestination(state, destination));
+    EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, alias), std::runtime_error);
+    fs::create_directories(destination / "sparse");
+    fs::create_directory_symlink(staging, destination / "sparse" / "0", error);
+    ASSERT_FALSE(error) << error.message();
+    EXPECT_THROW(lfs::slam::validateDatasetExportDestination(state, destination), std::runtime_error);
+    EXPECT_TRUE(fs::is_empty(staging));
+}
+
+TEST_F(PersistentSlamHandoffTest, WritesTheIntrinsicsUsedByTheInMemoryCamera) {
+    state.image_width = 64;
+    state.image_height = 48;
+    state.fx = 48.0;
+    state.fy = 42.0;
+    state.cx = 30.0;
+    state.cy = 22.0;
+    for (auto& sample : state.cameras) {
+        sample.image_width = 64;
+        sample.image_height = 48;
+    }
+
+    const auto built = lfs::slam::buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, {}, true);
+    const auto& memory = std::get<lfs::io::LoadedScene>(built.load_result.data).cameras;
+    const auto read = lfs::io::read_colmap_cameras_only(staging / "sparse" / "0");
+    ASSERT_TRUE(read);
+    const auto& saved = std::get<0>(*read);
+    ASSERT_EQ(saved.size(), 2u);
+    ASSERT_EQ(memory.size(), saved.size());
+    EXPECT_EQ(memory.front()->camera_width(), 32);
+    EXPECT_EQ(memory.front()->camera_height(), 24);
+    EXPECT_FLOAT_EQ(memory.front()->focal_x(), 24.0f);
+    EXPECT_FLOAT_EQ(memory.front()->center_y(), 11.0f);
+    for (size_t i = 0; i < saved.size(); ++i) {
+        EXPECT_EQ(saved[i]->camera_width(), memory[i]->camera_width());
+        EXPECT_EQ(saved[i]->camera_height(), memory[i]->camera_height());
+        EXPECT_FLOAT_EQ(saved[i]->focal_x(), memory[i]->focal_x());
+        EXPECT_FLOAT_EQ(saved[i]->focal_y(), memory[i]->focal_y());
+        EXPECT_FLOAT_EQ(saved[i]->center_x(), memory[i]->center_x());
+        EXPECT_FLOAT_EQ(saved[i]->center_y(), memory[i]->center_y());
+    }
+}
+
 TEST_F(PersistentSlamHandoffTest, MaterializesRelativeSourceSymlink) {
     namespace fs = std::filesystem;
     const auto link = root / "relative.png";

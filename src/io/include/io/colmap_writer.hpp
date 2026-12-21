@@ -17,6 +17,10 @@
 #include <string>
 #include <vector>
 
+namespace lfs::core {
+    class Camera;
+}
+
 namespace lfs::io {
 
     struct ColmapBinaryCameraRecord {
@@ -54,6 +58,9 @@ namespace lfs::io {
         double error = 0.0;
         std::vector<ColmapBinaryTrackElement> track;
     };
+
+    [[nodiscard]] LFS_IO_API ColmapBinaryCameraRecord make_colmap_binary_camera_record(
+        const core::Camera& camera, uint32_t camera_id);
 
     [[nodiscard]] LFS_IO_API Result<void> write_colmap_cameras_binary(
         const std::filesystem::path& path,
