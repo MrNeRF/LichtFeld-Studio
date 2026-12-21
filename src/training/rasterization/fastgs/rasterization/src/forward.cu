@@ -678,11 +678,15 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                  (n_tiles_u32 <= 65536u ||
                   static_cast<uint64_t>(n_instances) >= 2ull * static_cast<uint64_t>(n_visible)));
             if (depth_ordered) {
+                cub::DoubleBuffer<uint> query_keys(
+                    static_cast<uint*>(nullptr),
+                    static_cast<uint*>(nullptr));
+                cub::DoubleBuffer<uint> query_values(
+                    static_cast<uint*>(nullptr),
+                    static_cast<uint*>(nullptr));
                 size_t depth_cub_bytes = 0;
                 LFS_CUDA_CHECK_MSG(lfs::core::cuda::DeviceRadixSort::SortPairs(
-                                       nullptr, depth_cub_bytes,
-                                       static_cast<const uint*>(nullptr), static_cast<uint*>(nullptr),
-                                       static_cast<const uint*>(nullptr), static_cast<uint*>(nullptr),
+                                       nullptr, depth_cub_bytes, query_keys, query_values,
                                        n_visible, 0, 32, stream),
                                    "FastGS visible-depth sort query");
                 size_t scan_cub_bytes = 0;
@@ -703,25 +707,33 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                     visible_sort_scratch_size += aligned_bytes;
                     return memory;
                 };
+                // Reuse disjoint lifetimes on the same stream via DoubleBuffer:
+                // - Passing DoubleBuffer lets CUB ping-pong in place instead of allocating two
+                //   extra full-size temporary arrays inside depth_cub_bytes.
+                // - per_primitive_buffers.depth_keys is unused after SortPairs (kPackedKey == false)
+                //   and per_primitive_buffers.offset is overwritten by InclusiveSum afterward.
+                // - work_order_buf.Alternate() is dead once SortPairs finishes, so gather reuses it.
+                // - SortPairs and InclusiveSum run sequentially and share one CUB workspace.
                 auto* work_in = reinterpret_cast<uint*>(allocate(key_bytes));
-                auto* sorted_depth = reinterpret_cast<uint*>(allocate(key_bytes));
-                auto* depth_work_order = reinterpret_cast<uint*>(allocate(key_bytes));
-                auto* ordered_counts = reinterpret_cast<uint*>(allocate(key_bytes));
-                auto* depth_scratch = allocate(depth_cub_bytes);
-                auto* scan_scratch = allocate(scan_cub_bytes);
+                auto* work_alt = reinterpret_cast<uint*>(allocate(key_bytes));
+                auto* cub_scratch = allocate(std::max(depth_cub_bytes, scan_cub_bytes));
                 kernels::forward::iota_u32_cu<<<div_round_up(static_cast<uint>(n_visible), 256u), 256, 0, stream>>>(
                     work_in, static_cast<uint>(n_visible));
                 LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.depth_work_iota");
+                cub::DoubleBuffer<uint> depth_keys_buf(per_primitive_buffers.depth_keys, per_primitive_buffers.offset);
+                cub::DoubleBuffer<uint> work_order_buf(work_in, work_alt);
                 LFS_CUDA_CHECK_MSG(lfs::core::cuda::DeviceRadixSort::SortPairs(
-                                       depth_scratch, depth_cub_bytes, per_primitive_buffers.depth_keys, sorted_depth,
-                                       work_in, depth_work_order, n_visible, 0, 32, stream),
+                                       cub_scratch, depth_cub_bytes, depth_keys_buf, work_order_buf,
+                                       n_visible, 0, 32, stream),
                                    "FastGS stable visible-depth sort");
+                uint* const depth_work_order = work_order_buf.Current();
+                uint* const ordered_counts = work_order_buf.Alternate();
                 kernels::forward::gather_depth_ordered_counts_cu<<<div_round_up(static_cast<uint>(n_visible), 256u), 256, 0, stream>>>(
                     depth_work_order, per_primitive_buffers.n_touched_tiles,
                     ordered_counts, static_cast<uint>(n_visible));
                 LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.depth_ordered_counts");
                 LFS_CUDA_CHECK_MSG(cub::DeviceScan::InclusiveSum(
-                                       scan_scratch, scan_cub_bytes,
+                                       cub_scratch, scan_cub_bytes,
                                        ordered_counts, per_primitive_buffers.offset, n_visible, stream),
                                    "FastGS depth-ordered instance offsets");
                 const int tile_bits = std::max(1, key_end_bit - kInstanceDepthBits);

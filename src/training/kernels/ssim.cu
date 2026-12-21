@@ -2410,7 +2410,7 @@ namespace lfs::training::kernels {
                 img1.ptr<float>(),
                 img2_ptr,
                 workspace.ssim_map.ptr<float>(),
-                workspace.cs_map.ptr<float>(),
+                workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr,
                 workspace.dm_dmu1.ptr<__half>(),
                 workspace.dm_dsigma1_sq.ptr<__half>(),
                 workspace.dm_dsigma12.ptr<__half>());
@@ -2550,7 +2550,7 @@ namespace lfs::training::kernels {
                 workspace.dm_dsigma1_sq.ptr<__half>(),
                 workspace.dm_dsigma12.ptr<__half>(),
                 workspace.ssim_map.ptr<float>(),
-                workspace.cs_map.ptr<float>());
+                workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr);
             LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.fused_l1_forward");
 
             launch_fused_l1_ssim_mean_device(
@@ -2666,7 +2666,7 @@ namespace lfs::training::kernels {
                 workspace.raw_dm_dsigma1_sq.ptr<__half>(),
                 workspace.raw_dm_dsigma12.ptr<__half>(),
                 workspace.ssim_map.ptr<float>(),
-                workspace.cs_map.ptr<float>());
+                workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr);
             LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.decoupled_fused_l1_forward");
 
             launch_fused_l1_ssim_mean_device(
@@ -2917,7 +2917,7 @@ namespace lfs::training::kernels {
                     workspace.dm_dsigma1_sq.ptr<__half>(),
                     workspace.dm_dsigma12.ptr<__half>(),
                     workspace.ssim_map.ptr<float>(),
-                    workspace.cs_map.ptr<float>());
+                    workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr);
                 LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.masked_fused_l1_forward");
 
                 launch_masked_fused_l1_ssim_mean_device(
@@ -3122,7 +3122,7 @@ namespace lfs::training::kernels {
                     workspace.raw_dm_dsigma1_sq.ptr<__half>(),
                     workspace.raw_dm_dsigma12.ptr<__half>(),
                     workspace.ssim_map.ptr<float>(),
-                    workspace.cs_map.ptr<float>());
+                    workspace.cs_map.is_valid() ? workspace.cs_map.ptr<float>() : nullptr);
                 LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.masked_decoupled_fused_l1_forward");
 
                 launch_masked_fused_l1_ssim_mean_device(
@@ -3221,6 +3221,17 @@ namespace lfs::training::kernels {
             const float err = fmaxf(1.0f - sum * inv_c, 0.0f);
             error_map[idx] = square ? err * err : err;
         }
+
+        __global__ void ssim_to_error_map_inplace_kernel(
+            float* __restrict__ map,
+            int HW, bool square) {
+
+            const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+            if (idx >= HW)
+                return;
+            const float err = fmaxf(1.0f - map[idx], 0.0f);
+            map[idx] = square ? err * err : err;
+        }
     } // namespace
 
     void launch_ssim_to_error_map(
@@ -3256,11 +3267,19 @@ namespace lfs::training::kernels {
         dim3 grid((HW + THREADS - 1) / THREADS);
         dim3 block(THREADS);
 
-        ssim_to_error_map_kernel<<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
-            ssim_map.ptr<float>(),
-            error_map.ptr<float>(),
-            C, H, W, square);
-        LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.to_error_map");
+        if (C == 1 && ssim_map.data_ptr() == error_map.data_ptr()) {
+            ssim_to_error_map_inplace_kernel<<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                error_map.ptr<float>(), HW, square);
+            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.to_error_map");
+        } else {
+            LFS_ASSERT_MSG(ssim_map.data_ptr() != error_map.data_ptr(),
+                           "Multi-channel SSIM to error map conversion cannot alias input and output");
+            ssim_to_error_map_kernel<<<grid, block, 0, lfs::core::getCurrentCUDAStream()>>>(
+                ssim_map.ptr<float>(),
+                error_map.ptr<float>(),
+                C, H, W, square);
+            LFS_CUDA_LAUNCH_CHECK(lfs::core::getCurrentCUDAStream(), "training.ssim.to_error_map");
+        }
     }
 
     // =========================================================================
@@ -3506,8 +3525,14 @@ namespace lfs::training::kernels {
                             sharp.p[k][q] = __float2half(0.f);
                         blurred[q] = {__float2half2_rn(0.f), __float2half2_rn(0.f)};
                     }
-                    if (in_image)
-                        ssim_map[b * num_pix + pix] = cs_map[b * num_pix + pix] = blend_map[b * num_pix + pix] = 1.f;
+                    if (in_image) {
+                        const int out_idx = b * num_pix + pix;
+                        if (ssim_map)
+                            ssim_map[out_idx] = 1.f;
+                        if (cs_map)
+                            cs_map[out_idx] = 1.f;
+                        blend_map[out_idx] = 1.f;
+                    }
                     return;
                 }
             }
@@ -3588,9 +3613,12 @@ namespace lfs::training::kernels {
             if (in_image) {
                 const float inv_c = 1.f / static_cast<float>(CH);
                 const bool kept = !Masked || center > 0.f;
-                ssim_map[b * num_pix + pix] = kept ? ssim_sum * inv_c : 1.f;
-                cs_map[b * num_pix + pix] = kept ? cs_sum * inv_c : 1.f;
-                blend_map[b * num_pix + pix] = kept ? blend_sum * inv_c : 1.f;
+                const int out_idx = b * num_pix + pix;
+                if (ssim_map)
+                    ssim_map[out_idx] = kept ? ssim_sum * inv_c : 1.f;
+                if (cs_map)
+                    cs_map[out_idx] = kept ? cs_sum * inv_c : 1.f;
+                blend_map[out_idx] = kept ? blend_sum * inv_c : 1.f;
             }
         }
 
@@ -3697,7 +3725,8 @@ namespace lfs::training::kernels {
     BlurTolerantResult blur_tolerant_loss(const lfs::core::Tensor& corrected_input, const lfs::core::Tensor& raw_input,
                                           const lfs::core::Tensor& target_input, const lfs::core::Tensor& weight,
                                           const float ssim_weight, const float blur_sigma, LossWorkspaceArena& arena,
-                                          const float denominator, const core::Tensor& validity, const int bands) {
+                                          const float denominator, const core::Tensor& validity, const int bands,
+                                          const DensifyMap densify_map) {
         using lfs::core::DataType;
         using lfs::core::Tensor;
         validate_loss_weight(ssim_weight);
@@ -3731,8 +3760,8 @@ namespace lfs::training::kernels {
             using TargetT = std::remove_cv_t<std::remove_pointer_t<decltype(y)>>;
             using MaskT = std::remove_cv_t<std::remove_pointer_t<decltype(m)>>;
             constexpr bool Masked = std::is_same_v<std::remove_reference_t<decltype(aws)>, MaskedDecoupledFusedL1SSIMWorkspace>;
-            arena.ensure_blur_outputs(dims, Masked);
-            const int count = bands > 0 ? bands : (static_cast<size_t>(H) * W >= 4'000'000 ? 4 : 1);
+            arena.ensure_blur_outputs(dims, Masked, densify_map);
+            const int count = blur_tolerant_band_count(H, W, bands);
             const int blocks = static_cast<int>(grid.y);
             const int stride = (blocks - 1) / count + 1;
             const bool banded = stride < blocks;
@@ -3798,7 +3827,8 @@ namespace lfs::training::kernels {
                     BlurBand band{first * BLOCK_Y, band_rows * W, first * BLOCK_Y};
                     blurTolerantForwardCUDA<Masked, R, TargetT, MaskT><<<extended, block, 0, stream>>>(
                         H, W, C, ssim_weight, corrected.ptr<float>(), raw.ptr<float>(), y, m, centers, band, taps, sharp, blurred,
-                        aws.ssim_map.template ptr<float>(), aws.cs_map.template ptr<float>(), blend_map);
+                        aws.ssim_map.is_valid() ? aws.ssim_map.template ptr<float>() : nullptr,
+                        aws.cs_map.is_valid() ? aws.cs_map.template ptr<float>() : nullptr, blend_map);
                     LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_forward");
                     if (end == blocks) {
                         // One full-frame reduction in the original order, including valid padding.
@@ -3866,6 +3896,18 @@ namespace lfs::training::kernels {
             return align_up_bytes(total);
         }
 
+        bool is_blur_kind(const LossWorkspaceArena::Kind kind) {
+            return kind == LossWorkspaceArena::Kind::Blur || kind == LossWorkspaceArena::Kind::MaskedBlur;
+        }
+
+        bool blur_has_ssim(const DensifyMap densify_map) {
+            return densify_map == DensifyMap::Ssim || densify_map == DensifyMap::Both;
+        }
+
+        bool blur_has_cs(const DensifyMap densify_map) {
+            return densify_map == DensifyMap::ContrastStructure || densify_map == DensifyMap::Both;
+        }
+
         void ensure_independent_cs_map(lfs::core::Tensor& cs_map, const lfs::core::Tensor& ssim_map) {
             if (!ssim_map.is_valid())
                 return;
@@ -3880,12 +3922,21 @@ namespace lfs::training::kernels {
                          ? lfs::core::Tensor::empty_exact(ssim_map.shape(), ssim_map.dtype())
                          : lfs::core::Tensor::empty(ssim_map.shape(), ssim_map.device(), ssim_map.dtype());
         }
+
+        void sync_independent_cs_map(lfs::core::Tensor& cs_map, const lfs::core::Tensor& ssim_map,
+                                     const LossWorkspaceArena* arena) {
+            if (!arena || arena->want_cs_map()) {
+                ensure_independent_cs_map(cs_map, ssim_map);
+            } else {
+                cs_map = {};
+            }
+        }
     } // namespace
 
     void SSIMWorkspace::ensure_size(const std::vector<size_t>& shape) {
         if (arena) {
             arena->ensure_pure_ssim(shape);
-            ensure_independent_cs_map(cs_map, ssim_map);
+            sync_independent_cs_map(cs_map, ssim_map, arena);
             return;
         }
         if (allocated_shape != shape) {
@@ -3909,7 +3960,7 @@ namespace lfs::training::kernels {
     void FusedL1SSIMWorkspace::ensure_size(const std::vector<size_t>& shape) {
         if (arena) {
             arena->ensure_fused(shape);
-            ensure_independent_cs_map(cs_map, ssim_map);
+            sync_independent_cs_map(cs_map, ssim_map, arena);
             return;
         }
         if (allocated_shape != shape) {
@@ -3934,7 +3985,7 @@ namespace lfs::training::kernels {
     void DecoupledFusedL1SSIMWorkspace::ensure_size(const std::vector<size_t>& shape) {
         if (arena) {
             arena->ensure_decoupled(shape);
-            ensure_independent_cs_map(cs_map, ssim_map);
+            sync_independent_cs_map(cs_map, ssim_map, arena);
             return;
         }
         if (allocated_shape != shape) {
@@ -3960,7 +4011,7 @@ namespace lfs::training::kernels {
     void MaskedFusedL1SSIMWorkspace::ensure_size(const std::vector<size_t>& shape) {
         if (arena) {
             arena->ensure_masked_fused(shape);
-            ensure_independent_cs_map(cs_map, ssim_map);
+            sync_independent_cs_map(cs_map, ssim_map, arena);
             return;
         }
         if (allocated_shape != shape) {
@@ -3986,7 +4037,7 @@ namespace lfs::training::kernels {
     void MaskedDecoupledFusedL1SSIMWorkspace::ensure_size(const std::vector<size_t>& shape) {
         if (arena) {
             arena->ensure_masked_decoupled(shape);
-            ensure_independent_cs_map(cs_map, ssim_map);
+            sync_independent_cs_map(cs_map, ssim_map, arena);
             return;
         }
         if (allocated_shape != shape) {
@@ -4092,10 +4143,67 @@ namespace lfs::training::kernels {
         });
     }
 
+    size_t LossWorkspaceArena::blur_layout_bytes(const std::vector<size_t>& shape, const bool masked,
+                                                 const DensifyMap densify_map) {
+        std::vector<size_t> map_shape = shape;
+        map_shape[1] = 1;
+        const size_t map_bytes = field_bytes(map_shape, lfs::core::DataType::Float32);
+        return pack_fields({
+            blur_has_ssim(densify_map) ? map_bytes : 0,
+            blur_has_cs(densify_map) ? map_bytes : 0,
+            field_bytes(shape, lfs::core::DataType::Float32),
+            (masked ? 2048 : 1024) * sizeof(float),
+            sizeof(float),
+            masked ? sizeof(float) : 0,
+        });
+    }
+
     size_t LossWorkspaceArena::max_variant_bytes(const std::vector<size_t>& shape) {
         return std::max({fused_layout_bytes(shape), pure_ssim_layout_bytes(shape),
                          decoupled_layout_bytes(shape), masked_fused_layout_bytes(shape),
                          masked_decoupled_layout_bytes(shape)});
+    }
+
+    bool LossWorkspaceArena::has_arena_cs_map() const {
+        return is_blur_kind(active_kind_) && blur_has_cs(active_blur_densify_map_);
+    }
+
+    size_t LossWorkspaceArena::independent_cs_bytes() const {
+        if (is_blur_kind(active_kind_)) {
+            return 0;
+        }
+        auto cs_bytes = [](const lfs::core::Tensor& t) -> size_t {
+            return t.is_valid() && t.numel() > 0 ? t.bytes() : 0;
+        };
+        return cs_bytes(fused_.cs_map) + cs_bytes(pure_ssim_.cs_map) + cs_bytes(decoupled_.cs_map) +
+               cs_bytes(masked_fused_.cs_map) + cs_bytes(masked_decoupled_.cs_map);
+    }
+
+    lfs::core::Tensor LossWorkspaceArena::active_densify_map(const bool contrast_structure) const {
+        switch (active_kind_) {
+        case Kind::Fused:
+            return contrast_structure ? fused_.cs_map : fused_.ssim_map;
+        case Kind::PureSSIM:
+            return contrast_structure ? pure_ssim_.cs_map : pure_ssim_.ssim_map;
+        case Kind::Blur:
+        case Kind::Decoupled:
+            return contrast_structure ? decoupled_.cs_map : decoupled_.ssim_map;
+        case Kind::MaskedFused:
+            return contrast_structure ? masked_fused_.cs_map : masked_fused_.ssim_map;
+        case Kind::MaskedBlur:
+        case Kind::MaskedDecoupled:
+            return contrast_structure ? masked_decoupled_.cs_map : masked_decoupled_.ssim_map;
+        case Kind::None:
+            return {};
+        }
+        return {};
+    }
+
+    void LossWorkspaceArena::set_want_cs_map(const bool want) {
+        want_cs_map_ = want;
+        if (!want && !has_arena_cs_map()) {
+            release_independent_cs_maps();
+        }
     }
 
     size_t LossWorkspaceArena::required_bytes() const {
@@ -4108,9 +4216,9 @@ namespace lfs::training::kernels {
         case Kind::PureSSIM:
             return pure_ssim_layout_bytes(active_shape_, active_step_partials_);
         case Kind::Blur:
-            return decoupled_layout_bytes(active_shape_, true);
+            return blur_layout_bytes(active_shape_, false, active_blur_densify_map_);
         case Kind::MaskedBlur:
-            return masked_decoupled_layout_bytes(active_shape_, true);
+            return blur_layout_bytes(active_shape_, true, active_blur_densify_map_);
         case Kind::Decoupled:
             return decoupled_layout_bytes(active_shape_, active_step_partials_);
         case Kind::MaskedFused:
@@ -4123,7 +4231,7 @@ namespace lfs::training::kernels {
         return 0;
     }
 
-    void LossWorkspaceArena::replace_storage_exact(const size_t bytes) {
+    void LossWorkspaceArena::replace_storage_exact(const size_t bytes, const bool clear_independent_cs) {
         const size_t required_capacity = align_up_bytes(bytes);
         LFS_ASSERT_MSG(required_capacity > 0,
                        "LossWorkspaceArena cannot allocate an empty active layout");
@@ -4135,6 +4243,9 @@ namespace lfs::training::kernels {
         }
 
         clear_all_views();
+        if (clear_independent_cs) {
+            release_independent_cs_maps();
+        }
         storage_ = std::move(new_storage);
         capacity_bytes_ = required_capacity;
         active_kind_ = Kind::None;
@@ -4158,7 +4269,15 @@ namespace lfs::training::kernels {
         // Variant switches, including moving the partials to or from the step
         // allocator, are exact in either direction. Within one variant, shape
         // changes only grow; smaller shapes rebind into the retained block.
-        replace_storage_exact(required_capacity);
+        replace_storage_exact(required_capacity, variant_changed && active_kind_ != kind);
+    }
+
+    void LossWorkspaceArena::release_independent_cs_maps() {
+        fused_.cs_map = {};
+        pure_ssim_.cs_map = {};
+        decoupled_.cs_map = {};
+        masked_fused_.cs_map = {};
+        masked_decoupled_.cs_map = {};
     }
 
     void LossWorkspaceArena::clear_all_views() {
@@ -4222,6 +4341,10 @@ namespace lfs::training::kernels {
         clear_decoupled(decoupled_);
         clear_masked(masked_fused_);
         clear_masked_dec(masked_decoupled_);
+        if (has_arena_cs_map()) {
+            decoupled_.cs_map = {};
+            masked_decoupled_.cs_map = {};
+        }
         fused_.arena = this;
         pure_ssim_.arena = this;
         decoupled_.arena = this;
@@ -4330,17 +4453,15 @@ namespace lfs::training::kernels {
         pure_ssim_.arena = this;
     }
 
-    void LossWorkspaceArena::bind_decoupled(const std::vector<size_t>& shape, const bool partials) {
+    void LossWorkspaceArena::bind_decoupled(const std::vector<size_t>& shape) {
         std::vector<size_t> map_shape = shape;
         map_shape[1] = 1;
         size_t off = 0;
         decoupled_.ssim_map = make_view(off, map_shape, lfs::core::DataType::Float32);
-        if (partials) {
-            decoupled_.app_dm_dmu1 = partial_view(off, shape);
-            decoupled_.raw_dm_dmu1 = partial_view(off, shape);
-            decoupled_.raw_dm_dsigma1_sq = partial_view(off, shape);
-            decoupled_.raw_dm_dsigma12 = partial_view(off, shape);
-        }
+        decoupled_.app_dm_dmu1 = partial_view(off, shape);
+        decoupled_.raw_dm_dmu1 = partial_view(off, shape);
+        decoupled_.raw_dm_dsigma1_sq = partial_view(off, shape);
+        decoupled_.raw_dm_dsigma12 = partial_view(off, shape);
         decoupled_.grad_corrected = make_view(off, shape, lfs::core::DataType::Float32);
         decoupled_.reduction_temp = make_view(off, {1024}, lfs::core::DataType::Float32);
         decoupled_.reduction_result = make_view(off, {1}, lfs::core::DataType::Float32);
@@ -4364,17 +4485,15 @@ namespace lfs::training::kernels {
         masked_fused_.arena = this;
     }
 
-    void LossWorkspaceArena::bind_masked_decoupled(const std::vector<size_t>& shape, const bool partials) {
+    void LossWorkspaceArena::bind_masked_decoupled(const std::vector<size_t>& shape) {
         std::vector<size_t> map_shape = shape;
         map_shape[1] = 1;
         size_t off = 0;
         masked_decoupled_.ssim_map = make_view(off, map_shape, lfs::core::DataType::Float32);
-        if (partials) {
-            masked_decoupled_.app_dm_dmu1 = partial_view(off, shape);
-            masked_decoupled_.raw_dm_dmu1 = partial_view(off, shape);
-            masked_decoupled_.raw_dm_dsigma1_sq = partial_view(off, shape);
-            masked_decoupled_.raw_dm_dsigma12 = partial_view(off, shape);
-        }
+        masked_decoupled_.app_dm_dmu1 = partial_view(off, shape);
+        masked_decoupled_.raw_dm_dmu1 = partial_view(off, shape);
+        masked_decoupled_.raw_dm_dsigma1_sq = partial_view(off, shape);
+        masked_decoupled_.raw_dm_dsigma12 = partial_view(off, shape);
         masked_decoupled_.grad_corrected = make_view(off, shape, lfs::core::DataType::Float32);
         masked_decoupled_.reduction_temp = make_view(off, {2048}, lfs::core::DataType::Float32);
         masked_decoupled_.masked_loss = make_view(off, {1}, lfs::core::DataType::Float32);
@@ -4383,21 +4502,69 @@ namespace lfs::training::kernels {
         masked_decoupled_.arena = this;
     }
 
-    void LossWorkspaceArena::ensure_blur_outputs(const std::vector<size_t>& shape, const bool masked) {
+    void LossWorkspaceArena::bind_blur(const std::vector<size_t>& shape, const bool masked,
+                                       const DensifyMap densify_map) {
+        std::vector<size_t> map_shape = shape;
+        map_shape[1] = 1;
+        const bool has_ssim = blur_has_ssim(densify_map);
+        const bool has_cs = blur_has_cs(densify_map);
+        size_t off = 0;
+        if (masked) {
+            if (has_ssim)
+                masked_decoupled_.ssim_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+            if (has_cs)
+                masked_decoupled_.cs_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+            masked_decoupled_.grad_corrected = make_view(off, shape, lfs::core::DataType::Float32);
+            masked_decoupled_.reduction_temp = make_view(off, {2048}, lfs::core::DataType::Float32);
+            masked_decoupled_.masked_loss = make_view(off, {1}, lfs::core::DataType::Float32);
+            masked_decoupled_.mask_sum = make_view(off, {1}, lfs::core::DataType::Float32);
+            masked_decoupled_.allocated_shape = shape;
+            masked_decoupled_.arena = this;
+        } else {
+            if (has_ssim)
+                decoupled_.ssim_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+            if (has_cs)
+                decoupled_.cs_map = make_view(off, map_shape, lfs::core::DataType::Float32);
+            decoupled_.grad_corrected = make_view(off, shape, lfs::core::DataType::Float32);
+            decoupled_.reduction_temp = make_view(off, {1024}, lfs::core::DataType::Float32);
+            decoupled_.reduction_result = make_view(off, {1}, lfs::core::DataType::Float32);
+            decoupled_.allocated_shape = shape;
+            decoupled_.arena = this;
+        }
+    }
+
+    void LossWorkspaceArena::ensure_blur_outputs(const std::vector<size_t>& shape, const bool masked,
+                                                 const DensifyMap densify_map) {
         const Kind kind = masked ? Kind::MaskedBlur : Kind::Blur;
-        ensure_capacity_for(kind, masked ? masked_decoupled_layout_bytes(shape, true) : decoupled_layout_bytes(shape, true));
-        auto& map = masked ? masked_decoupled_.ssim_map : decoupled_.ssim_map;
-        if (active_kind_ != kind || active_shape_ != shape || !map.is_valid()) {
+        const size_t required_capacity = align_up_bytes(blur_layout_bytes(shape, masked, densify_map));
+        const bool densify_changed = active_kind_ == kind && active_blur_densify_map_ != densify_map;
+        if (densify_changed && storage_.is_valid() && capacity_bytes_ == required_capacity) {
+            // Identical physical capacity (e.g., Ssim <-> ContrastStructure): rebind in place.
+            const auto stream = lfs::core::getCurrentCUDAStream();
+            if (storage_.stream() != stream) {
+                storage_.set_stream(stream);
+            }
+        } else if (densify_changed) {
+            replace_storage_exact(required_capacity, /*clear_independent_cs=*/true);
+        } else {
+            ensure_capacity_for(kind, required_capacity);
+        }
+        const auto& grad = masked ? masked_decoupled_.grad_corrected : decoupled_.grad_corrected;
+        const auto& ssim_map = masked ? masked_decoupled_.ssim_map : decoupled_.ssim_map;
+        const auto& cs_map = masked ? masked_decoupled_.cs_map : decoupled_.cs_map;
+        const bool outputs_ready = grad.is_valid() &&
+                                   (!blur_has_ssim(densify_map) || ssim_map.is_valid()) &&
+                                   (!blur_has_cs(densify_map) || cs_map.is_valid());
+        if (active_kind_ != kind || active_shape_ != shape ||
+            active_blur_densify_map_ != densify_map || !outputs_ready) {
             clear_all_views();
-            if (masked)
-                bind_masked_decoupled(shape, false);
-            else
-                bind_decoupled(shape, false);
+            release_independent_cs_maps();
+            bind_blur(shape, masked, densify_map);
             active_kind_ = kind;
             active_shape_ = shape;
+            active_blur_densify_map_ = densify_map;
             active_step_partials_ = static_cast<bool>(step_scratch_);
         }
-        ensure_independent_cs_map(masked ? masked_decoupled_.cs_map : decoupled_.cs_map, map);
     }
 
     FusedL1SSIMWorkspace& LossWorkspaceArena::ensure_fused(const std::vector<size_t>& shape) {
@@ -4483,12 +4650,14 @@ namespace lfs::training::kernels {
         }
 
         const bool step_partials = active_step_partials_;
+        const DensifyMap blur_map = active_blur_densify_map_;
         replace_storage_exact(required_capacity);
         if (step_partials) {
             // The views are carved again with the next step's partials.
             active_kind_ = kind;
             active_shape_ = shape;
             active_step_partials_ = true;
+            active_blur_densify_map_ = blur_map;
             return;
         }
         switch (kind) {
@@ -4499,10 +4668,10 @@ namespace lfs::training::kernels {
             bind_pure_ssim(shape);
             break;
         case Kind::Blur:
-            bind_decoupled(shape, false);
+            bind_blur(shape, false, blur_map);
             break;
         case Kind::MaskedBlur:
-            bind_masked_decoupled(shape, false);
+            bind_blur(shape, true, blur_map);
             break;
         case Kind::Decoupled:
             bind_decoupled(shape);
@@ -4518,16 +4687,19 @@ namespace lfs::training::kernels {
         }
         active_kind_ = kind;
         active_shape_ = shape;
+        active_blur_densify_map_ = blur_map;
     }
 
     void LossWorkspaceArena::reset() {
         clear_all_views();
+        release_independent_cs_maps();
         storage_ = {};
         step_fallback_ = {};
         capacity_bytes_ = 0;
         active_kind_ = Kind::None;
         active_shape_.clear();
         active_step_partials_ = false;
+        active_blur_densify_map_ = DensifyMap::Both;
     }
 
 } // namespace lfs::training::kernels

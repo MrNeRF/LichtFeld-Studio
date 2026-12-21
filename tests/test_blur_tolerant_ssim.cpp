@@ -4,6 +4,7 @@
 
 // Blur-tolerant SSIM: the sigma rule, the plain-SSIM path below it, and the gradient of the blurred branch.
 
+#include "core/alloc_counter.hpp"
 #include "core/camera.hpp"
 #include "core/parameters.hpp"
 #include "core/scene.hpp"
@@ -300,7 +301,18 @@ TEST(BlurTolerantSsim, SharedAngularScaleChangesContinuously) {
     EXPECT_FLOAT_EQ(sigma(4000), 1.5f);
 }
 
-TEST(BlurTolerantSsim, FourBandsPreserveGlobalLossAndBothGradients) {
+TEST(BlurTolerantSsim, AutomaticBandThresholdMatchesFourAndEightMegapixels) {
+    EXPECT_EQ(blur_tolerant_band_count(1999, 2000), 1);
+    EXPECT_EQ(blur_tolerant_band_count(2000, 2000), 4);
+    EXPECT_EQ(blur_tolerant_band_count(2000, 3999), 4);
+    EXPECT_EQ(blur_tolerant_band_count(2000, 4000), 8);
+    EXPECT_EQ(blur_tolerant_band_count(2912, 2912), 8);
+    EXPECT_EQ(blur_tolerant_band_count(3840, 3840), 8);
+    EXPECT_EQ(blur_tolerant_band_count(3840, 3840, 1), 1);
+    EXPECT_EQ(blur_tolerant_band_count(128, 128, 8), 8);
+}
+
+TEST(BlurTolerantSsim, FourAndEightBandsPreserveGlobalLossAndBothGradients) {
     constexpr size_t H = 231, W = 117;
     const auto image = random_image(H, W, 11);
     const auto raw = random_image(H, W, 12);
@@ -310,17 +322,104 @@ TEST(BlurTolerantSsim, FourBandsPreserveGlobalLossAndBothGradients) {
         SCOPED_TRACE(mode);
         const auto weight = mode ? mask : Tensor{};
         const auto validity = mode == 2 ? mask.gt(0.f).to(DataType::Float32) : Tensor{};
-        LossWorkspaceArena full, bands;
+        LossWorkspaceArena full, bands4, bands8;
         const auto run = [&](LossWorkspaceArena& arena, int count) {
             return blur_tolerant_loss(image, raw, target, weight, 0.22f, 1.5f, arena, 0.f, validity, count);
         };
         const auto a = run(full, 1);
-        const auto b = run(bands, 4);
-        EXPECT_LT(bands.allocated_bytes(), full.allocated_bytes());
-        EXPECT_EQ(a.mask_sum_value, b.mask_sum_value);
-        expect_identical(a.loss, b.loss);
-        expect_identical(a.grad_corrected, b.grad_corrected);
-        ASSERT_TRUE(a.raw && b.raw);
-        expect_identical(a.raw->precomputed, b.raw->precomputed);
+        const auto b = run(bands4, 4);
+        const auto c = run(bands8, 8);
+        EXPECT_LT(bands4.allocated_bytes(), full.allocated_bytes());
+        EXPECT_LT(bands8.allocated_bytes(), bands4.allocated_bytes());
+        for (const auto& pair : {std::pair{&b, &bands4}, std::pair{&c, &bands8}}) {
+            EXPECT_EQ(a.mask_sum_value, pair.first->mask_sum_value);
+            expect_identical(a.loss, pair.first->loss);
+            expect_identical(a.grad_corrected, pair.first->grad_corrected);
+            ASSERT_TRUE(a.raw && pair.first->raw);
+            expect_identical(a.raw->precomputed, pair.first->raw->precomputed);
+            expect_identical(full.active_densify_map(false), pair.second->active_densify_map(false));
+            expect_identical(full.active_densify_map(true), pair.second->active_densify_map(true));
+        }
+    }
+}
+
+TEST(BlurTolerantSsim, DensifyMapPolicyShrinksArenaAndPreservesExactOutputs) {
+    constexpr size_t H = 128, W = 128;
+    const auto image = random_image(H, W, 31);
+    const auto raw = random_image(H, W, 32);
+    const auto target = box_blurred(raw);
+    const auto mask = fixed_values(0, H, W, 77, 0.1f, 1.5f, true);
+    for (const bool masked : {false, true}) {
+        SCOPED_TRACE(masked);
+        const auto weight = masked ? mask : Tensor{};
+        LossWorkspaceArena ref_arena;
+        const auto ref = blur_tolerant_loss(image, raw, target, weight, 0.22f, 1.5f, ref_arena, 0.f, {}, 4,
+                                            DensifyMap::Both);
+        const auto ref_ssim = ref_arena.active_densify_map(false);
+        const auto ref_cs = ref_arena.active_densify_map(true);
+        ASSERT_TRUE(ref_ssim.is_valid() && ref_cs.is_valid());
+        const size_t both_req = ref_arena.required_bytes();
+
+        // Separate arena exercises live transitions without aliasing the reference outputs.
+        LossWorkspaceArena arena;
+        const auto run_policy = [&](DensifyMap policy) {
+            return blur_tolerant_loss(image, raw, target, weight, 0.22f, 1.5f, arena, 0.f, {}, 4, policy);
+        };
+
+        const auto cs_res = run_policy(DensifyMap::ContrastStructure);
+        const size_t cs_req = arena.required_bytes();
+        EXPECT_LT(cs_req, both_req);
+        EXPECT_EQ(arena.independent_cs_bytes(), 0u);
+        EXPECT_EQ(ref.mask_sum_value, cs_res.mask_sum_value);
+        expect_identical(ref.loss, cs_res.loss);
+        expect_identical(ref.grad_corrected, cs_res.grad_corrected);
+        ASSERT_TRUE(ref.raw && cs_res.raw);
+        expect_identical(ref.raw->precomputed, cs_res.raw->precomputed);
+        EXPECT_FALSE(arena.active_densify_map(false).is_valid());
+        ASSERT_TRUE(arena.active_densify_map(true).is_valid());
+        expect_identical(ref_cs, arena.active_densify_map(true));
+
+        // Same physical capacity (ContrastStructure -> Ssim) must rebind in place with 0 allocs.
+        const auto alloc_before_swap = lfs::core::alloc_counter::snapshot();
+        const auto ssim_res = run_policy(DensifyMap::Ssim);
+        EXPECT_EQ(lfs::core::alloc_counter::delta_since(alloc_before_swap), 0u);
+        EXPECT_EQ(arena.required_bytes(), cs_req);
+        EXPECT_EQ(ref.mask_sum_value, ssim_res.mask_sum_value);
+        expect_identical(ref.loss, ssim_res.loss);
+        expect_identical(ref.grad_corrected, ssim_res.grad_corrected);
+        ASSERT_TRUE(ssim_res.raw);
+        expect_identical(ref.raw->precomputed, ssim_res.raw->precomputed);
+        ASSERT_TRUE(arena.active_densify_map(false).is_valid());
+        EXPECT_FALSE(arena.active_densify_map(true).is_valid());
+        expect_identical(ref_ssim, arena.active_densify_map(false));
+
+        const auto none_res = run_policy(DensifyMap::None);
+        EXPECT_LT(arena.required_bytes(), cs_req);
+        EXPECT_EQ(ref.mask_sum_value, none_res.mask_sum_value);
+        expect_identical(ref.loss, none_res.loss);
+        expect_identical(ref.grad_corrected, none_res.grad_corrected);
+        ASSERT_TRUE(none_res.raw);
+        expect_identical(ref.raw->precomputed, none_res.raw->precomputed);
+        EXPECT_FALSE(arena.active_densify_map(false).is_valid());
+        EXPECT_FALSE(arena.active_densify_map(true).is_valid());
+
+        // In-place error map conversion on the arena-backed CS map survives release_step_scratch().
+        auto scratch = Tensor::empty({size_t{4} << 20}, Device::CUDA, DataType::UInt8);
+        size_t cursor = 0;
+        arena.bind_step_scratch([&](size_t bytes) -> char* {
+            const size_t aligned = (bytes + 255u) & ~size_t{255u};
+            char* ptr = static_cast<char*>(scratch.data_ptr()) + cursor;
+            cursor += aligned;
+            return cursor <= scratch.numel() ? ptr : nullptr;
+        });
+        (void)run_policy(DensifyMap::ContrastStructure);
+        auto cs_view = arena.active_densify_map(true);
+        ASSERT_TRUE(cs_view.is_valid());
+        auto error_view = cs_view.reshape({static_cast<int>(H), static_cast<int>(W)});
+        launch_ssim_to_error_map(cs_view, error_view, true);
+        auto expected_err = Tensor::empty({H, W}, Device::CUDA);
+        launch_ssim_to_error_map(ref_cs, expected_err, true);
+        arena.release_step_scratch();
+        expect_identical(expected_err, error_view);
     }
 }

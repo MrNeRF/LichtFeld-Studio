@@ -817,7 +817,8 @@ namespace lfs::training {
             const lfs::core::Tensor& gt_image,
             const lfs::core::param::OptimizationParameters& opt_params,
             const lfs::core::Tensor& raw_rendered,
-            int iteration = 0, CalibrationCorrection* fit = nullptr);
+            int iteration = 0, CalibrationCorrection* fit = nullptr,
+            kernels::DensifyMap densify_map = kernels::DensifyMap::Both);
 
         void add_gradient_residual(
             const core::Tensor& corrected, const core::Tensor& target,
@@ -846,7 +847,8 @@ namespace lfs::training {
             const lfs::core::param::OptimizationParameters& opt_params,
             const lfs::core::Tensor& raw_rendered,
             const lfs::core::Tensor& structure_map = {},
-            int iteration = 0, CalibrationCorrection* fit = nullptr, const FaceWeights& face = {});
+            int iteration = 0, CalibrationCorrection* fit = nullptr, const FaceWeights& face = {},
+            kernels::DensifyMap densify_map = kernels::DensifyMap::Both);
 
         // Refresh and validate masks exist for all cameras when mask mode is enabled
         lfs::Status refresh_masks_from_dataset();

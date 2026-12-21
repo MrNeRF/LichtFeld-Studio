@@ -953,14 +953,15 @@ namespace lfs::training {
         [[nodiscard]] WorkspaceDisclosure
         photometric_workspace_bytes(const losses::PhotometricLoss& photometric_loss) {
             const auto& arena = photometric_loss.arena();
+            const size_t cs_bytes = arena.independent_cs_bytes();
             return {
-                .required = arena.required_bytes(),
-                .allocated = arena.allocated_bytes(),
+                .required = arena.required_bytes() + cs_bytes,
+                .allocated = arena.allocated_bytes() + cs_bytes,
             };
         }
 
         [[nodiscard]] size_t ssim_map_workspace_bytes(const kernels::SSIMMapWorkspace& workspace) {
-            return tensor_reserved_bytes(workspace.ssim_map);
+            return tensor_reserved_bytes(workspace.ssim_map) + tensor_reserved_bytes(workspace.cs_map);
         }
 
         [[nodiscard]] bool live_vram_profiler_enabled() {
@@ -2565,7 +2566,8 @@ namespace lfs::training {
         const lfs::core::Tensor& corrected,
         const lfs::core::Tensor& gt_image,
         const lfs::core::param::OptimizationParameters& opt_params,
-        const lfs::core::Tensor& raw_rendered, const int iteration, CalibrationCorrection* fit) {
+        const lfs::core::Tensor& raw_rendered, const int iteration, CalibrationCorrection* fit,
+        const kernels::DensifyMap densify_map) {
         // With SSIM the unmasked loss uses valid padding: pixels within 5 of the edge have no term of their own.
         const int photometric_valid_padding = opt_params.lambda_dssim > 0 ? 5 : 0;
         const auto photometric_value_count = [&] {
@@ -2581,7 +2583,8 @@ namespace lfs::training {
         if (blur_sigma_ > 0.0f) {
             auto result = kernels::blur_tolerant_loss(
                 corrected, use_decoupled_appearance_loss ? raw_rendered : core::Tensor{}, gt_image, core::Tensor{},
-                opt_params.lambda_dssim, blur_sigma_, photometric_loss_.arena());
+                opt_params.lambda_dssim, blur_sigma_, photometric_loss_.arena(), 0.0f, core::Tensor{}, 0,
+                densify_map);
             auto grad_corrected = corrected.ndim() == 3 ? result.grad_corrected.squeeze(0) : result.grad_corrected;
             std::optional<RawGradientResidual> raw_residual;
             if (fit)
@@ -2772,7 +2775,8 @@ namespace lfs::training {
         const lfs::core::Tensor& alpha,
         const lfs::core::param::OptimizationParameters& opt_params,
         const lfs::core::Tensor& raw_rendered,
-        const lfs::core::Tensor& structure_map, const int iteration, CalibrationCorrection* fit, const FaceWeights& face) {
+        const lfs::core::Tensor& structure_map, const int iteration, CalibrationCorrection* fit, const FaceWeights& face,
+        const kernels::DensifyMap densify_map) {
 
         using namespace lfs::core;
         constexpr float ALPHA_CONSISTENCY_WEIGHT = 10.0f;
@@ -2858,7 +2862,8 @@ namespace lfs::training {
             if (split || blur_sigma_ > 0.0f) {
                 auto result = kernels::blur_tolerant_loss(
                     corrected, use_decoupled_appearance_loss ? raw_rendered : Tensor{}, gt_image, photometric_weight,
-                    opt_params.lambda_dssim, blur_sigma_, photometric_loss_.arena(), base_denominator, split ? grad_residual_weight : Tensor{});
+                    opt_params.lambda_dssim, blur_sigma_, photometric_loss_.arena(), base_denominator,
+                    split ? grad_residual_weight : Tensor{}, 0, densify_map);
                 mask_normalization = result.mask_sum_value;
                 grad_corrected = result.grad_corrected;
                 raw_gradient = result.raw;
@@ -2954,7 +2959,8 @@ namespace lfs::training {
                 mask_regularization_loss = penalty.loss;
             }
         } else {
-            auto fallback = compute_photometric_loss_with_gradient(corrected, gt_image, opt_params, raw_rendered, iteration, fit);
+            auto fallback = compute_photometric_loss_with_gradient(corrected, gt_image, opt_params, raw_rendered,
+                                                                   iteration, fit, densify_map);
             if (!fallback) {
                 return std::unexpected(fallback.error());
             }
@@ -11224,13 +11230,15 @@ namespace lfs::training {
                             if (mask.is_valid())
                                 mask.sync_to_stream(training_stream_);
                             const auto structure_map = prepare_target(corrected_image, mask, use_mask);
+                            photometric_loss_.arena().set_want_cs_map(false);
                             if (use_mask || roi_weight.is_valid() || structure_map.is_valid()) {
 
                                 lfs::core::Tensor mask_tile = mask;
 
                                 auto result = compute_photometric_loss_with_mask(
                                     corrected_image, gt_tile, mask_tile, roi_weight, output.alpha,
-                                    step_params, raw_loss_input, structure_map, iter, learning_fit, face);
+                                    step_params, raw_loss_input, structure_map, iter, learning_fit, face,
+                                    kernels::DensifyMap::None);
                                 if (!result) {
                                     nvtxRangePop();
                                     nvtxRangePop();
@@ -11250,7 +11258,8 @@ namespace lfs::training {
                                 tile_mask_regularization_loss = result->mask_regularization_loss;
                             } else {
                                 auto result = compute_photometric_loss_with_gradient(
-                                    corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit);
+                                    corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit,
+                                    kernels::DensifyMap::None);
                                 if (!result) {
                                     nvtxRangePop();
                                     nvtxRangePop();
@@ -11808,25 +11817,29 @@ namespace lfs::training {
                             tile_grad_alpha = depth_loss_grad_alpha_;
                         };
 
-                        // 1) Compute photometric loss (populates ssim_map in workspace)
-                        const bool used_masked_fused =
-                            (use_censored_clipping || step_params.thin_structure_weight > 0.0f ||
-                             roi_weight.is_valid() ||
-                             (use_mask &&
-                              (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
-                               step_params.mask_mode == lfs::core::param::MaskMode::Ignore ||
-                               step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore))) &&
-                            step_params.lambda_dssim > 0.0f;
+                        // 1) Compute photometric loss (populates densification map in workspace when needed)
                         {
                             LFS_VRAM_SCOPE("train.photometric_loss");
                             LOG_VRAM_DIFF("train.photometric_loss");
                             const auto structure_map = prepare_target(corrected_image, mask_tile, use_mask);
+                            const bool need_photometric_densify_map =
+                                use_ssim_error && (view_lens || step_params.lambda_dssim > 0.0f);
+                            const kernels::DensifyMap step_densify_map =
+                                !need_photometric_densify_map
+                                    ? kernels::DensifyMap::None
+                                    : (step_params.densify_error_map ==
+                                               lfs::core::param::DensifyErrorMap::SsimCs
+                                           ? kernels::DensifyMap::ContrastStructure
+                                           : kernels::DensifyMap::Ssim);
+                            photometric_loss_.arena().set_want_cs_map(
+                                step_densify_map == kernels::DensifyMap::ContrastStructure);
                             if (use_mask || roi_weight.is_valid() || structure_map.is_valid() ||
                                 use_censored_clipping) {
 
                                 auto result = compute_photometric_loss_with_mask(
                                     corrected_image, gt_tile, mask_tile, roi_weight, output.alpha,
-                                    step_params, raw_loss_input, structure_map, iter, learning_fit, face);
+                                    step_params, raw_loss_input, structure_map, iter, learning_fit, face,
+                                    step_densify_map);
                                 if (!result) {
                                     nvtxRangePop();
                                     nvtxRangePop();
@@ -11849,7 +11862,8 @@ namespace lfs::training {
                                 normal_terms_weight = result->normal_pixel_weight;
                             } else {
                                 auto result = compute_photometric_loss_with_gradient(
-                                    corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit);
+                                    corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit,
+                                    step_densify_map);
                                 if (!result) {
                                     nvtxRangePop();
                                     nvtxRangePop();
@@ -13010,29 +13024,13 @@ namespace lfs::training {
                             const bool blur_tolerant = view_lens || blur_sigma_ > 0.0f;
                             const bool square_error = !view_lens && blur_tolerant;
                             if (use_ssim_error && (view_lens || step_params.lambda_dssim > 0.0f)) {
-                                lfs::core::Tensor ssim_map;
-                                lfs::core::Tensor cs_map;
-                                if (view_lens || (used_masked_fused && (raw_loss_input.is_valid() || blur_tolerant))) {
-                                    ssim_map = photometric_loss_.arena().masked_decoupled().ssim_map;
-                                    cs_map = photometric_loss_.arena().masked_decoupled().cs_map;
-                                } else if (used_masked_fused) {
-                                    ssim_map = photometric_loss_.arena().masked_fused().ssim_map;
-                                    cs_map = photometric_loss_.arena().masked_fused().cs_map;
-                                } else if (raw_loss_input.is_valid() || blur_tolerant) {
-                                    ssim_map = photometric_loss_.arena().decoupled().ssim_map;
-                                    cs_map = photometric_loss_.arena().decoupled().cs_map;
-                                } else if (step_params.lambda_dssim < 1.0f) {
-                                    ssim_map = photometric_loss_.fused_workspace().ssim_map;
-                                    cs_map = photometric_loss_.fused_workspace().cs_map;
-                                } else {
-                                    ssim_map = photometric_loss_.ssim_workspace().ssim_map;
-                                    cs_map = photometric_loss_.ssim_workspace().cs_map;
-                                }
-                                const bool use_cs =
+                                const bool want_cs =
                                     step_params.densify_error_map ==
-                                        lfs::core::param::DensifyErrorMap::SsimCs &&
-                                    cs_map.is_valid();
-                                const lfs::core::Tensor& densify_src = use_cs ? cs_map : ssim_map;
+                                    lfs::core::param::DensifyErrorMap::SsimCs;
+                                const lfs::core::Tensor densify_src =
+                                    photometric_loss_.arena().active_densify_map(want_cs);
+                                LFS_ASSERT_MSG(densify_src.is_valid(),
+                                               "Photometric loss did not populate the requested densification map");
                                 if (densify_src.shape()[0] == 1 && densify_src.shape()[1] == 1 &&
                                     densify_src.is_contiguous()) {
                                     const size_t H = densify_src.shape()[2];
@@ -13084,7 +13082,7 @@ namespace lfs::training {
                                 tile_error_map = tile_error_map.contiguous();
                             }
 
-                            if (use_mask &&
+                            if (use_mask && mask_tile.is_valid() &&
                                 step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) {
                                 // The pipelined loader returns normalized Float32 masks;
                                 // Camera masks retain their raw UInt8 band levels.
@@ -13098,7 +13096,7 @@ namespace lfs::training {
                                 tile_error_map.mul_(saved_mask_for_error);
                             }
 
-                            if (use_mask &&
+                            if (use_mask && mask_tile.is_valid() &&
                                 (step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
                                  step_params.mask_mode == lfs::core::param::MaskMode::Ignore)) {
                                 saved_mask_for_error =
