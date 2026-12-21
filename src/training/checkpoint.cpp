@@ -833,16 +833,10 @@ namespace lfs::training {
             };
         } catch (const std::exception& error) {
             // LFS-CENSUS-OK(empty-catch): normalize the exception into a typed checkpoint error.
-            const bool layout_changed =
-                std::string_view(error.what()).find("layout changed") !=
-                std::string_view::npos;
-            return checkpoint_stream_error(
-                layout_changed
-                    ? lfs::ErrorCode::FailedPrecondition
-                    : lfs::ErrorCode::Internal,
-                std::string("Serialize checkpoint failed: ") +
-                    error.what(),
-                LFS_SOURCE_SITE_CURRENT());
+            return checkpoint_stream_error(lfs::ErrorCode::Internal,
+                                           std::string("Serialize checkpoint failed: ") +
+                                               error.what(),
+                                           LFS_SOURCE_SITE_CURRENT());
         }
     }
 
