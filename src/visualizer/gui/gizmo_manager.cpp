@@ -1676,10 +1676,15 @@ namespace lfs::vis::gui {
             const auto tool = static_cast<ToolType>(e.tool_mode);
             if (op::operators().isModal(op::BuiltinOp::ModelAlignment))
                 return;
+            // The editor refuses a tool it cannot use, so the registry must not take it either:
+            // a tool requested during training would reach Edit Mode active but without its controls.
+            const auto* const sm = viewer_->getSceneManager();
+            editor.update(sm, viewer_->getTrainerManager());
+            if (!editor.isToolAvailable(tool))
+                return;
 
             auto& registry = UnifiedToolRegistry::instance();
             // Undo can reselect a crop volume without entering the crop tool.
-            const auto* const sm = viewer_->getSceneManager();
             const bool selected_crop_volume = sm && sm->hasSelectedNode() &&
                                               isCropVolumeType(sm->getSelectedNodeType());
             if (isCropToolActive() ||

@@ -34,6 +34,7 @@
 #include "gui/import_error.hpp"
 #include "gui/rml_sequencer_overlay.hpp"
 #include "gui/scene_tree_session.hpp"
+#include "gui/ui_context.hpp"
 #include "gui/video_export_utils.hpp"
 #include "io/cache_image_loader.hpp"
 #include "training/components/temporal_motion_state.hpp"
@@ -75,6 +76,7 @@
 #include "rendering/viewport_request_builder.hpp"
 #include "rendering/vulkan_external_tensor.hpp"
 #include "scene/viewer_splat_quantize.hpp"
+#include "tools/selection_tool.hpp"
 #include "tools/unified_tool_registry.hpp"
 #include "training/checkpoint.hpp"
 #include "training/components/ppisp_file.hpp"
@@ -5131,6 +5133,65 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         EXPECT_FALSE(static_cast<bool>(cropbox->visible));
         EXPECT_EQ(registry.getActiveTool(), "builtin.translate");
         registry.setActiveTool("");
+    }
+
+    // Catches a tool the editor refuses while training still reaching the registry: Edit Mode
+    // then started with the Select tool active but its toolbar, and so the depth box controls, gone.
+    TEST_F(VisualizerImplResetTest, EditModeDepthBoxWorksAfterSelectWasRequestedDuringTraining) {
+        VisualizerImpl viewer(projectOptions());
+        viewer.initializeTools();
+        auto* const manager = viewer.getSceneManager();
+        auto* const selection_tool = viewer.getSelectionTool();
+        ASSERT_NE(selection_tool, nullptr);
+        auto& training = viewer.getTrainerManager()->state_machine_;
+        auto& scene = viewer.getScene();
+        manager->changeContentType(SceneManager::ContentType::Dataset);
+        const auto model = scene.addSplat("Model", lfs::test::licht::make_splat(4));
+        scene.setTrainingModelNode("Model");
+        manager->selectNode(model);
+
+        const auto request = [&](const ToolType tool) {
+            viewer.getEditorContext().update(manager, viewer.getTrainerManager());
+            lfs::core::events::tools::SetToolbarTool{.tool_mode = static_cast<int>(tool)}.emit();
+            viewer.getGuiManager()->gizmo().updateToolState(
+                {.viewer = &viewer, .editor = &viewer.getEditorContext()}, false);
+        };
+        const auto expect_select = [&](const bool active) {
+            const std::string id = active ? "builtin.select" : "";
+            EXPECT_EQ(viewer.getEditorContext().getActiveTool(), active ? ToolType::Selection : ToolType::None);
+            EXPECT_EQ(UnifiedToolRegistry::instance().getActiveTool(), id);
+            EXPECT_EQ(app_store().active_tool.get(), id);
+            EXPECT_EQ(selection_tool->isEnabled(), active);
+        };
+
+        request(ToolType::Selection);
+        expect_select(true);
+
+        ASSERT_TRUE(training.transitionTo(TrainingState::Ready));
+        ASSERT_TRUE(training.transitionTo(TrainingState::Starting));
+        ASSERT_TRUE(training.transitionTo(TrainingState::Running));
+        request(ToolType::None);
+        expect_select(false);
+        request(ToolType::Selection);
+        expect_select(false);
+
+        ASSERT_TRUE(training.transitionTo(TrainingState::Stopping));
+        ASSERT_TRUE(training.transitionToFinished(FinishReason::Completed));
+        request(ToolType::Selection);
+        expect_select(false);
+
+        manager->switchToEditMode();
+        ASSERT_NE(scene.getNode("Trained Model"), nullptr);
+        expect_select(false);
+
+        request(ToolType::Selection);
+        expect_select(true);
+        selection_tool->setDepthFilterPanelRange(true, 0.0f, 5.0f);
+        const auto settings = viewer.getRenderingManager()->getSettings();
+        EXPECT_TRUE(settings.depth_filter_enabled);
+        EXPECT_FALSE(depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max));
+        EXPECT_FLOAT_EQ(settings.depth_filter_min.z, -5.0f);
+        request(ToolType::None);
     }
 
     // Catches select-all taking the Gaussian path for every tool: outside the Select tool

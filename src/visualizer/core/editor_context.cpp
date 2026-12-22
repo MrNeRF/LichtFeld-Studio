@@ -249,9 +249,10 @@ namespace lfs::vis {
     }
 
     bool EditorContext::isToolAvailable(const ToolType tool) const {
-        if (isToolsDisabled())
-            return false;
-        if (!has_selection_ && tool != ToolType::None)
+        // Leaving a tool is always possible, also while training disables the tools.
+        if (tool == ToolType::None)
+            return true;
+        if (isToolsDisabled() || !has_selection_)
             return false;
 
         switch (tool) {

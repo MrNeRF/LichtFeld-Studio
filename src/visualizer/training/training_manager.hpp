@@ -60,10 +60,12 @@ namespace lfs::vis {
     class VisualizerImplResetTest_SaveAsWhilePausedTrainingRoutesThroughLiveTrainer_Test;
     class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
     class VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
+    class VisualizerImplResetTest_EditModeDepthBoxWorksAfterSelectWasRequestedDuringTraining_Test;
 
     class LFS_VIS_API TrainerManager {
         friend class VisualizerImplResetTest_AsyncPausedExplicitPreparationAdoptsItsSnapshot_Test;
         friend class VisualizerImplResetTest_FirstTrainingProgressTracksSessionTransitions_Test;
+        friend class VisualizerImplResetTest_EditModeDepthBoxWorksAfterSelectWasRequestedDuringTraining_Test;
 
     public:
         // Legacy State enum for backwards compatibility
