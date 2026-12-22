@@ -724,3 +724,38 @@ TEST(CalibrationCorrectionTest, MappedFisheyeViewAccumulatesAcrossUniformAndMixe
     EXPECT_GT(max_abs, 1.f);
     EXPECT_LT(final_loss, initial_loss * 0.6f);
 }
+
+// Validity tracks warped photo coverage, and accumulate's central-difference stencil ignores the
+// render-substituted seam so perturbing off-edge render pixels cannot perturb the calibration update.
+TEST(CalibrationCorrectionTest, ValidityAndAccumulateStencilIgnoreOffEdgeRenderSeam) {
+    constexpr int w = 48, h = 36;
+    constexpr int kValidCols = 44; // +4 px shift leaves columns [44, 48) outside the photograph.
+    auto photo = texture(w, h);
+    auto render_a = texture(w, h) * 0.8f;
+    auto render_b = render_a.clone();
+    render_b.slice(2, kValidCols, w).fill_(0.95f);
+
+    std::vector<float> shifted(162, 0.f);
+    for (int i = 0; i < 81; ++i)
+        shifted[2 * i] = 4.f;
+
+    auto grad = texture(w, h) * 1e-4f;
+    auto run_once = [&](const Tensor& render) {
+        CalibrationCorrection fit(1);
+        set_field(fit, shifted);
+        Tensor mask, structure, edge;
+        fit.warp(0, 1000.f, 1000.f, 0, 0, photo, render, mask, structure, edge);
+        const auto valid = fit.validity().to(DataType::Float32).cpu().to_vector();
+        EXPECT_EQ(valid.size(), static_cast<size_t>(w * h));
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x)
+                EXPECT_EQ(valid[static_cast<size_t>(y * w + x)], x < kValidCols ? 1.f : 0.f);
+        fit.accumulate(render, grad, fit.validity(), static_cast<float>(3 * kValidCols * h));
+        fit.update();
+        return fit.field().to_vector();
+    };
+
+    const auto field_a = run_once(render_a);
+    const auto field_b = run_once(render_b);
+    EXPECT_EQ(std::memcmp(field_a.data(), field_b.data(), field_a.size() * sizeof(float)), 0);
+}

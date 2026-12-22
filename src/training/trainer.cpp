@@ -3120,6 +3120,7 @@ namespace lfs::training {
             .raw_residual = raw_residual,
             .grad_alpha = grad_alpha,
             .normal_pixel_weight = normal_weight,
+            .photometric_pixel_weight = grad_residual_weight,
             .mask_regularization_loss = mask_regularization_loss};
     }
 
@@ -11262,7 +11263,6 @@ namespace lfs::training {
                         if (color_variance.weight > 0)
                             color_variance.pixel_weight = roi_weight * face.measure;
                     }
-                    mask_preprocess_workspace_.censored_weight_valid_this_step = false;
                     // Pixels without a ray in the native lens domain take no loss and no depth gradient, nor count in
                     // the reported ROI loss; the photograph still holds content there, which splats reaching them
                     // could only fit through the fold.
@@ -11286,6 +11286,27 @@ namespace lfs::training {
                         if (roi_weight.is_valid() && roi_weight.dtype() != core::DataType::Float32)
                             roi_weight = roi_weight.to(core::DataType::Float32);
                         return roi_weight;
+                    };
+                    // Exclude pixels that warp outside the photograph from all downstream mask,
+                    // neighborhood (SSIM, gradient residual, Haar, contrast-deficit), normal, and
+                    // ray-routing supervision without mutating shared ROI workspace buffers.
+                    const auto apply_warp_validity = [&]() {
+                        if (!fit)
+                            return;
+                        auto warp_validity = fit->validity();
+                        if (!warp_validity.is_valid())
+                            return;
+                        if (use_mask || roi_weight.is_valid() || roi_report_weight.is_valid() ||
+                            color_variance.weight > 0.f) {
+                            warp_validity = warp_validity.to(core::DataType::Float32);
+                            if (roi_weight.is_valid() && roi_weight.dtype() != core::DataType::Float32)
+                                roi_weight = roi_weight.to(core::DataType::Float32);
+                        }
+                        roi_weight = roi_weight.is_valid() ? roi_weight * warp_validity : warp_validity;
+                        if (roi_report_weight.is_valid())
+                            roi_report_weight = roi_report_weight * warp_validity;
+                        if (color_variance.weight > 0.0f)
+                            color_variance.pixel_weight = view_lens ? roi_weight * face.measure : roi_weight;
                     };
                     current_phase = StepPhase::Loss;
                     if (in_controller_phase) {
@@ -11347,6 +11368,7 @@ namespace lfs::training {
                             if (mask.is_valid())
                                 mask.sync_to_stream(training_stream_);
                             const auto structure_map = prepare_target(corrected_image, mask, use_mask);
+                            apply_warp_validity();
                             photometric_loss_.arena().set_want_cs_map(false);
                             if (use_mask || roi_weight.is_valid() || structure_map.is_valid()) {
 
@@ -11858,8 +11880,9 @@ namespace lfs::training {
                         lfs::core::Tensor tile_grad_depth;
                         lfs::core::Tensor tile_grad_normal;
                         lfs::core::Tensor tile_error_map;
-                        // Retain the photometric workspace view through all normal terms.
+                        // Retain the photometric workspace view through all normal and neighborhood terms.
                         lfs::core::Tensor normal_terms_weight;
+                        lfs::core::Tensor photometric_terms_weight;
                         bool depth_grad_buffers_active = false;
                         lfs::core::Tensor active_depth_loss_grad;
                         lfs::core::Tensor active_depth_loss_grad_alpha;
@@ -11992,15 +12015,17 @@ namespace lfs::training {
                             tile_grad_alpha = active_depth_loss_grad_alpha;
                         };
 
+                        const bool use_photometric_densify_map =
+                            use_ssim_error && (view_lens || fit != nullptr || step_params.lambda_dssim > 0.0f);
+
                         // 1) Compute photometric loss (populates densification map in workspace when needed)
                         {
                             LFS_VRAM_SCOPE("train.photometric_loss");
                             LOG_VRAM_DIFF("train.photometric_loss");
                             const auto structure_map = prepare_target(corrected_image, mask_tile, use_mask);
-                            const bool need_photometric_densify_map =
-                                use_ssim_error && (view_lens || step_params.lambda_dssim > 0.0f);
+                            apply_warp_validity();
                             const kernels::DensifyMap step_densify_map =
-                                !need_photometric_densify_map
+                                !use_photometric_densify_map
                                     ? kernels::DensifyMap::None
                                     : (step_params.densify_error_map ==
                                                lfs::core::param::DensifyErrorMap::SsimCs
@@ -12035,6 +12060,7 @@ namespace lfs::training {
                                 tile_grad_alpha = result->grad_alpha;
                                 tile_mask_regularization_loss = result->mask_regularization_loss;
                                 normal_terms_weight = result->normal_pixel_weight;
+                                photometric_terms_weight = result->photometric_pixel_weight;
                             } else {
                                 auto result = compute_photometric_loss_with_gradient(
                                     corrected_image, gt_tile, step_params, raw_loss_input, iter, learning_fit,
@@ -12070,11 +12096,68 @@ namespace lfs::training {
                         // non-MRNF SSIM steps, and post-refinement steps).
                         const bool need_corrected_image_for_error_map =
                             use_pixel_error_densification &&
-                            (!(use_ssim_error && (view_lens || step_params.lambda_dssim > 0.0f)) ||
+                            (!use_photometric_densify_map ||
                              (core::param::is_mrnf_strategy(step_params.strategy) && !(blur_sigma_ > 0.0f)));
                         if (!need_corrected_image_for_error_map) {
                             corrected_image = {};
                         }
+
+                        const auto encode_user_mask_f32 = [&](const lfs::core::Tensor& raw_mask,
+                                                              const int target_h, const int target_w,
+                                                              const int tx, const int ty,
+                                                              const cudaStream_t stream) -> lfs::core::Tensor {
+                            if (!use_mask || !raw_mask.is_valid() ||
+                                (step_params.mask_mode != lfs::core::param::MaskMode::Ignore &&
+                                 step_params.mask_mode != lfs::core::param::MaskMode::Segment &&
+                                 step_params.mask_mode != lfs::core::param::MaskMode::SegmentAndIgnore)) {
+                                return {};
+                            }
+                            lfs::core::Tensor m = raw_mask;
+                            if (m.ndim() == 3 && m.shape()[0] == 1)
+                                m = m.squeeze(0);
+                            if (m.ndim() != 2)
+                                return {};
+                            const lfs::core::CUDAStreamGuard guard(stream);
+                            if (m.device() != lfs::core::Device::CUDA)
+                                m = m.cuda();
+                            if (m.shape()[0] != static_cast<size_t>(target_h) ||
+                                m.shape()[1] != static_cast<size_t>(target_w)) {
+                                if (tx >= 0 && ty >= 0 &&
+                                    static_cast<size_t>(ty + target_h) <= m.shape()[0] &&
+                                    static_cast<size_t>(tx + target_w) <= m.shape()[1]) {
+                                    m = m.slice(0, ty, ty + target_h).slice(1, tx, tx + target_w);
+                                } else {
+                                    return {};
+                                }
+                            }
+                            if (step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) {
+                                const float keep_min =
+                                    (m.dtype() == lfs::core::DataType::UInt8 ||
+                                     m.dtype() == lfs::core::DataType::Bool)
+                                        ? 250.0f
+                                        : lfs::training::kernels::kMaskKeepMin;
+                                return m.gt(keep_min).to(lfs::core::DataType::Float32).contiguous();
+                            }
+                            if (m.dtype() == lfs::core::DataType::UInt8 ||
+                                m.dtype() == lfs::core::DataType::Bool) {
+                                return m.gt(0.0f).to(lfs::core::DataType::Float32).contiguous();
+                            }
+                            return m.ge(0.5f).to(lfs::core::DataType::Float32).contiguous();
+                        };
+
+                        const auto compose_binary_mask_f32 = [](lfs::core::Tensor& dst,
+                                                                const lfs::core::Tensor& validity,
+                                                                const cudaStream_t stream) {
+                            if (!validity.is_valid())
+                                return;
+                            const lfs::core::CUDAStreamGuard guard(stream);
+                            const auto valid_f32 =
+                                validity.dtype() == lfs::core::DataType::Float32
+                                    ? validity
+                                    : validity.to(lfs::core::DataType::Float32);
+                            dst = dst.is_valid() ? (dst * valid_f32).contiguous() : valid_f32;
+                            dst.sync_to_stream(stream);
+                        };
 
                         bool lidar_priors_projected = false;
                         bool lidar_normals_projected = false;
@@ -12121,10 +12204,15 @@ namespace lfs::training {
                                 if (ppisp_ && step_params.ppisp_active() && ppisp_->isFinalized()) {
                                     trans_exp_ptr = ppisp_->frame_exposure_ev_ptr(ppisp_frame_uid(*cam));
                                 }
+                                lfs::core::Tensor transient_mask =
+                                    encode_user_mask_f32(mask_tile, proj_h, proj_w, tx, ty, proj_stream);
+                                if (fit && fit->validity().is_valid()) {
+                                    compose_binary_mask_f32(transient_mask, fit->validity(), proj_stream);
+                                }
                                 lidar_prior_projector_->accumulate_transient_sky_evidence(
                                     *cam, proj_w, proj_h, skybox_->up_axis(),
                                     gt_tile, skybox_->values(), skybox_->degree(),
-                                    trans_exp_ptr, mask_tile, lidar_depth_buffer_,
+                                    trans_exp_ptr, transient_mask, lidar_depth_buffer_,
                                     proj_stream, tx, ty, cam->image_width(), cam->image_height());
                             }
                             if (fastgs_path && fast_ctx && !in_popspa && !in_sparsification) {
@@ -12371,62 +12459,22 @@ namespace lfs::training {
                                                        fused_extra_gradients.lidar_los_weight > 0.f ||
                                                        fused_extra_gradients.lidar_solid_weight > 0.f ||
                                                        fused_extra_gradients.lidar_band_weight > 0.f);
-                        if (needs_depth_mask && use_mask && mask_tile.is_valid() && output.alpha.is_valid() &&
-                            (step_params.mask_mode == lfs::core::param::MaskMode::Ignore ||
-                             step_params.mask_mode == lfs::core::param::MaskMode::Segment ||
-                             step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore)) {
+                        if (needs_depth_mask && output.alpha.is_valid()) {
                             const int tx = fast_ctx ? fast_ctx->tile_x_offset : 0;
                             const int ty = fast_ctx ? fast_ctx->tile_y_offset : 0;
                             const int proj_h = static_cast<int>(output.alpha.shape()[output.alpha.ndim() - 2]);
                             const int proj_w = static_cast<int>(output.alpha.shape()[output.alpha.ndim() - 1]);
                             const cudaStream_t mask_stream = output.alpha.stream();
-                            lfs::core::Tensor m = mask_tile;
-                            if (m.ndim() == 3 && m.shape()[0] == 1)
-                                m = m.squeeze(0);
-                            if (m.ndim() == 2) {
-                                const lfs::core::CUDAStreamGuard guard(mask_stream);
-                                if (m.device() != lfs::core::Device::CUDA)
-                                    m = m.cuda();
-                                if (m.shape()[0] != static_cast<size_t>(proj_h) ||
-                                    m.shape()[1] != static_cast<size_t>(proj_w)) {
-                                    if (tx >= 0 && ty >= 0 &&
-                                        static_cast<size_t>(ty + proj_h) <= m.shape()[0] &&
-                                        static_cast<size_t>(tx + proj_w) <= m.shape()[1]) {
-                                        m = m.slice(0, ty, ty + proj_h).slice(1, tx, tx + proj_w);
-                                    } else {
-                                        m = {};
-                                    }
-                                }
-                                if (m.is_valid() && m.numel() == output.alpha.numel()) {
-                                    if (step_params.mask_mode == lfs::core::param::MaskMode::SegmentAndIgnore) {
-                                        const float keep_min =
-                                            (m.dtype() == lfs::core::DataType::UInt8 ||
-                                             m.dtype() == lfs::core::DataType::Bool)
-                                                ? 250.0f
-                                                : lfs::training::kernels::kMaskKeepMin;
-                                        zconc_valid_mask_tile =
-                                            m.gt(keep_min).to(lfs::core::DataType::Float32).contiguous();
-                                    } else if (m.dtype() == lfs::core::DataType::UInt8 ||
-                                               m.dtype() == lfs::core::DataType::Bool) {
-                                        zconc_valid_mask_tile =
-                                            m.gt(0.0f).to(lfs::core::DataType::Float32).contiguous();
-                                    } else {
-                                        zconc_valid_mask_tile =
-                                            m.ge(0.5f).to(lfs::core::DataType::Float32).contiguous();
-                                    }
-                                    zconc_valid_mask_tile.sync_to_stream(mask_stream);
-                                    fused_extra_gradients.valid_pixel_mask = zconc_valid_mask_tile.ptr<float>();
-                                }
+                            zconc_valid_mask_tile =
+                                encode_user_mask_f32(mask_tile, proj_h, proj_w, tx, ty, mask_stream);
+                            if (native_validity.is_valid())
+                                compose_binary_mask_f32(zconc_valid_mask_tile, native_validity, mask_stream);
+                            if (fit && fit->validity().is_valid())
+                                compose_binary_mask_f32(zconc_valid_mask_tile, fit->validity(), mask_stream);
+                            if (zconc_valid_mask_tile.is_valid()) {
+                                zconc_valid_mask_tile.sync_to_stream(output.image.stream());
+                                fused_extra_gradients.valid_pixel_mask = zconc_valid_mask_tile.ptr<float>();
                             }
-                        }
-                        if (needs_depth_mask && native_validity.is_valid()) {
-                            if (native_validity.dtype() == core::DataType::UInt8)
-                                native_validity = float_roi();
-                            zconc_valid_mask_tile = zconc_valid_mask_tile.is_valid()
-                                                        ? (zconc_valid_mask_tile * native_validity).contiguous()
-                                                        : native_validity;
-                            zconc_valid_mask_tile.sync_to_stream(output.image.stream());
-                            fused_extra_gradients.valid_pixel_mask = zconc_valid_mask_tile.ptr<float>();
                         }
 
                         lfs::core::Tensor cached_mono_depth_tile;
@@ -13250,7 +13298,7 @@ namespace lfs::training {
                             // normalization even when the shared blur radius goes to zero.
                             const bool blur_tolerant = view_lens || blur_sigma_ > 0.0f;
                             const bool square_error = !view_lens && blur_tolerant;
-                            if (use_ssim_error && (view_lens || step_params.lambda_dssim > 0.0f)) {
+                            if (use_photometric_densify_map) {
                                 const bool want_cs =
                                     step_params.densify_error_map ==
                                     lfs::core::param::DensifyErrorMap::SsimCs;
@@ -13382,12 +13430,10 @@ namespace lfs::training {
                         if (tile_error_map.is_valid() && core::param::is_mrnf_strategy(step_params.strategy) &&
                             !(blur_sigma_ > 0.0f) && corrected_image.is_valid() && gt_tile.is_valid()) {
                             const lfs::core::Tensor* c_mask =
-                                boost_valid_mask
-                                    ? boost_valid_mask
-                                    : (mask_preprocess_workspace_.censored_weight_valid_this_step &&
-                                               mask_preprocess_workspace_.censored_weight.numel() == tile_error_map.numel()
-                                           ? &mask_preprocess_workspace_.censored_weight
-                                           : nullptr);
+                                (photometric_terms_weight.is_valid() &&
+                                 photometric_terms_weight.numel() == tile_error_map.numel())
+                                    ? &photometric_terms_weight
+                                    : boost_valid_mask;
                             kernels::add_contrast_deficit_error_map(
                                 corrected_image, gt_tile, c_mask, tile_error_map, 0.5f);
                         }
@@ -13534,12 +13580,10 @@ namespace lfs::training {
                             const core::Tensor haar_mask =
                                 tile_raw_residual
                                     ? tile_raw_residual->pixel_weight
-                                    : (boost_valid_mask
-                                           ? *boost_valid_mask
-                                           : (mask_preprocess_workspace_.censored_weight_valid_this_step &&
-                                                      mask_preprocess_workspace_.censored_weight.numel() == tile_pixels
-                                                  ? mask_preprocess_workspace_.censored_weight
-                                                  : core::Tensor{}));
+                                    : (photometric_terms_weight.is_valid() &&
+                                               photometric_terms_weight.numel() == tile_pixels
+                                           ? photometric_terms_weight
+                                           : (boost_valid_mask ? *boost_valid_mask : core::Tensor{}));
                             const core::Tensor haar_measure =
                                 tile_raw_residual ? tile_raw_residual->measure : (view_lens ? face.measure : core::Tensor{});
                             const auto haar_loss = kernels::haar_detail_loss_gradient(
@@ -13580,11 +13624,18 @@ namespace lfs::training {
                                               : nullptr;
                             const float repeat = skybox_->refinement_weight();
                             const float carve_weight = skybox_->has_sky_prior() ? repeat : 0.0f;
+                            const float* sfm_ray_support = nullptr;
+                            if (view_lens) {
+                                sfm_ray_support = owned_support.ptr<float>();
+                            } else if (roi_weight.is_valid() && roi_weight.numel() == output.alpha.numel()) {
+                                const auto& support = float_roi();
+                                support.sync_to_stream(lfs::core::getCurrentCUDAStream());
+                                sfm_ray_support = support.ptr<float>();
+                            }
                             kernels::launch_sfm_ray_gradients(
                                 sfm_seal_depth_buffer_.ptr<float>(), output.alpha.ptr<float>(), raster_grad.ptr<float>(),
                                 tile_grad_alpha.ptr<float>(), error, static_cast<int>(output.alpha.numel()), repeat,
-                                lfs::core::getCurrentCUDAStream(), view_lens ? owned_support.ptr<float>() : nullptr,
-                                carve_weight);
+                                lfs::core::getCurrentCUDAStream(), sfm_ray_support, carve_weight);
                         }
 
                         constexpr int kSolidPenaltyStride = 4;
@@ -13645,15 +13696,7 @@ namespace lfs::training {
                                     output.alpha.is_contiguous() ? output.alpha : output.alpha.contiguous();
                                 lfs::core::Tensor support_c;
                                 const float* support_ptr = nullptr;
-                                if (fit && grad_alpha_was_valid) {
-                                    // Preserve pre-existing tile_grad_alpha terms outside the warped photo.
-                                    support_c = raw_support.is_valid()
-                                                    ? raw_support.contiguous().clone()
-                                                    : lfs::core::Tensor::ones_like(output.alpha);
-                                    fit->clear_outside(support_c);
-                                    support_c.sync_to_stream(penalty_stream);
-                                    support_ptr = support_c.ptr<float>();
-                                } else if (raw_support.is_valid()) {
+                                if (raw_support.is_valid()) {
                                     support_c = raw_support.is_contiguous() ? raw_support : raw_support.contiguous();
                                     support_c.sync_to_stream(penalty_stream);
                                     support_ptr = support_c.ptr<float>();
@@ -13668,9 +13711,6 @@ namespace lfs::training {
                                     alpha_c.ptr<float>(), support_ptr, tile_grad_alpha.ptr<float>(),
                                     n_pixels, bg_c[0], bg_c[1], bg_c[2], weight,
                                     /*accumulate=*/grad_alpha_was_valid, penalty_stream);
-                                if (fit && !grad_alpha_was_valid) {
-                                    fit->clear_outside(tile_grad_alpha);
-                                }
                             }
                         }
 

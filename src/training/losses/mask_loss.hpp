@@ -20,8 +20,6 @@ namespace lfs::training::losses {
         lfs::core::Tensor censored_loss_scalar; // [1] Float32
         lfs::core::Tensor reduce_temp;          // [1024] Float32
 
-        bool censored_weight_valid_this_step = false;
-
         // Reserve the photometric plane alone. Alpha and clipping have independent lifetimes.
         void ensure_size(size_t height, size_t width);
     };

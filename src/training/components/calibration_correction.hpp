@@ -51,6 +51,8 @@ namespace lfs::training {
         // Clears a gradient of the last warped tile where the sample falls outside the photograph: the target there
         // is the render itself, and no loss term may push it.
         void clear_outside(core::Tensor& gradient) const;
+        // 2D UInt8 [H, W] validity mask of the last warped tile (1 inside the photograph, 0 outside).
+        const core::Tensor& validity() const { return validity_; }
         // A depth ([H, W]) or unit normal ([3, H, W]) prior of the last warped photograph, at the prior's own
         // resolution, read through the field: bilinear over the valid taps, renormalised, and invalid (zero) where
         // no tap is valid or the sample falls outside.
@@ -86,6 +88,6 @@ namespace lfs::training {
         int slot_ = 0;
         bool first_tile_ = true;
         float step_;
-        core::Tensor field_, image_, mask_, structure_, edge_, partials_, gradient_;
+        core::Tensor field_, image_, validity_, mask_, structure_, edge_, partials_, gradient_;
     };
 } // namespace lfs::training

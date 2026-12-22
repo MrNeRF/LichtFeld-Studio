@@ -280,7 +280,6 @@ namespace lfs::training::losses {
                 base_f32, base_u8, gt_contig.ptr<float>(), ws.censored_weight.ptr<float>(),
                 static_cast<int>(H), static_cast<int>(W));
         }
-        ws.censored_weight_valid_this_step = true;
         return ws.censored_weight;
     }
 

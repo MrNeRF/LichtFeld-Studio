@@ -109,6 +109,7 @@ namespace lfs::training {
             return b + .5f * f * ((c - a) + f * ((2 * a - 5 * b + 4 * c - d) + f * (3 * (b - c) + d - a)));
         }
         struct Maps {
+            uint8_t* out_valid;
             const void* mask;
             void* out_mask;
             bool mask_float;
@@ -176,6 +177,8 @@ namespace lfs::training {
                     maps.stable[c * pixels + dest] = valid ? over(maps.stable_background[c]) : value;
                 output[c * n + a] = value;
             }
+            if (maps.out_valid)
+                maps.out_valid[a] = valid ? uint8_t{1} : uint8_t{0};
             if (maps.mask) {
                 const int q = valid ? int(p.y + .5f) * t.width + column(t, int(s.x + s.u + .5f)) : 0;
                 if (maps.mask_float)
@@ -189,17 +192,16 @@ namespace lfs::training {
                 maps.out_edge[a] = valid ? linear(maps.edge, t, s) : 0;
         }
 
-        template <bool Mapped>
-        __global__ void clear_outside_tile(Tile t, const float2* row, float* grad, int channels) {
-            const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
-            Source s{};
-            if (a >= n || source(locate<Mapped>(t, a % t.w + t.x, a / t.w + t.y, row), t, s))
+        __global__ void clear_outside_valid(const uint8_t* __restrict__ valid, float* __restrict__ grad,
+                                            const int n, const int channels) {
+            const int a = blockIdx.x * blockDim.x + threadIdx.x;
+            if (a >= n || valid[a])
                 return;
             for (int c = 0; c < channels; ++c)
-                grad[c * n + a] = 0;
+                grad[c * n + a] = 0.f;
         }
 
-        // The prior's own grid is a tile covering the whole photograph at the prior's resolution.
+        // The prior's own grid is a tile covering the whole photograph at the prior's own resolution.
         template <bool Mapped>
         __global__ void follow_prior(Tile t, const float2* row, const float* src, float* output, int channels) {
             const int n = t.w * t.h, a = blockIdx.x * blockDim.x + threadIdx.x;
@@ -296,8 +298,8 @@ namespace lfs::training {
         // Each block owns four corners of a single cell. Only the update gathers across cells.
         template <bool Mapped>
         __global__ void accumulate_tile(Tile t, const float2* row, const float* image, const float* rendered,
-                                        const float* grad, const float* raw_grad, const void* weight, bool float_weight, float values,
-                                        int margin, float* partials, int chunks, bool first) {
+                                        const float* grad, const float* raw_grad, const void* weight, bool float_weight,
+                                        const uint8_t* valid, float values, int margin, float* partials, int chunks, bool first) {
             const int cells = t.side - 1;
             const int cell = Mapped ? 0 : blockIdx.y, col = cell % cells, r = cell / cells;
             const int x0 = Mapped ? t.x : (2 * col * t.width + cells - 1) / (2 * cells), x1 = Mapped ? t.x + t.w : (2 * (col + 1) * t.width + cells - 1) / (2 * cells);
@@ -339,8 +341,11 @@ namespace lfs::training {
                         float w = 1.f;
                         if (weight)
                             w = float_weight ? static_cast<const float*>(weight)[a] : float(static_cast<const uint8_t*>(weight)[a] > 0);
-                        if (w > 0.f && source(p, t, s)) {
-                            const int left = xx == 0 ? t.w - 1 : -1, right = xx == t.w - 1 ? 1 - t.w : 1;
+                        const int left = xx == 0 ? t.w - 1 : -1, right = xx == t.w - 1 ? 1 - t.w : 1;
+                        // Skip central differences whose stencil crosses into render-substituted pixels outside the photo.
+                        const bool valid_stencil = !valid || (valid[a] && valid[a + left] && valid[a + right] &&
+                                                              valid[a - t.w] && valid[a + t.w]);
+                        if (w > 0.f && valid_stencil && source(p, t, s)) {
                             float4 jac{};
                             if constexpr (Mapped)
                                 jac = control_jacobian(t.view, p.x, p.y);
@@ -545,7 +550,9 @@ namespace lfs::training {
         photo.sync_to_stream(stream);
         render.sync_to_stream(stream);
         reserve(image_, {3, h, w});
+        reserve(validity_, {h, w}, DataType::UInt8);
         Maps maps{};
+        maps.out_valid = validity_.ptr<uint8_t>();
         if (composite) {
             LFS_ASSERT(composite->alpha->is_contiguous() && composite->alpha->numel() * 3 == photo.numel() &&
                        (composite->background->numel() == 3 || composite->background->numel() == photo.numel()));
@@ -643,11 +650,14 @@ namespace lfs::training {
         }
         reserve(partials_, {size_t(cells * cells), size_t(chunks), partial_size});
         const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + slot_ * points;
+        const uint8_t* valid_ptr = validity_.is_valid() && validity_.numel() == size_t(tile_.w) * size_t(tile_.h)
+                                       ? validity_.ptr<uint8_t>()
+                                       : nullptr;
         const auto launch = [&]<bool Mapped>(dim3 blocks) {
             accumulate_tile<Mapped><<<blocks, threads, 0, stream>>>(tile_, row, image_.ptr<float>(), render.ptr<float>(),
                                                                     full->is_valid() ? full->ptr<float>() : nullptr, raw_grad_ptr,
                                                                     weight.is_valid() ? weight.data_ptr() : nullptr, weight.is_valid() && weight.dtype() == DataType::Float32,
-                                                                    values, margin, partials_.ptr<float>(), chunks, first_tile_);
+                                                                    valid_ptr, values, margin, partials_.ptr<float>(), chunks, first_tile_);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.accumulate");
         };
         if (tile_.view.view) {
@@ -660,20 +670,16 @@ namespace lfs::training {
 
     void CalibrationCorrection::clear_outside(Tensor& gradient) const {
         const auto stream = getCurrentCUDAStream();
-        const int points = tile_.side * tile_.side, n = tile_.w * tile_.h;
+        const int n = tile_.w * tile_.h;
         const int channels = (gradient.numel() == size_t(n)) ? 1 : 3;
         LFS_ASSERT(gradient.is_contiguous() && gradient.dtype() == DataType::Float32 &&
                    gradient.numel() == size_t(channels * n));
+        LFS_ASSERT(validity_.is_valid() && validity_.numel() == size_t(n));
         gradient.sync_to_stream(stream);
-        const float2* row = reinterpret_cast<const float2*>(field_.ptr<float>()) + slot_ * points;
-        const auto launch = [&]<bool Mapped>() {
-            clear_outside_tile<Mapped><<<(n + 255) / 256, 256, 0, stream>>>(tile_, row, gradient.ptr<float>(), channels);
-            LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.clear_outside");
-        };
-        if (tile_.view.view)
-            launch.template operator()<true>();
-        else
-            launch.template operator()<false>();
+        validity_.sync_to_stream(stream);
+        clear_outside_valid<<<(n + 255) / 256, 256, 0, stream>>>(
+            validity_.ptr<uint8_t>(), gradient.ptr<float>(), n, channels);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.calibration.clear_outside");
     }
 
     Tensor CalibrationCorrection::follow(const Tensor& prior, bool normal) const {

@@ -833,6 +833,7 @@ namespace lfs::training {
             std::optional<RawGradientResidual> raw_residual;
             lfs::core::Tensor grad_alpha;
             lfs::core::Tensor normal_pixel_weight;
+            lfs::core::Tensor photometric_pixel_weight;
             // Already included in loss; retain it when replacing only the image terms for ROI reporting.
             lfs::core::Tensor mask_regularization_loss;
         };

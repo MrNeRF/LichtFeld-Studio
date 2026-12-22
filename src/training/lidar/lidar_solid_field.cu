@@ -939,15 +939,22 @@ namespace lfs::training {
             if (px < 3 || px + 3 >= cam.width || py < 3 || py + 3 >= cam.height)
                 return;
 
-            const size_t num_pixels = static_cast<size_t>(cam.width) * static_cast<size_t>(cam.height);
-            const size_t pidx = static_cast<size_t>(py) * static_cast<size_t>(cam.width) + static_cast<size_t>(px);
+            const size_t W = static_cast<size_t>(cam.width);
+            const size_t num_pixels = W * static_cast<size_t>(cam.height);
+            const size_t pidx = static_cast<size_t>(py) * W + static_cast<size_t>(px);
             if (mask_ptr != nullptr) {
-                if constexpr (MaskU8) {
-                    if (static_cast<const uint8_t*>(mask_ptr)[pidx] < 128u)
-                        return;
-                } else {
-                    if (static_cast<const float*>(mask_ptr)[pidx] < 0.5f)
-                        return;
+                for (int dy = -2; dy <= 2; ++dy) {
+                    const size_t row = static_cast<size_t>(py + dy) * W;
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        const size_t q = row + static_cast<size_t>(px + dx);
+                        if constexpr (MaskU8) {
+                            if (static_cast<const uint8_t*>(mask_ptr)[q] < 128u)
+                                return;
+                        } else {
+                            if (static_cast<const float*>(mask_ptr)[q] < 0.5f)
+                                return;
+                        }
+                    }
                 }
             }
             const float d_v = cam.use_radial_depth ? dist_c : p_c.z;
@@ -994,7 +1001,6 @@ namespace lfs::training {
                 const float db = pb - sb;
                 return (dr * dr + dg * dg + db * db) < (0.06f * 0.06f);
             };
-            const size_t W = static_cast<size_t>(cam.width);
             if (!pixel_matches_sky(pidx) ||
                 !pixel_matches_sky(pidx - 2 * W - 2) || !pixel_matches_sky(pidx - 2 * W + 2) ||
                 !pixel_matches_sky(pidx + 2 * W - 2) || !pixel_matches_sky(pidx + 2 * W + 2)) {

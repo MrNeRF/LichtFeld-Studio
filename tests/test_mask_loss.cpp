@@ -20,6 +20,9 @@
 #include "core/tensor.hpp"
 #include "lfs/kernels/ssim.cuh"
 #include "mask_loss_reference.hpp"
+#include "training/components/calibration_correction.hpp"
+#include "training/kernels/background_sh.hpp"
+#include "training/kernels/gradient_residual.hpp"
 #include "training/losses/mask_loss.hpp"
 #include "training/mask_policy.hpp"
 #include "training/trainer.hpp"
@@ -28,6 +31,7 @@
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <mutex>
+#include <tuple>
 
 using namespace lfs::core;
 
@@ -716,9 +720,11 @@ namespace lfs::training {
         static auto loss(Trainer& trainer, const Tensor& image, const Tensor& target,
                          const Tensor& mask, const param::OptimizationParameters& params,
                          const Tensor& raw = {}, const Tensor& structure = {},
-                         const Tensor& alpha = {}, const Tensor& roi = {}) {
+                         const Tensor& alpha = {}, const Tensor& roi = {},
+                         CalibrationCorrection* fit = nullptr,
+                         const FaceWeights& face = {}, const int iteration = 0) {
             return trainer.compute_photometric_loss_with_mask(
-                image, target, mask, roi, alpha, params, raw, structure);
+                image, target, mask, roi, alpha, params, raw, structure, iteration, fit, face);
         }
 
         static auto report(Trainer& trainer, const Tensor& image, const Tensor& target,
@@ -928,6 +934,248 @@ TEST_P(TrainerMaskSupervisionTest, AlphaConsistencyWithoutTrainingRoiStillKeepsP
         *trainer, image, target, mask, region, params, raw, result->mask_regularization_loss);
     EXPECT_NEAR(report.item<float>(), 5.0f, 1e-5f);
     EXPECT_NEAR(report.item<float>(), result->loss.item<float>(), 1e-5f);
+}
+
+TEST_P(TrainerMaskSupervisionTest, CalibrationValidityIsolatesOffEdgeSupervisionAndNeighbors) {
+    constexpr int H = 32, W = 32;
+    constexpr int kValidCols = 28; // +4 px shift leaves columns [28, 32) outside the photograph.
+    lfs::training::CalibrationCorrection corr(1);
+    std::vector<float> field(162, 0.0f);
+    for (int i = 0; i < 81; ++i)
+        field[2 * i] = 4.0f;
+    corr.field() = Tensor::from_vector(field, corr.field().shape(), Device::CUDA);
+
+    // Nonconstant corrected vs raw images across the warp boundary.
+    std::vector<float> corr_vec(3 * H * W), raw_vec(3 * H * W), photo_vec(3 * H * W);
+    for (int c = 0; c < 3; ++c)
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                const size_t idx = static_cast<size_t>((c * H + y) * W + x);
+                corr_vec[idx] = 0.25f + 0.35f * (static_cast<float>(x) / W) + 0.15f * (static_cast<float>(y) / H) + 0.05f * c;
+                raw_vec[idx] = 0.15f + 0.45f * (static_cast<float>(y) / H) + 0.10f * (static_cast<float>(x) / W) + 0.04f * c;
+                photo_vec[idx] = 0.50f + 0.20f * std::sin(0.3f * x + 0.2f * y + c);
+            }
+    const auto corr_a = Tensor::from_vector(corr_vec, {3, H, W}, Device::CUDA);
+    const auto raw_a = Tensor::from_vector(raw_vec, {3, H, W}, Device::CUDA);
+    const auto photo = Tensor::from_vector(photo_vec, {3, H, W}, Device::CUDA);
+
+    // Wildly perturb only off-edge columns [kValidCols, W) in corrected and raw images.
+    auto corr_b = corr_a.clone();
+    auto raw_b = raw_a.clone();
+    corr_b.slice(2, kValidCols, W).fill_(0.98f);
+    raw_b.slice(2, kValidCols, W).fill_(0.02f);
+
+    params.mask_opacity_penalty_weight = 10.0f;
+    params.mask_opacity_penalty_power = 2.0f;
+    params.gradient_loss_weight = 0.2f;
+    const auto alpha = Tensor::full({H, W}, 0.6f, Device::CUDA);
+
+    for (const auto mode : {param::MaskMode::None, param::MaskMode::Ignore, param::MaskMode::Segment,
+                            param::MaskMode::SegmentAndIgnore, param::MaskMode::AlphaConsistent}) {
+        for (const bool split_view : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << "mode=" << static_cast<int>(mode) << " split=" << split_view);
+            params.mask_mode = mode;
+
+            const bool use_mask = (mode != param::MaskMode::None);
+            Tensor src_mask;
+            if (use_mask) {
+                src_mask = Tensor::ones({H, W}, Device::CUDA);
+                src_mask.slice(0, H / 2, H).fill_(mode == param::MaskMode::SegmentAndIgnore ? 0.75f : 0.0f);
+            }
+
+            lfs::training::FaceWeights face;
+            if (split_view) {
+                face.measure = Tensor::full({H, W}, 0.5f, Device::CUDA);
+                face.validity = Tensor::ones({H, W}, Device::CUDA);
+            }
+
+            struct EvalSnapshot {
+                float loss = 0.0f;
+                float mask_reg_loss = 0.0f;
+                bool has_mask_reg = false;
+                std::vector<float> grad_corrected;
+                std::vector<float> grad_alpha;
+                std::vector<float> grad_raw;
+                float raw_res_loss = 0.0f;
+                std::vector<float> raw_res_grad;
+                float haar_loss = 0.0f;
+                std::vector<float> haar_grad;
+                std::vector<float> contrast_err;
+                Tensor roi;
+            };
+
+            auto evaluate = [&](const Tensor& c_img, const Tensor& r_img) -> EvalSnapshot {
+                // Deep-snapshot every workspace-backed output immediately so the second call cannot
+                // alias or overwrite the first call's tensors.
+                Tensor warped_mask = src_mask;
+                Tensor structure, edge;
+                const auto warped_target = corr.warp(0, 1000.0f, 1000.0f, 0, 0, photo, c_img, warped_mask, structure, edge);
+                Tensor roi = (use_mask || split_view) ? corr.validity().to(DataType::Float32) : corr.validity();
+                const Tensor raw_in = raw.is_valid() ? r_img : Tensor{};
+                auto res = lfs::training::TrainerMaskSupervisionTestAccess::loss(
+                    *trainer, c_img, warped_target, warped_mask, params, raw_in, {}, alpha, roi,
+                    nullptr, face, lfs::training::kernels::GRADIENT_LOSS_START_STEP);
+                EXPECT_TRUE(res) << (res ? "" : res.error());
+
+                EvalSnapshot snap;
+                snap.loss = res->loss.item<float>();
+                snap.has_mask_reg = res->mask_regularization_loss.is_valid();
+                if (snap.has_mask_reg)
+                    snap.mask_reg_loss = res->mask_regularization_loss.item<float>();
+                snap.grad_corrected = res->grad_corrected.cpu().to_vector();
+                if (res->grad_alpha.is_valid())
+                    snap.grad_alpha = res->grad_alpha.cpu().to_vector();
+                if (res->raw_gradient) {
+                    auto raw_g = Tensor::zeros({3, H, W}, Device::CUDA);
+                    lfs::training::kernels::accumulate_decoupled_raw_gradient(*res->raw_gradient, raw_g);
+                    snap.grad_raw = raw_g.cpu().to_vector();
+                }
+                if (res->raw_residual) {
+                    lfs::training::kernels::GradientResidualWorkspace res_ws;
+                    auto rg = Tensor::zeros({3, H, W}, Device::CUDA);
+                    const auto rl = lfs::training::kernels::gradient_residual_loss_gradient(
+                        res->raw_residual->raw, res->raw_residual->target,
+                        res->raw_residual->pixel_weight, rg, params.gradient_loss_weight,
+                        res_ws, res->raw_residual->measure);
+                    snap.raw_res_loss = rl.item<float>();
+                    snap.raw_res_grad = rg.cpu().to_vector();
+                }
+
+                // Exercise neighborhood kernels (Haar + contrast deficit) with the production
+                // photometric_pixel_weight returned by compute_photometric_loss_with_mask.
+                const Tensor hood_mask = res->photometric_pixel_weight;
+                EXPECT_TRUE(hood_mask.is_valid());
+                lfs::training::kernels::GradientResidualWorkspace gr_ws;
+                auto hgrad = Tensor::zeros({3, H, W}, Device::CUDA);
+                const auto hloss = lfs::training::kernels::haar_detail_loss_gradient(
+                    r_img, warped_target, hood_mask, hgrad, 1.5f, gr_ws,
+                    split_view ? face.measure : Tensor{});
+                snap.haar_loss = hloss.item<float>();
+                snap.haar_grad = hgrad.cpu().to_vector();
+
+                auto cerr = Tensor::zeros({H, W}, Device::CUDA);
+                lfs::training::kernels::add_contrast_deficit_error_map(c_img, warped_target, &hood_mask, cerr, 0.5f);
+                snap.contrast_err = cerr.cpu().to_vector();
+                snap.roi = roi.clone();
+                return snap;
+            };
+
+            const EvalSnapshot snap_a = evaluate(corr_a, raw_a);
+            const EvalSnapshot snap_b = evaluate(corr_b, raw_b);
+
+            // Perturbing off-edge samples must not change loss or any valid interior pixel gradient.
+            EXPECT_NEAR(snap_a.loss, snap_b.loss, 1e-6f);
+            for (int c = 0; c < 3; ++c) {
+                for (int y = 0; y < H; ++y) {
+                    for (int x = 0; x < W; ++x) {
+                        const size_t idx = static_cast<size_t>((c * H + y) * W + x);
+                        if (x >= kValidCols) {
+                            EXPECT_EQ(snap_a.grad_corrected[idx], 0.0f);
+                            EXPECT_EQ(snap_b.grad_corrected[idx], 0.0f);
+                            EXPECT_EQ(snap_a.haar_grad[idx], 0.0f);
+                            EXPECT_EQ(snap_b.haar_grad[idx], 0.0f);
+                            if (!snap_a.grad_raw.empty()) {
+                                EXPECT_EQ(snap_a.grad_raw[idx], 0.0f);
+                                EXPECT_EQ(snap_b.grad_raw[idx], 0.0f);
+                            }
+                            if (!snap_a.raw_res_grad.empty()) {
+                                EXPECT_EQ(snap_a.raw_res_grad[idx], 0.0f);
+                                EXPECT_EQ(snap_b.raw_res_grad[idx], 0.0f);
+                            }
+                        } else {
+                            EXPECT_NEAR(snap_a.grad_corrected[idx], snap_b.grad_corrected[idx], 1e-6f)
+                                << "neighbor seam leak at (" << x << "," << y << ") c=" << c;
+                            EXPECT_NEAR(snap_a.haar_grad[idx], snap_b.haar_grad[idx], 1e-6f)
+                                << "haar seam leak at (" << x << "," << y << ") c=" << c;
+                            if (!snap_a.grad_raw.empty()) {
+                                EXPECT_NEAR(snap_a.grad_raw[idx], snap_b.grad_raw[idx], 1e-6f)
+                                    << "raw ssim seam leak at (" << x << "," << y << ") c=" << c;
+                            }
+                            if (!snap_a.raw_res_grad.empty()) {
+                                EXPECT_NEAR(snap_a.raw_res_grad[idx], snap_b.raw_res_grad[idx], 1e-6f)
+                                    << "gradient residual seam leak at (" << x << "," << y << ") c=" << c;
+                            }
+                        }
+                    }
+                }
+            }
+            EXPECT_NEAR(snap_a.haar_loss, snap_b.haar_loss, 1e-6f);
+            if (!snap_a.raw_res_grad.empty())
+                EXPECT_NEAR(snap_a.raw_res_loss, snap_b.raw_res_loss, 1e-6f);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const size_t idx = static_cast<size_t>(y * W + x);
+                    if (x >= kValidCols) {
+                        EXPECT_EQ(snap_a.contrast_err[idx], 0.0f);
+                        EXPECT_EQ(snap_b.contrast_err[idx], 0.0f);
+                    } else {
+                        EXPECT_NEAR(snap_a.contrast_err[idx], snap_b.contrast_err[idx], 1e-6f);
+                    }
+                }
+            }
+
+            if (use_mask && mode != param::MaskMode::Ignore) {
+                ASSERT_EQ(snap_a.grad_alpha.size(), static_cast<size_t>(H * W));
+                ASSERT_TRUE(snap_a.has_mask_reg);
+                const float roi_scale = split_view ? 0.5f : 1.0f;
+                const float inv_n = 1.0f / static_cast<float>(H * W);
+                double expected_loss_sum = 0.0;
+                for (int y = 0; y < H; ++y) {
+                    for (int x = 0; x < W; ++x) {
+                        const size_t idx = static_cast<size_t>(y * W + x);
+                        EXPECT_EQ(snap_a.grad_alpha[idx], snap_b.grad_alpha[idx]);
+                        if (x >= kValidCols) {
+                            EXPECT_EQ(snap_a.grad_alpha[idx], 0.0f) << "off-edge alpha leak at (" << x << "," << y << ")";
+                            continue;
+                        }
+                        const bool bottom_half = (y >= H / 2);
+                        if (mode == param::MaskMode::AlphaConsistent) {
+                            const float expected_g = (bottom_half ? 1.0f : -1.0f) * roi_scale * 10.0f * inv_n;
+                            EXPECT_NEAR(snap_a.grad_alpha[idx], expected_g, 1e-6f);
+                            expected_loss_sum += (bottom_half ? 0.6 : 0.4) * roi_scale * 10.0;
+                        } else {
+                            const float expected_g = bottom_half ? (roi_scale * 10.0f * inv_n) : 0.0f;
+                            EXPECT_NEAR(snap_a.grad_alpha[idx], expected_g, 1e-6f);
+                            if (bottom_half)
+                                expected_loss_sum += 0.6 * roi_scale * 10.0;
+                        }
+                    }
+                }
+                EXPECT_NEAR(snap_a.mask_reg_loss, static_cast<float>(expected_loss_sum * inv_n), 1e-5f);
+            }
+
+            // SfM ray routing with warp-valid support must isolate both open-sky carving (-2.0)
+            // and additive foreground sealing (-1.0) off the warped photo edge.
+            if (!split_view && mode == param::MaskMode::None) {
+                for (const float label_val : {-2.0f, -1.0f}) {
+                    const auto labels = Tensor::full({H, W}, label_val, Device::CUDA);
+                    auto rgb_g = Tensor::ones({3, H, W}, Device::CUDA);
+                    auto alpha_g = Tensor::zeros({H, W}, Device::CUDA);
+                    auto ray_err = Tensor::zeros({H, W}, Device::CUDA);
+                    const auto support_f32 = snap_a.roi.to(DataType::Float32);
+                    lfs::training::kernels::launch_sfm_ray_gradients(
+                        labels.ptr<float>(), alpha.ptr<float>(), rgb_g.ptr<float>(),
+                        alpha_g.ptr<float>(), ray_err.ptr<float>(), H * W, 1.0f,
+                        nullptr, support_f32.ptr<float>(), 1.0f);
+                    const auto ag_cpu = alpha_g.cpu().to_vector();
+                    const auto re_cpu = ray_err.cpu().to_vector();
+                    for (int y = 0; y < H; ++y)
+                        for (int x = 0; x < W; ++x) {
+                            const size_t idx = static_cast<size_t>(y * W + x);
+                            if (x >= kValidCols) {
+                                EXPECT_EQ(ag_cpu[idx], 0.0f);
+                                EXPECT_EQ(re_cpu[idx], 0.0f);
+                            } else if (label_val < -1.5f) {
+                                EXPECT_GT(ag_cpu[idx], 0.0f);
+                            } else {
+                                EXPECT_LT(ag_cpu[idx], 0.0f);
+                                EXPECT_GT(re_cpu[idx], 0.0f);
+                            }
+                        }
+                }
+            }
+        }
+    }
 }
 
 // The crop box loss report evaluates the masked L1/D-SSIM forward-only. It must equal the
