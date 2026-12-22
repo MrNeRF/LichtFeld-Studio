@@ -1481,6 +1481,7 @@ namespace lfs::vis::gui {
             splat_load_state_.attachment_pending = false;
             splat_load_state_.consolidation_pending = false;
             splat_load_state_.pending_render_request.reset();
+            splat_load_state_.pending_environment.reset();
             splat_load_state_.batch_stopped.store(false);
             splat_load_state_.batch_stop_reason.clear();
             for (size_t index = 0; index < paths.size(); ++index) {
@@ -1693,7 +1694,11 @@ namespace lfs::vis::gui {
                     splat_load_state_.pending_render_request->path, reason);
                 splat_load_state_.batch_stop_reason = reason;
                 splat_load_state_.batch_stopped.store(true);
+            } else {
+                manager->addEnvironmentNode(splat_load_state_.pending_render_node,
+                                            std::move(splat_load_state_.pending_environment));
             }
+            splat_load_state_.pending_environment.reset();
             splat_load_state_.pending_render_request.reset();
             {
                 const std::lock_guard lock(splat_load_state_.mutex);
@@ -1780,6 +1785,7 @@ namespace lfs::vis::gui {
                 jobs_.report(splat_load_state_.job, std::nullopt,
                              LOC(lichtfeld::Strings::Runtime::TASK_APPLYING));
                 const auto attach_started_at = std::chrono::steady_clock::now();
+                auto environment = std::move(completion.result->environment);
                 std::string node_name;
                 if (splat_load_state_.replace_first && splat_load_state_.loaded_count == 0) {
                     // A replace-first batch replaces the scene with its first
@@ -1821,6 +1827,7 @@ namespace lfs::vis::gui {
                 if (splat_load_state_.validate_batch) {
                     splat_load_state_.pending_render_request = completion.request;
                     splat_load_state_.pending_render_node = imported_uuid;
+                    splat_load_state_.pending_environment = std::move(environment);
                     auto* rendering = viewer_->getRenderingManager();
                     if (!rendering || rendering->importUsesCombinedModel()) {
                         // One aggregate per attachment is needed to validate real
@@ -1829,6 +1836,8 @@ namespace lfs::vis::gui {
                         scene_manager->getScene().requestCombinedModelBuild(false);
                         static_cast<void>(scene_manager->getScene().getCombinedModel());
                     }
+                } else {
+                    scene_manager->addEnvironmentNode(imported_uuid, std::move(environment));
                 }
             } catch (const std::exception& error) {
                 viewer_->getGuiManager()->endImportRenderCheck();
@@ -1841,6 +1850,7 @@ namespace lfs::vis::gui {
                     if (counted_as_loaded)
                         --splat_load_state_.loaded_count;
                     splat_load_state_.pending_render_request.reset();
+                    splat_load_state_.pending_environment.reset();
                     splat_load_state_.batch_stop_reason = error.what();
                     splat_load_state_.batch_stopped.store(true);
                 }
@@ -3508,6 +3518,7 @@ namespace lfs::vis::gui {
         import_state_.show_completion.store(false);
         splat_load_state_.worker_complete.store(false, std::memory_order_release);
         splat_load_state_.pending_render_request.reset();
+        splat_load_state_.pending_environment.reset();
         if (auto* rendering = viewer_->getRenderingManager())
             rendering->cancelImportRenderCheck();
         {

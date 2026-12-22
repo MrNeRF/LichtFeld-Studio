@@ -29,7 +29,7 @@ namespace lfs::io {
         constexpr std::uintmax_t kMaxManifestBytes = 256ull << 20;
 
         // LCC is right-handed and Z-up; LichtFeld keeps 3DGS/COLMAP axes (Y down, Z forward).
-        // (x, y, z) -> (x, -z, y), a +90 degree turn about X. Not yet checked against a real scan.
+        // (x, y, z) -> (x, -z, y), a +90 degree turn about X. Checked against a PortalCam export with .sog chunks.
         glm::mat4 lcc_to_lichtfeld() {
             glm::mat4 m(1.0f);
             m[1] = glm::vec4(0.0f, 0.0f, 1.0f, 0.0f);
@@ -280,6 +280,17 @@ namespace lfs::io {
                 throw std::runtime_error(result.error().message);
             return std::move(*result);
         }
+
+        SplatData merge(const std::vector<SplatData>& parts, const std::vector<glm::mat4>& transforms) {
+            std::vector<std::pair<const SplatData*, glm::mat4>> inputs;
+            inputs.reserve(parts.size());
+            for (size_t i = 0; i < parts.size(); ++i)
+                inputs.emplace_back(&parts[i], transforms[i]);
+            auto merged = core::Scene::mergeSplatsWithTransforms(inputs, core::Scene::MergeStorageMode::Clone);
+            if (!merged)
+                throw std::runtime_error("Cannot merge the LCC2 chunks");
+            return std::move(*merged);
+        }
     } // namespace
 
     Result<Lcc2Manifest> parse_lcc2(const std::filesystem::path& path) {
@@ -316,7 +327,7 @@ namespace lfs::io {
             // Decoding keeps every chunk until the merge; tensors stay on this thread.
             std::vector<SplatData> parts;
             std::vector<glm::mat4> transforms;
-            parts.reserve(chunks.size() + 1);
+            parts.reserve(chunks.size());
             for (const auto& chunk : chunks) {
                 const auto type = chunk_type(chunk.path, m.splat_type);
                 auto part = decode(chunk.path, type);
@@ -327,33 +338,29 @@ namespace lfs::io {
                 parts.push_back(std::move(part));
                 transforms.push_back(chunk_to_lichtfeld(type));
             }
-            if (!options.include_environment && m.environment)
-                LOG_INFO("LCC2: skipping the environment chunk {}", core::path_to_utf8(m.environment->filename()));
-            if (options.include_environment && m.environment) {
-                std::error_code ec;
-                if (!core::native_fs::is_regular_file(*m.environment, ec)) {
-                    LOG_DEBUG("LCC2: no environment file at {}", core::path_to_utf8(*m.environment));
-                } else {
-                    const auto type = chunk_type(*m.environment, m.splat_type);
-                    try {
-                        parts.push_back(decode(*m.environment, type));
-                        transforms.push_back(chunk_to_lichtfeld(type));
-                    } catch (const std::exception& e) {
-                        LOG_WARN("LCC2: environment not loaded: {}", e.what());
-                    }
-                }
-            }
-
-            std::vector<std::pair<const SplatData*, glm::mat4>> inputs;
-            inputs.reserve(parts.size());
-            for (size_t i = 0; i < parts.size(); ++i)
-                inputs.emplace_back(&parts[i], transforms[i]);
-            auto merged = core::Scene::mergeSplatsWithTransforms(inputs, core::Scene::MergeStorageMode::Clone);
-            if (!merged)
-                throw std::runtime_error("Cannot merge the LCC2 chunks");
-            return std::move(*merged);
+            return merge(parts, transforms);
         } catch (const std::exception& e) {
             return make_error(ErrorCode::DECODING_FAILED, std::string("Failed to load LCC2: ") + e.what(), path);
+        }
+    }
+
+    std::optional<SplatData> load_lcc2_environment(const std::filesystem::path& path) {
+        try {
+            const auto m = parse_manifest(path);
+            if (!m.environment)
+                return std::nullopt;
+            std::error_code ec;
+            if (!core::native_fs::is_regular_file(*m.environment, ec)) {
+                LOG_DEBUG("LCC2: no environment file at {}", core::path_to_utf8(*m.environment));
+                return std::nullopt;
+            }
+            const auto type = chunk_type(*m.environment, m.splat_type);
+            std::vector<SplatData> parts;
+            parts.push_back(decode(*m.environment, type));
+            return merge(parts, {chunk_to_lichtfeld(type)});
+        } catch (const std::exception& e) {
+            LOG_WARN("LCC2: environment not loaded: {}", e.what());
+            return std::nullopt;
         }
     }
 } // namespace lfs::io

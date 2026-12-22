@@ -192,24 +192,30 @@ TEST(Lcc2Format, LoadsTheFinestLevelInLichtFeldAxes) {
     EXPECT_NEAR(opacity[0], 0.5f, 1e-6f);
 }
 
-TEST(Lcc2Format, SelectsLevelsAndOptionalEnvironment) {
+TEST(Lcc2Format, SelectsLevelsAndKeepsTheEnvironmentSeparate) {
     ScopedDirectory dir;
     write_scene(dir.path, two_level_manifest());
-    const auto with_env = load_lcc2(dir.path, {.include_environment = true});
-    ASSERT_TRUE(with_env) << with_env.error().format();
-    EXPECT_EQ(with_env->size(), 6u);
-    const auto without_env = load_lcc2(dir.path); // the skybox is left out by default
-    ASSERT_TRUE(without_env);
-    EXPECT_EQ(without_env->size(), 5u);
-    const auto coarsest = load_lcc2(dir.path, {.lod_level = -1, .include_environment = false});
+    write_ply(dir.path / "data/3dgs/env.ply", {{100, 20, 3}});
+    const auto finest = load_lcc2(dir.path); // the skybox never joins the scan
+    ASSERT_TRUE(finest) << finest.error().format();
+    EXPECT_EQ(finest->size(), 5u);
+    const auto environment = load_lcc2_environment(dir.path);
+    ASSERT_TRUE(environment);
+    ASSERT_EQ(environment->size(), 1u);
+    const auto means = host(environment->means()); // turned like the scan: (x, -z, y)
+    EXPECT_NEAR(means[0], 100.0f, 1e-4f);
+    EXPECT_NEAR(means[1], -3.0f, 1e-4f);
+    EXPECT_NEAR(means[2], 20.0f, 1e-4f);
+    const auto coarsest = load_lcc2(dir.path, {.lod_level = -1});
     ASSERT_TRUE(coarsest);
     EXPECT_EQ(coarsest->size(), 2u);
     EXPECT_FALSE(load_lcc2(dir.path, {.lod_level = 2}));
     // A missing environment file is the usual no-skybox case.
     fs::remove(dir.path / "data/3dgs/env.ply");
-    const auto no_env_file = load_lcc2(dir.path, {.include_environment = true});
-    ASSERT_TRUE(no_env_file) << no_env_file.error().format();
-    EXPECT_EQ(no_env_file->size(), 5u);
+    EXPECT_FALSE(load_lcc2_environment(dir.path));
+    write_text(dir.path / "data/3dgs/env.ply", "not a splat file");
+    EXPECT_FALSE(load_lcc2_environment(dir.path));
+    EXPECT_TRUE(load_lcc2(dir.path)); // a broken skybox does not fail the scan
 }
 
 TEST(Lcc2Format, RejectsCountMismatchAndMissingChunks) {
@@ -256,6 +262,8 @@ TEST(Lcc2Format, LoaderRoutesManifestsAndSceneFolders) {
     const auto result = loader->load(dir.path / "scene.lcc2");
     ASSERT_TRUE(result) << result.error().format();
     EXPECT_EQ(result->loader_used, "LCC2");
+    ASSERT_TRUE(result->environment);
+    EXPECT_EQ(result->environment->size(), 1u);
     // Two manifests in one folder are ambiguous.
     write_text(dir.path / "other.lcc2", two_level_manifest().dump());
     EXPECT_FALSE(is_lcc2_path(dir.path));
@@ -277,10 +285,14 @@ TEST(Lcc2Format, LoadsSogChunksBesideALowerDegreeEnvironment) {
               {"splatFiles", {"data/3dgs/0.sog", "data/3dgs/env.ply"}},
               {"data", {{"env", {{"name", 1}}}}}};
     write_text(dir.path / "scene.lcc2", Json{{"totalLevels", 1}, {"root", root}}.dump());
-    const auto loaded = load_lcc2(dir.path, {.include_environment = true});
+    const auto loaded = load_lcc2(dir.path);
     ASSERT_TRUE(loaded) << loaded.error().format();
-    EXPECT_EQ(loaded->size(), 66u);
+    EXPECT_EQ(loaded->size(), 64u);
     EXPECT_EQ(loaded->get_max_sh_degree(), 1);
+    const auto environment = load_lcc2_environment(dir.path);
+    ASSERT_TRUE(environment);
+    EXPECT_EQ(environment->size(), 2u);
+    EXPECT_EQ(environment->get_max_sh_degree(), 0);
 }
 
 // The shape a PortalCam export writes (version 0.0.3): keyed children, "_" ids, splats on every

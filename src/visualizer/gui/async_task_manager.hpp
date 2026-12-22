@@ -402,6 +402,7 @@ namespace lfs::vis {
                 bool consolidation_pending = false;
                 std::optional<SplatLoadRequest> pending_render_request;
                 core::Uuid pending_render_node;
+                std::shared_ptr<core::SplatData> pending_environment; // joins the scene once its scan is accepted
                 std::vector<core::Uuid> previous_selection;
                 uint32_t attachment_selection_generation = 0;
                 bool validate_batch = false;

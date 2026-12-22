@@ -33,14 +33,15 @@ namespace lfs::io {
 
     struct Lcc2LoadOptions {
         int lod_level = 0; // 0 is the finest; negative levels count from the coarsest (-1).
-        // The environment is a distant skybox shell (hundreds of metres around a room-sized
-        // PortalCam scan), so merging it into the scene would swamp its bounds. Off by default.
-        bool include_environment = false;
     };
 
     // Accepts the .lcc2 file or a folder holding exactly one. Reads only the manifest.
     Result<Lcc2Manifest> parse_lcc2(const std::filesystem::path&);
     Result<void> validate_lcc2(const std::filesystem::path&);
-    // Decodes one LOD level, and the environment when asked, into the LichtFeld frame.
+    // Decodes one LOD level into the LichtFeld frame, without the environment.
     Result<SplatData> load_lcc2(const std::filesystem::path&, const Lcc2LoadOptions& = {});
+    // Decodes the environment, a skybox shell hundreds of metres around the scan, into the same
+    // frame. It stays separate so it does not swamp the scan's bounds. Empty when the scene has
+    // none or its file cannot be read; that never fails the scan.
+    std::optional<SplatData> load_lcc2_environment(const std::filesystem::path&);
 } // namespace lfs::io

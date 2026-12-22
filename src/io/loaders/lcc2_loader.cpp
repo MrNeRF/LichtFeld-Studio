@@ -11,7 +11,7 @@ namespace lfs::io {
         const auto start = std::chrono::steady_clock::now();
         if (options.progress)
             options.progress(0, "Loading LCC2");
-        std::shared_ptr<SplatData> data;
+        std::shared_ptr<SplatData> data, environment;
         if (options.validate_only) {
             if (auto result = validate_lcc2(path); !result)
                 return std::unexpected(result.error());
@@ -20,11 +20,14 @@ namespace lfs::io {
             if (!result)
                 return std::unexpected(result.error());
             data = std::make_shared<SplatData>(std::move(*result));
+            if (auto env = load_lcc2_environment(path))
+                environment = std::make_shared<SplatData>(std::move(*env));
         }
         if (options.progress)
             options.progress(100, "LCC2 complete");
         LoadResult result;
         result.data = std::move(data);
+        result.environment = std::move(environment);
         result.scene_center = core::Tensor::zeros({3}, core::Device::CPU);
         result.loader_used = name();
         result.load_time = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);

@@ -1312,7 +1312,10 @@ namespace lfs::vis {
         if (!load_result) {
             throw std::runtime_error(load_result.error());
         }
-        static_cast<void>(attachLoadedSplatFile(path, {}, true, std::move(*load_result), true));
+        auto environment = std::move(load_result->environment);
+        core::Uuid scan;
+        static_cast<void>(attachLoadedSplatFile(path, {}, true, std::move(*load_result), true, false, &scan));
+        addEnvironmentNode(scan, std::move(environment));
     }
 
     bool SceneManager::canClearScene() const {
@@ -1808,7 +1811,49 @@ namespace lfs::vis {
         if (!load_result) {
             throw std::runtime_error(load_result.error());
         }
-        return attachLoadedSplatNode(path, name_hint, is_visible, std::move(*load_result));
+        auto environment = std::move(load_result->environment);
+        core::Uuid scan;
+        auto name = attachLoadedSplatNode(path, name_hint, is_visible, std::move(*load_result),
+                                          false, core::NULL_NODE, false, &scan);
+        addEnvironmentNode(scan, std::move(environment));
+        return name;
+    }
+
+    void SceneManager::addEnvironmentNode(const core::Uuid& scan, std::shared_ptr<core::SplatData> environment) {
+        const auto* const scan_node = scene_.getNodeByUuid(scan);
+        if (!environment || environment->size() == 0 || !scan_node)
+            return;
+        try {
+            if (auto allocator = makeViewerSplatTensorAllocator();
+                allocator && !lfs::io::splatTensorsRendererReady(*environment)) {
+                if (auto migrated = lfs::io::migrateSplatTensorsToAllocator(*environment, allocator); !migrated)
+                    throw std::runtime_error(migrated.error().format());
+            }
+            const std::string name = makeUniqueNodeName(scene_, scan_node->name + "_env");
+            const size_t gaussian_count = environment->size();
+            core::Uuid uuid;
+            {
+                core::Scene::Transaction txn(scene_);
+                const core::NodeId id = scene_.addSplat(
+                    name, std::make_unique<core::SplatData>(std::move(*environment)), scan_node->parent_id, &uuid);
+                if (id == core::NULL_NODE)
+                    throw std::runtime_error("Failed to add splat node '" + name + "'");
+                scene_.setNodeVisibility(id, false);
+            }
+            state::PLYAdded{
+                .name = name,
+                .uuid = uuid,
+                .node_gaussians = gaussian_count,
+                .total_gaussians = scene_.getTotalGaussianCount(),
+                .is_visible = false,
+                .parent_name = "",
+                .is_group = false,
+                .node_type = static_cast<int>(core::NodeType::SPLAT)}
+                .emit();
+            LOG_INFO("Added environment '{}' ({} gaussians), hidden", name, gaussian_count);
+        } catch (const std::exception& e) {
+            LOG_WARN("Environment not added: {}", e.what());
+        }
     }
 
     size_t SceneManager::consolidateNodeModels() {

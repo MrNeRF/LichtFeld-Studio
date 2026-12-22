@@ -256,6 +256,13 @@ namespace lfs::io {
                     return std::unexpected(migrated.error());
                 }
             }
+            if (result->environment) {
+                if (auto migrated = migrateSplatTensorsToAllocator(*result->environment, options.splat_tensor_allocator);
+                    !migrated) {
+                    LOG_WARN("Environment not loaded: {}", migrated.error().format());
+                    result->environment.reset();
+                }
+            }
         }
         return result;
     }
