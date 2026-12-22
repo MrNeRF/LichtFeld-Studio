@@ -2678,9 +2678,11 @@ namespace lfs::slam {
                     (clip_paths.size() > 1 && options.auto_order_clips)
                         ? readMultiVideoMetadata(clip_paths, options.camera_vendor, stop)
                         : metadata;
-                const auto timeline = resolveClipTimeline(refreshed_metadata.report, clip_paths, std::max(1.0, options.target_fps));
+                const double mono_seq_fps =
+                    (std::isfinite(options.target_fps) && options.target_fps > 0.0) ? options.target_fps : 30.0;
+                const auto timeline = resolveClipTimeline(refreshed_metadata.report, clip_paths, mono_seq_fps);
                 std::vector<double> probed_offsets(clip_paths.size(), 0.0);
-                std::vector<SourceFrameClock> clip_clocks(clip_paths.size(), {0, std::max(1.0, options.target_fps)});
+                std::vector<SourceFrameClock> clip_clocks(clip_paths.size(), {0, mono_seq_fps});
                 double total_duration = 0.0;
                 const std::string refreshed_input_kind = refreshed_metadata.report.value("input_kind", std::string{});
                 const bool mono_image_sequence = (refreshed_input_kind == "image_sequence");
@@ -2692,10 +2694,10 @@ namespace lfs::slam {
                             ? original_clocks[orig_idx]
                             : SourceFrameClock{timeline[i].start_frame, timeline[i].fps};
                     clip_clocks[i] = mono_image_sequence
-                                         ? SourceFrameClock{base_clock.start_frame, std::max(1.0, options.target_fps)}
+                                         ? SourceFrameClock{base_clock.start_frame, mono_seq_fps}
                                          : base_clock;
                     const double clip_dur = mono_image_sequence
-                                                ? double(timeline[i].frame_count) / std::max(1.0, options.target_fps)
+                                                ? double(timeline[i].frame_count) / mono_seq_fps
                                                 : timeline[i].duration;
                     total_duration += clip_dur;
                 }
@@ -3583,10 +3585,43 @@ namespace lfs::slam {
     void Session::start(const Options& requested) {
         const bool explicit_learned = requested.depth_method == DepthMethod::Learned;
         Options options = requested;
-        if (options.capture_masks)
-            options.capture_masks = std::make_shared<CaptureMaskSpec>(options.capture_masks->clone());
-        if (options.capture_source)
+        if (options.capture_masks && !options.capture_masks->isFrozen())
+            options.capture_masks = options.capture_masks->snapshot();
+        if (options.capture_source) {
             options.capture_source->validateSplitVideoSources();
+            // Capture constructs ImageFolder timestamps on its own display clock (2 FPS),
+            // whereas SLAM decodes image sequences at target_fps. Convert range & start_timestamp
+            // through source frame ordinals so both sides select the exact same images.
+            if (options.capture_source->kind() == CaptureSourceKind::ImageFolder) {
+                const auto& times = options.capture_source->frameTimes(0);
+                double capture_seq_fps = 2.0;
+                if (times.size() >= 2 && times[1] > times[0] && std::isfinite(times[1] - times[0]))
+                    capture_seq_fps = 1.0 / (times[1] - times[0]);
+                const double slam_seq_fps =
+                    (std::isfinite(options.target_fps) && options.target_fps > 0.0) ? options.target_fps : 30.0;
+                if (std::abs(capture_seq_fps - slam_seq_fps) > 1e-9) {
+                    const double scale = capture_seq_fps / slam_seq_fps;
+                    if (options.start_timestamp > 0.0)
+                        options.start_timestamp *= scale;
+                    if (options.range.in_time > 0.0)
+                        options.range.in_time *= scale;
+                    if (options.range.out_time >= 0.0)
+                        options.range.out_time *= scale;
+                    for (auto& span : options.range.excluded_spans) {
+                        span.start *= scale;
+                        if (span.end >= 0.0)
+                            span.end *= scale;
+                    }
+                    options.range.target_fps /= scale;
+                    for (auto& [clip_start, param] : options.range.clip_density_param) {
+                        const auto [mode, resolved_param] = options.range.resolvedClipDensity(clip_start);
+                        (void)resolved_param;
+                        if (mode == io::CaptureDensityMode::Fps)
+                            param /= scale;
+                    }
+                }
+            }
+        }
         options.resolveDepthDefaults();
         if (options.depth_calibration != "affine" && options.depth_calibration != "scale")
             throw std::invalid_argument("depth_calibration must be affine or scale");

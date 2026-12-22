@@ -235,7 +235,14 @@ namespace lfs::slam {
         }
         copy.frame_mask_paths = frame_mask_paths;
         copy.automatic_masks = automatic_masks;
+        copy.frozen_ = false;
         return copy;
+    }
+
+    std::shared_ptr<const CaptureMaskSpec> CaptureMaskSpec::snapshot() const {
+        auto frozen = std::make_shared<CaptureMaskSpec>(clone());
+        frozen->markFrozen();
+        return frozen;
     }
 
     void CaptureMaskSpec::ensureLensCount(const size_t n) {

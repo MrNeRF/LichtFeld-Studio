@@ -918,17 +918,39 @@ namespace lfs::training {
     }
 
     void LidarPriorProjector::ensure_sweep_buffers(const int width, const int height, const cudaStream_t stream) {
-        if (sweep_w_ != width || sweep_h_ != height || !sweep_zbuf_u32_.is_valid()) {
-            const size_t num_pixels = static_cast<size_t>(width) * static_cast<size_t>(height);
-            sweep_zbuf_u32_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
-            sweep_zbuf_max_u32_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
-            sweep_zbuf_solid_u32_ = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
-            sweep_depth_ = core::Tensor::empty(
-                {static_cast<size_t>(height), static_cast<size_t>(width)}, core::Device::CUDA, core::DataType::Float32);
-            sweep_max_depth_ = core::Tensor::empty(
-                {static_cast<size_t>(height), static_cast<size_t>(width)}, core::Device::CUDA, core::DataType::Float32);
-            sweep_solid_depth_ = core::Tensor::empty(
-                {static_cast<size_t>(height), static_cast<size_t>(width)}, core::Device::CUDA, core::DataType::Float32);
+        const size_t w = static_cast<size_t>(width);
+        const size_t h = static_cast<size_t>(height);
+        const size_t num_pixels = w * h;
+        const auto valid_2d = [&](const core::Tensor& t) {
+            return t.is_valid() && t.ndim() == 2 && t.shape()[0] == h && t.shape()[1] == w;
+        };
+        const bool ready =
+            sweep_w_ == width && sweep_h_ == height &&
+            sweep_zbuf_u32_.is_valid() && sweep_zbuf_u32_.numel() == num_pixels &&
+            sweep_zbuf_max_u32_.is_valid() && sweep_zbuf_max_u32_.numel() == num_pixels &&
+            sweep_zbuf_solid_u32_.is_valid() && sweep_zbuf_solid_u32_.numel() == num_pixels &&
+            valid_2d(sweep_depth_) && valid_2d(sweep_max_depth_) && valid_2d(sweep_solid_depth_);
+        if (!ready) {
+            // Release prior storage first so dimensions and buffers stay coherent on partial OOM.
+            release_sweep_buffers();
+            auto zbuf = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
+            auto zbuf_max = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
+            auto zbuf_solid = core::Tensor::empty({num_pixels}, core::Device::CUDA, core::DataType::Int32);
+            auto depth = core::Tensor::empty({h, w}, core::Device::CUDA, core::DataType::Float32);
+            auto max_depth = core::Tensor::empty({h, w}, core::Device::CUDA, core::DataType::Float32);
+            auto solid_depth = core::Tensor::empty({h, w}, core::Device::CUDA, core::DataType::Float32);
+            if (!zbuf.is_valid() || !zbuf_max.is_valid() || !zbuf_solid.is_valid() ||
+                !depth.is_valid() || !max_depth.is_valid() || !solid_depth.is_valid()) {
+                throw std::bad_alloc();
+            }
+            sweep_zbuf_u32_ = std::move(zbuf);
+            sweep_zbuf_max_u32_ = std::move(zbuf_max);
+            sweep_zbuf_solid_u32_ = std::move(zbuf_solid);
+            sweep_depth_ = std::move(depth);
+            sweep_max_depth_ = std::move(max_depth);
+            sweep_solid_depth_ = std::move(solid_depth);
+            sweep_w_ = width;
+            sweep_h_ = height;
         }
         sweep_zbuf_u32_.set_stream(stream);
         sweep_zbuf_max_u32_.set_stream(stream);
@@ -936,8 +958,6 @@ namespace lfs::training {
         sweep_depth_.set_stream(stream);
         sweep_max_depth_.set_stream(stream);
         sweep_solid_depth_.set_stream(stream);
-        sweep_w_ = width;
-        sweep_h_ = height;
     }
 
     void LidarPriorProjector::release_sweep_buffers() {
@@ -949,6 +969,15 @@ namespace lfs::training {
         sweep_solid_depth_ = {};
         sweep_w_ = 0;
         sweep_h_ = 0;
+    }
+
+    void LidarPriorProjector::release_freespace_buffers() {
+        fs_violations_ = {};
+        fs_surface_hit_ = {};
+        fs_occluded_ = {};
+        fs_open_ = {};
+        fs_virt_violations_ = {};
+        fs_lobe_violations_ = {};
     }
 
     core::Tensor LidarPriorProjector::borrow_projection_scratch(const size_t offset_floats,
@@ -982,29 +1011,46 @@ namespace lfs::training {
     }
 
     void LidarPriorProjector::ensure_freespace_buffers(const size_t num_splats, const cudaStream_t stream) {
-        if (fs_violations_.is_valid() && fs_violations_.numel() == num_splats &&
+        const bool ready =
+            fs_violations_.is_valid() && fs_violations_.numel() == num_splats &&
+            fs_surface_hit_.is_valid() && fs_surface_hit_.numel() == num_splats &&
             fs_occluded_.is_valid() && fs_occluded_.numel() == num_splats &&
             fs_open_.is_valid() && fs_open_.numel() == num_splats &&
             fs_virt_violations_.is_valid() && fs_virt_violations_.numel() == num_splats &&
-            fs_lobe_violations_.is_valid() && fs_lobe_violations_.numel() == num_splats) {
-            return;
+            fs_lobe_violations_.is_valid() && fs_lobe_violations_.numel() == num_splats &&
+            fs_count_dev_.is_valid() && fs_count_dev_.numel() >= 8;
+        if (!ready) {
+            release_freespace_buffers();
+            auto violations = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            auto surface_hit = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            auto occluded = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            auto open = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            auto virt_violations = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            auto lobe_violations = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
+            core::Tensor count_dev =
+                (fs_count_dev_.is_valid() && fs_count_dev_.numel() >= 8)
+                    ? fs_count_dev_
+                    : core::Tensor::zeros({8}, core::Device::CUDA, core::DataType::Int32);
+            if (!violations.is_valid() || !surface_hit.is_valid() || !occluded.is_valid() ||
+                !open.is_valid() || !virt_violations.is_valid() || !lobe_violations.is_valid() ||
+                !count_dev.is_valid()) {
+                throw std::bad_alloc();
+            }
+            fs_violations_ = std::move(violations);
+            fs_surface_hit_ = std::move(surface_hit);
+            fs_occluded_ = std::move(occluded);
+            fs_open_ = std::move(open);
+            fs_virt_violations_ = std::move(virt_violations);
+            fs_lobe_violations_ = std::move(lobe_violations);
+            fs_count_dev_ = std::move(count_dev);
         }
-        fs_violations_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
-        fs_surface_hit_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
-        fs_occluded_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
-        fs_open_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
-        fs_virt_violations_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
-        fs_lobe_violations_ = core::Tensor::zeros({num_splats}, core::Device::CUDA, core::DataType::Int32);
         fs_violations_.set_stream(stream);
         fs_surface_hit_.set_stream(stream);
         fs_occluded_.set_stream(stream);
         fs_open_.set_stream(stream);
         fs_virt_violations_.set_stream(stream);
         fs_lobe_violations_.set_stream(stream);
-        if (!fs_count_dev_.is_valid() || fs_count_dev_.numel() < 8) {
-            fs_count_dev_ = core::Tensor::zeros({8}, core::Device::CUDA, core::DataType::Int32);
-            fs_count_dev_.set_stream(stream);
-        }
+        fs_count_dev_.set_stream(stream);
     }
 
     bool LidarPriorProjector::project(const core::Camera& cam,

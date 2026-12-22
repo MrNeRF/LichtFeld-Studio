@@ -29,6 +29,7 @@ namespace tsdf_detail {
         float fx, fy, cx, cy;
         int width, height;
         int physical_image;
+        int monocular;
         const float* depth;
         const float* edge_weight;
         const float* normal;     // camera-space [H, W, 3]
@@ -36,6 +37,39 @@ namespace tsdf_detail {
         const uint8_t* rgb;      // [H, W, 3]
         const uint8_t* sky_mask; // optional confirmed-sky mask
     };
+
+    __device__ __forceinline__ uint32_t encode_oct_unit(float3 v) {
+        const float l1 = fabsf(v.x) + fabsf(v.y) + fabsf(v.z);
+        if (!(l1 > 1e-8f) || !isfinite(l1))
+            return 0u;
+        v.x /= l1;
+        v.y /= l1;
+        v.z /= l1;
+        if (v.z < 0.0f) {
+            const float ox = (1.0f - fabsf(v.y)) * (v.x >= 0.0f ? 1.0f : -1.0f);
+            const float oy = (1.0f - fabsf(v.x)) * (v.y >= 0.0f ? 1.0f : -1.0f);
+            v.x = ox;
+            v.y = oy;
+        }
+        const int ix = max(0, min(65535, __float2int_rn((v.x * 0.5f + 0.5f) * 65535.0f)));
+        const int iy = max(0, min(65535, __float2int_rn((v.y * 0.5f + 0.5f) * 65535.0f)));
+        return (static_cast<uint32_t>(ix) & 0xFFFFu) | (static_cast<uint32_t>(iy) << 16);
+    }
+
+    __device__ __forceinline__ float3 decode_oct_unit(const uint32_t code) {
+        float x = (static_cast<float>(code & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
+        float y = (static_cast<float>(code >> 16) / 65535.0f) * 2.0f - 1.0f;
+        float z = 1.0f - fabsf(x) - fabsf(y);
+        if (z < 0.0f) {
+            const float ox = (1.0f - fabsf(y)) * (x >= 0.0f ? 1.0f : -1.0f);
+            const float oy = (1.0f - fabsf(x)) * (y >= 0.0f ? 1.0f : -1.0f);
+            x = ox;
+            y = oy;
+        }
+        const float n2 = x * x + y * y + z * z;
+        return (n2 > 1e-12f && isfinite(n2)) ? mul(make_float3(x, y, z), rsqrtf(n2))
+                                             : make_float3(0.0f, 0.0f, 1.0f);
+    }
 
     __device__ __forceinline__ float3 rot_c2w(const Frame& f, const float3 p) {
         const float* r = f.rotation;
@@ -185,7 +219,8 @@ namespace tsdf_detail {
         }
         const float inv_z = 1.0f / z;
         const float g = fmaxf(fmaxf(fabsf(zl - z), fabsf(zr - z)),
-                              fmaxf(fabsf(zu - z), fabsf(zd - z))) * inv_z;
+                              fmaxf(fabsf(zu - z), fabsf(zd - z))) *
+                        inv_z;
         if (g > 0.085f) {
             edge_w[idx] = 0.0f;
             return;
@@ -252,7 +287,8 @@ namespace tsdf_detail {
                                            const float max_dist, const int brick_count,
                                            const int4* locations,
                                            float* tsdf, float* weight, uint16_t* surface_obs,
-                                           float3* normal_sum, float3* color_sum, float* color_w) {
+                                           float3* normal_sum, float3* color_sum, float* color_w,
+                                           uint32_t* sup_dir_oct) {
         __shared__ Frame s_frames[kMaxTsdfBatchViews];
         if (threadIdx.x < static_cast<unsigned>(frame_count))
             s_frames[threadIdx.x] = frames[threadIdx.x];
@@ -279,6 +315,7 @@ namespace tsdf_detail {
         float3 acc_n = normal_sum[linear];
         float3 acc_c = color_sum[linear];
         float acc_cw = color_w[linear];
+        uint32_t cur_dir_oct = sup_dir_oct[linear];
 
         int fi = 0;
         while (fi < frame_count) {
@@ -292,6 +329,7 @@ namespace tsdf_detail {
             float best_surf_tsdf = 0.0f;
             float3 best_surf_n = make_float3(0.0f, 0.0f, 0.0f);
             float3 best_surf_rgb = make_float3(0.0f, 0.0f, 0.0f);
+            float3 best_surf_ray = make_float3(0.0f, 0.0f, 1.0f);
             bool has_carve = false;
             float best_carve_w = 0.0f;
 
@@ -392,6 +430,10 @@ namespace tsdf_detail {
                     best_surf_rgb = make_float3(f.rgb[3 * px] * (1.0f / 255.0f),
                                                 f.rgb[3 * px + 1] * (1.0f / 255.0f),
                                                 f.rgb[3 * px + 2] * (1.0f / 255.0f));
+                    const float rel_len2 = dot(rel, rel);
+                    best_surf_ray = (rel_len2 > 1e-10f && isfinite(rel_len2))
+                                        ? mul(rel, rsqrtf(rel_len2))
+                                        : make_float3(0.0f, 0.0f, 1.0f);
                 }
             }
 
@@ -401,6 +443,15 @@ namespace tsdf_detail {
                     acc_tsdf = (acc_tsdf * acc_w + best_surf_tsdf * best_surf_w) / denom;
                     acc_w = fminf(denom, kMaxWeight);
                     if (obs < UINT16_MAX) {
+                        if (obs == 0) {
+                            cur_dir_oct = encode_oct_unit(best_surf_ray);
+                        } else {
+                            const float3 prev_dir = decode_oct_unit(cur_dir_oct);
+                            const float3 blended = add(mul(prev_dir, static_cast<float>(obs)), best_surf_ray);
+                            const float b2 = dot(blended, blended);
+                            if (b2 > 1e-10f && isfinite(b2))
+                                cur_dir_oct = encode_oct_unit(mul(blended, rsqrtf(b2)));
+                        }
                         acc_n = add(acc_n, best_surf_n);
                         acc_c = add(acc_c, mul(best_surf_rgb, best_surf_w));
                         acc_cw += best_surf_w;
@@ -423,6 +474,7 @@ namespace tsdf_detail {
         normal_sum[linear] = acc_n;
         color_sum[linear] = acc_c;
         color_w[linear] = acc_cw;
+        sup_dir_oct[linear] = cur_dir_oct;
     }
 
     __device__ __forceinline__ bool find_voxel(const float3 world_pos, const float3 origin,
@@ -454,27 +506,6 @@ namespace tsdf_detail {
                 *out_level = lvl;
                 return true;
             }
-        }
-        return false;
-    }
-
-    __device__ __forceinline__ bool has_finer_surface(const float3 world_pos, const float3 origin,
-                                                      const int my_level,
-                                                      const float base_voxel, const uint16_t min_obs,
-                                                      const uint64_t* keys, const int* slots, const size_t cap,
-                                                      const float* tsdf, const uint16_t* surface_obs) {
-        for (int lvl = my_level - 1; lvl >= 0; --lvl) {
-            const float vs = base_voxel * static_cast<float>(1 << lvl);
-            const int3 v = voxel_of(world_pos, origin, vs);
-            const int3 b = brick_of(v);
-            if (!coord_in_range(b))
-                continue;
-            const int s = lookup_slot(keys, slots, cap, pack_key(b, lvl));
-            if (s < 0)
-                continue;
-            const int lin = s * kBrickVoxels + local_index(v);
-            if (surface_obs[lin] >= min_obs && fabsf(tsdf[lin]) < 0.95f)
-                return true;
         }
         return false;
     }
@@ -516,9 +547,6 @@ namespace tsdf_detail {
                                  loc.y * kBrickDim + ((local >> 3) & 7),
                                  loc.z * kBrickDim + (local >> 6));
         const float3 center = voxel_center(v, origin, vs);
-        // Suppress duplicate coarse-level extractions where a finer brick covers the same surface.
-        if (loc.w > 0 && has_finer_surface(center, origin, loc.w, base_voxel, min_obs, keys, slots, cap, tsdf, surface_obs))
-            return;
 
         for (int axis = 0; axis < 3; ++axis) {
             for (int sign = -1; sign <= 1; sign += 2) {
@@ -541,6 +569,46 @@ namespace tsdf_detail {
         }
     }
 
+    // Deduplicate coarser zero-crossings strictly against accepted finer crossings (run sequentially
+    // from src_level = 0 to max_levels - 2 so read/write levels are disjoint and race-free).
+    __global__ void suppress_coarser_crossings_kernel(const int brick_count, const int src_level,
+                                                      const int max_levels,
+                                                      const uint64_t* keys, const int* slots, const size_t cap,
+                                                      const int4* locations, int* keep) {
+        const int linear = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        const int total = brick_count * kBrickVoxels;
+        if (linear >= total || keep[linear] == 0)
+            return;
+        const int slot = linear / kBrickVoxels;
+        const int4 loc = locations[slot];
+        if (loc.w != src_level)
+            return;
+        const int local = linear - slot * kBrickVoxels;
+        const int3 v = make_int3(loc.x * kBrickDim + (local & 7),
+                                 loc.y * kBrickDim + ((local >> 3) & 7),
+                                 loc.z * kBrickDim + (local >> 6));
+        for (int clvl = src_level + 1; clvl < max_levels; ++clvl) {
+            const int shift = clvl - src_level;
+            const int3 cv = make_int3(v.x >> shift, v.y >> shift, v.z >> shift);
+            const int3 cb = brick_of(cv);
+            if (!coord_in_range(cb))
+                continue;
+            const int cs = lookup_slot(keys, slots, cap, pack_key(cb, clvl));
+            if (cs < 0)
+                continue;
+            atomicExch(&keep[cs * kBrickVoxels + local_index(cv)], 0);
+        }
+    }
+
+    __global__ void mark_extracted_bricks_kernel(const int brick_count, const int* keep,
+                                                 int* brick_has_extracted) {
+        const int linear = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        const int total = brick_count * kBrickVoxels;
+        if (linear >= total || keep[linear] == 0)
+            return;
+        atomicOr(&brick_has_extracted[linear / kBrickVoxels], 1);
+    }
+
     __global__ void gather_tsdf_points_kernel(const int brick_count, const float3 origin,
                                               const float base_voxel,
                                               const float base_trunc, const int max_levels,
@@ -548,8 +616,10 @@ namespace tsdf_detail {
                                               const int4* locations, const float* tsdf,
                                               const float* weight, const uint16_t* surface_obs,
                                               const float3* normal_sum, const float3* color_sum,
-                                              const float* color_w, const int* offsets,
-                                              float3* out_points, float3* out_normals, float3* out_colors) {
+                                              const float* color_w, const uint32_t* sup_dir_oct,
+                                              const int* offsets,
+                                              float3* out_points, float3* out_normals,
+                                              float3* out_colors, float3* out_sup_dirs) {
         const int linear = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         const int total = brick_count * kBrickVoxels;
         if (linear >= total || offsets[linear + 1] == offsets[linear])
@@ -640,21 +710,199 @@ namespace tsdf_detail {
         out_colors[dst] = make_float3(fminf(fmaxf(c.x, 0.0f), 1.0f),
                                       fminf(fmaxf(c.y, 0.0f), 1.0f),
                                       fminf(fmaxf(c.z, 0.0f), 1.0f));
+        out_sup_dirs[dst] = decode_oct_unit(sup_dir_oct[linear]);
+    }
+
+    __global__ void sample_existing_distances_kernel(const float3* points, const size_t count,
+                                                     const size_t stride, const size_t samples,
+                                                     const float3 origin, float* out_dist) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= samples)
+            return;
+        const size_t idx = min(count - 1, i * stride);
+        const float3 d = sub(points[idx], origin);
+        const float dist = sqrtf(dot(d, d));
+        out_dist[i] = isfinite(dist) ? dist : 0.0f;
+    }
+
+    // Preserve validated existing geometry strictly outside TSDF extracted/carved coverage.
+    __global__ void mark_preserved_outside_tsdf_kernel(const float3* existing_points, const size_t count,
+                                                       const float3 origin, const float base_voxel,
+                                                       const int max_levels,
+                                                       const uint64_t* keys, const int* slots, const size_t cap,
+                                                       const int* brick_has_extracted,
+                                                       const float* tsdf, const float* weight,
+                                                       int* keep_existing) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= count)
+            return;
+        const float3 p = existing_points[i];
+        if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) {
+            keep_existing[i] = 0;
+            return;
+        }
+        for (int lvl = 0; lvl < max_levels; ++lvl) {
+            const float vs = base_voxel * static_cast<float>(1 << lvl);
+            const int3 v = voxel_of(p, origin, vs);
+            const int3 b = brick_of(v);
+            if (coord_in_range(b)) {
+                const int s0 = lookup_slot(keys, slots, cap, pack_key(b, lvl));
+                if (s0 >= 0) {
+                    if (brick_has_extracted[s0] != 0) {
+                        keep_existing[i] = 0;
+                        return;
+                    }
+                    const int lin = s0 * kBrickVoxels + local_index(v);
+                    if (weight[lin] > 0.0f && tsdf[lin] > 0.35f) {
+                        keep_existing[i] = 0;
+                        return;
+                    }
+                }
+            }
+            // Also check 1-voxel neighbor bricks on brick borders to prevent seam double-sheeting.
+            const int lx = v.x & 7, ly = v.y & 7, lz = v.z & 7;
+            const int dx0 = (lx == 0) ? -1 : 0, dx1 = (lx == 7) ? 1 : 0;
+            const int dy0 = (ly == 0) ? -1 : 0, dy1 = (ly == 7) ? 1 : 0;
+            const int dz0 = (lz == 0) ? -1 : 0, dz1 = (lz == 7) ? 1 : 0;
+            if (dx0 != dx1 || dy0 != dy1 || dz0 != dz1) {
+                for (int dz = dz0; dz <= dz1; ++dz) {
+                    for (int dy = dy0; dy <= dy1; ++dy) {
+                        for (int dx = dx0; dx <= dx1; ++dx) {
+                            if (dx == 0 && dy == 0 && dz == 0)
+                                continue;
+                            const int3 nb = make_int3(b.x + dx, b.y + dy, b.z + dz);
+                            if (!coord_in_range(nb))
+                                continue;
+                            const int sn = lookup_slot(keys, slots, cap, pack_key(nb, lvl));
+                            if (sn >= 0 && brick_has_extracted[sn] != 0) {
+                                keep_existing[i] = 0;
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        keep_existing[i] = 1;
+    }
+
+    // Wide-parallax visibility consistency filter for extracted TSDF points (rig inputs):
+    // drops carried-object ghosts that are supported only within a narrow cone around their
+    // mean supporting ray while a wide-parallax view cleanly sees past them across a 5x5 guard.
+    __global__ void tsdf_wide_parallax_veto_kernel(const float3* points, const float3* sup_dirs,
+                                                   const int count, const Frame* frames,
+                                                   const int frame_count, const float base_voxel,
+                                                   const float max_dist,
+                                                   uint8_t* wide_sup, uint8_t* wide_sees_past) {
+        __shared__ Frame s_frames[kMaxTsdfBatchViews];
+        if (threadIdx.x < static_cast<unsigned>(frame_count))
+            s_frames[threadIdx.x] = frames[threadIdx.x];
+        __syncthreads();
+
+        const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        if (i >= count)
+            return;
+        const float3 p = points[i];
+        const float3 mean_dir = sup_dirs[i];
+        uint8_t has_wide_sup = wide_sup[i];
+        uint8_t has_wide_past = wide_sees_past[i];
+        if (has_wide_sup)
+            return;
+
+        for (int fi = 0; fi < frame_count; ++fi) {
+            const Frame& f = s_frames[fi];
+            if (f.monocular)
+                continue;
+            const float3 cam = make_float3(f.center[0], f.center[1], f.center[2]);
+            const float3 rel = sub(p, cam);
+            const float3 pc = rot_w2c(f, rel);
+            if (!(pc.z > 0.05f) || pc.z > max_dist)
+                continue;
+            const int u = __float2int_rn(f.fx * pc.x / pc.z + f.cx);
+            const int w = __float2int_rn(f.fy * pc.y / pc.z + f.cy);
+            if (u < 2 || w < 2 || u >= f.width - 2 || w >= f.height - 2)
+                continue;
+            const int px = w * f.width + u;
+            const float obs_z = f.depth[px];
+            if (!(obs_z > 0.0f) || !isfinite(obs_z))
+                continue;
+            if (f.confidence && f.confidence[px] < -0.5f)
+                continue;
+            const float rel_len2 = dot(rel, rel);
+            if (!(rel_len2 > 1e-10f) || !isfinite(rel_len2))
+                continue;
+            const float p_cos = dot(rel, mean_dir) * rsqrtf(rel_len2);
+            if (!isfinite(p_cos) || p_cos >= kWideParallaxCos)
+                continue;
+
+            const float sup_band = fmaxf(0.06f * pc.z, 2.0f * base_voxel);
+            if (fabsf(obs_z - pc.z) <= sup_band) {
+                has_wide_sup = 1;
+                break;
+            }
+            if (!has_wide_past && obs_z > pc.z * 1.15f) {
+                bool clear5x5 = true;
+                for (int dy = -2; dy <= 2 && clear5x5; ++dy) {
+                    const int row = (w + dy) * f.width + u;
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        const int np = row + dx;
+                        if (f.confidence && f.confidence[np] < -0.5f) {
+                            clear5x5 = false;
+                            break;
+                        }
+                        const float dn = f.depth[np];
+                        if (dn > 0.0f && dn < pc.z * 1.15f) {
+                            clear5x5 = false;
+                            break;
+                        }
+                    }
+                }
+                if (clear5x5)
+                    has_wide_past = 1;
+            }
+        }
+        wide_sup[i] = has_wide_sup;
+        wide_sees_past[i] = has_wide_past;
+    }
+
+    __global__ void build_tsdf_keep_kernel(const uint8_t* wide_sup, const uint8_t* wide_sees_past,
+                                           const int count, int* keep) {
+        const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+        if (i >= count)
+            return;
+        keep[i] = (wide_sees_past[i] && !wide_sup[i]) ? 0 : 1;
+    }
+
+    __global__ void compact_point_cloud_kernel(const float3* src_p, const float3* src_n, const float3* src_c,
+                                               const int* offsets, const size_t count, const int dst_base,
+                                               float3* dst_p, float3* dst_n, float3* dst_c) {
+        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        if (i >= count || offsets[i + 1] == offsets[i])
+            return;
+        const int dst = dst_base + offsets[i];
+        dst_p[dst] = src_p[i];
+        dst_n[dst] = src_n[i];
+        dst_c[dst] = src_c[i];
     }
 
 } // namespace tsdf_detail
 
 // Adaptive 4-level sparse-brick TSDF finalization with MVS-weighted inverse-square integration,
-// continuous free-space & sky carving, resultant-length normal agreement, and sub-voxel zero-crossing
-// extraction. Produces a single-sheet geometric manifold with straight floors, ceilings, and walls.
+// continuous free-space & sky carving, resultant-length normal agreement, accepted-crossing
+// deduplication, wide-parallax visibility consistency, bounded VRAM/OOM fallback, and
+// preservation of validated geometry outside TSDF coverage.
 bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionInput> inputs,
                         const float scene_span, const cudaStream_t stream, std::stop_token stop) {
     using namespace tsdf_detail;
     if (inputs.size() < 2 || !(scene_span > 0.0f) || !std::isfinite(scene_span))
         return false;
+    size_t max_view_pixels = 0;
+    bool any_non_monocular = false;
     for (const auto& v : inputs) {
         if (v.width < 8 || v.height < 8 || !(v.fx > 0.0f && v.fy > 0.0f))
             return false;
+        max_view_pixels = std::max(max_view_pixels, size_t(v.width) * size_t(v.height));
+        any_non_monocular |= !v.monocular;
     }
 
     // Center brick coordinates on the mean camera position so arbitrary world-space offsets
@@ -670,36 +918,123 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
                                       static_cast<float>(oy * inv_n),
                                       static_cast<float>(oz * inv_n));
 
-    // Dynamically size brick capacity to available free VRAM (bounded to [32k, 120k] bricks,
-    // ~19 KB per brick) so fine architectural detail never needlessly coarsens on large scenes.
+    // Derive integration depth range from validated scene depths (both sampled input depth maps
+    // and existing validated cloud points) rather than camera-center trajectory span alone, so
+    // short trajectories inside large rooms never clip distant walls or ceilings.
+    float validated_depth = 0.0f;
+    {
+        std::vector<float> depth_samples;
+        std::vector<float> mvs_samples;
+        constexpr size_t kMaxProbeViews = 48;
+        const size_t view_step = std::max<size_t>(1, inputs.size() / kMaxProbeViews);
+        depth_samples.reserve(kMaxProbeViews * 512);
+        mvs_samples.reserve(kMaxProbeViews * 256);
+        for (size_t vi = 0; vi < inputs.size() && !stop.stop_requested(); vi += view_step) {
+            const auto& in = inputs[vi];
+            auto depth_cpu = carve_cpu_depth(in);
+            if (!depth_cpu.is_valid())
+                continue;
+            const size_t pixels = size_t(in.width) * size_t(in.height);
+            const float* zptr = depth_cpu.ptr<float>();
+            const float* cptr =
+                (in.confidence.is_valid() && in.confidence.device() == Device::CPU &&
+                 in.confidence.is_contiguous() && in.confidence.dtype() == DataType::Float32 &&
+                 in.confidence.numel() == pixels)
+                    ? in.confidence.ptr<float>()
+                    : nullptr;
+            const size_t pstep = std::max<size_t>(1, pixels / 512);
+            for (size_t p = pstep / 2; p < pixels; p += pstep) {
+                const float z = zptr[p];
+                if (!(z > 0.05f) || !std::isfinite(z))
+                    continue;
+                if (cptr && cptr[p] < -0.5f)
+                    continue;
+                depth_samples.push_back(z);
+                if (cptr && cptr[p] == 1.0f)
+                    mvs_samples.push_back(z);
+            }
+        }
+        auto quantile = [](std::vector<float>& vals, double q) -> float {
+            if (vals.empty())
+                return 0.0f;
+            const size_t idx = std::min(vals.size() - 1, size_t(q * double(vals.size() - 1)));
+            std::nth_element(vals.begin(), vals.begin() + idx, vals.end());
+            return vals[idx];
+        };
+        const float p99_input = quantile(depth_samples, 0.99);
+        const float p995_mvs = quantile(mvs_samples, 0.995);
+        float p99_existing = 0.0f;
+        const size_t existing_count =
+            (result.points.is_valid() && result.points.device() == Device::CUDA &&
+             result.points.dtype() == DataType::Float32 && result.points.is_contiguous() &&
+             result.points.ndim() == 2 && result.points.shape()[1] == 3)
+                ? result.points.shape()[0]
+                : 0;
+        if (existing_count > 0 && !stop.stop_requested()) {
+            try {
+                const size_t sample_stride = std::max<size_t>(1, existing_count / 32768);
+                const size_t samples = (existing_count + sample_stride - 1) / sample_stride;
+                auto dist_gpu = Tensor::empty({samples}, Device::CUDA, DataType::Float32);
+                home_cuda(dist_gpu, stream);
+                sample_existing_distances_kernel<<<unsigned((samples + 255) / 256), 256, 0, stream>>>(
+                    reinterpret_cast<const float3*>(result.points.data_ptr()), existing_count,
+                    sample_stride, samples, origin, dist_gpu.ptr<float>());
+                check(cudaGetLastError());
+                auto dist_cpu = dist_gpu.to(Device::CPU).contiguous();
+                check(cudaStreamSynchronize(stream));
+                std::vector<float> dists;
+                dists.reserve(samples);
+                const float* dp = dist_cpu.ptr<float>();
+                for (size_t i = 0; i < samples; ++i)
+                    if (dp[i] > 0.05f && std::isfinite(dp[i]))
+                        dists.push_back(dp[i]);
+                p99_existing = quantile(dists, 0.99);
+            } catch (const std::exception&) {
+                // LFS-CENSUS-OK(empty-catch): Fall back cleanly to input depth quantiles on transient error.
+                (void)cudaGetLastError();
+            }
+        }
+        validated_depth = std::max({p99_input, p995_mvs, p99_existing});
+    }
+    if (stop.stop_requested())
+        return false;
+
+    const float effective_span = std::max(scene_span, validated_depth);
+    float base_voxel = std::max(effective_span / 800.0f, 1e-4f);
+    const float max_dist = std::max({2.5f * scene_span, 1.35f * validated_depth, 20.0f * base_voxel});
+
+    // Account for true peak TSDF VRAM: voxel payloads (46 B * 512 = 23.5 KiB/brick) + hash table
+    // + Thrust scan + output tensors (~32 KiB/brick), minus per-batch upload and safety reserves.
+    constexpr size_t kBytesPerBrick = 32768;
+    constexpr int kMinBricks = 1024;
+    constexpr int kMaxBricks = 120000;
+    const size_t max_view_upload_bytes = std::max<size_t>(1, max_view_pixels * 28);
+
+    core::Tensor::trim_memory_pool();
     size_t free_vram = 0, total_vram = 0;
     int max_bricks = 48000;
+    size_t batch_views = static_cast<size_t>(kMaxTsdfBatchViews);
     if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && free_vram > 0) {
-        constexpr size_t kBytesPerBrick = size_t(kBrickVoxels) * 40; // tsdf+w+obs+nrm+col+cw+offsets
-        const size_t budget_bytes = free_vram / 4;
-        max_bricks = static_cast<int>(std::clamp<size_t>(budget_bytes / kBytesPerBrick, 32000, 120000));
+        const size_t upload_cap = std::min<size_t>(128ull << 20, free_vram / 8);
+        batch_views = std::clamp<size_t>(upload_cap / max_view_upload_bytes, 1,
+                                         static_cast<size_t>(kMaxTsdfBatchViews));
+        const size_t upload_reserve = batch_views * max_view_upload_bytes + (64ull << 20);
+        const size_t safety_reserve = std::max<size_t>(128ull << 20, free_vram / 4);
+        if (free_vram <= upload_reserve + safety_reserve) {
+            LOG_WARN("TSDF surface skipped: insufficient free VRAM (%.1f MiB); retaining initial surface",
+                     double(free_vram) / double(1ull << 20));
+            return false;
+        }
+        const size_t budget_bytes = free_vram - upload_reserve - safety_reserve;
+        const size_t budget_bricks = budget_bytes / kBytesPerBrick;
+        if (budget_bricks < static_cast<size_t>(kMinBricks)) {
+            LOG_WARN("TSDF surface skipped: VRAM budget fits only %zu bricks (< %d); retaining initial surface",
+                     budget_bricks, kMinBricks);
+            return false;
+        }
+        max_bricks = static_cast<int>(std::clamp<size_t>(budget_bricks, kMinBricks, kMaxBricks));
     }
-    size_t table_cap = 131072;
-    while (table_cap < size_t(max_bricks) * 2)
-        table_cap <<= 1;
-    constexpr size_t kBatchViews = static_cast<size_t>(kMaxTsdfBatchViews);
     constexpr float kResFactor = 1.45f;
-
-    // Start finer than span/520 so narrow corridors utilize available bricks; lock-free overflow
-    // retry coarsens smoothly on wide multi-room scenes.
-    float base_voxel = std::max(scene_span / 800.0f, 1e-4f);
-    const float max_dist = std::max(2.5f * scene_span, 20.0f * base_voxel);
-
-    auto table_keys = Tensor::empty({table_cap}, Device::CUDA, DataType::Int64);
-    auto table_slots = Tensor::empty({table_cap}, Device::CUDA, DataType::Int32);
-    auto demanded_gpu = Tensor::empty({1}, Device::CUDA, DataType::Int32);
-    auto overflow_gpu = Tensor::empty({1}, Device::CUDA, DataType::Int32);
-    auto locations_gpu = Tensor::empty({size_t(max_bricks) * 4}, Device::CUDA, DataType::Int32);
-    home_cuda(table_keys, stream);
-    home_cuda(table_slots, stream);
-    home_cuda(demanded_gpu, stream);
-    home_cuda(overflow_gpu, stream);
-    home_cuda(locations_gpu, stream);
 
     const auto fill_frame_meta = [](Frame& f, const DepthFusionInput& in) {
         for (int a = 0; a < 3; ++a) {
@@ -713,107 +1048,8 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
         f.cy = in.cy;
         f.width = in.width;
         f.height = in.height;
+        f.monocular = in.monocular ? 1 : 0;
     };
-
-    int brick_count = 0;
-    float base_trunc = 3.5f * base_voxel;
-    bool alloc_ok = false;
-    for (int attempt = 0; attempt < 5 && !stop.stop_requested(); ++attempt) {
-        base_trunc = 3.5f * base_voxel;
-        check(cudaMemsetAsync(table_keys.data_ptr(), 0xFF, table_keys.bytes(), stream));
-        check(cudaMemsetAsync(table_slots.data_ptr(), 0xFF, table_slots.bytes(), stream)); // -1 (kPendingSlot)
-        check(cudaMemsetAsync(demanded_gpu.data_ptr(), 0, demanded_gpu.bytes(), stream));
-        check(cudaMemsetAsync(overflow_gpu.data_ptr(), 0, overflow_gpu.bytes(), stream));
-
-        for (size_t begin = 0; begin < inputs.size() && !stop.stop_requested(); begin += kBatchViews) {
-            const size_t end = std::min(inputs.size(), begin + kBatchViews);
-            std::vector<Frame> batch_frames;
-            std::vector<Tensor> uploads;
-            std::vector<Tensor> cpu_keep;
-            batch_frames.reserve(end - begin);
-            uploads.reserve((end - begin) * 3);
-            cpu_keep.reserve(end - begin);
-            int max_pixels = 0;
-            for (size_t i = begin; i < end; ++i) {
-                const auto& in = inputs[i];
-                auto depth_cpu = carve_cpu_depth(in);
-                if (!depth_cpu.is_valid())
-                    continue;
-                const int pixels = in.width * in.height;
-                max_pixels = std::max(max_pixels, pixels);
-                Frame f{};
-                fill_frame_meta(f, in);
-                cpu_keep.push_back(depth_cpu);
-                uploads.push_back(depth_cpu.to(Device::CUDA, stream));
-                home_cuda(uploads.back(), stream);
-                f.depth = uploads.back().ptr<float>();
-                uploads.push_back(Tensor::empty({size_t(pixels)}, Device::CUDA, DataType::Float32));
-                home_cuda(uploads.back(), stream);
-                float* ew_ptr = uploads.back().ptr<float>();
-                compute_edge_weights_kernel<<<(pixels + 255) / 256, 256, 0, stream>>>(
-                    f.depth, ew_ptr, in.width, in.height);
-                check(cudaGetLastError());
-                f.edge_weight = ew_ptr;
-                if (in.confidence.is_valid() && in.confidence.dtype() == DataType::Float32 &&
-                    in.confidence.numel() == size_t(pixels)) {
-                    auto conf_cpu = in.confidence.device() == Device::CPU ? in.confidence.contiguous()
-                                                                          : in.confidence.cpu().contiguous();
-                    cpu_keep.push_back(conf_cpu);
-                    uploads.push_back(conf_cpu.to(Device::CUDA, stream));
-                    home_cuda(uploads.back(), stream);
-                    f.confidence = uploads.back().ptr<float>();
-                }
-                batch_frames.push_back(f);
-            }
-            if (batch_frames.empty())
-                continue;
-            auto frames_cpu = Tensor::empty({batch_frames.size() * sizeof(Frame)}, Device::CPU, DataType::UInt8);
-            std::memcpy(frames_cpu.ptr<uint8_t>(), batch_frames.data(), batch_frames.size() * sizeof(Frame));
-            auto frames_gpu = frames_cpu.to(Device::CUDA, stream);
-            home_cuda(frames_gpu, stream);
-            const dim3 grid(unsigned((max_pixels + 255) / 256), unsigned(batch_frames.size()));
-            allocate_bricks_kernel<<<grid, 256, 0, stream>>>(
-                reinterpret_cast<const Frame*>(frames_gpu.data_ptr()), int(batch_frames.size()),
-                origin, base_voxel, base_trunc, max_dist, kResFactor, kMaxAdaptiveLevels,
-                reinterpret_cast<uint64_t*>(table_keys.data_ptr()), table_slots.ptr<int>(), table_cap,
-                demanded_gpu.ptr<int>(), overflow_gpu.ptr<int>(),
-                reinterpret_cast<int4*>(locations_gpu.data_ptr()), max_bricks);
-            check(cudaGetLastError());
-            int batch_overflow = 0;
-            check(cudaMemcpyAsync(&batch_overflow, overflow_gpu.data_ptr(), sizeof(int), cudaMemcpyDeviceToHost, stream));
-            check(cudaStreamSynchronize(stream));
-            if (batch_overflow != kNoOverflow)
-                break;
-        }
-        int demanded = 0, overflow = 0;
-        check(cudaMemcpyAsync(&demanded, demanded_gpu.data_ptr(), sizeof(int), cudaMemcpyDeviceToHost, stream));
-        check(cudaMemcpyAsync(&overflow, overflow_gpu.data_ptr(), sizeof(int), cudaMemcpyDeviceToHost, stream));
-        check(cudaStreamSynchronize(stream));
-        if (overflow == kNoOverflow && demanded > 0 && demanded <= max_bricks) {
-            brick_count = demanded;
-            alloc_ok = true;
-            break;
-        }
-        if (demanded == 0)
-            return false;
-        base_voxel *= 1.30f;
-    }
-    if (!alloc_ok || stop.stop_requested())
-        return false;
-
-    const size_t total_voxels = size_t(brick_count) * kBrickVoxels;
-    auto tsdf_gpu = Tensor::full({total_voxels}, 1.0f, Device::CUDA, DataType::Float32);
-    auto weight_gpu = Tensor::zeros({total_voxels}, Device::CUDA, DataType::Float32);
-    auto obs_gpu = Tensor::zeros({total_voxels * sizeof(uint16_t)}, Device::CUDA, DataType::UInt8);
-    auto normal_sum_gpu = Tensor::zeros({total_voxels, 3}, Device::CUDA, DataType::Float32);
-    auto color_sum_gpu = Tensor::zeros({total_voxels, 3}, Device::CUDA, DataType::Float32);
-    auto color_w_gpu = Tensor::zeros({total_voxels}, Device::CUDA, DataType::Float32);
-    home_cuda(tsdf_gpu, stream);
-    home_cuda(weight_gpu, stream);
-    home_cuda(obs_gpu, stream);
-    home_cuda(normal_sum_gpu, stream);
-    home_cuda(color_sum_gpu, stream);
-    home_cuda(color_w_gpu, stream);
 
     // Group rectified cube faces by physical photograph (timestamp, lens_index) so overlapping
     // faces from one photograph never establish independent multi-view support or double-weight.
@@ -837,170 +1073,493 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
     std::stable_sort(ordered_inputs.begin(), ordered_inputs.end(),
                      [&](const size_t a, const size_t b) { return physical_ids[a] < physical_ids[b]; });
 
-    // Pass 2: Deterministic 1-thread-per-voxel integration across frame batches without splitting
-    // faces belonging to the same physical photograph across batch boundaries.
-    bool integrated_any_normals = false;
-    bool integrated_missing_normals = false;
-    const unsigned voxel_blocks = unsigned((total_voxels + 255) / 256);
-    for (size_t begin = 0; begin < ordered_inputs.size() && !stop.stop_requested();) {
-        const size_t batch_begin = begin;
-        size_t end = batch_begin;
-        while (end < ordered_inputs.size()) {
-            const int phys = physical_ids[ordered_inputs[end]];
-            size_t group_end = end + 1;
-            while (group_end < ordered_inputs.size() && physical_ids[ordered_inputs[group_end]] == phys)
-                ++group_end;
-            if (end > batch_begin && (group_end - batch_begin) > kBatchViews)
-                break;
-            if ((group_end - batch_begin) > kBatchViews) {
-                end = batch_begin + kBatchViews;
-                break;
-            }
-            end = group_end;
-        }
-        begin = end;
-        std::vector<Frame> batch_frames;
-        std::vector<Tensor> uploads;
-        std::vector<Tensor> cpu_keep;
-        batch_frames.reserve(end - batch_begin);
-        uploads.reserve((end - batch_begin) * 6);
-        cpu_keep.reserve((end - batch_begin) * 5);
-        for (size_t oi = batch_begin; oi < end; ++oi) {
-            const size_t i = ordered_inputs[oi];
-            const auto& in = inputs[i];
-            const size_t pixels = size_t(in.width) * size_t(in.height);
-            Tensor depth_cpu = in.depth;
-            Tensor normal_cpu = in.normal;
-            if (in.materialize_depth_normal) {
-                auto planes = in.materialize_depth_normal();
-                depth_cpu = std::move(planes.first);
-                normal_cpu = std::move(planes.second);
-            }
-            if (!depth_cpu.is_valid() || depth_cpu.dtype() != DataType::Float32 || depth_cpu.numel() != pixels)
-                continue;
-            depth_cpu = depth_cpu.device() == Device::CPU ? depth_cpu.contiguous() : depth_cpu.cpu().contiguous();
-            auto rgb_cpu = carve_cpu_rgb(in);
-            if (!rgb_cpu.is_valid())
-                continue;
+    // Outer retry loop handles GPU allocation failures gracefully by halving brick/batch budget
+    // and coarsening voxel resolution before falling back to the existing validated cloud.
+    for (int oom_try = 0; oom_try < 3 && !stop.stop_requested(); ++oom_try) {
+        try {
+            size_t table_cap = 2048;
+            while (table_cap < size_t(max_bricks) * 2)
+                table_cap <<= 1;
 
-            Frame f{};
-            fill_frame_meta(f, in);
-            f.physical_image = physical_ids[i];
-            cpu_keep.push_back(depth_cpu);
-            uploads.push_back(depth_cpu.to(Device::CUDA, stream));
-            home_cuda(uploads.back(), stream);
-            f.depth = uploads.back().ptr<float>();
+            auto table_keys = Tensor::empty({table_cap}, Device::CUDA, DataType::Int64);
+            auto table_slots = Tensor::empty({table_cap}, Device::CUDA, DataType::Int32);
+            auto demanded_gpu = Tensor::empty({1}, Device::CUDA, DataType::Int32);
+            auto overflow_gpu = Tensor::empty({1}, Device::CUDA, DataType::Int32);
+            auto locations_gpu = Tensor::empty({size_t(max_bricks) * 4}, Device::CUDA, DataType::Int32);
+            home_cuda(table_keys, stream);
+            home_cuda(table_slots, stream);
+            home_cuda(demanded_gpu, stream);
+            home_cuda(overflow_gpu, stream);
+            home_cuda(locations_gpu, stream);
 
-            uploads.push_back(Tensor::empty({pixels}, Device::CUDA, DataType::Float32));
-            home_cuda(uploads.back(), stream);
-            float* ew_ptr = uploads.back().ptr<float>();
-            compute_edge_weights_kernel<<<unsigned((pixels + 255) / 256), 256, 0, stream>>>(
-                f.depth, ew_ptr, in.width, in.height);
+            int brick_count = 0;
+            float base_trunc = 3.5f * base_voxel;
+            bool alloc_ok = false;
+            for (int attempt = 0; attempt < 6 && !stop.stop_requested(); ++attempt) {
+                base_trunc = 3.5f * base_voxel;
+                check(cudaMemsetAsync(table_keys.data_ptr(), 0xFF, table_keys.bytes(), stream));
+                check(cudaMemsetAsync(table_slots.data_ptr(), 0xFF, table_slots.bytes(), stream)); // -1 (kPendingSlot)
+                check(cudaMemsetAsync(demanded_gpu.data_ptr(), 0, demanded_gpu.bytes(), stream));
+                check(cudaMemsetAsync(overflow_gpu.data_ptr(), 0, overflow_gpu.bytes(), stream));
+
+                for (size_t begin = 0; begin < inputs.size() && !stop.stop_requested(); begin += batch_views) {
+                    const size_t end = std::min(inputs.size(), begin + batch_views);
+                    std::vector<Frame> batch_frames;
+                    std::vector<Tensor> uploads;
+                    std::vector<Tensor> cpu_keep;
+                    batch_frames.reserve(end - begin);
+                    uploads.reserve((end - begin) * 3);
+                    cpu_keep.reserve((end - begin) * 2);
+                    int max_pixels = 0;
+                    for (size_t i = begin; i < end; ++i) {
+                        const auto& in = inputs[i];
+                        auto depth_cpu = carve_cpu_depth(in);
+                        if (!depth_cpu.is_valid())
+                            continue;
+                        const int pixels = in.width * in.height;
+                        max_pixels = std::max(max_pixels, pixels);
+                        Frame f{};
+                        fill_frame_meta(f, in);
+                        cpu_keep.push_back(depth_cpu);
+                        uploads.push_back(depth_cpu.to(Device::CUDA, stream));
+                        home_cuda(uploads.back(), stream);
+                        f.depth = uploads.back().ptr<float>();
+                        uploads.push_back(Tensor::empty({size_t(pixels)}, Device::CUDA, DataType::Float32));
+                        home_cuda(uploads.back(), stream);
+                        float* ew_ptr = uploads.back().ptr<float>();
+                        compute_edge_weights_kernel<<<(pixels + 255) / 256, 256, 0, stream>>>(
+                            f.depth, ew_ptr, in.width, in.height);
+                        check(cudaGetLastError());
+                        f.edge_weight = ew_ptr;
+                        if (in.confidence.is_valid() && in.confidence.dtype() == DataType::Float32 &&
+                            in.confidence.numel() == size_t(pixels)) {
+                            auto conf_cpu = in.confidence.device() == Device::CPU ? in.confidence.contiguous()
+                                                                                  : in.confidence.cpu().contiguous();
+                            cpu_keep.push_back(conf_cpu);
+                            uploads.push_back(conf_cpu.to(Device::CUDA, stream));
+                            home_cuda(uploads.back(), stream);
+                            f.confidence = uploads.back().ptr<float>();
+                        }
+                        batch_frames.push_back(f);
+                    }
+                    if (batch_frames.empty())
+                        continue;
+                    auto frames_cpu = Tensor::empty({batch_frames.size() * sizeof(Frame)}, Device::CPU, DataType::UInt8);
+                    std::memcpy(frames_cpu.ptr<uint8_t>(), batch_frames.data(), batch_frames.size() * sizeof(Frame));
+                    auto frames_gpu = frames_cpu.to(Device::CUDA, stream);
+                    home_cuda(frames_gpu, stream);
+                    const dim3 grid(unsigned((max_pixels + 255) / 256), unsigned(batch_frames.size()));
+                    allocate_bricks_kernel<<<grid, 256, 0, stream>>>(
+                        reinterpret_cast<const Frame*>(frames_gpu.data_ptr()), int(batch_frames.size()),
+                        origin, base_voxel, base_trunc, max_dist, kResFactor, kMaxAdaptiveLevels,
+                        reinterpret_cast<uint64_t*>(table_keys.data_ptr()), table_slots.ptr<int>(), table_cap,
+                        demanded_gpu.ptr<int>(), overflow_gpu.ptr<int>(),
+                        reinterpret_cast<int4*>(locations_gpu.data_ptr()), max_bricks);
+                    check(cudaGetLastError());
+                    int batch_overflow = 0;
+                    check(cudaMemcpyAsync(&batch_overflow, overflow_gpu.data_ptr(), sizeof(int), cudaMemcpyDeviceToHost, stream));
+                    check(cudaStreamSynchronize(stream));
+                    if (batch_overflow != kNoOverflow)
+                        break;
+                }
+                int demanded = 0, overflow = 0;
+                check(cudaMemcpyAsync(&demanded, demanded_gpu.data_ptr(), sizeof(int), cudaMemcpyDeviceToHost, stream));
+                check(cudaMemcpyAsync(&overflow, overflow_gpu.data_ptr(), sizeof(int), cudaMemcpyDeviceToHost, stream));
+                check(cudaStreamSynchronize(stream));
+                if (overflow == kNoOverflow && demanded > 0 && demanded <= max_bricks) {
+                    brick_count = demanded;
+                    alloc_ok = true;
+                    break;
+                }
+                if (demanded == 0)
+                    return false;
+                base_voxel *= 1.30f;
+            }
+            if (!alloc_ok || stop.stop_requested())
+                return false;
+
+            const size_t total_voxels = size_t(brick_count) * kBrickVoxels;
+            auto tsdf_gpu = Tensor::full({total_voxels}, 1.0f, Device::CUDA, DataType::Float32);
+            auto weight_gpu = Tensor::zeros({total_voxels}, Device::CUDA, DataType::Float32);
+            auto obs_gpu = Tensor::zeros({total_voxels * sizeof(uint16_t)}, Device::CUDA, DataType::UInt8);
+            auto normal_sum_gpu = Tensor::zeros({total_voxels, 3}, Device::CUDA, DataType::Float32);
+            auto color_sum_gpu = Tensor::zeros({total_voxels, 3}, Device::CUDA, DataType::Float32);
+            auto color_w_gpu = Tensor::zeros({total_voxels}, Device::CUDA, DataType::Float32);
+            auto sup_dir_oct_gpu = Tensor::zeros({total_voxels}, Device::CUDA, DataType::Int32);
+            home_cuda(tsdf_gpu, stream);
+            home_cuda(weight_gpu, stream);
+            home_cuda(obs_gpu, stream);
+            home_cuda(normal_sum_gpu, stream);
+            home_cuda(color_sum_gpu, stream);
+            home_cuda(color_w_gpu, stream);
+            home_cuda(sup_dir_oct_gpu, stream);
+
+            // Pass 2: Deterministic 1-thread-per-voxel integration across frame batches without
+            // splitting faces belonging to the same physical photograph across batch boundaries.
+            bool integrated_any_normals = false;
+            bool integrated_missing_normals = false;
+            const unsigned voxel_blocks = unsigned((total_voxels + 255) / 256);
+            for (size_t begin = 0; begin < ordered_inputs.size() && !stop.stop_requested();) {
+                const size_t batch_begin = begin;
+                size_t end = batch_begin;
+                while (end < ordered_inputs.size()) {
+                    const int phys = physical_ids[ordered_inputs[end]];
+                    size_t group_end = end + 1;
+                    while (group_end < ordered_inputs.size() && physical_ids[ordered_inputs[group_end]] == phys)
+                        ++group_end;
+                    if (end > batch_begin && (group_end - batch_begin) > batch_views)
+                        break;
+                    if ((group_end - batch_begin) > batch_views) {
+                        end = batch_begin + batch_views;
+                        break;
+                    }
+                    end = group_end;
+                }
+                begin = end;
+                std::vector<Frame> batch_frames;
+                std::vector<Tensor> uploads;
+                std::vector<Tensor> cpu_keep;
+                batch_frames.reserve(end - batch_begin);
+                uploads.reserve((end - batch_begin) * 6);
+                cpu_keep.reserve((end - batch_begin) * 5);
+                for (size_t oi = batch_begin; oi < end; ++oi) {
+                    const size_t i = ordered_inputs[oi];
+                    const auto& in = inputs[i];
+                    const size_t pixels = size_t(in.width) * size_t(in.height);
+                    Tensor depth_cpu = in.depth;
+                    Tensor normal_cpu = in.normal;
+                    if (in.materialize_depth_normal) {
+                        auto planes = in.materialize_depth_normal();
+                        depth_cpu = std::move(planes.first);
+                        normal_cpu = std::move(planes.second);
+                    }
+                    if (!depth_cpu.is_valid() || depth_cpu.dtype() != DataType::Float32 || depth_cpu.numel() != pixels)
+                        continue;
+                    depth_cpu = depth_cpu.device() == Device::CPU ? depth_cpu.contiguous() : depth_cpu.cpu().contiguous();
+                    auto rgb_cpu = carve_cpu_rgb(in);
+                    if (!rgb_cpu.is_valid())
+                        continue;
+
+                    Frame f{};
+                    fill_frame_meta(f, in);
+                    f.physical_image = physical_ids[i];
+                    cpu_keep.push_back(depth_cpu);
+                    uploads.push_back(depth_cpu.to(Device::CUDA, stream));
+                    home_cuda(uploads.back(), stream);
+                    f.depth = uploads.back().ptr<float>();
+
+                    uploads.push_back(Tensor::empty({pixels}, Device::CUDA, DataType::Float32));
+                    home_cuda(uploads.back(), stream);
+                    float* ew_ptr = uploads.back().ptr<float>();
+                    compute_edge_weights_kernel<<<unsigned((pixels + 255) / 256), 256, 0, stream>>>(
+                        f.depth, ew_ptr, in.width, in.height);
+                    check(cudaGetLastError());
+                    f.edge_weight = ew_ptr;
+
+                    if (normal_cpu.is_valid() && normal_cpu.dtype() == DataType::Float32 && normal_cpu.numel() == pixels * 3) {
+                        normal_cpu = normal_cpu.device() == Device::CPU ? normal_cpu.contiguous() : normal_cpu.cpu().contiguous();
+                        cpu_keep.push_back(normal_cpu);
+                        uploads.push_back(normal_cpu.to(Device::CUDA, stream));
+                        home_cuda(uploads.back(), stream);
+                        f.normal = uploads.back().ptr<float>();
+                        integrated_any_normals = true;
+                    } else {
+                        integrated_missing_normals = true;
+                    }
+                    cpu_keep.push_back(rgb_cpu);
+                    uploads.push_back(rgb_cpu.to(Device::CUDA, stream));
+                    home_cuda(uploads.back(), stream);
+                    f.rgb = uploads.back().ptr<uint8_t>();
+
+                    if (in.confidence.is_valid() && in.confidence.dtype() == DataType::Float32 &&
+                        in.confidence.numel() == pixels) {
+                        auto conf_cpu = in.confidence.device() == Device::CPU ? in.confidence.contiguous()
+                                                                              : in.confidence.cpu().contiguous();
+                        cpu_keep.push_back(conf_cpu);
+                        uploads.push_back(conf_cpu.to(Device::CUDA, stream));
+                        home_cuda(uploads.back(), stream);
+                        f.confidence = uploads.back().ptr<float>();
+                    }
+                    auto sky_cpu = carve_cpu_sky_mask(in);
+                    if (sky_cpu.is_valid()) {
+                        cpu_keep.push_back(sky_cpu);
+                        uploads.push_back(sky_cpu.to(Device::CUDA, stream));
+                        home_cuda(uploads.back(), stream);
+                        f.sky_mask = uploads.back().ptr<uint8_t>();
+                    }
+                    batch_frames.push_back(f);
+                }
+                if (batch_frames.empty())
+                    continue;
+                auto frames_cpu = Tensor::empty({batch_frames.size() * sizeof(Frame)}, Device::CPU, DataType::UInt8);
+                std::memcpy(frames_cpu.ptr<uint8_t>(), batch_frames.data(), batch_frames.size() * sizeof(Frame));
+                auto frames_gpu = frames_cpu.to(Device::CUDA, stream);
+                home_cuda(frames_gpu, stream);
+                integrate_batch_kernel<<<voxel_blocks, 256, 0, stream>>>(
+                    reinterpret_cast<const Frame*>(frames_gpu.data_ptr()), int(batch_frames.size()),
+                    origin, base_voxel, base_trunc, max_dist, brick_count,
+                    reinterpret_cast<const int4*>(locations_gpu.data_ptr()),
+                    tsdf_gpu.ptr<float>(), weight_gpu.ptr<float>(), reinterpret_cast<uint16_t*>(obs_gpu.data_ptr()),
+                    reinterpret_cast<float3*>(normal_sum_gpu.data_ptr()),
+                    reinterpret_cast<float3*>(color_sum_gpu.data_ptr()),
+                    color_w_gpu.ptr<float>(),
+                    reinterpret_cast<uint32_t*>(sup_dir_oct_gpu.data_ptr()));
+                check(cudaGetLastError());
+                check(cudaStreamSynchronize(stream));
+            }
+            if (stop.stop_requested())
+                return false;
+
+            // Pass 3a: Mark all candidate zero-crossings independently across levels.
+            const uint16_t min_obs = next_physical_image >= 8 ? uint16_t{2} : uint16_t{1};
+            auto offsets_gpu = Tensor::zeros({total_voxels + 1}, Device::CUDA, DataType::Int32);
+            home_cuda(offsets_gpu, stream);
+            const int check_normals = (integrated_any_normals && !integrated_missing_normals) ? 1 : 0;
+            mark_zero_crossings_kernel<<<voxel_blocks, 256, 0, stream>>>(
+                brick_count, origin, base_voxel, kMaxAdaptiveLevels, min_obs, check_normals,
+                reinterpret_cast<const uint64_t*>(table_keys.data_ptr()), table_slots.ptr<int>(), table_cap,
+                reinterpret_cast<const int4*>(locations_gpu.data_ptr()),
+                tsdf_gpu.ptr<float>(), weight_gpu.ptr<float>(), reinterpret_cast<const uint16_t*>(obs_gpu.data_ptr()),
+                reinterpret_cast<const float3*>(normal_sum_gpu.data_ptr()), offsets_gpu.ptr<int>());
             check(cudaGetLastError());
-            f.edge_weight = ew_ptr;
 
-            if (normal_cpu.is_valid() && normal_cpu.dtype() == DataType::Float32 && normal_cpu.numel() == pixels * 3) {
-                normal_cpu = normal_cpu.device() == Device::CPU ? normal_cpu.contiguous() : normal_cpu.cpu().contiguous();
-                cpu_keep.push_back(normal_cpu);
-                uploads.push_back(normal_cpu.to(Device::CUDA, stream));
-                home_cuda(uploads.back(), stream);
-                f.normal = uploads.back().ptr<float>();
-                integrated_any_normals = true;
+            // Pass 3b: Deduplicate coarser crossings strictly against accepted finer crossings.
+            for (int src_lvl = 0; src_lvl < kMaxAdaptiveLevels - 1; ++src_lvl) {
+                suppress_coarser_crossings_kernel<<<voxel_blocks, 256, 0, stream>>>(
+                    brick_count, src_lvl, kMaxAdaptiveLevels,
+                    reinterpret_cast<const uint64_t*>(table_keys.data_ptr()), table_slots.ptr<int>(), table_cap,
+                    reinterpret_cast<const int4*>(locations_gpu.data_ptr()), offsets_gpu.ptr<int>());
+                check(cudaGetLastError());
+            }
+
+            // Record bricks with at least one accepted crossing before offsets_gpu is scanned in place.
+            auto brick_has_extracted = Tensor::zeros({size_t(brick_count)}, Device::CUDA, DataType::Int32);
+            home_cuda(brick_has_extracted, stream);
+            mark_extracted_bricks_kernel<<<voxel_blocks, 256, 0, stream>>>(
+                brick_count, offsets_gpu.ptr<int>(), brick_has_extracted.ptr<int>());
+            check(cudaGetLastError());
+
+            // Mark existing validated cloud points outside TSDF coverage for preservation.
+            const size_t existing_count =
+                (result.points.is_valid() && result.normals.is_valid() && result.colors.is_valid() &&
+                 result.points.device() == Device::CUDA && result.normals.device() == Device::CUDA &&
+                 result.colors.device() == Device::CUDA &&
+                 result.points.dtype() == DataType::Float32 && result.normals.dtype() == DataType::Float32 &&
+                 result.colors.dtype() == DataType::Float32 &&
+                 result.points.is_contiguous() && result.normals.is_contiguous() && result.colors.is_contiguous() &&
+                 result.points.ndim() == 2 && result.points.shape()[1] == 3 &&
+                 result.normals.ndim() == 2 && result.normals.shape()[0] == result.points.shape()[0] &&
+                 result.normals.shape()[1] == 3 &&
+                 result.colors.ndim() == 2 && result.colors.shape()[0] == result.points.shape()[0] &&
+                 result.colors.shape()[1] == 3)
+                    ? result.points.shape()[0]
+                    : 0;
+            Tensor existing_offsets_gpu;
+            int preserved_existing = 0;
+            if (existing_count > 0) {
+                existing_offsets_gpu = Tensor::zeros({existing_count + 1}, Device::CUDA, DataType::Int32);
+                home_cuda(existing_offsets_gpu, stream);
+                mark_preserved_outside_tsdf_kernel<<<unsigned((existing_count + 255) / 256), 256, 0, stream>>>(
+                    reinterpret_cast<const float3*>(result.points.data_ptr()), existing_count,
+                    origin, base_voxel, kMaxAdaptiveLevels,
+                    reinterpret_cast<const uint64_t*>(table_keys.data_ptr()), table_slots.ptr<int>(), table_cap,
+                    brick_has_extracted.ptr<int>(), tsdf_gpu.ptr<float>(), weight_gpu.ptr<float>(),
+                    existing_offsets_gpu.ptr<int>());
+                check(cudaGetLastError());
+                auto ex_ptr = thrust::device_pointer_cast(existing_offsets_gpu.ptr<int>());
+                thrust::exclusive_scan(thrust::cuda::par.on(stream), ex_ptr, ex_ptr + existing_count + 1, ex_ptr);
+                check(cudaMemcpyAsync(&preserved_existing, existing_offsets_gpu.ptr<int>() + existing_count,
+                                      sizeof(int), cudaMemcpyDeviceToHost, stream));
+            }
+
+            auto off_ptr = thrust::device_pointer_cast(offsets_gpu.ptr<int>());
+            thrust::exclusive_scan(thrust::cuda::par.on(stream), off_ptr, off_ptr + total_voxels + 1, off_ptr);
+            int extracted = 0;
+            check(cudaMemcpyAsync(&extracted, offsets_gpu.ptr<int>() + total_voxels, sizeof(int),
+                                  cudaMemcpyDeviceToHost, stream));
+            check(cudaStreamSynchronize(stream));
+            if (extracted < 64 || stop.stop_requested())
+                return false;
+
+            auto points = Tensor::empty({size_t(extracted), 3}, Device::CUDA, DataType::Float32);
+            auto normals = Tensor::empty({size_t(extracted), 3}, Device::CUDA, DataType::Float32);
+            auto colors = Tensor::empty({size_t(extracted), 3}, Device::CUDA, DataType::Float32);
+            auto sup_dirs = Tensor::empty({size_t(extracted), 3}, Device::CUDA, DataType::Float32);
+            home_cuda(points, stream);
+            home_cuda(normals, stream);
+            home_cuda(colors, stream);
+            home_cuda(sup_dirs, stream);
+            gather_tsdf_points_kernel<<<voxel_blocks, 256, 0, stream>>>(
+                brick_count, origin, base_voxel, base_trunc, kMaxAdaptiveLevels,
+                reinterpret_cast<const uint64_t*>(table_keys.data_ptr()), table_slots.ptr<int>(), table_cap,
+                reinterpret_cast<const int4*>(locations_gpu.data_ptr()),
+                tsdf_gpu.ptr<float>(), weight_gpu.ptr<float>(), reinterpret_cast<const uint16_t*>(obs_gpu.data_ptr()),
+                reinterpret_cast<const float3*>(normal_sum_gpu.data_ptr()),
+                reinterpret_cast<const float3*>(color_sum_gpu.data_ptr()),
+                color_w_gpu.ptr<float>(), reinterpret_cast<const uint32_t*>(sup_dir_oct_gpu.data_ptr()),
+                offsets_gpu.ptr<int>(),
+                reinterpret_cast<float3*>(points.data_ptr()),
+                reinterpret_cast<float3*>(normals.data_ptr()),
+                reinterpret_cast<float3*>(colors.data_ptr()),
+                reinterpret_cast<float3*>(sup_dirs.data_ptr()));
+            check(cudaGetLastError());
+            check(cudaStreamSynchronize(stream));
+
+            // Release volumetric TSDF buffers immediately before wide-parallax filtering & merge.
+            tsdf_gpu = {};
+            weight_gpu = {};
+            obs_gpu = {};
+            normal_sum_gpu = {};
+            color_sum_gpu = {};
+            color_w_gpu = {};
+            sup_dir_oct_gpu = {};
+            offsets_gpu = {};
+            brick_has_extracted = {};
+            table_keys = {};
+            table_slots = {};
+            locations_gpu = {};
+
+            // Pass 4: Wide-parallax visibility consistency filter on extracted TSDF points so
+            // carried-object ghosts rejected during initial fusion cannot be reintroduced by TSDF.
+            Tensor tsdf_keep_offsets;
+            int kept_tsdf = extracted;
+            if (any_non_monocular && inputs.size() >= 3 && !stop.stop_requested()) {
+                auto wide_sup = Tensor::zeros({size_t(extracted)}, Device::CUDA, DataType::UInt8);
+                auto wide_past = Tensor::zeros({size_t(extracted)}, Device::CUDA, DataType::UInt8);
+                home_cuda(wide_sup, stream);
+                home_cuda(wide_past, stream);
+                const unsigned pt_blocks = unsigned((extracted + 255) / 256);
+                for (size_t begin = 0; begin < inputs.size() && !stop.stop_requested(); begin += batch_views) {
+                    const size_t end = std::min(inputs.size(), begin + batch_views);
+                    std::vector<Frame> batch_frames;
+                    std::vector<Tensor> uploads;
+                    std::vector<Tensor> cpu_keep;
+                    batch_frames.reserve(end - begin);
+                    uploads.reserve((end - begin) * 2);
+                    cpu_keep.reserve((end - begin) * 2);
+                    for (size_t i = begin; i < end; ++i) {
+                        const auto& in = inputs[i];
+                        if (in.monocular)
+                            continue;
+                        auto depth_cpu = carve_cpu_depth(in);
+                        if (!depth_cpu.is_valid())
+                            continue;
+                        const size_t pixels = size_t(in.width) * size_t(in.height);
+                        Frame f{};
+                        fill_frame_meta(f, in);
+                        cpu_keep.push_back(depth_cpu);
+                        uploads.push_back(depth_cpu.to(Device::CUDA, stream));
+                        home_cuda(uploads.back(), stream);
+                        f.depth = uploads.back().ptr<float>();
+                        if (in.confidence.is_valid() && in.confidence.dtype() == DataType::Float32 &&
+                            in.confidence.numel() == pixels) {
+                            auto conf_cpu = in.confidence.device() == Device::CPU ? in.confidence.contiguous()
+                                                                                  : in.confidence.cpu().contiguous();
+                            cpu_keep.push_back(conf_cpu);
+                            uploads.push_back(conf_cpu.to(Device::CUDA, stream));
+                            home_cuda(uploads.back(), stream);
+                            f.confidence = uploads.back().ptr<float>();
+                        }
+                        batch_frames.push_back(f);
+                    }
+                    if (batch_frames.empty())
+                        continue;
+                    auto frames_cpu = Tensor::empty({batch_frames.size() * sizeof(Frame)}, Device::CPU, DataType::UInt8);
+                    std::memcpy(frames_cpu.ptr<uint8_t>(), batch_frames.data(), batch_frames.size() * sizeof(Frame));
+                    auto frames_gpu = frames_cpu.to(Device::CUDA, stream);
+                    home_cuda(frames_gpu, stream);
+                    tsdf_wide_parallax_veto_kernel<<<pt_blocks, 256, 0, stream>>>(
+                        reinterpret_cast<const float3*>(points.data_ptr()),
+                        reinterpret_cast<const float3*>(sup_dirs.data_ptr()),
+                        extracted, reinterpret_cast<const Frame*>(frames_gpu.data_ptr()),
+                        int(batch_frames.size()), base_voxel, max_dist,
+                        wide_sup.ptr<uint8_t>(), wide_past.ptr<uint8_t>());
+                    check(cudaGetLastError());
+                    check(cudaStreamSynchronize(stream));
+                }
+                if (stop.stop_requested())
+                    return false;
+                tsdf_keep_offsets = Tensor::zeros({size_t(extracted) + 1}, Device::CUDA, DataType::Int32);
+                home_cuda(tsdf_keep_offsets, stream);
+                build_tsdf_keep_kernel<<<pt_blocks, 256, 0, stream>>>(
+                    wide_sup.ptr<uint8_t>(), wide_past.ptr<uint8_t>(), extracted, tsdf_keep_offsets.ptr<int>());
+                check(cudaGetLastError());
+                auto kp_ptr = thrust::device_pointer_cast(tsdf_keep_offsets.ptr<int>());
+                thrust::exclusive_scan(thrust::cuda::par.on(stream), kp_ptr, kp_ptr + extracted + 1, kp_ptr);
+                check(cudaMemcpyAsync(&kept_tsdf, tsdf_keep_offsets.ptr<int>() + extracted,
+                                      sizeof(int), cudaMemcpyDeviceToHost, stream));
+                check(cudaStreamSynchronize(stream));
+            }
+            sup_dirs = {};
+
+            if (kept_tsdf < 64 || stop.stop_requested())
+                return false;
+
+            const int final_count = kept_tsdf + preserved_existing;
+            if (preserved_existing == 0 && kept_tsdf == extracted) {
+                result.points = std::move(points);
+                result.normals = std::move(normals);
+                result.colors = std::move(colors);
             } else {
-                integrated_missing_normals = true;
+                auto final_points = Tensor::empty({size_t(final_count), 3}, Device::CUDA, DataType::Float32);
+                auto final_normals = Tensor::empty({size_t(final_count), 3}, Device::CUDA, DataType::Float32);
+                auto final_colors = Tensor::empty({size_t(final_count), 3}, Device::CUDA, DataType::Float32);
+                home_cuda(final_points, stream);
+                home_cuda(final_normals, stream);
+                home_cuda(final_colors, stream);
+                if (kept_tsdf == extracted) {
+                    const size_t bytes = size_t(extracted) * sizeof(float3);
+                    check(cudaMemcpyAsync(final_points.data_ptr(), points.data_ptr(), bytes, cudaMemcpyDeviceToDevice, stream));
+                    check(cudaMemcpyAsync(final_normals.data_ptr(), normals.data_ptr(), bytes, cudaMemcpyDeviceToDevice, stream));
+                    check(cudaMemcpyAsync(final_colors.data_ptr(), colors.data_ptr(), bytes, cudaMemcpyDeviceToDevice, stream));
+                } else {
+                    compact_point_cloud_kernel<<<unsigned((extracted + 255) / 256), 256, 0, stream>>>(
+                        reinterpret_cast<const float3*>(points.data_ptr()),
+                        reinterpret_cast<const float3*>(normals.data_ptr()),
+                        reinterpret_cast<const float3*>(colors.data_ptr()),
+                        tsdf_keep_offsets.ptr<int>(), size_t(extracted), 0,
+                        reinterpret_cast<float3*>(final_points.data_ptr()),
+                        reinterpret_cast<float3*>(final_normals.data_ptr()),
+                        reinterpret_cast<float3*>(final_colors.data_ptr()));
+                    check(cudaGetLastError());
+                }
+                if (preserved_existing > 0) {
+                    compact_point_cloud_kernel<<<unsigned((existing_count + 255) / 256), 256, 0, stream>>>(
+                        reinterpret_cast<const float3*>(result.points.data_ptr()),
+                        reinterpret_cast<const float3*>(result.normals.data_ptr()),
+                        reinterpret_cast<const float3*>(result.colors.data_ptr()),
+                        existing_offsets_gpu.ptr<int>(), existing_count, kept_tsdf,
+                        reinterpret_cast<float3*>(final_points.data_ptr()),
+                        reinterpret_cast<float3*>(final_normals.data_ptr()),
+                        reinterpret_cast<float3*>(final_colors.data_ptr()));
+                    check(cudaGetLastError());
+                }
+                check(cudaStreamSynchronize(stream));
+                result.points = std::move(final_points);
+                result.normals = std::move(final_normals);
+                result.colors = std::move(final_colors);
             }
-            cpu_keep.push_back(rgb_cpu);
-            uploads.push_back(rgb_cpu.to(Device::CUDA, stream));
-            home_cuda(uploads.back(), stream);
-            f.rgb = uploads.back().ptr<uint8_t>();
-
-            if (in.confidence.is_valid() && in.confidence.dtype() == DataType::Float32 &&
-                in.confidence.numel() == pixels) {
-                auto conf_cpu = in.confidence.device() == Device::CPU ? in.confidence.contiguous()
-                                                                      : in.confidence.cpu().contiguous();
-                cpu_keep.push_back(conf_cpu);
-                uploads.push_back(conf_cpu.to(Device::CUDA, stream));
-                home_cuda(uploads.back(), stream);
-                f.confidence = uploads.back().ptr<float>();
+            result.voxel_size = base_voxel;
+            result.output_count = final_count;
+            result.surface_consolidation.enabled = true;
+            result.surface_consolidation.points = final_count;
+            result.surface_consolidation.carving_views = inputs.size();
+            return true;
+        } catch (const std::exception& error) {
+            (void)cudaGetLastError();
+            core::Tensor::trim_memory_pool();
+            if (oom_try + 1 < 3 && (max_bricks > kMinBricks || batch_views > 1) && !stop.stop_requested()) {
+                max_bricks = std::max(kMinBricks, max_bricks / 2);
+                batch_views = std::max<size_t>(1, batch_views / 2);
+                base_voxel *= 1.35f;
+                LOG_WARN("TSDF allocation failed (%s); retrying at max_bricks=%d, voxel=%.4f",
+                         error.what(), max_bricks, base_voxel);
+                continue;
             }
-            auto sky_cpu = carve_cpu_sky_mask(in);
-            if (sky_cpu.is_valid()) {
-                cpu_keep.push_back(sky_cpu);
-                uploads.push_back(sky_cpu.to(Device::CUDA, stream));
-                home_cuda(uploads.back(), stream);
-                f.sky_mask = uploads.back().ptr<uint8_t>();
-            }
-            batch_frames.push_back(f);
+            LOG_WARN("TSDF surface skipped after allocation failure (%s); retaining initial fused surface",
+                     error.what());
+            return false;
         }
-        if (batch_frames.empty())
-            continue;
-        auto frames_cpu = Tensor::empty({batch_frames.size() * sizeof(Frame)}, Device::CPU, DataType::UInt8);
-        std::memcpy(frames_cpu.ptr<uint8_t>(), batch_frames.data(), batch_frames.size() * sizeof(Frame));
-        auto frames_gpu = frames_cpu.to(Device::CUDA, stream);
-        home_cuda(frames_gpu, stream);
-        integrate_batch_kernel<<<voxel_blocks, 256, 0, stream>>>(
-            reinterpret_cast<const Frame*>(frames_gpu.data_ptr()), int(batch_frames.size()),
-            origin, base_voxel, base_trunc, max_dist, brick_count,
-            reinterpret_cast<const int4*>(locations_gpu.data_ptr()),
-            tsdf_gpu.ptr<float>(), weight_gpu.ptr<float>(), reinterpret_cast<uint16_t*>(obs_gpu.data_ptr()),
-            reinterpret_cast<float3*>(normal_sum_gpu.data_ptr()),
-            reinterpret_cast<float3*>(color_sum_gpu.data_ptr()),
-            color_w_gpu.ptr<float>());
-        check(cudaGetLastError());
-        check(cudaStreamSynchronize(stream));
     }
-    if (stop.stop_requested())
-        return false;
-
-    // Pass 3: Zero-crossing marking & compaction with finest-level deduplication.
-    const uint16_t min_obs = next_physical_image >= 8 ? uint16_t{2} : uint16_t{1};
-    auto offsets_gpu = Tensor::zeros({total_voxels + 1}, Device::CUDA, DataType::Int32);
-    home_cuda(offsets_gpu, stream);
-    const int check_normals = (integrated_any_normals && !integrated_missing_normals) ? 1 : 0;
-    mark_zero_crossings_kernel<<<voxel_blocks, 256, 0, stream>>>(
-        brick_count, origin, base_voxel, kMaxAdaptiveLevels, min_obs, check_normals,
-        reinterpret_cast<const uint64_t*>(table_keys.data_ptr()), table_slots.ptr<int>(), table_cap,
-        reinterpret_cast<const int4*>(locations_gpu.data_ptr()),
-        tsdf_gpu.ptr<float>(), weight_gpu.ptr<float>(), reinterpret_cast<const uint16_t*>(obs_gpu.data_ptr()),
-        reinterpret_cast<const float3*>(normal_sum_gpu.data_ptr()), offsets_gpu.ptr<int>());
-    check(cudaGetLastError());
-
-    auto off_ptr = thrust::device_pointer_cast(offsets_gpu.ptr<int>());
-    thrust::exclusive_scan(thrust::cuda::par.on(stream), off_ptr, off_ptr + total_voxels + 1, off_ptr);
-    int extracted = 0;
-    check(cudaMemcpyAsync(&extracted, offsets_gpu.ptr<int>() + total_voxels, sizeof(int),
-                          cudaMemcpyDeviceToHost, stream));
-    check(cudaStreamSynchronize(stream));
-    if (extracted < 64 || stop.stop_requested())
-        return false;
-
-    auto points = Tensor::empty({size_t(extracted), 3}, Device::CUDA, DataType::Float32);
-    auto normals = Tensor::empty({size_t(extracted), 3}, Device::CUDA, DataType::Float32);
-    auto colors = Tensor::empty({size_t(extracted), 3}, Device::CUDA, DataType::Float32);
-    home_cuda(points, stream);
-    home_cuda(normals, stream);
-    home_cuda(colors, stream);
-    gather_tsdf_points_kernel<<<voxel_blocks, 256, 0, stream>>>(
-        brick_count, origin, base_voxel, base_trunc, kMaxAdaptiveLevels,
-        reinterpret_cast<const uint64_t*>(table_keys.data_ptr()), table_slots.ptr<int>(), table_cap,
-        reinterpret_cast<const int4*>(locations_gpu.data_ptr()),
-        tsdf_gpu.ptr<float>(), weight_gpu.ptr<float>(), reinterpret_cast<const uint16_t*>(obs_gpu.data_ptr()),
-        reinterpret_cast<const float3*>(normal_sum_gpu.data_ptr()),
-        reinterpret_cast<const float3*>(color_sum_gpu.data_ptr()),
-        color_w_gpu.ptr<float>(), offsets_gpu.ptr<int>(),
-        reinterpret_cast<float3*>(points.data_ptr()),
-        reinterpret_cast<float3*>(normals.data_ptr()),
-        reinterpret_cast<float3*>(colors.data_ptr()));
-    check(cudaGetLastError());
-    check(cudaStreamSynchronize(stream));
-
-    result.points = std::move(points);
-    result.normals = std::move(normals);
-    result.colors = std::move(colors);
-    result.voxel_size = base_voxel;
-    result.output_count = extracted;
-    result.surface_consolidation.enabled = true;
-    result.surface_consolidation.points = extracted;
-    result.surface_consolidation.carving_views = inputs.size();
-    return true;
+    return false;
 }

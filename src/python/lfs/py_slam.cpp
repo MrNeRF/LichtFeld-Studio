@@ -414,7 +414,8 @@ namespace lfs::python {
                     if (!packed_fisheye_layout.empty())
                         options.packed_fisheye = slam::packedFisheyeFromString(packed_fisheye_layout, reverse_packed_lenses);
                     options.capture_source = std::move(capture_source);
-                    options.capture_masks = std::move(capture_masks);
+                    if (capture_masks)
+                        options.capture_masks = capture_masks->snapshot();
                     options.on_update = [] { request_redraw(); };
 
                     const auto run_id = core::generate_uuid_v4().to_string();

@@ -4540,6 +4540,7 @@
     "mask_operator": "카메라 촬영자",
     "mask_operator_hint": "SLAM을 시작할 때 카메라를 든 사람을 찾아 마스킹합니다. 다른 사람은 마스킹하지 않습니다.",
     "operator_masked": "촬영자 마스킹됨",
+    "operator_partial": "촬영자 일부 마스킹됨, 로그를 확인하세요",
     "operator_not_found": "촬영자를 찾지 못함",
     "operator_missing_weights": "촬영자가 마스킹되지 않음: 검출기 또는 SAM 2 가중치가 설치되어 있지 않습니다",
     "operator_failed": "촬영자 마스킹에 실패했습니다. 로그를 확인하세요",

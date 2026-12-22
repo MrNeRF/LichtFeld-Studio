@@ -4540,6 +4540,7 @@
     "mask_operator": "Kameraführende Person",
     "mask_operator_hint": "Findet und maskiert beim Start von SLAM die Person, die die Kamera trägt. Andere Personen werden nicht maskiert.",
     "operator_masked": "kameraführende Person maskiert",
+    "operator_partial": "kameraführende Person teilweise maskiert, siehe Protokoll",
     "operator_not_found": "keine kameraführende Person gefunden",
     "operator_missing_weights": "kameraführende Person nicht maskiert: Detektor- oder SAM-2-Gewichte sind nicht installiert",
     "operator_failed": "Maskierung der kameraführenden Person fehlgeschlagen, siehe Protokoll",

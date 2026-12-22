@@ -35,6 +35,7 @@ namespace lfs::training {
         float retroreflector_threshold = 0.98f;
         float zero_intensity_planarity_guard = 0.75f;
         bool native_lens_domain = false;
+        bool compact_voxel_hash = true;
     };
 
     struct ShellAdamParam {
@@ -75,6 +76,15 @@ namespace lfs::training {
         [[nodiscard]] size_t point_count() const noexcept { return count_; }
         [[nodiscard]] size_t fine_hash_capacity() const noexcept { return fine_voxel_keys_.numel(); }
         [[nodiscard]] size_t coarse_hash_capacity() const noexcept { return coarse_voxel_keys_.numel(); }
+        [[nodiscard]] bool has_sweep_buffers() const noexcept {
+            return sweep_w_ != 0 || sweep_h_ != 0 || sweep_zbuf_u32_.is_valid() || sweep_zbuf_max_u32_.is_valid() ||
+                   sweep_zbuf_solid_u32_.is_valid() || sweep_depth_.is_valid() || sweep_max_depth_.is_valid() ||
+                   sweep_solid_depth_.is_valid();
+        }
+        [[nodiscard]] bool has_freespace_buffers() const noexcept {
+            return fs_violations_.is_valid() || fs_surface_hit_.is_valid() || fs_occluded_.is_valid() ||
+                   fs_open_.is_valid() || fs_virt_violations_.is_valid() || fs_lobe_violations_.is_valid();
+        }
         [[nodiscard]] bool has_oriented_normals() const noexcept { return oriented_normals_; }
         [[nodiscard]] bool has_reflectivity() const noexcept { return reflectivity_.is_valid(); }
         [[nodiscard]] float median_depth_floor() const noexcept { return default_depth_floor_; }
@@ -419,6 +429,7 @@ namespace lfs::training {
         void ensure_sweep_buffers(int width, int height, cudaStream_t stream);
         void release_sweep_buffers();
         void ensure_freespace_buffers(size_t num_splats, cudaStream_t stream);
+        void release_freespace_buffers();
 
         Config config_{};
         size_t count_ = 0;

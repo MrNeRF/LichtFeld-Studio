@@ -429,6 +429,34 @@ namespace lfs::slam {
         std::unique_ptr<Impl> impl_;
     };
 
+    struct DepthFusionInput;
+
+    struct LearnedDepthCorrectionReport {
+        bool accepted = false;
+        bool used_field = false;
+        size_t train_samples = 0;
+        size_t validation_samples = 0;
+        size_t lower_half_mvs_samples = 0;
+        double val_error_before = 0.0;
+        double val_error_after = 0.0;
+        double planar_residual_before = 0.0;
+        double planar_residual_after = 0.0;
+        double boundary_jump_before = 0.0;
+        double boundary_jump_after = 0.0;
+        double inv_depth_scale = 1.0;
+        double inv_depth_shift = 0.0;
+    };
+
+    // Fits and validates a plane-preserving inverse-depth affine correction (plus optional
+    // gated residual field) on unrefined pixels of `input` using spatially stratified anchors,
+    // planar curvature preservation, and MVS-boundary continuity checks. Installs lazy
+    // bounded materializers on `input` instead of retaining dense depth/normal copies.
+    LearnedDepthCorrectionReport applyValidatedLearnedDepthCorrection(
+        DepthFusionInput& input,
+        const CameraSample& camera,
+        std::span<const float> seed_depth,
+        bool refresh_mvs_normals_when_rejected);
+
     void addDepthDetail(Snapshot& state, const std::filesystem::path& weights,
                         std::stop_token stop, const std::function<void()>& publish,
                         int depth_tokens = core::nn::models::kDa3ProductionTokens);

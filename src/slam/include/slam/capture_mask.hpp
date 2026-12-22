@@ -27,6 +27,7 @@ namespace lfs::slam {
 
     enum class OperatorMaskStatus : uint8_t { Off,
                                               Masked,
+                                              Partial,
                                               NotFound,
                                               MissingWeights,
                                               Failed,
@@ -38,6 +39,8 @@ namespace lfs::slam {
             return "off";
         case OperatorMaskStatus::Masked:
             return "masked";
+        case OperatorMaskStatus::Partial:
+            return "partial";
         case OperatorMaskStatus::NotFound:
             return "not_found";
         case OperatorMaskStatus::MissingWeights:
@@ -127,6 +130,9 @@ namespace lfs::slam {
         std::vector<std::vector<AutomaticMask>> automatic_masks{2};
 
         [[nodiscard]] CaptureMaskSpec clone() const;
+        [[nodiscard]] std::shared_ptr<const CaptureMaskSpec> snapshot() const;
+        [[nodiscard]] bool isFrozen() const noexcept { return frozen_; }
+        void markFrozen() noexcept { frozen_ = true; }
 
         void ensureLensCount(size_t n);
         bool setStaticLensMaskFromFile(size_t lens, const std::filesystem::path& image_path);
@@ -164,6 +170,9 @@ namespace lfs::slam {
             int native_w,
             int native_h,
             const core::Tensor& base_native_mask) const;
+
+    private:
+        bool frozen_ = false;
     };
 
     // Builds a CPU uint8 [height, width] circular fisheye valid mask (255 inside, 0 outside).

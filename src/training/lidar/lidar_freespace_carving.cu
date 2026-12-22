@@ -686,6 +686,13 @@ namespace lfs::training {
         }
         stream = stream ? stream : core::getCurrentCUDAStream();
         const size_t num_splats = means.shape()[0];
+        struct SweepCleanupGuard {
+            LidarPriorProjector* self;
+            ~SweepCleanupGuard() {
+                self->release_freespace_buffers();
+                self->release_sweep_buffers();
+            }
+        } cleanup_guard{this};
         ensure_freespace_buffers(num_splats, stream);
         reset_freespace_counters(stream);
 
@@ -781,7 +788,6 @@ namespace lfs::training {
             ++swept_views;
         }
         if (swept_views < min_violations) {
-            reset_freespace_counters(stream);
             return 0;
         }
 
@@ -939,14 +945,6 @@ namespace lfs::training {
                      counts_host[0], counts_host[1], counts_host[2], counts_host[3],
                      counts_host[4], counts_host[5], counts_host[6]);
         }
-        // Release infrequent per-splat sweep counters and sweep scratch between sweeps.
-        fs_violations_ = {};
-        fs_surface_hit_ = {};
-        fs_occluded_ = {};
-        fs_open_ = {};
-        fs_virt_violations_ = {};
-        fs_lobe_violations_ = {};
-        release_sweep_buffers();
         return static_cast<size_t>(std::max<int32_t>(0, counts_host[0]));
     }
 

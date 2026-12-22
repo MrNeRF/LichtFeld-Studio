@@ -4540,6 +4540,7 @@
     "mask_operator": "カメラの撮影者",
     "mask_operator_hint": "SLAM の開始時に、カメラを持つ人物を検出してマスクします。ほかの人物はマスクしません。",
     "operator_masked": "撮影者をマスク済み",
+    "operator_partial": "撮影者を一部マスク済み。ログを確認してください",
     "operator_not_found": "撮影者は見つかりませんでした",
     "operator_missing_weights": "撮影者は未マスク：検出器または SAM 2 の重みがインストールされていません",
     "operator_failed": "撮影者のマスクに失敗しました。ログを確認してください",

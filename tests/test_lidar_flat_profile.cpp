@@ -5818,63 +5818,141 @@ namespace {
     }
 
     TEST(LidarFlatProfileTest, LidarProjectorCompactionOptionalNormalAndScratchBorrow) {
-        // Dense multi-point-per-voxel planar wall (~100k points in ~4000 fine voxels / ~250 coarse voxels):
-        // initial hash capacities (next_pow2(count*4)=524288 fine, next_pow2(count*2)=262144 coarse)
-        // must compact to 65536 slots while preserving zero overflow and exact support-shell behavior.
+        // Mixed-depth geometry: slanted background wall (z = 3.2 + 0.35*x - 0.25*y) partially
+        // occluded by a closer tilted foreground plane (z = 1.5 + 0.15*x). ~90k points populate
+        // compact voxel shells so compaction shrinks fine/coarse hash tables while preserving
+        // voxel counts, support-shell decisions, solid-field classification, and projected depth.
         std::vector<float> pts;
         pts.reserve(100000 * 3);
-        for (int iy = -150; iy < 150; ++iy) {
-            for (int ix = -150; ix < 150; ++ix) {
-                pts.push_back(static_cast<float>(ix) * 0.01f);
-                pts.push_back(static_cast<float>(iy) * 0.01f);
-                pts.push_back(2.0f);
+        for (int iy = -140; iy < 140; ++iy) {
+            for (int ix = -140; ix < 140; ++ix) {
+                const float x = static_cast<float>(ix) * 0.012f;
+                const float y = static_cast<float>(iy) * 0.012f;
+                const float z = 3.2f + 0.35f * x - 0.25f * y;
+                pts.push_back(x);
+                pts.push_back(y);
+                pts.push_back(z);
+            }
+        }
+        for (int iy = -55; iy < 55; ++iy) {
+            for (int ix = -55; ix < 55; ++ix) {
+                const float x = static_cast<float>(ix) * 0.008f - 0.25f;
+                const float y = static_cast<float>(iy) * 0.008f + 0.10f;
+                const float z = 1.5f + 0.15f * x;
+                pts.push_back(x);
+                pts.push_back(y);
+                pts.push_back(z);
             }
         }
         const size_t n_pts = pts.size() / 3;
-        ASSERT_EQ(n_pts, 90000u);
+        ASSERT_EQ(n_pts, 280u * 280u + 110u * 110u);
+
+        const Tensor pts_gpu = Tensor::from_vector(pts, {n_pts, 3}, Device::CUDA);
+
+        LidarPriorProjector::Config cfg_compact{};
+        cfg_compact.radius_scale = 1.4f;
+        cfg_compact.min_radius = 0.03f;
+        cfg_compact.compact_voxel_hash = true;
+
+        LidarPriorProjector::Config cfg_orig = cfg_compact;
+        cfg_orig.compact_voxel_hash = false;
 
         LidarPriorProjector projector;
-        LidarPriorProjector::Config cfg{};
-        cfg.radius_scale = 1.4f;
-        cfg.min_radius = 0.03f;
-        ASSERT_TRUE(projector.initialize(Tensor::from_vector(pts, {n_pts, 3}, Device::CUDA), Tensor(), cfg));
+        LidarPriorProjector projector_uncompacted;
+        ASSERT_TRUE(projector.initialize(pts_gpu, Tensor(), cfg_compact));
+        ASSERT_TRUE(projector_uncompacted.initialize(pts_gpu, Tensor(), cfg_orig));
+
         EXPECT_EQ(projector.voxel_hash_overflow_count(), 0u);
-        EXPECT_LT(projector.fine_hash_capacity(), 524288u);
-        EXPECT_LT(projector.coarse_hash_capacity(), 262144u);
-        EXPECT_EQ(projector.fine_hash_capacity(), 65536u);
-        EXPECT_EQ(projector.coarse_hash_capacity(), 65536u);
+        EXPECT_EQ(projector_uncompacted.voxel_hash_overflow_count(), 0u);
+        EXPECT_LT(projector.fine_hash_capacity(), projector_uncompacted.fine_hash_capacity());
+        EXPECT_LT(projector.coarse_hash_capacity(), projector_uncompacted.coarse_hash_capacity());
+        EXPECT_EQ(projector.fine_surfel_count(), projector_uncompacted.fine_surfel_count());
+        EXPECT_EQ(projector.coarse_surfel_count(), projector_uncompacted.coarse_surfel_count());
         EXPECT_GT(projector.fine_surfel_count(), 1000u);
         EXPECT_GT(projector.coarse_surfel_count(), 100u);
 
-        // Support shell must still preserve an on-wall splat and kill an off-wall floater.
-        Tensor means = Tensor::from_vector({0.25f, -0.30f, 2.01f, 0.0f, 0.0f, 9.0f}, {2, 3}, Device::CUDA);
-        Tensor raw_op = Tensor::from_vector({2.0f, 2.0f}, {2, 1}, Device::CUDA);
-        Tensor scales = Tensor::full({2, 3}, std::log(0.02f), Device::CUDA);
-        Tensor rots = Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, {2, 4}, Device::CUDA);
-        Tensor frozen = Tensor::zeros_bool({2}, Device::CUDA);
-        Tensor deleted = Tensor::zeros_bool({2}, Device::CUDA);
-        const size_t killed = projector.enforce_support_shell(
-            means, raw_op, scales, rots, frozen, deleted, /*allow_distant_sky=*/false, nullptr,
-            /*project_surface=*/true, /*readback_count=*/true);
-        EXPECT_EQ(killed, 1u);
+        // Compare solid-field counts between compacted and uncompacted hash tables.
+        std::vector<std::shared_ptr<Camera>> cams;
+        cams.push_back(std::make_shared<Camera>(make_pinhole_camera(96, 96, 90.0f, 90.0f, 48.0f, 48.0f)));
+        const size_t solid_compact = projector.build_solid_field(cams, nullptr, 4, 96);
+        const size_t solid_orig = projector_uncompacted.build_solid_field(cams, nullptr, 4, 96);
+        EXPECT_EQ(solid_compact, solid_orig);
+        EXPECT_FALSE(projector.has_sweep_buffers());
 
-        // Optional-normal projection (normal_out == nullptr) must produce bit-identical depth_out.
+        // Support shell must match between compacted and uncompacted: preserve on-plane splats
+        // (both foreground and slanted background) and kill an off-surface floater.
+        Tensor means = Tensor::from_vector(
+            {-0.25f, 0.10f, 1.5f + 0.15f * (-0.25f) + 0.005f,
+             0.60f, -0.40f, 3.2f + 0.35f * 0.60f - 0.25f * (-0.40f) + 0.005f,
+             0.0f, 0.0f, 9.0f},
+            {3, 3}, Device::CUDA);
+        Tensor raw_op_c = Tensor::from_vector({2.0f, 2.0f, 2.0f}, {3, 1}, Device::CUDA);
+        Tensor raw_op_u = raw_op_c.clone();
+        Tensor scales_c = Tensor::full({3, 3}, std::log(0.02f), Device::CUDA);
+        Tensor scales_u = scales_c.clone();
+        Tensor rots = Tensor::from_vector(
+            {1.0f, 0.0f, 0.0f, 0.0f,
+             1.0f, 0.0f, 0.0f, 0.0f,
+             1.0f, 0.0f, 0.0f, 0.0f},
+            {3, 4}, Device::CUDA);
+        Tensor frozen = Tensor::zeros_bool({3}, Device::CUDA);
+        Tensor deleted = Tensor::zeros_bool({3}, Device::CUDA);
+        const size_t killed_c = projector.enforce_support_shell(
+            means, raw_op_c, scales_c, rots, frozen, deleted, /*allow_distant_sky=*/false, nullptr,
+            /*project_surface=*/true, /*readback_count=*/true);
+        const size_t killed_u = projector_uncompacted.enforce_support_shell(
+            means, raw_op_u, scales_u, rots, frozen, deleted, /*allow_distant_sky=*/false, nullptr,
+            /*project_surface=*/true, /*readback_count=*/true);
+        EXPECT_EQ(killed_c, 1u);
+        EXPECT_EQ(killed_u, 1u);
+
+        // Compare compacted vs uncompacted and full vs optional-normal projection on mixed-depth
+        // geometry (atomicAdd reductions permit tiny FP reduction rounding, not strict bitwise equality).
         Camera cam = make_pinhole_camera(96, 96, 90.0f, 90.0f, 48.0f, 48.0f);
-        Tensor depth_full, normal_full, conf_full, depth_only;
-        ASSERT_TRUE(projector.project(cam, 96, 96, depth_full, normal_full, nullptr, 0, 0, 0, 0, &conf_full));
-        ASSERT_TRUE(projector.project(cam, 96, 96, depth_only, nullptr, nullptr, 0, 0, 0, 0, nullptr));
+        Tensor depth_c_full, normal_c_full, conf_c_full, depth_c_only;
+        Tensor depth_u_full, normal_u_full, conf_u_full;
+        ASSERT_TRUE(projector.project(cam, 96, 96, depth_c_full, normal_c_full, nullptr, 0, 0, 0, 0, &conf_c_full));
+        ASSERT_TRUE(projector.project(cam, 96, 96, depth_c_only, nullptr, nullptr, 0, 0, 0, 0, nullptr));
+        ASSERT_TRUE(projector_uncompacted.project(
+            cam, 96, 96, depth_u_full, normal_u_full, nullptr, 0, 0, 0, 0, &conf_u_full));
         cudaDeviceSynchronize();
-        const auto d_full_h = depth_full.cpu().to_vector();
-        const auto d_only_h = depth_only.cpu().to_vector();
-        ASSERT_EQ(d_full_h.size(), d_only_h.size());
+        const auto d_c_full = depth_c_full.cpu().to_vector();
+        const auto d_c_only = depth_c_only.cpu().to_vector();
+        const auto d_u_full = depth_u_full.cpu().to_vector();
+        ASSERT_EQ(d_c_full.size(), d_u_full.size());
+        ASSERT_EQ(d_c_full.size(), d_c_only.size());
         size_t nonzero = 0;
-        for (size_t i = 0; i < d_full_h.size(); ++i) {
-            EXPECT_EQ(d_full_h[i] == 0.0f, d_only_h[i] == 0.0f) << i;
-            EXPECT_NEAR(d_full_h[i], d_only_h[i], 1e-5f) << i;
-            if (d_only_h[i] > 0.0f)
+        size_t near_count = 0;
+        size_t far_count = 0;
+        float min_d = 1e9f, max_d = 0.0f;
+        for (size_t i = 0; i < d_c_full.size(); ++i) {
+            EXPECT_EQ(d_c_full[i] == 0.0f, d_u_full[i] == 0.0f) << i;
+            EXPECT_EQ(d_c_full[i] == 0.0f, d_c_only[i] == 0.0f) << i;
+            EXPECT_NEAR(d_c_full[i], d_u_full[i], 1e-4f) << i;
+            EXPECT_NEAR(d_c_full[i], d_c_only[i], 1e-4f) << i;
+            if (d_c_only[i] > 0.0f) {
                 ++nonzero;
+                min_d = std::min(min_d, d_c_only[i]);
+                max_d = std::max(max_d, d_c_only[i]);
+                if (d_c_only[i] < 2.0f)
+                    ++near_count;
+                else if (d_c_only[i] > 2.8f)
+                    ++far_count;
+            }
         }
         EXPECT_GT(nonzero, 1000u);
+        EXPECT_GT(near_count, 100u);
+        EXPECT_GT(far_count, 500u);
+        EXPECT_GT(max_d - min_d, 1.5f);
+
+        // Early exit in sweep_freespace_floaters (swept_views < min_violations) must release
+        // all temporary sweep and freespace buffers cleanly via scope-exit guard.
+        const size_t swept_early = projector.sweep_freespace_floaters(
+            cams, means, raw_op_c, frozen, deleted, /*min_violations=*/3, /*max_views=*/1,
+            /*max_sweep_dim=*/64, /*logit_penalty=*/-2.0f);
+        EXPECT_EQ(swept_early, 0u);
+        EXPECT_FALSE(projector.has_sweep_buffers());
+        EXPECT_FALSE(projector.has_freespace_buffers());
 
         // Scratch borrow must return non-overlapping zero-copy views and reject out-of-bounds slices.
         constexpr size_t kPix = 96u * 96u;

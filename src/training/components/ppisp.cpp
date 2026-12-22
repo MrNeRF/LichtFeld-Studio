@@ -1457,14 +1457,16 @@ namespace lfs::training {
             }
             // Bias correction tracks actual vignetting updates so late-enabled or re-enabled
             // vignetting starts at step 1 instead of jumping with the global optimizer clock.
-            ++vignetting_update_count_;
+            if (vignetting_update_count_ < kMaxOptimizerSteps)
+                ++vignetting_update_count_;
             const double steps = static_cast<double>(vignetting_update_count_);
             const float vig_bc1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(config_.beta1, steps)));
             const float vig_bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(config_.beta2, steps)));
             kernels::launch_ppisp_vignetting_step(
                 vignetting_params_.ptr<float>(), vignetting_exp_avg_.ptr<float>(),
                 vignetting_exp_avg_sq_.ptr<float>(), vignetting_grad_.ptr<float>(), num_cameras_, lr, beta1, beta2,
-                vig_bc1_rcp, vig_bc2_sqrt_rcp, eps, vig_bound_r2_, vig_min_falloff_, stream);
+                vig_bc1_rcp, vig_bc2_sqrt_rcp, eps, vig_bound_r2_, vig_min_falloff_, stream,
+                vig_include_center_offset_);
         }
     }
 
@@ -1824,7 +1826,8 @@ namespace lfs::training {
         lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "PPISP vignetting steps magic");
         lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "PPISP vignetting steps version");
         lfs::core::serialization_detail::read_exact(is, &count, sizeof(count), "PPISP vignetting steps count");
-        if (magic != VIGNETTING_STEPS_MAGIC || version != VIGNETTING_STEPS_VERSION || count < 0) {
+        if (magic != VIGNETTING_STEPS_MAGIC || version != VIGNETTING_STEPS_VERSION ||
+            count < 0 || count > kMaxOptimizerSteps) {
             throw std::runtime_error("Unsupported or invalid PPISP vignetting steps block");
         }
         vignetting_update_count_ = count;
@@ -2172,6 +2175,110 @@ namespace lfs::training {
             {static_cast<size_t>(num_frames_)}, lfs::core::Device::CUDA, lfs::core::DataType::Int32);
         warm_start_attempts_.assign(static_cast<size_t>(num_frames_), 255);
         finalized_ = true;
+    }
+
+    float measure_mask_aperture_bound_r2(const lfs::core::Tensor& mask,
+                                         const int cam_w, const int cam_h,
+                                         const bool invert_mask) {
+        if (cam_w <= 0 || cam_h <= 0)
+            return PPISP::kVignettingBoundR2;
+        const float min_dim = static_cast<float>(std::min(cam_w, cam_h));
+        const float max_dim = static_cast<float>(std::max(cam_w, cam_h));
+        const float aspect = min_dim / max_dim;
+        const float rect_r2 = 0.25f * (1.0f + aspect * aspect);
+        if (!mask.is_valid() || mask.numel() == 0)
+            return rect_r2;
+
+        lfs::core::Tensor cpu = (mask.device() == lfs::core::Device::CPU) ? mask : mask.cpu();
+        if (!cpu.is_contiguous())
+            cpu = cpu.contiguous();
+
+        int mh = 0, mw = 0, channels = 1;
+        bool channels_first = false;
+        if (cpu.ndim() == 2) {
+            mh = static_cast<int>(cpu.shape()[0]);
+            mw = static_cast<int>(cpu.shape()[1]);
+        } else if (cpu.ndim() == 3) {
+            if (cpu.shape()[0] == 1 || cpu.shape()[0] == 3 || cpu.shape()[0] == 4) {
+                channels_first = true;
+                channels = static_cast<int>(cpu.shape()[0]);
+                mh = static_cast<int>(cpu.shape()[1]);
+                mw = static_cast<int>(cpu.shape()[2]);
+            } else if (cpu.shape()[2] == 1 || cpu.shape()[2] == 3 || cpu.shape()[2] == 4) {
+                mh = static_cast<int>(cpu.shape()[0]);
+                mw = static_cast<int>(cpu.shape()[1]);
+                channels = static_cast<int>(cpu.shape()[2]);
+            } else {
+                return rect_r2;
+            }
+        } else {
+            return rect_r2;
+        }
+        if (mw <= 0 || mh <= 0)
+            return rect_r2;
+
+        const size_t plane = static_cast<size_t>(mh) * static_cast<size_t>(mw);
+        const auto dtype = cpu.dtype();
+        const uint8_t* u8_ptr = (dtype == lfs::core::DataType::UInt8) ? cpu.ptr<uint8_t>() : nullptr;
+        const float* f32_ptr = (dtype == lfs::core::DataType::Float32) ? cpu.ptr<float>() : nullptr;
+        const bool* b_ptr = (dtype == lfs::core::DataType::Bool) ? cpu.ptr<bool>() : nullptr;
+        if (!u8_ptr && !f32_ptr && !b_ptr)
+            return rect_r2;
+
+        // Conservatively classify a pixel as active if any channel is non-masked.
+        const auto is_active = [&](const int y, const int x) -> bool {
+            const size_t pix = static_cast<size_t>(y) * static_cast<size_t>(mw) + static_cast<size_t>(x);
+            for (int c = 0; c < channels; ++c) {
+                const size_t idx = channels_first
+                                       ? (static_cast<size_t>(c) * plane + pix)
+                                       : (pix * static_cast<size_t>(channels) + static_cast<size_t>(c));
+                if (u8_ptr) {
+                    const bool active = invert_mask ? (u8_ptr[idx] < 255u) : (u8_ptr[idx] > 0u);
+                    if (active)
+                        return true;
+                } else if (f32_ptr) {
+                    const float v = f32_ptr[idx];
+                    if (!std::isfinite(v))
+                        return true;
+                    const bool active = invert_mask ? (v < 0.995f) : (v > 0.005f);
+                    if (active)
+                        return true;
+                } else if (b_ptr) {
+                    const bool active = invert_mask ? !b_ptr[idx] : b_ptr[idx];
+                    if (active)
+                        return true;
+                }
+            }
+            return false;
+        };
+
+        const float sx = static_cast<float>(cam_w) / max_dim;
+        const float sy = static_cast<float>(cam_h) / max_dim;
+        const float inv_mw = 1.0f / static_cast<float>(mw);
+        const float inv_mh = 1.0f / static_cast<float>(mh);
+        const float half_px_x = 0.5f * inv_mw;
+        const float half_px_y = 0.5f * inv_mh;
+
+        float max_r2 = 0.0f;
+        for (int y = 0; y < mh; ++y) {
+            int x_lo = 0;
+            while (x_lo < mw && !is_active(y, x_lo))
+                ++x_lo;
+            if (x_lo >= mw)
+                continue;
+            int x_hi = mw - 1;
+            while (x_hi > x_lo && !is_active(y, x_hi))
+                --x_hi;
+            const float dy = (std::abs((static_cast<float>(y) + 0.5f) * inv_mh - 0.5f) + half_px_y) * sy;
+            const float dy2 = dy * dy;
+            for (const int x : {x_lo, x_hi}) {
+                const float dx = (std::abs((static_cast<float>(x) + 0.5f) * inv_mw - 0.5f) + half_px_x) * sx;
+                max_r2 = std::max(max_r2, dx * dx + dy2);
+            }
+        }
+        if (!(max_r2 > 0.0f) || !std::isfinite(max_r2))
+            return rect_r2;
+        return std::min(rect_r2, max_r2);
     }
 
 } // namespace lfs::training

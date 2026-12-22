@@ -2506,8 +2506,10 @@ namespace lfs::training {
 
         // Compact both hash tables before allocating payload-index arrays so steady-state
         // capacity tracks actual occupied voxel count rather than worst-case raw point count.
-        compact_voxel_hash_table(fine_voxel_keys_, fine_hash_mask_, overflow_dev, stream, "fine");
-        compact_voxel_hash_table(coarse_voxel_keys_, coarse_hash_mask_, overflow_dev, stream, "coarse");
+        if (config_.compact_voxel_hash) {
+            compact_voxel_hash_table(fine_voxel_keys_, fine_hash_mask_, overflow_dev, stream, "fine");
+            compact_voxel_hash_table(coarse_voxel_keys_, coarse_hash_mask_, overflow_dev, stream, "coarse");
+        }
         fine_cap = fine_voxel_keys_.numel();
         coarse_cap = coarse_voxel_keys_.numel();
 

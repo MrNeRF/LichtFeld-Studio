@@ -4540,6 +4540,7 @@
     "mask_operator": "Camera operator",
     "mask_operator_hint": "Find and mask the person carrying the camera when SLAM starts. Other people are not masked.",
     "operator_masked": "operator masked",
+    "operator_partial": "operator partially masked, see the log",
     "operator_not_found": "no operator found",
     "operator_missing_weights": "operator not masked: detector or SAM 2 weights are not installed",
     "operator_failed": "operator masking failed, see the log",

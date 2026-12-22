@@ -4540,6 +4540,7 @@
     "mask_operator": "Operador de cámara",
     "mask_operator_hint": "Detecta y enmascara a la persona que lleva la cámara al iniciar SLAM. Las demás personas no se enmascaran.",
     "operator_masked": "operador enmascarado",
+    "operator_partial": "operador enmascarado parcialmente, consulte el registro",
     "operator_not_found": "no se encontró ningún operador",
     "operator_missing_weights": "operador sin enmascarar: los pesos del detector o de SAM 2 no están instalados",
     "operator_failed": "falló el enmascarado del operador, consulte el registro",

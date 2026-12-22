@@ -8,6 +8,7 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <core/logger.hpp>
 #include <core/memory_pressure.hpp>
 #include <core/tensor/internal/cuda_stream_context.hpp>
 #include <cstdint>
@@ -2608,7 +2609,9 @@ namespace lfs::slam {
             if (!pixels)
                 return {};
             Tensor depth = view.depth;
-            if (view.materialize_depth_normal) {
+            if (view.materialize_depth) {
+                depth = view.materialize_depth();
+            } else if (view.materialize_depth_normal) {
                 auto decoded = view.materialize_depth_normal();
                 depth = std::move(decoded.first);
             }

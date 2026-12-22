@@ -949,6 +949,7 @@ class CaptureRailPanel(Panel):
         s = controller_mod.get()
         operator = {
             "masked": "capture.operator_masked",
+            "partial": "capture.operator_partial",
             "not_found": "capture.operator_not_found",
             "missing_weights": "capture.operator_missing_weights",
             "failed": "capture.operator_failed",

@@ -54,7 +54,21 @@ namespace lfs::slam {
         uint64_t clip_stop = std::numeric_limits<uint64_t>::max();
         std::vector<std::pair<double, double>> segments;
         size_t max_frames = 0;
+        // Optional exact eligible local frame ordinals (relative to clip_first) and their
+        // local timestamps on the reader clock. When populated, probing and tracking restrict
+        // strictly to these ordinals instead of approximating budgets in seconds.
+        std::vector<uint64_t> eligible_frames;
+        std::vector<double> eligible_times;
     };
+
+    // Resolves sorted, unique eligible (local_ordinal, local_timestamp) pairs bounded by
+    // clip_first..clip_stop, segments, and max_frames.
+    [[nodiscard]] std::vector<std::pair<uint64_t, double>> resolveOperatorMaskOrdinals(
+        const OperatorMaskSpan& span, SourceFrameClock clock);
+
+    // Selects up to max_probes distinct probe indices spanning eligible frames (empty if < 3).
+    [[nodiscard]] std::vector<std::pair<uint64_t, double>> selectOperatorProbeOrdinals(
+        std::span<const std::pair<uint64_t, double>> eligible, size_t max_probes = 24);
 
     // Conservatively bit-packs a binary valid mask (0 = ignored/masked) into an AutomaticMask
     // clipped to the circular fisheye aperture.

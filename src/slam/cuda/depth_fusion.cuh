@@ -36,6 +36,8 @@ namespace lfs::slam {
         // Optional immutable CPU payload loader. Fusion retains both returned
         // tensors until their asynchronous uploads complete, including eviction.
         std::function<std::pair<core::Tensor, core::Tensor>()> materialize_depth_normal;
+        // Optional depth-only CPU loader (avoids normal recomputation when only depth is needed).
+        std::function<core::Tensor()> materialize_depth;
         // Optional [H, W] confirmed-sky mask: UInt8 (0 = non-sky / invalid / excluded;
         // binary 0/1 maps 1 -> confirmed sky, [0..255] probability maps >= 242 -> confirmed sky)
         // or Float32 ([0, 1] sky probability, >= 0.95 -> confirmed sky). Must never mark

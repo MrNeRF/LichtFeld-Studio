@@ -1399,6 +1399,10 @@ namespace lfs::training {
         core::Tensor behind_cnt;
         core::Tensor orient_votes;
         if (!cameras.empty() && max_views > 0 && max_sweep_dim >= 32) {
+            struct SweepBuffersGuard {
+                LidarPriorProjector* self;
+                ~SweepBuffersGuard() { self->release_sweep_buffers(); }
+            } sweep_guard{this};
             hit_cnt = core::Tensor::zeros({num_fine_surfels_}, core::Device::CUDA, core::DataType::Int32);
             pass_cnt = core::Tensor::zeros({num_fine_surfels_}, core::Device::CUDA, core::DataType::Int32);
             behind_cnt = core::Tensor::zeros({num_fine_surfels_}, core::Device::CUDA, core::DataType::Int32);
@@ -1509,7 +1513,6 @@ namespace lfs::training {
 
         rebuild_bridge_hash(stream);
         LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
-        release_sweep_buffers();
         LOG_INFO("LiDAR Solid Field initialized: %zu / %zu fine voxels SOLID (%.1f%%), %zu planar bridge cells (0.50m)",
                  num_solid_surfels_, num_fine_surfels_,
                  num_fine_surfels_ > 0
@@ -2218,6 +2221,10 @@ namespace lfs::training {
         auto* counts_base = reinterpret_cast<unsigned long long*>(counts_dev.data_ptr());
 
         size_t slot_idx = 0;
+        struct SweepBuffersGuard {
+            LidarPriorProjector* self;
+            ~SweepBuffersGuard() { self->release_sweep_buffers(); }
+        } sweep_guard{this};
         for (const size_t idx : selected) {
             const auto& cam = cameras[idx];
             if (!cam || cam->world_view_transform_ptr() == nullptr)

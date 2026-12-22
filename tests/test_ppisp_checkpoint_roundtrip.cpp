@@ -11,7 +11,9 @@
 #include "training/strategies/strategy_factory.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <gtest/gtest.h>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <vector>
@@ -340,6 +342,28 @@ namespace {
         ASSERT_EQ(actual.size(), expected.size());
         for (size_t i = 0; i < expected.size(); ++i) {
             EXPECT_NEAR(actual[i], expected[i], 1e-6f) << i;
+        }
+    }
+
+    TEST_F(PPISPCheckpointRoundtripTest, DeserializeVignettingStepsRejectsOverflowAndNegativeCounts) {
+        PPISP source(100);
+        register_test_frames(source);
+        std::stringstream valid_block(std::ios::in | std::ios::out | std::ios::binary);
+        source.serialize_vignetting_steps(valid_block);
+        const std::string base = valid_block.str();
+        ASSERT_EQ(base.size(), sizeof(uint32_t) * 2 + sizeof(int64_t));
+
+        for (const int64_t bad_count : {
+                 int64_t{-1},
+                 PPISP::kMaxOptimizerSteps + 1,
+                 std::numeric_limits<int64_t>::max(),
+             }) {
+            std::string corrupted = base;
+            std::memcpy(corrupted.data() + sizeof(uint32_t) * 2, &bad_count, sizeof(bad_count));
+            std::istringstream in(corrupted, std::ios::binary);
+            PPISP target(100);
+            register_test_frames(target);
+            EXPECT_THROW(target.deserialize_vignetting_steps(in), std::runtime_error) << bad_count;
         }
     }
 

@@ -3341,6 +3341,57 @@ TEST(SlamColmapExport, RigWritesEachFramesOwnOperatorMask) {
     EXPECT_EQ(composed_px("rig_000000000000_lens2.png", 40, 10), 0);
     EXPECT_EQ(composed_px("rig_000000000000_lens2.png", 8, 50), 0);
     EXPECT_EQ(composed_px("rig_000000000000_lens2.png", 40, 50), 255);
+
+    // Corrupt source_mask_path must NOT silently discard the capture mask layer, and progress
+    // callbacks must stay monotonic with completion reported only after white-mask backfill.
+    const auto corrupt_mask = root.path / "corrupt_mask.png";
+    {
+        std::ofstream bad(lfs::core::native_fs::native_path(corrupt_mask), std::ios::binary);
+        bad << "not-a-valid-png";
+    }
+    Snapshot fallback_snap = snap;
+    for (auto& c : fallback_snap.cameras) {
+        if (c.lens_index == 1) {
+            c.source_mask_path = corrupt_mask; // Lens 2: corrupt source mask must fall back to capture mask layer.
+        } else {
+            c.source_mask_path.clear();
+            c.capture_masks.reset(); // Lens 1: tests white-mask backfill completion before done == total.
+        }
+    }
+    const auto out_fallback = root.path / "out_fallback";
+    size_t prev_done = 0;
+    bool saw_complete = false;
+    bool backfill_complete_when_done = false;
+    DatasetExportOptions exp_opts;
+    exp_opts.progress = [&](const DatasetExportPhase phase, const size_t done, const size_t total) {
+        if (phase != DatasetExportPhase::Masks)
+            return;
+        EXPECT_GE(done, prev_done);
+        prev_done = done;
+        if (total > 0 && done == total) {
+            saw_complete = true;
+            std::error_code ec;
+            backfill_complete_when_done =
+                lfs::core::native_fs::exists(out_fallback / "masks" / "rig_000000000000_lens1.png", ec) &&
+                lfs::core::native_fs::exists(out_fallback / "masks" / "rig_000000000001_lens1.png", ec);
+        }
+    };
+    exportColmapDataset(fallback_snap, out_fallback, 100, {}, nullptr, exp_opts);
+    EXPECT_TRUE(saw_complete);
+    EXPECT_TRUE(backfill_complete_when_done);
+    const auto fb_px = [&](const std::string& name, const size_t y) {
+        const auto [data, w, h, c] = lfs::core::load_image(out_fallback / "masks" / name);
+        EXPECT_NE(data, nullptr) << name;
+        const int value = data ? data[(y * 64 + 32) * size_t(c)] : -1;
+        lfs::core::free_image(data);
+        return value;
+    };
+    // Capture automatic mask must still be preserved despite corrupt source_mask_path.
+    EXPECT_EQ(fb_px("rig_000000000000_lens2.png", 10), 0);
+    EXPECT_EQ(fb_px("rig_000000000000_lens2.png", 50), 255);
+    EXPECT_EQ(fb_px("rig_000000000001_lens2.png", 10), 255);
+    EXPECT_EQ(fb_px("rig_000000000001_lens2.png", 50), 0);
+    EXPECT_EQ(fb_px("rig_000000000000_lens1.png", 10), 255);
 }
 
 TEST(SlamQualityPolish, ProposeDatasetKeyframesPreservesDarkCorridorAcrossLightingTransitions) {

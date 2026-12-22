@@ -2067,11 +2067,28 @@ namespace lfs::training {
         }
         bool any_camera = false;
         bool all_native_fisheye = true;
-        float max_bound_r2 = 0.25f;
+        const bool masks_active = opt.mask_mode != lfs::core::param::MaskMode::None;
+
+        std::vector<const lfs::core::Camera*> cams;
+        cams.reserve(train_dataset_->get_cameras().size() +
+                     (val_dataset_ ? val_dataset_->get_cameras().size() : size_t{0}));
         for (const auto& cam : train_dataset_->get_cameras()) {
-            if (!cam) {
-                continue;
+            if (cam)
+                cams.push_back(cam.get());
+        }
+        if (val_dataset_) {
+            for (const auto& cam : val_dataset_->get_cameras()) {
+                if (cam)
+                    cams.push_back(cam.get());
             }
+        }
+
+        // Only probe disk mask files when every camera shares a small set of masks (e.g. static
+        // lens masks); otherwise use conservative rectangular corner bounds without startup I/O.
+        constexpr size_t kMaxMeasuredMaskFiles = 64;
+        std::unordered_set<std::string> unique_mask_files;
+        bool can_probe_disk_masks = masks_active;
+        for (const auto* cam : cams) {
             any_camera = true;
             const auto m = cam->camera_model_type();
             const bool is_native_fisheye =
@@ -2082,27 +2099,72 @@ namespace lfs::training {
                 all_native_fisheye = false;
                 break;
             }
-            const int w = cam->image_width();
-            const int h = cam->image_height();
-            if (w > 0 && h > 0) {
-                const float min_dim = static_cast<float>(std::min(w, h));
-                const float max_dim = static_cast<float>(std::max(w, h));
-                const float aspect = min_dim / max_dim;
-                const float min_f = std::min(cam->focal_x(), cam->focal_y());
-                const bool circular_aperture =
-                    aspect >= 0.95f &&
-                    (cam->has_mask() || (min_f > 0.0f && min_f * 1.5707963f <= 0.58f * min_dim));
-                const float cam_r2 = circular_aperture ? 0.25f : 0.25f * (1.0f + aspect * aspect);
-                max_bound_r2 = std::max(max_bound_r2, cam_r2);
+            if (can_probe_disk_masks && !cam->has_in_memory_mask()) {
+                const auto path = cam->mask_path();
+                if (!path.empty()) {
+                    unique_mask_files.insert(lfs::core::path_to_utf8(path));
+                    if (unique_mask_files.size() > kMaxMeasuredMaskFiles)
+                        can_probe_disk_masks = false;
+                }
             }
         }
-        if (any_camera && all_native_fisheye) {
-            // Circular fisheye lenses span r <= 0.5 (r^2 = 0.25), while rectangular/full-frame
-            // fisheyes reach corners at r^2 = 0.25 * (1 + (min/max)^2); bounding at the true
-            // active radius prevents corner blackout while radius-weighted regularization keeps
-            // r^4/r^6 terms from being crushed vs r^2.
-            ppisp_->set_vignetting_bounds(max_bound_r2, 0.50f, /*radius_weighted_reg=*/true);
+        if (!any_camera || !all_native_fisheye) {
+            return;
         }
+
+        std::unordered_map<std::string, float> measured_file_r2;
+        float max_bound_r2 = 0.25f;
+        for (const auto* cam : cams) {
+            const int w = cam->image_width();
+            const int h = cam->image_height();
+            if (w <= 0 || h <= 0)
+                continue;
+            const float min_dim = static_cast<float>(std::min(w, h));
+            const float max_dim = static_cast<float>(std::max(w, h));
+            const float aspect = min_dim / max_dim;
+            const float rect_r2 = 0.25f * (1.0f + aspect * aspect);
+            float cam_r2 = rect_r2;
+
+            if (masks_active && cam->has_mask()) {
+                if (cam->has_in_memory_mask()) {
+                    cam_r2 = measure_mask_aperture_bound_r2(
+                        cam->raw_mask_tensor(), w, h, opt.invert_masks);
+                } else if (can_probe_disk_masks) {
+                    const auto path = cam->mask_path();
+                    const std::string key =
+                        lfs::core::path_to_utf8(path) + "|" + std::to_string(w) + "x" + std::to_string(h);
+                    auto it = measured_file_r2.find(key);
+                    if (it != measured_file_r2.end()) {
+                        cam_r2 = it->second;
+                    } else {
+                        float probed_r2 = rect_r2;
+                        try {
+                            auto [raw, mw, mh, mc] = lfs::core::load_image(path);
+                            const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> guard(
+                                raw, lfs::core::free_image);
+                            if (raw && mw > 0 && mh > 0 && (mc == 1 || mc == 3 || mc == 4)) {
+                                auto mask_t = lfs::core::Tensor::empty(
+                                    {static_cast<size_t>(mh), static_cast<size_t>(mw), static_cast<size_t>(mc)},
+                                    lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+                                std::memcpy(mask_t.ptr<uint8_t>(), raw,
+                                            static_cast<size_t>(mw) * static_cast<size_t>(mh) *
+                                                static_cast<size_t>(mc));
+                                probed_r2 = measure_mask_aperture_bound_r2(mask_t, w, h, opt.invert_masks);
+                            }
+                        } catch (const std::exception&) {
+                            // LFS-CENSUS-OK(empty-catch): Fall back conservatively to rectangular bounds.
+                        }
+                        measured_file_r2.emplace(key, probed_r2);
+                        cam_r2 = probed_r2;
+                    }
+                }
+            }
+            max_bound_r2 = std::max(max_bound_r2, cam_r2);
+        }
+        // Bound vignetting at the true active aperture radius (measured from active masks or
+        // conservative rectangular corners) with radius-weighted regularization and per-channel
+        // center-offset enforcement so active corners never darken below min_falloff.
+        ppisp_->set_vignetting_bounds(max_bound_r2, 0.50f, /*radius_weighted_reg=*/true);
     }
 
     std::expected<void, std::string> Trainer::initialize_ppisp() {

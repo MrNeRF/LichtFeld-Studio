@@ -99,10 +99,12 @@ namespace lfs::training {
         [[nodiscard]] bool train_crf() const { return config_.train_crf; }
         void set_train_vignetting(bool train) { train_vignetting_ = train; }
         [[nodiscard]] bool train_vignetting() const { return train_vignetting_; }
-        void set_vignetting_bounds(float bound_r2, float min_falloff, bool radius_weighted_reg = false) {
+        void set_vignetting_bounds(float bound_r2, float min_falloff, bool radius_weighted_reg = false,
+                                   bool include_center_offset = true) {
             vig_bound_r2_ = std::clamp(bound_r2, 1e-4f, 2.0f);
             vig_min_falloff_ = std::clamp(min_falloff, 0.05f, 1.0f);
             vig_radius_weighted_reg_ = radius_weighted_reg;
+            vig_include_center_offset_ = include_center_offset;
         }
         [[nodiscard]] float vignetting_bound_r2() const { return vig_bound_r2_; }
         [[nodiscard]] float vignetting_min_falloff() const { return vig_min_falloff_; }
@@ -114,6 +116,7 @@ namespace lfs::training {
         /// r^2 = kVignettingBoundR2, the corner of a 3:2 frame.
         static constexpr float kVignettingBoundR2 = 0.35f;
         static constexpr float kVignettingMinFalloff = 0.80f;
+        static constexpr int64_t kMaxOptimizerSteps = 1'000'000'000LL;
         /// Vignetting holds its value until this step, so it cannot explain the photometric error of
         /// a scene whose geometry has not formed yet. Exposure and colour train from step 0.
         [[nodiscard]] int64_t vignetting_start_step() const {
@@ -404,10 +407,18 @@ namespace lfs::training {
         float vig_bound_r2_ = kVignettingBoundR2;
         float vig_min_falloff_ = kVignettingMinFalloff;
         bool vig_radius_weighted_reg_ = false;
+        bool vig_include_center_offset_ = false;
         std::optional<float> exif_exposure_mean_;
 
         // ZCA pinv block-diagonal matrix for color mean regularization [8x8]
         lfs::core::Tensor color_pinv_block_diag_;
     };
+
+    // Measures the conservative maximum normalized r^2 (in max(cam_w, cam_h) units around image
+    // center) covered by active pixels of a binary/grayscale mask. Falls back to the full
+    // rectangular corner r^2 = 0.25 * (1 + (min/max)^2) if the mask is invalid or empty.
+    [[nodiscard]] float measure_mask_aperture_bound_r2(const lfs::core::Tensor& mask,
+                                                       int cam_w, int cam_h,
+                                                       bool invert_mask = false);
 
 } // namespace lfs::training

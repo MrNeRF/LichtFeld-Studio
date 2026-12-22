@@ -563,10 +563,11 @@ namespace lfs::training::kernels {
     }
 
     // One thread owns one camera channel: Adam on its 5 params, then its alphas are projected onto
-    // alpha <= 0 with falloff(bound_r2) >= min_falloff. The uniform scale keeps the curve monotone.
+    // alpha <= 0 with falloff(eff_r2) >= min_falloff. The uniform scale keeps the curve monotone.
     __global__ void ppisp_vignetting_step_kernel(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
                                                  int num_channels, float lr, float beta1, float beta2, float bc1_rcp,
-                                                 float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff) {
+                                                 float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff,
+                                                 bool include_center_offset) {
         const int channel = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         if (channel >= num_channels)
             return;
@@ -574,13 +575,31 @@ namespace lfs::training::kernels {
         for (int k = 0; k < 5; ++k)
             ppisp_adam_one(params, exp_avg, exp_avg_sq, grad, base + k, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps);
 
+        float eff_r2 = bound_r2;
+        if (include_center_offset) {
+            constexpr float kMaxCenterOffset = 0.15f;
+            float cx = isfinite(params[base + 0]) ? params[base + 0] : 0.0f;
+            float cy = isfinite(params[base + 1]) ? params[base + 1] : 0.0f;
+            float c_norm = hypotf(cx, cy);
+            if (c_norm > kMaxCenterOffset) {
+                const float c_scale = kMaxCenterOffset / c_norm;
+                cx *= c_scale;
+                cy *= c_scale;
+                c_norm = kMaxCenterOffset;
+            }
+            params[base + 0] = cx;
+            params[base + 1] = cy;
+            const float eff_r = sqrtf(bound_r2) + c_norm;
+            eff_r2 = eff_r * eff_r;
+        }
+
         float* const alpha = params + base + 2;
         float darkening = 0.0f;
-        float radius_power = bound_r2;
+        float radius_power = eff_r2;
         for (int k = 0; k < 3; ++k) {
             alpha[k] = fminf(alpha[k], 0.0f);
             darkening -= alpha[k] * radius_power;
-            radius_power *= bound_r2;
+            radius_power *= eff_r2;
         }
         const float max_darkening = 1.0f - min_falloff;
         if (darkening > max_darkening) {
@@ -822,7 +841,7 @@ namespace lfs::training::kernels {
     void launch_ppisp_vignetting_step(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
                                       int num_cameras, float lr, float beta1, float beta2, float bc1_rcp,
                                       float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff,
-                                      cudaStream_t stream) {
+                                      cudaStream_t stream, bool include_center_offset) {
         if (num_cameras <= 0)
             return;
         assert(bound_r2 > 0.0f && min_falloff > 0.0f && min_falloff <= 1.0f);
@@ -830,7 +849,7 @@ namespace lfs::training::kernels {
         const int channels = num_cameras * 3;
         ppisp_vignetting_step_kernel<<<divUp(channels, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
             params, exp_avg, exp_avg_sq, grad, channels, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, bound_r2,
-            min_falloff);
+            min_falloff, include_center_offset);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP vignetting step kernel launch failed");
     }
 

@@ -4540,6 +4540,7 @@
     "mask_operator": "Cameradrager",
     "mask_operator_hint": "Zoekt en maskeert bij het starten van SLAM de persoon die de camera draagt. Andere personen worden niet gemaskeerd.",
     "operator_masked": "cameradrager gemaskeerd",
+    "operator_partial": "cameradrager gedeeltelijk gemaskeerd, zie het logboek",
     "operator_not_found": "geen cameradrager gevonden",
     "operator_missing_weights": "cameradrager niet gemaskeerd: de gewichten van de detector of SAM 2 zijn niet geïnstalleerd",
     "operator_failed": "maskeren van de cameradrager is mislukt, zie het logboek",

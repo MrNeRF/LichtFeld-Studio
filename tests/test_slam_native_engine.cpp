@@ -3846,6 +3846,328 @@ TEST(DepthFusionConsolidation, TsdfSurfaceRecoversStraightPlaneAndCarvesGhost) {
     EXPECT_LT(normal_z[count / 2], -0.95f);
 }
 
+TEST(DepthFusionConsolidation, TsdfSurfaceCoversDistantWallOnShortTrajectoryAndPreservesOutsideGeometry) {
+    using namespace lfs::slam;
+    constexpr int kW = 64, kH = 64;
+    constexpr float kF = 60.f, kCx = 32.f, kCy = 32.f;
+    std::vector<glm::vec3> cameras;
+    std::vector<DepthFusionInput> views;
+    auto rgb = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(rgb.data_ptr(), 170, rgb.bytes());
+    std::vector<float> nrm_vec(kW * kH * 3, 0.f);
+    for (int i = 0; i < kW * kH; ++i)
+        nrm_vec[3 * i + 2] = -1.f;
+    const auto nrm = lfs::core::Tensor::from_vector(nrm_vec, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+
+    // 1.0 m camera trajectory observing nearby furniture (z = 1.2 m on left) and a wall at z = 4.0 m
+    // (> 2.5 * scene_span = 2.5 m). TSDF must cover the 4.0 m wall from validated scene depths.
+    for (int i = 0; i < 8; ++i) {
+        cameras.emplace_back(float(i) / 7.f - 0.5f, 0.f, 0.f);
+        std::vector<float> depth(kW * kH, 4.0f);
+        std::vector<float> conf(kW * kH, 1.0f);
+        for (int y = 20; y < 44; ++y)
+            for (int x = 6; x < 22; ++x)
+                depth[size_t(y) * kW + x] = 1.2f;
+        DepthFusionInput v;
+        v.depth = lfs::core::Tensor::from_vector(depth, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+        v.confidence = lfs::core::Tensor::from_vector(conf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+        v.normal = nrm;
+        v.rgb = rgb;
+        v.width = kW;
+        v.height = kH;
+        v.fx = kF;
+        v.fy = kF;
+        v.cx = kCx;
+        v.cy = kCy;
+        v.rotation = glm::mat3(1.f);
+        v.center = cameras.back();
+        v.keyframe_id = uint32_t(i);
+        v.timestamp = double(i);
+        v.monocular = false;
+        views.push_back(std::move(v));
+    }
+
+    // Seed existing validated cloud with a distant wall patch at z = 12.0 m completely outside TSDF coverage.
+    std::vector<float> existing_pts, existing_nrm, existing_col;
+    for (int iy = -6; iy <= 6; ++iy) {
+        for (int ix = -6; ix <= 6; ++ix) {
+            existing_pts.insert(existing_pts.end(), {float(ix) * 0.1f, float(iy) * 0.1f, 12.0f});
+            existing_nrm.insert(existing_nrm.end(), {0.f, 0.f, -1.f});
+            existing_col.insert(existing_col.end(), {0.6f, 0.6f, 0.6f});
+        }
+    }
+    const size_t n_exist = existing_pts.size() / 3;
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(existing_pts, {n_exist, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(existing_nrm, {n_exist, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(existing_col, {n_exist, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = false;
+    params.tsdf_surface = true;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/1.0f, stop.get_token(), params, views);
+    ASSERT_TRUE(fused.points.is_valid());
+    const auto pts_cpu = fused.points.cpu().contiguous();
+    const float* p = pts_cpu.ptr<float>();
+    size_t wall_4m = 0, preserved_12m = 0;
+    for (size_t i = 0; i < pts_cpu.shape()[0]; ++i) {
+        const float z = p[3 * i + 2];
+        if (std::abs(z - 4.0f) < 0.08f)
+            ++wall_4m;
+        if (std::abs(z - 12.0f) < 0.15f)
+            ++preserved_12m;
+    }
+    EXPECT_GT(wall_4m, 200u);
+    EXPECT_EQ(preserved_12m, n_exist);
+}
+
+TEST(DepthFusionConsolidation, TsdfSurfaceEnforcesWideParallaxVetoAgainstCarriedObject) {
+    using namespace lfs::slam;
+    constexpr int kSize = 96;
+    constexpr float kFocal = 60.f;
+    auto run_tsdf = [&](const std::function<bool(int, float)>& covers) -> std::pair<size_t, size_t> {
+        std::vector<glm::vec3> cameras;
+        std::vector<DepthFusionInput> views;
+        for (int i = 0; i < 11; ++i) {
+            cameras.emplace_back(0.1f * float(i - 5), 0.f, 0.f);
+            auto& view = views.emplace_back(makeSyntheticPlaneFusionView(
+                kSize, kSize, kFocal, cameras.back(), 4.f, uint32_t(i + 1)));
+            view.timestamp = double(i);
+            view.monocular = false;
+            for (int y = 0; y < kSize; ++y)
+                for (int x = 0; x < kSize; ++x)
+                    if (covers(i, (float(x) - view.cx) / kFocal))
+                        view.depth.ptr<float>()[y * kSize + x] = 1.f;
+        }
+        DepthFusionResult fused;
+        fused.points = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, 4.f}, {1, 3}, lfs::core::Device::CUDA);
+        fused.normals = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, -1.f}, {1, 3}, lfs::core::Device::CUDA);
+        fused.colors = lfs::core::Tensor::from_vector(std::vector<float>{0.5f, 0.5f, 0.5f}, {1, 3}, lfs::core::Device::CUDA);
+        SurfaceConsolidationParameters params;
+        params.remove_outliers = false;
+        params.tsdf_surface = true;
+        params.tube_height_fraction = 0.f;
+        std::stop_source stop;
+        consolidateDepthSurface(fused, cameras, /*scene_span=*/4.0f, stop.get_token(), params, views);
+        const auto pts = fused.points.cpu().contiguous();
+        size_t fg = 0, wall = 0;
+        for (size_t i = 0; i < pts.shape()[0]; ++i) {
+            const float* p = pts.ptr<float>() + 3 * i;
+            if (p[2] < 2.0f && std::abs(p[0]) < 0.12f && std::abs(p[1]) < 0.3f)
+                ++fg;
+            if (std::abs(p[2] - 4.0f) < 0.1f)
+                ++wall;
+        }
+        return {fg, wall};
+    };
+
+    // Carried object moves with the camera: adjacent views support it, wide views see past it -> vetoed.
+    const auto [carried_fg, carried_wall] =
+        run_tsdf([](int, const float x) { return std::abs(x) < 0.21f; });
+    EXPECT_EQ(carried_fg, 0u);
+    EXPECT_GT(carried_wall, 200u);
+
+    // Static object stays fixed in world space: wide views support it -> preserved.
+    const auto [static_fg, static_wall] =
+        run_tsdf([](const int view, const float x) { return std::abs(x + 0.1f * float(view - 5)) < 0.20f; });
+    EXPECT_GT(static_fg, 50u);
+    EXPECT_GT(static_wall, 200u);
+}
+
+TEST(DepthFusionConsolidation, TsdfSurfaceCoarseLevelDoesNotLeaveHolesWhenFinerLevelFailsNormalAgreement) {
+    using namespace lfs::slam;
+    constexpr int kW = 64, kH = 64;
+    constexpr float kF = 60.f, kCx = 32.f, kCy = 32.f;
+    auto rgb = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(rgb.data_ptr(), 160, rgb.bytes());
+    std::vector<float> good_nrm_v(kW * kH * 3, 0.f);
+    std::vector<float> bad_nrm_a(kW * kH * 3, 0.f);
+    std::vector<float> bad_nrm_b(kW * kH * 3, 0.f);
+    for (int i = 0; i < kW * kH; ++i) {
+        good_nrm_v[3 * i + 2] = -1.f;
+        // Conflicting normals with valid incidence (>0.22) whose resultant agreement is < 0.80.
+        bad_nrm_a[3 * i + 0] = 0.80f;
+        bad_nrm_a[3 * i + 2] = -0.60f;
+        bad_nrm_b[3 * i + 0] = -0.80f;
+        bad_nrm_b[3 * i + 2] = -0.60f;
+    }
+    const auto good_nrm = lfs::core::Tensor::from_vector(good_nrm_v, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+    const auto nrm_a = lfs::core::Tensor::from_vector(bad_nrm_a, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+    const auto nrm_b = lfs::core::Tensor::from_vector(bad_nrm_b, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+
+    std::vector<glm::vec3> cameras;
+    std::vector<DepthFusionInput> views;
+    // 6 far views (depth = 4.0 m -> coarser adaptive level) with clean consistent wall normals.
+    for (int i = 0; i < 6; ++i) {
+        cameras.emplace_back(float(i - 2) * 0.08f, 0.f, 0.f);
+        DepthFusionInput v;
+        v.depth = lfs::core::Tensor::full({size_t(kH), size_t(kW)}, 4.0f, lfs::core::Device::CPU);
+        v.confidence = lfs::core::Tensor::full({size_t(kH), size_t(kW)}, 1.0f, lfs::core::Device::CPU);
+        v.normal = good_nrm;
+        v.rgb = rgb;
+        v.width = kW;
+        v.height = kH;
+        v.fx = kF;
+        v.fy = kF;
+        v.cx = kCx;
+        v.cy = kCy;
+        v.rotation = glm::mat3(1.f);
+        v.center = cameras.back();
+        v.keyframe_id = uint32_t(i);
+        v.timestamp = double(i);
+        v.monocular = false;
+        views.push_back(std::move(v));
+    }
+    // 4 near views (depth = 0.7 m -> finest adaptive level 0) with conflicting normals so level 0
+    // allocates bricks and accumulates obs >= min_obs, then fails normal agreement in marking.
+    for (int i = 0; i < 4; ++i) {
+        cameras.emplace_back(float(i - 1) * 0.04f, 0.f, 3.3f);
+        DepthFusionInput v;
+        v.depth = lfs::core::Tensor::full({size_t(kH), size_t(kW)}, 0.7f, lfs::core::Device::CPU);
+        v.confidence = lfs::core::Tensor::full({size_t(kH), size_t(kW)}, 1.0f, lfs::core::Device::CPU);
+        v.normal = (i % 2 == 0) ? nrm_a : nrm_b;
+        v.rgb = rgb;
+        v.width = kW;
+        v.height = kH;
+        v.fx = kF;
+        v.fy = kF;
+        v.cx = kCx;
+        v.cy = kCy;
+        v.rotation = glm::mat3(1.f);
+        v.center = cameras.back();
+        v.keyframe_id = uint32_t(6 + i);
+        v.timestamp = double(6 + i);
+        v.monocular = false;
+        views.push_back(std::move(v));
+    }
+
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, 4.f}, {1, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, -1.f}, {1, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(std::vector<float>{0.5f, 0.5f, 0.5f}, {1, 3}, lfs::core::Device::CUDA);
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = false;
+    params.tsdf_surface = true;
+    params.tube_height_fraction = 0.f;
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/3.5f, stop.get_token(), params, views);
+    const auto pts = fused.points.cpu().contiguous();
+    // Center region overlapped by the near views must NOT have a hole!
+    size_t center_wall = 0;
+    for (size_t i = 0; i < pts.shape()[0]; ++i) {
+        const float* p = pts.ptr<float>() + 3 * i;
+        if (std::abs(p[0]) < 0.25f && std::abs(p[1]) < 0.25f && std::abs(p[2] - 4.0f) < 0.08f)
+            ++center_wall;
+    }
+    EXPECT_GT(center_wall, 15u);
+}
+
+TEST(DepthFusionConsolidation, ValidatedDepthCorrectionPreservesPlanarStraightnessStratifiesAnchorsAndStaysLazy) {
+    using namespace lfs::slam;
+    constexpr int kW = 256, kH = 256;
+    constexpr float kF = 180.f, kCx = 128.f, kCy = 128.f;
+    const size_t pixels = size_t(kW) * size_t(kH);
+
+    // True slanted floor/wall plane: 1/z_true = 0.25 + 0.16 * (y/H) + 0.06 * (x/W).
+    // Seed depth has inverse-depth scale + shift drift: 1/z_seed = (1/z_true - 0.03) / 0.90.
+    // Upper half is 100% MVS-verified (conf=1), lower half has sparse MVS-verified strips so
+    // row-major sampling would exhaust all anchors in the upper half while stratified sampling
+    // must cover both halves.
+    std::vector<float> seed(pixels, 0.f);
+    std::vector<float> depth(pixels, 0.f);
+    std::vector<float> conf(pixels, 0.f);
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const size_t idx = size_t(y) * size_t(kW) + size_t(x);
+            const double inv_true = 0.25 + 0.16 * (double(y) / kH) + 0.06 * (double(x) / kW);
+            const double z_true = 1.0 / inv_true;
+            const double inv_seed = (inv_true - 0.03) / 0.90;
+            const double z_seed = 1.0 / inv_seed;
+            seed[idx] = float(z_seed);
+            const bool is_mvs = (y < kH / 2) || (y >= kH / 2 && (x % 8 == 0) && (y % 8 == 0));
+            conf[idx] = is_mvs ? 1.0f : 0.0f;
+            depth[idx] = float(is_mvs ? z_true : z_seed);
+        }
+    }
+
+    const auto depth_tensor = lfs::core::Tensor::from_vector(depth, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+    const auto normal_tensor = lfs::core::Tensor::zeros({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+    DepthFusionInput input;
+    input.width = kW;
+    input.height = kH;
+    input.fx = kF;
+    input.fy = kF;
+    input.cx = kCx;
+    input.cy = kCy;
+    input.monocular = false;
+    input.confidence = lfs::core::Tensor::from_vector(conf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+    input.materialize_depth_normal = [depth_tensor, normal_tensor] {
+        return std::pair{depth_tensor, normal_tensor};
+    };
+
+    CameraSample cam;
+    const auto report = applyValidatedLearnedDepthCorrection(input, cam, seed, /*refresh_mvs_normals_when_rejected=*/true);
+    EXPECT_TRUE(report.accepted);
+    EXPECT_FALSE(report.used_field);
+    EXPECT_GT(report.lower_half_mvs_samples, 50u);
+    EXPECT_LT(report.val_error_after, 0.015);
+    EXPECT_LT(report.planar_residual_after, 5e-4);
+
+    // Must remain lazy (no retained dense depth/normal tensors).
+    EXPECT_FALSE(input.depth.is_valid());
+    EXPECT_FALSE(input.normal.is_valid());
+    ASSERT_TRUE(bool(input.materialize_depth));
+    ASSERT_TRUE(bool(input.materialize_depth_normal));
+
+    // Materialized lower-half unrefined slanted plane must stay straight (zero inverse-depth curvature).
+    const auto out_d = input.materialize_depth();
+    ASSERT_TRUE(out_d.is_valid());
+    const float* od = out_d.ptr<float>();
+    double max_curv = 0.0;
+    for (int y = kH / 2 + 12; y < kH - 12; y += 8) {
+        for (int x = 12; x < kW - 12; x += 8) {
+            if (conf[size_t(y) * kW + x] > 0.f || conf[size_t(y) * kW + (x - 4)] > 0.f ||
+                conf[size_t(y) * kW + (x + 4)] > 0.f)
+                continue;
+            const double dl = 1.0 / double(od[size_t(y) * kW + (x - 4)]);
+            const double dc = 1.0 / double(od[size_t(y) * kW + x]);
+            const double dr = 1.0 / double(od[size_t(y) * kW + (x + 4)]);
+            max_curv = std::max(max_curv, std::abs(dl - 2.0 * dc + dr) / dc);
+        }
+    }
+    EXPECT_LT(max_curv, 2e-4);
+
+    // Negative gate check: when unrefined depth already matches MVS seamlessly across the
+    // boundary, a conflicting seed scale must be rejected by the boundary-discontinuity gate
+    // so untouched MVS boundaries are never torn apart.
+    DepthFusionInput reject_input;
+    reject_input.width = kW;
+    reject_input.height = kH;
+    reject_input.fx = kF;
+    reject_input.fy = kF;
+    reject_input.cx = kCx;
+    reject_input.cy = kCy;
+    reject_input.monocular = false;
+    reject_input.confidence = input.confidence;
+    std::vector<float> exact_plane(pixels, 0.f);
+    for (int y = 0; y < kH; ++y) {
+        for (int x = 0; x < kW; ++x) {
+            const size_t idx = size_t(y) * size_t(kW) + size_t(x);
+            exact_plane[idx] = float(1.0 / (0.25 + 0.16 * (double(y) / kH) + 0.06 * (double(x) / kW)));
+        }
+    }
+    const auto exact_t = lfs::core::Tensor::from_vector(exact_plane, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+    reject_input.materialize_depth_normal = [exact_t, normal_tensor] {
+        return std::pair{exact_t, normal_tensor};
+    };
+    const auto reject_report = applyValidatedLearnedDepthCorrection(
+        reject_input, cam, seed, /*refresh_mvs_normals_when_rejected=*/false);
+    EXPECT_FALSE(reject_report.accepted);
+}
+
 TEST(DepthFusionConsolidation, VoxelRebuildRejectsSkyContradictedGhost) {
     using namespace lfs::slam;
     constexpr int kW = 64, kH = 64;

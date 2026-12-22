@@ -251,11 +251,13 @@ namespace lfs::slam {
             int width = 0;
             int height = 0;
             std::filesystem::path path;
+            std::shared_ptr<core::Camera> fallback_camera;
         };
 
         // Per-frame masks are never shared between images, so they are rendered concurrently.
         void writeFrameMasks(const std::vector<ColmapImage>& images, const std::vector<FrameMaskJob>& jobs,
-                             const std::function<void()>& on_written = {}) {
+                             const std::function<void()>& on_written = {},
+                             const bool allow_in_memory_fallback = false) {
             if (jobs.empty())
                 return;
             constexpr int kMaskWorkers = 8;
@@ -266,8 +268,20 @@ namespace lfs::slam {
                     auto mask = renderValidMask(images[job.image], job.width, job.height);
                     if (mask.empty())
                         mask.assign(static_cast<size_t>(job.width) * static_cast<size_t>(job.height), 255);
-                    if (!core::save_png(job.path, mask.data(), job.width, job.height, 1, 8, 1))
-                        throw std::runtime_error("Cannot write mask " + core::path_to_utf8(job.path));
+                    if (!core::save_png(job.path, mask.data(), job.width, job.height, 1, 8, 1)) {
+                        if (allow_in_memory_fallback && job.fallback_camera) {
+                            auto fallback = core::Tensor::empty(
+                                {static_cast<size_t>(job.height), static_cast<size_t>(job.width)},
+                                core::Device::CPU, core::DataType::UInt8);
+                            std::memcpy(fallback.ptr<uint8_t>(), mask.data(), mask.size());
+                            job.fallback_camera->set_mask_path({});
+                            job.fallback_camera->set_mask_tensor(std::move(fallback));
+                            LOG_WARN("In-memory handoff could not write frame mask '{}'; preserved mask in memory",
+                                     core::path_to_utf8(job.path));
+                        } else {
+                            throw std::runtime_error("Cannot write mask " + core::path_to_utf8(job.path));
+                        }
+                    }
                     if (on_written)
                         on_written();
                 });
@@ -2901,14 +2915,14 @@ namespace lfs::slam {
         const bool report_masks = options.progress && std::any_of(images.begin(), images.end(), [](const ColmapImage& img) {
                                       return !img.source_mask_path.empty() || img.hasValidMask();
                                   });
-        std::atomic<size_t> completed_masks{0};
+        size_t completed_masks = 0;
         std::mutex mask_progress_mutex;
         const auto advance_mask_progress = [&] {
             if (!report_masks)
                 return;
-            const size_t done = completed_masks.fetch_add(1, std::memory_order_relaxed) + 1;
             const std::lock_guard lock(mask_progress_mutex);
-            report(DatasetExportPhase::Masks, std::min(done, images.size()), images.size());
+            ++completed_masks;
+            report(DatasetExportPhase::Masks, std::min(completed_masks, images.size()), images.size());
         };
         if (report_masks)
             report(DatasetExportPhase::Masks, 0, images.size());
@@ -2919,11 +2933,8 @@ namespace lfs::slam {
             const int target_h = static_cast<int>(cam.height);
             const auto mask_name = core::utf8_to_path(img.name).stem().concat(".png");
             const bool has_tensor_mask = img.hasValidMask();
+            bool source_handled = false;
             if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
-                if (!created_masks_dir) {
-                    lfs::core::native_fs::create_directories(masks_dir);
-                    created_masks_dir = true;
-                }
                 const auto mask_dest = masks_dir / mask_name;
                 std::string ext = core::path_to_utf8(img.source_mask_path.extension());
                 std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
@@ -2940,9 +2951,22 @@ namespace lfs::slam {
                     }
                 }
                 if (direct_ok) {
+                    if (!created_masks_dir) {
+                        lfs::core::native_fs::create_directories(masks_dir);
+                        created_masks_dir = true;
+                    }
                     stageImageFile(img.source_mask_path, mask_dest, /*allow_hardlink=*/false);
+                    source_handled = true;
                 } else {
-                    auto [data, mw, mh, mc] = core::load_image(img.source_mask_path);
+                    unsigned char* data = nullptr;
+                    int mw = 0, mh = 0, mc = 0;
+                    try {
+                        std::tie(data, mw, mh, mc) = core::load_image(img.source_mask_path);
+                    } catch (const std::exception& e) {
+                        LOG_WARN("COLMAP export could not decode source mask '{}': {}; preserving capture mask layer if available",
+                                 core::path_to_utf8(img.source_mask_path), e.what());
+                        data = nullptr;
+                    }
                     if (data && mw > 0 && mh > 0) {
                         auto gray_t = core::Tensor::empty({size_t(mh), size_t(mw)}, core::Device::CPU, core::DataType::UInt8);
                         uint8_t* gray = gray_t.ptr<uint8_t>();
@@ -2955,6 +2979,10 @@ namespace lfs::slam {
                             if (combined_valid.is_valid())
                                 oriented = composeBinaryValidMasks(oriented, combined_valid);
                         }
+                        if (!created_masks_dir) {
+                            lfs::core::native_fs::create_directories(masks_dir);
+                            created_masks_dir = true;
+                        }
                         const int omh = static_cast<int>(oriented.shape()[0]);
                         const int omw = static_cast<int>(oriented.shape()[1]);
                         if (target_w > 0 && target_h > 0 && (omw != target_w || omh != target_h)) {
@@ -2964,23 +2992,26 @@ namespace lfs::slam {
                         } else if (!core::save_png(mask_dest, oriented.ptr<uint8_t>(), omw, omh, 1, 8, 1)) {
                             throw std::runtime_error("Cannot write mask " + core::path_to_utf8(mask_dest));
                         }
+                        source_handled = true;
                     } else if (data) {
                         core::free_image(data);
+                        LOG_WARN("COLMAP export decoded empty source mask '{}'; preserving capture mask layer if available",
+                                 core::path_to_utf8(img.source_mask_path));
                     }
                 }
+            }
+            if (source_handled) {
                 advance_mask_progress();
                 continue;
             }
-            if (!has_tensor_mask) {
-                advance_mask_progress();
+            if (!has_tensor_mask)
                 continue;
-            }
             if (img.capture_masks) {
                 if (!created_masks_dir) {
                     lfs::core::native_fs::create_directories(masks_dir);
                     created_masks_dir = true;
                 }
-                frame_masks.push_back({size_t(&img - images.data()), target_w, target_h, masks_dir / mask_name});
+                frame_masks.push_back({size_t(&img - images.data()), target_w, target_h, masks_dir / mask_name, nullptr});
                 continue;
             }
             const MaskCacheKey key{
@@ -2989,15 +3020,15 @@ namespace lfs::slam {
                 img.rotate_cw_turns, target_w, target_h};
             auto cached = mask_cache.find(key);
             if (cached != mask_cache.end()) {
-                if (!cached->second.empty())
+                if (!cached->second.empty()) {
                     stageImageFile(cached->second, masks_dir / mask_name);
-                advance_mask_progress();
+                    advance_mask_progress();
+                }
                 continue;
             }
             const auto out_mask = renderValidMask(img, target_w, target_h);
             if (out_mask.empty()) {
                 mask_cache.emplace(key, std::filesystem::path{});
-                advance_mask_progress();
                 continue;
             }
             if (!created_masks_dir) {
@@ -3024,10 +3055,16 @@ namespace lfs::slam {
                     continue;
                 const auto& cam = cameras[img.camera_id - 1];
                 stageAllValidMask(mask_dest, static_cast<int>(cam.width), static_cast<int>(cam.height), white_mask_cache);
+                advance_mask_progress();
             }
         }
-        if (report_masks)
-            report(DatasetExportPhase::Masks, images.size(), images.size());
+        if (report_masks) {
+            const std::lock_guard lock(mask_progress_mutex);
+            if (completed_masks < images.size()) {
+                completed_masks = images.size();
+                report(DatasetExportPhase::Masks, images.size(), images.size());
+            }
+        }
 
         if (!undistortion.empty())
             undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress);
@@ -4065,14 +4102,14 @@ namespace lfs::slam {
         const bool report_masks = progress && std::any_of(images.begin(), images.end(), [](const ColmapImage& img) {
                                       return !img.source_mask_path.empty() || img.hasValidMask();
                                   });
-        std::atomic<size_t> handoff_completed_masks{0};
+        size_t handoff_completed_masks = 0;
         std::mutex handoff_mask_progress_mutex;
         const auto advance_handoff_mask_progress = [&] {
             if (!report_masks)
                 return;
-            const size_t done = handoff_completed_masks.fetch_add(1, std::memory_order_relaxed) + 1;
             const std::lock_guard lock(handoff_mask_progress_mutex);
-            report(DatasetExportPhase::Masks, std::min(done, images.size()), images.size());
+            ++handoff_completed_masks;
+            report(DatasetExportPhase::Masks, std::min(handoff_completed_masks, images.size()), images.size());
         };
         std::vector<FrameMaskJob> frame_masks;
         if (report_masks)
@@ -4128,12 +4165,15 @@ namespace lfs::slam {
 
             // Materialize mask lazily (O(1) temporary RAM) guaranteeing exact mask_w == actual_w && mask_h == actual_h.
             std::filesystem::path resolved_mask_path;
+            core::Tensor in_memory_mask;
             const auto mask_path = [&] {
                 const auto directory = ensure_cache_dir() / "masks";
                 lfs::core::native_fs::create_directories(directory);
                 return directory / core::utf8_to_path(img.name).stem().concat(".png");
             };
             bool deferred_frame_mask = false;
+            bool mask_written_now = false;
+            bool source_handled = false;
             const bool has_tensor_mask = img.hasValidMask();
             if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
                 std::string ext = core::path_to_utf8(img.source_mask_path.extension());
@@ -4167,8 +4207,21 @@ namespace lfs::slam {
                 if (direct_ok) {
                     resolved_mask_path = img.source_mask_path;
                     ++result.mask_count;
+                    mask_written_now = true;
+                    source_handled = true;
                 } else {
-                    auto [data, mw, mh, mc] = core::load_image(img.source_mask_path);
+                    unsigned char* data = nullptr;
+                    int mw = 0, mh = 0, mc = 0;
+                    try {
+                        std::tie(data, mw, mh, mc) = core::load_image(img.source_mask_path);
+                    } catch (const std::exception& e) {
+                        if (persist_dataset)
+                            throw std::runtime_error(std::format("{}: {} ({})", LOC("io.mask_decode_failed"),
+                                                                 core::path_to_utf8(img.source_mask_path), e.what()));
+                        LOG_WARN("In-memory handoff could not decode source mask '{}': {}; preserving capture mask layer if available",
+                                 core::path_to_utf8(img.source_mask_path), e.what());
+                        data = nullptr;
+                    }
                     if (data && mw > 0 && mh > 0) {
                         auto gray_t = core::Tensor::empty({size_t(mh), size_t(mw)}, core::Device::CPU, core::DataType::UInt8);
                         uint8_t* gray = gray_t.ptr<uint8_t>();
@@ -4185,27 +4238,41 @@ namespace lfs::slam {
                         const int omh = static_cast<int>(oriented.shape()[0]);
                         const auto resized = resizeMaskNearestU8(oriented.ptr<uint8_t>(), omw, omh, actual_w, actual_h);
                         resolved_mask_path = mask_path();
-                        if (core::save_png(resolved_mask_path, resized.data(), actual_w, actual_h, 1, 8, 1))
+                        if (core::save_png(resolved_mask_path, resized.data(), actual_w, actual_h, 1, 8, 1)) {
                             ++result.mask_count;
-                        else if (persist_dataset)
+                            mask_written_now = true;
+                            source_handled = true;
+                        } else if (persist_dataset) {
                             throw std::runtime_error(LOCF("capture.export_mask_write_failed",
                                                           core::path_to_utf8(resolved_mask_path)));
-                        else
+                        } else {
+                            // Preserve the composed mask in memory if cache disk write fails.
+                            in_memory_mask = core::Tensor::empty(
+                                {static_cast<size_t>(actual_h), static_cast<size_t>(actual_w)},
+                                core::Device::CPU, core::DataType::UInt8);
+                            std::memcpy(in_memory_mask.ptr<uint8_t>(), resized.data(), resized.size());
+                            LOG_WARN("In-memory handoff could not write composed mask '{}'; preserved mask in memory",
+                                     core::path_to_utf8(resolved_mask_path));
                             resolved_mask_path.clear();
-                    } else {
-                        if (data)
-                            core::free_image(data);
+                            ++result.mask_count;
+                            mask_written_now = true;
+                            source_handled = true;
+                        }
+                    } else if (data) {
+                        core::free_image(data);
                         if (persist_dataset)
                             throw std::runtime_error(std::format("{}: {}", LOC("io.mask_decode_failed"),
                                                                  core::path_to_utf8(img.source_mask_path)));
+                        LOG_WARN("In-memory handoff decoded empty source mask '{}'; preserving capture mask layer if available",
+                                 core::path_to_utf8(img.source_mask_path));
                     }
                 }
-            } else if (img.capture_masks) {
+            }
+            if (!source_handled && img.capture_masks) {
                 resolved_mask_path = mask_path();
-                frame_masks.push_back({i, actual_w, actual_h, resolved_mask_path});
                 deferred_frame_mask = true;
                 ++result.mask_count;
-            } else if (has_tensor_mask) {
+            } else if (!source_handled && has_tensor_mask) {
                 const MaskCacheKey key{
                     img.valid_mask.is_valid() ? img.valid_mask.data_ptr() : nullptr,
                     img.secondary_valid_mask.is_valid() ? img.secondary_valid_mask.data_ptr() : nullptr,
@@ -4215,6 +4282,7 @@ namespace lfs::slam {
                     if (!cached->second.empty()) {
                         resolved_mask_path = cached->second;
                         ++result.mask_count;
+                        mask_written_now = true;
                     }
                 } else {
                     const auto mask = renderValidMask(img, actual_w, actual_h);
@@ -4225,11 +4293,20 @@ namespace lfs::slam {
                         if (core::save_png(resolved_mask_path, mask.data(), actual_w, actual_h, 1, 8, 1)) {
                             mask_cache[key] = resolved_mask_path;
                             ++result.mask_count;
+                            mask_written_now = true;
                         } else if (persist_dataset) {
                             throw std::runtime_error(LOCF("capture.export_mask_write_failed",
                                                           core::path_to_utf8(resolved_mask_path)));
                         } else {
+                            in_memory_mask = core::Tensor::empty(
+                                {static_cast<size_t>(actual_h), static_cast<size_t>(actual_w)},
+                                core::Device::CPU, core::DataType::UInt8);
+                            std::memcpy(in_memory_mask.ptr<uint8_t>(), mask.data(), mask.size());
+                            LOG_WARN("In-memory handoff could not write capture mask '{}'; preserved mask in memory",
+                                     core::path_to_utf8(resolved_mask_path));
                             resolved_mask_path.clear();
+                            ++result.mask_count;
+                            mask_written_now = true;
                         }
                     }
                 }
@@ -4284,6 +4361,10 @@ namespace lfs::slam {
                 actual_h,
                 static_cast<int>(out_cameras.size()),
                 static_cast<int>(img.camera_id));
+            if (in_memory_mask.is_valid())
+                cam_obj->set_mask_tensor(std::move(in_memory_mask));
+            if (deferred_frame_mask)
+                frame_masks.push_back({i, actual_w, actual_h, resolved_mask_path, cam_obj});
             if (persist_dataset) {
                 const auto [camera_it, inserted] = persistent_camera_ids.try_emplace(
                     std::tuple{img.camera_id, actual_w, actual_h},
@@ -4294,12 +4375,11 @@ namespace lfs::slam {
                 record.name = published_name;
             }
             out_cameras.push_back(std::move(cam_obj));
-            if (!deferred_frame_mask)
+            if (mask_written_now)
                 advance_handoff_mask_progress();
         }
-        writeFrameMasks(images, frame_masks, advance_handoff_mask_progress);
-        if (report_masks)
-            report(DatasetExportPhase::Masks, images.size(), images.size());
+        writeFrameMasks(images, frame_masks, advance_handoff_mask_progress,
+                        /*allow_in_memory_fallback=*/!persist_dataset);
 
         if (persist_dataset && result.mask_count > 0) {
             const auto masks_dir = ensure_cache_dir() / "masks";
@@ -4313,6 +4393,14 @@ namespace lfs::slam {
                                   white_mask_cache, /*allow_hardlink=*/false);
                 camera->set_mask_path(mask_dest);
                 ++result.mask_count;
+                advance_handoff_mask_progress();
+            }
+        }
+        if (report_masks) {
+            const std::lock_guard lock(handoff_mask_progress_mutex);
+            if (handoff_completed_masks < images.size()) {
+                handoff_completed_masks = images.size();
+                report(DatasetExportPhase::Masks, images.size(), images.size());
             }
         }
 

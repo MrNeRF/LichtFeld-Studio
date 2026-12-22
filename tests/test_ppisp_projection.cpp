@@ -459,11 +459,28 @@ namespace {
         }
         const auto trained = cpu_copy(ppisp.vignetting_params());
         for (int ch = 0; ch < 3; ++ch) {
+            const float cx = trained[ch * 5 + 0];
+            const float cy = trained[ch * 5 + 1];
             const float* a = trained.data() + ch * 5 + 2;
             for (int k = 0; k < 3; ++k)
                 EXPECT_LE(a[k], 0.0f) << ch << " " << k;
-            const float falloff = 1.0f + a[0] * r2 + a[1] * r4 + a[2] * r6;
+            const float eff_r = std::sqrt(r2) + std::hypot(cx, cy);
+            const float eff_r2 = eff_r * eff_r;
+            const float eff_r4 = eff_r2 * eff_r2;
+            const float eff_r6 = eff_r4 * eff_r2;
+            const float falloff = 1.0f + a[0] * eff_r2 + a[1] * eff_r4 + a[2] * eff_r6;
             EXPECT_NEAR(falloff, kMinFalloff, 1e-5f) << ch;
+        }
+        const auto rendered = cpu_copy(ppisp.apply(rgb, 1, 0));
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 0; x < 16; ++x) {
+                const float ux = (static_cast<float>(x) + 0.5f - 8.0f) / 16.0f;
+                const float uy = (static_cast<float>(y) + 0.5f - 8.0f) / 16.0f;
+                if (ux * ux + uy * uy > kBoundR2)
+                    continue;
+                for (int c = 0; c < 3; ++c)
+                    EXPECT_GE(rendered[static_cast<size_t>((c * 16 + y) * 16 + x)], 0.5f * kMinFalloff - 1e-4f);
+            }
         }
     }
 
@@ -619,6 +636,138 @@ namespace {
         // Corner pixels (0, 0) and (15, 23) must stay >= min_falloff (no corner blackout).
         EXPECT_GE(out[0], 0.5f * kMinFalloff - 0.02f);
         EXPECT_GE(out[16 * 24 - 1], 0.5f * kMinFalloff - 0.02f);
+    }
+
+    TEST_F(PPISPProjectionTest, MeasuredMaskApertureDistinguishesCircularFromWhiteAndExclusionMasks) {
+        using lfs::training::measure_mask_aperture_bound_r2;
+        constexpr int kSize = 128;
+
+        // 1. All-white square mask must yield full corner r^2 = 0.50 (NOT circular 0.25).
+        const Tensor all_white = Tensor::full({kSize, kSize}, 255.0f, Device::CPU, lfs::core::DataType::UInt8);
+        EXPECT_NEAR(measure_mask_aperture_bound_r2(all_white, kSize, kSize, false), 0.50f, 1e-4f);
+
+        // 2. Exclusion mask blocking only bottom-center tripod still has active corners -> 0.50.
+        Tensor exclusion = all_white.clone();
+        auto* ex = exclusion.ptr<uint8_t>();
+        for (int y = kSize - 24; y < kSize; ++y)
+            for (int x = kSize / 2 - 16; x < kSize / 2 + 16; ++x)
+                ex[y * kSize + x] = 0u;
+        EXPECT_NEAR(measure_mask_aperture_bound_r2(exclusion, kSize, kSize, false), 0.50f, 1e-4f);
+
+        // 3. Genuine circular fisheye mask (inscribed circle r = 0.48) yields ~0.48^2 = 0.23..0.25.
+        Tensor circular = Tensor::zeros({kSize, kSize}, Device::CPU, lfs::core::DataType::UInt8);
+        auto* circ = circular.ptr<uint8_t>();
+        for (int y = 0; y < kSize; ++y) {
+            for (int x = 0; x < kSize; ++x) {
+                const float dx = (static_cast<float>(x) + 0.5f - 0.5f * kSize) / static_cast<float>(kSize);
+                const float dy = (static_cast<float>(y) + 0.5f - 0.5f * kSize) / static_cast<float>(kSize);
+                if (dx * dx + dy * dy <= 0.48f * 0.48f)
+                    circ[y * kSize + x] = 255u;
+            }
+        }
+        const float circ_r2 = measure_mask_aperture_bound_r2(circular, kSize, kSize, false);
+        EXPECT_GT(circ_r2, 0.22f);
+        EXPECT_LT(circ_r2, 0.255f);
+
+        // 4. Inverted circular mask (0 inside circle, 255 outside) matches uninverted circular bound.
+        Tensor inv_circular = Tensor::full({kSize, kSize}, 255.0f, Device::CPU, lfs::core::DataType::UInt8);
+        auto* ic = inv_circular.ptr<uint8_t>();
+        for (size_t i = 0; i < size_t(kSize) * size_t(kSize); ++i)
+            ic[i] = circ[i] ? 0u : 255u;
+        EXPECT_NEAR(measure_mask_aperture_bound_r2(inv_circular, kSize, kSize, true), circ_r2, 1e-6f);
+
+        // 5. All-black (empty) mask falls back conservatively to rectangular corner r^2 = 0.50.
+        const Tensor empty_mask = Tensor::zeros({kSize, kSize}, Device::CPU, lfs::core::DataType::UInt8);
+        EXPECT_NEAR(measure_mask_aperture_bound_r2(empty_mask, kSize, kSize, false), 0.50f, 1e-4f);
+    }
+
+    TEST_F(PPISPProjectionTest, CenterOffsetProjectionPreventsCornerBlackoutEvenUnderAsymmetricShift) {
+        // Explicit counterexample (0, -8, 0) at square corner r^2 = 0.50 plus shifted center
+        // (cx, cy) = (0.08, -0.06): center-aware projection must keep every active pixel >= min_falloff.
+        constexpr float kBoundR2 = 0.50f;
+        constexpr float kMinFalloff = 0.50f;
+        const std::vector<float> vig = {
+            0.08f, -0.06f, 0.0f, -8.0f, 0.0f,
+            -0.07f, 0.05f, -0.5f, -4.0f, -2.0f,
+            0.00f, 0.00f, 0.0f, -8.0f, 0.0f};
+        auto vig_gpu = Tensor::from_vector(vig, lfs::core::TensorShape({vig.size()}), Device::CUDA);
+        auto zeros = [&] { return Tensor::zeros({vig.size()}, Device::CUDA); };
+        auto exp_avg = zeros(), exp_avg_sq = zeros(), grad = zeros();
+        lfs::training::kernels::launch_ppisp_vignetting_step(
+            vig_gpu.ptr<float>(), exp_avg.ptr<float>(), exp_avg_sq.ptr<float>(), grad.ptr<float>(),
+            1, 2e-3f, 0.9f, 0.999f, 10.0f, 31.6f, 1e-15f, kBoundR2, kMinFalloff, nullptr,
+            /*include_center_offset=*/true);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        const auto got = cpu_copy(vig_gpu);
+        // Check all 4 corners of a square image (uv = (+-0.5, +-0.5)) for every channel.
+        for (int ch = 0; ch < 3; ++ch) {
+            const float cx = got[ch * 5 + 0];
+            const float cy = got[ch * 5 + 1];
+            const float* a = got.data() + ch * 5 + 2;
+            for (const float ux : {-0.5f, 0.5f}) {
+                for (const float uy : {-0.5f, 0.5f}) {
+                    const float dx = ux - cx;
+                    const float dy = uy - cy;
+                    const float r2 = dx * dx + dy * dy;
+                    const float falloff = 1.0f + a[0] * r2 + a[1] * r2 * r2 + a[2] * r2 * r2 * r2;
+                    EXPECT_GE(falloff, kMinFalloff - 1e-5f)
+                        << "ch=" << ch << " corner=(" << ux << "," << uy << ")";
+                }
+            }
+        }
+
+        // Also test full PPISP training with asymmetric gradient that pushes (cx, cy) off-center
+        // on a circular aperture (r <= 0.5): every pixel inside the circle must remain >= min_falloff.
+        PPISP::Config config{};
+        config.train_crf = false;
+        config.warmup_steps = 0;
+        config.final_lr_factor = 1.0;
+        config.exposure_lr_scale = 0.0;
+        config.color_lr_scale = 0.0;
+        config.vig_center = 0.0f;
+        config.vig_channel = 0.0f;
+        config.vig_non_pos = 0.0f;
+        config.lr = 0.05;
+        PPISP ppisp(1000, config);
+        ppisp.register_frame(0, 1);
+        ppisp.set_vignetting_bounds(0.25f, kMinFalloff, /*radius_weighted_reg=*/true);
+        ppisp.finalize();
+        for (int64_t i = 0; i < ppisp.vignetting_start_step(); ++i)
+            ppisp.scheduler_step();
+
+        constexpr int kDim = 24;
+        const Tensor rgb = Tensor::full({3, kDim, kDim}, 0.5f, Device::CUDA);
+        std::vector<float> asym_grad(3 * kDim * kDim, 0.0f);
+        for (int y = 0; y < kDim; ++y) {
+            for (int x = 0; x < kDim; ++x) {
+                // Darken right half heavily while keeping left half bright -> shifts cx left.
+                const float g = (x >= kDim / 2) ? 1.5f : -0.2f;
+                for (int c = 0; c < 3; ++c)
+                    asym_grad[static_cast<size_t>((c * kDim + y) * kDim + x)] = g;
+            }
+        }
+        const Tensor grad_gpu = Tensor::from_vector(asym_grad, {3, kDim, kDim}, Device::CUDA);
+        for (int i = 0; i < 200; ++i) {
+            ppisp.zero_grad();
+            (void)ppisp.apply(rgb, 1, 0);
+            (void)ppisp.backward(rgb, grad_gpu, 1, 0);
+            ppisp.optimizer_step();
+            ppisp.scheduler_step();
+        }
+        const auto rendered = cpu_copy(ppisp.apply(rgb, 1, 0));
+        for (int y = 0; y < kDim; ++y) {
+            for (int x = 0; x < kDim; ++x) {
+                const float ux = (static_cast<float>(x) + 0.5f - 0.5f * kDim) / static_cast<float>(kDim);
+                const float uy = (static_cast<float>(y) + 0.5f - 0.5f * kDim) / static_cast<float>(kDim);
+                if (ux * ux + uy * uy > 0.25f)
+                    continue;
+                for (int c = 0; c < 3; ++c) {
+                    const float val = rendered[static_cast<size_t>((c * kDim + y) * kDim + x)];
+                    EXPECT_GE(val, 0.5f * kMinFalloff - 1e-4f)
+                        << "c=" << c << " x=" << x << " y=" << y;
+                }
+            }
+        }
     }
 
 } // namespace

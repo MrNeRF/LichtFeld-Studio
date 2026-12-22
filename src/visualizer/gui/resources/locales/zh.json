@@ -4540,6 +4540,7 @@
     "mask_operator": "相机操作者",
     "mask_operator_hint": "启动 SLAM 时查找并遮罩手持相机的人。其他人不会被遮罩。",
     "operator_masked": "已遮罩操作者",
+    "operator_partial": "已部分遮罩操作者，请查看日志",
     "operator_not_found": "未找到操作者",
     "operator_missing_weights": "未遮罩操作者：未安装检测器或 SAM 2 权重",
     "operator_failed": "操作者遮罩失败，请查看日志",

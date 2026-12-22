@@ -958,4 +958,110 @@ namespace {
                     new_e2e_ms, new_e2e_ms / double(n), job->allMaskPaths().size());
     }
 
+    TEST(CaptureMaskSlamTest, CaptureMaskSpecSnapshotIsFrozenAndIsolatedFromMutations) {
+        CaptureMaskSpec spec;
+        auto mask = lfs::core::Tensor::full({16, 16}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        mask.ptr<uint8_t>()[0] = 0;
+        spec.frame_valid_masks[0][5] = {mask, false, false, true, {}};
+
+        const auto snap = spec.snapshot();
+        ASSERT_NE(snap, nullptr);
+        EXPECT_TRUE(snap->isFrozen());
+        EXPECT_FALSE(spec.isFrozen());
+
+        // Mutate original spec maps and tensor data in place; snapshot must remain untouched.
+        mask.ptr<uint8_t>()[0] = 255;
+        spec.frame_valid_masks[0].clear();
+        spec.frame_valid_masks[0][99] = {mask, true, true, true, {}};
+
+        const auto* fm = snap->frameMask(0, 5);
+        ASSERT_NE(fm, nullptr);
+        EXPECT_EQ(fm->valid.ptr<uint8_t>()[0], 0u);
+        EXPECT_EQ(snap->frameMask(0, 99), nullptr);
+    }
+
+    TEST(CaptureMaskSlamTest, OperatorMaskOrdinalsHonorSingleFrameExclusionsFrameBudgetAndCausality) {
+        // 1. One-frame interval at 30 FPS: must resolve only frame 0 and select zero probes (never frame 1).
+        OperatorMaskSpan one_frame;
+        one_frame.clip_first = 0;
+        one_frame.clip_stop = 100;
+        one_frame.segments = {{0.0, 0.01}};
+        const auto one_ord = resolveOperatorMaskOrdinals(one_frame, SourceFrameClock{0, 30.0});
+        ASSERT_EQ(one_ord.size(), 1u);
+        EXPECT_EQ(one_ord[0].first, 0u);
+        EXPECT_TRUE(selectOperatorProbeOrdinals(one_ord).empty());
+
+        // 2. Excluded middle interval and exact integer max_frames budget.
+        OperatorMaskSpan excluded;
+        excluded.clip_first = 0;
+        excluded.clip_stop = 100;
+        excluded.segments = {{0.0, 0.1}, {1.0, 1.2}};
+        excluded.max_frames = 5;
+        const auto exc_ord = resolveOperatorMaskOrdinals(excluded, SourceFrameClock{0, 30.0});
+        ASSERT_EQ(exc_ord.size(), 5u);
+        for (const auto& [ord, t] : exc_ord) {
+            EXPECT_FALSE(ord > 3 && ord < 30) << "ordinal inside excluded gap: " << ord;
+            (void)t;
+        }
+        const auto exc_probes = selectOperatorProbeOrdinals(exc_ord, 24);
+        EXPECT_EQ(exc_probes.size(), 5u); // Never duplicates more probes than distinct frames.
+
+        // 3. Causal replay must never be overridden by findOperatorMasks.
+        RigVideoOptions causal_reader;
+        causal_reader.decoding.causal_replay = true;
+        OperatorMaskSpan full_span;
+        full_span.clip_first = 0;
+        full_span.clip_stop = 60;
+        full_span.segments = {{0.0, 2.0}};
+        std::stop_source stop;
+        const auto causal_res = findOperatorMasks(
+            causal_reader, SourceFrameClock{0, 30.0}, full_span, {true, true}, stop.get_token());
+        EXPECT_EQ(causal_res.status, OperatorMaskStatus::Off);
+    }
+
+    TEST(CaptureMaskSlamTest, ImageSequenceCaptureRangeConvertsThroughSourceOrdinalsAtCustomFps) {
+        int devices = 0;
+        if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+            GTEST_SKIP() << "CUDA is required by SLAM";
+        const lfs::test::licht::TemporaryDirectory root("lfs-imgseq-clock");
+        const auto images = root.path / "images";
+        lfs::core::native_fs::create_directories(images);
+        for (int i = 0; i < 24; ++i) {
+            std::vector<uint8_t> rgb(64 * 64 * 3, static_cast<uint8_t>(40 + i * 7));
+            ASSERT_TRUE(lfs::core::save_png(
+                images / (std::format("{:05d}.png", i)), rgb.data(), 64, 64, 3, 8, 1));
+        }
+        const auto source = CaptureSource::open(images);
+        ASSERT_EQ(source->kind(), CaptureSourceKind::ImageFolder);
+        ASSERT_EQ(source->frameCount(0), 24u);
+        // CaptureSource uses 2 FPS (image 10 = 5.0s, image 14 = 7.0s).
+        ASSERT_NEAR(source->frameTime(0, 10), 5.0, 1e-6);
+        ASSERT_NEAR(source->frameTime(0, 14), 7.0, 1e-6);
+
+        // Run SLAM at 15 FPS with the CaptureSource range [image 10 .. image 14].
+        // Previously 5.0s at 15 FPS sought to image 75 (> 24) and failed/dropped all frames.
+        Options opts;
+        opts.video = images;
+        opts.capture_source = source;
+        opts.target_fps = 15.0;
+        opts.processing_width = 640;
+        opts.realtime = false;
+        opts.no_dense = true;
+        opts.range.in_time = source->frameTime(0, 10);
+        opts.range.out_time = source->frameTime(0, 14);
+        ASSERT_EQ(source->selectFrames(opts.range), (std::vector<size_t>{10, 11, 12, 13, 14}));
+
+        Session session;
+        session.start(opts);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        auto state = session.snapshot();
+        while (state->running && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            state = session.snapshot();
+        }
+        session.stop();
+        ASSERT_EQ(state->phase, SlamPhase::Finished) << state->error;
+        EXPECT_EQ(state->frames, 5u);
+    }
+
 } // namespace

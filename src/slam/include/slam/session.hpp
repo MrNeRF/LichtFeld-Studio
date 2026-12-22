@@ -271,7 +271,7 @@ namespace lfs::slam {
         int colmap_model_id = 0;               // Optional per-camera native COLMAP model id (e.g. 5=OPENCV_FISHEYE, 10=THIN_PRISM_FISHEYE).
         std::vector<double> colmap_params;     // Optional per-camera native COLMAP parameters at native resolution.
         int colmap_width = 0, colmap_height = 0;
-        core::Tensor native_valid_mask;         // Optional immutable CPU uint8 [H,W] native-resolution validity mask.
+        core::Tensor native_valid_mask; // Optional immutable CPU uint8 [H,W] native-resolution validity mask.
         // Optional per-frame layers for source_frame_index, composed over native_valid_mask when it is written.
         std::shared_ptr<const CaptureMaskSpec> capture_masks;
         bool depth_rectified = false;           // Explicit calibrated perspective input; never infer this from frustum intrinsics.

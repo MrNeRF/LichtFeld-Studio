@@ -6,8 +6,8 @@
 #include "core/cuda_error_typed.hpp"
 #include "core/logger.hpp"
 #include "core/nn/models/semantic_mask.hpp"
-#include "core/tensor/internal/memory_pool.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
 #include "preprocessing/preprocess.hpp"
 #include "preprocessing/video_masking.hpp"
 
@@ -18,6 +18,7 @@
 #include <mutex>
 #include <numbers>
 #include <optional>
+#include <unordered_set>
 #include <utility>
 
 namespace lfs::slam {
@@ -137,38 +138,39 @@ namespace lfs::slam {
             Finder(const RigVideoOptions& reader, const SourceFrameClock clock, const OperatorMaskSpan& span,
                    const std::array<bool, 2> lenses, const std::stop_token stop,
                    const std::function<void(double)>& progress, const core::nn::WeightFile& detector)
-                : reader_(reader), clock_(clock), span_(span),
-                  max_gap_(std::max<uint64_t>(2, static_cast<uint64_t>(std::ceil(clock.fps * 0.75)))),
-                  lenses_(lenses), stop_(stop), progress_(progress),
-                  detector_(take(models::LlmDet::load(detector, Device::CUDA, DataType::Float16))) {
-                for (const auto& [s, e] : span_.segments)
-                    total_kept_ += std::max(0.0, e - s);
+                : reader_(reader), clock_(clock), span_(span), fps_((std::isfinite(clock.fps) && clock.fps > 0.0) ? clock.fps : 30.0), max_gap_(std::max<uint64_t>(2, static_cast<uint64_t>(std::ceil(fps_ * 0.75)))), lenses_(lenses), stop_(stop), progress_(progress), detector_(take(models::LlmDet::load(detector, Device::CUDA, DataType::Float16))) {
+                eligible_ = resolveOperatorMaskOrdinals(span_, clock_);
+                eligible_local_set_.reserve(eligible_.size());
+                for (const auto& [ord, t] : eligible_) {
+                    (void)t;
+                    eligible_local_set_.insert(ord);
+                }
                 const std::array phrase{std::vector<int>(kPersonPhrase.begin(), kPersonPhrase.end())};
                 text_ = take(detector_.encode(phrase));
                 LFS_CUDA_CHECK(cudaStreamSynchronize(stream_.value));
             }
 
             bool locate() {
-                if (total_kept_ <= 0.0)
+                const auto targets = selectOperatorProbeOrdinals(eligible_, kProbes);
+                if (targets.size() < 3)
                     return false;
                 RigVideo video(reader_, stop_);
                 std::vector<OperatorDetection> detections;
+                std::unordered_set<uint64_t> seen_frames;
+                seen_frames.reserve(targets.size());
                 size_t probes = 0;
-                const auto sampleTime = [&](const double kept_offset) -> double {
-                    double rem = kept_offset;
-                    for (const auto& [s, e] : span_.segments) {
-                        const double len = std::max(0.0, e - s);
-                        if (rem <= len || &s == &span_.segments.back().first)
-                            return std::clamp(s + rem, s, e);
-                        rem -= len;
-                    }
-                    return span_.segments.back().second;
-                };
-                for (size_t i = 0; i < kProbes && !stop_.stop_requested(); ++i) {
-                    const double time = sampleTime(total_kept_ * (double(i) + 0.5) / double(kProbes));
+                const double seek_margin = 0.5 / fps_;
+                const double min_margin = 0.25 / fps_;
+                for (size_t i = 0; i < targets.size() && !stop_.stop_requested(); ++i) {
+                    const double time = targets[i].second;
                     RigVideoFrame frame;
-                    video.seek(time);
-                    if (!video.next(frame, time))
+                    video.seek(std::max(0.0, time - seek_margin));
+                    if (!video.next(frame, std::max(0.0, time - min_margin)))
+                        continue;
+                    uint64_t actual_ord = 0;
+                    if (!isEligibleObservation(frame, actual_ord))
+                        continue;
+                    if (!seen_frames.insert(actual_ord).second)
                         continue;
                     bool complete = true;
                     for (unsigned lens = 0; lens < 2 && !stop_.stop_requested(); ++lens) {
@@ -185,7 +187,7 @@ namespace lfs::slam {
                     if (!complete || stop_.stop_requested())
                         return false;
                     ++probes;
-                    report(0.3 * double(i + 1) / double(kProbes));
+                    report(0.3 * double(i + 1) / double(targets.size()));
                 }
                 if (stop_.stop_requested())
                     return false;
@@ -194,66 +196,72 @@ namespace lfs::slam {
             }
 
             std::array<std::vector<Mask>, 2> track(const core::nn::WeightFile& segmenter) {
-                if (stop_.stop_requested() || total_kept_ <= 0.0)
+                if (stop_.stop_requested() || eligible_.empty())
                     return {};
+                // Subsample eligible ordinals at kMaskFps so tracking stays strictly inside the
+                // selected range, never enters excluded spans, and honors exact max_frames.
+                std::vector<std::pair<uint64_t, double>> track_targets;
+                track_targets.reserve(eligible_.size());
+                double last_kept_t = -std::numeric_limits<double>::infinity();
+                for (const auto& entry : eligible_) {
+                    if (entry.second - last_kept_t >= (1.0 / kMaskFps - 0.001)) {
+                        track_targets.push_back(entry);
+                        last_kept_t = entry.second;
+                    }
+                }
+                if (track_targets.empty())
+                    return {};
+
                 auto model = take(models::Sam2::load(segmenter, Device::CUDA, DataType::Float16));
                 RigVideo video(reader_, stop_);
-                size_t seg_index = 0;
-                double next_time = span_.segments[0].first;
-                double tracked_kept = 0.0;
-                size_t decoded_frames = 0;
-                video.seek(next_time);
+                size_t cursor = 0;
+                std::unordered_set<uint64_t> seen_frames;
+                seen_frames.reserve(track_targets.size());
+                const double seek_margin = 0.5 / fps_;
+                const double min_margin = 0.25 / fps_;
+                double last_decoded_t = -std::numeric_limits<double>::infinity();
+
                 const auto decode = [&] {
                     std::vector<RigVideoFrame> window;
-                    while (seg_index < span_.segments.size() && !stop_.stop_requested()) {
-                        const auto [seg_start, seg_end] = span_.segments[seg_index];
-                        if (next_time >= seg_end - 1e-4) {
-                            ++seg_index;
-                            if (seg_index < span_.segments.size()) {
-                                next_time = span_.segments[seg_index].first;
-                                video.seek(next_time);
-                            }
-                            continue;
-                        }
-                        const double window_end = std::min(seg_end, next_time + kWindowSeconds);
-                        RigVideoFrame frame;
-                        while (next_time < window_end && !stop_.stop_requested()) {
-                            if (span_.max_frames > 0 && decoded_frames >= span_.max_frames)
-                                break;
-                            if (!video.next(frame, next_time)) {
-                                seg_index = span_.segments.size();
-                                break;
-                            }
-                            if (frame.timestamp >= seg_end - 1e-4) {
-                                ++seg_index;
-                                if (seg_index < span_.segments.size()) {
-                                    next_time = span_.segments[seg_index].first;
-                                    video.seek(next_time);
-                                }
-                                break;
-                            }
-                            next_time = frame.timestamp + 1.0 / kMaskFps - 0.001;
-                            ++decoded_frames;
-                            window.push_back(std::exchange(frame, {}));
-                        }
-                        if (!window.empty() || (span_.max_frames > 0 && decoded_frames >= span_.max_frames))
+                    if (cursor >= track_targets.size() || stop_.stop_requested())
+                        return window;
+                    const double window_start_t = track_targets[cursor].second;
+                    while (cursor < track_targets.size() && !stop_.stop_requested()) {
+                        const double target_t = track_targets[cursor].second;
+                        if (!window.empty() && (target_t - window_start_t) >= kWindowSeconds)
                             break;
+                        ++cursor;
+                        if (last_decoded_t < 0.0 || target_t < last_decoded_t - seek_margin ||
+                            (target_t - last_decoded_t) > 1.5) {
+                            video.seek(std::max(0.0, target_t - seek_margin));
+                        }
+                        RigVideoFrame frame;
+                        if (!video.next(frame, std::max(0.0, target_t - min_margin))) {
+                            cursor = track_targets.size();
+                            break;
+                        }
+                        last_decoded_t = frame.timestamp;
+                        uint64_t actual_ord = 0;
+                        if (!isEligibleObservation(frame, actual_ord))
+                            continue;
+                        if (!seen_frames.insert(actual_ord).second)
+                            continue;
+                        window.push_back(std::exchange(frame, {}));
                     }
                     return window;
                 };
                 auto pending = std::async(std::launch::async, decode);
+                size_t completed_targets = 0;
                 while (!stop_.stop_requested()) {
                     const auto window = pending.get();
                     if (window.empty())
                         break;
-                    const double window_span = std::max(0.0, window.back().timestamp - window.front().timestamp) +
-                                               1.0 / kMaskFps;
+                    completed_targets = std::min(track_targets.size(), completed_targets + window.size());
                     pending = std::async(std::launch::async, decode);
                     for (unsigned lens = 0; lens < 2 && !stop_.stop_requested(); ++lens)
                         if (lenses_[lens])
                             trackWindow(model, window, lens);
-                    tracked_kept = std::min(total_kept_, tracked_kept + window_span);
-                    report(0.3 + 0.7 * tracked_kept / total_kept_);
+                    report(0.3 + 0.7 * double(completed_targets) / double(track_targets.size()));
                 }
                 if (pending.valid())
                     pending.wait();
@@ -309,8 +317,12 @@ namespace lfs::slam {
                         continue;
                     if (auto encoded = model.set_image(pre::render_operator_view(rgb, view)); !encoded)
                         throw lfs::Exception(std::move(encoded.error()));
+                    if (stop_.stop_requested())
+                        return {};
                     const auto prediction = take(models::segment_semantic_boxes(
                         model, accepted, view.size, view.size, stream_.value));
+                    if (stop_.stop_requested())
+                        return {};
                     if (!prediction || prediction->quality < models::kSam2MinIou)
                         continue;
                     const auto restored = pre::restore_operator_mask(prediction->mask.unsqueeze(0).sub(0.5f), view)
@@ -379,11 +391,33 @@ namespace lfs::slam {
                                                        : clock_.at(frame.timestamp);
             }
 
+            bool isEligibleObservation(const RigVideoFrame& frame, uint64_t& out_global_ord) const {
+                out_global_ord = sourceFrame(frame);
+                if (out_global_ord < span_.clip_first || out_global_ord >= span_.clip_stop)
+                    return false;
+                if (eligible_.empty())
+                    return false;
+                const uint64_t local_ord = out_global_ord - span_.clip_first;
+                if (frame.reader_source_frame_index.has_value())
+                    return eligible_local_set_.contains(local_ord);
+                if (eligible_local_set_.contains(local_ord))
+                    return true;
+                if (local_ord < eligible_.front().first || local_ord > eligible_.back().first)
+                    return false;
+                if (span_.segments.empty())
+                    return false;
+                return std::ranges::any_of(span_.segments, [&](const auto& seg) {
+                    return frame.timestamp >= seg.first - 1e-4 && frame.timestamp <= seg.second + 1e-4;
+                });
+            }
+
             const RigVideoOptions& reader_;
             SourceFrameClock clock_;
             OperatorMaskSpan span_;
-            double total_kept_ = 0.0;
+            double fps_ = 30.0;
             uint64_t max_gap_ = 0;
+            std::vector<std::pair<uint64_t, double>> eligible_;
+            std::unordered_set<uint64_t> eligible_local_set_;
             std::array<bool, 2> lenses_;
             std::stop_token stop_;
             const std::function<void(double)>& progress_;
@@ -489,6 +523,71 @@ namespace lfs::slam {
         });
     }
 
+    std::vector<std::pair<uint64_t, double>> resolveOperatorMaskOrdinals(
+        const OperatorMaskSpan& span, const SourceFrameClock clock) {
+        const double fps = (std::isfinite(clock.fps) && clock.fps > 0.0) ? clock.fps : 30.0;
+        const uint64_t clip_len =
+            span.clip_stop > span.clip_first ? (span.clip_stop - span.clip_first) : uint64_t{0};
+        std::vector<std::pair<uint64_t, double>> out;
+        if (clip_len == 0)
+            return out;
+        if (!span.eligible_frames.empty()) {
+            out.reserve(span.eligible_frames.size());
+            for (size_t i = 0; i < span.eligible_frames.size(); ++i) {
+                const uint64_t ord = span.eligible_frames[i];
+                if (ord >= clip_len)
+                    continue;
+                const double t = (i < span.eligible_times.size() && std::isfinite(span.eligible_times[i]))
+                                     ? span.eligible_times[i]
+                                     : double(ord) / fps;
+                out.emplace_back(ord, t);
+            }
+            std::ranges::stable_sort(out, {}, &std::pair<uint64_t, double>::first);
+            const auto unique_end = std::unique(
+                out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first == b.first; });
+            out.erase(unique_end, out.end());
+            if (span.max_frames > 0 && out.size() > span.max_frames)
+                out.resize(span.max_frames);
+            return out;
+        }
+        std::unordered_set<uint64_t> seen;
+        for (const auto& [s, e] : span.segments) {
+            if (!std::isfinite(s) || !std::isfinite(e) || e < s)
+                continue;
+            const int64_t lo_i = std::max<int64_t>(0, static_cast<int64_t>(std::ceil((s - 1e-6) * fps)));
+            const int64_t hi_i = static_cast<int64_t>(std::floor((e + 1e-6) * fps));
+            if (hi_i < lo_i)
+                continue;
+            const uint64_t lo = static_cast<uint64_t>(lo_i);
+            const uint64_t hi = std::min<uint64_t>(static_cast<uint64_t>(hi_i), clip_len - 1);
+            for (uint64_t ord = lo; ord <= hi; ++ord) {
+                if (seen.insert(ord).second)
+                    out.emplace_back(ord, double(ord) / fps);
+                if (span.max_frames > 0 && out.size() >= span.max_frames)
+                    break;
+            }
+            if (span.max_frames > 0 && out.size() >= span.max_frames)
+                break;
+        }
+        std::ranges::sort(out, {}, &std::pair<uint64_t, double>::first);
+        return out;
+    }
+
+    std::vector<std::pair<uint64_t, double>> selectOperatorProbeOrdinals(
+        const std::span<const std::pair<uint64_t, double>> eligible, const size_t max_probes) {
+        std::vector<std::pair<uint64_t, double>> probes;
+        if (eligible.size() < 3 || max_probes < 3)
+            return probes;
+        const size_t n = std::min(max_probes, eligible.size());
+        probes.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            const size_t idx = (i * (eligible.size() - 1)) / (n - 1);
+            if (probes.empty() || probes.back().first != eligible[idx].first)
+                probes.push_back(eligible[idx]);
+        }
+        return probes;
+    }
+
     OperatorMasks findOperatorMasks(const RigVideoOptions& reader, const SourceFrameClock clock,
                                     const OperatorMaskSpan& span, const std::array<bool, 2> lenses,
                                     const std::stop_token stop, const std::function<void(double)>& progress) {
@@ -497,7 +596,12 @@ namespace lfs::slam {
             result.status = OperatorMaskStatus::Cancelled;
             return result;
         }
-        if (span.segments.empty())
+        if (reader.decoding.causal_replay) {
+            result.status = OperatorMaskStatus::Off;
+            LOG_INFO("Operator masking skipped to preserve causal real-time replay");
+            return result;
+        }
+        if (resolveOperatorMaskOrdinals(span, clock).size() < 3)
             return result;
         const auto cancelled = [&] { return stop.stop_requested(); };
         try {
@@ -519,7 +623,6 @@ namespace lfs::slam {
             }
             auto options = reader;
             options.processing_width_per_camera = kFrameWidth;
-            options.decoding.causal_replay = false;
             Finder finder(options, clock, span, lenses, stop, progress, *detector);
             if (finder.locate() && !stop.stop_requested()) {
                 const auto segmenter = pre::ensure_sam2_weights(false, cancelled);
