@@ -2757,8 +2757,10 @@ namespace lfs::slam {
             home_cuda(result.normals, stream);
         if (result.colors.is_valid())
             home_cuda(result.colors, stream);
+        std::array<size_t, 4> tsdf_level_points{};
         if (parameters.tsdf_surface &&
             build_tsdf_surface(result, views, scene_span, stream, stop)) {
+            tsdf_level_points = result.surface_consolidation.tsdf_level_points;
             count = result.points.shape()[0];
             if (stop.stop_requested() || count == 0) {
                 result.surface_consolidation.seconds = std::chrono::duration<double>(
@@ -3760,6 +3762,7 @@ namespace lfs::slam {
         for (size_t i = 0; i < count; ++i)
             diagnostics.clamped_radii += parameters.radius_fraction * original_ranges[i] > max_supported_tan_radius;
         diagnostics.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        diagnostics.tsdf_level_points = tsdf_level_points;
         result.points = std::move(output_points);
         result.normals = std::move(output_normals);
         result.output_count = int(working_count);

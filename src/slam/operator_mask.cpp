@@ -677,4 +677,209 @@ namespace lfs::slam {
         return result;
     }
 
+    void RigClipSelectionState::reset(std::vector<RigClipTimelineInfo> clip_list,
+                                      const io::CaptureRange& capture_range,
+                                      const double total_dur,
+                                      const double initial_seek_time,
+                                      const double fps,
+                                      const bool is_realtime,
+                                      const size_t max_frames) {
+        clips = std::move(clip_list);
+        range = capture_range;
+        total_duration = total_dur;
+        target_fps = (std::isfinite(fps) && fps > 0.0) ? fps : 30.0;
+        use_range = !range.isDefault(total_duration);
+        kept_segments = use_range ? range.keptSegments(total_duration) : std::vector<io::CaptureSpan>{};
+        realtime = is_realtime;
+        maximum_frames = max_frames;
+
+        clip_index = 0;
+        while (clip_index + 1 < clips.size() &&
+               clips[clip_index + 1].start_offset > clips[clip_index].start_offset &&
+               initial_seek_time >= clips[clip_index + 1].start_offset) {
+            ++clip_index;
+        }
+        active_clip_offset = clips.empty() ? 0.0 : clips[clip_index].start_offset;
+        local_next_time = std::max(0.0, initial_seek_time - active_clip_offset);
+        density_clip_index = std::numeric_limits<size_t>::max();
+        density_kept_count = 0;
+        density_has_kept_time = false;
+        density_last_kept_time = 0.0;
+        has_emitted = false;
+        last_emitted_global_t = 0.0;
+        emitted_count = 0;
+    }
+
+    bool RigClipSelectionState::advanceToNextClip() {
+        ++clip_index;
+        if (clip_index >= clips.size())
+            return false;
+        const double next_offset = std::max(
+            clips[clip_index].start_offset,
+            has_emitted ? last_emitted_global_t + 1e-3 : 0.0);
+        if (use_range && range.out_time >= 0.0 && next_offset > range.out_time + 1e-3)
+            return false;
+        active_clip_offset = next_offset;
+        local_next_time = 0.0;
+        return true;
+    }
+
+    RigFrameStepResult RigClipSelectionState::evaluateFrame(const double local_t) {
+        if (reachedLimit() || clip_index >= clips.size())
+            return {RigFrameDecision::Stop, clip_index, active_clip_offset, local_t, active_clip_offset + local_t};
+        local_next_time = local_t + 1.0 / target_fps - 0.001;
+        const double global_t = active_clip_offset + local_t;
+        if (use_range) {
+            if (range.out_time >= 0.0 && global_t > range.out_time + 1e-3)
+                return {RigFrameDecision::Stop, clip_index, active_clip_offset, local_t, global_t};
+            if (!range.isTimeKept(global_t, 1e-3)) {
+                if (!realtime) {
+                    double next_kept = -1.0;
+                    for (const auto& seg : kept_segments) {
+                        if (seg.end > global_t + 1e-3) {
+                            next_kept = std::max(seg.start, global_t + 1e-3);
+                            break;
+                        }
+                    }
+                    if (next_kept < 0.0)
+                        return {RigFrameDecision::Stop, clip_index, active_clip_offset, local_t, global_t};
+                    if (clip_index + 1 < clips.size() &&
+                        next_kept >= clips[clip_index + 1].start_offset - 1e-3) {
+                        size_t target_clip = clip_index + 1;
+                        while (target_clip + 1 < clips.size() &&
+                               next_kept >= clips[target_clip + 1].start_offset - 1e-3) {
+                            ++target_clip;
+                        }
+                        clip_index = target_clip;
+                        active_clip_offset = std::max(
+                            clips[clip_index].start_offset,
+                            has_emitted ? last_emitted_global_t + 1e-3 : 0.0);
+                        const double seek_local = std::max(0.0, next_kept - clips[clip_index].start_offset);
+                        local_next_time = seek_local;
+                        return {RigFrameDecision::JumpClip, clip_index, active_clip_offset, seek_local, global_t};
+                    }
+                    if (next_kept > global_t + 1.5) {
+                        const double seek_local = std::max(0.0, next_kept - active_clip_offset);
+                        local_next_time = seek_local;
+                        return {RigFrameDecision::SeekLocal, clip_index, active_clip_offset, seek_local, global_t};
+                    }
+                }
+                return {RigFrameDecision::Skip, clip_index, active_clip_offset, local_t, global_t};
+            }
+            if (density_clip_index != clip_index) {
+                density_clip_index = clip_index;
+                density_kept_count = 0;
+                density_has_kept_time = false;
+                density_last_kept_time = 0.0;
+            }
+            const auto [clip_density_mode, clip_density_param] =
+                range.resolvedClipDensity(static_cast<size_t>(clips[clip_index].start_frame));
+            const size_t kept_ordinal = density_kept_count++;
+            if (clip_density_mode == io::CaptureDensityMode::EveryNth) {
+                const size_t step = static_cast<size_t>(std::max(1LL, std::llround(clip_density_param)));
+                if (step > 1 && (kept_ordinal % step) != 0)
+                    return {RigFrameDecision::Skip, clip_index, active_clip_offset, local_t, global_t};
+            } else if (clip_density_mode == io::CaptureDensityMode::Fps) {
+                const double min_dt = 1.0 / std::max(1e-3, clip_density_param);
+                if (density_has_kept_time && (global_t - density_last_kept_time) < (min_dt - 1e-3))
+                    return {RigFrameDecision::Skip, clip_index, active_clip_offset, local_t, global_t};
+            }
+            density_has_kept_time = true;
+            density_last_kept_time = global_t;
+        }
+        has_emitted = true;
+        last_emitted_global_t = global_t;
+        ++emitted_count;
+        return {RigFrameDecision::Keep, clip_index, active_clip_offset, local_t, global_t};
+    }
+
+    std::vector<OperatorMaskSpan> planOperatorMaskSpans(
+        const std::span<const RigClipTimelineInfo> clips,
+        const io::CaptureRange& range,
+        const double total_duration,
+        const double initial_seek_time,
+        const double target_fps,
+        const size_t maximum_frames,
+        const std::vector<double>* const source_frame_times) {
+        std::vector<OperatorMaskSpan> spans(clips.size());
+        if (clips.empty() || !(total_duration > 0.0))
+            return spans;
+
+        const double resolved_fps =
+            (std::isfinite(target_fps) && target_fps > 0.0) ? target_fps : 30.0;
+        const auto global_kept = range.keptSegments(total_duration);
+        for (size_t i = 0; i < clips.size(); ++i) {
+            const auto& c = clips[i];
+            const double src_fps = c.fps > 0.0 ? c.fps : resolved_fps;
+            const uint64_t fcount =
+                c.frame_count > 0
+                    ? c.frame_count
+                    : static_cast<uint64_t>(std::max<int64_t>(0, std::llround(c.duration * src_fps)));
+            spans[i].clip_first = c.start_frame;
+            spans[i].clip_stop = c.start_frame + fcount;
+            for (const auto& seg : global_kept) {
+                const double s = std::max({0.0, initial_seek_time - c.start_offset, seg.start - c.start_offset});
+                const double e = std::min(c.duration, seg.end - c.start_offset);
+                if (e >= s)
+                    spans[i].segments.emplace_back(s, e);
+            }
+        }
+
+        RigClipSelectionState state;
+        state.reset(std::vector<RigClipTimelineInfo>(clips.begin(), clips.end()),
+                    range, total_duration, initial_seek_time, resolved_fps,
+                    /*is_realtime=*/false, maximum_frames);
+
+        while (state.clip_index < clips.size() && !state.reachedLimit()) {
+            const size_t ci = state.clip_index;
+            const auto& c = clips[ci];
+            const double src_fps = c.fps > 0.0 ? c.fps : resolved_fps;
+            const uint64_t fcount =
+                c.frame_count > 0
+                    ? c.frame_count
+                    : static_cast<uint64_t>(std::max<int64_t>(0, std::llround(c.duration * src_fps)));
+            const bool clip_has_src_times =
+                source_frame_times != nullptr && (c.start_frame + fcount) <= source_frame_times->size();
+            const double clip_src_t0 = clip_has_src_times ? (*source_frame_times)[c.start_frame] : 0.0;
+
+            bool jumped_or_stopped = false;
+            for (uint64_t local_idx = 0; local_idx < fcount; ++local_idx) {
+                const double local_t =
+                    clip_has_src_times
+                        ? std::max(0.0, (*source_frame_times)[c.start_frame + local_idx] - clip_src_t0)
+                        : double(local_idx) / src_fps;
+                if (local_t + 1e-6 < state.local_next_time)
+                    continue;
+                const auto step = state.evaluateFrame(local_t);
+                if (step.decision == RigFrameDecision::Stop) {
+                    jumped_or_stopped = true;
+                    state.clip_index = clips.size();
+                    break;
+                }
+                if (step.decision == RigFrameDecision::JumpClip) {
+                    jumped_or_stopped = true;
+                    break;
+                }
+                if (step.decision == RigFrameDecision::Keep) {
+                    if (!c.skip_mask_probe) {
+                        spans[ci].eligible_frames.push_back(local_idx);
+                        spans[ci].eligible_times.push_back(local_t);
+                    }
+                    if (state.reachedLimit()) {
+                        jumped_or_stopped = true;
+                        state.clip_index = clips.size();
+                        break;
+                    }
+                }
+            }
+            if (!jumped_or_stopped && !state.advanceToNextClip())
+                break;
+        }
+        if (maximum_frames > 0) {
+            for (auto& span : spans)
+                span.max_frames = span.eligible_frames.size();
+        }
+        return spans;
+    }
+
 } // namespace lfs::slam

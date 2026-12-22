@@ -15,6 +15,10 @@
 #include <utility>
 #include <vector>
 
+namespace lfs::core {
+    class Camera;
+} // namespace lfs::core
+
 namespace lfs::training {
 
     /// User-controllable overrides for PPISP rendering (matches paper Section 4 / Supplementary D)
@@ -414,12 +418,34 @@ namespace lfs::training {
         lfs::core::Tensor color_pinv_block_diag_;
     };
 
+    struct FisheyeMaskAperturePolicy;
+
+    struct ResolvedFisheyeDimensions {
+        int width = 0;
+        int height = 0;
+        bool certain = false;
+    };
+
+    // Resolves the effective training (width, height) that a camera will use after deferred
+    // load_image_size(resize_factor, max_width). Sets certain=false whenever source or resize
+    // dimensions cannot be determined reliably so callers fall back to conservative rectangular bounds.
+    [[nodiscard]] ResolvedFisheyeDimensions resolve_fisheye_training_dimensions(
+        const lfs::core::Camera& cam, int resize_factor, int max_width);
+
     // Measures the conservative maximum normalized r^2 (in max(cam_w, cam_h) units around image
     // center) covered by active pixels of a binary/grayscale mask. Falls back to the full
     // rectangular corner r^2 = 0.25 * (1 + (min/max)^2) if the mask is invalid or empty.
     [[nodiscard]] float measure_mask_aperture_bound_r2(const lfs::core::Tensor& mask,
                                                        int cam_w, int cam_h,
                                                        bool invert_mask = false,
-                                                       float active_threshold = 0.0f);
+                                                       float active_threshold = 0.0f,
+                                                       bool assume_resized = false);
+
+    // Computes the conservative vignetting r^2 bound across native fisheye cameras using resolved
+    // training dimensions and active mask aperture policy.
+    [[nodiscard]] float compute_fisheye_aperture_bound_r2(
+        const std::vector<const lfs::core::Camera*>& cams,
+        const FisheyeMaskAperturePolicy& mask_policy,
+        int resize_factor, int max_width);
 
 } // namespace lfs::training

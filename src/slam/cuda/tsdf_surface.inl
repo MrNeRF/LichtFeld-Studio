@@ -30,6 +30,7 @@ namespace tsdf_detail {
         int width, height;
         int physical_image;
         int monocular;
+        float median_depth;
         const float* depth;
         const float* edge_weight;
         const float* normal;     // camera-space [H, W, 3]
@@ -567,7 +568,7 @@ namespace tsdf_detail {
                                               const float3* normal_sum, const float3* color_sum,
                                               const float* color_w, const int* offsets,
                                               float3* out_points, float3* out_normals,
-                                              float3* out_colors, int* out_voxels) {
+                                              float3* out_colors, int* out_voxels, uint8_t* out_levels) {
         const int linear = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         const int total = brick_count * kBrickVoxels;
         if (linear >= total || offsets[linear + 1] == offsets[linear])
@@ -659,6 +660,7 @@ namespace tsdf_detail {
                                       fminf(fmaxf(c.y, 0.0f), 1.0f),
                                       fminf(fmaxf(c.z, 0.0f), 1.0f));
         out_voxels[dst] = linear;
+        out_levels[dst] = static_cast<uint8_t>(loc.w);
     }
 
     __global__ void sample_existing_distances_kernel(const float3* points, const size_t count,
@@ -712,16 +714,24 @@ namespace tsdf_detail {
         carved_empty[i] = empty;
     }
 
-    __global__ void mark_surviving_voxels_kernel(const int* extracted_voxels, const int* keep_offsets,
-                                                 const int count, uint32_t* surviving_bits) {
+    __global__ void mark_surviving_voxels_kernel(const int* extracted_voxels, const uint8_t* extracted_levels,
+                                                 const int* keep_offsets, const int count,
+                                                 uint32_t* surviving_bits, unsigned long long* level_counts) {
         const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         if (i >= count)
             return;
         if (keep_offsets && keep_offsets[i + 1] == keep_offsets[i])
             return;
-        const int lin = extracted_voxels[i];
-        if (lin >= 0)
-            atomicOr(&surviving_bits[lin >> 5], 1u << (lin & 31));
+        if (surviving_bits) {
+            const int lin = extracted_voxels[i];
+            if (lin >= 0)
+                atomicOr(&surviving_bits[lin >> 5], 1u << (lin & 31));
+        }
+        if (level_counts) {
+            const int lvl = static_cast<int>(extracted_levels[i]);
+            if (lvl >= 0 && lvl < kMaxAdaptiveLevels)
+                atomicAdd(&level_counts[lvl], 1ull);
+        }
     }
 
     // Preserve validated existing geometry outside surviving TSDF voxel neighborhoods (3x3x3 around
@@ -783,16 +793,18 @@ namespace tsdf_detail {
         return true;
     }
 
-    // Pass 4a: Collect exact per-physical-photograph support, see-through (8%/10% non-grazing),
-    // and unobstructed 5x5 wide-past bitsets with zero lossy ray compression or order dependence.
+    // Pass 4a: Collect exact per-physical-photograph support (with MVS & source-relative far-field
+    // flags), see-through (8%/10% non-grazing), and unobstructed 5x5 wide-past bitsets with zero
+    // lossy ray compression or face-order dependence.
     __global__ void tsdf_visibility_collect_kernel(const float3* points, const float3* normals,
                                                    const int count,
                                                    const Frame* frames, const int frame_count,
-                                                   const float base_voxel, const float scene_span,
-                                                   const float max_dist, const int bit_words,
-                                                   uint32_t* sup_bits, uint32_t* see_bits,
-                                                   uint32_t* wide_past_bits,
-                                                   uint8_t* has_mvs_sup_out, uint8_t* is_far_out) {
+                                                   const float base_voxel, const float max_dist,
+                                                   const int bit_words,
+                                                   uint32_t* sup_bits, uint32_t* sup_mvs_bits,
+                                                   uint32_t* sup_far_bits,
+                                                   uint32_t* see08_bits, uint32_t* see10_bits,
+                                                   uint32_t* wide_past_bits) {
         __shared__ Frame s_frames[kMaxTsdfBatchViews];
         if (threadIdx.x < static_cast<unsigned>(frame_count))
             s_frames[threadIdx.x] = frames[threadIdx.x];
@@ -804,8 +816,6 @@ namespace tsdf_detail {
         const float3 p = points[i];
         const float3 nrm = normals[i];
         const size_t base_word = static_cast<size_t>(i) * static_cast<size_t>(bit_words);
-        uint8_t has_mvs = has_mvs_sup_out[i];
-        uint8_t is_far = is_far_out[i];
 
         int fi = 0;
         while (fi < frame_count) {
@@ -816,9 +826,13 @@ namespace tsdf_detail {
 
             bool phys_sup = false;
             bool phys_mvs = false;
-            bool phys_see = false;
+            bool phys_far = false;
+            bool phys_see08 = false;
+            bool phys_see10 = false;
             bool phys_wide_past = false;
 
+            // Evaluate every face in the physical photograph deterministically (no early break)
+            // so overlapping rectified faces yield identical results regardless of input order.
             for (int gj = fi; gj < group_end; ++gj) {
                 const Frame& f = s_frames[gj];
                 if (f.monocular)
@@ -843,21 +857,24 @@ namespace tsdf_detail {
                 if (!(rel_len2 > 1e-10f) || !isfinite(rel_len2))
                     continue;
 
-                const bool far_obs = pc.z > 0.75f * scene_span;
+                const float view_scale = (f.median_depth > 1e-4f && isfinite(f.median_depth)) ? f.median_depth : 1.0f;
+                const bool far_obs = pc.z >= 1.5f * view_scale;
                 const float sup_band = fmaxf(0.06f * pc.z, 2.0f * base_voxel);
                 if (fabsf(obs_z - pc.z) <= sup_band) {
                     phys_sup = true;
                     if (conf == 1.0f)
                         phys_mvs = true;
                     if (far_obs)
-                        is_far = 1;
-                    break;
+                        phys_far = true;
+                    continue;
                 }
-                const float see_ratio = far_obs ? 1.10f : 1.08f;
-                if (obs_z > pc.z * see_ratio) {
+                if (obs_z > pc.z * 1.08f) {
                     const float ray_cos = fabsf(dot(nrm, rel) * rsqrtf(rel_len2));
-                    if (isfinite(ray_cos) && ray_cos >= 0.30f)
-                        phys_see = true;
+                    if (isfinite(ray_cos) && ray_cos >= 0.30f) {
+                        phys_see08 = true;
+                        if (obs_z > pc.z * 1.10f)
+                            phys_see10 = true;
+                    }
                     if (!phys_wide_past && obs_z > pc.z * 1.15f && check_clear_5x5(f, u, w, pc.z))
                         phys_wide_past = true;
                 }
@@ -868,66 +885,74 @@ namespace tsdf_detail {
             if (phys_sup) {
                 sup_bits[w_idx] |= bit;
                 if (phys_mvs)
-                    has_mvs = 1;
+                    sup_mvs_bits[w_idx] |= bit;
+                if (phys_far)
+                    sup_far_bits[w_idx] |= bit;
             } else {
-                if (phys_see)
-                    see_bits[w_idx] |= bit;
+                if (phys_see08)
+                    see08_bits[w_idx] |= bit;
+                if (phys_see10)
+                    see10_bits[w_idx] |= bit;
                 if (phys_wide_past)
                     wide_past_bits[w_idx] |= bit;
             }
             fi = group_end;
         }
-        has_mvs_sup_out[i] = has_mvs;
-        is_far_out[i] = is_far;
     }
 
-    // Pass 4b: Exact FP32, zero-compression, order-independent visibility decision matching
-    // initial fusion's source-relative strict-majority see-through and per-source wide-parallax rules.
+    // Pass 4b: Exact FP32, zero-compression, order-independent per-source visibility decision
+    // matching initial fusion's source-relative far-field see-through and wide-parallax rules.
     __global__ void build_tsdf_keep_kernel(const float3* points, const float3* phys_centers,
                                            const int count, const int bit_words,
-                                           const uint32_t* sup_bits, const uint32_t* see_bits,
-                                           const uint32_t* wide_past_bits,
-                                           const uint8_t* has_mvs_sup_arr, const uint8_t* is_far_arr,
-                                           int* keep) {
+                                           const uint32_t* sup_bits, const uint32_t* sup_mvs_bits,
+                                           const uint32_t* sup_far_bits,
+                                           const uint32_t* see08_bits, const uint32_t* see10_bits,
+                                           const uint32_t* wide_past_bits, int* keep) {
         const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         if (i >= count)
             return;
         const size_t base = static_cast<size_t>(i) * static_cast<size_t>(bit_words);
         int total_sup = 0;
-        int total_see = 0;
+        int total_see08 = 0;
+        int total_see10 = 0;
         int total_wide_past = 0;
         for (int w = 0; w < bit_words; ++w) {
             total_sup += __popc(sup_bits[base + w]);
-            total_see += __popc(see_bits[base + w]);
+            total_see08 += __popc(see08_bits[base + w]);
+            total_see10 += __popc(see10_bits[base + w]);
             total_wide_past += __popc(wide_past_bits[base + w]);
         }
 
-        // Rule 1: Source-relative strict-majority see-through (source photograph excluded from
-        // supporter count, matching depth_fusion.cu:582-588).
-        const int other_sup = total_sup > 0 ? (total_sup - 1) : 0;
-        const int min_see = (has_mvs_sup_arr[i] || is_far_arr[i]) ? 3 : 2;
-        if (total_see >= min_see && total_see > other_sup) {
-            keep[i] = 0;
-            return;
-        }
-
-        // Rule 2: Exact FP32 per-source wide-parallax check across all supporting/wide-past pairs.
-        if (total_wide_past == 0) {
-            keep[i] = 1;
-            return;
-        }
         if (total_sup == 0) {
-            keep[i] = 0;
+            keep[i] = (total_see08 >= 2 || total_wide_past > 0) ? 0 : 1;
             return;
         }
 
+        const int other_sup = total_sup - 1;
         const float3 p = points[i];
         bool any_surviving = false;
         for (int ws = 0; ws < bit_words && !any_surviving; ++ws) {
             uint32_t sm = sup_bits[base + ws];
+            const uint32_t mvs_word = sup_mvs_bits[base + ws];
+            const uint32_t far_word = sup_far_bits[base + ws];
             while (sm != 0u) {
                 const int b = __ffs(static_cast<int>(sm)) - 1;
+                const uint32_t s_bit = uint32_t{1} << b;
                 sm &= (sm - 1u);
+
+                // Rule 1: Source-relative strict-majority see-through (matching depth_fusion.cu:285-289, 453-470, 598-604).
+                const bool s_mvs = (mvs_word & s_bit) != 0u;
+                const bool s_far = (far_word & s_bit) != 0u;
+                const int see_count = s_far ? total_see10 : total_see08;
+                const int min_see = (s_mvs || s_far) ? 3 : 2;
+                if (see_count >= min_see && see_count > other_sup)
+                    continue;
+
+                // Rule 2: Exact FP32 per-source wide-parallax check across all supporting/wide-past pairs.
+                if (total_wide_past == 0) {
+                    any_surviving = true;
+                    break;
+                }
                 const int s_id = (ws << 5) + b;
                 const float3 rs_raw = sub(p, phys_centers[s_id]);
                 const float rs2 = dot(rs_raw, rs_raw);
@@ -1331,6 +1356,7 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
             // splitting faces belonging to the same physical photograph across batch boundaries.
             bool integrated_any_normals = false;
             bool integrated_missing_normals = false;
+            std::vector<float> view_median_depths(inputs.size(), -1.0f);
             const unsigned voxel_blocks = unsigned((total_voxels + 255) / 256);
             for (size_t begin = 0; begin < ordered_inputs.size() && !stop.stop_requested();) {
                 const size_t batch_begin = begin;
@@ -1365,6 +1391,8 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
                     if (!depth_cpu.is_valid() || depth_cpu.dtype() != DataType::Float32 || depth_cpu.numel() != pixels)
                         continue;
                     depth_cpu = depth_cpu.device() == Device::CPU ? depth_cpu.contiguous() : depth_cpu.cpu().contiguous();
+                    if (!in.monocular && view_median_depths[i] < 0.0f)
+                        view_median_depths[i] = compute_view_median_depth(depth_cpu);
                     auto rgb_cpu = carve_cpu_rgb(in);
                     if (!rgb_cpu.is_valid())
                         continue;
@@ -1503,10 +1531,12 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
             auto normals = Tensor::empty({size_t(extracted), 3}, Device::CUDA, DataType::Float32);
             auto colors = Tensor::empty({size_t(extracted), 3}, Device::CUDA, DataType::Float32);
             auto extracted_voxels = Tensor::empty({size_t(extracted)}, Device::CUDA, DataType::Int32);
+            auto extracted_levels = Tensor::empty({size_t(extracted)}, Device::CUDA, DataType::UInt8);
             home_cuda(points, stream);
             home_cuda(normals, stream);
             home_cuda(colors, stream);
             home_cuda(extracted_voxels, stream);
+            home_cuda(extracted_levels, stream);
             gather_tsdf_points_kernel<<<voxel_blocks, 256, 0, stream>>>(
                 brick_count, origin, base_voxel, base_trunc, kMaxAdaptiveLevels,
                 reinterpret_cast<const uint64_t*>(table_keys.data_ptr()), table_slots.ptr<int>(), table_cap,
@@ -1518,7 +1548,7 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
                 reinterpret_cast<float3*>(points.data_ptr()),
                 reinterpret_cast<float3*>(normals.data_ptr()),
                 reinterpret_cast<float3*>(colors.data_ptr()),
-                extracted_voxels.ptr<int>());
+                extracted_voxels.ptr<int>(), extracted_levels.ptr<uint8_t>());
             check(cudaGetLastError());
             check(cudaStreamSynchronize(stream));
 
@@ -1534,110 +1564,141 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
             offsets_gpu = {};
             locations_gpu = {};
 
-            // Pass 4: Exact FP32, zero-compression, order-independent visibility filter matching
-            // initial fusion's source-relative strict-majority see-through and per-source wide-parallax rules.
+            // Pass 4: Exact FP32, zero-compression, order-independent per-source visibility filter
+            // matching initial fusion's source-relative far-field see-through and wide-parallax rules.
             Tensor tsdf_keep_offsets;
             int kept_tsdf = extracted;
             if (any_non_monocular && next_physical_image >= 3 && !stop.stop_requested()) {
                 const int bit_words = (next_physical_image + 31) / 32;
-                auto sup_bits_gpu = Tensor::zeros({size_t(extracted) * size_t(bit_words)}, Device::CUDA, DataType::Int32);
-                auto see_bits_gpu = Tensor::zeros({size_t(extracted) * size_t(bit_words)}, Device::CUDA, DataType::Int32);
-                auto wide_past_bits_gpu =
-                    Tensor::zeros({size_t(extracted) * size_t(bit_words)}, Device::CUDA, DataType::Int32);
-                auto has_mvs_sup_gpu = Tensor::zeros({size_t(extracted)}, Device::CUDA, DataType::UInt8);
-                auto is_far_gpu = Tensor::zeros({size_t(extracted)}, Device::CUDA, DataType::UInt8);
+                const size_t bytes_per_point = size_t(bit_words) * 6 * sizeof(uint32_t);
+                size_t pass4_free = 0, pass4_total = 0;
+                size_t pass4_budget = 256ull << 20;
+                if (cudaMemGetInfo(&pass4_free, &pass4_total) == cudaSuccess && pass4_free > 0)
+                    pass4_budget = std::min<size_t>(256ull << 20, pass4_free / 3);
+                const int max_chunk = std::max(1, extracted);
+                const int min_chunk = std::min(16384, max_chunk);
+                const size_t budget_pts = std::max<size_t>(1, pass4_budget / std::max<size_t>(1, bytes_per_point));
+                const int point_chunk = std::clamp<int>(
+                    static_cast<int>(std::min<size_t>(budget_pts, static_cast<size_t>(max_chunk))),
+                    min_chunk, max_chunk);
+
+                auto sup_bits_gpu = Tensor::empty({size_t(point_chunk) * size_t(bit_words)}, Device::CUDA, DataType::Int32);
+                auto sup_mvs_bits_gpu = Tensor::empty({size_t(point_chunk) * size_t(bit_words)}, Device::CUDA, DataType::Int32);
+                auto sup_far_bits_gpu = Tensor::empty({size_t(point_chunk) * size_t(bit_words)}, Device::CUDA, DataType::Int32);
+                auto see08_bits_gpu = Tensor::empty({size_t(point_chunk) * size_t(bit_words)}, Device::CUDA, DataType::Int32);
+                auto see10_bits_gpu = Tensor::empty({size_t(point_chunk) * size_t(bit_words)}, Device::CUDA, DataType::Int32);
+                auto wide_past_bits_gpu = Tensor::empty({size_t(point_chunk) * size_t(bit_words)}, Device::CUDA, DataType::Int32);
                 auto phys_centers_cpu =
                     Tensor::empty({physical_centers.size() * sizeof(float3)}, Device::CPU, DataType::UInt8);
                 std::memcpy(phys_centers_cpu.ptr<uint8_t>(), physical_centers.data(),
                             physical_centers.size() * sizeof(float3));
                 auto phys_centers_gpu = phys_centers_cpu.to(Device::CUDA, stream);
-                home_cuda(sup_bits_gpu, stream);
-                home_cuda(see_bits_gpu, stream);
-                home_cuda(wide_past_bits_gpu, stream);
-                home_cuda(has_mvs_sup_gpu, stream);
-                home_cuda(is_far_gpu, stream);
-                home_cuda(phys_centers_gpu, stream);
-                const unsigned pt_blocks = unsigned((extracted + 255) / 256);
-
-                for (size_t begin = 0; begin < ordered_inputs.size() && !stop.stop_requested();) {
-                    const size_t batch_begin = begin;
-                    size_t end = batch_begin;
-                    while (end < ordered_inputs.size()) {
-                        const int phys = physical_ids[ordered_inputs[end]];
-                        size_t group_end = end + 1;
-                        while (group_end < ordered_inputs.size() && physical_ids[ordered_inputs[group_end]] == phys)
-                            ++group_end;
-                        if (end > batch_begin && (group_end - batch_begin) > batch_views)
-                            break;
-                        end = group_end;
-                    }
-                    begin = end;
-                    std::vector<Frame> batch_frames;
-                    std::vector<Tensor> uploads;
-                    std::vector<Tensor> cpu_keep;
-                    batch_frames.reserve(end - batch_begin);
-                    uploads.reserve((end - batch_begin) * 2);
-                    cpu_keep.reserve((end - batch_begin) * 2);
-                    for (size_t oi = batch_begin; oi < end; ++oi) {
-                        const size_t i = ordered_inputs[oi];
-                        const auto& in = inputs[i];
-                        if (in.monocular)
-                            continue;
-                        auto depth_cpu = carve_cpu_depth(in);
-                        if (!depth_cpu.is_valid())
-                            continue;
-                        const size_t pixels = size_t(in.width) * size_t(in.height);
-                        Frame f{};
-                        fill_frame_meta(f, in);
-                        f.physical_image = physical_ids[i];
-                        cpu_keep.push_back(depth_cpu);
-                        uploads.push_back(depth_cpu.to(Device::CUDA, stream));
-                        home_cuda(uploads.back(), stream);
-                        f.depth = uploads.back().ptr<float>();
-                        if (in.confidence.is_valid() && in.confidence.dtype() == DataType::Float32 &&
-                            in.confidence.numel() == pixels) {
-                            auto conf_cpu = in.confidence.device() == Device::CPU ? in.confidence.contiguous()
-                                                                                  : in.confidence.cpu().contiguous();
-                            cpu_keep.push_back(conf_cpu);
-                            uploads.push_back(conf_cpu.to(Device::CUDA, stream));
-                            home_cuda(uploads.back(), stream);
-                            f.confidence = uploads.back().ptr<float>();
-                        }
-                        batch_frames.push_back(f);
-                    }
-                    if (batch_frames.empty())
-                        continue;
-                    auto frames_cpu = Tensor::empty({batch_frames.size() * sizeof(Frame)}, Device::CPU, DataType::UInt8);
-                    std::memcpy(frames_cpu.ptr<uint8_t>(), batch_frames.data(), batch_frames.size() * sizeof(Frame));
-                    auto frames_gpu = frames_cpu.to(Device::CUDA, stream);
-                    home_cuda(frames_gpu, stream);
-                    tsdf_visibility_collect_kernel<<<pt_blocks, 256, 0, stream>>>(
-                        reinterpret_cast<const float3*>(points.data_ptr()),
-                        reinterpret_cast<const float3*>(normals.data_ptr()),
-                        extracted, reinterpret_cast<const Frame*>(frames_gpu.data_ptr()),
-                        int(batch_frames.size()), base_voxel, scene_span, max_dist, bit_words,
-                        reinterpret_cast<uint32_t*>(sup_bits_gpu.data_ptr()),
-                        reinterpret_cast<uint32_t*>(see_bits_gpu.data_ptr()),
-                        reinterpret_cast<uint32_t*>(wide_past_bits_gpu.data_ptr()),
-                        has_mvs_sup_gpu.ptr<uint8_t>(), is_far_gpu.ptr<uint8_t>());
-                    check(cudaGetLastError());
-                    check(cudaStreamSynchronize(stream));
-                }
-                if (stop.stop_requested())
-                    return false;
-
                 tsdf_keep_offsets = Tensor::zeros({size_t(extracted) + 1}, Device::CUDA, DataType::Int32);
+                home_cuda(sup_bits_gpu, stream);
+                home_cuda(sup_mvs_bits_gpu, stream);
+                home_cuda(sup_far_bits_gpu, stream);
+                home_cuda(see08_bits_gpu, stream);
+                home_cuda(see10_bits_gpu, stream);
+                home_cuda(wide_past_bits_gpu, stream);
+                home_cuda(phys_centers_gpu, stream);
                 home_cuda(tsdf_keep_offsets, stream);
-                build_tsdf_keep_kernel<<<pt_blocks, 256, 0, stream>>>(
-                    reinterpret_cast<const float3*>(points.data_ptr()),
-                    reinterpret_cast<const float3*>(phys_centers_gpu.data_ptr()),
-                    extracted, bit_words,
-                    reinterpret_cast<const uint32_t*>(sup_bits_gpu.data_ptr()),
-                    reinterpret_cast<const uint32_t*>(see_bits_gpu.data_ptr()),
-                    reinterpret_cast<const uint32_t*>(wide_past_bits_gpu.data_ptr()),
-                    has_mvs_sup_gpu.ptr<uint8_t>(), is_far_gpu.ptr<uint8_t>(),
-                    tsdf_keep_offsets.ptr<int>());
-                check(cudaGetLastError());
+
+                for (int pt_begin = 0; pt_begin < extracted && !stop.stop_requested(); pt_begin += point_chunk) {
+                    const int chunk_count = std::min(point_chunk, extracted - pt_begin);
+                    const size_t chunk_bit_bytes = size_t(chunk_count) * size_t(bit_words) * sizeof(uint32_t);
+                    check(cudaMemsetAsync(sup_bits_gpu.data_ptr(), 0, chunk_bit_bytes, stream));
+                    check(cudaMemsetAsync(sup_mvs_bits_gpu.data_ptr(), 0, chunk_bit_bytes, stream));
+                    check(cudaMemsetAsync(sup_far_bits_gpu.data_ptr(), 0, chunk_bit_bytes, stream));
+                    check(cudaMemsetAsync(see08_bits_gpu.data_ptr(), 0, chunk_bit_bytes, stream));
+                    check(cudaMemsetAsync(see10_bits_gpu.data_ptr(), 0, chunk_bit_bytes, stream));
+                    check(cudaMemsetAsync(wide_past_bits_gpu.data_ptr(), 0, chunk_bit_bytes, stream));
+                    const unsigned pt_blocks = unsigned((chunk_count + 255) / 256);
+                    const float3* chunk_pts = reinterpret_cast<const float3*>(points.data_ptr()) + pt_begin;
+                    const float3* chunk_nrms = reinterpret_cast<const float3*>(normals.data_ptr()) + pt_begin;
+
+                    for (size_t begin = 0; begin < ordered_inputs.size() && !stop.stop_requested();) {
+                        const size_t batch_begin = begin;
+                        size_t end = batch_begin;
+                        while (end < ordered_inputs.size()) {
+                            const int phys = physical_ids[ordered_inputs[end]];
+                            size_t group_end = end + 1;
+                            while (group_end < ordered_inputs.size() && physical_ids[ordered_inputs[group_end]] == phys)
+                                ++group_end;
+                            if (end > batch_begin && (group_end - batch_begin) > batch_views)
+                                break;
+                            end = group_end;
+                        }
+                        begin = end;
+                        std::vector<Frame> batch_frames;
+                        std::vector<Tensor> uploads;
+                        std::vector<Tensor> cpu_keep;
+                        batch_frames.reserve(end - batch_begin);
+                        uploads.reserve((end - batch_begin) * 2);
+                        cpu_keep.reserve((end - batch_begin) * 2);
+                        for (size_t oi = batch_begin; oi < end; ++oi) {
+                            const size_t i = ordered_inputs[oi];
+                            const auto& in = inputs[i];
+                            if (in.monocular)
+                                continue;
+                            auto depth_cpu = carve_cpu_depth(in);
+                            if (!depth_cpu.is_valid())
+                                continue;
+                            if (view_median_depths[i] < 0.0f)
+                                view_median_depths[i] = compute_view_median_depth(depth_cpu);
+                            const size_t pixels = size_t(in.width) * size_t(in.height);
+                            Frame f{};
+                            fill_frame_meta(f, in);
+                            f.physical_image = physical_ids[i];
+                            f.median_depth = view_median_depths[i];
+                            cpu_keep.push_back(depth_cpu);
+                            uploads.push_back(depth_cpu.to(Device::CUDA, stream));
+                            home_cuda(uploads.back(), stream);
+                            f.depth = uploads.back().ptr<float>();
+                            if (in.confidence.is_valid() && in.confidence.dtype() == DataType::Float32 &&
+                                in.confidence.numel() == pixels) {
+                                auto conf_cpu = in.confidence.device() == Device::CPU ? in.confidence.contiguous()
+                                                                                      : in.confidence.cpu().contiguous();
+                                cpu_keep.push_back(conf_cpu);
+                                uploads.push_back(conf_cpu.to(Device::CUDA, stream));
+                                home_cuda(uploads.back(), stream);
+                                f.confidence = uploads.back().ptr<float>();
+                            }
+                            batch_frames.push_back(f);
+                        }
+                        if (batch_frames.empty())
+                            continue;
+                        auto frames_cpu = Tensor::empty({batch_frames.size() * sizeof(Frame)}, Device::CPU, DataType::UInt8);
+                        std::memcpy(frames_cpu.ptr<uint8_t>(), batch_frames.data(), batch_frames.size() * sizeof(Frame));
+                        auto frames_gpu = frames_cpu.to(Device::CUDA, stream);
+                        home_cuda(frames_gpu, stream);
+                        tsdf_visibility_collect_kernel<<<pt_blocks, 256, 0, stream>>>(
+                            chunk_pts, chunk_nrms, chunk_count,
+                            reinterpret_cast<const Frame*>(frames_gpu.data_ptr()),
+                            int(batch_frames.size()), base_voxel, max_dist, bit_words,
+                            reinterpret_cast<uint32_t*>(sup_bits_gpu.data_ptr()),
+                            reinterpret_cast<uint32_t*>(sup_mvs_bits_gpu.data_ptr()),
+                            reinterpret_cast<uint32_t*>(sup_far_bits_gpu.data_ptr()),
+                            reinterpret_cast<uint32_t*>(see08_bits_gpu.data_ptr()),
+                            reinterpret_cast<uint32_t*>(see10_bits_gpu.data_ptr()),
+                            reinterpret_cast<uint32_t*>(wide_past_bits_gpu.data_ptr()));
+                        check(cudaGetLastError());
+                        check(cudaStreamSynchronize(stream));
+                    }
+                    if (stop.stop_requested())
+                        return false;
+
+                    build_tsdf_keep_kernel<<<pt_blocks, 256, 0, stream>>>(
+                        chunk_pts, reinterpret_cast<const float3*>(phys_centers_gpu.data_ptr()),
+                        chunk_count, bit_words,
+                        reinterpret_cast<const uint32_t*>(sup_bits_gpu.data_ptr()),
+                        reinterpret_cast<const uint32_t*>(sup_mvs_bits_gpu.data_ptr()),
+                        reinterpret_cast<const uint32_t*>(sup_far_bits_gpu.data_ptr()),
+                        reinterpret_cast<const uint32_t*>(see08_bits_gpu.data_ptr()),
+                        reinterpret_cast<const uint32_t*>(see10_bits_gpu.data_ptr()),
+                        reinterpret_cast<const uint32_t*>(wide_past_bits_gpu.data_ptr()),
+                        tsdf_keep_offsets.ptr<int>() + pt_begin);
+                    check(cudaGetLastError());
+                }
                 auto kp_ptr = thrust::device_pointer_cast(tsdf_keep_offsets.ptr<int>());
                 thrust::exclusive_scan(thrust::cuda::par.on(stream), kp_ptr, kp_ptr + extracted + 1, kp_ptr);
                 check(cudaMemcpyAsync(&kept_tsdf, tsdf_keep_offsets.ptr<int>() + extracted,
@@ -1648,8 +1709,11 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
             if (kept_tsdf < 64 || stop.stop_requested())
                 return false;
 
-            // Mark surviving extracted voxels (post wide-parallax filter) and preserve existing
-            // validated points outside their 3x3x3 voxel neighborhoods and outside carved free space.
+            // Count surviving extracted points per adaptive level and preserve existing validated
+            // points outside surviving 3x3x3 voxel neighborhoods and outside carved free space.
+            auto level_counts_gpu = Tensor::zeros({size_t(kMaxAdaptiveLevels) * sizeof(unsigned long long)},
+                                                  Device::CUDA, DataType::UInt8);
+            home_cuda(level_counts_gpu, stream);
             Tensor existing_offsets_gpu;
             int preserved_existing = 0;
             if (existing_count > 0) {
@@ -1657,9 +1721,10 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
                 auto surviving_bits = Tensor::zeros({bit_words}, Device::CUDA, DataType::Int32);
                 home_cuda(surviving_bits, stream);
                 mark_surviving_voxels_kernel<<<unsigned((extracted + 255) / 256), 256, 0, stream>>>(
-                    extracted_voxels.ptr<int>(),
+                    extracted_voxels.ptr<int>(), extracted_levels.ptr<uint8_t>(),
                     tsdf_keep_offsets.is_valid() ? tsdf_keep_offsets.ptr<int>() : nullptr,
-                    extracted, reinterpret_cast<uint32_t*>(surviving_bits.data_ptr()));
+                    extracted, reinterpret_cast<uint32_t*>(surviving_bits.data_ptr()),
+                    reinterpret_cast<unsigned long long*>(level_counts_gpu.data_ptr()));
                 check(cudaGetLastError());
                 existing_offsets_gpu = Tensor::zeros({existing_count + 1}, Device::CUDA, DataType::Int32);
                 home_cuda(existing_offsets_gpu, stream);
@@ -1676,8 +1741,21 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
                 check(cudaMemcpyAsync(&preserved_existing, existing_offsets_gpu.ptr<int>() + existing_count,
                                       sizeof(int), cudaMemcpyDeviceToHost, stream));
                 check(cudaStreamSynchronize(stream));
+            } else {
+                mark_surviving_voxels_kernel<<<unsigned((extracted + 255) / 256), 256, 0, stream>>>(
+                    extracted_voxels.ptr<int>(), extracted_levels.ptr<uint8_t>(),
+                    tsdf_keep_offsets.is_valid() ? tsdf_keep_offsets.ptr<int>() : nullptr,
+                    extracted, nullptr,
+                    reinterpret_cast<unsigned long long*>(level_counts_gpu.data_ptr()));
+                check(cudaGetLastError());
             }
+            std::array<unsigned long long, kMaxAdaptiveLevels> level_counts_host{};
+            check(cudaMemcpyAsync(level_counts_host.data(), level_counts_gpu.data_ptr(),
+                                  sizeof(level_counts_host), cudaMemcpyDeviceToHost, stream));
+            check(cudaStreamSynchronize(stream));
             extracted_voxels = {};
+            extracted_levels = {};
+            level_counts_gpu = {};
             existing_carved_empty = {};
             table_keys = {};
             table_slots = {};
@@ -1731,6 +1809,9 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
             result.surface_consolidation.enabled = true;
             result.surface_consolidation.points = final_count;
             result.surface_consolidation.carving_views = inputs.size();
+            for (int lvl = 0; lvl < kMaxAdaptiveLevels; ++lvl)
+                result.surface_consolidation.tsdf_level_points[size_t(lvl)] =
+                    static_cast<size_t>(level_counts_host[size_t(lvl)]);
             return true;
         } catch (const std::exception& error) {
             if (!is_allocation_exception(error))

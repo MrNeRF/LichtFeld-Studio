@@ -6,6 +6,7 @@
 #include "rig_video.hpp"
 #include "slam/capture_mask.hpp"
 #include "slam/session.hpp"
+#include <io/capture_range.hpp>
 
 #include <array>
 #include <cstddef>
@@ -60,6 +61,84 @@ namespace lfs::slam {
         std::vector<uint64_t> eligible_frames;
         std::vector<double> eligible_times;
     };
+
+    struct RigClipTimelineInfo {
+        double start_offset = 0.0;
+        uint64_t start_frame = 0;
+        double duration = 0.0;
+        double fps = 30.0;
+        uint64_t frame_count = 0;
+        bool skip_mask_probe = false;
+    };
+
+    enum class RigFrameDecision : uint8_t {
+        Keep,
+        Skip,
+        SeekLocal,
+        JumpClip,
+        Stop,
+    };
+
+    struct RigFrameStepResult {
+        RigFrameDecision decision = RigFrameDecision::Skip;
+        size_t target_clip = 0;
+        double target_clip_offset = 0.0;
+        double seek_local_time = 0.0;
+        double global_time = 0.0;
+    };
+
+    // Shared multi-clip temporal selection state machine used by both offline decoding and
+    // operator-mask prepass planning so clip transitions (including fully excluded intermediate
+    // clips), seek-induced cadence resets, density filters, and frame limits stay identical.
+    struct RigClipSelectionState {
+        std::vector<RigClipTimelineInfo> clips;
+        io::CaptureRange range;
+        std::vector<io::CaptureSpan> kept_segments;
+        double total_duration = 0.0;
+        double target_fps = 30.0;
+        bool use_range = false;
+        bool realtime = false;
+        size_t maximum_frames = 0;
+
+        size_t clip_index = 0;
+        double active_clip_offset = 0.0;
+        double local_next_time = 0.0;
+        size_t density_clip_index = std::numeric_limits<size_t>::max();
+        size_t density_kept_count = 0;
+        bool density_has_kept_time = false;
+        double density_last_kept_time = 0.0;
+        bool has_emitted = false;
+        double last_emitted_global_t = 0.0;
+        size_t emitted_count = 0;
+
+        void reset(std::vector<RigClipTimelineInfo> clip_list,
+                   const io::CaptureRange& capture_range,
+                   double total_dur,
+                   double initial_seek_time,
+                   double fps,
+                   bool is_realtime,
+                   size_t max_frames);
+
+        [[nodiscard]] bool reachedLimit() const noexcept {
+            return maximum_frames > 0 && emitted_count >= maximum_frames;
+        }
+
+        // Advance when the current clip reaches EOF. Returns false if decoding should stop.
+        [[nodiscard]] bool advanceToNextClip();
+
+        // Evaluate the next decoded frame at local_t in clip_index and update selection state.
+        [[nodiscard]] RigFrameStepResult evaluateFrame(double local_t);
+    };
+
+    // Plans per-clip operator-mask spans using the shared RigClipSelectionState state machine.
+    [[nodiscard]] std::vector<OperatorMaskSpan> planOperatorMaskSpans(
+        std::span<const RigClipTimelineInfo> clips,
+        const io::CaptureRange& range,
+        double total_duration,
+        double initial_seek_time,
+        double target_fps,
+        size_t maximum_frames,
+        const std::vector<double>* source_frame_times = nullptr);
 
     // Resolves sorted, unique eligible (local_ordinal, local_timestamp) pairs bounded by
     // clip_first..clip_stop, segments, and max_frames.

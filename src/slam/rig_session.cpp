@@ -729,17 +729,26 @@ namespace lfs::slam {
         std::vector<ClipEntry> clip_entries;
         size_t decode_clip_index = 0;
         size_t tracker_clip_index = 0;
-        size_t density_clip_index = std::numeric_limits<size_t>::max();
-        size_t density_kept_count = 0;
-        bool density_has_kept_time = false;
-        double density_last_kept_time = 0.0;
         uint64_t pair_index_base = 0;
         uint64_t last_emitted_pair_index = 0;
-        double last_emitted_global_t = 0.0;
         double active_clip_offset = 0.0;
-        bool has_emitted_pair = false;
-        double decode_local_next_time = 0.0;
+        RigClipSelectionState clip_selection;
         RigVideoOptions base_reader_options;
+        std::vector<RigClipTimelineInfo> clipTimelineInfos() const {
+            std::vector<RigClipTimelineInfo> infos;
+            infos.reserve(clip_entries.size());
+            for (const auto& entry : clip_entries) {
+                infos.push_back(RigClipTimelineInfo{
+                    .start_offset = entry.start_offset,
+                    .start_frame = entry.start_frame,
+                    .duration = entry.duration,
+                    .fps = entry.fps,
+                    .frame_count = entry.frame_count,
+                    .skip_mask_probe = static_cast<bool>(entry.metadata->vi_mcap),
+                });
+            }
+            return infos;
+        }
         Clock::time_point source_epoch{};
         bool has_source_epoch = false;
         std::unordered_set<uint64_t> clip_start_pair_indices;
@@ -764,16 +773,17 @@ namespace lfs::slam {
                 return;
             }
             const std::array<bool, 2> lenses{true, true};
-            const auto global_kept = options.range.keptSegments(total_duration);
             const double target_fps =
                 (std::isfinite(options.target_fps) && options.target_fps > 0.0) ? options.target_fps : 30.0;
-            const bool bounded_frames = options.maximum_frames > 0;
-            size_t remaining_frames = bounded_frames ? options.maximum_frames : std::numeric_limits<size_t>::max();
-            const bool use_range = !options.range.isDefault(total_duration);
             const bool use_source_times =
                 options.capture_source &&
                 options.capture_source->kind() != CaptureSourceKind::ImageFolder &&
                 !options.capture_source->frameTimes(0).empty();
+            const std::vector<double>* src_times =
+                use_source_times ? &options.capture_source->frameTimes(0) : nullptr;
+            const auto planned_spans = planOperatorMaskSpans(
+                clipTimelineInfos(), options.range, total_duration, begin,
+                target_fps, options.maximum_frames, src_times);
 
             std::array<std::vector<CaptureMaskSpec::AutomaticMask>, 2> collected;
             size_t masked_clips = 0;
@@ -781,121 +791,12 @@ namespace lfs::slam {
             size_t missing_clips = 0;
             size_t attempted_clips = 0;
             bool any_cancelled = false;
-            double pending_clip_seek_global = -1.0;
             for (size_t i = 0; i < clip_entries.size() && !stop.stop_requested(); ++i) {
                 const auto& entry = clip_entries[i];
-                if (entry.metadata->vi_mcap || entry.duration <= 0.0 || remaining_frames == 0)
+                const auto& span = planned_spans[i];
+                if (entry.metadata->vi_mcap || entry.duration <= 0.0 || span.eligible_frames.empty())
                     continue;
-                const double next_clip_offset =
-                    (i + 1 < clip_entries.size()) ? clip_entries[i + 1].start_offset
-                                                  : std::numeric_limits<double>::infinity();
-                if (pending_clip_seek_global >= 0.0 && pending_clip_seek_global >= next_clip_offset - 1e-3)
-                    continue;
-                if (std::isinf(pending_clip_seek_global))
-                    break;
                 const double src_fps = entry.fps > 0.0 ? entry.fps : target_fps;
-                const uint64_t frame_count =
-                    entry.frame_count > 0
-                        ? entry.frame_count
-                        : static_cast<uint64_t>(std::max<int64_t>(0, std::llround(entry.duration * src_fps)));
-                if (frame_count == 0)
-                    continue;
-
-                OperatorMaskSpan span;
-                span.clip_first = entry.start_frame;
-                span.clip_stop = entry.start_frame + frame_count;
-                for (const auto& seg : global_kept) {
-                    const double s = std::max({0.0, begin - entry.start_offset, seg.start - entry.start_offset});
-                    const double e = std::min(entry.duration, seg.end - entry.start_offset);
-                    if (e >= s)
-                        span.segments.emplace_back(s, e);
-                }
-                if (span.segments.empty())
-                    continue;
-
-                const auto [clip_density_mode, clip_density_param] =
-                    options.range.resolvedClipDensity(static_cast<size_t>(entry.start_frame));
-                const size_t every_n_step =
-                    clip_density_mode == io::CaptureDensityMode::EveryNth
-                        ? static_cast<size_t>(std::max(1LL, std::llround(clip_density_param)))
-                        : size_t{1};
-                const double fps_min_dt =
-                    clip_density_mode == io::CaptureDensityMode::Fps
-                        ? (1.0 / std::max(1e-3, clip_density_param))
-                        : 0.0;
-                const std::vector<double>* src_times =
-                    use_source_times ? &options.capture_source->frameTimes(0) : nullptr;
-                const bool clip_has_src_times =
-                    src_times != nullptr && (entry.start_frame + frame_count) <= src_times->size();
-                const double clip_src_t0 = clip_has_src_times ? (*src_times)[entry.start_frame] : 0.0;
-
-                double next_local_target_t = 0.0;
-                if (pending_clip_seek_global >= 0.0) {
-                    next_local_target_t = std::max(0.0, pending_clip_seek_global - entry.start_offset);
-                    pending_clip_seek_global = -1.0;
-                }
-                size_t density_kept_count = 0;
-                bool density_has_kept_time = false;
-                double density_last_kept_time = 0.0;
-                for (uint64_t local_idx = 0; local_idx < frame_count; ++local_idx) {
-                    const double local_t = clip_has_src_times
-                                               ? std::max(0.0, (*src_times)[entry.start_frame + local_idx] - clip_src_t0)
-                                               : double(local_idx) / src_fps;
-                    if (local_t + 1e-6 < next_local_target_t)
-                        continue;
-                    const double global_t = entry.start_offset + local_t;
-                    if (global_t + 1e-3 < begin)
-                        continue;
-                    next_local_target_t = local_t + 1.0 / target_fps - 0.001;
-                    if (use_range) {
-                        if (options.range.out_time >= 0.0 && global_t > options.range.out_time + 1e-3) {
-                            pending_clip_seek_global = std::numeric_limits<double>::infinity();
-                            break;
-                        }
-                        if (!options.range.isTimeKept(global_t, 1e-3)) {
-                            // Mirror offline decode's exact seek-induced cadence reset both across
-                            // clip boundaries and across intra-clip gaps > 1.5 s.
-                            double next_kept = -1.0;
-                            for (const auto& seg : global_kept) {
-                                if (seg.end > global_t + 1e-3) {
-                                    next_kept = std::max(seg.start, global_t + 1e-3);
-                                    break;
-                                }
-                            }
-                            if (next_kept < 0.0) {
-                                pending_clip_seek_global = std::numeric_limits<double>::infinity();
-                                break;
-                            }
-                            if (next_kept >= next_clip_offset - 1e-3) {
-                                pending_clip_seek_global = next_kept;
-                                break;
-                            }
-                            if (next_kept > global_t + 1.5)
-                                next_local_target_t = std::max(0.0, next_kept - entry.start_offset);
-                            continue;
-                        }
-                        const size_t kept_ordinal = density_kept_count++;
-                        if (clip_density_mode == io::CaptureDensityMode::EveryNth) {
-                            if (every_n_step > 1 && (kept_ordinal % every_n_step) != 0)
-                                continue;
-                        } else if (clip_density_mode == io::CaptureDensityMode::Fps) {
-                            if (density_has_kept_time && (global_t - density_last_kept_time) < (fps_min_dt - 1e-3))
-                                continue;
-                        }
-                        density_has_kept_time = true;
-                        density_last_kept_time = global_t;
-                    }
-                    span.eligible_frames.push_back(local_idx);
-                    span.eligible_times.push_back(local_t);
-                    if (bounded_frames && span.eligible_frames.size() >= remaining_frames)
-                        break;
-                }
-                if (span.eligible_frames.empty())
-                    continue;
-                if (bounded_frames) {
-                    span.max_frames = span.eligible_frames.size();
-                    remaining_frames -= span.eligible_frames.size();
-                }
                 ++attempted_clips;
                 auto found = findOperatorMasks(
                     clipReaderOptions(entry), {entry.start_frame, src_fps}, span, lenses, stop,
@@ -1340,13 +1241,15 @@ namespace lfs::slam {
             if (!std::isfinite(duration) || duration <= 0.0 || options.start_timestamp >= duration)
                 throw std::invalid_argument("Rig start time must precede the end of both video streams");
 
+            clip_selection.reset(
+                clipTimelineInfos(), options.range, total_duration, initial_seek_time,
+                options.target_fps, options.realtime, options.maximum_frames);
+            decode_clip_index = clip_selection.clip_index;
             tracker_clip_index = decode_clip_index;
             active_body_index = clip_entries[decode_clip_index].body_index;
-            openClipReader(decode_clip_index, clip_entries[decode_clip_index].start_offset);
-            const double local_seek = std::max(0.0, initial_seek_time - clip_entries[decode_clip_index].start_offset);
-            if (local_seek > 0.0 && !options.realtime)
-                seekReader(local_seek);
-            decode_local_next_time = local_seek;
+            openClipReader(decode_clip_index, clip_selection.active_clip_offset);
+            if (clip_selection.local_next_time > 0.0 && !options.realtime)
+                seekReader(clip_selection.local_next_time);
             next_time = initial_seek_time;
             if (startup_progress) {
                 startup_progress(SelfCalibProgress{
@@ -2634,29 +2537,37 @@ namespace lfs::slam {
     }
     bool RigTrackingPipeline::decodeNext(PreparedRigFrame& prepared) {
         auto& p = *impl_;
-        if (p.options.maximum_frames && p.prepared_pairs >= p.options.maximum_frames)
+        if (p.clip_selection.reachedLimit())
             return false;
         while (true) {
-            if (!p.nextReaderPair(prepared.frame, p.decode_local_next_time)) {
-                ++p.decode_clip_index;
-                if (p.decode_clip_index >= p.clip_entries.size())
+            if (!p.nextReaderPair(prepared.frame, p.clip_selection.local_next_time)) {
+                if (!p.clip_selection.advanceToNextClip())
                     return false;
-                const double next_offset = std::max(
-                    p.clip_entries[p.decode_clip_index].start_offset,
-                    p.has_emitted_pair ? p.last_emitted_global_t + 1e-3 : 0.0);
-                if (!p.options.range.isDefault(p.duration) &&
-                    p.options.range.out_time >= 0.0 &&
-                    next_offset > p.options.range.out_time + 1e-3) {
-                    return false;
-                }
-                p.openClipReader(p.decode_clip_index, next_offset);
-                p.decode_local_next_time = 0.0;
-                p.pair_index_base = p.has_emitted_pair ? (p.last_emitted_pair_index + 1) : 0;
+                p.decode_clip_index = p.clip_selection.clip_index;
+                p.openClipReader(p.decode_clip_index, p.clip_selection.active_clip_offset);
+                p.pair_index_base = p.clip_selection.has_emitted ? (p.last_emitted_pair_index + 1) : 0;
                 continue;
             }
             const auto& entry = p.clip_entries[p.decode_clip_index];
             const double local_t = prepared.frame.timestamp;
-            p.decode_local_next_time = local_t + 1.0 / p.options.target_fps - 0.001;
+            const auto step = p.clip_selection.evaluateFrame(local_t);
+            if (step.decision == RigFrameDecision::Stop)
+                return false;
+            if (step.decision == RigFrameDecision::JumpClip) {
+                p.decode_clip_index = step.target_clip;
+                p.openClipReader(p.decode_clip_index, step.target_clip_offset);
+                if (step.seek_local_time > 0.0)
+                    p.seekReader(step.seek_local_time);
+                p.pair_index_base = p.clip_selection.has_emitted ? (p.last_emitted_pair_index + 1) : 0;
+                continue;
+            }
+            if (step.decision == RigFrameDecision::SeekLocal) {
+                p.seekReader(step.seek_local_time);
+                continue;
+            }
+            if (step.decision == RigFrameDecision::Skip)
+                continue;
+
             prepared.frame.source_video_index = static_cast<uint32_t>(p.decode_clip_index);
             prepared.frame.source_frame_index =
                 prepared.frame.reader_source_frame_index
@@ -2664,73 +2575,9 @@ namespace lfs::slam {
                     : SourceFrameClock{entry.start_frame, entry.fps}.at(local_t);
             prepared.frame.source_video_path = entry.path;
             prepared.frame.source_local_timestamp = local_t;
-            prepared.frame.timestamp = p.active_clip_offset + local_t;
+            prepared.frame.timestamp = step.global_time;
             prepared.frame.pair_index = p.pair_index_base + prepared.frame.pair_index;
-            p.next_time = prepared.frame.timestamp + 1.0 / p.options.target_fps - 0.001;
-            if (!p.options.range.isDefault(p.duration)) {
-                if (p.options.range.out_time >= 0.0 && prepared.frame.timestamp > p.options.range.out_time + 1e-3)
-                    return false;
-                if (!p.options.range.isTimeKept(prepared.frame.timestamp, 1e-3)) {
-                    if (!p.options.realtime) {
-                        double next_kept = -1.0;
-                        for (const auto& seg : p.options.range.keptSegments(p.duration)) {
-                            if (seg.end > prepared.frame.timestamp + 1e-3) {
-                                next_kept = std::max(seg.start, prepared.frame.timestamp + 1e-3);
-                                break;
-                            }
-                        }
-                        if (next_kept < 0.0)
-                            return false;
-                        if (p.decode_clip_index + 1 < p.clip_entries.size() &&
-                            next_kept >= p.clip_entries[p.decode_clip_index + 1].start_offset - 1e-3) {
-                            size_t target_clip = p.decode_clip_index + 1;
-                            while (target_clip + 1 < p.clip_entries.size() &&
-                                   next_kept >= p.clip_entries[target_clip + 1].start_offset - 1e-3) {
-                                ++target_clip;
-                            }
-                            p.decode_clip_index = target_clip;
-                            const double next_offset = std::max(
-                                p.clip_entries[p.decode_clip_index].start_offset,
-                                p.has_emitted_pair ? p.last_emitted_global_t + 1e-3 : 0.0);
-                            p.openClipReader(p.decode_clip_index, next_offset);
-                            const double seek_local = std::max(0.0, next_kept - p.clip_entries[p.decode_clip_index].start_offset);
-                            if (seek_local > 0.0)
-                                p.seekReader(seek_local);
-                            p.decode_local_next_time = seek_local;
-                            p.pair_index_base = p.has_emitted_pair ? (p.last_emitted_pair_index + 1) : 0;
-                            continue;
-                        }
-                        if (next_kept > prepared.frame.timestamp + 1.5) {
-                            const double seek_local = std::max(0.0, next_kept - p.active_clip_offset);
-                            p.seekReader(seek_local);
-                            p.decode_local_next_time = seek_local;
-                        }
-                    }
-                    continue;
-                }
-                if (p.density_clip_index != p.decode_clip_index) {
-                    p.density_clip_index = p.decode_clip_index;
-                    p.density_kept_count = 0;
-                    p.density_has_kept_time = false;
-                    p.density_last_kept_time = 0.0;
-                }
-                const auto [clip_density_mode, clip_density_param] =
-                    p.options.range.resolvedClipDensity(static_cast<size_t>(entry.start_frame));
-                const size_t kept_ordinal = p.density_kept_count++;
-                if (clip_density_mode == io::CaptureDensityMode::EveryNth) {
-                    const size_t step = static_cast<size_t>(std::max(1LL, std::llround(clip_density_param)));
-                    if (step > 1 && (kept_ordinal % step) != 0)
-                        continue;
-                } else if (clip_density_mode == io::CaptureDensityMode::Fps) {
-                    const double min_dt = 1.0 / std::max(1e-3, clip_density_param);
-                    if (p.density_has_kept_time &&
-                        (prepared.frame.timestamp - p.density_last_kept_time) < (min_dt - 1e-3)) {
-                        continue;
-                    }
-                }
-                p.density_has_kept_time = true;
-                p.density_last_kept_time = prepared.frame.timestamp;
-            }
+            p.next_time = prepared.frame.timestamp + 1.0 / p.clip_selection.target_fps - 0.001;
             prepared.starts_new_clip = (p.decode_clip_index != p.tracker_clip_index);
             if (prepared.starts_new_clip) {
                 p.tracker_clip_index = p.decode_clip_index;
@@ -2741,8 +2588,6 @@ namespace lfs::slam {
             prepared.clip_time_offset = p.active_clip_offset;
             prepared.clip_metadata = entry.metadata;
             p.last_emitted_pair_index = prepared.frame.pair_index;
-            p.last_emitted_global_t = prepared.frame.timestamp;
-            p.has_emitted_pair = true;
             break;
         }
         // Detect circular fisheye aperture edge across the first several frames per body/lens so a single

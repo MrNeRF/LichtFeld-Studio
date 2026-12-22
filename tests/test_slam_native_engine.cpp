@@ -4167,13 +4167,20 @@ TEST(DepthFusionConsolidation, TsdfSurfaceEnforcesWideParallaxVetoAgainstCarried
 
 TEST(DepthFusionConsolidation, TsdfSurfaceCoarseLevelDoesNotLeaveHolesWhenFinerLevelFailsNormalAgreement) {
     using namespace lfs::slam;
-    // Exact adaptive-level setup (base_voxel = 4.0/800 = 0.005 m, res_factor = 1.45, kF = 180):
-    //   Near views (depth = 0.600 m): desired = 1.45*0.6/180 = 0.00483 <= 0.005 -> level 0 (vs0=0.005, tr0=0.0175 m).
-    //   Far views  (depth = 4.000 m): desired = 1.45*4.0/180 = 0.03222, ratio=6.44 -> level 3 (vs3=0.040, tr3=0.140 m).
-    // Near sheet at z = 3.970 m lies 0.030 m (> tr0) from far wall z = 4.000 m so far views cannot
-    // integrate into the level-0 voxel at z = 3.970 m (level-0 agreement = 0.34 < 0.80 -> REJECTED),
-    // yet maps into the SAME coarse level-3 voxel (v0.z=794 -> 794>>3 = 99 = v3.z, tr3=0.140 m) where
-    // the 10 MVS-weighted far views dominate (agreement = 0.89 >= 0.80 -> SURVIVES near z = 3.993 m).
+    // Exact adaptive-level setup (base_voxel = 4.0/800 = 0.005 m, tr0 = 0.0175 m,
+    // vs3 = 0.040 m, tr3 = 0.140 m, res_factor = 1.45, kF = 180):
+    //   24 MVS far views at z = 0.31645833 m observing wall z = 4.000 m (depth = 3.68354167 m):
+    //     desired = 1.45 * 3.68354 / 180 = 0.02967 m, ratio = 5.935 >= 2^2.5 -> level 3.
+    //   2 near views at z = 3.255 m observing conflicting-normal sheet z = 3.9525 m (depth = 0.6975 m):
+    //     desired = 1.45 * 0.6975 / 180 = 0.005619 m, ratio = 1.124 < sqrt(2) -> level 0.
+    // Mean camera origin Z = (24 * 0.31645833 + 2 * 3.255) / 26 = 0.5425 m.
+    // Level-0 brick 85 covers v0.z in [680, 687] (centers [3.9450, 3.9800] m):
+    //   - Near sheet z = 3.9525 m sits at v0.z = 682 (682 >> 3 == 85), truncation band [3.935, 3.970] m
+    //     stays strictly inside bricks 84..85 (brick 86 is NEVER allocated at level 0).
+    //   - Far wall z = 4.000 m sits 0.020 m (> tr0 = 0.0175 m) beyond brick 85's last fine voxel
+    //     (v0.z = 687 at 3.980 m), making any level-0 far-wall crossing mathematically impossible.
+    //   - Coarse level-3 crossing lies at v3.z = 85 (center 3.9625 m, positive) vs v3.z = 86
+    //     (center 4.0025 m, negative) with resultant normal agreement ~0.86 >= 0.80.
     constexpr int kW = 64, kH = 64;
     constexpr float kF = 180.f, kCx = 32.f, kCy = 32.f;
     auto rgb = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
@@ -4193,12 +4200,14 @@ TEST(DepthFusionConsolidation, TsdfSurfaceCoarseLevelDoesNotLeaveHolesWhenFinerL
     const auto nrm_a = lfs::core::Tensor::from_vector(bad_nrm_a, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
     const auto nrm_b = lfs::core::Tensor::from_vector(bad_nrm_b, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
 
+    constexpr float kFarCamZ = 7.595f / 24.f;
+    constexpr float kFarDepth = 4.000f - kFarCamZ;
     std::vector<glm::vec3> cameras;
     std::vector<DepthFusionInput> views;
-    for (int i = 0; i < 10; ++i) {
-        cameras.emplace_back(float(i - 5) * 0.05f, 0.f, 0.f);
+    for (int i = 0; i < 24; ++i) {
+        cameras.emplace_back(float(i - 12) * 0.02f, 0.f, kFarCamZ);
         DepthFusionInput v;
-        v.depth = lfs::core::Tensor::full({size_t(kH), size_t(kW)}, 4.000f, lfs::core::Device::CPU);
+        v.depth = lfs::core::Tensor::full({size_t(kH), size_t(kW)}, kFarDepth, lfs::core::Device::CPU);
         v.confidence = lfs::core::Tensor::full({size_t(kH), size_t(kW)}, 1.0f, lfs::core::Device::CPU);
         v.normal = good_nrm;
         v.rgb = rgb;
@@ -4216,9 +4225,9 @@ TEST(DepthFusionConsolidation, TsdfSurfaceCoarseLevelDoesNotLeaveHolesWhenFinerL
         views.push_back(std::move(v));
     }
     for (int i = 0; i < 2; ++i) {
-        cameras.emplace_back(float(i) * 0.01f, 0.f, 3.370f);
+        cameras.emplace_back(float(i) * 0.01f, 0.f, 3.255f);
         DepthFusionInput v;
-        v.depth = lfs::core::Tensor::full({size_t(kH), size_t(kW)}, 0.600f, lfs::core::Device::CPU);
+        v.depth = lfs::core::Tensor::full({size_t(kH), size_t(kW)}, 0.6975f, lfs::core::Device::CPU);
         v.confidence = lfs::core::Tensor::full({size_t(kH), size_t(kW)}, 0.0f, lfs::core::Device::CPU);
         v.normal = (i % 2 == 0) ? nrm_a : nrm_b;
         v.rgb = rgb;
@@ -4230,8 +4239,8 @@ TEST(DepthFusionConsolidation, TsdfSurfaceCoarseLevelDoesNotLeaveHolesWhenFinerL
         v.cy = kCy;
         v.rotation = glm::mat3(1.f);
         v.center = cameras.back();
-        v.keyframe_id = uint32_t(10 + i);
-        v.timestamp = double(10 + i);
+        v.keyframe_id = uint32_t(24 + i);
+        v.timestamp = double(24 + i);
         v.monocular = false;
         views.push_back(std::move(v));
     }
@@ -4245,24 +4254,199 @@ TEST(DepthFusionConsolidation, TsdfSurfaceCoarseLevelDoesNotLeaveHolesWhenFinerL
     params.tsdf_surface = true;
     params.tube_height_fraction = 0.f;
     std::stop_source stop;
-    consolidateDepthSurface(fused, cameras, /*scene_span=*/3.5f, stop.get_token(), params, views);
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/4.0f, stop.get_token(), params, views);
     const auto pts = fused.points.cpu().contiguous();
-    // Explicitly prove BOTH:
-    //  (1) rejected level-0 sheet at z = 3.970 m emitted ZERO points in the center patch, AND
-    //  (2) coarse level-3 wall survived without a hole in that same overlapped center patch.
+    // Prove strictly via BOTH adaptive-level diagnostics AND world-space wall coordinates that:
+    //  (1) zero level-0 points survived anywhere (the rejected fine sheet produced no crossings and
+    //      the far wall sits outside all level-0 bricks), AND
+    //  (2) coarse level-3 crossings survived without a hole in the overlapped center patch.
+    EXPECT_EQ(fused.surface_consolidation.tsdf_level_points[0], 0u);
+    EXPECT_EQ(fused.surface_consolidation.tsdf_level_points[1], 0u);
+    EXPECT_EQ(fused.surface_consolidation.tsdf_level_points[2], 0u);
+    EXPECT_GT(fused.surface_consolidation.tsdf_level_points[3], 8u);
     size_t fine_rejected_sheet = 0;
     size_t coarse_center_wall = 0;
     for (size_t i = 0; i < pts.shape()[0]; ++i) {
         const float* p = pts.ptr<float>() + 3 * i;
         if (std::abs(p[0]) < 0.08f && std::abs(p[1]) < 0.08f) {
-            if (p[2] > 3.955f && p[2] < 3.980f)
+            if (p[2] > 3.935f && p[2] < 3.970f)
                 ++fine_rejected_sheet;
-            if (p[2] >= 3.985f && p[2] <= 4.015f)
+            if (p[2] >= 3.980f && p[2] <= 4.020f)
                 ++coarse_center_wall;
         }
     }
     EXPECT_EQ(fine_rejected_sheet, 0u);
     EXPECT_GT(coarse_center_wall, 8u);
+}
+
+TEST(DepthFusionConsolidation, TsdfSurfaceUsesSourceMedianDepthForFarFieldSeeThroughThreshold) {
+    using namespace lfs::slam;
+    // Exact source-relative far-field threshold test on a short camera trajectory (scene_span = 0.5 m):
+    //   - 3 MVS foreground views see a small foreground patch at z = 1.00 m inside a 1.09 m room
+    //     (view median depth = 1.09 m -> 1.5 * 1.09 = 1.635 m > 1.00 m -> NEAR-FIELD -> 1.08 ratio).
+    //   - 3 unobstructed views see cleanly through to z = 1.09 m (> 1.00 * 1.08 = 1.08 m, < 1.00 * 1.10 = 1.10 m).
+    //   - Angular separation stays < 15 deg so only Rule 1 (see-through) applies:
+    //     other_sup = 3 - 1 = 2, min_see = 3 (MVS), see08 = 3 >= 3 && 3 > 2 -> REJECTED!
+    //   - Using trajectory span (0.75 * 0.5 = 0.375 m) would falsely mark 1.00 m as far (1.10 ratio -> KEPT).
+    constexpr int kW = 64, kH = 64;
+    constexpr float kF = 160.f, kCx = 32.f, kCy = 32.f;
+    auto rgb = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(rgb.data_ptr(), 150, rgb.bytes());
+    std::vector<float> nrm_v(kW * kH * 3, 0.f);
+    for (int i = 0; i < kW * kH; ++i)
+        nrm_v[3 * i + 2] = -1.f;
+    const auto nrm = lfs::core::Tensor::from_vector(nrm_v, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+
+    std::vector<glm::vec3> cameras;
+    std::vector<DepthFusionInput> views;
+    for (int i = 0; i < 6; ++i) {
+        const bool is_fg = (i < 3);
+        // Keep all 6 cameras within 0.08 m laterally (< 5 deg parallax at z = 1.0 m).
+        const float cx_pos = float(i - 2) * 0.015f;
+        cameras.emplace_back(cx_pos, 0.f, 0.f);
+        std::vector<float> depth(kW * kH, 1.09f);
+        std::vector<float> conf(kW * kH, 1.0f);
+        if (is_fg) {
+            // Project the same world-space foreground patch (|x| <= 0.045, |y| <= 0.045 at z = 1.00 m)
+            // into each foreground camera so all 3 views observe the identical 3D surface.
+            for (int y = 0; y < kH; ++y) {
+                const float wy = (float(y) - kCy) / kF;
+                if (std::abs(wy) > 0.045f)
+                    continue;
+                for (int x = 0; x < kW; ++x) {
+                    const float wx = cx_pos + (float(x) - kCx) / kF;
+                    if (std::abs(wx) <= 0.045f)
+                        depth[size_t(y) * kW + size_t(x)] = 1.00f;
+                }
+            }
+        }
+        DepthFusionInput v;
+        v.depth = lfs::core::Tensor::from_vector(depth, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+        v.confidence = lfs::core::Tensor::from_vector(conf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+        v.normal = nrm;
+        v.rgb = rgb;
+        v.width = kW;
+        v.height = kH;
+        v.fx = kF;
+        v.fy = kF;
+        v.cx = kCx;
+        v.cy = kCy;
+        v.rotation = glm::mat3(1.f);
+        v.center = cameras.back();
+        v.keyframe_id = uint32_t(i);
+        v.timestamp = double(i);
+        v.monocular = false;
+        views.push_back(std::move(v));
+    }
+
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, 1.09f}, {1, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, -1.f}, {1, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(std::vector<float>{0.5f, 0.5f, 0.5f}, {1, 3}, lfs::core::Device::CUDA);
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = false;
+    params.tsdf_surface = true;
+    params.tube_height_fraction = 0.f;
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/0.5f, stop.get_token(), params, views);
+    const auto pts = fused.points.cpu().contiguous();
+    size_t fg_ghost_pts = 0;
+    size_t bg_wall_pts = 0;
+    for (size_t i = 0; i < pts.shape()[0]; ++i) {
+        const float* p = pts.ptr<float>() + 3 * i;
+        if (std::abs(p[0]) < 0.03f && std::abs(p[1]) < 0.03f && p[2] < 1.035f)
+            ++fg_ghost_pts;
+        if (p[2] > 1.06f && p[2] < 1.12f)
+            ++bg_wall_pts;
+    }
+    EXPECT_EQ(fg_ghost_pts, 0u);
+    EXPECT_GT(bg_wall_pts, 64u);
+}
+
+TEST(DepthFusionConsolidation, TsdfSurfaceOverlappingRectifiedFacesAreOrderIndependent) {
+    using namespace lfs::slam;
+    // Two supporting physical photographs + two non-grazing contradictory photographs (no wide
+    // parallax, near-field). Physical photo 0 has two overlapping rectified faces observing the
+    // same foreground patch at z = 1.00 m with different MVS confidence (0.0 vs 1.0). Physical
+    // photo 1 has confidence 0.0. Because physical photo 0 has an MVS-supported face (min_see = 3
+    // vs 2 see-through views), the patch must survive identically under BOTH (0, 1) and (1, 0) orders.
+    constexpr int kW = 64, kH = 64;
+    constexpr float kF = 160.f, kCx = 32.f, kCy = 32.f;
+    auto rgb = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(rgb.data_ptr(), 150, rgb.bytes());
+    std::vector<float> nrm_v(kW * kH * 3, 0.f);
+    for (int i = 0; i < kW * kH; ++i)
+        nrm_v[3 * i + 2] = -1.f;
+    const auto nrm = lfs::core::Tensor::from_vector(nrm_v, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+
+    auto run_order = [&](const float first_face_conf, const float second_face_conf) -> size_t {
+        std::vector<glm::vec3> cameras;
+        std::vector<DepthFusionInput> views;
+        auto add_view = [&](const float x_pos, const double ts, const bool fg, const float fg_conf) {
+            cameras.emplace_back(x_pos, 0.f, 0.f);
+            std::vector<float> depth(kW * kH, 1.50f);
+            std::vector<float> conf(kW * kH, 1.0f);
+            if (fg) {
+                for (int y = 22; y <= 42; ++y) {
+                    for (int x = 22; x <= 42; ++x) {
+                        depth[size_t(y) * kW + size_t(x)] = 1.00f;
+                        conf[size_t(y) * kW + size_t(x)] = fg_conf;
+                    }
+                }
+            }
+            DepthFusionInput v;
+            v.depth = lfs::core::Tensor::from_vector(depth, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+            v.confidence = lfs::core::Tensor::from_vector(conf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+            v.normal = nrm;
+            v.rgb = rgb;
+            v.width = kW;
+            v.height = kH;
+            v.fx = kF;
+            v.fy = kF;
+            v.cx = kCx;
+            v.cy = kCy;
+            v.rotation = glm::mat3(1.f);
+            v.center = cameras.back();
+            v.keyframe_id = uint32_t(views.size());
+            v.timestamp = ts;
+            v.lens_index = 0;
+            v.monocular = false;
+            views.push_back(std::move(v));
+        };
+        // Physical photo 0 (ts = 0.0): two overlapping rectified faces with differing confidence.
+        add_view(-0.02f, 0.0, /*fg=*/true, first_face_conf);
+        add_view(-0.02f, 0.0, /*fg=*/true, second_face_conf);
+        // Physical photo 1 (ts = 1.0): unrefined foreground supporter (conf = 0.0).
+        add_view(-0.01f, 1.0, /*fg=*/true, 0.0f);
+        // Physical photos 2 & 3 (ts = 2.0, 3.0): two non-grazing see-through views at z = 1.50 m
+        // within < 5 deg parallax so wide-parallax rule does not trigger.
+        add_view(0.01f, 2.0, /*fg=*/false, 1.0f);
+        add_view(0.02f, 3.0, /*fg=*/false, 1.0f);
+
+        DepthFusionResult fused;
+        fused.points = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, 1.5f}, {1, 3}, lfs::core::Device::CUDA);
+        fused.normals = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, -1.f}, {1, 3}, lfs::core::Device::CUDA);
+        fused.colors = lfs::core::Tensor::from_vector(std::vector<float>{0.5f, 0.5f, 0.5f}, {1, 3}, lfs::core::Device::CUDA);
+        SurfaceConsolidationParameters params;
+        params.remove_outliers = false;
+        params.tsdf_surface = true;
+        params.tube_height_fraction = 0.f;
+        std::stop_source stop;
+        consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params, views);
+        const auto pts = fused.points.cpu().contiguous();
+        size_t fg_pts = 0;
+        for (size_t i = 0; i < pts.shape()[0]; ++i) {
+            const float* p = pts.ptr<float>() + 3 * i;
+            if (std::abs(p[0]) < 0.04f && std::abs(p[1]) < 0.04f && p[2] > 0.95f && p[2] < 1.05f)
+                ++fg_pts;
+        }
+        return fg_pts;
+    };
+
+    const size_t order_01 = run_order(0.0f, 1.0f);
+    const size_t order_10 = run_order(1.0f, 0.0f);
+    EXPECT_GT(order_01, 4u);
+    EXPECT_EQ(order_01, order_10);
 }
 
 TEST(DepthFusionConsolidation, ValidatedDepthCorrectionPreservesPlanarStraightnessStratifiesAnchorsAndStaysLazy) {

@@ -3,22 +3,29 @@
 
 #include "ppisp.hpp"
 #include "config_serialization.hpp"
+#include "core/camera.hpp"
 #include "core/cuda_error.hpp"
+#include "core/image_io.hpp"
 #include "core/logger.hpp"
+#include "core/path_utils.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
+#include "mask_policy.hpp"
 #include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -2189,10 +2196,57 @@ namespace lfs::training {
         finalized_ = true;
     }
 
+    ResolvedFisheyeDimensions resolve_fisheye_training_dimensions(
+        const lfs::core::Camera& cam, const int resize_factor, const int max_width) {
+        const bool valid_resize_factor =
+            resize_factor == -1 || resize_factor == 1 ||
+            resize_factor == 2 || resize_factor == 4 || resize_factor == 8;
+        if (!valid_resize_factor || max_width < 0)
+            return {cam.image_width(), cam.image_height(), false};
+
+        const auto source = cam.source_state();
+        if (source.undistort_prepared)
+            return {cam.image_width(), cam.image_height(), false};
+
+        int src_w = 0;
+        int src_h = 0;
+        if (source.source_image_width > 0 && source.source_image_height > 0) {
+            src_w = source.source_image_width;
+            src_h = source.source_image_height;
+        } else if (source.has_image && !source.image_path.empty()) {
+            try {
+                const auto [w, h, channels] = lfs::core::get_image_info(source.image_path);
+                if (w > 0 && h > 0) {
+                    src_w = w;
+                    src_h = h;
+                }
+            } catch (const std::exception&) {
+                // LFS-CENSUS-OK(empty-catch): Leave dimensions uncertain to trigger conservative rectangular bounds.
+            }
+        } else if (source.camera_width > 0 && source.camera_height > 0) {
+            src_w = source.camera_width;
+            src_h = source.camera_height;
+        }
+
+        if (src_w <= 0 || src_h <= 0)
+            return {cam.image_width(), cam.image_height(), false};
+
+        const auto [target_w, target_h] =
+            lfs::core::resized_image_dimensions(src_w, src_h, resize_factor, max_width);
+        if (target_w <= 0 || target_h <= 0)
+            return {cam.image_width(), cam.image_height(), false};
+        if (cam.image_size_loaded() &&
+            (cam.image_width() != target_w || cam.image_height() != target_h)) {
+            return {target_w, target_h, false};
+        }
+        return {target_w, target_h, true};
+    }
+
     float measure_mask_aperture_bound_r2(const lfs::core::Tensor& mask,
                                          const int cam_w, const int cam_h,
                                          const bool invert_mask,
-                                         const float active_threshold) {
+                                         const float active_threshold,
+                                         const bool assume_resized) {
         if (cam_w <= 0 || cam_h <= 0)
             return PPISP::kVignettingBoundR2;
         const float min_dim = static_cast<float>(std::min(cam_w, cam_h));
@@ -2242,7 +2296,7 @@ namespace lfs::training {
         // When the mask will be Lanczos-resized to (cam_w, cam_h) during training, Lanczos
         // overshoot can lift sub-threshold nonzero weights above the threshold, so treat ANY
         // nonzero weight as active and pad by Lanczos-2 support (2 output pixels).
-        const bool will_resize = (mw != cam_w || mh != cam_h);
+        const bool will_resize = assume_resized || (mw != cam_w || mh != cam_h);
         const float thresh = will_resize ? 0.0f : std::clamp(active_threshold, 0.0f, 1.0f);
         const auto is_active = [&](const int y, const int x) -> bool {
             const size_t pix = static_cast<size_t>(y) * static_cast<size_t>(mw) + static_cast<size_t>(x);
@@ -2279,8 +2333,10 @@ namespace lfs::training {
         const float sy = static_cast<float>(cam_h) / max_dim;
         const float inv_mw = 1.0f / static_cast<float>(mw);
         const float inv_mh = 1.0f / static_cast<float>(mh);
-        const float pad_x = will_resize ? (0.5f * inv_mw + 2.0f / static_cast<float>(cam_w)) : (0.5f * inv_mw);
-        const float pad_y = will_resize ? (0.5f * inv_mh + 2.0f / static_cast<float>(cam_h)) : (0.5f * inv_mh);
+        const float pad_denom_x = static_cast<float>(std::max(1, std::min(cam_w, mw)));
+        const float pad_denom_y = static_cast<float>(std::max(1, std::min(cam_h, mh)));
+        const float pad_x = will_resize ? (0.5f * inv_mw + 2.0f / pad_denom_x) : (0.5f * inv_mw);
+        const float pad_y = will_resize ? (0.5f * inv_mh + 2.0f / pad_denom_y) : (0.5f * inv_mh);
 
         float max_r2 = 0.0f;
         for (int y = 0; y < mh; ++y) {
@@ -2302,6 +2358,114 @@ namespace lfs::training {
         if (!(max_r2 > 0.0f) || !std::isfinite(max_r2))
             return rect_r2;
         return std::min(rect_r2, max_r2);
+    }
+
+    float compute_fisheye_aperture_bound_r2(const std::vector<const lfs::core::Camera*>& cams,
+                                            const FisheyeMaskAperturePolicy& mask_policy,
+                                            const int resize_factor, const int max_width) {
+        // Only probe disk mask files when every camera shares a small set of masks (e.g. static
+        // lens masks); otherwise use conservative rectangular corner bounds without startup I/O.
+        constexpr size_t kMaxMeasuredMaskFiles = 64;
+        std::unordered_set<std::string> unique_mask_files;
+        bool can_probe_disk_masks = mask_policy.shrinks_aperture;
+        if (can_probe_disk_masks) {
+            for (const auto* cam : cams) {
+                if (!cam || cam->has_in_memory_mask())
+                    continue;
+                const auto path = cam->mask_path();
+                if (!path.empty()) {
+                    unique_mask_files.insert(lfs::core::path_to_utf8(path));
+                    if (unique_mask_files.size() > kMaxMeasuredMaskFiles) {
+                        can_probe_disk_masks = false;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const auto mask_will_resize = [&](const int mw, const int mh) -> bool {
+            if (mw <= 0 || mh <= 0)
+                return false;
+            const auto [rw, rh] = lfs::core::resized_image_dimensions(mw, mh, resize_factor, max_width);
+            return rw != mw || rh != mh;
+        };
+        const auto tensor_mask_dims = [](const lfs::core::Tensor& t) -> std::pair<int, int> {
+            if (!t.is_valid() || t.numel() == 0)
+                return {0, 0};
+            if (t.ndim() == 2)
+                return {static_cast<int>(t.shape()[1]), static_cast<int>(t.shape()[0])};
+            if (t.ndim() == 3) {
+                if (t.shape()[0] == 1 || t.shape()[0] == 3 || t.shape()[0] == 4)
+                    return {static_cast<int>(t.shape()[2]), static_cast<int>(t.shape()[1])};
+                if (t.shape()[2] == 1 || t.shape()[2] == 3 || t.shape()[2] == 4)
+                    return {static_cast<int>(t.shape()[1]), static_cast<int>(t.shape()[0])};
+            }
+            return {0, 0};
+        };
+
+        std::unordered_map<std::string, float> measured_file_r2;
+        float max_bound_r2 = 0.25f;
+        for (const auto* cam : cams) {
+            if (!cam)
+                continue;
+            const auto dims = resolve_fisheye_training_dimensions(*cam, resize_factor, max_width);
+            if (!dims.certain || dims.width <= 0 || dims.height <= 0) {
+                // Training dimensions are uncertain (e.g. unprobed/missing image or unsupported
+                // resize factor): fall back conservatively to the full square rectangular bound.
+                max_bound_r2 = std::max(max_bound_r2, 0.50f);
+                continue;
+            }
+            const int w = dims.width;
+            const int h = dims.height;
+            const float min_dim = static_cast<float>(std::min(w, h));
+            const float max_dim = static_cast<float>(std::max(w, h));
+            const float aspect = min_dim / max_dim;
+            const float rect_r2 = 0.25f * (1.0f + aspect * aspect);
+            float cam_r2 = rect_r2;
+
+            if (mask_policy.shrinks_aperture && cam->has_mask()) {
+                if (cam->has_in_memory_mask()) {
+                    const auto raw_mask = cam->raw_mask_tensor();
+                    const auto [mw, mh] = tensor_mask_dims(raw_mask);
+                    cam_r2 = measure_mask_aperture_bound_r2(
+                        raw_mask, w, h, mask_policy.invert, mask_policy.active_threshold,
+                        mask_will_resize(mw, mh));
+                } else if (can_probe_disk_masks) {
+                    const auto path = cam->mask_path();
+                    const std::string key =
+                        lfs::core::path_to_utf8(path) + "|" + std::to_string(w) + "x" + std::to_string(h) +
+                        "|" + std::to_string(resize_factor) + "|" + std::to_string(max_width);
+                    auto it = measured_file_r2.find(key);
+                    if (it != measured_file_r2.end()) {
+                        cam_r2 = it->second;
+                    } else {
+                        float probed_r2 = rect_r2;
+                        try {
+                            auto [raw, mw, mh, mc] = lfs::core::load_image(path);
+                            const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> guard(
+                                raw, lfs::core::free_image);
+                            if (raw && mw > 0 && mh > 0 && (mc == 1 || mc == 3 || mc == 4)) {
+                                auto mask_t = lfs::core::Tensor::empty(
+                                    {static_cast<size_t>(mh), static_cast<size_t>(mw), static_cast<size_t>(mc)},
+                                    lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+                                std::memcpy(mask_t.ptr<uint8_t>(), raw,
+                                            static_cast<size_t>(mw) * static_cast<size_t>(mh) *
+                                                static_cast<size_t>(mc));
+                                probed_r2 = measure_mask_aperture_bound_r2(
+                                    mask_t, w, h, mask_policy.invert, mask_policy.active_threshold,
+                                    mask_will_resize(mw, mh));
+                            }
+                        } catch (const std::exception&) {
+                            // LFS-CENSUS-OK(empty-catch): Fall back conservatively to rectangular bounds.
+                        }
+                        measured_file_r2.emplace(key, probed_r2);
+                        cam_r2 = probed_r2;
+                    }
+                }
+            }
+            max_bound_r2 = std::max(max_bound_r2, cam_r2);
+        }
+        return max_bound_r2;
     }
 
 } // namespace lfs::training

@@ -1078,4 +1078,69 @@ namespace {
         EXPECT_EQ(state->frames, 5u);
     }
 
+    TEST(CaptureMaskSlamTest, PlanOperatorMaskSpansMatchesDecodeThroughFullyExcludedIntermediateClip) {
+        // Three 1.0 s clips at 30 FPS (0..1 s, 1..2 s, 2..3 s), 10 FPS target, exclusion [0.99, 2.21],
+        // and a 13-frame budget:
+        //   - Clip 0 contributes 10 frames (0.0..0.9 s, ordinals 0, 3, ..., 27).
+        //   - Clip 1 has ZERO kept segments; entering clip 1 at local_t = 0.0 (global 1.0) triggers
+        //     an exclusion seek to 2.21 s inside clip 2 (seek_local = 0.21 s).
+        //   - Clip 2 must select local ordinals 7, 10, 13 (NOT 9, 12, 15).
+        std::vector<RigClipTimelineInfo> clips = {
+            {.start_offset = 0.0, .start_frame = 0, .duration = 1.0, .fps = 30.0, .frame_count = 30},
+            {.start_offset = 1.0, .start_frame = 30, .duration = 1.0, .fps = 30.0, .frame_count = 30},
+            {.start_offset = 2.0, .start_frame = 60, .duration = 1.0, .fps = 30.0, .frame_count = 30},
+        };
+        lfs::io::CaptureRange range;
+        range.in_time = 0.0;
+        range.out_time = 3.0;
+        range.excludeSpan(0.99, 2.21, 3.0);
+
+        const auto spans = planOperatorMaskSpans(
+            clips, range, /*total_duration=*/3.0, /*initial_seek_time=*/0.0,
+            /*target_fps=*/10.0, /*maximum_frames=*/13);
+        ASSERT_EQ(spans.size(), 3u);
+        EXPECT_EQ(spans[0].eligible_frames, (std::vector<uint64_t>{0, 3, 6, 9, 12, 15, 18, 21, 24, 27}));
+        EXPECT_TRUE(spans[1].eligible_frames.empty());
+        EXPECT_EQ(spans[2].eligible_frames, (std::vector<uint64_t>{7, 10, 13}));
+
+        // Verify direct RigClipSelectionState offline decode simulation produces the exact same sequence.
+        RigClipSelectionState dec;
+        dec.reset(clips, range, 3.0, 0.0, 10.0, /*is_realtime=*/false, /*max_frames=*/13);
+        std::vector<std::pair<size_t, uint64_t>> decoded;
+        while (!dec.reachedLimit() && dec.clip_index < clips.size()) {
+            const size_t ci = dec.clip_index;
+            bool jumped_or_stopped = false;
+            for (uint64_t f = 0; f < clips[ci].frame_count; ++f) {
+                const double local_t = double(f) / clips[ci].fps;
+                if (local_t + 1e-6 < dec.local_next_time)
+                    continue;
+                const auto step = dec.evaluateFrame(local_t);
+                if (step.decision == RigFrameDecision::Stop) {
+                    jumped_or_stopped = true;
+                    dec.clip_index = clips.size();
+                    break;
+                }
+                if (step.decision == RigFrameDecision::JumpClip) {
+                    jumped_or_stopped = true;
+                    break;
+                }
+                if (step.decision == RigFrameDecision::Keep) {
+                    decoded.emplace_back(ci, f);
+                    if (dec.reachedLimit()) {
+                        jumped_or_stopped = true;
+                        dec.clip_index = clips.size();
+                        break;
+                    }
+                }
+            }
+            if (!jumped_or_stopped && !dec.advanceToNextClip())
+                break;
+        }
+        std::vector<std::pair<size_t, uint64_t>> planned;
+        for (size_t ci = 0; ci < spans.size(); ++ci)
+            for (const uint64_t ord : spans[ci].eligible_frames)
+                planned.emplace_back(ci, ord);
+        EXPECT_EQ(planned, decoded);
+    }
+
 } // namespace

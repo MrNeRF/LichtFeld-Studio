@@ -123,6 +123,7 @@ namespace lfs::slam {
         double cell_side = 0;
         double seconds = 0;
         size_t peak_extra_bytes = 0;
+        std::array<size_t, 4> tsdf_level_points{};
     };
 
     struct DepthFusionResult {

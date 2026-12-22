@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "components/ppisp.hpp"
+#include "core/camera.hpp"
 #include "core/tensor.hpp"
 #include "lfs/kernels/ppisp.cuh"
 #include "mask_policy.hpp"
@@ -836,6 +837,89 @@ namespace {
                 }
             }
         }
+    }
+
+    TEST_F(PPISPProjectionTest, FreshUnresizedCameraResolvesTrainingDimensionsAndFallsBackWhenUncertain) {
+        using lfs::core::Camera;
+        using lfs::core::CameraModelType;
+        using lfs::core::param::MaskMode;
+        using lfs::training::compute_fisheye_aperture_bound_r2;
+        using lfs::training::fisheye_mask_aperture_policy;
+        using lfs::training::resolve_fisheye_training_dimensions;
+
+        const Tensor eye = Tensor::eye(3, Device::CPU);
+        const Tensor zero_t = Tensor::zeros({3}, Device::CPU);
+        const Tensor empty_dist = Tensor::empty({0}, Device::CPU, lfs::core::DataType::Float32);
+
+        // Fresh 512x512 fisheye camera (image_size_loaded() == false, image_width == 512) with a
+        // matching 512x512 mask whose 3x3 corner patch is 125/255 (< 0.5, overshoots > 0.5 under Lanczos-2).
+        Tensor lanczos_mask = Tensor::zeros({512, 512}, Device::CPU, lfs::core::DataType::UInt8);
+        auto* lm = lanczos_mask.ptr<uint8_t>();
+        for (int y = 0; y < 512; ++y) {
+            for (int x = 0; x < 512; ++x) {
+                const float dx = (static_cast<float>(x) + 0.5f - 256.0f) / 512.0f;
+                const float dy = (static_cast<float>(y) + 0.5f - 256.0f) / 512.0f;
+                if (dx * dx + dy * dy <= 0.48f * 0.48f)
+                    lm[y * 512 + x] = 255u;
+            }
+        }
+        for (int y = 0; y < 3; ++y)
+            for (int x = 0; x < 3; ++x)
+                lm[y * 512 + x] = 125u;
+
+        Camera fresh_cam(eye, zero_t, 200.0f, 200.0f, 256.0f, 256.0f,
+                         empty_dist, empty_dist, CameraModelType::FISHEYE,
+                         "fisheye_0", {}, {}, 512, 512, 0, 1);
+        fresh_cam.set_has_image(false);
+        fresh_cam.set_mask_tensor(lanczos_mask);
+        ASSERT_FALSE(fresh_cam.image_size_loaded());
+        ASSERT_EQ(fresh_cam.image_width(), 512);
+        ASSERT_EQ(fresh_cam.image_height(), 512);
+
+        const auto policy = fisheye_mask_aperture_policy(MaskMode::Ignore, /*invert_masks=*/false, 0.5f);
+        const std::vector<const Camera*> cams{&fresh_cam};
+
+        // 1. Deferred resize_factor=2 must resolve 256x256 and detect Lanczos corner overshoot (> 0.49).
+        const auto dims_rf2 = resolve_fisheye_training_dimensions(fresh_cam, /*resize_factor=*/2, /*max_width=*/0);
+        EXPECT_TRUE(dims_rf2.certain);
+        EXPECT_EQ(dims_rf2.width, 256);
+        EXPECT_EQ(dims_rf2.height, 256);
+        EXPECT_GT(compute_fisheye_aperture_bound_r2(cams, policy, /*resize_factor=*/2, /*max_width=*/0), 0.49f);
+
+        // 2. Deferred max_width=256 must likewise resolve 256x256 and retain rectangular protection.
+        const auto dims_mw = resolve_fisheye_training_dimensions(fresh_cam, /*resize_factor=*/1, /*max_width=*/256);
+        EXPECT_TRUE(dims_mw.certain);
+        EXPECT_EQ(dims_mw.width, 256);
+        EXPECT_EQ(dims_mw.height, 256);
+        EXPECT_GT(compute_fisheye_aperture_bound_r2(cams, policy, /*resize_factor=*/1, /*max_width=*/256), 0.49f);
+
+        // 3. Clean circular mask at native 1x resolution stays circular (~0.24).
+        Tensor clean_circ = Tensor::zeros({512, 512}, Device::CPU, lfs::core::DataType::UInt8);
+        auto* cc = clean_circ.ptr<uint8_t>();
+        for (int y = 0; y < 512; ++y) {
+            for (int x = 0; x < 512; ++x) {
+                const float dx = (static_cast<float>(x) + 0.5f - 256.0f) / 512.0f;
+                const float dy = (static_cast<float>(y) + 0.5f - 256.0f) / 512.0f;
+                if (dx * dx + dy * dy <= 0.48f * 0.48f)
+                    cc[y * 512 + x] = 255u;
+            }
+        }
+        fresh_cam.set_mask_tensor(clean_circ);
+        EXPECT_LT(compute_fisheye_aperture_bound_r2(cams, policy, /*resize_factor=*/1, /*max_width=*/0), 0.27f);
+
+        // 4. Uncertain dimensions (missing image file or unsupported resize_factor) fall back to 0.50.
+        Camera missing_img_cam(eye, zero_t, 200.0f, 200.0f, 256.0f, 256.0f,
+                               empty_dist, empty_dist, CameraModelType::FISHEYE,
+                               "missing_0", "/nonexistent/fisheye_missing_0.png", {}, 512, 512, 1, 1);
+        missing_img_cam.set_mask_tensor(clean_circ);
+        const auto missing_dims = resolve_fisheye_training_dimensions(missing_img_cam, 1, 0);
+        EXPECT_FALSE(missing_dims.certain);
+        EXPECT_FLOAT_EQ(
+            compute_fisheye_aperture_bound_r2(std::vector<const Camera*>{&missing_img_cam}, policy, 1, 0),
+            0.50f);
+        EXPECT_FLOAT_EQ(
+            compute_fisheye_aperture_bound_r2(cams, policy, /*resize_factor=*/3, /*max_width=*/0),
+            0.50f);
     }
 
 } // namespace
