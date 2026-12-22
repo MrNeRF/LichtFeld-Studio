@@ -2698,6 +2698,28 @@ namespace lfs::vis {
         return result;
     }
 
+    std::optional<std::array<double, 16>> SlamScenePublisher::datasetOutputTransform(const core::Scene& scene) const {
+        if (&scene != impl_->scene_)
+            return std::nullopt;
+        const auto* root = scene.getNodeByUuid(impl_->root_);
+        if (!root)
+            return std::nullopt;
+        // The root already includes the last published gravity alignment. Remove
+        // that alignment so the dataset builder can apply its own snapshot alignment once.
+        const glm::dmat4 placement = glm::dmat4(scene.getWorldTransform(root->id)) *
+                                     glm::dmat4(glm::transpose(impl_->published_alignment_));
+        std::array<double, 16> result{};
+        bool identity = true;
+        for (int c = 0; c < 4; ++c) {
+            for (int r = 0; r < 4; ++r) {
+                const double value = placement[c][r];
+                result[4 * c + r] = value;
+                identity = identity && std::abs(value - (c == r ? 1.0 : 0.0)) < 1e-6;
+            }
+        }
+        return identity ? std::nullopt : std::optional{result};
+    }
+
     std::optional<SlamViewportState> SlamScenePublisher::viewportState() const {
         const auto* scene = python::get_application_scene();
         if (!scene || scene != impl_->scene_ || !scene->getNodeByUuid(impl_->root_))

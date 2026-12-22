@@ -4181,7 +4181,8 @@ namespace lfs::slam {
         const size_t max_points,
         const DatasetFrameSelectionOptions& frame_selection,
         const DatasetExportProgress& progress,
-        const bool persist_dataset) const {
+        const bool persist_dataset,
+        const std::optional<glm::dmat4>& output_transform) const {
         const auto state = snapshot();
         if (!state)
             throw std::runtime_error("No SLAM snapshot available for in-memory handoff");
@@ -4194,7 +4195,8 @@ namespace lfs::slam {
             cache_copy = impl_->runCachedProposal(*state, frame_selection, progress).second;
         }
         auto built = buildLoadedSceneFromSnapshot(*state, image_cache_dir, prune_opts, frame_selection,
-                                                  frame_selection.enabled ? &cache_copy : nullptr, progress, persist_dataset);
+                                                  frame_selection.enabled ? &cache_copy : nullptr, progress, persist_dataset,
+                                                  output_transform);
         return InMemoryDatasetResult{
             .load_result = std::move(built.load_result),
             .camera_count = built.camera_count,

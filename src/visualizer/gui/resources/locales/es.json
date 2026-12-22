@@ -4702,6 +4702,7 @@
     "err_slam_project_open": "Para iniciar SLAM, usa Archivo → Nuevo proyecto. Guarda antes el proyecto actual si es necesario.",
     "slam_work_directory": "Carpeta de trabajo de SLAM",
     "slam_work_directory_desc": "Guarda las imágenes de trabajo y los archivos intermedios de cada ejecución de SLAM.",
+    "err_dataset_transform": "La exportación del conjunto de datos requiere una rotación y traslación finitas y una escala uniforme positiva. Restablece la escala no uniforme o el sesgo del grupo SLAM.",
     "err_slam_work_directory": "La carpeta de trabajo de SLAM debe existir y tener una ruta absoluta: {}",
     "err_slam_start_failed": "No se pudo iniciar SLAM: {error}",
     "err_slam_empty_range": "Incluye al menos un fotograma en el rango antes de iniciar SLAM.",

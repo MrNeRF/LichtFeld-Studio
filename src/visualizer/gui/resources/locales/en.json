@@ -4702,6 +4702,7 @@
     "err_slam_project_open": "To start SLAM, use File → New Project. Save your current project first if needed.",
     "slam_work_directory": "SLAM working folder",
     "slam_work_directory_desc": "Stores working images and intermediate files for each SLAM run.",
+    "err_dataset_transform": "Dataset export requires a finite rotation, translation, and positive uniform scale. Reset non-uniform scaling or shear on the SLAM group.",
     "err_slam_work_directory": "The SLAM working folder must be an existing absolute directory: {}",
     "err_slam_start_failed": "Could not start SLAM: {error}",
     "err_slam_empty_range": "Include at least one frame in Range before starting SLAM.",

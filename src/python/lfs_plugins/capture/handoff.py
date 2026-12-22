@@ -799,6 +799,7 @@ class SlamHandoffMixin:
                 destination, frame_sel,
                 binary=self.dataset_export_format == "bin", undistort=self.dataset_export_undistort,
                 export_only=True, exact_path=exact_path, overwrite=overwrite,
+                output_transform=self._dataset_output_transform(),
             )
 
         if self._prompt_existing_export_destination(
@@ -832,12 +833,14 @@ class SlamHandoffMixin:
     def _export_colmap_dataset(
         session, requested: Path, frame_sel, *, binary: bool, undistort: bool, cancel: Event | None = None,
         allow_work_root: bool = False, exact_path: bool = False, overwrite: bool = False, progress=None,
-        extra_sources: list[str] | None = None,
+        extra_sources: list[str] | None = None, output_transform=None,
     ) -> str:
         sources = list(extra_sources or ())
 
         def write(staging):
             kwargs = {"progress": progress} if progress is not None else {}
+            if output_transform is not None:
+                kwargs["output_transform"] = output_transform
             session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
 
         return SlamHandoffMixin._stage_dataset(
@@ -990,9 +993,14 @@ class SlamHandoffMixin:
                 raise
             return str(target), None
 
+    def _dataset_output_transform(self):
+        # Snapshot on the GUI thread before submitting any background export.
+        return self.publisher.dataset_output_transform() if self.publisher is not None else None
+
     def _start_colmap_export(
         self, target: Path, frame_sel, *, binary: bool, undistort: bool, export_only: bool = False,
         allow_work_root: bool = False, exact_path: bool = False, overwrite: bool = False,
+        output_transform,
     ) -> None:
         cancel = Event()
         progress_state = [None]
@@ -1011,12 +1019,14 @@ class SlamHandoffMixin:
                 self._export_colmap_dataset, session, target, frame_sel,
                 binary=binary, undistort=undistort, cancel=cancel,
                 allow_work_root=allow_work_root, exact_path=exact_path, overwrite=overwrite,
-                progress=report, extra_sources=extra_sources,
+                progress=report, extra_sources=extra_sources, output_transform=output_transform,
             )
         else:
             def prepare_training_export():
                 def write(staging):
                     kwargs = {"progress": report} if report is not None else {}
+                    if output_transform is not None:
+                        kwargs["output_transform"] = output_transform
                     session.export_colmap(str(staging), 4_000_000, frame_sel, binary=binary, undistort=undistort, **kwargs)
 
                 destination, temp, _ = self._prepare_dataset(
@@ -1041,7 +1051,9 @@ class SlamHandoffMixin:
         self.touch()
 
     @staticmethod
-    def _run_prepare_handoff(prepare, frame_sel, scene_generation, progress=None):
+    def _run_prepare_handoff(prepare, frame_sel, scene_generation, progress=None, output_transform=None):
+        if output_transform is not None:
+            return prepare(frame_sel, scene_generation, progress=progress, output_transform=output_transform)
         if progress is not None:
             try:
                 return prepare(frame_sel, scene_generation, progress=progress)
@@ -1085,7 +1097,8 @@ class SlamHandoffMixin:
                     session, prepare, frame_sel, scene_generation, target=destination, overwrite=do_overwrite,
                 )
             else:
-                self._export_for_training(destination, frame_sel, overwrite=do_overwrite)
+                self._export_for_training(destination, frame_sel, overwrite=do_overwrite,
+                                          output_transform=self._dataset_output_transform())
 
         if requested is not None and not overwrite and (picked_destination or not output_dir):
             if self._prompt_existing_export_destination(
@@ -1102,6 +1115,8 @@ class SlamHandoffMixin:
     ) -> None:
         progress_state = [None]
         cancel = Event() if target is not None else None
+        output_transform = self._dataset_output_transform()
+        transform_kwargs = {"output_transform": output_transform} if output_transform is not None else {}
 
         def report(phase, completed, total):
             progress_state[0] = (phase, completed, total)
@@ -1112,17 +1127,18 @@ class SlamHandoffMixin:
 
         def run():
             if target is None:
-                return self._run_prepare_handoff(prepare, frame_sel, scene_generation, report), None
+                return self._run_prepare_handoff(prepare, frame_sel, scene_generation, report, output_transform), None
             extra_sources = self._protected_source_paths()
             destination, temp, apply_dataset = self._prepare_dataset(
                 target,
-                lambda staging: prepare(frame_sel, scene_generation, progress=report, staging_dir=str(staging)),
+                lambda staging: prepare(frame_sel, scene_generation, progress=report, staging_dir=str(staging), **transform_kwargs),
                 cancel=cancel, exact_path=True, overwrite=overwrite,
                 validate=lambda path: self._validate_destination(session, path, extra_sources),
             )
             return apply_dataset, (destination, temp, overwrite, extra_sources)
 
         self._handoff_frame_selection = frame_sel
+        self._handoff_output_transform = output_transform
         self._handoff_destination = target
         self.dataset_export_progress = progress_state
         self.dataset_export_cancel = cancel
@@ -1137,6 +1153,7 @@ class SlamHandoffMixin:
 
     def _export_for_training(
         self, output_dir, frame_sel, *, exact_path: bool | None = None, overwrite: bool = False,
+        output_transform,
     ) -> None:
         explicit_export = bool(output_dir or self._cli_output_path)
         override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
@@ -1150,6 +1167,7 @@ class SlamHandoffMixin:
             allow_work_root=not explicit_export and not override,
             exact_path=explicit_export if exact_path is None else exact_path,
             overwrite=overwrite,
+            output_transform=output_transform,
         )
 
     def open_training_tab(self) -> None:
@@ -1206,6 +1224,7 @@ class SlamHandoffMixin:
         self._export_phase_timing = None
         self._export_has_undistort = False
         self._handoff_frame_selection = None
+        self._handoff_output_transform = None
         self._handoff_destination = None
         self._handoff_scene_generation = None
         self._handoff_session = None
@@ -1238,6 +1257,7 @@ class SlamHandoffMixin:
                 return
             future, self.handoff_future = self.handoff_future, None
             frame_sel, self._handoff_frame_selection = self._handoff_frame_selection, None
+            output_transform, self._handoff_output_transform = self._handoff_output_transform, None
             persistent = self._handoff_destination is not None
             self._handoff_destination = None
             cancel = self.dataset_export_cancel
@@ -1291,7 +1311,7 @@ class SlamHandoffMixin:
                     log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
                 # A failed scene apply may have cleared the old scene itself.
                 self._handoff_scene_generation = lf.slam._scene_epoch()
-                self._export_for_training(None, frame_sel)
+                self._export_for_training(None, frame_sel, output_transform=output_transform)
                 return
             if result is None:
                 self._discard_stale_handoff()

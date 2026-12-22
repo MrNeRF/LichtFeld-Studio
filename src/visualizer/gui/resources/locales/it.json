@@ -4702,6 +4702,7 @@
     "err_slam_project_open": "Per avviare SLAM, usa File → Nuovo progetto. Se necessario, salva prima il progetto corrente.",
     "slam_work_directory": "Cartella di lavoro SLAM",
     "slam_work_directory_desc": "Contiene le immagini di lavoro e i file intermedi di ogni esecuzione SLAM.",
+    "err_dataset_transform": "L’esportazione del dataset richiede rotazione e traslazione finite e una scala uniforme positiva. Reimposta la scala non uniforme o la deformazione di taglio del gruppo SLAM.",
     "err_slam_work_directory": "La cartella di lavoro SLAM deve esistere e avere un percorso assoluto: {}",
     "err_slam_start_failed": "Impossibile avviare SLAM: {error}",
     "err_slam_empty_range": "Includi almeno un fotogramma nell’intervallo prima di avviare SLAM.",

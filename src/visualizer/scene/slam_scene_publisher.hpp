@@ -125,6 +125,9 @@ namespace lfs::vis {
         // Returns true while any visual animation remains active.
         bool tickVisuals();
 
+        // GUI-thread snapshot of user placement relative to the published gravity alignment.
+        // Column-major matrix, or nullopt when there is no placed SLAM root.
+        [[nodiscard]] std::optional<std::array<double, 16>> datasetOutputTransform(const core::Scene& scene) const;
         [[nodiscard]] std::string name() const;
         [[nodiscard]] bool lidarColor() const;
         void setLidarColor(bool enabled);

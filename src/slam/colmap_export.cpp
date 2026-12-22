@@ -658,6 +658,77 @@ namespace lfs::slam {
             return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
         }
 
+        struct DatasetPlacement {
+            glm::dmat3 rotation{1.0};
+            glm::dvec3 translation{0.0};
+            double scale = 1.0;
+            bool active = false;
+
+            explicit DatasetPlacement(const std::optional<glm::dmat4>& transform) {
+                if (!transform || *transform == glm::dmat4(1.0))
+                    return;
+                const auto& m = *transform;
+                const auto invalid = [] { throw std::invalid_argument(LOC("capture.err_dataset_transform")); };
+                for (int c = 0; c < 4; ++c)
+                    for (int r = 0; r < 4; ++r)
+                        if (!std::isfinite(m[c][r]))
+                            invalid();
+                constexpr double tolerance = 1e-4;
+                if (std::abs(m[0][3]) > tolerance || std::abs(m[1][3]) > tolerance ||
+                    std::abs(m[2][3]) > tolerance || std::abs(m[3][3] - 1.0) > tolerance)
+                    invalid();
+                const glm::dmat3 linear(m);
+                scale = glm::length(linear[0]);
+                if (!std::isfinite(scale) || scale <= 1e-8)
+                    invalid();
+                for (int i = 0; i < 3; ++i) {
+                    const double length = glm::length(linear[i]);
+                    if (!std::isfinite(length) || std::abs(length / scale - 1.0) > tolerance)
+                        invalid();
+                    rotation[i] = linear[i] / length;
+                }
+                if (std::abs(glm::dot(rotation[0], rotation[1])) > tolerance ||
+                    std::abs(glm::dot(rotation[0], rotation[2])) > tolerance ||
+                    std::abs(glm::dot(rotation[1], rotation[2])) > tolerance ||
+                    std::abs(glm::determinant(rotation) - 1.0) > tolerance)
+                    invalid();
+                // Scene node matrices are float; restore an orthonormal rotation
+                // before producing COLMAP's rigid camera poses.
+                rotation = glm::mat3_cast(glm::normalize(glm::quat_cast(rotation)));
+                translation = glm::dvec3(m[3]);
+                active = true;
+            }
+
+            [[nodiscard]] glm::dvec3 point(const glm::dvec3& value) const {
+                return active ? scale * (rotation * value) + translation : value;
+            }
+
+            void apply(ColmapImage& image) const {
+                if (!active)
+                    return;
+                const glm::dmat3 R = glm::mat3_cast(glm::dquat(image.qvec[0], image.qvec[1], image.qvec[2], image.qvec[3]));
+                const glm::dvec3 t(image.tvec[0], image.tvec[1], image.tvec[2]);
+                const glm::dmat3 placed_R = R * glm::transpose(rotation);
+                const glm::dvec3 placed_t = scale * t - placed_R * translation;
+                const auto q = glm::normalize(glm::quat_cast(placed_R));
+                image.qvec = {q.w, q.x, q.y, q.z};
+                image.tvec = {placed_t.x, placed_t.y, placed_t.z};
+            }
+
+            void apply(std::vector<ColmapPoint3D>& points) const {
+                if (!active)
+                    return;
+                for (auto& pt : points) {
+                    const auto p = point(glm::dvec3(pt.xyz[0], pt.xyz[1], pt.xyz[2]));
+                    pt.xyz = {p.x, p.y, p.z};
+                    if (pt.has_normal) {
+                        const glm::dvec3 n = rotation * glm::dvec3(pt.normal[0], pt.normal[1], pt.normal[2]);
+                        pt.normal = {static_cast<float>(n.x), static_cast<float>(n.y), static_cast<float>(n.z)};
+                    }
+                }
+            }
+        };
+
         size_t appendSparseSupplement(const Snapshot& state,
                                       const glm::dmat3& alignment,
                                       const glm::dvec3& camera_centroid,
@@ -918,7 +989,8 @@ namespace lfs::slam {
         size_t writeVisualZoneBSidecarPly(const Snapshot& state,
                                           const glm::dmat3& R_align,
                                           const std::vector<ColmapPoint3D>& lidar_points,
-                                          const std::filesystem::path& sparse_dir) {
+                                          const std::filesystem::path& sparse_dir,
+                                          const DatasetPlacement& placement) {
             if (!state.visual_points.is_valid() || state.visual_points.ndim() != 2 ||
                 state.visual_points.shape()[1] != 3 || state.visual_points.shape()[0] == 0 ||
                 state.visual_points.dtype() != core::DataType::Float32) {
@@ -975,6 +1047,7 @@ namespace lfs::slam {
                 visual_exported.push_back(pt);
             }
             if (!visual_exported.empty()) {
+                placement.apply(visual_exported);
                 savePointCloudPly(sparse_dir / "points3D_visual.ply", visual_exported, false);
             }
             return visual_exported.size();
@@ -2554,6 +2627,7 @@ namespace lfs::slam {
                              const DatasetFrameSelectionOptions& frame_selection,
                              std::unordered_map<uint32_t, float>* sharpness_cache,
                              const DatasetExportOptions& options) {
+        const DatasetPlacement placement(options.output_transform);
         const auto report = [&](DatasetExportPhase phase, size_t done = 0, size_t total = 0) {
             if (options.progress)
                 options.progress(phase, done, total);
@@ -3455,21 +3529,23 @@ namespace lfs::slam {
             }
         }
 
-        std::vector<io::ColmapBinaryImageRecord> image_records;
-        image_records.reserve(images.size());
-        for (const auto& img : images)
-            image_records.push_back(sparseImageRecord(img, img.camera_id));
-        writeSparseModel(sparse_dir, cameras, image_records, exported_points, options.binary,
-                         exported_any_normals, exported_any_reflectivity);
-
-        // Optional Zone-B far-field visual landmarks sidecar (sparse/0/points3D_visual.ply):
-        // keeps points3D.bin/ply 100% LiDAR-only while giving --profile lidar 6..120m visual anchors.
+        // The sidecar de-duplicates against the unplaced LiDAR points, just as
+        // geometry pruning above works in the original metric output coordinates.
         if (use_depth && state.visual_points.is_valid()) {
-            const size_t n_vis = writeVisualZoneBSidecarPly(state, R_align, exported_points, sparse_dir);
+            const size_t n_vis = writeVisualZoneBSidecarPly(state, R_align, exported_points, sparse_dir, placement);
             if (n_vis > 0) {
                 LOG_INFO("COLMAP export: wrote {} Zone-B visual landmarks to points3D_visual.ply", n_vis);
             }
         }
+        std::vector<io::ColmapBinaryImageRecord> image_records;
+        image_records.reserve(images.size());
+        for (auto& img : images) {
+            placement.apply(img);
+            image_records.push_back(sparseImageRecord(img, img.camera_id));
+        }
+        placement.apply(exported_points);
+        writeSparseModel(sparse_dir, cameras, image_records, exported_points, options.binary,
+                         exported_any_normals, exported_any_reflectivity);
     }
 
     PrunedPointCloud prunePointCloudGeometryAware(
@@ -3796,7 +3872,9 @@ namespace lfs::slam {
         const PointCloudPruneOptions& prune_options,
         const DatasetFrameSelectionOptions& frame_selection,
         std::unordered_map<uint32_t, float>* sharpness_cache,
-        const DatasetExportProgress& progress, const bool persist_dataset) {
+        const DatasetExportProgress& progress, const bool persist_dataset,
+        const std::optional<glm::dmat4>& output_transform) {
+        const DatasetPlacement placement(output_transform);
         if (persist_dataset) {
             std::error_code ec;
             if (image_cache_dir.empty() ||
@@ -4271,7 +4349,7 @@ namespace lfs::slam {
             report(DatasetExportPhase::Masks, 0, images.size());
 
         for (size_t i = 0; i < images.size(); ++i) {
-            const auto& img = images[i];
+            auto& img = images[i];
             const auto& cam_rec = cam_records[img.camera_id - 1];
             auto& resolved_image_path = resolved_image_paths[i];
             if (resolved_image_path.empty() || !file_exists(resolved_image_path))
@@ -4484,13 +4562,14 @@ namespace lfs::slam {
             }
 
             const glm::dquat q(img.qvec[0], img.qvec[1], img.qvec[2], img.qvec[3]);
-            const glm::dmat3 R_w2c = glm::mat3_cast(q);
-            const glm::dvec3 t_w2c(img.tvec[0], img.tvec[1], img.tvec[2]);
-            const glm::dvec3 C = -(glm::transpose(R_w2c) * t_w2c);
+            const glm::dvec3 C = -(glm::transpose(glm::mat3_cast(q)) * glm::dvec3(img.tvec[0], img.tvec[1], img.tvec[2]));
             cam_centroid += C;
             cam_min = glm::min(cam_min, C);
             cam_max = glm::max(cam_max, C);
 
+            placement.apply(img);
+            const glm::dmat3 R_w2c = glm::mat3_cast(glm::dquat(img.qvec[0], img.qvec[1], img.qvec[2], img.qvec[3]));
+            const glm::dvec3 t_w2c(img.tvec[0], img.tvec[1], img.tvec[2]);
             auto R_tensor = core::Tensor::empty({3, 3}, core::Device::CPU, core::DataType::Float32);
             auto T_tensor = core::Tensor::empty({3}, core::Device::CPU, core::DataType::Float32);
             float* rptr = R_tensor.ptr<float>();
@@ -4755,7 +4834,7 @@ namespace lfs::slam {
                     state.visual_points.shape()[1] == 3 && state.visual_points.shape()[0] > 0) {
                     const auto sparse_dir = ensure_cache_dir() / "sparse" / "0";
                     lfs::core::native_fs::create_directories(sparse_dir);
-                    const size_t n_vis = writeVisualZoneBSidecarPly(state, R_align, selected, sparse_dir);
+                    const size_t n_vis = writeVisualZoneBSidecarPly(state, R_align, selected, sparse_dir, placement);
                     if (n_vis > 0) {
                         LOG_INFO("In-memory SLAM handoff: wrote {} Zone-B visual landmarks to points3D_visual.ply",
                                  n_vis);
@@ -4780,6 +4859,7 @@ namespace lfs::slam {
                 }
             }
 
+            placement.apply(selected);
             if (persist_dataset && !selected.empty()) {
                 for (size_t i = 0; i < selected.size(); ++i)
                     selected[i].id = static_cast<uint64_t>(i + 1);
@@ -4824,8 +4904,9 @@ namespace lfs::slam {
                              {}, true, false, false);
         }
 
+        const auto placed_centroid = placement.point(cam_centroid);
         auto scene_center = core::Tensor::from_vector(
-            {static_cast<float>(cam_centroid.x), static_cast<float>(cam_centroid.y), static_cast<float>(cam_centroid.z)},
+            {static_cast<float>(placed_centroid.x), static_cast<float>(placed_centroid.y), static_cast<float>(placed_centroid.z)},
             {3}, core::Device::CPU);
 
         result.camera_count = out_cameras.size();

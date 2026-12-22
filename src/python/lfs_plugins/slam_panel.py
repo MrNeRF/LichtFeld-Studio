@@ -1357,7 +1357,8 @@ class SlamPanel(Panel):
             "target_max_frames": int(max(0, self._fs_max_frames)),
         }
         self._export_future = self._export_executor.submit(
-            self._session.export_colmap, str(dataset_dir), 4000000, frame_sel
+            self._session.export_colmap, str(dataset_dir), 4000000, frame_sel,
+            output_transform=self._publisher.dataset_output_transform(),
         )
         self._export_future.add_done_callback(lambda _: lf.ui.request_redraw())
         self._dirty()

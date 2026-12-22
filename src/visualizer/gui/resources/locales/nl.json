@@ -4702,6 +4702,7 @@
     "err_slam_project_open": "Kies Bestand → Nieuw project om SLAM te starten. Sla zo nodig eerst het huidige project op.",
     "slam_work_directory": "SLAM-werkmap",
     "slam_work_directory_desc": "Bewaart werkafbeeldingen en tussenbestanden voor elke SLAM-uitvoering.",
+    "err_dataset_transform": "Datasetexport vereist een eindige rotatie en translatie en een positieve uniforme schaal. Herstel de niet-uniforme schaal of afschuiving van de SLAM-groep.",
     "err_slam_work_directory": "De SLAM-werkmap moet bestaan en een absoluut pad hebben: {}",
     "err_slam_start_failed": "SLAM kon niet worden gestart: {error}",
     "err_slam_empty_range": "Neem minstens één frame op in het bereik voordat je SLAM start.",

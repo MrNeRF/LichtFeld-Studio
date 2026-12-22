@@ -727,6 +727,8 @@ namespace lfs::slam {
         bool undistort = false;
         DatasetExportProgress progress;
         std::optional<io::video::VideoColorOptions> color; // Defaults to Snapshot::tracking_color.
+        // Placement in the gravity-aligned output coordinates (translation, rotation, uniform scale).
+        std::optional<glm::dmat4> output_transform;
     };
 
     struct DatasetFrameSelectionOptions {
@@ -794,7 +796,8 @@ namespace lfs::slam {
             size_t max_points = 0,
             const DatasetFrameSelectionOptions& frame_selection = {},
             const DatasetExportProgress& progress = {},
-            bool persist_dataset = false) const;
+            bool persist_dataset = false,
+            const std::optional<glm::dmat4>& output_transform = std::nullopt) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;

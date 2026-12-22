@@ -4702,6 +4702,7 @@
     "err_slam_project_open": "Aby uruchomić SLAM, wybierz Plik → Nowy projekt. W razie potrzeby zapisz najpierw bieżący projekt.",
     "slam_work_directory": "Folder roboczy SLAM",
     "slam_work_directory_desc": "Przechowuje obrazy robocze i pliki pośrednie każdego uruchomienia SLAM.",
+    "err_dataset_transform": "Eksport zbioru danych wymaga skończonych wartości obrotu i przesunięcia oraz dodatniej, jednolitej skali. Zresetuj niejednolite skalowanie lub ścinanie grupy SLAM.",
     "err_slam_work_directory": "Folder roboczy SLAM musi istnieć i mieć ścieżkę bezwzględną: {}",
     "err_slam_start_failed": "Nie udało się uruchomić SLAM: {error}",
     "err_slam_empty_range": "Uwzględnij w zakresie co najmniej jedną klatkę przed uruchomieniem SLAM.",

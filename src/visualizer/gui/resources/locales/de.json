@@ -4702,6 +4702,7 @@
     "err_slam_project_open": "Starte SLAM über Datei → Neues Projekt. Speichere bei Bedarf zuerst das aktuelle Projekt.",
     "slam_work_directory": "SLAM-Arbeitsordner",
     "slam_work_directory_desc": "Speichert Arbeitsbilder und Zwischendateien für jeden SLAM-Durchlauf.",
+    "err_dataset_transform": "Der Dataset-Export erfordert eine endliche Rotation und Translation sowie eine positive gleichmäßige Skalierung. Setzen Sie die ungleichmäßige Skalierung oder Scherung der SLAM-Gruppe zurück.",
     "err_slam_work_directory": "Der SLAM-Arbeitsordner muss ein vorhandener Ordner mit absolutem Pfad sein: {}",
     "err_slam_start_failed": "SLAM konnte nicht gestartet werden: {error}",
     "err_slam_empty_range": "Wähle unter Bereich mindestens ein Bild aus, bevor du SLAM startest.",
