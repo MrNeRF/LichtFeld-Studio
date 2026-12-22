@@ -96,7 +96,7 @@ def get_depth_filter_range() -> tuple[bool, float, float, float]:
 
 def is_depth_filter_orthographic() -> bool:
     """
-    Return whether the active depth-filter owning view uses orthographic projection (respecting dataset cameras in GT comparison).
+    Return whether the selection depth filter's owner panel uses orthographic projection.
     """
 
 def set_crop_filter(enabled: bool) -> None:

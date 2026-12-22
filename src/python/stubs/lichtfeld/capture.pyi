@@ -190,7 +190,7 @@ class CaptureMaskSpec:
 
     def set_clip_unmask(self, lens: int, first: int, stop: int, mask: lichtfeld.Tensor) -> None: ...
 
-    def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor, replaces_static: bool = False) -> None:
+    def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor, replaces_static: bool = False, unmask: lichtfeld.Tensor | None = None) -> None:
         """
         Set per-frame valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).
         """
@@ -332,11 +332,6 @@ def open(paths: Sequence[str], camera_vendor: str = 'auto', cancellation: OpenCa
     Open multiple videos together as one unified multi-video CaptureSource.
     """
 
-def hdr_to_sdr_runtime_available() -> bool:
-    """
-    Return whether the Vulkan/libplacebo HDR-to-SDR tone-mapping runtime can initialize.
-    """
-
 def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> CaptureMaskRangeJob:
     """
     Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.
@@ -422,6 +417,11 @@ def render_slam_loops_lane(w: int, h: int, duration: float, ts: float, kf_times:
 
 def render_slam_motion_lane(w: int, h: int, duration: float, ts: float, times_s: Sequence[float], speeds_mps: Sequence[float], at_rest_spans: Sequence[tuple[float, float]], vmax: float, dp_scale: float = 1.0) -> lichtfeld.Tensor:
     """Render the SLAM Speed / Motion timeline lane in native C++."""
+
+def hdr_to_sdr_runtime_available() -> bool:
+    """
+    Return whether the Vulkan/libplacebo HDR-to-SDR tone-mapping runtime can initialize.
+    """
 
 def render_slam_fit_lane(w: int, h: int, duration: float, ts: float, trace_times: Sequence[float], trace_values: Sequence[float], ymax: float, thresh: float, dp_scale: float = 1.0) -> lichtfeld.Tensor:
     """Render the SLAM LiDAR Fit / Reprojection timeline lane in native C++."""
