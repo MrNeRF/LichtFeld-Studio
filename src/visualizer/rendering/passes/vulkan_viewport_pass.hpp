@@ -203,10 +203,11 @@ namespace lfs::vis {
         CameraDepthOfField camera_dof;
         bool camera_effects_enabled = false;
         bool camera_dof_depth_ready = false;
+        bool optical_dof_applied = false;
         bool* camera_effects_recorded = nullptr;
         const VulkanContext::Frame* camera_effects_frame = nullptr;
         [[nodiscard]] bool needsComposedSceneCapture() const {
-            return !mesh_items.empty() ||
+            return optical_dof_applied || !mesh_items.empty() ||
                    (camera_effects_frame && (camera_dof.needsDepth() || camera_dof.chromatic.x != 0.0f));
         }
         // Set only for a requested scene capture. Invoked after scene geometry and

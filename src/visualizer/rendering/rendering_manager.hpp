@@ -368,6 +368,7 @@ namespace lfs::vis {
         void setShaderService(shaders::ShaderService* service) { shader_service_ = service; }
         void syncCustomPrograms();
         [[nodiscard]] std::uint64_t customEffectGeneration() const { return custom_effect_generation_; }
+        [[nodiscard]] bool cameraDepthOfFieldPreparing() const { return camera_dof_preparing_.load(std::memory_order_relaxed); }
         void setSceneTime(float seconds);
         using TemporalSplatPreviewTimes = std::unordered_map<core::Uuid, double>;
         void setTemporalSplatTime(std::optional<double> seconds, const TemporalSplatPreviewTimes& previews = {});
@@ -398,7 +399,8 @@ namespace lfs::vis {
             auto captured = post([&]() -> Image {
                 use_lease |= caller != std::this_thread::get_id();
                 if (use_lease) {
-                    lease = prepareShaderExport(shader_service_ && shader_service_->hasBindings() ? frame() : ExportFrame{});
+                    const bool shaded = shader_service_ && (shader_service_->hasBindings() || (exporting && getSettings().depth_of_field));
+                    lease = prepareShaderExport(shaded ? frame() : ExportFrame{});
                     lease.live_request = !exporting;
                 }
                 return shaderPreparationValue<typename Image::value_type>();
@@ -909,6 +911,8 @@ namespace lfs::vis {
             lfs::vis::VulkanSplitViewParams split_view;
             std::optional<GTComparisonGuideCamera> gt_camera;
             // Color source published with this frame's linear splat depth.
+            bool optical_dof_applied = false;
+            bool camera_depth_exact = false;
             VkImageView dof_color_view = VK_NULL_HANDLE;
             std::uint64_t dof_color_generation = 0;
         };
@@ -921,6 +925,10 @@ namespace lfs::vis {
             std::lock_guard lock(vulkan_mesh_frame_mutex_);
             return !vulkan_mesh_frame_.items.empty();
         }
+        [[nodiscard]] bool hasViewportOpticalDepthOfField() const {
+            std::lock_guard lock(vulkan_mesh_frame_mutex_);
+            return vulkan_mesh_frame_.optical_dof_applied;
+        }
         [[nodiscard]] bool hasViewportDepthOfFieldSource() const {
             std::lock_guard lock(vulkan_mesh_frame_mutex_);
             return vulkan_mesh_frame_.dof_color_generation != 0;
@@ -928,6 +936,8 @@ namespace lfs::vis {
         [[nodiscard]] static bool viewportDepthOfFieldTrainingBlocked(const SceneManager*);
         [[nodiscard]] static bool viewportDepthOfFieldEligible(const RenderSettings&, const SceneManager*);
         [[nodiscard]] static bool viewportDepthOfFieldActive(const RenderSettings&, const SceneManager*);
+        [[nodiscard]] static bool opticalDepthOfFieldEligible(const RenderSettings&, const SceneManager*,
+                                                              bool has_meshes, bool has_environment);
         [[nodiscard]] static bool viewportCameraEffectsActive(const RenderSettings&, const SceneManager*);
         void advanceCameraAtmosphere(double seconds);
         void clearVulkanMeshFrame();
@@ -1183,7 +1193,10 @@ namespace lfs::vis {
         // Execution facts only; host demand is resolved before submission.
         // Gives `state` the custom effect of the displayed bindings, or of an
         // export's, at timeline `time`, if one applies.
+        void attachCameraDepthOfField(SceneRenderState& state, const RenderSettings& settings,
+                                      const glm::mat4& view, float resolution_scale) const;
         void attachCustomEffect(SceneRenderState& state, const SceneManager& scene_manager, float time) const;
+        static void logCameraDofExportFallback(const Error& error);
         // The image error of a failed wait for an export's shaders; `stop` is the export's own.
         [[nodiscard]] static Error shaderWaitError(const Error& error, const std::stop_token& stop);
         [[nodiscard]] static Error shadersNotReady();
@@ -1439,6 +1452,7 @@ namespace lfs::vis {
         std::shared_ptr<const shaders::DisplayRecord> display_record_;
         std::vector<std::string> custom_hosts_planned_;
         bool custom_frame_complete_ = true;
+        std::atomic_bool camera_dof_preparing_ = false;
         std::uint64_t custom_effect_generation_ = 0;
         bool custom_frame_drawing_ = false; // the frame being drawn ran a custom effect
         float scene_time_ = 0.0f;
@@ -1573,10 +1587,16 @@ namespace lfs::vis {
                 const ExportLease* submission = lease;
                 if (lease) {
                     auto prepared = prepare ? prepare() : prepareShaderExport(*lease);
-                    if (!prepared && (!lease->live_request || prepared.error().code() == ErrorCode::Cancelled))
-                        return fail(shaderWaitError(prepared.error(), stop));
-                    if (!prepared)
+                    if (!prepared) {
+                        const auto& error = prepared.error();
+                        const bool camera_fallback = lease->frame.camera_dof &&
+                                                     error.code() == ErrorCode::FailedPrecondition;
+                        if (error.code() == ErrorCode::Cancelled || (!lease->live_request && !camera_fallback))
+                            return fail(shaderWaitError(error, stop));
+                        if (camera_fallback)
+                            logCameraDofExportFallback(error);
                         submission = nullptr;
+                    }
                     ready = !prepared || *prepared;
                     if (!ready) {
                         inline_wait = shader_service_ && shader_service_->onOwnerThread() && caller == std::this_thread::get_id();

@@ -254,6 +254,14 @@ namespace lfs::vis {
         return s.depth_of_field && viewportDepthOfFieldEligible(s, scene);
     }
 
+    bool RenderingManager::opticalDepthOfFieldEligible(const RenderSettings& settings, const SceneManager* scene,
+                                                       const bool has_meshes, const bool has_environment) {
+        // Atmosphere must contribute to scene color before the depth-of-field
+        // pass. Meshes and environments also need the combined scene depth.
+        return !has_meshes && !has_environment && !hasCameraAtmosphere(settings) &&
+               viewportDepthOfFieldActive(settings, scene);
+    }
+
     bool RenderingManager::viewportCameraEffectsActive(const RenderSettings& s, const SceneManager* scene) {
         return (cameraEffectsNeedDepth(s) || hasChromaticAberration(s)) &&
                viewportDepthOfFieldEligible(s, scene);
@@ -355,8 +363,10 @@ namespace lfs::vis {
         if (!shader_service_)
             return;
         const auto generation = shader_service_->generation();
-        if (shader_sync_generation_ == generation && !shader_service_->hasBindings() && !custom_effect_snapshot_)
+        if (shader_sync_generation_ == generation && !shader_service_->hasRenderBindings() && !custom_effect_snapshot_) {
+            camera_dof_preparing_.store(false, std::memory_order_relaxed);
             return;
+        }
         // Frames plan their hosts, so a service change must reach a drawn frame.
         if (shader_sync_generation_ != generation)
             markDirty(DirtyFlag::SPLATS, FrameReason::AsyncCompletion, "custom_effect");
@@ -400,6 +410,9 @@ namespace lfs::vis {
         }
         if (!selected)
             handle.reset();
+        const bool camera_ready = selected && selected == target && selected->camera_dof;
+        camera_dof_preparing_.store(!camera_ready && shader_service_->canPrepareCameraDepthOfField(),
+                                    std::memory_order_relaxed);
         if (custom_effect_snapshot_ != selected || live_programs_ != handle) {
             custom_effect_snapshot_ = std::move(selected);
             live_programs_ = std::move(handle);
@@ -408,12 +421,19 @@ namespace lfs::vis {
         }
     }
 
-    RenderingManager::ExportLease RenderingManager::prepareShaderExport(const ExportFrame frame, const core::SplatData* model, const RenderSettings* settings, const bool dynamic) {
-        if (!shader_service_ || !shader_service_->hasBindings() || (settings && (settings->point_cloud_mode || ((!model || model->size() == 0) && !dynamic))))
+    RenderingManager::ExportLease RenderingManager::prepareShaderExport(ExportFrame frame, const core::SplatData* model, const RenderSettings* settings, const bool dynamic) {
+        if (!shader_service_ ||
+            (settings && (settings->point_cloud_mode || ((!model || model->size() == 0) && !dynamic))))
             return {};
-        if (!model && !settings && !shader_service_->hasApplicableBindings(sequencer_custom_reveal_))
+        const bool user_shaders = shader_service_->hasBindings();
+        if (frame.camera_dof && user_shaders) {
+            frame.camera_dof = false;
+            frame.depth = false;
+        }
+        if (!frame.camera_dof && (!user_shaders ||
+                                  (!model && !settings && !shader_service_->hasApplicableBindings(sequencer_custom_reveal_))))
             return {};
-        auto lease = shader_service_->prepareExport({});
+        auto lease = shader_service_->prepareExport({}, frame.camera_dof);
         lease.per_frame = dynamic || !model || !settings;
         lease.frame = frame;
         if (!lease.per_frame) {
@@ -457,7 +477,8 @@ namespace lfs::vis {
         if (scene_time_ == seconds)
             return;
         scene_time_ = seconds;
-        if (display_record_ && display_record_->custom)
+        if (display_record_ && display_record_->custom &&
+            display_record_->snapshot && !display_record_->snapshot->camera_dof)
             markDirty(DirtyFlag::SPLATS, FrameReason::Playback);
     }
 
@@ -502,12 +523,38 @@ namespace lfs::vis {
         return frame;
     }
 
+    void RenderingManager::attachCameraDepthOfField(SceneRenderState& state, const RenderSettings& settings,
+                                                    const glm::mat4& view, const float resolution_scale) const {
+        const auto& snapshot = export_draw_ ? export_draw_->snapshot : custom_effect_snapshot_;
+        if (!snapshot || !snapshot->camera_dof ||
+            snapshot->epoch != shader_service_->projectToken()[0])
+            return;
+        const auto& effect = snapshot->programs->effects.front();
+        lfs::rendering::GaussianCustomEffectState optics;
+        optics.global_binding = snapshot->global;
+        optics.bindings = snapshot->bindings;
+        for (const auto& parameter : effect.schema) {
+            auto& value = optics.bindings[optics.global_binding].values[parameter.slot].x;
+            if (parameter.name == "focus_distance")
+                value = settings.focusDistanceForView(view);
+            else if (parameter.name == "pupil_radius")
+                value = settings.depthOfFieldPupilRadius();
+            else if (parameter.name == "resolution_scale")
+                value = resolution_scale;
+        }
+        state.custom_effect = std::move(optics);
+    }
+
     void RenderingManager::attachCustomEffect(SceneRenderState& state, const SceneManager& scene_manager, const float time) const {
         const auto snapshot = export_draw_ ? export_draw_->snapshot : custom_effect_snapshot_;
-        if (!snapshot || (!export_draw_ && shader_service_ && snapshot->epoch != shader_service_->projectToken()[0]))
+        if (!snapshot || snapshot->camera_dof || (!export_draw_ && shader_service_ && snapshot->epoch != shader_service_->projectToken()[0]))
             return;
         const auto scene = shaders::captureEffectScene(scene_manager.getScene(), state.model_transforms.size());
         state.custom_effect = shaders::makeCustomEffectState(*snapshot, scene, time, sequencer_custom_reveal_);
+    }
+
+    void RenderingManager::logCameraDofExportFallback(const Error& error) {
+        LOG_WARN("Using screen-space depth of field for the still export: {}", error.user_message());
     }
 
     Error RenderingManager::shaderWaitError(const Error& error, const std::stop_token& stop) {
@@ -533,7 +580,8 @@ namespace lfs::vis {
     }
 
     RenderingManager::SplatMotion RenderingManager::displayedSplatMotion() const {
-        if (display_record_ && display_record_->custom)
+        if (display_record_ && display_record_->custom &&
+            display_record_->snapshot && !display_record_->snapshot->camera_dof)
             return SplatMotion::CustomEffect;
         if (sequencer_custom_reveal_ ||
             (sequencer_reveal_ &&
@@ -993,7 +1041,7 @@ namespace lfs::vis {
         applySettings(new_settings, dirty_flags, false);
     }
 
-    void RenderingManager::applySettings(const RenderSettings& new_settings, const DirtyMask dirty_flags,
+    void RenderingManager::applySettings(const RenderSettings& new_settings, DirtyMask dirty_flags,
                                          const bool preserve_atmosphere_phase) {
         RenderSettings sanitized_settings = new_settings;
         // Restored settings retain panorama's rendering priority. Input must
@@ -1022,6 +1070,7 @@ namespace lfs::vis {
         bool clear_metrics = false;
         bool lod_request_changed = false;
         bool lod_enabled_turned_on = false;
+        const bool optical_dof_applied = hasViewportOpticalDepthOfField();
         {
             std::lock_guard<std::mutex> lock(settings_mutex_);
             if (split_view_service_.isGTComparisonActive(settings_) ||
@@ -1059,6 +1108,14 @@ namespace lfs::vis {
                 clear_metrics = true;
             }
 
+            if (settings_.depth_of_field != sanitized_settings.depth_of_field ||
+                (optical_dof_applied &&
+                 (settings_.depthOfFieldPupilRadius() != sanitized_settings.depthOfFieldPupilRadius() ||
+                  settings_.focus_distance != sanitized_settings.focus_distance ||
+                  settings_.focus_point_locked != sanitized_settings.focus_point_locked ||
+                  (sanitized_settings.focus_point_locked && settings_.focus_point != sanitized_settings.focus_point)))) {
+                dirty_flags |= DirtyFlag::SPLATS;
+            }
             const auto previous_backend = settings_.raster_backend;
             const bool previous_gut = settings_.gut;
             if (settings_.environment_map_path != sanitized_settings.environment_map_path) {

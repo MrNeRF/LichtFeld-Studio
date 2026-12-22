@@ -6876,10 +6876,7 @@ namespace lfs::vis::gui {
 
     static CameraDepthOfField viewportOptics(const RenderSettings& settings, const glm::mat4& view) {
         CameraDepthOfField effects{.focus_distance = settings.focusDistanceForView(view),
-                                   .pupil_radius = settings.depth_of_field
-                                                       ? settings.focal_length_mm * settings.lens_scene_units_per_meter /
-                                                             (2000.f * settings.aperture_fstop)
-                                                       : 0.0f,
+                                   .pupil_radius = settings.depthOfFieldPupilRadius(),
                                    .focal_length_mm = settings.focal_length_mm,
                                    .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
                                    .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
@@ -6930,7 +6927,11 @@ namespace lfs::vis::gui {
                                               params.external_scene_image_generation == mesh_frame.dof_color_generation
                                         : params.scene_image &&
                                               params.scene_source_generation == mesh_frame.dof_color_generation);
-        const bool matched_depth = params.depth_blit.external_image_view != VK_NULL_HANDLE &&
+        params.optical_dof_applied = matched_color && mesh_frame.optical_dof_applied;
+        if (params.optical_dof_applied)
+            params.camera_dof.pupil_radius = 0.0f;
+        const bool matched_depth = mesh_frame.camera_depth_exact &&
+                                   params.depth_blit.external_image_view != VK_NULL_HANDLE &&
                                    !params.depth_blit.depth_is_ndc &&
                                    params.depth_blit.external_image_view == mesh_frame.depth_blit.external_image_view &&
                                    params.depth_blit.external_image_generation == mesh_frame.depth_blit.external_image_generation;
@@ -7227,9 +7228,12 @@ namespace lfs::vis::gui {
             return false;
         bool recorded = false;
         params.camera_effects_recorded = &recorded;
+        LOG_PERF("Offscreen viewport camera DOF: optical={}, post_process={}",
+                 params.optical_dof_applied, params.camera_dof.pupil_radius > 0.0f);
         vulkan_viewport_pass_->prepare(context, params);
         vulkan_viewport_pass_->record(frame.command_buffer, frame.extent, params);
-        return recorded;
+        return recorded || (params.optical_dof_applied && !params.camera_dof.needsDepth() &&
+                            params.camera_dof.chromatic.x == 0.0f);
     }
 
     void GuiManager::releaseOffscreenViewportScratch(const std::size_t frame_slot) {

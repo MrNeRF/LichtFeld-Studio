@@ -3111,13 +3111,31 @@ namespace lfs::vis {
             model = scene_state.combined_model;
         const auto isolation_revision = isolated ? model->deleted_mask_version() : 0;
 
+        const bool camera_shader_allowed =
+            shader_service_ && (context.offscreen_capture
+                                    ? export_draw_ && export_draw_->frame.camera_dof
+                                    : context.on_screen && !shader_service_->hasBindings());
+        const bool optical_dof = model && camera_shader_allowed && !independent_panel_overrides_ &&
+                                 opticalDepthOfFieldEligible(frame_settings, scene_manager, has_meshes, has_environment);
+        if (context.on_screen && !context.offscreen_capture && shader_service_)
+            shader_service_->setCameraDepthOfField(optical_dof);
+        const auto attach_frame_effect = [&](SceneRenderState& state) {
+            if (optical_dof) {
+                const float resolution_scale = context.offscreen_capture
+                                                   ? context.offscreen_render_scale
+                                                   : static_cast<float>(render_size.y) / static_cast<float>(current_size.y);
+                attachCameraDepthOfField(state, frame_settings, context.viewport.getViewMatrix(), resolution_scale);
+            } else if (scene_manager) {
+                attachCustomEffect(state, *scene_manager, scene_time_);
+            }
+        };
+
         // Explicit panel models are rendered without scene-wide meshes or effects.
         if (independent_panel_overrides_) {
             scene_state.meshes.clear();
         } else {
             scene_state.reveal = sequencer_reveal_;
-            if (scene_manager)
-                attachCustomEffect(scene_state, *scene_manager, scene_time_);
+            attach_frame_effect(scene_state);
         }
         // Stored orthographic scales refer to the on-screen viewport height. An export
         // frame names the height its scale was measured at.
@@ -3165,7 +3183,7 @@ namespace lfs::vis {
         configureSurfacePicking(frame_ctx);
 
         // Resolve every visible family's inputs before choosing the frame's immutable publication.
-        if (!context.offscreen_capture && shader_service_ && shader_service_->hasBindings() && (frame_ctx.scene_state.custom_effect || shader_service_->hasApplicableBindings(sequencer_custom_reveal_)) && (model || (scene_manager && splitViewUsesNodeComparison(frame_settings.split_view_mode))) && context.vulkan_context && !frame_settings.point_cloud_mode) {
+        if (!context.offscreen_capture && shader_service_ && shader_service_->hasRenderBindings() && (optical_dof || frame_ctx.scene_state.custom_effect || shader_service_->hasApplicableBindings(sequencer_custom_reveal_)) && (model || (scene_manager && splitViewUsesNodeComparison(frame_settings.split_view_mode))) && context.vulkan_context && !frame_settings.point_cloud_mode) {
             auto base = buildViewportRenderRequest(frame_ctx, render_size);
             struct PlannedModel {
                 const core::SplatData* model = nullptr;
@@ -3253,8 +3271,7 @@ namespace lfs::vis {
             shader_service_->demandLive(hosts, last_complete_);
             syncCustomPrograms();
             frame_ctx.scene_state.custom_effect.reset();
-            if (scene_manager)
-                attachCustomEffect(frame_ctx.scene_state, *scene_manager, scene_time_);
+            attach_frame_effect(frame_ctx.scene_state);
         }
 
         if (!context.offscreen_capture && shader_service_ && shader_service_->hasBindings() && (frame_settings.point_cloud_mode || (!frame_ctx.scene_state.custom_effect && !shader_service_->hasApplicableBindings(sequencer_custom_reveal_))))
@@ -5249,8 +5266,9 @@ namespace lfs::vis {
                             // VkSplat returns before the shared mesh-frame setup below.
                             // Republish here so overlays and mesh/environment passes see
                             // the current camera and splat depth view.
+                            const bool applied_optical_dof = optical_dof && render_result.custom_active;
                             const bool publish_mesh_frame =
-                                !frame_ctx.scene_state.meshes.empty() ||
+                                applied_optical_dof || !frame_ctx.scene_state.meshes.empty() ||
                                 environmentBackgroundEnabled(frame_settings, has_learned_skybox) ||
                                 render_result.depth_image_view != VK_NULL_HANDLE;
                             if (publish_mesh_frame) {
@@ -5258,11 +5276,14 @@ namespace lfs::vis {
                                     frame_ctx, frame_settings, pending_split_view, environment_map_path,
                                     learned_skybox);
                                 populate_split_mesh_panels(mesh_frame);
+                                mesh_frame.optical_dof_applied = applied_optical_dof;
+                                mesh_frame.camera_depth_exact = render_result.depth_image_view != VK_NULL_HANDLE &&
+                                                                (request.gut || render_result.full_exact_depth);
+                                if (applied_optical_dof || mesh_frame.camera_depth_exact) {
+                                    mesh_frame.dof_color_view = color_view;
+                                    mesh_frame.dof_color_generation = color_generation;
+                                }
                                 if (render_result.depth_image_view != VK_NULL_HANDLE) {
-                                    if (request.gut || render_result.full_exact_depth) {
-                                        mesh_frame.dof_color_view = color_view;
-                                        mesh_frame.dof_color_generation = color_generation;
-                                    }
                                     mesh_frame.depth_blit.external_image_view = render_result.depth_image_view;
                                     mesh_frame.depth_blit.external_image_generation = render_result.depth_generation;
                                     mesh_frame.depth_blit.depth_is_ndc = false;

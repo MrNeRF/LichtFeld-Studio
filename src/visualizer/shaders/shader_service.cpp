@@ -22,6 +22,11 @@
 namespace lfs::vis::shaders {
 
     namespace {
+        // A nil asset identifies the renderer-owned effect. User assets require a UUID.
+        constexpr std::string_view camera_dof_source =
+#include "camera_dof_source.inc"
+            ;
+
         using Values = std::unordered_map<std::string, std::vector<float>>;
 
         Error serviceError(const ErrorCode code, std::string message,
@@ -660,6 +665,7 @@ namespace lfs::vis::shaders {
             dirty_ = false;
             changes_->notify(false, true);
             bindings_ = {};
+            camera_dof_requested_ = false;
             has_bindings_.store(false, std::memory_order_release);
             detached_.clear();
             desired_.reset();
@@ -756,13 +762,12 @@ namespace lfs::vis::shaders {
 
     SnapshotPtr ShaderService::restrictFallback(SnapshotPtr retained) const {
         const std::lock_guard lock(mutex_);
-        if (!retained || retained->epoch != project_token_[0] || !hasBindings())
+        if (!retained || retained->epoch != project_token_[0] ||
+            retained->camera_dof != (renderBindingsLocked().global == core::Uuid{}))
             return {};
         const auto programs = retained_ && retained_->epoch == retained->epoch && retained_->revision == retained->content->revision && !retained_->waiting() && !retained_->anyFailed() ? retained_->programs : retained->programs;
-        const auto removed = [&](const ShaderBinding& slot) {
-            return slot.target.kind == ShaderSlot::Kind::Global ? !bindings_.global : slot.target.kind == ShaderSlot::Kind::Reveal ? !bindings_.reveal
-                                                                                                                                   : !bindings_.nodes.contains(slot.target.node);
-        };
+        const auto& bindings = renderBindingsLocked();
+        const auto removed = [&](const ShaderBinding& slot) { return !bindings.get(slot.target); };
         if (std::ranges::all_of(retained->slots, removed))
             return {};
         if (programs == retained->programs && std::ranges::none_of(retained->slots, removed))
@@ -770,7 +775,7 @@ namespace lfs::vis::shaders {
         auto next = std::make_shared<ShaderFrameSnapshot>(*retained);
         next->programs = programs;
         std::erase_if(next->slots, removed);
-        if (!bindings_.global)
+        if (!bindings.global)
             next->global = ShaderFrameSnapshot::kNone;
         if (!bindings_.reveal) {
             next->reveal = ShaderFrameSnapshot::kNone;
@@ -796,12 +801,38 @@ namespace lfs::vis::shaders {
         changed_.notify_all();
     }
 
+    const ShaderService::Bindings& ShaderService::renderBindingsLocked() const {
+        static const Bindings camera{.global = core::Uuid{}};
+        if (camera_dof_requested_ && !bindings_.global && !bindings_.reveal && bindings_.nodes.empty())
+            return camera;
+        return bindings_;
+    }
+
+    void ShaderService::setCameraDepthOfField(const bool enabled) {
+        const std::lock_guard lock(mutex_);
+        if (camera_dof_requested_ == enabled)
+            return;
+        camera_dof_requested_ = enabled;
+        retargetLocked();
+        refreshSnapshotLocked();
+        changes_->notify();
+    }
+
+    bool ShaderService::canPrepareCameraDepthOfField() const {
+        const std::lock_guard lock(mutex_);
+        return desired_ && !desired_->hosts.empty() && renderBindingsLocked().global == core::Uuid{} &&
+               !desired_->anyFailed();
+    }
+
     void ShaderService::retargetLocked() {
         has_bindings_.store(bindings_.global || bindings_.reveal || !bindings_.nodes.empty(), std::memory_order_release);
         std::vector<ShaderMember> members;
-        for (const auto& asset : bindings_.assets())
-            if (assets_.at(asset).language == "slang")
+        for (const auto& asset : renderBindingsLocked().assets()) {
+            if (asset.is_nil())
+                members.push_back({asset, 1});
+            else if (assets_.at(asset).language == "slang")
                 members.push_back({asset, assets_.at(asset).revision});
+        }
         if (desired_ && desired_->members == members)
             return;
         // The composition left keeps its linked hosts, not its program set: binding it again links nothing.
@@ -832,7 +863,8 @@ namespace lfs::vis::shaders {
         if (relink) {
             desired_->members = std::move(members);
             for (const auto& member : desired_->members)
-                desired_->effects.push_back({*assets_.at(member.asset).source, effectFile(member.asset)});
+                desired_->effects.push_back({member.asset.is_nil() ? std::string(camera_dof_source) : *assets_.at(member.asset).source,
+                                             effectFile(member.asset)});
         }
         desired_->publish();
         // The hosts the latest effect frame ran link before draws ask.
@@ -848,7 +880,11 @@ namespace lfs::vis::shaders {
         if (snapshot_ && snapshot_->revision == project_token_[1] && snapshot_->programs == desired_->programs && snapshot_->content == desired_)
             return;
         const auto& effects = desired_->programs->effects;
-        auto snapshot = layOut(effects, &ShaderPrograms::Effect::asset, [&](std::size_t i) { return parameterBlock(effects[i].schema, assets_.at(effects[i].asset).values); }, bindings_);
+        const auto& bindings = renderBindingsLocked();
+        auto snapshot = layOut(effects, &ShaderPrograms::Effect::asset, [&](std::size_t i) {
+            const auto& effect = effects[i];
+            return parameterBlock(effect.schema, effect.asset.is_nil() ? Values{} : assets_.at(effect.asset).values); }, bindings);
+        snapshot->camera_dof = bindings.global == core::Uuid{};
         snapshot->epoch = project_token_[0];
         snapshot->revision = project_token_[1];
         snapshot->content = desired_;
@@ -1414,26 +1450,54 @@ namespace lfs::vis::shaders {
         return {};
     }
 
-    ShaderService::ExportLease ShaderService::prepareExport(const std::span<const std::string> hosts) {
+    ShaderService::ExportLease ShaderService::prepareExport(const std::span<const std::string> hosts, bool camera_dof) {
         acceptResults();
         const std::lock_guard lock(mutex_);
         ExportLease lease{.changes = changes_, .origin = generation()};
-        if (!desired_)
+        const bool user_shaders = hasBindings();
+        camera_dof &= !user_shaders;
+        if ((!desired_ || !user_shaders) && !camera_dof)
             return lease;
         auto build = std::make_shared<Build>();
-        static_cast<CompositionContent&>(*build) = *desired_;
-        build->frozen = layOut(build->members, &ShaderMember::asset, [](std::size_t) { return rendering::GaussianCustomEffectState::Parameters{}; }, bindings_);
-        for (const auto& member : build->members)
-            build->values.emplace_back(member.asset, assets_.at(member.asset).values);
+        const Build* source = desired_.get();
+        Bindings optical_binding;
+        if (camera_dof) {
+            optical_binding.global = core::Uuid{};
+            const auto is_camera_build = [this](const Build* build) {
+                return build && build->epoch == project_token_[0] &&
+                       build->members.size() == 1 && build->members.front().asset.is_nil();
+            };
+            if (!is_camera_build(source))
+                source = is_camera_build(linked_.get()) ? linked_.get() : nullptr;
+            if (!source) {
+                build->members = {{core::Uuid{}, 1}};
+                build->effects = {{std::string(camera_dof_source), effectFile(core::Uuid{})}};
+                build->epoch = project_token_[0];
+                build->revision = ++composition_revision_;
+            }
+        }
+        if (source)
+            static_cast<CompositionContent&>(*build) = *source;
+        auto frozen = layOut(build->members, &ShaderMember::asset, [](std::size_t) { return rendering::GaussianCustomEffectState::Parameters{}; }, camera_dof ? optical_binding : bindings_);
+        frozen->camera_dof = camera_dof;
+        build->frozen = std::move(frozen);
+        for (const auto& member : build->members) {
+            if (member.asset.is_nil())
+                build->values.emplace_back(member.asset, Values{});
+            else
+                build->values.emplace_back(member.asset, assets_.at(member.asset).values);
+        }
         lease.lifetime = std::make_shared<int>(0);
         build->owner = lease.lifetime;
         lease.request = build;
         requests_.push_back(build);
-        if (desired_->programs && !desired_->waiting() && !desired_->anyFailed()) {
-            build->programs = desired_->programs;
-            build->schemas = desired_->schemas;
-            for (const auto& host : build->programs->hosts)
-                build->hosts.push_back({host->label, Build::HostState::Linked, host});
+        if (source && !source->waiting() && !source->anyFailed()) {
+            build->hosts = source->hosts;
+            build->schemas = source->schemas;
+            if (source->programs)
+                build->programs = source->programs;
+            else if (!build->hosts.empty())
+                build->publish();
         }
         for (const auto& host : hosts)
             queueHostLocked(*build, host);

@@ -4908,6 +4908,9 @@ namespace lfs::vis {
             return target_viewport->camera.t + forward * fallback_distance;
         }
         const auto& sampling_frame = *interaction->sampling_frame;
+        // A focus click targets pinhole geometry, even where an enlarged
+        // defocused splat covers the visible pixel.
+        const bool pinhole_focus_pick = use_visible_depth && rendering->hasViewportOpticalDepthOfField();
 
         const int sample_x = static_cast<int>(local_x);
         const int sample_y = static_cast<int>(local_y);
@@ -4922,7 +4925,7 @@ namespace lfs::vis {
         glm::ivec2 depth_source_size = sample_source_size;
         if (interaction->depth_slot == RenderingManager::ViewerArtifactSlot::None) {
             depth = lfs::rendering::DepthSample::unavailable();
-        } else if (use_visible_depth) {
+        } else if (use_visible_depth && !pinhole_focus_pick) {
             depth = rendering->sampleDepthAt(
                 {sample_x, sample_y}, sample_source_size, interaction->panel);
         } else if (wipe) {

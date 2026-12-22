@@ -1338,7 +1338,9 @@ namespace lfs::vis {
                     hosts.emplace_back(host);
             };
             // The size alone decides banding; a depth capture is never tiled.
-            plan(!frame.depth && previewRenderNeedsTiling(frame.width, frame.height), frame.depth);
+            // A composed still uses one offscreen image, even at sizes where
+            // the isolated preview renderer would choose a banded request.
+            plan(!frame.camera_dof && !frame.depth && previewRenderNeedsTiling(frame.width, frame.height), frame.depth);
             if (frame.bands)
                 plan(true, false);
         }
@@ -1659,8 +1661,25 @@ namespace lfs::vis {
         auto render_lock = acquireLiveModelRenderLock(scene_manager);
         const auto render_state = scene_manager->buildRenderState({.current_geometry = true});
         const int height = request.height;
+        const auto settings = getSettings();
+        auto optics_settings = settings;
+        if (request.mode == ExportPostProcessMode::Opaque)
+            optics_settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
+        bool has_learned_skybox;
+        {
+            std::lock_guard lock(settings_mutex_);
+            has_learned_skybox = learned_skybox_ != nullptr && scene_manager->learnedSkyboxVisible();
+        }
+        const bool has_meshes = std::ranges::any_of(render_state.meshes, [](const auto& mesh) {
+            return mesh.mesh || mesh.collision;
+        });
+        frame.camera_dof = request.mode != ExportPostProcessMode::Transparent &&
+                           hasRenderableGaussians(render_state.combined_model) &&
+                           opticalDepthOfFieldEligible(optics_settings, scene_manager, has_meshes,
+                                                       environmentBackgroundEnabled(optics_settings, has_learned_skybox));
+        frame.depth = frame.camera_dof && !settings.gut;
         frame.bands = hasRenderableGaussians(render_state.combined_model) &&
-                      exportMeshPass(render_state, getSettings(), request,
+                      exportMeshPass(render_state, settings, request,
                                      exportRasterizationScale(height, request.reference_height),
                                      exportOrthoScale(request.ortho_scale_override, height, request.reference_height));
         return frame;

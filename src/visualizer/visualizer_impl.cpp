@@ -2759,7 +2759,7 @@ namespace lfs::vis {
     }
 
     bool VisualizerImpl::hasPendingWork() const {
-        if (scene_capture_jobs_.hasPending())
+        if (scene_capture_jobs_.hasPending() && !rendering_manager_->cameraDepthOfFieldPreparing())
             return true;
         std::lock_guard lock(work_queue_mutex_);
         return !work_queue_.empty();
@@ -3821,7 +3821,8 @@ namespace lfs::vis {
         // just-finished presentation.
         FrameDemand next_demand = frame_demand;
         next_demand.python_redraw = python::has_redraw_request();
-        next_demand.render_work = hasPendingRenderWork() || scene_capture_jobs_.hasPending();
+        next_demand.render_work = hasPendingRenderWork() ||
+                                  (scene_capture_jobs_.hasPending() && !rendering_manager_->cameraDepthOfFieldPreparing());
         next_demand.store_dirty = app_store().store().has_dirty();
         last_frame_demand_ = next_demand;
         has_last_frame_demand_ = true;
@@ -4982,12 +4983,16 @@ namespace lfs::vis {
         if (scene_capture_jobs_.hasActive()) {
             if (!frame_recorded)
                 scene_capture_jobs_.cancelActive();
-            else {
+            else if (rendering_manager_->cameraDepthOfFieldPreparing()) {
+                // Capture a coherent frame once the optical program is ready.
+                // Shader completion wakes the viewer without polling the GPU.
+                scene_capture_jobs_.deferFrame();
+            } else {
                 scene_capture_jobs_.completeFrame();
                 rendering_manager_->markDirty(DirtyFlag::CAMERA, FrameReason::AsyncCompletion);
             }
         }
-        if (scene_capture_jobs_.hasPending())
+        if (scene_capture_jobs_.hasPending() && !rendering_manager_->cameraDepthOfFieldPreparing())
             wakeMainLoop();
     }
 

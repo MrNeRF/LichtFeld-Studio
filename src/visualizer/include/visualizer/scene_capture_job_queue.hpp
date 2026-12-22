@@ -84,6 +84,17 @@ namespace lfs::vis {
                 job->run();
         }
 
+        void deferFrame() {
+            std::lock_guard lock(mutex_);
+            if (!active_)
+                return;
+            pending_.push_front(std::move(*active_));
+            active_.reset();
+            has_active_.store(false, std::memory_order_release);
+            active_has_mesh_.store(false, std::memory_order_release);
+            has_pending_.store(true, std::memory_order_release);
+        }
+
         void cancelActive() {
             std::optional<Job> job;
             {

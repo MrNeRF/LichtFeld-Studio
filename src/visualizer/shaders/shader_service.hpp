@@ -109,6 +109,7 @@ namespace lfs::vis::shaders {
     struct CompositionContent;
     struct ShaderFrameSnapshot {
         std::uint64_t revision = 0, epoch = 0;
+        bool camera_dof = false;
         std::shared_ptr<const CompositionContent> content;
         std::vector<ShaderBinding> slots;
         std::shared_ptr<const ShaderPrograms> programs;
@@ -299,6 +300,7 @@ namespace lfs::vis::shaders {
             int height = 0;
             bool depth = false; // a depth capture
             bool bands = false; // also banded splat depth under composited meshes
+            bool camera_dof = false;
         };
         struct ExportLease {
             mutable SnapshotPtr snapshot;
@@ -359,13 +361,16 @@ namespace lfs::vis::shaders {
 
         [[nodiscard]] bool onOwnerThread() const { return std::this_thread::get_id() == owner_; }
         // Complete CPU publications; GPU readiness and presentation belong to the renderer.
+        void setCameraDepthOfField(bool enabled);
+        [[nodiscard]] bool canPrepareCameraDepthOfField() const;
+        [[nodiscard]] bool hasRenderBindings() const { return hasBindings() || camera_dof_requested_; }
         void demandLive(std::span<const std::string> hosts, SnapshotPtr retained = {});
         [[nodiscard]] SnapshotPtr candidate() const;
         [[nodiscard]] SnapshotPtr restrictFallback(SnapshotPtr retained) const;
         void observeDisplay(std::shared_ptr<const DisplayRecord> display);
         void failCandidate(SnapshotPtr snapshot, const Error& error);
         void deviceReset();
-        [[nodiscard]] ExportLease prepareExport(std::span<const std::string> hosts);
+        [[nodiscard]] ExportLease prepareExport(std::span<const std::string> hosts, bool camera_dof = false);
         [[nodiscard]] Result<SnapshotPtr> exportSnapshot(const ExportLease& lease, std::span<const std::string> hosts = {});
 
     private:
@@ -403,6 +408,7 @@ namespace lfs::vis::shaders {
             void set(const ShaderSlot&, std::optional<core::Uuid>);
         };
 
+        [[nodiscard]] const Bindings& renderBindingsLocked() const;
         void runWorker();
         // The build with a queued host the worker links next.
         [[nodiscard]] std::shared_ptr<Build> nextBuild() const;
@@ -431,6 +437,7 @@ namespace lfs::vis::shaders {
 
         std::unordered_map<core::Uuid, Asset> assets_;
         Bindings bindings_;
+        bool camera_dof_requested_ = false; // viewer thread; written under mutex
         bool dirty_ = false;
         ShaderProjectToken project_token_{1, 0};
         void markDirtyLocked() {

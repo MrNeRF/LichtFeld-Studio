@@ -571,6 +571,10 @@ namespace lfs::vis {
         bool show_focus_point = true;
         glm::vec3 focus_point{0.0f};
 
+        [[nodiscard]] float depthOfFieldPupilRadius() const {
+            return depth_of_field ? focal_length_mm * lens_scene_units_per_meter / (2000.0f * aperture_fstop) : 0.0f;
+        }
+
         [[nodiscard]] float focusDistanceForView(const glm::mat4& view) const {
             if (focus_point_locked) {
                 const float depth = -(view * glm::vec4(focus_point, 1.0f)).z;

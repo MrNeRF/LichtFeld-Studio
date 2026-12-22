@@ -62,10 +62,10 @@ def _write_splats(path, vertices):
             output.write(struct.pack("<17f", *vertex))
 
 
-def _splat_fixture(path, *, side=5):
+def _splat_fixture(path, *, side=5, footprint=4.0):
     # A translucent colored grid exposes accidental straight-alpha RGB capture.
     step = 1.0 / (side - 1)
-    scale = -2 + math.log(step * 4)
+    scale = -2 + math.log(step * footprint)
     _write_splats(path, [
         (x * step - 0.5, y * step - 0.5, 0, 0, 0, 0,
          1.5, 0.6, -0.5, 0, scale, scale, scale, 1, 0, 0, 0)
@@ -112,7 +112,7 @@ s.aperture_fstop = 0.7
         images = []
         for name, enabled, focus in (
             ("pinhole", False, 6), ("near", True, 0.01), ("far", True, 100000),
-            ("different_radii", True, 1.5),
+            ("different_radii", True, 1.5), ("mixed", True, 4),
         ):
             output = tmp_path / f"{name}.png"
             _editor(endpoint, f"""s.depth_of_field = {enabled!r}
@@ -126,15 +126,18 @@ lf.export_viewport_image({str(output)!r}, width=600, height=800, include_provena
         assert pinhole.getpixel((300, 220)) - pinhole.getpixel((80, 220)) > 16
         assert all(_difference(pinhole, image) > 1 for image in defocused)
         baseline = edge_step(pinhole)
-        near_step, far_step, different_radii_step = map(edge_step, defocused)
+        near_step, far_step, different_radii_step, mixed_step = map(edge_step, defocused)
         assert max(near_step, far_step) <= baseline, (near_step, far_step, baseline)
         # Both layers are behind focus at 1.5, with distinct blur radii.
         # Limit the median-depth rim even when the striped background is visible.
         assert different_radii_step <= 20, different_radii_step
+        # Focus lies between the layers. The near rim should transition into the far blur.
+        assert mixed_step <= 12, mixed_step
 
 
 @pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
-def test_far_dof_softens_small_gaps_without_blurring_focused_edges(tmp_path, backend):
+@pytest.mark.parametrize("screen_space", [False, True])
+def test_dof_softens_small_gaps_without_blurring_focused_edges(tmp_path, backend, screen_space):
     from PIL import Image
 
     model = tmp_path / "gap.ply"
@@ -157,9 +160,17 @@ s.raster_backend = {backend!r}
 s.focal_length_mm = 70
 s.aperture_fstop = 1
 s.lens_scene_units_per_meter = 1
+# Select the screen-space path without adding measurable airlight to the
+# black regions whose contrast is checked below.
+s.haze_enabled = {screen_space!r}
+s.haze_strength = 0.001
+s.haze_color = (0, 0, 0)
+s.haze_start = 100
 """)
         images = {}
-        for name, enabled, focus in (("off", False, 2), ("blur", True, 2), ("sharp", True, 3)):
+        for name, enabled, focus in (
+            ("off", False, 2), ("far", True, 2), ("near", True, 4), ("sharp", True, 3),
+        ):
             output = tmp_path / f"{name}.png"
             _editor(endpoint, f"""s.depth_of_field = {enabled!r}
 s.focus_distance = {focus}
@@ -169,12 +180,19 @@ lf.export_viewport_image({str(output)!r}, width=256, height=600, include_provena
                 images[name] = image.convert("L")
 
     gap, plane, large_gap, empty = (128, 300), (118, 300), (128, 370), (0, 300)
-    pinhole, blurred, focused = (images[name] for name in ("off", "blur", "sharp"))
+    pinhole, far, near, focused = (images[name] for name in ("off", "far", "near", "sharp"))
     assert pinhole.getpixel(plane) - pinhole.getpixel(gap) > 100
-    assert abs(blurred.getpixel(gap) - blurred.getpixel(plane)) < 30
+    for blurred in (far, near):
+        # A rendering failure or dark plane must not pass the gap comparison.
+        assert blurred.getpixel(plane) > pinhole.getpixel(plane) * 0.6
+    assert abs(far.getpixel(gap) - far.getpixel(plane)) < 30
+    # Near blur must soften the gap even when its disk covers few wide-gather taps.
+    assert abs(near.getpixel(gap) - near.getpixel(plane)) < 40
     assert pinhole.getpixel(large_gap) == 0
-    assert blurred.getpixel(large_gap) == pinhole.getpixel(large_gap)
-    assert blurred.getpixel(empty) == pinhole.getpixel(empty)
+    assert far.getpixel(large_gap) == pinhole.getpixel(large_gap)
+    assert near.getpixel(large_gap) == pinhole.getpixel(large_gap)
+    assert far.getpixel(empty) == pinhole.getpixel(empty)
+    assert near.getpixel(empty) == pinhole.getpixel(empty)
     assert abs(focused.getpixel(gap) - pinhole.getpixel(gap)) < 3
 
 
@@ -214,7 +232,9 @@ def _difference(first, second):
 @pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
 def test_camera_postprocess_focus_and_diagnostic_bypass(tmp_path, backend):
     model = tmp_path / "focus-plane.ply"
-    _splat_fixture(model)
+    # Resolve individual splat edges even at a large viewport size. A nearly
+    # uniform plane built from broad splats is insensitive to the lens footprint.
+    _splat_fixture(model, footprint=1.0)
     with isolated_app(tmp_path) as endpoint:
         _tool(endpoint, "scene_load_ply", {"path": str(model)})
         job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
@@ -223,7 +243,7 @@ def test_camera_postprocess_focus_and_diagnostic_bypass(tmp_path, backend):
 
 
 def _assert_camera_postprocess(endpoint, backend, tmp_path):
-    from PIL import ImageFilter, ImageStat
+    from PIL import ImageChops, ImageFilter, ImageStat
     _editor(endpoint, f"""import lichtfeld as lf
 lf.set_camera((0, 0, 2), (0, 0, 0))
 s = lf.get_render_settings()
@@ -256,6 +276,8 @@ assert not lf.begin_viewport_focus_pick()
     assert settings["aperture_fstop"] == pytest.approx(1.4)
     assert settings["lens_scene_units_per_meter"] == pytest.approx(5.0)
     assert not settings["show_focus_point"]
+    shader_job = _tool(endpoint, "runtime_job_wait", {"job_id": "shader.compile", "timeout_ms": 60000})
+    assert not shader_job["timed_out"], shader_job
     focused_capture = _image(endpoint)
     assert _difference(focused_capture, _image(endpoint)) == 0
     _editor(endpoint, "lf.get_render_settings().focus_distance = 0.6")
@@ -265,10 +287,15 @@ assert not lf.begin_viewport_focus_pick()
     width, height = focused_capture.size
     region = (width // 4, height // 4, 3 * width // 4, 3 * height // 4)
 
-    def edge_energy(image):
-        return ImageStat.Stat(image.convert("L").filter(ImageFilter.FIND_EDGES).crop(region)).mean[0]
+    def detail_energy(image):
+        luma = image.convert("L")
+        low_frequencies = luma.filter(ImageFilter.GaussianBlur(radius=height / 96))
+        # Measure fine contrast without counting more pixels just because the
+        # defocused splat covers a wider area.
+        residual = ImageChops.difference(luma, low_frequencies)
+        return ImageStat.Stat(residual.crop(region)).rms[0]
 
-    assert edge_energy(focused_capture) > edge_energy(defocused_capture) * 1.1
+    assert detail_energy(focused_capture) > detail_energy(defocused_capture) * 1.1
     assert _difference(defocused_capture, _image(endpoint).convert("RGB")) == 0
     # The same setting gives the same frame whether focus approached it from
     # the near or far side. Exercise both signs of the circle of confusion.
