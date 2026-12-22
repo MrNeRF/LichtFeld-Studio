@@ -130,7 +130,8 @@ namespace lfs::slam {
         io::CaptureRange range;                               // Shared time trim, excluded spans, and density rule.
         std::shared_ptr<const CaptureSource> capture_source;  // Reuse the open panorama timeline while its source is unchanged.
         std::shared_ptr<const CaptureMaskSpec> capture_masks; // Optional unified valid-pixel masks used in tracking, BA, colorization & export.
-        bool auto_dynamic_mask = false;                       // Optional pre-tracking & pre-depth dynamic-object and operator/tripod masking (off by default).
+        bool auto_dynamic_mask = false;                       // Optional pre-tracking & pre-depth dynamic-object and operator/tripod masking for single-lens captures (off by default).
+        bool operator_mask = true;                            // Find and mask the person carrying a dual-fisheye rig before calibration.
         std::filesystem::path trajectory_output_dir;          // Optional directory for TUM trajectory exports (trajectory.txt / trajectory_floorplan.txt).
         std::filesystem::path floorplan_path;                 // Optional 2D architectural floorplan PNG for metric localization.
         double floorplan_resolution = 0.01;                   // Meters per floorplan pixel.
@@ -271,6 +272,8 @@ namespace lfs::slam {
         std::vector<double> colmap_params;     // Optional per-camera native COLMAP parameters at native resolution.
         int colmap_width = 0, colmap_height = 0;
         core::Tensor native_valid_mask;         // Optional immutable CPU uint8 [H,W] native-resolution validity mask.
+        // Optional per-frame layers for source_frame_index, composed over native_valid_mask when it is written.
+        std::shared_ptr<const CaptureMaskSpec> capture_masks;
         bool depth_rectified = false;           // Explicit calibrated perspective input; never infer this from frustum intrinsics.
         unsigned depth_view_index = 0;          // Stable physical lens/direction for depth admission spacing.
         unsigned depth_image_quarter_turns = 0; // Network input only; predictions return to this camera's original pixel/basis convention.
@@ -531,6 +534,7 @@ namespace lfs::slam {
         bool running = false, paused = false;
         SlamPhase phase = SlamPhase::Idle;
         double startup_progress = 0.0;
+        OperatorMaskStatus operator_mask_status = OperatorMaskStatus::Off;
         std::string state = "Idle", message, error, calibration_source;
         std::string orientation_status = "No orientation samples";
         bool centered_principal_point = false;
@@ -661,6 +665,9 @@ namespace lfs::slam {
         // Tracking-only rig snapshots share history and copy only the live tail.
         bool separate_camera_history = false;
         std::shared_ptr<const RevisionedBuffer<TrackedCameraPose>> trajectory_history;
+        // Masks and per-clip frame numbering for tracked single-lens frames, which carry no mask of their own.
+        std::shared_ptr<const CaptureMaskSpec> capture_masks;
+        std::vector<SourceFrameClock> source_clocks;
 
         const std::vector<CameraSample>& displayCameras() const {
             return separate_camera_history && keyframe_samples ? keyframe_samples->samples.materialized() : cameras;

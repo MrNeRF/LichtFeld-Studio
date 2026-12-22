@@ -3178,8 +3178,169 @@ TEST(SlamQualityPolish, PostHocTrajectorySelectionMatchesLsfmDefaultAndCustomTar
     EXPECT_EQ(prop_35.proposed_keyframes, 35u);
     EXPECT_EQ(prop_35.selected_camera_ids.size(), 35u);
 
+    // Every tracked frame is masked by its own capture frame, not by its clip's first keyframe.
+    const auto masks = std::make_shared<CaptureMaskSpec>();
+    snap.source_clocks = {{.start_frame = 100, .fps = 30.0}};
+    snap.capture_masks = masks;
+    std::unordered_map<std::string, size_t> masked_column;
+    for (size_t i = 0; i < snap.trajectory.size(); ++i) {
+        auto& sample = snap.trajectory[i];
+        sample.source_image_width = 64;
+        sample.source_image_height = 48;
+        auto valid = lfs::core::Tensor::full({48, 64}, 255, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        for (size_t y = 0; y < 48; ++y)
+            valid.ptr<uint8_t>()[y * 64 + i] = 0;
+        masks->frame_valid_masks[0][snap.source_clocks[0].at(sample.source_local_timestamp)].valid = valid;
+        if (i % 15 != 0)
+            masked_column[lfs::core::path_to_utf8(sample.source_image_path)] = i;
+    }
     const auto handoff = buildLoadedSceneFromSnapshot(snap, root / "handoff_35", {}, opts);
     EXPECT_EQ(handoff.camera_count, 35u);
+    const auto& cameras = std::get<lfs::io::LoadedScene>(handoff.load_result.data).cameras;
+    size_t checked = 0;
+    for (const auto& camera : cameras) {
+        const auto column = masked_column.find(lfs::core::path_to_utf8(camera->image_path()));
+        if (column == masked_column.end())
+            continue;
+        ++checked;
+        const auto [data, w, h, c] = lfs::core::load_image(camera->mask_path());
+        ASSERT_NE(data, nullptr);
+        ASSERT_EQ(w, 64);
+        const size_t x = column->second;
+        EXPECT_EQ(data[(24 * 64 + x) * size_t(c)], 0);
+        EXPECT_EQ(data[(24 * 64 + (x + 32) % 64) * size_t(c)], 255);
+        lfs::core::free_image(data);
+    }
+    EXPECT_GE(checked, 30u);
+}
+
+TEST(SlamQualityPolish, RigSeedMatchesSingleLensDensityAndKeepsNearLandmarks) {
+    using namespace lfs::slam;
+    const lfs::test::licht::TemporaryDirectory root("lfs-rig-seed-parity");
+    const auto image = root.path / "view.jpg";
+    lfs::core::save_image_u8(image, lfs::core::Tensor::full({64, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8), 90);
+
+    Snapshot snap;
+    snap.image_width = snap.image_height = 64;
+    snap.fx = snap.fy = 30.0;
+    snap.cx = snap.cy = 32.0;
+    for (uint32_t i = 0; i < 4; ++i) {
+        CameraSample c;
+        c.id = i;
+        c.pair_index = i / 2;
+        c.lens_index = i % 2;
+        c.center = {double(i / 2), 0.0, 0.0};
+        c.source_image_path = image;
+        c.image_width = c.image_height = c.colmap_width = c.colmap_height = 64;
+        c.colmap_model_id = 5;
+        c.colmap_params = {30.0, 30.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+        snap.cameras.push_back(c);
+    }
+    // Exceeds the 360k dense pruning budget so both flat-ratio pruning and near-landmark retention run.
+    constexpr size_t kSide = 650;
+    std::vector<float> points, normals, near, tracks_parallax;
+    points.reserve(kSide * kSide * 3);
+    normals.reserve(kSide * kSide * 3);
+    for (size_t i = 0; i < kSide * kSide; ++i) {
+        points.insert(points.end(), {float(i % kSide) * 0.004f - 1.3f, float(i / kSide) * 0.004f - 1.3f, 2.0f});
+        normals.insert(normals.end(), {0.0f, 0.0f, -1.0f});
+    }
+    snap.depth_points = lfs::core::Tensor::from_vector(points, {kSide * kSide, 3}, lfs::core::Device::CPU);
+    snap.depth_normals = lfs::core::Tensor::from_vector(normals, {kSide * kSide, 3}, lfs::core::Device::CPU);
+    snap.depth_colors = lfs::core::Tensor::full({kSide * kSide, 3}, 0.5f, lfs::core::Device::CPU);
+    // A well-triangulated object next to the path, inside the range the plain supplement drops.
+    constexpr size_t kNear = 600;
+    for (size_t i = 0; i < kNear; ++i) {
+        near.insert(near.end(), {0.5f + float(i % 20) * 0.015f, float(i / 20) * 0.015f - 0.2f, 0.4f});
+        tracks_parallax.push_back(8.0f);
+    }
+    snap.points = lfs::core::Tensor::from_vector(near, {kNear, 3}, lfs::core::Device::CPU);
+    snap.colors = lfs::core::Tensor::full({kNear, 3}, 0.5f, lfs::core::Device::CPU);
+    snap.point_track_lengths = lfs::core::Tensor::full({kNear}, 8, lfs::core::Device::CPU, lfs::core::DataType::Int32);
+    snap.point_parallax_deg = lfs::core::Tensor::from_vector(tracks_parallax, {kNear}, lfs::core::Device::CPU);
+
+    snap.lens_count = 1;
+    const auto single = buildLoadedSceneFromSnapshot(snap, root.path / "single");
+    snap.lens_count = 2;
+    const auto rig = buildLoadedSceneFromSnapshot(snap, root.path / "rig");
+    EXPECT_EQ(rig.point_count, single.point_count);
+
+    auto without_near = snap;
+    without_near.points = {};
+    const auto dense_only = buildLoadedSceneFromSnapshot(without_near, root.path / "dense");
+    EXPECT_LT(dense_only.point_count, kSide * kSide);
+    EXPECT_GT(dense_only.point_count, 10000u);
+    EXPECT_GT(rig.point_count, dense_only.point_count + 100u);
+}
+
+TEST(SlamColmapExport, RigWritesEachFramesOwnOperatorMask) {
+    using namespace lfs::slam;
+    const lfs::test::licht::TemporaryDirectory root("lfs-rig-frame-masks");
+    const auto image = root.path / "view.jpg";
+    lfs::core::save_image_u8(image, lfs::core::Tensor::full({64, 64, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8), 90);
+
+    // Frame 0 hides the top half of lens 2 and frame 30 the bottom half. Lens 1 has no operator.
+    const auto masks = std::make_shared<CaptureMaskSpec>();
+    constexpr size_t kHalf = CaptureMaskSpec::kAutomaticWords / 2;
+    for (const uint64_t frame : {uint64_t{0}, uint64_t{30}}) {
+        std::vector<uint64_t> words(CaptureMaskSpec::kAutomaticWords);
+        std::fill_n(words.begin() + ptrdiff_t(frame ? kHalf : 0), kHalf, ~uint64_t{0});
+        masks->automatic_masks[1].push_back({frame, std::move(words)});
+    }
+    Snapshot snap;
+    snap.lens_count = 2;
+    snap.fisheye = true;
+    for (uint32_t i = 0; i < 4; ++i) {
+        CameraSample c;
+        c.id = i;
+        c.pair_index = i / 2;
+        c.lens_index = i % 2;
+        c.center = {double(i / 2), 0.0, 0.0};
+        c.source_image_path = image;
+        c.source_frame_index = 30 * uint64_t(i / 2);
+        c.source_image_width = c.source_image_height = c.colmap_width = c.colmap_height = 64;
+        c.colmap_model_id = 5;
+        c.colmap_params = {30.0, 30.0, 32.0, 32.0, 0.0, 0.0, 0.0, 0.0};
+        if (c.lens_index == 1)
+            c.capture_masks = masks;
+        snap.cameras.push_back(c);
+    }
+    exportColmapDataset(snap, root.path / "out", 100);
+    const auto pixel = [&](const std::string& name, const size_t y) {
+        const auto [data, w, h, c] = lfs::core::load_image(root.path / "out" / "masks" / name);
+        EXPECT_NE(data, nullptr) << name;
+        const int value = data ? data[(y * 64 + 32) * size_t(c)] : -1;
+        lfs::core::free_image(data);
+        return value;
+    };
+    EXPECT_EQ(pixel("rig_000000000000_lens2.png", 10), 0);
+    EXPECT_EQ(pixel("rig_000000000000_lens2.png", 50), 255);
+    EXPECT_EQ(pixel("rig_000000000001_lens2.png", 10), 255);
+    EXPECT_EQ(pixel("rig_000000000001_lens2.png", 50), 0);
+    EXPECT_EQ(pixel("rig_000000000001_lens1.png", 10), 255);
+
+    // Also verify composition when source_mask_path already exists on disk (masks a left strip).
+    const auto src_mask = root.path / "src_mask.png";
+    auto src_img = lfs::core::Tensor::full({64, 64, 3}, 255, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    uint8_t* sp = src_img.ptr<uint8_t>();
+    for (int y = 0; y < 64; ++y)
+        for (int x = 0; x < 16; ++x)
+            sp[(y * 64 + x) * 3] = sp[(y * 64 + x) * 3 + 1] = sp[(y * 64 + x) * 3 + 2] = 0;
+    lfs::core::save_image_u8(src_mask, src_img);
+    for (auto& c : snap.cameras)
+        c.source_mask_path = src_mask;
+    exportColmapDataset(snap, root.path / "out_composed", 100);
+    const auto composed_px = [&](const std::string& name, const size_t x, const size_t y) {
+        const auto [data, w, h, c] = lfs::core::load_image(root.path / "out_composed" / "masks" / name);
+        EXPECT_NE(data, nullptr) << name;
+        const int value = data ? data[(y * 64 + x) * size_t(c)] : -1;
+        lfs::core::free_image(data);
+        return value;
+    };
+    // Frame 0 lens 2: top half masked by automatic mask AND left strip masked by source_mask_path; bottom-right valid.
+    EXPECT_EQ(composed_px("rig_000000000000_lens2.png", 40, 10), 0);
+    EXPECT_EQ(composed_px("rig_000000000000_lens2.png", 8, 50), 0);
+    EXPECT_EQ(composed_px("rig_000000000000_lens2.png", 40, 50), 255);
 }
 
 TEST(SlamQualityPolish, ProposeDatasetKeyframesPreservesDarkCorridorAcrossLightingTransitions) {

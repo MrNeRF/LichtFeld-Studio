@@ -63,6 +63,7 @@ namespace lfs::slam {
         constexpr unsigned kDroppedThreePercent = 5;
         constexpr unsigned kAnchorDeposit = 6;
         constexpr float kDegenerateNormalRelative = 1e-4f;
+        constexpr float kWideParallaxCos = 0.9659258f; // 15 degrees
         struct View {
             const float* depth;
             const float* normal;
@@ -98,6 +99,20 @@ namespace lfs::slam {
         __host__ __device__ float surface_band(SurfacePolicy policy) {
             return policy == SurfacePolicy::Clean ? .03f : policy == SurfacePolicy::Balanced ? .045f
                                                                                              : .06f;
+        }
+        // True when the view measured nothing near depth z around a pixel, tolerating the pixel or two of pose
+        // error that lets a ray slip past a thin pole.
+        __device__ bool sees_past(const View& view, const int pixel, const float z) {
+            for (int dy = -2; dy <= 2; ++dy)
+                for (int dx = -2; dx <= 2; ++dx) {
+                    const int np = pixel + dy * view.width + dx;
+                    if (view.confidence && view.confidence[np] < -0.5f)
+                        return false;
+                    const float d = view.depth[np];
+                    if (d > 0 && d < z * 1.15f)
+                        return false;
+                }
+            return true;
         }
         __host__ __device__ bool drops_single_support(SurfacePolicy policy, int neighbor_count) {
             return (policy == SurfacePolicy::Clean && neighbor_count >= 2) ||
@@ -284,6 +299,7 @@ namespace lfs::slam {
                 float supporting_z[8];
                 float min_supporter_parallax_cos = 1.f;
                 bool disagreement_rejected = false;
+                bool wide_view_sees_past = false;
                 const float3 from_source = sub(world, read3(v.center));
                 const float from_source_len2 = dot(from_source, from_source);
                 const bool source_has_conf = has_anchors(checks.surface_policy) && v.confidence != nullptr;
@@ -416,9 +432,13 @@ namespace lfs::slam {
                     }
                     const float see_through_ratio = far_pixel ? 1.10f : 1.08f;
                     if (d > q.z * see_through_ratio) {
-                        if (has_surface_guards(checks.surface_policy)) {
-                            if (d > q.z * 1.15f)
+                        const bool other_contradicted =
+                            has_anchors(checks.surface_policy) && other.confidence && other.confidence[op] < -0.5f;
+                        if (has_surface_guards(checks.surface_policy) && !other_contradicted) {
+                            if (d > q.z * 1.15f) {
                                 disagreement_rejected = true;
+                                wide_view_sees_past |= parallax_cos < kWideParallaxCos && sees_past(other, op, q.z);
+                            }
                             if (from_other_len2 > 1e-12f) {
                                 const float ray_cos = fabsf(dot(normal, from_other) * rsqrtf(from_other_len2));
                                 if (ray_cos >= 0.30f) {
@@ -561,6 +581,13 @@ namespace lfs::slam {
                             ? (see_through_count >= 3 && see_through_count > support_count)
                             : (see_through_count >= 2 && see_through_count > support_count);
                     if (has_surface_guards(checks.surface_policy) && ghost_see_through) {
+                        atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
+                        if (capture)
+                            capture[row].dropped_three_percent = 1;
+                        return;
+                    }
+                    // Hands, sticks and other things carried with the camera agree between adjacent views only.
+                    if (!v.monocular && wide_view_sees_past && min_supporter_parallax_cos >= kWideParallaxCos) {
                         atomicAdd(support_histogram + kDroppedThreePercent, 1ull);
                         if (capture)
                             capture[row].dropped_three_percent = 1;
@@ -2050,6 +2077,7 @@ namespace lfs::slam {
         struct CarveCamera {
             float rotation[9], center[3], fx, fy, cx, cy;
             int width, height;
+            int physical_image;
         };
         __device__ float3 carve_world_to_camera(const CarveCamera& v, float3 p) {
             const auto* r = v.rotation;
@@ -2080,6 +2108,7 @@ namespace lfs::slam {
                                                   const float* ranges, size_t count,
                                                   const CarveCamera* cameras, const unsigned long long* depth_ptrs,
                                                   const unsigned long long* rgb_ptrs, const unsigned long long* mask_ptrs,
+                                                  const unsigned long long* conf_ptrs,
                                                   int n_cameras,
                                                   float max_range_multiple, float median_range, float support_band,
                                                   float see_through_margin, float grazing_cosine, int depth_edge_px,
@@ -2109,90 +2138,127 @@ namespace lfs::slam {
             unsigned margin = 0, sky_margin = 0, agree = 0, p_ok = 0, p_bad = 0;
             float w_agree = 0.f;
             const int sky_pad = max(3, depth_edge_px);
-            for (int v = 0; v < n_cameras; ++v) {
-                const CarveCamera cam = cameras[v];
-                const float3 delta = sub(p, make_float3(cam.center[0], cam.center[1], cam.center[2]));
-                if (dot(delta, delta) > max_dist2)
-                    continue;
-                const float3 pc = carve_world_to_camera(cam, delta);
-                if (!(pc.z > 0) || !isfinite(pc.z))
-                    continue;
-                const float u = cam.fx * pc.x / pc.z + cam.cx;
-                const float vv = cam.fy * pc.y / pc.z + cam.cy;
-                const int x = int(floorf(u + .5f)), y = int(floorf(vv + .5f));
-                if (x < 2 || y < 2 || x >= cam.width - 2 || y >= cam.height - 2)
-                    continue;
-                const float* depth = reinterpret_cast<const float*>(depth_ptrs[v]);
-                const float z_view = depth[y * cam.width + x];
-                if (!(z_view > 0) || !isfinite(z_view)) {
-                    if (mask_ptrs != nullptr) {
-                        const uint8_t* mask_img = reinterpret_cast<const uint8_t*>(mask_ptrs[v]);
-                        if (carve_confirmed_sky(mask_img, cam.width, cam.height, x, y, sky_pad)) {
-                            ++margin;
-                            ++sky_margin;
+            int v = 0;
+            while (v < n_cameras) {
+                const int phys = cameras[v].physical_image;
+                int group_end = v + 1;
+                while (group_end < n_cameras && cameras[group_end].physical_image == phys)
+                    ++group_end;
+
+                bool phys_agreed = false;
+                float phys_w = 0.f;
+                bool phys_p_ok = false;
+                bool phys_p_bad = false;
+                bool phys_margin = false;
+                bool phys_sky_margin = false;
+
+                for (int gv = v; gv < group_end; ++gv) {
+                    const CarveCamera cam = cameras[gv];
+                    const float3 delta = sub(p, make_float3(cam.center[0], cam.center[1], cam.center[2]));
+                    if (dot(delta, delta) > max_dist2)
+                        continue;
+                    const float3 pc = carve_world_to_camera(cam, delta);
+                    if (!(pc.z > 0) || !isfinite(pc.z))
+                        continue;
+                    const float u = cam.fx * pc.x / pc.z + cam.cx;
+                    const float vv = cam.fy * pc.y / pc.z + cam.cy;
+                    const int x = int(floorf(u + .5f)), y = int(floorf(vv + .5f));
+                    if (x < 2 || y < 2 || x >= cam.width - 2 || y >= cam.height - 2)
+                        continue;
+                    const int px = y * cam.width + x;
+                    const float* depth = reinterpret_cast<const float*>(depth_ptrs[gv]);
+                    const float z_view = depth[px];
+                    if (!(z_view > 0) || !isfinite(z_view)) {
+                        if (mask_ptrs != nullptr) {
+                            const uint8_t* mask_img = reinterpret_cast<const uint8_t*>(mask_ptrs[gv]);
+                            if (carve_confirmed_sky(mask_img, cam.width, cam.height, x, y, sky_pad)) {
+                                phys_margin = true;
+                                phys_sky_margin = true;
+                            }
                         }
+                        continue;
                     }
-                    continue;
+                    if (conf_ptrs != nullptr) {
+                        const float* conf_img = reinterpret_cast<const float*>(conf_ptrs[gv]);
+                        if (conf_img != nullptr && conf_img[px] < -0.5f)
+                            continue;
+                    }
+                    if (carve_depth_edge(depth, cam.width, cam.height, x, y, z_view, 2, depth_edge_relative))
+                        continue;
+                    const float band = support_band * pc.z;
+                    const float base_margin = see_through_margin * pc.z;
+                    const float3 ray = normalize_consolidation(delta);
+                    const float cosine = fabsf(dot(n, ray));
+                    if (fabsf(z_view - pc.z) <= band) {
+                        phys_agreed = true;
+                        const float cand_w = fmaxf(.15f, cosine) / fmaxf(pc.z, 1e-4f);
+                        if (cand_w > phys_w)
+                            phys_w = cand_w;
+                        if (have_pt_color && cosine >= 0.25f) {
+                            const uint8_t* rgb_img = reinterpret_cast<const uint8_t*>(rgb_ptrs[gv]);
+                            if (rgb_img != nullptr) {
+                                float min_cd = 1e9f, min_lr = 1e9f, min_la = 1e9f;
+                                for (int dy = -1; dy <= 1; ++dy) {
+                                    for (int dx = -1; dx <= 1; ++dx) {
+                                        const int idx = (y + dy) * cam.width + (x + dx);
+                                        const float vr = float(rgb_img[3 * idx + 0]);
+                                        const float vg = float(rgb_img[3 * idx + 1]);
+                                        const float vb = float(rgb_img[3 * idx + 2]);
+                                        const float vl = 0.299f * vr + 0.587f * vg + 0.114f * vb;
+                                        const float vsum = vr + vg + vb + 24.f;
+                                        const float cd = fabsf(p_cr - vr / vsum) +
+                                                         fabsf(p_cg - vg / vsum) +
+                                                         fabsf(p_cb - vb / vsum);
+                                        const float lr = fmaxf((p_luma + 16.f) / (vl + 16.f),
+                                                               (vl + 16.f) / (p_luma + 16.f));
+                                        const float la = fabsf(p_luma - vl);
+                                        if (cd < min_cd)
+                                            min_cd = cd;
+                                        if (lr < min_lr)
+                                            min_lr = lr;
+                                        if (la < min_la)
+                                            min_la = la;
+                                    }
+                                }
+                                if (min_cd <= 0.18f && min_lr <= 1.70f)
+                                    phys_p_ok = true;
+                                else if (min_cd > 0.28f || (min_lr > 2.20f && min_la > 60.f))
+                                    phys_p_bad = true;
+                            }
+                        }
+                        continue;
+                    }
+                    if (!(z_view > pc.z + base_margin))
+                        continue;
+                    // Oblique rays looking cleanly deep behind a fake foreground disc (e.g. across
+                    // open spoked wheel gaps or past radial foliage veils) are valid free-space evidence down
+                    // to 0.16 cosine when z_view exceeds pc.z by >18% away from depth silhouettes.
+                    const bool deep_clear_through = z_view > pc.z * 1.18f;
+                    const float eff_grazing = deep_clear_through ? fminf(grazing_cosine, 0.16f) : grazing_cosine;
+                    if (eff_grazing > 0 && cosine < eff_grazing)
+                        continue;
+                    if (carve_depth_edge(depth, cam.width, cam.height, x, y, z_view, depth_edge_px, depth_edge_relative))
+                        continue;
+                    const float factor =
+                        incidence_margin ? (deep_clear_through ? 1.f : 1.f / fmaxf(cosine, fmaxf(grazing_cosine, 1e-3f))) : 1.f;
+                    if (z_view > pc.z + base_margin * factor)
+                        phys_margin = true;
                 }
-                if (carve_depth_edge(depth, cam.width, cam.height, x, y, z_view, 2, depth_edge_relative))
-                    continue;
-                const float band = support_band * pc.z;
-                const float base_margin = see_through_margin * pc.z;
-                const float3 ray = normalize_consolidation(delta);
-                const float cosine = fabsf(dot(n, ray));
-                if (fabsf(z_view - pc.z) <= band) {
+
+                if (phys_agreed) {
                     ++agree;
                     if (support_weight)
-                        w_agree += fmaxf(.15f, cosine) / fmaxf(pc.z, 1e-4f);
-                    if (have_pt_color && cosine >= 0.25f) {
-                        const uint8_t* rgb_img = reinterpret_cast<const uint8_t*>(rgb_ptrs[v]);
-                        if (rgb_img != nullptr) {
-                            float min_cd = 1e9f, min_lr = 1e9f, min_la = 1e9f;
-                            for (int dy = -1; dy <= 1; ++dy) {
-                                for (int dx = -1; dx <= 1; ++dx) {
-                                    const int idx = (y + dy) * cam.width + (x + dx);
-                                    const float vr = float(rgb_img[3 * idx + 0]);
-                                    const float vg = float(rgb_img[3 * idx + 1]);
-                                    const float vb = float(rgb_img[3 * idx + 2]);
-                                    const float vl = 0.299f * vr + 0.587f * vg + 0.114f * vb;
-                                    const float vsum = vr + vg + vb + 24.f;
-                                    const float cd = fabsf(p_cr - vr / vsum) +
-                                                     fabsf(p_cg - vg / vsum) +
-                                                     fabsf(p_cb - vb / vsum);
-                                    const float lr = fmaxf((p_luma + 16.f) / (vl + 16.f),
-                                                           (vl + 16.f) / (p_luma + 16.f));
-                                    const float la = fabsf(p_luma - vl);
-                                    if (cd < min_cd)
-                                        min_cd = cd;
-                                    if (lr < min_lr)
-                                        min_lr = lr;
-                                    if (la < min_la)
-                                        min_la = la;
-                                }
-                            }
-                            if (min_cd <= 0.18f && min_lr <= 1.70f)
-                                ++p_ok;
-                            else if (min_cd > 0.28f || (min_lr > 2.20f && min_la > 60.f))
-                                ++p_bad;
-                        }
-                    }
-                    continue;
-                }
-                if (!(z_view > pc.z + base_margin))
-                    continue;
-                // Oblique rays looking cleanly deep behind a fake foreground disc (e.g. across
-                // open spoked wheel gaps or past radial foliage veils) are valid free-space evidence down
-                // to 0.16 cosine when z_view exceeds pc.z by >18% away from depth silhouettes.
-                const bool deep_clear_through = z_view > pc.z * 1.18f;
-                const float eff_grazing = deep_clear_through ? fminf(grazing_cosine, 0.16f) : grazing_cosine;
-                if (eff_grazing > 0 && cosine < eff_grazing)
-                    continue;
-                if (carve_depth_edge(depth, cam.width, cam.height, x, y, z_view, depth_edge_px, depth_edge_relative))
-                    continue;
-                const float factor =
-                    incidence_margin ? (deep_clear_through ? 1.f : 1.f / fmaxf(cosine, fmaxf(grazing_cosine, 1e-3f))) : 1.f;
-                if (z_view > pc.z + base_margin * factor)
+                        w_agree += phys_w;
+                    if (phys_p_ok)
+                        ++p_ok;
+                    else if (phys_p_bad)
+                        ++p_bad;
+                } else if (phys_margin) {
                     ++margin;
+                    if (phys_sky_margin)
+                        ++sky_margin;
+                }
+                v = group_end;
             }
             if (margin)
                 atomicAdd(through_margin + i, margin);
@@ -2613,6 +2679,7 @@ namespace lfs::slam {
         }
 
 #include "projective_surfels.inl"
+#include "tsdf_surface.inl"
     } // namespace
 
     void consolidateDepthSurface(DepthFusionResult& result, std::span<const glm::vec3> camera_centers,
@@ -2661,8 +2728,17 @@ namespace lfs::slam {
             return;
         const auto started = std::chrono::steady_clock::now();
         const auto stream = current_stream();
-        if (parameters.projective_surfels &&
-            build_projective_surface(result, views, scene_span, stream, stop)) {
+        if (parameters.tsdf_surface &&
+            build_tsdf_surface(result, views, scene_span, stream, stop)) {
+            count = result.points.shape()[0];
+            if (stop.stop_requested() || count == 0) {
+                result.surface_consolidation.seconds = std::chrono::duration<double>(
+                                                           std::chrono::steady_clock::now() - started)
+                                                           .count();
+                return;
+            }
+        } else if (parameters.projective_surfels &&
+                   build_projective_surface(result, views, scene_span, stream, stop)) {
             count = result.points.shape()[0];
             if (stop.stop_requested() || count == 0) {
                 result.surface_consolidation.seconds = std::chrono::duration<double>(
@@ -3001,85 +3077,130 @@ namespace lfs::slam {
                 note_live(through_margin.bytes() + sky_bytes + support_count.bytes() + support_weight.bytes() + photo_bytes);
                 carving_extra = std::max(carving_extra, see_drop.bytes() + tube_drop.bytes() + through_margin.bytes() +
                                                             sky_bytes + support_count.bytes() + support_weight.bytes() + photo_bytes);
+                const bool use_conf_carve = std::any_of(views.begin(), views.end(), [](const DepthFusionInput& v) {
+                    return v.confidence.is_valid() && v.confidence.dtype() == DataType::Float32;
+                });
+                std::vector<int> carve_phys_ids(views.size(), 0);
+                std::map<std::pair<double, int>, int> carve_phys_map;
+                int next_carve_phys = 0;
+                for (size_t vi = 0; vi < views.size(); ++vi) {
+                    const auto& v = views[vi];
+                    if (std::isfinite(v.timestamp)) {
+                        const auto [entry, inserted] =
+                            carve_phys_map.emplace(std::make_pair(v.timestamp, v.lens_index), next_carve_phys);
+                        if (inserted)
+                            ++next_carve_phys;
+                        carve_phys_ids[vi] = entry->second;
+                    } else {
+                        carve_phys_ids[vi] = next_carve_phys++;
+                    }
+                }
+                std::vector<size_t> carve_order(views.size());
+                std::iota(carve_order.begin(), carve_order.end(), size_t{0});
+                std::stable_sort(carve_order.begin(), carve_order.end(),
+                                 [&](const size_t a, const size_t b) { return carve_phys_ids[a] < carve_phys_ids[b]; });
                 const float margin = std::max(parameters.carve_see_through_margin,
                                               parameters.carve_support_band * parameters.carve_support_band_safety);
                 constexpr size_t depth_budget = 512ull << 20;
                 size_t begin = 0;
-                while (begin < views.size() && !stop.stop_requested()) {
+                while (begin < carve_order.size() && !stop.stop_requested()) {
                     size_t batch_bytes = 0;
                     std::vector<Tensor> gpu_depths;
                     std::vector<Tensor> gpu_rgbs;
                     std::vector<Tensor> gpu_masks;
+                    std::vector<Tensor> gpu_confs;
                     std::vector<CarveCamera> batch_cameras;
                     std::vector<unsigned long long> depth_ptrs;
                     std::vector<unsigned long long> rgb_ptrs;
                     std::vector<unsigned long long> mask_ptrs;
+                    std::vector<unsigned long long> conf_ptrs;
                     std::vector<Tensor> cpu_keep;
-                    while (begin + gpu_depths.size() < views.size()) {
-                        const auto& view = views[begin + gpu_depths.size()];
-                        const size_t pixels = size_t(std::max(0, view.width)) * size_t(std::max(0, view.height));
-                        const size_t view_bytes = pixels * (sizeof(float) + (use_photo_carve ? 3u : 0u) + (use_sky_carve ? 1u : 0u));
-                        if (pixels == 0) {
-                            cpu_keep.emplace_back();
-                            gpu_depths.emplace_back();
-                            continue;
+                    size_t end = begin;
+                    while (end < carve_order.size()) {
+                        const int phys = carve_phys_ids[carve_order[end]];
+                        size_t group_end = end + 1;
+                        while (group_end < carve_order.size() && carve_phys_ids[carve_order[group_end]] == phys)
+                            ++group_end;
+                        size_t group_bytes = 0;
+                        for (size_t gi = end; gi < group_end; ++gi) {
+                            const auto& gv = views[carve_order[gi]];
+                            const size_t pixels = size_t(std::max(0, gv.width)) * size_t(std::max(0, gv.height));
+                            group_bytes += pixels * (sizeof(float) + (use_photo_carve ? 3u : 0u) +
+                                                     (use_sky_carve ? 1u : 0u) + (use_conf_carve ? sizeof(float) : 0u));
                         }
-                        if (!gpu_depths.empty() && batch_bytes + view_bytes > depth_budget)
+                        if (end > begin && batch_bytes + group_bytes > depth_budget)
                             break;
-                        Tensor cpu_depth = carve_cpu_depth(view);
-                        if (!cpu_depth.is_valid()) {
-                            cpu_keep.emplace_back();
-                            gpu_depths.emplace_back();
-                            continue;
-                        }
-                        cpu_keep.push_back(cpu_depth);
-                        Tensor gpu_depth = cpu_depth.to(Device::CUDA, stream);
-                        home_cuda(gpu_depth, stream);
-                        unsigned long long rgb_addr = 0;
-                        if (use_photo_carve) {
-                            Tensor cpu_rgb = carve_cpu_rgb(view);
-                            if (cpu_rgb.is_valid()) {
-                                cpu_keep.push_back(cpu_rgb);
-                                Tensor gpu_rgb = cpu_rgb.to(Device::CUDA, stream);
-                                home_cuda(gpu_rgb, stream);
-                                rgb_addr = reinterpret_cast<unsigned long long>(gpu_rgb.ptr<uint8_t>());
-                                gpu_rgbs.push_back(std::move(gpu_rgb));
+                        for (size_t gi = end; gi < group_end; ++gi) {
+                            const size_t vi = carve_order[gi];
+                            const auto& view = views[vi];
+                            const size_t pixels = size_t(std::max(0, view.width)) * size_t(std::max(0, view.height));
+                            if (pixels == 0)
+                                continue;
+                            Tensor cpu_depth = carve_cpu_depth(view);
+                            if (!cpu_depth.is_valid())
+                                continue;
+                            cpu_keep.push_back(cpu_depth);
+                            Tensor gpu_depth = cpu_depth.to(Device::CUDA, stream);
+                            home_cuda(gpu_depth, stream);
+                            unsigned long long rgb_addr = 0;
+                            if (use_photo_carve) {
+                                Tensor cpu_rgb = carve_cpu_rgb(view);
+                                if (cpu_rgb.is_valid()) {
+                                    cpu_keep.push_back(cpu_rgb);
+                                    Tensor gpu_rgb = cpu_rgb.to(Device::CUDA, stream);
+                                    home_cuda(gpu_rgb, stream);
+                                    rgb_addr = reinterpret_cast<unsigned long long>(gpu_rgb.ptr<uint8_t>());
+                                    gpu_rgbs.push_back(std::move(gpu_rgb));
+                                }
                             }
-                        }
-                        unsigned long long mask_addr = 0;
-                        if (use_sky_carve) {
-                            Tensor cpu_mask = carve_cpu_sky_mask(view);
-                            if (cpu_mask.is_valid()) {
-                                cpu_keep.push_back(cpu_mask);
-                                Tensor gpu_mask = cpu_mask.to(Device::CUDA, stream);
-                                home_cuda(gpu_mask, stream);
-                                mask_addr = reinterpret_cast<unsigned long long>(gpu_mask.ptr<uint8_t>());
-                                gpu_masks.push_back(std::move(gpu_mask));
+                            unsigned long long mask_addr = 0;
+                            if (use_sky_carve) {
+                                Tensor cpu_mask = carve_cpu_sky_mask(view);
+                                if (cpu_mask.is_valid()) {
+                                    cpu_keep.push_back(cpu_mask);
+                                    Tensor gpu_mask = cpu_mask.to(Device::CUDA, stream);
+                                    home_cuda(gpu_mask, stream);
+                                    mask_addr = reinterpret_cast<unsigned long long>(gpu_mask.ptr<uint8_t>());
+                                    gpu_masks.push_back(std::move(gpu_mask));
+                                }
                             }
+                            unsigned long long conf_addr = 0;
+                            if (use_conf_carve && view.confidence.is_valid() &&
+                                view.confidence.dtype() == DataType::Float32 &&
+                                view.confidence.numel() == pixels) {
+                                Tensor cpu_conf = view.confidence.device() == Device::CPU
+                                                      ? view.confidence.contiguous()
+                                                      : view.confidence.cpu().contiguous();
+                                cpu_keep.push_back(cpu_conf);
+                                Tensor gpu_conf = cpu_conf.to(Device::CUDA, stream);
+                                home_cuda(gpu_conf, stream);
+                                conf_addr = reinterpret_cast<unsigned long long>(gpu_conf.ptr<float>());
+                                gpu_confs.push_back(std::move(gpu_conf));
+                            }
+                            CarveCamera camera{};
+                            for (int a = 0; a < 3; ++a) {
+                                camera.center[a] = view.center[a];
+                                for (int b = 0; b < 3; ++b)
+                                    camera.rotation[3 * a + b] = view.rotation[a][b];
+                            }
+                            camera.fx = view.fx;
+                            camera.fy = view.fy;
+                            camera.cx = view.cx;
+                            camera.cy = view.cy;
+                            camera.width = view.width;
+                            camera.height = view.height;
+                            camera.physical_image = carve_phys_ids[vi];
+                            depth_ptrs.push_back(reinterpret_cast<unsigned long long>(gpu_depth.ptr<float>()));
+                            rgb_ptrs.push_back(rgb_addr);
+                            mask_ptrs.push_back(mask_addr);
+                            conf_ptrs.push_back(conf_addr);
+                            batch_cameras.push_back(camera);
+                            gpu_depths.push_back(std::move(gpu_depth));
                         }
-                        CarveCamera camera{};
-                        for (int a = 0; a < 3; ++a) {
-                            camera.center[a] = view.center[a];
-                            for (int b = 0; b < 3; ++b)
-                                camera.rotation[3 * a + b] = view.rotation[a][b];
-                        }
-                        camera.fx = view.fx;
-                        camera.fy = view.fy;
-                        camera.cx = view.cx;
-                        camera.cy = view.cy;
-                        camera.width = view.width;
-                        camera.height = view.height;
-                        depth_ptrs.push_back(reinterpret_cast<unsigned long long>(gpu_depth.ptr<float>()));
-                        rgb_ptrs.push_back(rgb_addr);
-                        mask_ptrs.push_back(mask_addr);
-                        batch_cameras.push_back(camera);
-                        gpu_depths.push_back(std::move(gpu_depth));
-                        batch_bytes += view_bytes;
+                        batch_bytes += group_bytes;
+                        end = group_end;
                     }
-                    const size_t consumed = gpu_depths.size();
-                    if (consumed == 0)
-                        break;
-                    begin += consumed;
+                    begin = end;
                     if (batch_cameras.empty())
                         continue;
                     carving_views += batch_cameras.size();
@@ -3105,9 +3226,17 @@ namespace lfs::slam {
                         mask_ptr_gpu = mask_ptr_cpu.to(Device::CUDA, stream);
                         home_cuda(mask_ptr_gpu, stream);
                     }
+                    Tensor conf_ptr_cpu, conf_ptr_gpu;
+                    if (use_conf_carve) {
+                        conf_ptr_cpu = Tensor::empty({conf_ptrs.size()}, Device::CPU, DataType::Int64);
+                        std::memcpy(conf_ptr_cpu.ptr<int64_t>(), conf_ptrs.data(), conf_ptrs.size() * sizeof(unsigned long long));
+                        conf_ptr_gpu = conf_ptr_cpu.to(Device::CUDA, stream);
+                        home_cuda(conf_ptr_gpu, stream);
+                    }
                     const size_t batch_live = camera_cpu.bytes() + camera_gpu.bytes() + ptr_cpu.bytes() + ptr_gpu.bytes() +
                                               (use_photo_carve ? (rgb_ptr_cpu.bytes() + rgb_ptr_gpu.bytes()) : 0) +
-                                              (use_sky_carve ? (mask_ptr_cpu.bytes() + mask_ptr_gpu.bytes()) : 0) + batch_bytes;
+                                              (use_sky_carve ? (mask_ptr_cpu.bytes() + mask_ptr_gpu.bytes()) : 0) +
+                                              (use_conf_carve ? (conf_ptr_cpu.bytes() + conf_ptr_gpu.bytes()) : 0) + batch_bytes;
                     note_live(batch_live);
                     carving_extra =
                         std::max(carving_extra, see_drop.bytes() + tube_drop.bytes() + through_margin.bytes() + sky_bytes +
@@ -3121,6 +3250,7 @@ namespace lfs::slam {
                         reinterpret_cast<const unsigned long long*>(ptr_gpu.ptr<int64_t>()),
                         use_photo_carve ? reinterpret_cast<const unsigned long long*>(rgb_ptr_gpu.ptr<int64_t>()) : nullptr,
                         use_sky_carve ? reinterpret_cast<const unsigned long long*>(mask_ptr_gpu.ptr<int64_t>()) : nullptr,
+                        use_conf_carve ? reinterpret_cast<const unsigned long long*>(conf_ptr_gpu.ptr<int64_t>()) : nullptr,
                         int(batch_cameras.size()),
                         parameters.carve_max_range_multiple, median_range, parameters.carve_support_band, margin,
                         parameters.carve_grazing_cosine, parameters.carve_depth_edge_px, parameters.carve_depth_edge_relative,

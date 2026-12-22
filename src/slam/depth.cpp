@@ -8,9 +8,13 @@
 #include "rig_depth_schedule.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
+#include <thread>
 #include <core/cuda/undistort/undistort.hpp>
 #include <core/image_io.hpp>
 #include <core/logger.hpp>
@@ -2248,15 +2252,80 @@ namespace lfs::slam {
             return in;
         }
 
-        // Fit a depth-aware smooth multiplicative correction to unrefined monocular
-        // depth residuals against sparse SLAM anchors and MVS-verified pixels.
+        Tensor recompute_depth_normals_cpu(const Tensor& depth, const Tensor& orig_normal,
+                                           const int w, const int h,
+                                           const float fx, const float fy, const float cx, const float cy) {
+            const size_t pixels = size_t(w) * size_t(h);
+            const float* z = depth.ptr<float>();
+            const bool have_orig = orig_normal.is_valid() && orig_normal.device() == Device::CPU &&
+                                   orig_normal.is_contiguous() && orig_normal.dtype() == DataType::Float32 &&
+                                   orig_normal.numel() == pixels * 3;
+            const float* on = have_orig ? orig_normal.ptr<float>() : nullptr;
+            auto out = Tensor::empty_unpinned({size_t(h), size_t(w), size_t(3)});
+            float* dst = out.ptr<float>();
+            if (have_orig)
+                std::memcpy(dst, on, pixels * 3 * sizeof(float));
+            else
+                std::memset(dst, 0, pixels * 3 * sizeof(float));
+            const float inv_fx = 1.0f / fx;
+            const float inv_fy = 1.0f / fy;
+            for (int y = 1; y < h - 1; ++y) {
+                for (int x = 1; x < w - 1; ++x) {
+                    const size_t i = size_t(y) * size_t(w) + size_t(x);
+                    const float zc = z[i];
+                    if (!(zc > 0.f && std::isfinite(zc)))
+                        continue;
+                    auto try_span = [&](const int step, const float max_rel, glm::vec3& n_out) -> bool {
+                        const float zl = z[i - size_t(step)];
+                        const float zr = z[i + size_t(step)];
+                        const float zu = z[i - size_t(step) * size_t(w)];
+                        const float zd = z[i + size_t(step) * size_t(w)];
+                        if (!(zl > 0.f && zr > 0.f && zu > 0.f && zd > 0.f))
+                            return false;
+                        const float jump = std::max({std::abs(zl - zc), std::abs(zr - zc),
+                                                     std::abs(zu - zc), std::abs(zd - zc)});
+                        if (jump > max_rel * zc)
+                            return false;
+                        const float dx = (float(x) - cx) * inv_fx;
+                        const float dy = (float(y) - cy) * inv_fy;
+                        const float dx_l = (float(x - step) - cx) * inv_fx;
+                        const float dx_r = (float(x + step) - cx) * inv_fx;
+                        const float dy_u = (float(y - step) - cy) * inv_fy;
+                        const float dy_d = (float(y + step) - cy) * inv_fy;
+                        const glm::vec3 tx(dx_r * zr - dx_l * zl, dy * (zr - zl), zr - zl);
+                        const glm::vec3 ty(dx * (zd - zu), dy_d * zd - dy_u * zu, zd - zu);
+                        glm::vec3 n = glm::cross(ty, tx);
+                        const float l2 = glm::dot(n, n);
+                        if (!(l2 > 1e-12f && std::isfinite(l2)))
+                            return false;
+                        n *= 1.0f / std::sqrt(l2);
+                        const glm::vec3 pc(dx * zc, dy * zc, zc);
+                        if (glm::dot(n, pc) > 0.f)
+                            n = -n;
+                        n_out = n;
+                        return true;
+                    };
+                    glm::vec3 n_new;
+                    const bool can_span2 = (x >= 2 && x < w - 2 && y >= 2 && y < h - 2);
+                    if ((can_span2 && try_span(2, 0.045f, n_new)) || try_span(1, 0.045f, n_new)) {
+                        dst[3 * i + 0] = n_new.x;
+                        dst[3 * i + 1] = n_new.y;
+                        dst[3 * i + 2] = n_new.z;
+                    }
+                }
+            }
+            return out;
+        }
+
+        // Fit a depth-aware smooth multiplicative correction to unrefined learned
+        // depth residuals against sparse SLAM anchors and MVS-verified pixels (both mono & rig).
         // Stage 1 removes global log-depth power/scale drift; Stage 2 fits a
         // bilateral (image-position + log-depth) residual field so background anchors
         // do not bleed across depth discontinuities onto foreground surfaces.
         // Strictly validated on held-out samples and applied only to unrefined pixels
-        // so MVS-triangulated depths remain untouched.
-        bool correct_monocular_depth(DepthFusionInput& input, const CachedView& view) {
-            if (!input.monocular || input.width <= 0 || input.height <= 0)
+        // so MVS-triangulated depths remain untouched; also recomputes depth-consistent normals.
+        bool correct_learned_depth(DepthFusionInput& input, const CachedView& view) {
+            if (input.width <= 0 || input.height <= 0 || !(input.fx > 0.f && input.fy > 0.f))
                 return false;
             const auto& camera = view.camera;
             const size_t pixels = size_t(input.width) * size_t(input.height);
@@ -2273,6 +2342,13 @@ namespace lfs::slam {
             const float* conf = have_conf ? input.confidence.ptr<float>() : nullptr;
             const bool have_seed = view.learned_refinement_seed.size() == pixels;
             const float* seed_z = have_seed ? view.learned_refinement_seed.data() : z;
+            const uint8_t* valid_mask =
+                (camera.depth_valid_mask.is_valid() && camera.depth_valid_mask.device() == Device::CPU &&
+                 camera.depth_valid_mask.dtype() == DataType::UInt8 && camera.depth_valid_mask.ndim() == 2 &&
+                 camera.depth_valid_mask.shape()[0] == size_t(input.height) &&
+                 camera.depth_valid_mask.shape()[1] == size_t(input.width))
+                    ? camera.depth_valid_mask.ptr<uint8_t>()
+                    : nullptr;
 
             struct Sample {
                 double u, v, log_z, residual;
@@ -2281,36 +2357,68 @@ namespace lfs::slam {
             constexpr int cols = 9, rows = 7, depth_bins = 4;
             const double sx = double(cols - 1) / input.width, sy = double(rows - 1) / input.height;
 
+            std::unordered_set<uint64_t> seen_phys, seen_lm;
             if (camera.depth_anchors.is_valid() && camera.depth_anchors.shape()[0] > 0) {
                 const auto& obs = camera.depthObservations();
                 const auto* xyz = camera.depth_anchors.ptr<float>();
-                std::unordered_set<uint64_t> seen;
                 for (size_t i = 0; i < camera.depth_anchors.shape()[0]; ++i) {
-                    if (i >= obs.physical_observation_ids.size() || !seen.insert(obs.physical_observation_ids[i]).second)
+                    if (i >= obs.physical_observation_ids.size() || !seen_phys.insert(obs.physical_observation_ids[i]).second)
                         continue;
+                    if (i < obs.landmark_ids.size())
+                        seen_lm.insert(obs.landmark_ids[i]);
                     const glm::dvec3 pc(xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]);
+                    const glm::dvec3 sample_ray =
+                        (camera.depth_rectified && i < obs.observed_bearings.size()) ? obs.observed_bearings[i] : pc;
                     int x, y;
-                    if (!project(input.width, input.height, input.fx, input.fy, input.cx, input.cy, pc, x, y))
+                    if (!(pc.z > 0 && std::isfinite(pc.z)) ||
+                        !project(input.width, input.height, input.fx, input.fy, input.cx, input.cy, sample_ray, x, y))
                         continue;
-                    const double pred = seed_z[size_t(y) * size_t(input.width) + size_t(x)];
-                    if (!(pred > 0 && std::isfinite(pred) && std::isfinite(pc.z) && pc.z > 0))
+                    const size_t idx = size_t(y) * size_t(input.width) + size_t(x);
+                    if (valid_mask && !valid_mask[idx])
+                        continue;
+                    const double pred = seed_z[idx];
+                    if (!(pred > 0 && std::isfinite(pred)))
                         continue;
                     auto& set = physical_observation_held_out(obs, i) ? validation : train;
                     set.push_back({sx * x, sy * y, std::log(pred), std::log(pc.z / pred)});
                 }
             }
+            if (camera.projected_depth_anchors && !camera.projected_depth_anchors->empty()) {
+                for (const auto& anchor : *camera.projected_depth_anchors) {
+                    if (!anchor.source_physical_observation_id ||
+                        seen_lm.contains(anchor.landmark_id) ||
+                        seen_phys.contains(anchor.source_physical_observation_id))
+                        continue;
+                    seen_lm.insert(anchor.landmark_id);
+                    seen_phys.insert(anchor.source_physical_observation_id);
+                    const auto pc = glm::transpose(camera.rotation) * (anchor.world - camera.center);
+                    int x = 0, y = 0;
+                    if (!(pc.z > 0 && std::isfinite(pc.z)) ||
+                        !project(input.width, input.height, input.fx, input.fy, input.cx, input.cy, pc, x, y))
+                        continue;
+                    const size_t idx = size_t(y) * size_t(input.width) + size_t(x);
+                    if (valid_mask && !valid_mask[idx])
+                        continue;
+                    const double pred = seed_z[idx];
+                    if (!(pred > 0 && std::isfinite(pred)))
+                        continue;
+                    const bool holdout = mix64(anchor.source_physical_observation_id) % 5 == 0;
+                    (holdout ? validation : train).push_back({sx * x, sy * y, std::log(pred), std::log(pc.z / pred)});
+                }
+            }
 
             // Supplement sparse landmarks with uniformly subsampled MVS-verified pixels
-            // so smooth surfaces without SIFT features (e.g. hulls, walls, upper facades)
+            // so smooth surfaces without SIFT features (floors, ceilings, walls, facades)
             // calibrate cleanly onto the surrounding multi-view triangulated geometry.
             if (conf != nullptr && have_seed) {
-                const int step = std::max(4, int(std::sqrt(double(pixels) / 1024.0)));
+                const size_t max_mvs = input.monocular ? 512 : 1024;
+                const int step = std::max(4, int(std::sqrt(double(pixels) / double(max_mvs * 2))));
                 size_t mvs_added = 0;
-                for (int y = step / 2; y < input.height && mvs_added < 512; y += step) {
+                for (int y = step / 2; y < input.height && mvs_added < max_mvs; y += step) {
                     const size_t row = size_t(y) * size_t(input.width);
-                    for (int x = step / 2; x < input.width && mvs_added < 512; x += step) {
+                    for (int x = step / 2; x < input.width && mvs_added < max_mvs; x += step) {
                         const size_t idx = row + size_t(x);
-                        if (conf[idx] != 1.f)
+                        if (conf[idx] != 1.f || (valid_mask && !valid_mask[idx]))
                             continue;
                         const double sz_val = seed_z[idx];
                         const double mz_val = z[idx];
@@ -2324,8 +2432,21 @@ namespace lfs::slam {
                 }
             }
 
-            if (train.size() < 64 || validation.size() < 16)
+            auto refresh_mvs_normals_only = [&]() -> bool {
+                if (!input.monocular && conf != nullptr && view.learned_refinement_initial_done) {
+                    input.materialize_depth_normal = {};
+                    input.contribution_identity.reset();
+                    input.depth = depth;
+                    input.normal = recompute_depth_normals_cpu(
+                        depth, planes.second, input.width, input.height,
+                        input.fx, input.fy, input.cx, input.cy);
+                    view.fusion_coverage.valid = false;
+                }
                 return false;
+            };
+
+            if (train.size() < 64 || validation.size() < 16)
+                return refresh_mvs_normals_only();
 
             std::vector<double> train_lz;
             train_lz.reserve(train.size());
@@ -2411,7 +2532,7 @@ namespace lfs::slam {
             const bool use_full = after_full < 0.98 * before && after_full <= after_lin;
             const bool use_lin = !use_full && after_lin < 0.98 * before;
             if (!use_full && !use_lin)
-                return false;
+                return refresh_mvs_normals_only();
             auto corrected = Tensor::empty_unpinned({size_t(input.height), size_t(input.width)});
             auto* out = corrected.ptr<float>();
             for (int y = 0; y < input.height; ++y) {
@@ -2430,10 +2551,15 @@ namespace lfs::slam {
                     }
                 }
             }
+            auto updated_normal = input.monocular
+                                      ? std::move(planes.second)
+                                      : recompute_depth_normals_cpu(
+                                            corrected, planes.second, input.width, input.height,
+                                            input.fx, input.fy, input.cx, input.cy);
             input.materialize_depth_normal = {};
             input.contribution_identity.reset();
             input.depth = std::move(corrected);
-            input.normal = std::move(planes.second);
+            input.normal = std::move(updated_normal);
             view.fusion_coverage.valid = false;
             return true;
         }
@@ -3725,8 +3851,7 @@ namespace lfs::slam {
                                     if (p.x > 0 && p.y > 0 && std::isfinite(p.x) && std::isfinite(p.y))
                                         hold_errs.push_back(std::abs(cand_scale * p.x - p.y) / p.y);
                                 if (hold_errs.size() >= 3 && quantile(hold_errs, 0.5) < 0.15f) {
-                                    residual_ok = hold_errs.size() >= 8 ? (quantile(hold_errs, 0.9) < 0.38f)
-                                                                        : (quantile(hold_errs, 0.75) < 0.28f);
+                                    residual_ok = quantile(hold_errs, 0.75) < 0.30f;
                                 }
                             } else {
                                 std::vector<float> all_errs;
@@ -4845,8 +4970,8 @@ namespace lfs::slam {
                         view->accepted_depth = aligned;
                     bool field_changed = false;
                     bool witness_dropped = false;
-                    const float reseat_lo = view->camera.depth_rectified ? 0.80f : 0.72f;
-                    const float reseat_hi = view->camera.depth_rectified ? 1.25f : 1.38f;
+                    const float reseat_lo = 0.72f;
+                    const float reseat_hi = 1.38f;
                     for (size_t px = 0; px < pixels; ++px) {
                         const float z_seed = aligned[px];
                         auto& w = view->learned_refinement_witnesses[px];
@@ -4965,7 +5090,7 @@ namespace lfs::slam {
                     continue;
                 }
                 const double drain_refine_budget =
-                    view->learned_refinement_initial_done ? 10.0 : 25.0;
+                    view->learned_refinement_initial_done ? 12.0 : 45.0;
                 if ((finishing_drain || request.drain) && refine_elapsed > drain_refine_budget) {
                     record.validation_revision = view->learned_refinement_validation_revision;
                     record.reason = "drain_refinement_budget_reached";
@@ -5151,7 +5276,13 @@ namespace lfs::slam {
                         refine_options.agreement_ratio = 1.035f;
                         refine_options.cost_gate = 0.56f;
                     } else {
+                        // Wide-band coarse-to-fine pyramid MVS corrects 10-35% DA3 radial bowl warp
+                        // on 100-deg cube faces (floors, ceilings, walls) before fine sub-percent lock.
                         refine_options.pyramid = request.learned_depth_refinement_pyramid;
+                        refine_options.depth_band_min = 0.72f;
+                        refine_options.depth_band_max = 1.38f;
+                        refine_options.agreement_ratio = 1.032f;
+                        refine_options.cost_gate = 0.55f;
                     }
                     const auto result = refineLearnedDepth(reference, view->learned_refinement_seed,
                                                            view->learned_refinement_seed_normal, sources, refine_options, core::getCurrentCUDAStream());
@@ -6155,25 +6286,31 @@ namespace lfs::slam {
             }
         };
 
-        const auto calibrate_monocular_fusion_inputs = [&](std::vector<DepthFusionInput>& fusion,
-                                                           const std::vector<const CachedView*>& sources) {
-            if (rig_fusion || p.surface_consolidation != SurfaceConsolidationMode::On ||
+        const auto calibrate_learned_fusion_inputs = [&](std::vector<DepthFusionInput>& fusion,
+                                                       const std::vector<const CachedView*>& sources) {
+            if (p.surface_consolidation != SurfaceConsolidationMode::On ||
                 p.fusion_consistency.surface_policy != SurfacePolicy::Balanced || fusion.size() < 3)
                 return;
-            for (const auto& v : fusion)
-                if (!v.monocular)
-                    return;
-            size_t corrected = 0;
-            for (size_t i = 0; i < sources.size() && !stop.stop_requested(); ++i)
-                corrected += correct_monocular_depth(fusion[i], *sources[i]);
-            LOG_INFO("Validated depth-aware corrections on {} of {} views", corrected, sources.size());
+            std::atomic<size_t> corrected{0};
+            tbb::task_arena arena(std::clamp<int>(int(std::thread::hardware_concurrency()) / 2, 1, 8));
+            arena.execute([&] {
+                tbb::parallel_for(size_t{0}, sources.size(), [&](const size_t i) {
+                    if (stop.stop_requested())
+                        return;
+                    if (correct_learned_depth(fusion[i], *sources[i]))
+                        corrected.fetch_add(1, std::memory_order_relaxed);
+                });
+            });
+            LOG_INFO("Validated depth-aware corrections on {} of {} views", corrected.load(), sources.size());
         };
 
         const auto configure_consolidation_parameters = [&](SurfaceConsolidationParameters& parameters) {
             parameters.remove_outliers = p.surface_consolidation == SurfaceConsolidationMode::On;
             parameters.projective_surfels = !rig_fusion && parameters.remove_outliers &&
                                             p.fusion_consistency.surface_policy == SurfacePolicy::Balanced;
-            if (!rig_fusion && parameters.remove_outliers) {
+            parameters.tsdf_surface = rig_fusion && parameters.remove_outliers &&
+                                      p.fusion_consistency.surface_policy == SurfacePolicy::Balanced;
+            if (parameters.remove_outliers) {
                 parameters.carve_support_band = 0.030f;
                 parameters.carve_see_through_margin = 0.052f;
                 parameters.carve_support_band_safety = 1.55f;
@@ -6220,7 +6357,7 @@ namespace lfs::slam {
                         for (const auto* v : fusion_views)
                             fusion.push_back(make_fusion_input(*v));
                         if (finishing_drain)
-                            calibrate_monocular_fusion_inputs(fusion, fusion_views);
+                            calibrate_learned_fusion_inputs(fusion, fusion_views);
                         assign_fusion_neighbors(fusion, fusion_views, float(span));
                     }
                     diag.fusion_input_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fuse_began).count();
@@ -6301,7 +6438,7 @@ namespace lfs::slam {
                     configure_consolidation_parameters(consolidation_parameters);
                     if (finishing_drain) {
                         const std::vector<const CachedView*> sources(accepted.begin(), accepted.end());
-                        calibrate_monocular_fusion_inputs(fusion, sources);
+                        calibrate_learned_fusion_inputs(fusion, sources);
                         if (consolidation_parameters.projective_surfels)
                             assign_fusion_neighbors(fusion, sources, float(span));
                     }
@@ -6484,7 +6621,7 @@ namespace lfs::slam {
                             fusion.push_back(make_fusion_input(*view));
                         if (finishing_drain) {
                             const std::vector<const CachedView*> sources(accepted.begin(), accepted.end());
-                            calibrate_monocular_fusion_inputs(fusion, sources);
+                            calibrate_learned_fusion_inputs(fusion, sources);
                             if (consolidation_parameters.projective_surfels)
                                 assign_fusion_neighbors(fusion, sources, float(span));
                         }

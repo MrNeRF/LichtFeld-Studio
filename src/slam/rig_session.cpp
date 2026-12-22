@@ -6,6 +6,7 @@
 #include "depth_orientation.hpp"
 #include "engine/camera_model.hpp"
 #include "gravity_estimator.hpp"
+#include "operator_mask.hpp"
 #include "preview.hpp"
 #include "recording_calibration.hpp"
 #include "rig_depth.hpp"
@@ -659,6 +660,7 @@ namespace lfs::slam {
         size_t last_depth_sync_loops = 0;
         std::string calibration_source;
         AutoDynamicMasker auto_masker;
+        OperatorMaskStatus operator_status = OperatorMaskStatus::Off;
         std::atomic<size_t> camera_images_written{0};
         std::atomic<size_t> jpeg_failures{0};
         Clock::time_point last_preview{};
@@ -744,6 +746,135 @@ namespace lfs::slam {
         static constexpr double preview_retention_seconds = 4.0;
         static constexpr double preview_publish_interval = 0.016;
         static constexpr size_t tracking_only_preview_ring = 8;
+        RigVideoOptions clipReaderOptions(const ClipEntry& entry) const {
+            RigVideoOptions reader = base_reader_options;
+            if (entry.metadata->packed_fisheye) {
+                reader.packed_layout = entry.metadata->packed_fisheye->layout;
+                reader.reverse_packed_lenses = entry.metadata->packed_fisheye->reverse_lenses;
+            }
+            configureRecordingRigInputs(reader, *entry.metadata, entry.path, entry.track_indices);
+            return reader;
+        }
+        // Adds the operator to the capture masks before calibration, depth or export reads them.
+        void maskOperator(const double begin, const double total_duration,
+                          const SelfCalibProgressCallback& startup_progress) {
+            auto masks = options.capture_masks
+                             ? std::make_shared<CaptureMaskSpec>(options.capture_masks->clone())
+                             : std::make_shared<CaptureMaskSpec>();
+            if (!options.capture_masks)
+                masks->lens_circle_radius_fraction = 0.0; // Keep the measured image circle, as without a spec.
+            masks->ensureLensCount(2);
+            const std::array<bool, 2> lenses{true, true};
+            const auto global_kept = options.range.keptSegments(total_duration);
+            const double target_fps = std::max(1.0, options.target_fps);
+            double remaining_kept_frames =
+                options.maximum_frames > 0 ? static_cast<double>(options.maximum_frames)
+                                           : std::numeric_limits<double>::infinity();
+            bool any_masked = false;
+            bool any_failed = false;
+            bool any_missing = false;
+            bool any_cancelled = false;
+            bool any_attempted = false;
+            for (size_t i = 0; i < clip_entries.size() && !stop.stop_requested(); ++i) {
+                const auto& entry = clip_entries[i];
+                if (entry.metadata->vi_mcap || entry.duration <= 0.0 || remaining_kept_frames <= 0.0)
+                    continue;
+                const double src_fps = entry.fps > 0.0 ? entry.fps : target_fps;
+                const double src_dt = 1.0 / src_fps;
+                // Bound inter-frame spacing across +/-0.1 ms PTS quantization around the decoder's
+                // 1 ms thresholds so mask sampling never undercovers selected frames at boundary ratios.
+                constexpr double kPtsJitter = 1e-4;
+                const double target_min_dt = std::max(0.0, 1.0 / target_fps - 1e-3);
+                const double s1_min = std::max(1.0, std::ceil((target_min_dt - kPtsJitter) / src_dt));
+                const double s1_max = std::max(1.0, std::ceil((target_min_dt + kPtsJitter) / src_dt));
+                double max_effective_dt = src_dt * s1_max;
+                if (!options.range.isDefault(total_duration)) {
+                    const auto [clip_density_mode, clip_density_param] =
+                        options.range.resolvedClipDensity(static_cast<size_t>(entry.start_frame));
+                    if (clip_density_mode == io::CaptureDensityMode::EveryNth) {
+                        const double step = static_cast<double>(std::max(1LL, std::llround(clip_density_param)));
+                        max_effective_dt = src_dt * s1_max * step;
+                    } else if (clip_density_mode == io::CaptureDensityMode::Fps) {
+                        const double density_min_dt = std::max(0.0, 1.0 / std::max(1e-3, clip_density_param) - 1e-3);
+                        if (s1_min == s1_max) {
+                            const double base_dt = src_dt * s1_max;
+                            const double density_stride =
+                                std::max(1.0, std::ceil((density_min_dt + kPtsJitter) / base_dt));
+                            max_effective_dt = base_dt * density_stride;
+                        } else {
+                            const double rejected_steps = std::floor((density_min_dt + kPtsJitter) / src_dt);
+                            max_effective_dt = src_dt * (rejected_steps + s1_max);
+                        }
+                    }
+                }
+                max_effective_dt = std::max(1e-6, max_effective_dt);
+                const double clip_budget_s =
+                    std::isfinite(remaining_kept_frames)
+                        ? remaining_kept_frames * max_effective_dt
+                        : std::numeric_limits<double>::infinity();
+                OperatorMaskSpan span;
+                span.clip_first = entry.start_frame;
+                span.clip_stop = entry.start_frame + entry.frame_count;
+                double clip_kept_s = 0.0;
+                for (const auto& seg : global_kept) {
+                    const double s = std::max({0.0, begin - entry.start_offset, seg.start - entry.start_offset});
+                    double e = std::min(entry.duration, seg.end - entry.start_offset);
+                    if (e <= s)
+                        continue;
+                    if (std::isfinite(clip_budget_s)) {
+                        const double take = std::min(e - s, clip_budget_s - clip_kept_s);
+                        if (take <= 0.0)
+                            break;
+                        e = s + take;
+                    }
+                    span.segments.emplace_back(s, e);
+                    clip_kept_s += e - s;
+                }
+                if (span.segments.empty())
+                    continue;
+                any_attempted = true;
+                auto found = findOperatorMasks(
+                    clipReaderOptions(entry), {entry.start_frame, entry.fps}, span, lenses, stop,
+                    [&](const double fraction) {
+                        if (startup_progress)
+                            startup_progress(SelfCalibProgress{
+                                .state = "Finding the operator",
+                                .message = "Masking the person carrying the rig",
+                                .progress = 0.02 * (double(i) + fraction) / double(clip_entries.size()),
+                            });
+                    });
+                if (std::isfinite(remaining_kept_frames)) {
+                    remaining_kept_frames =
+                        std::max(0.0, remaining_kept_frames - std::floor(clip_kept_s / max_effective_dt));
+                }
+                if (found.status == OperatorMaskStatus::Masked) {
+                    any_masked = true;
+                    for (size_t lens = 0; lens < 2; ++lens)
+                        std::ranges::move(found.lenses[lens], std::back_inserter(masks->automatic_masks[lens]));
+                } else if (found.status == OperatorMaskStatus::Cancelled) {
+                    any_cancelled = true;
+                } else if (found.status == OperatorMaskStatus::MissingWeights) {
+                    any_missing = true;
+                    break;
+                } else if (found.status == OperatorMaskStatus::Failed) {
+                    any_failed = true;
+                }
+            }
+            if (stop.stop_requested() || any_cancelled) {
+                operator_status = OperatorMaskStatus::Cancelled;
+                return;
+            }
+            if (any_masked)
+                options.capture_masks = std::move(masks);
+            if (any_failed)
+                operator_status = OperatorMaskStatus::Failed;
+            else if (any_masked)
+                operator_status = OperatorMaskStatus::Masked;
+            else if (any_missing)
+                operator_status = OperatorMaskStatus::MissingWeights;
+            else if (any_attempted)
+                operator_status = OperatorMaskStatus::NotFound;
+        }
         void openClipReader(size_t clip_idx, double time_offset) {
             const auto& entry = clip_entries.at(clip_idx);
             if (entry.metadata && entry.metadata->vi_mcap) {
@@ -754,13 +885,7 @@ namespace lfs::slam {
                 return;
             }
             vi_mcap_reader.reset();
-            RigVideoOptions reader = base_reader_options;
-            if (entry.metadata->packed_fisheye) {
-                reader.packed_layout = entry.metadata->packed_fisheye->layout;
-                reader.reverse_packed_lenses = entry.metadata->packed_fisheye->reverse_lenses;
-            }
-            configureRecordingRigInputs(reader, *entry.metadata, entry.path, entry.track_indices);
-            video = std::make_unique<RigVideo>(reader, stop);
+            video = std::make_unique<RigVideo>(clipReaderOptions(entry), stop);
             active_clip_offset = time_offset;
             if (has_source_epoch) {
                 const auto offset_dur = std::chrono::duration_cast<Clock::duration>(
@@ -825,17 +950,13 @@ namespace lfs::slam {
         }
         Impl(const Options& o, const RecordingMetadata& metadata, std::stop_token token,
              const SelfCalibProgressCallback& startup_progress = {}) : options(o), stop(token) {
+            if (options.capture_masks)
+                options.capture_masks = std::make_shared<CaptureMaskSpec>(options.capture_masks->clone());
             const std::vector<std::filesystem::path> clip_paths =
                 !options.videos.empty() ? options.videos : std::vector<std::filesystem::path>{options.video};
             const auto shared_timeline = resolveClipTimeline(metadata.report, clip_paths, 30.0);
             const double initial_seek_time =
                 options.start_timestamp > 0.0 ? options.start_timestamp : std::max(0.0, options.range.in_time);
-            while (decode_clip_index + 1 < shared_timeline.size() &&
-                   shared_timeline[decode_clip_index + 1].start_time > shared_timeline[decode_clip_index].start_time &&
-                   initial_seek_time >= shared_timeline[decode_clip_index + 1].start_time) {
-                ++decode_clip_index;
-            }
-            options.video = clip_paths[decode_clip_index];
             const bool multi_clip = clip_paths.size() > 1;
             gravity.source = "No supported A1 raw accelerometer data";
 
@@ -864,9 +985,17 @@ namespace lfs::slam {
                     entry.track_height[lens] = tracks[lens].value("height", 0);
                 }
                 const auto& tl = shared_timeline[i];
-                entry.duration = tl.duration;
-                entry.fps = tl.fps;
                 entry.frame_count = tl.frame_count;
+                const std::string input_kind = entry.metadata->report.value("input_kind", std::string{});
+                if (input_kind == "dual_image_sequence" || input_kind == "image_sequence") {
+                    entry.fps = (std::isfinite(options.target_fps) && options.target_fps > 0.0)
+                                    ? options.target_fps
+                                    : 30.0;
+                    entry.duration = double(entry.frame_count) / entry.fps;
+                } else {
+                    entry.duration = tl.duration;
+                    entry.fps = tl.fps;
+                }
                 if (i == 0)
                     source_frame_rate = entry.fps;
                 appendA1GravitySamples(gravity, *entry.metadata, entry.start_offset);
@@ -874,6 +1003,22 @@ namespace lfs::slam {
                 total_frames += entry.frame_count;
                 clip_entries.push_back(std::move(entry));
             }
+            decode_clip_index = 0;
+            while (decode_clip_index + 1 < clip_entries.size() &&
+                   clip_entries[decode_clip_index + 1].start_offset > clip_entries[decode_clip_index].start_offset &&
+                   initial_seek_time >= clip_entries[decode_clip_index + 1].start_offset) {
+                ++decode_clip_index;
+            }
+            options.video = clip_paths[decode_clip_index];
+
+            base_reader_options.processing_width_per_camera = options.processing_width;
+            base_reader_options.decoding.decoder = options.decoder == "software" ? VideoDecoder::Software : options.decoder == "nvdec" ? VideoDecoder::NVDEC
+                                                                                                                                       : VideoDecoder::Auto;
+            base_reader_options.decoding.allow_cpu_fallback = options.decoder != "nvdec";
+            base_reader_options.decoding.causal_replay = options.realtime;
+            base_reader_options.decoding.sequence_fps = options.target_fps;
+            base_reader_options.decoding.color_matrix = options.color_matrix == "bt709" ? VideoColorMatrix::BT709 : options.color_matrix == "bt601" ? VideoColorMatrix::BT601
+                                                                                                                                                    : VideoColorMatrix::SoftwareDefault;
 
             const auto& primary_meta = clip_entries[decode_clip_index].metadata;
             const auto calibration_path = options.calibration.empty() ? recordingRigSidecar(options.video) : options.calibration;
@@ -888,6 +1033,9 @@ namespace lfs::slam {
                 primary_vi_mcap->cameras[0].has_extrinsics && primary_vi_mcap->cameras[1].has_extrinsics;
             const bool self_calibrate_mode = !vi_mcap_fully_calibrated && !has_rig_file &&
                                              options.calibration.empty() && can_self_calibrate;
+
+            if (self_calibrate_mode && options.operator_mask)
+                maskOperator(initial_seek_time, total_duration, startup_progress);
 
             if (self_calibrate_mode) {
                 std::unordered_map<uint64_t, uint8_t> key_to_body;
@@ -954,7 +1102,8 @@ namespace lfs::slam {
                         }
                         try {
                             auto self_cal = selfCalibrateDualFisheyeRig(
-                                calibration_options, *clip_entries[cidx].metadata, stop, body_progress);
+                                calibration_options, *clip_entries[cidx].metadata,
+                                {clip_entries[cidx].start_frame, clip_entries[cidx].fps}, stop, body_progress);
                             body.cameras = std::move(self_cal.cameras);
                             body.self_calib_report = std::move(self_cal.report);
                             body.calibration_source =
@@ -1053,15 +1202,6 @@ namespace lfs::slam {
                 bodies.push_back(std::move(body));
             }
 
-            base_reader_options.processing_width_per_camera = options.processing_width;
-            base_reader_options.decoding.decoder = options.decoder == "software" ? VideoDecoder::Software : options.decoder == "nvdec" ? VideoDecoder::NVDEC
-                                                                                                                                       : VideoDecoder::Auto;
-            base_reader_options.decoding.allow_cpu_fallback = options.decoder != "nvdec";
-            base_reader_options.decoding.causal_replay = options.realtime;
-            base_reader_options.decoding.sequence_fps = options.target_fps;
-            base_reader_options.decoding.color_matrix = options.color_matrix == "bt709" ? VideoColorMatrix::BT709 : options.color_matrix == "bt601" ? VideoColorMatrix::BT601
-                                                                                                                                                    : VideoColorMatrix::SoftwareDefault;
-
             for (size_t i = 0; i < clip_entries.size(); ++i) {
                 auto& entry = clip_entries[i];
                 auto& body = bodies[entry.body_index];
@@ -1098,6 +1238,9 @@ namespace lfs::slam {
                     }
                 }
             }
+
+            if (!self_calibrate_mode && options.operator_mask)
+                maskOperator(initial_seek_time, total_duration, startup_progress);
 
             live_depth_enabled = liveDepthInventoryEnabled(options);
             std::vector<rig::RigFrontendOptions> all_body_cams;
@@ -1209,18 +1352,8 @@ namespace lfs::slam {
                         pair[lens].colmap_width = body.native_colmap[lens].width;
                         pair[lens].colmap_height = body.native_colmap[lens].height;
                     }
-                    const bool has_external_mask =
-                        options.capture_masks && options.capture_masks->hasExternalMasksForLens(lens);
-                    if (pair[lens].source_mask_path.empty() &&
-                        (body.native_valid_masks_built[lens] || has_external_mask)) {
-                        pair[lens].native_valid_mask =
-                            has_external_mask
-                                ? options.capture_masks->composeNativeValidMask(
-                                      lens, pair[lens].source_frame_index,
-                                      body.source_width[lens], body.source_height[lens],
-                                      body.native_valid_masks[lens])
-                                : body.native_valid_masks[lens];
-                    }
+                    if (pair[lens].source_mask_path.empty() && body.native_valid_masks_built[lens])
+                        pair[lens].native_valid_mask = body.native_valid_masks[lens];
                 }
                 changed_display_pairs.insert(pair_index);
             }
@@ -2167,58 +2300,12 @@ namespace lfs::slam {
                                     body.native_mask_sample_rgb[lens], options.capture_masks.get());
                                 body.native_valid_masks_built[lens] = true;
                             }
-                            core::Tensor composed_mask =
-                                (options.capture_masks && options.capture_masks->hasExternalMasksForLens(lens))
-                                    ? options.capture_masks->composeNativeValidMask(
-                                          lens, frame.source_frame_index,
-                                          body.source_width[lens], body.source_height[lens],
-                                          body.native_valid_masks[lens])
-                                    : body.native_valid_masks[lens];
-                            if (options.auto_dynamic_mask && frame.cameras[lens].mask.is_valid() &&
-                                frame.cameras[lens].mask.device() == core::Device::CPU &&
-                                frame.cameras[lens].mask.dtype() == core::DataType::UInt8 &&
-                                frame.cameras[lens].mask.ndim() == 2) {
-                                const auto& dyn = frame.cameras[lens].mask;
-                                const int dh = static_cast<int>(dyn.shape()[0]);
-                                const int dw = static_cast<int>(dyn.shape()[1]);
-                                const int nw = body.source_width[lens] > 0 ? body.source_width[lens] : dw;
-                                const int nh = body.source_height[lens] > 0 ? body.source_height[lens] : dh;
-                                const uint8_t* dptr = dyn.ptr<uint8_t>();
-                                const size_t dyn_px = static_cast<size_t>(dw) * static_cast<size_t>(dh);
-                                bool dyn_has_masked = false;
-                                for (size_t k = 0; k < dyn_px; ++k) {
-                                    if (dptr[k] == 0) {
-                                        dyn_has_masked = true;
-                                        break;
-                                    }
-                                }
-                                if (dyn_has_masked && nw > 0 && nh > 0 && dw > 0 && dh > 0) {
-                                    auto merged = core::Tensor::empty(
-                                        {static_cast<size_t>(nh), static_cast<size_t>(nw)},
-                                        core::Device::CPU, core::DataType::UInt8);
-                                    uint8_t* dst = merged.ptr<uint8_t>();
-                                    const bool have_base =
-                                        composed_mask.is_valid() && composed_mask.device() == core::Device::CPU &&
-                                        composed_mask.dtype() == core::DataType::UInt8 && composed_mask.ndim() == 2 &&
-                                        static_cast<int>(composed_mask.shape()[1]) == nw &&
-                                        static_cast<int>(composed_mask.shape()[0]) == nh;
-                                    const uint8_t* bptr = have_base ? composed_mask.ptr<uint8_t>() : nullptr;
-                                    for (int y = 0; y < nh; ++y) {
-                                        const int sy = std::clamp(int((double(y) + 0.5) * double(dh) / double(nh)), 0, dh - 1);
-                                        const uint8_t* drow = dptr + static_cast<size_t>(sy) * static_cast<size_t>(dw);
-                                        uint8_t* orow = dst + static_cast<size_t>(y) * static_cast<size_t>(nw);
-                                        const uint8_t* brow = bptr ? (bptr + static_cast<size_t>(y) * static_cast<size_t>(nw)) : nullptr;
-                                        for (int x = 0; x < nw; ++x) {
-                                            const int sx = std::clamp(int((double(x) + 0.5) * double(dw) / double(nw)), 0, dw - 1);
-                                            const bool base_ok = !brow || brow[x] != 0;
-                                            orow[x] = (base_ok && drow[sx] != 0) ? 255 : 0;
-                                        }
-                                    }
-                                    composed_mask = std::move(merged);
-                                }
-                            }
-                            pair[lens].native_valid_mask = std::move(composed_mask);
+                            pair[lens].native_valid_mask = body.native_valid_masks[lens];
                         }
+                        if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(lens))
+                            pair[lens].capture_masks = options.capture_masks;
+                        if (frame.cameras[lens].auto_dynamic_mask.is_valid())
+                            pair[lens].depth_valid_mask = frame.cameras[lens].auto_dynamic_mask;
                         {
                             // Compute working/native-resolution sharpness inline on GPU or CPU with zero
                             // image D2H copy so Stage 5 curation and COLMAP export never re-decode the video.
@@ -2496,10 +2583,9 @@ namespace lfs::slam {
             p.decode_local_next_time = local_t + 1.0 / p.options.target_fps - 0.001;
             prepared.frame.source_video_index = static_cast<uint32_t>(p.decode_clip_index);
             prepared.frame.source_frame_index =
-                entry.start_frame +
-                (prepared.frame.reader_source_frame_index
-                     ? *prepared.frame.reader_source_frame_index
-                     : static_cast<uint64_t>(std::max(0.0, std::round(local_t * entry.fps))));
+                prepared.frame.reader_source_frame_index
+                    ? entry.start_frame + *prepared.frame.reader_source_frame_index
+                    : SourceFrameClock{entry.start_frame, entry.fps}.at(local_t);
             prepared.frame.source_video_path = entry.path;
             prepared.frame.source_local_timestamp = local_t;
             prepared.frame.timestamp = p.active_clip_offset + local_t;
@@ -2692,7 +2778,14 @@ namespace lfs::slam {
                         lens, prepared.frame.source_frame_index, mw, mh, cam.mask);
                 }
                 if (p.options.auto_dynamic_mask) {
-                    cam.mask = p.auto_masker.processFrame(lens, cam.rgb, cam.mask);
+                    core::Tensor auto_only;
+                    cam.mask = p.auto_masker.processFrame(lens, cam.rgb, cam.mask, &auto_only);
+                    if (auto_only.is_valid() && auto_only.device() == core::Device::CPU &&
+                        auto_only.dtype() == core::DataType::UInt8) {
+                        const auto span = std::span<const uint8_t>(auto_only.ptr<uint8_t>(), auto_only.numel());
+                        if (std::ranges::find(span, uint8_t{0}) != span.end())
+                            cam.auto_dynamic_mask = std::move(auto_only);
+                    }
                 }
             }
         }
@@ -2754,6 +2847,7 @@ namespace lfs::slam {
                 state.source_video_paths.push_back(entry.path);
         }
         state.calibration_source = p.calibration_source;
+        state.operator_mask_status = p.operator_status;
         state.jpeg_ms = 0;
         if (p.options.depth_weights.empty())
             state.depth_message = "Surface reconstruction disabled";

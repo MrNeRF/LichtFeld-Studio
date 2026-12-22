@@ -5,6 +5,7 @@ import gzip
 from importlib import import_module
 import json
 from pathlib import Path
+import re
 
 import pytest
 from test_rmlui_image_sources import panel_modules
@@ -20,6 +21,12 @@ def test_matches_independent_bert_wordpiece_reference(tokenizer_module):
     cases = json.loads((Path(__file__).parents[1] / "data/nn/bert_text_ref_fixture.json").read_text(encoding="utf-8"))
     for text, ids in cases["tokenizer_cases"].items():
         assert tokenizer.encode(text) == tuple(ids), text
+
+
+def test_native_person_phrase_matches_the_tokenizer(tokenizer_module):
+    header = (Path(__file__).parents[2] / "src/slam/operator_mask.hpp").read_text(encoding="utf-8")
+    ids = re.search(r"kPersonPhrase\{([\d, ]+)\}", header).group(1)
+    assert tuple(map(int, ids.split(","))) == tokenizer_module.BertTokenizer.load().encode("person")
 
 
 @pytest.mark.parametrize("text", ["", "\u0000\u200b", "[CLS] person", "[MASK]", "person " * 254, "x" * 1025])

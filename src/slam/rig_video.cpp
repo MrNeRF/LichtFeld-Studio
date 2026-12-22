@@ -377,6 +377,8 @@ namespace lfs::slam {
                 throw std::runtime_error("Rig frame precedes the declared common clock origin");
             candidate.timestamp = double(rig_ns) * 1e-9;
             candidate.pair_index = d.counters.emitted_pairs;
+            if (candidate.cameras[0].reader_source_frame_index)
+                candidate.reader_source_frame_index = candidate.cameras[0].reader_source_frame_index;
             if (d.stop.stop_requested())
                 return false;
             for (size_t i = 0; i < d.videos.size(); ++i) {

@@ -3,15 +3,52 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <core/tensor.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <unordered_map>
 #include <vector>
 
 namespace lfs::slam {
+
+    // Frame numbering of one clip on the capture timeline that CaptureMaskSpec is indexed by.
+    struct SourceFrameClock {
+        uint64_t start_frame = 0;
+        double fps = 30.0;
+        [[nodiscard]] uint64_t at(double local_seconds) const noexcept {
+            return start_frame + static_cast<uint64_t>(std::max(0.0, std::round(local_seconds * fps)));
+        }
+    };
+
+    enum class OperatorMaskStatus : uint8_t { Off,
+                                              Masked,
+                                              NotFound,
+                                              MissingWeights,
+                                              Failed,
+                                              Cancelled };
+
+    [[nodiscard]] constexpr const char* operatorMaskStatusName(const OperatorMaskStatus status) {
+        switch (status) {
+        case OperatorMaskStatus::Off:
+            return "off";
+        case OperatorMaskStatus::Masked:
+            return "masked";
+        case OperatorMaskStatus::NotFound:
+            return "not_found";
+        case OperatorMaskStatus::MissingWeights:
+            return "missing_weights";
+        case OperatorMaskStatus::Failed:
+            return "failed";
+        case OperatorMaskStatus::Cancelled:
+            return "cancelled";
+        }
+        return "off";
+    }
 
     // Unified per-lens + per-frame valid-pixel mask stack shared across Stage 3 masking,
     // Stage 4 SLAM feature extraction/matching/colorization/BA, and Stage 5 dataset export.
@@ -59,6 +96,8 @@ namespace lfs::slam {
             // Apply valid on top of an existing disk-backed frame_mask_paths PNG
             // (used for explicit user paint/SAM edits; false for preview copies of disk SAM masks).
             bool apply_over_file_mask = false;
+            // Optional per-frame explicit user erasure mask (CPU uint8 [H, W], nonzero = erased).
+            core::Tensor unmask;
         };
         std::vector<std::unordered_map<uint64_t, FrameMask>> frame_valid_masks{2};
 
@@ -70,6 +109,24 @@ namespace lfs::slam {
         // Optional disk-backed native-resolution PNG masks per source frame (255=keep, 0=masked),
         // e.g. written by mask_video_sequence so COLMAP export preserves full native edge sharpness.
         std::vector<std::unordered_map<uint64_t, std::filesystem::path>> frame_mask_paths{2};
+
+        // Bit-packed kAutomaticSide^2 occluder mask of one source frame, bit set = masked.
+        struct AutomaticMask {
+            uint64_t frame = 0;
+            std::vector<uint64_t> masked;
+            uint64_t clip_first = 0;
+            uint64_t clip_stop = std::numeric_limits<uint64_t>::max();
+            // Maximum frame gap across which two adjacent samples may interpolate or extrapolate
+            // (0 disables gap bounding for legacy direct test fixtures).
+            uint64_t max_gap = 0;
+        };
+        static constexpr int kAutomaticSide = 512;
+        static constexpr size_t kAutomaticWords = size_t(kAutomaticSide) * kAutomaticSide / 64;
+        // Automatic operator masks per lens, ascending by frame within each clip span.
+        // User unmask layers restore pixels masked here.
+        std::vector<std::vector<AutomaticMask>> automatic_masks{2};
+
+        [[nodiscard]] CaptureMaskSpec clone() const;
 
         void ensureLensCount(size_t n);
         bool setStaticLensMaskFromFile(size_t lens, const std::filesystem::path& image_path);

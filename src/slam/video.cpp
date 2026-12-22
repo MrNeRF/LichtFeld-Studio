@@ -441,6 +441,7 @@ namespace lfs::slam {
                 core::free_image(raw_ptr);
             }
             out.source_image_path = seq_images[idx];
+            out.reader_source_frame_index = static_cast<uint64_t>(idx);
             if (idx < seq_masks.size() && !seq_masks[idx].empty()) {
                 out.source_mask_path = seq_masks[idx];
                 out.mask = loader.load(seq_masks[idx], width, height);

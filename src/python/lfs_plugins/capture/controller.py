@@ -192,6 +192,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.mask_show = True
         self.mask_alpha = 0.55
         self.mask_presets = self._default_mask_presets(True)
+        self.auto_operator_mask = True
         self.circles: list[lf.Tensor | None] = [None, None]
         self.occluders: list[lf.Tensor | None] = [None, None]
         self.sam_single: dict[tuple[int, int], lf.Tensor] = {}
@@ -542,7 +543,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         has_edits = source is not None and (
             has_source_assets or (self.slam_phase == "done" and self.handoff_phase != "handed_off")
             or self.range_in != 0.0 or self.range_out != self.duration or self.excluded or self.density != "all" or self.capture_range.clip_density
-            or self.mask_presets != self._default_mask_presets(self.is_fisheye)
+            or self.mask_presets != self._default_mask_presets(self.is_fisheye) or not self.auto_operator_mask
             or self.sam_clip_enabled or self.sam_single or self.sam_points or self.sam_boxes or self.mask_range_jobs
             or self._active_range_job is not None or self.clip_paint or any(x is not None for x in self.static_paint)
             or self.clip_erase or any(x is not None for x in self.static_erase)
@@ -1240,6 +1241,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.capture_range = capture_range
                 self.suggestion = suggestion
                 self.mask_presets = self._default_mask_presets(self.is_fisheye)
+                self.auto_operator_mask = True
                 self.circles = circles
                 self.loading = False
                 self.status[1] = "done"
@@ -2856,6 +2858,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             handle = getattr(self, "timeline_handle", None)
             if handle is not None:
                 handle.request_update()
+
+    def set_auto_operator_mask(self, enabled: bool) -> None:
+        if self.loading or self.auto_operator_mask == bool(enabled):
+            return
+        self.auto_operator_mask = bool(enabled)
+        self.touch()
 
     def set_mask_preset(self, name: str, enabled: bool) -> None:
         if self.loading:

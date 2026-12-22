@@ -2634,6 +2634,14 @@ namespace lfs::slam {
                     return;
                 }
                 options.resolveDepthDefaults();
+                const auto initial_timeline =
+                    resolveClipTimeline(metadata.report, clip_paths, std::max(1.0, options.target_fps));
+                std::vector<SourceFrameClock> original_clocks(clip_paths.size(), {0, std::max(1.0, options.target_fps)});
+                for (size_t i = 0; i < initial_timeline.size() && i < original_clocks.size(); ++i)
+                    original_clocks[i] = {initial_timeline[i].start_frame, initial_timeline[i].fps};
+                std::vector<size_t> clip_order(clip_paths.size());
+                for (size_t i = 0; i < clip_paths.size(); ++i)
+                    clip_order[i] = i;
                 if (clip_paths.size() > 1 && options.auto_order_clips && !stop.stop_requested()) {
                     state.message = std::format("Pre-scanning {} clips for overlap and camera grouping", clip_paths.size());
                     publish(state);
@@ -2644,6 +2652,7 @@ namespace lfs::slam {
                         reordered.reserve(clip_paths.size());
                         for (const size_t idx : prescan.ordered_indices)
                             reordered.push_back(clip_paths[idx]);
+                        clip_order = prescan.ordered_indices;
                         clip_paths = std::move(reordered);
                         options.videos = clip_paths;
                         options.video = clip_paths.front();
@@ -2671,14 +2680,28 @@ namespace lfs::slam {
                         : metadata;
                 const auto timeline = resolveClipTimeline(refreshed_metadata.report, clip_paths, std::max(1.0, options.target_fps));
                 std::vector<double> probed_offsets(clip_paths.size(), 0.0);
-                std::vector<size_t> clip_start_frames(clip_paths.size(), 0);
-                std::vector<double> clip_fps_list(clip_paths.size(), std::max(1.0, options.target_fps));
+                std::vector<SourceFrameClock> clip_clocks(clip_paths.size(), {0, std::max(1.0, options.target_fps)});
                 double total_duration = 0.0;
+                const std::string refreshed_input_kind = refreshed_metadata.report.value("input_kind", std::string{});
+                const bool mono_image_sequence = (refreshed_input_kind == "image_sequence");
                 for (size_t i = 0; i < timeline.size(); ++i) {
-                    probed_offsets[i] = timeline[i].start_time;
-                    clip_start_frames[i] = timeline[i].start_frame;
-                    clip_fps_list[i] = timeline[i].fps;
-                    total_duration += timeline[i].duration;
+                    probed_offsets[i] = mono_image_sequence ? total_duration : timeline[i].start_time;
+                    const size_t orig_idx = i < clip_order.size() ? clip_order[i] : i;
+                    const SourceFrameClock base_clock =
+                        orig_idx < original_clocks.size()
+                            ? original_clocks[orig_idx]
+                            : SourceFrameClock{timeline[i].start_frame, timeline[i].fps};
+                    clip_clocks[i] = mono_image_sequence
+                                         ? SourceFrameClock{base_clock.start_frame, std::max(1.0, options.target_fps)}
+                                         : base_clock;
+                    const double clip_dur = mono_image_sequence
+                                                ? double(timeline[i].frame_count) / std::max(1.0, options.target_fps)
+                                                : timeline[i].duration;
+                    total_duration += clip_dur;
+                }
+                if (options.capture_masks && options.capture_masks->hasExternalMasksForLens(0)) {
+                    state.capture_masks = options.capture_masks;
+                    state.source_clocks = clip_clocks;
                 }
                 const bool has_valid_clip_timeline = clip_paths.size() > 1 && total_duration > 0.0;
 
@@ -2703,6 +2726,8 @@ namespace lfs::slam {
                     } else {
                         chunks = planOverlappingChunks(clip_paths.front(), total_duration, requested_parallel_workers, 3.0);
                     }
+                    for (auto& chunk : chunks)
+                        chunk.clock = clip_clocks[chunk.clip_index];
                     state.duration = total_duration;
                     state.phase = SlamPhase::Tracking;
                     state.state = "Tracking";
@@ -3090,8 +3115,9 @@ namespace lfs::slam {
                             queued.frame.source_image_height = active_video->sourceHeight();
                             queued.frame.timestamp = clip_offset + local_t;
                             const uint64_t src_idx =
-                                clip_start_frames[clip_idx] +
-                                static_cast<uint64_t>(std::max(0.0, std::round(local_t * clip_fps_list[clip_idx])));
+                                queued.frame.reader_source_frame_index
+                                    ? clip_clocks[clip_idx].start_frame + *queued.frame.reader_source_frame_index
+                                    : clip_clocks[clip_idx].at(local_t);
                             if (!options.range.isDefault(total_session_duration)) {
                                 if (options.range.out_time > 0.0 && queued.frame.timestamp > options.range.out_time + 1e-3)
                                     break;
@@ -3159,7 +3185,7 @@ namespace lfs::slam {
                                     density_last_kept_time = 0.0;
                                 }
                                 const auto [clip_density_mode, clip_density_param] =
-                                    options.range.resolvedClipDensity(static_cast<size_t>(clip_start_frames[clip_idx]));
+                                    options.range.resolvedClipDensity(static_cast<size_t>(clip_clocks[clip_idx].start_frame));
                                 const size_t kept_ordinal = density_kept_count++;
                                 if (clip_density_mode == io::CaptureDensityMode::EveryNth) {
                                     const size_t step = static_cast<size_t>(std::max(1LL, std::llround(clip_density_param)));
@@ -3557,6 +3583,8 @@ namespace lfs::slam {
     void Session::start(const Options& requested) {
         const bool explicit_learned = requested.depth_method == DepthMethod::Learned;
         Options options = requested;
+        if (options.capture_masks)
+            options.capture_masks = std::make_shared<CaptureMaskSpec>(options.capture_masks->clone());
         if (options.capture_source)
             options.capture_source->validateSplitVideoSources();
         options.resolveDepthDefaults();

@@ -44,6 +44,7 @@
 #include <string>
 #include <tbb/blocked_range.h>
 #include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -157,7 +158,34 @@ namespace lfs::slam {
             int rotate_cw_turns = 0;
             core::Tensor valid_mask;
             core::Tensor secondary_valid_mask;
+            // Per-frame layers over valid_mask, rendered only while the mask file is written.
+            std::shared_ptr<const CaptureMaskSpec> capture_masks;
+            uint64_t source_frame_index = 0;
+            int source_width = 0;
+            int source_height = 0;
+
+            [[nodiscard]] bool hasValidMask() const {
+                return valid_mask.is_valid() || secondary_valid_mask.is_valid() || capture_masks;
+            }
         };
+
+        void attachValidMasks(ColmapImage& img, const CameraSample& sample) {
+            const auto usable = [](const core::Tensor& mask) {
+                return mask.is_valid() && mask.ndim() == 2 && mask.dtype() == core::DataType::UInt8 &&
+                       mask.shape()[0] > 0 && mask.shape()[1] > 0;
+            };
+            if (usable(sample.native_valid_mask))
+                img.valid_mask = sample.native_valid_mask;
+            if (usable(sample.depth_valid_mask) &&
+                (!img.valid_mask.is_valid() || sample.depth_valid_mask.data_ptr() != img.valid_mask.data_ptr()))
+                img.secondary_valid_mask = sample.depth_valid_mask;
+            img.source_width = sample.source_image_width;
+            img.source_height = sample.source_image_height;
+            if (sample.capture_masks && img.source_width > 0 && img.source_height > 0) {
+                img.capture_masks = sample.capture_masks;
+                img.source_frame_index = sample.source_frame_index;
+            }
+        }
 
         struct MaskCacheKey {
             const void* primary = nullptr;
@@ -182,7 +210,11 @@ namespace lfs::slam {
         core::Tensor rotateImageU8Clockwise(const core::Tensor& src, int cw_turns);
 
         core::Tensor materializeCombinedValidMask(const ColmapImage& img) {
-            core::Tensor base = img.valid_mask;
+            core::Tensor base =
+                img.capture_masks
+                    ? img.capture_masks->composeNativeValidMask(img.lens_index, img.source_frame_index,
+                                                                img.source_width, img.source_height, img.valid_mask)
+                    : img.valid_mask;
             if (img.secondary_valid_mask.is_valid()) {
                 if (!base.is_valid()) {
                     base = img.secondary_valid_mask;
@@ -193,6 +225,53 @@ namespace lfs::slam {
             if (base.is_valid() && img.rotate_cw_turns)
                 base = rotateImageU8Clockwise(base, img.rotate_cw_turns);
             return base;
+        }
+
+        // Mask at output size with the invalid boundary eroded, so JPEG ringing across it never leaks into
+        // masked 3DGS training loss. Empty when every pixel is valid.
+        std::vector<uint8_t> renderValidMask(const ColmapImage& img, const int width, const int height) {
+            constexpr int kErodeRadius = 4;
+            const auto combined = materializeCombinedValidMask(img);
+            if (!combined.is_valid())
+                return {};
+            const auto mask = combined.cpu().contiguous();
+            const std::span pixels(mask.ptr<uint8_t>(), mask.numel());
+            if (std::ranges::find(pixels, uint8_t{0}) == pixels.end())
+                return {};
+            const int mask_height = static_cast<int>(mask.shape()[0]);
+            const int mask_width = static_cast<int>(mask.shape()[1]);
+            if (width == mask_width && height == mask_height)
+                return erodeMaskBoundaryU8(pixels.data(), width, height, kErodeRadius);
+            const auto resized = resizeMaskNearestU8(pixels.data(), mask_width, mask_height, width, height);
+            return erodeMaskBoundaryU8(resized.data(), width, height, kErodeRadius);
+        }
+
+        struct FrameMaskJob {
+            size_t image = 0;
+            int width = 0;
+            int height = 0;
+            std::filesystem::path path;
+        };
+
+        // Per-frame masks are never shared between images, so they are rendered concurrently.
+        void writeFrameMasks(const std::vector<ColmapImage>& images, const std::vector<FrameMaskJob>& jobs,
+                             const std::function<void()>& on_written = {}) {
+            if (jobs.empty())
+                return;
+            constexpr int kMaskWorkers = 8;
+            tbb::task_arena arena(std::clamp<int>(int(std::thread::hardware_concurrency()) / 2, 1, kMaskWorkers));
+            arena.execute([&] {
+                tbb::parallel_for(size_t{0}, jobs.size(), [&](const size_t i) {
+                    const auto& job = jobs[i];
+                    auto mask = renderValidMask(images[job.image], job.width, job.height);
+                    if (mask.empty())
+                        mask.assign(static_cast<size_t>(job.width) * static_cast<size_t>(job.height), 255);
+                    if (!core::save_png(job.path, mask.data(), job.width, job.height, 1, 8, 1))
+                        throw std::runtime_error("Cannot write mask " + core::path_to_utf8(job.path));
+                    if (on_written)
+                        on_written();
+                });
+            });
         }
 
         core::Tensor nativeLensView(const core::Tensor& frame, const Snapshot& state, const unsigned lens) {
@@ -1329,6 +1408,10 @@ namespace lfs::slam {
                     s.colmap_height = tmpl->colmap_height;
                     if (!s.native_valid_mask.is_valid() && tmpl->native_valid_mask.is_valid())
                         s.native_valid_mask = tmpl->native_valid_mask;
+                    if (s.source_video_index < state.source_clocks.size()) {
+                        s.capture_masks = state.capture_masks;
+                        s.source_frame_index = state.source_clocks[s.source_video_index].at(s.source_local_timestamp);
+                    }
                 }
                 pool.push_back(std::move(s));
             }
@@ -2661,21 +2744,7 @@ namespace lfs::slam {
             img.video_stream_index = sample->video_stream_index;
             img.lens_index = sample->lens_index;
             img.rotate_cw_turns = sample_cw_turns;
-            const bool has_native_mask =
-                sample->native_valid_mask.is_valid() && sample->native_valid_mask.ndim() == 2 &&
-                sample->native_valid_mask.dtype() == core::DataType::UInt8 &&
-                sample->native_valid_mask.shape()[0] > 0 && sample->native_valid_mask.shape()[1] > 0;
-            const bool has_depth_mask =
-                sample->depth_valid_mask.is_valid() && sample->depth_valid_mask.ndim() == 2 &&
-                sample->depth_valid_mask.dtype() == core::DataType::UInt8 &&
-                sample->depth_valid_mask.shape()[0] > 0 && sample->depth_valid_mask.shape()[1] > 0;
-            if (has_native_mask) {
-                img.valid_mask = sample->native_valid_mask;
-                if (has_depth_mask && sample->depth_valid_mask.data_ptr() != sample->native_valid_mask.data_ptr())
-                    img.secondary_valid_mask = sample->depth_valid_mask;
-            } else if (has_depth_mask) {
-                img.valid_mask = sample->depth_valid_mask;
-            }
+            attachValidMasks(img, *sample);
             images.push_back(std::move(img));
         }
 
@@ -2830,18 +2899,26 @@ namespace lfs::slam {
         std::unordered_map<MaskCacheKey, std::filesystem::path, MaskCacheKeyHash> mask_cache;
         bool created_masks_dir = false;
         const bool report_masks = options.progress && std::any_of(images.begin(), images.end(), [](const ColmapImage& img) {
-                                      return !img.source_mask_path.empty() || img.valid_mask.is_valid() ||
-                                             img.secondary_valid_mask.is_valid();
+                                      return !img.source_mask_path.empty() || img.hasValidMask();
                                   });
-        size_t checked_masks = 0;
+        std::atomic<size_t> completed_masks{0};
+        std::mutex mask_progress_mutex;
+        const auto advance_mask_progress = [&] {
+            if (!report_masks)
+                return;
+            const size_t done = completed_masks.fetch_add(1, std::memory_order_relaxed) + 1;
+            const std::lock_guard lock(mask_progress_mutex);
+            report(DatasetExportPhase::Masks, std::min(done, images.size()), images.size());
+        };
+        if (report_masks)
+            report(DatasetExportPhase::Masks, 0, images.size());
+        std::vector<FrameMaskJob> frame_masks;
         for (const auto& img : images) {
-            if (report_masks)
-                report(DatasetExportPhase::Masks, checked_masks++, images.size());
             const auto& cam = cameras[img.camera_id - 1];
             const int target_w = static_cast<int>(cam.width);
             const int target_h = static_cast<int>(cam.height);
             const auto mask_name = core::utf8_to_path(img.name).stem().concat(".png");
-            const bool has_tensor_mask = img.valid_mask.is_valid() || img.secondary_valid_mask.is_valid();
+            const bool has_tensor_mask = img.hasValidMask();
             if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
                 if (!created_masks_dir) {
                     lfs::core::native_fs::create_directories(masks_dir);
@@ -2891,10 +2968,21 @@ namespace lfs::slam {
                         core::free_image(data);
                     }
                 }
+                advance_mask_progress();
                 continue;
             }
-            if (!has_tensor_mask)
+            if (!has_tensor_mask) {
+                advance_mask_progress();
                 continue;
+            }
+            if (img.capture_masks) {
+                if (!created_masks_dir) {
+                    lfs::core::native_fs::create_directories(masks_dir);
+                    created_masks_dir = true;
+                }
+                frame_masks.push_back({size_t(&img - images.data()), target_w, target_h, masks_dir / mask_name});
+                continue;
+            }
             const MaskCacheKey key{
                 img.valid_mask.is_valid() ? img.valid_mask.data_ptr() : nullptr,
                 img.secondary_valid_mask.is_valid() ? img.secondary_valid_mask.data_ptr() : nullptr,
@@ -2903,48 +2991,26 @@ namespace lfs::slam {
             if (cached != mask_cache.end()) {
                 if (!cached->second.empty())
                     stageImageFile(cached->second, masks_dir / mask_name);
+                advance_mask_progress();
                 continue;
             }
-            const auto combined_mask = materializeCombinedValidMask(img);
-            if (!combined_mask.is_valid())
-                continue;
-            const auto mask_cpu = combined_mask.cpu().contiguous();
-            const int mh = static_cast<int>(mask_cpu.shape()[0]);
-            const int mw = static_cast<int>(mask_cpu.shape()[1]);
-            const uint8_t* src = mask_cpu.ptr<uint8_t>();
-            const size_t total_px = static_cast<size_t>(mw) * static_cast<size_t>(mh);
-            bool has_invalid = false;
-            for (size_t idx = 0; idx < total_px; ++idx) {
-                if (src[idx] == 0) {
-                    has_invalid = true;
-                    break;
-                }
-            }
-            if (!has_invalid) {
+            const auto out_mask = renderValidMask(img, target_w, target_h);
+            if (out_mask.empty()) {
                 mask_cache.emplace(key, std::filesystem::path{});
+                advance_mask_progress();
                 continue;
             }
-            // Erode invalid boundary by 4 px so JPEG compression ringing across
-            // the boundary never leaks into masked 3DGS training loss.
-            constexpr int kErodeRadius = 4;
-            const int out_w = target_w > 0 ? target_w : mw;
-            const int out_h = target_h > 0 ? target_h : mh;
-            std::vector<uint8_t> resized_buf;
-            const uint8_t* erode_src = src;
-            if (out_w != mw || out_h != mh) {
-                resized_buf = resizeMaskNearestU8(src, mw, mh, out_w, out_h);
-                erode_src = resized_buf.data();
-            }
-            const auto out_mask = erodeMaskBoundaryU8(erode_src, out_w, out_h, kErodeRadius);
             if (!created_masks_dir) {
                 lfs::core::native_fs::create_directories(masks_dir);
                 created_masks_dir = true;
             }
             const auto mask_dest = masks_dir / mask_name;
-            if (!core::save_png(mask_dest, out_mask.data(), out_w, out_h, 1, 8, 1))
+            if (!core::save_png(mask_dest, out_mask.data(), target_w, target_h, 1, 8, 1))
                 throw std::runtime_error("Cannot write mask " + core::path_to_utf8(mask_dest));
             mask_cache.emplace(key, mask_dest);
+            advance_mask_progress();
         }
+        writeFrameMasks(images, frame_masks, advance_mask_progress);
 
         // If any exported view required a validity mask, also emit an all-valid (255) mask
         // for full-FOV views (e.g., rectified front cube faces) so masked evaluation includes 100% of views.
@@ -3151,13 +3217,13 @@ namespace lfs::slam {
                 // relative-span flat pruning so flat ground & walls never thin out or get dropped first.
                 const bool is_lidar_cloud =
                     use_depth && (state.visual_points.is_valid() || state.lidar_rmse_m > 0.0);
-                const bool mono_hybrid_export =
-                    use_depth && !is_lidar_cloud && state.lens_count != 2 &&
+                const bool visual_hybrid_export =
+                    use_depth && !is_lidar_cloud &&
                     effective_max_points >= 100'000 &&
                     state.points.is_valid() && state.points.ndim() == 2 &&
                     state.points.shape()[1] == 3 && state.points.shape()[0] >= 500;
                 PointCloudPruneOptions prune_opts;
-                if (mono_hybrid_export) {
+                if (visual_hybrid_export) {
                     // Reconstruction export honors the caller's point budget.
                     prune_opts.target_max_points = effective_max_points;
                     prune_opts.flat_redundancy_voxel_ratio = 0.0022;
@@ -3171,7 +3237,7 @@ namespace lfs::slam {
                 PruneCandidateMetrics pmetrics;
                 const auto kept_indices = selectGeometryAwareIndices(
                     candidates, confidence_boost, cam_centroid, scene_ref_r, prune_opts, &pmetrics);
-                exported_points.reserve(kept_indices.size() + (mono_hybrid_export ? 32768 : 0));
+                exported_points.reserve(kept_indices.size() + (visual_hybrid_export ? 32768 : 0));
                 for (const size_t idx : kept_indices) {
                     auto pt = candidates[idx];
                     pt.id = static_cast<uint64_t>(exported_points.size() + 1);
@@ -3187,13 +3253,13 @@ namespace lfs::slam {
                 // background anchors otherwise). Skipped completely for LiDAR clouds.
                 if (use_depth && !is_lidar_cloud) {
                     const size_t sparse_budget =
-                        (effective_max_points == 0 || mono_hybrid_export)
+                        (effective_max_points == 0 || visual_hybrid_export)
                             ? 60'000
                             : std::min(effective_max_points / 2,
                                        std::max<size_t>(25'000, effective_max_points / 4));
                     const size_t supplemented = appendSparseSupplement(
                         state, R_align, cam_centroid, cam_span, dense_p98_r, max_dist_sq,
-                        mono_hybrid_export, effective_max_points, sparse_budget,
+                        visual_hybrid_export, effective_max_points, sparse_budget,
                         exported_any_normals, exported_points);
                     if (supplemented > 0) {
                         LOG_INFO("COLMAP export: supplemented {} uncovered sparse background landmarks",
@@ -3833,21 +3899,7 @@ namespace lfs::slam {
             img.video_stream_index = sample->video_stream_index;
             img.lens_index = sample->lens_index;
             img.rotate_cw_turns = sample_cw_turns;
-            const bool has_native_mask =
-                sample->native_valid_mask.is_valid() && sample->native_valid_mask.ndim() == 2 &&
-                sample->native_valid_mask.dtype() == core::DataType::UInt8 &&
-                sample->native_valid_mask.shape()[0] > 0 && sample->native_valid_mask.shape()[1] > 0;
-            const bool has_depth_mask =
-                sample->depth_valid_mask.is_valid() && sample->depth_valid_mask.ndim() == 2 &&
-                sample->depth_valid_mask.dtype() == core::DataType::UInt8 &&
-                sample->depth_valid_mask.shape()[0] > 0 && sample->depth_valid_mask.shape()[1] > 0;
-            if (has_native_mask) {
-                img.valid_mask = sample->native_valid_mask;
-                if (has_depth_mask && sample->depth_valid_mask.data_ptr() != sample->native_valid_mask.data_ptr())
-                    img.secondary_valid_mask = sample->depth_valid_mask;
-            } else if (has_depth_mask) {
-                img.valid_mask = sample->depth_valid_mask;
-            }
+            attachValidMasks(img, *sample);
             images.push_back(std::move(img));
         }
 
@@ -4011,9 +4063,18 @@ namespace lfs::slam {
         glm::dvec3 cam_max(-std::numeric_limits<double>::infinity());
         std::unordered_map<MaskCacheKey, std::filesystem::path, MaskCacheKeyHash> mask_cache;
         const bool report_masks = progress && std::any_of(images.begin(), images.end(), [](const ColmapImage& img) {
-                                      return !img.source_mask_path.empty() || img.valid_mask.is_valid() ||
-                                             img.secondary_valid_mask.is_valid();
+                                      return !img.source_mask_path.empty() || img.hasValidMask();
                                   });
+        std::atomic<size_t> handoff_completed_masks{0};
+        std::mutex handoff_mask_progress_mutex;
+        const auto advance_handoff_mask_progress = [&] {
+            if (!report_masks)
+                return;
+            const size_t done = handoff_completed_masks.fetch_add(1, std::memory_order_relaxed) + 1;
+            const std::lock_guard lock(handoff_mask_progress_mutex);
+            report(DatasetExportPhase::Masks, std::min(done, images.size()), images.size());
+        };
+        std::vector<FrameMaskJob> frame_masks;
         if (report_masks)
             report(DatasetExportPhase::Masks, 0, images.size());
 
@@ -4067,7 +4128,13 @@ namespace lfs::slam {
 
             // Materialize mask lazily (O(1) temporary RAM) guaranteeing exact mask_w == actual_w && mask_h == actual_h.
             std::filesystem::path resolved_mask_path;
-            const bool has_tensor_mask = img.valid_mask.is_valid() || img.secondary_valid_mask.is_valid();
+            const auto mask_path = [&] {
+                const auto directory = ensure_cache_dir() / "masks";
+                lfs::core::native_fs::create_directories(directory);
+                return directory / core::utf8_to_path(img.name).stem().concat(".png");
+            };
+            bool deferred_frame_mask = false;
+            const bool has_tensor_mask = img.hasValidMask();
             if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
                 std::string ext = core::path_to_utf8(img.source_mask_path.extension());
                 std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
@@ -4117,9 +4184,7 @@ namespace lfs::slam {
                         const int omw = static_cast<int>(oriented.shape()[1]);
                         const int omh = static_cast<int>(oriented.shape()[0]);
                         const auto resized = resizeMaskNearestU8(oriented.ptr<uint8_t>(), omw, omh, actual_w, actual_h);
-                        const auto mdir = ensure_cache_dir() / "masks";
-                        lfs::core::native_fs::create_directories(mdir);
-                        resolved_mask_path = mdir / (core::utf8_to_path(img.name).stem().concat(".png"));
+                        resolved_mask_path = mask_path();
                         if (core::save_png(resolved_mask_path, resized.data(), actual_w, actual_h, 1, 8, 1))
                             ++result.mask_count;
                         else if (persist_dataset)
@@ -4135,6 +4200,11 @@ namespace lfs::slam {
                                                                  core::path_to_utf8(img.source_mask_path)));
                     }
                 }
+            } else if (img.capture_masks) {
+                resolved_mask_path = mask_path();
+                frame_masks.push_back({i, actual_w, actual_h, resolved_mask_path});
+                deferred_frame_mask = true;
+                ++result.mask_count;
             } else if (has_tensor_mask) {
                 const MaskCacheKey key{
                     img.valid_mask.is_valid() ? img.valid_mask.data_ptr() : nullptr,
@@ -4147,38 +4217,19 @@ namespace lfs::slam {
                         ++result.mask_count;
                     }
                 } else {
-                    const auto combined_mask = materializeCombinedValidMask(img);
-                    if (combined_mask.is_valid()) {
-                        const auto mask_cpu = combined_mask.cpu().contiguous();
-                        const int mh = static_cast<int>(mask_cpu.shape()[0]);
-                        const int mw = static_cast<int>(mask_cpu.shape()[1]);
-                        const uint8_t* src = mask_cpu.ptr<uint8_t>();
-                        const size_t total_px = static_cast<size_t>(mw) * static_cast<size_t>(mh);
-                        bool has_invalid = false;
-                        for (size_t k = 0; k < total_px; ++k) {
-                            if (src[k] == 0) {
-                                has_invalid = true;
-                                break;
-                            }
-                        }
-                        if (!has_invalid) {
-                            mask_cache[key] = std::filesystem::path{};
+                    const auto mask = renderValidMask(img, actual_w, actual_h);
+                    if (mask.empty()) {
+                        mask_cache[key] = std::filesystem::path{};
+                    } else {
+                        resolved_mask_path = mask_path();
+                        if (core::save_png(resolved_mask_path, mask.data(), actual_w, actual_h, 1, 8, 1)) {
+                            mask_cache[key] = resolved_mask_path;
+                            ++result.mask_count;
+                        } else if (persist_dataset) {
+                            throw std::runtime_error(LOCF("capture.export_mask_write_failed",
+                                                          core::path_to_utf8(resolved_mask_path)));
                         } else {
-                            constexpr int kErodeRadius = 4;
-                            const auto resized = resizeMaskNearestU8(src, mw, mh, actual_w, actual_h);
-                            const auto eroded = erodeMaskBoundaryU8(resized.data(), actual_w, actual_h, kErodeRadius);
-                            const auto mdir = ensure_cache_dir() / "masks";
-                            lfs::core::native_fs::create_directories(mdir);
-                            resolved_mask_path = mdir / (core::utf8_to_path(img.name).stem().concat(".png"));
-                            if (core::save_png(resolved_mask_path, eroded.data(), actual_w, actual_h, 1, 8, 1)) {
-                                mask_cache[key] = resolved_mask_path;
-                                ++result.mask_count;
-                            } else if (persist_dataset) {
-                                throw std::runtime_error(LOCF("capture.export_mask_write_failed",
-                                                              core::path_to_utf8(resolved_mask_path)));
-                            } else {
-                                resolved_mask_path.clear();
-                            }
+                            resolved_mask_path.clear();
                         }
                     }
                 }
@@ -4191,7 +4242,7 @@ namespace lfs::slam {
                 const auto image_path = image_dir / core::utf8_to_path(published_name);
                 stageImageFile(resolved_image_path, image_path, /*allow_hardlink=*/false);
                 resolved_image_path = image_path;
-                if (!resolved_mask_path.empty()) {
+                if (!resolved_mask_path.empty() && !deferred_frame_mask) {
                     const auto masks_dir = root / "masks";
                     lfs::core::native_fs::create_directories(masks_dir);
                     const auto mask_path = masks_dir / core::utf8_to_path(img.name).stem().concat(".png");
@@ -4243,9 +4294,10 @@ namespace lfs::slam {
                 record.name = published_name;
             }
             out_cameras.push_back(std::move(cam_obj));
-            if (report_masks)
-                report(DatasetExportPhase::Masks, i + 1, images.size());
+            if (!deferred_frame_mask)
+                advance_handoff_mask_progress();
         }
+        writeFrameMasks(images, frame_masks, advance_handoff_mask_progress);
         if (report_masks)
             report(DatasetExportPhase::Masks, images.size(), images.size());
 
@@ -4437,10 +4489,10 @@ namespace lfs::slam {
                 if (effective_prune_options.target_max_points == 0)
                     effective_prune_options.target_max_points = kDefaultColmapExportMaxPoints;
             }
-            const bool mono_dense_auto_seed =
-                use_depth && !is_lidar_cloud && state.lens_count != 2 &&
+            const bool visual_dense_auto_seed =
+                use_depth && !is_lidar_cloud &&
                 prune_options.enable_geometry_pruning && prune_options.target_max_points == 0;
-            if (mono_dense_auto_seed) {
+            if (visual_dense_auto_seed) {
                 constexpr size_t kTrainingSeedBudget = 360'000;
                 effective_prune_options.target_max_points = kTrainingSeedBudget;
                 effective_prune_options.flat_redundancy_voxel_ratio = 0.0022;
@@ -4474,11 +4526,11 @@ namespace lfs::slam {
                 const size_t max_budget = prune_options.target_max_points;
                 const size_t sparse_budget =
                     max_budget == 0
-                        ? (mono_dense_auto_seed ? 60'000 : std::numeric_limits<size_t>::max())
+                        ? (visual_dense_auto_seed ? 60'000 : std::numeric_limits<size_t>::max())
                         : std::min(max_budget / 2, std::max<size_t>(25'000, max_budget / 4));
                 const size_t supplemented = appendSparseSupplement(
                     state, R_align, cam_centroid, cam_span, dense_p98_r, max_dist_sq,
-                    mono_dense_auto_seed, max_budget, sparse_budget, any_normals, selected);
+                    visual_dense_auto_seed, max_budget, sparse_budget, any_normals, selected);
                 if (supplemented > 0) {
                     LOG_INFO("In-memory SLAM handoff: supplemented {} uncovered sparse background landmarks",
                              supplemented);

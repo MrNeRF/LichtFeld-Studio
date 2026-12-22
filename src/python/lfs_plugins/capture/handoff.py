@@ -134,6 +134,7 @@ class SlamHandoffMixin:
             "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
             "save_camera_images": not self.metadata.get("equirectangular_tracking", False),
             "capture_masks": mask_spec,
+            "operator_mask": self.auto_operator_mask,
             "capture_source": self.source,
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }

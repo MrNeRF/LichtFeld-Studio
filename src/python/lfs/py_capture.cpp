@@ -287,18 +287,20 @@ namespace lfs::python {
             .def(
                 "set_frame_mask",
                 [](slam::CaptureMaskSpec& spec, const size_t lens, const uint64_t frame_index, const PyTensor& mask,
-                   const bool replaces_static) {
+                   const bool replaces_static, const std::optional<PyTensor>& unmask) {
                     if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
                         throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
                     spec.ensureLensCount(lens + 1);
                     auto norm = slam::normalizeBinaryMaskU8(mask.tensor());
+                    auto norm_unmask = unmask ? slam::normalizeBinaryMaskU8(unmask->tensor()) : core::Tensor{};
                     if (norm.is_valid())
                         spec.frame_valid_masks[lens][frame_index] = {
-                            std::move(norm), replaces_static, replaces_static, true};
+                            std::move(norm), replaces_static, replaces_static, true, std::move(norm_unmask)};
                     else
                         spec.frame_valid_masks[lens].erase(frame_index);
                 },
                 nb::arg("lens"), nb::arg("frame_index"), nb::arg("mask"), nb::arg("replaces_static") = false,
+                nb::arg("unmask") = nb::none(),
                 "Set per-frame valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).")
             .def(
                 "set_frame_mask_path",

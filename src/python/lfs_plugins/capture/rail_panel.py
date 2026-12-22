@@ -947,7 +947,14 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _result_masks() -> str:
         s = controller_mod.get()
-        return f"Unified masks: {s.mask_summary(all_clips=True)}"
+        operator = {
+            "masked": "capture.operator_masked",
+            "not_found": "capture.operator_not_found",
+            "missing_weights": "capture.operator_missing_weights",
+            "failed": "capture.operator_failed",
+        }.get(s.snap.get("operator_mask"))
+        summary = f"Unified masks: {s.mask_summary(all_clips=True)}"
+        return f"{summary} · {lf.ui.tr(operator)}" if operator else summary
 
     @staticmethod
     def _result_range() -> str:

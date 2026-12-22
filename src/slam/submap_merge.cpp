@@ -2797,9 +2797,12 @@ namespace lfs::slam {
                             vf.rgb.is_valid() && vf.rgb.ndim() >= 2) {
                             const int fh = static_cast<int>(vf.rgb.shape()[0]);
                             const int fw = static_cast<int>(vf.rgb.shape()[1]);
-                            const uint64_t src_idx =
-                                static_cast<uint64_t>(std::max(0.0, std::round(vf.timestamp * std::max(1.0, options.target_fps))));
-                            vf.mask = options.capture_masks->composeNativeValidMask(0, src_idx, fw, fh, vf.mask);
+                            const uint64_t source_frame =
+                                vf.reader_source_frame_index
+                                    ? chunk.clock.start_frame + *vf.reader_source_frame_index
+                                    : chunk.clock.at(vf.timestamp);
+                            vf.mask = options.capture_masks->composeNativeValidMask(
+                                0, source_frame, fw, fh, vf.mask);
                         }
                         if (options.auto_dynamic_mask && vf.rgb.is_valid()) {
                             vf.mask = auto_masker.processFrame(0, vf.rgb, vf.mask);

@@ -318,7 +318,8 @@ namespace lfs::python {
                    const std::string& packed_fisheye_layout,
                    const bool reverse_packed_lenses,
                    const bool assume_equirectangular,
-                   std::shared_ptr<slam::CaptureSource> capture_source) {
+                   std::shared_ptr<slam::CaptureSource> capture_source,
+                   const bool operator_mask) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
@@ -406,6 +407,7 @@ namespace lfs::python {
                     options.parallel_submap_workers = parallel_submap_workers;
                     options.auto_order_clips = auto_order_clips;
                     options.auto_dynamic_mask = auto_dynamic_mask;
+                    options.operator_mask = operator_mask;
                     if (capture_range)
                         options.range = *capture_range;
                     options.assume_equirectangular = assume_equirectangular;
@@ -481,7 +483,8 @@ namespace lfs::python {
                 nb::arg("packed_fisheye_layout") = "",
                 nb::arg("reverse_packed_lenses") = false,
                 nb::arg("assume_equirectangular") = false,
-                nb::arg("capture_source") = nullptr)
+                nb::arg("capture_source") = nullptr,
+                nb::arg("operator_mask") = true)
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;
@@ -689,6 +692,7 @@ namespace lfs::python {
                     result["paused"] = s->paused;
                     result["phase"] = std::string(slam::slamPhaseName(s->phase));
                     result["startup_progress"] = s->startup_progress;
+                    result["operator_mask"] = slam::operatorMaskStatusName(s->operator_mask_status);
                     result["state"] = s->state;
                     result["message"] = s->message;
                     result["error"] = s->error;

@@ -68,6 +68,7 @@ namespace lfs::slam {
         double global_offset_s = 0.0;
         double overlap_lead_s = 0.0;
         double overlap_tail_s = 0.0;
+        SourceFrameClock clock; // Capture-timeline frame numbers that masks are indexed by.
     };
 
     // Splits a long recording into `worker_count` (clamped to [2, 4]) overlapping time chunks.

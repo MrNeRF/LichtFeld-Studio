@@ -266,6 +266,7 @@ namespace lfs::slam {
         // Sample an active high-parallax sequential window of synchronized frames and extract masked RootSIFT.
         SampledWindow sampleCalibrationWindow(const Options& options,
                                               const RecordingMetadata& metadata,
+                                              const SourceFrameClock clock,
                                               bool is_image_sequence,
                                               bool optimize_intrinsics,
                                               std::stop_token stop,
@@ -373,7 +374,16 @@ namespace lfs::slam {
                 sp.timestamp = frame.timestamp;
 
                 for (unsigned s = 0; s < 2; ++s) {
-                    const auto& raw_mask = frame.cameras[s].mask;
+                    const uint64_t source_frame =
+                        frame.reader_source_frame_index
+                            ? clock.start_frame + *frame.reader_source_frame_index
+                            : clock.at(frame.timestamp);
+                    const auto raw_mask =
+                        options.capture_masks
+                            ? options.capture_masks->composeNativeValidMask(
+                                  s, source_frame, out.processing_width, out.processing_height,
+                                  frame.cameras[s].mask)
+                            : frame.cameras[s].mask;
                     const uint8_t* mask_ptr = nullptr;
                     int mw = 0, mh = 0;
                     if (raw_mask.is_valid() && raw_mask.device() == core::Device::CPU &&
@@ -2540,6 +2550,7 @@ namespace lfs::slam {
 
     RigSelfCalibrationResult selfCalibrateDualFisheyeRig(const Options& options,
                                                          const RecordingMetadata& metadata,
+                                                         const SourceFrameClock clock,
                                                          std::stop_token stop,
                                                          const SelfCalibProgressCallback& progress_cb) {
         const auto t_start = Clock::now();
@@ -2579,7 +2590,7 @@ namespace lfs::slam {
         LOG_INFO("Running dual-fisheye self-calibration bootstrap ({})...", mode_name);
 
         const auto window =
-            sampleCalibrationWindow(options, metadata, is_dual_image_seq, optimize_intrinsics, stop, progress_cb);
+            sampleCalibrationWindow(options, metadata, clock, is_dual_image_seq, optimize_intrinsics, stop, progress_cb);
         if (window.pairs.size() < 12)
             throw std::runtime_error("Dual-fisheye self-calibration needs at least 12 active image pairs");
 

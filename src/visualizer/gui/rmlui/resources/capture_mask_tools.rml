@@ -4,6 +4,7 @@
   <div class="capture-mask-options">
     <label data-if="fisheye_masks" data-attr-title="circle_help_label"><input type="checkbox" data-checked="preset_circle" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_lens_circle</span></label>
     <label data-if="fisheye_masks" data-attr-title="rim_help_label"><input type="checkbox" data-checked="preset_rim" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_rim_occluder</span></label>
+    <label data-if="rig_masks" data-attr-title="operator_help_label"><input type="checkbox" data-checked="auto_operator_mask" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_operator</span></label>
     <label data-attr-title="sam2_help_label"><input type="checkbox" data-checked="preset_operator" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_sam2</span></label>
   </div>
   <div class="capture-mask-tool-picker" id="capture-mask-tools-content">

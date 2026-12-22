@@ -39,6 +39,7 @@
 #include <core/slam_capture_path.hpp>
 #include <core/uuid.hpp>
 #include <fstream>
+#include <functional>
 #include <gtest/gtest.h>
 #include <slam/capture_mask.hpp>
 #include <slam/capture_source.hpp>
@@ -3752,6 +3753,97 @@ TEST(DepthFusionConsolidation, ProjectiveSurfelsRunsConsolidationCarving) {
     EXPECT_EQ(fused.surface_consolidation.carving_views, views.size());
     EXPECT_GT(fused.points.shape()[0], 256u);
     EXPECT_GT(fused.surface_consolidation.median_radius, 0.0);
+}
+
+TEST(DepthFusionConsolidation, TsdfSurfaceRecoversStraightPlaneAndCarvesGhost) {
+    using namespace lfs::slam;
+    constexpr int kW = 64, kH = 64;
+    constexpr float kF = 60.f, kCx = 32.f, kCy = 32.f;
+    const glm::vec3 world_origin(12000.f, -8000.f, 5000.f);
+    std::vector<glm::vec3> cameras;
+    std::vector<DepthFusionInput> views;
+    auto rgb = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(rgb.data_ptr(), 160, rgb.bytes());
+    const auto nrm = lfs::core::Tensor::from_vector([&] {
+        std::vector<float> v(kW * kH * 3, 0.f);
+        for (int i = 0; i < kW * kH; ++i)
+            v[3 * i + 2] = -1.f;
+        return v;
+    }(),
+                                                    {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+
+    for (int i = 0; i < 10; ++i) {
+        cameras.push_back(world_origin + glm::vec3(float(i - 4) * 0.06f, 0.f, 0.f));
+        std::vector<float> depth(kW * kH, 2.0f);
+        std::vector<float> conf(kW * kH, 1.0f);
+        if (i == 0) {
+            for (int y = 20; y < 44; ++y) {
+                for (int x = 20; x < 44; ++x) {
+                    depth[size_t(y) * kW + x] = 1.4f;
+                    conf[size_t(y) * kW + x] = 0.0f;
+                }
+            }
+        }
+        DepthFusionInput v;
+        v.depth = lfs::core::Tensor::from_vector(depth, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+        v.confidence = lfs::core::Tensor::from_vector(conf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+        v.normal = nrm;
+        v.rgb = rgb;
+        v.width = kW;
+        v.height = kH;
+        v.fx = kF;
+        v.fy = kF;
+        v.cx = kCx;
+        v.cy = kCy;
+        v.rotation = glm::mat3(1.f);
+        v.center = cameras.back();
+        v.keyframe_id = uint32_t(i);
+        v.timestamp = double(i);
+        v.monocular = false;
+        views.push_back(std::move(v));
+    }
+
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(
+        std::vector<float>{world_origin.x, world_origin.y, world_origin.z + 2.f}, {1, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, -1.f}, {1, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(std::vector<float>{0.5f, 0.5f, 0.5f}, {1, 3}, lfs::core::Device::CUDA);
+
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = true;
+    params.carve_visibility = true;
+    params.tsdf_surface = true;
+    params.tube_height_fraction = 0.f;
+
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/2.0f, stop.get_token(), params, views);
+
+    EXPECT_TRUE(fused.surface_consolidation.enabled);
+    EXPECT_EQ(fused.surface_consolidation.carving_views, views.size());
+    ASSERT_GT(fused.points.shape()[0], 256u);
+
+    const auto pts_cpu = fused.points.cpu().contiguous();
+    const auto nrm_cpu = fused.normals.cpu().contiguous();
+    const float* p = pts_cpu.ptr<float>();
+    const float* n = nrm_cpu.ptr<float>();
+    const size_t count = pts_cpu.shape()[0];
+    size_t ghost_count = 0;
+    std::vector<float> plane_errs;
+    std::vector<float> normal_z;
+    plane_errs.reserve(count);
+    normal_z.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        const float z = p[3 * i + 2] - world_origin.z;
+        if (std::abs(z - 1.4f) < 0.15f)
+            ++ghost_count;
+        plane_errs.push_back(std::abs(z - 2.0f));
+        normal_z.push_back(n[3 * i + 2]);
+    }
+    std::sort(plane_errs.begin(), plane_errs.end());
+    std::sort(normal_z.begin(), normal_z.end());
+    EXPECT_LT(ghost_count, count / 50u);
+    EXPECT_LT(plane_errs[count / 2], 0.015f);
+    EXPECT_LT(normal_z[count / 2], -0.95f);
 }
 
 TEST(DepthFusionConsolidation, VoxelRebuildRejectsSkyContradictedGhost) {
@@ -13142,6 +13234,56 @@ TEST(NativeSlamDepthFusion, WeakBaselineAllowsFillButFreeSpaceVetoesForeground) 
             EXPECT_GT(background, 0u);
         }
     }
+}
+
+namespace {
+    // Views 10 cm apart look at a wall 4 m away with something 1 m in front of it. Each view is checked against
+    // its close neighbors and two wide ones. Returns the fused points of the object seen by the middle view.
+    size_t fusedForegroundPoints(const std::function<bool(int, float)>& covers) {
+        constexpr int kSize = 128;
+        constexpr float kFocal = 60.f;
+        std::vector<DepthFusionInput> views;
+        for (int i = 0; i < 11; ++i) {
+            auto& view = views.emplace_back(makeSyntheticPlaneFusionView(
+                kSize, kSize, kFocal, {0.1f * float(i - 5), 0, 0}, 4.f, uint32_t(i + 1)));
+            for (int y = 0; y < kSize; ++y)
+                for (int x = 0; x < kSize; ++x)
+                    if (covers(i, (float(x) - view.cx) / kFocal))
+                        view.depth.ptr<float>()[y * kSize + x] = 1.f;
+            view.neighbor_count = 0;
+            for (const int offset : {-1, 1, -2, 2, -5, 5})
+                if (i + offset >= 0 && i + offset < 11)
+                    view.neighbor_indices[view.neighbor_count++] = i + offset;
+        }
+        DepthFusionAccumulator accumulator({SurfacePolicy::Balanced});
+        const auto result = accumulator.rebuild(views, 4.f, std::stop_token{}, {});
+        const auto points = result.points.cpu().contiguous();
+        size_t foreground = 0;
+        for (size_t i = 0; i < points.shape()[0]; ++i) {
+            const auto* p = points.ptr<float>() + 3 * i;
+            foreground += p[2] < 2.f && std::abs(p[0]) < 0.1f && std::abs(p[1]) < 0.3f;
+        }
+        return foreground;
+    }
+} // namespace
+
+TEST(NativeSlamDepthFusion, WideViewsRemoveObjectsCarriedWithTheCamera) {
+    EXPECT_EQ(fusedForegroundPoints([](int, const float x) { return std::abs(x) < 0.21f; }), 0u);
+}
+
+TEST(NativeSlamDepthFusion, WideViewsKeepStaticObjectsNextToThePath) {
+    EXPECT_GT(fusedForegroundPoints([](const int view, const float x) {
+                  return std::abs(x + 0.1f * float(view - 5)) < 0.2f;
+              }),
+              100u);
+}
+
+TEST(NativeSlamDepthFusion, WideViewsKeepThinPolesDespitePoseError) {
+    EXPECT_GT(fusedForegroundPoints([](const int view, const float x) {
+                  const float pose_error = view == 0 || view == 10 ? 4.f / 60.f : 0.f;
+                  return std::abs(x + 0.1f * float(view - 5) + pose_error) < 0.06f;
+              }),
+              20u);
 }
 
 TEST(NativeSlamGeometry, DepthSeedsSkipEmptyCellsAndSpanTheGrid) {

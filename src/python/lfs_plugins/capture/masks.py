@@ -68,6 +68,7 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
         ("toggle_overlay", "capture.mask_overlay"),
         ("circle_help", "capture.mask_lens_circle_hint"),
         ("rim_help", "capture.mask_rim_hint"),
+        ("operator_help", "capture.mask_operator_hint"),
         ("sam2_help", "capture.mask_sam2_hint"),
     ):
         model.bind_func(name + "_label", lambda key=key: lf.ui.tr(key))
@@ -138,6 +139,9 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     model.bind_event("toggle_overlay", lambda *_args: state().toggle_mask_overlay())
 
     model.bind_func("fisheye_masks", lambda: state().is_fisheye)
+    model.bind_func("rig_masks", lambda: state().is_fisheye and state().lens_count == 2)
+    model.bind("auto_operator_mask", lambda: state().auto_operator_mask,
+               lambda enabled: state().set_auto_operator_mask(enabled))
     for name in ("circle", "rim", "operator"):
         model.bind("preset_" + name,
                    lambda name=name: (state().sam_enabled_for(state().frame) if name == "operator"
@@ -449,7 +453,11 @@ def build_capture_mask_spec(
                 valid_frame = lf.capture.combine_masks_to_valid_u8(
                     h, w, painted_static if has_erase else None, add, combined_erase, sam_combined
                 )
-                spec.set_frame_mask(lens, int(frame_idx), valid_frame, replaces_static=has_erase)
+                spec.set_frame_mask(
+                    lens, int(frame_idx), valid_frame,
+                    replaces_static=has_erase,
+                    unmask=erase if has_erase else None,
+                )
 
     return spec
 

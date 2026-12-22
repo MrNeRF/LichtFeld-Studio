@@ -144,6 +144,7 @@ namespace lfs::slam {
     [[nodiscard]] RigSelfCalibrationResult selfCalibrateDualFisheyeRig(
         const Options& options,
         const RecordingMetadata& metadata,
+        SourceFrameClock clock = {},
         std::stop_token stop = {},
         const SelfCalibProgressCallback& progress_cb = {});
 

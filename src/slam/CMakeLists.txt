@@ -44,6 +44,7 @@ add_library(lfs_slam STATIC
     capture_motion.cpp
     capture_ops.cpp
     capture_source.cpp
+    operator_mask.cpp
     colmap_export.cpp
     session.cpp
     preview.cpp

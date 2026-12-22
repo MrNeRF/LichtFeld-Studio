@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include "licht_test_support.hpp"
+#include "operator_mask.hpp"
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
 #include "slam/capture_mask.hpp"
@@ -347,6 +348,173 @@ namespace {
         ASSERT_TRUE(native.is_valid());
         EXPECT_EQ(native.ptr<uint8_t>()[0], 0);
         EXPECT_FALSE(spec.composeNativeValidMask(1, 20, 2, 2, {}).is_valid());
+    }
+
+    CaptureMaskSpec::AutomaticMask automaticMask(const uint64_t frame, const int x0, const int x1) {
+        constexpr int side = CaptureMaskSpec::kAutomaticSide;
+        CaptureMaskSpec::AutomaticMask mask{frame, std::vector<uint64_t>(CaptureMaskSpec::kAutomaticWords)};
+        for (int y = 0; y < side; ++y)
+            for (int x = x0; x < x1; ++x)
+                mask.masked[size_t(y * side + x) / 64] |= uint64_t{1} << (x % 64);
+        return mask;
+    }
+
+    TEST(CaptureMaskSlamTest, AutomaticMaskTakesTheUnionOfTheBracketingFrames) {
+        constexpr int half = CaptureMaskSpec::kAutomaticSide / 2;
+        CaptureMaskSpec spec;
+        spec.automatic_masks[1] = {automaticMask(10, 0, half), automaticMask(20, half, 2 * half)};
+
+        EXPECT_TRUE(spec.hasExternalMasks());
+        EXPECT_TRUE(spec.hasExternalMasksForLens(1));
+        EXPECT_FALSE(spec.hasExternalMasksForLens(0));
+        const std::vector<uint8_t> left{0, 255}, right{255, 0}, both{0, 0};
+        for (const auto& [frame, expected] : {std::pair{uint64_t{0}, left}, {10, left}, {15, both}, {20, right}, {99, right}}) {
+            EXPECT_EQ(spec.composeLowresValidMask(1, frame, 2, 1, {}), expected) << frame;
+            const auto native = spec.composeNativeValidMask(1, frame, 2, 1, {});
+            ASSERT_TRUE(native.is_valid());
+            EXPECT_EQ(std::vector<uint8_t>(native.ptr<uint8_t>(), native.ptr<uint8_t>() + 2), expected) << frame;
+            EXPECT_EQ(spec.isPixelValid(1, frame, 0.25, 0.5), expected[0] != 0) << frame;
+            EXPECT_EQ(spec.isPixelValid(1, frame, 0.75, 0.5), expected[1] != 0) << frame;
+        }
+        EXPECT_FALSE(spec.composeNativeValidMask(0, 15, 2, 1, {}).is_valid());
+    }
+
+    TEST(CaptureMaskSlamTest, AutomaticMaskRespectsClipBoundsAndMaxGap) {
+        constexpr int half = CaptureMaskSpec::kAutomaticSide / 2;
+        CaptureMaskSpec spec;
+        auto m1 = automaticMask(10, 0, half);
+        m1.clip_first = 0;
+        m1.clip_stop = 100;
+        m1.max_gap = 20;
+        auto m2 = automaticMask(60, half, 2 * half);
+        m2.clip_first = 0;
+        m2.clip_stop = 100;
+        m2.max_gap = 20;
+        spec.automatic_masks[0] = {m1, m2};
+
+        // Inside clip near m1 (dist <= max_gap/2 = 10) uses m1 only.
+        EXPECT_FALSE(spec.isPixelValid(0, 15, 0.25, 0.5));
+        EXPECT_TRUE(spec.isPixelValid(0, 15, 0.75, 0.5));
+        // Middle of a large gap (frame 35, dist 25 > max_gap/2) is NOT masked by either side.
+        EXPECT_TRUE(spec.isPixelValid(0, 35, 0.25, 0.5));
+        EXPECT_TRUE(spec.isPixelValid(0, 35, 0.75, 0.5));
+        // Inside clip near m2 (frame 55, dist 5 <= max_gap/2) uses m2 only.
+        EXPECT_TRUE(spec.isPixelValid(0, 55, 0.25, 0.5));
+        EXPECT_FALSE(spec.isPixelValid(0, 55, 0.75, 0.5));
+        // Far past m2 inside clip (frame 90, dist 30 > max_gap) does not extrapolate.
+        EXPECT_TRUE(spec.isPixelValid(0, 90, 0.75, 0.5));
+        // Different clip (frame 100 >= clip_stop) never inherits clip 0's mask even if close to m2.
+        auto m3 = automaticMask(95, 0, CaptureMaskSpec::kAutomaticSide);
+        m3.clip_first = 0;
+        m3.clip_stop = 100;
+        m3.max_gap = 20;
+        spec.automatic_masks[0].push_back(m3);
+        EXPECT_FALSE(spec.isPixelValid(0, 99, 0.5, 0.5));
+        EXPECT_TRUE(spec.isPixelValid(0, 100, 0.5, 0.5));
+        EXPECT_FALSE(spec.composeNativeValidMask(0, 100, 4, 4, {}).is_valid());
+    }
+
+    TEST(CaptureMaskSlamTest, FrameUnmaskRestoresAutomaticMaskOnEditedFrameOnly) {
+        CaptureMaskSpec spec;
+        spec.automatic_masks[0] = {automaticMask(10, 0, CaptureMaskSpec::kAutomaticSide)};
+        auto valid = lfs::core::Tensor::full({2, 2}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto unmask = lfs::core::Tensor::zeros({2, 2}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        unmask.ptr<uint8_t>()[0] = 255;
+        spec.frame_valid_masks[0][10] = {valid, true, true, true, unmask};
+
+        // Frame 10: pixel [0] restored by per-frame unmask, pixel [1] still masked by automatic layer.
+        const auto m10 = spec.composeNativeValidMask(0, 10, 2, 2, {});
+        ASSERT_TRUE(m10.is_valid());
+        EXPECT_EQ(m10.ptr<uint8_t>()[0], 255);
+        EXPECT_EQ(m10.ptr<uint8_t>()[1], 0);
+        EXPECT_TRUE(spec.isPixelValid(0, 10, 0.25, 0.25));
+        EXPECT_FALSE(spec.isPixelValid(0, 10, 0.75, 0.25));
+
+        // Frame 11 (unedited): automatic mask still active everywhere.
+        EXPECT_FALSE(spec.isPixelValid(0, 11, 0.25, 0.25));
+    }
+
+    TEST(CaptureMaskSlamTest, PackAutomaticMaskConservativeForSmallNonSquareInputsAndCloneIsolatesMutations) {
+        // 200x100 solid masked interior (< 512 on both axes): must leave zero holes inside the circle.
+        constexpr int w = 200, h = 100;
+        std::vector<uint8_t> keep(size_t(w) * size_t(h), 0);
+        const auto packed = packAutomaticMask(5, keep, w, h, 0, 50, 10);
+        CaptureMaskSpec spec;
+        spec.automatic_masks[0] = {packed};
+        // Center region (inside circle r=50) must be completely masked without any holes.
+        const auto out = spec.composeNativeValidMask(0, 5, w, h, {});
+        ASSERT_TRUE(out.is_valid());
+        const uint8_t* ptr = out.ptr<uint8_t>();
+        for (int y = 25; y < 75; ++y)
+            for (int x = 75; x < 125; ++x)
+                EXPECT_EQ(ptr[size_t(y) * size_t(w) + size_t(x)], 0) << x << "," << y;
+        // Far left outside circular aperture (x=5, y=50 -> du = -0.95*2 = -1.9 > 1) must stay valid.
+        EXPECT_EQ(ptr[size_t(50) * size_t(w) + 5], 255);
+
+        // Clone isolates later caller mutations.
+        const auto frozen = spec.clone();
+        spec.automatic_masks[0].clear();
+        EXPECT_TRUE(frozen.hasExternalMasksForLens(0));
+        EXPECT_FALSE(frozen.isPixelValid(0, 5, 0.5, 0.5));
+    }
+
+    TEST(CaptureMaskSlamTest, UserEraseRestoresAutomaticMaskButNotTheLensCircle) {
+        CaptureMaskSpec spec;
+        spec.automatic_masks[0] = {automaticMask(0, 0, CaptureMaskSpec::kAutomaticSide)};
+        spec.static_lens_unmask_mask[0] =
+            lfs::core::Tensor::from_vector(std::vector<int>{1, 1, 0, 0}, {1, 4}, lfs::core::Device::CPU)
+                .to(lfs::core::DataType::UInt8);
+        auto circle = lfs::core::Tensor::full({1, 4}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        circle.ptr<uint8_t>()[0] = 0;
+
+        const std::vector<uint8_t> expected{0, 255, 0, 0};
+        const auto native = spec.composeNativeValidMask(0, 5, 4, 1, circle);
+        EXPECT_EQ(std::vector<uint8_t>(native.ptr<uint8_t>(), native.ptr<uint8_t>() + 4), expected);
+        EXPECT_EQ(spec.composeLowresValidMask(0, 5, 4, 1, {0, 255, 255, 255}), expected);
+        EXPECT_TRUE(spec.isPixelValid(0, 5, 0.375, 0.5));
+        EXPECT_FALSE(spec.isPixelValid(0, 5, 0.625, 0.5));
+    }
+
+    lfs::preprocessing::OperatorView lensView(const float x, const float y) {
+        return lfs::preprocessing::make_operator_view(1024, 1024, x, y, {0.5f, 0.5f, 0.5f, 0.5f}, 200, 110, 800);
+    }
+
+    TEST(OperatorZoneTest, KeepsThePersistentPersonAndRejectsPassersby) {
+        const auto below = lensView(512, 860), ahead = lensView(512, 512);
+        const std::array<float, 4> person{250, 200, 550, 700};
+        std::vector<OperatorDetection> detections;
+        for (size_t probe = 0; probe < 12; ++probe) {
+            if (probe % 4 != 3)
+                detections.push_back({probe, 0, below, person});
+            const float x = 60.0f * float(probe);
+            detections.push_back({probe, 0, ahead, {x, 60, x + 90, 220}});
+        }
+        const OperatorZone zone(detections, 12);
+        ASSERT_FALSE(zone.empty());
+        EXPECT_TRUE(zone.accepts({0, 0, below, person}));
+        EXPECT_FALSE(zone.accepts({0, 0, ahead, {300, 60, 390, 220}}));
+        EXPECT_GT(zone.coverage(0, below), 0u);
+
+        std::vector<uint8_t> keep(64 * 64, 255);
+        EXPECT_FALSE(zone.touches(0, keep, 64, 64));
+        std::ranges::fill(keep, uint8_t{0});
+        EXPECT_TRUE(zone.touches(0, keep, 64, 64));
+    }
+
+    TEST(OperatorZoneTest, IgnoresSomeoneWhoStaysForOnlyPartOfTheClip) {
+        std::vector<OperatorDetection> detections;
+        for (size_t probe = 0; probe < 8; ++probe)
+            detections.push_back({probe, 0, lensView(512, 860), {250, 200, 550, 700}});
+        EXPECT_TRUE(OperatorZone(detections, 12).empty());
+        EXPECT_FALSE(OperatorZone(detections, 8).empty());
+    }
+
+    TEST(OperatorZoneTest, FollowsAPersonWhoChangesLens) {
+        // The seam below the rig is the same rig direction in both lenses.
+        std::vector<OperatorDetection> detections;
+        for (size_t probe = 0; probe < 12; ++probe)
+            detections.push_back({probe, unsigned(probe % 2), lensView(512, 972), {200, 200, 600, 600}});
+        EXPECT_FALSE(OperatorZone(detections, 12).empty());
     }
 
     TEST(CaptureMaskSlamTest, ExternalLensMaskPreservesErasureOfClipPaint) {

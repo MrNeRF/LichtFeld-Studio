@@ -1,0 +1,563 @@
+/* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
+ * SPDX-License-Identifier: GPL-3.0-or-later */
+#include "operator_mask.hpp"
+
+#include "core/cuda_error.hpp"
+#include "core/cuda_error_typed.hpp"
+#include "core/logger.hpp"
+#include "core/nn/models/semantic_mask.hpp"
+#include "core/tensor/internal/memory_pool.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "preprocessing/preprocess.hpp"
+#include "preprocessing/video_masking.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <cmath>
+#include <future>
+#include <mutex>
+#include <numbers>
+#include <optional>
+#include <utility>
+
+namespace lfs::slam {
+    namespace {
+        namespace models = core::nn::models;
+        namespace pre = preprocessing;
+        using core::DataType;
+        using core::Device;
+        using core::Tensor;
+        using Mask = CaptureMaskSpec::AutomaticMask;
+
+        constexpr float kFisheyeFov = 200.0f;
+        constexpr int kFrameWidth = 1024;
+        // Views around the lens axis whose down direction points outwards, so a person below the rig stands upright.
+        constexpr int kViews = 8;
+        constexpr float kViewTilt = 60.0f, kViewFov = 110.0f;
+        constexpr int kViewSize = 800;
+        constexpr size_t kViewsPerSeed = 3;
+
+        constexpr size_t kProbes = 24;
+        constexpr float kConfidence = 0.4f;
+        constexpr float kMinBoxArea = 0.01f, kMaxBoxArea = 0.7f;
+        constexpr double kMinPersistence = 0.5, kMinZoneOverlap = 0.25;
+
+        constexpr double kMaskFps = 4.0, kWindowSeconds = 5.0;
+        constexpr int kDilation = 8;
+
+        [[nodiscard]] std::array<float, 4> imageCircle(const int width, const int height) noexcept {
+            const float r = 0.5f * float(std::min(width, height));
+            return {0.5f, 0.5f, r / float(width), r / float(height)};
+        }
+
+        struct Stream {
+            cudaStream_t value = nullptr;
+            Stream() { LFS_CUDA_CHECK(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking)); }
+            ~Stream() {
+                LFS_CUDA_LOG_TEARDOWN(cudaStreamSynchronize(value), value, "operator mask stream drain");
+                core::CudaMemoryPool::instance().release_stream(value);
+                LFS_CUDA_LOG_STREAM_DESTROY(value, "operator mask stream teardown");
+            }
+            Stream(const Stream&) = delete;
+            Stream& operator=(const Stream&) = delete;
+        };
+
+        const std::vector<std::array<float, 3>>& sphereDirections() {
+            static const auto directions = [] {
+                constexpr int count = 4000;
+                std::vector<std::array<float, 3>> out(count);
+                for (int i = 0; i < count; ++i) {
+                    const double z = 1.0 - (2.0 * i + 1.0) / count;
+                    const double angle = std::numbers::pi * (1.0 + std::sqrt(5.0)) * (i + 0.5);
+                    const double r = std::sqrt(1.0 - z * z);
+                    out[size_t(i)] = {float(r * std::cos(angle)), float(r * std::sin(angle)), float(z)};
+                }
+                return out;
+            }();
+            return directions;
+        }
+
+        // The lenses sit back to back and share the image's down direction, which is close enough to
+        // compare directions before calibration.
+        std::array<float, 3> lensDirection(const unsigned lens, const std::array<float, 3>& rig) {
+            return lens == 0 ? rig : std::array{-rig[0], rig[1], -rig[2]};
+        }
+
+        std::optional<std::array<float, 2>> projectToView(const pre::OperatorView& view, const std::array<float, 3>& d) {
+            const auto& r = view.rotation;
+            const float x = r[0] * d[0] + r[3] * d[1] + r[6] * d[2];
+            const float y = r[1] * d[0] + r[4] * d[1] + r[7] * d[2];
+            const float z = r[2] * d[0] + r[5] * d[1] + r[8] * d[2];
+            const float theta = std::acos(std::clamp(z, -1.0f, 1.0f));
+            if (theta > view.view_half_angle)
+                return std::nullopt;
+            const float scale = theta / view.view_half_angle / std::max(std::hypot(x, y), 1e-6f);
+            const float half = 0.5f * float(view.size);
+            return std::array{(1.0f + x * scale) * half, (1.0f + y * scale) * half};
+        }
+
+        bool inside(const OperatorDetection& detection, const std::array<float, 3>& rig) {
+            const auto pixel = projectToView(detection.view, lensDirection(detection.lens, rig));
+            const auto& box = detection.box;
+            return pixel && (*pixel)[0] >= box[0] && (*pixel)[0] <= box[2] &&
+                   (*pixel)[1] >= box[1] && (*pixel)[1] <= box[3];
+        }
+
+        pre::OperatorView uprightView(const int width, const int height, const int index) {
+            const float angle = 2.0f * std::numbers::pi_v<float> * float(index) / float(kViews);
+            const float c = std::cos(angle), s = std::sin(angle);
+            const float radius = kViewTilt / kFisheyeFov;
+            const auto circle = imageCircle(width, height);
+            const float min_dim = float(std::min(width, height));
+            auto view = pre::make_operator_view(width, height,
+                                                0.5f * float(width) + radius * c * min_dim - 0.5f,
+                                                0.5f * float(height) + radius * s * min_dim - 0.5f,
+                                                circle, kFisheyeFov, kViewFov, kViewSize);
+            for (int row = 0; row < 3; ++row) {
+                const float right = view.rotation[3 * row], down = view.rotation[3 * row + 1];
+                view.rotation[3 * row] = s * right - c * down;
+                view.rotation[3 * row + 1] = c * right + s * down;
+            }
+            return view;
+        }
+
+        Tensor planarRgb(const Tensor& rgb, const cudaStream_t stream) {
+            assert(rgb.ndim() == 3 && rgb.size(2) == 3 && rgb.dtype() == DataType::UInt8);
+            auto device = rgb.to(Device::CUDA, stream);
+            device.set_stream(stream);
+            return device.to(DataType::Float32).div(255.0f).permute({2, 0, 1}).contiguous();
+        }
+
+        [[nodiscard]] bool hasMaskedBit(const Mask& mask) noexcept {
+            return std::ranges::any_of(mask.masked, [](const uint64_t word) { return word != 0; });
+        }
+
+        class Finder {
+        public:
+            Finder(const RigVideoOptions& reader, const SourceFrameClock clock, const OperatorMaskSpan& span,
+                   const std::array<bool, 2> lenses, const std::stop_token stop,
+                   const std::function<void(double)>& progress, const core::nn::WeightFile& detector)
+                : reader_(reader), clock_(clock), span_(span),
+                  max_gap_(std::max<uint64_t>(2, static_cast<uint64_t>(std::ceil(clock.fps * 0.75)))),
+                  lenses_(lenses), stop_(stop), progress_(progress),
+                  detector_(take(models::LlmDet::load(detector, Device::CUDA, DataType::Float16))) {
+                for (const auto& [s, e] : span_.segments)
+                    total_kept_ += std::max(0.0, e - s);
+                const std::array phrase{std::vector<int>(kPersonPhrase.begin(), kPersonPhrase.end())};
+                text_ = take(detector_.encode(phrase));
+                LFS_CUDA_CHECK(cudaStreamSynchronize(stream_.value));
+            }
+
+            bool locate() {
+                if (total_kept_ <= 0.0)
+                    return false;
+                RigVideo video(reader_, stop_);
+                std::vector<OperatorDetection> detections;
+                size_t probes = 0;
+                const auto sampleTime = [&](const double kept_offset) -> double {
+                    double rem = kept_offset;
+                    for (const auto& [s, e] : span_.segments) {
+                        const double len = std::max(0.0, e - s);
+                        if (rem <= len || &s == &span_.segments.back().first)
+                            return std::clamp(s + rem, s, e);
+                        rem -= len;
+                    }
+                    return span_.segments.back().second;
+                };
+                for (size_t i = 0; i < kProbes && !stop_.stop_requested(); ++i) {
+                    const double time = sampleTime(total_kept_ * (double(i) + 0.5) / double(kProbes));
+                    RigVideoFrame frame;
+                    video.seek(time);
+                    if (!video.next(frame, time))
+                        continue;
+                    bool complete = true;
+                    for (unsigned lens = 0; lens < 2 && !stop_.stop_requested(); ++lens) {
+                        const auto rgb = planarRgb(frame.cameras[lens].rgb, stream_.value).unsqueeze(0);
+                        for (int view = 0; view < kViews; ++view) {
+                            if (stop_.stop_requested()) {
+                                complete = false;
+                                break;
+                            }
+                            auto found = detect(rgb, probes, lens, uprightView(int(rgb.size(3)), int(rgb.size(2)), view));
+                            std::ranges::move(found, std::back_inserter(detections));
+                        }
+                    }
+                    if (!complete || stop_.stop_requested())
+                        return false;
+                    ++probes;
+                    report(0.3 * double(i + 1) / double(kProbes));
+                }
+                if (stop_.stop_requested())
+                    return false;
+                zone_ = OperatorZone(detections, probes);
+                return !zone_.empty();
+            }
+
+            std::array<std::vector<Mask>, 2> track(const core::nn::WeightFile& segmenter) {
+                if (stop_.stop_requested() || total_kept_ <= 0.0)
+                    return {};
+                auto model = take(models::Sam2::load(segmenter, Device::CUDA, DataType::Float16));
+                RigVideo video(reader_, stop_);
+                size_t seg_index = 0;
+                double next_time = span_.segments[0].first;
+                double tracked_kept = 0.0;
+                size_t decoded_frames = 0;
+                video.seek(next_time);
+                const auto decode = [&] {
+                    std::vector<RigVideoFrame> window;
+                    while (seg_index < span_.segments.size() && !stop_.stop_requested()) {
+                        const auto [seg_start, seg_end] = span_.segments[seg_index];
+                        if (next_time >= seg_end - 1e-4) {
+                            ++seg_index;
+                            if (seg_index < span_.segments.size()) {
+                                next_time = span_.segments[seg_index].first;
+                                video.seek(next_time);
+                            }
+                            continue;
+                        }
+                        const double window_end = std::min(seg_end, next_time + kWindowSeconds);
+                        RigVideoFrame frame;
+                        while (next_time < window_end && !stop_.stop_requested()) {
+                            if (span_.max_frames > 0 && decoded_frames >= span_.max_frames)
+                                break;
+                            if (!video.next(frame, next_time)) {
+                                seg_index = span_.segments.size();
+                                break;
+                            }
+                            if (frame.timestamp >= seg_end - 1e-4) {
+                                ++seg_index;
+                                if (seg_index < span_.segments.size()) {
+                                    next_time = span_.segments[seg_index].first;
+                                    video.seek(next_time);
+                                }
+                                break;
+                            }
+                            next_time = frame.timestamp + 1.0 / kMaskFps - 0.001;
+                            ++decoded_frames;
+                            window.push_back(std::exchange(frame, {}));
+                        }
+                        if (!window.empty() || (span_.max_frames > 0 && decoded_frames >= span_.max_frames))
+                            break;
+                    }
+                    return window;
+                };
+                auto pending = std::async(std::launch::async, decode);
+                while (!stop_.stop_requested()) {
+                    const auto window = pending.get();
+                    if (window.empty())
+                        break;
+                    const double window_span = std::max(0.0, window.back().timestamp - window.front().timestamp) +
+                                               1.0 / kMaskFps;
+                    pending = std::async(std::launch::async, decode);
+                    for (unsigned lens = 0; lens < 2 && !stop_.stop_requested(); ++lens)
+                        if (lenses_[lens])
+                            trackWindow(model, window, lens);
+                    tracked_kept = std::min(total_kept_, tracked_kept + window_span);
+                    report(0.3 + 0.7 * tracked_kept / total_kept_);
+                }
+                if (pending.valid())
+                    pending.wait();
+                return std::move(masks_);
+            }
+
+        private:
+            template <typename T>
+            static T take(lfs::Result<T> result) {
+                if (!result)
+                    throw lfs::Exception(std::move(result.error()));
+                return std::move(*result);
+            }
+
+            void report(const double fraction) const {
+                if (progress_)
+                    progress_(fraction);
+            }
+
+            std::vector<OperatorDetection> detect(const Tensor& rgb, const size_t probe, const unsigned lens,
+                                                  const pre::OperatorView& view) {
+                const auto found = take(models::detect_semantic_boxes(
+                    detector_, pre::render_operator_view(rgb, view), text_, view.size, view.size, stream_.value,
+                    {.confidence = kConfidence}));
+                std::vector<OperatorDetection> out;
+                for (const auto& box : found.boxes) {
+                    const float area = (box[2] - box[0]) * (box[3] - box[1]) / float(view.size * view.size);
+                    if (area >= kMinBoxArea && area <= kMaxBoxArea)
+                        out.push_back({probe, lens, view, box});
+                }
+                return out;
+            }
+
+            // Operator mask [1, 1, H, W] of one lens image, or an invalid tensor when nobody is found in the zone.
+            Tensor segment(models::Sam2& model, const Tensor& rgb, const unsigned lens) {
+                std::vector<std::pair<size_t, pre::OperatorView>> views;
+                for (int index = 0; index < kViews; ++index) {
+                    const auto view = uprightView(int(rgb.size(3)), int(rgb.size(2)), index);
+                    if (const size_t covered = zone_.coverage(lens, view))
+                        views.emplace_back(covered, view);
+                }
+                std::ranges::stable_sort(views, std::greater{}, &std::pair<size_t, pre::OperatorView>::first);
+                views.resize(std::min(views.size(), kViewsPerSeed));
+                Tensor mask;
+                for (const auto& [covered, view] : views) {
+                    if (stop_.stop_requested())
+                        return {};
+                    models::SemanticDetections accepted;
+                    for (const auto& detection : detect(rgb, 0, lens, view))
+                        if (zone_.accepts(detection))
+                            accepted.boxes.push_back(detection.box);
+                    if (accepted.boxes.empty() || stop_.stop_requested())
+                        continue;
+                    if (auto encoded = model.set_image(pre::render_operator_view(rgb, view)); !encoded)
+                        throw lfs::Exception(std::move(encoded.error()));
+                    const auto prediction = take(models::segment_semantic_boxes(
+                        model, accepted, view.size, view.size, stream_.value));
+                    if (!prediction || prediction->quality < models::kSam2MinIou)
+                        continue;
+                    const auto restored = pre::restore_operator_mask(prediction->mask.unsqueeze(0).sub(0.5f), view)
+                                              .gt(0)
+                                              .to(DataType::Float32);
+                    mask = mask.is_valid() ? mask.maximum(restored) : restored;
+                }
+                return mask;
+            }
+
+            void trackWindow(models::Sam2& model, const std::vector<RigVideoFrame>& window, const unsigned lens) {
+                const size_t count = window.size();
+                Tensor seed;
+                size_t seed_frame = 0;
+                for (const size_t index : {count / 2, count / 4, count * 3 / 4, size_t{0}, count - 1}) {
+                    if (stop_.stop_requested())
+                        return;
+                    seed = segment(model, planarRgb(window[index].cameras[lens].rgb, stream_.value).unsqueeze(0), lens);
+                    seed_frame = index;
+                    if (seed.is_valid())
+                        break;
+                }
+                if (!seed.is_valid() || stop_.stop_requested())
+                    return;
+
+                const int height = int(seed.size(2)), width = int(seed.size(3));
+                const auto circle = imageCircle(width, height);
+                std::vector<pre::VideoMaskFrame> frames(count);
+                for (size_t i = 0; i < count; ++i)
+                    frames[i] = {.width = width, .height = height, .time_seconds = window[i].timestamp};
+                std::mutex mutex;
+                std::vector<Mask> tracked;
+                pre::VideoMaskOptions options;
+                options.allow_download = false;
+                options.recenter_fisheye = true;
+                options.fisheye_fov_degrees = kFisheyeFov;
+                options.dilation_radius = kDilation;
+                options.prompt = pre::VideoMaskSeedPrompt{.frame = int(seed_frame), .mask = seed};
+                options.cancel_requested = [this] { return stop_.stop_requested(); };
+                options.load_frame = [&](const size_t index, const cudaStream_t stream) {
+                    return planarRgb(window[index].cameras[lens].rgb, stream);
+                };
+                options.mask_ready = [&](const size_t index, const Tensor& keep, float, const bool reliable) {
+                    const std::span pixels(keep.ptr<uint8_t>(), keep.numel());
+                    auto mask = packAutomaticMask(
+                        sourceFrame(window[index]), pixels, width, height,
+                        span_.clip_first, span_.clip_stop, max_gap_);
+                    const bool absent = !hasMaskedBit(mask);
+                    if (!absent && (!reliable || !zone_.touches(lens, pixels, width, height)))
+                        return;
+                    const std::lock_guard lock(mutex);
+                    tracked.push_back(std::move(mask));
+                };
+                const auto propagated = pre::mask_video_sequence(
+                    frames,
+                    {.center_x = circle[0], .center_y = circle[1], .radius_x = circle[2], .radius_y = circle[3]},
+                    options, stream_.value, &model);
+                if (!propagated && !stop_.stop_requested())
+                    throw lfs::Exception(propagated.error());
+                std::ranges::sort(tracked, {}, &Mask::frame);
+                std::ranges::move(tracked, std::back_inserter(masks_[lens]));
+            }
+
+            uint64_t sourceFrame(const RigVideoFrame& frame) const {
+                return frame.reader_source_frame_index ? clock_.start_frame + *frame.reader_source_frame_index
+                                                       : clock_.at(frame.timestamp);
+            }
+
+            const RigVideoOptions& reader_;
+            SourceFrameClock clock_;
+            OperatorMaskSpan span_;
+            double total_kept_ = 0.0;
+            uint64_t max_gap_ = 0;
+            std::array<bool, 2> lenses_;
+            std::stop_token stop_;
+            const std::function<void(double)>& progress_;
+            Stream stream_;
+            core::CUDAStreamGuard guard_{stream_.value};
+            models::LlmDet detector_;
+            models::LlmDetText text_;
+            OperatorZone zone_;
+            std::array<std::vector<Mask>, 2> masks_;
+        };
+    } // namespace
+
+    OperatorZone::OperatorZone(const std::span<const OperatorDetection> detections, const size_t probes) {
+        if (probes < 3)
+            return;
+        const auto& sphere = sphereDirections();
+        std::vector<uint8_t> hit(probes);
+        for (const auto& direction : sphere) {
+            std::ranges::fill(hit, uint8_t{0});
+            for (const auto& detection : detections)
+                if (!hit[detection.probe] && inside(detection, direction))
+                    hit[detection.probe] = 1;
+            size_t count = 0;
+            std::array<bool, 3> thirds{};
+            for (size_t probe = 0; probe < probes; ++probe) {
+                count += hit[probe];
+                thirds[probe * 3 / probes] |= hit[probe] != 0;
+            }
+            if (double(count) >= kMinPersistence * double(probes) && thirds[0] && thirds[1] && thirds[2])
+                directions_.push_back(direction);
+        }
+    }
+
+    bool OperatorZone::accepts(const OperatorDetection& detection) const {
+        const auto covers = [&](const auto& direction) { return inside(detection, direction); };
+        const auto shared = std::ranges::count_if(directions_, covers);
+        const auto smaller = std::min<std::ptrdiff_t>(std::ranges::count_if(sphereDirections(), covers),
+                                                      std::ptrdiff_t(directions_.size()));
+        return shared > 0 && double(shared) >= kMinZoneOverlap * double(smaller);
+    }
+
+    size_t OperatorZone::coverage(const unsigned lens, const pre::OperatorView& view) const {
+        return size_t(std::ranges::count_if(directions_, [&](const auto& direction) {
+            return projectToView(view, lensDirection(lens, direction)).has_value();
+        }));
+    }
+
+    CaptureMaskSpec::AutomaticMask packAutomaticMask(
+        const uint64_t frame, const std::span<const uint8_t> keep, const int width, const int height,
+        const uint64_t clip_first, const uint64_t clip_stop, const uint64_t max_gap) {
+        constexpr int side = CaptureMaskSpec::kAutomaticSide;
+        assert(width > 0 && height > 0 && keep.size() == size_t(width) * size_t(height));
+        Mask mask{frame, std::vector<uint64_t>(CaptureMaskSpec::kAutomaticWords), clip_first, clip_stop, max_gap};
+        const double inv_r = 2.0 / double(std::min(width, height));
+        const double cx = 0.5 * double(width);
+        const double cy = 0.5 * double(height);
+        // Any ignored pixel marks every output cell overlapped by its pixel footprint.
+        // Outside the circular image aperture nothing is an operator.
+        for (int y = 0; y < height; ++y) {
+            const double dv = (double(y) + 0.5 - cy) * inv_r;
+            const double dv2 = dv * dv;
+            if (dv2 > 1.0)
+                continue;
+            const int oy0 = static_cast<int>(int64_t(y) * side / height);
+            const int oy1 = std::min(side, std::max(oy0 + 1, static_cast<int>((int64_t(y + 1) * side + height - 1) / height)));
+            const uint8_t* row = keep.data() + size_t(y) * size_t(width);
+            for (int x = 0; x < width; ++x) {
+                if (row[x])
+                    continue;
+                const double du = (double(x) + 0.5 - cx) * inv_r;
+                if (du * du + dv2 > 1.0)
+                    continue;
+                const int ox0 = static_cast<int>(int64_t(x) * side / width);
+                const int ox1 = std::min(side, std::max(ox0 + 1, static_cast<int>((int64_t(x + 1) * side + width - 1) / width)));
+                for (int oy = oy0; oy < oy1; ++oy) {
+                    const size_t out_row = size_t(oy) * side;
+                    for (int ox = ox0; ox < ox1; ++ox) {
+                        const size_t bit = out_row + size_t(ox);
+                        mask.masked[bit / 64] |= uint64_t{1} << (bit % 64);
+                    }
+                }
+            }
+        }
+        return mask;
+    }
+
+    bool OperatorZone::touches(const unsigned lens, const std::span<const uint8_t> keep,
+                               const int width, const int height) const {
+        assert(width > 0 && height > 0 && keep.size() == size_t(width) * size_t(height));
+        const float r_px = 0.5f * float(std::min(width, height));
+        const float cx = 0.5f * float(width);
+        const float cy = 0.5f * float(height);
+        return std::ranges::any_of(directions_, [&](const auto& rig) {
+            const auto d = lensDirection(lens, rig);
+            const float radius = std::acos(std::clamp(d[2], -1.0f, 1.0f)) /
+                                 (kFisheyeFov * std::numbers::pi_v<float> / 360.0f);
+            if (radius >= 1.0f)
+                return false;
+            const float scale = radius / std::max(std::hypot(d[0], d[1]), 1e-6f);
+            const int x = std::clamp(int(cx + d[0] * scale * r_px), 0, width - 1);
+            const int y = std::clamp(int(cy + d[1] * scale * r_px), 0, height - 1);
+            return keep[size_t(y) * size_t(width) + size_t(x)] == 0;
+        });
+    }
+
+    OperatorMasks findOperatorMasks(const RigVideoOptions& reader, const SourceFrameClock clock,
+                                    const OperatorMaskSpan& span, const std::array<bool, 2> lenses,
+                                    const std::stop_token stop, const std::function<void(double)>& progress) {
+        OperatorMasks result;
+        if (stop.stop_requested()) {
+            result.status = OperatorMaskStatus::Cancelled;
+            return result;
+        }
+        if (span.segments.empty())
+            return result;
+        const auto cancelled = [&] { return stop.stop_requested(); };
+        try {
+            const auto det_state = pre::inspect_cached_model(pre::CachedModel::LlmDet);
+            const auto sam_state = pre::inspect_cached_model(pre::CachedModel::Sam2);
+            if ((det_state && !det_state->present) || (sam_state && !sam_state->present)) {
+                result.status = OperatorMaskStatus::MissingWeights;
+                LOG_WARN("Operator masking skipped: detector or SAM2 weights are not installed");
+                return result;
+            }
+            const auto detector = pre::ensure_llmdet_weights(false, cancelled);
+            if (!detector) {
+                result.status = (stop.stop_requested() || detector.error().code() == lfs::ErrorCode::Cancelled)
+                                    ? OperatorMaskStatus::Cancelled
+                                    : OperatorMaskStatus::Failed;
+                if (result.status == OperatorMaskStatus::Failed)
+                    LOG_WARN("Operator masking detector weights unavailable: {}", detector.error().user_message());
+                return result;
+            }
+            auto options = reader;
+            options.processing_width_per_camera = kFrameWidth;
+            options.decoding.causal_replay = false;
+            Finder finder(options, clock, span, lenses, stop, progress, *detector);
+            if (finder.locate() && !stop.stop_requested()) {
+                const auto segmenter = pre::ensure_sam2_weights(false, cancelled);
+                if (!segmenter) {
+                    result.status = (stop.stop_requested() || segmenter.error().code() == lfs::ErrorCode::Cancelled)
+                                        ? OperatorMaskStatus::Cancelled
+                                        : OperatorMaskStatus::Failed;
+                    if (result.status == OperatorMaskStatus::Failed)
+                        LOG_WARN("Operator masking SAM2 weights unavailable: {}", segmenter.error().user_message());
+                    return result;
+                }
+                result.lenses = finder.track(*segmenter);
+            }
+            if (stop.stop_requested()) {
+                result.lenses = {};
+                result.status = OperatorMaskStatus::Cancelled;
+                return result;
+            }
+            const bool any_nonempty =
+                std::ranges::any_of(result.lenses[0], hasMaskedBit) ||
+                std::ranges::any_of(result.lenses[1], hasMaskedBit);
+            if (any_nonempty) {
+                result.status = OperatorMaskStatus::Masked;
+            } else {
+                result.lenses = {};
+                result.status = OperatorMaskStatus::NotFound;
+            }
+            LOG_INFO("Operator masks: {} on lens 1, {} on lens 2 ({})",
+                     result.lenses[0].size(), result.lenses[1].size(),
+                     operatorMaskStatusName(result.status));
+        } catch (const std::exception& error) {
+            result.lenses = {};
+            result.status = stop.stop_requested() ? OperatorMaskStatus::Cancelled : OperatorMaskStatus::Failed;
+            if (result.status == OperatorMaskStatus::Failed)
+                LOG_WARN("Operator masking failed, continuing without it: {}", error.what());
+        }
+        core::Tensor::trim_memory_pool();
+        return result;
+    }
+
+} // namespace lfs::slam

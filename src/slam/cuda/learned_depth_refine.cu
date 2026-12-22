@@ -1117,20 +1117,22 @@ namespace lfs::slam {
             return resize_field(input, source_width, source_height, width, height, channels);
         }
 
-        void apply_pyramid_search_band(LearnedDepthRefineOptions& level_options, int size) {
+        void apply_pyramid_search_band(LearnedDepthRefineOptions& level_options, int size,
+                                       const LearnedDepthRefineOptions& outer) {
             level_options.pyramid = false;
+            const bool wide_band = outer.depth_band_max > 1.15f || outer.depth_band_min < 0.85f;
             if (size == 128) {
                 level_options.candidate_count = 33;
-                level_options.depth_band_min = .84f;
-                level_options.depth_band_max = 1.16f;
+                level_options.depth_band_min = wide_band ? outer.depth_band_min : .84f;
+                level_options.depth_band_max = wide_band ? outer.depth_band_max : 1.16f;
             } else if (size == 256) {
                 level_options.candidate_count = 17;
-                level_options.depth_band_min = .96f;
-                level_options.depth_band_max = 1.04f;
+                level_options.depth_band_min = wide_band ? .93f : .96f;
+                level_options.depth_band_max = wide_band ? 1.07f : 1.04f;
             } else {
-                level_options.candidate_count = 9;
-                level_options.depth_band_min = .985f;
-                level_options.depth_band_max = 1.015f;
+                level_options.candidate_count = wide_band ? 17 : 9;
+                level_options.depth_band_min = wide_band ? .97f : .985f;
+                level_options.depth_band_max = wide_band ? 1.03f : 1.015f;
             }
         }
 
@@ -1211,7 +1213,7 @@ namespace lfs::slam {
                         level_seed[i] = proposal[i];
             }
             LearnedDepthRefineOptions level_options = options;
-            apply_pyramid_search_band(level_options, size);
+            apply_pyramid_search_band(level_options, size, options);
             if (is_native) {
                 result = refineLearnedDepthFlat(reference, level_seed, seed_depth, seed_normal, sources, level_options,
                                                 stream, options.depth_band_min, options.depth_band_max, true);
@@ -1242,7 +1244,7 @@ namespace lfs::slam {
                     std::isfinite(seed_depth[i]) && seed_depth[i] > 0)
                     native_seed[i] = proposal[i];
             LearnedDepthRefineOptions native_options = options;
-            apply_pyramid_search_band(native_options, 512);
+            apply_pyramid_search_band(native_options, 512, options);
             result = refineLearnedDepthFlat(reference, native_seed, seed_depth, seed_normal, sources, native_options, stream,
                                             options.depth_band_min, options.depth_band_max, true);
         }

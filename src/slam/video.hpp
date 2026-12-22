@@ -160,9 +160,13 @@ namespace lfs::slam {
         core::Tensor rgb;
         // Optional immutable CPU uint8 [H, W] binary validity mask (255 = valid, 0 = masked out).
         core::Tensor mask;
+        // Optional opt-in dynamic/operator valid-pixel mask synthesized by AutoDynamicMasker.
+        core::Tensor auto_dynamic_mask;
         // Original on-disk paths when decoded from an image sequence directory.
         std::filesystem::path source_image_path;
         std::filesystem::path source_mask_path;
+        // Exact source frame ordinal within the reader (populated for image sequences).
+        std::optional<uint64_t> reader_source_frame_index;
         // Multi-video provenance (populated when streaming N >= 1 video clips).
         uint32_t source_video_index = 0;
         std::filesystem::path source_video_path;
