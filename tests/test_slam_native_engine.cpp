@@ -13744,9 +13744,13 @@ TEST(MultiBodyDualFisheye, JointGlobalBaOptimizesCrossBodySharedLandmarks) {
 
     // Every sensor across both bodies must achieve sub-pixel reprojection after joint Global BA.
     std::array<std::vector<double>, 4> errs;
+    std::array<size_t, 2> active_keyframes{};
     {
         std::lock_guard lock(map.mutex);
         for (const auto& kf : kfs) {
+            if (kf->erased)
+                continue;
+            ++active_keyframes[kf->mono_camera_index];
             for (size_t oi = 0; oi < kf->observations.size(); ++oi) {
                 const uint32_t lid = kf->landmark_ids[oi];
                 if (lid == 0)
@@ -13761,16 +13765,22 @@ TEST(MultiBodyDualFisheye, JointGlobalBaOptimizesCrossBodySharedLandmarks) {
             }
         }
     }
+    ASSERT_GE(active_keyframes[0], 2u);
+    ASSERT_GE(active_keyframes[1], 2u);
     for (unsigned s = 0; s < 4; ++s) {
         ASSERT_GT(errs[s].size(), 100u) << "sensor=" << s;
         std::nth_element(errs[s].begin(), errs[s].begin() + errs[s].size() / 2, errs[s].end());
         EXPECT_LT(errs[s][errs[s].size() / 2], 0.35) << "sensor=" << s;
     }
 
-    // Cross-body relative orientation between Body 0 KF 0 and Body 1 KFs converges accurately.
+    // Global BA may cull a keyframe while this fixture still owns its shared_ptr.
+    // Check cross-body relative orientation only for poses retained in the map.
+    ASSERT_FALSE(kfs[0]->erased);
     double max_rot_err_deg = 0.0;
     const Eigen::Matrix3d R_align = kfs[0]->pose_cw.R.transpose() * gt_poses[0].R;
     for (size_t ki = 10; ki < kfs.size(); ++ki) {
+        if (kfs[ki]->erased)
+            continue;
         const Eigen::Matrix3d R_est_aligned = kfs[ki]->pose_cw.R * R_align;
         const double err_deg =
             logSO3(R_est_aligned * gt_poses[ki].R.transpose()).norm() * 180.0 / std::numbers::pi;
