@@ -4702,6 +4702,7 @@
     "err_slam_project_open": "Pour lancer SLAM, utilisez Fichier → Nouveau projet. Enregistrez d’abord le projet en cours si nécessaire.",
     "slam_work_directory": "Dossier de travail SLAM",
     "slam_work_directory_desc": "Stocke les images de travail et les fichiers intermédiaires de chaque exécution de SLAM.",
+    "err_dataset_transform": "L’exportation du jeu de données nécessite une rotation et une translation finies ainsi qu’une échelle uniforme positive. Réinitialisez la mise à l’échelle non uniforme ou le cisaillement du groupe SLAM.",
     "err_slam_work_directory": "Le dossier de travail SLAM doit exister et son chemin doit être absolu : {}",
     "err_slam_start_failed": "Impossible de démarrer SLAM : {error}",
     "err_slam_empty_range": "Incluez au moins une image dans la plage avant de lancer SLAM.",

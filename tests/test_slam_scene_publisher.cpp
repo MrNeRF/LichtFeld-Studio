@@ -65,6 +65,38 @@ namespace {
 
 } // namespace
 
+TEST(SlamScenePublisherTest, DatasetPlacementExcludesPublishedGravityAlignment) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    auto snapshot = makeSnapshot(1, 0, {}, 0);
+    snapshot->gravity_alignment.rotation = glm::mat3_cast(glm::angleAxis(0.7, glm::dvec3(1, 0, 0)));
+    ASSERT_NO_THROW(publisher.publishSnapshot(snapshot, scene, false));
+    const auto* root = scene.getNode("Camera Tracking");
+    ASSERT_NE(root, nullptr);
+    EXPECT_FALSE(publisher.datasetOutputTransform(scene).has_value());
+
+    const auto alignment = glm::mat4(snapshot->outputAlignment());
+    glm::mat4 user(glm::mat3_cast(glm::angleAxis(1.2f, glm::vec3(0, 0, 1))) * 1.5f);
+    user[3] = glm::vec4(5, -4, 2, 1);
+    scene.setNodeTransform(root->id, user * alignment);
+    const auto placed = publisher.datasetOutputTransform(scene);
+    ASSERT_TRUE(placed.has_value());
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r)
+            EXPECT_NEAR((*placed)[4 * c + r], user[c][r], 1e-5);
+
+    auto updated = makeSnapshot(2, 0, {}, 0);
+    updated->gravity_alignment.rotation = glm::mat3_cast(glm::angleAxis(0.3, glm::dvec3(0, 1, 0)));
+    ASSERT_NO_THROW(publisher.publishSnapshot(updated, scene, false));
+    const auto new_placement = publisher.datasetOutputTransform(scene);
+    ASSERT_TRUE(new_placement.has_value());
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r)
+            EXPECT_NEAR((*new_placement)[4 * c + r], user[c][r], 1e-5);
+    lfs::core::Scene unrelated;
+    EXPECT_FALSE(publisher.datasetOutputTransform(unrelated).has_value());
+}
+
 TEST(SlamScenePublisherTest, IncrementalLidarAppendHandlesCapacityGrowthAndCountMismatch) {
     lfs::core::Scene scene;
     lfs::vis::SlamScenePublisher publisher;

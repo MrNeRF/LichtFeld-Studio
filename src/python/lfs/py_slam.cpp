@@ -20,6 +20,7 @@
 #include <core/uuid.hpp>
 #include <io/capture_range.hpp>
 #include <io/video/video_color.hpp>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
@@ -31,6 +32,16 @@
 
 namespace lfs::python {
     namespace {
+        std::optional<glm::dmat4> datasetOutputTransform(const std::optional<std::array<double, 16>>& value) {
+            if (!value)
+                return std::nullopt;
+            glm::dmat4 matrix(1.0);
+            for (int c = 0; c < 4; ++c)
+                for (int r = 0; r < 4; ++r)
+                    matrix[c][r] = (*value)[4 * c + r];
+            return matrix;
+        }
+
         uint64_t slamSceneEpoch() {
             const auto* scene = get_application_scene();
             return scene ? scene->replacementEpoch() : 0;
@@ -547,11 +558,12 @@ namespace lfs::python {
                         ids.append(id);
                     out["selected_camera_ids"] = std::move(ids);
                     return out; }, nb::arg("sharp_only") = true, nb::arg("min_sharpness_ratio") = 0.80f, nb::arg("spatial_select") = true, nb::arg("max_overlap_pct") = 70.0f, nb::arg("target_max_frames") = size_t(0), nb::arg("default_export_fps") = 2.0f, nb::arg("target_export_fps") = 0.0f, nb::arg("use_tracked_trajectory") = true, "Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation using target_export_fps (or default_export_fps) without an artificial frame cap.")
-            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection, const bool binary, const bool undistort, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms, const std::optional<nb::callable>& progress) {
+            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection, const bool binary, const bool undistort, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms, const std::optional<nb::callable>& progress, const std::optional<std::array<double, 16>>& output_transform) {
                     const auto path = core::utf8_to_path(output_dir);
                     const auto sel = parseFrameSelection(frame_selection);
                     slam::DatasetExportOptions options{.binary = binary, .undistort = undistort};
                     options.color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform, clip_color_transforms);
+                    options.output_transform = datasetOutputTransform(output_transform);
                     if (progress) {
                         auto cb_mutex = std::make_shared<std::mutex>();
                         options.progress = [&, cb_mutex, last_phase = std::optional<slam::DatasetExportPhase>{},
@@ -574,8 +586,8 @@ namespace lfs::python {
                         nb::gil_scoped_release release;
                         session.exportColmap(path, max_points, sel, options);
                     }
-                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false, nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{}, nb::arg("progress") = nb::none(), "Export a COLMAP dataset with optional image and mask undistortion, HDR video tone mapping to SDR, and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model.")
-            .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points, const std::optional<nb::dict>& frame_selection) {
+                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false, nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{}, nb::arg("progress") = nb::none(), nb::arg("output_transform") = nb::none(), "Export a COLMAP dataset with optional image and mask undistortion, HDR video tone mapping to SDR, and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model. output_transform optionally places the gravity-aligned dataset using a column-major 4x4 similarity matrix.")
+            .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points, const std::optional<nb::dict>& frame_selection, const std::optional<std::array<double, 16>>& output_transform) {
                     const auto cache_path = image_cache_dir.empty()
                                                 ? std::filesystem::path{}
                                                 : core::utf8_to_path(image_cache_dir);
@@ -583,9 +595,9 @@ namespace lfs::python {
                     slam::Session::InMemoryDatasetResult built;
                     {
                         nb::gil_scoped_release release;
-                        built = session.buildInMemoryDataset(cache_path, max_points, sel);
+                        built = session.buildInMemoryDataset(cache_path, max_points, sel, {}, false, datasetOutputTransform(output_transform));
                     }
-                    return applySlamHandoff(std::move(built)); }, nb::arg("image_cache_dir") = "", nb::arg("max_points") = size_t(0), nb::arg("frame_selection") = nb::none(), "Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.")
+                    return applySlamHandoff(std::move(built)); }, nb::arg("image_cache_dir") = "", nb::arg("max_points") = size_t(0), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("output_transform") = nb::none(), "Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip. output_transform optionally places the gravity-aligned dataset using a column-major 4x4 similarity matrix.")
             .def("_validate_dataset_destination", [](const slam::Session& session, const std::string& destination, const std::vector<std::string>& extra_sources) {
                     const auto state = session.snapshot();
                     if (!state)
@@ -598,7 +610,7 @@ namespace lfs::python {
                     }
                     nb::gil_scoped_release release;
                     slam::validateDatasetExportDestination(*state, core::utf8_to_path(destination), protected_sources); }, nb::arg("destination"), nb::arg("extra_sources") = std::vector<std::string>{})
-            .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation, const std::optional<nb::callable>& progress, const std::string& staging_dir) {
+            .def("_prepare_handoff", [](const slam::Session& session, const std::optional<nb::dict>& frame_selection, uint64_t scene_generation, const std::optional<nb::callable>& progress, const std::string& staging_dir, const std::optional<std::array<double, 16>>& output_transform) {
                     const auto selection = parseFrameSelection(frame_selection);
                     auto prepared = std::make_shared<PreparedSlamHandoff>();
                     slam::DatasetExportProgress progress_cb;
@@ -628,10 +640,10 @@ namespace lfs::python {
                             if (!core::native_fs::create_directory(cache))
                                 throw std::runtime_error("Could not reserve the SLAM handoff cache");
                             prepared->owned_cache = std::move(cache);
-                            prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, 0, selection, progress_cb));
+                            prepared->dataset.emplace(session.buildInMemoryDataset(prepared->owned_cache, 0, selection, progress_cb, false, datasetOutputTransform(output_transform)));
                         } else {
                             prepared->dataset.emplace(session.buildInMemoryDataset(
-                                validateSlamWorkDirectory(staging_dir), 0, selection, progress_cb, true));
+                                validateSlamWorkDirectory(staging_dir), 0, selection, progress_cb, true, datasetOutputTransform(output_transform)));
                         }
                     }
                     return nb::cpp_function([prepared, scene_generation, persistent = !staging_dir.empty()](const std::string& destination) -> nb::object {
@@ -654,7 +666,7 @@ namespace lfs::python {
                                                     ? &prepared->handed_to_scene
                                                     : nullptr;
                         return applySlamHandoff(std::move(built), storage_adopted);
-                    }, nb::arg("destination") = ""); }, nb::arg("frame_selection"), nb::arg("scene_generation"), nb::arg("progress") = nb::none(), nb::kw_only(), nb::arg("staging_dir") = "")
+                    }, nb::arg("destination") = ""); }, nb::arg("frame_selection"), nb::arg("scene_generation"), nb::arg("progress") = nb::none(), nb::kw_only(), nb::arg("staging_dir") = "", nb::arg("output_transform") = nb::none())
             .def("trajectory", [](const slam::Session& session) {
                     nb::list result;
                     for (const auto& camera : session.snapshot()->trajectorySamples()) {

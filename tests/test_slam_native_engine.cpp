@@ -18,6 +18,8 @@
 #include "gpu_service.hpp"
 #include "image_sequence.hpp"
 #include "insv_metadata.hpp"
+#include "io/formats/colmap.hpp"
+#include "io/formats/ply.hpp"
 #include "io/video/video_encoder.hpp"
 #include "motion.hpp"
 #include "recording_calibration.hpp"
@@ -1209,6 +1211,161 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
 
         options.packed_layout = horizontal ? PackedFisheyeLayout::TopBottom : PackedFisheyeLayout::SideBySide;
         EXPECT_THROW((void)RigVideo{options}, std::invalid_argument);
+    }
+}
+
+TEST(SlamDatasetPlacement, PreservesCamerasPointsNormalsAndSidecarInBothExports) {
+    const auto root = lfs::core::native_fs::temp_directory_path() /
+                      ("lfs_dataset_placement_" + lfs::core::generate_uuid_v4().to_string());
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(path, ec);
+        }
+    } cleanup{root};
+    const auto input = root / "input";
+    lfs::core::native_fs::create_directories(input);
+    auto rgb = lfs::core::Tensor::empty({24, 32, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::fill_n(rgb.ptr<uint8_t>(), 24 * 32 * 3, 150);
+    Snapshot state;
+    state.lens_count = 1;
+    state.image_width = 32;
+    state.image_height = 24;
+    state.fx = state.fy = 24.0;
+    state.cx = 16.0;
+    state.cy = 12.0;
+    state.gravity_alignment.rotation = glm::mat3_cast(glm::angleAxis(0.7, glm::dvec3(1, 0, 0)));
+    for (unsigned i = 0; i < 2; ++i) {
+        CameraSample sample;
+        sample.id = i + 1;
+        sample.timestamp = i;
+        sample.is_slam_keyframe = true;
+        sample.image_path = sample.source_image_path = input / ("frame" + std::to_string(i) + ".jpg");
+        lfs::core::save_image_u8(sample.image_path, rgb, 90);
+        sample.image_width = 32;
+        sample.image_height = 24;
+        sample.rotation = glm::mat3_cast(glm::angleAxis(0.2 * (i + 1), glm::dvec3(0, 1, 0)));
+        sample.center = glm::dvec3(i + 1.0, 2.0, 3.0);
+        state.cameras.push_back(sample);
+    }
+    // LiDAR surfels and their normals, with an independent far-field visual sidecar.
+    constexpr size_t count = 1200;
+    std::vector<float> positions, normals;
+    for (size_t i = 0; i < count; ++i) {
+        positions.insert(positions.end(), {float(i % 40) * 0.1f, 1.5f, float(i / 40) * 0.1f + 4.0f});
+        normals.insert(normals.end(), {0.0f, -1.0f, 0.0f});
+    }
+    state.lidar_rmse_m = 0.025;
+    state.depth_points = lfs::core::Tensor::from_vector(positions, {count, 3}, lfs::core::Device::CPU);
+    state.depth_normals = lfs::core::Tensor::from_vector(normals, {count, 3}, lfs::core::Device::CPU);
+    state.depth_colors = lfs::core::Tensor::full({count, 3}, 90, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    state.visual_points = lfs::core::Tensor::from_vector(std::vector<float>{40.0f, 20.0f, 60.0f}, {1, 3}, lfs::core::Device::CPU);
+
+    const auto rotation = glm::mat3_cast(glm::angleAxis(1.2, glm::dvec3(0, 0, 1)));
+    const double scale = 1.5;
+    const glm::dvec3 translation(5.0, -4.0, 2.0);
+    glm::dmat4 placement(rotation * scale);
+    placement[3] = glm::dvec4(translation, 1.0);
+    const auto expect_vec = [](const glm::dvec3& actual, const glm::dvec3& expected) {
+        for (int i = 0; i < 3; ++i)
+            EXPECT_NEAR(actual[i], expected[i], 1e-4);
+    };
+    const auto world_point = [&](const glm::dvec3& raw) {
+        return scale * (rotation * state.outputAlignment() * raw) + translation;
+    };
+    const auto unplaced = buildLoadedSceneFromSnapshot(state, root / "unplaced");
+    const auto staging = root / "persistent";
+    lfs::core::native_fs::create_directories(staging);
+    const auto placed = buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, {}, true, placement);
+    const auto transient = buildLoadedSceneFromSnapshot(state, root / "transient", {}, {}, nullptr, {}, false, placement);
+    ASSERT_EQ(placed.point_count, unplaced.point_count);
+    ASSERT_EQ(transient.point_count, placed.point_count);
+    ASSERT_EQ(placed.camera_count, 2u);
+    const auto& scene = std::get<lfs::io::LoadedScene>(placed.load_result.data);
+    const auto& transient_scene = std::get<lfs::io::LoadedScene>(transient.load_result.data);
+    const auto& original_scene = std::get<lfs::io::LoadedScene>(unplaced.load_result.data);
+    const auto expected_normal = rotation * state.outputAlignment() * glm::dvec3(0, -1, 0);
+    const auto as_vec = [](const lfs::core::Tensor& tensor) {
+        auto value = tensor.cpu().contiguous();
+        const float* p = value.ptr<float>();
+        return glm::dvec3(p[0], p[1], p[2]);
+    };
+    for (size_t i = 0; i < scene.cameras.size(); ++i) {
+        const auto expected = world_point(state.cameras[i].center);
+        expect_vec(as_vec(scene.cameras[i]->cam_position()), expected);
+        expect_vec(as_vec(transient_scene.cameras[i]->cam_position()), expected);
+        const auto expected_R = glm::transpose(rotation * state.outputAlignment() * state.cameras[i].rotation);
+        const auto actual = scene.cameras[i]->R().cpu().contiguous();
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                EXPECT_NEAR(actual.ptr<float>()[r * 3 + c], expected_R[c][r], 1e-5);
+    }
+    expect_vec(as_vec(placed.load_result.scene_center), world_point((state.cameras[0].center + state.cameras[1].center) * 0.5));
+    const auto original_points = original_scene.point_cloud->means.cpu().contiguous();
+    const auto transformed_points = scene.point_cloud->means.cpu().contiguous();
+    const auto transformed_normals = scene.point_cloud->normals.cpu().contiguous();
+    for (size_t i = 0; i < placed.point_count; ++i) {
+        const float* src = original_points.ptr<float>() + 3 * i;
+        const float* dst = transformed_points.ptr<float>() + 3 * i;
+        const float* normal = transformed_normals.ptr<float>() + 3 * i;
+        expect_vec(glm::dvec3(dst[0], dst[1], dst[2]), scale * rotation * glm::dvec3(src[0], src[1], src[2]) + translation);
+        expect_vec(glm::dvec3(normal[0], normal[1], normal[2]), expected_normal);
+    }
+    DatasetExportOptions options;
+    options.output_transform = placement;
+    const auto disk = root / "disk";
+    exportColmapDataset(state, disk, kDefaultColmapExportMaxPoints, {}, nullptr, options);
+    for (const auto& dir : {disk, staging}) {
+        const auto sparse = dir / "sparse" / "0";
+        const auto images = lfs::io::read_colmap_images_binary(sparse / "images.bin");
+        ASSERT_TRUE(images.has_value());
+        ASSERT_EQ(images->value.size(), 2u);
+        for (size_t i = 0; i < 2; ++i) {
+            const auto& img = images->value[i];
+            const glm::dmat3 R = glm::mat3_cast(glm::dquat(img.qvec[0], img.qvec[1], img.qvec[2], img.qvec[3]));
+            expect_vec(-(glm::transpose(R) * glm::dvec3(img.tvec[0], img.tvec[1], img.tvec[2])), world_point(state.cameras[i].center));
+            const auto expected_R = glm::transpose(rotation * state.outputAlignment() * state.cameras[i].rotation);
+            for (int c = 0; c < 3; ++c)
+                expect_vec(R[c], expected_R[c]);
+        }
+        const auto points = lfs::io::read_colmap_point3D_binary_records(sparse / "points3D.bin");
+        ASSERT_TRUE(points.has_value());
+        ASSERT_EQ(points->value.size(), placed.point_count);
+        for (size_t i = 0; i < placed.point_count; ++i) {
+            const auto& xyz = points->value[i].xyz;
+            const float* dst = transformed_points.ptr<float>() + 3 * i;
+            expect_vec(glm::dvec3(xyz[0], xyz[1], xyz[2]), glm::dvec3(dst[0], dst[1], dst[2]));
+        }
+        const auto vis = lfs::io::load_ply_point_cloud(sparse / "points3D_visual.ply");
+        ASSERT_TRUE(vis.has_value());
+        ASSERT_EQ(vis->means.shape()[0], 1u);
+        expect_vec(as_vec(vis->means), world_point(glm::dvec3(40, 20, 60)));
+    }
+    options.binary = false;
+    const auto text_export = root / "text";
+    exportColmapDataset(state, text_export, kDefaultColmapExportMaxPoints, {}, nullptr, options);
+    const auto text_cameras = lfs::io::read_colmap_cameras_and_images_text(text_export);
+    ASSERT_TRUE(text_cameras.has_value());
+    const auto& text_views = std::get<0>(text_cameras->value);
+    ASSERT_EQ(text_views.size(), 2u);
+    for (size_t i = 0; i < text_views.size(); ++i)
+        expect_vec(as_vec(text_views[i]->cam_position()), world_point(state.cameras[i].center));
+
+    std::array<glm::dmat4, 5> invalid;
+    invalid.fill(glm::dmat4(1.0));
+    invalid[0][1][1] = 2.0;  // Non-uniform scale.
+    invalid[1][0][0] = -1.0; // Reflection.
+    invalid[2][1][0] = 0.1;  // Shear.
+    invalid[3][3][0] = std::numeric_limits<double>::quiet_NaN();
+    invalid[4][0][0] = 0.0; // Degenerate scale.
+    const auto rejected = root / "rejected";
+    for (const auto& transform : invalid) {
+        options.output_transform = transform;
+        EXPECT_THROW(exportColmapDataset(state, rejected, kDefaultColmapExportMaxPoints, {}, nullptr, options), std::invalid_argument);
+        EXPECT_FALSE(lfs::core::native_fs::exists(rejected));
+        EXPECT_THROW((void)buildLoadedSceneFromSnapshot(state, rejected, {}, {}, nullptr, {}, false, transform), std::invalid_argument);
+        EXPECT_FALSE(lfs::core::native_fs::exists(rejected));
     }
 }
 

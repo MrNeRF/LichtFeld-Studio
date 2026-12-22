@@ -771,6 +771,103 @@ def test_in_memory_handoff_forwards_progress_callback_and_requests_redraw(captur
         ctrl.pool.shutdown(wait=True)
 
 
+@pytest.mark.parametrize("mode", ["export", "disk_training", "memory", "persistent_memory"])
+def test_capture_dataset_placement_is_snapshotted_before_background_work(capture_modules, tmp_path, mode):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    transform = tuple(float(i) for i in range(16))
+    changed = tuple(float(i + 100) for i in range(16))
+    current = [transform]
+    gui_thread = get_ident()
+    entered = Event()
+    release = Event()
+    received = []
+
+    def snapshot():
+        assert get_ident() == gui_thread
+        return current[0]
+
+    def wait_and_check(value):
+        assert get_ident() != gui_thread
+        entered.set()
+        assert release.wait(timeout=5)
+        received.append(tuple(value))
+
+    def export(path, *_args, output_transform=None, **_kwargs):
+        wait_and_check(output_transform)
+        sparse = Path(path) / "sparse"
+        sparse.mkdir()
+        (sparse / "fresh.bin").write_bytes(b"dataset")
+
+    def prepare(_selection, _epoch, *, progress, output_transform=None, staging_dir=""):
+        wait_and_check(output_transform)
+        if staging_dir:
+            sparse = Path(staging_dir) / "sparse"
+            sparse.mkdir()
+            (sparse / "fresh.bin").write_bytes(b"dataset")
+        return lambda *_: {"staging_root": str(tmp_path), "masks": 0}
+
+    ctrl.publisher = SimpleNamespace(dataset_output_transform=snapshot)
+    ctrl.session = SimpleNamespace(export_colmap=export, _validate_dataset_destination=Mock())
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    target = tmp_path / "dataset"
+    try:
+        if mode in ("memory", "persistent_memory"):
+            ctrl._start_memory_handoff(ctrl.session, prepare, None, 1,
+                                       target=target if mode == "persistent_memory" else None, overwrite=False)
+            future = ctrl.handoff_future
+        elif mode == "export":
+            ctrl._choose_dataset_destination = lambda: target
+            ctrl.export_dataset()
+            future = ctrl.export_future
+        else:
+            ctrl.train(str(target))
+            future = ctrl.export_future
+        assert entered.wait(timeout=5)
+        current[0] = changed
+        release.set()
+        future.result(timeout=5)
+        assert received == [transform]
+    finally:
+        release.set()
+        ctrl.pool.shutdown(wait=True)
+
+
+def test_legacy_reconstruction_captures_dataset_placement_before_export(capture_modules, tmp_path):
+    panel = object.__new__(capture_modules.legacy.SlamPanel)
+    panel._video = str(tmp_path / "source.mp4")
+    panel._state = {"keyframes": 2}
+    panel._export_future = None
+    panel._export_executor = None
+    panel._cli_output_path = str(tmp_path / "dataset")
+    panel._fs_sharp_only = False
+    panel._fs_spatial = False
+    panel._fs_max_frames = 0
+    panel._fs_min_sharpness_pct = 80
+    panel._fs_max_overlap_pct = 70
+    panel._dirty = Mock()
+    placement = tuple(float(i) for i in range(16))
+    gui_thread = get_ident()
+
+    def snapshot():
+        assert get_ident() == gui_thread
+        return placement
+
+    def export(*_args, output_transform):
+        assert get_ident() != gui_thread
+        assert output_transform == placement
+
+    panel._publisher = SimpleNamespace(dataset_output_transform=snapshot)
+    panel._session = SimpleNamespace(export_colmap=export)
+    try:
+        panel._reconstruct_3dgs()
+        panel._export_future.result(timeout=5)
+    finally:
+        if panel._export_executor is not None:
+            panel._export_executor.shutdown(wait=True)
+
+
 def test_colmap_export_failure_does_not_publish_a_partial_dataset(capture_modules, tmp_path):
     module = capture_modules.controller
     target = tmp_path / "capture"
@@ -1430,9 +1527,13 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
 
     selection = {"sharp_only": True}
     monkeypatch.setattr(studio, "frame_selection_dict", lambda: selection)
+    placement = tuple(float(i) for i in range(16))
+    publisher = Mock(return_value=placement)
+    studio.publisher = SimpleNamespace(dataset_output_transform=publisher)
 
-    def write_dataset(path, _budget, frame_selection, **_kwargs):
+    def write_dataset(path, _budget, frame_selection, *, output_transform, **_kwargs):
         assert frame_selection == selection
+        assert output_transform == placement
         (Path(path) / "sparse").mkdir()
 
     studio.session = SimpleNamespace(
@@ -1444,6 +1545,7 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
         studio.train()
         assert studio.handoff_future.exception(timeout=5) is not None
         monkeypatch.setattr(studio, "frame_selection_dict", lambda: {"sharp_only": False})
+        publisher.return_value = None
         studio._poll_handoff()
         studio.export_future.result(timeout=5)
         studio._poll_handoff()
@@ -1455,9 +1557,40 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
     assert Path(studio.dataset_dir) == existing.with_name(existing.name + "_2")
     assert module.lf.load_file.call_args.args == (studio.dataset_dir,)
     assert sentinel.read_text(encoding="utf-8") == "unchanged"
+    publisher.assert_called_once_with()
 
 
-def test_training_disk_fallback_accepts_scene_clear_by_apply(capture_modules, monkeypatch, tmp_path):
+def test_invalid_dataset_placement_does_not_retry_disk_export(capture_modules, monkeypatch, tmp_path):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.capture_path = str(tmp_path / "source.mp4")
+    monkeypatch.delenv("LFS_CAPTURE_EXPORT_DIR", raising=False)
+    monkeypatch.setattr(lf.ui, "tr", lambda key: "Export failed: {error}" if key == "capture.err_export_failed" else key)
+    placement = (2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    ctrl.publisher = SimpleNamespace(dataset_output_transform=lambda: placement)
+    export = Mock()
+    prepare = Mock(side_effect=ValueError("Invalid dataset placement"))
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare, export_colmap=export)
+    try:
+        ctrl.train()
+        assert isinstance(ctrl.handoff_future.exception(timeout=5), ValueError)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == ctrl.status[5] == "error"
+        assert ctrl.error == "Export failed: Invalid dataset placement"
+        assert ctrl.handoff_future is None and ctrl.export_future is None
+        assert ctrl._handoff_session is None and ctrl._handoff_scene_generation is None
+    finally:
+        ctrl.pool.shutdown(wait=True)
+    assert prepare.call_args.kwargs["output_transform"] == placement
+    export.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("apply_value_error", [False, True])
+def test_training_disk_fallback_accepts_scene_clear_by_apply(capture_modules, monkeypatch, tmp_path, apply_value_error):
     lf = capture_modules.lf
     ctrl = capture_modules.controller.CaptureController()
     ctrl.slam_phase = "done"
@@ -1467,15 +1600,25 @@ def test_training_disk_fallback_accepts_scene_clear_by_apply(capture_modules, mo
     monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
     monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
     monkeypatch.setattr(lf, "load_file", Mock(), raising=False)
+    placement = ((1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                  0.0, 0.0, 1.0, 0.0, 3.0, 2.0, 4.0, 1.0) if apply_value_error else None)
+    publisher = Mock(return_value=placement)
+    ctrl.publisher = SimpleNamespace(dataset_output_transform=publisher)
 
     def rejected_apply():
         monkeypatch.setattr(lf.slam, "_scene_epoch", lambda: 2)
-        raise RuntimeError("Apply failed after clearing scene")
+        publisher.return_value = tuple(float(i) for i in range(16))
+        error = ValueError if apply_value_error else RuntimeError
+        raise error("Apply failed after clearing scene")
+
+    def export(path, *_args, **kwargs):
+        assert kwargs.get("output_transform") == placement
+        (Path(path) / "sparse").mkdir()
 
     ctrl.session = SimpleNamespace(
         _prepare_handoff=Mock(return_value=rejected_apply),
         _validate_dataset_destination=Mock(),
-        export_colmap=lambda path, *_args, **_kwargs: (Path(path) / "sparse").mkdir(),
+        export_colmap=export,
     )
     try:
         ctrl.train()
@@ -1490,6 +1633,7 @@ def test_training_disk_fallback_accepts_scene_clear_by_apply(capture_modules, mo
     lf.load_file.assert_called_once()
     assert ctrl.handoff_phase == "loading"
     assert ctrl.session is not None
+    publisher.assert_called_once_with()
 
 
 @pytest.mark.parametrize("fails", [False, True])

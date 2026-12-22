@@ -4702,6 +4702,7 @@
     "err_slam_project_open": "SLAM を開始するには、ファイル → 新規プロジェクトを選択してください。必要に応じて現在のプロジェクトを先に保存してください。",
     "slam_work_directory": "SLAM 作業フォルダー",
     "slam_work_directory_desc": "SLAM の実行ごとに作業用の画像と中間ファイルを保存します。",
+    "err_dataset_transform": "データセットのエクスポートには、有限の回転と平行移動、および正の均一スケールが必要です。SLAM グループの不均一スケールまたはせん断をリセットしてください。",
     "err_slam_work_directory": "SLAM 作業フォルダーには、存在するフォルダーの絶対パスを指定してください: {}",
     "err_slam_start_failed": "SLAM を開始できませんでした: {error}",
     "err_slam_empty_range": "SLAM を開始する前に、範囲に少なくとも 1 フレームを含めてください。",

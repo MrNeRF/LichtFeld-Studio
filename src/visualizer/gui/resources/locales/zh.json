@@ -4702,6 +4702,7 @@
     "err_slam_project_open": "要启动 SLAM，请选择文件 → 新建项目。如有需要，请先保存当前项目。",
     "slam_work_directory": "SLAM 工作文件夹",
     "slam_work_directory_desc": "存放每次 SLAM 运行的工作图像和中间文件。",
+    "err_dataset_transform": "导出数据集需要有限的旋转和平移以及正的均匀缩放。请重置 SLAM 组的非均匀缩放或剪切变换。",
     "err_slam_work_directory": "SLAM 工作文件夹必须是已存在的绝对路径：{}",
     "err_slam_start_failed": "无法启动 SLAM：{error}",
     "err_slam_empty_range": "请在启动 SLAM 前确保范围内至少包含一帧。",
