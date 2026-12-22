@@ -1278,9 +1278,15 @@ namespace lfs::python {
                     return std::nullopt;
             }
         }
-        if (auto owner = scene_->sharePreparedCombinedModel(); owner && owner.get() == model)
-            return PySplatData(std::const_pointer_cast<core::SplatData>(std::move(owner)));
-        return PySplatData(model);
+        if (auto owner = scene_->sharePreparedCombinedModel(); owner && owner.get() == model) {
+            // Consolidated scenes own their live node geometry in the shared cache, so
+            // mutations must propagate back to scene state. Unconsolidated multi-node
+            // caches are ephemeral merged views independent of source node payloads.
+            return PySplatData(
+                std::const_pointer_cast<core::SplatData>(std::move(owner)),
+                scene_->isConsolidated() ? scene_ : nullptr);
+        }
+        return PySplatData(model, scene_);
     }
 
     void PyScene::apply_crop_filter(PyTensor& mask) {
@@ -1375,7 +1381,7 @@ namespace lfs::python {
         auto* model = scene_->getTrainingModel();
         if (!model)
             return std::nullopt;
-        return PySplatData(model);
+        return PySplatData(model, scene_);
     }
 
     void PyScene::set_training_model_node(const std::string& name) {

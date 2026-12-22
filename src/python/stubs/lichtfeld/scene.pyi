@@ -73,6 +73,13 @@ class SplatData:
         """Scene scale factor"""
 
     @property
+    def antialiased(self) -> bool:
+        """Whether the splats were trained for mip-filtered anti-aliased rendering"""
+
+    @antialiased.setter
+    def antialiased(self, arg: bool, /) -> None: ...
+
+    @property
     def num_points(self) -> int:
         """Number of Gaussians"""
 

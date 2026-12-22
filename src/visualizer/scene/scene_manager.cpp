@@ -290,6 +290,7 @@ namespace lfs::vis {
             result->set_active_sh_degree(
                 src.get_active_sh_degree(),
                 src.shN_value_quantized() ? src.shN_value_bounds().cpu() : lfs::core::Tensor{});
+            result->set_antialiased(src.is_antialiased());
             result->temporal_rows = src.temporal_rows;
             result->temporal_time_range = src.temporal_time_range;
             result->playback_timeline = src.playback_timeline;
@@ -311,6 +312,7 @@ namespace lfs::vis {
             result->set_active_sh_degree(
                 src.get_active_sh_degree(),
                 src.shN_value_quantized() ? src.shN_value_bounds().cuda() : lfs::core::Tensor{});
+            result->set_antialiased(src.is_antialiased());
             result->temporal_rows = src.temporal_rows;
             result->temporal_time_range = src.temporal_time_range;
             result->playback_timeline = src.playback_timeline;
@@ -1369,9 +1371,8 @@ namespace lfs::vis {
                                                     const bool is_visible,
                                                     lfs::io::LoadResult load_result,
                                                     const bool replace_scene,
-                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation, const bool internal_import) {
+                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation, const bool internal_import, const bool defer_mip_sync) {
         LOG_TIMER("SceneManager::attachLoadedSplatFile");
-        (void)is_visible;
 
         try {
             core::Scene::Transaction txn(scene_);
@@ -1423,6 +1424,7 @@ namespace lfs::vis {
                 if (node_id == core::NULL_NODE) {
                     throw std::runtime_error("Failed to add mesh node '" + name + "'");
                 }
+                scene_.setNodeVisibility(node_id, is_visible);
                 const auto* const added = scene_.getNodeById(node_id);
                 assert(added);
                 const std::string added_name = added ? added->name : name;
@@ -1448,13 +1450,14 @@ namespace lfs::vis {
                     .uuid = added->uuid,
                     .node_gaussians = 0,
                     .total_gaussians = scene_.getTotalGaussianCount(),
-                    .is_visible = true,
+                    .is_visible = is_visible,
                     .parent_name = "",
                     .is_group = false,
                     .node_type = static_cast<int>(core::NodeType::MESH)}
                     .emit();
 
-                selectNode(node_id, import_selection_generation);
+                if (is_visible)
+                    selectNode(node_id, import_selection_generation);
 
                 attached_name = added_name;
             } else {
@@ -1473,6 +1476,7 @@ namespace lfs::vis {
                 if (node_id == core::NULL_NODE) {
                     throw std::runtime_error("Failed to add splat node '" + name + "'");
                 }
+                scene_.setNodeVisibility(node_id, is_visible);
                 scene_.getNodeById(node_id)->point_cloud_source = load_result.point_cloud_source;
                 const auto* const added = scene_.getNodeById(node_id);
                 assert(added);
@@ -1499,7 +1503,7 @@ namespace lfs::vis {
                     .uuid = added->uuid,
                     .node_gaussians = gaussian_count,
                     .total_gaussians = scene_.getTotalGaussianCount(),
-                    .is_visible = true,
+                    .is_visible = is_visible,
                     .parent_name = "",
                     .is_group = false,
                     .node_type = static_cast<int>(core::NodeType::SPLAT)}
@@ -1516,6 +1520,18 @@ namespace lfs::vis {
                     if (auto* rm = services().renderingOrNull()) {
                         rm->setLodAvailable(has_lod_tree);
                         rm->setLodEnabled(is_rad);
+                        if (!defer_mip_sync && scene_.isNodeEffectivelyVisible(node_id) &&
+                            splat_for_cropbox->model) {
+                            const bool loaded_antialiased = splat_for_cropbox->model->is_antialiased();
+                            auto settings = rm->getSettings();
+                            if ((replace_scene && settings.mip_filter != loaded_antialiased) ||
+                                (!replace_scene && loaded_antialiased && !settings.mip_filter)) {
+                                settings.mip_filter = loaded_antialiased;
+                                rm->updateSettings(settings);
+                                LOG_INFO("Synced viewer mip filter with loaded splat: {}",
+                                         loaded_antialiased ? "enabled" : "disabled");
+                            }
+                        }
                     }
                     if (is_rad) {
                         LOG_INFO("RAD file loaded; LOD viewer mode auto-enabled (tree: {})",
@@ -1546,7 +1562,8 @@ namespace lfs::vis {
                     updateCropBoxToFitScene(true);
                 }
 
-                selectNode(node_id, import_selection_generation);
+                if (is_visible)
+                    selectNode(node_id, import_selection_generation);
 
                 // Check for companion PPISP file
                 auto ppisp_path = lfs::training::find_ppisp_companion(path);
@@ -1648,7 +1665,7 @@ namespace lfs::vis {
                                                     const bool is_visible,
                                                     lfs::io::LoadResult load_result,
                                                     const bool preserve_raw, const core::NodeId parent,
-                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation) {
+                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation, const bool defer_mip_sync) {
         LOG_TIMER_TRACE("SceneManager::attachLoadedSplatNode");
 
         try {
@@ -1742,6 +1759,15 @@ namespace lfs::vis {
                 if (auto* rm = services().renderingOrNull()) {
                     rm->setLodAvailable(has_lod_tree);
                     rm->setLodEnabled(is_rad);
+                    if (!defer_mip_sync && scene_.isNodeEffectivelyVisible(node_id) &&
+                        splat_for_cropbox->model && splat_for_cropbox->model->is_antialiased()) {
+                        auto settings = rm->getSettings();
+                        if (!settings.mip_filter) {
+                            settings.mip_filter = true;
+                            rm->updateSettings(settings);
+                            LOG_INFO("Synced viewer mip filter with added splat: enabled");
+                        }
+                    }
                 }
                 if (is_rad) {
                     LOG_INFO("RAD file added; LOD viewer mode auto-enabled (tree: {})",
@@ -1860,12 +1886,14 @@ namespace lfs::vis {
 
                 struct PendingPublish {
                     uint64_t generation = 0;
+                    uint64_t deleted_mask_version = 0;
                     std::shared_ptr<const core::SplatData> old_model;
                     std::shared_ptr<core::SplatData> compacted_model;
                     std::vector<core::Scene::ConsolidatedNodeSlot> compacted_slots;
                 };
                 auto state = std::make_shared<PendingPublish>(PendingPublish{
                     .generation = snapshot.generation,
+                    .deleted_mask_version = snapshot.deleted_mask_version,
                     .old_model = std::move(snapshot.model),
                     .compacted_model = std::move(compacted_model),
                     .compacted_slots = std::move(compacted_slots),
@@ -1881,7 +1909,8 @@ namespace lfs::vis {
                         installed = scene_.installConsolidatedCompaction(
                             state->compacted_model,
                             std::move(state->compacted_slots),
-                            state->generation);
+                            state->generation,
+                            state->deleted_mask_version);
                         if (installed) {
                             scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
                             if (auto* rendering = services().renderingOrNull()) {
@@ -8232,7 +8261,8 @@ namespace lfs::vis {
 
         const auto add_selected_chunk = [&](const lfs::core::SplatData& src,
                                             lfs::core::Tensor mask,
-                                            const glm::mat4& world_transform) {
+                                            const glm::mat4& world_transform,
+                                            const std::optional<bool> antialiased_override = std::nullopt) {
             LOG_TIMER("SceneManager::copySelectedGaussians.prepare_chunk");
             if (mask.numel() != static_cast<size_t>(src.size()))
                 return;
@@ -8252,6 +8282,9 @@ namespace lfs::vis {
             }
             if (extracted->size() == 0)
                 return;
+            if (antialiased_override.has_value()) {
+                extracted->set_antialiased(*antialiased_override);
+            }
 
             // Partial extraction drops the LOD tree. Restore the ordinary splat's
             // logit-space opacity before the clipboard loses the RAD encoding.
@@ -8266,6 +8299,7 @@ namespace lfs::vis {
             const auto* combined = scene_.getCombinedModel();
             const auto transform_indices = scene_.getTransformIndices();
             const auto transforms = scene_.getVisibleNodeTransforms();
+            const auto slot_antialiased = scene_.getVisibleNodeAntialiased();
             if (!combined || !transform_indices || !transform_indices->is_valid() ||
                 static_cast<size_t>(combined->size()) != selected_mask.numel() ||
                 transform_indices->numel() != selected_mask.numel()) {
@@ -8274,7 +8308,10 @@ namespace lfs::vis {
 
             for (size_t slot = 0; slot < transforms.size(); ++slot) {
                 auto slot_mask = selected_mask.logical_and(transform_indices->eq(static_cast<int>(slot)));
-                add_selected_chunk(*combined, std::move(slot_mask), transforms[slot]);
+                const std::optional<bool> aa = slot < slot_antialiased.size()
+                                                   ? std::optional<bool>(slot_antialiased[slot] != 0)
+                                                   : std::nullopt;
+                add_selected_chunk(*combined, std::move(slot_mask), transforms[slot], aa);
             }
         } else {
             const size_t full_total = scene_.getSelectionGaussianCount();

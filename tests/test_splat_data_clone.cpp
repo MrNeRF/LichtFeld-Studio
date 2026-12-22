@@ -2,18 +2,30 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "core/parameters.hpp"
+#include "core/scene.hpp"
 #include "core/splat_data.hpp"
+#include "core/splat_data_transform.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "core/temporal_playback.hpp"
+#include "gui/utils/splat_transfer.hpp"
+#include "io/exporter.hpp"
+#include "io/formats/ply.hpp"
+#include "io/formats/spz.hpp"
+#include "io/loader.hpp"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/training_setup.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <vector>
 
 using namespace lfs::core;
@@ -324,4 +336,339 @@ TEST(SplatDataCloneTest, ReserveCapacitySkipsRendererStorage) {
     EXPECT_TRUE(model.shN_value_quantized());
     EXPECT_TRUE(tensors_equal(model.means(), means_before));
     EXPECT_TRUE(tensors_equal(model.shN_canonical(), shN_before));
+}
+
+TEST(SplatDataCloneTest, AntialiasedMetadataPreservedAcrossInitCopyExtractAndSceneMerge) {
+    // 1. init_model_from_pointcloud tracks optimization.mip_filter.
+    PointCloud pcd(
+        Tensor::from_vector(std::vector<float>{0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1}, {4, 3}, Device::CUDA),
+        Tensor::from_vector(std::vector<float>{0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f}, {4, 3}, Device::CUDA));
+    Tensor center = Tensor::zeros({3}, Device::CUDA);
+    param::TrainingParameters params;
+    params.optimization.sh_degree = 0;
+    params.optimization.mip_filter = true;
+    auto mip_init = init_model_from_pointcloud(params, center, pcd);
+    ASSERT_TRUE(mip_init.has_value()) << mip_init.error();
+    EXPECT_TRUE(mip_init->is_antialiased());
+
+    params.optimization.mip_filter = false;
+    auto def_init = init_model_from_pointcloud(params, center, pcd);
+    ASSERT_TRUE(def_init.has_value()) << def_init.error();
+    EXPECT_FALSE(def_init->is_antialiased());
+
+    // 2. clone, to, clone_async, render_pose, render_with_deleted_mask, extract_by_mask, and move preserve antialiased.
+    EXPECT_TRUE(mip_init->clone().is_antialiased());
+    EXPECT_TRUE(mip_init->to(Device::CPU).is_antialiased());
+    EXPECT_TRUE(mip_init->clone_async(nullptr).is_antialiased());
+    EXPECT_TRUE(mip_init->render_pose(mip_init->means_raw(), mip_init->rotation_raw(), mip_init->opacity_raw()).is_antialiased());
+    EXPECT_TRUE(mip_init->render_with_deleted_mask(Tensor::zeros_bool({4}, Device::CUDA), 1).is_antialiased());
+    EXPECT_TRUE(extract_by_mask(*mip_init, Tensor::ones_bool({4}, Device::CUDA)).is_antialiased());
+
+    SplatData moved = std::move(*mip_init);
+    EXPECT_TRUE(moved.is_antialiased());
+    EXPECT_FALSE(mip_init->is_antialiased());
+
+    // 3. Scene::mergeSplatsWithTransforms preserves antialiased for single/all-mip and clears for mixed scenes.
+    auto merged_single = Scene::mergeSplatsWithTransforms({{&moved, glm::mat4(1.0f)}});
+    ASSERT_NE(merged_single, nullptr);
+    EXPECT_TRUE(merged_single->is_antialiased());
+
+    auto merged_borrow = Scene::mergeSplatsWithTransforms(
+        {{&moved, glm::mat4(1.0f)}}, Scene::MergeStorageMode::BorrowSingleIdentity);
+    ASSERT_NE(merged_borrow, nullptr);
+    EXPECT_TRUE(merged_borrow->is_antialiased());
+
+    auto moved2 = moved.clone();
+    auto merged_both_mip = Scene::mergeSplatsWithTransforms(
+        {{&moved, glm::mat4(1.0f)}, {&moved2, glm::mat4(1.0f)}});
+    ASSERT_NE(merged_both_mip, nullptr);
+    EXPECT_TRUE(merged_both_mip->is_antialiased());
+
+    auto merged_mixed = Scene::mergeSplatsWithTransforms(
+        {{&moved, glm::mat4(1.0f)}, {&(*def_init), glm::mat4(1.0f)}});
+    ASSERT_NE(merged_mixed, nullptr);
+    EXPECT_FALSE(merged_mixed->is_antialiased());
+
+    // 4. Scene consolidation preserves per-node antialiased state upon extraction.
+    Scene scene;
+    const NodeId n_mip = scene.addSplat("mip_node", std::make_unique<SplatData>(moved.clone()));
+    const NodeId n_def = scene.addSplat("def_node", std::make_unique<SplatData>(def_init->clone()));
+    const Uuid u_mip = scene.getNodeById(n_mip)->uuid;
+    const Uuid u_def = scene.getNodeById(n_def)->uuid;
+    ASSERT_NE(scene.getCombinedModel(), nullptr);
+    ASSERT_EQ(scene.consolidateNodeModels(), 2u);
+    auto ext_mip = scene.extractConsolidatedNodeModel(u_mip);
+    auto ext_def = scene.extractConsolidatedNodeModel(u_def);
+    ASSERT_NE(ext_mip, nullptr);
+    ASSERT_NE(ext_def, nullptr);
+    EXPECT_TRUE(ext_mip->is_antialiased());
+    EXPECT_FALSE(ext_def->is_antialiased());
+}
+
+TEST(SplatDataCloneTest, AntialiasedPreservedAcrossRendererMigrationStorageRebindCompactionSnapshotsAndDrag) {
+    namespace fs = std::filesystem;
+    const fs::path temp_dir = fs::temp_directory_path() / "lfs_antialiased_pipeline_regressions";
+    std::error_code ec;
+    fs::remove_all(temp_dir, ec);
+    fs::create_directories(temp_dir, ec);
+    struct DirCleanup {
+        fs::path path;
+        ~DirCleanup() {
+            std::error_code cleanup_ec;
+            fs::remove_all(path, cleanup_ec);
+        }
+    } cleanup{temp_dir};
+
+    // 1. Storage rebind and training allocator migration preserve antialiased.
+    auto model = make_random_model(64, 1, 77);
+    model.set_antialiased(true);
+    {
+        auto storage_result = SplatExportableStorage::create(128, 1, /*device=*/0, 512);
+        if (storage_result) {
+            auto storage = std::make_shared<SplatExportableStorage>(std::move(*storage_result));
+            const auto alloc = storage->make_allocator();
+            (void)model.soft_delete(Tensor::ones_bool({64}, Device::CUDA));
+            ASSERT_EQ(model.deleted_count(), 64u);
+            ASSERT_TRUE(storage->rebindSplatData(model, alloc).has_value());
+            EXPECT_TRUE(model.is_antialiased());
+            EXPECT_EQ(model.deleted_count(), 64u);
+            model.clear_deleted();
+
+            auto train_model = make_random_model(64, 1, 78);
+            train_model.set_antialiased(true);
+            param::TrainingParameters params;
+            params.optimization.max_cap = 128;
+            auto migrated = migrateTrainingModelToAllocator(params, train_model, alloc);
+            ASSERT_TRUE(migrated.has_value()) << migrated.error();
+            EXPECT_TRUE(train_model.is_antialiased());
+
+            // 2. Renderer-allocator-backed SOG and SPZ imports preserve antialiased through PLY export.
+            const fs::path sog_path = temp_dir / "mip.sog";
+            const fs::path spz_path = temp_dir / "mip.spz";
+            ASSERT_TRUE(lfs::io::save_sog(model, {.output_path = sog_path, .kmeans_iterations = 2}).has_value());
+            ASSERT_TRUE(lfs::io::save_spz(model, {.output_path = spz_path, .version = 4}).has_value());
+
+            auto loader = lfs::io::Loader::create();
+            for (const fs::path& src_path : {sog_path, spz_path}) {
+                lfs::io::LoadOptions opts;
+                opts.splat_tensor_allocator = alloc;
+                auto loaded = loader->load(src_path, opts);
+                ASSERT_TRUE(loaded.has_value()) << loaded.error().format();
+                auto* splat_ptr = std::get_if<std::shared_ptr<SplatData>>(&loaded->data);
+                ASSERT_NE(splat_ptr, nullptr);
+                ASSERT_NE(*splat_ptr, nullptr);
+                EXPECT_TRUE((*splat_ptr)->is_antialiased()) << src_path.string();
+
+                const fs::path exported_ply = temp_dir / (src_path.stem().string() + "_reexport.ply");
+                ASSERT_TRUE(lfs::io::save_ply(**splat_ptr, {.output_path = exported_ply, .binary = true}).has_value());
+                auto reloaded = lfs::io::load_ply(exported_ply);
+                ASSERT_TRUE(reloaded.has_value()) << reloaded.error().detail();
+                EXPECT_TRUE(reloaded->value.is_antialiased()) << src_path.string();
+            }
+        }
+    }
+
+    // 3. Mixed consolidated scene: snapshotVisibleSplats, node removal + compaction, and extraction.
+    {
+        auto mip_a = make_random_model(16, 0, 101);
+        mip_a.set_antialiased(true);
+        auto def_b = make_random_model(16, 0, 102);
+        def_b.set_antialiased(false);
+
+        Scene scene;
+        const NodeId n_mip = scene.addSplat("mip_node", std::make_unique<SplatData>(mip_a.clone()));
+        const NodeId n_def = scene.addSplat("def_node", std::make_unique<SplatData>(def_b.clone()));
+        const Uuid u_mip = scene.getNodeById(n_mip)->uuid;
+        ASSERT_NE(scene.getCombinedModel(), nullptr);
+        EXPECT_FALSE(scene.getCombinedModel()->is_antialiased());
+        ASSERT_EQ(scene.consolidateNodeModels(), 2u);
+
+        const auto snapshots_mixed = scene.snapshotVisibleSplats();
+        ASSERT_EQ(snapshots_mixed.size(), 2u);
+        EXPECT_TRUE(snapshots_mixed[0].materialize()->is_antialiased());
+        EXPECT_FALSE(snapshots_mixed[1].materialize()->is_antialiased());
+
+        scene.removeNode("def_node");
+        auto compact_snap = scene.captureConsolidatedCompaction();
+        ASSERT_TRUE(compact_snap.has_value());
+        std::vector<Scene::ConsolidatedNodeSlot> compacted_slots;
+        auto compacted_model = Scene::compactConsolidatedSnapshot(*compact_snap, compacted_slots);
+        ASSERT_NE(compacted_model, nullptr);
+        ASSERT_EQ(compacted_slots.size(), 1u);
+        EXPECT_TRUE(compacted_slots[0].antialiased);
+        EXPECT_TRUE(compacted_model->is_antialiased());
+        ASSERT_TRUE(scene.installConsolidatedCompaction(compacted_model, std::move(compacted_slots), compact_snap->generation));
+
+        ASSERT_NE(scene.getCombinedModel(), nullptr);
+        EXPECT_TRUE(scene.getCombinedModel()->is_antialiased());
+        auto extracted = scene.extractConsolidatedNodeModel(u_mip);
+        ASSERT_NE(extracted, nullptr);
+        EXPECT_TRUE(extracted->is_antialiased());
+        const auto snapshots_after = scene.snapshotVisibleSplats();
+        ASSERT_EQ(snapshots_after.size(), 1u);
+        EXPECT_TRUE(snapshots_after[0].materialize()->is_antialiased());
+    }
+
+    // 4. soft_delete / undelete keep deleted_count fresh without manual refresh, and
+    //    all-deleted default models do not poison combined, compacted, or transformed merges.
+    {
+        auto mip_visible = make_random_model(8, 0, 201);
+        mip_visible.set_antialiased(true);
+        auto def_all_deleted = make_random_model(8, 0, 202);
+        def_all_deleted.set_antialiased(false);
+        (void)def_all_deleted.soft_delete(Tensor::ones_bool({8}, Device::CUDA));
+        EXPECT_EQ(def_all_deleted.deleted_count(), 8u);
+
+        Scene scene;
+        scene.addSplat("mip_vis", std::make_unique<SplatData>(mip_visible.clone()));
+        const NodeId del_id = scene.addSplat("def_del", std::make_unique<SplatData>(def_all_deleted.clone()));
+        ASSERT_NE(scene.getCombinedModel(), nullptr);
+        EXPECT_TRUE(scene.getCombinedModel()->is_antialiased());
+
+        // Undelete restores participation and flips combined model back to false.
+        scene.getMutableNode(scene.getNodeById(del_id)->name)->model->undelete(Tensor::ones_bool({8}, Device::CUDA));
+        EXPECT_EQ(scene.getNodeById(del_id)->model->deleted_count(), 0u);
+        scene.invalidateCache();
+        ASSERT_NE(scene.getCombinedModel(), nullptr);
+        EXPECT_FALSE(scene.getCombinedModel()->is_antialiased());
+
+        // Re-delete interactively on consolidated combined model and verify combined metadata updates
+        // even without compaction, as well as after compaction.
+        scene.addSplat("extra_removed", std::make_unique<SplatData>(mip_visible.clone()));
+        scene.invalidateCache();
+        ASSERT_EQ(scene.consolidateNodeModels(), 3u);
+        ASSERT_NE(scene.getCombinedModel(), nullptr);
+        EXPECT_FALSE(scene.getCombinedModel()->is_antialiased());
+        {
+            std::vector<bool> delete_second_slot(24, false);
+            for (size_t i = 8; i < 16; ++i) {
+                delete_second_slot[i] = true;
+            }
+            auto* combined = const_cast<SplatData*>(scene.getCombinedModel());
+            (void)combined->soft_delete(Tensor::from_vector(delete_second_slot, {24}, Device::CUDA));
+            scene.notifyMutation(Scene::MutationType::MODEL_CHANGED);
+            ASSERT_NE(scene.getCombinedModel(), nullptr);
+            EXPECT_TRUE(scene.getCombinedModel()->is_antialiased());
+        }
+        scene.removeNode("extra_removed");
+        auto compact_snap = scene.captureConsolidatedCompaction();
+        ASSERT_TRUE(compact_snap.has_value());
+        std::vector<Scene::ConsolidatedNodeSlot> compacted_slots;
+        auto compacted_model = Scene::compactConsolidatedSnapshot(*compact_snap, compacted_slots);
+        ASSERT_NE(compacted_model, nullptr);
+        EXPECT_TRUE(compacted_model->is_antialiased());
+
+        // setConsolidatedAntialiased advances consolidated_generation_ so stale compaction is rejected.
+        scene.setConsolidatedAntialiased(false);
+        EXPECT_FALSE(scene.installConsolidatedCompaction(
+            compacted_model, std::move(compacted_slots), compact_snap->generation,
+            compact_snap->deleted_mask_version));
+
+        // Concurrent soft-delete initializes/mutates the live deletion tensor while compaction reads
+        // only its independent snapshot, and advances deleted_mask_version so stale compaction is rejected.
+        {
+            Scene race_scene;
+            race_scene.addSplat("mip_keep", std::make_unique<SplatData>(mip_visible.clone()));
+            race_scene.addSplat("def_keep", std::make_unique<SplatData>(def_all_deleted.clone()));
+            race_scene.addSplat("removed", std::make_unique<SplatData>(mip_visible.clone()));
+            ASSERT_EQ(race_scene.consolidateNodeModels(), 3u);
+            race_scene.removeNode("removed");
+            auto snap = race_scene.captureConsolidatedCompaction();
+            ASSERT_TRUE(snap.has_value());
+            // Mutate live combined model BEFORE compactConsolidatedSnapshot runs to prove snapshot isolation.
+            auto* combined = const_cast<SplatData*>(race_scene.getCombinedModel());
+            (void)combined->soft_delete(Tensor::ones_bool({static_cast<size_t>(combined->size())}, Device::CUDA));
+            std::vector<Scene::ConsolidatedNodeSlot> race_slots;
+            auto race_compacted = Scene::compactConsolidatedSnapshot(*snap, race_slots);
+            ASSERT_NE(race_compacted, nullptr);
+            EXPECT_TRUE(race_compacted->is_antialiased());
+            EXPECT_EQ(race_compacted->deleted_count(), 8u);
+            EXPECT_FALSE(race_scene.installConsolidatedCompaction(
+                race_compacted, std::move(race_slots), snap->generation, snap->deleted_mask_version));
+        }
+
+        // First-ever soft_delete (initially no deletion mask) also stays isolated from compaction.
+        {
+            Scene first_del_scene;
+            first_del_scene.addSplat("mip_keep", std::make_unique<SplatData>(mip_visible.clone()));
+            first_del_scene.addSplat("removed", std::make_unique<SplatData>(mip_visible.clone()));
+            ASSERT_EQ(first_del_scene.consolidateNodeModels(), 2u);
+            first_del_scene.removeNode("removed");
+            auto snap = first_del_scene.captureConsolidatedCompaction();
+            ASSERT_TRUE(snap.has_value());
+            EXPECT_FALSE(snap->deleted_mask.is_valid());
+            auto* combined = const_cast<SplatData*>(first_del_scene.getCombinedModel());
+            (void)combined->soft_delete(Tensor::ones_bool({static_cast<size_t>(combined->size())}, Device::CUDA));
+            std::vector<Scene::ConsolidatedNodeSlot> first_slots;
+            auto first_compacted = Scene::compactConsolidatedSnapshot(*snap, first_slots);
+            ASSERT_NE(first_compacted, nullptr);
+            EXPECT_FALSE(first_compacted->has_deleted_mask());
+            EXPECT_TRUE(first_compacted->is_antialiased());
+            EXPECT_FALSE(first_del_scene.installConsolidatedCompaction(
+                first_compacted, std::move(first_slots), snap->generation, snap->deleted_mask_version));
+        }
+
+        // Pre-deleted default node consolidated alongside visible mip node keeps deleted_count
+        // so subsequent MODEL_CHANGED recomputation still yields true.
+        {
+            Scene pre_del_scene;
+            pre_del_scene.addSplat("mip_vis", std::make_unique<SplatData>(mip_visible.clone()));
+            pre_del_scene.addSplat("def_del", std::make_unique<SplatData>(def_all_deleted.clone()));
+            ASSERT_NE(pre_del_scene.getCombinedModel(), nullptr);
+            EXPECT_TRUE(pre_del_scene.getCombinedModel()->is_antialiased());
+            EXPECT_EQ(pre_del_scene.getCombinedModel()->deleted_count(), 8u);
+            ASSERT_EQ(pre_del_scene.consolidateNodeModels(), 2u);
+            pre_del_scene.notifyMutation(Scene::MutationType::MODEL_CHANGED);
+            ASSERT_NE(pre_del_scene.getCombinedModel(), nullptr);
+            EXPECT_TRUE(pre_del_scene.getCombinedModel()->is_antialiased());
+        }
+
+        const glm::mat4 shifted = glm::translate(glm::mat4(1.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+        auto merged_id = Scene::mergeSplatsWithTransforms(
+            {{&mip_visible, glm::mat4(1.0f)}, {&def_all_deleted, glm::mat4(1.0f)}});
+        ASSERT_NE(merged_id, nullptr);
+        EXPECT_TRUE(merged_id->is_antialiased());
+
+        auto merged_xform = Scene::mergeSplatsWithTransforms(
+            {{&mip_visible, shifted}, {&def_all_deleted, glm::mat4(1.0f)}});
+        ASSERT_NE(merged_xform, nullptr);
+        EXPECT_TRUE(merged_xform->is_antialiased());
+
+        // Deserializing an untagged LFSP stream into an antialiased SplatData resets the flag.
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        auto plain = make_random_model(4, 0, 203);
+        plain.set_antialiased(false);
+        plain.serialize(stream);
+        stream.seekg(0);
+        auto target = make_random_model(4, 0, 204);
+        target.set_antialiased(true);
+        target.deserialize(stream);
+        EXPECT_FALSE(target.is_antialiased());
+    }
+
+    // 5. Drag-and-drop splat transfer preserves antialiased for PLY and SPZ exports.
+    {
+        auto drag_model = make_random_model(12, 0, 301);
+        drag_model.set_antialiased(true);
+        auto cancelled = std::make_shared<std::atomic<bool>>(false);
+        std::vector<lfs::vis::gui::SplatTransferSource> sources;
+        sources.push_back({
+            .model = &drag_model,
+            .world = glm::mat4(1.0f),
+            .options = {.format = "ply", .name = "drag_mip", .staging_root = temp_dir / "drag"},
+        });
+        sources.push_back({
+            .model = &drag_model,
+            .world = glm::mat4(1.0f),
+            .options = {.format = "spz", .name = "drag_mip", .staging_root = temp_dir / "drag"},
+        });
+        auto files = lfs::vis::gui::prepareSplatTransferBatch(sources, cancelled).get();
+        ASSERT_EQ(files.size(), 2u);
+        auto loaded_ply = lfs::io::load_ply(files[0]);
+        ASSERT_TRUE(loaded_ply.has_value()) << loaded_ply.error().detail();
+        EXPECT_TRUE(loaded_ply->value.is_antialiased());
+        auto loaded_spz = lfs::io::load_spz(files[1]);
+        ASSERT_TRUE(loaded_spz.has_value()) << loaded_spz.error();
+        EXPECT_TRUE(loaded_spz->is_antialiased());
+    }
 }

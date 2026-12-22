@@ -1693,6 +1693,25 @@ namespace lfs::vis::gui {
                     splat_load_state_.pending_render_request->path, reason);
                 splat_load_state_.batch_stop_reason = reason;
                 splat_load_state_.batch_stopped.store(true);
+            } else if (!splat_load_state_.gallery) {
+                if (auto* rendering = viewer_->getRenderingManager()) {
+                    const auto* accepted = scene.getNodeByUuid(splat_load_state_.pending_render_node);
+                    if (accepted && accepted->model &&
+                        scene.isNodeEffectivelyVisible(accepted->id)) {
+                        const bool loaded_antialiased = accepted->model->is_antialiased();
+                        const bool replace_scene =
+                            splat_load_state_.pending_render_request &&
+                            splat_load_state_.pending_render_request->replace_scene;
+                        auto settings = rendering->getSettings();
+                        if ((replace_scene && settings.mip_filter != loaded_antialiased) ||
+                            (!replace_scene && loaded_antialiased && !settings.mip_filter)) {
+                            settings.mip_filter = loaded_antialiased;
+                            rendering->updateSettings(settings);
+                            LOG_INFO("Synced viewer mip filter with imported splat: {}",
+                                     loaded_antialiased ? "enabled" : "disabled");
+                        }
+                    }
+                }
             }
             splat_load_state_.pending_render_request.reset();
             {
@@ -1792,7 +1811,8 @@ namespace lfs::vis::gui {
                         completion.request.path,
                         completion.request.name_hint,
                         completion.request.is_visible,
-                        std::move(*completion.result), true, false, &imported_uuid, &splat_load_state_.attachment_selection_generation, true);
+                        std::move(*completion.result), true, false, &imported_uuid, &splat_load_state_.attachment_selection_generation, true,
+                        splat_load_state_.validate_batch);
                 } else {
                     if (splat_load_state_.gallery)
                         std::get<std::shared_ptr<core::SplatData>>(completion.result->data)->set_active_sh_degree(completion.request.active_sh_degree);
@@ -1801,7 +1821,8 @@ namespace lfs::vis::gui {
                         completion.request.name_hint,
                         splat_load_state_.gallery ? false : completion.request.is_visible,
                         std::move(*completion.result), splat_load_state_.gallery.has_value(), gallery_group,
-                        splat_load_state_.gallery.has_value(), &imported_uuid, &splat_load_state_.attachment_selection_generation);
+                        splat_load_state_.gallery.has_value(), &imported_uuid, &splat_load_state_.attachment_selection_generation,
+                        splat_load_state_.validate_batch);
                     if (splat_load_state_.gallery) {
                         scene_manager->getScene().setNodeTransform(node_name, completion.request.transform);
                         scene_manager->getScene().setNodeVisibility(node_name, true);

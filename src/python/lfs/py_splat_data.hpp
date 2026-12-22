@@ -29,7 +29,8 @@ namespace lfs::python {
             assert(data_ != nullptr);
         }
 
-        explicit PySplatData(std::shared_ptr<core::SplatData> owner) : owner_(std::move(owner)), data_(owner_.get()) {
+        explicit PySplatData(std::shared_ptr<core::SplatData> owner, core::Scene* scene = nullptr)
+            : owner_(std::move(owner)), data_(owner_.get()), scene_(scene) {
             assert(data_ != nullptr);
         }
 
@@ -56,6 +57,8 @@ namespace lfs::python {
         int active_sh_degree() const { return data_->get_active_sh_degree(); }
         int max_sh_degree() const { return data_->get_max_sh_degree(); }
         float scene_scale() const { return data_->get_scene_scale(); }
+        bool antialiased() const { return data_->is_antialiased(); }
+        void set_antialiased(bool antialiased);
         size_t num_points() const { return data_->size(); }
 
         // Soft deletion

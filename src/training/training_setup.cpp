@@ -677,6 +677,7 @@ namespace lfs::training {
                 model.get_scene_scale(),
                 lfs::core::SplatData::ShNLayout::Swizzled);
             merged_with_base_scale.set_active_sh_degree(merged->get_active_sh_degree());
+            merged_with_base_scale.set_antialiased(merged->is_antialiased());
             applyTrainingSHDegree(merged_with_base_scale, sh_degree);
             merged_with_base_scale.set_frozen_ranges(std::move(frozen_ranges));
             model = std::move(merged_with_base_scale);
@@ -901,6 +902,7 @@ namespace lfs::training {
                 const int max_sh = model.get_max_sh_degree();
                 const int active_sh = model.get_active_sh_degree();
                 const float scene_scale = model.get_scene_scale();
+                const bool antialiased = model.is_antialiased();
                 auto frozen_ranges = model.frozen_ranges();
                 lfs::core::Tensor deleted = model.has_deleted_mask() ? model.deleted() : lfs::core::Tensor{};
                 lfs::core::Tensor densification_info = model._densification_info;
@@ -1017,6 +1019,7 @@ namespace lfs::training {
                                               scene_scale,
                                               lfs::core::SplatData::ShNLayout::Swizzled);
                 migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));
+                migrated.set_antialiased(antialiased);
                 if (deleted.is_valid()) {
                     migrated.deleted() = std::move(deleted);
                     migrated.refresh_deleted_count();

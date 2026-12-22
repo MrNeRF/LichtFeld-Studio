@@ -2173,6 +2173,31 @@ TEST_F(PythonIOTest, HtmlExportSanitizesNonFiniteColor) {
         << "Should treat non-finite color channels as 0.0";
 }
 
+TEST_F(PythonIOTest, HtmlExportConfiguresDefaultAaFromAntialiased) {
+    for (const bool mip : {true, false}) {
+        auto splat = create_test_splat(200, 0);
+        splat.set_antialiased(mip);
+        const fs::path output_path = temp_dir / (mip ? "mip.html" : "default.html");
+
+        HtmlExportOptions options;
+        options.output_path = output_path;
+        options.kmeans_iterations = 1;
+
+        auto result = export_html(splat, options);
+        ASSERT_TRUE(result.has_value()) << "Failed to export HTML: " << result.error().format();
+
+        std::ifstream file(output_path);
+        std::string content((std::istreambuf_iterator<char>(file)),
+                            std::istreambuf_iterator<char>());
+        const std::string expected_aa =
+            mip ? "aa: url.searchParams.has('aa') ? (url.searchParams.get('aa') !== 'false' && url.searchParams.get('aa') !== '0') : true,"
+                : "aa: url.searchParams.has('aa') ? (url.searchParams.get('aa') !== 'false' && url.searchParams.get('aa') !== '0') : false,";
+        EXPECT_NE(content.find(expected_aa), std::string::npos) << "mip=" << mip;
+        EXPECT_NE(content.find("(cov[0][0] + 0.1) * (cov[1][1] + 0.1)"), std::string::npos);
+        EXPECT_EQ(content.find("(cov[0][0] + 0.3) * (cov[1][1] + 0.3)"), std::string::npos);
+    }
+}
+
 TEST(HtmlExportBackgroundColorTest, ViewportNonBlackTakesPrecedence) {
     const glm::vec3 viewport_bg{0.2f, 0.4f, 0.6f};
     lfs::core::param::OptimizationParameters opt_params;

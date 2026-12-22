@@ -409,11 +409,12 @@ namespace lfs::io {
         struct HostSplats {
             int degree = 0;
             float scale = 1;
+            bool antialiased = false;
             Tensor means, sh0, shN, scaling, rotation, opacity;
             Tensor device_means, device_sh0, device_shN, device_scaling, device_rotation, device_opacity;
             size_t size() const { return means.is_valid() ? means.size(0) : 0; }
             explicit HostSplats(const SplatData& s, bool resident = false)
-                : degree(s.get_max_sh_degree()), scale(s.get_scene_scale()), means(s.means().to_pageable_host()), sh0(resident ? Tensor{} : s.sh0().to_pageable_host()), shN(resident ? Tensor{} : s.shN_canonical_cpu()), scaling(s.scaling_raw().to_pageable_host()), rotation(s.rotation_raw().to_pageable_host()), opacity(resident ? Tensor{} : s.opacity_raw().to_pageable_host()) {
+                : degree(s.get_max_sh_degree()), scale(s.get_scene_scale()), antialiased(s.is_antialiased()), means(s.means().to_pageable_host()), sh0(resident ? Tensor{} : s.sh0().to_pageable_host()), shN(resident ? Tensor{} : s.shN_canonical_cpu()), scaling(s.scaling_raw().to_pageable_host()), rotation(s.rotation_raw().to_pageable_host()), opacity(resident ? Tensor{} : s.opacity_raw().to_pageable_host()) {
                 if (resident) {
                     const auto borrow_cuda = [](const Tensor& t) {
                         return t.device() == Device::CUDA ? t : t.cuda();
@@ -437,7 +438,9 @@ namespace lfs::io {
                     return resident ? selected : selected.cuda();
                 };
                 auto rest = degree ? gather(shN, device_shN) : Tensor::empty({rows.size(), 0, 3}, Device::CUDA);
-                return SplatData(degree, gather(means, device_means), gather(sh0, device_sh0), std::move(rest), gather(scaling, device_scaling), gather(rotation, device_rotation), gather(opacity, device_opacity), scale);
+                SplatData out(degree, gather(means, device_means), gather(sh0, device_sh0), std::move(rest), gather(scaling, device_scaling), gather(rotation, device_rotation), gather(opacity, device_opacity), scale);
+                out.set_antialiased(antialiased);
+                return out;
             }
             void filter(const Tensor& keep) {
                 for (auto* t : {&means, &sh0, &scaling, &rotation, &opacity})
@@ -454,12 +457,20 @@ namespace lfs::io {
                 }
             }
         };
-        SplatData concatenate(std::vector<HostSplats>& parts) {
+        SplatData concatenate(std::vector<HostSplats>& parts, const size_t metadata_part_count = SIZE_MAX) {
             int degree = 0;
             size_t count = 0;
-            for (const auto& p : parts) {
+            bool all_antialiased = false;
+            bool saw_nonempty = false;
+            const size_t meta_limit = std::min(parts.size(), metadata_part_count);
+            for (size_t idx = 0; idx < parts.size(); ++idx) {
+                const auto& p = parts[idx];
                 degree = std::max(degree, p.degree);
                 count += p.size();
+                if (idx < meta_limit && p.size() > 0) {
+                    all_antialiased = saw_nonempty ? (all_antialiased && p.antialiased) : p.antialiased;
+                    saw_nonempty = true;
+                }
             }
             const size_t k = (degree + 1) * (degree + 1) - 1;
             std::vector<Tensor> means, sh0, scaling, rotation, opacity;
@@ -482,7 +493,9 @@ namespace lfs::io {
             }
             if (!count)
                 return SplatData(0, Tensor::empty({0, 3}, Device::CUDA), Tensor::empty({0, 1, 3}, Device::CUDA), Tensor::empty({0, 0, 3}, Device::CUDA), Tensor::empty({0, 3}, Device::CUDA), Tensor::empty({0, 4}, Device::CUDA), Tensor::empty({0, 1}, Device::CUDA), 1);
-            return SplatData(degree, Tensor::cat(means).cuda(), Tensor::cat(sh0).cuda(), shN.cuda(), Tensor::cat(scaling).cuda(), Tensor::cat(rotation).cuda(), Tensor::cat(opacity).cuda(), 1);
+            SplatData out(degree, Tensor::cat(means).cuda(), Tensor::cat(sh0).cuda(), shN.cuda(), Tensor::cat(scaling).cuda(), Tensor::cat(rotation).cuda(), Tensor::cat(opacity).cuda(), 1);
+            out.set_antialiased(all_antialiased);
+            return out;
         }
         struct Bound {
             std::array<double, 3> min{INFINITY, INFINITY, INFINITY}, max{-INFINITY, -INFINITY, -INFINITY};
@@ -607,6 +620,7 @@ namespace lfs::io {
                     throw std::runtime_error("Decoded SOG unit count mismatch");
                 parts.emplace_back(*unit);
             }
+            const size_t scene_part_count = parts.size();
             if (m.json.contains("environment")) {
                 auto ready = m.entries->prepare(m.json["environment"].get<std::string>());
                 if (!ready)
@@ -616,7 +630,7 @@ namespace lfs::io {
                     throw std::runtime_error(env.error().message);
                 parts.emplace_back(*env);
             }
-            return concatenate(parts);
+            return concatenate(parts, scene_part_count);
         } catch (const std::exception& e) { return make_error(ErrorCode::DECODING_FAILED, std::string("Failed to load SSOG: ") + e.what(), p); }
     }
 

@@ -164,6 +164,7 @@ namespace lfs::io {
             int count = 0;
             int width = 0;
             int height = 0;
+            bool antialiased = false;
 
             // Position bounds
             std::vector<float> means_mins;
@@ -209,6 +210,15 @@ namespace lfs::io {
                 }
                 if (json.contains("height")) {
                     meta.height = json["height"].get<int>();
+                }
+                if (json.contains("model") && json["model"].is_string()) {
+                    const std::string model = json["model"].get<std::string>();
+                    std::string lower;
+                    lower.reserve(model.size());
+                    for (const unsigned char c : model) {
+                        lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : static_cast<char>(c));
+                    }
+                    meta.antialiased = (lower == "antialiased");
                 }
 
                 // Position bounds
@@ -905,6 +915,7 @@ namespace lfs::io {
                     std::move(rotations),
                     std::move(opacity),
                     1.0f); // scene_scale
+                splat_data->set_antialiased(meta.antialiased);
             }
 
             LOG_INFO("Successfully reconstructed {} splats", num_splats);
@@ -2357,6 +2368,9 @@ namespace lfs::io {
                     nlohmann::json::parse(core::provenance_to_json(*options.provenance));
             }
             meta["count"] = num_rows;
+            if (splat_data.is_antialiased()) {
+                meta["model"] = "antialiased";
+            }
 
             meta["means"]["mins"] = {means_min_max[0][0], means_min_max[1][0], means_min_max[2][0]};
             meta["means"]["maxs"] = {means_min_max[0][1], means_min_max[1][1], means_min_max[2][1]};

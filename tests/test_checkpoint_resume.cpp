@@ -2156,6 +2156,82 @@ namespace {
         EXPECT_TRUE(loaded.validate().empty());
     }
 
+    TEST(CheckpointParamsJsonTest, LoadCheckpointSplatDataRecoversMipFilter) {
+        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_splat_mip_filter";
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        std::filesystem::create_directories(temp_dir / "checkpoints");
+        struct DirCleanup {
+            std::filesystem::path path;
+            ~DirCleanup() {
+                std::error_code cleanup_ec;
+                std::filesystem::remove_all(path, cleanup_ec);
+            }
+        } cleanup{temp_dir};
+
+        for (const bool mip : {true, false}) {
+            auto params = make_params_json_test_params(temp_dir);
+            params.optimization.mip_filter = mip;
+            auto source_model = make_checkpoint_test_splat(4, lfs::core::Device::CUDA);
+            source_model->set_antialiased(mip);
+            lfs::training::MCMC source_strategy(*source_model);
+            source_strategy.initialize(params.optimization);
+
+            ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
+                            temp_dir, 5, source_strategy, params, nullptr, nullptr, nullptr)
+                            .has_value());
+
+            const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
+            auto from_path = lfs::core::load_checkpoint_splat_data(checkpoint);
+            ASSERT_TRUE(from_path.has_value()) << from_path.error();
+            EXPECT_EQ(from_path->is_antialiased(), mip);
+
+            const auto file_size = std::filesystem::file_size(checkpoint);
+            std::ifstream stream(checkpoint, std::ios::binary);
+            ASSERT_TRUE(stream.is_open());
+            auto from_stream = lfs::core::load_checkpoint_splat_data(
+                stream, file_size, {}, lfs::core::CheckpointModelUse::StaticAsset);
+            ASSERT_TRUE(from_stream.has_value()) << from_stream.error();
+            EXPECT_EQ(from_stream->is_antialiased(), mip);
+        }
+
+        // Legacy checkpoints without explicit top-level "antialiased" metadata:
+        // - v0.5.4..v0.5.4.2 GUT checkpoints (no calibration_correction) never ran mip filtering.
+        // - v0.5.4.3+ GUT checkpoints (serialize calibration_correction) did run mip filtering.
+        // - Non-GUT checkpoints always applied mip_filter.
+        EXPECT_FALSE(lfs::core::parse_checkpoint_antialiased_json(
+            R"({"optimization":{"gut":true,"mip_filter":true}})"));
+        EXPECT_TRUE(lfs::core::parse_checkpoint_antialiased_json(
+            R"({"optimization":{"gut":true,"mip_filter":true,"calibration_correction":false}})"));
+        EXPECT_FALSE(lfs::core::parse_checkpoint_antialiased_json(
+            R"({"optimization":{"gut":true,"mip_filter":false,"calibration_correction":false}})"));
+        EXPECT_TRUE(lfs::core::parse_checkpoint_antialiased_json(
+            R"({"optimization":{"gut":false,"mip_filter":true}})"));
+        EXPECT_TRUE(lfs::core::parse_checkpoint_antialiased_json(
+            R"({"antialiased":true,"optimization":{"gut":true,"mip_filter":true}})"));
+        EXPECT_FALSE(lfs::core::parse_checkpoint_antialiased_json(
+            R"({"antialiased":false,"optimization":{"gut":false,"mip_filter":true}})"));
+
+        // New GUT + mip checkpoints persist explicit "antialiased": true and recover true.
+        {
+            auto params = make_params_json_test_params(temp_dir);
+            params.optimization.gut = true;
+            params.optimization.mip_filter = true;
+            auto source_model = make_checkpoint_test_splat(4, lfs::core::Device::CUDA);
+            source_model->set_antialiased(true);
+            lfs::training::MCMC source_strategy(*source_model);
+            source_strategy.initialize(params.optimization);
+
+            ASSERT_TRUE(lfs::test::write_checkpoint_fixture(
+                            temp_dir, 6, source_strategy, params, nullptr, nullptr, nullptr)
+                            .has_value());
+            const auto checkpoint = lfs::test::checkpoint_fixture_path(temp_dir);
+            auto from_path = lfs::core::load_checkpoint_splat_data(checkpoint);
+            ASSERT_TRUE(from_path.has_value()) << from_path.error();
+            EXPECT_TRUE(from_path->is_antialiased());
+        }
+    }
+
     TEST(CheckpointParamsJsonTest, SplatCompositionParamsRoundTrip) {
         const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_checkpoint_params_json";
         std::error_code ec;

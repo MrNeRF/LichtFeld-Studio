@@ -199,14 +199,21 @@ namespace lfs::io {
                     return make_error(ErrorCode::INVALID_DATASET, "decimation deleted mask must be bool [N]");
                 // apply_deleted deliberately refuses to remove every row. The IO
                 // contract must still exclude an entirely soft-deleted scene.
-                if (size_t(mask.sum_scalar()) == input_n) {
+                const size_t deleted_n = mask.count_nonzero();
+                if (deleted_n == input_n) {
                     auto empty = allocate(0, int(input.max_sh_coeffs_rest()), Device::CUDA);
                     visible = core::SplatData(input.get_max_sh_degree(), empty.pos, empty.dc, empty.sh,
                                               empty.scale, empty.rot, empty.opacity, input.get_scene_scale(), core::SplatData::ShNLayout::Canonical);
                     visible.set_active_sh_degree(input.get_active_sh_degree());
+                    visible.set_antialiased(input.is_antialiased());
+                } else if (deleted_n > 0) {
+                    visible = input.clone();
+                    const size_t removed = visible.apply_deleted();
+                    if (removed != deleted_n || visible.has_deleted_mask())
+                        return make_error(ErrorCode::CORRUPTED_DATA, "decimation failed to compact soft-deleted rows");
                 } else {
                     visible = input.clone();
-                    visible.apply_deleted();
+                    visible.clear_deleted();
                 }
                 source = &visible;
             }
@@ -245,6 +252,7 @@ namespace lfs::io {
             core::SplatData result(source->get_max_sh_degree(), output(data.pos), output(data.dc), output(data.sh),
                                    output(data.scale), output(data.rot), output(data.opacity), source->get_scene_scale(), core::SplatData::ShNLayout::Canonical);
             result.set_active_sh_degree(source->get_active_sh_degree());
+            result.set_antialiased(source->is_antialiased());
             progress(1, "Decimation complete");
             return result;
         } catch (const Cancelled&) { return make_error(ErrorCode::CANCELLED, "Decimation cancelled by user"); } catch (const std::exception& e) {

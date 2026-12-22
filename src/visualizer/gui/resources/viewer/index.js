@@ -78228,12 +78228,16 @@ bool initCornerCov(SplatSource source, SplatCenter center, out SplatCorner corne
 	mat3 cov = transpose(T) * Vrk * T;
 	#if GSPLAT_AA
 		float detOrig = cov[0][0] * cov[1][1] - cov[0][1] * cov[0][1];
-		float detBlur = (cov[0][0] + 0.3) * (cov[1][1] + 0.3) - cov[0][1] * cov[0][1];
+		float detBlur = (cov[0][0] + 0.1) * (cov[1][1] + 0.1) - cov[0][1] * cov[0][1];
 		corner.aaFactor = sqrt(max(detOrig / detBlur, 0.0));
+		float diagonal1 = cov[0][0] + 0.1;
+		float offDiagonal = cov[0][1];
+		float diagonal2 = cov[1][1] + 0.1;
+	#else
+		float diagonal1 = cov[0][0] + 0.3;
+		float offDiagonal = cov[0][1];
+		float diagonal2 = cov[1][1] + 0.3;
 	#endif
-	float diagonal1 = cov[0][0] + 0.3;
-	float offDiagonal = cov[0][1];
-	float diagonal2 = cov[1][1] + 0.3;
 	float mid = 0.5 * (diagonal1 + diagonal2);
 	float radius = length(vec2((diagonal1 - diagonal2) / 2.0, offDiagonal));
 	float lambda1 = mid + radius;
@@ -78965,12 +78969,16 @@ fn initCornerCov(source: ptr<function, SplatSource>, center: ptr<function, Splat
 	let cov = transpose(T) * Vrk * T;
 	#if GSPLAT_AA
 		let detOrig = cov[0][0] * cov[1][1] - cov[0][1] * cov[1][0];
-		let detBlur = (cov[0][0] + 0.3) * (cov[1][1] + 0.3) - cov[0][1] * cov[1][0];
-		corner.aaFactor = sqrt(detOrig / detBlur);
+		let detBlur = (cov[0][0] + 0.1) * (cov[1][1] + 0.1) - cov[0][1] * cov[1][0];
+		corner.aaFactor = sqrt(max(detOrig / detBlur, 0.0));
+		let diagonal1 = cov[0][0] + 0.1;
+		let offDiagonal = cov[0][1];
+		let diagonal2 = cov[1][1] + 0.1;
+	#else
+		let diagonal1 = cov[0][0] + 0.3;
+		let offDiagonal = cov[0][1];
+		let diagonal2 = cov[1][1] + 0.3;
 	#endif
-	let diagonal1 = cov[0][0] + 0.3;
-	let offDiagonal = cov[0][1];
-	let diagonal2 = cov[1][1] + 0.3;
 	let mid = 0.5 * (diagonal1 + diagonal2);
 	let radius = length(vec2f((diagonal1 - diagonal2) / 2.0, offDiagonal));
 	let lambda1 = mid + radius;

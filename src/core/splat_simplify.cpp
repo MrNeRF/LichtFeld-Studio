@@ -52,6 +52,7 @@ namespace lfs::core {
             int active_sh_degree = 0;
             int shn_coeffs = 0;
             float scene_scale = 1.0f;
+            bool antialiased = false;
 
             [[nodiscard]] int size() const { return means.is_valid() ? static_cast<int>(means.size(0)) : 0; }
         };
@@ -179,6 +180,7 @@ namespace lfs::core {
             workset.active_sh_degree = input.get_active_sh_degree();
             workset.shn_coeffs = shn_coeffs;
             workset.scene_scale = input.get_scene_scale();
+            workset.antialiased = input.is_antialiased();
             return workset;
         }
 
@@ -204,6 +206,7 @@ namespace lfs::core {
                 workset.scene_scale);
             result->set_active_sh_degree(workset.active_sh_degree);
             result->set_max_sh_degree(workset.max_sh_degree);
+            result->set_antialiased(workset.antialiased);
             return result;
         }
 

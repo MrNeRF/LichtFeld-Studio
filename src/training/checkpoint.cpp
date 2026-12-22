@@ -744,6 +744,7 @@ namespace lfs::training {
             params_json["optimization"] =
                 params.optimization.to_json();
             params_json["dataset"] = params.dataset.to_json();
+            params_json["antialiased"] = model.is_antialiased();
             if (params.depth_anchor_seed_v1)
                 params_json["depth_anchor_seed_v1"] = *params.depth_anchor_seed_v1;
             if (params.init_path) {
@@ -971,6 +972,7 @@ namespace lfs::training {
             // before POPSpa saved neither that key nor popspa_* settings; current
             // builds save only the popspa_* settings.
             bool saved_admm_sparsity = false;
+            bool saved_antialiased = false;
             if (header.params_json_size > 0) {
                 file.seekg(static_cast<std::streamoff>(header.params_json_offset));
                 std::string params_str(header.params_json_size, '\0');
@@ -984,6 +986,7 @@ namespace lfs::training {
                     saved_admm_sparsity = method != optimization.end() ? *method != "popspa"
                                                                        : !optimization.contains("popspa_target_count");
                 }
+                saved_antialiased = lfs::core::parse_checkpoint_antialiased_json(params_str);
 
                 const auto cli_data_path =
                     loaded_params.dataset.data_path;
@@ -1103,6 +1106,7 @@ namespace lfs::training {
                 throw std::runtime_error("Invalid checkpoint: model count does not match header");
             if (loaded_model.get_max_sh_degree() != header.sh_degree)
                 throw std::runtime_error("Invalid checkpoint: model SH degree does not match header");
+            loaded_model.set_antialiased(saved_antialiased);
             const auto splat_finished = std::chrono::steady_clock::now();
 
             auto loaded_strategy_result = StrategyFactory::instance().create(saved_type, loaded_model);

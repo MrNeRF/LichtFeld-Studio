@@ -117,4 +117,6 @@ namespace lfs::core {
         std::string_view json_text,
         param::TrainingParameters base_params = {});
 
+    LFS_CORE_API bool parse_checkpoint_antialiased_json(std::string_view json_text);
+
 } // namespace lfs::core

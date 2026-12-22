@@ -2168,34 +2168,40 @@ namespace lfs::vis {
             }
         });
 
-        const auto sync_viewer_mip_filter_with_training = [this] {
-            if (!rendering_manager_ || !trainer_manager_)
+        const auto sync_viewer_mip_filter = [this](const bool mip_filter, const char* source) {
+            if (!rendering_manager_)
                 return;
-            const auto* trainer = trainer_manager_->getTrainer();
-            if (!trainer)
-                return;
-
             auto settings = rendering_manager_->getSettings();
-            const bool training_mip_filter = trainer->getParams().optimization.mip_filter;
-            if (settings.mip_filter == training_mip_filter)
+            if (settings.mip_filter == mip_filter)
                 return;
 
-            settings.mip_filter = training_mip_filter;
+            settings.mip_filter = mip_filter;
             rendering_manager_->updateSettings(settings);
-            LOG_INFO("Synced viewer mip filter with training: {}", training_mip_filter ? "enabled" : "disabled");
+            LOG_INFO("Synced viewer mip filter with {}: {}", source, mip_filter ? "enabled" : "disabled");
         };
 
-        // Trainer ready signal
-        internal::TrainerReady::when([this, sync_viewer_mip_filter_with_training](const auto&) {
-            sync_viewer_mip_filter_with_training();
+        // Trainer ready signal: reflect restored checkpoint / initialized model metadata.
+        internal::TrainerReady::when([this, sync_viewer_mip_filter](const auto&) {
+            if (trainer_manager_) {
+                if (const auto* trainer = trainer_manager_->getTrainer()) {
+                    const auto* model = scene_manager_ ? scene_manager_->getScene().getTrainingModel() : nullptr;
+                    const bool mip_filter =
+                        model ? model->is_antialiased() : trainer->getParams().optimization.mip_filter;
+                    sync_viewer_mip_filter(mip_filter, model ? "model" : "training");
+                }
+            }
             internal::TrainingReadyToStart{}.emit();
         });
 
         // Training started - switch to splat rendering without hijacking scene selection
-        state::TrainingStarted::when([this, sync_viewer_mip_filter_with_training](const auto&) {
+        state::TrainingStarted::when([this, sync_viewer_mip_filter](const auto&) {
             // Keep the completion handoff metadata-only. Rendering consumes the
             // dirty bit on the next frame; no viewport teardown/re-setup occurs here.
-            sync_viewer_mip_filter_with_training();
+            if (trainer_manager_) {
+                if (const auto* trainer = trainer_manager_->getTrainer()) {
+                    sync_viewer_mip_filter(trainer->getParams().optimization.mip_filter, "training");
+                }
+            }
             if (gui_manager_ && getTrainer() && getTrainer()->isTemporalTraining()) {
                 auto& sequencer = gui_manager_->sequencerUI();
                 sequencer.controller().pause();
@@ -2208,8 +2214,12 @@ namespace lfs::vis {
                 .emit();
         });
 
-        state::TrainingResumed::when([sync_viewer_mip_filter_with_training](const auto&) {
-            sync_viewer_mip_filter_with_training();
+        state::TrainingResumed::when([this, sync_viewer_mip_filter](const auto&) {
+            if (trainer_manager_) {
+                if (const auto* trainer = trainer_manager_->getTrainer()) {
+                    sync_viewer_mip_filter(trainer->getParams().optimization.mip_filter, "training");
+                }
+            }
         });
 
         // Training completed - update content type

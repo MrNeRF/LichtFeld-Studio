@@ -436,6 +436,7 @@ namespace lfs::io {
     struct FastPropertyLayout {
         std::optional<core::TemporalSplatTimeRange> temporal_time_range;
         std::array<size_t, temporal_ply_property_names.size()> temporal_offsets;
+        bool antialiased = false;
         size_t vertex_count = 0;
         size_t vertex_stride = 0;
         size_t vertex_property_count = 0;
@@ -667,7 +668,8 @@ namespace lfs::io {
             // Skip empty lines and comments (# and spec PLY "comment" lines)
             if (line_len == 0 || line_start[0] == '#')
                 continue;
-            if (line_len >= 7 && std::strncmp(line_start, "comment", 7) == 0) {
+            if (line_len >= 7 && std::strncmp(line_start, "comment", 7) == 0 &&
+                (line_len == 7 || line_start[7] == ' ' || line_start[7] == '\t')) {
                 const auto comment = trim_ascii_whitespace(std::string_view(line_start + 7, line_len - 7));
                 const auto comment_end = comment.find_first_of(" \t");
                 if (comment.substr(0, comment_end) == temporal_ply_range_comment) {
@@ -686,6 +688,32 @@ namespace lfs::io {
                         throw_ply_error(lfs::ErrorCode::InvalidArgument, "Invalid temporal PLY capture time range");
                     }
                     layout.temporal_time_range = range;
+                } else {
+                    const auto iequals = [](const std::string_view a, const std::string_view b) noexcept {
+                        if (a.size() != b.size())
+                            return false;
+                        for (size_t i = 0; i < a.size(); ++i) {
+                            const unsigned char ca = static_cast<unsigned char>(a[i]);
+                            const unsigned char cb = static_cast<unsigned char>(b[i]);
+                            const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + ('a' - 'A')) : ca;
+                            const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + ('a' - 'A')) : cb;
+                            if (la != lb)
+                                return false;
+                        }
+                        return true;
+                    };
+                    const auto colon = comment.find(':');
+                    if (colon != std::string_view::npos) {
+                        const auto key = trim_ascii_whitespace(comment.substr(0, colon));
+                        const auto val = trim_ascii_whitespace(comment.substr(colon + 1));
+                        if (iequals(key, "SplatRenderMode")) {
+                            if (iequals(val, "mip")) {
+                                layout.antialiased = true;
+                            } else if (iequals(val, "default") || iequals(val, "2dgs")) {
+                                layout.antialiased = false;
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -2322,6 +2350,7 @@ namespace lfs::io {
             if (encode_shN_q16) {
                 splat_data.set_active_sh_degree(sh_degree, std::move(shN_bounds));
             }
+            splat_data.set_antialiased(layout.antialiased);
 
             splat_data.set_tensor_allocator(options.splat_tensor_allocator);
 
@@ -3329,7 +3358,8 @@ namespace lfs::io {
                                       std::span<const PlyAttributeBlock> extra_attributes = {},
                                       ExportProgressCallback progress_callback = nullptr,
                                       const std::optional<core::ProvenanceStamp>& provenance = {},
-                                      const std::optional<core::TemporalSplatTimeRange>& temporal_time_range = {}) {
+                                      const std::optional<core::TemporalSplatTimeRange>& temporal_time_range = {},
+                                      const bool antialiased = false) {
             // Write using tinyply
             tinyply::PlyFile ply;
             const size_t N = pc.means.size(0);
@@ -3548,6 +3578,9 @@ namespace lfs::io {
                 if (temporal_time_range) {
                     header += std::format("comment {} {} {}\n", temporal_ply_range_comment,
                                           temporal_time_range->first_seconds, temporal_time_range->last_seconds);
+                }
+                if (antialiased) {
+                    header += "comment SplatRenderMode: mip\n";
                 }
                 header += std::format("element vertex {}\n", N);
                 if (has_colors) {
@@ -3889,6 +3922,9 @@ namespace lfs::io {
                 ply.get_comments().push_back(
                     "lichtfeld_provenance " + core::provenance_to_json(*provenance));
             }
+            if (antialiased) {
+                ply.get_comments().push_back("SplatRenderMode: mip");
+            }
 
             {
                 LOG_TIMER_DEBUG("PLY export: file write");
@@ -4143,6 +4179,9 @@ namespace lfs::io {
         if (!options.provenance) {
             options.provenance = core::make_minimal_provenance_stamp();
         }
+        if (!options.antialiased) {
+            options.antialiased = splat_data.is_antialiased();
+        }
 
         if (!report_export_progress(options.progress_callback, 0.0f, "Preparing PLY"))
             return make_error(ErrorCode::CANCELLED, "Export cancelled by user", options.output_path);
@@ -4280,7 +4319,8 @@ namespace lfs::io {
                     auto write_progress_callback = scale_export_progress(opts.progress_callback, 0.5f, 1.0f);
                     if (const auto result = write_ply_binary(
                             pc, opts.output_path, opts.binary, opts.extra_attributes,
-                            write_progress_callback, opts.provenance, opts.temporal_time_range);
+                            write_progress_callback, opts.provenance, opts.temporal_time_range,
+                            opts.antialiased.value_or(false));
                         !result) {
                         LOG_ERROR("PLY save failed: {}", result.error().format());
                     }
@@ -4294,7 +4334,8 @@ namespace lfs::io {
                 LOG_TIMER_DEBUG("PLY export: write total");
                 if (const auto result = write_ply_binary(
                         prepared_point_cloud, options.output_path, options.binary, options.extra_attributes,
-                        write_progress_callback, options.provenance, options.temporal_time_range);
+                        write_progress_callback, options.provenance, options.temporal_time_range,
+                        options.antialiased.value_or(false));
                     !result) {
                     return std::unexpected(result.error());
                 }

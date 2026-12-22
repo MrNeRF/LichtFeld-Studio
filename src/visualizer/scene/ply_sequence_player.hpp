@@ -193,6 +193,7 @@ namespace lfs::vis {
         std::deque<size_t> requests_;
         std::deque<PlyStreamResult> completions_;
         bool inflight_ = false;
+        bool synced_mip_filter_ = false;
         double last_load_ms_ = 0.0;
         size_t failed_count_ = 0;
         size_t miss_count_ = 0;

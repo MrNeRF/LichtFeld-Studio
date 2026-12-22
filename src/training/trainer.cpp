@@ -5539,6 +5539,7 @@ namespace lfs::training {
             }
 
             // Re-initialize strategy with new parameters
+            splat.set_antialiased(params_.optimization.mip_filter);
             strategy_->set_training_dataset(train_dataset_);
             strategy_->initialize(get_runtime_optimization_params());
             strategy_->get_optimizer().phase_memory = {};
@@ -7876,6 +7877,8 @@ namespace lfs::training {
         const bool headless_default_skybox_view =
             skybox_active() &&
             skybox_ && !skybox_->is_closed_black();
+        const bool captured_model_antialiased =
+            strategy_ && strategy_->get_model().is_antialiased();
         std::shared_ptr<lfs::io::project::SplatChapterPayload> skybox_shell_payload;
         if (checkpoint_params.optimization.export_sky_shell && headless_default_skybox_view &&
             !chapters->document_context && strategy_) {
@@ -7998,6 +8001,7 @@ namespace lfs::training {
                  keep_all_checkpoints = checkpoint_params.optimization.keep_all_checkpoints,
                  export_sky_shell = checkpoint_params.optimization.export_sky_shell,
                  headless_default_skybox_view,
+                 captured_model_antialiased,
                  skybox_shell_payload,
                  extra_geometry,
                  recovery_session =
@@ -8244,6 +8248,7 @@ namespace lfs::training {
                                     std::move(*opened));
                             }
                         }
+                        bool created_fresh_document = false;
                         if (!document) {
                             if (auto created =
                                     create_fresh_document();
@@ -8251,6 +8256,7 @@ namespace lfs::training {
                                 return std::move(created)
                                     .error();
                             }
+                            created_fresh_document = true;
                         }
 
                         if (!document_context && save_as && headless_source_path) {
@@ -8384,9 +8390,16 @@ namespace lfs::training {
                                 document->edit_metrics() =
                                     document_context
                                         ->metrics;
-                            } else if (headless_default_skybox_view && !skybox_shell_payload) {
-                                if (auto s = stage_headless_skybox_view_default(*document, !export_sky_shell); !s)
-                                    return s;
+                            } else {
+                                if (headless_default_skybox_view && !skybox_shell_payload) {
+                                    if (auto s = stage_headless_skybox_view_default(*document, !export_sky_shell); !s)
+                                        return s;
+                                }
+                                if (created_fresh_document && captured_model_antialiased) {
+                                    if (auto s = document->edit_view().dom().set("render_settings.mip_filter", true); !s)
+                                        return lfs::Status::failure(std::move(s).error().with_context(
+                                            "stage default headless view mip_filter", LFS_SOURCE_SITE_CURRENT()));
+                                }
                             }
                             if (previous) {
                                 document->edit_scene_graph() =
@@ -10025,6 +10038,7 @@ namespace lfs::training {
                                                ? std::optional{popspa_step_parameters()}
                                                : std::nullopt;
                 const auto& step_params = popspa_params ? *popspa_params : params_.optimization;
+                strategy_->get_model().set_antialiased(step_params.mip_filter);
                 auto& gaussian_optimizer = active_gaussian_optimizer();
                 if (in_popspa) {
                     gaussian_optimizer.zero_grad(iter);

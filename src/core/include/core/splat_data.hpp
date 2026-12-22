@@ -257,6 +257,12 @@ namespace lfs::core {
         [[nodiscard]] int sh_degree_for_export(int requested_degree) const;
         float get_scene_scale() const { return _scene_scale; }
         void set_scene_scale(float scene_scale) { _scene_scale = scene_scale; }
+        [[nodiscard]] bool is_antialiased() const noexcept {
+            return _antialiased.load(std::memory_order_relaxed);
+        }
+        void set_antialiased(bool antialiased) noexcept {
+            _antialiased.store(antialiased, std::memory_order_relaxed);
+        }
         unsigned long size() const { return static_cast<unsigned long>(_means.shape()[0]); }
 
         // ========== Raw tensor access (for optimization) ==========
@@ -542,6 +548,7 @@ namespace lfs::core {
         int _active_sh_degree = 0;
         int _max_sh_degree = 0;
         float _scene_scale = 0.f;
+        std::atomic<bool> _antialiased{false};
 
         // Parameters — any new Tensor member must be added to detach_from_streams().
         Tensor _means;

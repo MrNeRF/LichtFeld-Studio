@@ -128,6 +128,7 @@ namespace lfs::io {
             const int max_sh = model.get_max_sh_degree();
             const int active_sh = model.get_active_sh_degree();
             const float scene_scale = model.get_scene_scale();
+            const bool antialiased = model.is_antialiased();
             const bool shN_q16 = model.shN_value_quantized();
             const bool encode_q16 = lfs::core::sh_value_quant::enabled() && !shN_q16;
             lfs::core::Tensor deleted = model.has_deleted_mask() ? std::move(model.deleted()) : lfs::core::Tensor{};
@@ -165,6 +166,7 @@ namespace lfs::io {
                                           scene_scale,
                                           lfs::core::SplatData::ShNLayout::Swizzled);
             migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));
+            migrated.set_antialiased(antialiased);
             if (deleted.is_valid()) {
                 migrated.deleted() = std::move(deleted);
                 migrated.refresh_deleted_count();

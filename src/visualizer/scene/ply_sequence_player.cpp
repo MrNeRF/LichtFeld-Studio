@@ -34,7 +34,8 @@ namespace lfs::vis {
 
     namespace {
         constexpr uint32_t PLY_SEQUENCE_CACHE_MAGIC = 0x4C465351; // "LFSQ"
-        constexpr uint32_t PLY_SEQUENCE_CACHE_VERSION = 1;
+        constexpr uint32_t PLY_SEQUENCE_CACHE_VERSION = 2;
+        constexpr uint64_t PLY_SEQUENCE_CACHE_FLAG_ANTIALIASED = 1ull << 0;
 
         struct PlySequenceCacheHeader {
             uint32_t magic = PLY_SEQUENCE_CACHE_MAGIC;
@@ -42,6 +43,7 @@ namespace lfs::vis {
             uint64_t source_size = 0;
             int64_t source_mtime_ns = 0;
             uint64_t source_key = 0;
+            uint64_t flags = 0;
         };
 
         [[nodiscard]] uint64_t fnv1a64(std::string_view text) {
@@ -162,6 +164,7 @@ namespace lfs::vis {
                     lfs::core::native_fs::remove(cache_path, ec);
                     return nullptr;
                 }
+                model->set_antialiased((actual_header.flags & PLY_SEQUENCE_CACHE_FLAG_ANTIALIASED) != 0);
                 return model;
             } catch (const std::exception&) {
                 error = lfs::core::detail::normalize_current_exception({
@@ -180,10 +183,13 @@ namespace lfs::vis {
         [[nodiscard]] bool writePlySequenceCache(const std::filesystem::path& source_path,
                                                  const lfs::core::SplatData& model,
                                                  std::string& error) {
-            const auto header = makePlySequenceCacheHeader(source_path);
+            auto header = makePlySequenceCacheHeader(source_path);
             if (!header) {
                 error = "source metadata unavailable";
                 return false;
+            }
+            if (model.is_antialiased()) {
+                header->flags |= PLY_SEQUENCE_CACHE_FLAG_ANTIALIASED;
             }
 
             const auto cache_path = plySequenceCachePath(*header);
@@ -981,7 +987,26 @@ namespace lfs::vis {
                     rendering->markDirty(DirtyFlag::SPLATS, FrameReason::SceneChange);
             }
         };
+        const auto sync_mip_filter_if_visible = [&](const size_t frame_index) {
+            if (synced_mip_filter_ || !rendering || frame_index >= sequence.frames.size())
+                return;
+            const auto& frame = sequence.frames[frame_index];
+            if (const auto resolved_node = resolvePlySequenceNode(scene, frame.node_uuid, frame.node_name); resolved_node) {
+                const auto* node = scene.getNodeById(*resolved_node);
+                if (node && node->model && node->model->is_antialiased() &&
+                    scene.isNodeEffectivelyVisible(node->id)) {
+                    auto settings = rendering->getSettings();
+                    if (!settings.mip_filter) {
+                        settings.mip_filter = true;
+                        rendering->updateSettings(settings);
+                        LOG_INFO("Synced viewer mip filter with PLY sequence: enabled");
+                    }
+                    synced_mip_filter_ = true;
+                }
+            }
+        };
         if (displayed_frame_ == display_frame) {
+            sync_mip_filter_if_visible(*display_frame);
             evict_excess();
             return;
         }
@@ -1011,6 +1036,7 @@ namespace lfs::vis {
         if (!set_frame_visibility(*display_frame, true)) {
             return;
         }
+        sync_mip_filter_if_visible(*display_frame);
         displayed_frame_ = display_frame;
         evict_excess();
         if (rendering)
@@ -1190,6 +1216,7 @@ namespace lfs::vis {
         size_t initial_frame = 0;
         {
             std::lock_guard lock(mutex_);
+            synced_mip_filter_ = false;
             paths_ = std::move(paths);
             residency_history_generation_ = op::undoHistory().generation();
             allocator_ = std::move(allocator);
@@ -1254,6 +1281,7 @@ namespace lfs::vis {
         resident_frame_limit_.store(MAX_STREAM_RESIDENT_FRAMES, std::memory_order_relaxed);
         largest_frame_bytes_.store(0, std::memory_order_relaxed);
         displayed_frame_.reset();
+        synced_mip_filter_ = false;
         paths_.clear();
         allocator_ = {};
         frame_states_.clear();

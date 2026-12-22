@@ -40,6 +40,7 @@ namespace lfs::io::project {
             std::byte{'L'}, std::byte{'T'}, std::byte{'2'}, std::byte{0}};
         constexpr std::size_t RAW_HEADER_BYTES = 40;
         constexpr std::size_t RAW_DESCRIPTOR_BYTES = 64;
+        constexpr std::uint32_t RAW_FLAG_ANTIALIASED = 1u << 0;
 
         std::uint16_t get_u16(const std::span<const std::byte> bytes, const std::size_t at) {
             return static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(bytes[at])) |
@@ -83,6 +84,7 @@ namespace lfs::io::project {
             int maximum = 0;
             float scene_scale = 0.0f;
             std::uint32_t count = 0;
+            bool antialiased = false;
             std::uint64_t manifest_bytes = 0;
         };
 
@@ -90,6 +92,7 @@ namespace lfs::io::project {
             int active = 0;
             int maximum = 0;
             float scene_scale = 0.0f;
+            bool antialiased = false;
             std::uint64_t manifest_bytes = 0;
             std::vector<RawTensor> descriptors;
             std::vector<lfs::core::SplatData::FrozenRange> ranges;
@@ -126,6 +129,7 @@ namespace lfs::io::project {
             const auto scene_bits = get_u32(bytes, 20);
             std::memcpy(&header.scene_scale, &scene_bits, sizeof(header.scene_scale));
             header.count = get_u32(bytes, 24);
+            header.antialiased = (get_u32(bytes, 28) & RAW_FLAG_ANTIALIASED) != 0;
             header.manifest_bytes = get_u64(bytes, 32);
             return header;
         }
@@ -163,6 +167,7 @@ namespace lfs::io::project {
             parsed.active = header->active;
             parsed.maximum = header->maximum;
             parsed.scene_scale = header->scene_scale;
+            parsed.antialiased = header->antialiased;
             parsed.manifest_bytes = header->manifest_bytes;
             const auto count = header->count;
             parsed.descriptors.reserve(count);
@@ -228,13 +233,17 @@ namespace lfs::io::project {
         splat_from_cpu_tensors(RawSplatManifest& parsed,
                                std::vector<lfs::core::Tensor> tensors,
                                lfs::core::SplatTensorAllocator allocator) {
-            return lfs::core::SplatData::from_raw_tensors(
+            auto splat = lfs::core::SplatData::from_raw_tensors(
                 parsed.active, parsed.maximum, parsed.scene_scale,
                 std::move(tensors[0]), std::move(tensors[1]),
                 std::move(tensors[2]), std::move(tensors[3]),
                 std::move(tensors[4]), std::move(tensors[5]),
                 std::move(tensors[6]), std::move(tensors[7]),
                 std::move(parsed.ranges), std::move(allocator));
+            if (splat && *splat) {
+                (*splat)->set_antialiased(parsed.antialiased);
+            }
+            return splat;
         }
 
         lfs::Result<std::unique_ptr<lfs::core::SplatData>> hydrate_raw(
@@ -751,6 +760,7 @@ namespace lfs::io::project {
             std::memcpy(&scene_bits, &scene_scale, sizeof(scene_bits));
             put_u32(bytes, 20, scene_bits);
             put_u32(bytes, 24, static_cast<std::uint32_t>(source.size()));
+            put_u32(bytes, 28, model.is_antialiased() ? RAW_FLAG_ANTIALIASED : 0u);
             put_u64(bytes, 32, data_start);
             put_u64(bytes, RAW_HEADER_BYTES + descriptor_bytes, model.frozen_ranges().size());
             for (std::size_t i = 0; i < model.frozen_ranges().size(); ++i) {

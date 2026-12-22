@@ -171,6 +171,7 @@ namespace lfs::vis::gui {
             cpu(model.deleted()), {}, {});
         if (!snapshot)
             throw std::runtime_error(lfs::format_for_developer(snapshot.error()));
+        (*snapshot)->set_antialiased(model.is_antialiased());
         if (options.format != "ply" && options.format != "spz")
             throw std::runtime_error("Unsupported splat drag format");
         const auto id = core::generate_uuid_v4().to_string();

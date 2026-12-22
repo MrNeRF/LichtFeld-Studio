@@ -926,6 +926,8 @@ namespace lfs::core {
         copy._max_sh_degree = _max_sh_degree;
         copy._active_sh_degree = _active_sh_degree;
         copy._scene_scale = _scene_scale;
+        copy._antialiased.store(_antialiased.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
         copy._means = copied(_means, "splat.positions");
         copy._sh0 = copied(_sh0, "splat.sh0");
         copy._shN = copied(_shN, "splat.shN");
@@ -955,6 +957,8 @@ namespace lfs::core {
         view._active_sh_degree = _active_sh_degree;
         view._max_sh_degree = _max_sh_degree;
         view._scene_scale = _scene_scale;
+        view._antialiased.store(_antialiased.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
         view._means = std::move(means);
         view._rotation = std::move(rotations);
         view._opacity = std::move(logits);
@@ -1015,6 +1019,8 @@ namespace lfs::core {
         copy._max_sh_degree = _max_sh_degree;
         copy._active_sh_degree = _active_sh_degree;
         copy._scene_scale = _scene_scale;
+        copy._antialiased.store(_antialiased.load(std::memory_order_relaxed),
+                                std::memory_order_relaxed);
         copy._means = clone_tensor(_means);
         copy._sh0 = clone_tensor(_sh0);
         copy._shN = clone_tensor(_shN);
@@ -1044,6 +1050,7 @@ namespace lfs::core {
         : _active_sh_degree(other._active_sh_degree),
           _max_sh_degree(other._max_sh_degree),
           _scene_scale(other._scene_scale),
+          _antialiased(other._antialiased.load(std::memory_order_relaxed)),
           _means(std::move(other._means)),
           _sh0(std::move(other._sh0)),
           _shN(std::move(other._shN)),
@@ -1068,6 +1075,7 @@ namespace lfs::core {
         other._active_sh_degree = 0;
         other._max_sh_degree = 0;
         other._scene_scale = 0.0f;
+        other._antialiased.store(false, std::memory_order_relaxed);
         other._deleted_count.store(0, std::memory_order_relaxed);
         other._deleted_mask_version.store(0, std::memory_order_relaxed);
         other._param_layout_generation = 0;
@@ -1080,6 +1088,8 @@ namespace lfs::core {
             _active_sh_degree = other._active_sh_degree;
             _max_sh_degree = other._max_sh_degree;
             _scene_scale = other._scene_scale;
+            _antialiased.store(other._antialiased.load(std::memory_order_relaxed),
+                               std::memory_order_relaxed);
 
             // Move tensors
             _means = std::move(other._means);
@@ -1110,6 +1120,7 @@ namespace lfs::core {
             other._deleted_mask_version.store(0, std::memory_order_relaxed);
             other._param_layout_generation = 0;
             other._frozen_ranges.clear();
+            other._antialiased.store(false, std::memory_order_relaxed);
         }
         return *this;
     }
@@ -1936,15 +1947,18 @@ namespace lfs::core {
         if (!_deleted.is_valid()) {
             return size();
         }
-        return size() - static_cast<unsigned long>(_deleted.sum_scalar());
+        const size_t deleted_n = _deleted.count_nonzero();
+        const size_t total = static_cast<size_t>(size());
+        return static_cast<unsigned long>(deleted_n < total ? total - deleted_n : 0);
     }
 
     void SplatData::refresh_deleted_count() {
-        // sum_scalar() reduces + syncs, so this must run on the thread that owns the
-        // mask (the trainer), never the render thread. Re-deriving from the live mask
+        // count_nonzero() reduces + syncs with exact integer precision (no float32
+        // rounding above 2^24), so this must run on the thread that owns the mask
+        // (the trainer), never the render thread. Re-deriving from the live mask
         // each call keeps the cache correct regardless of which path mutated _deleted.
         _deleted_count.store(
-            _deleted.is_valid() ? static_cast<std::size_t>(_deleted.sum_scalar()) : 0,
+            _deleted.is_valid() ? _deleted.count_nonzero() : 0,
             std::memory_order_relaxed);
     }
 
@@ -1968,6 +1982,7 @@ namespace lfs::core {
         const Tensor newly_deleted = mask && _deleted.logical_not();
         const Tensor updated = _deleted || mask;
         _deleted.copy_from(updated);
+        refresh_deleted_count();
         _deleted_mask_version.fetch_add(1, std::memory_order_relaxed);
         return newly_deleted;
     }
@@ -1985,6 +2000,7 @@ namespace lfs::core {
 
         const Tensor updated = _deleted && mask.logical_not();
         _deleted.copy_from(updated);
+        refresh_deleted_count();
         _deleted_mask_version.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -2123,7 +2139,7 @@ namespace lfs::core {
         }
 
         const auto keep_mask = _deleted.logical_not();
-        const size_t new_size = static_cast<size_t>(keep_mask.sum_scalar());
+        const size_t new_size = keep_mask.count_nonzero();
 
         // Nothing to delete
         if (new_size == old_size) {
@@ -2681,6 +2697,7 @@ namespace lfs::core {
         _max_sh_degree = max_sh;
         _active_sh_degree = active_sh;
         _scene_scale = scene_scale;
+        _antialiased.store(false, std::memory_order_relaxed);
 
         const auto milliseconds =
             [](const auto begin, const auto end) {
@@ -2900,7 +2917,7 @@ namespace lfs::core {
             if (deleted.is_valid()) {
                 auto deleted_bool = std::move(deleted).to(DataType::Bool);
                 result->_deleted_count.store(
-                    static_cast<size_t>(deleted_bool.sum_scalar()), std::memory_order_relaxed);
+                    deleted_bool.count_nonzero(), std::memory_order_relaxed);
                 result->_deleted = std::move(deleted_bool).cuda();
             }
             if (densification.is_valid() && densification.numel() > 0)
@@ -3267,6 +3284,7 @@ namespace lfs::core {
                 capacity > 0 ? SplatData::ShNLayout::Swizzled
                              : SplatData::ShNLayout::Canonical);
             result.set_tensor_allocator(std::move(tensor_allocator));
+            result.set_antialiased(params.optimization.mip_filter);
             if (direct_q16) {
                 result.shN_value_bounds() = std::move(shN_bounds_);
                 result.shN_value_bounds().set_name("splat.shN_value_bounds");

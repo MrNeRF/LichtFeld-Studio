@@ -1578,8 +1578,24 @@ namespace lfs::core {
             result.model->set_active_sh_degree(stats.max_active_sh_degree);
             result.needs_memory_pool_trim = commit_combined_model_q16(*result.model, allocator);
         }
+        bool combined_antialiased = false;
+        bool saw_visible_input = false;
+        for (const auto& model_ptr : models) {
+            const size_t total_rows = static_cast<size_t>(model_ptr->size());
+            const size_t deleted_rows = model_ptr->has_deleted_mask()
+                                            ? std::min(model_ptr->deleted_count(), total_rows)
+                                            : 0;
+            if (total_rows > deleted_rows) {
+                combined_antialiased = saw_visible_input
+                                           ? (combined_antialiased && model_ptr->is_antialiased())
+                                           : model_ptr->is_antialiased();
+                saw_visible_input = true;
+            }
+        }
+        result.model->set_antialiased(combined_antialiased);
         if (has_any_deleted) {
             result.model->deleted() = std::move(deleted);
+            result.model->refresh_deleted_count();
         }
         result.inputs = std::move(inputs);
         return result;
@@ -1825,7 +1841,8 @@ namespace lfs::core {
                 const size_t gaussian_count = static_cast<size_t>(node->model->size());
                 consolidated_node_slots_.push_back({.id = node->id,
                                                     .gaussian_count = gaussian_count,
-                                                    .active_sh_degree = node->model->get_active_sh_degree()});
+                                                    .active_sh_degree = node->model->get_active_sh_degree(),
+                                                    .antialiased = node->model->is_antialiased()});
                 consolidated_gaussians += gaussian_count;
                 (void)retireCombinedModelIfInFlight(std::move(node->model));
                 ++consolidated;
@@ -1870,12 +1887,14 @@ namespace lfs::core {
         bool found = false;
         size_t count = 0;
         int active_sh_degree = combined.get_active_sh_degree();
+        bool slot_antialiased = combined.is_antialiased();
         for (const auto& slot : consolidated_node_slots_) {
             if (slot.id == node->id) {
                 found = true;
                 count = slot.gaussian_count;
                 if (slot.active_sh_degree >= 0)
                     active_sh_degree = slot.active_sh_degree;
+                slot_antialiased = slot.antialiased;
                 break;
             }
             start += slot.gaussian_count;
@@ -1900,6 +1919,7 @@ namespace lfs::core {
 
         auto extracted = extract_by_mask(combined, keep);
         extracted.set_active_sh_degree(std::clamp(active_sh_degree, 0, extracted.get_max_sh_degree()));
+        extracted.set_antialiased(slot_antialiased);
         const size_t kept = static_cast<size_t>(keep.count_nonzero());
         assert(static_cast<size_t>(extracted.size()) == kept);
         assert(kept <= count);
@@ -1959,13 +1979,58 @@ namespace lfs::core {
             return std::nullopt;
         }
 
+        Tensor deleted_mask_snapshot;
+        if (cached_combined_->has_deleted_mask() &&
+            cached_combined_->deleted().numel() == static_cast<size_t>(cached_combined_->size())) {
+            deleted_mask_snapshot = cached_combined_->deleted().clone();
+        }
+
         return ConsolidatedCompactionSnapshot{
             .model = cached_combined_,
             .slots = std::move(slots),
             .generation = consolidated_generation_,
+            .deleted_mask_version = cached_combined_->deleted_mask_version(),
+            .deleted_mask = std::move(deleted_mask_snapshot),
             .allocator = combined_model_allocator_,
         };
     }
+
+    namespace {
+        [[nodiscard]] bool compute_slot_antialiased(
+            const std::vector<Scene::ConsolidatedNodeSlot>& slots,
+            const std::vector<bool>& deleted_host,
+            const size_t total_rows,
+            const bool skip_null_slots) {
+            bool result = false;
+            bool saw_visible = false;
+            size_t offset = 0;
+            for (const auto& slot : slots) {
+                if (offset >= total_rows) {
+                    break;
+                }
+                const size_t count = std::min(slot.gaussian_count, total_rows - offset);
+                if ((!skip_null_slots || slot.id != NULL_NODE) && count > 0) {
+                    bool has_visible = true;
+                    if (!deleted_host.empty()) {
+                        has_visible = false;
+                        const size_t end = std::min(offset + count, deleted_host.size());
+                        for (size_t row = offset; row < end; ++row) {
+                            if (!deleted_host[row]) {
+                                has_visible = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (has_visible) {
+                        result = saw_visible ? (result && slot.antialiased) : slot.antialiased;
+                        saw_visible = true;
+                    }
+                }
+                offset += slot.gaussian_count;
+            }
+            return result;
+        }
+    } // namespace
 
     std::shared_ptr<lfs::core::SplatData> Scene::compactConsolidatedSnapshot(
         const ConsolidatedCompactionSnapshot& snapshot,
@@ -1999,7 +2064,10 @@ namespace lfs::core {
                 live_ranges.push_back({.src_start = src_offset,
                                        .count = count,
                                        .dst_start = dst_offset});
-                compacted_slots.push_back({.id = slot.id, .gaussian_count = count, .active_sh_degree = slot.active_sh_degree});
+                compacted_slots.push_back({.id = slot.id,
+                                           .gaussian_count = count,
+                                           .active_sh_degree = slot.active_sh_degree,
+                                           .antialiased = slot.antialiased});
                 dst_offset += count;
             }
             src_offset += slot.gaussian_count;
@@ -2027,10 +2095,11 @@ namespace lfs::core {
         };
 
         Tensor deleted;
-        if (source->has_deleted_mask() && source->deleted().numel() == old_size) {
+        if (snapshot.deleted_mask.is_valid() && snapshot.deleted_mask.numel() == old_size) {
             deleted = Tensor::empty({new_size}, device, DataType::Bool);
             for (const auto& range : live_ranges) {
-                deleted.slice(0, range.dst_start, range.dst_start + range.count).copy_from(source->deleted().slice(0, range.src_start, range.src_start + range.count));
+                deleted.slice(0, range.dst_start, range.dst_start + range.count)
+                    .copy_from(snapshot.deleted_mask.slice(0, range.src_start, range.src_start + range.count));
             }
         }
 
@@ -2090,12 +2159,18 @@ namespace lfs::core {
             source->get_scene_scale(),
             shN_layout);
         compacted->set_active_sh_degree(source->get_active_sh_degree());
+        const auto deleted_host = deleted.is_valid()
+                                      ? deleted.cpu().to_vector_bool()
+                                      : std::vector<bool>{};
+        compacted->set_antialiased(
+            compute_slot_antialiased(compacted_slots, deleted_host, new_size, false));
         if (commit_combined_model_q16(*compacted, snapshot.allocator)) {
             Tensor::trim_memory_pool();
         }
 
         if (deleted.is_valid()) {
             compacted->deleted() = std::move(deleted);
+            compacted->refresh_deleted_count();
         }
 
         const auto& frozen_ranges = source->frozen_ranges();
@@ -2141,9 +2216,12 @@ namespace lfs::core {
 
     bool Scene::installConsolidatedCompaction(const std::shared_ptr<lfs::core::SplatData>& model,
                                               std::vector<ConsolidatedNodeSlot> slots,
-                                              const uint64_t generation) {
+                                              const uint64_t generation,
+                                              const std::optional<uint64_t> expected_deleted_mask_version) {
         std::lock_guard<std::mutex> lock(combined_model_mutex_);
-        if (!consolidated_ || generation != consolidated_generation_) {
+        if (!consolidated_ || generation != consolidated_generation_ ||
+            (expected_deleted_mask_version.has_value() && cached_combined_ &&
+             cached_combined_->deleted_mask_version() != *expected_deleted_mask_version)) {
             return false;
         }
 
@@ -2794,9 +2872,12 @@ namespace lfs::core {
                 throw std::runtime_error(std::format("Cannot capture the LOD model: {}", leaves.error().detail()));
             auto flat = std::make_shared<SplatData>(std::move(*leaves));
             flat->set_active_sh_degree(std::clamp(active_sh_degree, 0, flat->get_max_sh_degree()));
+            flat->set_antialiased(antialiased);
             return flat;
         }
-        if (row_offset == 0 && row_count == data->size() && active_sh_degree == data->get_active_sh_degree())
+        if (row_offset == 0 && row_count == data->size() &&
+            active_sh_degree == data->get_active_sh_degree() &&
+            antialiased == data->is_antialiased())
             return data;
         auto keep = Tensor::zeros_bool({static_cast<size_t>(data->size())}, data->means_raw().device());
         if (row_count > 0)
@@ -2805,6 +2886,7 @@ namespace lfs::core {
             keep = keep.logical_and(data->deleted().logical_not());
         auto extracted = std::make_shared<SplatData>(extract_by_mask(*data, keep));
         extracted->set_active_sh_degree(std::clamp(active_sh_degree, 0, extracted->get_max_sh_degree()));
+        extracted->set_antialiased(antialiased);
         return extracted;
     }
 
@@ -2868,13 +2950,15 @@ namespace lfs::core {
                 if (combined_copy) {
                     const auto& slot = consolidated_node_slots_[visible_slot.slot_index];
                     result.push_back({combined_copy, getWorldTransform(node.id), offsets[visible_slot.slot_index],
-                                      slot.gaussian_count, slot.active_sh_degree >= 0 ? slot.active_sh_degree : combined->get_active_sh_degree()});
+                                      slot.gaussian_count, slot.active_sh_degree >= 0 ? slot.active_sh_degree : combined->get_active_sh_degree(),
+                                      slot.antialiased});
                 } else {
                     copied_cuda |= node.model->means_raw().device() == Device::CUDA;
                     auto copy = std::make_shared<SplatData>(node.model->clone());
                     copy->set_frozen_ranges(node.model->frozen_ranges());
                     result.push_back({std::move(copy), getWorldTransform(node.id), 0,
-                                      static_cast<size_t>(node.model->size()), node.model->get_active_sh_degree()});
+                                      static_cast<size_t>(node.model->size()), node.model->get_active_sh_degree(),
+                                      node.model->is_antialiased()});
                 }
             }
             if (copied_cuda) {
@@ -3052,6 +3136,12 @@ namespace lfs::core {
             cached_visible_selection_indices_.reset();
             invalidateVisibleSelectionMaskCache();
             rebuildConsolidatedTransformIndices();
+            const bool has_deleted =
+                cached_combined_->has_deleted_mask() && cached_combined_->deleted_count() > 0;
+            const auto deleted_host =
+                has_deleted ? cached_combined_->deleted().cpu().to_vector_bool() : std::vector<bool>{};
+            cached_combined_->set_antialiased(compute_slot_antialiased(
+                consolidated_node_slots_, deleted_host, static_cast<size_t>(cached_combined_->size()), true));
             model_cache_valid_.store(true, std::memory_order_release);
             return;
         }
@@ -3256,6 +3346,30 @@ namespace lfs::core {
             }
         }
         return degrees;
+    }
+
+    std::vector<uint8_t> Scene::getVisibleNodeAntialiased() const {
+        std::vector<uint8_t> flags;
+        // Same slot ordering as getVisibleNodeTransforms / getVisibleNodeActiveShDegrees.
+        if (const auto slot_ids = retainedModelSlotIds(); !slot_ids.empty()) {
+            flags.reserve(slot_ids.size());
+            for (const NodeId id : slot_ids) {
+                const auto* node = getNodeById(id);
+                flags.push_back(node && node->model && node->model->is_antialiased() ? 1u : 0u);
+            }
+        } else if (consolidated_ && !consolidated_node_slots_.empty()) {
+            flags.reserve(consolidated_node_slots_.size());
+            for (const auto& slot : consolidated_node_slots_) {
+                flags.push_back(slot.antialiased ? 1u : 0u);
+            }
+        } else {
+            for (const auto& node : nodes_) {
+                if (node->model && isNodeEffectivelyVisible(node->id)) {
+                    flags.push_back(node->model->is_antialiased() ? 1u : 0u);
+                }
+            }
+        }
+        return flags;
     }
 
     std::shared_ptr<lfs::core::Tensor> Scene::getTransformIndices() const {
@@ -4014,6 +4128,30 @@ namespace lfs::core {
         }
     }
 
+    void Scene::setConsolidatedAntialiased(const bool antialiased) {
+        bool mutated = false;
+        {
+            std::lock_guard<std::mutex> lock(combined_model_mutex_);
+            if (!consolidated_ || !cached_combined_) {
+                return;
+            }
+            for (auto& slot : consolidated_node_slots_) {
+                if (slot.id != NULL_NODE && slot.antialiased != antialiased) {
+                    slot.antialiased = antialiased;
+                    markPayloadDiverged(slot.id);
+                    mutated = true;
+                }
+            }
+            if (mutated) {
+                cached_combined_->set_antialiased(antialiased);
+                ++consolidated_generation_;
+            }
+        }
+        if (mutated) {
+            notifyMutation(MutationType::MODEL_CHANGED);
+        }
+    }
+
     size_t Scene::applyDeleted() {
         // SplatData::apply_deleted() restores one model when its own gather
         // fails. Validate every model first as well, so a later invalid mask
@@ -4050,7 +4188,7 @@ namespace lfs::core {
 
             try {
                 const auto keep_mask = mask.logical_not();
-                if (keep_mask.sum_scalar() == 0) {
+                if (keep_mask.count_nonzero() == 0) {
                     LOG_WARN("applyDeleted: node '{}' would lose all gaussians, aborting", node->name);
                     return 0;
                 }
@@ -5742,6 +5880,12 @@ namespace lfs::core {
             max_sh = std::max(max_sh, storage_degree(*model));
             max_active_sh = std::max(max_active_sh, std::min(model->get_active_sh_degree(), storage_degree(*model)));
         }
+        bool merged_antialiased = false;
+        bool saw_visible_input = false;
+        const auto record_antialiased = [&](const bool antialiased) {
+            merged_antialiased = saw_visible_input ? (merged_antialiased && antialiased) : antialiased;
+            saw_visible_input = true;
+        };
 
         static const glm::mat4 IDENTITY{1.0f};
         const bool all_identity = std::all_of(
@@ -5780,11 +5924,12 @@ namespace lfs::core {
                     (src.shN_value_quantized() && src.shN_value_bounds().is_valid())
                         ? src.shN_value_bounds().clone()
                         : lfs::core::Tensor{});
+                result->set_antialiased(src.is_antialiased());
                 return limit_degree(std::move(result));
             }
 
             const auto keep_mask = src.deleted().logical_not();
-            const size_t visible = static_cast<size_t>(keep_mask.sum_scalar());
+            const size_t visible = keep_mask.count_nonzero();
             if (visible == 0) {
                 return nullptr;
             }
@@ -5812,6 +5957,7 @@ namespace lfs::core {
                     src.get_scene_scale(),
                     lfs::core::SplatData::ShNLayout::Canonical);
                 result->set_active_sh_degree(active_sh);
+                result->set_antialiased(src.is_antialiased());
                 return limit_degree(std::move(result));
             }
 
@@ -5847,6 +5993,7 @@ namespace lfs::core {
                 src.get_scene_scale(),
                 lfs::core::SplatData::ShNLayout::Swizzled);
             result->set_active_sh_degree(active_sh);
+            result->set_antialiased(src.is_antialiased());
             return limit_degree(std::move(result));
         };
 
@@ -5900,6 +6047,9 @@ namespace lfs::core {
             }
         };
         const auto finish_merge = [&](std::unique_ptr<SplatData> result) {
+            if (result) {
+                result->set_antialiased(merged_antialiased);
+            }
             if (motion && !motion->empty()) {
                 result->temporal_rows = std::move(motion);
                 result->temporal_time_range = temporal->first->temporal_time_range;
@@ -5930,6 +6080,7 @@ namespace lfs::core {
                         (src->shN_value_quantized() && src->shN_value_bounds().is_valid())
                             ? src->shN_value_bounds()
                             : lfs::core::Tensor{});
+                    result->set_antialiased(src->is_antialiased());
                     if (src->lod_tree) {
                         result->lod_tree =
                             std::make_unique<lfs::core::SplatLodTree>(
@@ -5952,6 +6103,9 @@ namespace lfs::core {
                 const size_t visible = model->has_deleted_mask()
                                            ? static_cast<size_t>(model->visible_count())
                                            : static_cast<size_t>(model->size());
+                if (visible > 0) {
+                    record_antialiased(model->is_antialiased());
+                }
                 total_visible += visible;
                 total_scale += model->get_scene_scale();
                 max_active_sh_identity = std::max(max_active_sh_identity, std::min(model->get_active_sh_degree(), storage_degree(*model)));
@@ -6060,6 +6214,7 @@ namespace lfs::core {
                 total_scale += model->get_scene_scale();
                 continue;
             }
+            record_antialiased(transformed->is_antialiased());
 
             try {
                 lfs::core::transform(*transformed, world_transform);

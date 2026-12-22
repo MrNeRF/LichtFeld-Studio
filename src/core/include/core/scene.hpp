@@ -695,6 +695,7 @@ namespace lfs::core {
         // Gallery imports retain source precision independently of the render cache.
         void preserveSourceModels() { preserve_source_models_ = true; }
         [[nodiscard]] bool isConsolidated() const { return consolidated_; }
+        void setConsolidatedAntialiased(bool antialiased);
         // Copy one SPLAT node's combined-model range (walks NULL_NODE slots).
         [[nodiscard]] std::unique_ptr<lfs::core::SplatData>
         extractConsolidatedNodeModel(const Uuid& uuid) const;
@@ -704,12 +705,15 @@ namespace lfs::core {
             NodeId id = NULL_NODE;
             size_t gaussian_count = 0;
             int active_sh_degree = -1; // Legacy snapshots fall back to the combined degree.
+            bool antialiased = false;
         };
 
         struct ConsolidatedCompactionSnapshot {
             std::shared_ptr<const lfs::core::SplatData> model;
             std::vector<ConsolidatedNodeSlot> slots;
             uint64_t generation = 0;
+            uint64_t deleted_mask_version = 0;
+            Tensor deleted_mask;
             SplatTensorAllocator allocator;
         };
 
@@ -719,7 +723,8 @@ namespace lfs::core {
             std::vector<ConsolidatedNodeSlot>& compacted_slots);
         [[nodiscard]] bool installConsolidatedCompaction(const std::shared_ptr<lfs::core::SplatData>& model,
                                                          std::vector<ConsolidatedNodeSlot> slots,
-                                                         uint64_t generation);
+                                                         uint64_t generation,
+                                                         std::optional<uint64_t> expected_deleted_mask_version = std::nullopt);
 
         struct VisibleSplatNodeSlot {
             const SceneNode* node = nullptr;
@@ -734,6 +739,7 @@ namespace lfs::core {
             size_t row_offset = 0;
             size_t row_count = 0;
             int active_sh_degree = 0;
+            bool antialiased = false;
             // Worker-side extraction; never touches the live Scene.
             [[nodiscard]] LFS_CORE_API std::shared_ptr<lfs::core::SplatData> materialize() const;
         };
@@ -784,6 +790,7 @@ namespace lfs::core {
 
         std::vector<glm::mat4> getVisibleNodeTransforms() const;
         [[nodiscard]] std::vector<int> getVisibleNodeActiveShDegrees() const;
+        [[nodiscard]] std::vector<uint8_t> getVisibleNodeAntialiased() const;
         std::shared_ptr<lfs::core::Tensor> getTransformIndices() const;
         [[nodiscard]] int getVisibleNodeIndex(const std::string& name) const;
         [[nodiscard]] int getVisibleNodeIndex(NodeId node_id) const;
