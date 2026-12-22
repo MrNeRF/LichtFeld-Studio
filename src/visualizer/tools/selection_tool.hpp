@@ -40,6 +40,7 @@ namespace lfs::vis::tools {
         // Explicit half-width override (0 for an unbounded slab or when using automatic finite sizing).
         [[nodiscard]] float getDepthFrustumHalfWidth() const { return depth_box_half_width_.value_or(0.0f); }
         [[nodiscard]] bool usesAutoDepthBox() const { return !depth_box_half_width_.has_value(); }
+        [[nodiscard]] bool isDepthFilterOrthographic() const { return orthographicView(); }
         void setDepthFilterEnabled(bool enabled);
         // Updates enabled/near/far from the GUI while keeping explicit positive box widths
         // and recovering automatic finite sizing from a 0.0f unbounded slab.
@@ -114,6 +115,7 @@ namespace lfs::vis::tools {
         static constexpr float DEPTH_MIN = kDepthFilterMinRange;
         static constexpr float DEPTH_MAX = kDepthFilterMaxDistance;
 
+        void recoverAutoDepthBoxIfUnbounded();
         void storeDepthFilterRange(float depth_near, float depth_far,
                                    std::optional<float> frustum_half_width, bool signed_near);
         // Enabling in an independent split view hands the box to the focused pane.

@@ -225,9 +225,9 @@ def test_selection_controls_show_for_selection_modes(selection_controls_module):
     assert model.bound_binds["selection_depth_near_str"][0]() == "0.25"
     assert model.bound_binds["selection_depth_far_str"][0]() == "7.50"
     assert model.bound_funcs["selection_depth_near_slider_min"]() == "0.000"
-    assert model.bound_funcs["selection_depth_near_slider_max"]() == "7.490"
-    assert model.bound_funcs["selection_depth_far_slider_min"]() == "0.260"
-    assert model.bound_funcs["selection_depth_far_slider_max"]() == "27.500"
+    assert model.bound_funcs["selection_depth_near_slider_max"]() == "10.000"
+    assert model.bound_funcs["selection_depth_far_slider_min"]() == "0.000"
+    assert model.bound_funcs["selection_depth_far_slider_max"]() == "10.000"
 
     state.active_submode = "lasso"
     panel.update(doc)
@@ -246,7 +246,7 @@ def test_selection_depth_fallback_far_defaults_to_6(selection_controls_module):
 
     assert model.bound_binds["selection_depth_near_str"][0]() == "0.00"
     assert model.bound_binds["selection_depth_far_str"][0]() == "6.00"
-    assert model.bound_funcs["selection_depth_far_slider_max"]() == "26.000"
+    assert model.bound_funcs["selection_depth_far_slider_max"]() == "10.000"
 
 
 def test_selection_depth_toggle_and_sliders_use_selection_api(selection_controls_module):
@@ -497,15 +497,52 @@ def test_selection_depth_sliders_fit_the_scale_of_the_range(selection_controls_m
     state.depth_near, state.depth_far = near, far
     _panel, model, _doc = _mounted_panel(module)
 
-    near_min, near_max, _step = _slider(model, "near")
+    near_min, near_max, near_step = _slider(model, "near")
     far_min, far_max, step = _slider(model, "far")
 
-    # The whole way to the eye and to the other plane is reachable in one drag, at any scale.
+    # Both sliders share one discrete ruler spanning from 0 past far so neither slider moves
+    # the opposite thumb when the other bound changes.
+    assert (near_min, near_max, near_step) == (far_min, far_max, step)
     assert near_min == 0.0
-    assert near_max == pytest.approx(far - 0.01, abs=1e-3)
-    assert far_min == pytest.approx(near + 0.01, abs=1e-3)
     assert far < far_max <= max(10.0 * far, 1.0) or far == far_max == 1000.0
     assert step <= max(0.02 * far, 0.001)
+
+
+def test_selection_depth_alt_scroll_leaves_near_slider_still(selection_controls_module):
+    module, state = selection_controls_module
+    state.depth_enabled = True
+    state.depth_near, state.depth_far = 2.78, 7.5
+    panel, model, doc = _mounted_panel(module)
+
+    near_before = _slider(model, "near")
+    far_before = _slider(model, "far")
+    assert near_before == far_before == (0.0, 10.0, 0.02)
+
+    # Scrolling Far back and forth within the ruler never rescales or moves the Near slider.
+    for scrolled_far in (3.26, 6.15, 9.21, 4.50, 8.80, 2.85):
+        state.depth_far = scrolled_far
+        model.handle.dirty_calls.clear()
+        panel.update(doc)
+        assert _slider(model, "near") == near_before
+        assert _slider(model, "far") == far_before
+        assert "selection_depth_near_value" not in model.handle.dirty_calls
+        assert "selection_depth_near_slider_max" not in model.handle.dirty_calls
+        assert "selection_depth_far_value" in model.handle.dirty_calls
+
+    # Pushing past 10.0 expands once to 20.0, then stays rock-solid across [2.8..19.5].
+    state.depth_far = 14.05
+    panel.update(doc)
+    for _ in range(module._DEPTH_SLIDER_ECHO_UPDATES):
+        panel.update(doc)
+    expanded = _slider(model, "near")
+    assert expanded == _slider(model, "far") == (0.0, 20.0, 0.05)
+    for scrolled_far in (6.15, 17.55, 5.07, 12.30, 9.38):
+        state.depth_far = scrolled_far
+        model.handle.dirty_calls.clear()
+        panel.update(doc)
+        assert _slider(model, "near") == expanded
+        assert "selection_depth_near_value" not in model.handle.dirty_calls
+        assert "selection_depth_near_slider_max" not in model.handle.dirty_calls
 
 
 # Catches the thumb running away from the pointer because the range recentered under it.
@@ -515,17 +552,144 @@ def test_selection_depth_slider_range_holds_still_during_a_drag(selection_contro
     panel, model, doc = _mounted_panel(module)
     set_far = model.bound_binds["selection_depth_far_value"][1]
     pressed_range = _slider(model, "far")
+    assert pressed_range == (0.0, 10.0, 0.02)
 
     doc.sliders["far"].emit("mousedown")
-    for value in ("9.01", "15.01", "27.5"):
+    for value in ("8.50", "9.50", "10.00"):
         set_far(value)
         panel.update(doc)
         assert _slider(model, "far") == pressed_range
-    assert state.depth_far == pytest.approx(27.5)
+    assert state.depth_far == pytest.approx(10.0)
 
+    # Releasing at the right edge of the track steps up to the next ruler ceiling.
     doc.sliders["far"].emit("dragend")
     panel.update(doc)
-    assert _slider(model, "far")[1] > 27.5
+    assert _slider(model, "far")[1] == 20.0
+
+    # Releasing mid-track leaves the ruler unchanged.
+    doc.sliders["far"].emit("mousedown")
+    set_far("15.00")
+    panel.update(doc)
+    doc.sliders["far"].emit("dragend")
+    panel.update(doc)
+    assert _slider(model, "far")[1] == 20.0
+
+
+def test_selection_depth_near_drag_never_expands_far_ruler(selection_controls_module):
+    module, state = selection_controls_module
+    state.depth_enabled = True
+    state.depth_near, state.depth_far = 2.0, 10.0
+    panel, model, doc = _mounted_panel(module)
+    # Place Far right on the [0, 10] upper edge via external update (e.g. Alt+scroll).
+    state.depth_far = 10.0
+    panel._slider_scale_high = 10.0
+    panel._slider_ranges = {
+        "near": module._slider_range(0.0, 10.0),
+        "far": module._slider_range(0.0, 10.0),
+    }
+
+    set_near = model.bound_binds["selection_depth_near_value"][1]
+    doc.sliders["near"].emit("mousedown")
+    set_near("1.0")
+    panel.update(doc)
+    doc.sliders["near"].emit("dragend")
+    panel.update(doc)
+    assert _slider(model, "far")[1] == 10.0
+    assert _slider(model, "near")[1] == 10.0
+
+
+def test_selection_depth_orthographic_negative_range_expands_into_positive(selection_controls_module, monkeypatch):
+    module, state = selection_controls_module
+    lf_stub = sys.modules["lichtfeld"]
+    monkeypatch.setattr(lf_stub, "is_orthographic", lambda: True, raising=False)
+    state.depth_enabled = True
+    state.depth_near, state.depth_far = -200.0, -50.0
+    panel, model, doc = _mounted_panel(module)
+
+    low, high, _step = _slider(model, "far")
+    assert low <= -200.0
+    assert high > 0.0
+
+    set_far = model.bound_binds["selection_depth_far_value"][1]
+    doc.sliders["far"].emit("mousedown")
+    set_far(str(high))
+    panel.update(doc)
+    doc.sliders["far"].emit("dragend")
+    panel.update(doc)
+    assert state.depth_far == pytest.approx(high)
+    assert _slider(model, "far")[1] > high
+
+    # Repeatedly dragging Near more negative keeps positive headroom scaled with |Near|.
+    state.depth_near, state.depth_far = -1.0, 1.0
+    panel2, model2, doc2 = _mounted_panel(module)
+    set_near2 = model2.bound_binds["selection_depth_near_value"][1]
+    for target_near in (-10.0, -100.0, -200.0, -1000.0):
+        doc2.sliders["near"].emit("mousedown")
+        set_near2(str(target_near))
+        panel2.update(doc2)
+        doc2.sliders["near"].emit("dragend")
+        panel2.update(doc2)
+        assert _slider(model2, "far")[1] >= abs(target_near) * 0.5
+
+
+def test_selection_depth_owner_projection_overrides_global_orthographic(selection_controls_module, monkeypatch):
+    module, state = selection_controls_module
+    lf_stub = sys.modules["lichtfeld"]
+    monkeypatch.setattr(lf_stub, "is_orthographic", lambda: True, raising=False)
+    monkeypatch.setattr(lf_stub.selection, "is_depth_filter_orthographic", lambda: False, raising=False)
+    state.depth_enabled = True
+    state.depth_near, state.depth_far = 0.5, 10.0
+    _panel, model, _doc = _mounted_panel(module)
+    # Perspective GT camera under global orthographic still clamps the slider floor to 0.
+    assert _slider(model, "near")[0] == 0.0
+    assert _slider(model, "far")[0] == 0.0
+
+
+def test_selection_depth_crossing_clamp_ignores_rmlui_rounding_echo(selection_controls_module):
+    module, state = selection_controls_module
+    state.depth_enabled = True
+    state.depth_near, state.depth_far = 47.3, 150.24
+    panel, model, doc = _mounted_panel(module)
+    assert _slider(model, "near") == (0.0, 200.0, 0.5)
+
+    set_near = model.bound_binds["selection_depth_near_value"][1]
+    doc.sliders["near"].emit("mousedown")
+    set_near("195.0")
+    assert state.depth_near == pytest.approx(150.23)
+    # RmlUi snaps programmatic 150.230 to 150.0 on the 0.5 grid and echoes a change event.
+    set_near("150.0")
+    assert state.depth_near == pytest.approx(150.23)
+    # A genuine user drag away from the clamp still takes effect immediately.
+    set_near("149.5")
+    assert state.depth_near == pytest.approx(149.5)
+    doc.sliders["near"].emit("dragend")
+
+    state.depth_near, state.depth_far = 47.3, 150.24
+    panel.update(doc)
+    set_far = model.bound_binds["selection_depth_far_value"][1]
+    doc.sliders["far"].emit("mousedown")
+    set_far("10.0")
+    assert state.depth_far == pytest.approx(47.31)
+    set_far("47.5")
+    assert state.depth_far == pytest.approx(47.31)
+    set_far("48.0")
+    assert state.depth_far == pytest.approx(48.0)
+    doc.sliders["far"].emit("dragend")
+
+    # Half-step boundary (Near=2.0, Far=7.5, step=0.02): Far clamps to 2.01, and RmlUi's
+    # float32 round-half-up echoes 2.02 — must be suppressed so Far stays 2.01.
+    state.depth_near, state.depth_far = 2.0, 7.5
+    panel3, model3, doc3 = _mounted_panel(module)
+    assert _slider(model3, "far") == (0.0, 10.0, 0.02)
+    set_far3 = model3.bound_binds["selection_depth_far_value"][1]
+    doc3.sliders["far"].emit("mousedown")
+    set_far3("1.0")
+    assert state.depth_far == pytest.approx(2.01)
+    set_far3("2.02")
+    assert state.depth_far == pytest.approx(2.01)
+    set_far3("2.04")
+    assert state.depth_far == pytest.approx(2.04)
+    doc3.sliders["far"].emit("dragend")
 
 
 # Catches ranges that stay frozen because the press never ended for the controller.
@@ -622,7 +786,7 @@ def test_selection_depth_survives_the_float32_slider_echo(selection_controls_mod
     assert state.depth_near == pytest.approx(0.8)
 
 
-def test_selection_depth_far_slider_arrow_moves_across_offset_grid(selection_controls_module):
+def test_selection_depth_far_slider_arrow_moves_across_grid(selection_controls_module):
     module, state = selection_controls_module
     f32 = lambda v: struct.unpack("f", struct.pack("f", float(v)))[0]
     lf_sel = sys.modules["lichtfeld"].selection
@@ -638,16 +802,15 @@ def test_selection_depth_far_slider_arrow_moves_across_offset_grid(selection_con
     state.depth_far = f32(7.5)
     _panel, model, doc = _mounted_panel(module)
     set_far = model.bound_binds["selection_depth_far_value"][1]
-    assert _slider(model, "far")[0] == pytest.approx(0.25)
-    assert _slider(model, "far")[2] == 0.1
+    assert _slider(model, "far")[0] == 0.0
+    assert _slider(model, "far")[2] == 0.02
 
-    # On a 0.25-based 0.1 grid with native float32 readback, repeated Left and Right steps
-    # must advance one grid tick at a time without stalling or skipping.
+    # Repeated Left and Right steps advance one grid tick at a time without stalling or skipping.
     doc.sliders["far"].emit("focus")
     for raw, expected in (
-        ("7.450000286102295", 7.4),
-        ("7.350000381469727", 7.3),
-        ("7.25", 7.2),
+        ("7.480000019073486", 7.48),
+        ("7.460000038146973", 7.46),
+        ("7.440000057220459", 7.44),
     ):
         doc.sliders["far"].emit("keydown", _InputEventStub(key_identifier=90))  # KI_LEFT
         set_far(raw)
@@ -655,28 +818,27 @@ def test_selection_depth_far_slider_arrow_moves_across_offset_grid(selection_con
 
     state.depth_far = f32(7.5)
     for raw, expected in (
-        ("7.650000095367432", 7.6),
-        ("7.75", 7.7),
-        ("7.849999904632568", 7.8),
-        ("7.949999809265137", 7.9),
-        ("8.050000190734863", 8.0),
+        ("7.519999980926514", 7.52),
+        ("7.539999961853027", 7.54),
+        ("7.559999942779541", 7.56),
+        ("7.579999923706055", 7.58),
     ):
         doc.sliders["far"].emit("keydown", _InputEventStub(key_identifier=92))  # KI_RIGHT
         set_far(raw)
         assert state.depth_far == pytest.approx(expected, abs=1e-5)
 
-    # High-depth narrow span (step=0.002, grid_pos ~500k) must still move one tick per arrow press.
-    state.depth_near = f32(999.241)
-    state.depth_far = f32(999.5)
+    # High-depth ruler (step=2.0) must still move cleanly one tick per arrow press.
+    state.depth_near = f32(980.0)
+    state.depth_far = f32(990.0)
     _panel.update(doc)
-    assert _slider(model, "far")[2] == pytest.approx(0.002)
-    for expected in (999.498, 999.496):
+    assert _slider(model, "far")[2] == pytest.approx(2.0)
+    for expected in (988.0, 986.0):
         doc.sliders["far"].emit("keydown", _InputEventStub(key_identifier=90))  # KI_LEFT
         set_far(str(f32(expected)))
         assert state.depth_far == pytest.approx(expected, abs=1e-4)
 
-    state.depth_far = f32(999.5)
-    for expected in (999.502, 999.504):
+    state.depth_far = f32(990.0)
+    for expected in (992.0, 994.0):
         doc.sliders["far"].emit("keydown", _InputEventStub(key_identifier=92))  # KI_RIGHT
         set_far(str(f32(expected)))
         assert state.depth_far == pytest.approx(expected, abs=1e-4)
@@ -714,3 +876,42 @@ def test_selection_depth_typed_far_moves_near_instead_of_being_refused(selection
     model.bound_binds["selection_depth_far_str"][1]("0.125")
     doc.far.emit("change", _InputEventStub(linebreak=True))
     assert model.bound_binds["selection_depth_far_str"][0]() == "0.125"
+
+
+def test_selection_depth_crossing_clamp_matches_rmlui_float32_half_step_echo(selection_controls_module):
+    module, state = selection_controls_module
+    state.depth_enabled = True
+    state.depth_near = 0.12
+    state.depth_far = 7.5
+    _panel, model, doc = _mounted_panel(module)
+    # [0, 10] ruler uses step=0.02, where float32 (0.13f / 0.02f) = 6.5f rounds to 0.14f.
+    assert _slider(model, "far")[2] == pytest.approx(0.02)
+
+    set_far = model.bound_binds["selection_depth_far_value"][1]
+    doc.sliders["far"].emit("mousedown", _InputEventStub(button=0))
+    set_far("0.10")
+    assert state.depth_far == pytest.approx(0.13, abs=1e-6)
+
+    # RmlUi quantizes published 0.130 in float32 to 0.140 and echoes it while drag is active.
+    set_far("0.140")
+    assert state.depth_far == pytest.approx(0.13, abs=1e-6)
+    doc.body.emit("mouseup", _InputEventStub(button=0))
+
+    # Float32 native storage readback can bump 0.129499996 -> 0.129500002 (published "0.130" -> echo "0.140").
+    f32 = lambda v: struct.unpack("f", struct.pack("f", float(v)))[0]
+    lf_sel = sys.modules["lichtfeld"].selection
+    orig_set = lf_sel.set_depth_filter_range
+    lf_sel.set_depth_filter_range = lambda en, n, f, w=0.0: orig_set(en, f32(n), f32(f), f32(w))
+    state.depth_near = f32(0.1195)
+    state.depth_far = f32(7.5)
+    panel, model, doc = _mounted_panel(module)
+    set_far = model.bound_binds["selection_depth_far_value"][1]
+    doc.sliders["far"].emit("mousedown", _InputEventStub(button=0))
+    set_far("0.10")
+    expected_far = f32(f32(0.1195) + 0.01)
+    assert state.depth_far == pytest.approx(expected_far, abs=1e-6)
+    panel.update(doc)
+    assert model.bound_binds["selection_depth_far_value"][0]() == "0.130"
+    set_far("0.140")
+    assert state.depth_far == pytest.approx(expected_far, abs=1e-6)
+    doc.body.emit("mouseup", _InputEventStub(button=0))

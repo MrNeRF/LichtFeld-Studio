@@ -817,35 +817,31 @@ namespace lfs::vis {
         EXPECT_FLOAT_EQ(finite.box_max.z, 0.0f);
     }
 
-    TEST(DepthFilterContract, OwnerPerspectiveGuideBoxUsesClassicExtentsAndStaysVisibleAtExtremes) {
+    TEST(DepthFilterContract, OwnerPerspectiveGuideBoxUsesClassicExtentsAndScalesWithHomeDistance) {
         constexpr float kAspect16x9 = 16.0f / 9.0f;
-        constexpr float kTanHalfFov35mm = 12.0f / 35.0f;
 
-        // Standard depth (e.g. default 6 m or 9.71 m): exact classic 1.35 m half-width so
-        // dragging near/far visibly shifts the 3D planes in perspective.
-        const auto standard = depthFilterOwnerGuideHalfExtents(9.71f, kAspect16x9, kAspect16x9, kTanHalfFov35mm);
+        // Default home distance: exact classic 1.35 m half-width so dragging near/far moves only
+        // the edited plane in perspective.
+        const auto standard = depthFilterAutoHalfExtents(kAspect16x9, kAspect16x9);
         EXPECT_NEAR(standard.x, kDefaultDepthFilterGuideHalfWidth, 1e-5f);
         EXPECT_NEAR(standard.y, kDefaultDepthFilterGuideHalfWidth / kAspect16x9, 1e-5f);
 
         // Split-view owning panel halves the panel width while keeping the same height.
-        const auto split = depthFilterOwnerGuideHalfExtents(6.0f, 0.5f * kAspect16x9, kAspect16x9, kTanHalfFov35mm);
+        const auto split = depthFilterAutoHalfExtents(0.5f * kAspect16x9, kAspect16x9);
         EXPECT_NEAR(split.x, 0.5f * kDefaultDepthFilterGuideHalfWidth, 1e-5f);
         EXPECT_NEAR(split.y, kDefaultDepthFilterGuideHalfWidth / kAspect16x9, 1e-5f);
 
-        // Close macro depth stays strictly inside the viewport instead of clipping off-screen.
-        const auto macro = depthFilterOwnerGuideHalfExtents(0.8f, kAspect16x9, kAspect16x9, kTanHalfFov35mm);
-        EXPECT_LE(macro.y, 0.85f * 0.8f * kTanHalfFov35mm + 1e-5f);
+        // Macro home framing (0.5 m) scales down proportionally; aerial framing (100 m) scales up.
+        const auto macro = depthFilterAutoHalfExtents(kAspect16x9, kAspect16x9, 0.5f);
+        EXPECT_NEAR(macro.x, kDefaultDepthFilterGuideHalfWidth * (0.5f / kDefaultDepthFilterHomeDistance), 1e-5f);
         EXPECT_GT(macro.y, 0.0f);
 
-        // Very close macro depth (0.10 m) still honors viewport visibility over fixed world floors.
-        const auto near_macro = depthFilterOwnerGuideHalfExtents(0.10f, kAspect16x9, kAspect16x9, kTanHalfFov35mm);
-        EXPECT_LE(near_macro.y, 0.85f * 0.10f * kTanHalfFov35mm + 1e-5f);
-        EXPECT_GT(near_macro.y, 0.0f);
+        const auto aerial = depthFilterAutoHalfExtents(kAspect16x9, kAspect16x9, 100.0f);
+        EXPECT_NEAR(aerial.x, kDefaultDepthFilterGuideHalfWidth * (100.0f / kDefaultDepthFilterHomeDistance), 1e-4f);
 
-        // Extreme far depth never collapses below a readable fraction of the viewport.
-        const auto aerial = depthFilterOwnerGuideHalfExtents(200.0f, kAspect16x9, kAspect16x9, kTanHalfFov35mm);
-        EXPECT_GE(aerial.y, 0.20f * 200.0f * kTanHalfFov35mm - 1e-5f);
-        EXPECT_LE(aerial.y, 0.85f * 200.0f * kTanHalfFov35mm + 1e-5f);
+        // Degenerate home distance falls back cleanly to the classic 1.35 m half-width.
+        const auto fallback = depthFilterAutoHalfExtents(kAspect16x9, kAspect16x9, 0.0f);
+        EXPECT_NEAR(fallback.x, kDefaultDepthFilterGuideHalfWidth, 1e-5f);
     }
 
     TEST(DepthFilterContract, AutoDepthFilterVolumeMatchesFiniteBoxInPerspectiveAndOrthographic) {
@@ -854,7 +850,7 @@ namespace lfs::vis {
 
         const auto persp = makeAutoDepthFilterVolume(
             0.0f, 6.0f, /*orthographic=*/false, /*equirectangular=*/false,
-            35.0f, kPanelSize, kAspect, 100.0f);
+            kPanelSize, kAspect, 100.0f);
         EXPECT_FALSE(depthFilterSpansViewport(persp.box_min, persp.box_max));
         EXPECT_NEAR(persp.box_max.x, kDefaultDepthFilterGuideHalfWidth, 1e-4f);
         EXPECT_NEAR(persp.box_max.y, kDefaultDepthFilterGuideHalfWidth / kAspect, 1e-4f);
@@ -863,7 +859,7 @@ namespace lfs::vis {
 
         const auto ortho = makeAutoDepthFilterVolume(
             -3.0f, 5.0f, /*orthographic=*/true, /*equirectangular=*/false,
-            35.0f, kPanelSize, kAspect, /*effective_ortho_scale=*/200.0f);
+            kPanelSize, kAspect, /*effective_ortho_scale=*/200.0f);
         EXPECT_FALSE(depthFilterSpansViewport(ortho.box_min, ortho.box_max));
         EXPECT_NEAR(ortho.box_max.x, (1600.0f - 6.0f) / 400.0f, 1e-4f);
         EXPECT_NEAR(ortho.box_max.y, (900.0f - 6.0f) / 400.0f, 1e-4f);
@@ -940,12 +936,48 @@ namespace lfs::vis {
         EXPECT_FALSE(legacy_explicit_box.depth_box_auto);
         EXPECT_FLOAT_EQ(legacy_explicit_box.depth_box_half_width, 2.5f);
 
-        // Projects that explicitly saved depth_box_auto=false keep the explicit unbounded slab.
-        project::SessionJson explicit_slab_json = legacy_zero_json;
-        explicit_slab_json["depth_box_auto"] = false;
-        const auto explicit_slab = project::selectionToolProjectStateFromJson(explicit_slab_json);
-        EXPECT_FALSE(explicit_slab.depth_box_auto);
-        EXPECT_FLOAT_EQ(explicit_slab.depth_box_half_width, 0.0f);
+        // Even projects re-saved with depth_box_auto=false and depth_box_half_width=0.0 (without
+        // an explicit depth_box_mode="unbounded") heal back to automatic finite box sizing so
+        // legacy/re-saved projects never stay trapped in a border-only slab.
+        project::SessionJson poisoned_slab_json = legacy_zero_json;
+        poisoned_slab_json["depth_box_auto"] = false;
+        const auto poisoned_slab = project::selectionToolProjectStateFromJson(poisoned_slab_json);
+        EXPECT_TRUE(poisoned_slab.depth_box_auto);
+        EXPECT_FLOAT_EQ(poisoned_slab.depth_box_half_width, 0.0f);
+
+        // Explicit API unbounded slabs serialize depth_box_mode="unbounded" and roundtrip cleanly
+        // without being coerced into automatic finite box mode.
+        const project::SelectionToolProjectState explicit_unbounded_state{
+            .brush_radius = 20.0f,
+            .crop_filter = false,
+            .depth_filter = true,
+            .depth_near = 1.5f,
+            .depth_far = 7.25f,
+            .depth_box_half_width = 0.0f,
+            .depth_box_auto = false,
+            .filter_panel = SplitViewPanelId::Left,
+            .restrict_to_selected_nodes = true,
+        };
+        const auto explicit_unbounded_json = project::selectionToolProjectStateToJson(explicit_unbounded_state);
+        EXPECT_EQ(explicit_unbounded_json.at("depth_box_mode"), "unbounded");
+        const auto restored_unbounded = project::selectionToolProjectStateFromJson(explicit_unbounded_json);
+        EXPECT_FALSE(restored_unbounded.depth_box_auto);
+        EXPECT_FLOAT_EQ(restored_unbounded.depth_box_half_width, 0.0f);
+
+        // Auto and explicit fixed states also roundtrip their depth_box_mode cleanly.
+        project::SelectionToolProjectState auto_state = explicit_unbounded_state;
+        auto_state.depth_box_auto = true;
+        const auto auto_json = project::selectionToolProjectStateToJson(auto_state);
+        EXPECT_EQ(auto_json.at("depth_box_mode"), "auto");
+        EXPECT_TRUE(project::selectionToolProjectStateFromJson(auto_json).depth_box_auto);
+
+        project::SelectionToolProjectState fixed_state = explicit_unbounded_state;
+        fixed_state.depth_box_half_width = 2.5f;
+        const auto fixed_json = project::selectionToolProjectStateToJson(fixed_state);
+        EXPECT_EQ(fixed_json.at("depth_box_mode"), "fixed");
+        const auto restored_fixed = project::selectionToolProjectStateFromJson(fixed_json);
+        EXPECT_FALSE(restored_fixed.depth_box_auto);
+        EXPECT_FLOAT_EQ(restored_fixed.depth_box_half_width, 2.5f);
 
         RenderingManager rm;
         Viewport vp(1600, 900);
@@ -1001,6 +1033,30 @@ namespace lfs::vis {
         EXPECT_TRUE(tool.usesAutoDepthBox());
         EXPECT_FALSE(depthFilterSpansViewport(rm.getSettings().depth_filter_min, rm.getSettings().depth_filter_max));
 
+        // Alt+scroll (adjustDepthFar) also recovers automatic finite box sizing from an explicit
+        // 0.0f unbounded slab instead of leaving the viewport border stuck on screen.
+        tool.setDepthFilterRange(true, 2.78f, 3.26f, 0.0f);
+        EXPECT_FALSE(tool.usesAutoDepthBox());
+        EXPECT_TRUE(depthFilterSpansViewport(rm.getSettings().depth_filter_min, rm.getSettings().depth_filter_max));
+        tool.adjustDepthFar(1.1f);
+        EXPECT_TRUE(tool.usesAutoDepthBox());
+        EXPECT_FALSE(depthFilterSpansViewport(rm.getSettings().depth_filter_min, rm.getSettings().depth_filter_max));
+
+        // Entering the selection tool after restoring an enabled auto-box project whose saved
+        // RenderSettings still held a legacy unbounded slab upgrades immediately on enable.
+        tool.setEnabled(false);
+        auto legacy_render = rm.getSettings();
+        legacy_render.depth_filter_enabled = true;
+        legacy_render.depth_filter_min =
+            glm::vec3(-kDepthFilterUnboundedExtent, -kDepthFilterUnboundedExtent, -3.26f);
+        legacy_render.depth_filter_max =
+            glm::vec3(kDepthFilterUnboundedExtent, kDepthFilterUnboundedExtent, -2.78f);
+        rm.updateSettings(legacy_render);
+        tool.restoreProjectPreferences(20.0f, false, true, true);
+        tool.restoreDepthFilterRange(2.78f, 3.26f, 0.0f, /*auto_box=*/true);
+        tool.setEnabled(true);
+        EXPECT_FALSE(depthFilterSpansViewport(rm.getSettings().depth_filter_min, rm.getSettings().depth_filter_max));
+
         tool.setDepthFilterRange(true, 1.0f, 6.0f, 2.5f);
         EXPECT_FALSE(tool.usesAutoDepthBox());
         tool.setDepthFilterPanelRange(true, 1.5f, 7.0f);
@@ -1009,6 +1065,137 @@ namespace lfs::vis {
 
         tool.resetDepthBoxToAuto();
         EXPECT_TRUE(tool.usesAutoDepthBox());
+        tool.shutdown();
+    }
+
+    // Adjusting Far (slider or Alt+scroll) must move only the far plane while keeping the box's
+    // lateral extents and near face rock-solid, and adjusting Near must move only the near plane.
+    TEST(DepthFilterContract, NearAndFarEditsMoveOnlyTheirOwnFaceAcrossRoomAerialAndMacroScales) {
+        RenderingManager rm;
+        Viewport vp(2210, 1440);
+        auto settings = rm.getSettings();
+        settings.focal_length_mm = 22.0f;
+        rm.updateSettings(settings);
+        ToolContext ctx(&rm, nullptr, &vp, nullptr);
+        ctx.updateViewportBounds(0.0f, 0.0f, 2210.0f, 1440.0f);
+        tools::SelectionTool tool;
+        ASSERT_TRUE(tool.initialize(ctx));
+        tool.setEnabled(true);
+
+        // Room scale (reproduces depth_bug.mp4): sweeping Far across the entire range keeps
+        // lateral half-extents and near z bit-identical so only the orange far face moves.
+        tool.setDepthFilterPanelRange(true, 2.78f, 3.26f);
+        const auto room_start = rm.getSettings();
+        EXPECT_FALSE(depthFilterSpansViewport(room_start.depth_filter_min, room_start.depth_filter_max));
+        for (const float far_val : {3.0f, 6.15f, 9.21f, 12.30f, 14.20f, 23.48f, 200.0f, 10.50f}) {
+            tool.setDepthFilterPanelRange(true, 2.78f, far_val);
+            const auto s = rm.getSettings();
+            EXPECT_FLOAT_EQ(s.depth_filter_max.x, room_start.depth_filter_max.x);
+            EXPECT_FLOAT_EQ(s.depth_filter_max.y, room_start.depth_filter_max.y);
+            EXPECT_FLOAT_EQ(s.depth_filter_max.z, -2.78f);
+            EXPECT_FLOAT_EQ(s.depth_filter_min.z, -far_val);
+        }
+        tool.adjustDepthFar(1.5f);
+        const auto after_scroll = rm.getSettings();
+        EXPECT_FLOAT_EQ(after_scroll.depth_filter_max.x, room_start.depth_filter_max.x);
+        EXPECT_FLOAT_EQ(after_scroll.depth_filter_max.y, room_start.depth_filter_max.y);
+        EXPECT_FLOAT_EQ(after_scroll.depth_filter_max.z, -2.78f);
+        EXPECT_LT(after_scroll.depth_filter_min.z, -10.50f);
+
+        // Sweeping Near (even across 18.4 -> 18.5 m with Far=60 m) never rescales lateral extents.
+        tool.setDepthFilterPanelRange(true, 1.0f, 60.0f);
+        for (const float near_val : {4.04f, 1.50f, 18.4f, 18.5f, 50.0f, 2.88f}) {
+            tool.setDepthFilterPanelRange(true, near_val, 60.0f);
+            const auto s = rm.getSettings();
+            EXPECT_FLOAT_EQ(s.depth_filter_max.x, room_start.depth_filter_max.x);
+            EXPECT_FLOAT_EQ(s.depth_filter_max.y, room_start.depth_filter_max.y);
+            EXPECT_FLOAT_EQ(s.depth_filter_min.z, -60.0f);
+            EXPECT_FLOAT_EQ(s.depth_filter_max.z, -near_val);
+        }
+
+        // Aerial home framing (100 m): scales above classic 1.35 m, stays invariant across Near/Far
+        // edits, and reproduces identically after a real JSON save/reopen into a fresh Viewport.
+        vp.camera.home_pivot = {0.0f, 0.0f, 0.0f};
+        vp.camera.home_t = {0.0f, 0.0f, 100.0f};
+        tool.setDepthFilterPanelRange(true, 47.05f, 149.91f);
+        const auto aerial = rm.getSettings();
+        EXPECT_GT(aerial.depth_filter_max.y, 5.0f);
+        tool.setDepthFilterPanelRange(true, 10.0f, 240.0f);
+        EXPECT_FLOAT_EQ(rm.getSettings().depth_filter_max.x, aerial.depth_filter_max.x);
+        EXPECT_FLOAT_EQ(rm.getSettings().depth_filter_max.y, aerial.depth_filter_max.y);
+        {
+            const auto cam_json = project::panelCameraProjectStateToJson(
+                "primary", project::capturePanelCameraProjectState(vp));
+            const auto parsed_cam = project::panelCameraProjectStateFromJson(cam_json);
+            ASSERT_TRUE(parsed_cam.has_value());
+            Viewport reopened_vp(2210, 1440);
+            project::applyPanelCameraProjectState(reopened_vp, *parsed_cam);
+            RenderingManager reopened_rm;
+            auto reopened_settings = reopened_rm.getSettings();
+            reopened_settings.focal_length_mm = 22.0f;
+            reopened_rm.updateSettings(reopened_settings);
+            ToolContext reopened_ctx(&reopened_rm, nullptr, &reopened_vp, nullptr);
+            reopened_ctx.updateViewportBounds(0.0f, 0.0f, 2210.0f, 1440.0f);
+            tools::SelectionTool reopened_tool;
+            ASSERT_TRUE(reopened_tool.initialize(reopened_ctx));
+            reopened_tool.setEnabled(true);
+            reopened_tool.restoreDepthFilterRange(10.0f, 240.0f, 0.0f, /*auto_box=*/true);
+            reopened_tool.setDepthFilterEnabled(true);
+            reopened_tool.syncFiltersBeforeRender();
+            EXPECT_FLOAT_EQ(reopened_rm.getSettings().depth_filter_max.x, aerial.depth_filter_max.x);
+            EXPECT_FLOAT_EQ(reopened_rm.getSettings().depth_filter_max.y, aerial.depth_filter_max.y);
+            reopened_tool.shutdown();
+        }
+
+        // True macro home framing (0.12 m, Near=0.04, Far=0.08): scales down continuously so both
+        // faces project cleanly inside the viewport, stays invariant across edits and equirectangular
+        // mode switches, and roundtrips identically through JSON camera serialization.
+        vp.camera.home_t = {0.0f, 0.0f, 0.12f};
+        tool.setDepthFilterPanelRange(true, 0.04f, 0.08f);
+        const auto macro = rm.getSettings();
+        const float tan_half_fov = std::tan(lfs::rendering::focalLengthToVFovRad(22.0f) * 0.5f);
+        EXPECT_GT(macro.depth_filter_max.y, 0.0f);
+        EXPECT_LT(macro.depth_filter_max.y, 0.04f * tan_half_fov);
+        EXPECT_LT(macro.depth_filter_max.y, 0.08f * tan_half_fov);
+        tool.setDepthFilterPanelRange(true, 0.04f, 0.60f);
+        EXPECT_FLOAT_EQ(rm.getSettings().depth_filter_max.x, macro.depth_filter_max.x);
+        EXPECT_FLOAT_EQ(rm.getSettings().depth_filter_max.y, macro.depth_filter_max.y);
+        {
+            const auto cam_json = project::panelCameraProjectStateToJson(
+                "primary", project::capturePanelCameraProjectState(vp));
+            const auto parsed_cam = project::panelCameraProjectStateFromJson(cam_json);
+            ASSERT_TRUE(parsed_cam.has_value());
+            Viewport reopened_vp(2210, 1440);
+            project::applyPanelCameraProjectState(reopened_vp, *parsed_cam);
+            RenderingManager reopened_rm;
+            auto reopened_settings = reopened_rm.getSettings();
+            reopened_settings.focal_length_mm = 22.0f;
+            reopened_rm.updateSettings(reopened_settings);
+            ToolContext reopened_ctx(&reopened_rm, nullptr, &reopened_vp, nullptr);
+            reopened_ctx.updateViewportBounds(0.0f, 0.0f, 2210.0f, 1440.0f);
+            tools::SelectionTool reopened_tool;
+            ASSERT_TRUE(reopened_tool.initialize(reopened_ctx));
+            reopened_tool.setEnabled(true);
+            reopened_tool.restoreDepthFilterRange(0.04f, 0.60f, 0.0f, /*auto_box=*/true);
+            reopened_tool.setDepthFilterEnabled(true);
+            reopened_tool.syncFiltersBeforeRender();
+            EXPECT_FLOAT_EQ(reopened_rm.getSettings().depth_filter_max.x, macro.depth_filter_max.x);
+            EXPECT_FLOAT_EQ(reopened_rm.getSettings().depth_filter_max.y, macro.depth_filter_max.y);
+            reopened_tool.shutdown();
+        }
+        auto equirect = rm.getSettings();
+        equirect.equirectangular = true;
+        rm.updateSettings(equirect);
+        tool.syncFiltersBeforeRender();
+        EXPECT_FLOAT_EQ(rm.getSettings().depth_filter_max.x, macro.depth_filter_max.x);
+        EXPECT_FLOAT_EQ(rm.getSettings().depth_filter_max.y, macro.depth_filter_max.y);
+
+        // Extreme micro home_distance (5e-4 m) remains continuous with no jump back to 1.35 m.
+        const auto micro = depthFilterAutoHalfExtents(16.0f / 9.0f, 16.0f / 9.0f, 5.0e-4f);
+        const auto slightly_larger = depthFilterAutoHalfExtents(16.0f / 9.0f, 16.0f / 9.0f, 2.0e-3f);
+        EXPECT_LE(micro.y, slightly_larger.y);
+        EXPECT_LT(micro.x, 0.01f);
+
         tool.shutdown();
     }
 
@@ -1089,9 +1276,14 @@ namespace lfs::vis {
         EXPECT_FLOAT_EQ(panel->width, 1200.0f);
         EXPECT_FLOAT_EQ(panel->height, 900.0f);
         const glm::vec2 expected =
-            depthFilterAutoHalfExtents(100.0f, 1200.0f / 900.0f, 1600.0f / 900.0f, 1.0f);
+            depthFilterAutoHalfExtents(1200.0f / 900.0f, 1600.0f / 900.0f);
         EXPECT_NEAR(applied.depth_filter_max.x, expected.x, 1e-3f);
         EXPECT_NEAR(applied.depth_filter_max.y, expected.y, 1e-3f);
+
+        // Even with global orthographic=true, the perspective GT dataset camera clamps negative near to 0.
+        tool.setDepthFilterPanelRange(true, -5.0f, 12.0f);
+        EXPECT_FLOAT_EQ(tool.getDepthNear(), 0.0f);
+        EXPECT_FLOAT_EQ(tool.getDepthFar(), 12.0f);
 
         // Reduced render scale with distinct GT display size vs raster size still letterboxes from content_size.
         rm.vulkan_mesh_frame_.gt_camera = RenderingManager::GTComparisonGuideCamera{

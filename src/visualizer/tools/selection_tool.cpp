@@ -181,7 +181,13 @@ namespace lfs::vis::tools {
 
         if (preserve_restored_render_state_) {
             preserve_restored_render_state_ = false;
-            return;
+            const auto* const rm = tool_context_->getRenderingManager();
+            const bool needs_auto_box_upgrade =
+                enabled && depth_filter_enabled_ && usesAutoDepthBox() && rm &&
+                depthFilterSpansViewport(rm->getSettings().depth_filter_min, rm->getSettings().depth_filter_max);
+            if (!needs_auto_box_upgrade) {
+                return;
+            }
         }
         if (enabled) {
             applySelectionFilterSettings(*tool_context_);
@@ -212,7 +218,19 @@ namespace lfs::vis::tools {
         depth_filter_enabled_ = enabled;
     }
 
+    void SelectionTool::recoverAutoDepthBoxIfUnbounded() {
+        if (depth_box_half_width_.has_value() && *depth_box_half_width_ <= 0.0f) {
+            depth_box_half_width_.reset();
+        }
+    }
+
     bool SelectionTool::orthographicView() const {
+        if (tool_context_) {
+            if (const auto owner = selectionFilterPanel(*tool_context_, filter_panel_);
+                owner && owner->sampling_frame) {
+                return owner->sampling_frame->orthographic;
+            }
+        }
         const auto* const rm = tool_context_ ? tool_context_->getRenderingManager() : nullptr;
         return rm && rm->getSettings().orthographic;
     }
@@ -247,8 +265,8 @@ namespace lfs::vis::tools {
     }
 
     void SelectionTool::toggleDepthFilter() {
-        if (!depth_filter_enabled_ && depth_box_half_width_.has_value() && *depth_box_half_width_ <= 0.0f) {
-            depth_box_half_width_.reset();
+        if (!depth_filter_enabled_) {
+            recoverAutoDepthBoxIfUnbounded();
         }
         setDepthFilterEnabled(!depth_filter_enabled_);
     }
@@ -288,6 +306,8 @@ namespace lfs::vis::tools {
     }
 
     void SelectionTool::adjustDepthFar(const float scale) {
+        preserve_restored_render_state_ = false;
+        recoverAutoDepthBoxIfUnbounded();
         // Invertible signed zoom step so opposite Alt+scroll notches return to the exact
         // starting depth across positive, zero, and negative orthographic depths.
         const float near_limit = orthographicView() ? depth_near_ : std::max(depth_near_, 0.0f);
@@ -348,23 +368,19 @@ namespace lfs::vis::tools {
                                          *depth_box_half_width_, full_aspect, panel_width_fraction);
         }
         glm::vec2 panel_size{bounds.width, bounds.height};
-        float focal_length_mm = settings.focal_length_mm;
         bool equirectangular = settings.equirectangular;
         const Viewport* owner_vp = &ctx.getViewport();
         if (owner) {
             panel_size = {owner->width, owner->height};
             equirectangular = owner->equirectangular;
-            if (const auto& frame = owner->sampling_frame; frame && frame->intrinsics_override) {
-                focal_length_mm = lfs::rendering::SENSOR_HEIGHT_35MM * frame->intrinsics_override->focal_y /
-                                  static_cast<float>(frame->size.y);
-            }
             if (owner->viewport) {
                 owner_vp = owner->viewport;
             }
         }
         const float effective_ortho_scale = owner_vp->effectiveOrthoScale(settings.ortho_scale);
+        const float home_distance = glm::length(owner_vp->camera.home_pivot - owner_vp->camera.home_t);
         return makeAutoDepthFilterVolume(depth_near_, depth_far_, orthographic, equirectangular,
-                                         focal_length_mm, panel_size, full_aspect, effective_ortho_scale);
+                                         panel_size, full_aspect, effective_ortho_scale, home_distance);
     }
 
     void SelectionTool::applySelectionFilterSettings(const ToolContext& ctx) const {

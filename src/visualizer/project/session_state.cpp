@@ -2444,16 +2444,22 @@ namespace lfs::vis::project {
     } // namespace
 
     SessionJson selectionToolProjectStateToJson(const SelectionToolProjectState& state) {
+        const char* depth_box_mode =
+            state.depth_box_auto
+                ? "auto"
+                : (state.depth_box_half_width > 0.0f ? "fixed" : "unbounded");
         return Json{
             {"brush_radius", state.brush_radius},
             {"crop_filter", state.crop_filter},
             {"depth_filter", state.depth_filter},
             // The configured range, kept while the filter is off. A half width
-            // of 0 is a range across the whole viewport.
+            // of 0 is a range across the whole viewport when depth_box_mode is
+            // "unbounded", or automatic finite box sizing when "auto".
             {"depth_near", state.depth_near},
             {"depth_far", state.depth_far},
             {"depth_box_half_width", state.depth_box_half_width},
             {"depth_box_auto", state.depth_box_auto},
+            {"depth_box_mode", depth_box_mode},
             {"filter_panel", state.filter_panel == SplitViewPanelId::Right ? "right" : "left"},
             {"restrict_to_selected_nodes", state.restrict_to_selected_nodes},
         };
@@ -2473,9 +2479,17 @@ namespace lfs::vis::project {
         }
         state.depth_box_half_width = sanitizeDepthFilterHalfWidth(
             scalar<float>(selection_json, "depth_box_half_width").value_or(0.0f));
-        state.depth_box_auto =
-            scalar<bool>(selection_json, "depth_box_auto")
-                .value_or(state.depth_box_half_width <= 0.0f);
+        const auto depth_box_mode = scalar<std::string>(selection_json, "depth_box_mode");
+        // Projects without an explicit positive box width restore automatic finite box mode
+        // unless they explicitly recorded depth_box_mode="unbounded" (healing both legacy
+        // pre-depth_box_auto checkpoints and projects re-saved with depth_box_auto=false).
+        if (state.depth_box_half_width > 0.0f) {
+            state.depth_box_auto = false;
+        } else if (depth_box_mode && *depth_box_mode == "unbounded") {
+            state.depth_box_auto = false;
+        } else {
+            state.depth_box_auto = true;
+        }
         const auto filter_panel = scalar<std::string>(selection_json, "filter_panel");
         state.filter_panel =
             (filter_panel && *filter_panel == "right") ? SplitViewPanelId::Right : SplitViewPanelId::Left;

@@ -110,8 +110,8 @@ namespace lfs::python {
             glm::vec2 panel_size{0.0f, 0.0f};
             bool orthographic = settings.orthographic;
             bool equirectangular = settings.equirectangular;
-            float focal_length_mm = settings.focal_length_mm;
             float effective_ortho_scale = settings.ortho_scale;
+            float home_distance = vis::kDefaultDepthFilterHomeDistance;
             std::optional<glm::mat3> owner_rotation;
             std::optional<glm::vec3> owner_translation;
 
@@ -122,6 +122,7 @@ namespace lfs::python {
                     panel_size = {vp_size.x, vp_size.y};
                     const auto& primary_viewport = gm->getViewer()->getViewport();
                     effective_ortho_scale = primary_viewport.effectiveOrthoScale(settings.ortho_scale);
+                    home_distance = glm::length(primary_viewport.camera.home_pivot - primary_viewport.camera.home_t);
                     std::tie(aspect, panel_width_fraction) = rm->resolveDepthFilterBoxLayout(
                         primary_viewport, {vp_pos.x, vp_pos.y}, {vp_size.x, vp_size.y}, filter_panel);
                     if (const auto panel_info = rm->resolveViewerPanel(
@@ -131,14 +132,11 @@ namespace lfs::python {
                         equirectangular = panel_info->equirectangular;
                         if (panel_info->viewport) {
                             effective_ortho_scale = panel_info->viewport->effectiveOrthoScale(settings.ortho_scale);
+                            home_distance = glm::length(
+                                panel_info->viewport->camera.home_pivot - panel_info->viewport->camera.home_t);
                         }
                         if (const auto& frame = panel_info->sampling_frame; frame) {
                             orthographic = frame->orthographic;
-                            if (frame->intrinsics_override && frame->size.y > 0) {
-                                focal_length_mm = lfs::rendering::SENSOR_HEIGHT_35MM *
-                                                  frame->intrinsics_override->focal_y /
-                                                  static_cast<float>(frame->size.y);
-                            }
                             owner_rotation = frame->rotation;
                             owner_translation = frame->translation;
                         } else if (panel_info->viewport) {
@@ -183,8 +181,8 @@ namespace lfs::python {
                                     ? vis::makeDepthFilterVolume(depth_near, depth_far, orthographic,
                                                                  *frustum_half_width, aspect, panel_width_fraction)
                                     : vis::makeAutoDepthFilterVolume(depth_near, depth_far, orthographic,
-                                                                     equirectangular, focal_length_mm, panel_size,
-                                                                     aspect, effective_ortho_scale);
+                                                                     equirectangular, panel_size, aspect,
+                                                                     effective_ortho_scale, home_distance);
 
             settings.depth_filter_enabled = enabled;
             settings.depth_filter_panel = filter_panel;
@@ -532,6 +530,31 @@ namespace lfs::python {
             },
             "Get selection depth filter state: (enabled, depth_near, depth_far, frustum_half_width). "
             "frustum_half_width is 0 for a range across the whole viewport.");
+
+        sel.def(
+            "is_depth_filter_orthographic", []() -> bool {
+                if (const auto* const tool = get_selection_tool()) {
+                    return tool->isDepthFilterOrthographic();
+                }
+                const auto* const rm = get_rm();
+                if (!rm) {
+                    return false;
+                }
+                const auto settings = rm->getSettings();
+                if (auto* const gm = get_gui_manager(); gm && gm->getViewer()) {
+                    const auto vp_pos = gm->getViewportPos();
+                    const auto vp_size = gm->getViewportSize();
+                    if (const auto panel_info = rm->resolveViewerPanel(
+                            gm->getViewer()->getViewport(),
+                            {vp_pos.x, vp_pos.y}, {vp_size.x, vp_size.y},
+                            std::nullopt, settings.depth_filter_panel);
+                        panel_info && panel_info->sampling_frame) {
+                        return panel_info->sampling_frame->orthographic;
+                    }
+                }
+                return settings.orthographic && !settings.equirectangular;
+            },
+            "Return whether the selection depth filter's owner panel uses orthographic projection.");
 
         // ─────────────────────────────────────────────────────────────────────
         // CROP FILTER

@@ -4560,12 +4560,36 @@ namespace lfs::vis::gui {
             }
         }
 
+        void appendDepthFilterViewportBorder(VulkanViewportPassParams& params,
+                                             const VulkanGuidePanelTarget& panel,
+                                             const glm::vec4& color) {
+            if (panel.size.x <= 0.0f || panel.size.y <= 0.0f) {
+                return;
+            }
+            constexpr float kInsetPx = 3.0f;
+            const glm::vec2 lo = panel.pos + glm::vec2(kInsetPx);
+            const glm::vec2 hi = panel.pos + panel.size - glm::vec2(kInsetPx);
+            if (hi.x <= lo.x || hi.y <= lo.y)
+                return;
+            const std::array corners{lo, glm::vec2(hi.x, lo.y), hi, glm::vec2(lo.x, hi.y)};
+            const lfs::rendering::OverlayClipRect clip{.min = panel.pos, .max = panel.pos + panel.size};
+            for (size_t i = 0; i < corners.size(); ++i) {
+                const auto& a = corners[i];
+                const auto& b = corners[(i + 1) % corners.size()];
+                appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
+                                       glm::vec4(0.0f, 0.0f, 0.0f, 0.75f), 4.0f, 0.0f, 0.0f, clip);
+                appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
+                                       color, 2.0f, 0.0f, 0.0f, clip);
+            }
+        }
+
         // The finite depth box. The near and far faces carry the colors of the Near and Far
         // labels in the toolbar, so any view tells which end is which. All halos go below all
         // edges, and the near face on top, so crossing edges never cut each other.
-        void appendDepthFilterBox(VulkanViewportPassParams& params,
-                                  const VulkanGuidePanelTarget& panel,
-                                  const RenderSettings& settings) {
+        // Returns true if at least one clipped edge survived projection into the panel.
+        [[nodiscard]] bool appendDepthFilterBox(VulkanViewportPassParams& params,
+                                                const VulkanGuidePanelTarget& panel,
+                                                const RenderSettings& settings) {
             struct Edge {
                 size_t a, b;
                 glm::vec4 color;
@@ -4600,55 +4624,60 @@ namespace lfs::vis::gui {
             const int pieces = equirectangular ? 24 : 1;
             std::vector<std::pair<const Edge*, ProjectedSegment>> segments;
             segments.reserve(edges.size() * static_cast<size_t>(pieces));
+            constexpr float kDepthBoxNearPlane = 1.0e-3f;
             for (const auto& edge : edges) {
                 glm::vec3 previous = corners[edge.a];
                 for (int i = 1; i <= pieces; ++i) {
                     const glm::vec3 current = glm::mix(corners[edge.a], corners[edge.b],
                                                        static_cast<float>(i) / static_cast<float>(pieces));
                     if (const auto segment = projectSegmentToScreenClipped(
-                            panel, settings, previous, current, lfs::rendering::DEFAULT_NEAR_PLANE))
+                            panel, settings, previous, current, kDepthBoxNearPlane))
                         segments.emplace_back(&edge, *segment);
                     previous = current;
                 }
+            }
+            if (segments.empty()) {
+                return false;
             }
             for (const auto& [edge, segment] : segments)
                 appendProjectedSegment(params, panel, segment, kHaloColor, edge->thickness + 3.0f);
             for (const auto& [edge, segment] : segments)
                 appendProjectedSegment(params, panel, segment, edge->color, edge->thickness);
+            return true;
         }
 
         // Depth filter guide. A finite box (including the GUI's automatic depth box) draws the
         // exact 8 stored corners in every panel so outline, dimming, and selection match 1:1.
-        // An explicit whole-viewport slab draws only a crisp border on its owning panel rather
-        // than inventing a smaller finite wireframe that disagrees with the unbounded shader slab.
+        // If a surrounding finite box has all 12 edges clipped outside the owner frustum (e.g.
+        // very close Far), fall back to an orange owner border so the active filter stays visible.
+        // An explicit whole-viewport slab draws a crisp white border on its owning panel.
         void appendDepthFilterGuide(VulkanViewportPassParams& params,
                                     const VulkanGuidePanelTarget& panel,
                                     const RenderSettings& settings,
                                     const VulkanGuidePanelTarget* const owner) {
             if (!depthFilterSpansViewport(settings.depth_filter_min, settings.depth_filter_max)) {
-                appendDepthFilterBox(params, panel, settings);
+                if (appendDepthFilterBox(params, panel, settings)) {
+                    return;
+                }
+                const bool panel_equirect =
+                    panel.camera_override ? panel.camera_override->equirectangular : settings.equirectangular;
+                const bool panel_ortho = !panel.camera_override && settings.orthographic && !panel_equirect;
+                const bool wraps_owner_view =
+                    owner == &panel &&
+                    settings.depth_filter_min.x < 0.0f && settings.depth_filter_max.x > 0.0f &&
+                    settings.depth_filter_min.y < 0.0f && settings.depth_filter_max.y > 0.0f &&
+                    (panel_ortho || settings.depth_filter_min.z < -1.0e-3f);
+                if (wraps_owner_view) {
+                    appendDepthFilterViewportBorder(params, panel, guideColor(theme().palette.warning, 0.90f));
+                }
                 return;
             }
 
-            if (owner != &panel || panel.size.x <= 0.0f || panel.size.y <= 0.0f) {
+            if (owner != &panel) {
                 return;
             }
 
-            constexpr float kInsetPx = 3.0f;
-            const glm::vec2 lo = panel.pos + glm::vec2(kInsetPx);
-            const glm::vec2 hi = panel.pos + panel.size - glm::vec2(kInsetPx);
-            if (hi.x <= lo.x || hi.y <= lo.y)
-                return;
-            const std::array corners{lo, glm::vec2(hi.x, lo.y), hi, glm::vec2(lo.x, hi.y)};
-            const lfs::rendering::OverlayClipRect clip{.min = panel.pos, .max = panel.pos + panel.size};
-            for (size_t i = 0; i < corners.size(); ++i) {
-                const auto& a = corners[i];
-                const auto& b = corners[(i + 1) % corners.size()];
-                appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
-                                       glm::vec4(0.0f, 0.0f, 0.0f, 0.75f), 4.0f, 0.0f, 0.0f, clip);
-                appendShapeOverlayLine(params.shape_overlay_triangles, params, a, b,
-                                       glm::vec4(1.0f, 1.0f, 1.0f, 0.90f), 2.0f, 0.0f, 0.0f, clip);
-            }
+            appendDepthFilterViewportBorder(params, panel, glm::vec4(1.0f, 1.0f, 1.0f, 0.90f));
         }
 
         void appendCropAndFilterOverlays(VulkanViewportPassParams& params,
