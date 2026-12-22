@@ -633,6 +633,7 @@ namespace lfs::training {
             ctx.last_ids_ptr = last_ids_ptr_out;
             ctx.compensations_ptr = compensations_ptr_out;
             ctx.dilations_ptr = dilations_ptr_out;
+            ctx.conics_ptr = conics_ptr_out;
 
             // Borrowed TLS VMM pointers (valid through backward; do not free)
             ctx.isect_ids_ptr = result.isect_ids;
@@ -988,7 +989,7 @@ namespace lfs::training {
                 edge_weight_map_ptr,
                 edge_score_out_ptr,
                 stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads,
-                ctx.surface_depth, value_only_geometry_grad);
+                ctx.surface_depth, value_only_geometry_grad, ctx.conics_ptr);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             if (!stage_temporal)

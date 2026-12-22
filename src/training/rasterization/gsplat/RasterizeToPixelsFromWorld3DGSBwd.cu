@@ -135,14 +135,21 @@ namespace gsplat_lfs {
         }
         const vec3 grd = Mt * pix.ray_d;
         const vec3 grd_n = safe_normalize(grd);
-        const vec3 gcrod = glm::cross(grd_n, gro);
-        const float grayDist = glm::dot(gcrod, gcrod);
-        const float power = -0.5f * grayDist;
-        const float vis = __expf(power);
-        const float alpha = min(0.999f, opac * vis);
-        if (power > 0.f || alpha < 1.f / 255.f) {
+        if (!(glm::dot(grd_n, gro) < 0.0f)) {
             return false;
         }
+        const vec3 gcrod = glm::cross(grd_n, gro);
+        const float grayDist = glm::dot(gcrod, gcrod);
+        if (!(grayDist >= 0.0f) || !isfinite(grayDist)) {
+            return false;
+        }
+        const float power = -0.5f * grayDist;
+        const float vis = __expf(power);
+        const float raw_alpha = opac * vis;
+        if (!(raw_alpha >= 1.f / 255.f) || !isfinite(raw_alpha)) {
+            return false;
+        }
+        const float alpha = fminf(0.999f, raw_alpha);
 
         const float ra = 1.0f / (1.0f - alpha);
         pix.T *= ra;
@@ -184,8 +191,8 @@ namespace gsplat_lfs {
                 R = quat_to_rotmat(quat);
                 have_R = true;
             }
-            quat_scale_to_preci_half_vjp(
-                quat, scale_act, R, glm::transpose(v_Mt), v_quat, v_scale);
+            quat_log_scale_to_preci_half_vjp(
+                quat, scale_act, R, glm::transpose(v_Mt), v_gro, gro, v_grd, grd, v_quat, v_scale);
             v_opacity += vis * v_alpha;
         }
 
@@ -258,14 +265,14 @@ namespace gsplat_lfs {
         return v;
     }
 
-    // d s / d log(raw scale) for the scale s the kernel used: s itself, or s0^2 / s for s = sqrt(s0^2 + sigma2)
-    // under the mip filter, whose sigma2 is a constant.
+    // d(log s) / d(log s0) for the scale s the kernel used: 1 without mip, or (s0 / s)^2 for
+    // s = sqrt(s0^2 + sigma2) under the mip filter (always in [0, 1], overflow-free).
     __device__ __forceinline__ vec3 log_scale_chain(const vec3 scale_act, const vec3* scales, const float* dilations,
                                                     const int32_t g) {
         if (dilations == nullptr)
-            return scale_act;
-        const vec3 s0 = activated_scale(scales[g]);
-        return s0 * s0 / scale_act;
+            return vec3(1.0f, 1.0f, 1.0f);
+        const vec3 r = activated_scale(scales[g]) / scale_act;
+        return r * r;
     }
 
     __device__ __forceinline__ void flush_splat_grads(
@@ -816,13 +823,23 @@ namespace gsplat_lfs {
                     gro = Mt * o_minus_mu;
                     grd = Mt * ray_d;
                     grd_n = safe_normalize(grd);
-                    gcrod = glm::cross(grd_n, gro);
-                    const float grayDist = glm::dot(gcrod, gcrod);
-                    const float power = -0.5f * grayDist;
-                    vis = __expf(power);
-                    alpha = min(0.999f, opac * vis);
-                    if (power > 0.f || alpha < 1.f / 255.f) {
+                    if (!(glm::dot(grd_n, gro) < 0.0f)) {
                         valid = false;
+                    } else {
+                        gcrod = glm::cross(grd_n, gro);
+                        const float grayDist = glm::dot(gcrod, gcrod);
+                        if (!(grayDist >= 0.0f) || !isfinite(grayDist)) {
+                            valid = false;
+                        } else {
+                            const float power = -0.5f * grayDist;
+                            vis = __expf(power);
+                            const float raw_alpha = opac * vis;
+                            if (!(raw_alpha >= 1.f / 255.f) || !isfinite(raw_alpha)) {
+                                valid = false;
+                            } else {
+                                alpha = fminf(0.999f, raw_alpha);
+                            }
+                        }
                     }
                 }
 
@@ -849,15 +866,24 @@ namespace gsplat_lfs {
                         bool use_surface_grad = false;
                         float clamp_tc_scale = 0.0f;
                         float clamp_inv_rd_sq = 0.0f;
-                        float b_sq = 0.0f;
+                        float grd_s = 1.0f;
+                        float grd_inv_ms = 0.0f;
+                        float b_sq_u = 0.0f;
+                        vec3 grd_u = {0.f, 0.f, 0.f};
+                        vec3 gro_u = {0.f, 0.f, 0.f};
                         float t_star = 0.0f;
                         float depth_val = 0.0f;
                         if constexpr (CDIM != 3u) {
                             depth_val = rgbs_batch[t * CDIM + kDepthCh];
                             if (surface_depth) {
-                                b_sq = glm::dot(grd, grd);
-                                if (b_sq > 1e-20f) {
-                                    const float raw_t = -glm::dot(grd, gro) / b_sq;
+                                const float grd_m = fmaxf(fabsf(grd.x), fmaxf(fabsf(grd.y), fabsf(grd.z)));
+                                if (grd_m > 1e-10f && isfinite(grd_m)) {
+                                    grd_s = safe_rescale_factor(grd_m);
+                                    grd_inv_ms = 1.0f / (grd_m * grd_s);
+                                    grd_u = (grd * grd_s) * grd_inv_ms;
+                                    gro_u = (gro * grd_s) * grd_inv_ms;
+                                    b_sq_u = glm::dot(grd_u, grd_u);
+                                    const float raw_t = -glm::dot(grd_u, gro_u) / b_sq_u;
                                     const float rd_sq = glm::dot(ray_d, ray_d);
                                     const float t_c =
                                         (rd_sq > 1e-20f) ? (-glm::dot(o_minus_mu, ray_d) / rd_sq) : 0.0f;
@@ -936,9 +962,9 @@ namespace gsplat_lfs {
                             }
                             if constexpr (CDIM != 3u) {
                                 if (s_surf != 0.f) {
-                                    const float inv_b = 1.0f / b_sq;
-                                    v_gro += (-s_surf * inv_b) * grd;
-                                    v_grd += (-s_surf * inv_b) * (gro + (2.0f * t_star) * grd);
+                                    const float inv_b_u = ((-s_surf / b_sq_u) * grd_s) * grd_inv_ms;
+                                    v_gro += inv_b_u * grd_u;
+                                    v_grd += inv_b_u * (gro_u + (2.0f * t_star) * grd_u);
                                 }
                             }
                             const mat3 v_Mt = glm::outerProduct(v_grd, ray_d) +
@@ -948,8 +974,9 @@ namespace gsplat_lfs {
                             const vec3 scale_act = scale_batch[t];
                             const vec4 quat = quat_batch[t];
                             const mat3 R = quat_to_rotmat(quat);
-                            quat_scale_to_preci_half_vjp(
-                                quat, scale_act, R, glm::transpose(v_Mt), v_quat_local, v_scale_local);
+                            quat_log_scale_to_preci_half_vjp(
+                                quat, scale_act, R, glm::transpose(v_Mt), v_gro, gro, v_grd, grd,
+                                v_quat_local, v_scale_local);
                         }
 
                         if constexpr (CDIM != 3u) {

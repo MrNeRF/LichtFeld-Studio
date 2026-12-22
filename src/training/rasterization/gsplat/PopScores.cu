@@ -12,14 +12,24 @@ namespace gsplat_lfs {
         vec3 scale = activated_scale(reinterpret_cast<const vec3*>(p.scales)[g]);
         if (p.dilations != nullptr)
             scale = dilated_scale(scale, p.dilations[g]);
+        if (!(scale[0] > 0.f) || !(scale[1] > 0.f) || !(scale[2] > 0.f))
+            return 0.f;
         const mat3 R = quat_to_rotmat(reinterpret_cast<const vec4*>(p.quats)[g]);
         const mat3 S(1.f / scale[0], 0.f, 0.f, 0.f, 1.f / scale[1], 0.f, 0.f, 0.f, 1.f / scale[2]);
         const mat3 iscl_rot = S * glm::transpose(R);
         const vec3 gro = iscl_rot * (ray.ray_org - xyz);
         const vec3 grd = safe_normalize(iscl_rot * ray.ray_dir);
+        if (!(glm::dot(grd, gro) < 0.0f))
+            return 0.0f;
         const vec3 cross = glm::cross(grd, gro);
+        const float grayDist = glm::dot(cross, cross);
+        if (!(grayDist >= 0.0f) || !isfinite(grayDist))
+            return 0.0f;
         const float opacity = activated_opacity(p.opacities[g]) * (p.compensations ? p.compensations[g] : 1.f);
-        return min(0.999f, opacity * __expf(-0.5f * glm::dot(cross, cross)));
+        const float raw_alpha = opacity * __expf(-0.5f * grayDist);
+        if (!(raw_alpha >= 1.f / 255.f) || !isfinite(raw_alpha))
+            return 0.0f;
+        return fminf(0.999f, raw_alpha);
     }
 
     template <bool Perfect>

@@ -2051,84 +2051,18 @@ namespace lfs::training {
         std::copy(k.begin(), k.end(), view.distortion);
         if (!kernels::finite_intrinsics(view) || !std::ranges::all_of(k, [](const float v) { return std::isfinite(v); }))
             return view; // no limit: the lens sees nothing
-        float fold;
-        {
-            const std::lock_guard lock(lens_fold_mutex_);
-            const auto [it, inserted] = lens_folds_.try_emplace({k[0], k[1], k[2], k[3]}, 0.0f);
-            if (inserted)
-                it->second = static_cast<float>(lfs::core::fisheye_radial_limit(k.data()));
-            fold = it->second;
-        }
-        // Exact host copy of OpenCVFisheyeCameraModel's max_angle in gsplat Cameras.cuh
-        // (compute_opencv_fisheye_max_angle for k4 == 0, 20-iteration Newton otherwise, clamped to pi and the
-        // farthest sensor corner); Cameras.cuh pulls in CUDA and GLM, so it is not shared. Change both together.
-        const auto compute_gut_max_angle = [&](const std::array<float, 12>& coeff) -> float {
-            const float k1 = coeff[0], k2 = coeff[1], k3 = coeff[2], k4 = coeff[3];
-            float gut_fold = std::numeric_limits<float>::max();
-            if (k4 == 0.0f) {
-                const float a = 3.0f * k1, b = 5.0f * k2, c = 7.0f * k3;
-                float s = std::numeric_limits<float>::infinity();
-                if (c == 0.0f) {
-                    if (b == 0.0f) {
-                        if (a < 0.0f)
-                            s = -1.0f / a;
-                    } else {
-                        const float d = a * a - 4.0f * b;
-                        if (d >= 0.0f) {
-                            const float denom = std::sqrt(d) - a;
-                            if (denom > 0.0f)
-                                s = 2.0f / denom;
-                        }
-                    }
-                } else {
-                    const float boc = b / c;
-                    const float boc2 = boc * boc;
-                    const float t1 = (9.0f * a * boc - 2.0f * b * boc2 - 27.0f) / c;
-                    const float t2 = 3.0f * a / c - boc2;
-                    const float disc = t1 * t1 + 4.0f * t2 * t2 * t2;
-                    if (disc >= 0.0f) {
-                        const float cr = std::cbrt((std::sqrt(disc) + t1) / 2.0f);
-                        if (cr != 0.0f) {
-                            const float sol = (cr - (t2 / cr) - boc) / 3.0f;
-                            if (sol > 0.0f)
-                                s = sol;
-                        }
-                    } else {
-                        const float ang = std::atan2(std::sqrt(-disc), t1) / 3.0f;
-                        const float t3 = 2.0f * std::sqrt(-t2);
-                        for (const int i : {-1, 0, 1}) {
-                            const float sol = (t3 * std::cos(ang + static_cast<float>(i) * (2.0f * static_cast<float>(kPi) / 3.0f)) - boc) / 3.0f;
-                            if (sol > 0.0f)
-                                s = std::min(s, sol);
-                        }
-                    }
-                }
-                gut_fold = std::sqrt(s);
-            } else {
-                float x = 1.57f;
-                bool converged = false;
-                for (int j = 0; j < 20; ++j) {
-                    const float x2 = x * x;
-                    const float f = 1.0f + x2 * (3.0f * k1 + x2 * (5.0f * k2 + x2 * (7.0f * k3 + x2 * (9.0f * k4))));
-                    const float df = x * (6.0f * k1 + x2 * (20.0f * k2 + x2 * (42.0f * k3 + x2 * (72.0f * k4))));
-                    const float dx = f / df;
-                    x -= dx;
-                    if (std::fabs(dx) < 1e-6f) {
-                        converged = true;
-                        break;
-                    }
-                }
-                if (converged && x > 0.0f)
-                    gut_fold = x;
-            }
-            const float dx = std::max(static_cast<float>(view.width) - view.cx, view.cx);
-            const float dy = std::max(static_cast<float>(view.height) - view.cy, view.cy);
-            const float corner = std::sqrt(dx * dx + dy * dy);
-            return std::min(std::min(gut_fold, static_cast<float>(kPi)),
-                            std::max(corner / view.fx, corner / view.fy));
-        };
-        view.gut_max_angle = compute_gut_max_angle(k);
-        view.radial_limit = std::min(fold, view.gut_max_angle);
+        // Exact double-precision match to OpenCVFisheyeCameraModel / ThinPrismFisheyeCameraModel
+        // max_angle_d in gsplat Cameras.cuh so FP32 rounding never admits post-fold roots.
+        const double fold_d = kernels::compute_fisheye_first_fold_angle_d(k[0], k[1], k[2], k[3]);
+        const double dx_d =
+            std::max(static_cast<double>(view.width) - static_cast<double>(view.cx), static_cast<double>(view.cx));
+        const double dy_d =
+            std::max(static_cast<double>(view.height) - static_cast<double>(view.cy), static_cast<double>(view.cy));
+        const double corner_d = std::hypot(dx_d, dy_d);
+        view.gut_max_angle_d = std::min(
+            fold_d, std::max(corner_d / static_cast<double>(view.fx), corner_d / static_cast<double>(view.fy)));
+        view.gut_max_angle = static_cast<float>(view.gut_max_angle_d);
+        view.radial_limit = view.gut_max_angle;
         return view;
     }
 

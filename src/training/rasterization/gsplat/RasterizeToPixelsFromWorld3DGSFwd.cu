@@ -229,14 +229,21 @@ namespace gsplat_lfs {
                 const vec3 gro = iscl_rot * (ray_o - xyz);
                 const vec3 grd_raw = iscl_rot * ray_d;
                 const vec3 grd = safe_normalize(grd_raw);
-                const vec3 gcrod = glm::cross(grd, gro);
-                const float grayDist = glm::dot(gcrod, gcrod);
-                const float power = -0.5f * grayDist;
-
-                float alpha = min(0.999f, opac * __expf(power));
-                if (alpha < 1.f / 255.f) {
+                if (!(glm::dot(grd, gro) < 0.0f)) {
                     continue;
                 }
+                const vec3 gcrod = glm::cross(grd, gro);
+                const float grayDist = glm::dot(gcrod, gcrod);
+                if (!(grayDist >= 0.0f) || !isfinite(grayDist)) {
+                    continue;
+                }
+                const float power = -0.5f * grayDist;
+
+                const float raw_alpha = opac * __expf(power);
+                if (!(raw_alpha >= 1.f / 255.f) || !isfinite(raw_alpha)) {
+                    continue;
+                }
+                const float alpha = fminf(0.999f, raw_alpha);
 
                 const float next_T = T * (1.0f - alpha);
                 if (next_T <= 1e-4f) { // this pixel is done: exclusive
@@ -253,9 +260,15 @@ namespace gsplat_lfs {
                 } else {
                     float depth_val = rgbs_batch[t * CDIM + kDepthCh];
                     if (surface_depth) {
-                        const float b_sq = glm::dot(grd_raw, grd_raw);
-                        if (b_sq > 1e-20f) {
-                            const float raw_t = -glm::dot(grd_raw, gro) / b_sq;
+                        const float grd_m =
+                            fmaxf(fabsf(grd_raw.x), fmaxf(fabsf(grd_raw.y), fabsf(grd_raw.z)));
+                        if (grd_m > 1e-10f && isfinite(grd_m)) {
+                            const float s = safe_rescale_factor(grd_m);
+                            const float inv_ms = 1.0f / (grd_m * s);
+                            const vec3 grd_u = (grd_raw * s) * inv_ms;
+                            const vec3 gro_u = (gro * s) * inv_ms;
+                            const float b_sq_u = glm::dot(grd_u, grd_u);
+                            const float raw_t = -glm::dot(grd_u, gro_u) / b_sq_u;
                             const float rd_sq = glm::dot(ray_d, ray_d);
                             const float t_c =
                                 (rd_sq > 1e-20f) ? (glm::dot(xyz - ray_o, ray_d) / rd_sq) : 0.0f;
@@ -308,6 +321,40 @@ namespace gsplat_lfs {
             // index in bin of last gaussian in this pixel
             last_ids[pix_id] = static_cast<int32_t>(cur_idx);
         }
+    }
+
+    ////////////////////////////////////////////////////////////////
+    // Empty-Render Background Fill
+    ////////////////////////////////////////////////////////////////
+
+    template <uint32_t CDIM, typename scalar_t>
+    __global__ void fill_empty_render_kernel(
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const scalar_t* __restrict__ backgrounds,
+        const scalar_t* __restrict__ bg_images,
+        scalar_t* __restrict__ render_colors,
+        scalar_t* __restrict__ render_alphas,
+        int32_t* __restrict__ last_ids) {
+        const uint32_t num_pix = image_width * image_height;
+        const uint32_t pix_id = blockIdx.x * blockDim.x + threadIdx.x;
+        if (pix_id >= num_pix)
+            return;
+        const uint32_t cid = blockIdx.y;
+        const scalar_t* bg = backgrounds ? backgrounds + cid * CDIM : nullptr;
+        const scalar_t* bg_img = bg_images ? bg_images + cid * CDIM * num_pix : nullptr;
+        scalar_t* out = render_colors + cid * CDIM * num_pix;
+#pragma unroll
+        for (uint32_t k = 0; k < CDIM; ++k) {
+            float bg_val = 0.0f;
+            if (bg_img != nullptr && k < 3u)
+                bg_val = bg_img[k * num_pix + pix_id];
+            else if (bg != nullptr && k < 3u)
+                bg_val = bg[k];
+            out[k * num_pix + pix_id] = bg_val;
+        }
+        render_alphas[cid * num_pix + pix_id] = 0.0f;
+        last_ids[cid * num_pix + pix_id] = 0;
     }
 
     ////////////////////////////////////////////////////////////////
@@ -367,20 +414,29 @@ namespace gsplat_lfs {
             (sizeof(vec4) + sizeof(mat3) + sizeof(float) * CDIM);
 
         if (n_isects == 0 && tiles.end == UINT32_MAX) {
-            // Skip kernel launch if no intersections
-            // Still need to clear output buffers
-            LFS_CUDA_CHECK_MSG(
-                cudaMemsetAsync(renders, 0,
-                                C * image_height * image_width * CDIM * sizeof(float), stream),
-                "gsplat empty-forward render clear");
-            LFS_CUDA_CHECK_MSG(
-                cudaMemsetAsync(alphas, 0,
-                                C * image_height * image_width * sizeof(float), stream),
-                "gsplat empty-forward alpha clear");
-            LFS_CUDA_CHECK_MSG(
-                cudaMemsetAsync(last_ids, 0,
-                                C * image_height * image_width * sizeof(int32_t), stream),
-                "gsplat empty-forward last-id clear");
+            if (backgrounds == nullptr && bg_images == nullptr) {
+                LFS_CUDA_CHECK_MSG(
+                    cudaMemsetAsync(renders, 0,
+                                    C * image_height * image_width * CDIM * sizeof(float), stream),
+                    "gsplat empty-forward render clear");
+                LFS_CUDA_CHECK_MSG(
+                    cudaMemsetAsync(alphas, 0,
+                                    C * image_height * image_width * sizeof(float), stream),
+                    "gsplat empty-forward alpha clear");
+                LFS_CUDA_CHECK_MSG(
+                    cudaMemsetAsync(last_ids, 0,
+                                    C * image_height * image_width * sizeof(int32_t), stream),
+                    "gsplat empty-forward last-id clear");
+                return;
+            }
+            const uint32_t num_pix = image_width * image_height;
+            if (C > 0 && num_pix > 0) {
+                constexpr uint32_t kThreads = 256u;
+                const dim3 fill_grid((num_pix + kThreads - 1u) / kThreads, C, 1u);
+                fill_empty_render_kernel<CDIM, float><<<fill_grid, kThreads, 0, stream>>>(
+                    image_width, image_height, backgrounds, bg_images, renders, alphas, last_ids);
+                LFS_CUDA_LAUNCH_CHECK(stream, "gsplat empty-forward background fill");
+            }
             return;
         }
 

@@ -274,6 +274,8 @@ inline __device__ auto interpolate_shutter_pose(
     RollingShutterParameters const& rolling_shutter_parameters) -> ShutterPose {
     auto const t_start = rolling_shutter_parameters.t_start;
     auto const q_start = rolling_shutter_parameters.q_start;
+    if (relative_frame_time == 0.f)
+        return ShutterPose{t_start, q_start};
     auto const t_end = rolling_shutter_parameters.t_end;
     auto const q_end = rolling_shutter_parameters.q_end;
     // Interpolate a pose linearly for a relative frame time
@@ -561,8 +563,11 @@ struct OpenCVPinholeCameraModel
         // use a threshold larger than zero here because we want to skip those
         // rays that are **close** to be flipped. This is important for
         // unscented transform on Gaussians as part of the Gaussian might across
-        // the flip boundary.
-        auto const valid_radial = icD > 0.8f;
+        // the flip boundary. Unbounded mip-Jacobian queries (margin_factor >= 1e5f)
+        // evaluate the physical lens directly so valid distorted rays with
+        // 0 < icD <= 0.8 retain accurate mip dilation.
+        auto const valid_radial =
+            (margin_factor >= 1e5f) ? (icD > 0.0f && isfinite(icD)) : (icD > 0.8f);
 
         // Project using ideal pinhole model (apply radial / tangential /
         // thin-prism distortions) in case radial distortion is within limits
@@ -839,6 +844,290 @@ compute_opencv_fisheye_max_angle(float a, float b, float c) {
     return INF;
 }
 
+// Exact smallest positive angle in [0, pi] where the fisheye radial slope
+// p(s) = 1 + 3*k1*s + 5*k2*s^2 + 7*k3*s^3 + 9*k4*s^4 (s = theta^2) stops being strictly positive.
+// Isolates all real roots of p'' (quadratic) and p' (cubic) in double precision so no earlier
+// turning point or tangential root is ever missed for nonzero k4. Matches lfs::core::fisheye_radial_limit.
+inline __host__ __device__ double
+compute_fisheye_first_fold_angle_d(float k1, float k2, float k3, float k4) {
+    constexpr double kPiD = 3.14159265358979323846;
+    const double hi = kPiD * kPiD;
+    const double p0 = 1.0;
+    const double p1 = 3.0 * static_cast<double>(k1);
+    const double p2 = 5.0 * static_cast<double>(k2);
+    const double p3 = 7.0 * static_cast<double>(k3);
+    const double p4 = 9.0 * static_cast<double>(k4);
+
+    auto eval_p = [&](const double s) -> double {
+        return (((p4 * s + p3) * s + p2) * s + p1) * s + p0;
+    };
+    auto eval_p_scale = [&](const double s) -> double {
+        const double s2 = s * s;
+        const double s3 = s2 * s;
+        const double s4 = s2 * s2;
+        return fmax(fmax(fabs(p0), fabs(p1) * s),
+                    fmax(fmax(fabs(p2) * s2, fabs(p3) * s3), fabs(p4) * s4));
+    };
+    auto eval_dp = [&](const double s) -> double {
+        return ((4.0 * p4 * s + 3.0 * p3) * s + 2.0 * p2) * s + p1;
+    };
+
+    // 1) Roots of p''(s) = 12*p4*s^2 + 6*p3*s + 2*p2 in (0, hi).
+    double dd_pts[4] = {0.0, hi, 0.0, 0.0};
+    int n_dd = 1;
+    const double qa = 12.0 * p4;
+    const double qb = 6.0 * p3;
+    const double qc = 2.0 * p2;
+    double cands[2] = {-1.0, -1.0};
+    int n_cand = 0;
+    if (fabs(qa) > 0.0) {
+        const double disc = qb * qb - 4.0 * qa * qc;
+        if (disc >= 0.0) {
+            const double sd = sqrt(disc);
+            double r0 = -1.0;
+            double r1 = -1.0;
+            if (qb == 0.0) {
+                r0 = -sd / (2.0 * qa);
+                r1 = sd / (2.0 * qa);
+            } else {
+                const double q = -0.5 * (qb + copysign(sd, qb));
+                r0 = q / qa;
+                r1 = (q != 0.0) ? (qc / q) : 0.0;
+            }
+            if (isfinite(r0) && isfinite(r1)) {
+                cands[0] = r0 < r1 ? r0 : r1;
+                cands[1] = r0 < r1 ? r1 : r0;
+                n_cand = 2;
+            } else if (isfinite(r0)) {
+                cands[0] = r0;
+                n_cand = 1;
+            } else if (isfinite(r1)) {
+                cands[0] = r1;
+                n_cand = 1;
+            }
+        }
+    } else if (fabs(qb) > 0.0) {
+        cands[0] = -qc / qb;
+        n_cand = 1;
+    }
+    for (int i = 0; i < n_cand; ++i) {
+        if (cands[i] > 0.0 && cands[i] < hi)
+            dd_pts[n_dd++] = cands[i];
+    }
+    dd_pts[n_dd++] = hi;
+
+    // 2) Roots of p'(s) in (0, hi) on each monotonic sub-interval of p''.
+    double d_pts[5];
+    int n_d = 0;
+    d_pts[n_d++] = 0.0;
+    for (int i = 0; i + 1 < n_dd; ++i) {
+        const double a = dd_pts[i];
+        const double b = dd_pts[i + 1];
+        const double va = eval_dp(a);
+        const double vb = eval_dp(b);
+        if (va == 0.0) {
+            if (a > 0.0 && d_pts[n_d - 1] < a)
+                d_pts[n_d++] = a;
+        } else if ((va > 0.0) != (vb > 0.0)) {
+            double la = a, lb = b;
+            const bool pos = va > 0.0;
+            for (int it = 0; it < 60; ++it) {
+                const double mid = 0.5 * (la + lb);
+                if (mid <= la || mid >= lb)
+                    break;
+                if ((eval_dp(mid) > 0.0) == pos)
+                    la = mid;
+                else
+                    lb = mid;
+            }
+            const double r = 0.5 * (la + lb);
+            if (r > 0.0 && r < hi && d_pts[n_d - 1] < r)
+                d_pts[n_d++] = r;
+        }
+    }
+    d_pts[n_d++] = hi;
+
+    // 3) First point in [0, hi] where p(s) <= 1e-12 * term_scale(s).
+    auto above = [&](const double s) -> bool {
+        return eval_p(s) > 1e-12 * eval_p_scale(s);
+    };
+    for (int i = 0; i + 1 < n_d; ++i) {
+        double la = d_pts[i];
+        double lb = d_pts[i + 1];
+        if (!above(la))
+            return sqrt(la);
+        if (!above(lb)) {
+            for (int it = 0; it < 60; ++it) {
+                const double mid = 0.5 * (la + lb);
+                if (mid <= la || mid >= lb)
+                    break;
+                if (above(mid))
+                    la = mid;
+                else
+                    lb = mid;
+            }
+            return sqrt(la);
+        }
+    }
+    return kPiD;
+}
+
+inline __host__ __device__ float
+compute_fisheye_first_fold_angle(float k1, float k2, float k3, float k4) {
+    return static_cast<float>(compute_fisheye_first_fold_angle_d(k1, k2, k3, k4));
+}
+
+struct FisheyeDD {
+    double hi;
+    double lo;
+};
+
+inline __host__ __device__ double fisheye_dadd(const double a, const double b) {
+#ifdef __CUDA_ARCH__
+    return __dadd_rn(a, b);
+#else
+    return a + b;
+#endif
+}
+
+inline __host__ __device__ double fisheye_dmul(const double a, const double b) {
+#ifdef __CUDA_ARCH__
+    return __dmul_rn(a, b);
+#else
+    return a * b;
+#endif
+}
+
+inline __host__ __device__ double fisheye_ddiv(const double a, const double b) {
+#ifdef __CUDA_ARCH__
+    return __ddiv_rn(a, b);
+#else
+    return a / b;
+#endif
+}
+
+inline __host__ __device__ FisheyeDD fisheye_dd_quick_two_sum(const double a, const double b) {
+    const double s = fisheye_dadd(a, b);
+    const double e = fisheye_dadd(b, -fisheye_dadd(s, -a));
+    return {s, e};
+}
+
+inline __host__ __device__ FisheyeDD fisheye_dd_two_sum(const double a, const double b) {
+    const double s = fisheye_dadd(a, b);
+    const double v = fisheye_dadd(s, -a);
+    const double e = fisheye_dadd(fisheye_dadd(a, -fisheye_dadd(s, -v)), fisheye_dadd(b, -v));
+    return {s, e};
+}
+
+inline __host__ __device__ FisheyeDD fisheye_dd_two_prod(const double a, const double b) {
+    const double p = fisheye_dmul(a, b);
+    const double e = fma(a, b, -p);
+    return {p, e};
+}
+
+inline __host__ __device__ FisheyeDD fisheye_dd_add(const FisheyeDD a, const FisheyeDD b) {
+    FisheyeDD s = fisheye_dd_two_sum(a.hi, b.hi);
+    const FisheyeDD t = fisheye_dd_two_sum(a.lo, b.lo);
+    s.lo = fisheye_dadd(s.lo, t.hi);
+    s = fisheye_dd_quick_two_sum(s.hi, s.lo);
+    s.lo = fisheye_dadd(s.lo, t.lo);
+    return fisheye_dd_quick_two_sum(s.hi, s.lo);
+}
+
+inline __host__ __device__ FisheyeDD fisheye_dd_sub(const FisheyeDD a, const FisheyeDD b) {
+    return fisheye_dd_add(a, {-b.hi, -b.lo});
+}
+
+inline __host__ __device__ FisheyeDD fisheye_dd_mul(const FisheyeDD a, const FisheyeDD b) {
+    FisheyeDD p = fisheye_dd_two_prod(a.hi, b.hi);
+    p.lo = fisheye_dadd(p.lo, fisheye_dadd(fisheye_dmul(a.hi, b.lo), fisheye_dmul(a.lo, b.hi)));
+    return fisheye_dd_quick_two_sum(p.hi, p.lo);
+}
+
+inline __host__ __device__ FisheyeDD fisheye_dd_mul_d(const FisheyeDD a, const double b) {
+    FisheyeDD p = fisheye_dd_two_prod(a.hi, b);
+    p.lo = fisheye_dadd(p.lo, fisheye_dmul(a.lo, b));
+    return fisheye_dd_quick_two_sum(p.hi, p.lo);
+}
+
+inline __host__ __device__ FisheyeDD fisheye_dd_div_d(const FisheyeDD a, const double b) {
+    const double q1 = fisheye_ddiv(a.hi, b);
+    FisheyeDD r = fisheye_dd_sub(a, fisheye_dd_two_prod(q1, b));
+    const double q2 = fisheye_ddiv(r.hi, b);
+    r = fisheye_dd_sub(r, fisheye_dd_two_prod(q2, b));
+    const double q3 = fisheye_ddiv(r.hi, b);
+    return fisheye_dd_add(fisheye_dd_quick_two_sum(q1, q2), {q3, 0.0});
+}
+
+inline __host__ __device__ double eval_fisheye_odd_d(
+    const double k1, const double k2, const double k3, const double k4, const double x) {
+    const double x2 = x * x;
+    return x * (1.0 + x2 * (k1 + x2 * (k2 + x2 * (k3 + x2 * k4))));
+}
+
+inline __host__ __device__ double eval_fisheye_even_deriv_d(
+    const double k1, const double k2, const double k3, const double k4, const double x) {
+    const double x2 = x * x;
+    return 1.0 + x2 * (3.0 * k1 + x2 * (5.0 * k2 + x2 * (7.0 * k3 + x2 * (9.0 * k4))));
+}
+
+// Safeguarded double-precision bracketed Newton-bisection inverse for strictly monotonic odd
+// fisheye radial polynomials on [0, max_angle]. Double precision eliminates FP32 rounding
+// of the pre-fold ceiling while keeping strict rejection of genuinely unreachable rays.
+inline __host__ __device__ double eval_fisheye_radial_inverse_bracketed_d(
+    const double k1,
+    const double k2,
+    const double k3,
+    const double k4,
+    const double max_angle,
+    const double init_slope,
+    const double y,
+    bool& converged) {
+    converged = false;
+    if (!(y >= 0.0) || !isfinite(y) || !(max_angle > 0.0))
+        return 0.0;
+    if (y == 0.0) {
+        converged = true;
+        return 0.0;
+    }
+    double lo = 0.0;
+    double hi = max_angle;
+    double x = fmin(fmax(init_slope * y, lo), hi);
+    for (int j = 0; j < 60; ++j) {
+        const double fx = eval_fisheye_odd_d(k1, k2, k3, k4, x) - y;
+        if (!isfinite(fx))
+            return x;
+        if (fx < 0.0)
+            lo = x;
+        else if (fx > 0.0)
+            hi = x;
+        else {
+            converged = true;
+            return x;
+        }
+        if (hi - lo <= 1e-13 * fmax(1.0, x)) {
+            converged = true;
+            return 0.5 * (lo + hi);
+        }
+        const double dfdx = eval_fisheye_even_deriv_d(k1, k2, k3, k4, x);
+        double next = 0.5 * (lo + hi);
+        if (dfdx > 0.0 && isfinite(dfdx)) {
+            const double cand = x - fx / dfdx;
+            if (cand > lo && cand < hi) {
+                if (fabs(cand - x) <= 1e-13 * fmax(1.0, x) &&
+                    fabs(eval_fisheye_odd_d(k1, k2, k3, k4, cand) - y) <= 1e-12 * fmax(1.0, y)) {
+                    converged = true;
+                    return cand;
+                }
+                next = cand;
+            }
+        }
+        x = next;
+    }
+    converged = (hi - lo <= 1e-12 * fmax(1.0, x));
+    return 0.5 * (lo + hi);
+}
+
 template <size_t N_NEWTON_ITERATIONS = 20>
 struct OpenCVFisheyeCameraModel
     : BaseCameraModel<OpenCVFisheyeCameraModel<N_NEWTON_ITERATIONS>> {
@@ -870,48 +1159,31 @@ struct OpenCVFisheyeCameraModel
         // 5*k2*theta^4 + 7*k3*theta^6 + 9*k4*theta^8
         dforward_poly_even = {1, 3 * k1, 5 * k2, 7 * k3, 9 * k4};
 
-        auto const max_diag_x =
-            max(parameters.resolution[0] - parameters.principal_point[0],
-                parameters.principal_point[0]);
-        auto const max_diag_y =
-            max(parameters.resolution[1] - parameters.principal_point[1],
-                parameters.principal_point[1]);
-        auto const max_radius_pixels =
-            std::sqrt(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
+        const double max_diag_x_d =
+            fmax(static_cast<double>(parameters.resolution[0]) - static_cast<double>(parameters.principal_point[0]),
+                 static_cast<double>(parameters.principal_point[0]));
+        const double max_diag_y_d =
+            fmax(static_cast<double>(parameters.resolution[1]) - static_cast<double>(parameters.principal_point[1]),
+                 static_cast<double>(parameters.principal_point[1]));
+        const double max_radius_pixels_d = hypot(max_diag_x_d, max_diag_y_d);
 
-        if (k4 == 0) {
-            max_angle = std::sqrt(
-                compute_opencv_fisheye_max_angle(3.f * k1, 5.f * k2, 7.f * k3));
-        } else {
-            std::array<float, 4> ddforward_poly_odd = {
-                6 * k1, 20 * k2, 42 * k3, 72 * k4};
-            std::array<float, 1> approx = {1.57f};
-
-            bool converged = false;
-            max_angle = eval_poly_inverse_horner_newton<N_NEWTON_ITERATIONS>(
-                PolynomialProxy<PolynomialType::EVEN, 5>{dforward_poly_even},
-                PolynomialProxy<PolynomialType::ODD, 4>{ddforward_poly_odd},
-                PolynomialProxy<PolynomialType::EVEN, 1>{approx},
-                0.f,
-                converged);
-            if (!converged || max_angle <= 0.f) {
-                max_angle = std::numeric_limits<float>::max();
-            }
-        }
-
-        max_angle =
-            min(min(max_angle, static_cast<float>(PI)),
-                max(max_radius_pixels / parameters.focal_length[0],
-                    max_radius_pixels / parameters.focal_length[1]));
+        // Preserve exact double-precision radial fold limit so FP32 rounding never admits
+        // post-fold roots (matched bit-for-bit by BackgroundSH).
+        lens_max_angle_d = compute_fisheye_first_fold_angle_d(k1, k2, k3, k4);
+        max_angle_d = fmin(
+            lens_max_angle_d,
+            fmax(max_radius_pixels_d / static_cast<double>(parameters.focal_length[0]),
+                 max_radius_pixels_d / static_cast<double>(parameters.focal_length[1])));
+        lens_max_angle = static_cast<float>(lens_max_angle_d);
+        max_angle = static_cast<float>(max_angle_d);
 
         // approximate backward poly (mapping normalized distances to angles)
         // *very crudely* by the line through the origin and the radius the
         // lens reaches at max_angle, so that Newton starts below the turning
-        // point for every radius up to it; a lens whose widest angle lies
-        // beyond half the image width keeps its rim
-        auto const max_normalized_dist =
-            eval_poly_odd_horner(forward_poly_odd, max_angle);
-        approx_backward_poly = {0.f, max_angle / max_normalized_dist};
+        // point for every radius up to it.
+        max_normalized_dist = eval_poly_odd_horner(forward_poly_odd, max_angle);
+        const float init_slope = max_normalized_dist > 0.f ? (max_angle / max_normalized_dist) : 1.f;
+        approx_backward_poly = {0.f, init_slope};
     }
 
     Parameters parameters;
@@ -919,7 +1191,11 @@ struct OpenCVFisheyeCameraModel
     std::array<float, 5> forward_poly_odd;
     std::array<float, 5> dforward_poly_even;
     std::array<float, 2> approx_backward_poly;
+    float max_normalized_dist;
+    float lens_max_angle;
     float max_angle;
+    double lens_max_angle_d;
+    double max_angle_d;
 
     inline __device__ auto camera_ray_to_image_point(
         glm::fvec3 const& cam_ray, float margin_factor) const -> typename Base::ImagePointReturn {
@@ -937,14 +1213,9 @@ struct OpenCVFisheyeCameraModel
         auto const theta_full = std::atan2(cam_ray_xy_norm, cam_ray.z);
 
         // Limit angles to max_angle to prevent projected points to leave valid
-        // cone around max_angle. In particular for omnidirectional cameras,
-        // this prevents points outside the FOV to be wrongly projected to
-        // in-image-domain points because of badly constrained polynomials
-        // outside the effective FOV (which is different to the image
-        // boundaries).
-        //
-        // These FOV-clamped projections will be marked as *invalid*
-        auto const theta = theta_full < max_angle ? theta_full : max_angle;
+        // cone around max_angle; unbounded queries (e.g. mip Jacobian) use lens_max_angle.
+        auto const angle_limit = margin_factor >= 1e5f ? lens_max_angle : max_angle;
+        auto const theta = theta_full < angle_limit ? theta_full : angle_limit;
 
         // Evaluate forward polynomial (correspond to the radial distances to
         // the principal point in the normalized image domain (up to focal
@@ -964,69 +1235,62 @@ struct OpenCVFisheyeCameraModel
             parameters.focal_length[1] * delta * cam_ray.y +
                 parameters.principal_point[1]};
 
-        // auto point = glm::fvec2{
-        //     cam_ray.x / cam_ray.z, // * parameters.focal_length[0] +
-        //     parameters.principal_point[0], cam_ray.y / cam_ray.z // *
-        //     parameters.focal_length[1] + parameters.principal_point[1]
-        // };
-        // printf("point: %f, %f; theta_full: %f, theta: %f, delta: %f,
-        // max_angle: %f, image_point: %f, %f, cam_ray: %f, %f, %f\n",
-        //     point.x, point.y, theta_full, theta, delta,
-        //     max_angle, image_point.x, image_point.y,
-        //     cam_ray.x, cam_ray.y, cam_ray.z
-        // );
-        // printf("parameters: %f, %f, %f, %f\n",
-        //     parameters.focal_length[0], parameters.focal_length[1],
-        //     parameters.principal_point[0], parameters.principal_point[1]
-        // );
-
         auto valid = true;
         valid &= image_point_in_image_bounds_margin(
             image_point, parameters.resolution, margin_factor);
+        const double angle_limit_d = margin_factor >= 1e5f ? lens_max_angle_d : max_angle_d;
         valid &=
-            theta_full < max_angle; // explicitly check for strictly smaller angles
-                                    // to classify FOV-clamped points as invalid
+            static_cast<double>(theta_full) < angle_limit_d; // explicitly check for strictly smaller angles
+                                                             // to classify FOV-clamped points as invalid
 
         return {image_point, valid};
     }
 
     inline __device__ CameraRay image_point_to_camera_ray(glm::fvec2 image_point) const {
-        // Normalize the image point coordinates
-        auto const uv =
-            (image_point -
-             glm::fvec2{
-                 parameters.principal_point[0], parameters.principal_point[1]}) /
-            glm::fvec2{parameters.focal_length[0], parameters.focal_length[1]};
-
-        // Compute the radial distance from the principal point
-        auto const delta = length(uv);
-
-        // Evaluate the inverse polynomial to find the angle theta
-        bool converged = false;
-        auto const theta = eval_poly_inverse_horner_newton<N_NEWTON_ITERATIONS>(
-            PolynomialProxy<PolynomialType::ODD, 5>{forward_poly_odd},
-            PolynomialProxy<PolynomialType::EVEN, 5>{dforward_poly_even},
-            PolynomialProxy<PolynomialType::FULL, 2>{approx_backward_poly},
-            delta,
-            converged);
-
-        // Flipped points is not physically meaningful.
-        if (theta < 0.f || theta >= max_angle || !converged) {
+        // Normalize image coordinates in double precision so FP32 rounding does not push
+        // reachable pre-fold rays past the radial ceiling.
+        const double ud =
+            (static_cast<double>(image_point.x) - static_cast<double>(parameters.principal_point[0])) /
+            static_cast<double>(parameters.focal_length[0]);
+        const double vd =
+            (static_cast<double>(image_point.y) - static_cast<double>(parameters.principal_point[1])) /
+            static_cast<double>(parameters.focal_length[1]);
+        if (!isfinite(ud) || !isfinite(vd)) {
+            return {glm::fvec3{0.f, 0.f, 1.f}, false};
+        }
+        const double delta_d = hypot(ud, vd);
+        constexpr double kPiD = 3.14159265358979323846;
+        const double ma = fmin(max_angle_d, kPiD);
+        const auto& rad = parameters.radial_coeffs;
+        const double k1 = static_cast<double>(rad[0]);
+        const double k2 = static_cast<double>(rad[1]);
+        const double k3 = static_cast<double>(rad[2]);
+        const double k4 = static_cast<double>(rad[3]);
+        const double max_norm_d = eval_fisheye_odd_d(k1, k2, k3, k4, ma);
+        if (!(max_norm_d > 0.0) || !isfinite(max_norm_d) || !(delta_d < max_norm_d)) {
             return {glm::fvec3{0.f, 0.f, 1.f}, false};
         }
 
-        // Compute the camera ray and set the ones at the image center to
-        // [0,0,1]
-        if (delta >= min_2d_norm) {
-            // Scale the uv coordinates by the sine of the angle theta
-            auto const scale_factor = std::sin(theta) / delta;
+        // Evaluate the inverse polynomial in double precision so pre-fold boundary rays are not lost to FP32 rounding.
+        bool converged = false;
+        const double theta_d = eval_fisheye_radial_inverse_bracketed_d(
+            k1, k2, k3, k4, ma, ma / max_norm_d, delta_d, converged);
+
+        // Flipped points are not physically meaningful.
+        if (!(theta_d >= 0.0) || !(theta_d < ma) || !converged) {
+            return {glm::fvec3{0.f, 0.f, 1.f}, false};
+        }
+
+        // Compute the camera ray and set the ones at the image center to [0,0,1]
+        if (delta_d >= static_cast<double>(min_2d_norm)) {
+            const double scale_factor = sin(theta_d) / delta_d;
             return {
                 glm::fvec3{
-                    scale_factor * uv.x, scale_factor * uv.y, std::cos(theta)},
+                    static_cast<float>(scale_factor * ud),
+                    static_cast<float>(scale_factor * vd),
+                    static_cast<float>(cos(theta_d))},
                 true};
         } else {
-            // For points at the image center, return a ray pointing straight
-            // ahead
             return {glm::fvec3{0.f, 0.f, 1.f}, true};
         }
     }
@@ -1042,11 +1306,13 @@ struct EquirectangularCameraModel : BaseCameraModel<EquirectangularCameraModel> 
     Parameters parameters;
 
     inline __device__ auto camera_ray_to_image_point(glm::fvec3 const& cam_ray, float margin_factor) const -> typename Base::ImagePointReturn {
-        auto azimuth = std::atan2(cam_ray.x, cam_ray.z);
-        auto elevation = std::asin(cam_ray.y / length(cam_ray));
-
-        auto px = (azimuth / (2.0f * PI) + 0.5f) * parameters.resolution[0];
-        auto py = (elevation / PI + 0.5f) * parameters.resolution[1];
+        auto const xz = numerically_stable_norm2(cam_ray.x, cam_ray.z);
+        auto const azimuth = std::atan2(cam_ray.x, cam_ray.z);
+        auto const px = (azimuth / (2.0f * PI) + 0.5f) * parameters.resolution[0];
+        auto const py = cam_ray.y < 0.0f
+                            ? (std::atan2(xz, -cam_ray.y) / PI) * parameters.resolution[1]
+                            : static_cast<float>(parameters.resolution[1]) -
+                                  (std::atan2(xz, cam_ray.y) / PI) * parameters.resolution[1];
         auto p = glm::fvec2(px, py);
         auto valid = true;
         valid &= image_point_in_image_bounds_margin(
@@ -1068,7 +1334,7 @@ struct EquirectangularCameraModel : BaseCameraModel<EquirectangularCameraModel> 
 };
 
 // COLMAP THIN_PRISM_FISHEYE: fisheye + tangential + thin prism distortion
-template <size_t N_NEWTON_ITERATIONS = 20, size_t N_UNDISTORT_ITERATIONS = 5>
+template <size_t N_NEWTON_ITERATIONS = 20, size_t N_UNDISTORT_ITERATIONS = 20>
 struct ThinPrismFisheyeCameraModel
     : BaseCameraModel<ThinPrismFisheyeCameraModel<N_NEWTON_ITERATIONS, N_UNDISTORT_ITERATIONS>> {
 
@@ -1093,40 +1359,24 @@ struct ThinPrismFisheyeCameraModel
         forward_poly_odd = {1.f, k1, k2, k3, k4};
         dforward_poly_even = {1, 3 * k1, 5 * k2, 7 * k3, 9 * k4};
 
-        auto const max_diag_x =
-            max(parameters.resolution[0] - parameters.principal_point[0],
-                parameters.principal_point[0]);
-        auto const max_diag_y =
-            max(parameters.resolution[1] - parameters.principal_point[1],
-                parameters.principal_point[1]);
-        auto const max_radius_pixels =
-            std::sqrt(max_diag_x * max_diag_x + max_diag_y * max_diag_y);
+        const double max_diag_x_d =
+            fmax(static_cast<double>(parameters.resolution[0]) - static_cast<double>(parameters.principal_point[0]),
+                 static_cast<double>(parameters.principal_point[0]));
+        const double max_diag_y_d =
+            fmax(static_cast<double>(parameters.resolution[1]) - static_cast<double>(parameters.principal_point[1]),
+                 static_cast<double>(parameters.principal_point[1]));
+        const double max_radius_pixels_d = hypot(max_diag_x_d, max_diag_y_d);
 
-        if (k4 == 0) {
-            max_angle = std::sqrt(
-                compute_opencv_fisheye_max_angle(3.f * k1, 5.f * k2, 7.f * k3));
-        } else {
-            std::array<float, 4> ddforward_poly_odd = {6 * k1, 20 * k2, 42 * k3, 72 * k4};
-            std::array<float, 1> approx = {1.57f};
-            bool converged = false;
-            max_angle = eval_poly_inverse_horner_newton<N_NEWTON_ITERATIONS>(
-                PolynomialProxy<PolynomialType::EVEN, 5>{dforward_poly_even},
-                PolynomialProxy<PolynomialType::ODD, 4>{ddforward_poly_odd},
-                PolynomialProxy<PolynomialType::EVEN, 1>{approx},
-                0.f, converged);
-            if (!converged || max_angle <= 0.f) {
-                max_angle = std::numeric_limits<float>::max();
-            }
-        }
-
-        max_angle = min(min(max_angle, static_cast<float>(PI)),
-                        max(max_radius_pixels / parameters.focal_length[0],
-                            max_radius_pixels / parameters.focal_length[1]));
-
-        auto const max_normalized_dist = std::max(
-            parameters.resolution[0] / 2.f / parameters.focal_length[0],
-            parameters.resolution[1] / 2.f / parameters.focal_length[1]);
-        approx_backward_poly = {0.f, max_angle / max_normalized_dist};
+        lens_max_angle_d = compute_fisheye_first_fold_angle_d(k1, k2, k3, k4);
+        max_angle_d = fmin(
+            lens_max_angle_d,
+            fmax(max_radius_pixels_d / static_cast<double>(parameters.focal_length[0]),
+                 max_radius_pixels_d / static_cast<double>(parameters.focal_length[1])));
+        lens_max_angle = static_cast<float>(lens_max_angle_d);
+        max_angle = static_cast<float>(max_angle_d);
+        max_normalized_dist = eval_poly_odd_horner(forward_poly_odd, max_angle);
+        const float init_slope = max_normalized_dist > 0.f ? (max_angle / max_normalized_dist) : 1.f;
+        approx_backward_poly = {0.f, init_slope};
     }
 
     Parameters parameters;
@@ -1134,7 +1384,11 @@ struct ThinPrismFisheyeCameraModel
     std::array<float, 5> forward_poly_odd;
     std::array<float, 5> dforward_poly_even;
     std::array<float, 2> approx_backward_poly;
+    float max_normalized_dist;
+    float lens_max_angle;
     float max_angle;
+    double lens_max_angle_d;
+    double max_angle_d;
 
     inline __device__ auto camera_ray_to_image_point(
         glm::fvec3 const& cam_ray, float margin_factor) const -> typename Base::ImagePointReturn {
@@ -1148,7 +1402,8 @@ struct ThinPrismFisheyeCameraModel
             cam_ray_xy_norm = std::numeric_limits<float>::epsilon();
 
         auto const theta_full = std::atan2(cam_ray_xy_norm, cam_ray.z);
-        auto const theta = theta_full < max_angle ? theta_full : max_angle;
+        auto const angle_limit = margin_factor >= 1e5f ? lens_max_angle : max_angle;
+        auto const theta = theta_full < angle_limit ? theta_full : angle_limit;
 
         // Fisheye radial distortion
         auto const thetad = eval_poly_odd_horner(forward_poly_odd, theta);
@@ -1170,41 +1425,592 @@ struct ThinPrismFisheyeCameraModel
         auto valid = true;
         valid &= image_point_in_image_bounds_margin(
             image_point, parameters.resolution, margin_factor);
-        valid &= theta_full < max_angle;
+        const double angle_limit_d = margin_factor >= 1e5f ? lens_max_angle_d : max_angle_d;
+        valid &= static_cast<double>(theta_full) < angle_limit_d;
 
         return {image_point, valid};
     }
 
     inline __device__ CameraRay image_point_to_camera_ray(glm::fvec2 image_point) const {
-        auto uv = (image_point - glm::fvec2{parameters.principal_point[0],
-                                            parameters.principal_point[1]}) /
-                  glm::fvec2{parameters.focal_length[0], parameters.focal_length[1]};
+        const FisheyeDD ud_dd = fisheye_dd_div_d(
+            fisheye_dd_two_sum(static_cast<double>(image_point.x), -static_cast<double>(parameters.principal_point[0])),
+            static_cast<double>(parameters.focal_length[0]));
+        const FisheyeDD vd_dd = fisheye_dd_div_d(
+            fisheye_dd_two_sum(static_cast<double>(image_point.y), -static_cast<double>(parameters.principal_point[1])),
+            static_cast<double>(parameters.focal_length[1]));
+        const double ud = ud_dd.hi;
+        const double vd = vd_dd.hi;
+        if (!isfinite(ud) || !isfinite(vd)) {
+            return {glm::fvec3{0.f, 0.f, 1.f}, false};
+        }
+        constexpr double kPiD = 3.14159265358979323846;
+        const double ma = fmin(max_angle_d, kPiD);
+        const auto& rad_c = parameters.radial_coeffs;
+        const double k1 = static_cast<double>(rad_c[0]);
+        const double k2 = static_cast<double>(rad_c[1]);
+        const double k3 = static_cast<double>(rad_c[2]);
+        const double k4 = static_cast<double>(rad_c[3]);
+        const auto& tp = parameters.thin_prism_coeffs;
+        const double p1 = static_cast<double>(tp[0]);
+        const double p2 = static_cast<double>(tp[1]);
+        const double sx1 = static_cast<double>(tp[2]);
+        const double sy1 = static_cast<double>(tp[3]);
+        const bool has_prism = (p1 != 0.0 || p2 != 0.0 || sx1 != 0.0 || sy1 != 0.0);
+        const double max_norm_d = eval_fisheye_odd_d(k1, k2, k3, k4, ma);
+        if (!(max_norm_d > 0.0) || !isfinite(max_norm_d)) {
+            return {glm::fvec3{0.f, 0.f, 1.f}, false};
+        }
+        const double init_slope_d = ma / max_norm_d;
 
-        // Fixed point on the theta-scaled point p: uv = radial(p) + prism(p).
-        auto radially_distorted = uv;
-        auto theta_point = glm::fvec2{0.f, 0.f};
-        float theta = 0.f;
-        for (size_t i = 0; i <= N_UNDISTORT_ITERATIONS; ++i) {
-            if (i > 0)
-                radially_distorted = uv - thin_prism_terms(theta_point);
-            auto const thetad = length(radially_distorted);
-            bool converged = false;
-            theta = eval_poly_inverse_horner_newton<N_NEWTON_ITERATIONS>(
-                PolynomialProxy<PolynomialType::ODD, 5>{forward_poly_odd},
-                PolynomialProxy<PolynomialType::EVEN, 5>{dforward_poly_even},
-                PolynomialProxy<PolynomialType::FULL, 2>{approx_backward_poly},
-                thetad, converged);
-            if (theta < 0.f || theta >= max_angle || !converged) {
+        if (!has_prism) {
+            const double delta_d = hypot(ud, vd);
+            if (!(delta_d < max_norm_d)) {
                 return {glm::fvec3{0.f, 0.f, 1.f}, false};
             }
-            theta_point = thetad >= min_2d_norm ? radially_distorted * (theta / thetad) : glm::fvec2{0.f, 0.f};
-        }
-        if (theta >= min_2d_norm) {
-            auto const scale_factor = std::sin(theta) / theta;
-            return {glm::fvec3{scale_factor * theta_point.x, scale_factor * theta_point.y, std::cos(theta)}, true};
-        } else {
+            bool converged = false;
+            const double theta_d = eval_fisheye_radial_inverse_bracketed_d(
+                k1, k2, k3, k4, ma, init_slope_d, delta_d, converged);
+            if (!(theta_d >= 0.0) || !(theta_d < ma) || !converged) {
+                return {glm::fvec3{0.f, 0.f, 1.f}, false};
+            }
+            if (delta_d >= static_cast<double>(min_2d_norm)) {
+                const double scale_factor = sin(theta_d) / delta_d;
+                return {glm::fvec3{static_cast<float>(scale_factor * ud),
+                                   static_cast<float>(scale_factor * vd),
+                                   static_cast<float>(cos(theta_d))},
+                        true};
+            }
             return {glm::fvec3{0.f, 0.f, 1.f}, true};
         }
+
+        auto eval_err_target = [&](const double px, const double py, const double tu, const double tv,
+                                   double& ex_out, double& ey_out) {
+            const double r2 = px * px + py * py;
+            const double s = 1.0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * k4)));
+            const double px_t = 2.0 * p1 * px * py + p2 * (r2 + 2.0 * px * px) + sx1 * r2;
+            const double py_t = p1 * (r2 + 2.0 * py * py) + 2.0 * p2 * px * py + sy1 * r2;
+            ex_out = px * s + px_t - tu;
+            ey_out = py * s + py_t - tv;
+        };
+        auto eval_jac = [&](const double px, const double py, double& j00, double& j01, double& j10, double& j11) {
+            const double r2 = px * px + py * py;
+            const double s = 1.0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * k4)));
+            const double c = 2.0 * k1 + r2 * (4.0 * k2 + r2 * (6.0 * k3 + r2 * (8.0 * k4)));
+            j00 = s + c * px * px + 2.0 * p1 * py + (6.0 * p2 + 2.0 * sx1) * px;
+            j01 = c * px * py + 2.0 * p1 * px + (2.0 * p2 + 2.0 * sx1) * py;
+            j10 = c * px * py + (2.0 * p1 + 2.0 * sy1) * px + 2.0 * p2 * py;
+            j11 = s + c * py * py + (6.0 * p1 + 2.0 * sy1) * py + 2.0 * p2 * px;
+            return j00 * j11 - j01 * j10;
+        };
+        auto jac_pos = [&](const double px, const double py, double& j00, double& j01, double& j10, double& j11,
+                           double& det) {
+            det = eval_jac(px, py, j00, j01, j10, j11);
+            return (det > 0.0) && ((j00 + j11) > 0.0) && isfinite(det);
+        };
+        const double hx00 = 6.0 * p2 + 2.0 * sx1;
+        const double hx11 = 2.0 * p2 + 2.0 * sx1;
+        const double hy00 = 2.0 * p1 + 2.0 * sy1;
+        const double hy11 = 6.0 * p1 + 2.0 * sy1;
+        const double m_prism =
+            sqrt(hx00 * hx00 + 8.0 * p1 * p1 + hx11 * hx11 + hy00 * hy00 + 8.0 * p2 * p2 + hy11 * hy11);
+        auto lipschitz_bound = [&](const double R) {
+            const double r2 = R * R;
+            const double sp = fabs(k1) + r2 * (2.0 * fabs(k2) + r2 * (3.0 * fabs(k3) + 4.0 * fabs(k4) * r2));
+            const double spp = 2.0 * fabs(k2) + r2 * (6.0 * fabs(k3) + 12.0 * fabs(k4) * r2);
+            return 6.0 * R * sp + 4.0 * R * r2 * spp + m_prism;
+        };
+        auto jac_inv_norm = [&](const double j00, const double j01, const double j10, const double j11,
+                                const double det) {
+            return sqrt(j00 * j00 + j01 * j01 + j10 * j10 + j11 * j11) / det;
+        };
+        auto eval_err_dd = [&](const FisheyeDD px, const FisheyeDD py, double& ex_out, double& ey_out) {
+            const FisheyeDD x2 = fisheye_dd_mul(px, px);
+            const FisheyeDD y2 = fisheye_dd_mul(py, py);
+            const FisheyeDD r2 = fisheye_dd_add(x2, y2);
+            const FisheyeDD xy = fisheye_dd_mul(px, py);
+            FisheyeDD s = {k4, 0.0};
+            s = fisheye_dd_add(fisheye_dd_mul(s, r2), {k3, 0.0});
+            s = fisheye_dd_add(fisheye_dd_mul(s, r2), {k2, 0.0});
+            s = fisheye_dd_add(fisheye_dd_mul(s, r2), {k1, 0.0});
+            s = fisheye_dd_add(fisheye_dd_mul(s, r2), {1.0, 0.0});
+            const FisheyeDD pxt = fisheye_dd_add(
+                fisheye_dd_add(fisheye_dd_mul_d(xy, 2.0 * p1),
+                               fisheye_dd_mul_d(fisheye_dd_add(r2, fisheye_dd_mul_d(x2, 2.0)), p2)),
+                fisheye_dd_mul_d(r2, sx1));
+            const FisheyeDD pyt = fisheye_dd_add(
+                fisheye_dd_add(fisheye_dd_mul_d(fisheye_dd_add(r2, fisheye_dd_mul_d(y2, 2.0)), p1),
+                               fisheye_dd_mul_d(xy, 2.0 * p2)),
+                fisheye_dd_mul_d(r2, sy1));
+            const FisheyeDD ex = fisheye_dd_sub(fisheye_dd_add(fisheye_dd_mul(px, s), pxt), ud_dd);
+            const FisheyeDD ey = fisheye_dd_sub(fisheye_dd_add(fisheye_dd_mul(py, s), pyt), vd_dd);
+            ex_out = ex.hi + ex.lo;
+            ey_out = ey.hi + ey.lo;
+        };
+        // Newton-Kantorovich existence certificate with 106-bit double-double secondary check:
+        // guarantees a unique unfolded root inside |q| < ma independently of any fixed residual
+        // threshold, rejecting arbitrarily close unreachable folds while accepting reachable ones.
+        auto certify_root = [&](double& px, double& py) -> bool {
+            const double r = hypot(px, py);
+            if (!(r < ma) || !isfinite(r))
+                return false;
+            double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0, det = 0.0;
+            if (!jac_pos(px, py, j00, j01, j10, j11, det))
+                return false;
+            double ex = 0.0, ey = 0.0;
+            eval_err_target(px, py, ud, vd, ex, ey);
+            const double dx = (j11 * ex - j01 * ey) / det;
+            const double dy = (-j10 * ex + j00 * ey) / det;
+            const double eta = hypot(dx, dy);
+            const double beta = jac_inv_norm(j00, j01, j10, j11, det);
+            const double r2 = px * px + py * py;
+            const double abs_s = 1.0 + r2 * (fabs(k1) + r2 * (fabs(k2) + r2 * (fabs(k3) + r2 * fabs(k4))));
+            const double mag =
+                r * abs_s + (3.0 * (fabs(p1) + fabs(p2)) + fabs(sx1) + fabs(sy1)) * r2 + hypot(ud, vd);
+            const double eps_f = 1e-14 * fmax(1.0, mag);
+            const double eta_cert = eta + beta * eps_f;
+            if (isfinite(eta_cert) && (r + 2.0 * eta_cert < ma) &&
+                (eta_cert < 1e-7 * fmax(1.0, r)) &&
+                (lipschitz_bound(r + 2.0 * eta_cert) * beta * eta_cert < 0.45))
+                return true;
+            if (hypot(ex, ey) <= 1e-9 * fmax(1.0, mag)) {
+                FisheyeDD qx = {px, 0.0};
+                FisheyeDD qy = {py, 0.0};
+                double dex = 0.0, dey = 0.0;
+                eval_err_dd(qx, qy, dex, dey);
+                double derr2 = dex * dex + dey * dey;
+                for (int it = 0; it < 64; ++it) {
+                    const double qr = hypot(qx.hi, qy.hi);
+                    if (!(qr < ma) || !jac_pos(qx.hi, qy.hi, j00, j01, j10, j11, det))
+                        return false;
+                    const double ddx = (j11 * dex - j01 * dey) / det;
+                    const double ddy = (-j10 * dex + j00 * dey) / det;
+                    const double deta = hypot(ddx, ddy);
+                    const double dbeta = jac_inv_norm(j00, j01, j10, j11, det);
+                    const double eps_dd = 1e-29 * fmax(1.0, mag);
+                    const double deta_cert = deta + dbeta * eps_dd;
+                    const double r_bound = qr + fabs(qx.lo) + fabs(qy.lo) + 2.0 * deta_cert;
+                    if (isfinite(deta_cert) && (r_bound < ma) &&
+                        (deta_cert < 1e-7 * fmax(1.0, qr)) &&
+                        (lipschitz_bound(r_bound) * dbeta * deta_cert < 0.45)) {
+                        px = qx.hi;
+                        py = qy.hi;
+                        return true;
+                    }
+                    if (!isfinite(deta) || deta == 0.0)
+                        break;
+                    double sc = fmin(1.0, 0.25 / fmax(deta, 1e-12));
+                    bool accepted = false;
+                    for (int ls = 0; ls < 16; ++ls) {
+                        const FisheyeDD nx = fisheye_dd_add(qx, {-sc * ddx, 0.0});
+                        const FisheyeDD ny = fisheye_dd_add(qy, {-sc * ddy, 0.0});
+                        double cj00 = 0.0, cj01 = 0.0, cj10 = 0.0, cj11 = 0.0, cdet = 0.0;
+                        if (hypot(nx.hi, ny.hi) < ma && jac_pos(nx.hi, ny.hi, cj00, cj01, cj10, cj11, cdet)) {
+                            double nex = 0.0, ney = 0.0;
+                            eval_err_dd(nx, ny, nex, ney);
+                            const double nerr2 = nex * nex + ney * ney;
+                            if (isfinite(nerr2) && nerr2 < derr2) {
+                                qx = nx;
+                                qy = ny;
+                                dex = nex;
+                                dey = ney;
+                                derr2 = nerr2;
+                                accepted = true;
+                                break;
+                            }
+                        }
+                        sc *= 0.5;
+                    }
+                    if (!accepted)
+                        break;
+                }
+            }
+            return false;
+        };
+        auto segment_pos = [&](const double x0, const double y0, const double x1, const double y1,
+                               const int samples) -> bool {
+            for (int k = 1; k <= samples; ++k) {
+                const double s = static_cast<double>(k) / static_cast<double>(samples);
+                const double x = x0 + s * (x1 - x0);
+                const double y = y0 + s * (y1 - y0);
+                double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0, det = 0.0;
+                if (!(hypot(x, y) < ma) || !jac_pos(x, y, j00, j01, j10, j11, det))
+                    return false;
+            }
+            return true;
+        };
+        auto segment_certified = [&](const double x0, const double y0, const double x1, const double y1) -> bool {
+            const double seg_len = hypot(x1 - x0, y1 - y0);
+            const double r_max = fmax(hypot(x0, y0), hypot(x1, y1));
+            if (!(r_max < ma))
+                return false;
+            double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0, det = 0.0;
+            if (seg_len == 0.0)
+                return jac_pos(x0, y0, j00, j01, j10, j11, det);
+            const double m_lip = lipschitz_bound(r_max);
+            double s = 0.0;
+            for (int it = 0; it < 32 && s < 1.0; ++it) {
+                const double x = x0 + s * (x1 - x0);
+                const double y = y0 + s * (y1 - y0);
+                if (!jac_pos(x, y, j00, j01, j10, j11, det))
+                    return false;
+                const double beta = jac_inv_norm(j00, j01, j10, j11, det);
+                const double ds = (m_lip > 0.0) ? (0.8 / (m_lip * beta * seg_len)) : 1.0;
+                if (!(ds > 1e-4))
+                    return false;
+                s = fmin(1.0, s + ds);
+            }
+            return (s >= 1.0) && jac_pos(x1, y1, j00, j01, j10, j11, det);
+        };
+        auto polar_connected = [&](const double px, const double py) -> bool {
+            const double r = hypot(px, py);
+            if (!(r < ma))
+                return false;
+            if (r == 0.0 || segment_certified(0.0, 0.0, px, py))
+                return true;
+            const double phi0 = atan2(py, px);
+            const double offsets[7] = {
+                0.25 * kPiD, -0.25 * kPiD, 0.5 * kPiD, -0.5 * kPiD, 0.75 * kPiD, -0.75 * kPiD, kPiD};
+            for (int oi = 0; oi < 7; ++oi) {
+                const double dphi = offsets[oi];
+                const double phi_spoke = phi0 + dphi;
+                const double sx = r * cos(phi_spoke);
+                const double sy = r * sin(phi_spoke);
+                if (!segment_pos(0.0, 0.0, sx, sy, 24))
+                    continue;
+                bool arc_ok = true;
+                for (int k = 1; k <= 24; ++k) {
+                    const double phi = phi_spoke - dphi * (static_cast<double>(k) / 24.0);
+                    const double ax = r * cos(phi);
+                    const double ay = r * sin(phi);
+                    double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0, det = 0.0;
+                    if (!jac_pos(ax, ay, j00, j01, j10, j11, det)) {
+                        arc_ok = false;
+                        break;
+                    }
+                }
+                if (arc_ok)
+                    return true;
+            }
+            return false;
+        };
+        auto damped_newton = [&](double& qx, double& qy, const double tu, const double tv,
+                                 const int max_iters, const double stop_tol, const bool check_seg) -> bool {
+            double ex = 0.0, ey = 0.0;
+            eval_err_target(qx, qy, tu, tv, ex, ey);
+            double err2 = ex * ex + ey * ey;
+            const double stop2 = stop_tol * stop_tol;
+            for (int it = 0; it < max_iters; ++it) {
+                if (!isfinite(err2))
+                    return false;
+                if (err2 <= stop2)
+                    return true;
+                double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0, det = 0.0;
+                if (!jac_pos(qx, qy, j00, j01, j10, j11, det))
+                    return false;
+                const double dx = (j11 * ex - j01 * ey) / det;
+                const double dy = (-j10 * ex + j00 * ey) / det;
+                const double step_len = hypot(dx, dy);
+                if (!isfinite(step_len))
+                    return false;
+                if (step_len == 0.0)
+                    break;
+                double step_scale = fmin(1.0, 0.35 / fmax(step_len, 1e-12));
+                bool accepted = false;
+                for (int ls = 0; ls < 16; ++ls) {
+                    const double cand_x = qx - step_scale * dx;
+                    const double cand_y = qy - step_scale * dy;
+                    double cj00 = 0.0, cj01 = 0.0, cj10 = 0.0, cj11 = 0.0, cdet = 0.0;
+                    if (hypot(cand_x, cand_y) < ma && jac_pos(cand_x, cand_y, cj00, cj01, cj10, cj11, cdet) &&
+                        (!check_seg || segment_pos(qx, qy, cand_x, cand_y, 4))) {
+                        double cex = 0.0, cey = 0.0;
+                        eval_err_target(cand_x, cand_y, tu, tv, cex, cey);
+                        const double cand_err2 = cex * cex + cey * cey;
+                        if (isfinite(cand_err2) && cand_err2 < err2) {
+                            qx = cand_x;
+                            qy = cand_y;
+                            ex = cex;
+                            ey = cey;
+                            err2 = cand_err2;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                    step_scale *= 0.5;
+                }
+                if (!accepted)
+                    break;
+            }
+            return isfinite(err2) && err2 <= stop2;
+        };
+        auto make_ray = [&](const double px, const double py) -> CameraRay {
+            const double th = hypot(px, py);
+            if (th >= static_cast<double>(min_2d_norm)) {
+                const double scale_factor = sin(th) / th;
+                return {glm::fvec3{static_cast<float>(scale_factor * px),
+                                   static_cast<float>(scale_factor * py),
+                                   static_cast<float>(cos(th))},
+                        true};
+            }
+            return {glm::fvec3{0.f, 0.f, 1.f}, true};
+        };
+
+        // Fast path: fixed-point on uv = radial(p) + prism(p), verified on the unfolded branch from (0, 0).
+        const double uv_norm = hypot(ud, vd);
+        const double polish_tol = 1e-15 * fmax(1.0, uv_norm);
+        double rx = ud;
+        double ry = vd;
+        double tx = 0.0;
+        double ty = 0.0;
+        bool fixed_point_ok = true;
+        for (size_t i = 0; i <= N_UNDISTORT_ITERATIONS; ++i) {
+            if (i > 0) {
+                const double r2 = tx * tx + ty * ty;
+                const double px_t = 2.0 * p1 * tx * ty + p2 * (r2 + 2.0 * tx * tx) + sx1 * r2;
+                const double py_t = p1 * (r2 + 2.0 * ty * ty) + 2.0 * p2 * tx * ty + sy1 * r2;
+                rx = ud - px_t;
+                ry = vd - py_t;
+            }
+            const double thetad = hypot(rx, ry);
+            if (!(thetad < max_norm_d)) {
+                fixed_point_ok = false;
+                break;
+            }
+            bool converged = false;
+            const double theta_d = eval_fisheye_radial_inverse_bracketed_d(
+                k1, k2, k3, k4, ma, init_slope_d, thetad, converged);
+            if (!(theta_d >= 0.0) || !(theta_d < ma) || !converged) {
+                fixed_point_ok = false;
+                break;
+            }
+            double next_tx = 0.0;
+            double next_ty = 0.0;
+            if (thetad >= static_cast<double>(min_2d_norm)) {
+                const double scale = theta_d / thetad;
+                next_tx = rx * scale;
+                next_ty = ry * scale;
+            }
+            const double step_x = next_tx - tx;
+            const double step_y = next_ty - ty;
+            tx = next_tx;
+            ty = next_ty;
+            if (i > 0 && fabs(step_x) < 1e-12 && fabs(step_y) < 1e-12)
+                break;
+        }
+        if (fixed_point_ok && segment_certified(0.0, 0.0, tx, ty)) {
+            damped_newton(tx, ty, ud, vd, 8, polish_tol, true);
+            if (certify_root(tx, ty))
+                return make_ray(tx, ty);
+        }
+
+        // Homotopy continuation from the optical axis (0, 0) along t*(ud, vd), staying strictly
+        // on the unfolded positive-orientation branch connected to the origin.
+        {
+            double t = 0.0;
+            double px_c = 0.0;
+            double py_c = 0.0;
+            double dt = 1.0;
+            for (int step = 0; step < 64 && t < 1.0; ++step) {
+                const double t_try = fmin(1.0, t + dt);
+                double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0, det = 0.0;
+                if (!jac_pos(px_c, py_c, j00, j01, j10, j11, det))
+                    break;
+                const double pdx = (j11 * (t_try - t) * ud - j01 * (t_try - t) * vd) / det;
+                const double pdy = (-j10 * (t_try - t) * ud + j00 * (t_try - t) * vd) / det;
+                double qx = px_c;
+                double qy = py_c;
+                if (isfinite(pdx) && isfinite(pdy) && hypot(pdx, pdy) <= 0.25 &&
+                    segment_pos(px_c, py_c, px_c + pdx, py_c + pdy, 4)) {
+                    qx = px_c + pdx;
+                    qy = py_c + pdy;
+                }
+                const double tol =
+                    (t_try == 1.0) ? (1e-13 * fmax(1.0, uv_norm)) : (1e-6 * fmax(1.0, uv_norm));
+                if (damped_newton(qx, qy, t_try * ud, t_try * vd, t_try == 1.0 ? 48 : 16, tol, true)) {
+                    t = t_try;
+                    px_c = qx;
+                    py_c = qy;
+                    dt = fmin(1.0 - t, dt * 2.0);
+                } else {
+                    dt *= 0.5;
+                    if (dt < 1e-6)
+                        break;
+                }
+            }
+            if (t >= 1.0) {
+                damped_newton(px_c, py_c, ud, vd, 24, polish_tol, true);
+                if (certify_root(px_c, py_c))
+                    return make_ray(px_c, py_c);
+            }
+        }
+
+        // Fallback for localized 1D near-inflection blisters blocking the straight ray t*(ud, vd):
+        // reduce the 2D ThinPrismFisheye system F(x, y) = (ud, vd) algebraically to 1D in radius r
+        // via x*lambda = A(r), y*lambda = B(r), with lambda = s(r^2) + 2*p2*x + 2*p1*y, so
+        // (x, y) = sigma*r*(A, B)/D and h_sigma(r) = sigma*r*s(r^2)*D + 2*r^2*(p2*A + p1*B) - D^2 = 0.
+        // Selecting the innermost Kantorovich-certified 2D polar-connected root covers arbitrary
+        // off-axis tangential/prism azimuth shifts without azimuth guessing.
+        bool found_polar = false;
+        double best_r = ma + 1.0;
+        double best_x = 0.0;
+        double best_y = 0.0;
+        auto try_polar_seed = [&](const double sx, const double sy) {
+            double qx = sx;
+            double qy = sy;
+            double j00 = 0.0, j01 = 0.0, j10 = 0.0, j11 = 0.0, det = 0.0;
+            if (!(hypot(qx, qy) < ma) || !jac_pos(qx, qy, j00, j01, j10, j11, det))
+                return;
+            damped_newton(qx, qy, ud, vd, 32, polish_tol, false);
+            if (certify_root(qx, qy) && polar_connected(qx, qy)) {
+                const double r = hypot(qx, qy);
+                if (!found_polar || r < best_r) {
+                    found_polar = true;
+                    best_r = r;
+                    best_x = qx;
+                    best_y = qy;
+                }
+            }
+        };
+        if (fixed_point_ok)
+            try_polar_seed(tx, ty);
+        {
+            const double cx_p = p2 + sx1;
+            const double cy_p = p1 + sy1;
+            const double c2 = cx_p * cx_p + cy_p * cy_p;
+            const double r_max = ma * (1.0 - 1e-9);
+            double r_cusp = -1.0;
+            if (c2 > 0.0) {
+                const double r0_sq = (ud * cx_p + vd * cy_p) / c2;
+                if (r0_sq > 0.0 && r0_sq < r_max * r_max) {
+                    r_cusp = sqrt(r0_sq);
+                    const double p_norm = hypot(p2, p1);
+                    const double s0 = 1.0 + r0_sq * (k1 + r0_sq * (k2 + r0_sq * (k3 + r0_sq * k4)));
+                    if (p_norm > 0.0) {
+                        const double q_proj = -s0 / (2.0 * p_norm);
+                        if (fabs(q_proj) <= r_cusp) {
+                            const double perp = sqrt(fmax(0.0, r0_sq - q_proj * q_proj));
+                            const double ux = p2 / p_norm;
+                            const double uy = p1 / p_norm;
+                            try_polar_seed(q_proj * ux - perp * uy, q_proj * uy + perp * ux);
+                            try_polar_seed(q_proj * ux + perp * uy, q_proj * uy - perp * ux);
+                        }
+                    }
+                }
+            }
+            constexpr int kRadialSteps = 128;
+            for (int si = 0; si < 2; ++si) {
+                const double sigma = (si == 0) ? 1.0 : -1.0;
+                auto eval_h = [&](const double r, double& h_out, double& dh_out) {
+                    const double r2 = r * r;
+                    const double A = ud - cx_p * r2;
+                    const double B = vd - cy_p * r2;
+                    const double D2 = A * A + B * B;
+                    const double D = hypot(A, B);
+                    const double s = 1.0 + r2 * (k1 + r2 * (k2 + r2 * (k3 + r2 * k4)));
+                    const double q = r * s;
+                    const double dq = 1.0 + r2 * (3.0 * k1 + r2 * (5.0 * k2 + r2 * (7.0 * k3 + r2 * 9.0 * k4)));
+                    const double T = p2 * A + p1 * B;
+                    h_out = sigma * q * D + 2.0 * r2 * T - D2;
+                    const double dA = -2.0 * cx_p * r;
+                    const double dB = -2.0 * cy_p * r;
+                    const double AdA_BdB = A * dA + B * dB;
+                    const double dD = (D > 1e-15) ? (AdA_BdB / D) : 0.0;
+                    const double dT = p2 * dA + p1 * dB;
+                    dh_out = sigma * (dq * D + q * dD) + 4.0 * r * T + 2.0 * r2 * dT - 2.0 * AdA_BdB;
+                };
+                auto try_radius = [&](const double r) {
+                    if (!(r > 0.0 && r < ma))
+                        return;
+                    const double r2 = r * r;
+                    const double A = ud - cx_p * r2;
+                    const double B = vd - cy_p * r2;
+                    const double D = hypot(A, B);
+                    if (D > 1e-15)
+                        try_polar_seed(sigma * r * (A / D), sigma * r * (B / D));
+                };
+                auto bisect_h = [&](const double ra, const double rb, const double ha) {
+                    double la = ra;
+                    double lb = rb;
+                    double hla = ha;
+                    for (int it = 0; it < 24; ++it) {
+                        const double mid = 0.5 * (la + lb);
+                        double hm = 0.0, dhm = 0.0;
+                        eval_h(mid, hm, dhm);
+                        if ((hla <= 0.0) == (hm <= 0.0)) {
+                            la = mid;
+                            hla = hm;
+                        } else {
+                            lb = mid;
+                        }
+                    }
+                    try_radius(0.5 * (la + lb));
+                    try_radius(la);
+                    try_radius(lb);
+                };
+                auto process_interval = [&](const double ra, const double ha, const double dha,
+                                            const double rb, const double hb, const double dhb) {
+                    if ((dha < 0.0 && dhb > 0.0) || (dha > 0.0 && dhb < 0.0)) {
+                        double la = ra;
+                        double lb = rb;
+                        double dla = dha;
+                        for (int it = 0; it < 24; ++it) {
+                            const double mid = 0.5 * (la + lb);
+                            double hm = 0.0, dhm = 0.0;
+                            eval_h(mid, hm, dhm);
+                            if ((dla <= 0.0) == (dhm <= 0.0)) {
+                                la = mid;
+                                dla = dhm;
+                            } else {
+                                lb = mid;
+                            }
+                        }
+                        const double rext = 0.5 * (la + lb);
+                        double he = 0.0, dhe = 0.0;
+                        eval_h(rext, he, dhe);
+                        if ((ha <= 0.0 && he >= 0.0) || (ha >= 0.0 && he <= 0.0))
+                            bisect_h(ra, rext, ha);
+                        if ((he <= 0.0 && hb >= 0.0) || (he >= 0.0 && hb <= 0.0))
+                            bisect_h(rext, rb, he);
+                        try_radius(rext);
+                        try_radius(la);
+                        try_radius(lb);
+                    } else if ((ha <= 0.0 && hb >= 0.0) || (ha >= 0.0 && hb <= 0.0)) {
+                        bisect_h(ra, rb, ha);
+                    }
+                };
+                const double scan_max = found_polar ? fmin(r_max, best_r) : r_max;
+                double prev_r = 0.0, prev_h = 0.0, prev_dh = 0.0;
+                eval_h(0.0, prev_h, prev_dh);
+                double prev_prev_abs_h = fabs(prev_h);
+                for (int i = 1; i <= kRadialSteps; ++i) {
+                    const double cur_r = scan_max * (static_cast<double>(i) / static_cast<double>(kRadialSteps));
+                    if (r_cusp > prev_r && r_cusp < cur_r) {
+                        double ch = 0.0, cdh = 0.0;
+                        eval_h(r_cusp, ch, cdh);
+                        process_interval(prev_r, prev_h, prev_dh, r_cusp, ch, cdh);
+                        prev_prev_abs_h = fabs(prev_h);
+                        prev_r = r_cusp;
+                        prev_h = ch;
+                        prev_dh = cdh;
+                    }
+                    double cur_h = 0.0, cur_dh = 0.0;
+                    eval_h(cur_r, cur_h, cur_dh);
+                    process_interval(prev_r, prev_h, prev_dh, cur_r, cur_h, cur_dh);
+                    const double prev_abs_h = fabs(prev_h);
+                    const double cur_abs_h = fabs(cur_h);
+                    if (i >= 2 && prev_abs_h <= prev_prev_abs_h && prev_abs_h <= cur_abs_h)
+                        try_radius(prev_r);
+                    prev_prev_abs_h = prev_abs_h;
+                    prev_r = cur_r;
+                    prev_h = cur_h;
+                    prev_dh = cur_dh;
+                    if (found_polar && prev_r >= best_r)
+                        break;
+                }
+            }
+        }
+        if (found_polar)
+            return make_ray(best_x, best_y);
+        return {glm::fvec3{0.f, 0.f, 1.f}, false};
     }
 
     // COLMAP ThinPrismFisheyeCameraModel tangential and prism terms of a theta-scaled point.

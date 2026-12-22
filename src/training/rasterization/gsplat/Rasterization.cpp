@@ -257,11 +257,17 @@ namespace gsplat_lfs {
             result.radii, result.means2d, result.depths, result.conics,
             result.compensations, result.dilations, stream);
 
+        // Exact global-shutter projection stores narrow-axis slabs in result.conics;
+        // rolling-shutter UT stores inverse 2D covariance there and must not pass slabs.
+        const float* const slab_ptr =
+            (rs_type == ShutterType::GLOBAL && viewmats1 == nullptr) ? result.conics : nullptr;
+
         // The first call retains the existing speculative warm-cache path.
         auto intersect = [&](TileRange tiles) {
             return intersect_tile(result.means2d, result.radii, result.depths,
                                   nullptr, nullptr, C, N, tile_size, tile_width, tile_height,
-                                  true, result.tiles_per_gauss, stream, result.tile_offsets, tiles);
+                                  true, result.tiles_per_gauss, stream, result.tile_offsets, tiles,
+                                  slab_ptr);
         };
         const auto whole = intersect({});
 
@@ -287,7 +293,8 @@ namespace gsplat_lfs {
             result.isect_ids = batch.isect_ids;
             result.flatten_ids = batch.flatten_ids;
             result.n_sort = batch.n_sort;
-            const uint32_t raster_n_isects = static_cast<uint32_t>(batch.n_sort);
+            const uint32_t raster_n_isects =
+                batch.n_isects == 0 ? 0u : static_cast<uint32_t>(batch.n_sort);
             rasterize_to_pixels_from_world_3dgs_fwd(
                 means, quats, scaled_scales, result.colors, opacities,
                 render_backgrounds, render_bg_images, masks, result.compensations, result.dilations,
@@ -396,7 +403,8 @@ namespace gsplat_lfs {
         const float* sh_value_bounds,
         const ShGradientTarget& sh_grads,
         bool surface_depth,
-        bool value_only_geometry_grad) {
+        bool value_only_geometry_grad,
+        const float* slabs) {
         // Determine output channels
         uint32_t channels = 3;
         if (render_mode == 1 || render_mode == 2) {
@@ -445,12 +453,15 @@ namespace gsplat_lfs {
         } else {
             const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
             const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
+            const float* const slab_ptr =
+                (rs_type == ShutterType::GLOBAL && viewmats1 == nullptr) ? slabs : nullptr;
             for (const auto& saved : batches) {
                 if (saved.count == 0)
                     continue;
                 const auto batch = intersect_tile(means2d, radii, depths, nullptr, nullptr,
                                                   C, N, tile_size, tile_width, tile_height, true,
-                                                  tiles_per_gauss, stream, const_cast<int32_t*>(tile_offsets), saved.tiles);
+                                                  tiles_per_gauss, stream, const_cast<int32_t*>(tile_offsets), saved.tiles,
+                                                  slab_ptr);
                 LFS_ASSERT(batch.n_isects == saved.count && batch.n_sort > 0);
                 flatten_ids = batch.flatten_ids;
                 n_isects = static_cast<uint32_t>(batch.n_sort);

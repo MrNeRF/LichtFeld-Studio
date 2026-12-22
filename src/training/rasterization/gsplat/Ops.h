@@ -87,7 +87,7 @@ namespace gsplat_lfs {
         bool sort,
         int32_t* tiles_per_gauss_out, // [C, N] pre-allocated output
         cudaStream_t stream = nullptr,
-        int32_t* isect_offsets = nullptr, TileRange tiles = {}); // [C * tile_h * tile_w + 1]
+        int32_t* isect_offsets = nullptr, TileRange tiles = {}, const float* slabs = nullptr); // [C * tile_h * tile_w + 1]
 
     bool release_intersect_thread_local_cache() noexcept;
 
@@ -426,6 +426,7 @@ namespace gsplat_lfs {
         const float* sh_value_bounds = nullptr,
         const ShGradientTarget& sh_grads = {},
         bool surface_depth = false,
-        bool value_only_geometry_grad = false);
+        bool value_only_geometry_grad = false,
+        const float* slabs = nullptr);
 
 } // namespace gsplat_lfs

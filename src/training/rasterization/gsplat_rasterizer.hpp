@@ -49,6 +49,7 @@ namespace lfs::training {
         int32_t* last_ids_ptr = nullptr;     // [C, H, W]
         float* compensations_ptr = nullptr;  // [C, N] or nullptr
         float* dilations_ptr = nullptr;      // [C, N] or nullptr
+        float* conics_ptr = nullptr;         // [C, N, 3] footprint slabs for batched replay
 
         // Borrowed from the gsplat TLS VMM intersection cache (do NOT free).
         // Valid from forward through backward on this thread; released by the
