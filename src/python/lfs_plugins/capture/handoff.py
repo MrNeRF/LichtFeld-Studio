@@ -137,13 +137,12 @@ class SlamHandoffMixin:
             "capture_masks": mask_spec,
             "operator_mask": operator_mask_active,
             "capture_source": self.source,
+            **self.color_arguments(),
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
         if operator_mask_active:
             # Automatic operator masking is dual-fisheye only and requires an offline non-causal prepass.
             start_kwargs["realtime"] = False
-        if self.effective_hdr_to_sdr():
-            start_kwargs["convert_hdr_to_sdr"] = True
         if not self.calibration_info.get("cameras"):
             start_kwargs["capture_range"] = self.capture_range
         if work_directory:

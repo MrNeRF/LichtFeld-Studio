@@ -6,6 +6,7 @@
 
 #include "core/export.hpp"
 #include "core/uuid.hpp"
+#include "io/video/video_color.hpp"
 #include "io/video_frame_extractor.hpp"
 #include "io/video_player.hpp"
 #include "preprocessing/video_mask_extraction.hpp"
@@ -68,7 +69,7 @@ namespace lfs::gui {
         bool sharpness_enabled = false;
         preprocessing::VideoMaskExtractionOptions masking;
         bool generate_metadata = false;
-        bool convert_hdr_to_sdr = false;
+        io::video::VideoColorOptions color = io::video::VideoColorOptions::autoMode();
         int rotation = 0; // 0, 90, 180, 270
     };
 
@@ -157,8 +158,8 @@ namespace lfs::gui {
             int rotation = 0;
             double source_fps = 0.0;
             double duration = 0.0;
-            bool is_hdr = false;
-            bool hdr_to_sdr_supported = false;
+            io::video::VideoSourceColor source_color;
+            io::video::VideoColorOptions color = io::video::VideoColorOptions::autoMode();
             bool has_existing_output = false;
             BatchItemStatus status = BatchItemStatus::Pending;
             std::string error;
@@ -195,7 +196,11 @@ namespace lfs::gui {
         void clearErrorMessage();
 
         bool updatePreviewTexture();
-        [[nodiscard]] bool openVideo(const std::filesystem::path& path);
+        [[nodiscard]] bool openVideo(const std::filesystem::path& path,
+                                     io::video::VideoColorOptions color = io::video::VideoColorOptions::autoMode());
+        void applyInputColor(io::video::VideoColorOptions color);
+        void selectInputColor(io::video::VideoColorOptions color); // the user's choice, stored with the queued video
+        void chooseCubeLut();
         [[nodiscard]] int calculateEstimatedFrames() const;
 
         bool ensureInitialized(lfs::vis::gui::RmlUIManager* manager);
@@ -207,7 +212,7 @@ namespace lfs::gui {
         void syncVideoPreview();
         void syncTimeline();
         void syncControls();
-        bool syncHdrControls();
+        bool syncColorControls();
         void syncExtractionStatus();
         void syncOutputPreview();
         void syncOverwritePrompt();
@@ -442,15 +447,18 @@ namespace lfs::gui {
         Rml::Element* window_candidates_readout_el_ = nullptr;
         Rml::Element* generate_metadata_el_ = nullptr;
         Rml::Element* continue_batch_on_failure_el_ = nullptr;
-        Rml::Element* hdr_to_sdr_el_ = nullptr;
-        Rml::Element* hdr_to_sdr_row_el_ = nullptr;
+        Rml::ElementFormControlSelect* input_color_select_el_ = nullptr;
+        Rml::Element* input_color_row_el_ = nullptr;
+        Rml::Element* input_color_note_el_ = nullptr;
+        Rml::Element* choose_cube_btn_el_ = nullptr;
         Rml::Element* overwrite_overlay_el_ = nullptr;
         Rml::Element* overwrite_message_el_ = nullptr;
         Rml::Element* overwrite_cancel_btn_el_ = nullptr;
         Rml::Element* overwrite_delete_btn_el_ = nullptr;
         Rml::Element* overwrite_proceed_btn_el_ = nullptr;
         int rotation_deg_ = 0;
-        bool hdr_to_sdr_ = false;
+        // Belongs to the previewed video; every queued video keeps its own.
+        io::video::VideoColorOptions color_ = io::video::VideoColorOptions::autoMode();
         std::vector<uint8_t> rotated_buf_;
         Rml::Element* rotation_cw_btn_el_ = nullptr;
         Rml::Element* rotation_ccw_btn_el_ = nullptr;

@@ -165,6 +165,8 @@ namespace lfs::training {
             int resize_factor = 1;
             int max_width = 0;
             bool undistort = false;
+            bool dataset_loaded = false;
+            std::shared_ptr<const lfs::io::video::CubeLut> input_lut; // as resolved for the loaded dataset
         };
 
         struct CameraMetricsAppearanceConfig {

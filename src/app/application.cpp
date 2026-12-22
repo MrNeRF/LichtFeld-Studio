@@ -115,9 +115,11 @@ namespace lfs::app {
                 {.resize_factor = p.resize_factor,
                  .max_width = p.max_width,
                  .cuda_stream = p.stream,
+                 .undistort = p.undistort,
                  .output_uint8 = p.output_uint8,
                  .skip_blob_cache = p.skip_blob_cache,
-                 .mask_grayscale = p.mask_grayscale});
+                 .mask_grayscale = p.mask_grayscale,
+                 .input_lut = p.input_lut});
         });
     }
 
@@ -1118,6 +1120,12 @@ namespace lfs::app {
                     params.slam_packed_fisheye, params.slam_reverse_packed_lenses);
             }
             slam_options.assume_equirectangular = params.slam_equirectangular;
+            try {
+                slam_options.color = lfs::io::video::parseVideoColorOptions(params.slam_color);
+            } catch (const std::exception& e) {
+                LOG_ERROR("Invalid --slam-color: {}", e.what());
+                return 1;
+            }
             slam_options.trajectory_output_dir = params.dataset.output_path;
             if (!params.slam_calibration.empty()) {
                 slam_options.calibration = params.slam_calibration;

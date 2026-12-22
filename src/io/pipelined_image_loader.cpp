@@ -19,6 +19,7 @@
 #include "cuda/masked_image_fill.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "io/nvcodec_image_loader.hpp"
+#include "io/video/cube_lut.cuh"
 
 #include <cuda_runtime.h>
 #include <stb_image.h>
@@ -533,7 +534,18 @@ namespace lfs::io {
 
         [[nodiscard]] bool load_params_need_processing(const LoadParams& params) {
             return params.resize_factor > 1 || params.max_width > 0 || params.undistort != nullptr ||
-                   params.sharpen.enabled();
+                   params.input_lut != nullptr || params.sharpen.enabled();
+        }
+
+        // What to decode for a request with an input LUT: the image ahead of the LUT, at full precision.
+        [[nodiscard]] LoadParams decode_params_for(LoadParams params) {
+            if (params.input_lut) {
+                params.input_lut.reset();
+                params.output_uint8 = false;
+                params.decode_16bit = true;
+                params.decode_float = true;
+            }
+            return params;
         }
 
         [[nodiscard]] bool decodes_float(const std::filesystem::path& path, const LoadParams& params) {
@@ -636,7 +648,8 @@ namespace lfs::io {
             return restored.permute({2, 0, 1}).contiguous();
         }
 
-        void apply_requested_undistort(lfs::core::Tensor& tensor, const LoadParams& params) {
+        // `keep_range` leaves values outside [0, 1] to the LUT that follows, whose input domain may be wider.
+        void apply_requested_undistort(lfs::core::Tensor& tensor, const LoadParams& params, const bool keep_range) {
             if (!params.undistort)
                 return;
 
@@ -652,7 +665,7 @@ namespace lfs::io {
             } else if (tensor.dtype() != lfs::core::DataType::Float32) {
                 tensor = tensor.to(lfs::core::DataType::Float32);
             }
-            tensor = tensor.clamp(0.0f, 1.0f).contiguous();
+            tensor = (keep_range ? tensor : tensor.clamp(0.0f, 1.0f)).contiguous();
 
             const auto scaled = lfs::core::prepare_undistort_params(
                 *params.undistort,
@@ -681,11 +694,42 @@ namespace lfs::io {
                 throw std::runtime_error(std::string("undistortion failed: ") + cudaGetErrorString(status));
         }
 
+        // Converts the float image and only then rounds it to the requested format.
+        void apply_requested_input_lut(lfs::core::Tensor& tensor, const LoadParams& params) {
+            if (!params.input_lut)
+                return;
+            const auto stream = static_cast<cudaStream_t>(params.cuda_stream);
+            const lfs::core::CUDAStreamGuard stream_guard(stream);
+            assert(tensor.dtype() == lfs::core::DataType::Float32);
+            tensor = tensor.contiguous();
+            tensor.sync_to_stream(stream);
+            tensor.set_stream(stream);
+            const size_t height = tensor.shape()[1];
+            const size_t width = tensor.shape()[2];
+            video::applyCubeLutChwCuda(tensor.ptr<float>(), tensor.ptr<float>(), width, height, *params.input_lut, stream);
+            if (params.output_uint8) {
+                auto uint8_tensor = lfs::core::Tensor::empty(
+                    tensor.shape(), lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
+                cuda::launch_float32_chw_to_uint8_chw(
+                    tensor.ptr<float>(), uint8_tensor.ptr<uint8_t>(), height, width, 3, stream);
+                tensor = std::move(uint8_tensor);
+            } else if (!params.decode_float) {
+                tensor = quantize_rgb_to_u16_grid(tensor, stream);
+            }
+        }
+
         // Runs after resize and undistortion so caches store the sharpened image.
         void apply_requested_sharpen(lfs::core::Tensor& tensor, const LoadParams& params) {
             if (params.sharpen.enabled())
                 tensor = sharpen_image(tensor, params.sharpen, !params.decode_float,
                                        static_cast<cudaStream_t>(params.cuda_stream));
+        }
+
+        // Brings an image decoded with decode_params_for(params) to its final form.
+        void finish_image(lfs::core::Tensor& tensor, const LoadParams& params) {
+            apply_requested_undistort(tensor, decode_params_for(params), params.input_lut != nullptr);
+            apply_requested_input_lut(tensor, params);
+            apply_requested_sharpen(tensor, params);
         }
 
         // Radius only changes the usm result.
@@ -697,6 +741,14 @@ namespace lfs::io {
             if (sharpen.kernel == lfs::core::SharpenKernel::Usm)
                 suffix += std::format("_r{}", sharpen.radius);
             return suffix;
+        }
+
+        std::string processing_cache_suffix(const LoadParams& params) {
+            return (params.input_lut
+                        ? std::format("_lut{:016x}_{}", params.input_lut->contentHash(),
+                                      params.output_uint8 ? "u8" : "f")
+                        : std::string{}) +
+                   sharpen_cache_suffix(params.sharpen);
         }
 
         lfs::core::Tensor process_mask(lfs::core::Tensor mask, const float threshold) {
@@ -754,7 +806,7 @@ namespace lfs::io {
             const std::shared_ptr<std::vector<uint8_t>>& jpeg_data,
             const LoadParams& params,
             const bool apply_processing) {
-            if (!apply_processing && params.undistort) {
+            if (!apply_processing) {
                 if (auto cached = decode_float_chw(*jpeg_data, static_cast<cudaStream_t>(params.cuda_stream)); cached.is_valid())
                     return cached;
             }
@@ -764,14 +816,12 @@ namespace lfs::io {
                 apply_processing && !params.undistort ? params.max_width : 0,
                 params.cuda_stream,
                 DecodeFormat::RGB,
-                params.output_uint8);
+                apply_processing ? decode_params_for(params).output_uint8 : params.output_uint8);
             if (!tensor.is_valid() || tensor.numel() == 0)
                 return {};
 
-            if (apply_processing) {
-                apply_requested_undistort(tensor, params);
-                apply_requested_sharpen(tensor, params);
-            }
+            if (apply_processing)
+                finish_image(tensor, params);
 
             return tensor;
         }
@@ -1400,6 +1450,8 @@ namespace lfs::io {
         const auto cache_key = make_cache_key(path, params);
         const bool is_original_jpeg = is_jpeg_file_signature(path);
         const bool needs_requested_processing = load_params_need_processing(params);
+        if (params.input_lut)
+            warn_about_8bit_input_lut(path, warned_8bit_input_lut_);
         auto decode_cached_hit = [&](const std::shared_ptr<std::vector<uint8_t>>& jpeg_data) -> lfs::core::Tensor {
             if (!use_nvcodec())
                 return {};
@@ -1512,11 +1564,10 @@ namespace lfs::io {
         }
 
         if (!decoded.is_valid() || decoded.numel() == 0 || needs_requested_processing) {
-            decoded = decode_file_on_cpu(path, params);
+            decoded = decode_file_on_cpu(path, decode_params_for(params));
         }
 
-        apply_requested_undistort(decoded, params);
-        apply_requested_sharpen(decoded, params);
+        finish_image(decoded, params);
         return decoded;
     }
 
@@ -1538,9 +1589,10 @@ namespace lfs::io {
             return std::nullopt;
         if (is_jpeg_file_signature(path) || load_cached_jpeg_blob(make_cache_key(path, params), params))
             return std::nullopt;
-        if (params.undistort || decodes_float(path, params))
+        const auto decode_params = decode_params_for(params);
+        if (params.undistort || decodes_float(path, decode_params))
             return HostDecodeKind::Float32;
-        return decodes_16bit(params) ? HostDecodeKind::UInt16 : HostDecodeKind::UInt8;
+        return decodes_16bit(decode_params) ? HostDecodeKind::UInt16 : HostDecodeKind::UInt8;
     }
 
     PipelinedImageLoader::HostPixels PipelinedImageLoader::decode_on_host(
@@ -1584,14 +1636,14 @@ namespace lfs::io {
                 << undistort_cache_hash(params, decodes_16bit(params), 0x726762ULL);
             if (params.decode_float)
                 key << "_f32";
-            return key.str() + sharpen_cache_suffix(params.sharpen);
+            return key.str() + processing_cache_suffix(params);
         }
         auto key = lfs::core::path_to_utf8(path) + ":rf" + std::to_string(params.resize_factor) + "_mw" + std::to_string(params.max_width);
         if (decodes_16bit(params))
             key += "_16b";
         if (params.decode_float)
             key += "_f32";
-        return key + sharpen_cache_suffix(params.sharpen);
+        return key + processing_cache_suffix(params);
     }
 
     std::string PipelinedImageLoader::make_mask_cache_key(
@@ -1725,27 +1777,33 @@ namespace lfs::io {
             return;
         if (params.undistort && derived_budget_ == 0)
             return;
-        if (params.undistort && params.decode_float && tensor.dtype() == lfs::core::DataType::Float32) {
+        if ((params.undistort || params.input_lut) && params.decode_float && tensor.dtype() == lfs::core::DataType::Float32) {
             if (tensor.bytes() + 32 > derived_budget_)
                 return;
             const lfs::core::CUDAStreamGuard guard(static_cast<cudaStream_t>(cuda_stream));
             put_in_jpeg_cache(cache_key, encode_float_chw(tensor));
             return;
         }
-        const bool lossless = decodes_16bit(params);
+        // A LUT magnifies JPEG losses, and later epochs must train on the pixels of the first.
+        const bool lossless = decodes_16bit(params) || params.input_lut;
         if (lossless && !jpeg2k_cache_available_.load(std::memory_order_relaxed))
             return;
 
         try {
             // The lossless cast runs on the encode stream too, like the encoders' staging.
             const lfs::core::CUDAStreamGuard stream_guard(static_cast<cudaStream_t>(cuda_stream));
-            auto bytes = lossless
-                             ? nvcodec.encode_to_jpeg2k(
-                                   tensor.dtype() == lfs::core::DataType::UInt8
-                                       ? tensor.to(lfs::core::DataType::Float32) / 255.0f
-                                       : tensor,
-                                   RgbLayout::CHW, cuda_stream)
-                             : nvcodec.encode_to_jpeg(tensor, config_.cache_jpeg_quality, cuda_stream);
+            std::vector<uint8_t> bytes;
+            if (lossless) {
+                if (tensor.dtype() == lfs::core::DataType::UInt8) {
+                    auto normalized = tensor.to(lfs::core::DataType::Float32);
+                    normalized.div_(255.0f);
+                    bytes = nvcodec.encode_to_jpeg2k(normalized, RgbLayout::CHW, cuda_stream);
+                } else {
+                    bytes = nvcodec.encode_to_jpeg2k(tensor, RgbLayout::CHW, cuda_stream);
+                }
+            } else {
+                bytes = nvcodec.encode_to_jpeg(tensor, config_.cache_jpeg_quality, cuda_stream);
+            }
             put_in_jpeg_cache(cache_key, std::make_shared<std::vector<uint8_t>>(std::move(bytes)));
         } catch (...) {
             const auto message = describe_current_exception("non-standard nvImageCodec exception");
@@ -3517,7 +3575,7 @@ namespace lfs::io {
                                               std::nullopt, std::move(mask_tensor), nullptr);
 
                         } else {
-                            if (batch[i].params.undistort && !batch[i].needs_processing) {
+                            if (!batch[i].needs_processing) {
                                 if (auto cached = decode_float_chw(*batch[i].jpeg_data, decode_stream_); cached.is_valid()) {
                                     try_complete_pair(batch[i].sequence_id, batch[i].loader_generation, std::move(cached), std::nullopt, nullptr);
                                     continue;
@@ -3536,7 +3594,8 @@ namespace lfs::io {
                                     : 0,
                                 batch[i].params.cuda_stream,
                                 DecodeFormat::RGB,
-                                batch[i].params.output_uint8);
+                                decode_from_base_cache ? decode_params_for(batch[i].params).output_uint8
+                                                       : batch[i].params.output_uint8);
 
                             if (!tensor.is_valid() || tensor.numel() == 0) {
                                 LOG_WARN("[PipelinedImageLoader] GPU decode failed for {}",
@@ -3545,8 +3604,7 @@ namespace lfs::io {
                             }
 
                             if (decode_from_base_cache) {
-                                apply_requested_undistort(tensor, batch[i].params);
-                                apply_requested_sharpen(tensor, batch[i].params);
+                                finish_image(tensor, batch[i].params);
                                 write_derived_cache(*nvcodec, tensor, batch[i].cache_key,
                                                     batch[i].params.cuda_stream, batch[i].params);
                             }
@@ -3673,32 +3731,37 @@ namespace lfs::io {
                     }
                 }
                 auto nvcodec = use_nvcodec() ? acquire_nvcodec_loader(config_.decoder_pool_size) : nullptr;
+                if (item.params.input_lut && !item.is_mask && !item.is_depth && !item.is_normal)
+                    warn_about_8bit_input_lut(item.path, warned_8bit_input_lut_);
 
                 if (item.alpha_as_mask) {
                     const cudaStream_t alpha_stream = sidecar_stream;
                     const lfs::core::CUDAStreamGuard stream_guard(alpha_stream);
                     item.params.cuda_stream = alpha_stream;
+                    const auto decode_params = decode_params_for(item.params);
                     const MaskedImageFill fill{
                         .mask = {},
                         .alpha = true,
                         .invert = item.alpha_mask_params.invert,
                         .threshold = item.alpha_mask_params.threshold,
                         .keep_high_band = item.mask_keep_high_band};
-                    const auto rgba = load_rgba_image_cpu_decoded(
+                    auto rgba = load_rgba_image_cpu_decoded(
                         item.path,
                         item.undistort ? 1 : item.params.resize_factor,
                         item.undistort ? 0 : item.params.max_width,
                         alpha_stream,
-                        config_.use_16bit_color, !item.alpha_is_transparency,
+                        decodes_16bit(decode_params), !item.alpha_is_transparency,
                         item.fill_masked_rgb ? &fill : nullptr,
-                        item.undistort ? lfs::core::MaskSampling::Continuous : item.alpha_mask_params.sampling);
+                        item.undistort ? lfs::core::MaskSampling::Continuous : item.alpha_mask_params.sampling,
+                        false, decodes_float(item.path, decode_params));
                     const size_t H = rgba.shape()[1];
                     const size_t W = rgba.shape()[2];
-                    auto rgb = rgba.slice(0, 0, 3).contiguous();
-                    auto alpha = rgba.slice(0, 3, 4).squeeze(0).contiguous();
+                    auto rgb = rgba.slice(0, 0, 3).clone();
+                    auto alpha = rgba.slice(0, 3, 4).squeeze(0).clone();
+                    rgba = {};
                     rgb.sync_to_stream(alpha_stream);
                     alpha.sync_to_stream(alpha_stream);
-                    if (item.params.output_uint8) {
+                    if (decode_params.output_uint8) {
                         auto rgb_uint8 = lfs::core::Tensor::empty(
                             rgb.shape(), lfs::core::Device::CUDA, lfs::core::DataType::UInt8);
                         cuda::launch_float32_chw_to_uint8_chw(
@@ -3711,11 +3774,12 @@ namespace lfs::io {
                             *item.undistort, static_cast<int>(W), static_cast<int>(H),
                             item.params.resize_factor,
                             item.params.max_width);
-                        apply_requested_undistort(rgb, item.params);
+                        apply_requested_undistort(rgb, decode_params, item.params.input_lut != nullptr);
                         const UndistortSlotGuard slot;
                         alpha = lfs::core::undistort_mask_area(
                             alpha, scaled, alpha_stream, item.alpha_mask_params.sampling);
                     }
+                    apply_requested_input_lut(rgb, item.params);
                     apply_requested_sharpen(rgb, item.params);
 
                     // Later epochs read alpha back from its 16-bit cache: put the first load on the same grid.
@@ -4210,6 +4274,9 @@ namespace lfs::io {
                         fill.emplace(MaskedImageFill{.mask = std::move(mask), .invert = item.mask_params.invert, .threshold = item.mask_params.threshold, .keep_high_band = item.mask_keep_high_band, .resize_factor = item.params.resize_factor, .max_width = item.params.max_width});
                         item.params.masked_fill = &*fill;
                     }
+                    item.rgb_mask.reset();
+                    item.rgb_mask_source = {};
+                    const auto decode_params = decode_params_for(item.params);
                     lfs::core::Tensor decoded;
                     bool used_gpu = false;
 
@@ -4221,15 +4288,15 @@ namespace lfs::io {
                             if (!item.raw_bytes.empty() || (item.undistort && item.jpeg_data)) {
                                 decoded = nvcodec->load_image_from_memory_gpu(
                                     item.raw_bytes.empty() ? *item.jpeg_data : item.raw_bytes, rf, mw, rgb_stream,
-                                    DecodeFormat::RGB, item.params.output_uint8, item.params.masked_fill);
+                                    DecodeFormat::RGB, decode_params.output_uint8, item.params.masked_fill);
                             } else if (item.undistort) {
                                 decoded = nvcodec->load_image_from_memory_gpu(
                                     read_file(item.path), 1, 0, rgb_stream,
-                                    DecodeFormat::RGB, item.params.output_uint8, item.params.masked_fill);
+                                    DecodeFormat::RGB, decode_params.output_uint8, item.params.masked_fill);
                             } else {
                                 decoded = nvcodec->load_image_gpu(
                                     item.path, rf, mw, rgb_stream,
-                                    DecodeFormat::RGB, item.params.output_uint8, item.params.masked_fill);
+                                    DecodeFormat::RGB, decode_params.output_uint8, item.params.masked_fill);
                             }
                             used_gpu = true;
                         } catch (...) {
@@ -4238,17 +4305,18 @@ namespace lfs::io {
                     }
 
                     if (!used_gpu) {
-                        decoded = decode_file_on_cpu(item.path, item.params);
+                        decoded = decode_file_on_cpu(item.path, decode_params);
                     }
+                    item.params.masked_fill = nullptr;
+                    fill.reset();
 
-                    apply_requested_undistort(decoded, item.params);
-                    apply_requested_sharpen(decoded, item.params);
+                    finish_image(decoded, item.params);
 
                     if (nvcodec) {
                         write_derived_cache(*nvcodec, decoded, item.cache_key, rgb_stream, item.params);
                     }
                     decoded.set_stream(rgb_stream);
-                    if (rgb_stream && (!item.undistort || item.params.sharpen.enabled())) {
+                    if (rgb_stream && (!item.undistort || item.params.input_lut || item.params.sharpen.enabled())) {
                         log_cuda_error_if_failed(cudaStreamSynchronize(rgb_stream), "cudaStreamSynchronize(rgb)");
                     }
 
@@ -4269,9 +4337,8 @@ namespace lfs::io {
                     LOG_WARN("[PipelinedImageLoader] Alpha-as-mask failed {}: {} - loading as RGB",
                              lfs::core::path_to_utf8(item.path), message);
                     try {
-                        auto decoded = decode_file_on_cpu(item.path, item.params);
-                        apply_requested_undistort(decoded, item.params);
-                        apply_requested_sharpen(decoded, item.params);
+                        auto decoded = decode_file_on_cpu(item.path, decode_params_for(item.params));
+                        finish_image(decoded, item.params);
                         {
                             std::lock_guard<std::mutex> lock(pending_pairs_mutex_);
                             if (auto it = pending_pairs_.find(item.sequence_id);

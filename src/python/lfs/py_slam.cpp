@@ -20,6 +20,7 @@
 #include <core/uuid.hpp>
 #include <io/capture_range.hpp>
 #include <io/video/video_color.hpp>
+#include <nanobind/stl/map.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
@@ -323,7 +324,7 @@ namespace lfs::python {
                    std::shared_ptr<slam::CaptureSource> capture_source,
                    const bool operator_mask,
                    const std::optional<bool> convert_hdr_to_sdr,
-                   const std::string& color_transform) {
+                   const std::string& color_transform, const ClipColorTransforms& clip_color_transforms) {
                     if (!std::isfinite(final_sparse_ba_budget_seconds) || final_sparse_ba_budget_seconds < 0)
                         throw std::invalid_argument(
                             "final_sparse_ba_budget_seconds must be finite and nonnegative (0 disables final sparse BA)");
@@ -402,7 +403,7 @@ namespace lfs::python {
                     options.tracker_cpu_affinity = tracker_cpu_affinity;
                     options.save_camera_images = save_camera_images;
                     options.color = resolvePythonVideoColorOptions(
-                        convert_hdr_to_sdr, color_transform, io::video::VideoColorMode::Original);
+                        convert_hdr_to_sdr, color_transform, io::video::VideoColorMode::Original, clip_color_transforms);
                     options.final_sparse_ba_budget_seconds = final_sparse_ba_budget_seconds;
                     options.rig_display_interval_s = rig_display_interval_s;
                     options.depth_calibration = depth_calibration;
@@ -494,7 +495,7 @@ namespace lfs::python {
                 nb::arg("operator_mask") = true,
                 nb::kw_only(),
                 nb::arg("convert_hdr_to_sdr") = nb::none(),
-                nb::arg("color_transform") = "")
+                nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{})
             .def("gravity_alignment", [](const slam::Session& session) {
                 const auto snapshot = session.snapshot();
                 const auto& g = snapshot->gravity_alignment;
@@ -546,11 +547,11 @@ namespace lfs::python {
                         ids.append(id);
                     out["selected_camera_ids"] = std::move(ids);
                     return out; }, nb::arg("sharp_only") = true, nb::arg("min_sharpness_ratio") = 0.80f, nb::arg("spatial_select") = true, nb::arg("max_overlap_pct") = 70.0f, nb::arg("target_max_frames") = size_t(0), nb::arg("default_export_fps") = 2.0f, nb::arg("target_export_fps") = 0.0f, nb::arg("use_tracked_trajectory") = true, "Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation using target_export_fps (or default_export_fps) without an artificial frame cap.")
-            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection, const bool binary, const bool undistort, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const std::optional<nb::callable>& progress) {
+            .def("export_colmap", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection, const bool binary, const bool undistort, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms, const std::optional<nb::callable>& progress) {
                     const auto path = core::utf8_to_path(output_dir);
                     const auto sel = parseFrameSelection(frame_selection);
                     slam::DatasetExportOptions options{.binary = binary, .undistort = undistort};
-                    options.color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform);
+                    options.color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform, clip_color_transforms);
                     if (progress) {
                         auto cb_mutex = std::make_shared<std::mutex>();
                         options.progress = [&, cb_mutex, last_phase = std::optional<slam::DatasetExportPhase>{},
@@ -573,7 +574,7 @@ namespace lfs::python {
                         nb::gil_scoped_release release;
                         session.exportColmap(path, max_points, sel, options);
                     }
-                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false, nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("progress") = nb::none(), "Export a COLMAP dataset with optional image and mask undistortion, HDR video tone mapping to SDR, and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model.")
+                    return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false, nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{}, nb::arg("progress") = nb::none(), "Export a COLMAP dataset with optional image and mask undistortion, HDR video tone mapping to SDR, and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model.")
             .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points, const std::optional<nb::dict>& frame_selection) {
                     const auto cache_path = image_cache_dir.empty()
                                                 ? std::filesystem::path{}

@@ -402,6 +402,8 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     module = capture_timeline.controller_mod
     studio = module.CaptureController.__new__(module.CaptureController)
     studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.source_kind, studio.input_color, studio.metadata = "video", "auto", {}
+    studio.clip_input_colors = {}
     studio.frame_count, studio.duration = 6, 6.0
     studio.frame_times = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
     studio.clips = [{"start_frame": 0, "frame_count": 3}, {"start_frame": 3, "frame_count": 3}]
@@ -624,6 +626,8 @@ def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture
     module = capture_timeline.controller_mod
     studio = module.CaptureController.__new__(module.CaptureController)
     studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.input_color, studio.metadata = "auto", {}
+    studio.clip_input_colors = {}
     studio.source_kind = "video"
     studio.frame_count, studio.duration = 9, 9.0
     studio.frame_times = [float(i) for i in range(9)]
@@ -677,7 +681,7 @@ def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture
     panel._poll_transport(studio)
     assert panel._playing
     assert studio.playhead == pytest.approx(6.0)
-    transport.open.assert_called_with("c2.mp4", width=320, allow_proxy=True)
+    transport.open.assert_called_with("c2.mp4", width=320, allow_proxy=True, color_transform="original")
 
     # exclude_around_playhead near clip 2 start must stay inside clip 2.
     studio.playhead = 6.2

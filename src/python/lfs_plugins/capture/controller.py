@@ -293,7 +293,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.dataset_export_only = False
         self.dataset_export_format = "bin"
         self.dataset_export_undistort = False
-        self.dataset_export_hdr_to_sdr = True
+        self.input_color = "auto"  # auto, original, hdr_to_sdr, builtin:<id> or a .cube path
+        self.clip_input_colors: dict[str, str] = {}  # the same for clips that differ, by path
         self.color_revision: int = 0
         self.displayed_color_revision: int = 0
         self._pending_sam_preview: tuple[int, int] | None = None
@@ -727,7 +728,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         if self.review_clip_span(index) is None:
             return
-        prev_hdr = self.effective_hdr_to_sdr()
+        previous_color = self._color_plan()
         self._begin_clip_edits()
         if index in self._excluded_clips:
             self._excluded_clips.remove(index)
@@ -735,11 +736,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self._excluded_clips.add(index)
         self._apply_clip_edits()
         self._sync_range_fields()
-        if self.effective_hdr_to_sdr() != prev_hdr:
-            self._on_effective_color_changed()
-        else:
-            self._sync_source_color_options()
-            self.touch()
+        self._apply_color_change(previous_color)
 
     def set_clip_edge(self, edge, seconds, clip_index=None):
         if self.loading or self.stage != 2:
@@ -1021,7 +1018,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._cancel_source_open()
         cancellation = self._source_open_cancel = lf.capture.OpenCancellation()
 
-        opening_hdr_to_sdr = bool(getattr(self, "dataset_export_hdr_to_sdr", True)) if self.source is not None else True
+        # The selected colors stay with their recording; an unrelated one starts on Automatic.
+        known_paths = {self.capture_path, *self._ordered_clip_paths()} if self.source is not None else set()
+        opening_input_color = "auto" if known_paths.isdisjoint(multi_paths or [norm]) else self.input_color
+        opening_clip_colors = dict(self.clip_input_colors)
 
         def _open_job():
             if packed_layout == "equirectangular":
@@ -1045,20 +1045,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     clip["reverse_packed_lenses"] = meta["reverse_packed_lenses"]
             elif meta.get("assume_equirectangular") and len(clips) == 1:
                 clips[0]["assume_equirectangular"] = True
-            has_supported_hdr = (
-                str(src.kind).split(".")[-1].lower() == "video"
-                and not meta.get("equirectangular_tracking")
-                and any(
-                    clip.get("hdr_to_sdr_supported", False) and not clip.get("assume_equirectangular")
-                    for clip in clips
-                )
-            )
-            opened_hdr_active = bool(
-                opening_hdr_to_sdr and has_supported_hdr and self.hdr_to_sdr_runtime_available()
-            )
+            opened_color = self._color_plan_for(
+                *self._selections_for_clips(opening_input_color, opening_clip_colors, clips),
+                str(src.kind).split(".")[-1].lower(), meta, clips)
             set_color = getattr(src, "set_color_options", None)
             if callable(set_color):
-                set_color(convert_hdr_to_sdr=opened_hdr_active)
+                set_color(**self._color_arguments(opened_color))
             odo = src.odometry()
             if odo is not None:
                 odo["times_s"] = [float(t) for t in odo.get("times_s", [])]
@@ -1084,7 +1076,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     rep = lf.slam.inspect_recording(vpaths if len(vpaths) > 1 else resolved) or {}
                 except Exception:
                     pass
-            return src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips, opening_hdr_to_sdr, opened_hdr_active
+            return src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips, opening_input_color, opened_color
 
         fut = self.pool.submit(_open_job)
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
@@ -1220,14 +1212,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             pending_calibration = self._pending_calibration_path
             self._pending_calibration_path = None
             try:
-                open_result = job.result()
-                if len(open_result) >= 12:
-                    (src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips,
-                     opening_hdr_to_sdr, opened_hdr_active) = open_result[:12]
-                else:
-                    src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips = open_result
-                    opening_hdr_to_sdr = self.dataset_export_hdr_to_sdr if previous_source is not None else True
-                    opened_hdr_active = None
+                (src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips,
+                 opening_input_color, opened_color) = job.result()
                 duration = float(src.duration)
                 source_kind = str(src.kind).split(".")[-1].lower()
                 frame_count = int(src.frame_count(0))
@@ -1250,6 +1236,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 if odo is not None and odo.get("at_rest_spans"):
                     a, b = odo["at_rest_spans"][0]
                     suggestion = (float(a), float(b))
+                opening_clip_colors = self.clip_input_colors
                 if previous_source is not None:
                     self.close_capture()
             except Exception as error:
@@ -1272,7 +1259,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.lenses = lenses
                 self.video_paths = vpaths
                 self.clips = clips
-                self.dataset_export_hdr_to_sdr = bool(opening_hdr_to_sdr)
+                self.input_color, self.clip_input_colors = self._selections_for_clips(
+                    opening_input_color, opening_clip_colors, clips)
                 self._sync_source_color_options()
                 self.lens_count = lens_count
                 self.is_fisheye = is_fisheye
@@ -1295,7 +1283,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     self.status[stage] = "ready"
                 try:
                     self._sync_range_fields()
-                    if opened_hdr_active is None or self.effective_hdr_to_sdr() == opened_hdr_active:
+                    if self._color_plan() == opened_color:
                         self._accept_frame_preview(src, 0, *first)
                         if source_kind == "video" and self.frame_preview_failed:
                             self.request_frame_decode(0)
@@ -1727,7 +1715,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def reset_range(self) -> None:
         if self.loading:
             return
-        prev_hdr = self.effective_hdr_to_sdr()
+        previous_color = self._color_plan()
         self.capture_range.reset(self.duration)
         self._clip_trims.clear()
         self._excluded_clips.clear()
@@ -1736,11 +1724,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.density = "all"
         self.capture_range.density = lf.capture.CaptureDensityMode.ALL
         self._sync_range_fields()
-        if self.effective_hdr_to_sdr() != prev_hdr:
-            self._on_effective_color_changed()
-        else:
-            self._sync_source_color_options()
-            self.touch()
+        self._apply_color_change(previous_color)
 
     def accept_suggestion(self) -> None:
         if self.loading:
@@ -1926,57 +1910,165 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._hdr_runtime_available = available
         return available
 
-    def has_supported_hdr_clip(self) -> bool:
-        if getattr(self, "source_kind", "") != "video":
-            return False
-        meta = getattr(self, "metadata", None) or {}
-        if meta.get("equirectangular_tracking"):
-            return False
-        excluded = getattr(self, "_excluded_clips", ()) or ()
-        return any(
-            clip.get("hdr_to_sdr_supported", False)
-            and not clip.get("assume_equirectangular")
-            and index not in excluded
-            for index, clip in enumerate(getattr(self, "clips", ()) or ())
-        )
+    @staticmethod
+    def _is_hdr_clip(clip) -> bool:
+        return bool(clip.get("hdr_to_sdr_supported") and not clip.get("assume_equirectangular"))
 
-    def can_export_hdr_to_sdr(self) -> bool:
-        if not self.has_supported_hdr_clip():
-            return False
-        cached = getattr(self, "_hdr_runtime_available", None)
-        if cached is not None:
-            return bool(cached)
-        # In Original mode, avoid probing Vulkan until the user actually enables HDR-to-SDR.
-        if not bool(getattr(self, "dataset_export_hdr_to_sdr", True)):
-            return True
-        return self.hdr_to_sdr_runtime_available()
+    def _clip_color_for(self, selected, clip) -> str:
+        """Return the selection the decoders can run for one clip."""
+        if selected not in ("auto", "hdr_to_sdr"):
+            return selected
+        # Only tone mapping needs the Vulkan runtime, so probe it only for HDR clips.
+        if self._is_hdr_clip(clip):
+            return selected if self.hdr_to_sdr_runtime_available() else "original"
+        return "auto" if selected == "auto" and clip.get("log_profile") else "original"
 
-    def effective_hdr_to_sdr(self) -> bool:
-        if not bool(getattr(self, "dataset_export_hdr_to_sdr", True)):
-            return False
-        return bool(self.has_supported_hdr_clip() and self.hdr_to_sdr_runtime_available())
+    def _color_plan_for(self, selected, overrides, kind, meta, clips, excluded=()) -> tuple[str, dict[str, str]]:
+        """Return the capture-wide conversion and the clips, by path, that need another one."""
+        if kind != "video" or (meta or {}).get("equirectangular_tracking"):
+            return "original", {}
+        automatic = selected in ("auto", "hdr_to_sdr")
+        colors = {index: self._clip_color_for(overrides.get(clip.get("path"), selected), clip)
+                  for index, clip in enumerate(clips)
+                  if clip.get("path") in overrides or automatic and index not in excluded}
+        default = selected
+        if automatic and all(color == "original" for index, color in colors.items()
+                             if clips[index].get("path") not in overrides):
+            default = "original"
+        exceptions = {}
+        # An HDR clip that cannot be tone mapped becomes an exception instead of
+        # turning the other clips back to Original.
+        for index, color in colors.items():
+            clip = clips[index]
+            inherited = default
+            if default in ("auto", "hdr_to_sdr") and not self._is_hdr_clip(clip):
+                inherited = self._clip_color_for(default, clip)
+            if color != inherited:
+                exceptions[clip.get("path")] = color
+        return default, exceptions
 
-    def hdr_conversion_locked(self) -> bool:
+    def _color_plan(self) -> tuple[str, dict[str, str]]:
+        return self._color_plan_for(self.input_color, self.clip_input_colors, self.source_kind,
+                                    self.metadata, self.clips, self._excluded_clips)
+
+    @staticmethod
+    def _color_arguments(plan) -> dict[str, Any]:
+        default, exceptions = plan
+        arguments: dict[str, Any] = {"color_transform": default}
+        if exceptions:
+            arguments["clip_color_transforms"] = exceptions
+        return arguments
+
+    def color_arguments(self) -> dict[str, Any]:
+        """Keyword arguments that make a decoder follow the current color selections."""
+        return self._color_arguments(self._color_plan())
+
+    def effective_color_transform(self) -> str:
+        return self._color_plan()[0]
+
+    def effective_clip_color_transforms(self) -> dict[str, str]:
+        return self._color_plan()[1]
+
+    def clip_input_color(self, index: int) -> str:
+        """The clip's own selection, or an empty string while it follows the capture."""
+        return self.clip_input_colors.get(self.clips[index].get("path"), "")
+
+    def input_color_available(self) -> bool:
+        return bool(self.source_kind == "video" and self.clips
+                    and not (self.metadata or {}).get("equirectangular_tracking"))
+
+    def input_color_locked(self) -> bool:
         return self.slam_phase not in ("ready", "stopped", "error")
 
-    def _sync_source_color_options(self) -> None:
-        source = getattr(self, "source", None)
-        setter = getattr(source, "set_color_options", None)
-        if callable(setter):
-            setter(convert_hdr_to_sdr=self.effective_hdr_to_sdr())
+    def input_color_status(self) -> str:
+        """Describe what the current selections do to the included clips."""
+        parts = [self.clip_color_status(index) for index in range(len(self.clips))
+                 if index not in self._excluded_clips]
+        return " · ".join(dict.fromkeys(parts))
 
-    def _on_effective_color_changed(self) -> None:
+    @staticmethod
+    def _log_profile(profile_id) -> dict[str, Any] | None:
+        return next((profile for profile in lf.capture.log_profiles() if profile["id"] == profile_id), None)
+
+    def clip_color_status(self, index: int) -> str:
+        """Describe in a sentence what happens to the colors of one clip."""
+        tr = lf.ui.tr
+        clip = self.clips[index]
+        selected = self.clip_input_color(index) or self.input_color
+        if selected in ("auto", "hdr_to_sdr") and self._is_hdr_clip(clip):
+            return tr("capture.input_color_status_hdr" if self.hdr_to_sdr_runtime_available()
+                      else "capture.input_color_status_hdr_unavailable")
+        profile = None
+        if selected.startswith("builtin:"):
+            profile = self._log_profile(selected.removeprefix("builtin:"))
+        elif selected == "auto":
+            profile = self._log_profile(clip.get("log_profile"))
+        elif selected not in ("original", "hdr_to_sdr"):
+            return tr("capture.input_color_status_cube").format(name=Path(selected).name)
+        if profile is None:
+            return tr("capture.input_color_status_original")
+        return tr("capture.input_color_status_log_approximate" if profile["approximate"]
+                  else "capture.input_color_status_log").format(profile=profile["name"])
+
+    def clip_detected_color(self, index: int) -> str:
+        """Name the HDR format or Log profile the clip declares, if any."""
+        clip = self.clips[index]
+        if clip.get("hdr_to_sdr_supported") or clip.get("color") == "HDR":
+            return clip.get("hdr_type") or "HDR"
+        profile = self._log_profile(clip.get("log_profile"))
+        return profile["name"] if profile else ""
+
+    def input_color_name(self, selected: str) -> str:
+        """Name a selection the way the selectors list it."""
+        keys = {"auto": "capture.input_color_auto", "original": "capture.input_color_original",
+                "hdr_to_sdr": "capture.input_color_hdr"}
+        if selected in keys:
+            return lf.ui.tr(keys[selected])
+        if selected.startswith("builtin:"):
+            profile = self._log_profile(selected.removeprefix("builtin:"))
+            return profile["name"] if profile else selected.removeprefix("builtin:")
+        return Path(selected).name
+
+    def clip_color_badges(self, index: int) -> tuple[tuple[str, str], tuple[str, str] | None]:
+        """Return (style, label) of the detected format, and of the selection that replaces it if any."""
+        clip = self.clips[index]
+        selected = self.clip_input_color(index) or self.input_color
+        detected = self.clip_detected_color(index)
+        label = detected or "SDR"
+        if selected != "auto":
+            ineffective = selected == "hdr_to_sdr" and self._clip_color_for(selected, clip) != selected
+            return ("pill-dim", label), ("pill-warn" if ineffective else "pill-neutral", self.input_color_name(selected))
+        if not detected:
+            return ("pill-dim", label), None
+        return ("pill-ok" if self._clip_color_for("auto", clip) == "auto" else "pill-warn", label), None
+
+    def _sync_source_color_options(self) -> None:
+        setter = getattr(self.source, "set_color_options", None)
+        if callable(setter):
+            setter(**self.color_arguments())
+
+    def _apply_color_change(self, previous, clip_index: int | None = None) -> None:
+        """Apply the selections unless they still equal the `previous` plan. `clip_index` limits the change to one clip."""
+        if self._color_plan() != previous:
+            self._sync_source_color_options()
+            self._on_effective_color_changed(clip_index)
+        else:
+            self.touch()
+
+    def _on_effective_color_changed(self, clip_index: int | None = None) -> None:
         self.color_revision = getattr(self, "color_revision", 0) + 1
         self.displayed_color_revision = -1
         self._pending_sam_preview = None
-        self._sync_source_color_options()
         self._stop_timeline_transport()
         try:
             panel = lf.ui.get_panel_object("lfs.capture_timeline")
         except Exception:
             panel = None
         if panel is not None and hasattr(panel, "invalidate_color_caches"):
-            panel.invalidate_color_caches()
+            if clip_index is None:
+                panel.invalidate_color_caches()
+            else:
+                panel.invalidate_color_caches(self.clips[clip_index]["path"])
 
         # Discard stale frame decode work queued under the previous color pipeline.
         frame_lock = getattr(self, "_frame_lock", None)
@@ -1990,20 +2082,29 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.cancel_people()
         if getattr(self, "_people_range", None) is not None:
             self._discard_people_range()
+        def is_affected(clip: int) -> bool:
+            return clip_index is None or clip == clip_index
+
         range_jobs = getattr(self, "mask_range_jobs", None)
-        if range_jobs:
-            for job in tuple(range_jobs.values()):
+        revisions = getattr(self, "_mask_range_color_revision", {})
+        for key in tuple(range_jobs or ()):
+            if is_affected(key[0]):
                 try:
-                    job.cancel()
+                    range_jobs.pop(key).cancel()
                 except Exception:
                     pass
-            range_jobs.clear()
-        self._active_range_job = None
-        self.mask_range_status = {}
-        if hasattr(self, "_mask_range_color_revision"):
-            self._mask_range_color_revision.clear()
-        if hasattr(self, "sam_single"):
-            self.sam_single.clear()
+            else:
+                revisions[key] = self.color_revision
+        for key in tuple(revisions):
+            if is_affected(key[0]):
+                del revisions[key]
+        if self._active_range_job is None or is_affected(self._active_range_job[0]):
+            self._active_range_job = None
+            self.mask_range_status = {}
+        singles = getattr(self, "sam_single", {})
+        for key in tuple(singles):
+            if clip_index is None or is_affected(self._mask_clip(key[1])):
+                del singles[key]
         self._sam_submit_color_revision = self.color_revision
         sam = getattr(self, "sam", None)
         if sam is not None:
@@ -2045,19 +2146,64 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.lanes_rev += 1
         self.touch()
 
-    def set_dataset_export_hdr_to_sdr(self, enabled: bool) -> None:
-        if self.hdr_conversion_locked():
+    def set_input_color(self, value: str) -> None:
+        is_cube = value.lower().endswith(".cube")
+        if self.loading or self.input_color_locked() or (value == self.input_color and not is_cube):
             return
-        value = bool(enabled)
-        if value == self.dataset_export_hdr_to_sdr:
+        # Choosing the same .cube again reloads it, because the file may have been edited.
+        # With an automatic capture, a clip that asks for Automatic simply follows it.
+        clip_colors = {path: color for path, color in self.clip_input_colors.items() if color != value or value != "auto"}
+        self._select_input_color(value, clip_colors, reload=is_cube)
+
+    def set_clip_input_color(self, path: str, value: str) -> None:
+        """Give one clip its own selection. An empty value makes it follow the capture again."""
+        index = next((i for i, clip in enumerate(self.clips) if clip.get("path") == path), None)
+        is_cube = value.lower().endswith(".cube")
+        if index is None or self.loading or self.input_color_locked() or (
+                value == self.clip_input_color(index) and not is_cube):
             return
-        prev_hdr = self.effective_hdr_to_sdr()
-        self.dataset_export_hdr_to_sdr = value
-        if self.effective_hdr_to_sdr() != prev_hdr:
-            self._on_effective_color_changed()
-        else:
-            self._sync_source_color_options()
+        colors = {key: color for key, color in self.clip_input_colors.items() if key != path}
+        if value and (value, self.input_color) != ("auto", "auto"):
+            colors[path] = value
+        self._select_input_color(self.input_color, colors, reload=is_cube, clip_index=index)
+
+    def _select_input_color(self, value: str, clip_colors: dict[str, str], *, reload: bool,
+                            clip_index: int | None = None) -> None:
+        selected = self.input_color, self.clip_input_colors
+        previous = None if reload else self._color_plan()
+        self.input_color, self.clip_input_colors = value, clip_colors
+        try:
+            self._apply_color_change(previous, clip_index)
+        except (RuntimeError, ValueError) as error:
+            # The source keeps its previous conversion when a LUT cannot be loaded.
+            self.input_color, self.clip_input_colors = selected
+            self.error = lf.ui.tr("capture.err_input_color").format(error=error)
             self.touch()
+
+    @staticmethod
+    def _selections_for_clips(selected: str, clip_colors: dict[str, str], clips) -> tuple[str, dict[str, str]]:
+        """Drop the selections of clips that are gone. A clip left on its own uses the capture's selector."""
+        paths = [clip.get("path") for clip in clips]
+        kept = {path: color for path, color in clip_colors.items() if path in paths}
+        if len(paths) == 1:
+            return kept.get(paths[0], selected), {}
+        return selected, kept
+
+    def choose_cube_lut(self) -> None:
+        if self.loading or self.input_color_locked():
+            return
+        path = lf.ui.open_cube_file_dialog()
+        if path:
+            self.set_input_color(path)
+        self.touch()
+
+    def choose_clip_cube_lut(self, clip_path: str) -> None:
+        if self.loading or self.input_color_locked():
+            return
+        path = lf.ui.open_cube_file_dialog()
+        if path:
+            self.set_clip_input_color(clip_path, path)
+        self.touch()
 
     def source_video_fps(self) -> float:
         best = 0.0
@@ -3429,7 +3575,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             frame_window=frame_window, dilation=8,
             apply_lens_circle=not reviewed and self.mask_presets.get("circle", True) and self.is_fisheye,
             circle_radius_fraction=mk.ENGINE_CIRCLE_FRAC, preview_mask_size=mk.PREVIEW_PX,
-            cache_dir=_work_root(), convert_hdr_to_sdr=self.effective_hdr_to_sdr(), **prompt,
+            cache_dir=_work_root(), **self.color_arguments(), **prompt,
         )
 
     def _enable_tracked_clip(self, clip: int) -> None:

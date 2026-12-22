@@ -45,6 +45,7 @@
 .cs-pill.pill-neutral { border-color: @{primary}; background-color: @{alpha(info,0.08)}; }
 .cs-pill.pill-neutral .cs-pill-k { color: @{info}; }
 .cs-pill.pill-dim { border-color: @{border}; color: @{text_dim}; }
+.cs-pill.pill-warn { border-color: @{warning}; background-color: @{alpha(warning,0.10)}; color: @{warning}; }
 
 .cs-kv { border-color: @{border}; border-radius: @{radius.control}dp; background-color: @{alpha(background,0.55)}; }
 .cs-v { color: @{text}; }

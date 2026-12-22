@@ -3795,7 +3795,7 @@ namespace lfs::slam {
             throw std::invalid_argument("Unknown video decoder");
         if (options.color_matrix != "legacy" && options.color_matrix != "bt601" && options.color_matrix != "bt709")
             throw std::invalid_argument("Unknown color matrix");
-        (void)io::video::resolveVideoColor(options.color, io::HdrFormat::SDR);
+        io::video::validateVideoColorOptions(options.color);
         if (!std::isfinite(options.final_sparse_ba_budget_seconds) || options.final_sparse_ba_budget_seconds < 0 ||
             options.final_sparse_ba_budget_seconds > 120)
             throw std::invalid_argument("Final sparse BA budget must be 0-120 seconds");

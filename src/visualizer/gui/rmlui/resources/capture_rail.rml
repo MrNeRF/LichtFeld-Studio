@@ -58,10 +58,27 @@
           <span class="cs-facts">{{facts}}</span>
           <span class="cs-section-label" data-if="has_multi_video">{{clips_label}}</span>
           <div id="cs-clips" class="cs-clips" data-if="has_video_clips"></div>
-          <label data-if="can_export_hdr_to_sdr &amp;&amp; !loading">
-            <input type="checkbox" data-checked="dataset_export_hdr_to_sdr" data-attrif-disabled="hdr_conversion_locked"/>
-            <span>@tr:video_extractor.convert_hdr_to_sdr</span>
-          </label>
+          <div data-if="input_color_available &amp;&amp; !loading">
+            <div class="cs-color-head">
+              <label for="cs-input-color" class="cs-section-label">{{input_color_label}}</label>
+              <span class="cs-spacer"></span>
+              <span class="cs-pill cs-clip-pill" data-if="color_detected != ''" data-attr-title="input_color_status"
+                    data-class-pill-ok="color_detected_style == 'pill-ok'" data-class-pill-warn="color_detected_style == 'pill-warn'"
+                    data-class-pill-dim="color_detected_style == 'pill-dim'">{{color_detected}}</span>
+              <span class="cs-pill cs-clip-pill is-override" data-if="color_override != ''" data-attr-title="input_color_status"
+                    data-class-pill-neutral="color_override_style == 'pill-neutral'"
+                    data-class-pill-warn="color_override_style == 'pill-warn'">{{color_override}}</span>
+            </div>
+            <select id="cs-input-color" class="control cs-full" data-value="input_color" data-attrif-disabled="input_color_locked">
+              <option value="auto">@tr:capture.input_color_auto</option>
+              <option value="original">@tr:capture.input_color_original</option>
+              <option value="hdr_to_sdr">@tr:capture.input_color_hdr</option>
+              <option data-for="profile : log_profiles" data-attr-value="profile.value">{{profile.name}}</option>
+              <option value="cube">@tr:capture.input_color_cube</option>
+            </select>
+            <span class="cs-note">{{input_color_status}}</span>
+            <button type="button" class="btn btn--secondary" data-if="input_color == 'cube'" data-event-click="choose_cube_lut" data-attrif-disabled="input_color_locked">@tr:capture.input_color_choose_cube</button>
+          </div>
           <span class="cs-note" data-if="source_note != ''">{{source_note}}</span>
           <button type="button" class="btn btn--secondary" data-if="packed_layout_available &amp;&amp; packed_layout == '' &amp;&amp; !manual_equirectangular"
                   data-event-click="toggle_packed_options" data-attr-aria-expanded="packed_options_expanded"

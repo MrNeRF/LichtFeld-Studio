@@ -43,11 +43,18 @@ body { width: 100%; height: 100%; }
 .cs-shelf-name { font-size: 11.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cs-shelf-meta { font-size: 10dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cs-clips { display: flex; flex-direction: column; gap: 3dp; max-height: 140dp; overflow: hidden auto; }
+#cs-clips { max-height: 220dp; }
 .cs-clip-row { display: flex; flex-direction: row; align-items: center; gap: 6dp; padding: 3dp 5dp; border-width: 1dp; cursor: pointer; }
 .cs-clip-idx { display: block; width: 16dp; height: 16dp; line-height: 16dp; text-align: center; font-size: 9.5dp; font-weight: 600; flex-shrink: 0; border-width: 1dp; }
 .cs-clip-text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 0; }
 .cs-clip-name { font-size: 10.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cs-clip-meta { font-size: 9.5dp; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cs-clip-facts { display: flex; flex-direction: row; align-items: center; gap: 4dp; min-width: 0; }
+.cs-clip-facts .cs-clip-meta { flex: 1 1 0; min-width: 0; }
+.cs-clip-pill { font-size: 9.5dp; line-height: 12dp; padding: 0 5dp; max-width: 120dp; overflow: hidden; text-overflow: ellipsis; }
+.cs-clip-pill.is-override { font-weight: 600; }
+.cs-clip-color { display: block; width: 100%; min-width: 0; margin-top: 2dp; font-size: 10.5dp; }
+.cs-color-head { display: flex; flex-direction: row; align-items: center; gap: 4dp; margin-bottom: 2dp; }
 .cs-clip-rm { width: 18dp; height: 18dp; line-height: 16dp; padding: 0; font-size: 14dp; flex-shrink: 0; text-align: center; cursor: pointer; }
 
 .cs-device { display: flex; flex-direction: row; gap: 8dp; align-items: center; }

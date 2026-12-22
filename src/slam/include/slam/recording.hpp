@@ -38,6 +38,7 @@ namespace lfs::slam {
         std::string projection;
         std::shared_ptr<const RecordingPreviewCalibration> calibration;
         bool hdr_to_sdr_supported = false;
+        std::string log_profile; // built-in Log profile recorded by the camera, or empty
     };
 
     enum class CameraVendor { Auto,

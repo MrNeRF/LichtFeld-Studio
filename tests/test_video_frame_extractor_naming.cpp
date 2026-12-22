@@ -7,6 +7,7 @@
 #include "gui/windows/video_extractor_dialog.hpp"
 #include "io/cuda/sharpness_score.cuh"
 #include "io/video/frame_color_range.hpp"
+#include "io/video/log_luts.hpp"
 #include "io/video/probed_stream_rewind.hpp"
 #include "io/video/video_encoder.hpp"
 #include "io/video_frame_extractor.hpp"
@@ -262,6 +263,41 @@ TEST_P(VideoColorRange, PreviewAndExtractionPreserveLuminance) {
     }
 }
 
+// Resizing and converting happen in one pass, on the GPU as well as in the software path.
+TEST_P(VideoColorRange, ScaledExtractionAppliesTheLut) {
+    if (!cudaAvailable())
+        GTEST_SKIP() << "Requires NVDEC";
+    TempDir temp("scaled_lut");
+    const auto cube = temp.path / "invert.cube";
+    std::ofstream(cube) << "LUT_3D_SIZE 2\n1 1 1\n0 1 1\n1 0 1\n0 0 1\n1 1 0\n0 1 0\n1 0 0\n0 0 0\n";
+    constexpr int size = 128;
+    for (const auto format : {lfs::io::ImageFormat::PNG, lfs::io::ImageFormat::JPG}) {
+        const bool png = format == lfs::io::ImageFormat::PNG;
+        SCOPED_TRACE(png ? "PNG" : "JPEG");
+        const auto output = temp.path / (png ? "png" : "jpg");
+        std::filesystem::create_directories(output);
+        auto params = extractionParams(std::filesystem::path(PROJECT_ROOT_PATH) / "tests/data/video" / GetParam(), output);
+        params.end_time = -1.0;
+        params.format = format;
+        params.jpg_quality = 100;
+        params.resolution_mode = lfs::io::ResolutionMode::Custom;
+        params.custom_width = params.custom_height = size;
+        params.color = lfs::io::video::VideoColorOptions::cube(cube);
+        VideoFrameExtractor extractor;
+        std::string error;
+        ASSERT_TRUE(extractor.extract(params, error)) << error;
+        auto [pixels, width, height, channels] = lfs::core::load_image(output / (png ? "frame_1.png" : "frame_1.jpg"));
+        ASSERT_NE(pixels, nullptr);
+        EXPECT_EQ(width, size);
+        EXPECT_EQ(height, size);
+        int worst = 0;
+        for (int i = 0; width == size && height == size && i < size * size * channels; ++i)
+            worst = std::max(worst, std::abs(pixels[i] - (254 - 2 * (i / channels % size))));
+        EXPECT_LE(worst, 3);
+        lfs::core::free_image(pixels);
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(Codecs, VideoColorRange,
                          ::testing::Values("vp9_full.webm", "av1_full.mkv", "vp9_limited.webm",
                                            "av1_limited.mkv", "h264_full.mp4", "hevc_full.mp4"));
@@ -365,11 +401,9 @@ namespace lfs::gui {
             dialog.refreshBatchOutputDirectories();
         }
         static void fps(VideoExtractorDialog& dialog, const float value) { dialog.fps_ = value; }
-        static void sharedOutputSettings(VideoExtractorDialog& dialog, const int width, const int height,
-                                         const bool hdr_to_sdr) {
+        static void sharedOutputSettings(VideoExtractorDialog& dialog, const int width, const int height) {
             dialog.custom_width_ = width;
             dialog.custom_height_ = height;
-            dialog.hdr_to_sdr_ = hdr_to_sdr;
             // Batch parameters re-read both sizes from their fields, as typing leaves them.
             for (auto [element, value] : {std::pair{dialog.custom_width_input_el_, width},
                                           std::pair{dialog.custom_height_input_el_, height}}) {
@@ -382,7 +416,30 @@ namespace lfs::gui {
         }
         static int customWidth(const VideoExtractorDialog& dialog) { return dialog.custom_width_; }
         static int customHeight(const VideoExtractorDialog& dialog) { return dialog.custom_height_; }
-        static bool hdrToSdr(const VideoExtractorDialog& dialog) { return dialog.hdr_to_sdr_; }
+        static void inputColor(VideoExtractorDialog& dialog, const std::string& spec) {
+            dialog.applyInputColor(lfs::io::video::parseVideoColorOptions(spec));
+        }
+        static std::string queuedInputColor(const VideoExtractorDialog& dialog, const std::size_t index) {
+            return lfs::io::video::videoColorSpec(dialog.batch_items_.at(index).color);
+        }
+        static std::string inputColor(const VideoExtractorDialog& dialog) {
+            return lfs::io::video::videoColorSpec(dialog.color_);
+        }
+        static bool inputColorLocked(VideoExtractorDialog& dialog) {
+            dialog.syncColorControls();
+            return dialog.input_color_select_el_ && dialog.input_color_select_el_->IsDisabled();
+        }
+        static void selectInputColor(VideoExtractorDialog& dialog, const std::string& value) {
+            auto* const select = dialog.input_color_select_el_;
+            ASSERT_NE(select, nullptr);
+            for (int i = 0; i < select->GetNumOptions(); ++i) {
+                if (select->GetOption(i)->GetAttribute<Rml::String>("value", "") == value) {
+                    select->SetSelection(i); // reports the change to the dialog
+                    return;
+                }
+            }
+            FAIL() << "no input color named " << value;
+        }
         static void batchItemSettings(VideoExtractorDialog& dialog, const std::size_t index,
                                       const double start_time, const double end_time,
                                       const int rotation, const double duration,
@@ -1820,6 +1877,7 @@ namespace {
             ASSERT_NE(context, nullptr);
             document = context->LoadDocument((root / "src/visualizer/gui/rmlui/resources/video_extractor.rml").string());
             ASSERT_NE(document, nullptr);
+            document->SetProperty("font-family", "Inter"); // the app's theme does this
             dialog = std::make_unique<lfs::gui::VideoExtractorDialog>();
             ASSERT_TRUE(NamingAccess::attach(*dialog, document));
             select = dynamic_cast<Rml::ElementFormControlSelect*>(document->GetElementById("naming-select"));
@@ -2220,12 +2278,83 @@ namespace {
         ASSERT_TRUE(writeProbedVideoWithRate(second, "mp4", AV_CODEC_ID_MPEG4, 4, 0, 24, 1));
 
         NamingAccess::addBatch(*dialog, {first, second});
-        NamingAccess::sharedOutputSettings(*dialog, 800, 600, true);
+        NamingAccess::sharedOutputSettings(*dialog, 800, 600);
         NamingAccess::selectBatch(*dialog, 1);
 
         EXPECT_EQ(NamingAccess::customWidth(*dialog), 800);
         EXPECT_EQ(NamingAccess::customHeight(*dialog), 600);
-        EXPECT_TRUE(NamingAccess::hdrToSdr(*dialog));
+    }
+
+    TEST_F(VideoExtractorNamingUiTest, EveryQueuedVideoKeepsItsOwnInputColor) {
+        TempDir temp("batch_input_color");
+        const auto first = temp.path / "first.mp4";
+        const auto second = temp.path / "second.mp4";
+        ASSERT_TRUE(writeProbedVideoWithRate(first, "mp4", AV_CODEC_ID_MPEG4, 4, 0, 30, 1));
+        ASSERT_TRUE(writeProbedVideoWithRate(second, "mp4", AV_CODEC_ID_MPEG4, 4, 0, 30, 1));
+
+        NamingAccess::addBatch(*dialog, {first, second});
+        NamingAccess::selectBatch(*dialog, 0);
+        EXPECT_EQ(NamingAccess::inputColor(*dialog), "auto");
+        NamingAccess::inputColor(*dialog, "builtin:sony-slog3");
+        NamingAccess::selectBatch(*dialog, 1);
+        EXPECT_EQ(NamingAccess::inputColor(*dialog), "auto");
+        NamingAccess::inputColor(*dialog, "original");
+        NamingAccess::selectBatch(*dialog, 0);
+        EXPECT_EQ(NamingAccess::inputColor(*dialog), "builtin:sony-slog3");
+        NamingAccess::outputRoot(*dialog, temp.path / "output");
+
+        std::vector<lfs::gui::VideoExtractionParams> params;
+        std::string error;
+        ASSERT_TRUE(NamingAccess::buildBatch(*dialog, params, error)) << error;
+        ASSERT_EQ(params.size(), 2u);
+        EXPECT_EQ(lfs::io::video::videoColorSpec(params[0].color), "builtin:sony-slog3");
+        EXPECT_EQ(lfs::io::video::videoColorSpec(params[1].color), "original");
+
+        // The queue shows a choice at once, not only when another video is selected.
+        NamingAccess::selectInputColor(*dialog, "builtin:dji-dlog");
+        EXPECT_EQ(NamingAccess::queuedInputColor(*dialog, 0), "builtin:dji-dlog");
+        EXPECT_EQ(NamingAccess::queuedInputColor(*dialog, 1), "original");
+    }
+
+    TEST_F(VideoExtractorNamingUiTest, AddingASecondVideoKeepsTheInputColorOfTheOpenOne) {
+        TempDir temp("batch_input_color_promotion");
+        const auto first = temp.path / "first.mp4";
+        const auto second = temp.path / "second.mp4";
+        ASSERT_TRUE(writeProbedVideoWithRate(first, "mp4", AV_CODEC_ID_MPEG4, 4, 0, 30, 1));
+        ASSERT_TRUE(writeProbedVideoWithRate(second, "mp4", AV_CODEC_ID_MPEG4, 4, 0, 30, 1));
+
+        ASSERT_TRUE(dialog->openVideoPath(first));
+        NamingAccess::inputColor(*dialog, "original");
+        NamingAccess::addFromBrowse(*dialog, {second});
+        NamingAccess::outputRoot(*dialog, temp.path / "output");
+
+        std::vector<lfs::gui::VideoExtractionParams> params;
+        std::string error;
+        ASSERT_TRUE(NamingAccess::buildBatch(*dialog, params, error)) << error;
+        ASSERT_EQ(params.size(), 2u);
+        EXPECT_EQ(lfs::io::video::videoColorSpec(params[0].color), "original");
+        EXPECT_EQ(lfs::io::video::videoColorSpec(params[1].color), "auto");
+    }
+
+    TEST_F(VideoExtractorNamingUiTest, InputColorSelectorOffersEveryProfile) {
+        TempDir temp("input_color_selector");
+        const auto video = temp.path / "clip.mp4";
+        ASSERT_TRUE(writeProbedVideoWithRate(video, "mp4", AV_CODEC_ID_MPEG4, 4, 0, 30, 1));
+        ASSERT_TRUE(dialog->openVideoPath(video));
+        for (const auto& profile : lfs::io::video::logProfiles()) {
+            const std::string spec = "builtin:" + std::string(profile.id);
+            NamingAccess::selectInputColor(*dialog, spec);
+            EXPECT_EQ(NamingAccess::inputColor(*dialog), spec);
+        }
+        for (const std::string spec : {"original", "hdr_to_sdr", "auto"}) {
+            NamingAccess::selectInputColor(*dialog, spec);
+            EXPECT_EQ(NamingAccess::inputColor(*dialog), spec);
+        }
+
+        EXPECT_FALSE(NamingAccess::inputColorLocked(*dialog));
+        NamingAccess::extracting(*dialog, true);
+        EXPECT_TRUE(NamingAccess::inputColorLocked(*dialog));
+        NamingAccess::extracting(*dialog, false);
     }
 
     TEST_F(VideoExtractorNamingUiTest, DroppedVideoIsAddedWithoutChangingTheBatchOutputRoot) {
@@ -2285,7 +2414,7 @@ namespace {
 
         const auto first_with_dot_segment = first.parent_path() / "." / first.filename();
         ASSERT_TRUE(dialog->openVideoPath(first_with_dot_segment));
-        NamingAccess::sharedOutputSettings(*dialog, 800, 600, false);
+        NamingAccess::sharedOutputSettings(*dialog, 800, 600);
         NamingAccess::addFromBrowse(*dialog, {second});
         NamingAccess::outputRoot(*dialog, output_root);
 

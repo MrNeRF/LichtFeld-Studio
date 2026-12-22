@@ -12,6 +12,7 @@
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
 #include "io/project_path.hpp"
+#include "io/video/video_color.hpp"
 #include "licht_test_support.hpp"
 
 using lfs::core::param::apply_explicit_training_overrides;
@@ -2125,6 +2126,61 @@ TEST(ArgumentParserTest, SharpenFlagsLandInLoadingParamsAndRejectOutOfRangeValue
     }
 }
 
+TEST(ArgumentParserTest, InputLutIsCheckedAndStored) {
+    const auto data_path = make_test_path("lfs_arg_parser_input_lut_data");
+    const auto output_path = make_test_path("lfs_arg_parser_input_lut_output");
+    const auto lut_path = std::filesystem::temp_directory_path() / "lfs_arg_parser_input_lut.cube";
+    const auto broken_path = std::filesystem::temp_directory_path() / "lfs_arg_parser_input_lut_broken.cube";
+    std::ofstream(lut_path) << "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    std::ofstream(broken_path) << "LUT_3D_SIZE 2\n0 0 0\n";
+    lfs::core::param::set_input_lut_check(&lfs::io::video::inputLutProblem);
+    const auto parse = [&](const std::string& value) {
+        const std::vector<std::string> args{"LichtFeld-Studio", "--headless", "--data-path", data_path,
+                                            "--output-path", output_path, "--input-lut", value};
+        std::vector<const char*> argv;
+        for (const auto& arg : args)
+            argv.push_back(arg.c_str());
+        return lfs::core::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
+    };
+
+    // Stored absolute, so that a run resumed from another directory finds the file.
+    const auto relative = lfs::core::path_to_utf8(std::filesystem::proximate(lut_path));
+    for (const auto& [value, stored] : {std::pair<std::string, std::string>{"builtin:dji-dlog-m", "builtin:dji-dlog-m"},
+                                        std::pair<std::string, std::string>{relative, lfs::core::path_to_utf8(lut_path)}}) {
+        const auto parsed = parse(value);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_EQ((*parsed)->dataset.loading_params.input_lut, stored);
+        const auto overlay = nlohmann::json::parse((*parsed)->overrides.dataset_json);
+        EXPECT_EQ(overlay["loading_params"]["input_lut"], stored);
+    }
+
+    for (const auto& [value, expected] : {std::pair<std::string, std::string>{"builtin:no-such-log", "sony-slog3"},
+                                          std::pair<std::string, std::string>{"/no/such/look.cube", "look.cube"},
+                                          std::pair<std::string, std::string>{lfs::core::path_to_utf8(broken_path), "broken.cube"},
+                                          std::pair<std::string, std::string>{"photo.png", "photo.png"},
+                                          std::pair<std::string, std::string>{"", "requires"}}) {
+        const auto rejected = parse(value);
+        ASSERT_FALSE(rejected.has_value()) << value;
+        EXPECT_NE(rejected.error().find("--input-lut"), std::string::npos) << rejected.error();
+        EXPECT_NE(rejected.error().find(expected), std::string::npos) << rejected.error();
+    }
+    lfs::core::param::set_input_lut_check({});
+    std::error_code ec;
+    std::filesystem::remove(lut_path, ec);
+    std::filesystem::remove(broken_path, ec);
+}
+
+TEST(ArgumentParserTest, LoadingFlagsAloneReachAResumedRun) {
+    const auto data_path = make_test_path("lfs_arg_parser_loading_flags_data");
+    const auto output_path = make_test_path("lfs_arg_parser_loading_flags_output");
+    const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+                          "--output-path", output_path.c_str(), "--no-cpu-cache"};
+    const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    const auto overlay = nlohmann::json::parse((*parsed)->overrides.dataset_json);
+    EXPECT_EQ(overlay["loading_params"]["use_cpu_memory"], false);
+}
+
 TEST(ArgumentParserTest, NegativeShDegreeIntervalReportsSuppliedValue) {
     const auto data_path = make_test_path("lfs_arg_parser_sh_interval_data");
     const auto output_path = make_test_path("lfs_arg_parser_sh_interval_output");
@@ -4057,6 +4113,16 @@ TEST(ArgumentParserTest, SlamFlagRunsHeadlessColmapOnlyModeAndRejectsInvalidComb
         ASSERT_TRUE(eq.has_value()) << eq.error();
         EXPECT_TRUE((*eq)->slam_equirectangular);
         EXPECT_TRUE((*eq)->slam_packed_fisheye.empty());
+
+        EXPECT_TRUE((*eq)->slam_color.empty());
+        const char* color_argv[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
+                                 "--slam-color", "Looks/My Look.cube"};
+        const auto color = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(color_argv)), color_argv);
+        ASSERT_TRUE(color.has_value()) << color.error();
+        EXPECT_EQ((*color)->slam_color, "Looks/My Look.cube");
+        const char* no_color[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
+                               "--slam-color", ""};
+        EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(no_color)), no_color));
 
         const char* bad_layout[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
                                  "--slam-packed-fisheye", "diagonal"};

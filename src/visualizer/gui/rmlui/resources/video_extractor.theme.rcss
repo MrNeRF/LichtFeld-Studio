@@ -12,7 +12,8 @@
     border-radius: 4dp;
 }
 
-.hdr-badge {
+.hdr-badge,
+.batch-video-item__color {
     border-radius: 4dp;
 }
 
@@ -136,6 +137,7 @@ body {
 }
 
 .hdr-badge,
+.batch-video-item__color,
 .naming-note {
     font-size: @{num(font.small_size)}dp;
 }
@@ -152,6 +154,15 @@ body {
 .hdr-badge--hdr {
     background-color: @{blend(surface,warning,button.tint_normal)};
     color: @{warning};
+}
+
+.hdr-badge--log {
+    background-color: @{blend(surface,primary,button.tint_normal)};
+    color: @{primary};
+}
+
+.hdr-badge--log #hdr-badge-label {
+    color: @{primary};
 }
 
 .hdr-badge--hdr #hdr-badge-label,

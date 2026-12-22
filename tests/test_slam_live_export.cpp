@@ -38,6 +38,8 @@ extern "C" {
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <gtest/gtest.h>
+#include <io/include/io/video/cube_lut.cuh>
+#include <io/include/io/video/log_luts.hpp>
 #include <io/include/io/video/video_extensions.hpp>
 #include <iostream>
 #include <map>
@@ -4581,7 +4583,7 @@ TEST(SlamColmapExport, ColorOverrideReusesSdrAndRejectsMissingVideoForIncompatib
 
     const fs::path missing_video = root / "deleted_source.mp4";
     auto make_state = [&](const lfs::io::video::VideoColorOptions& tracking_color,
-                          const std::optional<lfs::io::HdrFormat> stream_format) {
+                          const std::optional<lfs::io::video::VideoSourceColor> stream_format) {
         Snapshot state;
         state.source_video_path = missing_video;
         state.source_video_paths = {missing_video};
@@ -4595,7 +4597,7 @@ TEST(SlamColmapExport, ColorOverrideReusesSdrAndRejectsMissingVideoForIncompatib
         state.cx = 32.0;
         state.cy = 24.0;
         if (stream_format) {
-            std::map<lfs::io::video::VideoColorStreamKey, lfs::io::HdrFormat> formats;
+            lfs::io::video::VideoStreamSourceColors formats;
             formats[lfs::io::video::VideoColorStreamKey::make(missing_video, 0)] = *stream_format;
             state.resolved_video_colors = std::make_shared<const lfs::io::video::VideoStreamColorTable>(
                 lfs::io::video::buildVideoStreamColorTable(formats, tracking_color));
@@ -4637,6 +4639,22 @@ TEST(SlamColmapExport, ColorOverrideReusesSdrAndRejectsMissingVideoForIncompatib
         EXPECT_TRUE(fs::is_regular_file(out_dir / "images" / "frame_000001.jpg"));
     }
 
+    // A recorded Log profile tracked as Auto matches the same built-in LUT chosen by hand, and no other LUT.
+    {
+        using lfs::io::video::VideoColorOptions;
+        const auto state = make_state(VideoColorOptions::autoMode(),
+                                      lfs::io::video::VideoSourceColor{lfs::io::HdrFormat::SDR, "sony-slog3"});
+        DatasetExportOptions opts;
+        opts.color = VideoColorOptions::builtin("sony-slog3");
+        const fs::path out_dir = root / "log_auto_matches_builtin";
+        EXPECT_NO_THROW(exportColmapDataset(state, out_dir, 100, {}, nullptr, opts));
+        EXPECT_TRUE(fs::is_regular_file(out_dir / "images" / "frame_000001.jpg"));
+        for (const auto& other : {VideoColorOptions::builtin("apple-log"), VideoColorOptions::original()}) {
+            opts.color = other;
+            EXPECT_THROW(exportColmapDataset(state, root / "log_other_lut", 100, {}, nullptr, opts), std::runtime_error);
+        }
+    }
+
     // HDR10 stream tracked as Original cannot silently reuse staged JPEGs for HdrToSdr when the video is gone,
     // and preflight failure must preserve existing files in the target directory.
     {
@@ -4668,7 +4686,7 @@ TEST(SlamColmapExport, ColorOverrideReusesSdrAndRejectsMissingVideoForIncompatib
     // Mixed-stream container (stream 0 SDR, stream 1 HDR10): exact stream index matching allows SDR
     // stream reuse while rejecting HDR stream override and ambiguous (-1) lookup without source video.
     {
-        std::map<lfs::io::video::VideoColorStreamKey, lfs::io::HdrFormat> mixed_formats;
+        lfs::io::video::VideoStreamSourceColors mixed_formats;
         mixed_formats[lfs::io::video::VideoColorStreamKey::make(missing_video, 0)] = lfs::io::HdrFormat::SDR;
         mixed_formats[lfs::io::video::VideoColorStreamKey::make(missing_video, 1)] = lfs::io::HdrFormat::HDR10;
         const auto mixed_table = std::make_shared<const lfs::io::video::VideoStreamColorTable>(
@@ -4996,7 +5014,7 @@ TEST(SlamVideoColorMetadata, BitstreamOnlyPqDetectedAndUntaggedStreamNotFrozenAs
 
     // An UNKNOWN entry in an authoritative table must not suppress Video's own stream color probe.
     {
-        std::map<lfs::io::video::VideoColorStreamKey, lfs::io::HdrFormat> unknown_formats;
+        lfs::io::video::VideoStreamSourceColors unknown_formats;
         unknown_formats[pq_key] = lfs::io::HdrFormat::UNKNOWN;
         VideoOptions vopts;
         vopts.decoder = VideoDecoder::Software;
@@ -5021,6 +5039,27 @@ TEST(SlamVideoColorMetadata, BitstreamOnlyPqDetectedAndUntaggedStreamNotFrozenAs
         const auto untagged_table = lfs::io::video::buildVideoStreamColorTable(
             untagged_meta.stream_hdr_formats, lfs::io::video::VideoColorOptions::hdrToSdr());
         EXPECT_FALSE(untagged_table.find(untagged_mp4, -1).has_value());
+    }
+
+    // A Log LUT replaces the plain conversion of the decoded frame.
+    {
+        VideoOptions vopts;
+        vopts.decoder = VideoDecoder::Software;
+        vopts.color = lfs::io::video::VideoColorOptions::builtin("sony-slog3");
+        Video video(untagged_mp4, 64, {}, vopts);
+        VideoFrame frame;
+        ASSERT_TRUE(video.next(frame, 0.0));
+        const auto lut = lfs::io::video::logProfileLut("sony-slog3");
+        // S-Log3 defaults to full range when container/bitstream color_range is unspecified.
+        const float code = 128.0f / 255.0f;
+        const auto expected = lfs::io::video::sampleCubeLut(lfs::io::video::cubeLutView(*lut), {code, code, code});
+        const auto rgb = frame.rgb.cpu().contiguous();
+        const auto* const pixel = rgb.ptr<uint8_t>() + (24 * 64 + 32) * 3;
+        EXPECT_NEAR(pixel[0], expected.r * 255.0f, 1.5f);
+        EXPECT_NEAR(pixel[1], expected.g * 255.0f, 1.5f);
+        EXPECT_NEAR(pixel[2], expected.b * 255.0f, 1.5f);
+        EXPECT_STREQ(video.diagnostics().color_conversion_backend, "cpu_lut3d");
+        EXPECT_EQ(video.diagnostics().color_converted_frames, 1u);
     }
 
     // Mixed 2-stream container (stream 0 = HDR10 PQ, stream 1 = untagged): stream 1 must NOT

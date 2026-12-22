@@ -711,6 +711,17 @@ namespace {
         return formats;
     }
 
+    // Runs resumed from another directory must still find the file.
+    std::string input_lut_setting(const std::string& value) {
+        std::string prefix = value.substr(0, std::string_view("builtin:").size());
+        std::ranges::transform(prefix, prefix.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (value.empty() || prefix == "builtin:")
+            return value;
+        std::error_code ec;
+        const auto absolute = std::filesystem::absolute(lfs::core::utf8_to_path(value), ec);
+        return ec ? value : lfs::core::path_to_utf8(absolute.lexically_normal());
+    }
+
     std::optional<std::string> validateOutputFormatSuffix(
         const std::filesystem::path& output_path,
         const lfs::core::param::OutputFormat format) {
@@ -804,6 +815,7 @@ namespace {
             ::args::ValueFlag<std::string> slam_packed_fisheye(mode_group, "layout", "Treat input video as packed dual circular fisheye ('side-by-side' or 'top-bottom') during --slam", {"slam-packed-fisheye"});
             ::args::Flag slam_reverse_packed_lenses(mode_group, "slam-reverse-packed-lenses", "Swap front/back lens order for --slam-packed-fisheye", {"slam-reverse-packed-lenses"});
             ::args::Flag slam_equirectangular(mode_group, "slam-equirectangular", "Treat input video as 360 equirectangular panorama during --slam (even without spherical container metadata)", {"slam-equirectangular"});
+            ::args::ValueFlag<std::string> slam_color(mode_group, "transform", "Input color conversion for --slam: auto, original (default), hdr_to_sdr, builtin:<id> (gopro-gplog2, gopro-gplog, sony-slog3, panasonic-vlog, dji-dlog, dji-dlog-m, apple-log), or the path of a 3D .cube LUT", {"slam-color"});
             ::args::ValueFlag<std::string> slam_calibration(mode_group, "path", "Calibration JSON for the SLAM capture: single camera or multi-camera rig (matched by camera \"name\" or clip order)", {"slam-calibration"});
             ::args::ValueFlag<std::string> slam_floorplan(mode_group, "path", "Optional 2D floorplan PNG for metric localization during --slam", {"slam-floorplan"});
             ::args::ValueFlag<double> slam_floorplan_res(mode_group, "m/px", "Floorplan resolution in meters per pixel (default 0.01)", {"slam-floorplan-resolution"});
@@ -944,6 +956,7 @@ namespace {
                                                                                       {"laplacian8", lfs::core::SharpenKernel::Laplacian8}});
             ::args::ValueFlag<float> sharpen_radius(dataset_group, "px", "Unsharp mask blur radius (Gaussian sigma) in pixels of the resized training image, 0.3 to 10: small values sharpen fine detail, large values broader edges; usm only (default: 1)", {"sharpen-radius"});
             ::args::ValueFlag<float> sharpen_threshold(dataset_group, "threshold", "Leave brightness differences below this value (0 to 1) unsharpened so flat areas and noise stay untouched; 0.01-0.02 suits noisy photos (default: 0)", {"sharpen-threshold"});
+            ::args::ValueFlag<std::string> input_lut(dataset_group, "lut", "Convert the colors of all dataset images, evaluation and the GT view included, as they are loaded: builtin:<id> (gopro-gplog2, gopro-gplog, sony-slog3, panasonic-vlog, dji-dlog, dji-dlog-m, apple-log) for Log footage, or the path of a 3D .cube LUT", {"input-lut"});
             ::args::Flag undistort(dataset_group, "undistort", lfs::core::args::optimization_cli_help("--undistort"), {"undistort"});
             ::args::MapFlag<std::string, std::string> centralize(dataset_group, "mode",
                                                                  "Centralize dataset origin: off, by_pointcloud, by_cameras (default: off)",
@@ -1348,6 +1361,11 @@ namespace {
                             "ERROR: --slam-packed-fisheye and --slam-equirectangular cannot be combined");
                     }
                     params.slam_equirectangular = true;
+                }
+                if (slam_color) {
+                    params.slam_color = ::args::get(slam_color);
+                    if (params.slam_color.empty())
+                        return std::unexpected("ERROR: --slam-color requires a color conversion or .cube path");
                 }
                 if (slam_calibration) {
                     const auto calib_path = resolve_slam_calibration_arg();
@@ -1883,6 +1901,7 @@ namespace {
                                         sharpen_kernel_val = cli_option_present({"--sharpen-kernel"}) ? std::optional<lfs::core::SharpenKernel>(::args::get(sharpen_kernel)) : std::optional<lfs::core::SharpenKernel>(),
                                         sharpen_amount_val = cli_option_present({"--sharpen-amount"}) ? std::optional<float>(::args::get(sharpen_amount)) : std::optional<float>(),
                                         sharpen_radius_val = cli_option_present({"--sharpen-radius"}) ? std::optional<float>(::args::get(sharpen_radius)) : std::optional<float>(),
+                                        input_lut_val = cli_option_present({"--input-lut"}) ? std::optional<std::string>(input_lut_setting(::args::get(input_lut))) : std::optional<std::string>(),
                                         sharpen_threshold_val = cli_option_present({"--sharpen-threshold"}) ? std::optional<float>(::args::get(sharpen_threshold)) : std::optional<float>(),
                                         tcp_server_connection_port_val = tcp_server_connection_port ? std::optional<int>(::args::get(tcp_server_connection_port)) : std::optional<int>(),
                                         tcp_broadcast_connection_port_val = tcp_broadcast_connection_port ? std::optional<int>(::args::get(tcp_broadcast_connection_port)) : std::optional<int>(),
@@ -2096,6 +2115,7 @@ namespace {
                 setVal(sharpen_amount_val, ds.loading_params.sharpen.amount);
                 setVal(sharpen_radius_val, ds.loading_params.sharpen.radius);
                 setVal(sharpen_threshold_val, ds.loading_params.sharpen.threshold);
+                setVal(input_lut_val, ds.loading_params.input_lut);
                 if (sharpen_radius_val && ds.loading_params.sharpen.kernel != lfs::core::SharpenKernel::Usm)
                     LOG_WARN("--sharpen-radius only applies to the usm kernel; {} ignores it",
                              lfs::core::sharpen_kernel_name(ds.loading_params.sharpen.kernel));
@@ -2416,9 +2436,9 @@ namespace {
                             params.overrides.optimization_json, cli_opt.dump());
                     }
                 }
-                const bool sharpen_given = sharpen_kernel_val || sharpen_amount_val || sharpen_radius_val ||
-                                           sharpen_threshold_val;
-                if (!ds_keys.empty() || sharpen_given) {
+                const bool loading_given = no_cpu_cache_flag || use_16bit_flag || sharpen_kernel_val || sharpen_amount_val ||
+                                           sharpen_radius_val || sharpen_threshold_val || input_lut_val;
+                if (!ds_keys.empty() || loading_given) {
                     const auto serialized = ds.to_json();
                     nlohmann::json cli_ds;
                     for (const char* key : ds_keys) {
@@ -2440,6 +2460,8 @@ namespace {
                         cli_ds["loading_params"]["sharpen_radius"] = loading["sharpen_radius"];
                     if (sharpen_threshold_val)
                         cli_ds["loading_params"]["sharpen_threshold"] = loading["sharpen_threshold"];
+                    if (input_lut_val)
+                        cli_ds["loading_params"]["input_lut"] = loading["input_lut"];
                     if (!cli_ds.empty()) {
                         lfs::core::param::merge_explicit_json_overlay(
                             params.overrides.dataset_json, cli_ds.dump());
@@ -2635,6 +2657,11 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
 
     if (auto error = params->validate(); !error.empty())
         return std::unexpected("ERROR: " + error);
+    const auto& input_lut = params->dataset.loading_params.input_lut;
+    if (flag_given("--input-lut") && input_lut.empty())
+        return std::unexpected("ERROR: --input-lut requires builtin:<id> or the path of a .cube file");
+    if (const auto problem = lfs::core::param::check_input_lut(input_lut))
+        return std::unexpected("ERROR: --input-lut: " + *problem);
     if (params->temporal_training && create_output_directory && !validate_only) {
         if (auto error = ensure_training_output_directory(params->dataset.output_path))
             return std::unexpected(*error);

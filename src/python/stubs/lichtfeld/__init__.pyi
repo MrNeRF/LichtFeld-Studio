@@ -3190,6 +3190,15 @@ class DatasetParams:
     def sharpen_threshold(self, arg: float, /) -> None: ...
 
     @property
+    def input_lut(self) -> str:
+        """
+        Color conversion of the dataset images, evaluation included: 'builtin:<profile>' or a .cube path; empty keeps the stored colors
+        """
+
+    @input_lut.setter
+    def input_lut(self, arg: str, /) -> None: ...
+
+    @property
     def centralize_dataset(self) -> str:
         """
         Dataset centralization mode used for the last load: 'off', 'by_pointcloud', 'by_cameras'

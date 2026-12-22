@@ -3600,6 +3600,14 @@ namespace lfs::python {
             "Open a file dialog to select a JSON config file. Returns empty string if cancelled.");
 
         m.def(
+            "open_cube_file_dialog",
+            [run_native_dialog]() -> std::string {
+                auto result = run_native_dialog([] { return lfs::vis::gui::OpenCubeFileDialog(); });
+                return result.empty() ? "" : lfs::core::path_to_utf8(result);
+            },
+            "Open a file dialog to select a .cube 3D LUT file. Returns empty string if cancelled.");
+
+        m.def(
             "open_csv_file_dialog",
             [run_native_dialog]() -> std::string {
                 auto result = run_native_dialog([] { return lfs::vis::gui::OpenCsvFileDialog(); });

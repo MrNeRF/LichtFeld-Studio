@@ -15,11 +15,13 @@
 #include "core/environment.hpp"
 #include "core/executable_path.hpp"
 #include "core/logger.hpp"
+#include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/session_breadcrumb.hpp"
 #include "core/user_paths.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "git_version.h"
+#include "io/video/video_color.hpp"
 #include "lfs_core_abi_stamp.h"
 #include "preprocessing/preprocess.hpp"
 #include "preprocessing/video_mask_command.hpp"
@@ -229,6 +231,7 @@ int main(int argc, char* argv[]) {
     lfs::core::record_session_start();
     lfs::core::initialize_cuda_diagnostics();
 
+    lfs::core::param::set_input_lut_check(&lfs::io::video::inputLutProblem);
     auto result = lfs::core::args::parse_args(argc, argv);
     if (!result) {
         std::println(stderr, "Error: {}", result.error());

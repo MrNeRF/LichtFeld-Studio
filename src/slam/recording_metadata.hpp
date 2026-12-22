@@ -38,7 +38,7 @@ namespace lfs::slam {
         std::filesystem::path split_insv_companion;
         nlohmann::json report;
         std::vector<RecordingPreviewInfo> clip_previews;
-        std::map<io::video::VideoColorStreamKey, io::HdrFormat> stream_hdr_formats;
+        io::video::VideoStreamSourceColors stream_hdr_formats;
 
         [[nodiscard]] bool hasPairedSplitInsvTracks() const {
             if (split_insv_companion.empty())

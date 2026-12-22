@@ -61,6 +61,7 @@ class CaptureRailPanel(Panel):
         self._doc = None
         self._clip_drag = None
         self._clip_focus_path = None
+        self._clip_color_focus_path = None
         self._recent_rows = None
         self._shelf_built = False
         self._clips_sig = None
@@ -73,6 +74,82 @@ class CaptureRailPanel(Panel):
         path = lf.ui.open_json_file_dialog()
         if path:
             controller_mod.get().set_calibration(path)
+
+    @staticmethod
+    def _input_color():
+        selected = controller_mod.get().input_color
+        fixed = selected in ("auto", "original", "hdr_to_sdr") or selected.startswith("builtin:")
+        return selected if fixed else "cube"
+
+    @classmethod
+    def _set_input_color(cls, value):
+        value = str(value)
+        if value == cls._input_color():
+            return
+        if value == "cube":
+            controller_mod.get().choose_cube_lut()
+        else:
+            controller_mod.get().set_input_color(value)
+
+    @staticmethod
+    def _capture_color_badge(position):
+        """Style and label of a lone video's badge: 0 is the detected format, 1 the selection replacing it."""
+        s = controller_mod.get()
+        if len(s.clips) != 1 or not s.input_color_available():
+            return "", ""
+        return s.clip_color_badges(0)[position] or ("", "")
+
+    @staticmethod
+    def _clip_color_control(s, index, element_id):
+        """Build one clip's color badge and its selector."""
+        tr = lf.ui.tr
+        own = s.clip_input_color(index)
+        detected = s.clip_detected_color(index)
+        automatic = (tr("capture.input_color_auto_detected").format(format=detected) if detected
+                     else tr("capture.input_color_auto"))
+        if s.input_color == "auto":
+            options = [("", automatic)]
+        else:
+            inherited = tr("capture.input_color_inherit").format(name=s.input_color_name(s.input_color))
+            options = [("", inherited), ("auto", automatic)]
+        options += [(value, s.input_color_name(value)) for value in ("original", "hdr_to_sdr")]
+        options += [(f"builtin:{profile['id']}", profile["name"]) for profile in lf.capture.log_profiles()]
+        if own.lower().endswith(".cube"):
+            options.append((own, s.input_color_name(own)))
+        options.append(("cube", tr("capture.input_color_cube")))
+
+        def text(value):
+            return html_lib.escape(value, quote=True)
+
+        found, replaced = s.clip_color_badges(index)
+        style, label = replaced or found
+        hint = s.clip_color_status(index)
+        if replaced and detected:
+            hint += " · " + tr("capture.input_color_detected").format(format=detected)
+        badge = (f'<span class="cs-pill cs-clip-pill {style}{" is-override" if own else ""}"'
+                 f' title="{text(hint)}">{text(label)}</span>')
+        items = "".join(f'<option value="{text(value)}"{" selected" if value == own else ""}>{text(caption)}</option>'
+                        for value, caption in options)
+        name = text(tr("capture.clip_input_color"))
+        disabled = ' disabled="disabled"' if s.loading or s.input_color_locked() else ""
+        return badge, (f'<select class="control cs-clip-color" id="{element_id}" title="{name}"'
+                       f' aria-label="{name}"{disabled}>{items}</select>')
+
+    def _set_clip_input_color(self, event, path):
+        event.stop_propagation()
+        s = controller_mod.get()
+        value = str(event.get_parameter("value", ""))
+        index = next((i for i, clip in enumerate(s.clips) if clip.get("path") == path), None)
+        # Building the list reports the value it was built with.
+        if index is None or value == s.clip_input_color(index):
+            return
+        # Rebuild even when the dialog is cancelled or the LUT is rejected, so the selector shows what applies.
+        self._clips_sig = None
+        self._clip_color_focus_path = path
+        if value == "cube":
+            s.choose_clip_cube_lut(path)
+        else:
+            s.set_clip_input_color(path, value)
 
     def on_bind_model(self, ctx):
         model = ctx.create_data_model(MODEL)
@@ -251,10 +328,17 @@ class CaptureRailPanel(Panel):
                    lambda v: setattr(st(), "dataset_export_format", "txt" if v == "txt" else "bin"))
         model.bind("dataset_export_undistort", lambda: st().dataset_export_undistort,
                    lambda v: setattr(st(), "dataset_export_undistort", bool(v)))
-        b("can_export_hdr_to_sdr", lambda: st().can_export_hdr_to_sdr())
-        b("hdr_conversion_locked", lambda: st().hdr_conversion_locked())
-        model.bind("dataset_export_hdr_to_sdr", lambda: st().dataset_export_hdr_to_sdr,
-                   lambda v: st().set_dataset_export_hdr_to_sdr(bool(v)))
+        b("input_color_available", lambda: st().input_color_available())
+        b("input_color_locked", lambda: st().input_color_locked())
+        b("input_color_status", lambda: st().input_color_status() if st().input_color_available() else "")
+        model.bind("input_color", self._input_color, self._set_input_color)
+        b("input_color_label", lambda: lf.ui.tr(
+            "capture.input_color_default" if len(st().clips) > 1 else "capture.input_color"))
+        b("color_detected", lambda: self._capture_color_badge(0)[1])
+        b("color_detected_style", lambda: self._capture_color_badge(0)[0])
+        b("color_override", lambda: self._capture_color_badge(1)[1])
+        b("color_override_style", lambda: self._capture_color_badge(1)[0])
+        model.bind_record_list("log_profiles")
         b("handoff_text", self._handoff_text)
         b("can_train", lambda: not st().loading and st().slam_phase == "done" and st().handoff_phase in ("ready", "error"))
         b("train_label", self._train_label)
@@ -280,6 +364,7 @@ class CaptureRailPanel(Panel):
             "pick_file": lambda: st().pick_file(),
             "add_videos": lambda: st().add_videos(),
             "choose_calibration": self._choose_calibration,
+            "choose_cube_lut": lambda: st().choose_cube_lut(),
             "clear_calibration": lambda: st().set_calibration(""),
             "clear_source": lambda: st().clear_source(),
             "toggle_packed_options": self._toggle_packed_options,
@@ -330,6 +415,9 @@ class CaptureRailPanel(Panel):
             model.bind_event(name, lambda *_a, fn=fn: fn())
 
         self._handle = model.get_handle()
+        self._handle.update_record_list("log_profiles", [
+            {"value": f"builtin:{profile['id']}", "name": profile["name"]} for profile in lf.capture.log_profiles()
+        ])
         st().rail_handle = self._handle
 
     def on_mount(self, doc):
@@ -374,7 +462,9 @@ class CaptureRailPanel(Panel):
             can_edit = not s.loading and (reviewing or s.can_edit_videos())
             reorder = can_edit and not reviewing and s.can_reorder_videos()
             csig = (list_id, s.source, can_edit, reorder, s.active_clip_index(),
-                    s.range_rev if reviewing else tuple(s.dropped_mask_paths))
+                    s.range_rev if reviewing else tuple(s.dropped_mask_paths),
+                    None if reviewing else (s.input_color, tuple(sorted(s.clip_input_colors.items())),
+                                            s.loading, s.input_color_locked()))
             if csig != self._clips_sig:
                 self._build_clips(doc, clips, can_edit, list_id=list_id, reviewing=reviewing)
                 self._clips_sig = csig
@@ -402,6 +492,7 @@ class CaptureRailPanel(Panel):
         prefix = "cs-range-clip" if reviewing else "cs-clip"
         active = s.active_clip_index()
         remove = html_lib.escape(lf.ui.tr("video_extractor.remove_video"), quote=True)
+        choose_colors = not reviewing and len(clips) > 1 and s.input_color_available()
         for i, c in enumerate(clips):
             path = str(c.get("path", ""))
             title = html_lib.escape(path, quote=True)
@@ -433,11 +524,13 @@ class CaptureRailPanel(Panel):
             grip = (f'<span class="cs-clip-grip" id="{prefix}-grip-{i}"'
                     f' title="{drag_label}" aria-label="{drag_label}">'
                     '<img src="../icon/scene/grip.png"/></span>') if reorder else ""
+            badge, color_select = (self._clip_color_control(s, i, f"{prefix}-color-{i}") if choose_colors
+                                   else ("", ""))
             row = (
                 f'<div class="cs-clip-row{selected}" id="{prefix}-{i}" title="{title}">'
                 f'{grip}<span class="cs-clip-idx" id="{prefix}-idx-{i}">{i + 1}</span>'
                 f'<div class="cs-clip-text"><span class="cs-clip-name">{name}</span>'
-                f'<span class="cs-clip-meta">{meta}</span></div>'
+                f'<div class="cs-clip-facts"><span class="cs-clip-meta">{meta}</span>{badge}</div>{color_select}</div>'
                 f'{rm_btn}</div>'
             )
             html.append(f'<div class="cs-clip-slot" id="{prefix}-slot-{i}">{row}</div>' if reorder else row)
@@ -452,6 +545,15 @@ class CaptureRailPanel(Panel):
             if row is not None:
                 start_t = float(c.get("start_time", 0.0) or 0.0)
                 row.add_event_listener("click", lambda _e, t=start_t: controller_mod.get().seek(t))
+            color_select = doc.get_element_by_id(f"{prefix}-color-{i}") if choose_colors else None
+            if color_select is not None:
+                # The row seeks to its clip when clicked.
+                color_select.add_event_listener("click", lambda ev: ev.stop_propagation())
+                color_select.add_event_listener(
+                    "change", lambda ev, path=c.get("path"): self._set_clip_input_color(ev, path))
+                if self._clip_color_focus_path == c.get("path"):
+                    self._clip_color_focus_path = None
+                    color_select.focus()
             if reorder and row is not None:
                 grip = doc.get_element_by_id(f"{prefix}-grip-{i}")
                 if grip is not None:

@@ -124,12 +124,21 @@ pkg_check_modules(LIBPLACEBO REQUIRED IMPORTED_TARGET libplacebo)
 
 add_library(lfs_video STATIC
         include/io/hdr_tonemap.hpp
+        include/io/video/cube_lut.cuh
+        include/io/video/cube_lut.hpp
+        include/io/video/log_luts.hpp
         include/io/video/video_color.hpp
         include/io/video/video_encoder_interface.hpp
         include/io/video/video_export_options.hpp
         include/io/video/video_frame_rate.hpp
         include/io/video/video_frame_geometry.hpp
         include/io/video/video_extensions.hpp
+        video/cube_lut.cpp
+        video/cube_lut.cu
+        video/dji_wire.hpp
+        video/log_detection.hpp
+        video/log_detection.cpp
+        video/log_luts.cpp
         video/video_color.cpp
         video/video_encoder.hpp
         video/video_encoder.cpp
@@ -458,6 +467,7 @@ target_link_libraries(lfs_io
         xxHash::xxhash         # REFS fingerprints and embedded-payload provenance
         CUDA::cudart           # CUDA runtime for nvImageCodec
         lfs_io_cuda            # IO-specific CUDA kernels (morton, e-means)
+        lfs_video              # Input LUT parsing and its CUDA kernel
         lfs_io_rad_quant_cuda  # RAD encode quantization (bit-exact, no fast math)
         lfs_core_cuda          # Core CUDA utilities (lanczos_resize for nvcodec)
         assimp::assimp         # Multi-format mesh import

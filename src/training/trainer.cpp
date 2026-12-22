@@ -57,6 +57,7 @@
 #include "io/project_recovery.hpp"
 #include "io/scene_chapter_adapter.hpp"
 #include "io/splat_chapter.hpp"
+#include "io/video/video_color.hpp"
 #include "kernels/background_sh.hpp"
 #include "kernels/densification_kernels.hpp"
 #include "kernels/image_kernels.hpp"
@@ -1290,17 +1291,44 @@ namespace lfs::training {
                 // upload staging. Sixteen-bit sources become float32 RGB (12 B/px)
                 // while retaining a uint16 RGB staging image (6 B/px). Eight-bit
                 // requests retain uint8 RGB output and staging (3 B/px each).
-                size_t bytes_per_pixel = config.use_16bit_color ? size_t{18} : size_t{6};
-                const bool loads_mask =
-                    (aux_config.load_masks && cam->has_mask()) ||
-                    (aux_config.use_alpha_as_mask && cam->has_alpha());
+                // An input LUT converts float32 RGB and caches losslessly via JPEG 2000:
+                // 8-bit lossless encoding peaks at 33 B/px (u8 CHW 3 + f32 CHW 12 + f32 HWC 12 + u16 HWC 6; budgeted at 36 B/px),
+                // and 16-bit color holds three float32 images and a uint16 one while rounding (54 B/px).
+                const bool has_input_lut = dataset->get_input_lut() != nullptr;
+                size_t bytes_per_pixel = has_input_lut ? (config.use_16bit_color ? size_t{54} : size_t{36})
+                                                       : (config.use_16bit_color ? size_t{18} : size_t{6});
+                const bool uses_alpha_mask = aux_config.use_alpha_as_mask && cam->has_alpha();
+                const bool has_sidecar_mask = aux_config.load_masks && cam->has_mask();
+                const bool loads_mask = has_sidecar_mask || uses_alpha_mask;
                 if (loads_mask) {
                     bytes_per_pixel = lfs::core::saturating_add(bytes_per_pixel, sizeof(float));
+                }
+                if (uses_alpha_mask) {
+                    // Splitting RGBA clones RGB (12 B/px) and alpha (4 B/px) alongside RGBA (16 B/px).
+                    bytes_per_pixel = std::max(bytes_per_pixel, size_t{32});
                 }
                 const size_t pixels = lfs::core::saturating_multiply(width, height);
                 const size_t rgb_bytes = lfs::core::saturating_multiply(pixels, config.use_16bit_color ? size_t{12} : size_t{3});
                 estimate.max_rgb_bytes = std::max(estimate.max_rgb_bytes, rgb_bytes);
                 size_t slot_bytes = lfs::core::saturating_multiply(pixels, bytes_per_pixel);
+                if (has_input_lut && !cam->is_undistort_prepared()) {
+                    const size_t src_w = static_cast<size_t>(std::max(cam->camera_width(), cam->image_width()));
+                    const size_t src_h = static_cast<size_t>(std::max(cam->camera_height(), cam->image_height()));
+                    const size_t src_pixels = lfs::core::saturating_multiply(src_w, src_h);
+                    if (src_pixels > pixels) {
+                        // Downscaled integer sources hold uint16 + float32 source (18 B/src-px RGB, 24 B/src-px RGBA)
+                        // plus any retained full-res float32 TIFF mask and uint8 fill mask (+5 B/src-px) while
+                        // Lanczos allocates the float32 resized output (12 B/out-px + optional 4 B/out-px mask/alpha).
+                        const size_t src_bpp = lfs::core::saturating_add(
+                            uses_alpha_mask ? size_t{24} : size_t{18},
+                            has_sidecar_mask ? (sizeof(float) + sizeof(uint8_t)) : size_t{0});
+                        const size_t out_bpp = size_t{12} + (loads_mask ? sizeof(float) : size_t{0});
+                        const size_t decode_peak = lfs::core::saturating_add(
+                            lfs::core::saturating_multiply(src_pixels, src_bpp),
+                            lfs::core::saturating_multiply(pixels, out_bpp));
+                        slot_bytes = std::max(slot_bytes, decode_peak);
+                    }
+                }
                 if (cam->is_undistort_prepared()) {
                     // CPU/GPU undistortion stages full-resolution float32 HWC alongside CHW (24 B/px).
                     const auto& up = cam->undistort_params();
@@ -1311,6 +1339,11 @@ namespace lfs::training {
                     const size_t src_pixels = lfs::core::saturating_multiply(src_w, src_h);
                     slot_bytes = lfs::core::saturating_add(
                         slot_bytes, lfs::core::saturating_multiply(src_pixels, size_t{24}));
+                    if (uses_alpha_mask) {
+                        // Full-res RGBA split clones RGB (12 B/px) and alpha (4 B/px) alongside RGBA (16 B/px).
+                        slot_bytes = std::max(
+                            slot_bytes, lfs::core::saturating_multiply(src_pixels, size_t{32}));
+                    }
                 }
                 if (aux_config.load_depths && cam->has_depth()) {
                     estimate.has_sidecars = true;
@@ -1573,6 +1606,7 @@ namespace lfs::training {
         temporal_range_.reset();
         train_dataset_.reset();
         val_dataset_.reset();
+        updateGTLoadConfigSnapshot();
 
         // Reset flags
         pause_requested_ = false;
@@ -5298,6 +5332,11 @@ namespace lfs::training {
             dataset_config.max_width = params.dataset.max_width;
             dataset_config.test_every = params.dataset.test_every;
             dataset_config.sharpen = params.dataset.loading_params.sharpen;
+            try {
+                dataset_config.input_lut = lfs::io::video::loadInputLut(params.dataset.loading_params.input_lut);
+            } catch (const std::exception& e) {
+                return std::unexpected(std::format("Cannot use the input LUT: {}", e.what()));
+            }
 
             // Get enabled cameras with images from the scene
             std::vector<std::shared_ptr<lfs::core::Camera>> source_cameras;
@@ -5427,6 +5466,7 @@ namespace lfs::training {
             }
 
             train_dataset_size_ = train_dataset_->size();
+            updateGTLoadConfigSnapshot();
             parent_charts_.clear();
             parent_mask_area_cache_.clear();
             // Match the former face-local TV coefficient, independent of
@@ -5991,7 +6031,7 @@ namespace lfs::training {
                 params_.dataset.loading_params.use_16bit_color,
                 uses_sidecars,
                 params_.optimization.undistort,
-                params_.dataset.loading_params.sharpen.enabled()))
+                params_.dataset.loading_params.sharpen.enabled() || !params_.dataset.loading_params.input_lut.empty()))
             return;
         image_decoder_warmup_ = std::async(std::launch::async, [] {
             return std::make_unique<lfs::io::ImageDecoderWarmup>(JPEG_HOT_DECODER_POOL_SIZE);
@@ -6069,6 +6109,7 @@ namespace lfs::training {
                    entry.gt_config.resize_factor == gt_config.resize_factor &&
                    entry.gt_config.max_width == gt_config.max_width &&
                    entry.gt_config.undistort == gt_config.undistort &&
+                   entry.gt_config.input_lut == gt_config.input_lut &&
                    entry.mask_mode == static_cast<int>(opt_params.mask_mode) &&
                    entry.use_alpha_as_mask == opt_params.use_alpha_as_mask &&
                    entry.invert_masks == opt_params.invert_masks &&
@@ -6172,7 +6213,8 @@ namespace lfs::training {
             },
             cached_inputs.gt_image.is_valid() ? &cached_inputs : nullptr,
             image_loader.get(),
-            evaluator_ ? evaluator_->mask_sources() : lfs::training::EvaluationMaskSources{});
+            evaluator_ ? evaluator_->mask_sources() : lfs::training::EvaluationMaskSources{},
+            {}, lfs::training::kEvaluationWarpSupersample, gt_config.input_lut);
         if (!prepared)
             return std::unexpected(std::string(prepared.error().detail()));
 
@@ -6237,6 +6279,8 @@ namespace lfs::training {
         if (train_dataset_) {
             snapshot.resize_factor = std::max(1, train_dataset_->get_resize_factor());
             snapshot.max_width = train_dataset_->get_max_width();
+            snapshot.dataset_loaded = true;
+            snapshot.input_lut = train_dataset_->get_input_lut();
 
             for (const auto& cam : train_dataset_->get_cameras()) {
                 if (cam && cam->is_undistort_prepared()) {
@@ -6384,6 +6428,7 @@ namespace lfs::training {
         temporal_range_.reset();
         train_dataset_.reset();
         val_dataset_.reset();
+        updateGTLoadConfigSnapshot();
         setCameraLossHeatmap(nullptr);
         setActiveImageLoader(nullptr);
 
@@ -14759,6 +14804,7 @@ namespace lfs::training {
                               .couple_rigs = pose_refinement_->is_rig_coupled() || has_native_lens(val_dataset_->get_cameras()),
                               .shared_rho = pose_refinement_->shared_rho(),
                               .shared_trans = pose_refinement_->shared_trans(),
+                              .input_lut = val_dataset_->get_input_lut(),
                           });
             std::unique_lock render_lock(render_mutex_);
             refit->apply();
@@ -15337,7 +15383,7 @@ namespace lfs::training {
                 pipelined_config.use_16bit_color,
                 uses_sidecars,
                 params_.optimization.undistort,
-                params_.dataset.loading_params.sharpen.enabled());
+                params_.dataset.loading_params.sharpen.enabled() || train_dataset_->get_input_lut());
             if (!pipelined_config.use_gpu_jpeg_decode && non_jpeg_ratio <= NON_JPEG_THRESHOLD) {
                 pipelined_config.cold_process_threads = std::max(
                     pipelined_config.cold_process_threads, MIN_COLD_THREADS);

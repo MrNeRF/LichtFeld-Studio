@@ -331,6 +331,20 @@ body {
     white-space: nowrap;
 }
 
+.batch-video-item__color {
+    flex-shrink: 0;
+    padding: 0 6dp;
+    line-height: 16dp;
+    white-space: nowrap;
+}
+
+#input-color-note {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
 .batch-video-item__status {
     flex-shrink: 0;
     white-space: nowrap;

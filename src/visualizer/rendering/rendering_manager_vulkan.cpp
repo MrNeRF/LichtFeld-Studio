@@ -19,6 +19,7 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "gt_comparison_cache_utils.hpp"
 #include "io/pipelined_image_loader.hpp"
+#include "io/video/video_color.hpp"
 #include "model_renderability.hpp"
 #include "point_cloud_vulkan_renderer.hpp"
 #include "rendering/environment_image.hpp"
@@ -62,6 +63,10 @@
 namespace lfs::vis {
 
     namespace {
+        [[nodiscard]] std::uint64_t inputLutHash(const std::shared_ptr<const lfs::io::video::CubeLut>& lut) {
+            return lut ? lut->contentHash() : 0;
+        }
+
         constexpr double kGpuLodRenderCapacityOverhead = 1.20;
         constexpr float kInteractiveResizeRenderScale = 0.33f;
         constexpr auto kTrainingOutputResizeStableDelay = std::chrono::milliseconds(120);
@@ -1141,12 +1146,41 @@ namespace lfs::vis {
         return composeSplitViewCpuImpl(params, output_size);
     }
 
+    RenderingManager::ShownInputLut RenderingManager::shownInputLut() const {
+        const auto* const manager = services().trainerOrNull();
+        const auto* const trainer = manager ? manager->getTrainer() : nullptr;
+        if (trainer) {
+            if (auto config = trainer->getGTLoadConfigSnapshot(); config.dataset_loaded)
+                return {.lut = std::move(config.input_lut), .error = {}};
+        }
+        const auto* const params = services().paramsOrNull();
+        const std::string spec = trainer  ? trainer->getParams().dataset.loading_params.input_lut
+                                 : params ? params->getDatasetConfig().loading_params.input_lut
+                                          : std::string{};
+
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard lock(untrained_input_lut_mutex_);
+        auto& known = untrained_input_lut_;
+        if (known.spec != spec || (!known.shown.error.empty() && now - known.resolved_at >= GT_COMPARISON_IMAGE_RETRY_COOLDOWN)) {
+            known.spec = spec;
+            known.resolved_at = now;
+            try {
+                known.shown = {.lut = lfs::io::video::loadInputLut(spec), .error = {}};
+            } catch (const std::exception& e) {
+                // LFS-CENSUS-OK(empty-catch): shown as the error of the GT comparison
+                known.shown = {.lut = nullptr, .error = std::format("Cannot use the input LUT: {}", e.what())};
+            }
+        }
+        return known.shown;
+    }
+
     bool RenderingManager::gtRequestMatches(const GTComparisonImageJobRequest& lhs,
                                             const GTComparisonImageJobRequest& rhs) {
         return lhs.camera_uid == rhs.camera_uid &&
                lhs.camera_view_index == rhs.camera_view_index &&
                lhs.mode == rhs.mode &&
                lhs.image_path == rhs.image_path &&
+               inputLutHash(lhs.input_lut) == inputLutHash(rhs.input_lut) &&
                lhs.image_size == rhs.image_size &&
                lhs.undistort_requested == rhs.undistort_requested &&
                lhs.depth_visualization_mode == rhs.depth_visualization_mode &&
@@ -1159,6 +1193,7 @@ namespace lfs::vis {
                entry.camera_view_index == request.camera_view_index &&
                entry.mode == request.mode &&
                entry.image_path == request.image_path &&
+               entry.input_lut_hash == inputLutHash(request.input_lut) &&
                entry.image_size == request.image_size &&
                entry.undistort_requested == request.undistort_requested &&
                entry.depth_visualization_mode == request.depth_visualization_mode &&
@@ -1189,6 +1224,7 @@ namespace lfs::vis {
                 .mode = request.mode,
                 .undistort_requested = request.undistort_requested,
                 .image_path = request.image_path,
+                .input_lut_hash = inputLutHash(request.input_lut),
                 .image_size = request.image_size,
                 .depth_visualization_mode = request.depth_visualization_mode,
                 .background_color = request.background_color,
@@ -1202,6 +1238,7 @@ namespace lfs::vis {
                                                   .mode = request.mode,
                                                   .undistort_requested = request.undistort_requested,
                                                   .image_path = request.image_path,
+                                                  .input_lut_hash = inputLutHash(request.input_lut),
                                                   .image_size = request.image_size,
                                                   .depth_visualization_mode = request.depth_visualization_mode,
                                                   .background_color = request.background_color,
@@ -1424,7 +1461,8 @@ namespace lfs::vis {
         const glm::ivec2 preview_gt_size,
         const RenderSettings& settings,
         std::shared_ptr<lfs::core::Camera> camera_ref,
-        std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader) {
+        std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader,
+        std::shared_ptr<const lfs::io::video::CubeLut> input_lut) {
         const GTComparisonMode gt_mode = settings.gt_comparison_mode;
         GTComparisonImageJobRequest request{};
         request.camera_uid = camera_uid;
@@ -1439,6 +1477,7 @@ namespace lfs::vis {
                 return std::nullopt;
             }
             request.image_path = active_camera.image_path();
+            request.input_lut = std::move(input_lut);
             request.undistort_requested =
                 active_camera.is_undistort_precomputed() &&
                 (lfs::core::is_view(active_camera.undistort_params()) ||
@@ -1494,8 +1533,12 @@ namespace lfs::vis {
         const lfs::core::Camera& active_camera,
         const glm::ivec2 gt_output_size) const {
         const glm::ivec2 preview_gt_size = detail::gtComparisonPreviewSize(active_camera, gt_output_size);
+        auto input_lut = gtComparisonUsesRGBReference(settings_.gt_comparison_mode) ? shownInputLut() : ShownInputLut{};
+        if (!input_lut.error.empty()) {
+            return {preview_gt_size, true};
+        }
         const auto probe = buildGTComparisonImageRequest(
-            camera_uid, active_view_index, active_camera, preview_gt_size, settings_);
+            camera_uid, active_view_index, active_camera, preview_gt_size, settings_, {}, {}, std::move(input_lut.lut));
         if (!probe) {
             return {preview_gt_size, true};
         }
@@ -1575,30 +1618,36 @@ namespace lfs::vis {
     }
 
     void RenderingManager::invalidateGTComparisonImageCache() {
-        std::lock_guard lock(gt_comparison_image_mutex_);
-        ++gt_comparison_image_request_generation_;
-        gt_comparison_image_cache_.clear();
-        gt_comparison_image_cache_bytes_ = 0;
-        gt_comparison_image_cache_generation_.fetch_add(1, std::memory_order_release);
-        pending_gt_comparison_image_request_.reset();
-        active_gt_comparison_image_request_.reset();
-        active_gt_comparison_image_is_prefetch_ = false;
-        prefetch_gt_comparison_image_requests_.clear();
-        gt_comparison_cuda_image_.reset();
-        gt_comparison_cuda_source_ = nullptr;
-        gt_comparison_cuda_generation_ = 0;
-        gt_comparison_cuda_camera_uid_ = -1;
-        gt_comparison_cuda_size_ = {0, 0};
-        gt_comparison_cuda_undistorted_ = false;
-        split_left_source_ = nullptr;
-        split_left_source_size_ = {0, 0};
-        split_left_source_camera_uid_ = -1;
-        split_left_source_undistorted_ = false;
-        split_left_image_generation_ = 0;
-        split_right_source_size_ = {0, 0};
-        split_right_image_generation_ = 0;
-        gt_comparison_loading_placeholder_.reset();
-        gt_comparison_failed_placeholder_.reset();
+        {
+            std::lock_guard lock(gt_comparison_image_mutex_);
+            ++gt_comparison_image_request_generation_;
+            gt_comparison_image_cache_.clear();
+            gt_comparison_image_cache_bytes_ = 0;
+            gt_comparison_image_cache_generation_.fetch_add(1, std::memory_order_release);
+            pending_gt_comparison_image_request_.reset();
+            active_gt_comparison_image_request_.reset();
+            active_gt_comparison_image_is_prefetch_ = false;
+            prefetch_gt_comparison_image_requests_.clear();
+            gt_comparison_cuda_image_.reset();
+            gt_comparison_cuda_source_ = nullptr;
+            gt_comparison_cuda_generation_ = 0;
+            gt_comparison_cuda_camera_uid_ = -1;
+            gt_comparison_cuda_size_ = {0, 0};
+            gt_comparison_cuda_undistorted_ = false;
+            split_left_source_ = nullptr;
+            split_left_source_size_ = {0, 0};
+            split_left_source_camera_uid_ = -1;
+            split_left_source_undistorted_ = false;
+            split_left_image_generation_ = 0;
+            split_right_source_size_ = {0, 0};
+            split_right_image_generation_ = 0;
+            gt_comparison_loading_placeholder_.reset();
+            gt_comparison_failed_placeholder_.reset();
+        }
+        {
+            std::lock_guard lut_lock(untrained_input_lut_mutex_);
+            untrained_input_lut_ = {};
+        }
     }
 
     void RenderingManager::gtComparisonImageWorkerLoop(const std::stop_token stop_token) {
@@ -1658,6 +1707,8 @@ namespace lfs::vis {
             try {
                 lfs::core::Tensor gt_tensor;
                 if (gtComparisonUsesRGBReference(request.mode)) {
+                    // The loader undistorts ahead of the LUT, as for training.
+                    const auto* const undistort = request.undistort_requested ? &request.undistort_params : nullptr;
                     if (request.image_loader) {
                         // The training loader's byte cache is bounded and keyed by plain
                         // path (original bytes training reuses), so writing it is fine;
@@ -1665,49 +1716,27 @@ namespace lfs::vis {
                         // per-preview-size re-encode caches.
                         lfs::io::LoadParams params;
                         params.resize_factor = -1;
-                        params.max_width = request.undistort_requested
-                                               ? 0
-                                               : request.preview_max_dimension;
+                        params.max_width = request.preview_max_dimension;
                         params.cuda_stream = worker_stream;
+                        params.undistort = undistort;
                         params.output_uint8 = true;
+                        params.input_lut = request.input_lut;
                         gt_tensor = request.image_loader->load_image_immediate(request.image_path, params);
                     } else {
                         gt_tensor = lfs::core::load_image_cached({.path = request.image_path,
                                                                   .resize_factor = -1,
-                                                                  .max_width = request.undistort_requested
-                                                                                   ? 0
-                                                                                   : request.preview_max_dimension,
+                                                                  .max_width = request.preview_max_dimension,
                                                                   .stream = worker_stream,
+                                                                  .undistort = undistort,
                                                                   .output_uint8 = true,
-                                                                  .skip_blob_cache = true});
+                                                                  .skip_blob_cache = true,
+                                                                  .input_lut = request.input_lut});
                     }
                 }
                 if (gtComparisonUsesRGBReference(request.mode)) {
                     if (gt_tensor.is_valid() && gt_tensor.ndim() == 3) {
                         const auto gt_layout = lfs::rendering::detectImageLayout(gt_tensor);
                         if (gt_layout != lfs::rendering::ImageLayout::Unknown) {
-                            const bool undistort_gt =
-                                gt_layout == lfs::rendering::ImageLayout::CHW &&
-                                request.undistort_requested;
-                            if (undistort_gt) {
-                                if (gt_tensor.device() != lfs::core::Device::CUDA) {
-                                    gt_tensor = gt_tensor.to(lfs::core::Device::CUDA, worker_stream);
-                                }
-                                if (gt_tensor.dtype() == lfs::core::DataType::UInt8) {
-                                    gt_tensor = gt_tensor.to(lfs::core::DataType::Float32) / 255.0f;
-                                    if (worker_stream) {
-                                        gt_tensor.set_stream(worker_stream);
-                                    }
-                                }
-                                const auto scaled = lfs::core::prepare_undistort_params(
-                                    request.undistort_params,
-                                    lfs::rendering::imageWidth(gt_tensor, gt_layout),
-                                    lfs::rendering::imageHeight(gt_tensor, gt_layout),
-                                    1,
-                                    request.preview_max_dimension);
-                                gt_tensor = lfs::core::undistort_image(
-                                    gt_tensor.clamp(0.0f, 1.0f).contiguous(), scaled, worker_stream);
-                            }
                             gt_tensor = lfs::rendering::flipImageVertical(gt_tensor, gt_layout);
                             // Static GT display images must be decoupled from the CUDA pool
                             // while training can recycle device buffers mid-frame.
@@ -3790,15 +3819,21 @@ namespace lfs::vis {
                     bool gt_loading = false;
                     bool gt_content_size_provisional = true;
                     std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader;
+                    ShownInputLut input_lut;
+                    if (gtComparisonUsesRGBReference(gt_mode)) {
+                        input_lut = shownInputLut();
+                    }
                     if (gtComparisonUsesRGBReference(gt_mode) && trainer_manager) {
                         if (const auto* trainer = trainer_manager->getTrainer()) {
                             image_loader = trainer->getActiveImageLoader();
                         }
                     }
 
-                    if (auto gt_request = buildGTComparisonImageRequest(
-                            camera->uid(), active_view_index, *active_camera, preview_gt_size,
-                            frame_settings, active_camera, image_loader)) {
+                    if (!input_lut.error.empty()) {
+                        gt_error = input_lut.error;
+                    } else if (auto gt_request = buildGTComparisonImageRequest(
+                                   camera->uid(), active_view_index, *active_camera, preview_gt_size,
+                                   frame_settings, active_camera, image_loader, input_lut.lut)) {
                         // GT comparison loads a viewport-scaled preview. Do not publish that
                         // transient size on the shared camera; training uses image dimensions
                         // as its raster target and may be running concurrently.
@@ -3860,7 +3895,8 @@ namespace lfs::vis {
                                                                         .depth_visualization_mode = frame_settings.depth_visualization_mode,
                                                                         .background_color = frame_settings.background_color,
                                                                         .camera = neighbor,
-                                                                        .image_loader = image_loader});
+                                                                        .image_loader = image_loader,
+                                                                        .input_lut = input_lut.lut});
                                         break;
                                     }
                                 };

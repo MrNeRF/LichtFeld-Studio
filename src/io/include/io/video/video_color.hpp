@@ -5,15 +5,18 @@
 #pragma once
 
 #include "io/hdr_tonemap.hpp"
+#include "io/video/cube_lut.hpp"
 
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace lfs::io::video {
 
@@ -29,15 +32,41 @@ namespace lfs::io::video {
         VideoColorMode mode = VideoColorMode::Original;
         std::string preset;
         std::filesystem::path cube_path;
+        // Contents of cube_path, read once so later edits of the file have no effect.
+        std::shared_ptr<const CubeLut> lut;
+        // Files that do not follow the settings above, keyed by normalizeVideoColorPath().
+        // An entry's own per_path_overrides stays empty; use setPathOverride() to add one.
+        std::map<std::filesystem::path, VideoColorOptions> per_path_overrides;
 
         [[nodiscard]] static VideoColorOptions original() { return {}; }
-        [[nodiscard]] static VideoColorOptions autoMode() { return {VideoColorMode::Auto, {}, {}}; }
-        [[nodiscard]] static VideoColorOptions hdrToSdr() { return {VideoColorMode::HdrToSdr, {}, {}}; }
+        [[nodiscard]] static VideoColorOptions autoMode() { return {VideoColorMode::Auto, {}, {}, {}, {}}; }
+        [[nodiscard]] static VideoColorOptions hdrToSdr() { return {VideoColorMode::HdrToSdr, {}, {}, {}, {}}; }
+        // Both throw when the profile is unknown or the file is not a usable 3D LUT.
+        [[nodiscard]] static VideoColorOptions builtin(std::string_view profile);
+        [[nodiscard]] static VideoColorOptions cube(const std::filesystem::path& path);
         [[nodiscard]] static VideoColorOptions fromHdrToSdr(const bool enabled) {
             return enabled ? hdrToSdr() : original();
         }
 
-        [[nodiscard]] bool operator==(const VideoColorOptions&) const = default;
+        void setPathOverride(const std::filesystem::path& path, VideoColorOptions options);
+        // The settings of one file, without any overrides. The second file of a split Insta360
+        // recording follows its first unless it has an override of its own.
+        [[nodiscard]] VideoColorOptions forPath(const std::filesystem::path& path) const;
+
+        [[nodiscard]] bool operator==(const VideoColorOptions& other) const;
+    };
+
+    // What a stream declares about its own colors.
+    struct VideoSourceColor {
+        HdrFormat hdr_format = HdrFormat::SDR;
+        std::string log_profile; // built-in Log profile named by the camera's metadata, or empty
+
+        VideoSourceColor() = default;
+        VideoSourceColor(const HdrFormat format, std::string profile = {})
+            : hdr_format(format),
+              log_profile(std::move(profile)) {}
+
+        [[nodiscard]] bool operator==(const VideoSourceColor&) const = default;
     };
 
     struct ResolvedVideoColor {
@@ -50,8 +79,19 @@ namespace lfs::io::video {
         Operation operation = Operation::Identity;
         HdrFormat hdr_format = HdrFormat::SDR;
         uint64_t fingerprint = 0;
+        std::string log_profile;            // see VideoSourceColor
+        std::shared_ptr<const CubeLut> lut; // set exactly for Lut3D
+        bool default_full_range = false;    // the applied Log profile's range for untagged video
 
-        [[nodiscard]] bool operator==(const ResolvedVideoColor&) const = default;
+        [[nodiscard]] VideoSourceColor source() const { return {hdr_format, log_profile}; }
+        // False when the stream's transfer is unknown and could still change the resolution.
+        [[nodiscard]] bool settled() const noexcept {
+            return hdr_format != HdrFormat::UNKNOWN || operation == Operation::Lut3D;
+        }
+        // The fingerprint stands for the LUT contents.
+        [[nodiscard]] bool operator==(const ResolvedVideoColor& other) const {
+            return operation == other.operation && fingerprint == other.fingerprint && source() == other.source();
+        }
     };
 
     [[nodiscard]] std::filesystem::path normalizeVideoColorPath(const std::filesystem::path& source_path);
@@ -66,6 +106,8 @@ namespace lfs::io::video {
         [[nodiscard]] auto operator<=>(const VideoColorStreamKey&) const = default;
     };
 
+    using VideoStreamSourceColors = std::map<VideoColorStreamKey, VideoSourceColor>;
+
     // Immutable per-stream color resolution table constructed through a single builder.
     // Stream index -1 acts as a file-level fallback only when every stream in that file
     // resolved identically.
@@ -74,7 +116,7 @@ namespace lfs::io::video {
         VideoStreamColorTable() = default;
 
         [[nodiscard]] static VideoStreamColorTable build(
-            const std::map<VideoColorStreamKey, HdrFormat>& stream_formats,
+            const VideoStreamSourceColors& stream_formats,
             const VideoColorOptions& options);
 
         [[nodiscard]] static VideoStreamColorTable fromResolved(
@@ -100,17 +142,31 @@ namespace lfs::io::video {
     };
 
     [[nodiscard]] const char* videoColorModeName(VideoColorMode mode) noexcept;
+    // Accepts auto, original, hdr_to_sdr, builtin:<profile id> or the path of a .cube file.
     [[nodiscard]] VideoColorOptions parseVideoColorOptions(std::string_view spec);
+    // The inverse of parseVideoColorOptions().
+    [[nodiscard]] std::string videoColorSpec(const VideoColorOptions& options);
+
+    // Reads the LUT of a training input LUT setting, builtin:<profile id> or the path of a .cube file. A run
+    // loads it once and passes it on, so editing the file later changes nothing.
+    // Null for an empty setting; throws when it names no usable LUT.
+    [[nodiscard]] std::shared_ptr<const CubeLut> loadInputLut(const std::string& spec);
+    // Why loadInputLut() rejects the setting, or nothing.
+    [[nodiscard]] std::optional<std::string> inputLutProblem(const std::string& spec);
 
     [[nodiscard]] uint64_t videoColorFingerprint(ResolvedVideoColor::Operation operation,
                                                  HdrFormat hdr_format = HdrFormat::SDR,
-                                                 uint64_t payload_hash = 0) noexcept;
+                                                 uint64_t payload_hash = 0,
+                                                 bool default_full_range = false) noexcept;
 
     [[nodiscard]] ResolvedVideoColor resolveVideoColor(const VideoColorOptions& options,
-                                                       HdrFormat hdr_format);
+                                                       const VideoSourceColor& source);
+
+    // Throws when the settings or any of their overrides could not be applied to a stream.
+    void validateVideoColorOptions(const VideoColorOptions& options);
 
     [[nodiscard]] VideoStreamColorTable buildVideoStreamColorTable(
-        const std::map<VideoColorStreamKey, HdrFormat>& stream_formats,
+        const VideoStreamSourceColors& stream_formats,
         const VideoColorOptions& options);
 
     using HdrTonemapAvailabilityProbe = std::function<bool(std::string&)>;

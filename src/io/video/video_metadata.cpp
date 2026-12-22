@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "video_metadata.hpp"
+#include "log_detection.hpp"
 #include "stream_display_rotation.hpp"
 
 #include "core/include/core/logger.hpp"
@@ -212,6 +213,8 @@ namespace lfs::io::video {
             return false;
         }
         const bool ok = probeVideoMetadata(context, metadata, error);
+        if (ok)
+            metadata.log_profile = detectLogProfile(context, path);
         avformat_close_input(&context);
         return ok;
     }

@@ -1010,7 +1010,7 @@ namespace lfs::slam {
             }
             options.video = clip_paths[decode_clip_index];
 
-            std::map<io::video::VideoColorStreamKey, io::HdrFormat> rig_stream_formats;
+            io::video::VideoStreamSourceColors rig_stream_formats;
             for (const auto& entry : clip_entries) {
                 if (!entry.metadata)
                     continue;

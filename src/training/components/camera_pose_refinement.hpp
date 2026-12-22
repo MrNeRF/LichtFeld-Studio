@@ -5,6 +5,7 @@
 
 #include "core/camera_views.hpp"
 #include "core/error.hpp"
+#include "core/image_loader.hpp"
 #include "core/parameters.hpp"
 #include "core/tensor.hpp"
 #include <array>
@@ -190,6 +191,7 @@ namespace lfs::training {
             bool couple_rigs = false;
             std::array<float, 3> shared_rho{0.0f, 0.0f, 0.0f};
             std::array<float, 3> shared_trans{0.0f, 0.0f, 0.0f};
+            std::shared_ptr<const lfs::io::video::CubeLut> input_lut; // the photos' color conversion
         };
 
         RefittedCameraPoses(std::vector<core::CameraViewGroup> groups,

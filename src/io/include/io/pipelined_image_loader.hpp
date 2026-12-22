@@ -677,6 +677,7 @@ namespace lfs::io {
         size_t spill_queued_bytes_ = 0;
         std::uint64_t spill_generation_ = 0;
         std::filesystem::path run_spill_folder_;
+        std::atomic<bool> warned_8bit_input_lut_{false};
         size_t spill_cache_bytes_ = 0;
         std::uint64_t spill_sequence_ = 0;
         bool spill_floor_reported_ = false;

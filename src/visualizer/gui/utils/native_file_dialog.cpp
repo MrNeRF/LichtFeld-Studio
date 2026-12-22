@@ -666,6 +666,10 @@ namespace lfs::vis::gui {
             return {makeFilter("JSON Files", {".json"})};
         }
 
+        [[nodiscard]] std::vector<DialogFilter> cubeFilters() {
+            return {makeFilter("3D LUT Files", {".cube"})};
+        }
+
         [[nodiscard]] std::vector<DialogFilter> csvFilters() {
             return {makeFilter("CSV Files", {".csv"})};
         }
@@ -942,6 +946,12 @@ namespace lfs::vis::gui {
     std::filesystem::path OpenJsonFileDialog(const std::filesystem::path& defaultPath) {
         std::filesystem::path result;
         runDialog(makeOpenFileRequest(jsonFilters(), defaultPath), result);
+        return result;
+    }
+
+    std::filesystem::path OpenCubeFileDialog(const std::filesystem::path& defaultPath) {
+        std::filesystem::path result;
+        runDialog(makeOpenFileRequest(cubeFilters(), defaultPath), result);
         return result;
     }
 

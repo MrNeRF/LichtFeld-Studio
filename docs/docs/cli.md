@@ -202,6 +202,23 @@ Run `LichtFeld-Studio licht --help` for command usage.
 `--sharpen-amount` sharpens the training images as they are loaded. [Sharpen training images](features/sharpening.md)
 explains the kernels, the other `--sharpen-*` options and how sharpening affects evaluation.
 
+## Convert the colors of the images
+
+`--input-lut` converts every dataset image as it is loaded, for training, evaluation and the ground-truth view. Use it for
+images extracted from Log footage:
+
+```bash
+LichtFeld-Studio -d ./scene -o ./output --input-lut builtin:dji-dlog-m
+LichtFeld-Studio -d ./scene -o ./output --input-lut ./looks/show.cube
+```
+
+The built-in conversions are `gopro-gplog2`, `gopro-gplog`, `sony-slog3`, `panasonic-vlog`, `dji-dlog`, `dji-dlog-m` and
+`apple-log`. A `.cube` file must hold a 3D LUT; a file that cannot be used is reported before training starts. The setting is
+saved with the run, so keep the file in place to resume it.
+
+16-bit and floating-point images are converted at full precision. 8-bit images can show banding in the shadows; extracting
+the 10-bit video with the same input color, or as 16-bit images, avoids it. Masks, depth and normal maps are not changed.
+
 ## Reduce color variance
 
 `--color-variance-weight` adds the SteadySplats color variance loss, which lowers the noise of a model in stochastic

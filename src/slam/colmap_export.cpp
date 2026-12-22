@@ -2478,17 +2478,18 @@ namespace lfs::slam {
             const bool has_explicit_override) {
             if (image.source_video_path.empty() || !has_explicit_override)
                 return false;
+            const auto requested = requested_color.forPath(image.source_video_path);
             if (state.resolved_video_colors) {
                 if (const auto tracking_resolved =
                         state.resolved_video_colors->find(image.source_video_path, image.video_stream_index);
-                    tracking_resolved && tracking_resolved->hdr_format != io::HdrFormat::UNKNOWN) {
+                    tracking_resolved && tracking_resolved->settled()) {
                     const auto requested_resolved =
-                        io::video::resolveVideoColor(requested_color, tracking_resolved->hdr_format);
+                        io::video::resolveVideoColor(requested, tracking_resolved->source());
                     return requested_resolved.fingerprint != tracking_resolved->fingerprint;
                 }
             }
-            return !(requested_color.mode == io::video::VideoColorMode::Original &&
-                     state.tracking_color.mode == io::video::VideoColorMode::Original);
+            return !(requested.mode == io::video::VideoColorMode::Original &&
+                     state.tracking_color.forPath(image.source_video_path).mode == io::video::VideoColorMode::Original);
         }
 
         [[nodiscard]] bool panoramaColorDiffersFromTracking(
@@ -2499,10 +2500,14 @@ namespace lfs::slam {
                     ? state.source_video_path
                     : (!state.source_video_paths.empty() ? state.source_video_paths.front()
                                                          : std::filesystem::path{});
+            const auto requested_options = requested_color.forPath(panorama_source);
+            const bool both_original =
+                requested_options.mode == io::video::VideoColorMode::Original &&
+                state.tracking_color.forPath(panorama_source).mode == io::video::VideoColorMode::Original;
             if (state.resolved_video_colors && !panorama_source.empty()) {
                 if (const auto tracked = state.resolved_video_colors->find(panorama_source, -1)) {
                     const auto requested =
-                        io::video::resolveVideoColor(requested_color, tracked->hdr_format);
+                        io::video::resolveVideoColor(requested_options, tracked->source());
                     return requested.fingerprint != tracked->fingerprint;
                 }
                 const auto normalized = io::video::normalizeVideoColorPath(panorama_source);
@@ -2510,20 +2515,18 @@ namespace lfs::slam {
                 for (const auto& [key, tracked] : state.resolved_video_colors->entries()) {
                     if (key.path != normalized)
                         continue;
-                    if (tracked.hdr_format == io::HdrFormat::UNKNOWN)
-                        return !(requested_color.mode == io::video::VideoColorMode::Original &&
-                                 state.tracking_color.mode == io::video::VideoColorMode::Original);
+                    if (!tracked.settled())
+                        return !both_original;
                     matched_any = true;
                     const auto requested =
-                        io::video::resolveVideoColor(requested_color, tracked.hdr_format);
+                        io::video::resolveVideoColor(requested_options, tracked.source());
                     if (requested.fingerprint != tracked.fingerprint)
                         return true;
                 }
                 if (matched_any)
                     return false;
             }
-            return !(requested_color.mode == io::video::VideoColorMode::Original &&
-                     state.tracking_color.mode == io::video::VideoColorMode::Original);
+            return !both_original;
         }
 
         [[nodiscard]] std::shared_ptr<const io::video::VideoStreamColorTable> buildExportResolvedColorTable(
@@ -2538,7 +2541,7 @@ namespace lfs::slam {
             for (const auto& [key, tracked] : state.resolved_video_colors->entries()) {
                 if (key.stream_index < 0)
                     continue;
-                entries.emplace(key, io::video::resolveVideoColor(requested_color, tracked.hdr_format));
+                entries.emplace(key, io::video::resolveVideoColor(requested_color.forPath(key.path), tracked.source()));
             }
             return std::make_shared<const io::video::VideoStreamColorTable>(
                 io::video::VideoStreamColorTable::fromResolved(entries));
@@ -2557,7 +2560,7 @@ namespace lfs::slam {
         };
         const bool has_explicit_color_override = options.color.has_value();
         const io::video::VideoColorOptions requested_color = options.color.value_or(state.tracking_color);
-        (void)io::video::resolveVideoColor(requested_color, io::HdrFormat::SDR);
+        io::video::validateVideoColorOptions(requested_color);
         const auto export_resolved_colors =
             buildExportResolvedColorTable(state, requested_color, has_explicit_color_override);
         report(DatasetExportPhase::Preparing);

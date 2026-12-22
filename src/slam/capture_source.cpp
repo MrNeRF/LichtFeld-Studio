@@ -201,7 +201,7 @@ namespace lfs::slam {
         mutable size_t playback_clip_index = std::numeric_limits<size_t>::max();
         io::video::VideoColorOptions color_options = io::video::VideoColorOptions::hdrToSdr();
         mutable io::video::VideoColorOptions playback_color = io::video::VideoColorOptions::hdrToSdr();
-        std::map<io::video::VideoColorStreamKey, io::HdrFormat> stream_hdr_formats;
+        io::video::VideoStreamSourceColors stream_hdr_formats;
         int video_playback_width = 0;
 
         [[nodiscard]] std::shared_ptr<const io::video::VideoStreamColorTable> resolvedColorTable(
@@ -786,11 +786,15 @@ namespace lfs::slam {
     }
 
     void CaptureSource::setColorOptions(io::video::VideoColorOptions color) {
-        (void)io::video::resolveVideoColor(color, io::HdrFormat::SDR);
+        io::video::validateVideoColorOptions(color);
         std::lock_guard lock(impl_->video_mutex);
         if (impl_->color_options == color)
             return;
         impl_->color_options = std::move(color);
+        // Changing another clip's colors keeps the open preview.
+        if (impl_->playback && impl_->playback_clip_index < impl_->clips.size() &&
+            impl_->color_options.forPath(impl_->clips[impl_->playback_clip_index].path) == impl_->playback_color)
+            return;
         impl_->playback.reset();
         impl_->playback_clip_index = std::numeric_limits<size_t>::max();
         impl_->playback_preview_frame.reset();
@@ -850,7 +854,7 @@ namespace lfs::slam {
             const double target_t = impl_->exact_video_times ? frameTime(lens, frame_index) - clip.start_time
                                                              : double(local_frame) / std::max(1e-3, clip.fps);
             std::lock_guard lock(impl_->video_mutex);
-            const io::video::VideoColorOptions effective_color = color.value_or(impl_->color_options);
+            const auto effective_color = color.value_or(impl_->color_options).forPath(clip.path);
             if (!impl_->playback || impl_->video_playback_width != dim || impl_->playback_clip_index != clip_idx ||
                 impl_->playback_color != effective_color) {
                 impl_->playback = std::make_unique<RecordingPlayback>();
@@ -1124,7 +1128,7 @@ namespace lfs::slam {
         const std::function<bool()>& cancel,
         const std::optional<io::video::VideoColorOptions> color) const {
         const io::video::VideoColorOptions resolved_color = color.value_or(colorOptions());
-        (void)io::video::resolveVideoColor(resolved_color, io::HdrFormat::SDR);
+        io::video::validateVideoColorOptions(resolved_color);
         const auto selected = selectFrames(range);
         CaptureExportResult res;
         res.output_dir = output_dir;
@@ -1390,7 +1394,7 @@ namespace lfs::slam {
             throw std::invalid_argument("CaptureMaskRangeJob: invalid lens index");
         const io::video::VideoColorOptions effective_color =
             request.color.value_or(source->colorOptions());
-        (void)io::video::resolveVideoColor(effective_color, io::HdrFormat::SDR);
+        io::video::validateVideoColorOptions(effective_color);
         request.color = effective_color;
         const auto resolved_colors = source->impl_->resolvedColorTable(effective_color);
 

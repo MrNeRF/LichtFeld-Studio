@@ -280,6 +280,8 @@ namespace lfs::core {
                         if (loading.contains(key) && !loading.at(key).is_number())
                             return std::format("Invalid type for dataset.loading_params.{}; expected number", key);
                     }
+                    if (loading.contains("input_lut") && !loading.at("input_lut").is_string())
+                        return "Invalid type for dataset.loading_params.input_lut; expected string";
                     if (loading.contains("sharpen_kernel")) {
                         const auto& kernel = loading.at("sharpen_kernel");
                         if (!kernel.is_string() || !sharpen_kernel_from_string(kernel.get<std::string>()))
@@ -1995,6 +1997,22 @@ namespace lfs::core {
             }
         }
 
+        namespace {
+            InputLutCheck& input_lut_check() {
+                static InputLutCheck check;
+                return check;
+            }
+        } // namespace
+
+        void set_input_lut_check(InputLutCheck check) {
+            input_lut_check() = std::move(check);
+        }
+
+        std::optional<std::string> check_input_lut(const std::string& spec) {
+            const auto& check = input_lut_check();
+            return check && !spec.empty() ? check(spec) : std::nullopt;
+        }
+
         LoadingParams LoadingParams::from_json(const nlohmann::json& j) {
 
             LoadingParams params;
@@ -2031,6 +2049,8 @@ namespace lfs::core {
                 params.sharpen.radius = j["sharpen_radius"].get<float>();
             if (j.contains("sharpen_threshold"))
                 params.sharpen.threshold = j["sharpen_threshold"].get<float>();
+            if (j.contains("input_lut"))
+                params.input_lut = j["input_lut"].get<std::string>();
 
             return params;
         }
@@ -2047,6 +2067,7 @@ namespace lfs::core {
             loading_json["sharpen_amount"] = sharpen.amount;
             loading_json["sharpen_radius"] = sharpen.radius;
             loading_json["sharpen_threshold"] = sharpen.threshold;
+            loading_json["input_lut"] = input_lut;
 
             return loading_json;
         }
