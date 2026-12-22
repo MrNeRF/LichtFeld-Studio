@@ -13276,6 +13276,60 @@ TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
     EXPECT_EQ(resolveRecordingVideoPaths({secondary}, CameraVendor::Auto), (std::vector{primary}));
 }
 
+TEST(SlamCapturePath, IgnoresInsta360PreviewFilesInVideoFolders) {
+    namespace fs = std::filesystem;
+    const auto root = lfs::core::native_fs::temp_directory_path() /
+                      ("lfs_slam_insta360_proxy_" + lfs::core::generate_uuid_v4().to_string());
+    const auto folder = root / "videos";
+    lfs::core::native_fs::create_directories(folder);
+    struct Cleanup {
+        fs::path root;
+        ~Cleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(root, ec);
+        }
+    } cleanup{root};
+    for (const char* name : {"VID_20201031_094049_00_188.insv", "VID_20201031_094049_10_188.insv",
+                             "LRV_20201031_094049_11_188.insv", "lrv_20201031_094049_01_188.INSV",
+                             "VID_20221023_104947_00_238.insv", "VID_20221023_104947_10_238.insv",
+                             "LRV_20221023_104947_11_238.lrv", "LRV_custom.insv",
+                             "LRV_20201031_094049_00_188.insv", "LRV_2020103X_094049_11_188.insv",
+                             "LRV_20201031_094049_11_18A.insv"}) {
+        std::ofstream(lfs::core::native_fs::native_path(folder / name), std::ios::binary) << "ftypmp42";
+    }
+    const std::vector<fs::path> expected{
+        folder / "LRV_2020103X_094049_11_188.insv",
+        folder / "LRV_20201031_094049_00_188.insv", folder / "LRV_20201031_094049_11_18A.insv",
+        folder / "LRV_custom.insv",
+        folder / "VID_20201031_094049_00_188.insv", folder / "VID_20201031_094049_10_188.insv",
+        folder / "VID_20221023_104947_00_238.insv", folder / "VID_20221023_104947_10_238.insv"};
+    EXPECT_EQ(lfs::core::discover_slam_video_files(folder), expected);
+    EXPECT_EQ(lfs::core::discover_slam_video_files(root), expected);
+    const auto bundle = lfs::core::classify_slam_capture_drop({root});
+    EXPECT_EQ(bundle.videos, expected);
+    EXPECT_TRUE(bundle.is_clean_slam_drop());
+
+    const auto proxies_only = root / "proxies";
+    lfs::core::native_fs::create_directories(proxies_only);
+    std::ofstream(lfs::core::native_fs::native_path(proxies_only / "LRV_20201031_094049_11_188.insv"), std::ios::binary) << "ftypmp42";
+    std::ofstream(lfs::core::native_fs::native_path(proxies_only / "LRV_20221023_104947_11_238.lrv"), std::ios::binary) << "ftypmp42";
+    EXPECT_TRUE(lfs::core::discover_slam_video_files(proxies_only).empty());
+    EXPECT_FALSE(lfs::core::resolve_slam_capture_path(proxies_only).has_value());
+    // Explicit file selection retains its existing semantics, while folder
+    // discovery with a master and preview returns only the master.
+    const auto proxy = proxies_only / "LRV_20201031_094049_11_188.insv";
+    EXPECT_EQ(lfs::core::discover_slam_video_files(proxy), (std::vector{proxy}));
+    const auto master = proxies_only / "VID_20201031_094049_00_188.insv";
+    std::ofstream(lfs::core::native_fs::native_path(master), std::ios::binary) << "ftypmp42";
+    EXPECT_EQ(lfs::core::discover_slam_video_files(proxies_only), (std::vector{master}));
+    EXPECT_EQ(lfs::core::resolve_slam_capture_path(proxies_only), std::optional{master});
+    EXPECT_EQ(lfs::core::classify_slam_capture_drop({master, proxy}).videos, (std::vector{proxy, master}));
+    ASSERT_TRUE(lfs::core::native_fs::remove(master));
+    const auto movie = proxies_only / "clip.mp4";
+    std::ofstream(lfs::core::native_fs::native_path(movie), std::ios::binary) << "ftypmp42";
+    EXPECT_EQ(lfs::core::discover_slam_video_files(proxies_only), (std::vector{movie}));
+}
+
 TEST(MultiBodyDualFisheye, SplitInsvExportsCommonTailAndRejectsRemovedLens) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
@@ -13321,6 +13375,13 @@ TEST(MultiBodyDualFisheye, SplitInsvExportsCommonTailAndRejectsRemovedLens) {
         output << input.rdbuf();
         ASSERT_TRUE(output);
     }
+
+    const auto proxy = dir / "LRV_20200101_010101_11_001.insv";
+    ASSERT_TRUE(lfs::core::native_fs::copy_file(primary, proxy));
+    const auto folder_source = CaptureSource::open(dir);
+    ASSERT_EQ(folder_source->clipCount(), 1u);
+    ASSERT_EQ(folder_source->lensCount(), 2u);
+    EXPECT_EQ(folder_source->videoPaths(), (std::vector{primary}));
 
     const auto source = CaptureSource::open(std::vector{secondary, primary});
     ASSERT_EQ(source->clipCount(), 1u);
