@@ -289,18 +289,6 @@ namespace lfs::io::video {
         }
     }
 
-    CubeLutView cubeLutView(const CubeLut& lut, const CubeLutSample* const lattice) {
-        CubeLutView view;
-        view.lattice = lattice ? lattice : lut.lattice().data();
-        view.size = lut.size();
-        for (int axis = 0; axis < 3; ++axis) {
-            view.domain_min[axis] = lut.domainMin()[axis];
-            view.domain_scale[axis] = static_cast<float>(lut.size() - 1) /
-                                      (lut.domainMax()[axis] - lut.domainMin()[axis]);
-        }
-        return view;
-    }
-
     FrameColorimetry frameColorimetry(const AVFrame& frame, const AVCodecParameters* const stream,
                                       const bool transformed, const bool default_full_range) {
         const AVPixFmtDescriptor* const descriptor = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame.format));

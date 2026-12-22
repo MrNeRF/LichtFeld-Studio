@@ -37,7 +37,18 @@ namespace lfs::io::video {
     };
 
     // `lattice` overrides the host samples, for a copy on a CUDA device.
-    [[nodiscard]] CubeLutView cubeLutView(const CubeLut& lut, const CubeLutSample* lattice = nullptr);
+    [[nodiscard]] inline CubeLutView cubeLutView(const CubeLut& lut,
+                                                 const CubeLutSample* const lattice = nullptr) {
+        CubeLutView view;
+        view.lattice = lattice ? lattice : lut.lattice().data();
+        view.size = lut.size();
+        for (int axis = 0; axis < 3; ++axis) {
+            view.domain_min[axis] = lut.domainMin()[axis];
+            view.domain_scale[axis] = static_cast<float>(lut.size() - 1) /
+                                      (lut.domainMax()[axis] - lut.domainMin()[axis]);
+        }
+        return view;
+    }
 
     // 8 to 16 bit little-endian YUV planes, planar or interleaved, in host or device memory.
     struct YuvPlane {
