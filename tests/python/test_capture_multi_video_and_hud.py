@@ -773,24 +773,22 @@ def test_in_memory_handoff_forwards_progress_callback_and_requests_redraw(captur
 
 @pytest.mark.parametrize("mode", ["export", "disk_training", "memory", "persistent_memory"])
 def test_capture_dataset_placement_is_snapshotted_before_background_work(capture_modules, tmp_path, mode):
-    import threading
-
     module = capture_modules.controller
     ctrl = module.CaptureController()
     transform = tuple(float(i) for i in range(16))
     changed = tuple(float(i + 100) for i in range(16))
     current = [transform]
-    gui_thread = threading.get_ident()
-    entered = threading.Event()
-    release = threading.Event()
+    gui_thread = get_ident()
+    entered = Event()
+    release = Event()
     received = []
 
     def snapshot():
-        assert threading.get_ident() == gui_thread
+        assert get_ident() == gui_thread
         return current[0]
 
     def wait_and_check(value):
-        assert threading.get_ident() != gui_thread
+        assert get_ident() != gui_thread
         entered.set()
         assert release.wait(timeout=5)
         received.append(tuple(value))
@@ -1602,7 +1600,8 @@ def test_training_disk_fallback_accepts_scene_clear_by_apply(capture_modules, mo
     monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
     monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
     monkeypatch.setattr(lf, "load_file", Mock(), raising=False)
-    placement = tuple(float(i) for i in range(16)) if apply_value_error else None
+    placement = ((1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                  0.0, 0.0, 1.0, 0.0, 3.0, 2.0, 4.0, 1.0) if apply_value_error else None)
     publisher = Mock(return_value=placement)
     ctrl.publisher = SimpleNamespace(dataset_output_transform=publisher)
 

@@ -52,14 +52,14 @@ class Session:
         Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation using target_export_fps (or default_export_fps) without an artificial frame cap.
         """
 
-    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None, *, binary: bool = True, undistort: bool = False, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}, progress: Callable | None = None) -> str:
+    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None, *, binary: bool = True, undistort: bool = False, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}, progress: Callable | None = None, output_transform: Sequence[float] | None = None) -> str:
         """
-        Export a COLMAP dataset with optional image and mask undistortion, HDR video tone mapping to SDR, and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model.
+        Export a COLMAP dataset with optional image and mask undistortion, HDR video tone mapping to SDR, and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model. output_transform optionally places the gravity-aligned dataset using a column-major 4x4 similarity matrix.
         """
 
-    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: dict | None = None) -> dict:
+    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: dict | None = None, *, output_transform: Sequence[float] | None = None) -> dict:
         """
-        Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.
+        Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip. output_transform optionally places the gravity-aligned dataset using a column-major 4x4 similarity matrix.
         """
 
     def trajectory(self) -> list:
@@ -95,6 +95,11 @@ class ScenePublisher:
     def sync_proposed_cameras(self, session: Session, selected_ids: Sequence[int] | None = None) -> int: ...
 
     def tick_visuals(self) -> bool: ...
+
+    def dataset_output_transform(self) -> list[float] | None:
+        """
+        Capture the SLAM root placement relative to gravity alignment (column-major matrix).
+        """
 
     def viewport_state(self) -> dict: ...
 
