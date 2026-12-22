@@ -1006,6 +1006,20 @@ namespace {
         const auto exc_probes = selectOperatorProbeOrdinals(exc_ord, 24);
         EXPECT_EQ(exc_probes.size(), 5u); // Never duplicates more probes than distinct frames.
 
+        // 2b. Decoder observation eligibility must reject irregular timestamps outside kept
+        // segments even when they round to an eligible ordinal, and must reject unselected
+        // ordinals inside kept segments (e.g. skipped by density or max_frames).
+        uint64_t matched_ord = 0;
+        const SourceFrameClock clk{0, 30.0};
+        // Frame 3 is at 0.100s (boundary of [0.0, 0.1]). An irregular timestamp at 0.112s
+        // rounds to ordinal 3 (0.112*30 = 3.36) but lies outside [0.0, 0.1] -> MUST reject.
+        EXPECT_FALSE(isOperatorObservationEligible(excluded, exc_ord, clk, 0.112, std::nullopt, matched_ord));
+        // Frame 31 at 31/30 = 1.0333s lies inside [1.0, 1.2], but max_frames=5 excluded it -> MUST reject.
+        EXPECT_FALSE(isOperatorObservationEligible(excluded, exc_ord, clk, 31.0 / 30.0, std::nullopt, matched_ord));
+        // Exact eligible frame 30 at 1.000s -> MUST accept.
+        EXPECT_TRUE(isOperatorObservationEligible(excluded, exc_ord, clk, 1.0, std::nullopt, matched_ord));
+        EXPECT_EQ(matched_ord, 30u);
+
         // 3. Causal replay must never be overridden by findOperatorMasks.
         RigVideoOptions causal_reader;
         causal_reader.decoding.causal_replay = true;

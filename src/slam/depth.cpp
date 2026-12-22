@@ -7014,44 +7014,117 @@ namespace lfs::slam {
             return true;
         };
 
-        // Gate 2: Planar curvature preservation on smooth unrefined horizontal & vertical stencils.
-        // For any 3D plane, inverse depth d = 1/z is affine in (x, y), so |d_l - 2*d_c + d_r| / d_c == 0.
+        // Gate 2: Planar curvature & mixed-twist preservation on anti-aliased unrefined stencils.
+        // For any 3D plane, inverse depth d = 1/z is affine in (x, y), so every directional second
+        // difference (horizontal, vertical, diagonal, anti-diagonal) and 2x2 mixed-twist residual
+        // |d00 - d01 - d10 + d11| vanishes at both local and macro scales. Stage 1 (InvAffine)
+        // preserves this algebraically; Stage 2 (nonlinear Field) must fail closed unless verified
+        // across sufficient multi-quadrant planar coverage.
         struct PlanarStats {
             double mean = 0.0;
             double p90 = 0.0;
             size_t count = 0;
+            std::array<size_t, 4> quad_counts{};
+            std::array<double, 4> quad_means{};
         };
-        const int stencil_span = std::max(4, std::min(input.width, input.height) / 48);
-        const int sample_step = std::max(2, std::min(input.width, input.height) / 48);
+        const int min_dim = std::min(input.width, input.height);
+        const int local_span = std::max(4, (min_dim / 48) | 1);
+        const int macro_span = std::max(local_span * 2 + 1, (min_dim / 8) | 1);
         struct Stencil {
-            int x0, y0, x1, y1, x2, y2;
-            double z0, z1, z2;
+            int x[4];
+            int y[4];
+            double z[4];
+            size_t quad = 0;
+            bool is_twist = false;
         };
         std::vector<Stencil> stencils;
-        for (int y = stencil_span; y + stencil_span < input.height; y += sample_step) {
-            for (int x = stencil_span; x + stencil_span < input.width; x += sample_step) {
-                const auto check_triplet = [&](const int ax, const int ay, const int bx, const int by,
-                                               const int cx_i, const int cy_i) {
-                    const size_t ia = size_t(ay) * size_t(input.width) + size_t(ax);
-                    const size_t ib = size_t(by) * size_t(input.width) + size_t(bx);
-                    const size_t ic = size_t(cy_i) * size_t(input.width) + size_t(cx_i);
-                    if (conf != nullptr && (conf[ia] > 0.f || conf[ib] > 0.f || conf[ic] > 0.f))
-                        return;
-                    if (valid_mask && (!valid_mask[ia] || !valid_mask[ib] || !valid_mask[ic]))
-                        return;
-                    const double za = z[ia], zb = z[ib], zc = z[ic];
-                    if (!(za > 0.0 && zb > 0.0 && zc > 0.0 &&
-                          std::isfinite(za) && std::isfinite(zb) && std::isfinite(zc)))
-                        return;
-                    if (std::abs(za - zb) > 0.12 * zb || std::abs(zc - zb) > 0.12 * zb)
-                        return;
-                    const double da = 1.0 / za, db = 1.0 / zb, dc = 1.0 / zc;
-                    const double curv = std::abs(da - 2.0 * db + dc) / db;
-                    if (curv < 0.015)
-                        stencils.push_back({ax, ay, bx, by, cx_i, cy_i, za, zb, zc});
-                };
-                check_triplet(x - stencil_span, y, x, y, x + stencil_span, y);
-                check_triplet(x, y - stencil_span, x, y, x, y + stencil_span);
+        const auto is_valid_unrefined = [&](const int px, const int py, double& out_z) -> bool {
+            if (px < 0 || py < 0 || px >= input.width || py >= input.height)
+                return false;
+            const size_t idx = size_t(py) * size_t(input.width) + size_t(px);
+            if (conf != nullptr && conf[idx] > 0.f)
+                return false;
+            if (valid_mask && !valid_mask[idx])
+                return false;
+            const double zv = z[idx];
+            if (!(zv > 0.0 && std::isfinite(zv)))
+                return false;
+            out_z = zv;
+            return true;
+        };
+        const auto try_add_triplet = [&](const int ax, const int ay, const int bx, const int by,
+                                         const int cx_i, const int cy_i) -> bool {
+            double za = 0.0, zb = 0.0, zc = 0.0;
+            if (!is_valid_unrefined(ax, ay, za) || !is_valid_unrefined(bx, by, zb) ||
+                !is_valid_unrefined(cx_i, cy_i, zc))
+                return false;
+            if (std::abs(za - zb) > 0.20 * zb || std::abs(zc - zb) > 0.20 * zb)
+                return false;
+            const double da = 1.0 / za, db = 1.0 / zb, dc = 1.0 / zc;
+            const double curv = std::abs(da - 2.0 * db + dc) / db;
+            if (curv >= 0.015)
+                return false;
+            const size_t qi = size_t((by >= half_h ? 2 : 0) + (bx >= half_w ? 1 : 0));
+            stencils.push_back({{ax, bx, cx_i, 0}, {ay, by, cy_i, 0}, {za, zb, zc, 0.0}, qi, false});
+            return true;
+        };
+        const auto try_add_twist = [&](const int x0, const int y0, const int h) -> bool {
+            double z00 = 0.0, z10 = 0.0, z01 = 0.0, z11 = 0.0;
+            if (!is_valid_unrefined(x0, y0, z00) || !is_valid_unrefined(x0 + h, y0, z10) ||
+                !is_valid_unrefined(x0, y0 + h, z01) || !is_valid_unrefined(x0 + h, y0 + h, z11))
+                return false;
+            const double z_mid = 0.25 * (z00 + z10 + z01 + z11);
+            if (std::abs(z00 - z_mid) > 0.20 * z_mid || std::abs(z10 - z_mid) > 0.20 * z_mid ||
+                std::abs(z01 - z_mid) > 0.20 * z_mid || std::abs(z11 - z_mid) > 0.20 * z_mid)
+                return false;
+            const double d00 = 1.0 / z00, d10 = 1.0 / z10, d01 = 1.0 / z01, d11 = 1.0 / z11;
+            const double d_mid = 0.25 * (d00 + d10 + d01 + d11);
+            const double twist = std::abs(d00 - d10 - d01 + d11) / d_mid;
+            if (twist >= 0.015)
+                return false;
+            const int mid_x = x0 + h / 2, mid_y = y0 + h / 2;
+            const size_t qi = size_t((mid_y >= half_h ? 2 : 0) + (mid_x >= half_w ? 1 : 0));
+            stencils.push_back({{x0, x0 + h, x0, x0 + h},
+                                {y0, y0, y0 + h, y0 + h},
+                                {z00, z10, z01, z11},
+                                qi,
+                                true});
+            return true;
+        };
+
+        // Anti-aliased cell sampling across local and macro spans so periodic MVS grids cannot
+        // alias stencils to zero.
+        constexpr int kStencilGrid = 20;
+        const std::array<int, 2> spans{local_span, macro_span};
+        for (const int span : spans) {
+            if (2 * span + 2 >= min_dim)
+                continue;
+            const int x_lo = span;
+            const int x_hi = input.width - span;
+            const int y_lo = span;
+            const int y_hi = input.height - span;
+            for (int gy = 0; gy < kStencilGrid; ++gy) {
+                const int cy0 = y_lo + ((gy * (y_hi - y_lo)) / kStencilGrid);
+                const int cy1 = std::max(cy0 + 1, y_lo + (((gy + 1) * (y_hi - y_lo)) / kStencilGrid));
+                for (int gx = 0; gx < kStencilGrid; ++gx) {
+                    const int cx0 = x_lo + ((gx * (x_hi - x_lo)) / kStencilGrid);
+                    const int cx1 = std::max(cx0 + 1, x_lo + (((gx + 1) * (x_hi - x_lo)) / kStencilGrid));
+                    bool cell_found = false;
+                    for (int oy = 0; oy < std::min(4, cy1 - cy0) && !cell_found; ++oy) {
+                        const int py = cy0 + oy;
+                        for (int ox = 0; ox < std::min(4, cx1 - cx0) && !cell_found; ++ox) {
+                            const int px = cx0 + ox;
+                            bool added = false;
+                            added |= try_add_triplet(px - span, py, px, py, px + span, py);
+                            added |= try_add_triplet(px, py - span, px, py, px, py + span);
+                            added |= try_add_triplet(px - span, py - span, px, py, px + span, py + span);
+                            added |= try_add_triplet(px - span, py + span, px, py, px + span, py - span);
+                            added |= try_add_twist(px - span / 2, py - span / 2, span);
+                            if (added)
+                                cell_found = true;
+                        }
+                    }
+                }
             }
         }
         const auto eval_planar = [&](const CompactDepthCorrection* model) -> PlanarStats {
@@ -7061,23 +7134,36 @@ namespace lfs::slam {
             std::vector<double> vals;
             vals.reserve(stencils.size());
             double sum = 0.0;
+            const auto eval_z = [&](const int px, const int py, const double zv) -> double {
+                if (!model)
+                    return zv;
+                return model->mode == CompactDepthCorrection::Mode::Field
+                           ? model->evalField(px, py, zv)
+                           : model->evalStage1(zv);
+            };
             for (const auto& s : stencils) {
-                const double za = model ? (model->mode == CompactDepthCorrection::Mode::Field
-                                               ? model->evalField(s.x0, s.y0, s.z0)
-                                               : model->evalStage1(s.z0))
-                                        : s.z0;
-                const double zb = model ? (model->mode == CompactDepthCorrection::Mode::Field
-                                               ? model->evalField(s.x1, s.y1, s.z1)
-                                               : model->evalStage1(s.z1))
-                                        : s.z1;
-                const double zc = model ? (model->mode == CompactDepthCorrection::Mode::Field
-                                               ? model->evalField(s.x2, s.y2, s.z2)
-                                               : model->evalStage1(s.z2))
-                                        : s.z2;
-                const double da = 1.0 / za, db = 1.0 / zb, dc = 1.0 / zc;
-                const double curv = std::abs(da - 2.0 * db + dc) / db;
-                vals.push_back(curv);
-                sum += curv;
+                double res = 0.0;
+                if (s.is_twist) {
+                    const double d00 = 1.0 / eval_z(s.x[0], s.y[0], s.z[0]);
+                    const double d10 = 1.0 / eval_z(s.x[1], s.y[1], s.z[1]);
+                    const double d01 = 1.0 / eval_z(s.x[2], s.y[2], s.z[2]);
+                    const double d11 = 1.0 / eval_z(s.x[3], s.y[3], s.z[3]);
+                    const double d_mid = 0.25 * (d00 + d10 + d01 + d11);
+                    res = std::abs(d00 - d10 - d01 + d11) / d_mid;
+                } else {
+                    const double da = 1.0 / eval_z(s.x[0], s.y[0], s.z[0]);
+                    const double db = 1.0 / eval_z(s.x[1], s.y[1], s.z[1]);
+                    const double dc = 1.0 / eval_z(s.x[2], s.y[2], s.z[2]);
+                    res = std::abs(da - 2.0 * db + dc) / db;
+                }
+                vals.push_back(res);
+                sum += res;
+                ++st.quad_counts[s.quad];
+                st.quad_means[s.quad] += res;
+            }
+            for (size_t qi = 0; qi < 4; ++qi) {
+                if (st.quad_counts[qi] > 0)
+                    st.quad_means[qi] /= double(st.quad_counts[qi]);
             }
             const size_t p90_idx = std::min(vals.size() - 1, (vals.size() * 9) / 10);
             std::nth_element(vals.begin(), vals.begin() + std::ptrdiff_t(p90_idx), vals.end());
@@ -7089,6 +7175,13 @@ namespace lfs::slam {
         const PlanarStats planar_before = eval_planar(nullptr);
         report.planar_residual_before = planar_before.mean;
         report.planar_residual_after = planar_before.mean;
+        size_t covered_planar_quads = 0;
+        for (size_t qi = 0; qi < 4; ++qi) {
+            if (planar_before.quad_counts[qi] >= 8)
+                ++covered_planar_quads;
+        }
+        const bool has_adequate_planar_coverage =
+            planar_before.count >= 64 && covered_planar_quads >= 3;
 
         // Gate 3: Triangulated-boundary discontinuity check against untouched MVS pixels.
         struct BoundaryPair {
@@ -7152,13 +7245,23 @@ namespace lfs::slam {
         report.boundary_jump_after = boundary_before.mean;
 
         const auto passes_geometry_gates = [&](const CompactDepthCorrection& cand,
+                                               const bool require_planar_coverage,
                                                PlanarStats& out_planar,
                                                PlanarStats& out_boundary) -> bool {
             out_planar = eval_planar(&cand);
-            if (planar_before.count >= 16 &&
-                (out_planar.mean > planar_before.mean * 1.05 + 2e-4 ||
-                 out_planar.p90 > planar_before.p90 * 1.08 + 5e-4))
+            if (require_planar_coverage && !has_adequate_planar_coverage)
                 return false;
+            if (planar_before.count >= 16) {
+                if (out_planar.mean > planar_before.mean * 1.05 + 1.5e-4 ||
+                    out_planar.p90 > planar_before.p90 * 1.08 + 3e-4)
+                    return false;
+                for (size_t qi = 0; qi < 4; ++qi) {
+                    if (planar_before.quad_counts[qi] < 8)
+                        continue;
+                    if (out_planar.quad_means[qi] > planar_before.quad_means[qi] * 1.05 + 2e-4)
+                        return false;
+                }
+            }
             out_boundary = eval_boundary(&cand);
             if (boundary_before.count >= 16 &&
                 (out_boundary.mean > boundary_before.mean * 1.05 + 0.002 ||
@@ -7175,12 +7278,12 @@ namespace lfs::slam {
             stage2_abs_gain >= 0.004 &&
             quadrants_non_degrading(q_full, q_before) &&
             quadrants_non_degrading(q_full, q_lin) &&
-            passes_geometry_gates(stage2_model, p2, b2);
+            passes_geometry_gates(stage2_model, /*require_planar_coverage=*/true, p2, b2);
         const bool stage1_ok =
             !stage2_ok &&
             after_lin < 0.98 * before &&
             quadrants_non_degrading(q_lin, q_before) &&
-            passes_geometry_gates(stage1_model, p1, b1);
+            passes_geometry_gates(stage1_model, /*require_planar_coverage=*/false, p1, b1);
 
         if (!stage2_ok && !stage1_ok)
             return finish_rejected();

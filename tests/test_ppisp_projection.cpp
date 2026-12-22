@@ -4,6 +4,7 @@
 #include "components/ppisp.hpp"
 #include "core/tensor.hpp"
 #include "lfs/kernels/ppisp.cuh"
+#include "mask_policy.hpp"
 #include "tensor_hardening_test_utils.hpp"
 
 #include <cmath>
@@ -679,6 +680,31 @@ namespace {
         // 5. All-black (empty) mask falls back conservatively to rectangular corner r^2 = 0.50.
         const Tensor empty_mask = Tensor::zeros({kSize, kSize}, Device::CPU, lfs::core::DataType::UInt8);
         EXPECT_NEAR(measure_mask_aperture_bound_r2(empty_mask, kSize, kSize, false), 0.50f, 1e-4f);
+
+        // 6. Mask policy agreement: AlphaConsistent and Segment do NOT shrink optical aperture,
+        // while SegmentAndIgnore never inverts masks and uses kMaskIgnoreSegmentThreshold (0.25).
+        using lfs::core::param::MaskMode;
+        using lfs::training::fisheye_mask_aperture_policy;
+        EXPECT_FALSE(fisheye_mask_aperture_policy(MaskMode::None, false, 0.5f).shrinks_aperture);
+        EXPECT_FALSE(fisheye_mask_aperture_policy(MaskMode::AlphaConsistent, false, 0.5f).shrinks_aperture);
+        EXPECT_FALSE(fisheye_mask_aperture_policy(MaskMode::Segment, false, 0.5f).shrinks_aperture);
+        const auto seg_ign = fisheye_mask_aperture_policy(MaskMode::SegmentAndIgnore, /*invert_masks=*/true, 0.5f);
+        EXPECT_TRUE(seg_ign.shrinks_aperture);
+        EXPECT_FALSE(seg_ign.invert);
+        EXPECT_NEAR(seg_ign.active_threshold, lfs::core::kMaskIgnoreSegmentThreshold, 1e-6f);
+        // Three-class mask: corners in the background-segment band (0.5 >= 0.25) are RGB-supervised -> 0.50.
+        Tensor three_class = Tensor::full({kSize, kSize}, 128.0f, Device::CPU, lfs::core::DataType::UInt8);
+        EXPECT_NEAR(measure_mask_aperture_bound_r2(three_class, kSize, kSize, seg_ign.invert, seg_ign.active_threshold),
+                    0.50f, 1e-4f);
+        // Ignore mode honors invert_masks and continuous vs binarized thresholds.
+        const auto ign_cont = fisheye_mask_aperture_policy(MaskMode::Ignore, true, 0.0f);
+        EXPECT_TRUE(ign_cont.shrinks_aperture);
+        EXPECT_TRUE(ign_cont.invert);
+        EXPECT_FLOAT_EQ(ign_cont.active_threshold, 0.0f);
+        const auto ign_bin = fisheye_mask_aperture_policy(MaskMode::Ignore, false, 0.6f);
+        EXPECT_TRUE(ign_bin.shrinks_aperture);
+        EXPECT_FALSE(ign_bin.invert);
+        EXPECT_FLOAT_EQ(ign_bin.active_threshold, 0.6f);
     }
 
     TEST_F(PPISPProjectionTest, CenterOffsetProjectionPreventsCornerBlackoutEvenUnderAsymmetricShift) {

@@ -1487,7 +1487,8 @@ namespace lfs::training {
     }
 
     void PPISP::scheduler_step() {
-        ++step_;
+        if (step_ < kMaxOptimizerSteps)
+            ++step_;
 
         if (step_ <= config_.warmup_steps) {
             const double progress = static_cast<double>(step_) / config_.warmup_steps;
@@ -1871,7 +1872,7 @@ namespace lfs::training {
             config.crf_channel,
         };
         if (num_cameras <= 0 || num_frames <= 0 || num_cameras > 10'000'000 || num_frames > 10'000'000 ||
-            step < 0 || total_iterations <= 0 ||
+            step < 0 || step > kMaxOptimizerSteps || total_iterations <= 0 ||
             !std::isfinite(current_lr) || current_lr < 0.0 ||
             !std::isfinite(initial_lr) || initial_lr < 0.0 ||
             !std::isfinite(config.lr) || config.lr < 0.0 ||
@@ -2179,7 +2180,8 @@ namespace lfs::training {
 
     float measure_mask_aperture_bound_r2(const lfs::core::Tensor& mask,
                                          const int cam_w, const int cam_h,
-                                         const bool invert_mask) {
+                                         const bool invert_mask,
+                                         const float active_threshold) {
         if (cam_w <= 0 || cam_h <= 0)
             return PPISP::kVignettingBoundR2;
         const float min_dim = static_cast<float>(std::min(cam_w, cam_h));
@@ -2226,6 +2228,7 @@ namespace lfs::training {
             return rect_r2;
 
         // Conservatively classify a pixel as active if any channel is non-masked.
+        const float thresh = std::clamp(active_threshold, 0.0f, 1.0f);
         const auto is_active = [&](const int y, const int x) -> bool {
             const size_t pix = static_cast<size_t>(y) * static_cast<size_t>(mw) + static_cast<size_t>(x);
             for (int c = 0; c < channels; ++c) {
@@ -2233,14 +2236,19 @@ namespace lfs::training {
                                        ? (static_cast<size_t>(c) * plane + pix)
                                        : (pix * static_cast<size_t>(channels) + static_cast<size_t>(c));
                 if (u8_ptr) {
-                    const bool active = invert_mask ? (u8_ptr[idx] < 255u) : (u8_ptr[idx] > 0u);
+                    const float raw = static_cast<float>(u8_ptr[idx]) * (1.0f / 255.0f);
+                    const float val = invert_mask ? (1.0f - raw) : raw;
+                    const bool active = thresh > 0.0f
+                                            ? (val >= thresh - 1e-6f)
+                                            : (invert_mask ? (u8_ptr[idx] < 255u) : (u8_ptr[idx] > 0u));
                     if (active)
                         return true;
                 } else if (f32_ptr) {
                     const float v = f32_ptr[idx];
                     if (!std::isfinite(v))
                         return true;
-                    const bool active = invert_mask ? (v < 0.995f) : (v > 0.005f);
+                    const float val = invert_mask ? (1.0f - v) : v;
+                    const bool active = thresh > 0.0f ? (val >= thresh - 1e-6f) : (val > 0.005f);
                     if (active)
                         return true;
                 } else if (b_ptr) {

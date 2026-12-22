@@ -70,6 +70,16 @@ namespace lfs::slam {
     [[nodiscard]] std::vector<std::pair<uint64_t, double>> selectOperatorProbeOrdinals(
         std::span<const std::pair<uint64_t, double>> eligible, size_t max_probes = 24);
 
+    // Validates a decoded observation strictly against clip bounds, kept temporal segments,
+    // and the sorted eligible (local_ordinal, local_timestamp) set.
+    [[nodiscard]] bool isOperatorObservationEligible(
+        const OperatorMaskSpan& span,
+        std::span<const std::pair<uint64_t, double>> eligible,
+        SourceFrameClock clock,
+        double timestamp,
+        std::optional<uint64_t> reader_source_frame_index,
+        uint64_t& out_global_ord);
+
     // Conservatively bit-packs a binary valid mask (0 = ignored/masked) into an AutomaticMask
     // clipped to the circular fisheye aperture.
     [[nodiscard]] CaptureMaskSpec::AutomaticMask packAutomaticMask(

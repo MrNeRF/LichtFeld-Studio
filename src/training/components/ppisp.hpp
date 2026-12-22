@@ -419,6 +419,7 @@ namespace lfs::training {
     // rectangular corner r^2 = 0.25 * (1 + (min/max)^2) if the mask is invalid or empty.
     [[nodiscard]] float measure_mask_aperture_bound_r2(const lfs::core::Tensor& mask,
                                                        int cam_w, int cam_h,
-                                                       bool invert_mask = false);
+                                                       bool invert_mask = false,
+                                                       float active_threshold = 0.0f);
 
 } // namespace lfs::training

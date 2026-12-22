@@ -2067,7 +2067,9 @@ namespace lfs::training {
         }
         bool any_camera = false;
         bool all_native_fisheye = true;
-        const bool masks_active = opt.mask_mode != lfs::core::param::MaskMode::None;
+        const auto mask_aperture_policy =
+            fisheye_mask_aperture_policy(opt.mask_mode, opt.invert_masks, opt.mask_threshold);
+        const bool masks_active = mask_aperture_policy.shrinks_aperture;
 
         std::vector<const lfs::core::Camera*> cams;
         cams.reserve(train_dataset_->get_cameras().size() +
@@ -2128,7 +2130,8 @@ namespace lfs::training {
             if (masks_active && cam->has_mask()) {
                 if (cam->has_in_memory_mask()) {
                     cam_r2 = measure_mask_aperture_bound_r2(
-                        cam->raw_mask_tensor(), w, h, opt.invert_masks);
+                        cam->raw_mask_tensor(), w, h, mask_aperture_policy.invert,
+                        mask_aperture_policy.active_threshold);
                 } else if (can_probe_disk_masks) {
                     const auto path = cam->mask_path();
                     const std::string key =
@@ -2149,7 +2152,9 @@ namespace lfs::training {
                                 std::memcpy(mask_t.ptr<uint8_t>(), raw,
                                             static_cast<size_t>(mw) * static_cast<size_t>(mh) *
                                                 static_cast<size_t>(mc));
-                                probed_r2 = measure_mask_aperture_bound_r2(mask_t, w, h, opt.invert_masks);
+                                probed_r2 = measure_mask_aperture_bound_r2(
+                                    mask_t, w, h, mask_aperture_policy.invert,
+                                    mask_aperture_policy.active_threshold);
                             }
                         } catch (const std::exception&) {
                             // LFS-CENSUS-OK(empty-catch): Fall back conservatively to rectangular bounds.

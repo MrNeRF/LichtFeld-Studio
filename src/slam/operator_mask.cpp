@@ -140,11 +140,6 @@ namespace lfs::slam {
                    const std::function<void(double)>& progress, const core::nn::WeightFile& detector)
                 : reader_(reader), clock_(clock), span_(span), fps_((std::isfinite(clock.fps) && clock.fps > 0.0) ? clock.fps : 30.0), max_gap_(std::max<uint64_t>(2, static_cast<uint64_t>(std::ceil(fps_ * 0.75)))), lenses_(lenses), stop_(stop), progress_(progress), detector_(take(models::LlmDet::load(detector, Device::CUDA, DataType::Float16))) {
                 eligible_ = resolveOperatorMaskOrdinals(span_, clock_);
-                eligible_local_set_.reserve(eligible_.size());
-                for (const auto& [ord, t] : eligible_) {
-                    (void)t;
-                    eligible_local_set_.insert(ord);
-                }
                 const std::array phrase{std::vector<int>(kPersonPhrase.begin(), kPersonPhrase.end())};
                 text_ = take(detector_.encode(phrase));
                 LFS_CUDA_CHECK(cudaStreamSynchronize(stream_.value));
@@ -392,23 +387,8 @@ namespace lfs::slam {
             }
 
             bool isEligibleObservation(const RigVideoFrame& frame, uint64_t& out_global_ord) const {
-                out_global_ord = sourceFrame(frame);
-                if (out_global_ord < span_.clip_first || out_global_ord >= span_.clip_stop)
-                    return false;
-                if (eligible_.empty())
-                    return false;
-                const uint64_t local_ord = out_global_ord - span_.clip_first;
-                if (frame.reader_source_frame_index.has_value())
-                    return eligible_local_set_.contains(local_ord);
-                if (eligible_local_set_.contains(local_ord))
-                    return true;
-                if (local_ord < eligible_.front().first || local_ord > eligible_.back().first)
-                    return false;
-                if (span_.segments.empty())
-                    return false;
-                return std::ranges::any_of(span_.segments, [&](const auto& seg) {
-                    return frame.timestamp >= seg.first - 1e-4 && frame.timestamp <= seg.second + 1e-4;
-                });
+                return isOperatorObservationEligible(
+                    span_, eligible_, clock_, frame.timestamp, frame.reader_source_frame_index, out_global_ord);
             }
 
             const RigVideoOptions& reader_;
@@ -417,7 +397,6 @@ namespace lfs::slam {
             double fps_ = 30.0;
             uint64_t max_gap_ = 0;
             std::vector<std::pair<uint64_t, double>> eligible_;
-            std::unordered_set<uint64_t> eligible_local_set_;
             std::array<bool, 2> lenses_;
             std::stop_token stop_;
             const std::function<void(double)>& progress_;
@@ -586,6 +565,41 @@ namespace lfs::slam {
                 probes.push_back(eligible[idx]);
         }
         return probes;
+    }
+
+    bool isOperatorObservationEligible(
+        const OperatorMaskSpan& span,
+        const std::span<const std::pair<uint64_t, double>> eligible,
+        const SourceFrameClock clock,
+        const double timestamp,
+        const std::optional<uint64_t> reader_source_frame_index,
+        uint64_t& out_global_ord) {
+        if (!std::isfinite(timestamp) || eligible.empty())
+            return false;
+        out_global_ord = reader_source_frame_index
+                             ? (clock.start_frame + *reader_source_frame_index)
+                             : clock.at(timestamp);
+        if (out_global_ord < span.clip_first || out_global_ord >= span.clip_stop)
+            return false;
+        const uint64_t local_ord = out_global_ord - span.clip_first;
+        const auto it = std::lower_bound(
+            eligible.begin(), eligible.end(), local_ord,
+            [](const auto& entry, const uint64_t target) { return entry.first < target; });
+        if (it == eligible.end() || it->first != local_ord)
+            return false;
+        if (!span.segments.empty()) {
+            const bool inside_segment = std::ranges::any_of(span.segments, [&](const auto& seg) {
+                return timestamp >= seg.first - 1e-4 && timestamp <= seg.second + 1e-4;
+            });
+            if (!inside_segment)
+                return false;
+        }
+        if (!reader_source_frame_index.has_value()) {
+            const double fps = (std::isfinite(clock.fps) && clock.fps > 0.0) ? clock.fps : 30.0;
+            if (std::abs(timestamp - it->second) > 0.51 / fps)
+                return false;
+        }
+        return true;
     }
 
     OperatorMasks findOperatorMasks(const RigVideoOptions& reader, const SourceFrameClock clock,

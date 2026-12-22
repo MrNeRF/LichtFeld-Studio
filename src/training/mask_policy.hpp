@@ -44,4 +44,28 @@ namespace lfs::training {
         return invert && mode != lfs::core::param::MaskMode::SegmentAndIgnore;
     }
 
+    struct FisheyeMaskAperturePolicy {
+        bool shrinks_aperture = false;
+        bool invert = false;
+        float active_threshold = 0.0f;
+    };
+
+    // Resolves whether the training mask mode actually ignores RGB outside the mask, and if so
+    // the exact inversion and minimum active-pixel threshold matching training loss semantics.
+    [[nodiscard]] inline constexpr FisheyeMaskAperturePolicy fisheye_mask_aperture_policy(
+        const lfs::core::param::MaskMode mode,
+        const bool invert_masks,
+        const float mask_threshold) noexcept {
+        if (ignored_below(mode, mask_threshold) <= 0.0f)
+            return {};
+        const float thresh = (mode == lfs::core::param::MaskMode::SegmentAndIgnore)
+                                 ? lfs::core::kMaskIgnoreSegmentThreshold
+                                 : (binarizes_mask(mode, mask_threshold) ? mask_threshold : 0.0f);
+        return {
+            .shrinks_aperture = true,
+            .invert = training_inverts_masks(mode, invert_masks),
+            .active_threshold = thresh,
+        };
+    }
+
 } // namespace lfs::training

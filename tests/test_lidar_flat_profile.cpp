@@ -5881,27 +5881,29 @@ namespace {
 
         // Support shell must match between compacted and uncompacted: preserve on-plane splats
         // (both foreground and slanted background) and kill an off-surface floater.
-        Tensor means = Tensor::from_vector(
+        Tensor means_c = Tensor::from_vector(
             {-0.25f, 0.10f, 1.5f + 0.15f * (-0.25f) + 0.005f,
              0.60f, -0.40f, 3.2f + 0.35f * 0.60f - 0.25f * (-0.40f) + 0.005f,
              0.0f, 0.0f, 9.0f},
             {3, 3}, Device::CUDA);
+        Tensor means_u = means_c.clone();
         Tensor raw_op_c = Tensor::from_vector({2.0f, 2.0f, 2.0f}, {3, 1}, Device::CUDA);
         Tensor raw_op_u = raw_op_c.clone();
         Tensor scales_c = Tensor::full({3, 3}, std::log(0.02f), Device::CUDA);
         Tensor scales_u = scales_c.clone();
-        Tensor rots = Tensor::from_vector(
+        Tensor rots_c = Tensor::from_vector(
             {1.0f, 0.0f, 0.0f, 0.0f,
              1.0f, 0.0f, 0.0f, 0.0f,
              1.0f, 0.0f, 0.0f, 0.0f},
             {3, 4}, Device::CUDA);
+        Tensor rots_u = rots_c.clone();
         Tensor frozen = Tensor::zeros_bool({3}, Device::CUDA);
         Tensor deleted = Tensor::zeros_bool({3}, Device::CUDA);
         const size_t killed_c = projector.enforce_support_shell(
-            means, raw_op_c, scales_c, rots, frozen, deleted, /*allow_distant_sky=*/false, nullptr,
+            means_c, raw_op_c, scales_c, rots_c, frozen, deleted, /*allow_distant_sky=*/false, nullptr,
             /*project_surface=*/true, /*readback_count=*/true);
         const size_t killed_u = projector_uncompacted.enforce_support_shell(
-            means, raw_op_u, scales_u, rots, frozen, deleted, /*allow_distant_sky=*/false, nullptr,
+            means_u, raw_op_u, scales_u, rots_u, frozen, deleted, /*allow_distant_sky=*/false, nullptr,
             /*project_surface=*/true, /*readback_count=*/true);
         EXPECT_EQ(killed_c, 1u);
         EXPECT_EQ(killed_u, 1u);
@@ -5945,11 +5947,11 @@ namespace {
         EXPECT_GT(far_count, 500u);
         EXPECT_GT(max_d - min_d, 1.5f);
 
-        // Early exit in sweep_freespace_floaters (swept_views < min_violations) must release
-        // all temporary sweep and freespace buffers cleanly via scope-exit guard.
+        // Early exit in sweep_freespace_floaters (swept_views < min_violations) must allocate
+        // scratch and then release all temporary sweep and freespace buffers via scope-exit guard.
         const size_t swept_early = projector.sweep_freespace_floaters(
-            cams, means, raw_op_c, frozen, deleted, /*min_violations=*/3, /*max_views=*/1,
-            /*max_sweep_dim=*/64, /*logit_penalty=*/-2.0f);
+            cams, means_c, raw_op_c, frozen, deleted, /*max_views=*/1, /*max_sweep_dim=*/64,
+            /*min_violations=*/3, /*logit_penalty=*/-2.0f);
         EXPECT_EQ(swept_early, 0u);
         EXPECT_FALSE(projector.has_sweep_buffers());
         EXPECT_FALSE(projector.has_freespace_buffers());

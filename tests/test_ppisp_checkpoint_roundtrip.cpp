@@ -365,6 +365,25 @@ namespace {
             register_test_frames(target);
             EXPECT_THROW(target.deserialize_vignetting_steps(in), std::runtime_error) << bad_count;
         }
+
+        // Main PPISP checkpoint step_ must enforce the same upper bound to prevent step_ + 1 overflow.
+        std::stringstream full_ckpt(std::ios::in | std::ios::out | std::ios::binary);
+        source.serialize(full_ckpt);
+        const std::string full_bytes = full_ckpt.str();
+        // Header: magic(4) + version(4) + num_cameras(4) + num_frames(4) + config_schema(4) + config_size(4) + config_v3(100)
+        constexpr size_t kStepOffset = 4 * 6 + 100;
+        ASSERT_GT(full_bytes.size(), kStepOffset + sizeof(int64_t));
+        for (const int64_t bad_step : {
+                 int64_t{-1},
+                 PPISP::kMaxOptimizerSteps + 1,
+                 std::numeric_limits<int64_t>::max(),
+             }) {
+            std::string corrupted = full_bytes;
+            std::memcpy(corrupted.data() + kStepOffset, &bad_step, sizeof(bad_step));
+            std::istringstream in(corrupted, std::ios::binary);
+            PPISP target(100);
+            EXPECT_THROW(target.deserialize(in), std::runtime_error) << bad_step;
+        }
     }
 
 } // namespace
