@@ -269,6 +269,24 @@ namespace lfs::slam {
                 return {std::move(decoded)};
             }
 
+            std::shared_ptr<std::vector<float>> acquireDepth() const {
+                {
+                    std::lock_guard lock(mutex_);
+                    if (auto cached = hot_.lock()) {
+                        auto* depth_ptr = &cached->depth;
+                        return std::shared_ptr<std::vector<float>>(std::move(cached), depth_ptr);
+                    }
+                }
+                if (!meta_.depth_bytes || !depth_blob_ || (meta_.depth_bytes % sizeof(float)) != 0)
+                    return {};
+                auto out = std::make_shared<std::vector<float>>(meta_.depth_bytes / sizeof(float));
+                const size_t written = ZSTD_decompress(out->data(), meta_.depth_bytes,
+                                                       depth_blob_->data(), depth_blob_->size());
+                if (ZSTD_isError(written) || written != meta_.depth_bytes)
+                    return {};
+                return out;
+            }
+
             const Metadata& metadata() const { return meta_; }
             size_t compressed_bytes() const {
                 return (depth_blob_ ? depth_blob_->size() : 0) +
@@ -2169,6 +2187,14 @@ namespace lfs::slam {
                     v.accepted_normal_shape.elements() != size_t(height) * width * 3)
                     throw std::runtime_error("Accepted depth payload has no valid normal shape");
                 const auto normal_shape = v.accepted_normal_shape;
+                in.materialize_depth = [payload, width, height] {
+                    auto depth_vec = payload->acquireDepth();
+                    if (!depth_vec || depth_vec->size() != size_t(height) * size_t(width))
+                        throw std::runtime_error("accepted depth payload decode failed");
+                    float* data = depth_vec->data();
+                    return Tensor::from_external_owner(data, {size_t(height), size_t(width)}, Device::CPU,
+                                                       DataType::Float32, std::static_pointer_cast<void>(depth_vec));
+                };
                 in.materialize_depth_normal = [payload, width, height, normal_shape] {
                     auto lease = payload->acquire();
                     if (!lease.owner)
@@ -2202,6 +2228,8 @@ namespace lfs::slam {
                     in.materialize_depth = [depth] { return depth; };
                     in.materialize_depth_normal = [payload, depth, width, height] {
                         auto lease = payload->acquire();
+                        if (!lease.owner)
+                            throw std::runtime_error("learned raw normal payload decode failed");
                         auto normal = Tensor::from_external_owner(lease.owner->normal_data(),
                                                                   {size_t(height), size_t(width), 3}, Device::CPU, DataType::Float32,
                                                                   std::static_pointer_cast<void>(lease.owner));
@@ -5976,8 +6004,8 @@ namespace lfs::slam {
             diag.fusion_progress_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         };
 
-        // The preview volume accumulates atomically. For an ordered projective
-        // export, derive leveling from the final ray-ordered normals instead.
+        // The preview volume accumulates atomically. After canonical TSDF surface
+        // consolidation, derive leveling from the consolidated normals instead.
         const auto update_visual_gravity = [&](const DepthFusionResult& result) {
             if ((state.gravity_alignment.source != GravitySource::Imu || state.gravity_alignment.stabilized_imu) &&
                 result.normals.is_valid() && result.normals.ndim() == 2 &&
@@ -6010,10 +6038,6 @@ namespace lfs::slam {
 
         const auto configure_consolidation_parameters = [&](SurfaceConsolidationParameters& parameters) {
             parameters.remove_outliers = p.surface_consolidation == SurfaceConsolidationMode::On;
-            parameters.projective_surfels = !rig_fusion && parameters.remove_outliers &&
-                                            p.fusion_consistency.surface_policy == SurfacePolicy::Balanced;
-            parameters.tsdf_surface = rig_fusion && parameters.remove_outliers &&
-                                      p.fusion_consistency.surface_policy == SurfacePolicy::Balanced;
             if (parameters.remove_outliers) {
                 parameters.carve_support_band = 0.030f;
                 parameters.carve_see_through_margin = 0.052f;
@@ -6143,8 +6167,6 @@ namespace lfs::slam {
                     if (finishing_drain) {
                         const std::vector<const CachedView*> sources(accepted.begin(), accepted.end());
                         calibrate_learned_fusion_inputs(fusion, sources);
-                        if (consolidation_parameters.projective_surfels || consolidation_parameters.tsdf_surface)
-                            assign_fusion_neighbors(fusion, sources, float(span));
                     }
                     update_visual_gravity(result);
                     if (state.gravity_alignment.available && gravityDirectionValid(state.gravity_alignment.down_map)) {
@@ -6326,8 +6348,6 @@ namespace lfs::slam {
                         if (finishing_drain) {
                             const std::vector<const CachedView*> sources(accepted.begin(), accepted.end());
                             calibrate_learned_fusion_inputs(fusion, sources);
-                            if (consolidation_parameters.projective_surfels)
-                                assign_fusion_neighbors(fusion, sources, float(span));
                         }
                     }
                     update_visual_gravity(result);
@@ -6583,7 +6603,6 @@ namespace lfs::slam {
             Mode mode = Mode::NormalsOnly;
             int width = 0, height = 0;
             float fx = 0.f, fy = 0.f, cx = 0.f, cy = 0.f;
-            bool monocular = false;
             double p_eff = 1.0;
             double q_eff = 0.0;
             double lz_lo = 0.0;
@@ -6705,8 +6724,8 @@ namespace lfs::slam {
                     raw_d = raw_d.contiguous();
                 return model->applyDepth(raw_d, conf_copy);
             };
-            input.materialize_depth_normal = [model, base_dn, eager_d, eager_n, conf_copy]() -> std::pair<Tensor, Tensor> {
-                auto planes = base_dn ? base_dn() : std::pair{eager_d, eager_n};
+            input.materialize_depth_normal = [model, base_dn, base_d, eager_d, eager_n, conf_copy]() -> std::pair<Tensor, Tensor> {
+                auto planes = base_dn ? base_dn() : std::pair{base_d ? base_d() : eager_d, eager_n};
                 Tensor raw_d = std::move(planes.first);
                 Tensor raw_n = std::move(planes.second);
                 if (!raw_d.is_valid())
@@ -6716,8 +6735,6 @@ namespace lfs::slam {
                 if (!raw_d.is_contiguous())
                     raw_d = raw_d.contiguous();
                 Tensor out_d = model->applyDepth(raw_d, conf_copy);
-                if (model->monocular)
-                    return {std::move(out_d), std::move(raw_n)};
                 if (raw_n.is_valid()) {
                     if (raw_n.device() != Device::CPU)
                         raw_n = raw_n.to(Device::CPU);
@@ -6740,7 +6757,6 @@ namespace lfs::slam {
                 model->fy = input.fy;
                 model->cx = input.cx;
                 model->cy = input.cy;
-                model->monocular = input.monocular;
                 install_lazy(std::move(model));
             }
             return report;
@@ -6949,7 +6965,6 @@ namespace lfs::slam {
         stage1_model.fy = input.fy;
         stage1_model.cx = input.cx;
         stage1_model.cy = input.cy;
-        stage1_model.monocular = input.monocular;
         stage1_model.p_eff = p_eff;
         stage1_model.q_eff = q_eff;
 

@@ -13,13 +13,16 @@
 #include <core/tensor/internal/cuda_stream_context.hpp>
 #include <cstdint>
 #include <cstring>
+#include <cuda/atomic>
 #include <cuda_runtime.h>
 #include <limits>
 #include <map>
+#include <memory>
 #include <new>
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <thrust/binary_search.h>
 #include <thrust/count.h>
 #include <thrust/device_ptr.h>
@@ -1171,6 +1174,25 @@ namespace lfs::slam {
             const int z = int(floorf((points[3 * i + 2] - origin.z) / cell_side));
             keys[i] = static_cast<int64_t>(consolidation_cell_key(x, y, z));
             indices[i] = int(i);
+        }
+        __global__ void mark_sorted_key_boundaries_kernel(const int64_t* keys, size_t count, int* boundaries) {
+            const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i > count)
+                return;
+            if (i == count) {
+                boundaries[i] = 0;
+                return;
+            }
+            boundaries[i] = (i == 0 || keys[i] != keys[i - 1]) ? 1 : 0;
+        }
+        __global__ void scatter_unique_cells_kernel(const int64_t* keys, const int* offsets, size_t count,
+                                                    int64_t* unique_keys, int* starts) {
+            const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= count || offsets[i + 1] == offsets[i])
+                return;
+            const int dst = offsets[i];
+            unique_keys[dst] = keys[i];
+            starts[dst] = int(i);
         }
         __device__ bool consolidation_neighbour(const float* points, const float* normals, int id, float3 p, float3 n,
                                                 float radius_squared, float3& q, float3& qn, float& t) {
@@ -2700,9 +2722,20 @@ namespace lfs::slam {
             return sky_pixels > 0 ? binary : Tensor{};
         }
 
-#include "projective_surfels.inl"
 #include "tsdf_surface.inl"
     } // namespace
+
+    bool reconstructTsdfSurface(DepthFusionResult& result, std::span<const DepthFusionInput> views,
+                                const float scene_span, std::stop_token stop) {
+        const auto stream = current_stream();
+        if (result.points.is_valid())
+            home_cuda(result.points, stream);
+        if (result.normals.is_valid())
+            home_cuda(result.normals, stream);
+        if (result.colors.is_valid())
+            home_cuda(result.colors, stream);
+        return build_tsdf_surface(result, views, scene_span, stream, stop);
+    }
 
     void consolidateDepthSurface(DepthFusionResult& result, std::span<const glm::vec3> camera_centers,
                                  float scene_span, std::stop_token stop,
@@ -2750,34 +2783,20 @@ namespace lfs::slam {
             return;
         const auto started = std::chrono::steady_clock::now();
         const auto stream = current_stream();
-        // Establish stream ordering on existing CUDA tensors before TSDF/projective readers inspect them.
-        if (result.points.is_valid())
-            home_cuda(result.points, stream);
-        if (result.normals.is_valid())
-            home_cuda(result.normals, stream);
-        if (result.colors.is_valid())
-            home_cuda(result.colors, stream);
         std::array<size_t, 4> tsdf_level_points{};
-        if (parameters.tsdf_surface &&
-            build_tsdf_surface(result, views, scene_span, stream, stop)) {
+        if (parameters.remove_outliers && views.size() >= 2 &&
+            reconstructTsdfSurface(result, views, scene_span, stop)) {
             tsdf_level_points = result.surface_consolidation.tsdf_level_points;
             count = result.points.shape()[0];
-            if (stop.stop_requested() || count == 0) {
-                result.surface_consolidation.seconds = std::chrono::duration<double>(
-                                                           std::chrono::steady_clock::now() - started)
-                                                           .count();
-                return;
-            }
-        } else if (parameters.projective_surfels &&
-                   build_projective_surface(result, views, scene_span, stream, stop)) {
-            count = result.points.shape()[0];
-            if (stop.stop_requested() || count == 0) {
+            if (count == 0) {
                 result.surface_consolidation.seconds = std::chrono::duration<double>(
                                                            std::chrono::steady_clock::now() - started)
                                                            .count();
                 return;
             }
         }
+        if (stop.stop_requested())
+            return;
         home_cuda(result.points, stream);
         home_cuda(result.normals, stream);
         home_cuda(result.colors, stream);
@@ -2944,15 +2963,16 @@ namespace lfs::slam {
                 note_free(hash_levels[lvl].bytes());
                 hash_levels[lvl] = {};
             }
-            // Reuse a single pair of scratch key buffers across all pyramid levels and
-            // size each level's retained unique_keys tightly to unique_count.
+            // Reuse a single pair of scratch buffers across all pyramid levels and
+            // build unique_keys + starts in one coalesced boundary scan.
             auto sort_keys_scratch = Tensor::empty({n}, Device::CUDA, DataType::Int64);
-            auto unique_scratch = Tensor::empty({n}, Device::CUDA, DataType::Int64);
+            auto boundary_offsets_scratch = Tensor::empty({n + 1}, Device::CUDA, DataType::Int32);
             home_cuda(sort_keys_scratch, stream);
-            home_cuda(unique_scratch, stream);
-            const size_t scratch_bytes = sort_keys_scratch.bytes() + unique_scratch.bytes();
+            home_cuda(boundary_offsets_scratch, stream);
+            const size_t scratch_bytes = sort_keys_scratch.bytes() + boundary_offsets_scratch.bytes();
             note_live(scratch_bytes);
             const size_t n_blocks = (n + block_size - 1) / block_size;
+            const size_t boundary_blocks = (n + 1 + block_size - 1) / block_size;
             for (int lvl = 0; lvl < hash_level_count; ++lvl) {
                 auto& level = hash_levels[lvl];
                 const float cs = pyramid_cell_sides[lvl];
@@ -2964,25 +2984,27 @@ namespace lfs::slam {
                 check(cudaGetLastError());
                 auto key_begin = thrust::device_pointer_cast(sort_keys_scratch.ptr<int64_t>());
                 auto index_begin = thrust::device_pointer_cast(level.sorted_indices.ptr<int>());
-                thrust::sequence(policy, index_begin, index_begin + n);
                 thrust::stable_sort_by_key(policy, key_begin, key_begin + n, index_begin);
-                check(cudaMemcpyAsync(unique_scratch.data_ptr(), sort_keys_scratch.data_ptr(),
-                                      sort_keys_scratch.bytes(), cudaMemcpyDeviceToDevice, stream));
-                auto unique_begin = thrust::device_pointer_cast(unique_scratch.ptr<int64_t>());
-                const auto unique_end = thrust::unique(policy, unique_begin, unique_begin + n);
-                level.unique_count = int(unique_end - unique_begin);
+                mark_sorted_key_boundaries_kernel<<<unsigned(boundary_blocks), unsigned(block_size), 0, stream>>>(
+                    sort_keys_scratch.ptr<int64_t>(), n, boundary_offsets_scratch.ptr<int>());
+                check(cudaGetLastError());
+                auto off_begin = thrust::device_pointer_cast(boundary_offsets_scratch.ptr<int>());
+                thrust::exclusive_scan(policy, off_begin, off_begin + n + 1, off_begin);
+                int unique_count = 0;
+                check(cudaMemcpyAsync(&unique_count, boundary_offsets_scratch.ptr<int>() + n, sizeof(unique_count),
+                                      cudaMemcpyDeviceToHost, stream));
+                check(cudaStreamSynchronize(stream));
+                level.unique_count = unique_count;
                 level.unique_keys = Tensor::empty({size_t(std::max(1, level.unique_count))}, Device::CUDA, DataType::Int64);
-                home_cuda(level.unique_keys, stream);
-                if (level.unique_count > 0) {
-                    check(cudaMemcpyAsync(level.unique_keys.data_ptr(), unique_scratch.data_ptr(),
-                                          size_t(level.unique_count) * sizeof(int64_t), cudaMemcpyDeviceToDevice, stream));
-                }
                 level.starts = Tensor::empty({size_t(level.unique_count) + 1}, Device::CUDA, DataType::Int32);
+                home_cuda(level.unique_keys, stream);
                 home_cuda(level.starts, stream);
-                auto tight_unique_begin = thrust::device_pointer_cast(level.unique_keys.ptr<int64_t>());
-                thrust::lower_bound(policy, key_begin, key_begin + n, tight_unique_begin,
-                                    tight_unique_begin + level.unique_count,
-                                    thrust::device_pointer_cast(level.starts.ptr<int>()));
+                if (level.unique_count > 0) {
+                    scatter_unique_cells_kernel<<<unsigned(n_blocks), unsigned(block_size), 0, stream>>>(
+                        sort_keys_scratch.ptr<int64_t>(), boundary_offsets_scratch.ptr<int>(), n,
+                        level.unique_keys.ptr<int64_t>(), level.starts.ptr<int>());
+                    check(cudaGetLastError());
+                }
                 const int count_as_int = int(n);
                 check(cudaMemcpyAsync(level.starts.ptr<int>() + level.unique_count, &count_as_int, sizeof(count_as_int),
                                       cudaMemcpyHostToDevice, stream));
