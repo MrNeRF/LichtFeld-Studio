@@ -781,8 +781,13 @@ namespace lfs::slam {
                 !options.capture_source->frameTimes(0).empty();
             const std::vector<double>* src_times =
                 use_source_times ? &options.capture_source->frameTimes(0) : nullptr;
+            auto timeline_infos = clipTimelineInfos();
+            for (size_t i = 0; i < clip_entries.size() && !stop.stop_requested(); ++i) {
+                if (!clip_entries[i].metadata->vi_mcap && clip_entries[i].duration > 0.0)
+                    timeline_infos[i].frame_times = readRigPresentationTimes(clipReaderOptions(clip_entries[i]), stop);
+            }
             const auto planned_spans = planOperatorMaskSpans(
-                clipTimelineInfos(), options.range, total_duration, begin,
+                timeline_infos, options.range, total_duration, begin,
                 target_fps, options.maximum_frames, src_times);
 
             std::array<std::vector<CaptureMaskSpec::AutomaticMask>, 2> collected;

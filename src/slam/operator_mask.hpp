@@ -60,6 +60,9 @@ namespace lfs::slam {
         // strictly to these ordinals instead of approximating budgets in seconds.
         std::vector<uint64_t> eligible_frames;
         std::vector<double> eligible_times;
+        // True when eligible_times come from authoritative container presentation timestamps
+        // (or explicit source frame times), enabling sub-millisecond timestamp matching on VFR clips.
+        bool exact_timestamps = false;
     };
 
     struct RigClipTimelineInfo {
@@ -69,6 +72,8 @@ namespace lfs::slam {
         double fps = 30.0;
         uint64_t frame_count = 0;
         bool skip_mask_probe = false;
+        // Optional per-clip local rig presentation timestamps (seconds, matching RigVideo::next).
+        std::vector<double> frame_times;
     };
 
     enum class RigFrameDecision : uint8_t {

@@ -137,4 +137,10 @@ namespace lfs::slam {
         std::unique_ptr<Impl> impl_;
     };
 
+    // Demuxes exact rig-clock local presentation timestamps (seconds, matching RigVideo::next()
+    // ordering and common_end_time) without decoding frames. Returns empty for image sequences
+    // or containers without strict presentation timestamps.
+    [[nodiscard]] std::vector<double> readRigPresentationTimes(
+        const RigVideoOptions& options, std::stop_token stop = {});
+
 } // namespace lfs::slam

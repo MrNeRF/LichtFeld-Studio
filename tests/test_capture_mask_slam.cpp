@@ -1143,4 +1143,78 @@ namespace {
         EXPECT_EQ(planned, decoded);
     }
 
+    TEST(CaptureMaskSlamTest, PlanOperatorMaskSpansMatchesNonuniformPresentationTimestampsAndRejectsUnselectedFrame) {
+        // 1. Real VFR container check: readRigPresentationTimes must match RigVideo::next() frame-for-frame
+        //    on a real nonuniform-PTS MP4 (320x160 packed side-by-side, frames at 0, 1/60, 2/60, 0.3 s).
+        const auto vfr_path = std::filesystem::path(__FILE__).parent_path() / "fixtures" / "panorama-vfr.mp4";
+        if (lfs::core::native_fs::exists(vfr_path)) {
+            RigVideoOptions ropts;
+            ropts.cameras[0].path = vfr_path;
+            ropts.cameras[0].video_stream_index = 0;
+            ropts.cameras[1].path = vfr_path;
+            ropts.cameras[1].video_stream_index = 0;
+            ropts.packed_layout = PackedFisheyeLayout::SideBySide;
+            ropts.processing_width_per_camera = 160;
+            ropts.decoding.decoder = VideoDecoder::Software;
+            const auto demux_times = readRigPresentationTimes(ropts);
+            ASSERT_EQ(demux_times.size(), 4u);
+            RigVideo reader(ropts);
+            RigVideoFrame frame;
+            std::vector<double> decoded_times;
+            while (reader.next(frame, 0.0))
+                decoded_times.push_back(frame.timestamp);
+            ASSERT_EQ(decoded_times.size(), demux_times.size());
+            for (size_t i = 0; i < demux_times.size(); ++i)
+                EXPECT_NEAR(demux_times[i], decoded_times[i], 1e-6);
+        }
+
+        // 2. Nonuniform PTS perturbation on the 3-clip fixture:
+        //    Give clip 2 local frame 10 a presentation timestamp of 0.331333 instead of 0.333333.
+        //    After selecting frame 7 (0.233333), next_time = 0.332333 skips frame 10 and selects 7, 11, 14.
+        //    Planner must match decode (7, 11, 14) and detector eligibility must reject frame 10 (0.331333).
+        auto make_uniform = [](const size_t n, const double fps) {
+            std::vector<double> t(n);
+            for (size_t i = 0; i < n; ++i)
+                t[i] = double(i) / fps;
+            return t;
+        };
+        std::vector<RigClipTimelineInfo> clips = {
+            {.start_offset = 0.0, .start_frame = 0, .duration = 1.0, .fps = 30.0, .frame_count = 30, .frame_times = make_uniform(30, 30.0)},
+            {.start_offset = 1.0, .start_frame = 30, .duration = 1.0, .fps = 30.0, .frame_count = 30, .frame_times = make_uniform(30, 30.0)},
+            {.start_offset = 2.0, .start_frame = 60, .duration = 1.0, .fps = 30.0, .frame_count = 30, .frame_times = make_uniform(30, 30.0)},
+        };
+        clips[2].frame_times[10] = 0.331333;
+
+        lfs::io::CaptureRange range;
+        range.in_time = 0.0;
+        range.out_time = 3.0;
+        range.excludeSpan(0.99, 2.21, 3.0);
+
+        const auto spans = planOperatorMaskSpans(
+            clips, range, /*total_duration=*/3.0, /*initial_seek_time=*/0.0,
+            /*target_fps=*/10.0, /*maximum_frames=*/13);
+        ASSERT_EQ(spans.size(), 3u);
+        EXPECT_TRUE(spans[2].exact_timestamps);
+        EXPECT_EQ(spans[2].eligible_frames, (std::vector<uint64_t>{7, 11, 14}));
+
+        const SourceFrameClock clip2_clock{60, 30.0};
+        const auto eligible = resolveOperatorMaskOrdinals(spans[2], clip2_clock);
+        ASSERT_EQ(eligible.size(), 3u);
+
+        uint64_t global_ord = 0;
+        // Perturbed unselected frame 10 must be rejected even without reader_source_frame_index.
+        EXPECT_FALSE(isOperatorObservationEligible(
+            spans[2], eligible, clip2_clock, /*timestamp=*/0.331333, std::nullopt, global_ord));
+        // Selected frames 7, 11, 14 must be accepted at their exact presentation timestamps.
+        EXPECT_TRUE(isOperatorObservationEligible(
+            spans[2], eligible, clip2_clock, clips[2].frame_times[7], std::nullopt, global_ord));
+        EXPECT_EQ(global_ord, 67u);
+        EXPECT_TRUE(isOperatorObservationEligible(
+            spans[2], eligible, clip2_clock, clips[2].frame_times[11], std::nullopt, global_ord));
+        EXPECT_EQ(global_ord, 71u);
+        EXPECT_TRUE(isOperatorObservationEligible(
+            spans[2], eligible, clip2_clock, clips[2].frame_times[14], std::nullopt, global_ord));
+        EXPECT_EQ(global_ord, 74u);
+    }
+
 } // namespace

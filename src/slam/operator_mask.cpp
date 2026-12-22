@@ -155,7 +155,7 @@ namespace lfs::slam {
                 seen_frames.reserve(targets.size());
                 size_t probes = 0;
                 const double seek_margin = 0.5 / fps_;
-                const double min_margin = 0.25 / fps_;
+                const double min_margin = span_.exact_timestamps ? 1e-4 : (0.25 / fps_);
                 for (size_t i = 0; i < targets.size() && !stop_.stop_requested(); ++i) {
                     const double time = targets[i].second;
                     RigVideoFrame frame;
@@ -213,7 +213,7 @@ namespace lfs::slam {
                 std::unordered_set<uint64_t> seen_frames;
                 seen_frames.reserve(track_targets.size());
                 const double seek_margin = 0.5 / fps_;
-                const double min_margin = 0.25 / fps_;
+                const double min_margin = span_.exact_timestamps ? 1e-4 : (0.25 / fps_);
                 double last_decoded_t = -std::numeric_limits<double>::infinity();
 
                 const auto decode = [&] {
@@ -514,7 +514,7 @@ namespace lfs::slam {
             out.reserve(span.eligible_frames.size());
             for (size_t i = 0; i < span.eligible_frames.size(); ++i) {
                 const uint64_t ord = span.eligible_frames[i];
-                if (ord >= clip_len)
+                if (!span.exact_timestamps && ord >= clip_len)
                     continue;
                 const double t = (i < span.eligible_times.size() && std::isfinite(span.eligible_times[i]))
                                      ? span.eligible_times[i]
@@ -576,6 +576,36 @@ namespace lfs::slam {
         uint64_t& out_global_ord) {
         if (!std::isfinite(timestamp) || eligible.empty())
             return false;
+        if (span.exact_timestamps && !reader_source_frame_index.has_value()) {
+            const auto it = std::lower_bound(
+                eligible.begin(), eligible.end(), timestamp,
+                [](const auto& entry, const double target) { return entry.second < target; });
+            auto best = eligible.end();
+            double best_diff = std::numeric_limits<double>::infinity();
+            if (it != eligible.end()) {
+                best = it;
+                best_diff = std::abs(it->second - timestamp);
+            }
+            if (it != eligible.begin()) {
+                const auto prev = std::prev(it);
+                const double prev_diff = std::abs(prev->second - timestamp);
+                if (prev_diff < best_diff) {
+                    best = prev;
+                    best_diff = prev_diff;
+                }
+            }
+            if (best == eligible.end() || best_diff > 1e-4)
+                return false;
+            out_global_ord = span.clip_first + best->first;
+            return true;
+        }
+        if (!span.exact_timestamps && !span.segments.empty()) {
+            const bool inside_segment = std::ranges::any_of(span.segments, [&](const auto& seg) {
+                return timestamp >= seg.first - 1e-4 && timestamp <= seg.second + 1e-4;
+            });
+            if (!inside_segment)
+                return false;
+        }
         out_global_ord = reader_source_frame_index
                              ? (clock.start_frame + *reader_source_frame_index)
                              : clock.at(timestamp);
@@ -587,14 +617,10 @@ namespace lfs::slam {
             [](const auto& entry, const uint64_t target) { return entry.first < target; });
         if (it == eligible.end() || it->first != local_ord)
             return false;
-        if (!span.segments.empty()) {
-            const bool inside_segment = std::ranges::any_of(span.segments, [&](const auto& seg) {
-                return timestamp >= seg.first - 1e-4 && timestamp <= seg.second + 1e-4;
-            });
-            if (!inside_segment)
+        if (span.exact_timestamps) {
+            if (std::abs(timestamp - it->second) > 1e-4)
                 return false;
-        }
-        if (!reader_source_frame_index.has_value()) {
+        } else if (!reader_source_frame_index.has_value()) {
             const double fps = (std::isfinite(clock.fps) && clock.fps > 0.0) ? clock.fps : 30.0;
             if (std::abs(timestamp - it->second) > 0.51 / fps)
                 return false;
@@ -838,16 +864,22 @@ namespace lfs::slam {
                 c.frame_count > 0
                     ? c.frame_count
                     : static_cast<uint64_t>(std::max<int64_t>(0, std::llround(c.duration * src_fps)));
+            const bool has_clip_times = !c.frame_times.empty();
+            const uint64_t iter_count = has_clip_times ? static_cast<uint64_t>(c.frame_times.size()) : fcount;
             const bool clip_has_src_times =
-                source_frame_times != nullptr && (c.start_frame + fcount) <= source_frame_times->size();
+                !has_clip_times && source_frame_times != nullptr && (c.start_frame + fcount) <= source_frame_times->size();
             const double clip_src_t0 = clip_has_src_times ? (*source_frame_times)[c.start_frame] : 0.0;
+            if (has_clip_times)
+                spans[ci].exact_timestamps = true;
 
             bool jumped_or_stopped = false;
-            for (uint64_t local_idx = 0; local_idx < fcount; ++local_idx) {
+            for (uint64_t local_idx = 0; local_idx < iter_count; ++local_idx) {
                 const double local_t =
-                    clip_has_src_times
-                        ? std::max(0.0, (*source_frame_times)[c.start_frame + local_idx] - clip_src_t0)
-                        : double(local_idx) / src_fps;
+                    has_clip_times
+                        ? std::max(0.0, c.frame_times[local_idx])
+                        : (clip_has_src_times
+                               ? std::max(0.0, (*source_frame_times)[c.start_frame + local_idx] - clip_src_t0)
+                               : double(local_idx) / src_fps);
                 if (local_t + 1e-6 < state.local_next_time)
                     continue;
                 const auto step = state.evaluateFrame(local_t);

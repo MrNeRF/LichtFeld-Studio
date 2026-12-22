@@ -858,7 +858,7 @@ namespace tsdf_detail {
                     continue;
 
                 const float view_scale = (f.median_depth > 1e-4f && isfinite(f.median_depth)) ? f.median_depth : 1.0f;
-                const bool far_obs = pc.z >= 1.5f * view_scale;
+                const bool far_obs = obs_z >= 1.5f * view_scale;
                 const float sup_band = fmaxf(0.06f * pc.z, 2.0f * base_voxel);
                 if (fabsf(obs_z - pc.z) <= sup_band) {
                     phys_sup = true;

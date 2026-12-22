@@ -4363,6 +4363,92 @@ TEST(DepthFusionConsolidation, TsdfSurfaceUsesSourceMedianDepthForFarFieldSeeThr
     EXPECT_GT(bg_wall_pts, 64u);
 }
 
+TEST(DepthFusionConsolidation, TsdfSurfaceClassifiesFarFieldFromSourceDepthNotShiftedCrossing) {
+    using namespace lfs::slam;
+    // Boundary-crossing regression:
+    //   - 3 MVS foreground views observe a central patch at measured depth z = 1.00 m while their
+    //     view median depth is 0.668 m (far-field cutoff 1.5 * 0.668 = 1.002 m > 1.00 m -> NEAR-FIELD,
+    //     1.08 see-through threshold).
+    //   - 3 unobstructed MVS views observe z = 1.09 m through the same patch (> 1.08 * 1.00, < 1.10 * 1.0046).
+    //   - Free-space carving shifts the TSDF zero-crossing slightly past 1.002 m (~1.0046 m).
+    //   - All 6 cameras sit within a 4 cm radius (< 5 deg angular separation) so wide-parallax veto
+    //     cannot rescue a misclassified crossing.
+    //   - Classifying far-field from measured obs_z (matching initial fusion) keeps the patch near-field
+    //     and rejects the transient foreground ghost; classifying from reconstructed pc.z falsely keeps it.
+    constexpr int kW = 64, kH = 64;
+    constexpr float kF = 160.f, kCx = 32.f, kCy = 32.f;
+    auto rgb = lfs::core::Tensor::empty({size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::memset(rgb.data_ptr(), 150, rgb.bytes());
+    std::vector<float> nrm_v(kW * kH * 3, 0.f);
+    for (int i = 0; i < kW * kH; ++i)
+        nrm_v[3 * i + 2] = -1.f;
+    const auto nrm = lfs::core::Tensor::from_vector(nrm_v, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU);
+
+    std::vector<glm::vec3> cameras;
+    std::vector<DepthFusionInput> views;
+    for (int i = 0; i < 6; ++i) {
+        const bool is_fg = (i < 3);
+        const float angle = float(i) * (2.f * 3.14159265f / 6.f);
+        cameras.emplace_back(0.04f * std::cos(angle), 0.04f * std::sin(angle), 0.f);
+        std::vector<float> depth(kW * kH, 1.09f);
+        std::vector<float> conf(kW * kH, 1.0f);
+        if (is_fg) {
+            // Set outer surround (>55% of image pixels) to 0.668 m so the view median depth is 0.668 m
+            // (1.5 * 0.668 = 1.002 m) while the central world-space patch sits at z = 1.000 m.
+            for (int y = 0; y < kH; ++y) {
+                const float wy = cameras.back().y + (float(y) - kCy) / kF;
+                for (int x = 0; x < kW; ++x) {
+                    const float wx = cameras.back().x + (float(x) - kCx) / kF;
+                    if (std::abs(wx) <= 0.045f && std::abs(wy) <= 0.045f)
+                        depth[size_t(y) * kW + size_t(x)] = 1.00f;
+                    else if (x < 16 || x >= kW - 16 || y < 12 || y >= kH - 12)
+                        depth[size_t(y) * kW + size_t(x)] = 0.668f;
+                }
+            }
+        }
+        DepthFusionInput v;
+        v.depth = lfs::core::Tensor::from_vector(depth, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+        v.confidence = lfs::core::Tensor::from_vector(conf, {size_t(kH), size_t(kW)}, lfs::core::Device::CPU);
+        v.normal = nrm;
+        v.rgb = rgb;
+        v.width = kW;
+        v.height = kH;
+        v.fx = kF;
+        v.fy = kF;
+        v.cx = kCx;
+        v.cy = kCy;
+        v.rotation = glm::mat3(1.f);
+        v.center = cameras.back();
+        v.keyframe_id = uint32_t(i);
+        v.timestamp = double(i);
+        v.monocular = false;
+        views.push_back(std::move(v));
+    }
+
+    DepthFusionResult fused;
+    fused.points = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, 1.09f}, {1, 3}, lfs::core::Device::CUDA);
+    fused.normals = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, -1.f}, {1, 3}, lfs::core::Device::CUDA);
+    fused.colors = lfs::core::Tensor::from_vector(std::vector<float>{0.5f, 0.5f, 0.5f}, {1, 3}, lfs::core::Device::CUDA);
+    SurfaceConsolidationParameters params;
+    params.remove_outliers = false;
+    params.tsdf_surface = true;
+    params.tube_height_fraction = 0.f;
+    std::stop_source stop;
+    consolidateDepthSurface(fused, cameras, /*scene_span=*/0.5f, stop.get_token(), params, views);
+    const auto pts = fused.points.cpu().contiguous();
+    size_t fg_ghost_pts = 0;
+    size_t bg_wall_pts = 0;
+    for (size_t i = 0; i < pts.shape()[0]; ++i) {
+        const float* p = pts.ptr<float>() + 3 * i;
+        if (std::abs(p[0]) < 0.03f && std::abs(p[1]) < 0.03f && p[2] > 0.90f && p[2] < 1.04f)
+            ++fg_ghost_pts;
+        if (std::abs(p[0]) < 0.08f && std::abs(p[1]) < 0.08f && p[2] > 1.06f && p[2] < 1.12f)
+            ++bg_wall_pts;
+    }
+    EXPECT_EQ(fg_ghost_pts, 0u);
+    EXPECT_GT(bg_wall_pts, 16u);
+}
+
 TEST(DepthFusionConsolidation, TsdfSurfaceOverlappingRectifiedFacesAreOrderIndependent) {
     using namespace lfs::slam;
     // Two supporting physical photographs + two non-grazing contradictory photographs (no wide

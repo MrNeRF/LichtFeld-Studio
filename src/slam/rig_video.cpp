@@ -1,9 +1,12 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "rig_video.hpp"
+#include <core/logger.hpp>
 #include <core/native_fs.hpp>
+#include <core/path_utils.hpp>
 
 extern "C" {
+#include <libavformat/avformat.h>
 #include <libavutil/mathematics.h>
 }
 
@@ -477,5 +480,211 @@ namespace lfs::slam {
 
     const RigRecordingMetadata& RigVideo::metadata() const {
         return impl_->metadata;
+    }
+
+    std::vector<double> readRigPresentationTimes(const RigVideoOptions& options, std::stop_token stop) {
+        if (stop.stop_requested())
+            return {};
+        if (options.maximum_pair_skew_ns < 0)
+            return {};
+        for (const auto& input : options.cameras) {
+            if (input.path.empty() || input.video_stream_index < 0)
+                return {};
+        }
+        std::error_code ec;
+        if (lfs::core::native_fs::is_directory(options.cameras[0].path, ec) || ec)
+            return {};
+        const bool shared_container =
+            lfs::core::native_fs::equivalent(options.cameras[0].path, options.cameras[1].path, ec);
+        if (ec)
+            return {};
+        const bool same_track =
+            shared_container && options.cameras[0].video_stream_index == options.cameras[1].video_stream_index;
+        if (options.packed_layout &&
+            (!same_track ||
+             options.cameras[0].source_to_rig_offset_ns.value_or(0) !=
+                 options.cameras[1].source_to_rig_offset_ns.value_or(0)))
+            return {};
+        if (same_track && !options.packed_layout)
+            return {};
+        if (!shared_container &&
+            (!options.cameras[0].source_to_rig_offset_ns || !options.cameras[1].source_to_rig_offset_ns))
+            return {};
+
+        struct TrackPackets {
+            int64_t start_pts = AV_NOPTS_VALUE;
+            AVRational time_base{0, 1};
+            std::vector<int64_t> pts;
+        };
+
+        auto demux_tracks = [&](const std::filesystem::path& path,
+                                const std::vector<int>& stream_indices,
+                                std::vector<TrackPackets>& out_tracks) -> bool {
+            out_tracks.assign(stream_indices.size(), {});
+            AVFormatContext* raw = avformat_alloc_context();
+            if (!raw)
+                return false;
+            raw->interrupt_callback = {
+                [](void* opaque) { return int(static_cast<std::stop_token*>(opaque)->stop_requested()); },
+                &stop};
+            if (avformat_open_input(&raw, core::path_to_utf8(path).c_str(), nullptr, nullptr) < 0)
+                return false;
+            const auto close_fmt = [](AVFormatContext* ctx) { avformat_close_input(&ctx); };
+            const std::unique_ptr<AVFormatContext, decltype(close_fmt)> fmt(raw, close_fmt);
+            std::vector<int64_t> header_start_pts;
+            if (options.decoding.use_demux_timeline) {
+                header_start_pts.reserve(raw->nb_streams);
+                for (unsigned s = 0; s < raw->nb_streams; ++s)
+                    header_start_pts.push_back(raw->streams[s]->start_time);
+            }
+            if (!options.decoding.causal_replay && avformat_find_stream_info(raw, nullptr) < 0)
+                return false;
+            for (size_t ti = 0; ti < stream_indices.size(); ++ti) {
+                const int idx = stream_indices[ti];
+                if (idx < 0 || static_cast<unsigned>(idx) >= raw->nb_streams)
+                    return false;
+                const AVStream* stream = raw->streams[idx];
+                if (!stream || !stream->codecpar ||
+                    stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
+                    (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 ||
+                    stream->attached_pic.size > 0 ||
+                    stream->time_base.num <= 0 || stream->time_base.den <= 0)
+                    return false;
+                out_tracks[ti].time_base = stream->time_base;
+                out_tracks[ti].start_pts =
+                    (options.decoding.use_demux_timeline && static_cast<size_t>(idx) < header_start_pts.size())
+                        ? header_start_pts[static_cast<size_t>(idx)]
+                        : stream->start_time;
+            }
+            for (unsigned s = 0; s < raw->nb_streams; ++s) {
+                const bool keep = std::ranges::find(stream_indices, static_cast<int>(s)) != stream_indices.end();
+                if (!keep && raw->streams[s])
+                    raw->streams[s]->discard = AVDISCARD_ALL;
+            }
+            const auto free_pkt = [](AVPacket* pkt) { av_packet_free(&pkt); };
+            const std::unique_ptr<AVPacket, decltype(free_pkt)> packet(av_packet_alloc(), free_pkt);
+            if (!packet)
+                return false;
+            int status = AVERROR_EOF;
+            while (!stop.stop_requested() && (status = av_read_frame(raw, packet.get())) >= 0) {
+                for (size_t ti = 0; ti < stream_indices.size(); ++ti) {
+                    if (packet->stream_index != stream_indices[ti])
+                        continue;
+                    if (packet->flags & AV_PKT_FLAG_DISCARD)
+                        break;
+                    if (packet->pts == AV_NOPTS_VALUE) {
+                        av_packet_unref(packet.get());
+                        return false;
+                    }
+                    out_tracks[ti].pts.push_back(packet->pts);
+                    break;
+                }
+                av_packet_unref(packet.get());
+            }
+            if (stop.stop_requested() || status != AVERROR_EOF)
+                return false;
+            for (auto& track : out_tracks) {
+                if (track.pts.empty())
+                    return false;
+                std::ranges::sort(track.pts);
+                if (std::ranges::adjacent_find(track.pts) != track.pts.end())
+                    return false;
+            }
+            return true;
+        };
+
+        try {
+            std::array<TrackPackets, 2> tracks;
+            if (options.packed_layout) {
+                std::vector<TrackPackets> single;
+                if (!demux_tracks(options.cameras[0].path, {options.cameras[0].video_stream_index}, single))
+                    return {};
+                tracks[0] = std::move(single[0]);
+                tracks[1] = tracks[0];
+            } else if (shared_container) {
+                std::vector<TrackPackets> dual;
+                if (!demux_tracks(options.cameras[0].path,
+                                  {options.cameras[0].video_stream_index, options.cameras[1].video_stream_index},
+                                  dual))
+                    return {};
+                tracks[0] = std::move(dual[0]);
+                tracks[1] = std::move(dual[1]);
+            } else {
+                for (size_t i = 0; i < 2; ++i) {
+                    std::vector<TrackPackets> single;
+                    if (!demux_tracks(options.cameras[i].path, {options.cameras[i].video_stream_index}, single))
+                        return {};
+                    tracks[i] = std::move(single[0]);
+                }
+            }
+
+            std::array<int64_t, 2> offsets_ns{};
+            std::array<int64_t, 2> stream_start_ns{};
+            std::array<int64_t, 2> starts_in_rig{};
+            for (size_t i = 0; i < 2; ++i) {
+                offsets_ns[i] = options.cameras[i].source_to_rig_offset_ns.value_or(0);
+                if (tracks[i].start_pts == AV_NOPTS_VALUE) {
+                    if (!options.rig_time_origin_ns)
+                        return {};
+                    stream_start_ns[i] = 0;
+                } else {
+                    stream_start_ns[i] =
+                        to_nanoseconds(tracks[i].start_pts, tracks[i].time_base.num, tracks[i].time_base.den);
+                }
+                starts_in_rig[i] = checked_add(stream_start_ns[i], offsets_ns[i]);
+            }
+            const int64_t rig_origin_ns = options.rig_time_origin_ns.value_or(
+                std::min(starts_in_rig[0], starts_in_rig[1]));
+
+            const auto camera_timestamp = [&](const size_t cam, const double timestamp) {
+                const auto offset = checked_difference(
+                    rig_origin_ns, checked_add(stream_start_ns[cam], offsets_ns[cam]));
+                return std::max(0.0, timestamp + double(offset) * 1e-9);
+            };
+            const auto past_end = [&](const double timestamp) {
+                return options.common_end_time && timestamp + 1e-8 >= *options.common_end_time;
+            };
+
+            std::array<std::vector<int64_t>, 2> active_in_rig;
+            for (size_t i = 0; i < 2; ++i) {
+                const double tb = av_q2d(tracks[i].time_base);
+                const double start_sec = tracks[i].start_pts == AV_NOPTS_VALUE ? 0.0 : tracks[i].start_pts * tb;
+                const double min_t = camera_timestamp(i, 0.0);
+                active_in_rig[i].reserve(tracks[i].pts.size());
+                for (const int64_t pts : tracks[i].pts) {
+                    const double video_time = pts * tb - start_sec;
+                    if (video_time + 1e-6 < min_t)
+                        continue;
+                    if (past_end(std::max(0.0, video_time)))
+                        break;
+                    const int64_t src_ns =
+                        to_nanoseconds(pts, tracks[i].time_base.num, tracks[i].time_base.den);
+                    active_in_rig[i].push_back(checked_add(src_ns, offsets_ns[i]));
+                }
+            }
+
+            const size_t pair_count = std::min(active_in_rig[0].size(), active_in_rig[1].size());
+            if (pair_count == 0)
+                return {};
+            std::vector<double> times;
+            times.reserve(pair_count);
+            for (size_t k = 0; k < pair_count; ++k) {
+                const int64_t skew = checked_difference(active_in_rig[1][k], active_in_rig[0][k]);
+                const int64_t mag = skew == std::numeric_limits<int64_t>::min()
+                                        ? std::numeric_limits<int64_t>::max()
+                                        : std::abs(skew);
+                if (skew == std::numeric_limits<int64_t>::min() || mag > options.maximum_pair_skew_ns)
+                    return {};
+                const int64_t rig_ns = checked_difference(
+                    std::max(active_in_rig[0][k], active_in_rig[1][k]), rig_origin_ns);
+                if (rig_ns < 0)
+                    return {};
+                times.push_back(double(rig_ns) * 1e-9);
+            }
+            return times;
+        } catch (const std::exception& e) {
+            LOG_DEBUG("Rig presentation timeline scan fell back to nominal timing: {}", e.what());
+            return {};
+        }
     }
 } // namespace lfs::slam
