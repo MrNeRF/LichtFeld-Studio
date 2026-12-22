@@ -81,6 +81,7 @@ namespace lfs::slam::engine {
         double timestamp = 0.0;
         double source_local_timestamp = 0.0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
+        int video_stream_index = -1;
         std::filesystem::path source_video_path;
         std::filesystem::path source_image_path;
         std::filesystem::path source_mask_path;
@@ -138,6 +139,7 @@ namespace lfs::slam::engine {
         double timestamp = 0.0;
         double source_local_timestamp = 0.0;
         int64_t source_pts = std::numeric_limits<int64_t>::min();
+        int video_stream_index = -1;
         std::filesystem::path source_video_path;
         std::filesystem::path source_image_path;
         std::filesystem::path source_mask_path;

@@ -6,12 +6,15 @@
 #include "engine/geometry.hpp"
 #include "engine/map.hpp"
 #include "engine/place_db.hpp"
+#include "video.hpp"
 
 #include <Eigen/Core>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <io/video/video_color.hpp>
+#include <map>
 #include <memory>
 #include <optional>
 #include <slam/session.hpp>
@@ -57,7 +60,8 @@ namespace lfs::slam {
         const std::vector<std::filesystem::path>& clip_paths,
         const Options& options,
         std::stop_token stop = {},
-        size_t samples_per_clip = 3);
+        size_t samples_per_clip = 3,
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_video_colors = nullptr);
 
     struct VideoChunkPlan {
         size_t chunk_index = 0;
@@ -124,6 +128,10 @@ namespace lfs::slam {
         SubmapMergeReport merge_report;
         size_t total_frames_processed = 0;
         size_t workers_used = 0;
+        VideoCounterTotals video_counters;
+        bool hardware_decode = false;
+        bool decoder_fallback = false;
+        std::map<io::video::VideoColorStreamKey, io::video::ResolvedVideoColor> resolved_streams;
         std::unordered_map<uint64_t, core::Tensor> keyframe_thumbnails;
         std::unordered_map<uint64_t, core::Tensor> keyframe_masks;
         std::unordered_map<uint32_t, core::Tensor> clip_native_valid_masks;
@@ -137,7 +145,8 @@ namespace lfs::slam {
         const Options& options,
         int worker_count,
         std::stop_token stop = {},
-        const std::function<void(size_t completed_chunks, size_t total_chunks, const std::string& msg)>& on_progress = {});
+        const std::function<void(size_t completed_chunks, size_t total_chunks, const std::string& msg)>& on_progress = {},
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_video_colors = nullptr);
 
     // Exports a merged SlamMap + CameraModel into a Session Snapshot (cameras, sparse points,
     // trajectory, depth anchors, and provenance links) ready for viewport display, depth, and export.

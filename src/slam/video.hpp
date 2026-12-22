@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <glm/gtc/quaternion.hpp>
+#include <io/video/video_color.hpp>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -52,7 +53,12 @@ namespace lfs::slam {
         VideoColorMatrix color_matrix = VideoColorMatrix::SoftwareDefault;
         bool allow_cpu_fallback = true;
         bool retain_cpu_preview = true;
-        bool tonemap_preview = false;
+        io::video::VideoColorOptions color{};
+        // Authoritative per-stream resolution table (or single-stream override).
+        // When matched for the opened stream, Video applies this ResolvedVideoColor directly
+        // rather than re-deriving HDR classification from container/codec headers.
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors;
+        std::optional<io::video::ResolvedVideoColor> resolved_color_override;
         int preview_max_width = 640;
         // Software FFmpeg decoder thread count (0 uses the default of 4).
         int software_decode_threads = 0;
@@ -122,10 +128,17 @@ namespace lfs::slam {
         uint64_t converted_frames = 0;
         uint64_t hardware_frames = 0;
         uint64_t cpu_frames = 0;
+        uint64_t color_converted_frames = 0;
+        uint64_t hw_to_cpu_transfers = 0;
         uint64_t preview_frames = 0;
         double decode_seconds = 0.0;
         double convert_seconds = 0.0;
+        double hdr_tonemap_init_seconds = 0.0;
+        double hdr_tonemap_seconds = 0.0;
+        double hdr_tonemap_readback_seconds = 0.0;
         double preview_seconds = 0.0;
+        const char* color_conversion_backend = "none";
+        io::video::ResolvedVideoColor resolved_color{};
         uint64_t causal_packets_seen = 0;
         uint64_t causal_packets_with_pts = 0;
         uint64_t causal_future_pts_packets = 0;
@@ -155,6 +168,43 @@ namespace lfs::slam {
         double video_start_offset = 0.0;
     };
 
+    // Cumulative multi-clip decoder totals carried forward across clip switches.
+    struct VideoCounterTotals {
+        uint64_t decoded_frames = 0;
+        uint64_t hardware_frames = 0;
+        uint64_t cpu_frames = 0;
+        uint64_t color_converted_frames = 0;
+        uint64_t hw_to_cpu_transfers = 0;
+        double hdr_tonemap_init_seconds = 0.0;
+        double hdr_tonemap_seconds = 0.0;
+        double hdr_tonemap_readback_seconds = 0.0;
+        std::string color_conversion_backend = "none";
+
+        void absorb(const VideoDiagnostics& diag) {
+            decoded_frames += diag.decoded_frames;
+            hardware_frames += diag.hardware_frames;
+            cpu_frames += diag.cpu_frames;
+            color_converted_frames += diag.color_converted_frames;
+            hw_to_cpu_transfers += diag.hw_to_cpu_transfers;
+            hdr_tonemap_init_seconds += diag.hdr_tonemap_init_seconds;
+            hdr_tonemap_seconds += diag.hdr_tonemap_seconds;
+            hdr_tonemap_readback_seconds += diag.hdr_tonemap_readback_seconds;
+            if (diag.color_conversion_backend &&
+                std::string_view(diag.color_conversion_backend) != "none" &&
+                (color_conversion_backend == "none" ||
+                 std::string_view(diag.color_conversion_backend) == "libplacebo_vulkan")) {
+                color_conversion_backend = diag.color_conversion_backend;
+            }
+        }
+    };
+
+    // Records a decoder-opened stream's resolved color into an immutable table (no-op if unchanged).
+    void recordResolvedVideoStream(
+        std::shared_ptr<const io::video::VideoStreamColorTable>& table,
+        const std::filesystem::path& source_path,
+        int stream_index,
+        const io::video::ResolvedVideoColor& resolved);
+
     struct VideoFrame {
         int display_rotation = 0;
         core::Tensor rgb;
@@ -169,6 +219,7 @@ namespace lfs::slam {
         std::optional<uint64_t> reader_source_frame_index;
         // Multi-video provenance (populated when streaming N >= 1 video clips).
         uint32_t source_video_index = 0;
+        int source_stream_index = -1;
         std::filesystem::path source_video_path;
         double source_local_timestamp = 0.0;
         int source_image_width = 0, source_image_height = 0;
@@ -249,10 +300,30 @@ namespace lfs::slam {
         bool exact_timestamp = false;
     };
 
+    // Preflights all transformed streams in `resolved_colors` (Vulkan/libplacebo availability
+    // and representative-frame conversion, including Dolby Vision RPU validation).
+    // No-op when every stream resolves to Identity (never initializes Vulkan for Original/SDR).
+    void preflightVideoColorStreams(
+        const io::video::VideoStreamColorTable& resolved_colors,
+        std::stop_token stop = {},
+        VideoDecoder decoder = VideoDecoder::Auto,
+        bool allow_cpu_fallback = true);
+
+    // Preflights a single stream prior to extraction, supporting negative/unspecified stream
+    // indices and unresolved tables. No-op when the stream resolves to Identity.
+    void preflightVideoColorStream(
+        const std::filesystem::path& source,
+        std::optional<int> video_stream_index,
+        const io::video::VideoColorOptions& color,
+        const std::shared_ptr<const io::video::VideoStreamColorTable>& resolved_colors = nullptr,
+        std::stop_token stop = {},
+        VideoDecoder decoder = VideoDecoder::Auto,
+        bool allow_cpu_fallback = true);
+
     // Decode selected timestamps/PTS from a video at its exact native source resolution
     // (zero downscaling) using hardware NVDEC when available.
     // The callback receives CPU RGB by default, or RGB on the decoder's device
-    // when keep_decoded_device is enabled.
+    // when keep_decoded_device is enabled. HDR tone mapping returns CPU RGB.
     void extractNativeVideoFrames(
         const std::filesystem::path& source,
         std::optional<int> video_stream_index,
@@ -261,7 +332,9 @@ namespace lfs::slam {
         const std::function<void(uint64_t user_id, const core::Tensor& rgb)>& on_frame,
         std::stop_token stop = {},
         bool reuse_identical_requests = false,
-        bool keep_decoded_device = false);
+        bool keep_decoded_device = false,
+        const io::video::VideoColorOptions& color = {},
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors = nullptr);
 
     struct NativeVideoExtractBatch {
         std::filesystem::path source;
@@ -280,7 +353,9 @@ namespace lfs::slam {
         std::stop_token stop = {},
         bool reuse_identical_requests = false,
         bool keep_decoded_device = false,
-        size_t reserved_cpu_threads = 0);
+        size_t reserved_cpu_threads = 0,
+        const io::video::VideoColorOptions& color = {},
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors = nullptr);
 
     struct AutoCircularFisheyeProbeResult {
         CircularFisheyeDetection detection;

@@ -121,6 +121,7 @@ namespace lfs::slam::engine {
             int64_t source_pts = std::numeric_limits<int64_t>::min();
             int source_width = 0;
             int source_height = 0;
+            int video_stream_index = -1;
             std::filesystem::path source_video_path;
             std::filesystem::path source_image_path;
         };

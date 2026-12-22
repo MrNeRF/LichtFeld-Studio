@@ -251,6 +251,10 @@ class CaptureRailPanel(Panel):
                    lambda v: setattr(st(), "dataset_export_format", "txt" if v == "txt" else "bin"))
         model.bind("dataset_export_undistort", lambda: st().dataset_export_undistort,
                    lambda v: setattr(st(), "dataset_export_undistort", bool(v)))
+        b("can_export_hdr_to_sdr", lambda: st().can_export_hdr_to_sdr())
+        b("hdr_conversion_locked", lambda: st().hdr_conversion_locked())
+        model.bind("dataset_export_hdr_to_sdr", lambda: st().dataset_export_hdr_to_sdr,
+                   lambda v: st().set_dataset_export_hdr_to_sdr(bool(v)))
         b("handoff_text", self._handoff_text)
         b("can_train", lambda: not st().loading and st().slam_phase == "done" and st().handoff_phase in ("ready", "error"))
         b("train_label", self._train_label)

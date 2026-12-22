@@ -2582,8 +2582,13 @@ def test_capture_start_slam_passes_bulk_publish_interval_fallback(capture_module
     assert kwargs.get("start_time", 0.0) == (2.5 if 0 in excluded else 0.0)
 
 
-@pytest.mark.parametrize("panorama", [False, True])
-def test_single_video_slam_reuses_capture_source(capture_modules, tmp_path, panorama):
+@pytest.mark.parametrize("panorama, hdr_supported, enabled", [
+    (False, False, True),
+    (False, True, True),
+    (False, True, False),
+    (True, True, True),
+])
+def test_single_video_slam_reuses_capture_source(capture_modules, tmp_path, panorama, hdr_supported, enabled):
     ctrl = capture_modules.controller.CaptureController()
     fake_lf = capture_modules.lf
     start = Mock()
@@ -2599,6 +2604,8 @@ def test_single_video_slam_reuses_capture_source(capture_modules, tmp_path, pano
     ctrl.video_paths = [ctrl.capture_path if panorama else "/tmp/VID_00_001.insv"]
     ctrl.source = object()
     ctrl.metadata = {"equirectangular_tracking": True, "assume_equirectangular": True} if panorama else {}
+    ctrl.clips = [{"hdr_to_sdr_supported": hdr_supported}]
+    ctrl.dataset_export_hdr_to_sdr = enabled
     ctrl.slam_work_directory_override = str(tmp_path)
     ctrl.build_mask_spec = lambda: None
 
@@ -2609,6 +2616,535 @@ def test_single_video_slam_reuses_capture_source(capture_modules, tmp_path, pano
     assert start.call_args.kwargs["capture_source"] is ctrl.source
     assert start.call_args.kwargs.get("assume_equirectangular", False) is panorama
     assert start.call_args.kwargs["save_camera_images"] is not panorama
+    assert start.call_args.kwargs.get("convert_hdr_to_sdr", False) is (hdr_supported and enabled and not panorama)
+
+
+def test_hdr_toggle_locks_during_slam_and_syncs_preview_playback_and_sam2(capture_modules, monkeypatch, tmp_path):
+    ctrl = capture_modules.controller.CaptureController()
+    fake_lf = capture_modules.lf
+    timeline_panel = capture_modules.timeline.CaptureTimelinePanel()
+    timeline_panel.invalidate_color_caches = Mock(wraps=timeline_panel.invalidate_color_caches)
+    fake_lf.ui.get_panel_object = lambda panel_id: timeline_panel if panel_id == "lfs.capture_timeline" else None
+
+    source = SimpleNamespace(
+        set_color_options=Mock(),
+        clip_index_for_frame=lambda _frame: 0,
+        nearest_frame=lambda _lens, _ts: 0,
+    )
+    ctrl.source = source
+    ctrl.source_kind = "video"
+    ctrl.is_fisheye = True
+    ctrl.lens_count = 2
+    ctrl.frame_count = 4
+    ctrl.frame_times = [0.0, 0.5, 1.0, 1.5]
+    ctrl.frame = 1
+    ctrl.clips = [{"path": str(tmp_path / "hdr_dual.insv"), "start_time": 0.0, "start_frame": 0,
+                   "frame_count": 4, "hdr_to_sdr_supported": True}]
+    ctrl.video_paths = [ctrl.clips[0]["path"]]
+    ctrl.capture_path = ctrl.resolved_slam_path = ctrl.clips[0]["path"]
+    ctrl.sam.close = Mock()
+    ctrl.request_frame_decode = Mock()
+    ctrl.slam_work_directory_override = str(tmp_path)
+    ctrl.build_mask_spec = lambda: None
+
+    assert ctrl.can_export_hdr_to_sdr() is True
+    assert ctrl.hdr_conversion_locked() is False
+    assert ctrl.effective_hdr_to_sdr() is True
+
+    # Disabling HDR->SDR before tracking updates CaptureSource, invalidates timeline/SAM, and re-decodes frame.
+    ctrl.set_dataset_export_hdr_to_sdr(False)
+    assert ctrl.dataset_export_hdr_to_sdr is False
+    assert ctrl.effective_hdr_to_sdr() is False
+    source.set_color_options.assert_called_once_with(convert_hdr_to_sdr=False)
+    timeline_panel.invalidate_color_caches.assert_called_once()
+    ctrl.sam.close.assert_called_once()
+    ctrl.request_frame_decode.assert_called_once_with(1)
+
+    # SAM2 range propagation receives the disabled HDR->SDR state.
+    launch = Mock(return_value=Mock(status=Mock(return_value={"running": True})))
+    monkeypatch.setattr(capture_modules.controller.lf.capture, "mask_range", launch, raising=False)
+    monkeypatch.setattr(capture_modules.controller, "_work_root", lambda: str(tmp_path))
+    ctrl.sam_points = {(0, 1): [(0.5, 0.5, True)]}
+    ctrl.sam_seeds = {0: (0, 1)}
+    assert ctrl.apply_mask_range() is True
+    assert launch.call_args.kwargs["convert_hdr_to_sdr"] is False
+
+    # Re-enabling HDR->SDR updates SAM2 and timeline playback reopening.
+    ctrl._active_range_job = None
+    ctrl.set_dataset_export_hdr_to_sdr(True)
+    assert source.set_color_options.call_args.kwargs == {"convert_hdr_to_sdr": True}
+    assert ctrl.apply_mask_range() is True
+    assert launch.call_args.kwargs["convert_hdr_to_sdr"] is True
+
+    # Timeline transport playback passes convert_hdr_to_sdr=False when unchecked and omits when checked.
+    playback = Mock()
+    capture_modules.timeline.CaptureTimelinePanel._open_clip_playback(
+        playback, ctrl.clips[0], 320, convert_hdr_to_sdr=False
+    )
+    playback.open.assert_called_once_with(ctrl.clips[0]["path"], width=320, allow_proxy=True, convert_hdr_to_sdr=False)
+    playback.open.reset_mock()
+    capture_modules.timeline.CaptureTimelinePanel._open_clip_playback(
+        playback, ctrl.clips[0], 320, convert_hdr_to_sdr=True
+    )
+    playback.open.assert_called_once_with(ctrl.clips[0]["path"], width=320, allow_proxy=True)
+
+    # Filmstrip cache invalidates when dataset_export_hdr_to_sdr toggles.
+    clip_file = tmp_path / "hdr_dual.insv"
+    clip_file.touch()
+    timeline_panel._sync_film_source(ctrl)
+    enabled_key = timeline_panel._film_clips[ctrl.clips[0]["path"]]
+    timeline_panel._film_cache[(enabled_key, 0)] = "tonemapped"
+    ctrl.dataset_export_hdr_to_sdr = False
+    timeline_panel._sync_film_source(ctrl)
+    assert timeline_panel._film_clips[ctrl.clips[0]["path"]] != enabled_key
+    assert not timeline_panel._film_cache
+
+    # Starting dual-fisheye HDR SLAM keeps operator_mask and convert_hdr_to_sdr independent, and locks checkbox.
+    ctrl.dataset_export_hdr_to_sdr = True
+    ctrl.auto_operator_mask = True
+    start = Mock()
+    publisher = Mock(name="pub")
+    publisher.name = ""
+    fake_lf.slam = SimpleNamespace(
+        Session=lambda: SimpleNamespace(start=start),
+        ScenePublisher=lambda: publisher,
+        _validate_work_directory=Mock(),
+    )
+    ctrl.start_slam()
+    start.assert_called_once()
+    assert start.call_args.kwargs["operator_mask"] is True
+    assert start.call_args.kwargs["realtime"] is False
+    assert start.call_args.kwargs["convert_hdr_to_sdr"] is True
+    assert ctrl.hdr_conversion_locked() is True
+
+    # Toggling while locked is ignored.
+    source.set_color_options.reset_mock()
+    ctrl.set_dataset_export_hdr_to_sdr(False)
+    assert ctrl.dataset_export_hdr_to_sdr is True
+    source.set_color_options.assert_not_called()
+
+
+def test_capture_hdr_timeline_and_controller_policy_parity(capture_modules, monkeypatch, tmp_path):
+    fake_lf = capture_modules.lf
+    timeline_panel = capture_modules.timeline.CaptureTimelinePanel()
+    fake_lf.ui.get_panel_object = lambda panel_id: (
+        timeline_panel if panel_id == "lfs.capture_timeline" else None
+    )
+
+    sdr_path = tmp_path / "sdr.mp4"
+    hdr_path = tmp_path / "hdr.mp4"
+    sdr_path.touch()
+    hdr_path.touch()
+
+    ctrl = capture_modules.controller.CaptureController()
+    source = SimpleNamespace(
+        kind="video",
+        lens_count=1,
+        set_color_options=Mock(),
+        nearest_frame=lambda _lens, t: 0 if t < 1.0 else 1,
+        clip_index_for_frame=lambda idx: 0 if idx == 0 else 1,
+        read_preview=Mock(return_value="fallback-frame"),
+    )
+    ctrl.source = source
+    ctrl.source_kind = "video"
+    ctrl.stage = 2
+    ctrl.lens_count = 1
+    ctrl.frame_count = 2
+    ctrl.duration = 2.0
+    ctrl.frame_times = [0.0, 1.0]
+    ctrl.clips = [
+        {"path": str(sdr_path), "start_time": 0.0, "end_time": 1.0, "start_frame": 0,
+         "frame_count": 1, "hdr_to_sdr_supported": False},
+        {"path": str(hdr_path), "start_time": 1.0, "end_time": 2.0, "start_frame": 1,
+         "frame_count": 1, "hdr_to_sdr_supported": True, "color": "HDR"},
+    ]
+    ctrl.capture_range = SimpleNamespace(
+        in_time=0.0,
+        out_time=2.0,
+        excluded_spans=[],
+        normalize=lambda _d: None,
+        exclude_span=lambda *a: None,
+        restore_span=lambda *a: None,
+        is_time_kept=lambda _t: True,
+    )
+    ctrl.request_frame_decode = Mock()
+
+    # 1. Unavailable HDR tone-mapping runtime disables HDR in BOTH controller and Timeline transport/filmstrip.
+    monkeypatch.setattr(fake_lf.capture, "hdr_to_sdr_runtime_available", lambda: False, raising=False)
+    ctrl._hdr_runtime_available = None
+    assert ctrl.can_export_hdr_to_sdr() is False
+    assert ctrl.effective_hdr_to_sdr() is False
+
+    transport = Mock()
+    transport.snapshot.return_value = SimpleNamespace(error="", loading=False, lens_count=1, revision=1, preview=[])
+    fake_lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
+    ctrl.frame = 1
+    ctrl.playhead = 1.0
+    timeline_panel._seek_transport(ctrl, 1.0)
+    transport.open.assert_called_once_with(str(hdr_path), width=320, allow_proxy=True, convert_hdr_to_sdr=False)
+
+    # Filmstrip playback & fallback preview also pass convert_hdr_to_sdr=False for HDR when runtime is unavailable.
+    film_playback = Mock()
+    film_playback.snapshot.return_value = SimpleNamespace(error="fail", loading=False, lens_count=0, revision=1, preview=[])
+    film_playback.has_pending_seek.return_value = False
+    fake_lf.slam = SimpleNamespace(RecordingPlayback=lambda: film_playback)
+    from threading import Event
+    rows = list(
+        capture_modules.timeline.CaptureTimelinePanel._film_samples(
+            source, ctrl.clips, 1, [(0, 1.0)], Event(), convert_hdr_to_sdr=ctrl.effective_hdr_to_sdr()
+        )
+    )
+    assert rows == [(0, ["fallback-frame"])]
+    film_playback.open.assert_called_once_with(str(hdr_path), width=160, allow_proxy=True, convert_hdr_to_sdr=False)
+    source.read_preview.assert_called_once_with(0, 1, 160, convert_hdr_to_sdr=False)
+
+    # 2. When runtime IS available, excluding the sole HDR clip disables HDR in BOTH controller and Timeline.
+    monkeypatch.setattr(fake_lf.capture, "hdr_to_sdr_runtime_available", lambda: True, raising=False)
+    ctrl._hdr_runtime_available = None
+    assert ctrl.effective_hdr_to_sdr() is True
+    timeline_panel._sync_film_source(ctrl)
+    hdr_enabled_key = timeline_panel._film_clips[str(hdr_path)]
+    rev_before = ctrl.color_revision
+
+    monkeypatch.setattr(
+        fake_lf.capture,
+        "CaptureSpan",
+        lambda start, end: SimpleNamespace(start=start, end=end),
+        raising=False,
+    )
+    ctrl.toggle_clip_exclusion(1)
+    assert ctrl.effective_hdr_to_sdr() is False
+    assert ctrl.color_revision == rev_before + 1
+    assert source.set_color_options.call_args.kwargs == {"convert_hdr_to_sdr": False}
+    timeline_panel._sync_film_source(ctrl)
+    assert timeline_panel._film_clips[str(hdr_path)] != hdr_enabled_key
+
+    transport2 = Mock()
+    transport2.snapshot.return_value = SimpleNamespace(error="", loading=False, lens_count=1, revision=1, preview=[])
+    fake_lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport2)
+    timeline_panel._close_transport()
+    ctrl.frame = 1
+    ctrl.playhead = 1.0
+    timeline_panel._seek_transport(ctrl, 1.0)
+    transport2.open.assert_called_once_with(str(hdr_path), width=320, allow_proxy=True, convert_hdr_to_sdr=False)
+
+
+def test_capture_source_reopen_preserves_disabled_hdr_before_initial_preview(capture_modules, monkeypatch, tmp_path):
+    fake_lf = capture_modules.lf
+    video_path = tmp_path / "packed_hdr.mp4"
+    video_path.write_bytes(b"hdr")
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = SimpleNamespace(kind="video")
+    ctrl.source_kind = "video"
+    ctrl.dataset_export_hdr_to_sdr = False
+
+    call_log = []
+
+    class FakePackedSource:
+        kind = "video"
+        lens_count = 2
+        duration = 1.0
+        has_preview_point_cloud = False
+        video_paths = [str(video_path)]
+
+        def metadata(self):
+            return {"packed_fisheye_layout": "side_by_side", "reverse_packed_lenses": False}
+
+        def lenses(self):
+            return [{"is_fisheye": False}, {"is_fisheye": False}]
+
+        def frame_times(self, _lens):
+            return [0.0, 0.5]
+
+        def frame_count(self, _lens):
+            return 2
+
+        def clips(self):
+            return [{"path": str(video_path), "start_time": 0.0, "start_frame": 0,
+                     "frame_count": 2, "hdr_to_sdr_supported": True}]
+
+        def odometry(self):
+            return None
+
+        def set_color_options(self, *, convert_hdr_to_sdr):
+            call_log.append(("set_color_options", convert_hdr_to_sdr))
+
+        def read_preview(self, lens, frame_index, max_dim):
+            call_log.append(("read_preview", lens, frame_index))
+            return SimpleNamespace(shape=(48, 64, 3), tag=f"orig-{lens}")
+
+    fake_source = FakePackedSource()
+    monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(capture_modules.controller.prefs, "record_recent_capture", Mock())
+    monkeypatch.setattr(fake_lf.capture, "_open_packed_fisheye", lambda *_a: fake_source, raising=False)
+    monkeypatch.setattr(fake_lf.capture, "hdr_to_sdr_runtime_available", lambda: True, raising=False)
+    monkeypatch.setattr(
+        fake_lf.capture,
+        "CaptureRange",
+        lambda: SimpleNamespace(
+            in_time=0.0,
+            out_time=1.0,
+            excluded_spans=[],
+            clip_density=[],
+            reset=lambda _d: None,
+            normalize=lambda _d: None,
+            is_time_kept=lambda _t: True,
+        ),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        fake_lf,
+        "Tensor",
+        SimpleNamespace(full=lambda shape, *_a, **_kw: SimpleNamespace(shape=tuple(shape))),
+        raising=False,
+    )
+    ctrl.close_capture = Mock()
+    ctrl._start_background_analysis = Mock()
+    ctrl.request_frame_decode = Mock()
+
+    ctrl._open_source(
+        str(video_path), 1, False, "", "", [], False,
+        packed_layout="side_by_side", reverse_packed_lenses=False,
+    )
+    fut = ctrl._jobs["open"][0]
+    fut.result(timeout=5.0)
+    ctrl._poll_jobs()
+
+    # Color option must be set to False BEFORE initial frame 0 preview decoding.
+    assert call_log[0] == ("set_color_options", False)
+    assert call_log[1] == ("read_preview", 0, 0)
+    assert call_log[2] == ("read_preview", 1, 0)
+    assert ctrl.dataset_export_hdr_to_sdr is False
+    assert ctrl.effective_hdr_to_sdr() is False
+    assert ctrl.displayed[0] == 0
+    assert ctrl.displayed[1].tag == "orig-0"
+    ctrl.request_frame_decode.assert_not_called()
+
+
+def test_capture_color_revision_invalidates_stale_async_work_and_preserves_manual_edits(capture_modules, tmp_path):
+    import math
+    fake_lf = capture_modules.lf
+    timeline_panel = Mock()
+    fake_lf.ui.get_panel_object = lambda panel_id: (
+        timeline_panel if panel_id == "lfs.capture_timeline" else None
+    )
+
+    ctrl = capture_modules.controller.CaptureController()
+    source = SimpleNamespace(kind="video", lens_count=1, set_color_options=Mock())
+    ctrl.source = source
+    ctrl.source_kind = "video"
+    ctrl.stage = 3
+    ctrl.lens_count = 1
+    ctrl.frame_count = 4
+    ctrl.frame_times = [0.0, 0.5, 1.0, 1.5]
+    ctrl.frame = 1
+    ctrl.displayed = (1, SimpleNamespace(shape=(48, 64, 3)), None)
+    ctrl.clips = [{"path": str(tmp_path / "hdr.mp4"), "start_time": 0.0, "start_frame": 0,
+                   "frame_count": 4, "hdr_to_sdr_supported": True}]
+    ctrl.request_frame_decode = Mock()
+    ctrl._update_coverage = Mock()
+
+    # Manual user edits that must survive color toggle.
+    manual_paint = SimpleNamespace(tag="manual-paint")
+    ctrl.static_paint = [manual_paint, None]
+    ctrl.sam_points = {(0, 1): [(0.25, 0.5, True)]}
+    ctrl.sam_boxes = {(0, 1): (0.1, 0.1, 0.9, 0.9)}
+
+    # Derived caches and in-flight async work from the old color revision.
+    old_rev = ctrl.color_revision
+    ctrl.sam_single[(0, 1)] = SimpleNamespace(tag="old-sam")
+    ctrl.occluders = [SimpleNamespace(tag="old-occ")]
+    ctrl.sharpness = [1.0, 2.0, 3.0, 4.0]
+    old_range_job = Mock()
+    ctrl.mask_range_jobs[(0, 0)] = old_range_job
+    ctrl._active_range_job = (0, 0)
+    ctrl._mask_range_color_revision[(0, 0)] = old_rev
+    ctrl.sam.submit = Mock()
+    ctrl.sam.close = Mock()
+    ctrl._submit_sam_preview(0, 1)
+    pending_sam_cb = ctrl._posted.pop()
+    people_mod = importlib.import_module(f"{capture_modules.controller.__package__}.people")
+    old_proposal = people_mod.PeopleProposal(source, 1, {}, color_revision=old_rev)
+    ctrl.people_proposal = old_proposal
+
+    # Toggle HDR->SDR off: bumps revision, cancels active derived work, preserves manual edits.
+    ctrl.set_dataset_export_hdr_to_sdr(False)
+    assert ctrl.color_revision == old_rev + 1
+    old_range_job.cancel.assert_called_once()
+    assert not ctrl.mask_range_jobs
+    assert ctrl._active_range_job is None
+    assert not ctrl.sam_single
+    assert ctrl.occluders == []
+    assert all(math.isnan(v) for v in ctrl.sharpness)
+    assert ctrl.people_proposal is None
+    assert ctrl._people_context_matches(old_proposal) is False
+
+    # Stale posted SAM submit callback from old_rev must not submit.
+    pending_sam_cb()
+    ctrl.sam.submit.assert_not_called()
+
+    # Stale completed SAM mask from old_rev must be ignored by _poll_sam().
+    ctrl._sam_submit_color_revision = old_rev
+    ctrl.sam.request = (0, 1)
+    ctrl.sam.poll = Mock(return_value=True)
+    ctrl.sam.mask = SimpleNamespace(tag="stale-mask")
+    ctrl.sam.key = (0, 1)
+    ctrl._poll_sam()
+    assert (0, 1) not in ctrl.sam_single
+
+    # Stale queued frame decode from old_rev is discarded; current revision is accepted.
+    stale_img = SimpleNamespace(tag="stale-hdr")
+    fresh_img = SimpleNamespace(tag="fresh-orig")
+    ctrl._ready_frame = (source, 1, 1024, old_rev, stale_img, None)
+    assert ctrl._poll_frame_decode() is False
+    assert ctrl.displayed[1] is not stale_img
+
+    ctrl._ready_frame = (source, 1, 1024, ctrl.color_revision, fresh_img, None)
+    assert ctrl._poll_frame_decode() is True
+    assert ctrl.displayed[1] is fresh_img
+
+    # Manual user edits remain intact.
+    assert ctrl.static_paint[0] is manual_paint
+    assert ctrl.sam_points[(0, 1)] == [(0.25, 0.5, True)]
+    assert ctrl.sam_boxes[(0, 1)] == (0.1, 0.1, 0.9, 0.9)
+
+
+def test_capture_sam_defers_on_stale_displayed_tensor_and_undo_drops_stale_sam_masks(capture_modules, tmp_path):
+    fake_lf = capture_modules.lf
+    fake_lf.ui.get_panel_object = lambda _id: None
+    undo_stack = []
+    fake_lf.undo = SimpleNamespace(
+        push=lambda _label, undo_fn, redo_fn, **_kw: undo_stack.append((undo_fn, redo_fn)),
+    )
+
+    ctrl = capture_modules.controller.CaptureController()
+    source = SimpleNamespace(kind="video", lens_count=1, set_color_options=Mock())
+    ctrl.source = source
+    ctrl.source_kind = "video"
+    ctrl.stage = 3
+    ctrl.lens_count = 1
+    ctrl.frame_count = 4
+    ctrl.frame_times = [0.0, 0.5, 1.0, 1.5]
+    ctrl.frame = 1
+    ctrl.clips = [{"path": str(tmp_path / "hdr.mp4"), "start_time": 0.0, "start_frame": 0,
+                   "frame_count": 4, "hdr_to_sdr_supported": True}]
+    ctrl.request_frame_decode = Mock()
+    ctrl._update_coverage = Mock()
+    ctrl.sam.submit = Mock()
+    ctrl.sam.close = Mock()
+
+    # Accept initial frame under revision 0 and record a SAM box + derived SAM mask + manual paint.
+    old_frame = SimpleNamespace(shape=(48, 64, 3), tag="hdr-frame")
+    ctrl._accept_frame_preview(source, 1, old_frame, None)
+    assert ctrl.displayed_color_revision == ctrl.color_revision
+
+    class FakeMask:
+        numel = 16
+
+        def __init__(self, tag):
+            self.tag = tag
+
+        def clone(self):
+            return FakeMask(self.tag)
+
+    manual_paint = FakeMask("manual-paint")
+    stale_sam = FakeMask("stale-hdr-sam")
+    ctrl.static_paint = [manual_paint, None]
+    ctrl.sam_boxes[(0, 1)] = (0.1, 0.1, 0.8, 0.8)
+    ctrl.sam_points[(0, 1)] = [(0.5, 0.5, True)]
+    ctrl.sam_single[(0, 1)] = stale_sam
+    ctrl.sam_seeds[0] = (0, 1)
+
+    # Record an undo snapshot via clear_sam() and remove_mask_box() under revision 0.
+    ctrl._edit_mask_box((0, 1), None)
+    assert len(undo_stack) == 1
+    box_undo, _ = undo_stack[-1]
+
+    # Put prompts/masks back and also record clear_all_masks() undo snapshot under revision 0.
+    ctrl.static_paint = [manual_paint, None]
+    ctrl.sam_boxes[(0, 1)] = (0.2, 0.2, 0.9, 0.9)
+    ctrl.sam_single[(0, 1)] = stale_sam
+    ctrl.has_any_mask = lambda: True
+    ctrl.clear_all_masks()
+    assert len(undo_stack) == 2
+    clear_all_undo, _ = undo_stack[-1]
+
+    # Toggle HDR->SDR off: bumps color_revision and marks self.displayed stale.
+    ctrl.set_dataset_export_hdr_to_sdr(False)
+    assert ctrl.displayed_color_revision != ctrl.color_revision
+
+    # 1. Submitting SAM before fresh frame arrives must NOT consume the stale displayed tensor;
+    #    instead it defers until the fresh frame at the new color_revision is accepted.
+    ctrl.sam_points[(0, 1)] = [(0.4, 0.4, True)]
+    ctrl._posted.clear()
+    ctrl._submit_sam_preview(0, 1)
+    assert not ctrl._posted
+    assert ctrl._pending_sam_preview == (0, 1)
+    ctrl.sam.submit.assert_not_called()
+
+    # Once the fresh frame at the new color_revision arrives, SAM submits with the fresh tensor.
+    fresh_frame = SimpleNamespace(shape=(48, 64, 3), tag="orig-frame")
+    assert ctrl._accept_frame_preview(source, 1, fresh_frame, None) is True
+    assert ctrl.displayed_color_revision == ctrl.color_revision
+    assert len(ctrl._posted) == 1
+    ctrl._posted.pop()()
+    ctrl.sam.submit.assert_called_once()
+    assert ctrl.sam.submit.call_args.args[2] is fresh_frame
+
+    # 2. Undoing box removal after color toggle restores manual box prompt, NOT stale SAM mask.
+    ctrl.sam_single.clear()
+    ctrl._posted.clear()
+    box_undo()
+    assert ctrl.sam_boxes[(0, 1)] == (0.1, 0.1, 0.8, 0.8)
+    assert (0, 1) not in ctrl.sam_single
+
+    # 3. Undoing clear_all_masks after color toggle restores manual paint/box, NOT stale SAM mask.
+    clear_all_undo()
+    assert ctrl.static_paint[0] is not None and ctrl.static_paint[0].tag == "manual-paint"
+    assert ctrl.sam_boxes[(0, 1)] == (0.2, 0.2, 0.9, 0.9)
+    assert not ctrl.sam_single
+
+
+def test_capture_original_mode_does_not_probe_hdr_runtime(capture_modules, monkeypatch, tmp_path):
+    fake_lf = capture_modules.lf
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(fake_lf.capture, "hdr_to_sdr_runtime_available", probe, raising=False)
+
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source_kind = "video"
+    ctrl.clips = [{"path": str(tmp_path / "hdr.mp4"), "start_time": 0.0, "start_frame": 0,
+                   "frame_count": 4, "hdr_to_sdr_supported": True, "color": "HDR"}]
+    ctrl.dataset_export_hdr_to_sdr = False
+
+    # Bind the actual CaptureRailPanel model to verify rail rendering never probes Vulkan in Original mode.
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    bound_getters = {}
+    bound_setters = {}
+    mock_model = SimpleNamespace(
+        bind_func=lambda name, fn: bound_getters.__setitem__(name, fn),
+        bind_event=lambda _name, _fn: None,
+        bind=lambda name, getter, setter=None: (
+            bound_getters.__setitem__(name, getter),
+            bound_setters.__setitem__(name, setter),
+        ),
+        get_handle=lambda: SimpleNamespace(dirty=lambda *_: None, dirty_all=lambda: None),
+    )
+    capture_modules.rail.CaptureRailPanel().on_bind_model(
+        SimpleNamespace(create_data_model=lambda _name: mock_model)
+    )
+
+    # Original mode: rail checkbox visibility, checkbox state, and effective policy make 0 runtime probes.
+    assert bound_getters["can_export_hdr_to_sdr"]() is True
+    assert bound_getters["dataset_export_hdr_to_sdr"]() is False
+    assert ctrl.effective_hdr_to_sdr() is False
+    probe.assert_not_called()
+
+    # Toggling HDR->SDR on through the rail binding probes the runtime lazily once.
+    bound_setters["dataset_export_hdr_to_sdr"](True)
+    assert ctrl.effective_hdr_to_sdr() is True
+    assert bound_getters["can_export_hdr_to_sdr"]() is True
+    probe.assert_called_once()
 
 
 def test_capture_retains_calibration_before_and_during_video_load(capture_modules, tmp_path):

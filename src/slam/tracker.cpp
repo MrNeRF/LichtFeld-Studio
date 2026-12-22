@@ -190,6 +190,7 @@ namespace lfs::slam {
         std::stop_token stop_token;
         std::filesystem::path camera_image_directory;
         VideoColorMatrix source_color_matrix = VideoColorMatrix::SoftwareDefault;
+        io::video::VideoColorOptions source_color{};
         double bulk_publish_interval = 0.2;
         double final_sparse_ba_budget_seconds = 10.0;
 
@@ -323,6 +324,7 @@ namespace lfs::slam {
               source_color_matrix(options.color_matrix == "bt709"   ? VideoColorMatrix::BT709
                                   : options.color_matrix == "bt601" ? VideoColorMatrix::BT601
                                                                     : VideoColorMatrix::SoftwareDefault),
+              source_color(options.color),
               bulk_publish_interval(options.bulk_publish_interval),
               final_sparse_ba_budget_seconds(options.final_sparse_ba_budget_seconds),
               active_rig_body_index(
@@ -652,6 +654,7 @@ namespace lfs::slam {
                 double source_local_timestamp = 0.0;
                 int64_t source_pts = std::numeric_limits<int64_t>::min();
                 std::filesystem::path source_video_path;
+                int video_stream_index = -1;
                 std::filesystem::path source_image_path;
                 std::filesystem::path source_mask_path;
                 int display_rotation = 0;
@@ -709,7 +712,8 @@ namespace lfs::slam {
                 auto copy_kf = [&](const engine::Keyframe& kf) {
                     kfs.push_back({kf.id, kf.clip_id, kf.mono_camera_index, kf.spanning_root,
                                    kf.timestamp, kf.source_local_timestamp, kf.source_pts,
-                                   kf.source_video_path, kf.source_image_path, kf.source_mask_path,
+                                   kf.source_video_path, kf.video_stream_index,
+                                   kf.source_image_path, kf.source_mask_path,
                                    kf.display_rotation, kf.source_image_width, kf.source_image_height,
                                    kf.sharpness, kf.pose_cw, kf.observations, kf.landmark_ids});
                 };
@@ -860,6 +864,7 @@ namespace lfs::slam {
                 c.is_slam_keyframe = true;
                 c.source_video_index = k.clip_id;
                 c.source_video_path = k.source_video_path;
+                c.video_stream_index = k.video_stream_index;
                 c.source_local_timestamp = k.source_local_timestamp;
                 c.source_display_rotation = k.display_rotation;
                 c.source_image_width = k.source_image_width;
@@ -1475,6 +1480,7 @@ namespace lfs::slam {
             !frame.source_video_path.empty() ? frame.source_local_timestamp : frame.timestamp;
         fdata.source_pts = frame.source_pts;
         fdata.source_video_path = frame.source_video_path;
+        fdata.video_stream_index = frame.source_stream_index;
         fdata.source_image_path = frame.source_image_path;
         fdata.source_mask_path = frame.source_mask_path;
         fdata.display_rotation = frame.display_rotation;
@@ -2360,9 +2366,10 @@ namespace lfs::slam {
         }
         engine::SlamEngine::HighResExtractFn on_extract_highres;
         if (!p.rig_options && p.camera.monoCameraCount() == 1 && has_highres_sources) {
-            on_extract_highres = [&p](const std::vector<engine::SlamEngine::HighResKeyframeRequest>& requests,
-                                      std::vector<engine::SlamEngine::HighResKeyframeFeatures>& out_features,
-                                      const std::chrono::steady_clock::time_point deadline) -> bool {
+            on_extract_highres = [&p, resolved_video_colors = state.resolved_video_colors](
+                                     const std::vector<engine::SlamEngine::HighResKeyframeRequest>& requests,
+                                     std::vector<engine::SlamEngine::HighResKeyframeFeatures>& out_features,
+                                     const std::chrono::steady_clock::time_point deadline) -> bool {
                 using OwnedImageData = std::unique_ptr<unsigned char, decltype(&core::free_image)>;
                 const auto deadline_reached = [&]() {
                     return p.stop_token.stop_requested() ||
@@ -2490,7 +2497,12 @@ namespace lfs::slam {
                 // (2) native video fallback for any uncached, unreadable, or low-feature cached keyframes.
                 std::vector<size_t> cached_indices;
                 std::vector<size_t> img_indices;
-                std::map<std::string, std::pair<std::filesystem::path, std::vector<size_t>>> video_groups;
+                struct NativeVideoGroup {
+                    std::filesystem::path path;
+                    int stream_index = -1;
+                    std::vector<size_t> indices;
+                };
+                std::map<std::pair<std::string, int>, NativeVideoGroup> video_groups;
                 std::unordered_map<std::string, bool> fallback_readable_cache;
                 auto fallback_file_readable = [&](const std::filesystem::path& path) -> bool {
                     if (path.empty())
@@ -2512,11 +2524,13 @@ namespace lfs::slam {
                     if (fallback_file_readable(r.source_image_path)) {
                         img_indices.push_back(i);
                     } else if (fallback_file_readable(r.source_video_path)) {
-                        const std::string key = core::path_to_utf8(r.source_video_path);
+                        const auto key = std::make_pair(core::path_to_utf8(r.source_video_path), r.video_stream_index);
                         auto& g = video_groups[key];
-                        if (g.first.empty())
-                            g.first = r.source_video_path;
-                        g.second.push_back(i);
+                        if (g.path.empty()) {
+                            g.path = r.source_video_path;
+                            g.stream_index = r.video_stream_index;
+                        }
+                        g.indices.push_back(i);
                     }
                 };
                 for (size_t i = 0; i < requests.size(); ++i) {
@@ -2692,7 +2706,7 @@ namespace lfs::slam {
                     (void)vkey;
                     if (deadline_reached())
                         break;
-                    auto& idxs = vgroup.second;
+                    auto& idxs = vgroup.indices;
                     std::sort(idxs.begin(), idxs.end(), [&](size_t a, size_t b) {
                         const double ta = requests[a].source_local_timestamp >= 0.0 ? requests[a].source_local_timestamp
                                                                                     : requests[a].timestamp;
@@ -2751,8 +2765,10 @@ namespace lfs::slam {
                                     pending_sift.clear();
                                     pending_meta.clear();
                                 };
+                                const std::optional<int> stream_opt =
+                                    vgroup.stream_index >= 0 ? std::optional<int>(vgroup.stream_index) : std::nullopt;
                                 extractNativeVideoFrames(
-                                    vgroup.first, std::nullopt, p.source_color_matrix, std::move(nreqs),
+                                    vgroup.path, stream_opt, p.source_color_matrix, std::move(nreqs),
                                     [&](uint64_t user_id, const core::Tensor& rgb) {
                                         if (deadline_reached()) {
                                             worker_stop.request_stop();
@@ -2773,7 +2789,8 @@ namespace lfs::slam {
                                             flush_sift();
                                     },
                                     worker_stop.get_token(),
-                                    /*reuse_identical_requests=*/false, /*keep_decoded_device=*/true);
+                                    /*reuse_identical_requests=*/false, /*keep_decoded_device=*/true,
+                                    p.source_color, resolved_video_colors);
                                 flush_sift();
                             } catch (const std::exception& e) {
                                 LOG_WARN("High-res native video decode worker skipped: {}", e.what());

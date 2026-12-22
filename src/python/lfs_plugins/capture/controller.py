@@ -70,8 +70,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._posted: list[Any] = []
         self._preview_analysis = None
         self._frame_lock = threading.Lock()
-        self._pending_frame: tuple[lf.capture.CaptureSource, int, int] | None = None
-        self._ready_frame: tuple[lf.capture.CaptureSource, int, int, lf.Tensor | None, lf.Tensor | None] | None = None
+        self._pending_frame: tuple[lf.capture.CaptureSource, int, int, int] | None = None
+        self._ready_frame: tuple[lf.capture.CaptureSource, int, int, int, lf.Tensor | None, lf.Tensor | None] | None = None
         self._frame_worker_busy = False
         self.camera = CameraDirector()
         self.rail_handle = None
@@ -293,6 +293,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.dataset_export_only = False
         self.dataset_export_format = "bin"
         self.dataset_export_undistort = False
+        self.dataset_export_hdr_to_sdr = True
+        self.color_revision: int = 0
+        self.displayed_color_revision: int = 0
+        self._pending_sam_preview: tuple[int, int] | None = None
+        self._hdr_runtime_available: bool | None = None
+        self._sam_submit_color_revision: int = 0
+        self._mask_range_color_revision: dict[tuple[int, int], int] = {}
         self.exported_dataset_dir = ""
         self.samples: list[dict[str, Any]] = []
         self.disabled_cameras: list[str] = []
@@ -720,6 +727,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         if self.review_clip_span(index) is None:
             return
+        prev_hdr = self.effective_hdr_to_sdr()
         self._begin_clip_edits()
         if index in self._excluded_clips:
             self._excluded_clips.remove(index)
@@ -727,7 +735,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self._excluded_clips.add(index)
         self._apply_clip_edits()
         self._sync_range_fields()
-        self.touch()
+        if self.effective_hdr_to_sdr() != prev_hdr:
+            self._on_effective_color_changed()
+        else:
+            self._sync_source_color_options()
+            self.touch()
 
     def set_clip_edge(self, edge, seconds, clip_index=None):
         if self.loading or self.stage != 2:
@@ -1009,6 +1021,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._cancel_source_open()
         cancellation = self._source_open_cancel = lf.capture.OpenCancellation()
 
+        opening_hdr_to_sdr = bool(getattr(self, "dataset_export_hdr_to_sdr", True)) if self.source is not None else True
+
         def _open_job():
             if packed_layout == "equirectangular":
                 src = lf.capture._open_equirectangular(norm, cancellation=cancellation)
@@ -1031,6 +1045,20 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     clip["reverse_packed_lenses"] = meta["reverse_packed_lenses"]
             elif meta.get("assume_equirectangular") and len(clips) == 1:
                 clips[0]["assume_equirectangular"] = True
+            has_supported_hdr = (
+                str(src.kind).split(".")[-1].lower() == "video"
+                and not meta.get("equirectangular_tracking")
+                and any(
+                    clip.get("hdr_to_sdr_supported", False) and not clip.get("assume_equirectangular")
+                    for clip in clips
+                )
+            )
+            opened_hdr_active = bool(
+                opening_hdr_to_sdr and has_supported_hdr and self.hdr_to_sdr_runtime_available()
+            )
+            set_color = getattr(src, "set_color_options", None)
+            if callable(set_color):
+                set_color(convert_hdr_to_sdr=opened_hdr_active)
             odo = src.odometry()
             if odo is not None:
                 odo["times_s"] = [float(t) for t in odo.get("times_s", [])]
@@ -1056,7 +1084,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     rep = lf.slam.inspect_recording(vpaths if len(vpaths) > 1 else resolved) or {}
                 except Exception:
                     pass
-            return src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips
+            return src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips, opening_hdr_to_sdr, opened_hdr_active
 
         fut = self.pool.submit(_open_job)
         fut.add_done_callback(lambda _f: lf.ui.request_redraw())
@@ -1096,13 +1124,21 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     @property
     def sharpness_pending(self) -> bool:
-        return self._preview_analysis is not None and self._preview_analysis[0] is self.source
+        return (
+            self._preview_analysis is not None
+            and self._preview_analysis[0] is self.source
+            and (
+                len(self._preview_analysis) < 3
+                or self._preview_analysis[2] == getattr(self, "color_revision", 0)
+            )
+        )
 
     def _start_preview_analysis(self) -> None:
         src = self.source
         if src is None or self._preview_analysis is not None:
             return
 
+        color_rev = getattr(self, "color_revision", 0)
         estimate_occluders = self.is_fisheye and self.frame_count >= 16
         is_video = self.source_kind == "video"
 
@@ -1124,19 +1160,19 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                         indices.append(stop - 1)
 
         def _publish_sharpness(first, scores, completed=0):
-            if self.source is src:
+            if self.source is src and getattr(self, "color_revision", 0) == color_rev:
                 self.sharpness[first:first + len(scores)] = scores
                 self.sharpness_progress = (completed, len(indices))
                 self.lanes_rev += 1
                 self.touch(rail=False)
 
         def _analysis_job():
-            if self.source is not src:
+            if self.source is not src or getattr(self, "color_revision", 0) != color_rev:
                 return
             if estimate_occluders:
                 occ = list(lf.capture.estimate_rim_occluders(src, mk.PREVIEW_PX, 20))
                 def _apply_occ(occ_val=occ):
-                    if self.source is not src:
+                    if self.source is not src or getattr(self, "color_revision", 0) != color_rev:
                         return
                     self.occluders = occ_val
                     self._update_coverage()
@@ -1144,12 +1180,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     self.touch()
                 self.post(_apply_occ)
             if not is_video:
-                if self.source is src:
+                if self.source is src and getattr(self, "color_revision", 0) == color_rev:
                     scores = src.compute_sharpness(0, 160, stride)
                     self.post(lambda: _publish_sharpness(0, scores))
                 return
             for completed, index in enumerate(indices, 1):
-                if self.source is not src:
+                if self.source is not src or getattr(self, "color_revision", 0) != color_rev:
                     return
                 score = src.compute_sharpness(0, 160, 1, index, index + 1)
                 self.post(lambda index=index, score=score, completed=completed:
@@ -1157,7 +1193,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
         afut = self.pool.submit(_analysis_job)
         afut.add_done_callback(lambda _f: lf.ui.request_redraw())
-        self._preview_analysis = (src, afut)
+        self._preview_analysis = (src, afut, color_rev)
 
     def _poll_jobs(self) -> bool:
         changed = False
@@ -1184,7 +1220,14 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             pending_calibration = self._pending_calibration_path
             self._pending_calibration_path = None
             try:
-                src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips = job.result()
+                open_result = job.result()
+                if len(open_result) >= 12:
+                    (src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips,
+                     opening_hdr_to_sdr, opened_hdr_active) = open_result[:12]
+                else:
+                    src, meta, lenses, times, odo, first, resolved, rep, vpaths, clips = open_result
+                    opening_hdr_to_sdr = self.dataset_export_hdr_to_sdr if previous_source is not None else True
+                    opened_hdr_active = None
                 duration = float(src.duration)
                 source_kind = str(src.kind).split(".")[-1].lower()
                 frame_count = int(src.frame_count(0))
@@ -1229,6 +1272,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.lenses = lenses
                 self.video_paths = vpaths
                 self.clips = clips
+                self.dataset_export_hdr_to_sdr = bool(opening_hdr_to_sdr)
+                self._sync_source_color_options()
                 self.lens_count = lens_count
                 self.is_fisheye = is_fisheye
                 self.frame_count = frame_count
@@ -1250,8 +1295,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     self.status[stage] = "ready"
                 try:
                     self._sync_range_fields()
-                    self._accept_frame_preview(src, 0, *first)
-                    if source_kind == "video" and self.frame_preview_failed:
+                    if opened_hdr_active is None or self.effective_hdr_to_sdr() == opened_hdr_active:
+                        self._accept_frame_preview(src, 0, *first)
+                        if source_kind == "video" and self.frame_preview_failed:
+                            self.request_frame_decode(0)
+                    else:
                         self.request_frame_decode(0)
                     self._update_coverage()
                     self.lanes_rev += 1
@@ -1284,11 +1332,17 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 changed = True
 
         if self._preview_analysis is not None:
-            analyzed_source, job = self._preview_analysis
+            analyzed_source = self._preview_analysis[0]
+            job = self._preview_analysis[1]
+            analyzed_rev = (
+                self._preview_analysis[2]
+                if len(self._preview_analysis) >= 3
+                else getattr(self, "color_revision", 0)
+            )
             # The worker posts its last samples before marking the future done.
             if job.done() and not self._posted:
                 self._preview_analysis = None
-                if analyzed_source is self.source:
+                if analyzed_source is self.source and analyzed_rev == getattr(self, "color_revision", 0):
                     try:
                         job.result()
                     except Exception:
@@ -1486,8 +1540,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self.frame_preview_failed:
             self.frame_preview_failed = False
             self.touch()
+        color_rev = getattr(self, "color_revision", 0)
         with self._frame_lock:
-            self._pending_frame = (source, idx, self.review_preview_dim)
+            self._pending_frame = (source, idx, self.review_preview_dim, color_rev)
             if self._frame_worker_busy:
                 return
             self._frame_worker_busy = True
@@ -1547,17 +1602,27 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 if request is None:
                     self._frame_worker_busy = False
                     return
-            src, idx, max_dim = request
+            if len(request) >= 4:
+                src, idx, max_dim, color_rev = request[:4]
+            else:
+                src, idx, max_dim = request
+                color_rev = getattr(self, "color_revision", 0)
             img0, img1 = self._decode_frame_preview(src, idx, max_dim)
             with self._frame_lock:
-                self._ready_frame = (src, idx, max_dim, img0, img1)
+                self._ready_frame = (src, idx, max_dim, color_rev, img0, img1)
 
     def _poll_frame_decode(self) -> bool:
         with self._frame_lock:
             ready, self._ready_frame = self._ready_frame, None
         if ready is None:
             return False
-        source, index, width, left, right = ready
+        if len(ready) >= 6:
+            source, index, width, color_rev, left, right = ready[:6]
+        else:
+            source, index, width, left, right = ready
+            color_rev = getattr(self, "color_revision", 0)
+        if color_rev != getattr(self, "color_revision", 0):
+            return False
         if width < self.review_preview_dim:
             return False
         return self._accept_frame_preview(source, index, left, right)
@@ -1572,11 +1637,20 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self._frame_preview_error_dismissed = False
             return True
         self.displayed = (index, left, right)
+        self.displayed_color_revision = getattr(self, "color_revision", 0)
         self.frame_preview_failed = False
         self.frame_preview_revision += 1
         self.wells_rev += 1
         if self.stage == 3:
             self._update_coverage()
+        pending = getattr(self, "_pending_sam_preview", None)
+        if pending is not None and pending[1] == index:
+            self._pending_sam_preview = None
+            if (
+                pending not in getattr(self, "sam_single", {})
+                and (getattr(self, "sam_points", {}).get(pending) or getattr(self, "sam_boxes", {}).get(pending) is not None)
+            ):
+                self._submit_sam_preview(pending[0], pending[1])
         return True
 
     def seek(self, seconds: float, *, decode_preview: bool = True) -> None:
@@ -1653,6 +1727,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def reset_range(self) -> None:
         if self.loading:
             return
+        prev_hdr = self.effective_hdr_to_sdr()
         self.capture_range.reset(self.duration)
         self._clip_trims.clear()
         self._excluded_clips.clear()
@@ -1661,7 +1736,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.density = "all"
         self.capture_range.density = lf.capture.CaptureDensityMode.ALL
         self._sync_range_fields()
-        self.touch()
+        if self.effective_hdr_to_sdr() != prev_hdr:
+            self._on_effective_color_changed()
+        else:
+            self._sync_source_color_options()
+            self.touch()
 
     def accept_suggestion(self) -> None:
         if self.loading:
@@ -1831,6 +1910,154 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return self.source_capture_fps() > float(rate) * 1.05
 
     SLAM_FPS_CAP: float = 60.0
+
+    def hdr_to_sdr_runtime_available(self) -> bool:
+        cached = getattr(self, "_hdr_runtime_available", None)
+        if cached is not None:
+            return bool(cached)
+        checker = getattr(getattr(lf, "capture", None), "hdr_to_sdr_runtime_available", None)
+        if callable(checker):
+            try:
+                available = bool(checker())
+            except Exception:
+                available = False
+        else:
+            available = True
+        self._hdr_runtime_available = available
+        return available
+
+    def has_supported_hdr_clip(self) -> bool:
+        if getattr(self, "source_kind", "") != "video":
+            return False
+        meta = getattr(self, "metadata", None) or {}
+        if meta.get("equirectangular_tracking"):
+            return False
+        excluded = getattr(self, "_excluded_clips", ()) or ()
+        return any(
+            clip.get("hdr_to_sdr_supported", False)
+            and not clip.get("assume_equirectangular")
+            and index not in excluded
+            for index, clip in enumerate(getattr(self, "clips", ()) or ())
+        )
+
+    def can_export_hdr_to_sdr(self) -> bool:
+        if not self.has_supported_hdr_clip():
+            return False
+        cached = getattr(self, "_hdr_runtime_available", None)
+        if cached is not None:
+            return bool(cached)
+        # In Original mode, avoid probing Vulkan until the user actually enables HDR-to-SDR.
+        if not bool(getattr(self, "dataset_export_hdr_to_sdr", True)):
+            return True
+        return self.hdr_to_sdr_runtime_available()
+
+    def effective_hdr_to_sdr(self) -> bool:
+        if not bool(getattr(self, "dataset_export_hdr_to_sdr", True)):
+            return False
+        return bool(self.has_supported_hdr_clip() and self.hdr_to_sdr_runtime_available())
+
+    def hdr_conversion_locked(self) -> bool:
+        return self.slam_phase not in ("ready", "stopped", "error")
+
+    def _sync_source_color_options(self) -> None:
+        source = getattr(self, "source", None)
+        setter = getattr(source, "set_color_options", None)
+        if callable(setter):
+            setter(convert_hdr_to_sdr=self.effective_hdr_to_sdr())
+
+    def _on_effective_color_changed(self) -> None:
+        self.color_revision = getattr(self, "color_revision", 0) + 1
+        self.displayed_color_revision = -1
+        self._pending_sam_preview = None
+        self._sync_source_color_options()
+        self._stop_timeline_transport()
+        try:
+            panel = lf.ui.get_panel_object("lfs.capture_timeline")
+        except Exception:
+            panel = None
+        if panel is not None and hasattr(panel, "invalidate_color_caches"):
+            panel.invalidate_color_caches()
+
+        # Discard stale frame decode work queued under the previous color pipeline.
+        frame_lock = getattr(self, "_frame_lock", None)
+        if frame_lock is not None:
+            with frame_lock:
+                self._pending_frame = None
+                self._ready_frame = None
+
+        # Cancel active image-dependent segmentation while preserving manual user edits.
+        if getattr(self, "people_proposal", None) is not None or getattr(self, "people_status", ""):
+            self.cancel_people()
+        if getattr(self, "_people_range", None) is not None:
+            self._discard_people_range()
+        range_jobs = getattr(self, "mask_range_jobs", None)
+        if range_jobs:
+            for job in tuple(range_jobs.values()):
+                try:
+                    job.cancel()
+                except Exception:
+                    pass
+            range_jobs.clear()
+        self._active_range_job = None
+        self.mask_range_status = {}
+        if hasattr(self, "_mask_range_color_revision"):
+            self._mask_range_color_revision.clear()
+        if hasattr(self, "sam_single"):
+            self.sam_single.clear()
+        self._sam_submit_color_revision = self.color_revision
+        sam = getattr(self, "sam", None)
+        if sam is not None:
+            sam.close()
+            sam.mask = None
+            sam.key = None
+
+        # Invalidate and restart image-dependent preview analysis (rim occluders & sharpness).
+        analysis = getattr(self, "_preview_analysis", None)
+        self._preview_analysis = None
+        if analysis is not None:
+            try:
+                analysis[1].cancel()
+            except Exception:
+                pass
+        if hasattr(self, "occluders"):
+            self.occluders = []
+        frame_count = int(getattr(self, "frame_count", 0) or 0)
+        if hasattr(self, "sharpness"):
+            self.sharpness = [math.nan] * frame_count
+        if hasattr(self, "sharpness_progress"):
+            self.sharpness_progress = (0, 0)
+        if (
+            self.source is not None
+            and not getattr(self, "loading", False)
+            and callable(getattr(self.source, "frame_count", None))
+        ):
+            self._start_preview_analysis()
+        if self.source is not None and frame_count > 0:
+            self.request_frame_decode(self.frame)
+        if hasattr(self, "_update_coverage"):
+            try:
+                self._update_coverage()
+            except Exception:
+                pass
+        if hasattr(self, "wells_rev"):
+            self.wells_rev += 1
+        if hasattr(self, "lanes_rev"):
+            self.lanes_rev += 1
+        self.touch()
+
+    def set_dataset_export_hdr_to_sdr(self, enabled: bool) -> None:
+        if self.hdr_conversion_locked():
+            return
+        value = bool(enabled)
+        if value == self.dataset_export_hdr_to_sdr:
+            return
+        prev_hdr = self.effective_hdr_to_sdr()
+        self.dataset_export_hdr_to_sdr = value
+        if self.effective_hdr_to_sdr() != prev_hdr:
+            self._on_effective_color_changed()
+        else:
+            self._sync_source_color_options()
+            self.touch()
 
     def source_video_fps(self) -> float:
         best = 0.0
@@ -2411,6 +2638,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if not self.has_any_mask():
             return
         self.sam.close()
+        snap_color_rev = getattr(self, "color_revision", 0)
         before = (
             dict(self.mask_presets),
             dict(self.sam_clip_enabled),
@@ -2425,6 +2653,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             dict(self.sam_single),
             dict(self.sam_seeds),
             list(self.dropped_mask_paths),
+            snap_color_rev,
         )
         after = (
             {"circle": False, "rim": False, "operator": False},
@@ -2440,13 +2669,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             {},
             {},
             [],
+            snap_color_rev,
         )
         self.mask_range_jobs.clear()
         self.mask_range_status = {}
 
         def apply_all(owner, state):
             (presets, clip_en, st_p, st_e, cp_p, cp_e, f_add, f_erase,
-             pts, boxes, singles, seeds, dropped) = state
+             pts, boxes, singles, seeds, dropped, *rest) = state
+            singles_rev = rest[0] if rest else getattr(owner, "color_revision", 0)
             owner.mask_presets = dict(presets)
             owner.sam_clip_enabled = dict(clip_en)
             owner.static_paint = [t.clone() if t is not None else None for t in st_p]
@@ -2457,7 +2688,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             owner.frame_erase = {k: v.clone() for k, v in f_erase.items()}
             owner.sam_points = {k: list(v) for k, v in pts.items()}
             owner.sam_boxes = dict(boxes)
-            owner.sam_single = dict(singles)
+            if singles_rev == getattr(owner, "color_revision", 0):
+                owner.sam_single = dict(singles)
+            else:
+                owner.sam_single = {}
             owner.sam_seeds = dict(seeds)
             owner.dropped_mask_paths = list(dropped)
             if not any(owner.mask_presets.values()) and getattr(owner, "mask_tool", None) in ("sam", "box"):
@@ -2505,12 +2739,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 h, w = self._lens_shape(l)
                 after_erase[l] = lf.Tensor.full([h, w], 255.0, dtype="uint8", device="cpu")
 
+        snap_color_rev = getattr(self, "color_revision", 0)
         after_seed = None if (before_seed is not None and before_seed[1] == frame) else before_seed
-        before = (before_add, before_erase, before_pts, before_box, before_single, before_seed)
-        after = ({}, after_erase, {}, {}, {}, after_seed)
+        before = (before_add, before_erase, before_pts, before_box, before_single, before_seed, snap_color_rev)
+        after = ({}, after_erase, {}, {}, {}, after_seed, snap_color_rev)
 
         def apply_frame(owner, state):
-            f_add, f_erase, f_pts, f_box, f_single, seed = state
+            f_add, f_erase, f_pts, f_box, f_single, seed, *rest = state
+            singles_rev = rest[0] if rest else getattr(owner, "color_revision", 0)
+            same_color = singles_rev == getattr(owner, "color_revision", 0)
             for l in range(n_lenses):
                 key = (l, frame)
                 if l in f_add:
@@ -2529,7 +2766,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     owner.sam_boxes[key] = f_box[l]
                 else:
                     owner.sam_boxes.pop(key, None)
-                if l in f_single:
+                if same_color and l in f_single:
                     owner.sam_single[key] = f_single[l]
                 else:
                     owner.sam_single.pop(key, None)
@@ -2594,7 +2831,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.mask_range_jobs.pop(key)
 
         def apply_sam_state(owner, state):
-            st_points, st_boxes, st_singles, st_seed, st_enabled = state
+            st_points, st_boxes, st_singles, st_seed, st_enabled, *rest = state
+            singles_rev = rest[0] if rest else getattr(owner, "color_revision", 0)
             if owner.sam.key is not None and owner._mask_clip(owner.sam.key[1]) == clip:
                 owner.sam.close()
             for edits in (owner.sam_points, owner.sam_boxes, owner.sam_single):
@@ -2603,7 +2841,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             for key, val in st_points.items():
                 owner.sam_points[key] = list(val)
             owner.sam_boxes.update(st_boxes)
-            owner.sam_single.update(st_singles)
+            if singles_rev == getattr(owner, "color_revision", 0):
+                owner.sam_single.update(st_singles)
             if st_seed is None:
                 owner.sam_seeds.pop(clip, None)
             else:
@@ -2616,8 +2855,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             else:
                 owner.mask_presets["operator"] = bool(st_enabled)
 
-        before = (points, boxes, singles, seed, enabled)
-        after = ({}, {}, {}, None, None if len(self.clips) > 1 else False)
+        snap_color_rev = getattr(self, "color_revision", 0)
+        before = (points, boxes, singles, seed, enabled, snap_color_rev)
+        after = ({}, {}, {}, None, None if len(self.clips) > 1 else False, snap_color_rev)
         apply_sam_state(self, after)
         if getattr(self, "mask_tool", None) in ("sam", "box"):
             self.mask_tool = "paint"
@@ -2961,14 +3201,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         clip = self._mask_clip(key[1])
         seed = self.sam_seeds.get(clip)
         points = tuple(self.sam_points.get(key, ()))
-        before = (self.sam_boxes.get(key), self.sam_single.get(key), seed, points)
+        snap_color_rev = getattr(self, "color_revision", 0)
+        before = (self.sam_boxes.get(key), self.sam_single.get(key), seed, points, snap_color_rev)
         if before[0] == box:
             return
         if box is not None or self.sam_points.get(key):
             seed = key
         elif seed == key:
             seed = None
-        after = (box, None, seed, points)
+        after = (box, None, seed, points, snap_color_rev)
         self._restore_mask_box(key, after)
         mask = before[1]
         self._record_mask_edit(
@@ -2983,11 +3224,14 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def _restore_mask_box(self, key, state) -> None:
         lens, frame = key
-        box, mask, seed, points = state
+        box, mask, seed, points, *rest = state
+        mask_rev = rest[0] if rest else getattr(self, "color_revision", 0)
         clip = self._mask_clip(frame)
         if tuple(self.sam_points.get(key, ())) != points:
             mask = None
             seed = self.sam_seeds.get(clip)
+        if mask_rev != getattr(self, "color_revision", 0):
+            mask = None
         if self.sam.key == key or (frame == self.frame and self.sam.phase == "queued"):
             self.sam.close()
         if box is None:
@@ -3011,6 +3255,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def _sam_preview_input(self, lens: int, frame_idx: int):
         source = self.source
         if source.kind == "video":
+            current_rev = getattr(self, "color_revision", 0)
+            if getattr(self, "displayed_color_revision", current_rev) != current_rev:
+                return None
             displayed_idx, *frames = self.displayed
             return frames[lens] if displayed_idx == frame_idx and lens < len(frames) else None
         if source.kind == "image_folder":
@@ -3025,18 +3272,28 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         pts = list(self.sam_points.get(key, []))
         box = self.sam_boxes.get(key)
         source = self.source
+        color_rev = getattr(self, "color_revision", 0)
         image = self._sam_preview_input(lens, frame_idx)
         if image is None:
+            if (
+                source is not None
+                and getattr(source, "kind", "") == "video"
+                and getattr(self, "displayed_color_revision", color_rev) != color_rev
+            ):
+                self._pending_sam_preview = key
             return
+        self._pending_sam_preview = None
         out_shape = self._lens_shape(lens)
         self.sam.phase = "queued"
         self.sam.error = ""
 
         def _submit():
             if (self.source is not source or self.mask_edit_locked()
+                    or getattr(self, "color_revision", 0) != color_rev
                     or self.sam_boxes.get(key) != box or self.sam_points.get(key, []) != pts):
                 return
             try:
+                self._sam_submit_color_revision = color_rev
                 self.sam.submit(lens, frame_idx, image, pts, box, out_shape)
             except Exception as error:
                 self.sam.phase = "error"
@@ -3056,19 +3313,39 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         changed = self._poll_people_proposal(updated)
         if getattr(self.sam, "status_rev", 0) != prev_status_rev:
             changed = True
+        current_color_rev = getattr(self, "color_revision", 0)
         if updated and not people_was_active:
-            if self.sam.mask is not None and self.sam.key is not None:
+            if (
+                self.sam.mask is not None
+                and self.sam.key is not None
+                and getattr(self, "_sam_submit_color_revision", current_color_rev) == current_color_rev
+            ):
                 self.sam_single[self.sam.key] = self.sam.mask
                 self._update_coverage()
                 self.wells_rev += 1
                 self.lanes_rev += 1
+            else:
+                self.sam.mask = None
+                self.sam.key = None
             changed = True
         changed |= worker_was_busy != self.sam.busy
         if self._people_range is not None:
             changed |= self._poll_people_range()
         elif self._active_range_job is not None:
-            job = self.mask_range_jobs.get(self._active_range_job)
-            if job is not None:
+            job_key = self._active_range_job
+            job_rev = getattr(self, "_mask_range_color_revision", {}).get(job_key, current_color_rev)
+            job = self.mask_range_jobs.get(job_key)
+            if job_rev != current_color_rev:
+                if job is not None:
+                    try:
+                        job.cancel()
+                    except Exception:
+                        pass
+                    self.mask_range_jobs.pop(job_key, None)
+                self._active_range_job = None
+                self.mask_range_status = {}
+                changed = True
+            elif job is not None:
                 st = job.status()
                 prev_completed = self.mask_range_status.get("completed", -1)
                 prev_done = self.mask_range_status.get("done", False)
@@ -3132,6 +3409,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             job = self._launch_mask_range(lens, seed_frame, frame_window, selection=self.capture_range,
                                           points=pts_arg, box=box_arg, direction=direction)
             self.mask_range_jobs[(clip, lens)] = job
+            if hasattr(self, "_mask_range_color_revision"):
+                self._mask_range_color_revision[(clip, lens)] = getattr(self, "color_revision", 0)
             self._active_range_job = (clip, lens)
             self.mask_range_status = job.status()
             self._enable_tracked_clip(clip)
@@ -3150,7 +3429,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             frame_window=frame_window, dilation=8,
             apply_lens_circle=not reviewed and self.mask_presets.get("circle", True) and self.is_fisheye,
             circle_radius_fraction=mk.ENGINE_CIRCLE_FRAC, preview_mask_size=mk.PREVIEW_PX,
-            cache_dir=_work_root(), **prompt,
+            cache_dir=_work_root(), convert_hdr_to_sdr=self.effective_hdr_to_sdr(), **prompt,
         )
 
     def _enable_tracked_clip(self, clip: int) -> None:

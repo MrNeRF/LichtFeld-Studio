@@ -1436,6 +1436,8 @@ namespace lfs::slam {
                                                                    : VideoColorMatrix::SoftwareDefault;
             vopts.causal_replay = options.realtime;
             vopts.sequence_fps = std::max(1.0, options.target_fps);
+            vopts.color = options.color;
+            vopts.resolved_colors = state.resolved_video_colors;
 
             MultiCameraRigOptions scaled_rig = raw_rig_opts;
             preprocessing::LensCamera panorama_camera;
@@ -1449,6 +1451,12 @@ namespace lfs::slam {
                 vopts.read_motion_metadata = false;
                 const int max_face_size = options.processing_width / 2;
                 auto v = std::make_unique<Video>(clip_paths.front(), 4 * max_face_size, stop, vopts);
+                {
+                    const auto diag = v->diagnostics();
+                    recordResolvedVideoStream(
+                        state.resolved_video_colors, clip_paths.front(),
+                        diag.video_stream_index, diag.resolved_color);
+                }
                 const int face_size = std::max(1, std::min(max_face_size, v->width() / 4));
                 panorama_camera.projection.model = static_cast<int>(core::CameraModelType::EQUIRECTANGULAR);
                 panorama_camera.width = v->width();
@@ -1483,6 +1491,10 @@ namespace lfs::slam {
                 videos.reserve(scaled_rig.sensors.size());
                 for (size_t s = 0; s < scaled_rig.sensors.size(); ++s) {
                     auto v = std::make_unique<Video>(clip_paths[s], options.processing_width, stop, vopts);
+                    const auto diag = v->diagnostics();
+                    recordResolvedVideoStream(
+                        state.resolved_video_colors, clip_paths[s],
+                        diag.video_stream_index, diag.resolved_color);
                     scaled_rig.sensors[s].calibration =
                         scaled_rig.sensors[s].calibration.scaled(v->width(), v->height());
                     if (v->duration() > 0.0)
@@ -1491,6 +1503,11 @@ namespace lfs::slam {
                 }
             }
             const size_t n_cams = scaled_rig.sensors.size();
+            std::vector<int> video_stream_indices(videos.size(), -1);
+            for (size_t i = 0; i < videos.size(); ++i) {
+                if (videos[i])
+                    video_stream_indices[i] = videos[i]->diagnostics().video_stream_index;
+            }
             const double rig_duration = std::isfinite(min_duration) ? min_duration : 0.0;
             const auto cam_model = engine::CameraModel::fromMultiCameraRig(scaled_rig);
 
@@ -1699,8 +1716,11 @@ namespace lfs::slam {
                     cs.pair_index = panorama ? panorama_frames.at(frame_id).source_index : frame_id;
                     cs.lens_index = s;
                     cs.source_video_index = panorama ? 0 : s;
-                    if (!panorama)
+                    if (!panorama) {
                         cs.source_video_path = clip_paths[s];
+                        if (s < video_stream_indices.size())
+                            cs.video_stream_index = video_stream_indices[s];
+                    }
                     cs.timestamp = timestamp;
                     cs.sharpness = sharpness;
                     cs.is_slam_keyframe = is_kf;
@@ -2396,6 +2416,32 @@ namespace lfs::slam {
                 state.final_ba_final_cost = ba_stats.final_cost;
                 state.final_ba_status = ba_stats.applied ? "applied" : "skipped";
             }
+            if (!videos.empty()) {
+                VideoCounterTotals totals;
+                bool hw_active = true;
+                bool cpu_fallback = false;
+                bool any_video = false;
+                for (const auto& v : videos) {
+                    if (!v)
+                        continue;
+                    any_video = true;
+                    const auto diag = v->diagnostics();
+                    totals.absorb(diag);
+                    hw_active = hw_active && diag.hardware_active;
+                    cpu_fallback = cpu_fallback || diag.cpu_fallback;
+                }
+                state.decoded_source_frames = totals.decoded_frames;
+                state.hardware_frames = totals.hardware_frames;
+                state.software_frames = totals.cpu_frames;
+                state.color_converted_frames = totals.color_converted_frames;
+                state.hw_to_cpu_transfers = totals.hw_to_cpu_transfers;
+                state.hdr_tonemap_init_seconds = totals.hdr_tonemap_init_seconds;
+                state.hdr_tonemap_seconds = totals.hdr_tonemap_seconds;
+                state.hdr_tonemap_readback_seconds = totals.hdr_tonemap_readback_seconds;
+                state.color_conversion_backend = totals.color_conversion_backend;
+                state.hardware_decode = any_video && hw_active;
+                state.decoder_fallback = cpu_fallback;
+            }
             if (panorama && !stop.stop_requested()) {
                 auto source_camera = panorama_camera;
                 source_camera.width = videos.front()->sourceWidth();
@@ -2487,7 +2533,8 @@ namespace lfs::slam {
                             last_progress = now;
                         }
                     },
-                    stop, /*reuse_identical_requests=*/false, /*keep_decoded_device=*/true);
+                    stop, /*reuse_identical_requests=*/false, /*keep_decoded_device=*/true,
+                    options.color, state.resolved_video_colors);
                 writer.finish();
                 writer.rethrowIfError();
                 state.message = previous_message;
@@ -2510,6 +2557,7 @@ namespace lfs::slam {
             set_thread_name("lfs-tracking");
             const auto started = Clock::now();
             Snapshot state;
+            state.tracking_color = options.color;
             struct SessionGpuCacheReleaseGuard {
                 ~SessionGpuCacheReleaseGuard() noexcept {
                     releaseSiftMatcherGpuCache();
@@ -2569,6 +2617,16 @@ namespace lfs::slam {
                         ? readMultiVideoMetadata(clip_paths, options.camera_vendor, stop)
                         : readRecordingMetadata(options.video, options.camera_vendor, stop, options.packed_fisheye,
                                                 options.assume_equirectangular);
+                state.resolved_video_colors = std::make_shared<const io::video::VideoStreamColorTable>(
+                    io::video::buildVideoStreamColorTable(metadata.stream_hdr_formats, options.color));
+                if (state.resolved_video_colors) {
+                    const VideoDecoder preflight_decoder =
+                        options.decoder == "software" ? VideoDecoder::Software
+                        : options.decoder == "nvdec"  ? VideoDecoder::NVDEC
+                                                      : VideoDecoder::Auto;
+                    preflightVideoColorStreams(
+                        *state.resolved_video_colors, stop, preflight_decoder, options.decoder != "nvdec");
+                }
                 if (clip_paths.size() > 1 && metadata.report.contains("video_paths") &&
                     metadata.report.at("video_paths").is_array()) {
                     std::vector<std::filesystem::path> valid_paths;
@@ -2645,7 +2703,8 @@ namespace lfs::slam {
                 if (clip_paths.size() > 1 && options.auto_order_clips && !stop.stop_requested()) {
                     state.message = std::format("Pre-scanning {} clips for overlap and camera grouping", clip_paths.size());
                     publish(state);
-                    const auto prescan_inputs = buildClipPreScanInputs(clip_paths, options, stop, 3);
+                    const auto prescan_inputs =
+                        buildClipPreScanInputs(clip_paths, options, stop, 3, state.resolved_video_colors);
                     const auto prescan = preScanClips(prescan_inputs);
                     if (prescan.ordered_indices.size() == clip_paths.size()) {
                         std::vector<std::filesystem::path> reordered;
@@ -2669,6 +2728,8 @@ namespace lfs::slam {
                                                                                                                                          : VideoColorMatrix::SoftwareDefault;
                 video_options.causal_replay = options.realtime;
                 video_options.sequence_fps = options.target_fps;
+                video_options.color = options.color;
+                video_options.resolved_colors = state.resolved_video_colors;
                 // Capture GPU-resized high-res luma during live tracking for single-camera mono videos
                 // so finalization can run keyframe-only high-res SIFT refinement without a second video decode.
                 if (options.final_sparse_ba_budget_seconds > 0.0 && !metadata.vi_mcap)
@@ -2678,6 +2739,11 @@ namespace lfs::slam {
                     (clip_paths.size() > 1 && options.auto_order_clips)
                         ? readMultiVideoMetadata(clip_paths, options.camera_vendor, stop)
                         : metadata;
+                if (clip_paths.size() > 1 && options.auto_order_clips) {
+                    state.resolved_video_colors = std::make_shared<const io::video::VideoStreamColorTable>(
+                        io::video::buildVideoStreamColorTable(refreshed_metadata.stream_hdr_formats, options.color));
+                    video_options.resolved_colors = state.resolved_video_colors;
+                }
                 const double mono_seq_fps =
                     (std::isfinite(options.target_fps) && options.target_fps > 0.0) ? options.target_fps : 30.0;
                 const auto timeline = resolveClipTimeline(refreshed_metadata.report, clip_paths, mono_seq_fps);
@@ -2744,7 +2810,8 @@ namespace lfs::slam {
                             state.message = msg;
                             state.timestamp = total_duration * (double(done) / double(std::max<size_t>(1, total)));
                             publish(state);
-                        });
+                        },
+                        state.resolved_video_colors);
                     if (par.merge_report.submaps_disconnected > 0) {
                         LOG_WARN("Parallel submap merge left {} disconnected submap(s) without visual seam overlap",
                                  par.merge_report.submaps_disconnected);
@@ -2796,6 +2863,13 @@ namespace lfs::slam {
 
                 auto active_video = std::make_unique<Video>(
                     clip_paths[start_clip_idx], options.processing_width, stop, video_options);
+                {
+                    const auto diag = active_video->diagnostics();
+                    recordResolvedVideoStream(
+                        state.resolved_video_colors, clip_paths[start_clip_idx],
+                        diag.video_stream_index, diag.resolved_color);
+                    video_options.resolved_colors = state.resolved_video_colors;
+                }
                 const double initial_local_seek = std::max(0.0, initial_seek_time - probed_offsets[start_clip_idx]);
                 if (initial_local_seek > 0.0 && !options.realtime)
                     active_video->seek(initial_local_seek);
@@ -2836,7 +2910,9 @@ namespace lfs::slam {
                         probe_opts.causal_replay = false;
                         probe_opts.source_epoch = {};
                         probe_opts.retain_cpu_preview = false;
-                        probe_opts.tonemap_preview = false;
+                        probe_opts.color = io::video::VideoColorOptions::original();
+                        probe_opts.resolved_colors.reset();
+                        probe_opts.resolved_color_override.reset();
                         probe_opts.read_motion_metadata = false;
                         probe_opts.metadata_callback = {};
 
@@ -3025,6 +3101,8 @@ namespace lfs::slam {
                     std::optional<Calibration> clip_calibration;
                     core::Tensor clip_tracking_aperture_mask;
                     core::Tensor clip_native_valid_mask;
+                    VideoCounterTotals completed_counters;
+                    std::shared_ptr<const io::video::VideoStreamColorTable> resolved_video_colors;
                 };
                 const double total_session_duration = state.duration;
                 const size_t pipeline_queue_capacity = std::max<size_t>(1, options.pipeline_queue_capacity);
@@ -3051,6 +3129,19 @@ namespace lfs::slam {
                         std::optional<Calibration> pending_clip_cal;
                         core::Tensor pending_clip_tracking_mask;
                         core::Tensor pending_clip_native_mask;
+                        VideoCounterTotals completed_video_counters;
+                        auto decode_resolved_colors = video_options.resolved_colors;
+                        auto open_clip_video = [&](const size_t idx) {
+                            if (active_video)
+                                completed_video_counters.absorb(active_video->diagnostics());
+                            active_video = std::make_unique<Video>(
+                                clip_paths[idx], options.processing_width, stop, video_options);
+                            const auto diag = active_video->diagnostics();
+                            recordResolvedVideoStream(
+                                decode_resolved_colors, clip_paths[idx],
+                                diag.video_stream_index, diag.resolved_color);
+                            video_options.resolved_colors = decode_resolved_colors;
+                        };
                         AutoDynamicMasker auto_masker;
                         for (;;) {
                             {
@@ -3084,8 +3175,7 @@ namespace lfs::slam {
                                     clip_offset > options.range.out_time + 1e-3) {
                                     break;
                                 }
-                                active_video = std::make_unique<Video>(
-                                    clip_paths[clip_idx], options.processing_width, stop, video_options);
+                                open_clip_video(clip_idx);
                                 const auto clip_offset_dur =
                                     std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(clip_offset));
                                 const auto now_tp = Clock::now();
@@ -3145,8 +3235,7 @@ namespace lfs::slam {
                                             clip_offset = std::max(
                                                 probed_offsets[clip_idx],
                                                 has_emitted_frame ? last_emitted_global_t + 1e-3 : 0.0);
-                                            active_video = std::make_unique<Video>(
-                                                clip_paths[clip_idx], options.processing_width, stop, video_options);
+                                            open_clip_video(clip_idx);
                                             const double seek_local = std::max(0.0, next_kept - probed_offsets[clip_idx]);
                                             if (seek_local > 0.0)
                                                 active_video->seek(seek_local);
@@ -3223,6 +3312,8 @@ namespace lfs::slam {
                             }
                             queued.clip_id = static_cast<uint32_t>(clip_idx);
                             queued.clip_time_offset = clip_offset;
+                            queued.completed_counters = completed_video_counters;
+                            queued.resolved_video_colors = decode_resolved_colors;
                             has_emitted_frame = true;
                             last_emitted_global_t = queued.frame.timestamp;
                             queued.decoded_ns = ns();
@@ -3329,9 +3420,19 @@ namespace lfs::slam {
                     state.source_available_ns = queued.available_ns;
                     state.waiting_selected_frames = waiting;
                     state.peak_waiting_selected_frames = std::max(waiting, state.peak_waiting_selected_frames);
-                    state.decoded_source_frames = frame.counters.decoded_frames;
-                    state.hardware_frames = frame.counters.hardware_frames;
-                    state.software_frames = frame.counters.cpu_frames;
+                    VideoCounterTotals total_counters = queued.completed_counters;
+                    total_counters.absorb(frame.counters);
+                    state.decoded_source_frames = total_counters.decoded_frames;
+                    state.hardware_frames = total_counters.hardware_frames;
+                    state.software_frames = total_counters.cpu_frames;
+                    state.color_converted_frames = total_counters.color_converted_frames;
+                    state.hw_to_cpu_transfers = total_counters.hw_to_cpu_transfers;
+                    state.hdr_tonemap_init_seconds = total_counters.hdr_tonemap_init_seconds;
+                    state.hdr_tonemap_seconds = total_counters.hdr_tonemap_seconds;
+                    state.hdr_tonemap_readback_seconds = total_counters.hdr_tonemap_readback_seconds;
+                    state.color_conversion_backend = total_counters.color_conversion_backend;
+                    if (queued.resolved_video_colors)
+                        state.resolved_video_colors = queued.resolved_video_colors;
                     state.hardware_decode = frame.counters.hardware_active;
                     state.decoder_fallback = frame.counters.cpu_fallback;
                     state.decode_ms = frame.decode_seconds * 1000;
@@ -3387,7 +3488,7 @@ namespace lfs::slam {
                     timing.feature_started_ns = queued.features ? queued.feature_started_ns : ns(began);
                     timing.features_ready_ns = queued.features ? queued.features_ready_ns : ns(began) + uint64_t(state.feature_ms * 1e6);
                     timing.foreground_ms = foreground_ms;
-                    timing.decoded_source_frames = frame.counters.decoded_frames;
+                    timing.decoded_source_frames = state.decoded_source_frames;
                     timing.decode_ms = state.decode_ms;
                     timing.conversion_ms = state.conversion_ms;
                     timing.video_preview_ms = frame.preview_seconds * 1000;
@@ -3694,6 +3795,7 @@ namespace lfs::slam {
             throw std::invalid_argument("Unknown video decoder");
         if (options.color_matrix != "legacy" && options.color_matrix != "bt601" && options.color_matrix != "bt709")
             throw std::invalid_argument("Unknown color matrix");
+        (void)io::video::resolveVideoColor(options.color, io::HdrFormat::SDR);
         if (!std::isfinite(options.final_sparse_ba_budget_seconds) || options.final_sparse_ba_budget_seconds < 0 ||
             options.final_sparse_ba_budget_seconds > 120)
             throw std::invalid_argument("Final sparse BA budget must be 0-120 seconds");

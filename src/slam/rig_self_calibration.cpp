@@ -291,6 +291,9 @@ namespace lfs::slam {
             reader.decoding.allow_cpu_fallback = options.decoder != "nvdec";
             reader.decoding.causal_replay = false;
             reader.decoding.sequence_fps = options.target_fps;
+            reader.decoding.color = options.color;
+            reader.decoding.resolved_colors = std::make_shared<const io::video::VideoStreamColorTable>(
+                io::video::buildVideoStreamColorTable(metadata.stream_hdr_formats, options.color));
             reader.decoding.color_matrix = options.color_matrix == "bt709" ? VideoColorMatrix::BT709
                                            : options.color_matrix == "bt601"
                                                ? VideoColorMatrix::BT601

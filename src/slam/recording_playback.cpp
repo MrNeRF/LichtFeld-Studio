@@ -27,6 +27,8 @@ namespace lfs::slam {
             bool allow_proxy;
             std::optional<PackedFisheyeSource> packed;
             bool assume_equirectangular;
+            io::video::VideoColorOptions color;
+            std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors;
             uint64_t generation, timeline;
         };
         mutable std::mutex mutex;
@@ -307,7 +309,12 @@ namespace lfs::slam {
                         VideoOptions decode;
                         decode.decoder = VideoDecoder::Auto;
                         decode.allow_cpu_fallback = true;
-                        decode.tonemap_preview = true;
+                        decode.color = input->color;
+                        decode.resolved_colors =
+                            input->resolved_colors
+                                ? input->resolved_colors
+                                : std::make_shared<const io::video::VideoStreamColorTable>(
+                                      io::video::buildVideoStreamColorTable(metadata.stream_hdr_formats, input->color));
                         decode.retain_cpu_preview = !interactive_preview;
                         decode.preview_max_width = input->width;
                         if (current.lens_count == 1) {
@@ -317,9 +324,18 @@ namespace lfs::slam {
                             video = std::make_unique<Video>(playback_path, input->width, stop, decode);
                             current.duration = video->duration();
                         } else {
-                            if (!input->packed && input->allow_proxy && std::ranges::none_of(tracks, [](const auto& track) {
-                                    return track.value("hdr", false);
-                                }))
+                            const bool any_hdr_or_transformed = std::ranges::any_of(tracks, [&](const auto& track) {
+                                if (track.value("hdr", false))
+                                    return true;
+                                const auto track_path = recordingTrackPath(track, playback_path);
+                                const int stream_idx = track.value("stream_index", -1);
+                                const auto it = metadata.stream_hdr_formats.find(
+                                    io::video::VideoColorStreamKey::make(track_path, stream_idx));
+                                const auto hdr_fmt = it != metadata.stream_hdr_formats.end() ? it->second : io::HdrFormat::SDR;
+                                return io::video::resolveVideoColor(input->color, hdr_fmt).operation !=
+                                       io::video::ResolvedVideoColor::Operation::Identity;
+                            });
+                            if (!input->packed && input->allow_proxy && !any_hdr_or_transformed)
                                 proxy = openPlaybackProxy(metadata, input->width, stop);
                             proxy_scrub_only = proxy && metadata.detected_vendor == CameraVendor::DJI;
                             RigVideoOptions options;
@@ -604,10 +620,13 @@ namespace lfs::slam {
     }
 
     void RecordingPlayback::open(const std::filesystem::path& requested_video, CameraVendor vendor, int width, const bool allow_proxy,
-                                 std::optional<PackedFisheyeSource> packed, const bool assume_equirectangular) {
+                                 std::optional<PackedFisheyeSource> packed, const bool assume_equirectangular,
+                                 io::video::VideoColorOptions color,
+                                 std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors) {
         if (requested_video.empty() || width <= 0 || width > 4096)
             throw std::invalid_argument("Invalid playback input");
         cameraVendorName(vendor);
+        (void)io::video::resolveVideoColor(color, io::HdrFormat::SDR);
         std::filesystem::path video = requested_video;
         std::error_code resolve_ec;
         if (lfs::core::native_fs::is_directory(video, resolve_ec)) {
@@ -621,7 +640,9 @@ namespace lfs::slam {
                 throw std::runtime_error("Playback object is closed");
             ++d.generation;
             ++d.timeline;
-            d.requested_input = Impl::Input{video, vendor, width, allow_proxy, packed, assume_equirectangular, d.generation, d.timeline};
+            d.requested_input = Impl::Input{
+                video, vendor, width, allow_proxy, packed, assume_equirectangular, std::move(color),
+                std::move(resolved_colors), d.generation, d.timeline};
             d.settled_timeline = d.timeline;
             d.settled_seek_revision = 0;
             d.requested_seek.reset();

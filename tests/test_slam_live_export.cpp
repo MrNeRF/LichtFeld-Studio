@@ -14,6 +14,11 @@
 #include "../src/slam/tracker.hpp"
 #include "../src/slam/video.hpp"
 #include "licht_test_support.hpp"
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/frame.h>
+}
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <array>
@@ -25,6 +30,7 @@
 #include <core/slam_capture_path.hpp>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <format>
@@ -34,7 +40,9 @@
 #include <gtest/gtest.h>
 #include <io/include/io/video/video_extensions.hpp>
 #include <iostream>
+#include <map>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <slam/session.hpp>
 #include <sstream>
 #include <thread>
@@ -4458,6 +4466,737 @@ TEST(SlamColmapExport, ParallelMultiClipVideoExtractionWritesDeterministicImages
             EXPECT_NEAR(sg * inv, 20.0 + f * 5.0, 15.0);
             EXPECT_NEAR(sb * inv, 240.0 - f * 4.0, 15.0);
         }
+    }
+
+    // Tag synthetic clips with explicit BT.709 SDR colorimetry so readMultiVideoMetadata classifies
+    // them as confirmed SDR and exportColmapDataset reuses staged JPEGs under HdrToSdr.
+    const auto remux_bt709 = [](const fs::path& src_path, const fs::path& dst_path) -> bool {
+        AVFormatContext* in_raw = nullptr;
+        if (avformat_open_input(&in_raw, src_path.string().c_str(), nullptr, nullptr) < 0)
+            return false;
+        const auto close_in = [](AVFormatContext* c) { avformat_close_input(&c); };
+        std::unique_ptr<AVFormatContext, decltype(close_in)> in_fmt(in_raw, close_in);
+        if (avformat_find_stream_info(in_fmt.get(), nullptr) < 0)
+            return false;
+
+        AVFormatContext* out_raw = nullptr;
+        if (avformat_alloc_output_context2(&out_raw, nullptr, "mp4", dst_path.string().c_str()) < 0 || !out_raw)
+            return false;
+        const auto close_out = [](AVFormatContext* c) {
+            if (c) {
+                if (c->pb)
+                    avio_closep(&c->pb);
+                avformat_free_context(c);
+            }
+        };
+        std::unique_ptr<AVFormatContext, decltype(close_out)> out_fmt(out_raw, close_out);
+
+        for (unsigned i = 0; i < in_fmt->nb_streams; ++i) {
+            AVStream* out_s = avformat_new_stream(out_fmt.get(), nullptr);
+            if (!out_s || avcodec_parameters_copy(out_s->codecpar, in_fmt->streams[i]->codecpar) < 0)
+                return false;
+            out_s->time_base = in_fmt->streams[i]->time_base;
+            out_s->codecpar->codec_tag = 0;
+            if (out_s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                out_s->codecpar->color_trc = AVCOL_TRC_BT709;
+                out_s->codecpar->color_primaries = AVCOL_PRI_BT709;
+                out_s->codecpar->color_space = AVCOL_SPC_BT709;
+            }
+        }
+        if (avio_open(&out_fmt->pb, dst_path.string().c_str(), AVIO_FLAG_WRITE) < 0)
+            return false;
+        if (avformat_write_header(out_fmt.get(), nullptr) < 0)
+            return false;
+        AVPacket* pkt = av_packet_alloc();
+        const auto free_pkt = [](AVPacket* p) { av_packet_free(&p); };
+        std::unique_ptr<AVPacket, decltype(free_pkt)> pkt_guard(pkt, free_pkt);
+        if (!pkt)
+            return false;
+        while (av_read_frame(in_fmt.get(), pkt) >= 0) {
+            const AVStream* in_s = in_fmt->streams[pkt->stream_index];
+            const AVStream* out_s = out_fmt->streams[pkt->stream_index];
+            av_packet_rescale_ts(pkt, in_s->time_base, out_s->time_base);
+            pkt->pos = -1;
+            const int write_rc = av_interleaved_write_frame(out_fmt.get(), pkt);
+            av_packet_unref(pkt);
+            if (write_rc < 0)
+                return false;
+        }
+        return av_write_trailer(out_fmt.get()) >= 0;
+    };
+
+    std::vector<fs::path> tagged_sdr_clips;
+    tagged_sdr_clips.reserve(clips.size());
+    for (size_t c = 0; c < clips.size(); ++c) {
+        const fs::path tagged = root / std::format("clip{}_bt709.mp4", c);
+        ASSERT_TRUE(remux_bt709(clips[c], tagged));
+        tagged_sdr_clips.push_back(tagged);
+    }
+    state.source_video_paths = tagged_sdr_clips;
+    for (auto& cam : state.cameras)
+        cam.source_video_path = tagged_sdr_clips[static_cast<size_t>(cam.source_video_index)];
+
+    const auto staged_path = root / "staged.jpg";
+    auto staged_rgb = lfs::core::Tensor::full({48, 64, 3}, 210, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    lfs::core::save_image_u8(staged_path, staged_rgb, 92);
+    state.cameras.front().image_path = staged_path;
+    state.cameras.back().image_path = staged_path;
+    const auto metadata = readMultiVideoMetadata(tagged_sdr_clips, CameraVendor::Auto, {});
+    ASSERT_FALSE(metadata.stream_hdr_formats.empty());
+    for (const auto& [k, fmt] : metadata.stream_hdr_formats) {
+        (void)k;
+        EXPECT_EQ(fmt, lfs::io::HdrFormat::SDR);
+    }
+    state.resolved_video_colors = std::make_shared<const lfs::io::video::VideoStreamColorTable>(
+        lfs::io::video::buildVideoStreamColorTable(metadata.stream_hdr_formats, state.tracking_color));
+    const auto second_export = root / "colmap_sdr_reuse";
+    opts.color = lfs::io::video::VideoColorOptions::hdrToSdr();
+    exportColmapDataset(state, second_export, 100, {}, nullptr, opts);
+
+    for (const auto* name : {"clip00_staged.jpg", "clip02_staged.jpg"}) {
+        std::ifstream staged(staged_path, std::ios::binary);
+        std::ifstream exported(second_export / "images" / name, std::ios::binary);
+        ASSERT_TRUE(staged.good());
+        ASSERT_TRUE(exported.good());
+        EXPECT_TRUE(std::equal(std::istreambuf_iterator<char>(staged), std::istreambuf_iterator<char>(),
+                               std::istreambuf_iterator<char>(exported), std::istreambuf_iterator<char>()));
+    }
+
+    fs::remove_all(root, ec);
+}
+
+TEST(SlamColmapExport, ColorOverrideReusesSdrAndRejectsMissingVideoForIncompatibleStagedImage) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "lfs_test_colmap_color_override_contract";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+
+    const fs::path staged_a = root / "frame_000001.jpg";
+    const fs::path staged_b = root / "frame_000002.jpg";
+    auto rgb = lfs::core::Tensor::full({48, 64, 3}, 180, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    lfs::core::save_image_u8(staged_a, rgb, 92);
+    lfs::core::save_image_u8(staged_b, rgb, 92);
+
+    const fs::path missing_video = root / "deleted_source.mp4";
+    auto make_state = [&](const lfs::io::video::VideoColorOptions& tracking_color,
+                          const std::optional<lfs::io::HdrFormat> stream_format) {
+        Snapshot state;
+        state.source_video_path = missing_video;
+        state.source_video_paths = {missing_video};
+        state.tracking_color = tracking_color;
+        state.image_width = 64;
+        state.image_height = 48;
+        state.source_image_width = 64;
+        state.source_image_height = 48;
+        state.fx = 50.0;
+        state.fy = 50.0;
+        state.cx = 32.0;
+        state.cy = 24.0;
+        if (stream_format) {
+            std::map<lfs::io::video::VideoColorStreamKey, lfs::io::HdrFormat> formats;
+            formats[lfs::io::video::VideoColorStreamKey::make(missing_video, 0)] = *stream_format;
+            state.resolved_video_colors = std::make_shared<const lfs::io::video::VideoStreamColorTable>(
+                lfs::io::video::buildVideoStreamColorTable(formats, tracking_color));
+        }
+        for (int i = 0; i < 2; ++i) {
+            CameraSample s;
+            s.id = static_cast<uint32_t>(i + 1);
+            s.timestamp = static_cast<double>(i);
+            s.source_video_path = missing_video;
+            s.video_stream_index = 0;
+            s.image_path = i == 0 ? staged_a : staged_b;
+            s.image_width = 64;
+            s.image_height = 48;
+            s.center = glm::dvec3(static_cast<double>(i), 0.0, 0.0);
+            s.rotation = glm::dmat3(1.0);
+            state.cameras.push_back(std::move(s));
+        }
+        return state;
+    };
+
+    // Known SDR stream tracked as Original can reuse staged JPEGs under HdrToSdr even without the video.
+    {
+        const auto state = make_state(lfs::io::video::VideoColorOptions::original(), lfs::io::HdrFormat::SDR);
+        DatasetExportOptions opts;
+        opts.color = lfs::io::video::VideoColorOptions::hdrToSdr();
+        const fs::path out_dir = root / "sdr_reuse_missing_video";
+        EXPECT_NO_THROW(exportColmapDataset(state, out_dir, 100, {}, nullptr, opts));
+        EXPECT_TRUE(fs::is_regular_file(out_dir / "images" / "frame_000001.jpg"));
+        EXPECT_TRUE(fs::is_regular_file(out_dir / "images" / "frame_000002.jpg"));
+    }
+
+    // HDR10 stream tracked as Auto resolves identically to explicit HdrToSdr, so staged JPEGs remain valid.
+    {
+        const auto state = make_state(lfs::io::video::VideoColorOptions::autoMode(), lfs::io::HdrFormat::HDR10);
+        DatasetExportOptions opts;
+        opts.color = lfs::io::video::VideoColorOptions::hdrToSdr();
+        const fs::path out_dir = root / "hdr_auto_matches_explicit";
+        EXPECT_NO_THROW(exportColmapDataset(state, out_dir, 100, {}, nullptr, opts));
+        EXPECT_TRUE(fs::is_regular_file(out_dir / "images" / "frame_000001.jpg"));
+    }
+
+    // HDR10 stream tracked as Original cannot silently reuse staged JPEGs for HdrToSdr when the video is gone,
+    // and preflight failure must preserve existing files in the target directory.
+    {
+        const auto state = make_state(lfs::io::video::VideoColorOptions::original(), lfs::io::HdrFormat::HDR10);
+        const fs::path out_dir = root / "hdr_missing_video";
+        fs::create_directories(out_dir / "images");
+        fs::create_directories(out_dir / "sparse" / "0");
+        {
+            std::ofstream(out_dir / "images" / "sentinel.txt") << "keep";
+            std::ofstream(out_dir / "sparse" / "0" / "keep.bin") << "keep";
+        }
+        DatasetExportOptions opts;
+        opts.color = lfs::io::video::VideoColorOptions::hdrToSdr();
+        EXPECT_THROW(exportColmapDataset(state, out_dir, 100, {}, nullptr, opts),
+                     std::runtime_error);
+        EXPECT_TRUE(fs::is_regular_file(out_dir / "images" / "sentinel.txt"));
+        EXPECT_TRUE(fs::is_regular_file(out_dir / "sparse" / "0" / "keep.bin"));
+    }
+
+    // Unclassified stream with no resolved color table must not silently reuse staged JPEGs on color change.
+    {
+        const auto state = make_state(lfs::io::video::VideoColorOptions::original(), std::nullopt);
+        DatasetExportOptions opts;
+        opts.color = lfs::io::video::VideoColorOptions::hdrToSdr();
+        EXPECT_THROW(exportColmapDataset(state, root / "unknown_missing_video", 100, {}, nullptr, opts),
+                     std::runtime_error);
+    }
+
+    // Mixed-stream container (stream 0 SDR, stream 1 HDR10): exact stream index matching allows SDR
+    // stream reuse while rejecting HDR stream override and ambiguous (-1) lookup without source video.
+    {
+        std::map<lfs::io::video::VideoColorStreamKey, lfs::io::HdrFormat> mixed_formats;
+        mixed_formats[lfs::io::video::VideoColorStreamKey::make(missing_video, 0)] = lfs::io::HdrFormat::SDR;
+        mixed_formats[lfs::io::video::VideoColorStreamKey::make(missing_video, 1)] = lfs::io::HdrFormat::HDR10;
+        const auto mixed_table = std::make_shared<const lfs::io::video::VideoStreamColorTable>(
+            lfs::io::video::buildVideoStreamColorTable(mixed_formats, lfs::io::video::VideoColorOptions::original()));
+
+        auto sdr_stream_state = make_state(lfs::io::video::VideoColorOptions::original(), std::nullopt);
+        sdr_stream_state.resolved_video_colors = mixed_table;
+        for (auto& c : sdr_stream_state.cameras)
+            c.video_stream_index = 0;
+
+        DatasetExportOptions opts;
+        opts.color = lfs::io::video::VideoColorOptions::hdrToSdr();
+        EXPECT_NO_THROW(exportColmapDataset(sdr_stream_state, root / "mixed_stream0_sdr", 100, {}, nullptr, opts));
+
+        auto hdr_stream_state = sdr_stream_state;
+        for (auto& c : hdr_stream_state.cameras)
+            c.video_stream_index = 1;
+        EXPECT_THROW(exportColmapDataset(hdr_stream_state, root / "mixed_stream1_hdr", 100, {}, nullptr, opts),
+                     std::runtime_error);
+
+        auto unknown_stream_state = sdr_stream_state;
+        for (auto& c : unknown_stream_state.cameras)
+            c.video_stream_index = -1;
+        EXPECT_THROW(exportColmapDataset(unknown_stream_state, root / "mixed_stream_unknown", 100, {}, nullptr, opts),
+                     std::runtime_error);
+    }
+
+    // Equirectangular panorama export rejects incompatible color override before clearing output directory.
+    {
+        auto pano = make_state(lfs::io::video::VideoColorOptions::original(), lfs::io::HdrFormat::HDR10);
+        pano.equirectangular = true;
+        for (size_t i = 0; i < pano.cameras.size(); ++i) {
+            pano.cameras[i].source_image_path = i == 0 ? staged_a : staged_b;
+            pano.cameras[i].source_video_path.clear();
+        }
+        const fs::path out_dir = root / "panorama_override_rejected";
+        fs::create_directories(out_dir / "images");
+        {
+            std::ofstream(out_dir / "images" / "sentinel.txt") << "keep-pano";
+        }
+        DatasetExportOptions override_opts;
+        override_opts.color = lfs::io::video::VideoColorOptions::hdrToSdr();
+        EXPECT_THROW(exportColmapDataset(pano, out_dir, 100, {}, nullptr, override_opts), std::runtime_error);
+        EXPECT_TRUE(fs::is_regular_file(out_dir / "images" / "sentinel.txt"));
+
+        // Inheriting the tracked panorama conversion succeeds cleanly.
+        EXPECT_NO_THROW(exportColmapDataset(pano, root / "panorama_inherited", 100));
+    }
+
+    // Mismatched staged image geometry for a video-backed snapshot fails preflight cleanly when video is missing.
+    {
+        const fs::path wrong_size_a = root / "thumb_32x24_a.jpg";
+        const fs::path wrong_size_b = root / "thumb_32x24_b.jpg";
+        auto small_rgb = lfs::core::Tensor::full({24, 32, 3}, 120, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        lfs::core::save_image_u8(wrong_size_a, small_rgb, 92);
+        lfs::core::save_image_u8(wrong_size_b, small_rgb, 92);
+
+        auto mismatched = make_state(lfs::io::video::VideoColorOptions::original(), lfs::io::HdrFormat::SDR);
+        mismatched.cameras[0].image_path = wrong_size_a;
+        mismatched.cameras[1].image_path = wrong_size_b;
+
+        const fs::path out_dir = root / "geometry_mismatch_missing_video";
+        fs::create_directories(out_dir / "images");
+        {
+            std::ofstream(out_dir / "images" / "sentinel.txt") << "keep-geom";
+        }
+        EXPECT_THROW(exportColmapDataset(mismatched, out_dir, 100), std::runtime_error);
+        EXPECT_TRUE(fs::is_regular_file(out_dir / "images" / "sentinel.txt"));
+        EXPECT_THROW((void)buildLoadedSceneFromSnapshot(mismatched, root / "handoff_geom_mismatch"),
+                     std::runtime_error);
+    }
+
+    // Corrupt/truncated source container must fail preflight BEFORE clearing destination directories.
+    {
+        const fs::path corrupt_video = root / "corrupt_source.mp4";
+        {
+            std::ofstream(corrupt_video, std::ios::binary) << "not-a-valid-mp4-container";
+        }
+        auto corrupt_state = make_state(lfs::io::video::VideoColorOptions::original(), std::nullopt);
+        corrupt_state.source_video_path = corrupt_video;
+        corrupt_state.source_video_paths = {corrupt_video};
+        for (auto& c : corrupt_state.cameras) {
+            c.source_video_path = corrupt_video;
+            c.image_path.clear();
+            c.video_stream_index = -1;
+        }
+        const fs::path out_dir = root / "corrupt_video_preserves_dest";
+        fs::create_directories(out_dir / "images");
+        fs::create_directories(out_dir / "sparse" / "0");
+        {
+            std::ofstream(out_dir / "images" / "sentinel.txt") << "keep-corrupt";
+            std::ofstream(out_dir / "sparse" / "0" / "keep.bin") << "keep-corrupt";
+        }
+        EXPECT_THROW(exportColmapDataset(corrupt_state, out_dir, 100), std::runtime_error);
+        EXPECT_TRUE(fs::is_regular_file(out_dir / "images" / "sentinel.txt"));
+        EXPECT_TRUE(fs::is_regular_file(out_dir / "sparse" / "0" / "keep.bin"));
+    }
+
+    // Invalid explicit video stream index must fail preflight BEFORE clearing destination directories.
+    {
+        const AVCodec* sw_codec = avcodec_find_encoder_by_name("libx264");
+        if (!sw_codec)
+            sw_codec = avcodec_find_encoder(AV_CODEC_ID_H264);
+        if (!sw_codec)
+            sw_codec = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+        if (sw_codec) {
+            const fs::path valid_mp4 = root / "valid_stream_preflight.mp4";
+            AVFormatContext* fmt = nullptr;
+            ASSERT_GE(avformat_alloc_output_context2(&fmt, nullptr, "mp4", valid_mp4.string().c_str()), 0);
+            ASSERT_NE(fmt, nullptr);
+            const auto close_fmt = [](AVFormatContext* c) {
+                if (c) {
+                    if (c->pb)
+                        avio_closep(&c->pb);
+                    avformat_free_context(c);
+                }
+            };
+            std::unique_ptr<AVFormatContext, decltype(close_fmt)> fmt_guard(fmt, close_fmt);
+            AVCodecContext* enc = avcodec_alloc_context3(sw_codec);
+            ASSERT_NE(enc, nullptr);
+            const auto close_enc = [](AVCodecContext* c) { avcodec_free_context(&c); };
+            std::unique_ptr<AVCodecContext, decltype(close_enc)> enc_guard(enc, close_enc);
+            enc->width = 64;
+            enc->height = 48;
+            enc->pix_fmt = AV_PIX_FMT_YUV420P;
+            enc->time_base = {1, 10};
+            enc->framerate = {10, 1};
+            if (fmt->oformat->flags & AVFMT_GLOBALHEADER)
+                enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+            ASSERT_GE(avcodec_open2(enc, sw_codec, nullptr), 0);
+            AVStream* stream = avformat_new_stream(fmt, nullptr);
+            ASSERT_NE(stream, nullptr);
+            stream->time_base = enc->time_base;
+            ASSERT_GE(avcodec_parameters_from_context(stream->codecpar, enc), 0);
+            ASSERT_GE(avio_open(&fmt->pb, valid_mp4.string().c_str(), AVIO_FLAG_WRITE), 0);
+            ASSERT_GE(avformat_write_header(fmt, nullptr), 0);
+            AVFrame* frame = av_frame_alloc();
+            AVPacket* pkt = av_packet_alloc();
+            const auto free_frame = [](AVFrame* f) { av_frame_free(&f); };
+            const auto free_pkt = [](AVPacket* p) { av_packet_free(&p); };
+            std::unique_ptr<AVFrame, decltype(free_frame)> frame_guard(frame, free_frame);
+            std::unique_ptr<AVPacket, decltype(free_pkt)> pkt_guard(pkt, free_pkt);
+            ASSERT_NE(frame, nullptr);
+            ASSERT_NE(pkt, nullptr);
+            auto drain = [&]() {
+                while (avcodec_receive_packet(enc, pkt) == 0) {
+                    av_packet_rescale_ts(pkt, enc->time_base, stream->time_base);
+                    pkt->stream_index = stream->index;
+                    ASSERT_GE(av_interleaved_write_frame(fmt, pkt), 0);
+                }
+            };
+            for (int i = 0; i < 4; ++i) {
+                frame->format = enc->pix_fmt;
+                frame->width = enc->width;
+                frame->height = enc->height;
+                ASSERT_GE(av_frame_get_buffer(frame, 0), 0);
+                std::memset(frame->data[0], 128, size_t(frame->linesize[0]) * size_t(enc->height));
+                std::memset(frame->data[1], 128, size_t(frame->linesize[1]) * size_t(enc->height / 2));
+                std::memset(frame->data[2], 128, size_t(frame->linesize[2]) * size_t(enc->height / 2));
+                frame->pts = i;
+                ASSERT_GE(avcodec_send_frame(enc, frame), 0);
+                av_frame_unref(frame);
+                drain();
+            }
+            ASSERT_GE(avcodec_send_frame(enc, nullptr), 0);
+            drain();
+            ASSERT_GE(av_write_trailer(fmt), 0);
+            fmt_guard.reset();
+
+            auto bad_stream_state = make_state(lfs::io::video::VideoColorOptions::original(), std::nullopt);
+            bad_stream_state.source_video_path = valid_mp4;
+            bad_stream_state.source_video_paths = {valid_mp4};
+            for (auto& c : bad_stream_state.cameras) {
+                c.source_video_path = valid_mp4;
+                c.image_path.clear();
+                c.video_stream_index = 99;
+            }
+            const fs::path out_dir = root / "invalid_stream_preserves_dest";
+            fs::create_directories(out_dir / "images");
+            fs::create_directories(out_dir / "sparse" / "0");
+            {
+                std::ofstream(out_dir / "images" / "sentinel.txt") << "keep-stream";
+                std::ofstream(out_dir / "sparse" / "0" / "keep.bin") << "keep-stream";
+            }
+            EXPECT_THROW(exportColmapDataset(bad_stream_state, out_dir, 100), std::runtime_error);
+            EXPECT_TRUE(fs::is_regular_file(out_dir / "images" / "sentinel.txt"));
+            EXPECT_TRUE(fs::is_regular_file(out_dir / "sparse" / "0" / "keep.bin"));
+        }
+    }
+
+    fs::remove_all(root, ec);
+}
+
+TEST(SlamVideoColorMetadata, BitstreamOnlyPqDetectedAndUntaggedStreamNotFrozenAsSdr) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+
+    const AVCodec* encoder_codec = avcodec_find_encoder_by_name("libx264");
+    if (!encoder_codec)
+        encoder_codec = avcodec_find_encoder(AV_CODEC_ID_H264);
+    if (!encoder_codec)
+        encoder_codec = avcodec_find_encoder(AV_CODEC_ID_HEVC);
+    if (!encoder_codec)
+        GTEST_SKIP() << "No H.264/HEVC encoder available for bitstream VUI color metadata test";
+
+    const auto write_bitstream_mp4 = [&](const fs::path& path, const bool embed_pq_vui) -> bool {
+        AVFormatContext* fmt = nullptr;
+        if (avformat_alloc_output_context2(&fmt, nullptr, "mp4", path.string().c_str()) < 0 || !fmt)
+            return false;
+        const auto close_fmt = [](AVFormatContext* c) {
+            if (c) {
+                if (c->pb)
+                    avio_closep(&c->pb);
+                avformat_free_context(c);
+            }
+        };
+        std::unique_ptr<AVFormatContext, decltype(close_fmt)> fmt_guard(fmt, close_fmt);
+
+        AVCodecContext* enc = avcodec_alloc_context3(encoder_codec);
+        if (!enc)
+            return false;
+        const auto close_enc = [](AVCodecContext* c) { avcodec_free_context(&c); };
+        std::unique_ptr<AVCodecContext, decltype(close_enc)> enc_guard(enc, close_enc);
+
+        enc->width = 64;
+        enc->height = 48;
+        enc->pix_fmt = AV_PIX_FMT_YUV420P;
+        enc->time_base = {1, 10};
+        enc->framerate = {10, 1};
+        if (fmt->oformat->flags & AVFMT_GLOBALHEADER)
+            enc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+        if (embed_pq_vui) {
+            enc->color_trc = AVCOL_TRC_SMPTE2084;
+            enc->color_primaries = AVCOL_PRI_BT2020;
+            enc->colorspace = AVCOL_SPC_BT2020_NCL;
+        }
+        if (avcodec_open2(enc, encoder_codec, nullptr) < 0)
+            return false;
+
+        AVStream* stream = avformat_new_stream(fmt, nullptr);
+        if (!stream)
+            return false;
+        stream->time_base = enc->time_base;
+        if (avcodec_parameters_from_context(stream->codecpar, enc) < 0)
+            return false;
+        // Strip container-level colr box tags so header-only avformat_open_input sees AVCOL_TRC_UNSPECIFIED
+        // while the encoded bitstream SPS/VUI carries SMPTE 2084 when embed_pq_vui is true.
+        stream->codecpar->color_trc = AVCOL_TRC_UNSPECIFIED;
+        stream->codecpar->color_primaries = AVCOL_PRI_UNSPECIFIED;
+        stream->codecpar->color_space = AVCOL_SPC_UNSPECIFIED;
+
+        if (avio_open(&fmt->pb, path.string().c_str(), AVIO_FLAG_WRITE) < 0)
+            return false;
+        if (avformat_write_header(fmt, nullptr) < 0)
+            return false;
+
+        AVFrame* frame = av_frame_alloc();
+        AVPacket* pkt = av_packet_alloc();
+        const auto free_frame = [](AVFrame* f) { av_frame_free(&f); };
+        const auto free_pkt = [](AVPacket* p) { av_packet_free(&p); };
+        std::unique_ptr<AVFrame, decltype(free_frame)> frame_guard(frame, free_frame);
+        std::unique_ptr<AVPacket, decltype(free_pkt)> pkt_guard(pkt, free_pkt);
+        if (!frame || !pkt)
+            return false;
+
+        auto drain = [&]() -> bool {
+            while (avcodec_receive_packet(enc, pkt) == 0) {
+                av_packet_rescale_ts(pkt, enc->time_base, stream->time_base);
+                pkt->stream_index = stream->index;
+                if (av_interleaved_write_frame(fmt, pkt) < 0)
+                    return false;
+            }
+            return true;
+        };
+
+        for (int i = 0; i < 4; ++i) {
+            frame->format = enc->pix_fmt;
+            frame->width = enc->width;
+            frame->height = enc->height;
+            if (av_frame_get_buffer(frame, 0) < 0)
+                return false;
+            std::memset(frame->data[0], 128 + i * 8, size_t(frame->linesize[0]) * size_t(enc->height));
+            std::memset(frame->data[1], 128, size_t(frame->linesize[1]) * size_t(enc->height / 2));
+            std::memset(frame->data[2], 128, size_t(frame->linesize[2]) * size_t(enc->height / 2));
+            frame->pts = i;
+            if (avcodec_send_frame(enc, frame) < 0)
+                return false;
+            av_frame_unref(frame);
+            if (!drain())
+                return false;
+        }
+        if (avcodec_send_frame(enc, nullptr) < 0 || !drain())
+            return false;
+        return av_write_trailer(fmt) >= 0;
+    };
+
+    const fs::path root = fs::temp_directory_path() / "lfs_test_bitstream_pq_metadata";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+
+    const fs::path pq_mp4 = root / "bitstream_pq.mp4";
+    ASSERT_TRUE(write_bitstream_mp4(pq_mp4, /*embed_pq_vui=*/true));
+
+    // Confirm container headers omit transfer metadata before avformat_find_stream_info().
+    {
+        AVFormatContext* raw = nullptr;
+        ASSERT_GE(avformat_open_input(&raw, pq_mp4.string().c_str(), nullptr, nullptr), 0);
+        ASSERT_GE(raw->nb_streams, 1u);
+        EXPECT_EQ(raw->streams[0]->codecpar->color_trc, AVCOL_TRC_UNSPECIFIED);
+        avformat_close_input(&raw);
+    }
+
+    // readRecordingMetadata must probe bitstream colorimetry and classify stream 0 as HDR10 (not SDR).
+    const auto pq_meta = readRecordingMetadata(pq_mp4, CameraVendor::Auto);
+    ASSERT_TRUE(pq_meta.report.contains("video_tracks") && !pq_meta.report["video_tracks"].empty());
+    const auto& pq_track = pq_meta.report["video_tracks"][0];
+    EXPECT_TRUE(pq_track.value("hdr", false));
+    EXPECT_TRUE(pq_track.value("hdr_to_sdr_supported", false));
+    EXPECT_EQ(pq_track.value("hdr_type", std::string{}), "HDR10");
+    EXPECT_TRUE(pq_track.value("color_known", false));
+    const auto pq_key = lfs::io::video::VideoColorStreamKey::make(pq_mp4, 0);
+    ASSERT_TRUE(pq_meta.stream_hdr_formats.contains(pq_key));
+    EXPECT_EQ(pq_meta.stream_hdr_formats.at(pq_key), lfs::io::HdrFormat::HDR10);
+
+    // An UNKNOWN entry in an authoritative table must not suppress Video's own stream color probe.
+    {
+        std::map<lfs::io::video::VideoColorStreamKey, lfs::io::HdrFormat> unknown_formats;
+        unknown_formats[pq_key] = lfs::io::HdrFormat::UNKNOWN;
+        VideoOptions vopts;
+        vopts.decoder = VideoDecoder::Software;
+        vopts.color = lfs::io::video::VideoColorOptions::original();
+        vopts.resolved_colors = std::make_shared<const lfs::io::video::VideoStreamColorTable>(
+            lfs::io::video::buildVideoStreamColorTable(unknown_formats, vopts.color));
+        Video video(pq_mp4, 64, {}, vopts);
+        EXPECT_EQ(video.diagnostics().resolved_color.hdr_format, lfs::io::HdrFormat::HDR10);
+    }
+
+    // Genuinely untagged MP4 (unspecified in both container and bitstream) must be recorded as UNKNOWN
+    // (not frozen as confirmed SDR) and must not generate a file-level fallback entry.
+    const fs::path untagged_mp4 = root / "untagged.mp4";
+    ASSERT_TRUE(write_bitstream_mp4(untagged_mp4, /*embed_pq_vui=*/false));
+    const auto untagged_meta = readRecordingMetadata(untagged_mp4, CameraVendor::Auto);
+    ASSERT_TRUE(untagged_meta.report.contains("video_tracks") && !untagged_meta.report["video_tracks"].empty());
+    EXPECT_FALSE(untagged_meta.report["video_tracks"][0].value("color_known", true));
+    const auto untagged_key = lfs::io::video::VideoColorStreamKey::make(untagged_mp4, 0);
+    ASSERT_TRUE(untagged_meta.stream_hdr_formats.contains(untagged_key));
+    EXPECT_EQ(untagged_meta.stream_hdr_formats.at(untagged_key), lfs::io::HdrFormat::UNKNOWN);
+    {
+        const auto untagged_table = lfs::io::video::buildVideoStreamColorTable(
+            untagged_meta.stream_hdr_formats, lfs::io::video::VideoColorOptions::hdrToSdr());
+        EXPECT_FALSE(untagged_table.find(untagged_mp4, -1).has_value());
+    }
+
+    // Mixed 2-stream container (stream 0 = HDR10 PQ, stream 1 = untagged): stream 1 must NOT
+    // inherit stream 0's HDR10 classification through a file-level fallback.
+    {
+        const fs::path mixed_mp4 = root / "mixed_hdr0_untagged1.mp4";
+        AVFormatContext* in0_raw = nullptr;
+        AVFormatContext* in1_raw = nullptr;
+        ASSERT_GE(avformat_open_input(&in0_raw, pq_mp4.string().c_str(), nullptr, nullptr), 0);
+        ASSERT_GE(avformat_open_input(&in1_raw, untagged_mp4.string().c_str(), nullptr, nullptr), 0);
+        const auto close_in = [](AVFormatContext* c) { avformat_close_input(&c); };
+        std::unique_ptr<AVFormatContext, decltype(close_in)> in0(in0_raw, close_in);
+        std::unique_ptr<AVFormatContext, decltype(close_in)> in1(in1_raw, close_in);
+        ASSERT_GE(avformat_find_stream_info(in0.get(), nullptr), 0);
+        ASSERT_GE(avformat_find_stream_info(in1.get(), nullptr), 0);
+
+        AVFormatContext* out_raw = nullptr;
+        ASSERT_GE(avformat_alloc_output_context2(&out_raw, nullptr, "mp4", mixed_mp4.string().c_str()), 0);
+        ASSERT_NE(out_raw, nullptr);
+        const auto close_out = [](AVFormatContext* c) {
+            if (c) {
+                if (c->pb)
+                    avio_closep(&c->pb);
+                avformat_free_context(c);
+            }
+        };
+        std::unique_ptr<AVFormatContext, decltype(close_out)> out(out_raw, close_out);
+        AVStream* out_s0 = avformat_new_stream(out.get(), nullptr);
+        AVStream* out_s1 = avformat_new_stream(out.get(), nullptr);
+        ASSERT_NE(out_s0, nullptr);
+        ASSERT_NE(out_s1, nullptr);
+        ASSERT_GE(avcodec_parameters_copy(out_s0->codecpar, in0->streams[0]->codecpar), 0);
+        ASSERT_GE(avcodec_parameters_copy(out_s1->codecpar, in1->streams[0]->codecpar), 0);
+        out_s0->time_base = in0->streams[0]->time_base;
+        out_s1->time_base = in1->streams[0]->time_base;
+        out_s0->codecpar->codec_tag = 0;
+        out_s1->codecpar->codec_tag = 0;
+        ASSERT_GE(avio_open(&out->pb, mixed_mp4.string().c_str(), AVIO_FLAG_WRITE), 0);
+        ASSERT_GE(avformat_write_header(out.get(), nullptr), 0);
+
+        AVPacket* pkt = av_packet_alloc();
+        const auto free_pkt = [](AVPacket* p) { av_packet_free(&p); };
+        std::unique_ptr<AVPacket, decltype(free_pkt)> pkt_guard(pkt, free_pkt);
+        ASSERT_NE(pkt, nullptr);
+        auto copy_stream = [&](AVFormatContext* src, const int dst_idx) {
+            while (av_read_frame(src, pkt) >= 0) {
+                if (pkt->stream_index == 0) {
+                    av_packet_rescale_ts(pkt, src->streams[0]->time_base, out->streams[dst_idx]->time_base);
+                    pkt->stream_index = dst_idx;
+                    pkt->pos = -1;
+                    ASSERT_GE(av_interleaved_write_frame(out.get(), pkt), 0);
+                }
+                av_packet_unref(pkt);
+            }
+        };
+        copy_stream(in0.get(), 0);
+        copy_stream(in1.get(), 1);
+        ASSERT_GE(av_write_trailer(out.get()), 0);
+        out.reset();
+
+        const auto mixed_meta = readRecordingMetadata(mixed_mp4, CameraVendor::Auto);
+        const auto k0 = lfs::io::video::VideoColorStreamKey::make(mixed_mp4, 0);
+        const auto k1 = lfs::io::video::VideoColorStreamKey::make(mixed_mp4, 1);
+        ASSERT_TRUE(mixed_meta.stream_hdr_formats.contains(k0));
+        ASSERT_TRUE(mixed_meta.stream_hdr_formats.contains(k1));
+        EXPECT_EQ(mixed_meta.stream_hdr_formats.at(k0), lfs::io::HdrFormat::HDR10);
+        EXPECT_EQ(mixed_meta.stream_hdr_formats.at(k1), lfs::io::HdrFormat::UNKNOWN);
+
+        const auto mixed_table = std::make_shared<const lfs::io::video::VideoStreamColorTable>(
+            lfs::io::video::buildVideoStreamColorTable(
+                mixed_meta.stream_hdr_formats, lfs::io::video::VideoColorOptions::hdrToSdr()));
+        EXPECT_FALSE(mixed_table->find(mixed_mp4, -1).has_value());
+
+        VideoOptions s1_opts;
+        s1_opts.decoder = VideoDecoder::Software;
+        s1_opts.video_stream_index = 1;
+        s1_opts.color = lfs::io::video::VideoColorOptions::hdrToSdr();
+        s1_opts.resolved_colors = mixed_table;
+        Video s1_video(mixed_mp4, 64, {}, s1_opts);
+        EXPECT_EQ(s1_video.diagnostics().resolved_color.operation,
+                  lfs::io::video::ResolvedVideoColor::Operation::Identity);
+        EXPECT_EQ(s1_video.diagnostics().resolved_color.hdr_format, lfs::io::HdrFormat::UNKNOWN);
+    }
+
+    // Mixed SDR + untagged 2-stream container: decoding stream 1 must preserve UNKNOWN (never
+    // promote it to confirmed SDR), so recordResolvedVideoStream() never synthesizes a -1 fallback.
+    {
+        const fs::path mixed_sdr_mp4 = root / "mixed_sdr0_untagged1.mp4";
+        AVFormatContext* in0_raw = nullptr;
+        AVFormatContext* in1_raw = nullptr;
+        ASSERT_GE(avformat_open_input(&in0_raw, untagged_mp4.string().c_str(), nullptr, nullptr), 0);
+        ASSERT_GE(avformat_open_input(&in1_raw, untagged_mp4.string().c_str(), nullptr, nullptr), 0);
+        const auto close_in = [](AVFormatContext* c) { avformat_close_input(&c); };
+        std::unique_ptr<AVFormatContext, decltype(close_in)> in0(in0_raw, close_in);
+        std::unique_ptr<AVFormatContext, decltype(close_in)> in1(in1_raw, close_in);
+        ASSERT_GE(avformat_find_stream_info(in0.get(), nullptr), 0);
+        ASSERT_GE(avformat_find_stream_info(in1.get(), nullptr), 0);
+
+        AVFormatContext* out_raw = nullptr;
+        ASSERT_GE(avformat_alloc_output_context2(&out_raw, nullptr, "mp4", mixed_sdr_mp4.string().c_str()), 0);
+        ASSERT_NE(out_raw, nullptr);
+        const auto close_out = [](AVFormatContext* c) {
+            if (c) {
+                if (c->pb)
+                    avio_closep(&c->pb);
+                avformat_free_context(c);
+            }
+        };
+        std::unique_ptr<AVFormatContext, decltype(close_out)> out(out_raw, close_out);
+        AVStream* out_s0 = avformat_new_stream(out.get(), nullptr);
+        AVStream* out_s1 = avformat_new_stream(out.get(), nullptr);
+        ASSERT_NE(out_s0, nullptr);
+        ASSERT_NE(out_s1, nullptr);
+        ASSERT_GE(avcodec_parameters_copy(out_s0->codecpar, in0->streams[0]->codecpar), 0);
+        ASSERT_GE(avcodec_parameters_copy(out_s1->codecpar, in1->streams[0]->codecpar), 0);
+        out_s0->time_base = in0->streams[0]->time_base;
+        out_s1->time_base = in1->streams[0]->time_base;
+        out_s0->codecpar->codec_tag = 0;
+        out_s1->codecpar->codec_tag = 0;
+        out_s0->codecpar->color_trc = AVCOL_TRC_BT709;
+        out_s0->codecpar->color_primaries = AVCOL_PRI_BT709;
+        out_s0->codecpar->color_space = AVCOL_SPC_BT709;
+        ASSERT_GE(avio_open(&out->pb, mixed_sdr_mp4.string().c_str(), AVIO_FLAG_WRITE), 0);
+        ASSERT_GE(avformat_write_header(out.get(), nullptr), 0);
+
+        AVPacket* pkt = av_packet_alloc();
+        const auto free_pkt = [](AVPacket* p) { av_packet_free(&p); };
+        std::unique_ptr<AVPacket, decltype(free_pkt)> pkt_guard(pkt, free_pkt);
+        ASSERT_NE(pkt, nullptr);
+        auto copy_stream = [&](AVFormatContext* src, const int dst_idx) {
+            while (av_read_frame(src, pkt) >= 0) {
+                if (pkt->stream_index == 0) {
+                    av_packet_rescale_ts(pkt, src->streams[0]->time_base, out->streams[dst_idx]->time_base);
+                    pkt->stream_index = dst_idx;
+                    pkt->pos = -1;
+                    ASSERT_GE(av_interleaved_write_frame(out.get(), pkt), 0);
+                }
+                av_packet_unref(pkt);
+            }
+        };
+        copy_stream(in0.get(), 0);
+        copy_stream(in1.get(), 1);
+        ASSERT_GE(av_write_trailer(out.get()), 0);
+        out.reset();
+
+        const auto meta = readRecordingMetadata(mixed_sdr_mp4, CameraVendor::Auto);
+        auto table = std::make_shared<const lfs::io::video::VideoStreamColorTable>(
+            lfs::io::video::buildVideoStreamColorTable(
+                meta.stream_hdr_formats, lfs::io::video::VideoColorOptions::original()));
+
+        VideoOptions s0_opts;
+        s0_opts.decoder = VideoDecoder::Software;
+        s0_opts.video_stream_index = 0;
+        s0_opts.color = lfs::io::video::VideoColorOptions::original();
+        s0_opts.resolved_colors = table;
+        Video s0_video(mixed_sdr_mp4, 64, {}, s0_opts);
+
+        VideoOptions s1_opts = s0_opts;
+        s1_opts.video_stream_index = 1;
+        Video s1_video(mixed_sdr_mp4, 64, {}, s1_opts);
+
+        EXPECT_EQ(s0_video.diagnostics().resolved_color.hdr_format, lfs::io::HdrFormat::SDR);
+        EXPECT_EQ(s1_video.diagnostics().resolved_color.operation,
+                  lfs::io::video::ResolvedVideoColor::Operation::Identity);
+        EXPECT_EQ(s1_video.diagnostics().resolved_color.hdr_format, lfs::io::HdrFormat::UNKNOWN);
+
+        recordResolvedVideoStream(table, mixed_sdr_mp4, s0_video.diagnostics().video_stream_index,
+                                  s0_video.diagnostics().resolved_color);
+        recordResolvedVideoStream(table, mixed_sdr_mp4, s1_video.diagnostics().video_stream_index,
+                                  s1_video.diagnostics().resolved_color);
+
+        ASSERT_TRUE(table->find(mixed_sdr_mp4, 0).has_value());
+        ASSERT_TRUE(table->find(mixed_sdr_mp4, 1).has_value());
+        EXPECT_EQ(table->find(mixed_sdr_mp4, 0)->hdr_format, lfs::io::HdrFormat::SDR);
+        EXPECT_EQ(table->find(mixed_sdr_mp4, 1)->hdr_format, lfs::io::HdrFormat::UNKNOWN);
+        EXPECT_FALSE(table->find(mixed_sdr_mp4, -1).has_value());
     }
 
     fs::remove_all(root, ec);

@@ -35,6 +35,8 @@ namespace lfs::slam {
         uint8_t rig_body_index = 0;
         double clip_time_offset = 0.0;
         std::shared_ptr<const RecordingMetadata> clip_metadata;
+        VideoCounterTotals completed_counters;
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_video_colors;
     };
     // Owns the synchronized reader, calibrated frontend and one shared rig map.
     // Session owns thread lifetime, pause, cancellation and publication.

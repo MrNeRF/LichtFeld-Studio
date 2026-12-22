@@ -9,7 +9,8 @@
 #include "core/path_utils.hpp"
 #include "cuda/sharpness_score.cuh"
 #include "hdr_libplacebo.hpp"
-#include "hdr_tonemap.hpp"
+#include "io/hdr_tonemap.hpp"
+#include "io/video/video_color.hpp"
 #include "nvcodec_image_loader.hpp"
 #include "video/color_convert.cuh"
 #include "video/cuda_frame_handoff.hpp"
@@ -996,7 +997,12 @@ namespace lfs::io {
                                                  ? detectDolbyVisionFormat(video_stream->codecpar->color_trc, dv_profile, dv_compatibility)
                                                  : detectHdrFormat(video_stream->codecpar->color_trc, source_bit_depth,
                                                                    has_mastering_metadata, has_content_light_metadata);
-                const bool convert_hdr_to_sdr = params.convert_hdr_to_sdr && isHdrTonemapSupported(hdr_format);
+                const video::VideoColorOptions color_options =
+                    video::VideoColorOptions::fromHdrToSdr(params.convert_hdr_to_sdr);
+                const video::ResolvedVideoColor resolved_color =
+                    video::resolveVideoColor(color_options, hdr_format);
+                const bool convert_hdr_to_sdr =
+                    resolved_color.operation == video::ResolvedVideoColor::Operation::HdrToSdr;
                 AVColorSpace source_colorspace = video_stream->codecpar->color_space;
                 AVColorRange source_range = video_stream->codecpar->color_range;
                 if (convert_hdr_to_sdr && source_colorspace == AVCOL_SPC_UNSPECIFIED)

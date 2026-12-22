@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <io/video/video_color.hpp>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -42,7 +43,9 @@ namespace lfs::slam {
 
         void open(const std::filesystem::path& video, CameraVendor vendor = CameraVendor::Auto, int width = 640, bool allow_proxy = false);
         void open(const std::filesystem::path& video, CameraVendor vendor, int width, bool allow_proxy,
-                  std::optional<PackedFisheyeSource> packed, bool assume_equirectangular = false);
+                  std::optional<PackedFisheyeSource> packed, bool assume_equirectangular = false,
+                  io::video::VideoColorOptions color = io::video::VideoColorOptions::hdrToSdr(),
+                  std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors = nullptr);
         void play();
         void pause();
         void seek(double timestamp, bool approximate = false);

@@ -37,6 +37,7 @@ namespace lfs::slam {
         bool assumed_sdr = false;
         std::string projection;
         std::shared_ptr<const RecordingPreviewCalibration> calibration;
+        bool hdr_to_sdr_supported = false;
     };
 
     enum class CameraVendor { Auto,

@@ -14,6 +14,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <io/capture_range.hpp>
 #include <io/loader.hpp>
+#include <io/video/video_color.hpp>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -102,6 +103,7 @@ namespace lfs::slam {
         bool feature_overlap = true;            // Fresh extraction and cross-lens SIFT match on the bounded feature worker.
         size_t pipeline_queue_capacity = 4;     // Decode and feature FIFO slots per stage; 1 is lock-step.
         bool no_dense = false;                  // Skip progressive and EOF depth; tracking and sparse map only.
+        io::video::VideoColorOptions color{};   // Shared input video color conversion policy.
         bool save_camera_images = false;        // Explicit camera-image capture. no_dense clears camera_image_directory unless this is set.
         int feature_extract_width = 0;          // 0 uses processing_width. SIFT downsample; calibration stays at processing_width.
         int sift_octaves = 4;
@@ -571,6 +573,9 @@ namespace lfs::slam {
         size_t waiting_selected_frames = 0, peak_waiting_selected_frames = 0;
         size_t camera_images_written = 0, preview_ring_retained = 0, depth_views_refreshed = 0;
         size_t decoded_source_frames = 0, hardware_frames = 0, software_frames = 0;
+        size_t color_converted_frames = 0, hw_to_cpu_transfers = 0;
+        double hdr_tonemap_init_seconds = 0.0, hdr_tonemap_seconds = 0.0, hdr_tonemap_readback_seconds = 0.0;
+        std::string color_conversion_backend = "none";
         size_t depth_pending_views = 0, depth_updates = 0, stale_depth_results = 0;
         size_t learned_depth_refinement_attempts = 0, learned_depth_refinement_skipped = 0;
         size_t depth_dependency_version_matches = 0, depth_dependency_version_failures = 0;
@@ -636,6 +641,8 @@ namespace lfs::slam {
         std::filesystem::path source_video_path;
         bool equirectangular = false;
         std::vector<std::filesystem::path> source_video_paths;
+        io::video::VideoColorOptions tracking_color{};
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_video_colors;
         std::optional<PackedFisheyeSource> packed_fisheye;
         size_t active_video_index = 0;
         size_t video_count = 1;
@@ -719,6 +726,7 @@ namespace lfs::slam {
         bool binary = true;
         bool undistort = false;
         DatasetExportProgress progress;
+        std::optional<io::video::VideoColorOptions> color; // Defaults to Snapshot::tracking_color.
     };
 
     struct DatasetFrameSelectionOptions {

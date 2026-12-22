@@ -216,6 +216,26 @@ namespace lfs::slam {
         }
         const auto close = [](AVFormatContext* context) { avformat_close_input(&context); };
         std::unique_ptr<AVFormatContext, decltype(close)> context(raw, close);
+        {
+            bool needs_color_probe = false;
+            for (unsigned i = 0; i < raw->nb_streams; ++i) {
+                const auto* stream = raw->streams[i];
+                if (!stream || !stream->codecpar || stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
+                    (stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 || stream->attached_pic.size > 0)
+                    continue;
+                io::video::VideoMetadata header_color;
+                io::video::readVideoHdrMetadata(stream->codecpar, header_color);
+                if (!header_color.is_hdr && stream->codecpar->color_trc == AVCOL_TRC_UNSPECIFIED) {
+                    needs_color_probe = true;
+                    break;
+                }
+            }
+            if (needs_color_probe && !budget.interrupted()) {
+                // Container headers omitted transfer characteristics (e.g. bitstream-only PQ/HLG VUI).
+                // Probe stream info so bitstream HDR is not misclassified as SDR.
+                (void)avformat_find_stream_info(raw, nullptr);
+            }
+        }
         RecordingMetadata result;
         result.source = video;
         auto& report = result.report;
@@ -257,7 +277,14 @@ namespace lfs::slam {
                                                                           : 0.0;
                 io::video::VideoMetadata color;
                 io::video::readVideoHdrMetadata(stream->codecpar, color);
-                report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"hdr", color.is_hdr}, {"hdr_type", io::hdrFormatLabel(color.hdr_format)}, {"color_known", color.is_hdr || stream->codecpar->color_trc != AVCOL_TRC_UNSPECIFIED}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
+                const bool color_known = color.is_hdr || stream->codecpar->color_trc != AVCOL_TRC_UNSPECIFIED;
+                // Record UNKNOWN for untagged camera tracks so mixed containers never look uniform
+                // and downstream decoders can still probe them independently.
+                if (camera_image) {
+                    result.stream_hdr_formats[io::video::VideoColorStreamKey::make(video, int(i))] =
+                        color_known ? color.hdr_format : io::HdrFormat::UNKNOWN;
+                }
+                report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"hdr", color.is_hdr}, {"hdr_to_sdr_supported", io::isHdrTonemapSupported(color.hdr_format)}, {"hdr_type", io::hdrFormatLabel(color.hdr_format)}, {"color_known", color_known}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
                 if (camera_image && stream->start_time != AV_NOPTS_VALUE)
                     report["video_tracks"].back()["start_pts"] = stream->start_time;
                 if (const int rotation = io::video::streamDisplayRotation(*stream); rotation != 0)
@@ -348,6 +375,8 @@ namespace lfs::slam {
                         primary["source_to_rig_offset_ns"] = 0;
                         secondary["source_to_rig_offset_ns"] = 0;
                         report["video_tracks"].push_back(std::move(secondary));
+                        for (const auto& [key, fmt] : companion.stream_hdr_formats)
+                            result.stream_hdr_formats[key] = fmt;
                     }
                 }
             }
@@ -679,6 +708,9 @@ namespace lfs::slam {
             return info;
         const auto& tracks = *tracks_it;
         const auto all = [&](const auto predicate) { return std::ranges::all_of(tracks, predicate); };
+        info.hdr_to_sdr_supported = std::ranges::any_of(tracks, [](const auto& track) {
+            return track.value("hdr_to_sdr_supported", false);
+        });
         const auto hdr = [](const auto& track) { return track.value("hdr", false); };
         if (std::ranges::any_of(tracks, hdr)) {
             info.color = "HDR";
@@ -841,6 +873,10 @@ namespace lfs::slam {
             clip_previews.push_back(clip.clip_previews.empty() ? recordingPreviewInfo(clip) : clip.clip_previews.front());
         RecordingMetadata result = std::move(per_clip.front());
         result.clip_previews = std::move(clip_previews);
+        for (size_t i = 1; i < per_clip.size(); ++i) {
+            for (const auto& [key, fmt] : per_clip[i].stream_hdr_formats)
+                result.stream_hdr_formats.insert_or_assign(key, fmt);
+        }
         result.source = valid_paths.front();
         auto& report = result.report;
         report["input_kind"] = expected_tracks == 2 ? "multi_video_rig" : "multi_video";

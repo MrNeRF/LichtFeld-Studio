@@ -102,6 +102,15 @@ namespace lfs::slam {
     }
 
     namespace {
+        io::HdrFormat probeStreamHdrFormat(const AVCodecParameters* const codecpar) {
+            if (!codecpar)
+                return io::HdrFormat::UNKNOWN;
+            io::video::VideoMetadata color;
+            io::video::readVideoHdrMetadata(codecpar, color);
+            const bool color_known = color.is_hdr || codecpar->color_trc != AVCOL_TRC_UNSPECIFIED;
+            return color_known ? color.hdr_format : io::HdrFormat::UNKNOWN;
+        }
+
         const char* hw_decoder_name(const AVCodecID id) {
             switch (id) {
             case AV_CODEC_ID_H264: return "h264_cuvid";
@@ -334,8 +343,8 @@ namespace lfs::slam {
         AVFrame* transfer_frame = nullptr;
         AVPacket* packet = nullptr;
         SwsContext* scaler = nullptr;
-        io::HdrFormat hdr_format = io::HdrFormat::SDR;
-        std::unique_ptr<io::HdrLibplaceboRenderer> hdr_preview;
+        io::video::ResolvedVideoColor resolved_color{};
+        std::unique_ptr<io::HdrLibplaceboRenderer> hdr_renderer;
         std::vector<unsigned char> hdr_rgb;
         int scaler_src_w = 0;
         int scaler_src_h = 0;
@@ -592,6 +601,8 @@ namespace lfs::slam {
             d.diagnostics.video_time_base_den = 1000000000;
             d.diagnostics.video_start_pts = 0;
             d.diagnostics.video_start_offset = 0.0;
+            d.resolved_color = io::video::resolveVideoColor(io::video::VideoColorOptions::original(), io::HdrFormat::SDR);
+            d.diagnostics.resolved_color = d.resolved_color;
             d.startSeqPrefetch();
             return;
         }
@@ -648,12 +659,30 @@ namespace lfs::slam {
                                          : "No supported video stream");
         auto* stream = d.format->streams[d.stream];
         d.display_rotation = io::video::streamDisplayRotation(*stream);
-        if (options.tonemap_preview) {
-            io::video::VideoMetadata color;
-            io::video::readVideoHdrMetadata(stream->codecpar, color);
-            d.hdr_format = color.hdr_format;
-            if (color.is_hdr && io::isHdrTonemapSupported(d.hdr_format))
-                d.hdr_preview = std::make_unique<io::HdrLibplaceboRenderer>();
+        {
+            std::optional<io::video::ResolvedVideoColor> authoritative = options.resolved_color_override;
+            if (!authoritative && options.resolved_colors) {
+                if (const auto found = options.resolved_colors->find(path, d.stream);
+                    found && found->hdr_format != io::HdrFormat::UNKNOWN) {
+                    authoritative = found;
+                }
+            }
+            if (authoritative) {
+                d.resolved_color = *authoritative;
+            } else {
+                d.resolved_color = io::video::resolveVideoColor(
+                    options.color, probeStreamHdrFormat(stream->codecpar));
+            }
+            d.diagnostics.resolved_color = d.resolved_color;
+            if (d.resolved_color.operation == io::video::ResolvedVideoColor::Operation::HdrToSdr) {
+                const auto init_started = std::chrono::steady_clock::now();
+                d.hdr_renderer = std::make_unique<io::HdrLibplaceboRenderer>();
+                std::string error;
+                if (!d.hdr_renderer->isAvailable(error))
+                    throw std::runtime_error(LOCF("runtime.conversion_failed", error));
+                d.diagnostics.hdr_tonemap_init_seconds += elapsed(init_started);
+                d.diagnostics.color_conversion_backend = "libplacebo_vulkan";
+            }
         }
 
         d.diagnostics.video_stream_index = d.stream;
@@ -717,8 +746,16 @@ namespace lfs::slam {
             throw std::runtime_error(
                 "Causal replay requires complete video headers; refusing avformat stream probing");
         }
+        const bool avoid_cuvid_for_dolby_vision =
+            d.resolved_color.operation == io::video::ResolvedVideoColor::Operation::HdrToSdr &&
+            io::isDolbyVisionFormat(d.resolved_color.hdr_format);
+        if (avoid_cuvid_for_dolby_vision && options.decoder == VideoDecoder::NVDEC &&
+            !options.allow_cpu_fallback) {
+            throw std::runtime_error(
+                "NVDEC was requested without CPU fallback, but Dolby Vision HDR-to-SDR requires software decoding to preserve RPU metadata");
+        }
         const AVCodec* decoder = software_decoder;
-        if (options.decoder != VideoDecoder::Software) {
+        if (options.decoder != VideoDecoder::Software && !avoid_cuvid_for_dolby_vision) {
             const char* name = hw_decoder_name(stream->codecpar->codec_id);
             decoder = name ? avcodec_find_decoder_by_name(name) : nullptr;
             // Attach this worker to the runtime's primary context and let
@@ -735,7 +772,13 @@ namespace lfs::slam {
                 decoder = nullptr;
             }
         }
-        if (!decoder) {
+        if (avoid_cuvid_for_dolby_vision) {
+            d.diagnostics.cpu_fallback = options.decoder != VideoDecoder::Software;
+            d.using_hw_decode = false;
+            decoder = software_decoder;
+            if (!decoder)
+                throw std::runtime_error("No software video decoder available");
+        } else if (!decoder) {
             if (options.decoder == VideoDecoder::NVDEC && !options.allow_cpu_fallback)
                 throw std::runtime_error("NVDEC was requested but CUDA/NVDEC is unavailable");
             d.diagnostics.cpu_fallback = options.decoder != VideoDecoder::Software;
@@ -877,8 +920,8 @@ namespace lfs::slam {
         if (av_seek_frame(d.format, d.stream, target, AVSEEK_FLAG_BACKWARD) < 0)
             throw std::runtime_error("Cannot seek video for vocabulary sampling");
         avcodec_flush_buffers(d.codec);
-        if (d.hdr_preview)
-            d.hdr_preview->reset();
+        if (d.hdr_renderer)
+            d.hdr_renderer->reset();
         av_frame_unref(d.frame);
         av_frame_unref(d.transfer_frame);
         av_packet_unref(d.packet);
@@ -916,8 +959,8 @@ namespace lfs::slam {
                     if (need_backward || initial_skip || forward_skip) {
                         if (av_seek_frame(d.format, d.stream, entry->timestamp, AVSEEK_FLAG_BACKWARD) >= 0) {
                             avcodec_flush_buffers(d.codec);
-                            if (d.hdr_preview)
-                                d.hdr_preview->reset();
+                            if (d.hdr_renderer)
+                                d.hdr_renderer->reset();
                             av_frame_unref(d.frame);
                             av_frame_unref(d.transfer_frame);
                             av_packet_unref(d.packet);
@@ -1010,6 +1053,7 @@ namespace lfs::slam {
                 ++d.diagnostics.decoded_frames;
                 ++d.diagnostics.converted_frames;
                 ++d.diagnostics.cpu_frames;
+                output.source_stream_index = d.stream;
                 d.diagnostics.decode_seconds += output.decode_seconds;
                 d.diagnostics.convert_seconds += output.convert_seconds;
                 if (d.options.retain_cpu_preview) {
@@ -1058,6 +1102,7 @@ namespace lfs::slam {
                 if (d.frame->width != d.codec->width || d.frame->height != d.codec->height)
                     throw std::runtime_error("Video dimensions changed during tracking");
                 output.display_rotation = d.display_rotation;
+                output.source_stream_index = d.stream;
                 output.timestamp = std::max(0.0, time);
                 output.source_pts = d.frame->pts;
                 output.source_best_effort_pts = d.frame->best_effort_timestamp;
@@ -1074,9 +1119,10 @@ namespace lfs::slam {
                 output.orientation_samples = d.motion.sampleCount();
                 output.decode_seconds = frame_decode_seconds;
                 const auto conversion_started = std::chrono::steady_clock::now();
+                const bool decoded_on_hw = d.using_hw_decode && d.frame->format == AV_PIX_FMT_CUDA;
                 bool converted_on_gpu = false;
                 AVFrame* source = d.frame;
-                if (d.using_hw_decode && d.frame->format == AV_PIX_FMT_CUDA) {
+                if (decoded_on_hw) {
                     const auto* frames = d.frame->hw_frames_ctx
                                              ? reinterpret_cast<const AVHWFramesContext*>(d.frame->hw_frames_ctx->data)
                                              : nullptr;
@@ -1085,7 +1131,7 @@ namespace lfs::slam {
                                                         : AV_PIX_FMT_NONE;
                     const bool p010 = sw_format == AV_PIX_FMT_P010LE;
                     d.diagnostics.source_is_p010 = p010;
-                    if (!d.hdr_preview && (sw_format == AV_PIX_FMT_NV12 || p010) &&
+                    if (!d.hdr_renderer && (sw_format == AV_PIX_FMT_NV12 || p010) &&
                         d.frame->data[0] && d.frame->data[1]) {
                         const bool full_range = frame_full_range(d.frame, d.codec);
                         const ChromaDecision chroma =
@@ -1126,28 +1172,39 @@ namespace lfs::slam {
                         if (cudaEventRecord(d.convert_end, d.cuda_stream) != cudaSuccess)
                             throw std::runtime_error("Cannot record video CUDA conversion timing");
                         converted_on_gpu = true;
+                        d.diagnostics.color_conversion_backend = "cuda";
                     } else {
                         av_frame_unref(d.transfer_frame);
                         if (av_hwframe_transfer_data(d.transfer_frame, d.frame, 0) < 0)
                             throw std::runtime_error("Cannot transfer NVDEC frame to CPU");
                         if (av_frame_copy_props(d.transfer_frame, d.frame) < 0)
                             throw std::runtime_error("Cannot copy NVDEC frame color metadata");
+                        ++d.diagnostics.hw_to_cpu_transfers;
                         source = d.transfer_frame;
                     }
                 }
-                if (d.hdr_preview) {
+                if (d.hdr_renderer) {
                     const auto* stream = d.format->streams[d.stream];
-                    io::video::inheritHdrStreamColorimetry(source, stream->codecpar, d.hdr_format);
+                    io::video::inheritHdrStreamColorimetry(source, stream->codecpar, d.resolved_color.hdr_format);
                     std::string error;
-                    if (!d.hdr_preview->tonemapToSdr(source, stream, d.hdr_format, d.width, d.height, d.hdr_rgb, error))
-                        throw std::runtime_error("Recording HDR preview: " + error);
-                    output.rgb = core::Tensor::empty({size_t(d.height), size_t(d.width), 3},
-                                                     core::Device::CPU, core::DataType::UInt8);
+                    io::HdrTonemapTiming timing{};
+                    if (!d.hdr_renderer->tonemapToSdr(source, stream, d.resolved_color.hdr_format,
+                                                      d.width, d.height, d.hdr_rgb, error, &timing))
+                        throw std::runtime_error(LOCF("runtime.conversion_failed", error));
                     const auto bytes = static_cast<std::size_t>(d.height) * d.width * 3;
                     if (d.hdr_rgb.size() != bytes)
-                        throw std::runtime_error("Recording HDR preview returned invalid dimensions");
+                        throw std::runtime_error(LOCF("runtime.conversion_failed", LOC("video_extractor.convert_hdr_to_sdr")));
+                    output.rgb = core::Tensor::empty({size_t(d.height), size_t(d.width), 3},
+                                                     core::Device::CPU, core::DataType::UInt8);
                     std::memcpy(output.rgb.ptr<uint8_t>(), d.hdr_rgb.data(), bytes);
+                    ++d.diagnostics.color_converted_frames;
+                    d.diagnostics.color_conversion_backend = "libplacebo_vulkan";
+                    d.diagnostics.hdr_tonemap_init_seconds += timing.initialization_seconds;
+                    d.diagnostics.hdr_tonemap_seconds +=
+                        timing.render_seconds + timing.readback_seconds + timing.rgba_to_rgb_seconds;
+                    d.diagnostics.hdr_tonemap_readback_seconds += timing.readback_seconds;
                 } else if (!converted_on_gpu) {
+                    d.diagnostics.color_conversion_backend = "swscale";
                     d.diagnostics.source_is_p010 =
                         static_cast<AVPixelFormat>(source->format) == AV_PIX_FMT_P010LE;
                     const bool full_range = frame_full_range(source, d.codec);
@@ -1191,10 +1248,10 @@ namespace lfs::slam {
                                   destination, strides) != d.height)
                         throw std::runtime_error("Video conversion failed");
                 }
-                output.hardware = converted_on_gpu;
+                output.hardware = decoded_on_hw;
                 output.convert_seconds = elapsed(conversion_started);
                 ++d.diagnostics.converted_frames;
-                if (converted_on_gpu)
+                if (decoded_on_hw)
                     ++d.diagnostics.hardware_frames;
                 else
                     ++d.diagnostics.cpu_frames;
@@ -1456,13 +1513,152 @@ namespace lfs::slam {
             impl_->options.source_epoch += delta;
     }
 
+    void recordResolvedVideoStream(
+        std::shared_ptr<const io::video::VideoStreamColorTable>& table,
+        const std::filesystem::path& source_path,
+        const int stream_index,
+        const io::video::ResolvedVideoColor& resolved) {
+        if (source_path.empty() || stream_index < 0)
+            return;
+        const auto key = io::video::VideoColorStreamKey::make(source_path, stream_index);
+        if (table) {
+            if (const auto it = table->entries().find(key);
+                it != table->entries().end() && it->second == resolved) {
+                return;
+            }
+        }
+        std::map<io::video::VideoColorStreamKey, io::video::ResolvedVideoColor> entries;
+        if (table) {
+            for (const auto& [k, v] : table->entries()) {
+                if (k.stream_index >= 0)
+                    entries.emplace(k, v);
+            }
+        }
+        entries.insert_or_assign(key, resolved);
+        table = std::make_shared<const io::video::VideoStreamColorTable>(
+            io::video::VideoStreamColorTable::fromResolved(entries));
+    }
+
+    namespace {
+        void preflightSingleHdrStream(
+            const std::filesystem::path& source,
+            const std::optional<int> video_stream_index,
+            const io::video::ResolvedVideoColor& resolved,
+            const std::stop_token stop,
+            const VideoDecoder decoder,
+            const bool allow_cpu_fallback) {
+            if (stop.stop_requested() ||
+                resolved.operation != io::video::ResolvedVideoColor::Operation::HdrToSdr)
+                return;
+            std::error_code ec;
+            if (source.empty() || !core::native_fs::is_regular_file(source, ec))
+                return;
+            std::string runtime_error;
+            if (!io::video::isHdrToSdrAvailable(resolved.hdr_format, &runtime_error))
+                throw std::runtime_error(LOCF("runtime.conversion_failed", runtime_error));
+            VideoOptions probe_opts;
+            probe_opts.decoder = decoder;
+            probe_opts.allow_cpu_fallback = allow_cpu_fallback;
+            probe_opts.retain_cpu_preview = false;
+            probe_opts.read_motion_metadata = false;
+            probe_opts.causal_replay = false;
+            probe_opts.video_stream_index = video_stream_index;
+            probe_opts.color = io::video::VideoColorOptions::hdrToSdr();
+            probe_opts.resolved_color_override = resolved;
+            Video probe(source, /*max_width=*/128, stop, probe_opts);
+            VideoFrame sample;
+            if (!probe.next(sample, 0.0) && !stop.stop_requested())
+                throw std::runtime_error(LOCF("runtime.conversion_failed", LOC("video_extractor.convert_hdr_to_sdr")));
+        }
+    } // namespace
+
+    void preflightVideoColorStreams(
+        const io::video::VideoStreamColorTable& resolved_colors,
+        const std::stop_token stop,
+        const VideoDecoder decoder,
+        const bool allow_cpu_fallback) {
+        for (const auto& [key, resolved] : resolved_colors.entries()) {
+            if (stop.stop_requested())
+                break;
+            if (key.stream_index < 0 ||
+                resolved.operation != io::video::ResolvedVideoColor::Operation::HdrToSdr)
+                continue;
+            preflightSingleHdrStream(key.path, key.stream_index, resolved, stop, decoder, allow_cpu_fallback);
+        }
+    }
+
+    void preflightVideoColorStream(
+        const std::filesystem::path& source,
+        const std::optional<int> video_stream_index,
+        const io::video::VideoColorOptions& color,
+        const std::shared_ptr<const io::video::VideoStreamColorTable>& resolved_colors,
+        const std::stop_token stop,
+        const VideoDecoder decoder,
+        const bool allow_cpu_fallback) {
+        if (stop.stop_requested())
+            return;
+        if (source.empty())
+            throw std::runtime_error("Cannot open video source: empty path");
+        if (isViMcapCapture(source))
+            return;
+        std::error_code ec;
+        if (!core::native_fs::is_regular_file(source, ec))
+            throw std::runtime_error("Cannot open video source '" + core::path_to_utf8(source) + "'");
+
+        AVFormatContext* raw = nullptr;
+        if (avformat_open_input(&raw, core::path_to_utf8(source).c_str(), nullptr, nullptr) < 0)
+            throw std::runtime_error("Cannot open video file '" + core::path_to_utf8(source) + "'");
+        const auto close_fmt = [](AVFormatContext* ctx) { avformat_close_input(&ctx); };
+        std::unique_ptr<AVFormatContext, decltype(close_fmt)> fmt(raw, close_fmt);
+        if (avformat_find_stream_info(fmt.get(), nullptr) < 0)
+            throw std::runtime_error("Cannot read video stream information from '" + core::path_to_utf8(source) + "'");
+
+        int stream_idx = -1;
+        const AVCodec* software_decoder = nullptr;
+        if (video_stream_index) {
+            const int selected = *video_stream_index;
+            if (selected < 0 || selected >= static_cast<int>(fmt->nb_streams))
+                throw std::runtime_error("Requested video stream index is out of range");
+            const AVStream* selected_stream = fmt->streams[selected];
+            if (!selected_stream || !selected_stream->codecpar ||
+                selected_stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
+                (selected_stream->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0 ||
+                selected_stream->attached_pic.size > 0)
+                throw std::runtime_error("Requested video stream is not a non-attached video stream");
+            stream_idx = selected;
+            software_decoder = avcodec_find_decoder(selected_stream->codecpar->codec_id);
+        } else {
+            stream_idx = av_find_best_stream(fmt.get(), AVMEDIA_TYPE_VIDEO, -1, -1, &software_decoder, 0);
+        }
+        if (stream_idx < 0 || !software_decoder)
+            throw std::runtime_error(video_stream_index
+                                         ? "Requested video stream has no supported decoder"
+                                         : "No supported video stream");
+
+        std::optional<io::video::ResolvedVideoColor> resolved;
+        if (resolved_colors) {
+            if (const auto found = resolved_colors->find(source, stream_idx);
+                found && found->hdr_format != io::HdrFormat::UNKNOWN) {
+                resolved = found;
+            }
+        }
+        if (!resolved) {
+            resolved = io::video::resolveVideoColor(
+                color, probeStreamHdrFormat(fmt->streams[stream_idx]->codecpar));
+        }
+        fmt.reset();
+        preflightSingleHdrStream(source, stream_idx, *resolved, stop, decoder, allow_cpu_fallback);
+    }
+
     void extractNativeVideoFrames(
         const std::filesystem::path& source,
         std::optional<int> video_stream_index,
         VideoColorMatrix color_matrix,
         std::vector<NativeFrameRequest> requests,
         const std::function<void(uint64_t user_id, const core::Tensor& rgb_cpu)>& on_frame,
-        std::stop_token stop, const bool reuse_identical_requests, const bool keep_decoded_device) {
+        std::stop_token stop, const bool reuse_identical_requests, const bool keep_decoded_device,
+        const io::video::VideoColorOptions& color,
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors) {
         if (requests.empty() || !on_frame || stop.stop_requested())
             return;
         if (isViMcapCapture(source)) {
@@ -1476,6 +1672,8 @@ namespace lfs::slam {
         vopts.retain_cpu_preview = false;
         vopts.read_motion_metadata = false;
         vopts.video_stream_index = video_stream_index;
+        vopts.color = color;
+        vopts.resolved_colors = std::move(resolved_colors);
         vopts.use_demux_timeline = std::ranges::any_of(requests, &NativeFrameRequest::exact_timestamp);
         Video video(source, /*max_width=*/0, stop, vopts);
 
@@ -1544,7 +1742,9 @@ namespace lfs::slam {
         std::stop_token stop,
         const bool reuse_identical_requests,
         const bool keep_decoded_device,
-        const size_t reserved_cpu_threads) {
+        const size_t reserved_cpu_threads,
+        const io::video::VideoColorOptions& color,
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_colors) {
         if (batches.empty() || !on_frame || stop.stop_requested())
             return;
 
@@ -1586,7 +1786,8 @@ namespace lfs::slam {
                             auto& b = batches[bi];
                             extractNativeVideoFrames(
                                 b.source, b.video_stream_index, color_matrix, std::move(b.requests),
-                                on_frame, local_stop.get_token(), reuse_identical_requests, keep_decoded_device);
+                                on_frame, local_stop.get_token(), reuse_identical_requests, keep_decoded_device,
+                                color, resolved_colors);
                         } catch (...) {
                             // LFS-CENSUS-OK(empty-catch): Captured via std::current_exception() and rethrown after join.
                             {
@@ -1718,6 +1919,8 @@ namespace lfs::slam {
                         vopts.retain_cpu_preview = false;
                         vopts.read_motion_metadata = false;
                         vopts.video_stream_index = queues[gi]->stream_index;
+                        vopts.color = color;
+                        vopts.resolved_colors = resolved_colors;
                         vopts.software_decode_threads = sw_threads;
                         video = std::make_unique<Video>(queues[gi]->source, /*max_width=*/0,
                                                         local_stop.get_token(), vopts);
@@ -1811,7 +2014,9 @@ namespace lfs::slam {
             probe_opts.causal_replay = false;
             probe_opts.source_epoch = {};
             probe_opts.retain_cpu_preview = false;
-            probe_opts.tonemap_preview = false;
+            probe_opts.color = io::video::VideoColorOptions::original();
+            probe_opts.resolved_colors.reset();
+            probe_opts.resolved_color_override.reset();
             probe_opts.read_motion_metadata = false;
             probe_opts.metadata_callback = {};
 

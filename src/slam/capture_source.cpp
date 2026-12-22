@@ -199,7 +199,18 @@ namespace lfs::slam {
         mutable std::mutex video_mutex;
         mutable std::unique_ptr<RecordingPlayback> playback;
         mutable size_t playback_clip_index = std::numeric_limits<size_t>::max();
+        io::video::VideoColorOptions color_options = io::video::VideoColorOptions::hdrToSdr();
+        mutable io::video::VideoColorOptions playback_color = io::video::VideoColorOptions::hdrToSdr();
+        std::map<io::video::VideoColorStreamKey, io::HdrFormat> stream_hdr_formats;
         int video_playback_width = 0;
+
+        [[nodiscard]] std::shared_ptr<const io::video::VideoStreamColorTable> resolvedColorTable(
+            const io::video::VideoColorOptions& color) const {
+            if (stream_hdr_formats.empty())
+                return nullptr;
+            return std::make_shared<const io::video::VideoStreamColorTable>(
+                io::video::buildVideoStreamColorTable(stream_hdr_formats, color));
+        }
         std::optional<size_t> playback_preview_frame;
         std::vector<int> video_stream_indices;
         double video_fps = 30.0;
@@ -277,6 +288,7 @@ namespace lfs::slam {
                     clip.split_insv_companion = std::move(raw.split_insv_companion);
                     clip.dji_identity = std::move(raw.dji_identity);
                     clip.clip_previews.push_back(recordingPreviewInfo(raw));
+                    clip.stream_hdr_formats = std::move(raw.stream_hdr_formats);
                     clip.report = std::move(raw.report);
                     // The timeline uses track summaries. Keep the larger vendor
                     // payload serialized until its clip supplies the public report.
@@ -295,6 +307,14 @@ namespace lfs::slam {
                 return probe->metadata;
             };
             auto meta = readMultiVideoMetadata(video_paths, vendor, stop, read_clip);
+            stream_hdr_formats = std::move(meta.stream_hdr_formats);
+            for (const auto& [probe_path, probe] : probed_by_path) {
+                (void)probe_path;
+                if (!probe)
+                    continue;
+                for (const auto& [key, fmt] : probe->metadata.stream_hdr_formats)
+                    stream_hdr_formats.try_emplace(key, fmt);
+            }
             auto& report = meta.report;
             std::vector<std::filesystem::path> active_video_paths;
             if (report.contains("video_paths") && report.at("video_paths").is_array()) {
@@ -475,6 +495,7 @@ namespace lfs::slam {
             throw std::invalid_argument("Removing a video requires a valid clip in a multi-video source");
         paths.erase(paths.begin() + index);
         auto next = std::make_unique<Impl>();
+        next->color_options = colorOptions();
         next->initVideos(paths, paths.front(), impl_->video_vendor, impl_.get(), stop);
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(next)));
     }
@@ -489,6 +510,7 @@ namespace lfs::slam {
             throw std::invalid_argument("Rebuilding a video source requires a video CaptureSource");
         auto expanded = expandVideoPaths(paths, impl_->video_vendor, stop);
         auto next = std::make_unique<Impl>();
+        next->color_options = colorOptions();
         next->initVideos(expanded, expanded.front(), impl_->video_vendor, impl_.get(), stop);
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(next)));
     }
@@ -763,7 +785,24 @@ namespace lfs::slam {
         return {};
     }
 
-    core::Tensor CaptureSource::readPreview(const size_t lens, const size_t frame_index, const int max_dim) const {
+    void CaptureSource::setColorOptions(io::video::VideoColorOptions color) {
+        (void)io::video::resolveVideoColor(color, io::HdrFormat::SDR);
+        std::lock_guard lock(impl_->video_mutex);
+        if (impl_->color_options == color)
+            return;
+        impl_->color_options = std::move(color);
+        impl_->playback.reset();
+        impl_->playback_clip_index = std::numeric_limits<size_t>::max();
+        impl_->playback_preview_frame.reset();
+    }
+
+    io::video::VideoColorOptions CaptureSource::colorOptions() const {
+        std::lock_guard lock(impl_->video_mutex);
+        return impl_->color_options;
+    }
+
+    core::Tensor CaptureSource::readPreview(const size_t lens, const size_t frame_index, const int max_dim,
+                                            const std::optional<io::video::VideoColorOptions> color) const {
         const int dim = std::max(32, max_dim);
         if (impl_->kind == CaptureSourceKind::TersusMcap) {
             const auto bytes = readEncoded(lens, frame_index);
@@ -811,12 +850,16 @@ namespace lfs::slam {
             const double target_t = impl_->exact_video_times ? frameTime(lens, frame_index) - clip.start_time
                                                              : double(local_frame) / std::max(1e-3, clip.fps);
             std::lock_guard lock(impl_->video_mutex);
-            if (!impl_->playback || impl_->video_playback_width != dim || impl_->playback_clip_index != clip_idx) {
+            const io::video::VideoColorOptions effective_color = color.value_or(impl_->color_options);
+            if (!impl_->playback || impl_->video_playback_width != dim || impl_->playback_clip_index != clip_idx ||
+                impl_->playback_color != effective_color) {
                 impl_->playback = std::make_unique<RecordingPlayback>();
                 impl_->playback->open(clip.path, impl_->video_vendor, dim, false, impl_->packed_fisheye,
-                                      impl_->assume_equirectangular);
+                                      impl_->assume_equirectangular, effective_color,
+                                      impl_->resolvedColorTable(effective_color));
                 impl_->video_playback_width = dim;
                 impl_->playback_clip_index = clip_idx;
+                impl_->playback_color = effective_color;
                 impl_->playback_preview_frame.reset();
             }
             if (impl_->playback_preview_frame == local_frame)
@@ -1078,7 +1121,10 @@ namespace lfs::slam {
         const std::string& format,
         const int jpeg_quality,
         const std::function<void(size_t, size_t)>& progress,
-        const std::function<bool()>& cancel) const {
+        const std::function<bool()>& cancel,
+        const std::optional<io::video::VideoColorOptions> color) const {
+        const io::video::VideoColorOptions resolved_color = color.value_or(colorOptions());
+        (void)io::video::resolveVideoColor(resolved_color, io::HdrFormat::SDR);
         const auto selected = selectFrames(range);
         CaptureExportResult res;
         res.output_dir = output_dir;
@@ -1111,6 +1157,7 @@ namespace lfs::slam {
                     Impl::validateSplitVideoSource(split->second);
             }
             core::native_fs::create_directories(output_dir);
+            const auto export_resolved_colors = impl_->resolvedColorTable(resolved_color);
 
             for (size_t ci = 0; ci < impl_->clips.size(); ++ci) {
                 if (by_clip[ci].empty() || (cancel && cancel()))
@@ -1139,6 +1186,8 @@ namespace lfs::slam {
                     options.processing_width_per_camera = 0;
                     options.decoding.retain_cpu_preview = false;
                     options.decoding.read_motion_metadata = false;
+                    options.decoding.color = resolved_color;
+                    options.decoding.resolved_colors = export_resolved_colors;
                     configureRecordingRigInputs(options, split->second.paired_probe->metadata, clip.path);
                     RigVideo reader(std::move(options));
                     RigVideoFrame pair;
@@ -1192,7 +1241,8 @@ namespace lfs::slam {
                             const auto views = splitPackedFisheye(rgb, packed.layout, packed.reverse_lenses);
                             for (size_t lens = 0; lens < nlenses; ++lens)
                                 write_frame(fid, lens, views[lens].contiguous());
-                        });
+                        },
+                        {}, false, false, resolved_color, export_resolved_colors);
                 }
             }
             return res;
@@ -1338,6 +1388,11 @@ namespace lfs::slam {
             throw std::invalid_argument("CaptureMaskRangeJob: null source");
         if (request.lens >= source->lensCount())
             throw std::invalid_argument("CaptureMaskRangeJob: invalid lens index");
+        const io::video::VideoColorOptions effective_color =
+            request.color.value_or(source->colorOptions());
+        (void)io::video::resolveVideoColor(effective_color, io::HdrFormat::SDR);
+        request.color = effective_color;
+        const auto resolved_colors = source->impl_->resolvedColorTable(effective_color);
 
         if (request.reviewed_border_offset &&
             (!request.seed_mask.is_valid() || request.seed_mask.ndim() != 4 ||
@@ -1361,7 +1416,8 @@ namespace lfs::slam {
         }
 
         impl_->worker = std::thread([this, source = std::move(source), range = std::move(range),
-                                     req = std::move(request)]() mutable {
+                                     req = std::move(request),
+                                     resolved_colors = std::move(resolved_colors)]() mutable {
             const auto t_start = Clock::now();
             std::filesystem::path work_root;
             std::filesystem::path frames_dir;
@@ -1528,7 +1584,8 @@ namespace lfs::slam {
                         vopts.decoder = VideoDecoder::Auto;
                         vopts.allow_cpu_fallback = true;
                         vopts.retain_cpu_preview = true;
-                        vopts.tonemap_preview = true;
+                        vopts.color = *req.color;
+                        vopts.resolved_colors = resolved_colors;
                         vopts.preview_max_width = decode_width;
                         vopts.read_motion_metadata = false;
                         vopts.use_demux_timeline = impl.exact_video_times;
@@ -1598,7 +1655,7 @@ namespace lfs::slam {
                                     fail("Mask tracking cancelled");
                                     return;
                                 } else {
-                                    prev = source->readPreview(req.lens, src_idx, kCaptureMaskStageMaxDim);
+                                    prev = source->readPreview(req.lens, src_idx, kCaptureMaskStageMaxDim, vopts.color);
                                 }
                             }
                             store_video_frame(seq_i, src_idx, std::move(prev));
@@ -1644,7 +1701,7 @@ namespace lfs::slam {
                                 fh = ph;
                             }
                         } else {
-                            const auto prev = source->readPreview(req.lens, src_idx, 1024);
+                            const auto prev = source->readPreview(req.lens, src_idx, 1024, *req.color);
                             if (!prev.is_valid())
                                 throw std::runtime_error("Failed decoding video frame " + std::to_string(src_idx));
                             fw = static_cast<int>(prev.shape()[1]);

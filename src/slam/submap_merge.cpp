@@ -1752,7 +1752,8 @@ namespace lfs::slam {
         const std::vector<std::filesystem::path>& clip_paths,
         const Options& options,
         const std::stop_token stop,
-        const size_t samples_per_clip) {
+        const size_t samples_per_clip,
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_video_colors) {
         std::vector<ClipPreScanInput> inputs(clip_paths.size());
         if (clip_paths.empty())
             return inputs;
@@ -1767,6 +1768,8 @@ namespace lfs::slam {
         vopts.allow_cpu_fallback = options.decoder != "nvdec";
         vopts.causal_replay = false;
         vopts.sequence_fps = std::max(1.0, options.target_fps);
+        vopts.color = options.color;
+        vopts.resolved_colors = std::move(resolved_video_colors);
 
         const size_t probe_width = static_cast<size_t>(std::clamp(options.processing_width / 2, 480, 960));
         for (size_t i = 0; i < clip_paths.size() && !stop.stop_requested(); ++i) {
@@ -2693,7 +2696,8 @@ namespace lfs::slam {
         const Options& options,
         const int worker_count,
         const std::stop_token stop,
-        const std::function<void(size_t, size_t, const std::string&)>& on_progress) {
+        const std::function<void(size_t, size_t, const std::string&)>& on_progress,
+        std::shared_ptr<const io::video::VideoStreamColorTable> resolved_video_colors) {
         ParallelSubmapResult out;
         out.merged_map = std::make_unique<engine::SlamMap>();
         if (chunks.empty())
@@ -2713,6 +2717,9 @@ namespace lfs::slam {
         std::atomic<size_t> completed_chunks{0};
         std::atomic<size_t> total_frames{0};
         std::mutex err_mutex;
+        std::mutex diag_mutex;
+        bool any_chunk_diag = false;
+        bool all_chunks_hw = true;
         std::exception_ptr first_error;
 
         VideoOptions base_vopts;
@@ -2724,6 +2731,8 @@ namespace lfs::slam {
                                   : options.color_matrix == "bt601" ? VideoColorMatrix::BT601
                                                                     : VideoColorMatrix::SoftwareDefault;
         base_vopts.causal_replay = false;
+        base_vopts.color = options.color;
+        base_vopts.resolved_colors = std::move(resolved_video_colors);
         base_vopts.sequence_fps = std::max(1.0, options.target_fps);
 
         struct ClipFisheyeProbeCache {
@@ -2820,6 +2829,7 @@ namespace lfs::slam {
                         fd.source_local_timestamp = vf.timestamp;
                         fd.source_pts = vf.source_pts;
                         fd.source_video_path = chunk.path;
+                        fd.video_stream_index = vf.source_stream_index;
                         fd.source_image_path = vf.source_image_path;
                         fd.source_mask_path = vf.source_mask_path;
                         fd.display_rotation = vf.display_rotation;
@@ -2961,6 +2971,19 @@ namespace lfs::slam {
                     submaps[idx].clip_id = static_cast<uint32_t>(chunk.clip_index);
                     submaps[idx].camera = eng.camera();
                     submaps[idx].map = std::move(smap);
+                    {
+                        const auto diag = video.diagnostics();
+                        std::lock_guard lock(diag_mutex);
+                        if (diag.video_stream_index >= 0) {
+                            out.resolved_streams.insert_or_assign(
+                                io::video::VideoColorStreamKey::make(chunk.path, diag.video_stream_index),
+                                diag.resolved_color);
+                        }
+                        out.video_counters.absorb(diag);
+                        any_chunk_diag = true;
+                        all_chunks_hw = all_chunks_hw && diag.hardware_active;
+                        out.decoder_fallback = out.decoder_fallback || diag.cpu_fallback;
+                    }
 
                     const size_t done = completed_chunks.fetch_add(1, std::memory_order_relaxed) + 1;
                     if (on_progress) {
@@ -2986,6 +3009,7 @@ namespace lfs::slam {
             std::rethrow_exception(first_error);
 
         out.total_frames_processed = total_frames.load(std::memory_order_relaxed);
+        out.hardware_decode = any_chunk_diag && all_chunks_hw;
         for (const auto& [clip_idx, probe_entry] : clip_fisheye_probes) {
             if (probe_entry && probe_entry->result && probe_entry->result->native_mask.is_valid()) {
                 out.clip_native_valid_masks[static_cast<uint32_t>(clip_idx)] = probe_entry->result->native_mask;
@@ -3026,6 +3050,32 @@ namespace lfs::slam {
         state.map_version = map.geometry_version;
         ++state.bulk_revision;
         state.frames = result.total_frames_processed;
+        state.decoded_source_frames = result.video_counters.decoded_frames;
+        state.hardware_frames = result.video_counters.hardware_frames;
+        state.software_frames = result.video_counters.cpu_frames;
+        state.color_converted_frames = result.video_counters.color_converted_frames;
+        state.hw_to_cpu_transfers = result.video_counters.hw_to_cpu_transfers;
+        state.hdr_tonemap_init_seconds = result.video_counters.hdr_tonemap_init_seconds;
+        state.hdr_tonemap_seconds = result.video_counters.hdr_tonemap_seconds;
+        state.hdr_tonemap_readback_seconds = result.video_counters.hdr_tonemap_readback_seconds;
+        state.color_conversion_backend = result.video_counters.color_conversion_backend;
+        state.hardware_decode = result.hardware_decode;
+        state.decoder_fallback = result.decoder_fallback;
+        if (!result.resolved_streams.empty()) {
+            std::map<io::video::VideoColorStreamKey, io::video::ResolvedVideoColor> merged_resolved;
+            if (state.resolved_video_colors) {
+                for (const auto& [k, v] : state.resolved_video_colors->entries()) {
+                    if (k.stream_index >= 0)
+                        merged_resolved.emplace(k, v);
+                }
+            }
+            for (const auto& [k, v] : result.resolved_streams) {
+                if (k.stream_index >= 0)
+                    merged_resolved.insert_or_assign(k, v);
+            }
+            state.resolved_video_colors = std::make_shared<const io::video::VideoStreamColorTable>(
+                io::video::VideoStreamColorTable::fromResolved(merged_resolved));
+        }
 
         // Export sparse landmarks + normals + track length + parallax.
         std::vector<float> pts, cols, nrms, pars;
@@ -3086,6 +3136,7 @@ namespace lfs::slam {
             c.is_slam_keyframe = true;
             c.source_video_index = kf->clip_id;
             c.source_video_path = kf->source_video_path;
+            c.video_stream_index = kf->video_stream_index;
             c.source_image_path = kf->source_image_path;
             c.source_mask_path = kf->source_mask_path;
             c.source_local_timestamp = kf->source_local_timestamp;
