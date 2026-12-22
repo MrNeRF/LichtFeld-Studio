@@ -172,6 +172,20 @@ namespace lfs::vis {
     // with their saved home framing distance and stay invariant as Near and Far change.
     inline constexpr float kDefaultDepthFilterHomeDistance = 8.544091f;
 
+    // Sane initial Far distance for a fresh depth filter given a camera/scene focus distance.
+    // Places the far plane just behind the subject (~1.25x focus distance), rounded to two
+    // clean significant digits within [0.05, kDepthFilterMaxDistance].
+    [[nodiscard]] inline float defaultDepthFilterFar(const float focus_distance) {
+        if (!std::isfinite(focus_distance) || focus_distance <= 1.0e-4f) {
+            return kDefaultDepthFilterFar;
+        }
+        const float raw = std::clamp(focus_distance * 1.25f, 0.05f, kDepthFilterMaxDistance);
+        const double exponent = std::floor(std::log10(static_cast<double>(raw)));
+        const double step = std::pow(10.0, exponent - 1.0);
+        const float rounded = static_cast<float>(std::round(static_cast<double>(raw) / step) * step);
+        return std::clamp(rounded, 0.05f, kDepthFilterMaxDistance);
+    }
+
     // Camera-space lateral half-extents for the automatic finite perspective/equirectangular
     // depth-filter box. Independent of depth_near and depth_far so dragging Near moves only the
     // near face and dragging Far / Alt+scroll moves only the far face.

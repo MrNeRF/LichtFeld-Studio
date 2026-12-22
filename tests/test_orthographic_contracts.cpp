@@ -1199,6 +1199,123 @@ namespace lfs::vis {
         tool.shutdown();
     }
 
+    // Enabling depth mode on a fresh scene starts at a sane focus-aware distance across macro,
+    // indoor room, and aerial scales; once edited or restored, toggling off/on preserves it until
+    // a new scene resets the tool.
+    TEST(DepthFilterContract, FreshEnableUsesSaneFocusDistanceAndPreservesExplicitEdits) {
+        EXPECT_FLOAT_EQ(defaultDepthFilterFar(0.12f), 0.15f);
+        EXPECT_FLOAT_EQ(defaultDepthFilterFar(2.0f), 2.5f);
+        EXPECT_FLOAT_EQ(defaultDepthFilterFar(100.0f), 130.0f);
+        EXPECT_FLOAT_EQ(defaultDepthFilterFar(0.0f), kDefaultDepthFilterFar);
+
+        RenderingManager rm;
+        Viewport vp(1600, 900);
+        ToolContext ctx(&rm, nullptr, &vp, nullptr);
+        ctx.updateViewportBounds(0.0f, 0.0f, 1600.0f, 900.0f);
+        tools::SelectionTool tool;
+        ASSERT_TRUE(tool.initialize(ctx));
+        tool.setEnabled(true);
+
+        // Indoor room framing (2.4 m focus): enabling picks ~3.0 m Far instead of hardcoded 6 m.
+        vp.camera.home_pivot = vp.camera.pivot = {0.0f, 0.0f, 0.0f};
+        vp.camera.home_t = vp.camera.t = {0.0f, 0.0f, 2.4f};
+        EXPECT_NEAR(tool.getDepthFilterReferenceDistance(), 2.4f, 1e-4f);
+        tool.toggleDepthFilter();
+        EXPECT_TRUE(tool.isDepthFilterEnabled());
+        EXPECT_FLOAT_EQ(tool.getDepthNear(), 0.0f);
+        EXPECT_FLOAT_EQ(tool.getDepthFar(), 3.0f);
+
+        // Moving closer before making an explicit edit re-fits cleanly on the next fresh enable.
+        tool.toggleDepthFilter();
+        vp.camera.t = {0.0f, 0.0f, 0.16f};
+        tool.toggleDepthFilter();
+        EXPECT_FLOAT_EQ(tool.getDepthFar(), 0.20f);
+
+        // Explicit edit locks the range across disable/enable even if the camera moves far away.
+        tool.setDepthFilterPanelRange(true, 0.5f, 4.2f);
+        tool.setDepthFilterEnabled(false);
+        vp.camera.home_t = vp.camera.t = {0.0f, 0.0f, 120.0f};
+        tool.setDepthFilterEnabled(true);
+        EXPECT_FLOAT_EQ(tool.getDepthNear(), 0.5f);
+        EXPECT_FLOAT_EQ(tool.getDepthFar(), 4.2f);
+
+        // New scene reset disables an active depth filter, resets render-side depth geometry/transform
+        // back to defaults, and unlocks fresh focus-aware initialization on the next enable.
+        ASSERT_TRUE(tool.isDepthFilterEnabled());
+        tool.setDepthFilterRange(true, 100.0f, 150.0f, 0.0f);
+        tool.resetDepthFilterForNewScene();
+        EXPECT_FALSE(tool.isDepthFilterEnabled());
+        {
+            const RenderSettings defaults{};
+            const auto after_reset = rm.getSettings();
+            EXPECT_FALSE(after_reset.depth_filter_enabled);
+            EXPECT_EQ(after_reset.depth_filter_panel, defaults.depth_filter_panel);
+            EXPECT_EQ(after_reset.depth_filter_min, defaults.depth_filter_min);
+            EXPECT_EQ(after_reset.depth_filter_max, defaults.depth_filter_max);
+            EXPECT_EQ(after_reset.depth_filter_transform.getTranslation(),
+                      defaults.depth_filter_transform.getTranslation());
+            EXPECT_EQ(after_reset.depth_filter_transform.getRotation(),
+                      defaults.depth_filter_transform.getRotation());
+        }
+        EXPECT_NEAR(tool.getDepthFilterReferenceDistance(), 120.0f, 1e-3f);
+        tool.setEnabled(false);
+        tool.setEnabled(true);
+        EXPECT_FALSE(rm.getSettings().depth_filter_enabled);
+        tool.toggleDepthFilter();
+        EXPECT_FLOAT_EQ(tool.getDepthNear(), 0.0f);
+        EXPECT_FLOAT_EQ(tool.getDepthFar(), 150.0f);
+
+        // Restoring a project without saved depth_near/depth_far leaves auto-init unlocked.
+        tool.setDepthFilterEnabled(false);
+        tool.restoreDepthFilterRange(0.0f, kDefaultDepthFilterFar, 0.0f, /*auto_box=*/true, /*configured=*/false);
+        vp.camera.home_t = vp.camera.t = {0.0f, 0.0f, 0.16f};
+        tool.toggleDepthFilter();
+        EXPECT_FLOAT_EQ(tool.getDepthFar(), 0.20f);
+
+        // Inactive-tool enable + syncDepthFilterToRenderSettings updates RenderSettings without
+        // marking the range explicitly configured, and preserves explicit transform when requested.
+        tool.resetDepthFilterForNewScene();
+        tool.setEnabled(false);
+        vp.camera.home_t = vp.camera.t = {0.0f, 0.0f, 2.4f};
+        {
+            auto seeded = rm.getSettings();
+            seeded.depth_filter_transform =
+                lfs::geometry::EuclideanTransform(glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::vec3(10.0f, 20.0f, 30.0f));
+            rm.updateSettings(seeded);
+        }
+        tool.toggleDepthFilter();
+        tool.syncDepthFilterToRenderSettings(/*update_transform=*/false);
+        EXPECT_TRUE(rm.getSettings().depth_filter_enabled);
+        EXPECT_FLOAT_EQ(-rm.getSettings().depth_filter_min.z, 3.0f);
+        EXPECT_EQ(rm.getSettings().depth_filter_transform.getTranslation(), glm::vec3(10.0f, 20.0f, 30.0f));
+        EXPECT_FALSE(tool.isDepthRangeConfigured());
+
+        tool.syncDepthFilterToRenderSettings(/*update_transform=*/true);
+        EXPECT_EQ(rm.getSettings().depth_filter_transform.getTranslation(), vp.camera.t);
+
+        // Untouched project serialization preserves depth_range_configured = false across save/reopen,
+        // while legacy JSON with saved depth_near/far and no depth_range_configured stays configured.
+        {
+            const auto untouched_json = project::selectionToolProjectStateToJson(
+                project::SelectionToolProjectState{.depth_range_configured = false});
+            const auto restored = project::selectionToolProjectStateFromJson(untouched_json);
+            EXPECT_FALSE(restored.depth_range_configured);
+
+            const auto configured_json = project::selectionToolProjectStateToJson(
+                project::SelectionToolProjectState{
+                    .depth_near = 1.0f,
+                    .depth_far = 5.0f,
+                    .depth_range_configured = true});
+            EXPECT_TRUE(project::selectionToolProjectStateFromJson(configured_json).depth_range_configured);
+
+            auto legacy_json = configured_json;
+            legacy_json.erase("depth_range_configured");
+            EXPECT_TRUE(project::selectionToolProjectStateFromJson(legacy_json).depth_range_configured);
+        }
+
+        tool.shutdown();
+    }
+
     // Whatever moves the owner camera, resizes its pane or changes the lens after the tool ran, the
     // box drawn with the next frame follows. The observer pane never moves it.
     TEST(DepthFilterContract, BoxFollowsTheOwnerPaneRightBeforeTheFrame) {
@@ -1261,6 +1378,20 @@ namespace lfs::vis {
         tools::SelectionTool tool;
         ASSERT_TRUE(tool.initialize(ctx));
         tool.setEnabled(true);
+
+        // Fresh enable in GT comparison initializes Far from the displayed dataset camera,
+        // not from primary.camera.t = {9, 0, 0}.
+        {
+            primary.camera.home_pivot = primary.camera.pivot = {0.0f, 0.0f, 0.0f};
+            const glm::vec3 forward = lfs::rendering::cameraForward(rotation);
+            const float expected_depth = glm::dot(primary.camera.home_pivot - eye, forward);
+            ASSERT_GT(expected_depth, 0.0f);
+            tool.toggleDepthFilter();
+            EXPECT_FLOAT_EQ(tool.getDepthNear(), 0.0f);
+            EXPECT_FLOAT_EQ(tool.getDepthFar(), defaultDepthFilterFar(expected_depth));
+            tool.resetDepthFilterForNewScene();
+        }
+
         tool.setDepthFilterPanelRange(true, 0.5f, 100.0f);
 
         const auto applied = rm.getSettings();

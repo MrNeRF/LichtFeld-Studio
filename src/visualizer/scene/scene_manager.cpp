@@ -2315,6 +2315,16 @@ namespace lfs::vis {
         }
 
         if (scene_.getNodeCount() == 0) {
+            struct ScopedUndoableClear {
+                bool& flag;
+                bool previous;
+                explicit ScopedUndoableClear(bool& target, const bool active)
+                    : flag(target), previous(target) {
+                    if (active)
+                        flag = true;
+                }
+                ~ScopedUndoableClear() { flag = previous; }
+            } undoable_clear_guard(undoable_scene_clear_in_progress_, history_before.has_value());
             if (!replaceScene(trainer_cleared, internal_import)) {
                 return std::unexpected("Cannot finish scene reset while the training worker is still stopping");
             }
@@ -2414,8 +2424,6 @@ namespace lfs::vis {
             return {};
         }
 
-        auto history_options = sceneGraphCaptureOptions(true, true);
-        history_options.scoped_topology = true;
         std::vector<core::Uuid> payload_uuids;
         for (const auto& [id, impact] : planned_removals) {
             (void)impact;
@@ -2425,6 +2433,61 @@ namespace lfs::vis {
                 collectSubtreeUuids(scene_, id, payload_uuids);
             }
         }
+        if (auto* gui = services().guiOrNull(); payload_uuids.size() == scene_.getNodeCount() && gui) {
+            std::vector<core::Uuid> planned_uuids;
+            planned_uuids.reserve(planned_removals.size());
+            for (const auto& [id, impact] : planned_removals) {
+                (void)impact;
+                if (const auto* n = scene_.getNodeById(id))
+                    planned_uuids.push_back(n->uuid);
+            }
+            auto expected_payload_uuids = payload_uuids;
+            std::ranges::sort(expected_payload_uuids, {}, &core::Uuid::bytes);
+            if (gui->asyncTasks().deferSceneReplacement([this, planned_uuids = std::move(planned_uuids),
+                                                         expected_payload_uuids = std::move(expected_payload_uuids),
+                                                         keep_children] {
+                    std::vector<core::NodeId> live_ids;
+                    live_ids.reserve(planned_uuids.size());
+                    std::unordered_set<core::NodeId> live_id_set;
+                    live_id_set.reserve(planned_uuids.size());
+                    std::vector<core::Uuid> live_payload_uuids;
+                    live_payload_uuids.reserve(expected_payload_uuids.size());
+                    for (const auto& uuid : planned_uuids) {
+                        const auto* n = scene_.getNodeByUuid(uuid);
+                        if (!n)
+                            return;
+                        live_ids.push_back(n->id);
+                        live_id_set.insert(n->id);
+                        if (keep_children) {
+                            live_payload_uuids.push_back(n->uuid);
+                        } else {
+                            collectSubtreeUuids(scene_, n->id, live_payload_uuids);
+                        }
+                    }
+                    for (const core::NodeId id : live_ids) {
+                        for (auto parent_id = scene_.getNodeById(id)->parent_id;
+                             parent_id != core::NULL_NODE;) {
+                            if (live_id_set.contains(parent_id))
+                                return;
+                            const auto* parent = scene_.getNodeById(parent_id);
+                            if (!parent)
+                                break;
+                            parent_id = parent->parent_id;
+                        }
+                    }
+                    std::ranges::sort(live_payload_uuids, {}, &core::Uuid::bytes);
+                    if (live_payload_uuids != expected_payload_uuids)
+                        return;
+                    if (!live_ids.empty()) {
+                        if (const auto result = removeNodesByIdsWithResult(live_ids, keep_children); !result)
+                            LOG_ERROR("Deferred node removal failed: {}", result.error());
+                    }
+                })) {
+                return {};
+            }
+        }
+        auto history_options = sceneGraphCaptureOptions(true, true);
+        history_options.scoped_topology = true;
         history_options.payload_uuids = std::move(payload_uuids);
         const bool preserve_node_ids = planned_removals.size() == 1 &&
                                        scene_.getNodeById(planned_removals.front().first)->type ==
@@ -2434,9 +2497,20 @@ namespace lfs::vis {
             *this, scene_.getRootNodes(), history_options);
 
         op::TransactionGuard transaction("Delete Nodes");
-        for (const auto& [id, impact] : planned_removals) {
-            if (const auto result = removeNodeImpl(id, keep_children, HistoryMode::Skip, impact); !result) {
-                return result;
+        {
+            struct ScopedUndoableClear {
+                bool& flag;
+                bool previous;
+                ScopedUndoableClear(bool& target, const bool active) : flag(target), previous(target) {
+                    if (active)
+                        flag = true;
+                }
+                ~ScopedUndoableClear() { flag = previous; }
+            } undoable_clear_guard(undoable_scene_clear_in_progress_, true);
+            for (const auto& [id, impact] : planned_removals) {
+                if (const auto result = removeNodeImpl(id, keep_children, HistoryMode::Skip, impact); !result) {
+                    return result;
+                }
             }
         }
         transaction.commit();
@@ -9079,8 +9153,57 @@ namespace lfs::vis {
         std::optional<op::SceneGraphStateSnapshot> graph_before;
         if (!plan->removed_node_names.empty()) {
             std::vector<core::Uuid> payload_uuids;
+            std::vector<core::Uuid> target_uuids;
             for (const auto& name : plan->removed_node_names) {
-                collectSubtreeUuids(scene_, scene_.getNodeIdByName(name), payload_uuids);
+                const core::NodeId id = scene_.getNodeIdByName(name);
+                if (id == core::NULL_NODE)
+                    continue;
+                if (scene_.isNodeEffectivelyLocked(id)) {
+                    return std::unexpected(std::format("Cannot delete '{}': node is locked", name));
+                }
+                const auto impact = classifyTrainingRemovalImpact(id);
+                if (const auto result = validateNodeRemoval(id, impact); !result) {
+                    return result;
+                }
+                if (const auto* node = scene_.getNodeById(id)) {
+                    target_uuids.push_back(node->uuid);
+                }
+                collectSubtreeUuids(scene_, id, payload_uuids);
+            }
+            if (auto* gui = services().guiOrNull(); payload_uuids.size() == scene_.getNodeCount() && gui) {
+                const uint64_t expected_selection_gen = scene_.selectionGeneration();
+                auto expected_payload_uuids = payload_uuids;
+                std::ranges::sort(expected_payload_uuids, {}, &core::Uuid::bytes);
+                if (gui->asyncTasks().deferSceneReplacement([this, target_uuids = std::move(target_uuids),
+                                                             expected_payload_uuids = std::move(expected_payload_uuids),
+                                                             expected_selection_gen] {
+                        if (scene_.selectionGeneration() != expected_selection_gen)
+                            return;
+                        auto live_plan = buildSelectedGaussianDeletionPlan();
+                        if (!live_plan || live_plan->removed_node_names.size() != target_uuids.size())
+                            return;
+                        std::vector<core::Uuid> live_uuids;
+                        live_uuids.reserve(live_plan->removed_node_names.size());
+                        std::vector<core::Uuid> live_payload_uuids;
+                        live_payload_uuids.reserve(expected_payload_uuids.size());
+                        for (const auto& name : live_plan->removed_node_names) {
+                            const core::NodeId id = scene_.getNodeIdByName(name);
+                            const auto* node = id != core::NULL_NODE ? scene_.getNodeById(id) : nullptr;
+                            if (!node)
+                                return;
+                            live_uuids.push_back(node->uuid);
+                            collectSubtreeUuids(scene_, id, live_payload_uuids);
+                        }
+                        if (live_uuids != target_uuids)
+                            return;
+                        std::ranges::sort(live_payload_uuids, {}, &core::Uuid::bytes);
+                        if (live_payload_uuids != expected_payload_uuids)
+                            return;
+                        if (const auto result = deleteSelectedGaussiansWithHistory(); !result)
+                            LOG_ERROR("Deferred Gaussian deletion failed: {}", result.error());
+                    })) {
+                    return {};
+                }
             }
             history_options.payload_uuids = std::move(payload_uuids);
             graph_before = op::SceneGraphPatchEntry::captureState(*this, plan->removed_node_names, history_options);
@@ -9091,8 +9214,19 @@ namespace lfs::vis {
         entry->captureTopology();
         entry->captureSelection();
 
-        if (const auto result = applySelectedGaussianDeletionPlan(*plan); !result) {
-            return result;
+        {
+            struct ScopedUndoableClear {
+                bool& flag;
+                bool previous;
+                ScopedUndoableClear(bool& target, const bool active) : flag(target), previous(target) {
+                    if (active)
+                        flag = true;
+                }
+                ~ScopedUndoableClear() { flag = previous; }
+            } undoable_clear_guard(undoable_scene_clear_in_progress_, graph_before.has_value());
+            if (const auto result = applySelectedGaussianDeletionPlan(*plan); !result) {
+                return result;
+            }
         }
 
         if (graph_before && !plan->consolidated && plan->partial_slices.empty()) {

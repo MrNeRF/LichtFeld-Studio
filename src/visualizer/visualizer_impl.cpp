@@ -2144,12 +2144,14 @@ namespace lfs::vis {
             if (auto* const context = window_manager_ ? window_manager_->getVulkanContext() : nullptr)
                 context->cancelSceneCaptureRequest();
         });
-        state::SceneCleared::when([this](const auto&) {
+        state::SceneCleared::when([this](const auto& event) {
             scene_capture_jobs_.cancelAll();
             if (auto* const context = window_manager_ ? window_manager_->getVulkanContext() : nullptr)
                 context->cancelSceneCaptureRequest();
-            if (selection_tool_)
-                selection_tool_->resetDepthBoxToAuto();
+            const bool undoable_delete =
+                scene_manager_ && scene_manager_->isUndoableSceneClearInProgress();
+            if (!event.from_history && !undoable_delete && selection_tool_)
+                selection_tool_->resetDepthFilterForNewScene();
         });
 
         ui::PointCloudModeChanged::when([this](const auto&) {
@@ -4743,7 +4745,7 @@ namespace lfs::vis {
         if (input_controller_)
             input_controller_->setNavigationUpAxis(NavigationUpAxis::LegacyY);
         if (selection_tool_)
-            selection_tool_->resetDepthBoxToAuto();
+            selection_tool_->resetDepthFilterForNewScene();
         if (trainer_manager_) {
             trainer_manager_->clearRestoredProjectMetrics();
         }

@@ -40,7 +40,10 @@ namespace lfs::vis::tools {
         // Explicit half-width override (0 for an unbounded slab or when using automatic finite sizing).
         [[nodiscard]] float getDepthFrustumHalfWidth() const { return depth_box_half_width_.value_or(0.0f); }
         [[nodiscard]] bool usesAutoDepthBox() const { return !depth_box_half_width_.has_value(); }
+        [[nodiscard]] bool isDepthRangeConfigured() const { return depth_range_configured_; }
         [[nodiscard]] bool isDepthFilterOrthographic() const { return orthographicView(); }
+        // Stable scene-scale reference distance (home camera-to-pivot distance) for UI depth sliders.
+        [[nodiscard]] float getDepthFilterReferenceDistance() const;
         void setDepthFilterEnabled(bool enabled);
         // Updates enabled/near/far from the GUI while keeping explicit positive box widths
         // and recovering automatic finite sizing from a 0.0f unbounded slab.
@@ -51,6 +54,8 @@ namespace lfs::vis::tools {
         // were never a user setting and are dropped. Leaves the enabled state alone.
         void restoreDepthFilterBox(const glm::vec3& box_min, const glm::vec3& box_max);
         void resetDepthBoxToAuto() { depth_box_half_width_.reset(); }
+        void resetDepthFilterForNewScene();
+        void syncDepthFilterToRenderSettings(bool update_transform = true) const;
         void toggleDepthFilter();
         void adjustDepthFar(float scale);
         void syncDepthFilterToCamera(const Viewport& viewport);
@@ -86,7 +91,7 @@ namespace lfs::vis::tools {
         }
         // The configured range outlives a disabled filter, so a project restores it on its own.
         void restoreDepthFilterRange(float depth_near, float depth_far, float frustum_half_width,
-                                     bool auto_box = false);
+                                     bool auto_box = false, bool configured = true);
         void armPreserveRestoredRenderState() {
             preserve_restored_render_state_ = true;
         }
@@ -101,6 +106,7 @@ namespace lfs::vis::tools {
 
         // Depth filter
         bool depth_filter_enabled_ = false;
+        bool depth_range_configured_ = false;
         float depth_near_ = 0.0f;
         float depth_far_ = kDefaultDepthFilterFar;
         // nullopt = automatic finite box; 0.0f = explicit unbounded slab; >0 = explicit fixed width.
@@ -121,6 +127,8 @@ namespace lfs::vis::tools {
         // Enabling in an independent split view hands the box to the focused pane.
         void switchDepthFilter(bool enabled);
         [[nodiscard]] bool orthographicView() const;
+        [[nodiscard]] float computeInitialFocusDistance(
+            const std::optional<RenderingManager::ViewerPanelInfo>& owner) const;
         // The one place the filter volume is built, in the frame of the camera it follows.
         [[nodiscard]] DepthFilterVolume depthFilterVolume(
             const ToolContext& ctx,

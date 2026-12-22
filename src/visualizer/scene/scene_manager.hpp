@@ -436,6 +436,8 @@ namespace lfs::vis {
         void initSelectionService();
         [[nodiscard]] SelectionService* getSelectionService() { return selection_service_.get(); }
         void completePendingSelectionCounts() const;
+        // True while removeNodeImpl clears an emptied scene that will be pushed onto undo history.
+        [[nodiscard]] bool isUndoableSceneClearInProgress() const { return undoable_scene_clear_in_progress_; }
 
         void setAppearanceModel(std::unique_ptr<lfs::training::PPISP> ppisp,
                                 std::unique_ptr<lfs::training::PPISPControllerPool> controller_pool = nullptr,
@@ -535,6 +537,7 @@ namespace lfs::vis {
         core::Scene scene_;
         // Lock ordering: state_mutex_ before selection_.mutex() when both needed
         mutable std::mutex state_mutex_;
+        bool undoable_scene_clear_in_progress_ = false;
 
         ContentType content_type_ = ContentType::Empty;
         // Durable splat identity to source path. Display-name adapters above
