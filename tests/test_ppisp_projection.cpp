@@ -685,7 +685,7 @@ namespace {
         EXPECT_NEAR(measure_mask_aperture_bound_r2(empty_mask, kSize, kSize, false), 0.50f, 1e-4f);
 
         // 6. Mask policy agreement: AlphaConsistent and Segment do NOT shrink optical aperture,
-        // while SegmentAndIgnore never inverts masks and uses kMaskIgnoreSegmentThreshold (0.25).
+        // while SegmentAndIgnore never inverts masks and uses kMaskIgnoreSegmentThreshold (127.5/255 = 0.5).
         using lfs::core::param::MaskMode;
         using lfs::training::fisheye_mask_aperture_policy;
         EXPECT_FALSE(fisheye_mask_aperture_policy(MaskMode::None, false, 0.5f).shrinks_aperture);
@@ -695,9 +695,9 @@ namespace {
         EXPECT_TRUE(seg_ign.shrinks_aperture);
         EXPECT_FALSE(seg_ign.invert);
         EXPECT_NEAR(seg_ign.active_threshold, lfs::core::kMaskIgnoreSegmentThreshold, 1e-6f);
-        // Three-class mask: center circle is 128 (0.50 >= 0.25) and corners are 0 (ignored) ->
-        // strictly circular (~0.24, proving active pixels at 128 do not hit empty-mask fallback);
-        // conversely corners at 128 with center at 255 stay rectangular (0.50).
+        // Three-class mask: center circle is 128 (>= 127.5/255, opacity-supervised segment band) and
+        // corners are 0 (ignored) -> strictly circular (~0.24, proving active pixels at 128 do not hit
+        // empty-mask fallback); conversely corners at 128 with center at 255 stay rectangular (0.50).
         Tensor three_class_circ = Tensor::zeros({kSize, kSize}, Device::CPU, lfs::core::DataType::UInt8);
         auto* tc = three_class_circ.ptr<uint8_t>();
         for (size_t i = 0; i < size_t(kSize) * size_t(kSize); ++i)
@@ -726,6 +726,22 @@ namespace {
             if (circ[i])
                 fc[i] = 1.0f;
         EXPECT_NEAR(measure_mask_aperture_bound_r2(f32_cont, kSize, kSize, false, 0.0f), 0.50f, 1e-4f);
+        // Lanczos resize safety: a 512^2 mask with a central disk and 3x3 corner patch at 125/255
+        // (< 0.5) downsampled to 256^2 can overshoot > 0.5 under Lanczos-2 -> must stay rectangular!
+        Tensor lanczos_mask = Tensor::zeros({512, 512}, Device::CPU, lfs::core::DataType::UInt8);
+        auto* lm = lanczos_mask.ptr<uint8_t>();
+        for (int y = 0; y < 512; ++y) {
+            for (int x = 0; x < 512; ++x) {
+                const float dx = (static_cast<float>(x) + 0.5f - 256.0f) / 512.0f;
+                const float dy = (static_cast<float>(y) + 0.5f - 256.0f) / 512.0f;
+                if (dx * dx + dy * dy <= 0.48f * 0.48f)
+                    lm[y * 512 + x] = 255u;
+            }
+        }
+        for (int y = 0; y < 3; ++y)
+            for (int x = 0; x < 3; ++x)
+                lm[y * 512 + x] = 125u;
+        EXPECT_GT(measure_mask_aperture_bound_r2(lanczos_mask, 256, 256, false, 0.5f), 0.49f);
         const auto ign_bin = fisheye_mask_aperture_policy(MaskMode::Ignore, false, 0.6f);
         EXPECT_TRUE(ign_bin.shrinks_aperture);
         EXPECT_FALSE(ign_bin.invert);

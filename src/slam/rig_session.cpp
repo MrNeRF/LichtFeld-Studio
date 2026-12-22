@@ -781,10 +781,18 @@ namespace lfs::slam {
             size_t missing_clips = 0;
             size_t attempted_clips = 0;
             bool any_cancelled = false;
+            double pending_clip_seek_global = -1.0;
             for (size_t i = 0; i < clip_entries.size() && !stop.stop_requested(); ++i) {
                 const auto& entry = clip_entries[i];
                 if (entry.metadata->vi_mcap || entry.duration <= 0.0 || remaining_frames == 0)
                     continue;
+                const double next_clip_offset =
+                    (i + 1 < clip_entries.size()) ? clip_entries[i + 1].start_offset
+                                                  : std::numeric_limits<double>::infinity();
+                if (pending_clip_seek_global >= 0.0 && pending_clip_seek_global >= next_clip_offset - 1e-3)
+                    continue;
+                if (std::isinf(pending_clip_seek_global))
+                    break;
                 const double src_fps = entry.fps > 0.0 ? entry.fps : target_fps;
                 const uint64_t frame_count =
                     entry.frame_count > 0
@@ -821,10 +829,11 @@ namespace lfs::slam {
                     src_times != nullptr && (entry.start_frame + frame_count) <= src_times->size();
                 const double clip_src_t0 = clip_has_src_times ? (*src_times)[entry.start_frame] : 0.0;
 
-                const double next_clip_offset =
-                    (i + 1 < clip_entries.size()) ? clip_entries[i + 1].start_offset
-                                                  : std::numeric_limits<double>::infinity();
                 double next_local_target_t = 0.0;
+                if (pending_clip_seek_global >= 0.0) {
+                    next_local_target_t = std::max(0.0, pending_clip_seek_global - entry.start_offset);
+                    pending_clip_seek_global = -1.0;
+                }
                 size_t density_kept_count = 0;
                 bool density_has_kept_time = false;
                 double density_last_kept_time = 0.0;
@@ -839,10 +848,13 @@ namespace lfs::slam {
                         continue;
                     next_local_target_t = local_t + 1.0 / target_fps - 0.001;
                     if (use_range) {
-                        if (options.range.out_time >= 0.0 && global_t > options.range.out_time + 1e-3)
+                        if (options.range.out_time >= 0.0 && global_t > options.range.out_time + 1e-3) {
+                            pending_clip_seek_global = std::numeric_limits<double>::infinity();
                             break;
+                        }
                         if (!options.range.isTimeKept(global_t, 1e-3)) {
-                            // Mirror offline decode's seek-induced cadence reset across gaps > 1.5 s.
+                            // Mirror offline decode's exact seek-induced cadence reset both across
+                            // clip boundaries and across intra-clip gaps > 1.5 s.
                             double next_kept = -1.0;
                             for (const auto& seg : global_kept) {
                                 if (seg.end > global_t + 1e-3) {
@@ -850,10 +862,14 @@ namespace lfs::slam {
                                     break;
                                 }
                             }
-                            if (next_kept < 0.0)
+                            if (next_kept < 0.0) {
+                                pending_clip_seek_global = std::numeric_limits<double>::infinity();
                                 break;
-                            if (next_kept >= next_clip_offset - 1e-3)
+                            }
+                            if (next_kept >= next_clip_offset - 1e-3) {
+                                pending_clip_seek_global = next_kept;
                                 break;
+                            }
                             if (next_kept > global_t + 1.5)
                                 next_local_target_t = std::max(0.0, next_kept - entry.start_offset);
                             continue;

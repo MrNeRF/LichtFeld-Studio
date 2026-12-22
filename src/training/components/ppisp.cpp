@@ -2239,7 +2239,11 @@ namespace lfs::training {
             return rect_r2;
 
         // Conservatively classify a pixel as active if any channel is non-masked.
-        const float thresh = std::clamp(active_threshold, 0.0f, 1.0f);
+        // When the mask will be Lanczos-resized to (cam_w, cam_h) during training, Lanczos
+        // overshoot can lift sub-threshold nonzero weights above the threshold, so treat ANY
+        // nonzero weight as active and pad by Lanczos-2 support (2 output pixels).
+        const bool will_resize = (mw != cam_w || mh != cam_h);
+        const float thresh = will_resize ? 0.0f : std::clamp(active_threshold, 0.0f, 1.0f);
         const auto is_active = [&](const int y, const int x) -> bool {
             const size_t pix = static_cast<size_t>(y) * static_cast<size_t>(mw) + static_cast<size_t>(x);
             for (int c = 0; c < channels; ++c) {
@@ -2275,8 +2279,8 @@ namespace lfs::training {
         const float sy = static_cast<float>(cam_h) / max_dim;
         const float inv_mw = 1.0f / static_cast<float>(mw);
         const float inv_mh = 1.0f / static_cast<float>(mh);
-        const float half_px_x = 0.5f * inv_mw;
-        const float half_px_y = 0.5f * inv_mh;
+        const float pad_x = will_resize ? (0.5f * inv_mw + 2.0f / static_cast<float>(cam_w)) : (0.5f * inv_mw);
+        const float pad_y = will_resize ? (0.5f * inv_mh + 2.0f / static_cast<float>(cam_h)) : (0.5f * inv_mh);
 
         float max_r2 = 0.0f;
         for (int y = 0; y < mh; ++y) {
@@ -2288,10 +2292,10 @@ namespace lfs::training {
             int x_hi = mw - 1;
             while (x_hi > x_lo && !is_active(y, x_hi))
                 --x_hi;
-            const float dy = (std::abs((static_cast<float>(y) + 0.5f) * inv_mh - 0.5f) + half_px_y) * sy;
+            const float dy = (std::abs((static_cast<float>(y) + 0.5f) * inv_mh - 0.5f) + pad_y) * sy;
             const float dy2 = dy * dy;
             for (const int x : {x_lo, x_hi}) {
-                const float dx = (std::abs((static_cast<float>(x) + 0.5f) * inv_mw - 0.5f) + half_px_x) * sx;
+                const float dx = (std::abs((static_cast<float>(x) + 0.5f) * inv_mw - 0.5f) + pad_x) * sx;
                 max_r2 = std::max(max_r2, dx * dx + dy2);
             }
         }

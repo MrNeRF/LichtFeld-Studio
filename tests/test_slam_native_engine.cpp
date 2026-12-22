@@ -4098,6 +4098,71 @@ TEST(DepthFusionConsolidation, TsdfSurfaceEnforcesWideParallaxVetoAgainstCarried
         EXPECT_EQ(fg_near_origin, 0u) << "order first_contra=" << degs[3];
         EXPECT_GT(wall, 150u);
     }
+
+    // Zero-compression supporting-ray order independence + source-relative 3-vs-3 MVS see-through:
+    //  (a) Supporting rays (-6, -3, -0.03, +0.03 deg) vs +15 deg contradictory ray in both orders
+    //      must yield the exact same decision (zero lossy angular deduplication).
+    //  (b) 3 MVS supporters + 3 see-through views (all <15 deg, 12% behind) must reject since
+    //      source-relative other_sup = 2 < see_through = 3 (matching initial fusion).
+    {
+        constexpr float kPi = 3.14159265358979323846f;
+        auto run_angles = [&](const std::vector<float>& degs, const size_t n_sup,
+                              const float back_z, const float conf_val) -> size_t {
+            std::vector<glm::vec3> cams;
+            std::vector<DepthFusionInput> views;
+            for (size_t i = 0; i < degs.size(); ++i) {
+                const float rad = degs[i] * (kPi / 180.f);
+                const float cx_pos = -std::tan(rad);
+                cams.emplace_back(cx_pos, 0.f, 0.f);
+                auto& view = views.emplace_back(makeSyntheticPlaneFusionView(
+                    kSize, kSize, kFocal, cams.back(), back_z, uint32_t(i + 1)));
+                view.timestamp = double(i);
+                view.monocular = false;
+                if (conf_val > 0.f)
+                    view.confidence = lfs::core::Tensor::full({size_t(kSize), size_t(kSize)}, conf_val,
+                                                              lfs::core::Device::CPU);
+                if (i < n_sup) {
+                    for (int y = 0; y < kSize; ++y) {
+                        const float wy = (float(y) - view.cy) / kFocal;
+                        if (std::abs(wy) > 0.14f)
+                            continue;
+                        for (int x = 0; x < kSize; ++x) {
+                            const float wx = cx_pos + (float(x) - view.cx) / kFocal;
+                            if (std::abs(wx) < 0.10f)
+                                view.depth.ptr<float>()[y * kSize + x] = 1.f;
+                        }
+                    }
+                }
+            }
+            DepthFusionResult fused;
+            fused.points = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, back_z}, {1, 3}, lfs::core::Device::CUDA);
+            fused.normals = lfs::core::Tensor::from_vector(std::vector<float>{0.f, 0.f, -1.f}, {1, 3}, lfs::core::Device::CUDA);
+            fused.colors = lfs::core::Tensor::from_vector(std::vector<float>{0.5f, 0.5f, 0.5f}, {1, 3}, lfs::core::Device::CUDA);
+            SurfaceConsolidationParameters params;
+            params.remove_outliers = false;
+            params.tsdf_surface = true;
+            params.tube_height_fraction = 0.f;
+            std::stop_source stop;
+            consolidateDepthSurface(fused, cams, /*scene_span=*/4.0f, stop.get_token(), params, views);
+            const auto pts = fused.points.cpu().contiguous();
+            size_t fg = 0;
+            for (size_t i = 0; i < pts.shape()[0]; ++i) {
+                const float* p = pts.ptr<float>() + 3 * i;
+                if (p[2] < 1.05f && std::abs(p[0]) < 0.02f && std::abs(p[1]) < 0.04f)
+                    ++fg;
+            }
+            return fg;
+        };
+        const size_t fg_ord_a = run_angles({-6.f, -3.f, -0.03f, 0.03f, 15.f}, 4, 4.f, 0.f);
+        const size_t fg_ord_b = run_angles({-6.f, -3.f, 0.03f, -0.03f, 15.f}, 4, 4.f, 0.f);
+        EXPECT_EQ(fg_ord_a, fg_ord_b);
+        EXPECT_GT(fg_ord_a, 0u); // +0.03 deg ray is 14.97 deg (< 15 deg) from +15 deg -> survives in BOTH orders.
+
+        // 3 MVS supporters + 3 see-through views at 1.12 m (12% behind, all angles < 15 deg):
+        // source-relative other_sup = 2 < see_through = 3 -> rejected.
+        const size_t fg_3v3 = run_angles({-4.f, -2.f, 0.f, 4.f, 6.f, 8.f}, 3, 1.12f, 1.0f);
+        EXPECT_EQ(fg_3v3, 0u);
+    }
 }
 
 TEST(DepthFusionConsolidation, TsdfSurfaceCoarseLevelDoesNotLeaveHolesWhenFinerLevelFailsNormalAgreement) {

@@ -130,16 +130,17 @@ class SlamHandoffMixin:
         slam_target = self.resolved_slam_path or self.capture_path
         if vpaths and (self.source_kind == "video" or len(vpaths) > 1):
             slam_target = vpaths[0]
+        operator_mask_active = bool(self.auto_operator_mask and self.is_fisheye and self.lens_count == 2)
         start_kwargs: dict[str, Any] = {
             "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
             "save_camera_images": not self.metadata.get("equirectangular_tracking", False),
             "capture_masks": mask_spec,
-            "operator_mask": self.auto_operator_mask,
+            "operator_mask": operator_mask_active,
             "capture_source": self.source,
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
-        if self.auto_operator_mask:
-            # Automatic operator masking requires offline non-causal prepass over the recorded capture.
+        if operator_mask_active:
+            # Automatic operator masking is dual-fisheye only and requires an offline non-causal prepass.
             start_kwargs["realtime"] = False
         if not self.calibration_info.get("cameras"):
             start_kwargs["capture_range"] = self.capture_range
