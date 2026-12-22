@@ -110,7 +110,10 @@ s.render_scale = 0.75
 s.aperture_fstop = 0.7
 """)
         images = []
-        for name, enabled, focus in (("pinhole", False, 6), ("near", True, 0.01), ("far", True, 100000)):
+        for name, enabled, focus in (
+            ("pinhole", False, 6), ("near", True, 0.01), ("far", True, 100000),
+            ("different_radii", True, 1.5),
+        ):
             output = tmp_path / f"{name}.png"
             _editor(endpoint, f"""s.depth_of_field = {enabled!r}
 s.focus_distance = {focus!r}
@@ -123,8 +126,56 @@ lf.export_viewport_image({str(output)!r}, width=600, height=800, include_provena
         assert pinhole.getpixel((300, 220)) - pinhole.getpixel((80, 220)) > 16
         assert all(_difference(pinhole, image) > 1 for image in defocused)
         baseline = edge_step(pinhole)
-        near_step, far_step = map(edge_step, defocused)
+        near_step, far_step, different_radii_step = map(edge_step, defocused)
         assert max(near_step, far_step) <= baseline, (near_step, far_step, baseline)
+        # Both layers are behind focus at 1.5, with distinct blur radii.
+        # Limit the median-depth rim even when the striped background is visible.
+        assert different_radii_step <= 20, different_radii_step
+
+
+@pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
+def test_far_dof_softens_small_gaps_without_blurring_focused_edges(tmp_path, backend):
+    from PIL import Image
+
+    model = tmp_path / "gap.ply"
+    # A small central gap and two larger holes in an otherwise continuous plane.
+    _write_splats(model, [
+        (x * 0.004, y * 0.004, 3, 0, 0, 0, 1.3, 1.3, 1.3, 4,
+         math.log(0.0027), math.log(0.0027), -7, 1, 0, 0, 0)
+        for x in range(-28, 29) for y in range(-46, 47)
+        if max(abs(x), abs(y)) > 1 and max(abs(x), abs(abs(y) - 30)) > 12
+    ])
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, f"""import lichtfeld as lf
+lf.set_camera((0, 0, 0), (0, 0, -1))
+s = lf.get_render_settings()
+s.show_grid = False
+s.raster_backend = {backend!r}
+s.focal_length_mm = 70
+s.aperture_fstop = 1
+s.lens_scene_units_per_meter = 1
+""")
+        images = {}
+        for name, enabled, focus in (("off", False, 2), ("blur", True, 2), ("sharp", True, 3)):
+            output = tmp_path / f"{name}.png"
+            _editor(endpoint, f"""s.depth_of_field = {enabled!r}
+s.focus_distance = {focus}
+lf.export_viewport_image({str(output)!r}, width=256, height=600, include_provenance=False)
+""")
+            with Image.open(output) as image:
+                images[name] = image.convert("L")
+
+    gap, plane, large_gap, empty = (128, 300), (118, 300), (128, 370), (0, 300)
+    pinhole, blurred, focused = (images[name] for name in ("off", "blur", "sharp"))
+    assert pinhole.getpixel(plane) - pinhole.getpixel(gap) > 100
+    assert abs(blurred.getpixel(gap) - blurred.getpixel(plane)) < 30
+    assert pinhole.getpixel(large_gap) == 0
+    assert blurred.getpixel(large_gap) == pinhole.getpixel(large_gap)
+    assert blurred.getpixel(empty) == pinhole.getpixel(empty)
+    assert abs(focused.getpixel(gap) - pinhole.getpixel(gap)) < 3
 
 
 @pytest.fixture(scope="module")
