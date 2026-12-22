@@ -551,9 +551,9 @@ namespace lfs::python {
                     lfs::python::markProjectSessionChapterCommitted("VIEW");
                     return;
                 }
-                const auto [was_enabled, near, far, width] = read_python_depth_filter_range();
+                const auto [was_enabled, depth_near, depth_far, half_width] = read_python_depth_filter_range();
                 (void)was_enabled;
-                apply_python_depth_filter(enabled, near, far, width);
+                apply_python_depth_filter(enabled, depth_near, depth_far, half_width);
             },
             nb::arg("enabled"), "Enable or disable the selection depth filter, initializing a sane scene-aware range on first enable.");
 
