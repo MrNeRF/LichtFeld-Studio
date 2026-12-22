@@ -87,6 +87,7 @@ namespace lfs::slam {
         RigRecordingMetadata metadata;
         std::array<int64_t, 2> stream_start_ns{};
         std::array<std::optional<int64_t>, 2> previous_pts_ns;
+        bool resync_after_seek = false;
         std::chrono::steady_clock::time_point source_epoch{};
         tbb::task_arena pair_decode_arena{2};
 
@@ -389,9 +390,142 @@ namespace lfs::slam {
                 d.previous_pts_ns[i] = to_nanoseconds(camera.source_pts,
                                                       camera.source_time_base_num, camera.source_time_base_den);
             }
+            d.resync_after_seek = false;
             ++d.counters.emitted_pairs;
             output = std::move(candidate);
             return true;
+        } catch (...) {
+            d.counters.failed = true;
+            throw;
+        }
+    }
+
+    bool RigVideo::nextAtOrAfter(RigVideoFrame& output, const double target_timestamp) {
+        output = {};
+        auto& d = *impl_;
+        validate_time(target_timestamp);
+        if (d.counters.failed)
+            throw std::runtime_error("Rig video pairing previously failed; reopen the input before continuing");
+        if (d.options.decoding.causal_replay)
+            throw std::runtime_error("Rig video target-timestamp stepping is unavailable during causal replay");
+        if (d.stop.stop_requested() || d.counters.finished)
+            return false;
+
+        const int64_t target_ns = static_cast<int64_t>(std::llround(target_timestamp * 1e9));
+        if (d.options.packed_layout || (d.videos[0]->isImageSequence() && d.videos[1]->isImageSequence())) {
+            while (next(output, 0.0)) {
+                if (static_cast<int64_t>(std::llround(output.timestamp * 1e9)) >= target_ns)
+                    return true;
+            }
+            return false;
+        }
+
+        const auto past_end = [&](const double time) {
+            return d.options.common_end_time && time + 1e-8 >= *d.options.common_end_time;
+        };
+        const std::array<double, 2> origin_min = {d.camera_timestamp(0, 0.0), d.camera_timestamp(1, 0.0)};
+        if (d.options.common_end_time && past_end(origin_min[0]) && past_end(origin_min[1])) {
+            d.counters.finished = true;
+            return false;
+        }
+
+        try {
+            std::array<VideoFrame, 2> cam;
+            std::array<bool, 2> have{};
+            std::array<std::optional<int64_t>, 2> seen_pts_ns = d.previous_pts_ns;
+            std::array<int64_t, 2> source_ns{};
+            std::array<int64_t, 2> in_rig_ns{};
+
+            const auto read_stream = [&](const size_t i) -> bool {
+                VideoFrame next_frame;
+                if (!d.videos[i]->next(next_frame, origin_min[i]) || d.stop.stop_requested())
+                    return false;
+                if (past_end(next_frame.timestamp))
+                    return false;
+                const int64_t pts_ns = to_nanoseconds(
+                    next_frame.source_pts, next_frame.source_time_base_num, next_frame.source_time_base_den);
+                if (seen_pts_ns[i] && pts_ns <= *seen_pts_ns[i])
+                    throw std::runtime_error("Rig video presentation timestamps must increase strictly");
+                seen_pts_ns[i] = pts_ns;
+                source_ns[i] = pts_ns;
+                in_rig_ns[i] = checked_add(pts_ns, d.counters.source_to_rig_offsets_ns[i]);
+                cam[i] = std::move(next_frame);
+                return true;
+            };
+
+            have[0] = read_stream(0);
+            have[1] = read_stream(1);
+            if (d.stop.stop_requested())
+                return false;
+            if (!have[0] && !have[1]) {
+                d.counters.finished = true;
+                return false;
+            }
+            if (have[0] != have[1]) {
+                if (!d.resync_after_seek) {
+                    d.counters.unequal_end_of_stream = true;
+                    throw std::runtime_error("Rig camera streams ended at different selected frames");
+                }
+                d.counters.finished = true;
+                return false;
+            }
+
+            while (!d.stop.stop_requested()) {
+                const int64_t skew_ns = checked_difference(in_rig_ns[1], in_rig_ns[0]);
+                const int64_t magnitude = skew_ns == std::numeric_limits<int64_t>::min()
+                                              ? std::numeric_limits<int64_t>::max()
+                                              : std::abs(skew_ns);
+                if (skew_ns == std::numeric_limits<int64_t>::min() || magnitude > d.options.maximum_pair_skew_ns) {
+                    if (d.resync_after_seek) {
+                        const size_t lagging = (in_rig_ns[0] < in_rig_ns[1]) ? 0 : 1;
+                        if (!read_stream(lagging)) {
+                            if (!d.stop.stop_requested())
+                                d.counters.finished = true;
+                            return false;
+                        }
+                        continue;
+                    }
+                    ++d.counters.timestamp_mismatches;
+                    throw std::runtime_error("Rig camera presentation timestamps disagree by " +
+                                             std::to_string(skew_ns) + " ns; no frame was paired or reused");
+                }
+
+                d.resync_after_seek = false;
+                d.counters.maximum_pair_skew_ns = std::max(d.counters.maximum_pair_skew_ns, magnitude);
+                const int64_t rig_ns = checked_difference(
+                    std::max(in_rig_ns[0], in_rig_ns[1]), d.counters.rig_time_origin_ns);
+                if (rig_ns < 0)
+                    throw std::runtime_error("Rig frame precedes the declared common clock origin");
+                d.previous_pts_ns[0] = source_ns[0];
+                d.previous_pts_ns[1] = source_ns[1];
+
+                if (rig_ns >= target_ns) {
+                    RigVideoFrame candidate;
+                    candidate.cameras = std::move(cam);
+                    candidate.source_in_rig_clock_ns = in_rig_ns;
+                    candidate.pair_skew_ns = skew_ns;
+                    candidate.timestamp = double(rig_ns) * 1e-9;
+                    candidate.pair_index = d.counters.emitted_pairs++;
+                    if (candidate.cameras[0].reader_source_frame_index)
+                        candidate.reader_source_frame_index = candidate.cameras[0].reader_source_frame_index;
+                    output = std::move(candidate);
+                    return true;
+                }
+
+                have[0] = read_stream(0);
+                have[1] = read_stream(1);
+                if (d.stop.stop_requested())
+                    return false;
+                if (!have[0] && !have[1]) {
+                    d.counters.finished = true;
+                    return false;
+                }
+                if (have[0] != have[1]) {
+                    d.counters.unequal_end_of_stream = true;
+                    throw std::runtime_error("Rig camera streams ended at different selected frames");
+                }
+            }
+            return false;
         } catch (...) {
             d.counters.failed = true;
             throw;
@@ -448,6 +582,7 @@ namespace lfs::slam {
             throw;
         }
         d.previous_pts_ns = {};
+        d.resync_after_seek = true;
         d.counters.finished = false;
         d.counters.unequal_end_of_stream = false;
     }

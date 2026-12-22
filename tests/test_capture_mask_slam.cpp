@@ -1196,6 +1196,69 @@ namespace {
             EXPECT_NEAR(target_frame.timestamp, target_t, 1e-9);
         }
 
+        // 1b. Nonzero seek landing two dual-stream H.264 cameras on DIFFERENT keyframes (500 ms apart)
+        //     plus +50 us camera skew: cam0 has keyframes at 0.0 s and 1.0 s (rig 0.0 s, 1.0 s), while
+        //     cam1 has offset -0.5 s + 50 us so its keyframes sit at rig -0.5 s and 0.5 s. Seeking to
+        //     1.05 s lands cam0 at rig 1.0 s and cam1 at rig 0.5 s; exact-mode decoding must resync the
+        //     lagging stream across keyframes and reach target 1.10 s + 50 us with exact nanosecond match.
+        {
+            const lfs::test::licht::TemporaryDirectory gop_dir("lfs-rig-keyframe-seek");
+            const auto cam0_path = gop_dir.path / "cam0.mp4";
+            const auto cam1_path = gop_dir.path / "cam1.mp4";
+            constexpr int kW = 160, kH = 160, kFrames = 60;
+            lfs::io::video::VideoExportOptions enc_opts;
+            enc_opts.preset = lfs::io::video::VideoPreset::CUSTOM;
+            enc_opts.width = kW;
+            enc_opts.height = kH;
+            enc_opts.framerate = 30;
+            lfs::io::video::VideoEncoder encoder;
+            ASSERT_TRUE(encoder.open(cam0_path, enc_opts).has_value());
+            std::vector<float> rgb(size_t(kW) * kH * 3);
+            for (int f = 0; f < kFrames; ++f) {
+                const float r = float((f * 7) & 0xff) / 255.0f;
+                const float g = float((f * 13) & 0xff) / 255.0f;
+                const float b = float((f * 19) & 0xff) / 255.0f;
+                for (size_t px = 0; px < size_t(kW) * kH; ++px) {
+                    rgb[px * 3 + 0] = r;
+                    rgb[px * 3 + 1] = g;
+                    rgb[px * 3 + 2] = b;
+                }
+                const auto gpu_frame = lfs::core::Tensor::from_vector(
+                                           rgb, {size_t(kH), size_t(kW), 3}, lfs::core::Device::CPU)
+                                           .to(lfs::core::Device::CUDA);
+                const auto ok = encoder.writeFrameGpu(gpu_frame.ptr<float>(), kW, kH, gpu_frame.stream());
+                ASSERT_TRUE(ok.has_value()) << ok.error();
+            }
+            ASSERT_TRUE(encoder.close().has_value());
+            ASSERT_TRUE(lfs::core::native_fs::copy_file(cam0_path, cam1_path));
+
+            RigVideoOptions gop_opts;
+            gop_opts.cameras[0].path = cam0_path;
+            gop_opts.cameras[0].video_stream_index = 0;
+            gop_opts.cameras[0].source_to_rig_offset_ns = 0;
+            gop_opts.cameras[1].path = cam1_path;
+            gop_opts.cameras[1].video_stream_index = 0;
+            gop_opts.cameras[1].source_to_rig_offset_ns = -500000000LL + 50000LL; // -0.5 s + 50 us skew
+            gop_opts.rig_time_origin_ns = 0;
+            gop_opts.maximum_pair_skew_ns = 50000;
+            gop_opts.processing_width_per_camera = kW;
+            gop_opts.decoding.decoder = VideoDecoder::Software;
+            const auto gop_times = readRigPresentationTimes(gop_opts);
+            ASSERT_EQ(gop_times.size(), 45u);
+            // Frame 33 is at rig time 1.10 s + 50 us (cam0 at 1.10 s after keyframe 1.0 s,
+            // cam1 at 1.60 s after keyframe 1.0 s -> rig 0.5 s).
+            const double seek_target = gop_times[33];
+            ASSERT_NEAR(seek_target, 1.1 + 50e-6, 1e-6);
+
+            RigVideo gop_reader(gop_opts);
+            gop_reader.seek(std::max(0.0, seek_target - 0.5 / 30.0));
+            RigVideoFrame sought;
+            ASSERT_TRUE(decodeOperatorTargetFrame(
+                gop_reader, seek_target, 0.25 / 30.0, /*exact_timestamps=*/true, sought));
+            EXPECT_NEAR(sought.timestamp, seek_target, 1e-9);
+            EXPECT_EQ(sought.pair_skew_ns, 50000);
+        }
+
         // 2. Nonuniform PTS perturbation on the 3-clip fixture:
         //    Give clip 2 local frame 10 a presentation timestamp of 0.331333 instead of 0.333333.
         //    After selecting frame 7 (0.233333), next_time = 0.332333 skips frame 10 and selects 7, 11, 14.

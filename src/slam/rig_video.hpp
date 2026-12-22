@@ -124,6 +124,10 @@ namespace lfs::slam {
 
         bool next(RigVideoFrame& output, double minimum_timestamp = 0,
                   std::chrono::steady_clock::time_point preview_deadline = std::chrono::steady_clock::time_point::max());
+        // Offline target-timestamp stepping: after seek(), resynchronizes independent keyframe
+        // streams by advancing only the lagging stream until a valid pair forms, then advances
+        // synchronized pairs until the rig timestamp reaches target_timestamp.
+        bool nextAtOrAfter(RigVideoFrame& output, double target_timestamp);
         void seek(double timestamp);
         void setSourceEpoch(std::chrono::steady_clock::time_point epoch);
         void shiftSourceEpoch(std::chrono::steady_clock::duration delta);

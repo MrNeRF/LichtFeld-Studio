@@ -580,12 +580,7 @@ namespace lfs::slam {
                                    const bool exact_timestamps, RigVideoFrame& out) {
         if (!exact_timestamps)
             return video.next(out, std::max(0.0, target_time - min_margin));
-        const int64_t target_ns = rigTimestampNs(target_time);
-        while (video.next(out, 0.0)) {
-            if (rigTimestampNs(out.timestamp) >= target_ns)
-                return true;
-        }
-        return false;
+        return video.nextAtOrAfter(out, target_time);
     }
 
     bool isOperatorObservationEligible(
