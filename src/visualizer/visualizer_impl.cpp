@@ -2148,6 +2148,8 @@ namespace lfs::vis {
             scene_capture_jobs_.cancelAll();
             if (auto* const context = window_manager_ ? window_manager_->getVulkanContext() : nullptr)
                 context->cancelSceneCaptureRequest();
+            if (selection_tool_)
+                selection_tool_->resetDepthBoxToAuto();
         });
 
         ui::PointCloudModeChanged::when([this](const auto&) {
@@ -4740,6 +4742,8 @@ namespace lfs::vis {
     void VisualizerImpl::resetProjectState(const bool reset_panel_registry) {
         if (input_controller_)
             input_controller_->setNavigationUpAxis(NavigationUpAxis::LegacyY);
+        if (selection_tool_)
+            selection_tool_->resetDepthBoxToAuto();
         if (trainer_manager_) {
             trainer_manager_->clearRestoredProjectMetrics();
         }

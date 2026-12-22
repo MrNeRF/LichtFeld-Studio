@@ -81,7 +81,7 @@ def set_depth_filter_range(enabled: bool, depth_near: float = 0.0, depth_far: fl
 
 def set_depth_filter_panel_range(enabled: bool, depth_near: float = 0.0, depth_far: float = 6.0) -> None:
     """
-    Update selection depth filter enabled/near/far from the GUI while preserving its sizing mode.
+    Update selection depth filter enabled/near/far from the GUI, keeping explicit positive box widths and recovering automatic finite sizing from a 0.0f slab.
     """
 
 def get_depth_filter() -> tuple[bool, float, float]:

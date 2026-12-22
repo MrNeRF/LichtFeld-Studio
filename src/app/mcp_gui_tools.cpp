@@ -3955,11 +3955,26 @@ namespace lfs::app {
                     // the viewer camera with that range.
                     if (touches_depth_filter(args)) {
                         if (auto* const selection_tool = viewer_impl->getSelectionTool()) {
-                            selection_tool->setDepthFilterRange(
-                                settings->depth_filter_enabled,
-                                -settings->depth_filter_max[2],
-                                -settings->depth_filter_min[2],
-                                depth_filter_spans_viewport(*settings) ? 0.0f : settings->depth_filter_max[0]);
+                            const bool sets_explicit_geometry =
+                                args.contains("depth_filter_near") || args.contains("depth_filter_far") ||
+                                args.contains("depth_filter_min") || args.contains("depth_filter_max");
+                            if (sets_explicit_geometry) {
+                                selection_tool->setDepthFilterRange(
+                                    settings->depth_filter_enabled,
+                                    -settings->depth_filter_max[2],
+                                    -settings->depth_filter_min[2],
+                                    depth_filter_spans_viewport(*settings) ? 0.0f : settings->depth_filter_max[0]);
+                            } else if (args.contains("depth_filter_enabled")) {
+                                if (selection_tool->usesAutoDepthBox()) {
+                                    selection_tool->setDepthFilterEnabled(settings->depth_filter_enabled);
+                                } else {
+                                    selection_tool->setDepthFilterRange(
+                                        settings->depth_filter_enabled,
+                                        -settings->depth_filter_max[2],
+                                        -settings->depth_filter_min[2],
+                                        depth_filter_spans_viewport(*settings) ? 0.0f : settings->depth_filter_max[0]);
+                                }
+                            }
                         }
                     }
                     if (args.size() != 1 || !vis::RenderSettingsProxy::isViewportOnly(args.begin().key()))

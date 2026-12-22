@@ -41,15 +41,16 @@ namespace lfs::vis::tools {
         [[nodiscard]] float getDepthFrustumHalfWidth() const { return depth_box_half_width_.value_or(0.0f); }
         [[nodiscard]] bool usesAutoDepthBox() const { return !depth_box_half_width_.has_value(); }
         void setDepthFilterEnabled(bool enabled);
-        // Updates enabled/near/far from the GUI while preserving the current sizing mode
-        // (automatic finite box, explicit fixed width, or explicit viewport slab).
+        // Updates enabled/near/far from the GUI while keeping explicit positive box widths
+        // and recovering automatic finite sizing from a 0.0f unbounded slab.
         void setDepthFilterPanelRange(bool enabled, float depth_near, float depth_far);
         // Explicit API setter: 0 selects an unbounded viewport slab; positive selects a fixed box width.
         void setDepthFilterRange(bool enabled, float depth_near, float depth_far, float frustum_half_width = 0.0f);
         // Project restore: takes near and far from a saved depth box. Its lateral extents
         // were never a user setting and are dropped. Leaves the enabled state alone.
         void restoreDepthFilterBox(const glm::vec3& box_min, const glm::vec3& box_max);
-        void toggleDepthFilter() { setDepthFilterEnabled(!depth_filter_enabled_); }
+        void resetDepthBoxToAuto() { depth_box_half_width_.reset(); }
+        void toggleDepthFilter();
         void adjustDepthFar(float scale);
         void syncDepthFilterToCamera(const Viewport& viewport);
         // The one per-frame filter update. Runs right before the scene is drawn, so no camera,

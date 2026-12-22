@@ -777,6 +777,7 @@ namespace lfs::vis {
             .depth_near = -10.0f,
             .depth_far = -2.0f,
             .depth_box_half_width = 0.0f,
+            .depth_box_auto = false,
             .filter_panel = SplitViewPanelId::Right,
         };
 
@@ -889,6 +890,125 @@ namespace lfs::vis {
         tool.setDepthFilterRange(true, 0.5f, 8.0f, 0.0f);
         EXPECT_FALSE(tool.usesAutoDepthBox());
         EXPECT_TRUE(depthFilterSpansViewport(rm.getSettings().depth_filter_min, rm.getSettings().depth_filter_max));
+        tool.shutdown();
+    }
+
+    TEST(DepthFilterContract, LegacyProjectDepthFilterRestoresAutoFiniteBoxAndRespondsToPanelEdits) {
+        // Legacy .licht checkpoints saved before depth_box_auto existed wrote depth_box_half_width=0
+        // without a depth_box_auto flag; they must restore automatic finite box mode rather than
+        // trapping the GUI in an unbounded viewport slab.
+        const project::SessionJson legacy_zero_json{
+            {"brush_radius", 20.0f},
+            {"crop_filter", false},
+            {"depth_filter", false},
+            {"depth_near", 1.5f},
+            {"depth_far", 7.25f},
+            {"depth_box_half_width", 0.0f},
+            {"filter_panel", "left"},
+            {"restrict_to_selected_nodes", true},
+        };
+        const auto legacy_zero = project::selectionToolProjectStateFromJson(legacy_zero_json);
+        EXPECT_TRUE(legacy_zero.depth_box_auto);
+        EXPECT_FLOAT_EQ(legacy_zero.depth_box_half_width, 0.0f);
+
+        // Restoring a disabled legacy project with default [0, 6] render bounds must still
+        // project the configured [1.5, 7.25] tool range onto RenderSettings so inactive-tool
+        // getters and partial MCP updates read the authoritative near/far endpoints, while an
+        // independently enabled render volume (depth_filter=false, depth_filter_enabled=true)
+        // keeps its saved bounds intact.
+        RenderSettings saved_default;
+        const auto restored_legacy =
+            project::restoreSelectionDepthFilterRenderSettings(RenderSettings{}, saved_default, legacy_zero);
+        const auto restored_legacy_range =
+            depthFilterRangeOfBox(restored_legacy.depth_filter_min, restored_legacy.depth_filter_max);
+        EXPECT_FLOAT_EQ(restored_legacy_range.depth_near, 1.5f);
+        EXPECT_FLOAT_EQ(restored_legacy_range.depth_far, 7.25f);
+
+        RenderSettings saved_independent;
+        saved_independent.depth_filter_enabled = true;
+        saved_independent.depth_filter_min = {-2.0f, -2.0f, -9.5f};
+        saved_independent.depth_filter_max = {2.0f, 2.0f, -0.75f};
+        const auto restored_independent =
+            project::restoreSelectionDepthFilterRenderSettings(RenderSettings{}, saved_independent, legacy_zero);
+        EXPECT_EQ(restored_independent.depth_filter_min, saved_independent.depth_filter_min);
+        EXPECT_EQ(restored_independent.depth_filter_max, saved_independent.depth_filter_max);
+
+        // Legacy projects with an explicit positive half-width preserve that explicit box.
+        project::SessionJson legacy_explicit_box_json = legacy_zero_json;
+        legacy_explicit_box_json["depth_box_half_width"] = 2.5f;
+        const auto legacy_explicit_box = project::selectionToolProjectStateFromJson(legacy_explicit_box_json);
+        EXPECT_FALSE(legacy_explicit_box.depth_box_auto);
+        EXPECT_FLOAT_EQ(legacy_explicit_box.depth_box_half_width, 2.5f);
+
+        // Projects that explicitly saved depth_box_auto=false keep the explicit unbounded slab.
+        project::SessionJson explicit_slab_json = legacy_zero_json;
+        explicit_slab_json["depth_box_auto"] = false;
+        const auto explicit_slab = project::selectionToolProjectStateFromJson(explicit_slab_json);
+        EXPECT_FALSE(explicit_slab.depth_box_auto);
+        EXPECT_FLOAT_EQ(explicit_slab.depth_box_half_width, 0.0f);
+
+        RenderingManager rm;
+        Viewport vp(1600, 900);
+        ToolContext ctx(&rm, nullptr, &vp, nullptr);
+        ctx.updateViewportBounds(0.0f, 0.0f, 1600.0f, 900.0f);
+        tools::SelectionTool tool;
+        ASSERT_TRUE(tool.initialize(ctx));
+        tool.setEnabled(true);
+
+        // Simulate loading a legacy .licht project while SelectionTool is already enabled:
+        // restoreProjectPreferences arms preserve_restored_render_state_, which must not swallow
+        // subsequent explicit user toggles or Near/Far edits.
+        tool.restoreProjectPreferences(
+            legacy_zero.brush_radius, legacy_zero.crop_filter, legacy_zero.depth_filter,
+            legacy_zero.restrict_to_selected_nodes);
+        tool.restoreDepthFilterRange(
+            legacy_zero.depth_near, legacy_zero.depth_far,
+            legacy_zero.depth_box_half_width, legacy_zero.depth_box_auto);
+        EXPECT_TRUE(tool.usesAutoDepthBox());
+
+        tool.setDepthFilterPanelRange(true, 1.5f, 7.25f);
+        auto applied = rm.getSettings();
+        EXPECT_TRUE(applied.depth_filter_enabled);
+        EXPECT_FALSE(depthFilterSpansViewport(applied.depth_filter_min, applied.depth_filter_max));
+        EXPECT_FLOAT_EQ(applied.depth_filter_min.z, -7.25f);
+        EXPECT_FLOAT_EQ(applied.depth_filter_max.z, -1.5f);
+
+        tool.setDepthFilterPanelRange(false, 1.5f, 7.25f);
+        EXPECT_FALSE(rm.getSettings().depth_filter_enabled);
+
+        // Very old .licht checkpoints (pre-depth_near/depth_far) stored an unbounded slab box;
+        // restoring it keeps the near/far range while dropping the legacy unbounded lateral extents.
+        tool.restoreDepthFilterBox(
+            glm::vec3(-kDepthFilterUnboundedExtent, -kDepthFilterUnboundedExtent, -9.0f),
+            glm::vec3(kDepthFilterUnboundedExtent, kDepthFilterUnboundedExtent, -1.25f));
+        EXPECT_TRUE(tool.usesAutoDepthBox());
+        EXPECT_FLOAT_EQ(tool.getDepthNear(), 1.25f);
+        EXPECT_FLOAT_EQ(tool.getDepthFar(), 9.0f);
+
+        // Even a project previously re-saved with explicit depth_box_auto=false, half_width=0.0
+        // recovers automatic finite box sizing when toggled or edited in the GUI panel, while
+        // explicit positive box widths remain preserved.
+        tool.restoreDepthFilterRange(1.0f, 6.0f, 0.0f, /*auto_box=*/false);
+        EXPECT_FALSE(tool.usesAutoDepthBox());
+        tool.setDepthFilterPanelRange(true, 1.0f, 6.0f);
+        EXPECT_TRUE(tool.usesAutoDepthBox());
+        EXPECT_FALSE(depthFilterSpansViewport(rm.getSettings().depth_filter_min, rm.getSettings().depth_filter_max));
+
+        tool.setDepthFilterRange(false, 1.0f, 6.0f, 0.0f);
+        EXPECT_FALSE(tool.usesAutoDepthBox());
+        tool.toggleDepthFilter();
+        EXPECT_TRUE(tool.isDepthFilterEnabled());
+        EXPECT_TRUE(tool.usesAutoDepthBox());
+        EXPECT_FALSE(depthFilterSpansViewport(rm.getSettings().depth_filter_min, rm.getSettings().depth_filter_max));
+
+        tool.setDepthFilterRange(true, 1.0f, 6.0f, 2.5f);
+        EXPECT_FALSE(tool.usesAutoDepthBox());
+        tool.setDepthFilterPanelRange(true, 1.5f, 7.0f);
+        EXPECT_FALSE(tool.usesAutoDepthBox());
+        EXPECT_FLOAT_EQ(tool.getDepthFrustumHalfWidth(), 2.5f);
+
+        tool.resetDepthBoxToAuto();
+        EXPECT_TRUE(tool.usesAutoDepthBox());
         tool.shutdown();
     }
 

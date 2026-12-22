@@ -2474,7 +2474,8 @@ namespace lfs::vis::project {
         state.depth_box_half_width = sanitizeDepthFilterHalfWidth(
             scalar<float>(selection_json, "depth_box_half_width").value_or(0.0f));
         state.depth_box_auto =
-            scalar<bool>(selection_json, "depth_box_auto").value_or(false);
+            scalar<bool>(selection_json, "depth_box_auto")
+                .value_or(state.depth_box_half_width <= 0.0f);
         const auto filter_panel = scalar<std::string>(selection_json, "filter_panel");
         state.filter_panel =
             (filter_panel && *filter_panel == "right") ? SplitViewPanelId::Right : SplitViewPanelId::Left;
@@ -2494,10 +2495,11 @@ namespace lfs::vis::project {
         // The tool's range is the state and the box is derived from it across the whole
         // viewport. A box is restored as saved only where the tool does not produce it:
         // a finite box an API caller set up, or a volume enabled without the tool.
+        const bool tool_owns_range = tool_state.depth_filter || !saved_settings.depth_filter_enabled;
         const bool box_from_range =
             !tool_state.depth_box_auto &&
             tool_state.depth_box_half_width <= 0.0f &&
-            (tool_state.depth_filter || !saved_settings.depth_filter_enabled);
+            tool_owns_range;
         if (box_from_range) {
             const auto volume = makeDepthFilterVolume(
                 tool_state.depth_near, tool_state.depth_far, saved_settings.orthographic);
@@ -2506,6 +2508,12 @@ namespace lfs::vis::project {
         } else {
             restored.depth_filter_min = saved_settings.depth_filter_min;
             restored.depth_filter_max = saved_settings.depth_filter_max;
+            if (tool_state.depth_box_auto && tool_owns_range) {
+                const auto range = clampDepthFilterRange(
+                    tool_state.depth_near, tool_state.depth_far, saved_settings.orthographic);
+                restored.depth_filter_min.z = -range.depth_far;
+                restored.depth_filter_max.z = -range.depth_near;
+            }
         }
         restored.depth_filter_transform = saved_settings.depth_filter_transform;
         return restored;
@@ -3028,7 +3036,7 @@ namespace lfs::vis::project {
                       .depth_near = selection_tool ? selection_tool->getDepthNear() : 0.0f,
                       .depth_far = selection_tool ? selection_tool->getDepthFar() : kDefaultDepthFilterFar,
                       .depth_box_half_width = selection_tool ? selection_tool->getDepthFrustumHalfWidth() : 0.0f,
-                      .depth_box_auto = selection_tool && selection_tool->usesAutoDepthBox(),
+                      .depth_box_auto = !selection_tool || selection_tool->usesAutoDepthBox(),
                       .filter_panel = selection_tool ? selection_tool->getFilterPanel() : SplitViewPanelId::Left,
                       .restrict_to_selected_nodes = !selection_tool || selection_tool->restrictToSelectedNodes(),
                   })},
@@ -4310,14 +4318,14 @@ namespace lfs::vis::project {
                         find_required_object(
                             root, "render_settings");
                     // The range is saved on its own and outlives a disabled filter.
+                    // Always apply the parsed range/auto-box mode so projects without
+                    // saved range keys cannot inherit a stale explicit slab from a prior session.
                     const bool has_depth_range =
                         scalar<float>(*selection, "depth_near").has_value() &&
                         scalar<float>(*selection, "depth_far").has_value();
-                    if (has_depth_range) {
-                        selection_tool->restoreDepthFilterRange(
-                            tool_state.depth_near, tool_state.depth_far,
-                            tool_state.depth_box_half_width, tool_state.depth_box_auto);
-                    }
+                    selection_tool->restoreDepthFilterRange(
+                        tool_state.depth_near, tool_state.depth_far,
+                        tool_state.depth_box_half_width, tool_state.depth_box_auto);
                     if (render_json != root.end()) {
                         if (auto settings =
                                 renderSettingsFromProjectJson(

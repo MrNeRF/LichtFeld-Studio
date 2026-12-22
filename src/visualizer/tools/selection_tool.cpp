@@ -191,6 +191,7 @@ namespace lfs::vis::tools {
     }
 
     void SelectionTool::setDepthFilterEnabled(const bool enabled) {
+        preserve_restored_render_state_ = false;
         if (depth_filter_enabled_ == enabled) {
             return;
         }
@@ -232,26 +233,37 @@ namespace lfs::vis::tools {
     void SelectionTool::setDepthFilterPanelRange(const bool enabled,
                                                  const float depth_near,
                                                  const float depth_far) {
-        storeDepthFilterRange(depth_near, depth_far, depth_box_half_width_, orthographicView());
+        preserve_restored_render_state_ = false;
+        const std::optional<float> panel_width =
+            (depth_box_half_width_.has_value() && *depth_box_half_width_ > 0.0f)
+                ? depth_box_half_width_
+                : std::nullopt;
+        storeDepthFilterRange(depth_near, depth_far, panel_width, orthographicView());
         switchDepthFilter(enabled);
-        if (!tool_context_ || !isEnabled() ||
-            preserve_restored_render_state_) {
+        if (!tool_context_ || !isEnabled()) {
             return;
         }
         applySelectionFilterSettings(*tool_context_);
+    }
+
+    void SelectionTool::toggleDepthFilter() {
+        if (!depth_filter_enabled_ && depth_box_half_width_.has_value() && *depth_box_half_width_ <= 0.0f) {
+            depth_box_half_width_.reset();
+        }
+        setDepthFilterEnabled(!depth_filter_enabled_);
     }
 
     void SelectionTool::setDepthFilterRange(const bool enabled,
                                             const float depth_near,
                                             const float depth_far,
                                             const float frustum_half_width) {
+        preserve_restored_render_state_ = false;
         // Perspective depth starts at the eye. An orthographic view also shows what lies
         // behind the camera position, so its range is signed.
         storeDepthFilterRange(depth_near, depth_far, frustum_half_width, orthographicView());
 
         switchDepthFilter(enabled);
-        if (!tool_context_ || !isEnabled() ||
-            preserve_restored_render_state_) {
+        if (!tool_context_ || !isEnabled()) {
             return;
         }
 
@@ -272,9 +284,7 @@ namespace lfs::vis::tools {
         const bool legacy_positive_z = box_min.z >= 0.0f && box_max.z > 0.0f;
         const float near_depth = legacy_positive_z ? box_min.z : -box_max.z;
         const float far_depth = legacy_positive_z ? box_max.z : -box_min.z;
-        const std::optional<float> explicit_width =
-            depthFilterSpansViewport(box_min, box_max) ? std::optional<float>(0.0f) : std::nullopt;
-        storeDepthFilterRange(near_depth, far_depth, explicit_width, true);
+        storeDepthFilterRange(near_depth, far_depth, std::nullopt, true);
     }
 
     void SelectionTool::adjustDepthFar(const float scale) {
@@ -316,6 +326,7 @@ namespace lfs::vis::tools {
     }
 
     void SelectionTool::setCropFilterEnabled(const bool enabled) {
+        preserve_restored_render_state_ = false;
         crop_filter_enabled_ = enabled;
         if (!tool_context_ || !isEnabled()) {
             return;

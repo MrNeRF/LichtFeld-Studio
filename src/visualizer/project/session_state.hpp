@@ -80,7 +80,7 @@ namespace lfs::vis {
             float depth_near = 0.0f;
             float depth_far = kDefaultDepthFilterFar;
             float depth_box_half_width = 0.0f;
-            bool depth_box_auto = false;
+            bool depth_box_auto = true;
             SplitViewPanelId filter_panel = SplitViewPanelId::Left;
             bool restrict_to_selected_nodes = true;
 
