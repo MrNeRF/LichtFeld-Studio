@@ -83,7 +83,7 @@ namespace lfs::training {
                 if (rehash_overflow == 0) {
                     keys_table = std::move(compact);
                     hash_mask = target_cap - 1;
-                    LOG_DEBUG("Compacted LiDAR {} voxel hash: {} -> {} slots ({} occupied, {:.1f}% load)",
+                    LOG_DEBUG("Compacted LiDAR %s voxel hash: %zu -> %zu slots (%zu occupied, %.1f%% load)",
                               tag, cur_cap, target_cap, occupied,
                               100.0 * static_cast<double>(occupied) / static_cast<double>(target_cap));
                     return;

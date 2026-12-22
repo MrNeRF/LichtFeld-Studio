@@ -864,8 +864,11 @@ namespace lfs::slam {
                 operator_status = OperatorMaskStatus::Cancelled;
                 return;
             }
-            if (any_masked)
+            if (any_masked) {
+                for (size_t lens = 0; lens < 2; ++lens)
+                    std::ranges::stable_sort(masks->automatic_masks[lens], {}, &CaptureMaskSpec::AutomaticMask::frame);
                 options.capture_masks = std::move(masks);
+            }
             if (any_failed)
                 operator_status = OperatorMaskStatus::Failed;
             else if (any_masked)

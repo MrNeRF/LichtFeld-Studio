@@ -2434,12 +2434,15 @@ namespace lfs::slam {
 
             auto refresh_mvs_normals_only = [&]() -> bool {
                 if (!input.monocular && conf != nullptr && view.learned_refinement_initial_done) {
+                    auto depth_copy = Tensor::empty_unpinned({size_t(input.height), size_t(input.width)});
+                    std::memcpy(depth_copy.ptr<float>(), z, pixels * sizeof(float));
+                    auto normal_copy = recompute_depth_normals_cpu(
+                        depth_copy, planes.second, input.width, input.height,
+                        input.fx, input.fy, input.cx, input.cy);
                     input.materialize_depth_normal = {};
                     input.contribution_identity.reset();
-                    input.depth = depth;
-                    input.normal = recompute_depth_normals_cpu(
-                        depth, planes.second, input.width, input.height,
-                        input.fx, input.fy, input.cx, input.cy);
+                    input.depth = std::move(depth_copy);
+                    input.normal = std::move(normal_copy);
                     view.fusion_coverage.valid = false;
                 }
                 return false;

@@ -2040,19 +2040,20 @@ namespace lfs::training {
         }
     }
 
-    void Trainer::configure_ppisp_vignetting() {
+    void Trainer::configure_ppisp_vignetting(const lfs::core::param::TrainingParameters* override_params) {
         if (!ppisp_) {
             return;
         }
+        const auto& opt = override_params ? override_params->optimization : params_.optimization;
         ppisp_->set_train_vignetting(true);
         ppisp_->set_vignetting_bounds(PPISP::kVignettingBoundR2, PPISP::kVignettingMinFalloff, false);
-        const bool exposure_correction = params_.optimization.use_exposure_correction;
-        const bool lidar_exposure = exposure_correction && params_.optimization.use_lidar_priors;
+        const bool exposure_correction = opt.use_exposure_correction;
+        const bool lidar_exposure = exposure_correction && opt.use_lidar_priors;
         const bool has_multiview_undistort = has_multiview_undistort_views();
         const bool shared_photos = lidar_exposure || has_multiview_undistort;
         const bool independent_intrinsics =
             exposure_correction &&
-            params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
+            opt.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
             !shared_photos &&
             ppisp_->num_cameras() == ppisp_->num_frames();
         if (has_multiview_undistort || independent_intrinsics) {
@@ -2061,11 +2062,12 @@ namespace lfs::training {
             ppisp_->set_train_vignetting(false);
             return;
         }
-        if (params_.optimization.undistort || !train_dataset_) {
+        if (opt.undistort || !train_dataset_) {
             return;
         }
         bool any_camera = false;
         bool all_native_fisheye = true;
+        float max_bound_r2 = 0.25f;
         for (const auto& cam : train_dataset_->get_cameras()) {
             if (!cam) {
                 continue;
@@ -2080,11 +2082,26 @@ namespace lfs::training {
                 all_native_fisheye = false;
                 break;
             }
+            const int w = cam->image_width();
+            const int h = cam->image_height();
+            if (w > 0 && h > 0) {
+                const float min_dim = static_cast<float>(std::min(w, h));
+                const float max_dim = static_cast<float>(std::max(w, h));
+                const float aspect = min_dim / max_dim;
+                const float min_f = std::min(cam->focal_x(), cam->focal_y());
+                const bool circular_aperture =
+                    aspect >= 0.95f &&
+                    (cam->has_mask() || (min_f > 0.0f && min_f * 1.5707963f <= 0.58f * min_dim));
+                const float cam_r2 = circular_aperture ? 0.25f : 0.25f * (1.0f + aspect * aspect);
+                max_bound_r2 = std::max(max_bound_r2, cam_r2);
+            }
         }
         if (any_camera && all_native_fisheye) {
-            // Circular fisheye lenses span r <= 0.5 (r^2 = 0.25) with stronger physical edge rolloff;
-            // radius-weighted magnitude regularization keeps r^4/r^6 terms from being crushed vs r^2.
-            ppisp_->set_vignetting_bounds(0.25f, 0.50f, /*radius_weighted_reg=*/true);
+            // Circular fisheye lenses span r <= 0.5 (r^2 = 0.25), while rectangular/full-frame
+            // fisheyes reach corners at r^2 = 0.25 * (1 + (min/max)^2); bounding at the true
+            // active radius prevents corner blackout while radius-weighted regularization keeps
+            // r^4/r^6 terms from being crushed vs r^2.
+            ppisp_->set_vignetting_bounds(max_bound_r2, 0.50f, /*radius_weighted_reg=*/true);
         }
     }
 
@@ -6565,7 +6582,7 @@ namespace lfs::training {
                     skybox_state_.store(SkyboxState::Active, std::memory_order_release);
                     publish_skybox_snapshot();
                 }
-                configure_ppisp_vignetting();
+                configure_ppisp_vignetting(&params);
             }
             const bool bg_mode_is_image =
                 params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image;
@@ -9710,7 +9727,8 @@ namespace lfs::training {
         }
 
         lfs::core::GlobalArenaManager::instance().get_arena().full_reset();
-        strategy_->get_optimizer().phase_memory = {};
+        if (strategy_)
+            strategy_->get_optimizer().phase_memory = {};
         if (auto loader = getActiveImageLoader())
             loader->reclaim_idle_decoded_frames();
         lfs::core::Tensor::trim_memory_pool();

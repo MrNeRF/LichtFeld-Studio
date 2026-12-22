@@ -117,6 +117,8 @@ namespace tsdf_detail {
             atomicMax(overflow_code, static_cast<int>(kCoordOverflow));
             return -1;
         }
+        if (atomicOr(overflow_code, 0) != kNoOverflow)
+            return -1;
         const uint64_t key = pack_key(brick, level);
         const size_t mask = cap - 1;
         size_t h = hash_key(key, mask);
@@ -236,7 +238,9 @@ namespace tsdf_detail {
             if (brk.x == last_brk.x && brk.y == last_brk.y && brk.z == last_brk.z)
                 continue;
             last_brk = brk;
-            insert_brick_no_wait(keys, slots, cap, demanded, overflow_code, locations, max_bricks, brk, level);
+            if (insert_brick_no_wait(keys, slots, cap, demanded, overflow_code, locations, max_bricks, brk, level) < 0 &&
+                atomicOr(overflow_code, 0) != kNoOverflow)
+                return;
         }
     }
 
@@ -836,6 +840,7 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
     // Pass 2: Deterministic 1-thread-per-voxel integration across frame batches without splitting
     // faces belonging to the same physical photograph across batch boundaries.
     bool integrated_any_normals = false;
+    bool integrated_missing_normals = false;
     const unsigned voxel_blocks = unsigned((total_voxels + 255) / 256);
     for (size_t begin = 0; begin < ordered_inputs.size() && !stop.stop_requested();) {
         const size_t batch_begin = begin;
@@ -901,6 +906,8 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
                 home_cuda(uploads.back(), stream);
                 f.normal = uploads.back().ptr<float>();
                 integrated_any_normals = true;
+            } else {
+                integrated_missing_normals = true;
             }
             cpu_keep.push_back(rgb_cpu);
             uploads.push_back(rgb_cpu.to(Device::CUDA, stream));
@@ -949,8 +956,9 @@ bool build_tsdf_surface(DepthFusionResult& result, std::span<const DepthFusionIn
     const uint16_t min_obs = next_physical_image >= 8 ? uint16_t{2} : uint16_t{1};
     auto offsets_gpu = Tensor::zeros({total_voxels + 1}, Device::CUDA, DataType::Int32);
     home_cuda(offsets_gpu, stream);
+    const int check_normals = (integrated_any_normals && !integrated_missing_normals) ? 1 : 0;
     mark_zero_crossings_kernel<<<voxel_blocks, 256, 0, stream>>>(
-        brick_count, origin, base_voxel, kMaxAdaptiveLevels, min_obs, integrated_any_normals ? 1 : 0,
+        brick_count, origin, base_voxel, kMaxAdaptiveLevels, min_obs, check_normals,
         reinterpret_cast<const uint64_t*>(table_keys.data_ptr()), table_slots.ptr<int>(), table_cap,
         reinterpret_cast<const int4*>(locations_gpu.data_ptr()),
         tsdf_gpu.ptr<float>(), weight_gpu.ptr<float>(), reinterpret_cast<const uint16_t*>(obs_gpu.data_ptr()),

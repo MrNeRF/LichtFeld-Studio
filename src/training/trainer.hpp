@@ -920,7 +920,7 @@ namespace lfs::training {
         void adopt_legacy_view_uids();
         lfs::Status initialize_calibration_correction();
         std::expected<void, std::string> initialize_bilateral_grid();
-        void configure_ppisp_vignetting();
+        void configure_ppisp_vignetting(const lfs::core::param::TrainingParameters* override_params = nullptr);
         std::expected<void, std::string> initialize_ppisp();
         std::expected<void, std::string> initialize_ppisp_controller();
         std::expected<void, std::string> apply_ppisp_sidecar_if_configured();

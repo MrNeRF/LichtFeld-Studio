@@ -554,4 +554,71 @@ namespace {
         }
     }
 
+    TEST_F(PPISPProjectionTest, RectangularFisheyeCornerBoundPreventsCornerBlackout) {
+        // A 3:2 full-frame fisheye (e.g. 24x16) has corners at r^2 = 0.25 * (1 + (2/3)^2) = 0.3611.
+        // Bounding at the corner r^2 guarantees rendered corners never clamp below min_falloff.
+        constexpr float kAspect = 16.0f / 24.0f;
+        constexpr float kCornerR2 = 0.25f * (1.0f + kAspect * kAspect);
+        constexpr float kMinFalloff = 0.50f;
+
+        PPISP::Config config{};
+        config.train_crf = false;
+        config.warmup_steps = 0;
+        config.final_lr_factor = 1.0;
+        config.exposure_lr_scale = 0.0;
+        config.color_lr_scale = 0.0;
+        config.vig_center = 0.05f;
+        config.vig_channel = 0.0f;
+        config.vig_non_pos = 0.0f;
+        config.lr = 0.05;
+        PPISP ppisp(1000, config);
+        ppisp.register_frame(0, 1);
+        ppisp.set_vignetting_bounds(kCornerR2, kMinFalloff, /*radius_weighted_reg=*/true);
+        ppisp.finalize();
+        for (int64_t i = 0; i < ppisp.vignetting_start_step(); ++i)
+            ppisp.scheduler_step();
+
+        const Tensor rgb = Tensor::full({3, 16, 24}, 0.5f, Device::CUDA);
+        // Synthetic target with severe radial corner darkening (below min_falloff = 0.50)
+        // and unchanged bright center, so MSE drives the alphas right onto the corner bound
+        // while keeping the optical center anchored near (0, 0).
+        std::vector<float> target_host(3 * 16 * 24, 0.0f);
+        for (int y = 0; y < 16; ++y) {
+            for (int x = 0; x < 24; ++x) {
+                const float dx = (static_cast<float>(x) + 0.5f - 12.0f) / 24.0f;
+                const float dy = (static_cast<float>(y) + 0.5f - 8.0f) / 24.0f;
+                const float r2_px = dx * dx + dy * dy;
+                const float target_falloff = std::max(0.15f, 1.0f - 2.4f * r2_px);
+                for (int c = 0; c < 3; ++c)
+                    target_host[static_cast<size_t>((c * 16 + y) * 24 + x)] = 0.5f * target_falloff;
+            }
+        }
+        const Tensor target = Tensor::from_vector(target_host, {3, 16, 24}, Device::CUDA);
+        const float inv_n = 1.0f / static_cast<float>(3 * 16 * 24);
+        for (int i = 0; i < 400; ++i) {
+            ppisp.zero_grad();
+            const Tensor pred = ppisp.apply(rgb, 1, 0);
+            const Tensor grad = (pred - target) * inv_n;
+            (void)ppisp.backward(rgb, grad, 1, 0);
+            ppisp.reg_backward();
+            ppisp.optimizer_step();
+            ppisp.scheduler_step();
+        }
+        const auto trained = cpu_copy(ppisp.vignetting_params());
+        const float r2 = kCornerR2;
+        const float r4 = r2 * r2;
+        const float r6 = r4 * r2;
+        for (int ch = 0; ch < 3; ++ch) {
+            EXPECT_NEAR(trained[ch * 5 + 0], 0.0f, 0.03f) << ch;
+            EXPECT_NEAR(trained[ch * 5 + 1], 0.0f, 0.03f) << ch;
+            const float* a = trained.data() + ch * 5 + 2;
+            const float corner_falloff = 1.0f + a[0] * r2 + a[1] * r4 + a[2] * r6;
+            EXPECT_NEAR(corner_falloff, kMinFalloff, 0.02f) << ch;
+        }
+        const auto out = cpu_copy(ppisp.apply(rgb, 1, 0));
+        // Corner pixels (0, 0) and (15, 23) must stay >= min_falloff (no corner blackout).
+        EXPECT_GE(out[0], 0.5f * kMinFalloff - 0.02f);
+        EXPECT_GE(out[16 * 24 - 1], 0.5f * kMinFalloff - 0.02f);
+    }
+
 } // namespace
