@@ -970,6 +970,14 @@ namespace lfs::vis {
                 secondary.camera.setWasdSpeed(navigation_speed);
             }
         }
+        ui::SpeedChanged{
+            .current_speed = viewport_.camera.getWasdSpeed(),
+            .max_speed = viewport_.camera.getMaxWasdSpeed()}
+            .emit();
+        ui::ZoomSpeedChanged{
+            .zoom_speed = viewport_.camera.getZoomSpeed(),
+            .max_zoom_speed = viewport_.camera.getMaxZoomSpeed()}
+            .emit();
     }
 
     void InputController::onWindowFocusLost() {
