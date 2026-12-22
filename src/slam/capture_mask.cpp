@@ -235,6 +235,9 @@ namespace lfs::slam {
         }
         copy.frame_mask_paths = frame_mask_paths;
         copy.automatic_masks = automatic_masks;
+        copy.automatic_masks_partial = automatic_masks_partial;
+        copy.swapped_dual_lens_spans = swapped_dual_lens_spans;
+        copy.automatic_masks_in_calibrated_order = automatic_masks_in_calibrated_order;
         copy.frozen_ = false;
         return copy;
     }
@@ -311,17 +314,36 @@ namespace lfs::slam {
         return files.size();
     }
 
+    size_t CaptureMaskSpec::sourceLensFor(const size_t lens, const uint64_t source_frame_index) const noexcept {
+        if (lens >= 2 || swapped_dual_lens_spans.empty())
+            return lens;
+        for (const auto& span : swapped_dual_lens_spans) {
+            if (source_frame_index >= span.first && source_frame_index < span.stop)
+                return lens ^ 1u;
+        }
+        return lens;
+    }
+
+    size_t CaptureMaskSpec::automaticLensFor(const size_t lens, const uint64_t source_frame_index) const noexcept {
+        return automatic_masks_in_calibrated_order ? lens : sourceLensFor(lens, source_frame_index);
+    }
+
     bool CaptureMaskSpec::hasExternalMasksForLens(const size_t lens) const noexcept {
-        const bool has_static = lens < static_lens_valid_mask.size() && isValidCpuMaskU8(static_lens_valid_mask[lens]);
-        const bool has_ext_static =
-            lens < external_static_lens_valid_mask.size() && isValidCpuMaskU8(external_static_lens_valid_mask[lens]);
-        const bool has_frame = lens < frame_valid_masks.size() && !frame_valid_masks[lens].empty();
-        const bool has_path = lens < frame_mask_paths.size() && !frame_mask_paths[lens].empty();
-        const bool has_automatic = lens < automatic_masks.size() && !automatic_masks[lens].empty();
-        return has_static || has_ext_static || has_frame || has_path || has_automatic ||
-               std::ranges::any_of(clip_masks, [lens](const ClipMask& mask) {
-                   return mask.lens == lens;
-               });
+        const auto raw_has = [this](const size_t l) noexcept {
+            const bool has_static = l < static_lens_valid_mask.size() && isValidCpuMaskU8(static_lens_valid_mask[l]);
+            const bool has_ext_static =
+                l < external_static_lens_valid_mask.size() && isValidCpuMaskU8(external_static_lens_valid_mask[l]);
+            const bool has_frame = l < frame_valid_masks.size() && !frame_valid_masks[l].empty();
+            const bool has_path = l < frame_mask_paths.size() && !frame_mask_paths[l].empty();
+            const bool has_automatic = l < automatic_masks.size() && !automatic_masks[l].empty();
+            return has_static || has_ext_static || has_frame || has_path || has_automatic ||
+                   std::ranges::any_of(clip_masks, [l](const ClipMask& mask) {
+                       return mask.lens == l;
+                   });
+        };
+        if (raw_has(lens))
+            return true;
+        return lens < 2 && !swapped_dual_lens_spans.empty() && raw_has(lens ^ 1u);
     }
 
     bool CaptureMaskSpec::hasExternalMasks() const noexcept {
@@ -336,30 +358,54 @@ namespace lfs::slam {
         return false;
     }
 
+    bool CaptureMaskSpec::hasAutomaticMasks() const noexcept {
+        return std::ranges::any_of(automatic_masks, [](const auto& v) { return !v.empty(); });
+    }
+
+    core::Tensor CaptureMaskSpec::renderAutomaticMask(const size_t lens,
+                                                      const uint64_t source_frame_index,
+                                                      const int width,
+                                                      const int height) const {
+        if (width <= 0 || height <= 0)
+            return {};
+        const size_t auto_lens = automaticLensFor(lens, source_frame_index);
+        const auto bracket = automaticBracket(*this, auto_lens, source_frame_index);
+        if (!bracket[0])
+            return {};
+        auto out = core::Tensor::empty_unpinned({size_t(height), size_t(width)}, core::DataType::UInt8);
+        std::memset(out.ptr<uint8_t>(), 255, out.numel());
+        applyAutomaticMask(out.ptr<uint8_t>(), width, height, bracket);
+        return out;
+    }
+
     bool CaptureMaskSpec::hasFrameMask(const size_t lens, const uint64_t source_frame_index) const noexcept {
-        const bool has_t = lens < frame_valid_masks.size() && frame_valid_masks[lens].contains(source_frame_index);
-        const bool has_p = lens < frame_mask_paths.size() && frame_mask_paths[lens].contains(source_frame_index);
+        const size_t src_lens = sourceLensFor(lens, source_frame_index);
+        const bool has_t = src_lens < frame_valid_masks.size() && frame_valid_masks[src_lens].contains(source_frame_index);
+        const bool has_p = src_lens < frame_mask_paths.size() && frame_mask_paths[src_lens].contains(source_frame_index);
         return has_t || has_p;
     }
 
     const core::Tensor* CaptureMaskSpec::clipMask(const size_t lens, const uint64_t frame) const noexcept {
-        const auto mask = std::ranges::find_if(clip_masks, [lens, frame](const ClipMask& clip) {
-            return clip.lens == lens && clip.first <= frame && frame < clip.stop;
+        const size_t src_lens = sourceLensFor(lens, frame);
+        const auto mask = std::ranges::find_if(clip_masks, [src_lens, frame](const ClipMask& clip) {
+            return clip.lens == src_lens && clip.first <= frame && frame < clip.stop;
         });
         return mask == clip_masks.end() ? nullptr : &mask->valid;
     }
 
     const core::Tensor* CaptureMaskSpec::clipUnmaskMask(const size_t lens, const uint64_t frame) const noexcept {
-        const auto mask = std::ranges::find_if(clip_unmask_masks, [lens, frame](const ClipMask& clip) {
-            return clip.lens == lens && clip.first <= frame && frame < clip.stop;
+        const size_t src_lens = sourceLensFor(lens, frame);
+        const auto mask = std::ranges::find_if(clip_unmask_masks, [src_lens, frame](const ClipMask& clip) {
+            return clip.lens == src_lens && clip.first <= frame && frame < clip.stop;
         });
         return mask == clip_unmask_masks.end() ? nullptr : &mask->valid;
     }
 
     const CaptureMaskSpec::FrameMask* CaptureMaskSpec::frameMask(const size_t lens, const uint64_t frame) const noexcept {
-        if (lens >= frame_valid_masks.size())
+        const size_t src_lens = sourceLensFor(lens, frame);
+        if (src_lens >= frame_valid_masks.size())
             return nullptr;
-        const auto& masks = frame_valid_masks[lens];
+        const auto& masks = frame_valid_masks[src_lens];
         const auto it = masks.find(frame);
         return it == masks.end() ? nullptr : &it->second;
     }
@@ -374,6 +420,8 @@ namespace lfs::slam {
                                        const int clearance_px) const noexcept {
         if (u_norm < 0.0 || u_norm > 1.0 || v_norm < 0.0 || v_norm > 1.0)
             return false;
+        const size_t src_lens = sourceLensFor(lens, source_frame_index);
+        const size_t auto_lens = automaticLensFor(lens, source_frame_index);
         const int ref_w = base_w > 0 ? base_w : 364;
         const int ref_h = base_h > 0 ? base_h : ref_w;
         if (base_mask && base_w > 0 && base_h > 0) {
@@ -382,17 +430,17 @@ namespace lfs::slam {
             if (!maskSquareClear(base_mask, base_w, base_h, bx, by, std::max(0, clearance_px)))
                 return false;
         }
-        if (lens < external_static_lens_valid_mask.size() &&
-            isValidCpuMaskU8(external_static_lens_valid_mask[lens]) &&
-            !sampleTensorMaskClear(external_static_lens_valid_mask[lens], u_norm, v_norm, ref_w, clearance_px))
+        if (src_lens < external_static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(external_static_lens_valid_mask[src_lens]) &&
+            !sampleTensorMaskClear(external_static_lens_valid_mask[src_lens], u_norm, v_norm, ref_w, clearance_px))
             return false;
         const auto* frame = frameMask(lens, source_frame_index);
         if (frame && !sampleTensorMaskClear(frame->valid, u_norm, v_norm, ref_w, clearance_px))
             return false;
         const core::Tensor* clip_unmask = clipUnmaskMask(lens, source_frame_index);
         const core::Tensor* static_unmask =
-            (lens < static_lens_unmask_mask.size() && isValidCpuMaskU8(static_lens_unmask_mask[lens]))
-                ? &static_lens_unmask_mask[lens]
+            (src_lens < static_lens_unmask_mask.size() && isValidCpuMaskU8(static_lens_unmask_mask[src_lens]))
+                ? &static_lens_unmask_mask[src_lens]
                 : nullptr;
         const core::Tensor* active_unmask = clip_unmask ? clip_unmask : static_unmask;
         const core::Tensor* frame_unmask =
@@ -400,11 +448,11 @@ namespace lfs::slam {
         const bool unmasked_here =
             (active_unmask && sampleTensorMaskClear(*active_unmask, u_norm, v_norm, ref_w, clearance_px)) ||
             (frame_unmask && sampleTensorMaskClear(*frame_unmask, u_norm, v_norm, ref_w, clearance_px));
-        if (!unmasked_here && (!frame || !frame->replaces_static) && lens < static_lens_valid_mask.size() &&
-            isValidCpuMaskU8(static_lens_valid_mask[lens]) &&
-            !sampleTensorMaskClear(static_lens_valid_mask[lens], u_norm, v_norm, ref_w, clearance_px))
+        if (!unmasked_here && (!frame || !frame->replaces_static) && src_lens < static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(static_lens_valid_mask[src_lens]) &&
+            !sampleTensorMaskClear(static_lens_valid_mask[src_lens], u_norm, v_norm, ref_w, clearance_px))
             return false;
-        if (const auto automatic = automaticBracket(*this, lens, source_frame_index);
+        if (const auto automatic = automaticBracket(*this, auto_lens, source_frame_index);
             automatic[0] && !unmasked_here && !automaticClear(automatic, u_norm, v_norm, ref_w, ref_h, clearance_px))
             return false;
         if (!unmasked_here && (!frame || !frame->includes_edited_paint)) {
@@ -423,21 +471,23 @@ namespace lfs::slam {
         const std::vector<uint8_t>& base_lowres) const {
         if (lw <= 0 || lh <= 0)
             return {};
+        const size_t src_lens = sourceLensFor(lens, source_frame_index);
+        const size_t auto_lens = automaticLensFor(lens, source_frame_index);
         const size_t total = static_cast<size_t>(lw) * static_cast<size_t>(lh);
         std::vector<uint8_t> out(total, 255);
         if (base_lowres.size() == total)
             std::memcpy(out.data(), base_lowres.data(), total);
 
-        if (lens < external_static_lens_valid_mask.size() &&
-            isValidCpuMaskU8(external_static_lens_valid_mask[lens])) {
-            const auto& m = external_static_lens_valid_mask[lens];
+        if (src_lens < external_static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(external_static_lens_valid_mask[src_lens])) {
+            const auto& m = external_static_lens_valid_mask[src_lens];
             applyMaskAndNearest(out.data(), lw, lh, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
         }
         const core::Tensor* clip_unmask = clipUnmaskMask(lens, source_frame_index);
         const core::Tensor* static_unmask =
-            (lens < static_lens_unmask_mask.size() && isValidCpuMaskU8(static_lens_unmask_mask[lens]))
-                ? &static_lens_unmask_mask[lens]
+            (src_lens < static_lens_unmask_mask.size() && isValidCpuMaskU8(static_lens_unmask_mask[src_lens]))
+                ? &static_lens_unmask_mask[src_lens]
                 : nullptr;
         const core::Tensor* active_unmask = clip_unmask ? clip_unmask : static_unmask;
         const auto* frame = frameMask(lens, source_frame_index);
@@ -447,13 +497,13 @@ namespace lfs::slam {
         if (active_unmask || frame_unmask)
             floor_mask = out;
 
-        if ((!frame || !frame->replaces_static) && lens < static_lens_valid_mask.size() &&
-            isValidCpuMaskU8(static_lens_valid_mask[lens])) {
-            const auto& m = static_lens_valid_mask[lens];
+        if ((!frame || !frame->replaces_static) && src_lens < static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(static_lens_valid_mask[src_lens])) {
+            const auto& m = static_lens_valid_mask[src_lens];
             applyMaskAndNearest(out.data(), lw, lh, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
         }
-        if (const auto automatic = automaticBracket(*this, lens, source_frame_index); automatic[0])
+        if (const auto automatic = automaticBracket(*this, auto_lens, source_frame_index); automatic[0])
             applyAutomaticMask(out.data(), lw, lh, automatic);
         if (!frame || !frame->includes_edited_paint) {
             if (const auto* clip = clipMask(lens, source_frame_index))
@@ -487,23 +537,27 @@ namespace lfs::slam {
         if (native_w <= 0 || native_h <= 0)
             return {};
 
+        const size_t src_lens = sourceLensFor(lens, source_frame_index);
+        const size_t auto_lens = automaticLensFor(lens, source_frame_index);
         const auto* frame = frameMask(lens, source_frame_index);
         const bool has_frame_tensor = frame && isValidCpuMaskU8(frame->valid);
         const bool has_ext_static =
-            lens < external_static_lens_valid_mask.size() && isValidCpuMaskU8(external_static_lens_valid_mask[lens]);
+            src_lens < external_static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(external_static_lens_valid_mask[src_lens]);
         const bool has_static = !(has_frame_tensor && frame->replaces_static) &&
-                                lens < static_lens_valid_mask.size() && isValidCpuMaskU8(static_lens_valid_mask[lens]);
-        const bool in_path_range = lens < frame_mask_paths.size();
-        const auto fit_path = in_path_range ? frame_mask_paths[lens].find(source_frame_index)
+                                src_lens < static_lens_valid_mask.size() &&
+                                isValidCpuMaskU8(static_lens_valid_mask[src_lens]);
+        const bool in_path_range = src_lens < frame_mask_paths.size();
+        const auto fit_path = in_path_range ? frame_mask_paths[src_lens].find(source_frame_index)
                                             : frame_mask_paths[0].end();
         bool has_frame_path = false;
-        if (in_path_range && fit_path != frame_mask_paths[lens].end() && !fit_path->second.empty()) {
+        if (in_path_range && fit_path != frame_mask_paths[src_lens].end() && !fit_path->second.empty()) {
             std::error_code ec;
             has_frame_path = core::native_fs::is_regular_file(fit_path->second, ec);
         }
 
         const auto* clip = has_frame_tensor && frame->includes_edited_paint ? nullptr : clipMask(lens, source_frame_index);
-        const auto automatic = automaticBracket(*this, lens, source_frame_index);
+        const auto automatic = automaticBracket(*this, auto_lens, source_frame_index);
         if (!has_ext_static && !has_static && !has_frame_tensor && !has_frame_path && !clip && !automatic[0])
             return base_native_mask;
 
@@ -525,15 +579,15 @@ namespace lfs::slam {
         }
 
         if (has_ext_static) {
-            const auto& m = external_static_lens_valid_mask[lens];
+            const auto& m = external_static_lens_valid_mask[src_lens];
             applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
         }
 
         const core::Tensor* clip_unmask = clipUnmaskMask(lens, source_frame_index);
         const core::Tensor* static_unmask =
-            (lens < static_lens_unmask_mask.size() && isValidCpuMaskU8(static_lens_unmask_mask[lens]))
-                ? &static_lens_unmask_mask[lens]
+            (src_lens < static_lens_unmask_mask.size() && isValidCpuMaskU8(static_lens_unmask_mask[src_lens]))
+                ? &static_lens_unmask_mask[src_lens]
                 : nullptr;
         const core::Tensor* active_unmask = clip_unmask ? clip_unmask : static_unmask;
         const core::Tensor* frame_unmask =
@@ -545,7 +599,7 @@ namespace lfs::slam {
         }
 
         if (has_static) {
-            const auto& m = static_lens_valid_mask[lens];
+            const auto& m = static_lens_valid_mask[src_lens];
             applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
         }

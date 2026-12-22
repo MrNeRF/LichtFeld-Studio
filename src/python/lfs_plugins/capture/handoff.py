@@ -53,7 +53,8 @@ class SlamHandoffMixin:
     def can_start_slam(self) -> bool:
         return (self.slam_stop_future is None and self.slam_phase in ("ready", "stopped")
                 and not self.loading and self.source is not None
-                and self._people_range is None and self.handoff_phase != "exporting")
+                and self._people_range is None and not self.operator_mask_running()
+                and self.handoff_phase != "exporting")
 
     def slam_work_directory(self) -> str:
         return self.slam_work_directory_override or capture_prefs.slam_work_directory()
@@ -123,6 +124,16 @@ class SlamHandoffMixin:
                 self.touch()
                 return
         work_directory = self.slam_work_directory()
+        try:
+            if work_directory:
+                lf.slam._validate_work_directory(work_directory)
+        except Exception as error:
+            self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
+            self.touch()
+            return
+        if self.operator_mask_needs_run():
+            self.start_operator_mask(continue_action=("start_slam", confirmed_rig_order), from_slam=True)
+            return
         mask_spec = self.build_mask_spec()
         session = lf.slam.Session()
         vpaths = list(getattr(self, "video_paths", []) or [])
@@ -130,18 +141,19 @@ class SlamHandoffMixin:
         slam_target = self.resolved_slam_path or self.capture_path
         if vpaths and (self.source_kind == "video" or len(vpaths) > 1):
             slam_target = vpaths[0]
-        operator_mask_active = bool(self.auto_operator_mask and self.is_fisheye and self.lens_count == 2)
+        operator_mask_enabled = bool(self.auto_operator_mask and self.is_fisheye and self.lens_count == 2)
+        operator_mask_in_slam = bool(operator_mask_enabled and not self.operator_mask_has_result())
         start_kwargs: dict[str, Any] = {
             "fps": float(getattr(self, "slam_fps", 30.0) or 30.0),
             "save_camera_images": not self.metadata.get("equirectangular_tracking", False),
             "capture_masks": mask_spec,
-            "operator_mask": operator_mask_active,
+            "operator_mask": operator_mask_in_slam,
             "capture_source": self.source,
             **self.color_arguments(),
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
-        if operator_mask_active:
-            # Automatic operator masking is dual-fisheye only and requires an offline non-causal prepass.
+        if operator_mask_enabled:
+            # Dual-fisheye operator masking uses an offline non-causal pipeline.
             start_kwargs["realtime"] = False
         if not self.calibration_info.get("cameras"):
             start_kwargs["capture_range"] = self.capture_range
@@ -162,13 +174,6 @@ class SlamHandoffMixin:
                 start_kwargs["auto_order_clips"] = False
             if start_time is not None:
                 start_kwargs["start_time"] = start_time
-        try:
-            if work_directory:
-                lf.slam._validate_work_directory(work_directory)
-        except Exception as error:
-            self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
-            self.touch()
-            return
         self._stop_timeline_transport()
         self.sam.close()
         self.error = ""
@@ -223,6 +228,8 @@ class SlamHandoffMixin:
         self.fit_unit = "cm" if self.source_kind in ("lidar_rig_mcap", "tersus_mcap") else "px"
         self.match_images = [None, None]
         self.match_ref_images = [None, None]
+        self.match_source_frames = [None, None]
+        self.match_source_lenses = [0, 1]
         self.match_lens_rev = [0, 0]
         self.match_ref_rev = [0, 0]
         self._last_preview_rev = [0, 0]
@@ -413,14 +420,27 @@ class SlamHandoffMixin:
                 self.match_lens_rev = [0, 0]
             if not hasattr(self, "match_ref_rev"):
                 self.match_ref_rev = [0, 0]
+            if not hasattr(self, "match_source_frames"):
+                self.match_source_frames = [None, None]
+            if not hasattr(self, "match_source_lenses"):
+                self.match_source_lenses = [0, 1]
             rev_l = int(state.get("preview_revision_left", 0) or 0) if state is not None else 0
             rev_r = int(state.get("preview_revision_right", 0) or 0) if state is not None else 0
+            sf_l = state.get("preview_source_frame_left") if state is not None else None
+            sf_r = state.get("preview_source_frame_right") if state is not None else None
+            sl_l = state.get("preview_source_lens_left", 0) if state is not None else 0
+            sl_r = state.get("preview_source_lens_right", 1) if state is not None else 1
             rrev_l = int(state.get("preview_ref_revision_left", 0) or 0) if state is not None else 0
             rrev_r = int(state.get("preview_ref_revision_right", 0) or 0) if state is not None else 0
             any_updated = False
-            for idx, img, rev in ((0, img_l, rev_l), (1, img_r, rev_r)):
+            for idx, img, rev, src_frame, src_lens in (
+                (0, img_l, rev_l, sf_l, sl_l),
+                (1, img_r, rev_r, sf_r, sl_r),
+            ):
                 if img is not None and (rev == 0 or rev != self._last_preview_rev[idx] or self.match_images[idx] is None):
                     self.match_images[idx] = img
+                    self.match_source_frames[idx] = int(src_frame) if src_frame is not None else None
+                    self.match_source_lenses[idx] = int(src_lens) if src_lens is not None else idx
                     if rev > 0:
                         self._last_preview_rev[idx] = rev
                     self.match_lens_rev[idx] += 1
@@ -473,6 +493,8 @@ class SlamHandoffMixin:
                 self.slam_phase = "finishing"
                 self.match_images = [None, None]
                 self.match_ref_images = [None, None]
+                self.match_source_frames = [None, None]
+                self.match_source_lenses = [0, 1]
                 self.match_lens_rev = [self.match_lens_rev[0] + 1, self.match_lens_rev[1] + 1]
                 self.match_ref_rev = [self.match_ref_rev[0] + 1, self.match_ref_rev[1] + 1]
                 self.hold_ref = False
@@ -523,6 +545,8 @@ class SlamHandoffMixin:
                 self.collapse_state = "armed"
             self.match_images = [None, None]
             self.match_ref_images = [None, None]
+            self.match_source_frames = [None, None]
+            self.match_source_lenses = [0, 1]
             if hasattr(self, "match_lens_rev"):
                 self.match_lens_rev = [self.match_lens_rev[0] + 1, self.match_lens_rev[1] + 1]
             if hasattr(self, "match_ref_rev"):

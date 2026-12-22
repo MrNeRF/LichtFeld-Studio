@@ -116,7 +116,63 @@ namespace lfs::slam {
         std::string error;
     };
 
+    struct CaptureOperatorMaskStatus {
+        bool running = false;
+        bool done = false;
+        bool cancelled = false;
+        std::string phase = "idle"; // idle | loading | locating | tracking | done | cancelled | error
+        size_t completed = 0;
+        size_t total = 0;
+        size_t clip_index = 0;
+        size_t clip_count = 0;
+        unsigned lens = 0;
+        uint64_t source_frame = 0;
+        double progress = 0.0;
+        double wall_seconds = 0.0;
+        OperatorMaskStatus operator_status = OperatorMaskStatus::Off;
+        std::string error;
+    };
+
+    struct CaptureOperatorLivePreview {
+        core::Tensor left;
+        core::Tensor right;
+        core::Tensor mask_left;
+        core::Tensor mask_right;
+        uint64_t revision = 0;
+    };
+
     class CaptureSource;
+
+    // Async automatic operator-masking job for dual-fisheye video CaptureSources.
+    // Runs before SLAM in Stage 3 (Mask) with live frame counts and masked dual-lens previews.
+    class CaptureOperatorMaskJob {
+    public:
+        CaptureOperatorMaskJob();
+        ~CaptureOperatorMaskJob();
+        CaptureOperatorMaskJob(const CaptureOperatorMaskJob&) = delete;
+        CaptureOperatorMaskJob& operator=(const CaptureOperatorMaskJob&) = delete;
+
+        void start(std::shared_ptr<const CaptureSource> source,
+                   io::CaptureRange range,
+                   double target_fps = 30.0,
+                   std::optional<io::video::VideoColorOptions> color = std::nullopt);
+        void cancel();
+        void wait();
+
+        [[nodiscard]] CaptureOperatorMaskStatus status() const;
+        [[nodiscard]] CaptureOperatorLivePreview livePreview() const;
+        [[nodiscard]] core::Tensor previewMask(size_t lens, uint64_t source_frame, int width, int height) const;
+        [[nodiscard]] double maskedFraction(size_t lens) const;
+        [[nodiscard]] size_t frameCount(size_t lens) const;
+        [[nodiscard]] size_t maskedPairCount() const;
+        [[nodiscard]] std::vector<uint64_t> maskedFrameIndices(size_t lens) const;
+        [[nodiscard]] std::vector<std::pair<uint64_t, bool>> coverage(size_t lens) const;
+        void populateMaskSpec(CaptureMaskSpec& spec) const;
+
+    private:
+        struct Impl;
+        std::unique_ptr<Impl> impl_;
+    };
 
     // Async SAM 2 video-sequence masking job operating directly on a CaptureSource + CaptureRange.
     class CaptureMaskRangeJob {
@@ -235,8 +291,15 @@ namespace lfs::slam {
             const io::CaptureRange& range,
             CaptureMaskRangeRequest request) const;
 
+        // Starts automatic camera-operator detection and tracking across kept dual-fisheye clips.
+        [[nodiscard]] std::shared_ptr<CaptureOperatorMaskJob> findOperatorMasks(
+            const io::CaptureRange& range,
+            double target_fps = 30.0,
+            std::optional<io::video::VideoColorOptions> color = std::nullopt) const;
+
     private:
         friend class CaptureMaskRangeJob;
+        friend class CaptureOperatorMaskJob;
         struct Impl;
         explicit CaptureSource(std::unique_ptr<Impl> impl);
         std::unique_ptr<Impl> impl_;

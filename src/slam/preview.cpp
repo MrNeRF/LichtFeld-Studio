@@ -333,7 +333,8 @@ namespace lfs::slam {
         const core::Tensor& curr_rgb,
         const std::vector<DisplayPoint>& curr_features,
         const MatchPreviewInput& match_input,
-        const Snapshot& snapshot) {
+        const Snapshot& snapshot,
+        const core::Tensor* overlay_valid_mask) {
         if (!curr_rgb.is_valid() || curr_rgb.ndim() != 3 || curr_rgb.shape()[2] != 3)
             return {};
 
@@ -348,6 +349,42 @@ namespace lfs::slam {
         auto result = core::Tensor::empty({size_t(pane.y), size_t(pane.x), 3}, core::Device::CPU, core::DataType::UInt8);
         uint8_t* out = result.ptr<uint8_t>();
         blitScaled(out, pane.x, pane.y, 0, 0, pane_w, pane_h, curr_rgb, orientation, 0.94f);
+
+        if (overlay_valid_mask && overlay_valid_mask->is_valid() && overlay_valid_mask->ndim() == 2 &&
+            overlay_valid_mask->dtype() == core::DataType::UInt8) {
+            const auto mask_cpu = overlay_valid_mask->device() == core::Device::CPU
+                                      ? overlay_valid_mask->contiguous()
+                                      : overlay_valid_mask->cpu().contiguous();
+            const int mh = int(mask_cpu.shape()[0]);
+            const int mw = int(mask_cpu.shape()[1]);
+            if (mw > 0 && mh > 0) {
+                const uint8_t* mptr = mask_cpu.ptr<uint8_t>();
+                const auto corner = orientation.origin(pane_w, pane_h);
+                const int dx = orientation.x.y * pane.x + orientation.x.x;
+                const int dy = orientation.y.y * pane.x + orientation.y.x;
+                constexpr float kAlpha = 0.40f;
+                constexpr float kInv = 1.0f - kAlpha;
+                constexpr float kTintR = 235.0f * kAlpha;
+                constexpr float kTintG = 78.0f * kAlpha;
+                constexpr float kTintB = 78.0f * kAlpha;
+                std::vector<int> mx_lut(static_cast<size_t>(pane_w));
+                for (int x = 0; x < pane_w; ++x)
+                    mx_lut[size_t(x)] = (mw == pane_w) ? x : (x * mw) / pane_w;
+                for (int y = 0; y < pane_h; ++y) {
+                    const int my = (mh == pane_h) ? y : (y * mh) / pane_h;
+                    const uint8_t* mrow = mptr + size_t(my) * size_t(mw);
+                    const int row_base = corner.y * pane.x + corner.x + y * dy;
+                    for (int x = 0; x < pane_w; ++x) {
+                        if (mrow[mx_lut[size_t(x)]] != 0)
+                            continue;
+                        uint8_t* d = out + size_t(row_base + x * dx) * 3;
+                        d[0] = static_cast<uint8_t>(std::clamp(kTintR + float(d[0]) * kInv, 0.0f, 255.0f));
+                        d[1] = static_cast<uint8_t>(std::clamp(kTintG + float(d[1]) * kInv, 0.0f, 255.0f));
+                        d[2] = static_cast<uint8_t>(std::clamp(kTintB + float(d[2]) * kInv, 0.0f, 255.0f));
+                    }
+                }
+            }
+        }
 
         const int fallback_w = match_input.ref_width > 0 ? match_input.ref_width : src_w;
         const int fallback_h = match_input.ref_height > 0 ? match_input.ref_height : src_h;

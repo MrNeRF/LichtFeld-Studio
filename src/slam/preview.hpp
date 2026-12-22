@@ -46,11 +46,13 @@ namespace lfs::slam {
 
     // Renders a single live frame with depth-colored optical-flow trails (ref -> curr, tail-clipped
     // on wide baselines) and quiet slate candidate dots for the stacked Capture Timeline tiles.
+    // Optional overlay_valid_mask (CPU uint8 [H, W], 0 = masked) tints masked regions before trails.
     core::Tensor renderLiveFlowPreview(
         const core::Tensor& curr_rgb,
         const std::vector<DisplayPoint>& curr_features,
         const MatchPreviewInput& match_input,
-        const Snapshot& snapshot);
+        const Snapshot& snapshot,
+        const core::Tensor* overlay_valid_mask = nullptr);
 
     // Renders the clean Reference Keyframe at matching tile dimensions for hold-R blink comparison.
     core::Tensor renderRefPreview(const core::Tensor& ref_rgb, const Snapshot& snapshot);

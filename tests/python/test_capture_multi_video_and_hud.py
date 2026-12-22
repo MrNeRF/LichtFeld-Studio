@@ -4640,3 +4640,588 @@ def test_capture_rail_and_timeline_slam_steps_stay_in_sync(capture_modules, monk
     assert step_bars == ["step0_on", "step3_has_progress"]
 
 
+def test_capture_operator_mask_stage3_flow_live_preview_and_slam_overlay(capture_modules, monkeypatch):
+    fake_lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.rail.controller_mod, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.timeline.controller_mod, "get", lambda: ctrl)
+    fake_pal = SimpleNamespace(
+        primary=(0.2, 0.5, 0.9, 1.0), primary_dim=(0.2, 0.5, 0.9, 0.4),
+        success=(0.2, 0.8, 0.4, 1.0), warning=(0.9, 0.7, 0.2, 1.0), error=(0.9, 0.3, 0.3, 1.0),
+        info=(0.3, 0.7, 0.9, 1.0), text=(1.0, 1.0, 1.0, 1.0), text_dim=(0.7, 0.7, 0.7, 1.0),
+        border=(0.3, 0.3, 0.3, 1.0), surface=(0.1, 0.1, 0.1, 1.0),
+        surface_bright=(0.2, 0.2, 0.2, 1.0), background=(0.05, 0.05, 0.05, 1.0),
+    )
+    monkeypatch.setattr(fake_lf.ui, "theme", lambda: SimpleNamespace(palette=fake_pal), raising=False)
+
+    class FakeTensor:
+        def __init__(self, shape, tag="t"):
+            self.shape = shape
+            self.tag = tag
+            self.numel = 1
+            for d in shape:
+                self.numel *= d
+
+        def clone(self):
+            return FakeTensor(self.shape, self.tag)
+
+    class FakeMaskSpec:
+        def __init__(self):
+            self.enable_lens_circle = False
+            self.lens_circle_radius_fraction = 0.455
+            self.enable_rim_occluder = False
+            self.merged_operator_jobs = []
+
+        def merge_operator_job(self, job):
+            self.merged_operator_jobs.append(job)
+
+        def set_static_lens_mask(self, *_a):
+            pass
+
+        def set_static_lens_unmask(self, *_a):
+            pass
+
+        def set_clip_mask(self, *_a):
+            pass
+
+        def set_clip_unmask(self, *_a):
+            pass
+
+        def set_frame_mask(self, *_a, **_k):
+            pass
+
+        def set_frame_mask_path(self, *_a):
+            pass
+
+    monkeypatch.setattr(fake_lf.capture, "CaptureMaskSpec", FakeMaskSpec, raising=False)
+    monkeypatch.setattr(fake_lf.capture, "valid_to_masked_u8", lambda t, h, w: FakeTensor((h, w), f"inv:{t.tag}"), raising=False)
+    monkeypatch.setattr(fake_lf.capture, "mask_any_nonzero", lambda t: t is not None, raising=False)
+    monkeypatch.setattr(
+        fake_lf.capture,
+        "mask_coverage",
+        lambda _h, _w, _c, _o, op, _p=None: {"rim": 0.0, "paint": 0.0, "sam": 0.12 if op is not None else 0.0, "masked": 0.35 if op is not None else 0.23},
+        raising=False,
+    )
+    compose_calls = []
+    monkeypatch.setattr(
+        fake_lf.capture,
+        "compose_mask_well",
+        lambda **kw: (compose_calls.append(kw), FakeTensor((364, 364, 3), "composed"))[1],
+        raising=False,
+    )
+
+    jobs_created = []
+
+    class FakeOperatorJob:
+        def __init__(self, status_seq, previews=None, frames=120):
+            self._status_seq = list(status_seq)
+            self._idx = 0
+            self._previews = list(previews or [])
+            self._pidx = 0
+            self._frames = frames
+            self.cancelled = False
+
+        def cancel(self):
+            self.cancelled = True
+            self._status_seq[-1] = {
+                "running": False,
+                "done": True,
+                "cancelled": True,
+                "phase": "cancelled",
+                "progress": 0.4,
+                "operator_status": "cancelled",
+                "error": "",
+            }
+            self._idx = len(self._status_seq) - 1
+
+        def status(self):
+            return dict(self._status_seq[min(self._idx, len(self._status_seq) - 1)])
+
+        def advance(self):
+            if self._idx + 1 < len(self._status_seq):
+                self._idx += 1
+            if self._pidx + 1 < len(self._previews):
+                self._pidx += 1
+
+        def live_preview(self):
+            if not self._previews:
+                return (None, None, 0)
+            return self._previews[min(self._pidx, len(self._previews) - 1)]
+
+        def preview_mask(self, lens, frame_idx, w=364, h=364):
+            return FakeTensor((h, w), f"op_l{lens}_f{frame_idx}") if self._frames > 0 else None
+
+        def frame_count(self, _lens):
+            return self._frames
+
+        def masked_frame_indices(self, _lens):
+            return [0, 3, 6] if self._frames > 0 else []
+
+    next_job_factory = [None]
+
+    source = SimpleNamespace(
+        kind="video",
+        lens_count=2,
+        nearest_frame=lambda _lens, t: min(9, max(0, int(round(t)))),
+        clip_index_for_frame=lambda _idx: 0,
+        set_color_options=Mock(),
+        select_frames=lambda _rng: list(range(10)),
+        find_operator_masks=lambda rng, fps=30.0, **kw: (
+            jobs_created.append((rng, fps, kw, next_job_factory[0]())) or jobs_created[-1][3]
+        ),
+    )
+
+    ctrl.capture_path = "/tmp/tata.osv"
+    ctrl.source = source
+    ctrl.source_kind = "video"
+    ctrl.is_fisheye = True
+    ctrl.lens_count = 2
+    ctrl.frame_count = 10
+    ctrl.duration = 10.0
+    ctrl.frame_times = [float(i) for i in range(10)]
+    ctrl.range_in = 0.0
+    ctrl.range_out = 10.0
+    ctrl.clips = [{"path": "/tmp/tata.osv", "start_time": 0.0, "duration": 10.0, "start_frame": 0, "frame_count": 10, "fps": 30.0}]
+    ctrl.displayed = (0, FakeTensor((364, 364, 3), "disp0"), FakeTensor((364, 364, 3), "disp1"))
+    ctrl.status = {1: "done", 2: "done", 3: "ready", 4: "ready", 5: "locked"}
+    ctrl.stage = 4
+    ctrl.auto_operator_mask = True
+    ctrl.capture_range = SimpleNamespace(
+        in_time=0.0, out_time=10.0, excluded_spans=[], clip_density=[], clip_density_param=[],
+        normalize=lambda _d: None, is_time_kept=lambda _t: True,
+    )
+
+    # Non-video dual-fisheye (e.g. Tersus MCAP) does not expose video operator masking.
+    ctrl.source_kind = "tersus_mcap"
+    assert not ctrl.operator_mask_supported()
+    ctrl.source_kind = "video"
+    assert ctrl.operator_mask_supported() and ctrl.operator_mask_job_supported()
+
+    live0 = FakeTensor((364, 364, 3), "live0")
+    live1 = FakeTensor((364, 364, 3), "live1")
+    next_job_factory[0] = lambda: FakeOperatorJob(
+        status_seq=[
+            {"running": True, "done": False, "cancelled": False, "phase": "loading", "completed": 0, "total": 0, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 0.0, "operator_status": "off", "error": ""},
+            {"running": True, "done": False, "cancelled": False, "phase": "locating", "completed": 8, "total": 24, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 0.1, "operator_status": "off", "error": ""},
+            {"running": True, "done": False, "cancelled": False, "phase": "tracking", "completed": 48, "total": 160, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 0.51, "operator_status": "off", "error": ""},
+            {"running": False, "done": True, "cancelled": False, "phase": "done", "completed": 160, "total": 160, "clip_index": 0, "clip_count": 1, "lens": 1, "progress": 1.0, "operator_status": "masked", "error": ""},
+        ],
+        previews=[(None, None, 0), (live0, live1, 1), (live0, live1, 2)],
+        frames=120,
+    )
+
+    start_calls = []
+    publisher = Mock(name="pub")
+    publisher.name = ""
+    fake_lf.slam = SimpleNamespace(
+        Session=lambda: SimpleNamespace(start=lambda *a, **kw: start_calls.append((a, kw))),
+        ScenePublisher=lambda: publisher,
+        _validate_work_directory=Mock(),
+    )
+
+    # Clicking Start SLAM from Stage 4 redirects cleanly to Stage 3 operator masking first.
+    ctrl.start_slam()
+    assert len(start_calls) == 0
+    assert len(jobs_created) == 1
+    assert ctrl.stage == 3
+    assert ctrl.timeline_mode == "mask"
+    assert ctrl.operator_mask_running()
+    assert ctrl.mask_edit_locked()
+    assert ctrl.input_color_locked()
+    assert ctrl.source_change_blocked()
+
+    # Cannot leave Stage 3 while operator masking runs.
+    ctrl.open_stage(4)
+    assert ctrl.stage == 3
+
+    job = jobs_created[0][3]
+    tl = capture_modules.timeline.CaptureTimelinePanel()
+    rail = capture_modules.rail.CaptureRailPanel()
+
+    # Phase 2: locating with live previews
+    job.advance()
+    assert ctrl._poll_operator_mask()
+    assert "8 / 24" in rail._mask_busy_text()
+    assert rail._mask_busy_has_progress()
+    assert float(rail._mask_busy_progress()) == pytest.approx(0.1)
+    k0, img0, _ = tl._well_image(ctrl, 0)
+    k1, img1, _ = tl._well_image(ctrl, 1)
+    assert k0[0] == "operator-live" and img0 is live0
+    assert k1[0] == "operator-live" and img1 is live1
+
+    # Phase 3: tracking with frame counts & %
+    job.advance()
+    assert ctrl._poll_operator_mask()
+    assert "48 / 160" in rail._mask_busy_text()
+    assert "51%" in rail._mask_busy_text()
+    assert "48 / 160" in tl._lens_foot(0)
+
+    # Phase 4: completion automatically starts SLAM with precomputed automatic masks (operator_mask=False -> no duplicate pass!)
+    job.advance()
+    assert ctrl._poll_operator_mask()
+    assert not ctrl.operator_mask_running()
+    assert ctrl.operator_mask_has_masks()
+    assert ctrl.stage == 4
+    assert ctrl.timeline_mode == "match"
+    assert len(start_calls) == 1
+    assert start_calls[0][1]["operator_mask"] is False
+    assert start_calls[0][1]["realtime"] is False
+    assert start_calls[0][1]["capture_masks"].merged_operator_jobs == [job]
+
+    # During Stage 4 startup ("opening"), _track_progress reports startup_progress (not stuck at 0)
+    # and match preview does NOT overlay stale frame-0 masks onto startup frames.
+    ctrl.match_images = [FakeTensor((364, 364, 3), "m0"), FakeTensor((364, 364, 3), "m1")]
+    ctrl.snap = {"phase": "opening", "startup_progress": 0.42, "timestamp": 0.0}
+    assert float(rail._track_progress()) == pytest.approx(0.42)
+    compose_calls.clear()
+    _mk, img_open, _ = tl._well_image(ctrl, 0)
+    assert len(compose_calls) == 0
+    assert img_open is ctrl.match_images[0]
+
+    # During Stage 4 live tracking, LENS 1 / LENS 2 overlay the operator mask!
+    ctrl.snap = {"phase": "tracking", "timestamp": 3.0}
+    ctrl.match_lens_rev = [2, 2]
+    _mk, img_trk, _ = tl._well_image(ctrl, 0)
+    assert len(compose_calls) == 1
+    assert compose_calls[0]["sam_masked"].tag == "inv:op_l0_f3"
+    assert img_trk.tag == "composed"
+
+    # Toggling vis_slam_mask hides the live overlay cleanly.
+    ctrl.visual_opts["show_slam_mask"] = False
+    ctrl.match_lens_rev = [3, 3]
+    compose_calls.clear()
+    _mk, img_no_mask, _ = tl._well_image(ctrl, 0)
+    assert len(compose_calls) == 0
+    assert img_no_mask is ctrl.match_images[0]
+
+    # Cancel flow: stopping operator masking must NOT auto-start SLAM.
+    ctrl.slam_phase = "ready"
+    ctrl.stage = 3
+    ctrl.invalidate_operator_mask()
+    start_calls.clear()
+    next_job_factory[0] = lambda: FakeOperatorJob(
+        status_seq=[
+            {"running": True, "done": False, "cancelled": False, "phase": "locating", "completed": 2, "total": 24, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 0.05, "operator_status": "off", "error": ""},
+            {"running": False, "done": True, "cancelled": False, "phase": "done", "completed": 24, "total": 24, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 1.0, "operator_status": "masked", "error": ""},
+        ],
+    )
+    ctrl.start_slam()
+    assert ctrl.operator_mask_running()
+    ctrl.cancel_operator_mask()
+    ctrl._poll_operator_mask()
+    assert len(start_calls) == 0
+    assert ctrl.stage == 3
+    assert ctrl.operator_mask_needs_run()
+
+    # not_found flow: completes without infinite loop and surfaces status in Stage 5 _result_masks.
+    next_job_factory[0] = lambda: FakeOperatorJob(
+        status_seq=[
+            {"running": True, "done": False, "cancelled": False, "phase": "locating", "completed": 10, "total": 24, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 0.2, "operator_status": "off", "error": ""},
+            {"running": False, "done": True, "cancelled": False, "phase": "done", "completed": 24, "total": 24, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 1.0, "operator_status": "not_found", "error": ""},
+        ],
+        frames=0,
+    )
+    ctrl.start_slam()
+    jobs_created[-1][3].advance()
+    ctrl._poll_operator_mask()
+    assert len(start_calls) == 1
+    assert start_calls[0][1]["operator_mask"] is False
+    ctrl.snap = {"operator_mask": "off"}
+    assert "capture.operator_not_found" in rail._result_masks()
+
+    # Changing slam_fps invalidates cached operator masks cleanly.
+    ctrl.slam_phase = "ready"
+    assert ctrl.operator_mask_has_result()
+    ctrl.set_slam_fps(15.0)
+    assert not ctrl.operator_mask_has_result()
+    assert ctrl.operator_mask_needs_run()
+
+
+def test_capture_operator_mask_edge_cases_and_undo(capture_modules, monkeypatch):
+    fake_lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.rail.controller_mod, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.timeline.controller_mod, "get", lambda: ctrl)
+    undo_stack = []
+    monkeypatch.setattr(
+        fake_lf,
+        "undo",
+        SimpleNamespace(push=lambda _lbl, u, r, **_k: undo_stack.append((u, r))),
+        raising=False,
+    )
+    fake_pal = SimpleNamespace(
+        primary=(0.2, 0.5, 0.9, 1.0), primary_dim=(0.2, 0.5, 0.9, 0.4),
+        success=(0.2, 0.8, 0.4, 1.0), warning=(0.9, 0.7, 0.2, 1.0), error=(0.9, 0.3, 0.3, 1.0),
+        info=(0.3, 0.7, 0.9, 1.0), text=(1.0, 1.0, 1.0, 1.0), text_dim=(0.7, 0.7, 0.7, 1.0),
+        border=(0.3, 0.3, 0.3, 1.0), surface=(0.1, 0.1, 0.1, 1.0),
+        surface_bright=(0.2, 0.2, 0.2, 1.0), background=(0.05, 0.05, 0.05, 1.0),
+    )
+    monkeypatch.setattr(fake_lf.ui, "theme", lambda: SimpleNamespace(palette=fake_pal), raising=False)
+
+    class FakeTensor:
+        def __init__(self, shape, tag="t", nonzero=True):
+            self.shape = shape
+            self.tag = tag
+            self.nonzero = nonzero
+            self.numel = 1
+            for d in shape:
+                self.numel *= d
+
+        def clone(self):
+            return FakeTensor(self.shape, self.tag, self.nonzero)
+
+    monkeypatch.setattr(
+        fake_lf,
+        "Tensor",
+        SimpleNamespace(full=staticmethod(lambda shape, val, **_k: FakeTensor(tuple(shape), f"full:{val}", val != 0))),
+        raising=False,
+    )
+    monkeypatch.setattr(fake_lf.capture, "valid_to_masked_u8", lambda t, h, w: FakeTensor((h, w), f"inv:{t.tag}", t.nonzero), raising=False)
+    monkeypatch.setattr(fake_lf.capture, "mask_any_nonzero", lambda t: bool(t is not None and getattr(t, "nonzero", True)), raising=False)
+    monkeypatch.setattr(
+        fake_lf.capture, "combine_paint_masked_u8",
+        lambda h, w, a, b, erase=None: FakeTensor((h, w), "erased", nonzero=False) if erase is not None else (a or b),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        fake_lf.capture, "mask_coverage",
+        lambda _h, _w, _c, _o, op, _p=None: {"rim": 0.0, "paint": 0.0, "sam": 0.1 if op else 0.0, "masked": 0.1 if op else 0.0},
+        raising=False,
+    )
+    compose_calls = []
+    monkeypatch.setattr(
+        fake_lf.capture, "compose_mask_well",
+        lambda **kw: (compose_calls.append(kw), FakeTensor((364, 364, 3), "comp"))[1],
+        raising=False,
+    )
+
+    next_job = [None]
+    source = SimpleNamespace(
+        kind="video",
+        lens_count=2,
+        nearest_frame=lambda _lens, t: min(19, max(0, int(round(t)))),
+        clip_index_for_frame=lambda idx: 0 if idx < 10 else 1,
+        set_color_options=Mock(),
+        select_frames=lambda _rng: list(range(20)),
+        find_operator_masks=lambda *_a, **_kw: next_job[0](),
+    )
+    ctrl.capture_path = "/tmp/clip0.osv"
+    ctrl.source = source
+    ctrl.source_kind = "video"
+    ctrl.is_fisheye = True
+    ctrl.lens_count = 2
+    ctrl.frame_count = 20
+    ctrl.duration = 20.0
+    ctrl.frame_times = [float(i) for i in range(20)]
+    ctrl.range_in = 0.0
+    ctrl.range_out = 20.0
+    ctrl.clips = [
+        {"path": "/tmp/clip0.osv", "start_time": 0.0, "duration": 10.0, "start_frame": 0, "frame_count": 10, "fps": 30.0},
+        {"path": "/tmp/clip1.osv", "start_time": 10.0, "duration": 10.0, "start_frame": 10, "frame_count": 10, "fps": 30.0},
+    ]
+    ctrl.displayed = (0, FakeTensor((364, 364, 3), "d0"), FakeTensor((364, 364, 3), "d1"))
+    ctrl.status = {1: "done", 2: "done", 3: "ready", 4: "ready", 5: "locked"}
+    ctrl.stage = 3
+    ctrl.timeline_mode = "mask"
+    ctrl.auto_operator_mask = True
+    ctrl.capture_range = SimpleNamespace(
+        in_time=0.0, out_time=20.0, excluded_spans=[],
+        density=0, every_n=1, min_distance_m=0.0, target_fps=0.0,
+        clip_density=[(10, 1)], clip_density_param=[(10, 2.0)],
+        normalize=lambda _d: None, is_time_kept=lambda _t: True,
+    )
+
+    start_calls = []
+    fake_lf.slam = SimpleNamespace(
+        Session=lambda: SimpleNamespace(start=lambda *a, **kw: start_calls.append((a, kw))),
+        ScenePublisher=lambda: Mock(name="pub", spec=[]),
+        _validate_work_directory=Mock(),
+    )
+
+    # 1. Immediate completion (missing_weights) must run terminal transition ONCE, set error, and NOT start SLAM.
+    imm_job = SimpleNamespace(
+        cancel=Mock(),
+        wait=Mock(),
+        status=lambda: {"running": False, "done": True, "cancelled": False, "phase": "done", "progress": 1.0, "operator_status": "missing_weights", "error": ""},
+        live_preview=lambda: (None, None, None, None, 0),
+        frame_count=lambda _l: 0,
+        masked_pair_count=lambda: 0,
+    )
+    next_job[0] = lambda: imm_job
+    ctrl.start_slam()
+    assert ctrl.operator_mask_running()
+    assert ctrl._poll_operator_mask() is True
+    assert ctrl._poll_operator_mask() is False
+    assert not ctrl.operator_mask_running()
+    assert not ctrl.operator_mask_has_result()
+    assert ctrl.operator_mask_has_terminal_status()
+    assert ctrl.error == "capture.operator_missing_weights"
+    assert len(start_calls) == 0
+
+    # 2. Live 5-tuple raw preview + mask honors mask_show and mask_alpha, then completes as partial.
+    raw_l = FakeTensor((364, 364, 3), "raw_l")
+    raw_r = FakeTensor((364, 364, 3), "raw_r")
+    mask_l = FakeTensor((364, 364), "mask_l")
+    done_flag = [False]
+    live_job = SimpleNamespace(
+        cancel=Mock(),
+        wait=Mock(),
+        status=lambda: (
+            {"running": False, "done": True, "cancelled": False, "phase": "done", "progress": 1.0, "operator_status": "partial", "error": ""}
+            if done_flag[0]
+            else {"running": True, "done": False, "cancelled": False, "phase": "tracking", "completed": 5, "total": 20, "lens": 0, "progress": 0.4, "operator_status": "off", "error": ""}
+        ),
+        live_preview=lambda: (raw_l, raw_r, mask_l, None, 7),
+        preview_mask=lambda lens, frame_idx, w=364, h=364: FakeTensor((h, w), f"pm_l{lens}_f{frame_idx}"),
+        frame_count=lambda _l: 5,
+        masked_pair_count=lambda: 6,
+        coverage=lambda _l: [(0, True), (1, False), (2, True), (3, False)],
+    )
+    next_job[0] = lambda: live_job
+    ctrl.error = ""
+    assert ctrl.start_operator_mask()
+    assert ctrl._poll_operator_mask()
+    tl = capture_modules.timeline.CaptureTimelinePanel()
+    rail = capture_modules.rail.CaptureRailPanel()
+    compose_calls.clear()
+    ctrl.mask_show = True
+    _k, out_on, _ = tl._well_image(ctrl, 0)
+    assert out_on.tag == "comp" and len(compose_calls) == 1
+    ctrl.mask_show = False
+    _k, out_off, _ = tl._well_image(ctrl, 0)
+    assert out_off is raw_l
+
+    done_flag[0] = True
+    assert ctrl._poll_operator_mask()
+    assert ctrl.operator_mask_has_result() and ctrl.operator_mask_has_masks()
+    assert ctrl.operator_mask_frame_count() == 6
+
+    # 3. Switching playhead between clips with different clip densities does NOT invalidate cached result.
+    ctrl.frame = 0
+    assert ctrl.operator_mask_has_result()
+    ctrl.frame = 12
+    assert ctrl.operator_mask_has_result()
+    assert not ctrl.operator_mask_needs_run()
+
+    # 4. Partial outcome surfaces as partial in Stage 5 even when snapshot reports masked.
+    ctrl.snap = {"operator_mask": "masked"}
+    assert "capture.operator_partial" in rail._result_masks()
+
+    # 5. Multi-clip transport scrub mask lookup converts clip-local timestamp to global capture time.
+    ctrl.mask_show = True
+    ctrl.timeline_mode = "mask"
+    tl._transport = object()
+    tl._transport_clip = 1
+    tl._transport_snapshot = SimpleNamespace(timestamp=1.0, revision=9, lens_count=2, preview=[raw_l, raw_r])
+    tl._playing = True
+    compose_calls.clear()
+    tl._well_image(ctrl, 0)
+    assert compose_calls[-1]["sam_masked"].tag == "inv:pm_l0_f11"
+    tl._playing = False
+    tl._transport = None
+
+    # 6. Stage 4 match preview uses exact preview_source_frame_left AND preview_source_lens_left (swapped rig).
+    ctrl.timeline_mode = "match"
+    ctrl.snap = {"phase": "tracking", "timestamp": 18.0}
+    ctrl.match_images = [raw_l, raw_r]
+    ctrl.match_source_frames = [4, 4]
+    ctrl.match_source_lenses = [1, 0]
+    ctrl.match_lens_rev = [5, 5]
+    compose_calls.clear()
+    tl._well_image(ctrl, 0)
+    assert compose_calls[-1]["sam_masked"].tag == "inv:pm_l1_f4"
+
+    # 7. Filmstrip fallback scrubbing uses thumbnail's relative offset from view start (survives clip removal).
+    ctrl.timeline_mode = "mask"
+    ctrl.mask_show = True
+    ctrl.frame = 18
+    ctrl.playhead = 18.0
+    ctrl.displayed = (0, raw_l, raw_r)
+    tl._film_source = ctrl.source
+    tl._film_view, fstart, _fend = tl._film_sampling_view(ctrl)
+    tl._film = [[raw_l, raw_l], [raw_r, raw_r]]
+    tl._film_times = [2.0 - fstart, 12.0 - fstart]
+    tl._drag = ("scrub",)
+    tl._scrub_is_dragging = True
+    tl._transport = None
+    compose_calls.clear()
+    tl._well_image(ctrl, 0)
+    assert compose_calls[-1]["sam_masked"].tag == "inv:pm_l0_f12"
+    tl._drag = None
+    tl._scrub_is_dragging = False
+
+    # 8. Mixed SAM + automatic coverage: gap navigation ignores automatic absences and lands on SAM gap.
+    sam_job = SimpleNamespace(
+        coverage=lambda: [
+            {"frame": 0, "time_s": 0.0, "found": True},
+            {"frame": 7, "time_s": 7.0, "found": False},
+            {"frame": 8, "time_s": 8.0, "found": True},
+        ],
+        preview_mask=lambda f: None,
+        status=lambda: {"done": True, "cancelled": False},
+    )
+    ctrl.sam_clip_enabled[0] = True
+    ctrl.mask_range_jobs[(0, 0)] = sam_job
+    ctrl.mask_range_status[(0, 0)] = {"done": True, "cancelled": False}
+    ctrl.frame = 0
+    ctrl.playhead = 0.0
+    tl._mask_cov_cache_key = None
+    cov = tl._mask_coverage(ctrl)
+    assert any(e.get("automatic") and not e.get("found") for e in cov.get(1, ()))
+    assert ctrl.mask_gap_times(cov) == [7.0]
+    assert ctrl.next_mask_gap_time(1, cov) == 7.0
+
+    # 9. Clear frame checks raw operator mask BEFORE user erase (never resurrects an already-erased operator mask).
+    ctrl.timeline_mode = "mask"
+    ctrl.frame = 2
+    ctrl.frame_erase[(0, 2)] = FakeTensor((364, 364), "user_erase", nonzero=True)
+    ctrl.frame_add[(0, 2)] = FakeTensor((364, 364), "user_add", nonzero=True)
+    ctrl.clear_frame_masks()
+    assert (0, 2) in ctrl.frame_erase
+
+    # 10. Clear all persists through handoff (auto_operator_mask=False) and Undo restores BOTH auto + SAM range jobs.
+    undo_stack.clear()
+    ctrl.clear_all_masks()
+    assert ctrl.auto_operator_mask is False
+    assert not ctrl.operator_mask_has_result()
+    assert not ctrl.operator_mask_needs_run()
+    assert len(ctrl.mask_range_jobs) == 0
+    undo_stack[-1][0]()
+    assert ctrl.auto_operator_mask is True
+    assert ctrl.operator_mask_has_result()
+    assert ctrl._operator_mask_job is live_job
+    assert ctrl.mask_range_jobs.get((0, 0)) is sam_job
+
+    # 11. Failed synchronous operator rerun clears old job, updates coverage, and bumps wells_rev/lanes_rev.
+    wells_before_err = ctrl.wells_rev
+    lanes_before_err = ctrl.lanes_rev
+    def _boom():
+        raise RuntimeError("launch error")
+    next_job[0] = _boom
+    assert ctrl.start_operator_mask() is False
+    assert ctrl.operator_mask_frame_count() == 0
+    assert ctrl.wells_rev > wells_before_err
+    assert ctrl.lanes_rev > lanes_before_err
+
+    # Restore job to verify FPS invalidation bumps wells_rev and lanes_rev and refreshes coverage immediately.
+    ctrl._operator_mask_job = live_job
+    ctrl.operator_mask_status = {"done": True, "cancelled": False, "operator_status": "partial"}
+    ctrl.operator_mask_result_status = "partial"
+    ctrl._operator_mask_key = ctrl._operator_mask_cache_key()
+    ctrl._operator_mask_terminal_handled = True
+    wells_before = ctrl.wells_rev
+    lanes_before = ctrl.lanes_rev
+    ctrl.set_slam_fps(15.0)
+    assert not ctrl.operator_mask_has_masks()
+    assert ctrl.wells_rev > wells_before
+    assert ctrl.lanes_rev > lanes_before
+
+    # 12. Stopped SLAM allows full Stage 3 mask editing and disabling auto_operator_mask.
+    ctrl.slam_phase = "stopped"
+    assert ctrl.can_edit_masks()
+    assert ctrl.can_run_operator_mask()
+    ctrl.set_auto_operator_mask(False)
+    assert ctrl.auto_operator_mask is False
+

@@ -7,6 +7,13 @@
     <label data-if="rig_masks" data-attr-title="operator_help_label"><input type="checkbox" data-checked="auto_operator_mask" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_operator</span></label>
     <label data-attr-title="sam2_help_label"><input type="checkbox" data-checked="preset_operator" data-attrif-disabled="!mask_tools_ready"/> <span>@tr:capture.mask_sam2</span></label>
   </div>
+  <div class="capture-mask-sam" data-if="rig_masks &amp;&amp; auto_operator_mask &amp;&amp; operator_mask_job_supported">
+    <button type="button" class="btn btn--secondary capture-mask-propagate" data-if="!operator_mask_running" data-event-click="run_operator_mask" data-attrif-disabled="!can_run_operator_mask" data-attr-title="run_operator_mask_hint_label"><img src="../icon/people.png"/><span>{{run_operator_mask_label}}</span></button>
+    <button type="button" class="btn capture-mask-icon btn--secondary" data-if="operator_mask_running" data-event-click="cancel_operator_mask" data-attr-title="cancel_operator_mask_label" data-attr-aria-label="cancel_operator_mask_label"><img src="../icon/sequencer/stop.png"/></button>
+    <span class="capture-mask-spinner is-spinning" data-if="operator_mask_running &amp;&amp; !operator_mask_has_progress" aria-hidden="true"><progress direction="clockwise" start-edge="top" value="0.72"/></span>
+    <progress class="capture-mask-progress" max="1" data-attr-value="operator_mask_progress" data-if="operator_mask_running &amp;&amp; operator_mask_has_progress"></progress>
+    <span class="capture-mask-status" data-if="operator_mask_status != ''">{{operator_mask_status}}</span>
+  </div>
   <div class="capture-mask-tool-picker" id="capture-mask-tools-content">
     <div class="capture-mask-tools-row">
       <button type="button" class="btn capture-mask-icon btn--secondary" data-event-click="find_people" data-class-is-selected="people_proposal_active" data-attr-aria-pressed="people_proposal_active ? 'true' : 'false'" data-attrif-disabled="!can_find_people" data-attr-title="find_people_hint_label" data-attr-aria-label="find_people_label"><img src="../icon/people.png"/></button>

@@ -844,6 +844,12 @@ namespace lfs::python {
                     result["preview_revision_right"] = s->preview_revision_right;
                     result["preview_ref_revision_left"] = s->preview_ref_revision_left;
                     result["preview_ref_revision_right"] = s->preview_ref_revision_right;
+                    result["preview_source_frame_left"] =
+                        s->has_preview_source_frame_left ? nb::cast(s->preview_source_frame_left) : nb::none();
+                    result["preview_source_frame_right"] =
+                        s->has_preview_source_frame_right ? nb::cast(s->preview_source_frame_right) : nb::none();
+                    result["preview_source_lens_left"] = s->preview_source_lens_left;
+                    result["preview_source_lens_right"] = s->preview_source_lens_right;
                     return result; }, nb::arg("since") = uint64_t(-1))
             .def("covisibility", [](const slam::Session& session) {
                     std::vector<slam::CovisibilityKeyframe> rows;

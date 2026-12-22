@@ -1125,16 +1125,25 @@ namespace lfs::slam {
             state.state = "Opening rig";
             state.message = "Reading camera streams and calibration";
             publish(state);
+            std::mutex startup_state_mutex;
             const auto on_startup_progress = [&](const SelfCalibProgress& update) {
+                std::lock_guard lock(startup_state_mutex);
                 if (!update.state.empty())
                     state.state = update.state;
                 if (!update.message.empty())
                     state.message = update.message;
-                state.startup_progress = std::clamp(update.progress, 0.0, 1.0);
-                if (update.preview_left.is_valid())
+                state.startup_progress = std::max(
+                    state.startup_progress, std::clamp(update.progress, 0.0, 1.0));
+                if (update.preview_left.is_valid()) {
                     state.preview = update.preview_left;
-                if (update.preview_right.is_valid())
+                    ++state.preview_revision_left;
+                    state.has_preview_source_frame_left = false;
+                }
+                if (update.preview_right.is_valid()) {
                     state.preview_right = update.preview_right;
+                    ++state.preview_revision_right;
+                    state.has_preview_source_frame_right = false;
+                }
                 publish(state);
             };
             RigTrackingPipeline pipeline(options, metadata, stop, on_startup_progress);

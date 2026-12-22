@@ -50,6 +50,29 @@ namespace lfs::slam {
         std::array<std::vector<CaptureMaskSpec::AutomaticMask>, 2> lenses;
     };
 
+    enum class OperatorMaskPhase : uint8_t {
+        LoadingWeights,
+        Locating,
+        Tracking,
+    };
+
+    struct OperatorMaskProgress {
+        OperatorMaskPhase phase = OperatorMaskPhase::LoadingWeights;
+        double fraction = 0.0; // [0, 1] across this clip
+        size_t completed = 0;  // probes completed (Locating) or lens-frames tracked (Tracking)
+        size_t total = 0;      // total probes (Locating) or total lens-frames (Tracking)
+        unsigned lens = 0;     // active lens index during Tracking
+        uint64_t source_frame = 0;
+        core::Tensor preview_left;       // optional compact CPU uint8 [H, W, 3] raw RGB preview
+        core::Tensor preview_right;      // optional compact CPU uint8 [H, W, 3] raw RGB preview
+        core::Tensor preview_mask_left;  // optional compact CPU uint8 [H, W] valid mask (255=keep, 0=masked)
+        core::Tensor preview_mask_right; // optional compact CPU uint8 [H, W] valid mask (255=keep, 0=masked)
+    };
+
+    // Composes an optional CPU uint8 valid mask (255=keep, 0=masked) onto a compact RGB preview.
+    [[nodiscard]] core::Tensor renderOperatorPreviewWithTint(
+        const core::Tensor& rgb, const core::Tensor& valid_mask = {});
+
     struct OperatorMaskSpan {
         uint64_t clip_first = 0;
         uint64_t clip_stop = std::numeric_limits<uint64_t>::max();
@@ -181,6 +204,11 @@ namespace lfs::slam {
 
     // Finds the person carrying a dual-fisheye rig across the kept local segments of one clip and
     // tracks them through it. Never downloads weights and reports missing operator/weights/cancel as status.
+    [[nodiscard]] OperatorMasks findOperatorMasks(
+        const RigVideoOptions& reader, SourceFrameClock clock, const OperatorMaskSpan& span,
+        std::array<bool, 2> lenses, std::stop_token stop,
+        const std::function<void(const OperatorMaskProgress&)>& progress);
+
     [[nodiscard]] OperatorMasks findOperatorMasks(
         const RigVideoOptions& reader, SourceFrameClock clock, const OperatorMaskSpan& span,
         std::array<bool, 2> lenses, std::stop_token stop,

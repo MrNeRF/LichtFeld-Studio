@@ -70,6 +70,8 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
         ("rim_help", "capture.mask_rim_hint"),
         ("operator_help", "capture.mask_operator_hint"),
         ("sam2_help", "capture.mask_sam2_hint"),
+        ("run_operator_mask_hint", "capture.mask_operator_run_hint"),
+        ("cancel_operator_mask", "capture.mask_operator_stop"),
     ):
         model.bind_func(name + "_label", lambda key=key: lf.ui.tr(key))
     for name, key, action_name in (
@@ -88,7 +90,7 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
         return bool(getattr(s, "people_proposal", None) is not None and s.people_proposal.ready)
 
     model.bind_func("show_mask_tools", lambda: available() and state().stage == 3 and state().timeline_mode == "mask")
-    model.bind_func("mask_tools_ready", lambda: not state().loading and state().slam_phase == "ready")
+    model.bind_func("mask_tools_ready", lambda: state().can_edit_masks())
     model.bind_func("can_find_people", lambda: state().can_find_people())
     model.bind_func("people_proposal_active", lambda: state().people_proposal is not None)
     model.bind_func("mask_edit_locked", lambda: state().mask_edit_locked())
@@ -125,12 +127,13 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
         model.bind_event(f"set_scope_{scope}", lambda *_args, scope=scope: state().set_paint_scope(scope))
     model.bind_event("clear_paint", lambda *_args: state().clear_paint())
     model.bind_func("can_clear_all_masks", lambda: (
-        not state().loading and state().slam_phase == "ready"
+        state().can_edit_masks()
         and state()._people_range is None and state()._active_range_job is None
-        and state().has_any_mask()
+        and not state().operator_mask_running()
+        and (state().has_any_mask() or (state().auto_operator_mask and state().operator_mask_supported()))
     ))
     model.bind_func("can_clear_frame_masks", lambda: (
-        not state().loading and state().slam_phase == "ready"
+        state().can_edit_masks()
         and not state().mask_edit_locked()
         and state().has_frame_mask()
     ))
@@ -139,9 +142,20 @@ def bind_mask_tools(model, state, *, available=lambda: True) -> None:
     model.bind_event("toggle_overlay", lambda *_args: state().toggle_mask_overlay())
 
     model.bind_func("fisheye_masks", lambda: state().is_fisheye)
-    model.bind_func("rig_masks", lambda: state().is_fisheye and state().lens_count == 2)
+    model.bind_func("rig_masks", lambda: state().operator_mask_supported())
+    model.bind_func("operator_mask_job_supported", lambda: state().operator_mask_job_supported())
     model.bind("auto_operator_mask", lambda: state().auto_operator_mask,
                lambda enabled: state().set_auto_operator_mask(enabled))
+    model.bind_func("operator_mask_running", lambda: state().operator_mask_running())
+    model.bind_func("operator_mask_ready", lambda: state().operator_mask_has_result())
+    model.bind_func("operator_mask_has_progress", lambda: operator_mask_has_progress(state()))
+    model.bind_func("operator_mask_progress", lambda: str(operator_mask_progress(state())))
+    model.bind_func("operator_mask_status", lambda: operator_mask_status_text(state()))
+    model.bind_func("can_run_operator_mask", lambda: state().can_run_operator_mask())
+    model.bind_func("run_operator_mask_label", lambda: lf.ui.tr(
+        "capture.mask_operator_rerun" if state().operator_mask_has_result() else "capture.mask_operator_run"))
+    model.bind_event("run_operator_mask", lambda *_args: state().start_operator_mask())
+    model.bind_event("cancel_operator_mask", lambda *_args: state().cancel_operator_mask())
     for name in ("circle", "rim", "operator"):
         model.bind("preset_" + name,
                    lambda name=name: (state().sam_enabled_for(state().frame) if name == "operator"
@@ -174,6 +188,60 @@ def people_border(s) -> int:
 
 def track_runs_on_current_clip(s) -> bool:
     return s._active_range_job is not None and s._active_range_job[0] == s._mask_clip(s.frame)
+
+
+def operator_mask_progress(s) -> float:
+    st = getattr(s, "operator_mask_status", None) or {}
+    return max(0.0, min(1.0, float(st.get("progress", 0.0) or 0.0)))
+
+
+def operator_mask_has_progress(s) -> bool:
+    if not s.operator_mask_running():
+        return False
+    st = getattr(s, "operator_mask_status", None) or {}
+    return str(st.get("phase") or "") in ("locating", "tracking") or operator_mask_progress(s) > 0.0
+
+
+def operator_mask_status_text(s) -> str:
+    if s.operator_mask_running():
+        st = getattr(s, "operator_mask_status", None) or {}
+        phase = str(st.get("phase") or "loading")
+        clip_count = int(st.get("clip_count", 0) or 0)
+        clip_index = int(st.get("clip_index", 0) or 0)
+        prefix = (
+            lf.ui.tr("capture.operator_clip_prefix").format(current=clip_index + 1, total=clip_count) + " · "
+            if clip_count > 1
+            else ""
+        )
+        completed = int(st.get("completed", 0) or 0)
+        total = int(st.get("total", 0) or 0)
+        pct = int(round(100.0 * operator_mask_progress(s)))
+        if phase == "loading":
+            return f"{prefix}{lf.ui.tr('capture.operator_phase_loading')}"
+        if phase == "locating":
+            base = lf.ui.tr("capture.operator_phase_locating")
+            return f"{prefix}{base} · {completed:,} / {total:,}" if total > 0 else f"{prefix}{base}"
+        base = lf.ui.tr("capture.operator_phase_tracking")
+        lens_txt = lf.ui.tr("capture.operator_lens_label").format(lens=int(st.get("lens", 0) or 0) + 1)
+        if total > 0:
+            return f"{prefix}{base} · {lens_txt} · {completed:,} / {total:,} ({pct}%)"
+        return f"{prefix}{base} ({pct}%)"
+    if s.operator_mask_has_terminal_status():
+        res = str(getattr(s, "operator_mask_result_status", "") or "")
+        if res == "masked":
+            count = s.operator_mask_frame_count()
+            if count > 0:
+                return lf.ui.tr("capture.operator_frames_masked").format(count=f"{count:,}")
+            return lf.ui.tr("capture.operator_masked")
+        key = {
+            "partial": "capture.operator_partial",
+            "not_found": "capture.operator_not_found",
+            "missing_weights": "capture.operator_missing_weights",
+            "failed": "capture.operator_failed",
+        }.get(res)
+        if key:
+            return lf.ui.tr(key)
+    return ""
 
 
 def sam_download_progress(s) -> tuple[bool, float]:

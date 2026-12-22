@@ -656,6 +656,12 @@ namespace lfs::slam {
         uint64_t preview_revision_right = 0;
         uint64_t preview_ref_revision_left = 0;
         uint64_t preview_ref_revision_right = 0;
+        uint64_t preview_source_frame_left = 0;
+        uint64_t preview_source_frame_right = 0;
+        bool has_preview_source_frame_left = false;
+        bool has_preview_source_frame_right = false;
+        uint8_t preview_source_lens_left = 0;
+        uint8_t preview_source_lens_right = 1;
         unsigned lens_count = 1;
         std::array<int64_t, 2> source_pts{};
         int64_t pair_skew_ns = 0;

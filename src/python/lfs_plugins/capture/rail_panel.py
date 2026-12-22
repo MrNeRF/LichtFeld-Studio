@@ -157,6 +157,7 @@ class CaptureRailPanel(Panel):
             return
         st = controller_mod.get
         model.bind_func("people_range_running", lambda: st()._people_range is not None)
+        model.bind_func("operator_mask_running", lambda: st().operator_mask_running())
         b = model.bind_func
 
         b("flow_text", self._flow_text)
@@ -237,7 +238,10 @@ class CaptureRailPanel(Panel):
         b("suggestion_hint", self._suggestion_hint)
 
         # Stage 3: Unified Mask
-        b("mask_busy", lambda: st().sam.busy or st()._active_range_job is not None or st()._people_range is not None)
+        b("mask_busy", lambda: (
+            st().sam.busy or st()._active_range_job is not None
+            or st()._people_range is not None or st().operator_mask_running()
+        ))
         b("mask_busy_text", self._mask_busy_text)
         b("mask_busy_has_progress", self._mask_busy_has_progress)
         b("mask_busy_progress", self._mask_busy_progress)
@@ -379,7 +383,8 @@ class CaptureRailPanel(Panel):
                 not st().metadata.get("reverse_packed_lenses", False)),
             "continue1": lambda: st().open_stage(2),
             "continue2": lambda: st().open_stage(3),
-            "continue3": lambda: st().open_stage(4),
+            "continue3": lambda: st().continue_to_slam(),
+            "cancel_operator_mask": lambda: st().cancel_operator_mask(),
             "reset_range": lambda: st().reset_range(),
             "accept_suggestion": lambda: st().accept_suggestion(),
             "restore_span": lambda: st().restore_excluded(),
@@ -900,7 +905,10 @@ class CaptureRailPanel(Panel):
         if c["paint"] > 0.001:
             parts.append(f"paint {100.0 * c['paint']:.1f}%")
         if c["sam"] > 0.001:
-            parts.append(f"SAM 2 {100.0 * c['sam']:.1f}%")
+            if s.operator_mask_has_masks() and not s.sam_enabled_for(s.frame):
+                parts.append(f"{lf.ui.tr('capture.mask_operator_short')} {100.0 * c['sam']:.1f}%")
+            else:
+                parts.append(f"SAM 2 {100.0 * c['sam']:.1f}%")
         return " · ".join(parts)
 
     @staticmethod
@@ -952,7 +960,7 @@ class CaptureRailPanel(Panel):
         snap = s.snap
         if not snap:
             return "0"
-        if str(snap.get("phase", "")).lower() == "initializing":
+        if str(snap.get("phase", "")).lower() in ("opening", "initializing"):
             return str(float(snap.get("startup_progress", 0.0) or 0.0))
         if str(snap.get("state", "")).lower() in ("draining depth", "adding depth"):
             dm = str(snap.get("depth_message") or "")
@@ -1053,13 +1061,22 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _result_masks() -> str:
         s = controller_mod.get()
+        op_state = s.snap.get("operator_mask")
+        stage3_status = (
+            s.operator_mask_result_status
+            if s.auto_operator_mask and s.operator_mask_has_terminal_status()
+            else ""
+        )
+        if stage3_status == "partial" or (not op_state or op_state == "off"):
+            if stage3_status:
+                op_state = stage3_status
         operator = {
             "masked": "capture.operator_masked",
             "partial": "capture.operator_partial",
             "not_found": "capture.operator_not_found",
             "missing_weights": "capture.operator_missing_weights",
             "failed": "capture.operator_failed",
-        }.get(s.snap.get("operator_mask"))
+        }.get(op_state)
         summary = f"Unified masks: {s.mask_summary(all_clips=True)}"
         return f"{summary} · {lf.ui.tr(operator)}" if operator else summary
 
@@ -1222,17 +1239,23 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _mask_busy_text() -> str:
         s = controller_mod.get()
+        if s.operator_mask_running():
+            return mk.operator_mask_status_text(s)
         if s._people_range is not None or s._active_range_job is not None:
             return mk.sam_tool_status(s)
         if s.people_proposal is not None and not s.people_proposal.ready:
             return s.people_status
         if s.sam.busy:
             return mk.sam_live_phase_text(s)
+        if s.auto_operator_mask and s.operator_mask_has_terminal_status():
+            return mk.operator_mask_status_text(s)
         return ""
 
     @staticmethod
     def _mask_busy_has_progress() -> bool:
         s = controller_mod.get()
+        if s.operator_mask_running():
+            return mk.operator_mask_has_progress(s)
         if s._people_range is not None or s._active_range_job is not None:
             return True
         return mk.sam_download_progress(s)[0]
@@ -1240,6 +1263,8 @@ class CaptureRailPanel(Panel):
     @staticmethod
     def _mask_busy_progress() -> str:
         s = controller_mod.get()
+        if s.operator_mask_running():
+            return str(mk.operator_mask_progress(s))
         if s._people_range is not None or s._active_range_job is not None:
             return str(float((s.mask_range_status or {}).get("progress", 0.0)))
         has_dl, frac = mk.sam_download_progress(s)

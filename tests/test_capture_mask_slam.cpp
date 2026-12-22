@@ -6,6 +6,7 @@
 
 #include "licht_test_support.hpp"
 #include "operator_mask.hpp"
+#include "preview.hpp"
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
 #include "slam/capture_mask.hpp"
@@ -473,6 +474,106 @@ namespace {
         EXPECT_EQ(spec.composeLowresValidMask(0, 5, 4, 1, {0, 255, 255, 255}), expected);
         EXPECT_TRUE(spec.isPixelValid(0, 5, 0.375, 0.5));
         EXPECT_FALSE(spec.isPixelValid(0, 5, 0.625, 0.5));
+    }
+
+    TEST(CaptureMaskSlamTest, AutomaticMaskRenderAndHasFlagMatchComposition) {
+        constexpr int half = CaptureMaskSpec::kAutomaticSide / 2;
+        CaptureMaskSpec spec;
+        EXPECT_FALSE(spec.hasAutomaticMasks());
+        EXPECT_FALSE(spec.renderAutomaticMask(0, 10, 16, 16).is_valid());
+
+        auto m = automaticMask(10, 0, half);
+        m.clip_first = 0;
+        m.clip_stop = 50;
+        m.max_gap = 12;
+        spec.automatic_masks[0] = {m};
+
+        EXPECT_TRUE(spec.hasAutomaticMasks());
+        EXPECT_FALSE(spec.renderAutomaticMask(1, 10, 16, 16).is_valid());
+        EXPECT_FALSE(spec.renderAutomaticMask(0, 60, 16, 16).is_valid());
+
+        const auto rendered = spec.renderAutomaticMask(0, 12, 16, 8);
+        ASSERT_TRUE(rendered.is_valid());
+        ASSERT_EQ(rendered.shape(), lfs::core::TensorShape({8, 16}));
+        const auto native = spec.composeNativeValidMask(0, 12, 16, 8, {});
+        ASSERT_TRUE(native.is_valid());
+        EXPECT_TRUE(std::equal(rendered.ptr<uint8_t>(), rendered.ptr<uint8_t>() + rendered.numel(),
+                               native.ptr<uint8_t>()));
+        // Left half masked (0), right half valid (255).
+        EXPECT_EQ(rendered.ptr<uint8_t>()[0], 0u);
+        EXPECT_EQ(rendered.ptr<uint8_t>()[15], 255u);
+    }
+
+    TEST(CaptureMaskSlamTest, RenderLiveFlowPreviewTintsMaskedPixelsAcrossRotations) {
+        constexpr int w = 64, h = 64;
+        auto rgb = lfs::core::Tensor::full({size_t(h), size_t(w), 3}, 100.0f, lfs::core::Device::CPU,
+                                           lfs::core::DataType::UInt8);
+        auto mask = lfs::core::Tensor::full({size_t(h), size_t(w)}, 255.0f, lfs::core::Device::CPU,
+                                            lfs::core::DataType::UInt8);
+        uint8_t* mptr = mask.ptr<uint8_t>();
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w / 2; ++x)
+                mptr[y * w + x] = 0;
+
+        Snapshot snap;
+        snap.image_width = w;
+        snap.image_height = h;
+        MatchPreviewInput match_in;
+
+        for (const int rot : {0, 90}) {
+            snap.display_rotation = rot;
+            const auto base = renderLiveFlowPreview(rgb, {}, match_in, snap, nullptr);
+            const auto tinted = renderLiveFlowPreview(rgb, {}, match_in, snap, &mask);
+            ASSERT_TRUE(base.is_valid());
+            ASSERT_TRUE(tinted.is_valid());
+            ASSERT_EQ(base.shape(), tinted.shape());
+
+            int tinted_pixels = 0;
+            int unchanged_pixels = 0;
+            const uint8_t* bp = base.ptr<uint8_t>();
+            const uint8_t* tp = tinted.ptr<uint8_t>();
+            const size_t n = size_t(base.shape()[0]) * size_t(base.shape()[1]);
+            for (size_t i = 0; i < n; ++i) {
+                if (tp[i * 3] > bp[i * 3] + 20 && tp[i * 3 + 1] < bp[i * 3 + 1])
+                    ++tinted_pixels;
+                else if (tp[i * 3] == bp[i * 3] && tp[i * 3 + 1] == bp[i * 3 + 1] && tp[i * 3 + 2] == bp[i * 3 + 2])
+                    ++unchanged_pixels;
+            }
+            EXPECT_GT(tinted_pixels, int(n / 3)) << "rot=" << rot;
+            EXPECT_GT(unchanged_pixels, int(n / 3)) << "rot=" << rot;
+        }
+    }
+
+    TEST(CaptureMaskSlamTest, OperatorPreviewTintAndJobLifecycleSafety) {
+        auto rgb = lfs::core::Tensor::full({16, 16, 3}, 100.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        auto mask = lfs::core::Tensor::full({16, 16}, 255.0f, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+        mask.ptr<uint8_t>()[0] = 0;
+
+        const auto tinted = renderOperatorPreviewWithTint(rgb, mask);
+        ASSERT_TRUE(tinted.is_valid());
+        const uint8_t* tp = tinted.ptr<uint8_t>();
+        EXPECT_GT(tp[0], 140u);
+        EXPECT_LT(tp[1], 95u);
+        EXPECT_EQ(tp[3], 100u);
+        EXPECT_EQ(tp[4], 100u);
+
+        // Partial flag survives clone() and snapshot().
+        CaptureMaskSpec spec;
+        spec.automatic_masks_partial = true;
+        EXPECT_TRUE(spec.clone().automatic_masks_partial);
+        EXPECT_TRUE(spec.snapshot()->automatic_masks_partial);
+
+        // CaptureOperatorMaskJob rejects null/non-dual-fisheye sources and handles concurrent wait() safely.
+        CaptureOperatorMaskJob job;
+        lfs::io::CaptureRange range;
+        EXPECT_THROW(job.start(nullptr, range), std::invalid_argument);
+        std::thread t1([&] { job.wait(); });
+        std::thread t2([&] { job.wait(); });
+        t1.join();
+        t2.join();
+        EXPECT_EQ(job.frameCount(0), 0u);
+        EXPECT_EQ(job.maskedPairCount(), 0u);
+        EXPECT_TRUE(job.coverage(0).empty());
     }
 
     lfs::preprocessing::OperatorView lensView(const float x, const float y) {
@@ -1341,6 +1442,72 @@ namespace {
             gop_reader, seek_target, 0.25 / 30.0, /*exact_timestamps=*/true, sought));
         EXPECT_NEAR(sought.timestamp, seek_target, 1e-9);
         EXPECT_EQ(sought.pair_skew_ns, 50000);
+    }
+
+    TEST(CaptureMaskSlamTest, SwappedDualLensSpansMapAllMaskLayersConsistently) {
+        using namespace lfs::slam;
+        CaptureMaskSpec spec;
+        spec.ensureLensCount(2);
+
+        // Source lens 0 has automatic operator mask + frame unmask (user erased operator on frame 12).
+        // Source lens 1 has static paint mask (bottom half) and no automatic mask.
+        CaptureMaskSpec::AutomaticMask auto_mask;
+        auto_mask.frame = 12;
+        auto_mask.clip_first = 10;
+        auto_mask.clip_stop = 20;
+        auto_mask.masked.assign(CaptureMaskSpec::kAutomaticWords, ~uint64_t{0}); // All masked
+        spec.automatic_masks[0].push_back(auto_mask);
+
+        auto frame_unmask = lfs::core::Tensor::full({16, 16}, 255.0f, lfs::core::Device::CPU).to(lfs::core::DataType::UInt8);
+        spec.frame_valid_masks[0][12].unmask = frame_unmask;
+
+        auto static_mask_l1 = lfs::core::Tensor::full({16, 16}, 0.0f, lfs::core::Device::CPU).to(lfs::core::DataType::UInt8);
+        spec.static_lens_valid_mask[1] = static_mask_l1;
+
+        // Clip [10, 20) is swapped by fixed calibration ({1, 0}):
+        // calibrated lens 1 corresponds to source lens 0, calibrated lens 0 corresponds to source lens 1.
+        spec.swapped_dual_lens_spans.push_back({10, 20});
+
+        const auto cloned = spec.clone();
+        ASSERT_EQ(cloned.swapped_dual_lens_spans.size(), 1u);
+        EXPECT_EQ(cloned.sourceLensFor(1, 12), 0u);
+        EXPECT_EQ(cloned.sourceLensFor(0, 12), 1u);
+        EXPECT_EQ(cloned.sourceLensFor(0, 5), 0u); // Outside swapped clip stays unswapped.
+
+        // Calibrated lens 1 at frame 12 reads source lens 0 automatic mask AND source lens 0 frame_unmask,
+        // so user erasure on source lens 0 clears the operator on calibrated lens 1.
+        const auto native_l1 = cloned.composeNativeValidMask(1, 12, 16, 16, {});
+        ASSERT_TRUE(native_l1.is_valid());
+        EXPECT_EQ(native_l1.ptr<uint8_t>()[0], 255);
+        EXPECT_TRUE(cloned.isPixelValid(1, 12, 0.5, 0.5));
+
+        // Calibrated lens 1 at frame 15 (no user unmask) is still masked by source lens 0 automatic mask.
+        EXPECT_FALSE(cloned.isPixelValid(1, 15, 0.5, 0.5));
+
+        // Calibrated lens 0 at frame 12 reads source lens 1 static mask (all masked).
+        const auto native_l0 = cloned.composeNativeValidMask(0, 12, 16, 16, {});
+        ASSERT_TRUE(native_l0.is_valid());
+        EXPECT_EQ(native_l0.ptr<uint8_t>()[0], 0);
+        EXPECT_FALSE(cloned.isPixelValid(0, 12, 0.5, 0.5));
+
+        // When automatic_masks_in_calibrated_order is true (internal maskOperator after calibration),
+        // automatic masks index directly by calibrated lens while user unmask still maps through sourceLensFor.
+        auto calibrated_auto = spec.clone();
+        calibrated_auto.automatic_masks[0].clear();
+        calibrated_auto.automatic_masks[1].push_back(auto_mask);
+        calibrated_auto.automatic_masks_in_calibrated_order = true;
+        EXPECT_TRUE(calibrated_auto.isPixelValid(1, 12, 0.5, 0.5));  // Source lens 0 unmask clears calibrated lens 1 auto mask.
+        EXPECT_FALSE(calibrated_auto.isPixelValid(1, 15, 0.5, 0.5)); // Un-erased frame stays masked on calibrated lens 1.
+
+        // Fewer than 3 eligible frames must return Failed (never falsely NotFound).
+        OperatorMaskSpan tiny_span;
+        tiny_span.clip_first = 0;
+        tiny_span.eligible_frames = {0, 1};
+        RigVideoOptions tiny_opts;
+        const auto tiny_res = findOperatorMasks(
+            tiny_opts, SourceFrameClock{0, 30.0}, tiny_span, {true, true}, {},
+            std::function<void(const OperatorMaskProgress&)>{});
+        EXPECT_EQ(tiny_res.status, OperatorMaskStatus::Failed);
     }
 
 } // namespace
