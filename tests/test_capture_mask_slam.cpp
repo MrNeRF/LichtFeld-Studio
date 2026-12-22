@@ -1215,6 +1215,39 @@ namespace {
         EXPECT_TRUE(isOperatorObservationEligible(
             spans[2], eligible, clip2_clock, clips[2].frame_times[14], std::nullopt, global_ord));
         EXPECT_EQ(global_ord, 74u);
+
+        // 3. Adjacent distinct 90 kHz PTS values (11.111 us apart: PTS 8909 = 0.098988889 s vs
+        //    selected PTS 8910 = 0.099000000 s) must not collide under exact nanosecond matching.
+        const auto pts90k = [](const int64_t pts) {
+            return double((pts * 1000000000LL + 45000LL) / 90000LL) * 1e-9;
+        };
+        std::vector<RigClipTimelineInfo> vfr_clips = {{
+            .start_offset = 0.0,
+            .start_frame = 0,
+            .duration = 0.3,
+            .fps = 30.0,
+            .frame_count = 7,
+            .frame_times = {pts90k(0), pts90k(3000), pts90k(6000), pts90k(8909),
+                            pts90k(8910), pts90k(12000), pts90k(18000)},
+        }};
+        lfs::io::CaptureRange full_vfr;
+        full_vfr.in_time = 0.0;
+        full_vfr.out_time = 0.3;
+        const auto vfr_spans = planOperatorMaskSpans(
+            vfr_clips, full_vfr, /*total_duration=*/0.3, /*initial_seek_time=*/0.0,
+            /*target_fps=*/10.0, /*maximum_frames=*/0);
+        ASSERT_EQ(vfr_spans.size(), 1u);
+        EXPECT_TRUE(vfr_spans[0].exact_timestamps);
+        EXPECT_EQ(vfr_spans[0].eligible_frames, (std::vector<uint64_t>{0, 4, 6}));
+        const SourceFrameClock vfr_clock{0, 30.0};
+        const auto vfr_eligible = resolveOperatorMaskOrdinals(vfr_spans[0], vfr_clock);
+        EXPECT_FALSE(isOperatorObservationEligible(
+            vfr_spans[0], vfr_eligible, vfr_clock, pts90k(8909), std::nullopt, global_ord));
+        EXPECT_FALSE(isOperatorObservationEligible(
+            vfr_spans[0], vfr_eligible, vfr_clock, 0.0989995, std::nullopt, global_ord));
+        EXPECT_TRUE(isOperatorObservationEligible(
+            vfr_spans[0], vfr_eligible, vfr_clock, pts90k(8910), std::nullopt, global_ord));
+        EXPECT_EQ(global_ord, 4u);
     }
 
 } // namespace

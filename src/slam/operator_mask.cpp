@@ -133,6 +133,27 @@ namespace lfs::slam {
             return std::ranges::any_of(mask.masked, [](const uint64_t word) { return word != 0; });
         }
 
+        [[nodiscard]] int64_t rigTimestampNs(const double seconds) noexcept {
+            return static_cast<int64_t>(std::llround(seconds * 1e9));
+        }
+
+        // Advances reader to the target timestamp. Under exact presentation timestamps,
+        // passes the exact target time and skips any earlier decoded frame that passes
+        // Video::next()'s microsecond slack until normalized nanosecond identity reaches target.
+        bool decodeFrameAtTarget(RigVideo& video, const double target_time, const double min_margin,
+                                 const bool exact_timestamps, RigVideoFrame& out) {
+            if (!video.next(out, std::max(0.0, target_time - min_margin)))
+                return false;
+            if (!exact_timestamps)
+                return true;
+            const int64_t target_ns = rigTimestampNs(target_time);
+            while (rigTimestampNs(out.timestamp) < target_ns) {
+                if (!video.next(out, 0.0))
+                    return false;
+            }
+            return true;
+        }
+
         class Finder {
         public:
             Finder(const RigVideoOptions& reader, const SourceFrameClock clock, const OperatorMaskSpan& span,
@@ -155,12 +176,12 @@ namespace lfs::slam {
                 seen_frames.reserve(targets.size());
                 size_t probes = 0;
                 const double seek_margin = 0.5 / fps_;
-                const double min_margin = span_.exact_timestamps ? 1e-4 : (0.25 / fps_);
+                const double min_margin = 0.25 / fps_;
                 for (size_t i = 0; i < targets.size() && !stop_.stop_requested(); ++i) {
                     const double time = targets[i].second;
                     RigVideoFrame frame;
                     video.seek(std::max(0.0, time - seek_margin));
-                    if (!video.next(frame, std::max(0.0, time - min_margin)))
+                    if (!decodeFrameAtTarget(video, time, min_margin, span_.exact_timestamps, frame))
                         continue;
                     uint64_t actual_ord = 0;
                     if (!isEligibleObservation(frame, actual_ord))
@@ -213,7 +234,7 @@ namespace lfs::slam {
                 std::unordered_set<uint64_t> seen_frames;
                 seen_frames.reserve(track_targets.size());
                 const double seek_margin = 0.5 / fps_;
-                const double min_margin = span_.exact_timestamps ? 1e-4 : (0.25 / fps_);
+                const double min_margin = 0.25 / fps_;
                 double last_decoded_t = -std::numeric_limits<double>::infinity();
 
                 const auto decode = [&] {
@@ -226,12 +247,17 @@ namespace lfs::slam {
                         if (!window.empty() && (target_t - window_start_t) >= kWindowSeconds)
                             break;
                         ++cursor;
-                        if (last_decoded_t < 0.0 || target_t < last_decoded_t - seek_margin ||
-                            (target_t - last_decoded_t) > 1.5) {
+                        const bool need_seek =
+                            last_decoded_t < 0.0 ||
+                            (span_.exact_timestamps
+                                 ? (rigTimestampNs(target_t) <= rigTimestampNs(last_decoded_t))
+                                 : (target_t < last_decoded_t - seek_margin)) ||
+                            (target_t - last_decoded_t) > 1.5;
+                        if (need_seek) {
                             video.seek(std::max(0.0, target_t - seek_margin));
                         }
                         RigVideoFrame frame;
-                        if (!video.next(frame, std::max(0.0, target_t - min_margin))) {
+                        if (!decodeFrameAtTarget(video, target_t, min_margin, span_.exact_timestamps, frame)) {
                             cursor = track_targets.size();
                             break;
                         }
@@ -577,26 +603,13 @@ namespace lfs::slam {
         if (!std::isfinite(timestamp) || eligible.empty())
             return false;
         if (span.exact_timestamps && !reader_source_frame_index.has_value()) {
+            const int64_t target_ns = rigTimestampNs(timestamp);
             const auto it = std::lower_bound(
-                eligible.begin(), eligible.end(), timestamp,
-                [](const auto& entry, const double target) { return entry.second < target; });
-            auto best = eligible.end();
-            double best_diff = std::numeric_limits<double>::infinity();
-            if (it != eligible.end()) {
-                best = it;
-                best_diff = std::abs(it->second - timestamp);
-            }
-            if (it != eligible.begin()) {
-                const auto prev = std::prev(it);
-                const double prev_diff = std::abs(prev->second - timestamp);
-                if (prev_diff < best_diff) {
-                    best = prev;
-                    best_diff = prev_diff;
-                }
-            }
-            if (best == eligible.end() || best_diff > 1e-4)
+                eligible.begin(), eligible.end(), target_ns,
+                [](const auto& entry, const int64_t target) { return rigTimestampNs(entry.second) < target; });
+            if (it == eligible.end() || rigTimestampNs(it->second) != target_ns)
                 return false;
-            out_global_ord = span.clip_first + best->first;
+            out_global_ord = span.clip_first + it->first;
             return true;
         }
         if (!span.exact_timestamps && !span.segments.empty()) {
@@ -618,7 +631,7 @@ namespace lfs::slam {
         if (it == eligible.end() || it->first != local_ord)
             return false;
         if (span.exact_timestamps) {
-            if (std::abs(timestamp - it->second) > 1e-4)
+            if (rigTimestampNs(timestamp) != rigTimestampNs(it->second))
                 return false;
         } else if (!reader_source_frame_index.has_value()) {
             const double fps = (std::isfinite(clock.fps) && clock.fps > 0.0) ? clock.fps : 30.0;
