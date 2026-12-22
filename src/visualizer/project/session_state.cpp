@@ -706,8 +706,45 @@ namespace lfs::vis::project {
                             ppisp_override_fields());
                     }),
                 vec3_field("background_color", &RenderSettings::background_color),
-                enum_field("environment_mode", &RenderSettings::environment_mode,
-                           0, 2),
+                // Keep legacy environment_mode in [0, 1] so v0.5.4 readers accept projects with
+                // an active skysphere; legacy nightlies that wrote 2 remain readable.
+                custom_field<RenderSettings>(
+                    "environment_mode",
+                    [](const RenderSettings& settings) {
+                        return Json(static_cast<int>(
+                            settings.environment_mode == EnvironmentBackgroundMode::Equirectangular
+                                ? EnvironmentBackgroundMode::Equirectangular
+                                : EnvironmentBackgroundMode::SolidColor));
+                    },
+                    [](const Json& json, RenderSettings& settings,
+                       std::string_view prefix, std::string_view field) {
+                        int value = 0;
+                        if (auto status = assign_required(json, field, value, prefix); !status)
+                            return status;
+                        if (value >= 0 && value <= 2) {
+                            settings.environment_mode = static_cast<EnvironmentBackgroundMode>(value);
+                        } else {
+                            settings.environment_mode = RenderSettings{}.environment_mode;
+                        }
+                        return lfs::Result<void>{};
+                    }),
+                custom_field<RenderSettings>(
+                    "environment_mode_skysphere",
+                    [](const RenderSettings& settings) {
+                        return Json(settings.environment_mode == EnvironmentBackgroundMode::Skysphere);
+                    },
+                    [](const Json& json, RenderSettings& settings,
+                       std::string_view, std::string_view field) {
+                        // Only upgrade when legacy environment_mode is explicitly 0 (SolidColor) so
+                        // an older build switching to Equirectangular (1) or a future out-of-range
+                        // mode while retaining this flag is never overridden on reopen.
+                        if (scalar<bool>(json, field).value_or(false) &&
+                            scalar<int>(json, "environment_mode").value_or(-1) == 0 &&
+                            settings.environment_mode == EnvironmentBackgroundMode::SolidColor) {
+                            settings.environment_mode = EnvironmentBackgroundMode::Skysphere;
+                        }
+                        return lfs::Result<void>{};
+                    }),
                 custom_field<RenderSettings>(
                     "environment_reference_uuid",
                     [](const RenderSettings&) { return Json(nullptr); },
@@ -2379,7 +2416,11 @@ namespace lfs::vis::project {
                 const auto current = destination_dom
                                          ? unsupported_value(*destination_dom, *destination_roots[index], setting)
                                          : std::nullopt;
-                if (original && current && setting_text(*original) == setting.value &&
+                const bool changed_to_skysphere =
+                    setting.chapter == "VIEW" && setting.path == "render_settings.environment_mode" &&
+                    destination_dom &&
+                    destination_dom->get<bool>("render_settings.environment_mode_skysphere").value_or(false);
+                if (!changed_to_skysphere && original && current && setting_text(*original) == setting.value &&
                     setting_text(*current) == setting.fallback)
                     (void)restore_unsupported_value(*destination_dom, setting, *original);
             }

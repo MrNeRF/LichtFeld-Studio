@@ -1929,6 +1929,43 @@ namespace lfs::io::project {
             !planned) {
             return planned;
         }
+        const ChunkKey view_key{FOURCC_VIEW, master->superblock().project_uuid};
+        std::vector<std::byte> normalized_view_bytes;
+        std::optional<PreparedChunk> prepared_view_override;
+        for (const auto& row :
+             sidecar->chunks()) {
+            if (row.row_kind == RowKind::Tombstone || row.key != view_key) {
+                continue;
+            }
+            const ProjectReader* source_reader = &*sidecar;
+            const ChunkInfo* source_row = &row;
+            if (row.row_kind == RowKind::SidecarBaseReference) {
+                source_reader = &*master;
+                source_row = master->find(row.key);
+            }
+            if (source_row != nullptr && source_row->is_live() && source_row->chunk_version == 1) {
+                auto normalized = detail::normalize_legacy_view_v1_payload(
+                    *source_reader, *source_row, master_path, "recovery.view_normalize");
+                if (!normalized) {
+                    return lfs::Result<void>::failure(std::move(normalized).error());
+                }
+                if (*normalized) {
+                    normalized_view_bytes = std::move(**normalized);
+                    auto prepared = ProjectWriter::prepare_chunk(
+                        normalized_view_bytes,
+                        ChunkWriteOptions{
+                            .chunk_version = source_row->chunk_version,
+                            .compression = source_row->compression,
+                            .block_crcs = (source_row->flags & HAS_BLOCK_CRCS) != 0,
+                        });
+                    if (!prepared) {
+                        return lfs::Result<void>::failure(std::move(prepared).error());
+                    }
+                    prepared_view_override = std::move(*prepared);
+                }
+            }
+            break;
+        }
         std::uint64_t planned_bytes = 0;
         for (const auto& row :
              sidecar->chunks()) {
@@ -1941,7 +1978,11 @@ namespace lfs::io::project {
                 source = master->find(row.key);
             }
             if (source) {
-                if (source->stored_bytes >
+                const auto row_bytes =
+                    prepared_view_override && source->key == view_key
+                        ? prepared_view_override->stored_bytes()
+                        : source->stored_bytes;
+                if (row_bytes >
                     std::numeric_limits<std::uint64_t>::max() -
                         planned_bytes) {
                     return fail<void>(
@@ -1951,7 +1992,7 @@ namespace lfs::io::project {
                         "stored chunk sizes overflow the recovery preflight total",
                         "recovery.preflight");
                 }
-                planned_bytes += source->stored_bytes;
+                planned_bytes += row_bytes;
             }
         }
         if (auto preflight =
@@ -1979,6 +2020,14 @@ namespace lfs::io::project {
                     "The recovery overlay lost a base row.",
                     row.key_string(),
                     "autosave.completeness");
+            }
+            if (prepared_view_override && source_row->key == view_key) {
+                if (auto written = writer->write_prepared_chunk(
+                        source_row->key, *prepared_view_override);
+                    !written) {
+                    return written;
+                }
+                continue;
             }
             if (auto copied =
                     writer->copy_chunk_verbatim(

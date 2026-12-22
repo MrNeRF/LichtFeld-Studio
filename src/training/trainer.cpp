@@ -3301,12 +3301,17 @@ namespace lfs::training {
         lfs::Status stage_headless_skybox_view_default(lfs::io::project::ProjectDocument& document,
                                                        const bool explicit_mode = false) {
             const auto existing_mode = document.view().dom().get<int>("render_settings.environment_mode");
+            const auto existing_skysphere = document.view().dom().get<bool>("render_settings.environment_mode_skysphere");
             const auto existing_explicit = document.view().dom().get<bool>("render_settings.environment_mode_explicit");
-            if ((existing_mode && *existing_mode != 0) || (existing_explicit && *existing_explicit))
+            if ((existing_mode && *existing_mode != 0) || existing_skysphere.value_or(false) ||
+                (existing_explicit && *existing_explicit))
                 return {};
-            if (auto s = document.edit_view().dom().set("render_settings.environment_mode", 2); !s)
+            if (auto s = document.edit_view().dom().set("render_settings.environment_mode", 0); !s)
                 return lfs::Status::failure(std::move(s).error().with_context(
                     "stage default headless skybox view mode", LFS_SOURCE_SITE_CURRENT()));
+            if (auto s = document.edit_view().dom().set("render_settings.environment_mode_skysphere", true); !s)
+                return lfs::Status::failure(std::move(s).error().with_context(
+                    "stage default headless skybox view skysphere flag", LFS_SOURCE_SITE_CURRENT()));
             if (auto s = document.edit_view().dom().set("render_settings.environment_mode_explicit", explicit_mode); !s)
                 return lfs::Status::failure(std::move(s).error().with_context(
                     "stage default headless skybox view mode explicitness", LFS_SOURCE_SITE_CURRENT()));
@@ -3411,6 +3416,9 @@ namespace lfs::training {
                 if (auto s = document.edit_view().dom().set("render_settings.environment_mode", 0); !s)
                     return lfs::Status::failure(std::move(s).error().with_context(
                         "stage skysphere view environment mode", LFS_SOURCE_SITE_CURRENT()));
+                if (auto s = document.edit_view().dom().set("render_settings.environment_mode_skysphere", false); !s)
+                    return lfs::Status::failure(std::move(s).error().with_context(
+                        "stage skysphere view skysphere flag", LFS_SOURCE_SITE_CURRENT()));
                 if (auto s = document.edit_view().dom().set("render_settings.environment_mode_explicit", true); !s)
                     return lfs::Status::failure(std::move(s).error().with_context(
                         "stage skysphere view explicit flag", LFS_SOURCE_SITE_CURRENT()));

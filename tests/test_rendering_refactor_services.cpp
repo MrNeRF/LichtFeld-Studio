@@ -338,6 +338,50 @@ namespace lfs::vis {
         ASSERT_TRUE(hdri_dom.set("render_settings.environment_mode", 1));
         EXPECT_TRUE(project::isProjectEnvironmentModeExplicit(
             *hdri_dom.get_json("render_settings"), EnvironmentBackgroundMode::Equirectangular));
+
+        // Skysphere mode keeps legacy environment_mode within [0, 1] for v0.5.4 compatibility
+        // while preserving Skysphere round-trip, legacy 2 reads, and older-reader Equirectangular edits.
+        RenderSettings sky_settings;
+        sky_settings.environment_mode = EnvironmentBackgroundMode::Skysphere;
+        const auto sky_json = project::renderSettingsToProjectJson(sky_settings);
+        ASSERT_TRUE(sky_json.contains("environment_mode"));
+        EXPECT_EQ(sky_json.at("environment_mode").get<int>(), 0);
+        EXPECT_EQ(sky_json.at("environment_mode_skysphere").get<bool>(), true);
+        const auto sky_restored = project::renderSettingsFromProjectJson(sky_json);
+        ASSERT_TRUE(sky_restored);
+        EXPECT_EQ(sky_restored->environment_mode, EnvironmentBackgroundMode::Skysphere);
+
+        // Legacy nightly project that wrote environment_mode == 2 without the boolean flag still loads.
+        auto legacy_two_json = sky_json;
+        legacy_two_json["environment_mode"] = 2;
+        legacy_two_json.erase("environment_mode_skysphere");
+        const auto legacy_two_restored = project::renderSettingsFromProjectJson(legacy_two_json);
+        ASSERT_TRUE(legacy_two_restored);
+        EXPECT_EQ(legacy_two_restored->environment_mode, EnvironmentBackgroundMode::Skysphere);
+
+        // If an older build switches environment_mode to Equirectangular (1) while retaining
+        // environment_mode_skysphere == true, Equirectangular wins.
+        auto older_edited_json = sky_json;
+        older_edited_json["environment_mode"] = 1;
+        const auto older_edited_restored = project::renderSettingsFromProjectJson(older_edited_json);
+        ASSERT_TRUE(older_edited_restored);
+        EXPECT_EQ(older_edited_restored->environment_mode, EnvironmentBackgroundMode::Equirectangular);
+
+        // Switching from Skysphere back to SolidColor clears environment_mode_skysphere on merge.
+        auto merged_dom = view_dom;
+        ASSERT_TRUE(lfs::io::project::merge_session_chapter_known_state(
+            merged_dom, lfs::io::JsonChapterDom::Json{{"render_settings", sky_json}}));
+        RenderSettings solid_settings;
+        solid_settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
+        ASSERT_TRUE(lfs::io::project::merge_session_chapter_known_state(
+            merged_dom,
+            lfs::io::JsonChapterDom::Json{{"render_settings", project::renderSettingsToProjectJson(solid_settings)}}));
+        const auto cleared_json = merged_dom.get_json("render_settings");
+        ASSERT_TRUE(cleared_json.has_value());
+        EXPECT_EQ(cleared_json->at("environment_mode_skysphere").get<bool>(), false);
+        const auto cleared_restored = project::renderSettingsFromProjectJson(*cleared_json);
+        ASSERT_TRUE(cleared_restored);
+        EXPECT_EQ(cleared_restored->environment_mode, EnvironmentBackgroundMode::SolidColor);
     }
 
     TEST(EnvironmentCompositingTest, SkyboxBasisFollowsOwningTrainingNodeAndVideoCompositeSupportsSkybox) {

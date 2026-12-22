@@ -620,6 +620,7 @@ namespace lfs::vis::gui {
             } else {
                 publication.published_render["environment_mode"] =
                     static_cast<int>(EnvironmentBackgroundMode::SolidColor);
+                publication.published_render["environment_mode_skysphere"] = false;
             }
         }
         verifyGalleryProjectCommit(source.source_path, commit_uuid);
@@ -718,8 +719,15 @@ namespace lfs::vis::gui {
         if (request.skybox_sh) {
             // Exposure, rotation, and basis are baked into environment.lfsenv for gallery HDR playback.
             render["environment_mode"] = static_cast<int>(EnvironmentBackgroundMode::Equirectangular);
+            render["environment_mode_skysphere"] = false;
             render["environment_exposure"] = 0.0;
             render["environment_rotation_degrees"] = 0.0;
+        } else {
+            if (render.contains("environment_mode") && render["environment_mode"].is_number_integer() &&
+                render["environment_mode"].get<int>() == static_cast<int>(EnvironmentBackgroundMode::Skysphere)) {
+                render["environment_mode"] = static_cast<int>(EnvironmentBackgroundMode::SolidColor);
+            }
+            render["environment_mode_skysphere"] = false;
         }
         checked(document.edit_view().dom().set_json("render_settings", render));
         auto published_camera =

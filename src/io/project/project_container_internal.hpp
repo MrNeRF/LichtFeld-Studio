@@ -27,7 +27,8 @@
 
 namespace lfs::io::project {
     struct ChunkInfo;
-}
+    class ProjectReader;
+} // namespace lfs::io::project
 
 namespace lfs::io::project::detail {
 
@@ -64,6 +65,17 @@ namespace lfs::io::project::detail {
     [[nodiscard]] lfs::Result<std::uint64_t>
     checked_multiply(std::uint64_t lhs, std::uint64_t rhs, const std::filesystem::path& path,
                      std::uint64_t field_offset, std::string_view field);
+
+    // Normalizes a canonical persisted VIEW v1 (JSON schema version 1) payload
+    // whose render_settings.environment_mode is legacy 2 (Skysphere) into
+    // environment_mode = 0 + environment_mode_skysphere = true for v0.5.4
+    // compatibility. Returns std::nullopt for non-canonical rows, non-JSON
+    // payloads, other schema versions, or non-mode-2 chapters.
+    [[nodiscard]] lfs::Result<std::optional<std::vector<std::byte>>>
+    normalize_legacy_view_v1_payload(const ProjectReader& source,
+                                     const ChunkInfo& row,
+                                     const std::filesystem::path& error_path,
+                                     std::string_view error_field);
 
     class NativeFile {
     public:

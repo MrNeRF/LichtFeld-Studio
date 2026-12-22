@@ -459,6 +459,45 @@ namespace lfs::io::project {
             ChunkWriteOptions options;
         };
 
+        struct NormalizedPersistedView {
+            ChunkKey key;
+            std::vector<std::byte> bytes;
+            ChunkWriteOptions options;
+            ViewSessionChapter chapter;
+        };
+
+        lfs::Result<std::optional<NormalizedPersistedView>>
+        prepare_persisted_legacy_view_normalization(const ProjectReader& source_reader,
+                                                    const lfs::core::Uuid& project_uuid) {
+            const ChunkKey view_key{FOURCC_VIEW, project_uuid};
+            const ChunkInfo* view_row = source_reader.find(FOURCC_VIEW, project_uuid);
+            if (!view_row || !view_row->is_live() || view_row->chunk_version != 1) {
+                return std::optional<NormalizedPersistedView>{};
+            }
+            auto normalized = detail::normalize_legacy_view_v1_payload(
+                source_reader, *view_row, source_reader.path(), "project.view_normalize");
+            if (!normalized) {
+                return std::move(normalized).error();
+            }
+            if (!*normalized) {
+                return std::optional<NormalizedPersistedView>{};
+            }
+            auto chapter = ViewSessionChapter::from_bytes(**normalized);
+            if (!chapter) {
+                return std::move(chapter).error();
+            }
+            return std::optional<NormalizedPersistedView>(NormalizedPersistedView{
+                .key = view_key,
+                .bytes = std::move(**normalized),
+                .options = ChunkWriteOptions{
+                    .chunk_version = view_row->chunk_version,
+                    .compression = view_row->compression,
+                    .block_crcs = view_row->block_crc_table.has_value(),
+                },
+                .chapter = std::move(*chapter),
+            });
+        }
+
         lfs::Result<std::uint64_t>
         preflight_bytes(const std::map<ChunkKey, EncodedChunk, ChunkKeyLess>& chunks) {
             std::uint64_t total = 0;
@@ -3403,6 +3442,26 @@ namespace lfs::io::project {
         commit.extra_writer_capabilities |=
             impl_->source_reader->commit().required_writer_capabilities;
         commit.extra_writer_capabilities.set(OPAQUE_CHUNK_PRESERVATION);
+        auto normalized_view_result =
+            prepare_persisted_legacy_view_normalization(*impl_->source_reader, impl_->project_uuid);
+        if (!normalized_view_result) {
+            return std::move(normalized_view_result).error();
+        }
+        auto normalized_view = std::move(*normalized_view_result);
+        std::optional<PreparedChunk> prepared_view;
+        if (normalized_view) {
+            auto prepared = ProjectWriter::prepare_chunk(
+                normalized_view->bytes, normalized_view->options);
+            if (!prepared) {
+                return std::move(prepared).error();
+            }
+            auto total = checked_add(planned_bytes, prepared->stored_bytes(), "project.dataset_embed");
+            if (!total) {
+                return std::move(total).error();
+            }
+            planned_bytes = *total;
+            prepared_view = std::move(*prepared);
+        }
         if (auto planned = writer.plan_commit(commit); !planned) {
             return std::move(planned).error();
         }
@@ -3425,6 +3484,12 @@ namespace lfs::io::project {
         }
         for (const auto& row : impl_->source_reader->chunks()) {
             if (!row.is_live() || row.key == parameters_key) {
+                continue;
+            }
+            if (prepared_view && normalized_view && row.key == normalized_view->key) {
+                if (auto written = writer.write_prepared_chunk(row.key, *prepared_view); !written) {
+                    return std::move(written).error();
+                }
                 continue;
             }
             if (row.key.fourcc == FOURCC_DSRC &&
@@ -3639,6 +3704,13 @@ namespace lfs::io::project {
             return std::move(committed).error();
         }
         impl_->parameters = std::move(*staged_parameters);
+        if (normalized_view) {
+            impl_->content_hashes.insert_or_assign(
+                normalized_view->key, xxh3_128(normalized_view->bytes));
+            if (!impl_->dirty.contains(normalized_view->key)) {
+                impl_->view = std::move(normalized_view->chapter);
+            }
+        }
         if (auto refreshed = impl_->refresh_source_rows(
                 *impl_->source_path, impl_->source_reader->reader_options());
             !refreshed) {
@@ -3648,7 +3720,7 @@ namespace lfs::io::project {
         report.generation = impl_->generation;
         report.commit_uuid = impl_->source_reader->commit().commit_uuid;
         report.snapshot_uuid = impl_->source_reader->commit().snapshot_uuid;
-        report.rewritten_chunks = sources.size() + 1;
+        report.rewritten_chunks = sources.size() + 1 + (prepared_view ? 1 : 0);
         return report;
     }
 
@@ -4167,10 +4239,32 @@ namespace lfs::io::project {
             impl_->source_reader->commit().required_reader_capabilities;
         commit.extra_writer_capabilities =
             impl_->source_reader->commit().required_writer_capabilities;
+        auto normalized_view_result =
+            prepare_persisted_legacy_view_normalization(*impl_->source_reader, impl_->project_uuid);
+        if (!normalized_view_result) {
+            return std::move(normalized_view_result).error();
+        }
+        auto normalized_view = std::move(*normalized_view_result);
+        std::optional<PreparedChunk> prepared_view;
+        std::uint64_t preview_preflight_bytes = png_bytes.size();
+        if (normalized_view) {
+            auto prepared = ProjectWriter::prepare_chunk(
+                normalized_view->bytes, normalized_view->options);
+            if (!prepared) {
+                return std::move(prepared).error();
+            }
+            auto total = checked_add(preview_preflight_bytes, prepared->stored_bytes(),
+                                     "save_preview.preflight_bytes");
+            if (!total) {
+                return std::move(total).error();
+            }
+            preview_preflight_bytes = *total;
+            prepared_view = std::move(*prepared);
+        }
         if (auto planned = writer->plan_commit(commit); !planned) {
             return std::move(planned).error();
         }
-        if (auto preflight = writer->preflight(png_bytes.size());
+        if (auto preflight = writer->preflight(preview_preflight_bytes);
             !preflight) {
             return std::move(preflight).error();
         }
@@ -4201,6 +4295,14 @@ namespace lfs::io::project {
             if (rewritten_preview_key == row.key) {
                 continue;
             }
+            if (prepared_view && normalized_view && row.key == normalized_view->key) {
+                if (auto written = writer->write_prepared_chunk(row.key, *prepared_view);
+                    !written) {
+                    return std::move(written).error();
+                }
+                ++report.rewritten_chunks;
+                continue;
+            }
             auto proof = impl_->source_reader->make_clean_proof(
                 row, DOCUMENT_CLEAN_BASELINE);
             if (!proof) {
@@ -4217,6 +4319,13 @@ namespace lfs::io::project {
             return std::move(committed).error();
         }
         writer.reset();
+        if (normalized_view) {
+            impl_->content_hashes.insert_or_assign(
+                normalized_view->key, xxh3_128(normalized_view->bytes));
+            if (!impl_->dirty.contains(normalized_view->key)) {
+                impl_->view = std::move(normalized_view->chapter);
+            }
+        }
         if (auto refreshed =
                 impl_->refresh_clean_proofs_preserving_dirty(*normalized);
             !refreshed) {
@@ -4665,8 +4774,21 @@ namespace lfs::io::project {
             add_encoded(gui_layout_key, impl_->gui_layout.to_bytes(),
                         json_options());
         }
-        if (impl_->dirty_or_new(view_key)) {
-            add_encoded(view_key, impl_->view.to_bytes(),
+        std::optional<ViewSessionChapter> normalized_view;
+        if (const auto view_version = impl_->view.dom().get<int>("version");
+            view_version && *view_version == 1) {
+            if (const auto env_mode = impl_->view.dom().get<int>("render_settings.environment_mode");
+                env_mode && *env_mode == 2) {
+                normalized_view = impl_->view;
+                if (auto s = normalized_view->dom().set("render_settings.environment_mode", 0); !s)
+                    return std::move(s).error();
+                if (auto s = normalized_view->dom().set("render_settings.environment_mode_skysphere", true); !s)
+                    return std::move(s).error();
+            }
+        }
+        if (normalized_view || impl_->dirty_or_new(view_key)) {
+            const auto& view = normalized_view ? *normalized_view : impl_->view;
+            add_encoded(view_key, view.to_bytes(),
                         json_options());
         }
         if (has_shaders && impl_->dirty_or_new(shader_key))
@@ -5597,6 +5719,8 @@ namespace lfs::io::project {
         impl_->project = std::move(*staged_project);
         if (staged_references)
             impl_->references = std::move(*staged_references);
+        if (normalized_view)
+            impl_->view = std::move(*normalized_view);
         impl_->content_hashes = std::move(hashes);
         if (auto refreshed = impl_->refresh_source_rows(*normalized);
             !refreshed) {
@@ -5712,6 +5836,7 @@ namespace lfs::io::project {
         const auto original_dirty = impl_->dirty;
         const auto original_normalized_source_keys =
             impl_->normalized_source_keys;
+        auto original_view = impl_->view;
         const auto temporary = detail::save_as_staging_path(
             *normalized,
             lfs::core::generate_uuid_v4().to_string());
@@ -6037,12 +6162,14 @@ namespace lfs::io::project {
         };
         const auto restore_original_document =
             [&]() -> lfs::Result<void> {
-            return rebind_preserving_dirty_lazy(
+            auto restored = rebind_preserving_dirty_lazy(
                 original_path,
                 original_project_uuid,
                 original_dirty,
                 original_normalized_source_keys,
                 retained_source);
+            impl_->view = std::move(original_view);
+            return restored;
         };
 
         if (auto rebound =
@@ -6107,6 +6234,7 @@ namespace lfs::io::project {
 
         auto post_save_dirty = impl_->dirty;
         auto post_save_keys = impl_->normalized_source_keys;
+        auto post_save_view = impl_->view;
         if (auto rebound =
                 restore_original_document();
             !rebound) {
@@ -6166,6 +6294,7 @@ namespace lfs::io::project {
             }
             return cause;
         }
+        impl_->view = std::move(post_save_view);
         if (auto finished =
                 detail::finish_atomic_replace(
                     *replacement, *normalized);

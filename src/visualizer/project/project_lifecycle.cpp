@@ -9782,11 +9782,16 @@ namespace lfs::vis::project {
                                         lfs::core::skybox_snapshot_is_non_black(*skybox_snapshot)) {
                                         const auto view_mode =
                                             document->view().dom().get<int>("render_settings.environment_mode");
+                                        const auto view_skysphere =
+                                            document->view().dom().get<bool>("render_settings.environment_mode_skysphere");
                                         const auto view_explicit =
                                             document->view().dom().get<bool>("render_settings.environment_mode_explicit");
+                                        const bool view_is_skysphere =
+                                            (view_mode && *view_mode == 2) ||
+                                            (view_skysphere.value_or(false) && (!view_mode || *view_mode == 0));
                                         const bool legacy_skybox_project =
                                             !view_explicit.has_value() ||
-                                            (view_mode && *view_mode == 2 && !*view_explicit);
+                                            (view_is_skysphere && !*view_explicit);
                                         if (legacy_skybox_project) {
                                             if (const auto bg_id = lfs::core::upsert_skybox_background_node(
                                                     manager->getScene(), *skybox_snapshot);

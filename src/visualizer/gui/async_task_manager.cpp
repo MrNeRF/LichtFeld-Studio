@@ -2579,6 +2579,7 @@ namespace lfs::vis::gui {
                     } else {
                         publication.published_render["environment_mode"] =
                             static_cast<int>(EnvironmentBackgroundMode::SolidColor);
+                        publication.published_render["environment_mode_skysphere"] = false;
                     }
                 } else if (environmentBackgroundEnabled(settings)) {
                     publication.environment_source = core::utf8_to_path(settings.environment_map_path);

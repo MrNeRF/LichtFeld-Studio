@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "io/json_chapter_dom.hpp"
 #include "io/project_container.hpp"
 
 #include "core/logger.hpp"
@@ -2257,6 +2258,73 @@ namespace lfs::io::project {
         }
     } // namespace
 
+    namespace detail {
+
+        lfs::Result<std::optional<std::vector<std::byte>>>
+        normalize_legacy_view_v1_payload(const ProjectReader& source,
+                                         const ChunkInfo& row,
+                                         const std::filesystem::path& error_path,
+                                         const std::string_view error_field) {
+            if (!row.is_live() || row.key.fourcc != FOURCC_VIEW ||
+                row.key.instance_uuid != source.superblock().project_uuid ||
+                row.chunk_version != 1) {
+                return std::optional<std::vector<std::byte>>{};
+            }
+            auto raw = source.read_chunk(row);
+            if (!raw) {
+                return std::move(raw).error();
+            }
+            std::span<const std::byte> json_span(*raw);
+            if (json_span.size() >= 3 &&
+                json_span[0] == std::byte{0xEF} &&
+                json_span[1] == std::byte{0xBB} &&
+                json_span[2] == std::byte{0xBF}) {
+                json_span = json_span.subspan(3);
+            }
+            const auto first_non_ws = std::ranges::find_if(json_span, [](const std::byte b) {
+                const auto c = static_cast<unsigned char>(b);
+                return c != ' ' && c != '\t' && c != '\r' && c != '\n';
+            });
+            if (first_non_ws == json_span.end() || *first_non_ws != std::byte{'{'}) {
+                return std::optional<std::vector<std::byte>>{};
+            }
+            auto parsed = JsonChapterDom::from_bytes(*raw);
+            if (!parsed) {
+                return std::move(parsed).error();
+            }
+            if (const auto version = parsed->get<int>("version"); !version || *version != 1) {
+                return std::optional<std::vector<std::byte>>{};
+            }
+            const auto env_mode = parsed->get<int>("render_settings.environment_mode");
+            if (!env_mode || *env_mode != 2) {
+                return std::optional<std::vector<std::byte>>{};
+            }
+            if (auto set = parsed->set("render_settings.environment_mode", 0); !set) {
+                return std::move(set).error();
+            }
+            if (auto set = parsed->set("render_settings.environment_mode_skysphere", true); !set) {
+                return std::move(set).error();
+            }
+            try {
+                return std::optional<std::vector<std::byte>>(parsed->to_bytes());
+            } catch (const std::bad_alloc&) {
+                return project_error(
+                    lfs::ErrorCode::ResourceExhausted,
+                    "Not enough memory to normalize the project view chapter.",
+                    "memory allocation failed while serializing normalized VIEW chapter",
+                    error_path, std::nullopt, error_field);
+            } catch (const std::exception& error) {
+                // LFS-CENSUS-OK(empty-catch): converts serializer exception into a typed IO error.
+                return project_error(
+                    lfs::ErrorCode::InvalidArgument,
+                    "The project view chapter could not be normalized.",
+                    std::format("VIEW chapter serialization failed: {}", error.what()),
+                    error_path, std::nullopt, error_field);
+            }
+        }
+
+    } // namespace detail
+
     lfs::Result<PreparedChunk>
     ProjectWriter::prepare_chunk(const std::span<const std::byte> payload,
                                  const ChunkWriteOptions& options) {
@@ -3743,12 +3811,73 @@ namespace lfs::io::project {
                    !(row.key.fourcc == FOURCC_CKPT &&
                      std::ranges::find(options.excluded_checkpoints, row.key.instance_uuid) != options.excluded_checkpoints.end());
         };
+        std::vector<std::byte> normalized_view_bytes;
+        std::optional<ChunkKey> prepared_proj_key;
+        std::optional<PreparedChunk> prepared_proj_override;
+        std::optional<ChunkKey> prepared_view_key;
+        std::optional<PreparedChunk> prepared_view_override;
         for (const ChunkInfo& row : source_result->chunks()) {
             if (!keep_row(row)) {
                 continue;
             }
+            if (row.key.fourcc == FOURCC_PROJ &&
+                row.key.instance_uuid == source_result->superblock().project_uuid &&
+                row.chunk_version == 1 &&
+                !options.project_chapter_override.empty() && !prepared_proj_override) {
+                auto prepared = ProjectWriter::prepare_chunk(
+                    options.project_chapter_override,
+                    ChunkWriteOptions{.chunk_version = row.chunk_version,
+                                      .compression = row.compression,
+                                      .block_crcs = row.block_crc_table.has_value()});
+                if (!prepared) {
+                    return status_failure(std::move(prepared).error());
+                }
+                prepared_proj_key = row.key;
+                prepared_proj_override = std::move(*prepared);
+                continue;
+            }
+            if (row.key.fourcc == FOURCC_VIEW &&
+                row.key.instance_uuid == source_result->superblock().project_uuid &&
+                row.chunk_version == 1 && !prepared_view_override) {
+                auto normalized = detail::normalize_legacy_view_v1_payload(
+                    *source_result, row, path, "compaction.view_normalize");
+                if (!normalized) {
+                    return status_failure(std::move(normalized).error());
+                }
+                if (*normalized) {
+                    normalized_view_bytes = std::move(**normalized);
+                    auto prepared = ProjectWriter::prepare_chunk(
+                        normalized_view_bytes,
+                        ChunkWriteOptions{.chunk_version = row.chunk_version,
+                                          .compression = row.compression,
+                                          .block_crcs = row.block_crc_table.has_value()});
+                    if (!prepared) {
+                        return status_failure(std::move(prepared).error());
+                    }
+                    prepared_view_key = row.key;
+                    prepared_view_override = std::move(*prepared);
+                }
+            }
+        }
+        if (!options.project_chapter_override.empty() && !prepared_proj_override) {
+            return status_failure(writer_error(
+                lfs::ErrorCode::NotFound, path,
+                "The project metadata chapter could not be updated.",
+                "compaction project_chapter_override has no matching canonical PROJ v1 row",
+                "compaction.proj_override"));
+        }
+        for (const ChunkInfo& row : source_result->chunks()) {
+            if (!keep_row(row)) {
+                continue;
+            }
+            const std::uint64_t row_bytes =
+                prepared_proj_override && prepared_proj_key && row.key == *prepared_proj_key
+                    ? prepared_proj_override->stored_bytes()
+                : prepared_view_override && prepared_view_key && row.key == *prepared_view_key
+                    ? prepared_view_override->stored_bytes()
+                    : row.stored_bytes;
             auto next = detail::checked_add(
-                planned_bytes, row.key.fourcc == FOURCC_PROJ && !options.project_chapter_override.empty() ? options.project_chapter_override.size() : row.stored_bytes, path, row.payload_offset,
+                planned_bytes, row_bytes, path, row.payload_offset,
                 "compaction.planned_payload_bytes");
             if (!next) {
                 return status_failure(std::move(next).error());
@@ -3776,37 +3905,38 @@ namespace lfs::io::project {
                         "the caller requested cancellation while copying payloads",
                         "compaction.cancel"));
                 }
-                if (source_row.key.fourcc == FOURCC_PROJ && !options.project_chapter_override.empty()) {
-                    if (auto written = writer.write_chunk(source_row.key, options.project_chapter_override,
-                                                          ChunkWriteOptions{.chunk_version = source_row.chunk_version,
-                                                                            .compression = source_row.compression});
+                if (prepared_proj_override && prepared_proj_key && source_row.key == *prepared_proj_key) {
+                    if (auto written = writer.write_prepared_chunk(source_row.key, *prepared_proj_override);
                         !written)
                         return written;
-                    ++copied_rows;
-                    continue;
+                } else if (prepared_view_override && prepared_view_key && source_row.key == *prepared_view_key) {
+                    if (auto written = writer.write_prepared_chunk(source_row.key, *prepared_view_override);
+                        !written)
+                        return written;
+                } else {
+                    auto copied =
+                        writer.impl_->copy_stored_chunk(*source_result, source_row);
+                    if (!copied) {
+                        writer.impl_->poisoned = true;
+                        return status_failure(std::move(copied).error());
+                    }
+                    if (source_result->preview().has_value() &&
+                        source_row.key.fourcc == FOURCC_THMB &&
+                        source_row.payload_offset ==
+                            source_result->preview()->offset &&
+                        source_row.stored_bytes ==
+                            source_result->preview()->bytes) {
+                        assert(copied->compression == Compression::Stored);
+                        writer.impl_->preview_locator = PreviewLocator{
+                            .offset = copied->payload_offset,
+                            .bytes =
+                                static_cast<std::uint32_t>(copied->stored_bytes),
+                            .format = PreviewFormat::Png,
+                        };
+                    }
+                    writer.impl_->rows[copied->key] = std::move(*copied);
+                    writer.impl_->touched.insert(source_row.key);
                 }
-                auto copied =
-                    writer.impl_->copy_stored_chunk(*source_result, source_row);
-                if (!copied) {
-                    writer.impl_->poisoned = true;
-                    return status_failure(std::move(copied).error());
-                }
-                if (source_result->preview().has_value() &&
-                    source_row.key.fourcc == FOURCC_THMB &&
-                    source_row.payload_offset ==
-                        source_result->preview()->offset &&
-                    source_row.stored_bytes ==
-                        source_result->preview()->bytes) {
-                    assert(copied->compression == Compression::Stored);
-                    writer.impl_->preview_locator = PreviewLocator{
-                        .offset = copied->payload_offset,
-                        .bytes =
-                            static_cast<std::uint32_t>(copied->stored_bytes),
-                        .format = PreviewFormat::Png,
-                    };
-                }
-                writer.impl_->rows[copied->key] = std::move(*copied);
-                writer.impl_->touched.insert(source_row.key);
                 ++copied_rows;
                 if (options.progress) {
                     options.progress(

@@ -1567,6 +1567,31 @@ namespace lfs::io::project {
         if (!project) {
             return std::move(project).error();
         }
+        const ChunkKey view_key{FOURCC_VIEW, old_project_uuid};
+        std::vector<std::byte> normalized_view_bytes;
+        std::optional<PreparedChunk> prepared_view_override;
+        if (const auto view_row = selected_rows.find(view_key);
+            view_row != selected_rows.end() && view_row->second.chunk_version == 1) {
+            auto normalized = detail::normalize_legacy_view_v1_payload(
+                *selected_reader, view_row->second, path, "restore.view_normalize");
+            if (!normalized) {
+                return std::move(normalized).error();
+            }
+            if (*normalized) {
+                normalized_view_bytes = std::move(**normalized);
+                auto prepared = ProjectWriter::prepare_chunk(
+                    normalized_view_bytes,
+                    ChunkWriteOptions{
+                        .chunk_version = view_row->second.chunk_version,
+                        .compression = view_row->second.compression,
+                        .block_crcs = (view_row->second.flags & HAS_BLOCK_CRCS) != 0,
+                    });
+                if (!prepared) {
+                    return std::move(prepared).error();
+                }
+                prepared_view_override = std::move(*prepared);
+            }
+        }
         if (replace_source) {
             // Restore in place appends the selected state. The catalog identity
             // and other saves stay available until the user removes/compacts them.
@@ -1591,10 +1616,14 @@ namespace lfs::io::project {
             std::uint64_t bytes = restored_project.size();
             for (const auto& [key, row] : selected_rows) {
                 if (key != project_row->first) {
-                    if (row.stored_bytes > std::numeric_limits<std::uint64_t>::max() - bytes)
+                    const auto row_bytes =
+                        prepared_view_override && key == view_key
+                            ? prepared_view_override->stored_bytes()
+                            : row.stored_bytes;
+                    if (row_bytes > std::numeric_limits<std::uint64_t>::max() - bytes)
                         return fail<ProjectInspectorCard>(lfs::ErrorCode::ResourceExhausted, path,
                                                           "The restored project is too large.", "restore payload byte total overflowed", "restore.preflight");
-                    bytes += row.stored_bytes;
+                    bytes += row_bytes;
                 }
             }
             auto recovery = backup_locked_project_file(path);
@@ -1625,6 +1654,9 @@ namespace lfs::io::project {
             for (const auto& [key, row] : selected_rows) {
                 if (key == project_row->first) {
                     if (auto written = writer.write_chunk(key, restored_project); !written)
+                        return std::move(written).error();
+                } else if (prepared_view_override && key == view_key) {
+                    if (auto written = writer.write_prepared_chunk(key, *prepared_view_override); !written)
                         return std::move(written).error();
                 } else if (is_selected_preview(row)) {
                     if (auto copied = writer.copy_chunk_verbatim(*selected_reader, row); !copied)
@@ -1659,9 +1691,10 @@ namespace lfs::io::project {
         const auto rewritten_project = project->to_bytes();
         std::uint64_t planned_bytes = 0;
         for (const auto& [key, row] : selected_rows) {
-            (void)key;
             const auto bytes = row.key == project_row->first
                                    ? rewritten_project.size()
+                               : prepared_view_override && key == view_key
+                                   ? prepared_view_override->stored_bytes()
                                    : row.stored_bytes;
             if (bytes > std::numeric_limits<std::uint64_t>::max() - planned_bytes) {
                 return fail<ProjectInspectorCard>(
@@ -1732,6 +1765,10 @@ namespace lfs::io::project {
                             .expected_stream_bytes = row.uncompressed_bytes,
                         });
                     !written) {
+                    return std::move(written).error();
+                }
+            } else if (prepared_view_override && old_key == view_key) {
+                if (auto written = writer.write_prepared_chunk(new_key, *prepared_view_override); !written) {
                     return std::move(written).error();
                 }
             } else if (is_selected_preview(row)) {
@@ -3148,10 +3185,45 @@ namespace lfs::io::project {
                     "repair.preview");
             }
         }
+        const ChunkKey view_key{FOURCC_VIEW, reader->superblock().project_uuid};
+        std::vector<std::byte> normalized_view_bytes;
+        std::optional<PreparedChunk> prepared_view_override;
+        if (const ChunkInfo* view_row = reader->find(FOURCC_VIEW, reader->superblock().project_uuid);
+            view_row != nullptr && view_row->is_live() && view_row->chunk_version == 1) {
+            auto normalized = detail::normalize_legacy_view_v1_payload(
+                *reader, *view_row, path, "repair.view_normalize");
+            if (!normalized) {
+                return std::move(normalized).error();
+            }
+            if (*normalized) {
+                normalized_view_bytes = std::move(**normalized);
+                auto prepared = ProjectWriter::prepare_chunk(
+                    normalized_view_bytes,
+                    ChunkWriteOptions{
+                        .chunk_version = view_row->chunk_version,
+                        .compression = view_row->compression,
+                        .block_crcs = (view_row->flags & HAS_BLOCK_CRCS) != 0,
+                    });
+                if (!prepared) {
+                    return std::move(prepared).error();
+                }
+                prepared_view_override = std::move(*prepared);
+            }
+        }
         std::uint64_t planned_bytes = 0;
         for (const auto& row : reader->chunks()) {
             if (row.is_live()) {
-                planned_bytes += row.stored_bytes;
+                const auto row_bytes =
+                    prepared_view_override && row.key == view_key
+                        ? prepared_view_override->stored_bytes()
+                        : row.stored_bytes;
+                auto next = detail::checked_add(
+                    planned_bytes, row_bytes, path, row.payload_offset,
+                    "repair.preflight");
+                if (!next) {
+                    return std::move(next).error();
+                }
+                planned_bytes = *next;
             }
         }
         if (auto checked = source_identity->validate(); !checked)
@@ -3189,6 +3261,13 @@ namespace lfs::io::project {
         }
         for (const auto& row : reader->chunks()) {
             if (!row.is_live()) {
+                continue;
+            }
+            if (prepared_view_override && row.key == view_key) {
+                if (auto written = writer->write_prepared_chunk(row.key, *prepared_view_override);
+                    !written) {
+                    return std::move(written).error();
+                }
                 continue;
             }
             if (auto copied = writer->copy_chunk_verbatim(*reader, row); !copied) {

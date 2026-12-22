@@ -701,4 +701,202 @@ namespace {
             preview);
     }
 
+    TEST(ProjectOperations, SaveAndCompactionNormalizeLegacyEnvironmentModeTwo) {
+        TemporaryDirectory temporary;
+        const auto write_legacy_mode_two = [&](const std::filesystem::path& path) {
+            make_document(path);
+            auto doc = require_result(ProjectDocument::open(path));
+            auto legacy_view = doc.view();
+            require_status(legacy_view.dom().set("render_settings.environment_mode", 2));
+            auto reader = require_result(ProjectReader::open(path));
+            const auto* view_row = reader.find(FOURCC_VIEW, reader.superblock().project_uuid);
+            ASSERT_NE(view_row, nullptr);
+            auto writer = require_result(ProjectWriter::append(path));
+            CommitOptions commit;
+            commit.kind = CommitKind::Explicit;
+            commit.commit_uuid = lfs::core::generate_uuid_v4();
+            commit.snapshot_uuid = lfs::core::generate_uuid_v4();
+            commit.wallclock_unix_ns = 1'700'000'000'000'000'000ULL;
+            const auto view_bytes = legacy_view.to_bytes();
+            require_status(writer.plan_commit(commit));
+            require_status(writer.preflight(view_bytes.size()));
+            for (const auto& row : reader.chunks()) {
+                if (row.is_live() && row.key != view_row->key)
+                    require_status(writer.reuse_if_clean(require_result(reader.make_clean_proof(row, 1)), 1));
+            }
+            require_status(writer.write_chunk(view_row->key, view_bytes,
+                                              ChunkWriteOptions{.chunk_version = view_row->chunk_version,
+                                                                .compression = view_row->compression}));
+            require_status(writer.commit());
+            auto verify = require_result(ProjectDocument::open(path));
+            ASSERT_EQ(verify.view().dom().get<int>("render_settings.environment_mode"), 2);
+            ASSERT_FALSE(verify.view().dom().get<bool>("render_settings.environment_mode_skysphere").has_value());
+        };
+        const auto expect_normalized = [](const std::filesystem::path& path) {
+            auto doc = require_result(ProjectDocument::open(path));
+            EXPECT_EQ(doc.view().dom().get<int>("render_settings.environment_mode"), 0);
+            EXPECT_EQ(doc.view().dom().get<bool>("render_settings.environment_mode_skysphere"), true);
+        };
+
+        // 1. ProjectDocument::save normalizes legacy mode 2 directly.
+        const auto direct_save = temporary.path / "direct-save.licht";
+        {
+            auto doc = require_result(ProjectDocument::create(lfs::core::generate_uuid_v4()));
+            require_status(doc.edit_view().dom().set("render_settings.environment_mode", 2));
+            static_cast<void>(require_result(save_document(doc, direct_save)));
+            expect_normalized(direct_save);
+        }
+
+        // 2. Clean copy normalizes legacy mode 2.
+        const auto legacy_copy_src = temporary.path / "legacy-copy-src.licht";
+        const auto legacy_copy_dst = temporary.path / "legacy-copy-dst.licht";
+        write_legacy_mode_two(legacy_copy_src);
+        static_cast<void>(require_result(clean_project_file(legacy_copy_src, legacy_copy_dst)));
+        expect_normalized(legacy_copy_dst);
+
+        // 3. Title-only closed-project edit normalizes legacy mode 2.
+        const auto legacy_title = temporary.path / "legacy-title.licht";
+        write_legacy_mode_two(legacy_title);
+        static_cast<void>(require_result(set_project_title(legacy_title, "Normalized Title")));
+        expect_normalized(legacy_title);
+
+        // 4. In-place cleanup and direct compaction normalize legacy mode 2.
+        const auto legacy_inplace = temporary.path / "legacy-inplace.licht";
+        write_legacy_mode_two(legacy_inplace);
+        static_cast<void>(require_result(clean_project_file(legacy_inplace)));
+        expect_normalized(legacy_inplace);
+
+        const auto legacy_compact_src = temporary.path / "legacy-compact-src.licht";
+        const auto legacy_compact_dst = temporary.path / "legacy-compact-dst.licht";
+        write_legacy_mode_two(legacy_compact_src);
+        require_status(ProjectWriter::compact_to(legacy_compact_src, legacy_compact_dst));
+        expect_normalized(legacy_compact_dst);
+
+        // 5. UTF-8 BOM prefixed VIEW mode 2 still normalizes on compaction.
+        const auto legacy_bom_src = temporary.path / "legacy-bom-src.licht";
+        const auto legacy_bom_dst = temporary.path / "legacy-bom-dst.licht";
+        {
+            make_document(legacy_bom_src);
+            auto doc = require_result(ProjectDocument::open(legacy_bom_src));
+            auto legacy_view = doc.view();
+            require_status(legacy_view.dom().set("render_settings.environment_mode", 2));
+            auto reader = require_result(ProjectReader::open(legacy_bom_src));
+            const auto* view_row = reader.find(FOURCC_VIEW, reader.superblock().project_uuid);
+            ASSERT_NE(view_row, nullptr);
+            auto raw_bytes = legacy_view.to_bytes();
+            std::vector<std::byte> bom_bytes = {std::byte{0xEF}, std::byte{0xBB}, std::byte{0xBF}};
+            bom_bytes.insert(bom_bytes.end(), raw_bytes.begin(), raw_bytes.end());
+            auto writer = require_result(ProjectWriter::append(legacy_bom_src));
+            CommitOptions commit;
+            commit.kind = CommitKind::Explicit;
+            commit.commit_uuid = lfs::core::generate_uuid_v4();
+            commit.snapshot_uuid = lfs::core::generate_uuid_v4();
+            commit.wallclock_unix_ns = 1'700'000'000'000'000'000ULL;
+            require_status(writer.plan_commit(commit));
+            require_status(writer.preflight(bom_bytes.size()));
+            for (const auto& row : reader.chunks()) {
+                if (row.is_live() && row.key != view_row->key)
+                    require_status(writer.reuse_if_clean(require_result(reader.make_clean_proof(row, 1)), 1));
+            }
+            require_status(writer.write_chunk(view_row->key, bom_bytes,
+                                              ChunkWriteOptions{.chunk_version = view_row->chunk_version,
+                                                                .compression = view_row->compression}));
+            require_status(writer.commit());
+        }
+        require_status(ProjectWriter::compact_to(legacy_bom_src, legacy_bom_dst));
+        expect_normalized(legacy_bom_dst);
+
+        // 6. restore_save normalizes historical mode 2 even after a newer non-mode-2 head is saved.
+        const auto legacy_restore_src = temporary.path / "legacy-restore-src.licht";
+        const auto legacy_restore_dst = temporary.path / "legacy-restore-dst.licht";
+        write_legacy_mode_two(legacy_restore_src);
+        const auto historical_gen = require_result(ProjectReader::open(legacy_restore_src)).commit().generation;
+        {
+            auto head_doc = require_result(ProjectDocument::open(legacy_restore_src));
+            require_status(head_doc.edit_view().dom().set("render_settings.environment_mode", 0));
+            require_status(head_doc.edit_view().dom().set("render_settings.environment_mode_skysphere", false));
+            static_cast<void>(require_result(save_document(head_doc, legacy_restore_src)));
+            auto head_check = require_result(ProjectDocument::open(legacy_restore_src));
+            ASSERT_EQ(head_check.view().dom().get<bool>("render_settings.environment_mode_skysphere"), false);
+        }
+        static_cast<void>(require_result(restore_save(legacy_restore_src, historical_gen, legacy_restore_dst)));
+        expect_normalized(legacy_restore_dst);
+        static_cast<void>(require_result(restore_save(legacy_restore_src, historical_gen, legacy_restore_src)));
+        expect_normalized(legacy_restore_src);
+
+        // 7. save_preview normalizes persisted legacy mode 2 without flushing unsaved live VIEW edits.
+        const auto legacy_preview = temporary.path / "legacy-preview.licht";
+        write_legacy_mode_two(legacy_preview);
+        {
+            auto doc = require_result(ProjectDocument::open(legacy_preview));
+            require_status(doc.edit_view().dom().set("render_settings.environment_mode", 1));
+            require_status(doc.edit_view().dom().set("render_settings.environment_mode_skysphere", false));
+            const std::vector<std::byte> png = {
+                std::byte{0x89},
+                std::byte{'P'},
+                std::byte{'N'},
+                std::byte{'G'},
+                std::byte{0x0D},
+                std::byte{0x0A},
+                std::byte{0x1A},
+                std::byte{0x0A},
+            };
+            static_cast<void>(require_result(doc.save_preview(png)));
+            // Unsaved live edit stays intact in memory while disk is normalized from persisted mode 2.
+            EXPECT_EQ(doc.view().dom().get<int>("render_settings.environment_mode"), 1);
+            expect_normalized(legacy_preview);
+        }
+
+        // 8. Future VIEW JSON schema versions are preserved byte-for-byte verbatim on compaction.
+        const auto future_schema_src = temporary.path / "future-schema-src.licht";
+        const auto future_schema_dst = temporary.path / "future-schema-dst.licht";
+        std::vector<std::byte> future_bytes;
+        {
+            make_document(future_schema_src);
+            auto reader = require_result(ProjectReader::open(future_schema_src));
+            const auto* view_row = reader.find(FOURCC_VIEW, reader.superblock().project_uuid);
+            ASSERT_NE(view_row, nullptr);
+            auto future_dom = require_result(lfs::io::JsonChapterDom::parse(
+                R"({"version":2,"render_settings":{"environment_mode":2}})"));
+            future_bytes = future_dom.to_bytes();
+            auto writer = require_result(ProjectWriter::append(future_schema_src));
+            CommitOptions commit;
+            commit.kind = CommitKind::Explicit;
+            commit.commit_uuid = lfs::core::generate_uuid_v4();
+            commit.snapshot_uuid = lfs::core::generate_uuid_v4();
+            commit.wallclock_unix_ns = 1'700'000'000'000'000'000ULL;
+            require_status(writer.plan_commit(commit));
+            require_status(writer.preflight(future_bytes.size()));
+            for (const auto& row : reader.chunks()) {
+                if (row.is_live() && row.key != view_row->key)
+                    require_status(writer.reuse_if_clean(require_result(reader.make_clean_proof(row, 1)), 1));
+            }
+            require_status(writer.write_chunk(view_row->key, future_bytes,
+                                              ChunkWriteOptions{.chunk_version = view_row->chunk_version,
+                                                                .compression = view_row->compression}));
+            require_status(writer.commit());
+        }
+        require_status(ProjectWriter::compact_to(future_schema_src, future_schema_dst));
+        {
+            auto compacted = require_result(ProjectReader::open(future_schema_dst));
+            const auto* view_row = compacted.find(FOURCC_VIEW, compacted.superblock().project_uuid);
+            ASSERT_NE(view_row, nullptr);
+            auto raw = require_result(compacted.read_chunk(*view_row));
+            EXPECT_EQ(raw, future_bytes);
+            auto dom = require_result(lfs::io::JsonChapterDom::from_bytes(raw));
+            EXPECT_EQ(dom.get<int>("version"), 2);
+            EXPECT_EQ(dom.get<int>("render_settings.environment_mode"), 2);
+            EXPECT_FALSE(dom.get<bool>("render_settings.environment_mode_skysphere").has_value());
+        }
+
+        // 9. repair_project normalizes legacy mode 2 when recovering damaged head slots.
+        const auto legacy_repair_src = temporary.path / "legacy-repair-src.licht";
+        const auto legacy_repair_dst = temporary.path / "legacy-repair-dst.licht";
+        write_legacy_mode_two(legacy_repair_src);
+        flip_byte(legacy_repair_src, HEAD_SLOT_OFFSETS[0] + 200);
+        flip_byte(legacy_repair_src, HEAD_SLOT_OFFSETS[1] + 200);
+        static_cast<void>(require_result(repair_project(legacy_repair_src, legacy_repair_dst)));
+        expect_normalized(legacy_repair_dst);
+    }
+
 } // namespace
