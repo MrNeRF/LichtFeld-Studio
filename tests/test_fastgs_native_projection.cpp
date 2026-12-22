@@ -607,6 +607,11 @@ namespace {
                 for (int i = 0; i < w * h; ++i)
                     diff += vals[i] != (shared[static_cast<size_t>(y0 + i / w) * sz + x0 + i % w] ? 1.f : 0.f), zeros += vals[i] == 0.f;
                 EXPECT_TRUE(gate.dtype() == DataType::Float32 && gate.shape() == TensorShape({size_t(h), size_t(w)}) && diff == 0 && zeros > 100);
+                const auto gate_u8 = native_render_validity(cam, ctx, nullptr, DataType::UInt8);
+                EXPECT_EQ(gate_u8.dtype(), DataType::UInt8);
+                EXPECT_TRUE(gate_u8.is_contiguous());
+                if (x0 == 0 && y0 == 0 && w == sz && h == sz)
+                    EXPECT_EQ(gate_u8.data_ptr(), first.data_ptr());
             }
             ctx.forward_ctx.lens = NativeLens{};
             EXPECT_FALSE(native_render_validity(cam, ctx, nullptr).is_valid());

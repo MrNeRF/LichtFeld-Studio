@@ -73,14 +73,28 @@ namespace lfs::training {
 
         [[nodiscard]] bool valid() const noexcept { return count_ > 0; }
         [[nodiscard]] size_t point_count() const noexcept { return count_; }
+        [[nodiscard]] size_t fine_hash_capacity() const noexcept { return fine_voxel_keys_.numel(); }
+        [[nodiscard]] size_t coarse_hash_capacity() const noexcept { return coarse_voxel_keys_.numel(); }
         [[nodiscard]] bool has_oriented_normals() const noexcept { return oriented_normals_; }
         [[nodiscard]] bool has_reflectivity() const noexcept { return reflectivity_.is_valid(); }
         [[nodiscard]] float median_depth_floor() const noexcept { return default_depth_floor_; }
 
         // Projects the LiDAR surfel cloud into `cam` at render size (width, height),
-        // writing metric depth to `depth_out` ([H, W] CUDA float32) and camera-facing
+        // writing metric depth to `depth_out` ([H, W] CUDA float32) and optionally camera-facing
         // unit normals to `normal_out` ([3, H, W] CUDA float32).
         // Returns true if projection executed; uncovered pixels are 0.
+        bool project(const core::Camera& cam,
+                     int width,
+                     int height,
+                     core::Tensor& depth_out,
+                     core::Tensor* normal_out,
+                     cudaStream_t stream = nullptr,
+                     int tile_x_offset = 0,
+                     int tile_y_offset = 0,
+                     int full_width = 0,
+                     int full_height = 0,
+                     core::Tensor* normal_confidence_out = nullptr);
+
         bool project(const core::Camera& cam,
                      int width,
                      int height,
@@ -91,7 +105,18 @@ namespace lfs::training {
                      int tile_y_offset = 0,
                      int full_width = 0,
                      int full_height = 0,
-                     core::Tensor* normal_confidence_out = nullptr);
+                     core::Tensor* normal_confidence_out = nullptr) {
+            return project(cam, width, height, depth_out, &normal_out, stream,
+                           tile_x_offset, tile_y_offset, full_width, full_height,
+                           normal_confidence_out);
+        }
+
+        // Borrows a contiguous Float32 sub-view of `projection_scratch_` at float offset
+        // `offset_floats` when the scratch buffer is already allocated with sufficient capacity.
+        // Callers must guarantee lifetime disjointness from any projection call.
+        [[nodiscard]] core::Tensor borrow_projection_scratch(size_t offset_floats,
+                                                             const core::TensorShape& shape,
+                                                             cudaStream_t stream = nullptr);
 
         // Projects front-most metric LiDAR depth only ([H, W] CUDA float32; 0 = uncovered)
         // using a fast single-pass Z-buffer splat (used by multi-view free-space sweeps).
@@ -158,6 +183,10 @@ namespace lfs::training {
         // as kSolidTransient, revokes their raw subvoxel immunity, excludes their points from
         // future depth/solid projection, and rebuilds the bridge hash. Returns total transient voxels.
         size_t finalize_transient_voxels(cudaStream_t stream = nullptr);
+
+        // Releases transient sky-see-through evidence counters and fine-voxel reverse keys
+        // once the transient-detection window has permanently ended.
+        void release_transient_evidence();
 
         // Evaluates the analytic signed distance phi(x) of the LiDAR Solid Field at query points
         // `points` ([Q, 3] CUDA float32), writing signed distance to `phi_out` ([Q] float32) and
@@ -388,6 +417,7 @@ namespace lfs::training {
         void rebuild_bridge_hash(cudaStream_t stream);
         [[nodiscard]] float* ensure_work_buffers(int width, int height, cudaStream_t stream);
         void ensure_sweep_buffers(int width, int height, cudaStream_t stream);
+        void release_sweep_buffers();
         void ensure_freespace_buffers(size_t num_splats, cudaStream_t stream);
 
         Config config_{};

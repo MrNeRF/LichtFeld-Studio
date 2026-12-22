@@ -1509,6 +1509,7 @@ namespace lfs::training {
 
         rebuild_bridge_hash(stream);
         LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+        release_sweep_buffers();
         LOG_INFO("LiDAR Solid Field initialized: %zu / %zu fine voxels SOLID (%.1f%%), %zu planar bridge cells (0.50m)",
                  num_solid_surfels_, num_fine_surfels_,
                  num_fine_surfels_ > 0
@@ -1711,6 +1712,13 @@ namespace lfs::training {
                      num_transient_surfels_ - prev_trans, num_bridge_surfels_);
         }
         return num_transient_surfels_;
+    }
+
+    void LidarPriorProjector::release_transient_evidence() {
+        fine_has_behind_ = {};
+        fine_sky_vis_cnt_ = {};
+        fine_sky_see_through_cnt_ = {};
+        fine_keys_by_vid_ = {};
     }
 
     bool LidarPriorProjector::query_solid_phi(const core::Tensor& points,

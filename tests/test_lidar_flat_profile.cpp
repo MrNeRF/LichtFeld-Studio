@@ -5817,4 +5817,74 @@ namespace {
         EXPECT_NEAR(gu[3], -kWeight, 1e-5f); // T=0.20 boundary -> u=1, full weight
     }
 
+    TEST(LidarFlatProfileTest, LidarProjectorCompactionOptionalNormalAndScratchBorrow) {
+        // Dense multi-point-per-voxel planar wall (~100k points in ~4000 fine voxels / ~250 coarse voxels):
+        // initial hash capacities (next_pow2(count*4)=524288 fine, next_pow2(count*2)=262144 coarse)
+        // must compact to 65536 slots while preserving zero overflow and exact support-shell behavior.
+        std::vector<float> pts;
+        pts.reserve(100000 * 3);
+        for (int iy = -150; iy < 150; ++iy) {
+            for (int ix = -150; ix < 150; ++ix) {
+                pts.push_back(static_cast<float>(ix) * 0.01f);
+                pts.push_back(static_cast<float>(iy) * 0.01f);
+                pts.push_back(2.0f);
+            }
+        }
+        const size_t n_pts = pts.size() / 3;
+        ASSERT_EQ(n_pts, 90000u);
+
+        LidarPriorProjector projector;
+        LidarPriorProjector::Config cfg{};
+        cfg.radius_scale = 1.4f;
+        cfg.min_radius = 0.03f;
+        ASSERT_TRUE(projector.initialize(Tensor::from_vector(pts, {n_pts, 3}, Device::CUDA), Tensor(), cfg));
+        EXPECT_EQ(projector.voxel_hash_overflow_count(), 0u);
+        EXPECT_LT(projector.fine_hash_capacity(), 524288u);
+        EXPECT_LT(projector.coarse_hash_capacity(), 262144u);
+        EXPECT_EQ(projector.fine_hash_capacity(), 65536u);
+        EXPECT_EQ(projector.coarse_hash_capacity(), 65536u);
+        EXPECT_GT(projector.fine_surfel_count(), 1000u);
+        EXPECT_GT(projector.coarse_surfel_count(), 100u);
+
+        // Support shell must still preserve an on-wall splat and kill an off-wall floater.
+        Tensor means = Tensor::from_vector({0.25f, -0.30f, 2.01f, 0.0f, 0.0f, 9.0f}, {2, 3}, Device::CUDA);
+        Tensor raw_op = Tensor::from_vector({2.0f, 2.0f}, {2, 1}, Device::CUDA);
+        Tensor scales = Tensor::full({2, 3}, std::log(0.02f), Device::CUDA);
+        Tensor rots = Tensor::from_vector({1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}, {2, 4}, Device::CUDA);
+        Tensor frozen = Tensor::zeros_bool({2}, Device::CUDA);
+        Tensor deleted = Tensor::zeros_bool({2}, Device::CUDA);
+        const size_t killed = projector.enforce_support_shell(
+            means, raw_op, scales, rots, frozen, deleted, /*allow_distant_sky=*/false, nullptr,
+            /*project_surface=*/true, /*readback_count=*/true);
+        EXPECT_EQ(killed, 1u);
+
+        // Optional-normal projection (normal_out == nullptr) must produce bit-identical depth_out.
+        Camera cam = make_pinhole_camera(96, 96, 90.0f, 90.0f, 48.0f, 48.0f);
+        Tensor depth_full, normal_full, conf_full, depth_only;
+        ASSERT_TRUE(projector.project(cam, 96, 96, depth_full, normal_full, nullptr, 0, 0, 0, 0, &conf_full));
+        ASSERT_TRUE(projector.project(cam, 96, 96, depth_only, nullptr, nullptr, 0, 0, 0, 0, nullptr));
+        cudaDeviceSynchronize();
+        const auto d_full_h = depth_full.cpu().to_vector();
+        const auto d_only_h = depth_only.cpu().to_vector();
+        ASSERT_EQ(d_full_h.size(), d_only_h.size());
+        size_t nonzero = 0;
+        for (size_t i = 0; i < d_full_h.size(); ++i) {
+            EXPECT_EQ(d_full_h[i] == 0.0f, d_only_h[i] == 0.0f) << i;
+            EXPECT_NEAR(d_full_h[i], d_only_h[i], 1e-5f) << i;
+            if (d_only_h[i] > 0.0f)
+                ++nonzero;
+        }
+        EXPECT_GT(nonzero, 1000u);
+
+        // Scratch borrow must return non-overlapping zero-copy views and reject out-of-bounds slices.
+        constexpr size_t kPix = 96u * 96u;
+        auto slice_a = projector.borrow_projection_scratch(0, {3, 96, 96});
+        auto slice_b = projector.borrow_projection_scratch(3 * kPix, {96, 96});
+        auto slice_oob = projector.borrow_projection_scratch(6 * kPix, {2, 96, 96});
+        ASSERT_TRUE(slice_a.is_valid());
+        ASSERT_TRUE(slice_b.is_valid());
+        EXPECT_FALSE(slice_oob.is_valid());
+        EXPECT_EQ(slice_b.ptr<float>(), slice_a.ptr<float>() + 3 * kPix);
+    }
+
 } // namespace

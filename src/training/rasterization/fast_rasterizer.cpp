@@ -457,11 +457,20 @@ namespace lfs::training {
         assert(ctx.width > 0 && ctx.height > 0 && ctx.tile_x_offset >= 0 && ctx.tile_y_offset >= 0);
         assert(ctx.tile_x_offset + ctx.width <= camera.image_width() &&
                ctx.tile_y_offset + ctx.height <= camera.image_height());
-        return native_lens_validity(camera, ctx.forward_ctx.lens, stream)
-            .slice(0, ctx.tile_y_offset, ctx.tile_y_offset + ctx.height)
-            .slice(1, ctx.tile_x_offset, ctx.tile_x_offset + ctx.width)
-            .to(dtype)
-            .contiguous();
+        auto validity = native_lens_validity(camera, ctx.forward_ctx.lens, stream);
+        if (!validity.is_valid())
+            return {};
+        if (ctx.tile_x_offset != 0 || ctx.tile_y_offset != 0 ||
+            ctx.width != camera.image_width() || ctx.height != camera.image_height()) {
+            validity = validity
+                           .slice(0, ctx.tile_y_offset, ctx.tile_y_offset + ctx.height)
+                           .slice(1, ctx.tile_x_offset, ctx.tile_x_offset + ctx.width);
+        }
+        if (validity.dtype() != dtype)
+            validity = validity.to(dtype);
+        if (!validity.is_contiguous())
+            validity = validity.contiguous();
+        return validity;
     }
 
     /**
@@ -1481,6 +1490,10 @@ namespace lfs::training {
                !fast_rasterizer_thread_caches.alpha.is_valid() &&
                !fast_rasterizer_thread_caches.depth.is_valid() &&
                !fast_rasterizer_thread_caches.normal.is_valid();
+    }
+
+    void release_fast_rasterizer_normal_cache() noexcept {
+        fast_rasterizer_thread_caches.normal = {};
     }
 
     void release_fastgs_sort_workspace_buffers() noexcept {

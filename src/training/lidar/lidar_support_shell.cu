@@ -17,6 +17,81 @@ namespace lfs::training {
 
     namespace {
 
+        __global__ void count_occupied_voxel_keys_kernel(
+            const uint64_t* __restrict__ table,
+            const size_t cap,
+            int32_t* __restrict__ occupied_out) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            const bool occupied = (i < cap) && (table[i] != kEmptyVoxelKey);
+            const unsigned int mask = __ballot_sync(0xFFFFFFFFu, occupied);
+            if ((threadIdx.x & 31) == 0 && mask != 0u) {
+                atomicAdd(occupied_out, __popc(mask));
+            }
+        }
+
+        __global__ void rehash_voxel_keys_kernel(
+            const uint64_t* __restrict__ src_table,
+            const size_t src_cap,
+            uint64_t* __restrict__ dst_table,
+            const size_t dst_mask,
+            int32_t* __restrict__ overflow_count) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= src_cap)
+                return;
+            const uint64_t key = src_table[i];
+            if (key == kEmptyVoxelKey)
+                return;
+            voxel_hash_insert(dst_table, dst_mask, key, overflow_count);
+        }
+
+        void compact_voxel_hash_table(
+            core::Tensor& keys_table,
+            size_t& hash_mask,
+            core::Tensor& scratch_i32,
+            const cudaStream_t stream,
+            const char* tag) {
+            const size_t cur_cap = keys_table.numel();
+            if (!keys_table.is_valid() || cur_cap <= 65536) {
+                return;
+            }
+            LFS_CUDA_CHECK(cudaMemsetAsync(scratch_i32.data_ptr(), 0, sizeof(int32_t), stream));
+            const int blocks = static_cast<int>((cur_cap + kThreads - 1) / kThreads);
+            count_occupied_voxel_keys_kernel<<<blocks, kThreads, 0, stream>>>(
+                reinterpret_cast<const uint64_t*>(keys_table.data_ptr()), cur_cap,
+                scratch_i32.ptr<int32_t>());
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.count_hash_keys");
+            int32_t occupied_host = 0;
+            LFS_CUDA_CHECK(cudaMemcpyAsync(&occupied_host, scratch_i32.ptr<int32_t>(), sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, stream));
+            LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+            const size_t occupied = static_cast<size_t>(std::max<int32_t>(0, occupied_host));
+            size_t target_cap = next_power_of_two(std::max<size_t>(65536, occupied * 2));
+            while (target_cap < cur_cap) {
+                core::Tensor compact = core::Tensor::empty({target_cap}, core::Device::CUDA, core::DataType::Int64);
+                compact.set_stream(stream);
+                LFS_CUDA_CHECK(cudaMemsetAsync(compact.data_ptr(), 0xFF, target_cap * sizeof(uint64_t), stream));
+                LFS_CUDA_CHECK(cudaMemsetAsync(scratch_i32.data_ptr(), 0, sizeof(int32_t), stream));
+                rehash_voxel_keys_kernel<<<blocks, kThreads, 0, stream>>>(
+                    reinterpret_cast<const uint64_t*>(keys_table.data_ptr()), cur_cap,
+                    reinterpret_cast<uint64_t*>(compact.data_ptr()), target_cap - 1,
+                    scratch_i32.ptr<int32_t>());
+                LFS_CUDA_LAUNCH_CHECK(stream, "training.lidar_prior.compact_hash");
+                int32_t rehash_overflow = 0;
+                LFS_CUDA_CHECK(cudaMemcpyAsync(&rehash_overflow, scratch_i32.ptr<int32_t>(), sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, stream));
+                LFS_CUDA_CHECK(cudaStreamSynchronize(stream));
+                if (rehash_overflow == 0) {
+                    keys_table = std::move(compact);
+                    hash_mask = target_cap - 1;
+                    LOG_DEBUG("Compacted LiDAR {} voxel hash: {} -> {} slots ({} occupied, {:.1f}% load)",
+                              tag, cur_cap, target_cap, occupied,
+                              100.0 * static_cast<double>(occupied) / static_cast<double>(target_cap));
+                    return;
+                }
+                target_cap *= 2;
+            }
+        }
+
         __global__ void build_visual_voxel_hash_kernel(
             const float* __restrict__ positions,
             const size_t num_points,
@@ -2428,6 +2503,13 @@ namespace lfs::training {
             LOG_WARN("LiDAR voxel hash overflowed (fine=%d at cap=%zu, coarse=%d at cap=%zu)",
                      overflow_host[0], fine_cap, overflow_host[1], coarse_cap);
         }
+
+        // Compact both hash tables before allocating payload-index arrays so steady-state
+        // capacity tracks actual occupied voxel count rather than worst-case raw point count.
+        compact_voxel_hash_table(fine_voxel_keys_, fine_hash_mask_, overflow_dev, stream, "fine");
+        compact_voxel_hash_table(coarse_voxel_keys_, coarse_hash_mask_, overflow_dev, stream, "coarse");
+        fine_cap = fine_voxel_keys_.numel();
+        coarse_cap = coarse_voxel_keys_.numel();
 
         const float inv_radius_scale = 1.0f / std::max(config_.radius_scale, 0.1f);
 

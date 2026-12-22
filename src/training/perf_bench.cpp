@@ -464,12 +464,15 @@ namespace lfs::training {
                 row.label.find("per_tile_buffers") != std::string::npos ||
                 row.label.find("sorted_indices") != std::string::npos ||
                 row.label.find("sort_workspace_arena") != std::string::npos) {
-                raster_live += std::max(row.live_bytes, row.peak_bytes);
+                raster_live += row.live_bytes;
+            }
+            if (row.live_bytes == 0) {
+                continue;
             }
             diagnostics::PeakSubsystemLine line;
             line.name = row.scope.empty() ? row.label : (row.scope + "." + row.label);
             line.owner = "vram_profiler";
-            line.bytes = std::max(row.live_bytes, row.peak_bytes);
+            line.bytes = row.live_bytes;
             line.state = diagnostics::AttributionState::Nested;
             peak_rows_.push_back(std::move(line));
         }

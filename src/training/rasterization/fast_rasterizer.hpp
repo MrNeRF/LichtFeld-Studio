@@ -343,6 +343,9 @@ namespace lfs::training {
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_fast_rasterizer_thread_local_caches() noexcept;
 
+    // Release only the per-thread cached normal output buffer once normal supervision ends.
+    void release_fast_rasterizer_normal_cache() noexcept;
+
     // Compatibility no-op for callers of the removed FastGS sort TLS cache.
     void release_fastgs_sort_workspace_buffers() noexcept;
 

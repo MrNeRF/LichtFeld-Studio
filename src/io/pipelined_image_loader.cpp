@@ -3652,6 +3652,7 @@ namespace lfs::io {
     }
 
     void PipelinedImageLoader::cold_process_thread_func() {
+        LFS_VRAM_SCOPE("io.image_loader.cold");
         const cudaStream_t sidecar_stream = sidecar_stream_;
         while (running_) {
             PrefetchedImage item;
