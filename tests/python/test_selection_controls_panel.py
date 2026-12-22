@@ -398,6 +398,35 @@ def test_selection_depth_text_fields_commit_like_panel_inputs(selection_controls
     assert far_getter() == "9.00"
 
 
+def test_selection_depth_text_commit_keeps_the_existing_ruler(selection_controls_module):
+    module, state = selection_controls_module
+    state.depth_enabled = True
+    state.depth_near, state.depth_far = 2.0, 7.0
+    panel, model, doc = _mounted_panel(module)
+
+    # A scroll sequence that crosses the original ruler ceiling and returns.
+    for far in (14.0, 7.0):
+        state.depth_far = far
+        panel.update(doc)
+    ruler = _slider(model, "far")
+    assert ruler == (0.0, 20.0, 0.05)
+
+    model.bound_binds["selection_depth_near_str"][1]("3")
+    doc.near.emit("change", _InputEventStub(linebreak=True))
+    panel.update(doc)
+
+    assert state.depth_near == 3.0
+    assert state.depth_far == 7.0
+    assert _slider(model, "far") == ruler
+
+    model.bound_binds["selection_depth_far_str"][1]("21")
+    doc.far.emit("change", _InputEventStub(linebreak=True))
+    panel.update(doc)
+
+    assert state.depth_far == 21.0
+    assert _slider(model, "far")[1] >= 21.0
+
+
 def test_selection_depth_text_escape_reverts_pending_edit(selection_controls_module):
     module, state = selection_controls_module
     panel = module.SelectionControlsController()

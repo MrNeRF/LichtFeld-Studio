@@ -431,8 +431,7 @@ class SelectionControlsController:
         return [name for name, value in state_items if previous.get(name) != value]
 
     def _current_slider_ranges(self, *, force_fit=False, expand_key=None):
-        """Both sliders share one stable discrete ruler so editing Near or Far (including
-        Alt+scroll) never moves the opposite slider's thumb."""
+        """Both sliders share a discrete ruler that stays stable within its fitting thresholds."""
         near, far = self._depth_near, self._depth_far
         near_floor = self._depth_near_floor
         prev_step = self._slider_ranges["far"].step if hasattr(self, "_slider_ranges") else 0.0
@@ -730,7 +729,7 @@ class SelectionControlsController:
                     self._set_depth_near(parsed)
                 else:
                     self._set_depth_far(parsed)
-                self._refresh_slider_ranges(force_fit=True)
+                self._refresh_slider_ranges()
         self._sync_depth_text_bufs(force=True)
         self._escape_revert.rebase([key])
 
