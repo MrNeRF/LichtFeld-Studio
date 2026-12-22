@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <span>
 #include <unordered_map>
+#include <vector>
 
 namespace lfs::core::nn::models {
     struct LlmDetEncoded {
@@ -60,8 +61,8 @@ namespace lfs::core::nn::models {
 
         Tensor level_embed_;
         LinearWeights text_projection_;
-        std::array<InputProj, 4> input_proj_{};
-        std::array<LayerWeights, 6> layers_{};
+        std::vector<InputProj> input_proj_;
+        std::vector<LayerWeights> layers_;
         Tensor sine_divisors_vision_;
         Tensor sine_divisors_text_;
         mutable std::unordered_map<uint64_t, GeometryCache> geom_cache_;

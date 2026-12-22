@@ -163,6 +163,7 @@ namespace lfs::core::nn::models {
         if (auto r = load_lin("model.decoder.reference_points_head.layers.1", model.ref_head_1_, compute_dtype); !r)
             return std::move(r.error());
 
+        model.layers_.resize(6);
         for (int i = 0; i < 6; ++i) {
             auto& layer = model.layers_[size_t(i)];
             if (auto r = load_bbox(bbox_prefix(i), layer.bbox); !r)
@@ -213,7 +214,7 @@ namespace lfs::core::nn::models {
                 return decoder_error("Invalid LLMDet decoder spatial extent");
             spatial += size_t(h) * width;
         }
-        if (spatial != vision_in.size(1) || !query_pos_embed_.is_valid())
+        if (spatial != vision_in.size(1) || !query_pos_embed_.is_valid() || layers_.size() != 6)
             return decoder_error("Invalid LLMDet decoder spatial geometry or missing weights");
 
         const bool is_fp16 = compute_dtype_ == DataType::Float16;

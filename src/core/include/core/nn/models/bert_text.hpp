@@ -3,9 +3,9 @@
 #pragma once
 
 #include "core/nn/weight_file.hpp"
-#include <array>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace lfs::core::nn::models {
     // The uncased BERT-base tower used by LLMDet. Like the other native models,
@@ -45,7 +45,7 @@ namespace lfs::core::nn::models {
         Tensor position_embeddings_;
         Tensor token_type_zero_;
         NormWeights embed_norm_;
-        std::array<LayerWeights, 12> layers_{};
+        std::vector<LayerWeights> layers_;
         std::size_t weights_bytes_ = 0;
     };
 } // namespace lfs::core::nn::models

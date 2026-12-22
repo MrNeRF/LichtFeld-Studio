@@ -99,6 +99,7 @@ namespace lfs::core::nn::models {
         model.token_type_zero_ = tte->slice(0, 0, 1).contiguous();
         if (auto r = load_norm("embeddings.LayerNorm", model.embed_norm_); !r)
             return std::move(r.error());
+        model.layers_.resize(12);
         for (int i = 0; i < 12; ++i) {
             const auto p = "encoder.layer." + std::to_string(i);
             auto& layer = model.layers_[size_t(i)];
@@ -144,7 +145,7 @@ namespace lfs::core::nn::models {
             positions.size() != length || !valid_attention(positions, attention_mask) ||
             !std::ranges::all_of(tokens, [](int id) { return id >= 0 && id < 30522; }))
             return bert_error("Invalid or overlong BERT token, position or attention input");
-        if (!word_embeddings_.is_valid())
+        if (!word_embeddings_.is_valid() || layers_.size() != 12)
             return bert_error("BERT text weights are not loaded");
         const auto upload_ids = [](std::span<const int> ids) {
             return Tensor::from_vector(std::vector<int>(ids.begin(), ids.end()), {ids.size()}, Device::CUDA);

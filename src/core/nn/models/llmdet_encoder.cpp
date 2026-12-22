@@ -132,6 +132,7 @@ namespace lfs::core::nn::models {
         model.level_embed_ = std::move(*le);
         if (auto r = load_lin("text_projection", model.text_projection_, compute_dtype); !r)
             return std::move(r.error());
+        model.input_proj_.resize(4);
         for (int s = 0; s < 4; ++s) {
             const auto p = "input_proj_vision." + std::to_string(s);
             auto cw = load_t(p + ".0.weight", compute_dtype);
@@ -145,6 +146,7 @@ namespace lfs::core::nn::models {
             if (auto r = load_norm(p + ".1", model.input_proj_[size_t(s)].norm, compute_dtype); !r)
                 return std::move(r.error());
         }
+        model.layers_.resize(6);
         for (int i = 0; i < 6; ++i) {
             const auto p = "encoder.layers." + std::to_string(i);
             auto& layer = model.layers_[size_t(i)];
@@ -251,7 +253,7 @@ namespace lfs::core::nn::models {
                 f.size(2) > 167 || f.size(3) > 167)
                 return encoder_error("Invalid LLMDet Swin feature shape or type");
         }
-        if (!level_embed_.is_valid())
+        if (!level_embed_.is_valid() || input_proj_.size() != 4 || layers_.size() != 6)
             return encoder_error("LLMDet encoder weights are not loaded");
 
         const cudaStream_t stream = getCurrentCUDAStream();

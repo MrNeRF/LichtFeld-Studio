@@ -15,6 +15,7 @@
 #include <cassert>
 #include <cmath>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <numbers>
 #include <optional>
@@ -666,8 +667,8 @@ namespace lfs::slam {
             }
             auto options = reader;
             options.processing_width_per_camera = kFrameWidth;
-            Finder finder(options, clock, span, lenses, stop, progress, *detector);
-            if (finder.locate() && !stop.stop_requested()) {
+            auto finder = std::make_unique<Finder>(options, clock, span, lenses, stop, progress, *detector);
+            if (finder->locate() && !stop.stop_requested()) {
                 const auto segmenter = pre::ensure_sam2_weights(false, cancelled);
                 if (!segmenter) {
                     result.status = (stop.stop_requested() || segmenter.error().code() == lfs::ErrorCode::Cancelled)
@@ -677,7 +678,7 @@ namespace lfs::slam {
                         LOG_WARN("Operator masking SAM2 weights unavailable: {}", segmenter.error().user_message());
                     return result;
                 }
-                result.lenses = finder.track(*segmenter);
+                result.lenses = finder->track(*segmenter);
             }
             if (stop.stop_requested()) {
                 result.lenses = {};

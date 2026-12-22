@@ -183,6 +183,7 @@ namespace lfs::core::nn::models {
                 relative.push_back((q / 7 - k / 7 + 6) * 13 + q % 7 - k % 7 + 6);
         const auto relative_indices = upload_indices(relative);
 
+        model.stages_.resize(4);
         for (int s = 0; s < 4; ++s) {
             const int heads = (96 << s) / 32;
             const auto stage_name = "encoder.layers." + std::to_string(s);
@@ -242,7 +243,7 @@ namespace lfs::core::nn::models {
             image.ndim() != 4 || image.size(0) != 1 || image.size(1) != 3 ||
             image.size(2) < 1 || image.size(3) < 1 || image.size(2) > 1333 || image.size(3) > 1333)
             return swin_error("Invalid Swin RGB image shape or type");
-        if (!patch_weight_.is_valid())
+        if (!patch_weight_.is_valid() || stages_.size() != 4)
             return swin_error("Swin weights are not loaded");
 
         const cudaStream_t stream = getCurrentCUDAStream();
