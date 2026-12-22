@@ -32,6 +32,8 @@ namespace lfs::training {
         constexpr uint32_t CHECKPOINT_VERSION = 4;
         constexpr uint32_t SPARSE_STEPS_MAGIC = 0x4C465053; // "LFPS"
         constexpr uint32_t SPARSE_STEPS_VERSION = 1;
+        constexpr uint32_t VIGNETTING_STEPS_MAGIC = 0x4C465056; // "LFPV"
+        constexpr uint32_t VIGNETTING_STEPS_VERSION = 1;
         constexpr uint32_t CONFIG_SCHEMA_VERSION = 3;
         constexpr uint32_t CONFIG_SCHEMA_V1_BYTES = 76;
         constexpr uint32_t CONFIG_SCHEMA_V2_BYTES = 80;
@@ -1073,7 +1075,8 @@ namespace lfs::training {
                 kernels::launch_ppisp_vignetting_reg(
                     vignetting_params_.ptr<float>(), nullptr, vig_reg_loss_.ptr<float>(),
                     num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
-                    kVignettingMagnitudeRatio * config_.vig_non_pos, stream);
+                    kVignettingMagnitudeRatio * config_.vig_non_pos, stream,
+                    vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f);
             }
             return vig_reg_loss_;
         }
@@ -1118,19 +1121,24 @@ namespace lfs::training {
             total_loss += config_.vig_center * vig_center_sum / static_cast<float>(num_cameras_ * 3);
         }
 
-        // 3. Vignetting non-positivity mean(relu(alphas)) and magnitude mean(alphas^2)
+        // 3. Vignetting non-positivity mean(relu(alphas)) and magnitude mean((alphas * rp)^2)
         if (vignetting_steps && config_.vig_non_pos > 0.0f) {
             float vig_non_pos_sum = 0.0f;
             float vig_magnitude_sum = 0.0f;
+            const float mag_r2 = vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f;
             for (int cam = 0; cam < num_cameras_; ++cam) {
                 for (int ch = 0; ch < 3; ++ch) {
                     size_t base = static_cast<size_t>(cam) * 15 + static_cast<size_t>(ch) * 5;
+                    float rp = (mag_r2 > 0.0f) ? mag_r2 : 1.0f;
                     for (int a = 0; a < 3; ++a) {
                         float alpha = vig_ptr[base + 2 + a];
-                        vig_magnitude_sum += alpha * alpha;
+                        const float scaled = alpha * rp;
+                        vig_magnitude_sum += scaled * scaled;
                         if (alpha > 0.0f) {
                             vig_non_pos_sum += alpha;
                         }
+                        if (mag_r2 > 0.0f)
+                            rp *= mag_r2;
                     }
                 }
             }
@@ -1233,7 +1241,8 @@ namespace lfs::training {
                 kernels::launch_ppisp_vignetting_reg(
                     vignetting_params_.ptr<float>(), vignetting_grad_.ptr<float>(), nullptr,
                     num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
-                    kVignettingMagnitudeRatio * config_.vig_non_pos, stream);
+                    kVignettingMagnitudeRatio * config_.vig_non_pos, stream,
+                    vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f);
             }
             return;
         }
@@ -1282,18 +1291,22 @@ namespace lfs::training {
             }
         }
 
-        // 3. Vignetting non-positivity and magnitude gradient: relu'(alpha) + ratio * 2 * alpha
+        // 3. Vignetting non-positivity and magnitude gradient: relu'(alpha) + ratio * 2 * alpha * rp^2
         if (vignetting_steps && config_.vig_non_pos > 0.0f) {
             const float scale = config_.vig_non_pos / static_cast<float>(num_cameras_ * 3 * 3);
+            const float mag_r2 = vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f;
             for (int cam = 0; cam < num_cameras_; ++cam) {
                 for (int ch = 0; ch < 3; ++ch) {
                     size_t base = static_cast<size_t>(cam) * 15 + static_cast<size_t>(ch) * 5;
+                    float rp = (mag_r2 > 0.0f) ? mag_r2 : 1.0f;
                     for (int a = 0; a < 3; ++a) {
                         const float alpha = vig_ptr[base + 2 + a];
-                        vig_grad[base + 2 + a] += scale * kVignettingMagnitudeRatio * 2.0f * alpha;
+                        vig_grad[base + 2 + a] += scale * kVignettingMagnitudeRatio * 2.0f * alpha * rp * rp;
                         if (alpha > 0.0f) {
                             vig_grad[base + 2 + a] += scale;
                         }
+                        if (mag_r2 > 0.0f)
+                            rp *= mag_r2;
                     }
                 }
             }
@@ -1442,14 +1455,16 @@ namespace lfs::training {
             for (auto* t : {&vignetting_params_, &vignetting_exp_avg_, &vignetting_exp_avg_sq_, &vignetting_grad_}) {
                 rehome(*t);
             }
-            // The group's moments start at vignetting_start_step, so its bias correction does too.
-            const double steps = static_cast<double>(step_ - vignetting_start_step() + 1);
+            // Bias correction tracks actual vignetting updates so late-enabled or re-enabled
+            // vignetting starts at step 1 instead of jumping with the global optimizer clock.
+            ++vignetting_update_count_;
+            const double steps = static_cast<double>(vignetting_update_count_);
             const float vig_bc1_rcp = static_cast<float>(1.0 / (1.0 - std::pow(config_.beta1, steps)));
             const float vig_bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(1.0 - std::pow(config_.beta2, steps)));
             kernels::launch_ppisp_vignetting_step(
                 vignetting_params_.ptr<float>(), vignetting_exp_avg_.ptr<float>(),
                 vignetting_exp_avg_sq_.ptr<float>(), vignetting_grad_.ptr<float>(), num_cameras_, lr, beta1, beta2,
-                vig_bc1_rcp, vig_bc2_sqrt_rcp, eps, kVignettingBoundR2, kVignettingMinFalloff, stream);
+                vig_bc1_rcp, vig_bc2_sqrt_rcp, eps, vig_bound_r2_, vig_min_falloff_, stream);
         }
     }
 
@@ -1721,6 +1736,7 @@ namespace lfs::training {
             {static_cast<size_t>(num_frames_)}, lfs::core::Device::CUDA, lfs::core::DataType::Int32);
         warm_start_attempts_.assign(static_cast<size_t>(num_frames_), 255);
         step_ = 0;
+        vignetting_update_count_ = 0;
         current_lr_ = config_.warmup_steps > 0 ? initial_lr_ * config_.warmup_start_factor : initial_lr_;
 
         return {};
@@ -1789,6 +1805,29 @@ namespace lfs::training {
         }
         exposure_steps_ = exp_steps.cuda();
         color_steps_ = col_steps.cuda();
+    }
+
+    bool PPISP::has_vignetting_step_state() const noexcept {
+        return finalized_ && vignetting_update_count_ > 0;
+    }
+
+    void PPISP::serialize_vignetting_steps(std::ostream& os) const {
+        os.write(reinterpret_cast<const char*>(&VIGNETTING_STEPS_MAGIC), sizeof(VIGNETTING_STEPS_MAGIC));
+        os.write(reinterpret_cast<const char*>(&VIGNETTING_STEPS_VERSION), sizeof(VIGNETTING_STEPS_VERSION));
+        os.write(reinterpret_cast<const char*>(&vignetting_update_count_), sizeof(vignetting_update_count_));
+    }
+
+    void PPISP::deserialize_vignetting_steps(std::istream& is) {
+        uint32_t magic = 0;
+        uint32_t version = 0;
+        int64_t count = 0;
+        lfs::core::serialization_detail::read_exact(is, &magic, sizeof(magic), "PPISP vignetting steps magic");
+        lfs::core::serialization_detail::read_exact(is, &version, sizeof(version), "PPISP vignetting steps version");
+        lfs::core::serialization_detail::read_exact(is, &count, sizeof(count), "PPISP vignetting steps count");
+        if (magic != VIGNETTING_STEPS_MAGIC || version != VIGNETTING_STEPS_VERSION || count < 0) {
+            throw std::runtime_error("Unsupported or invalid PPISP vignetting steps block");
+        }
+        vignetting_update_count_ = count;
     }
 
     void PPISP::deserialize(std::istream& is) {
@@ -1940,6 +1979,13 @@ namespace lfs::training {
             seen_frames[static_cast<size_t>(index)] = true;
         }
 
+        const auto vig_sq_cpu = vignetting_exp_avg_sq.device() == lfs::core::Device::CPU
+                                    ? vignetting_exp_avg_sq.contiguous()
+                                    : vignetting_exp_avg_sq.cpu().contiguous();
+        const float* vig_sq_ptr = vig_sq_cpu.ptr<float>();
+        const bool has_vig_moments = std::any_of(
+            vig_sq_ptr, vig_sq_ptr + vig_size, [](const float v) { return v > 0.0f; });
+
         exposure_params = exposure_params.cuda();
         exposure_exp_avg = exposure_exp_avg.cuda();
         exposure_exp_avg_sq = exposure_exp_avg_sq.cuda();
@@ -1973,6 +2019,7 @@ namespace lfs::training {
         current_lr_ = current_lr;
         initial_lr_ = initial_lr;
         total_iterations_ = total_iterations;
+        vignetting_update_count_ = has_vig_moments ? std::max<int64_t>(1, step_ - vignetting_start_step()) : 0;
         exposure_params_ = std::move(exposure_params);
         exposure_exp_avg_ = std::move(exposure_exp_avg);
         exposure_exp_avg_sq_ = std::move(exposure_exp_avg_sq);
@@ -2046,6 +2093,7 @@ namespace lfs::training {
         warm_start_attempts_.swap(loaded.warm_start_attempts_);
         std::swap(config_, loaded.config_);
         std::swap(step_, loaded.step_);
+        std::swap(vignetting_update_count_, loaded.vignetting_update_count_);
         std::swap(current_lr_, loaded.current_lr_);
         std::swap(initial_lr_, loaded.initial_lr_);
         std::swap(total_iterations_, loaded.total_iterations_);

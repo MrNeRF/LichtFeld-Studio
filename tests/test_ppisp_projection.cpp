@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <sstream>
 #include <vector>
 
 namespace {
@@ -360,6 +361,196 @@ namespace {
         for (const bool fused : {false, true}) {
             EXPECT_EQ(losses[fused][0], 0.0f) << fused;
             EXPECT_NEAR(losses[fused][1], expected, 1e-6f) << fused;
+        }
+    }
+
+    TEST_F(PPISPProjectionTest, RadiusWeightedFisheyeVignettingRegulariserAndBounds) {
+        const std::vector<float> vig = {
+            0.0f, 0.0f, -0.20f, -0.80f, -1.60f,
+            0.0f, 0.0f, -0.20f, -0.80f, -1.60f,
+            0.0f, 0.0f, -0.20f, -0.80f, -1.60f};
+        constexpr float kBoundR2 = 0.25f;
+        constexpr float kMinFalloff = 0.50f;
+
+        float losses[2] = {};
+        std::vector<float> stepped[2];
+        for (const bool fused : {false, true}) {
+            PPISP::Config config{};
+            config.train_crf = false;
+            config.exposure_mean = fused ? 0.0f : 1.0f;
+            config.color_mean = 0.0f;
+            config.crf_channel = 0.0f;
+            config.vig_center = 0.0f;
+            config.vig_channel = 0.0f;
+            PPISP ppisp(1000, config);
+            ppisp.register_frame(0, 1);
+            ppisp.set_vignetting_bounds(kBoundR2, kMinFalloff, /*radius_weighted_reg=*/true);
+            ppisp.finalize();
+            Tensor params = ppisp.vignetting_params();
+            params.copy_from(Tensor::from_vector(vig, lfs::core::TensorShape({vig.size()}), Device::CUDA));
+            for (int64_t i = 0; i < ppisp.vignetting_start_step(); ++i)
+                ppisp.scheduler_step();
+            ppisp.zero_grad();
+            losses[fused] = cpu_copy(ppisp.reg_loss_gpu())[0];
+            ppisp.reg_backward();
+            ppisp.optimizer_step();
+            stepped[fused] = cpu_copy(ppisp.vignetting_params());
+        }
+
+        const float r2 = kBoundR2;
+        const float r4 = r2 * r2;
+        const float r6 = r4 * r2;
+        const float w = PPISP::kVignettingMagnitudeRatio * 0.01f;
+        const float s0 = -0.20f * r2;
+        const float s1 = -0.80f * r4;
+        const float s2 = -1.60f * r6;
+        const float expected_loss = w * 3.0f * (s0 * s0 + s1 * s1 + s2 * s2) / 9.0f;
+
+        for (const bool fused : {false, true}) {
+            EXPECT_NEAR(losses[fused], expected_loss, 1e-7f) << fused;
+        }
+        ASSERT_EQ(stepped[0].size(), vig.size());
+        ASSERT_EQ(stepped[1].size(), vig.size());
+        for (size_t i = 0; i < vig.size(); ++i) {
+            EXPECT_NEAR(stepped[0][i], stepped[1][i], 1e-6f) << i;
+        }
+
+        // Verify direct CUDA kernel gradient matches analytic radius-weighted derivative.
+        Tensor vig_dev = Tensor::from_vector(vig, lfs::core::TensorShape({vig.size()}), Device::CUDA);
+        Tensor grad_dev = Tensor::zeros({vig.size()}, Device::CUDA);
+        lfs::training::kernels::launch_ppisp_vignetting_reg(
+            vig_dev.ptr<float>(), grad_dev.ptr<float>(), nullptr, 1, 0.0f, 0.0f, 0.01f, w, nullptr, kBoundR2);
+        const auto grad_host = cpu_copy(grad_dev);
+        const float expected_g0 = (2.0f * w / 9.0f) * (-0.20f) * r2 * r2;
+        const float expected_g1 = (2.0f * w / 9.0f) * (-0.80f) * r4 * r4;
+        const float expected_g2 = (2.0f * w / 9.0f) * (-1.60f) * r6 * r6;
+        for (int ch = 0; ch < 3; ++ch) {
+            EXPECT_NEAR(grad_host[ch * 5 + 2], expected_g0, 1e-7f) << ch;
+            EXPECT_NEAR(grad_host[ch * 5 + 3], expected_g1, 1e-7f) << ch;
+            EXPECT_NEAR(grad_host[ch * 5 + 4], expected_g2, 1e-7f) << ch;
+        }
+
+        // Verify circular fisheye projection allows deeper falloff down to 0.50 at r^2 = 0.25.
+        PPISP::Config config{};
+        config.train_crf = false;
+        config.warmup_steps = 0;
+        config.final_lr_factor = 1.0;
+        config.exposure_lr_scale = 0.0;
+        config.color_lr_scale = 0.0;
+        config.vig_center = 0.0f;
+        config.vig_channel = 0.0f;
+        config.vig_non_pos = 0.0f;
+        config.lr = 0.05;
+        PPISP ppisp(1000, config);
+        ppisp.register_frame(0, 1);
+        ppisp.set_vignetting_bounds(kBoundR2, kMinFalloff, /*radius_weighted_reg=*/true);
+        ppisp.finalize();
+        for (int64_t i = 0; i < ppisp.vignetting_start_step(); ++i)
+            ppisp.scheduler_step();
+
+        const Tensor rgb = Tensor::full({3, 16, 16}, 0.5f, Device::CUDA);
+        const Tensor darken = Tensor::full({3, 16, 16}, 1.0f, Device::CUDA);
+        for (int i = 0; i < 400; ++i) {
+            ppisp.zero_grad();
+            (void)ppisp.apply(rgb, 1, 0);
+            (void)ppisp.backward(rgb, darken, 1, 0);
+            ppisp.optimizer_step();
+            ppisp.scheduler_step();
+        }
+        const auto trained = cpu_copy(ppisp.vignetting_params());
+        for (int ch = 0; ch < 3; ++ch) {
+            const float* a = trained.data() + ch * 5 + 2;
+            for (int k = 0; k < 3; ++k)
+                EXPECT_LE(a[k], 0.0f) << ch << " " << k;
+            const float falloff = 1.0f + a[0] * r2 + a[1] * r4 + a[2] * r6;
+            EXPECT_NEAR(falloff, kMinFalloff, 1e-5f) << ch;
+        }
+    }
+
+    TEST_F(PPISPProjectionTest, LateEnabledVignettingStartsAdamAtStepOneAndRoundTripsCheckpoint) {
+        PPISP::Config config{};
+        config.train_crf = false;
+        config.warmup_steps = 0;
+        config.final_lr_factor = 1.0;
+        config.exposure_lr_scale = 0.0;
+        config.color_lr_scale = 0.0;
+        config.lr = 0.01;
+
+        const Tensor rgb = Tensor::full({3, 16, 16}, 0.5f, Device::CUDA);
+        const Tensor darken = Tensor::full({3, 16, 16}, 1.0f, Device::CUDA);
+
+        auto make_ppisp = [&]() {
+            PPISP ppisp(1000, config);
+            ppisp.register_frame(0, 1);
+            ppisp.finalize();
+            return ppisp;
+        };
+
+        // Reference: vignetting enabled right at vignetting_start_step().
+        PPISP ref = make_ppisp();
+        for (int64_t i = 0; i < ref.vignetting_start_step(); ++i)
+            ref.scheduler_step();
+        ref.zero_grad();
+        (void)ref.apply(rgb, 1, 0);
+        (void)ref.backward(rgb, darken, 1, 0);
+        ref.optimizer_step();
+        const auto ref_after_one = cpu_copy(ref.vignetting_params());
+
+        // Late-enabled: disabled well past vignetting_start_step(), then checkpointed and enabled.
+        PPISP late = make_ppisp();
+        late.set_train_vignetting(false);
+        for (int64_t i = 0; i < late.vignetting_start_step() + 200; ++i)
+            late.scheduler_step();
+
+        std::stringstream ss;
+        late.serialize(ss);
+        PPISP loaded(1000, config);
+        loaded.deserialize(ss);
+        PPISP resumed = make_ppisp();
+        resumed.adopt_checkpoint_state(loaded);
+        resumed.set_train_vignetting(true);
+
+        resumed.zero_grad();
+        (void)resumed.apply(rgb, 1, 0);
+        (void)resumed.backward(rgb, darken, 1, 0);
+        resumed.optimizer_step();
+        const auto resumed_after_one = cpu_copy(resumed.vignetting_params());
+
+        ASSERT_EQ(resumed_after_one.size(), ref_after_one.size());
+        for (size_t i = 0; i < ref_after_one.size(); ++i) {
+            EXPECT_NEAR(resumed_after_one[i], ref_after_one[i], 1e-6f) << i;
+        }
+
+        // Active vignetting round-trip: non-zero moments preserve update count across adopt_checkpoint_state.
+        ref.scheduler_step();
+        for (int i = 0; i < 4; ++i) {
+            ref.zero_grad();
+            (void)ref.apply(rgb, 1, 0);
+            (void)ref.backward(rgb, darken, 1, 0);
+            ref.optimizer_step();
+            ref.scheduler_step();
+        }
+        std::stringstream ss_active;
+        ref.serialize(ss_active);
+        PPISP loaded_active(1000, config);
+        loaded_active.deserialize(ss_active);
+        PPISP resumed_active = make_ppisp();
+        resumed_active.adopt_checkpoint_state(loaded_active);
+
+        ref.zero_grad();
+        (void)ref.apply(rgb, 1, 0);
+        (void)ref.backward(rgb, darken, 1, 0);
+        ref.optimizer_step();
+        resumed_active.zero_grad();
+        (void)resumed_active.apply(rgb, 1, 0);
+        (void)resumed_active.backward(rgb, darken, 1, 0);
+        resumed_active.optimizer_step();
+
+        const auto ref_after_six = cpu_copy(ref.vignetting_params());
+        const auto resumed_after_six = cpu_copy(resumed_active.vignetting_params());
+        ASSERT_EQ(resumed_after_six.size(), ref_after_six.size());
+        for (size_t i = 0; i < ref_after_six.size(); ++i) {
+            EXPECT_NEAR(resumed_after_six[i], ref_after_six[i], 1e-6f) << i;
         }
     }
 

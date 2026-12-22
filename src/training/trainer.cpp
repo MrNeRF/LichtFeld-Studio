@@ -2015,6 +2015,54 @@ namespace lfs::training {
         }
     }
 
+    void Trainer::configure_ppisp_vignetting() {
+        if (!ppisp_) {
+            return;
+        }
+        ppisp_->set_train_vignetting(true);
+        ppisp_->set_vignetting_bounds(PPISP::kVignettingBoundR2, PPISP::kVignettingMinFalloff, false);
+        const bool exposure_correction = params_.optimization.use_exposure_correction;
+        const bool lidar_exposure = exposure_correction && params_.optimization.use_lidar_priors;
+        const bool has_multiview_undistort = has_multiview_undistort_views();
+        const bool shared_photos = lidar_exposure || has_multiview_undistort;
+        const bool independent_intrinsics =
+            exposure_correction &&
+            params_.optimization.bg_mode == lfs::core::param::BackgroundMode::Skysphere &&
+            !shared_photos &&
+            ppisp_->num_cameras() == ppisp_->num_frames();
+        if (has_multiview_undistort || independent_intrinsics) {
+            // Multi-view undistortion splits each wide-FOV lens into off-axis pinhole cube faces,
+            // and per-image calibrations lack repeated camera measurements for radial vignetting.
+            ppisp_->set_train_vignetting(false);
+            return;
+        }
+        if (params_.optimization.undistort || !train_dataset_) {
+            return;
+        }
+        bool any_camera = false;
+        bool all_native_fisheye = true;
+        for (const auto& cam : train_dataset_->get_cameras()) {
+            if (!cam) {
+                continue;
+            }
+            any_camera = true;
+            const auto m = cam->camera_model_type();
+            const bool is_native_fisheye =
+                !cam->is_undistort_prepared() &&
+                (m == lfs::core::CameraModelType::FISHEYE ||
+                 m == lfs::core::CameraModelType::THIN_PRISM_FISHEYE);
+            if (!is_native_fisheye) {
+                all_native_fisheye = false;
+                break;
+            }
+        }
+        if (any_camera && all_native_fisheye) {
+            // Circular fisheye lenses span r <= 0.5 (r^2 = 0.25) with stronger physical edge rolloff;
+            // radius-weighted magnitude regularization keeps r^4/r^6 terms from being crushed vs r^2.
+            ppisp_->set_vignetting_bounds(0.25f, 0.50f, /*radius_weighted_reg=*/true);
+        }
+    }
+
     std::expected<void, std::string> Trainer::initialize_ppisp() {
         if (!params_.optimization.ppisp_active()) {
             return {};
@@ -2085,12 +2133,8 @@ namespace lfs::training {
             for (const auto& [fuid, cam_id] : unique_frames) {
                 ppisp_->register_frame(fuid, cam_id);
             }
-            if (has_multiview_undistort || independent_intrinsics) {
-                // Multi-view undistortion splits each wide-FOV lens into off-axis pinhole cube faces.
-                // Radial image-centered vignetting on each face is physically invalid and causes edge darkening.
-                ppisp_->set_train_vignetting(false);
-            }
             ppisp_->finalize();
+            configure_ppisp_vignetting();
 
             LOG_INFO("PPISP initialized: {} cameras (physical), {} frames (shared_photos={}), lr={:.2e}, warmup={}, "
                      "sparse_adam={}, exp_lr_scale={:.1f}, color_lr_scale={:.1f}, train_crf={}, train_vignetting={} "
@@ -2098,7 +2142,7 @@ namespace lfs::training {
                      ppisp_->num_cameras(), ppisp_->num_frames(), shared_photos,
                      params_.optimization.ppisp_lr, config.warmup_steps, config.sparse_frame_adam,
                      config.exposure_lr_scale, config.color_lr_scale, config.train_crf, ppisp_->train_vignetting(),
-                     ppisp_->vignetting_start_step(), PPISP::kVignettingMinFalloff, PPISP::kVignettingBoundR2);
+                     ppisp_->vignetting_start_step(), ppisp_->vignetting_min_falloff(), ppisp_->vignetting_bound_r2());
 
             const bool resume = params_.resume_checkpoint.has_value() || params_.resume_project.has_value();
             if (params_.optimization.ppisp_exposure_from_exif && !resume) {
@@ -5437,6 +5481,7 @@ namespace lfs::training {
                 }
                 if (prepared > 0) {
                     LOG_INFO("Prepared undistortion for {} cameras", prepared);
+                    configure_ppisp_vignetting();
                 }
             }
 
@@ -6493,6 +6538,7 @@ namespace lfs::training {
                     skybox_state_.store(SkyboxState::Active, std::memory_order_release);
                     publish_skybox_snapshot();
                 }
+                configure_ppisp_vignetting();
             }
             const bool bg_mode_is_image =
                 params.optimization.bg_mode == lfs::core::param::BackgroundMode::Image;
@@ -16503,11 +16549,7 @@ namespace lfs::training {
                     ppisp_->set_color_lr_scale(std::clamp(nf / 150.0, 1.0, 6.0));
                 }
             }
-            if (has_multiview_undistort_views() ||
-                (skybox_active() && params_.optimization.use_exposure_correction &&
-                 ppisp_->num_cameras() == ppisp_->num_frames())) {
-                ppisp_->set_train_vignetting(false);
-            }
+            configure_ppisp_vignetting();
             ppisp_exif_exposure_mean_ = ppisp_->exif_exposure_mean();
         }
         if (params_.resume_project && scene_) {

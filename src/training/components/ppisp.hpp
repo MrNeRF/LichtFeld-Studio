@@ -99,6 +99,13 @@ namespace lfs::training {
         [[nodiscard]] bool train_crf() const { return config_.train_crf; }
         void set_train_vignetting(bool train) { train_vignetting_ = train; }
         [[nodiscard]] bool train_vignetting() const { return train_vignetting_; }
+        void set_vignetting_bounds(float bound_r2, float min_falloff, bool radius_weighted_reg = false) {
+            vig_bound_r2_ = std::clamp(bound_r2, 1e-4f, 2.0f);
+            vig_min_falloff_ = std::clamp(min_falloff, 0.05f, 1.0f);
+            vig_radius_weighted_reg_ = radius_weighted_reg;
+        }
+        [[nodiscard]] float vignetting_bound_r2() const { return vig_bound_r2_; }
+        [[nodiscard]] float vignetting_min_falloff() const { return vig_min_falloff_; }
 
         /// L2 pull of the vignetting alphas toward identity, as a multiple of vig_non_pos: a mild real
         /// falloff stays cheap, a runaway radial darkening does not.
@@ -295,6 +302,10 @@ namespace lfs::training {
         [[nodiscard]] bool has_sparse_step_state() const noexcept;
         void serialize_sparse_steps(std::ostream& os) const;
         void deserialize_sparse_steps(std::istream& is);
+        [[nodiscard]] int64_t vignetting_update_count() const noexcept { return vignetting_update_count_; }
+        [[nodiscard]] bool has_vignetting_step_state() const noexcept;
+        void serialize_vignetting_steps(std::ostream& os) const;
+        void deserialize_vignetting_steps(std::istream& is);
         void adopt_checkpoint_state(PPISP& loaded) noexcept;
 
         // Inference-only serialization (weights only, no Adam state)
@@ -377,6 +388,7 @@ namespace lfs::training {
 
         Config config_;
         int64_t step_ = 0;
+        int64_t vignetting_update_count_ = 0;
         double current_lr_;
         double initial_lr_;
         int total_iterations_;
@@ -389,6 +401,9 @@ namespace lfs::training {
         std::unordered_map<int, int> uid_to_camera_id_;
         bool finalized_ = false;
         bool train_vignetting_ = true;
+        float vig_bound_r2_ = kVignettingBoundR2;
+        float vig_min_falloff_ = kVignettingMinFalloff;
+        bool vig_radius_weighted_reg_ = false;
         std::optional<float> exif_exposure_mean_;
 
         // ZCA pinv block-diagonal matrix for color mean regularization [8x8]

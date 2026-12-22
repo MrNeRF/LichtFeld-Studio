@@ -273,4 +273,74 @@ namespace {
         EXPECT_FALSE(absent_loaded.exif_exposure_mean().has_value());
     }
 
+    TEST_F(PPISPCheckpointRoundtripTest, LateEnabledVignettingStepCountRoundTripsThroughCheckpoint) {
+        using namespace lfs::training;
+        auto make_env = [&]() {
+            auto model = lfs::test::licht::make_splat(8);
+            for (auto* tensor : {&model->means(), &model->sh0(), &model->scaling_raw(),
+                                 &model->rotation_raw(), &model->opacity_raw()}) {
+                *tensor = tensor->cuda();
+            }
+            auto strategy = StrategyFactory::instance().create("mcmc", *model);
+            lfs::core::param::TrainingParameters params;
+            params.optimization = lfs::core::param::OptimizationParameters::mcmc_defaults();
+            params.optimization.iterations = 1000;
+            params.optimization.max_cap = 16;
+            params.optimization.sh_degree = 0;
+            params.optimization.use_ppisp = true;
+            (*strategy)->initialize(params.optimization);
+            return std::tuple{std::move(model), std::move(strategy), params};
+        };
+
+        auto [src_model, src_strategy, src_params] = make_env();
+        ASSERT_TRUE(src_strategy);
+        PPISPConfig config;
+        config.train_crf = false;
+        config.warmup_steps = 0;
+        config.final_lr_factor = 1.0;
+        config.exposure_lr_scale = 0.0;
+        config.color_lr_scale = 0.0;
+        config.lr = 0.01;
+
+        PPISP source(1000, config);
+        register_test_frames(source);
+        source.set_train_vignetting(false);
+        for (int64_t i = 0; i < source.vignetting_start_step() + 200; ++i)
+            source.scheduler_step();
+        ASSERT_EQ(source.vignetting_update_count(), 0);
+
+        source.set_train_vignetting(true);
+        update_ppisp(source, 20, 101, 0.25f, 0.50f, 1);
+        ASSERT_EQ(source.vignetting_update_count(), 1);
+        ASSERT_EQ(source.get_step(), source.vignetting_start_step() + 201);
+
+        std::stringstream stream(std::ios::in | std::ios::out | std::ios::binary);
+        auto saved = serialize_checkpoint(
+            stream, static_cast<int>(source.get_step()), **src_strategy, src_params, nullptr, &source, nullptr);
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+
+        const auto bytes = stream.str();
+        std::istringstream input(bytes, std::ios::binary);
+        auto [dst_model, dst_strategy, dst_params] = make_env();
+        ASSERT_TRUE(dst_strategy);
+        PPISP restored(1000, config);
+        register_test_frames(restored);
+        auto loaded = load_checkpoint(
+            input, bytes.size(), **dst_strategy, dst_params, nullptr, &restored, nullptr);
+        ASSERT_TRUE(loaded) << loaded.error();
+        EXPECT_EQ(restored.vignetting_update_count(), 1);
+        EXPECT_EQ(restored.get_step(), source.get_step());
+
+        restored.set_train_vignetting(true);
+        update_ppisp(source, 20, 101, 0.30f, 0.40f, 1);
+        update_ppisp(restored, 20, 101, 0.30f, 0.40f, 1);
+        EXPECT_EQ(restored.vignetting_update_count(), 2);
+        const auto expected = source.vignetting_params().cpu().contiguous().to_vector();
+        const auto actual = restored.vignetting_params().cpu().contiguous().to_vector();
+        ASSERT_EQ(actual.size(), expected.size());
+        for (size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_NEAR(actual[i], expected[i], 1e-6f) << i;
+        }
+    }
+
 } // namespace

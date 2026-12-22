@@ -484,7 +484,8 @@ namespace lfs::training::kernels {
     // One thread owns one camera's 15 vignetting params so grad += needs no atomics.
     __global__ void ppisp_vignetting_reg_kernel(const float* __restrict__ vig, float* __restrict__ grad,
                                                 float* __restrict__ loss, int num_cameras, float w_center,
-                                                float w_channel, float w_non_pos, float w_magnitude) {
+                                                float w_channel, float w_non_pos, float w_magnitude,
+                                                float mag_r2) {
         using BlockReduce = cub::BlockReduce<float, PPISP_BLOCK_SIZE>;
         __shared__ typename BlockReduce::TempStorage temp;
 
@@ -524,11 +525,15 @@ namespace lfs::training::kernels {
             if (w_magnitude != 0.0f) {
                 const float s = w_magnitude * 2.0f * inv_non_pos;
                 for (int ch = 0; ch < 3; ++ch) {
+                    float rp = (mag_r2 > 0.0f) ? mag_r2 : 1.0f;
                     for (int a = 0; a < 3; ++a) {
                         const float alpha = p[ch * 5 + 2 + a];
-                        local_loss += w_magnitude * alpha * alpha * inv_non_pos;
+                        const float scaled = alpha * rp;
+                        local_loss += w_magnitude * scaled * scaled * inv_non_pos;
                         if (g)
-                            g[ch * 5 + 2 + a] += s * alpha;
+                            g[ch * 5 + 2 + a] += s * scaled * rp;
+                        if (mag_r2 > 0.0f)
+                            rp *= mag_r2;
                     }
                 }
             }
@@ -802,7 +807,7 @@ namespace lfs::training::kernels {
 
     void launch_ppisp_vignetting_reg(const float* vignetting_params, float* vignetting_grad, float* loss,
                                      int num_cameras, float vig_center, float vig_channel, float vig_non_pos,
-                                     float vig_magnitude, cudaStream_t stream) {
+                                     float vig_magnitude, cudaStream_t stream, float vig_magnitude_r2) {
         if (num_cameras <= 0)
             return;
         stream = resolve_stream(stream);
@@ -810,7 +815,7 @@ namespace lfs::training::kernels {
         const int blocks = divUp(num_cameras, threads);
         ppisp_vignetting_reg_kernel<<<blocks, threads, 0, stream>>>(
             vignetting_params, vignetting_grad, loss, num_cameras, vig_center, vig_channel, vig_non_pos,
-            vig_magnitude);
+            vig_magnitude, vig_magnitude_r2);
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP vignetting reg kernel launch failed");
     }
 

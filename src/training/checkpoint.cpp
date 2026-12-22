@@ -197,6 +197,8 @@ namespace lfs::training {
         // Sparse per-frame PPISP Adam step counts follow in the same length-prefixed framing so
         // older builds (PPISP checkpoint version 2..4) skip them cleanly.
         constexpr uint32_t PPISP_SPARSE_STEPS_TAG = 0x4C465053; // "LFPS"
+        // Actual PPISP vignetting optimizer update count (may lag global step when disabled/re-enabled).
+        constexpr uint32_t PPISP_VIGNETTING_STEPS_TAG = 0x4C465056; // "LFPV"
 
         // Writes tag, byte length and what `write` streams; readers skip blocks they do not know by the length.
         template <typename Write>
@@ -290,6 +292,21 @@ namespace lfs::training {
             lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "PPISP sparse steps");
             std::istringstream block(std::move(payload), std::ios::binary);
             ppisp.deserialize_sparse_steps(block);
+        }
+
+        void read_ppisp_vignetting_steps_block(std::istream& file, const uint64_t file_size, PPISP& ppisp) {
+            constexpr uint64_t kExpectedBytes = sizeof(uint32_t) * 2 + sizeof(int64_t);
+            uint64_t bytes = 0;
+            lfs::core::serialization_detail::read_exact(file, &bytes, sizeof(bytes), "PPISP vignetting steps length");
+            const auto start = file.tellg();
+            if (start == std::streampos(-1) || bytes > file_size - static_cast<uint64_t>(std::streamoff(start)))
+                throw std::runtime_error("block is cut short");
+            if (bytes != kExpectedBytes)
+                throw std::runtime_error("block length does not match its state");
+            std::string payload(bytes, '\0');
+            lfs::core::serialization_detail::read_exact(file, payload.data(), bytes, "PPISP vignetting steps");
+            std::istringstream block(std::move(payload), std::ios::binary);
+            ppisp.deserialize_vignetting_steps(block);
         }
 
         BackgroundSH::DecodedRecord read_skybox_record_block(std::istream& file, const uint64_t file_size) {
@@ -797,6 +814,10 @@ namespace lfs::training {
                 write_trailing_block(destination, PPISP_SPARSE_STEPS_TAG,
                                      [&](std::ostream& os) { ppisp->serialize_sparse_steps(os); });
             }
+            if (ppisp && ppisp->has_vignetting_step_state()) {
+                write_trailing_block(destination, PPISP_VIGNETTING_STEPS_TAG,
+                                     [&](std::ostream& os) { ppisp->serialize_vignetting_steps(os); });
+            }
             const auto end_pos = destination.tellp();
             if (!destination ||
                 json_end == std::streampos(-1) ||
@@ -1289,6 +1310,16 @@ namespace lfs::training {
                     read_ppisp_sparse_steps_block(file, file_size, *loaded_ppisp);
                 } catch (const std::exception& error) {
                     LOG_WARN("PPISP sparse steps checkpoint block is damaged ({}); using fallback step counts",
+                             error.what());
+                }
+            }
+
+            // Optional PPISP vignetting update counter (stored out-of-band so older builds read PPISP v4).
+            if (loaded_ppisp && seek_trailing_block(file, header, file_size, PPISP_VIGNETTING_STEPS_TAG)) {
+                try {
+                    read_ppisp_vignetting_steps_block(file, file_size, *loaded_ppisp);
+                } catch (const std::exception& error) {
+                    LOG_WARN("PPISP vignetting steps checkpoint block is damaged ({}); using fallback step count",
                              error.what());
                 }
             }
