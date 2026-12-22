@@ -1296,7 +1296,12 @@ class SlamHandoffMixin:
                     self.exported_dataset_dir = saved_path
                 return
             except Exception as exc:
-                if persistent:
+                # Invalid placement is rejected during native preparation. A disk
+                # retry cannot repair it, but a failure during scene apply may still
+                # be recoverable through the existing fallback.
+                invalid_placement = (output_transform is not None and isinstance(exc, ValueError)
+                                     and future.exception() is exc)
+                if persistent or invalid_placement:
                     self._handoff_scene_generation = None
                     self._handoff_session = None
                     self.handoff_phase = self.status[5] = "error"
