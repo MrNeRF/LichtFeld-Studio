@@ -4383,8 +4383,6 @@ namespace lfs::python {
                 if (it != tool_map.end()) {
                     const auto tool = it->second;
                     invoke_on_viewer([tool] {
-                        if (auto* const editor = get_editor_context())
-                            editor->setActiveTool(tool);
                         lfs::core::events::tools::SetToolbarTool{.tool_mode = static_cast<int>(tool)}.emit();
                         markProjectSessionChapterCommitted("VIEW");
                     });
