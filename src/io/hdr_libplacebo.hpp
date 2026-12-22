@@ -4,7 +4,7 @@
 
 #pragma once
 
-#include "hdr_tonemap.hpp"
+#include "io/hdr_tonemap.hpp"
 
 #include <memory>
 #include <string>

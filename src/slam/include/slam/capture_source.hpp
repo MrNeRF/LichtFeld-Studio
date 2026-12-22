@@ -4,6 +4,7 @@
 #pragma once
 
 #include "io/capture_range.hpp"
+#include "io/video/video_color.hpp"
 #include "preprocessing/video_masking.hpp"
 #include "slam/capture_mask.hpp"
 #include "slam/recording.hpp"
@@ -99,6 +100,7 @@ namespace lfs::slam {
         bool keep_subject = false;
         int preview_mask_size = 364;
         std::filesystem::path cache_dir;
+        std::optional<io::video::VideoColorOptions> color;
     };
 
     struct CaptureMaskJobStatus {
@@ -190,8 +192,14 @@ namespace lfs::slam {
         // Returns encoded JPEG/image bytes for random-access MCAP and image-folder frames (empty for decoded-only video).
         [[nodiscard]] std::vector<uint8_t> readEncoded(size_t lens, size_t frame_index) const;
 
+        // Video input color conversion policy used for previews, exports, and mask staging.
+        void setColorOptions(io::video::VideoColorOptions color);
+        [[nodiscard]] io::video::VideoColorOptions colorOptions() const;
+
         // Returns a CPU uint8 [H, W, 3] RGB preview tensor downscaled so max(H, W) <= max_dim.
-        [[nodiscard]] core::Tensor readPreview(size_t lens, size_t frame_index, int max_dim = 364) const;
+        [[nodiscard]] core::Tensor readPreview(
+            size_t lens, size_t frame_index, int max_dim = 364,
+            std::optional<io::video::VideoColorOptions> color = std::nullopt) const;
 
         // Device odometry aligned to the canonical capture clock (empty when unavailable).
         [[nodiscard]] const std::optional<CaptureOdometryData>& odometry() const noexcept;
@@ -219,7 +227,8 @@ namespace lfs::slam {
             const std::string& format = "jpg",
             int jpeg_quality = 95,
             const std::function<void(size_t, size_t)>& progress = {},
-            const std::function<bool()>& cancel = {}) const;
+            const std::function<bool()>& cancel = {},
+            std::optional<io::video::VideoColorOptions> color = std::nullopt) const;
 
         // Starts bidirectional SAM 2 video-sequence masking across the kept frames of CaptureRange.
         [[nodiscard]] std::shared_ptr<CaptureMaskRangeJob> maskRange(

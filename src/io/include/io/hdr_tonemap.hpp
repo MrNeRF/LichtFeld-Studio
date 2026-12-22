@@ -25,6 +25,11 @@ namespace lfs::io {
 
     [[nodiscard]] bool isHdrFormat(HdrFormat format);
     [[nodiscard]] bool isHdrTonemapSupported(HdrFormat format);
+    [[nodiscard]] constexpr bool isDolbyVisionFormat(const HdrFormat format) noexcept {
+        return format == HdrFormat::DOLBY_VISION_HLG ||
+               format == HdrFormat::DOLBY_VISION_HDR10 ||
+               format == HdrFormat::DOLBY_VISION_NATIVE;
+    }
 
     /// Human-readable label for HDR format
     [[nodiscard]] const char* hdrFormatLabel(HdrFormat fmt);

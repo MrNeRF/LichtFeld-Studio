@@ -7,7 +7,9 @@
 #include "core/path_utils.hpp"
 #include "io/capture_range.hpp"
 #include "io/tersus_capture_io.hpp"
+#include "io/video/video_color.hpp"
 #include "py_tensor.hpp"
+#include "py_video_color.hpp"
 #include "slam/capture_mask.hpp"
 #include "slam/capture_ops.hpp"
 #include "slam/capture_source.hpp"
@@ -93,7 +95,9 @@ namespace lfs::python {
             const bool keep_subject,
             const int preview_mask_size,
             const std::string& cache_dir,
-            const std::optional<int> reviewed_border_offset) {
+            const std::optional<int> reviewed_border_offset,
+            const std::optional<bool> convert_hdr_to_sdr,
+            const std::string& color_transform) {
             if (!source)
                 throw std::invalid_argument("mask_range: source must not be None");
             slam::CaptureMaskRangeRequest req;
@@ -115,6 +119,7 @@ namespace lfs::python {
             req.preview_mask_size = preview_mask_size;
             if (!cache_dir.empty())
                 req.cache_dir = core::utf8_to_path(cache_dir);
+            req.color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform);
 
             nb::gil_scoped_release release;
             return source->maskRange(range, std::move(req));
@@ -440,6 +445,7 @@ namespace lfs::python {
                     d["size_bytes"] = c.size_bytes;
                     d["color"] = c.preview.color;
                     d["hdr_type"] = c.preview.hdr_type;
+                    d["hdr_to_sdr_supported"] = c.preview.hdr_to_sdr_supported;
                     d["assumed_sdr"] = c.preview.assumed_sdr;
                     d["projection"] = c.preview.projection;
                     d["projection_calibrated"] = bool(c.preview.calibration);
@@ -482,13 +488,26 @@ namespace lfs::python {
                         data = s.readEncoded(lens, frame_index);
                     }
                     return nb::bytes(reinterpret_cast<const char*>(data.data()), data.size()); }, nb::arg("lens"), nb::arg("frame_index"))
-            .def("read_preview", [](const slam::CaptureSource& s, const size_t lens, const size_t frame_index, const int max_dim) -> nb::object {
+            .def("set_color_options", [](slam::CaptureSource& s, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform) {
+                    const auto options = resolvePythonVideoColorOptions(
+                        convert_hdr_to_sdr, color_transform, io::video::VideoColorMode::HdrToSdr);
+                    nb::gil_scoped_release release;
+                    s.setColorOptions(options); }, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "")
+            .def("color_options", [](const slam::CaptureSource& s) {
+                const auto options = s.colorOptions();
+                nb::dict d;
+                d["mode"] = std::string(io::video::videoColorModeName(options.mode));
+                d["convert_hdr_to_sdr"] = options.mode == io::video::VideoColorMode::HdrToSdr ||
+                                          options.mode == io::video::VideoColorMode::Auto;
+                return d; })
+            .def("read_preview", [](const slam::CaptureSource& s, const size_t lens, const size_t frame_index, const int max_dim, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform) -> nb::object {
+                    const auto color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform);
                     core::Tensor img;
                     {
                         nb::gil_scoped_release release;
-                        img = s.readPreview(lens, frame_index, max_dim);
+                        img = s.readPreview(lens, frame_index, max_dim, color);
                     }
-                    return img.is_valid() ? nb::cast(PyTensor(std::move(img))) : nb::none(); }, nb::arg("lens"), nb::arg("frame_index"), nb::arg("max_dim") = 364)
+                    return img.is_valid() ? nb::cast(PyTensor(std::move(img))) : nb::none(); }, nb::arg("lens"), nb::arg("frame_index"), nb::arg("max_dim") = 364, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "")
             .def("odometry", [](const slam::CaptureSource& s) -> nb::object {
                 const auto& od = s.odometry();
                 if (!od)
@@ -515,17 +534,18 @@ namespace lfs::python {
                     nb::gil_scoped_release release;
                     return s.computeSharpness(lens, max_dim, stride, first, stop); }, nb::arg("lens") = size_t(0), nb::arg("max_dim") = 364, nb::arg("stride") = 1, nb::arg("first") = size_t(0), nb::arg("stop") = SIZE_MAX)
             .def("select_frames", &slam::CaptureSource::selectFrames, nb::arg("range"), nb::arg("lens") = size_t(0), nb::call_guard<nb::gil_scoped_release>())
-            .def("export_frames", [](const slam::CaptureSource& s, const io::CaptureRange& range, const std::string& output_dir, const std::string& format, const int jpeg_quality) {
+            .def("export_frames", [](const slam::CaptureSource& s, const io::CaptureRange& range, const std::string& output_dir, const std::string& format, const int jpeg_quality, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform) {
+                    const auto color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform);
                     slam::CaptureExportResult res;
                     {
                         nb::gil_scoped_release release;
-                        res = s.exportFrames(range, core::utf8_to_path(output_dir), format, jpeg_quality);
+                        res = s.exportFrames(range, core::utf8_to_path(output_dir), format, jpeg_quality, {}, {}, color);
                     }
                     nb::dict d;
                     d["written_frames"] = res.written_frames;
                     d["output_dir"] = core::path_to_utf8(res.output_dir);
-                    return d; }, nb::arg("range"), nb::arg("output_dir"), nb::arg("format") = "jpg", nb::arg("jpeg_quality") = 95)
-            .def("mask_range", &launchMaskRange, nb::arg("range"), nb::arg("lens") = size_t(0), nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{}, nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt, nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12, nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455, nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364, nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt);
+                    return d; }, nb::arg("range"), nb::arg("output_dir"), nb::arg("format") = "jpg", nb::arg("jpeg_quality") = 95, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "")
+            .def("mask_range", &launchMaskRange, nb::arg("range"), nb::arg("lens") = size_t(0), nb::arg("seed_frame") = uint64_t(0), nb::arg("points") = std::vector<std::array<float, 3>>{}, nb::arg("box") = std::nullopt, nb::arg("seed_mask") = std::nullopt, nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12, nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455, nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364, nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt, nb::kw_only(), nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "");
 
         m.def(
             "open",
@@ -568,7 +588,8 @@ namespace lfs::python {
               nb::arg("frame_window") = std::nullopt, nb::arg("weights") = "", nb::arg("dilation") = 12,
               nb::arg("apply_lens_circle") = true, nb::arg("circle_radius_fraction") = 0.455,
               nb::arg("direction") = "both", nb::arg("keep_subject") = false, nb::arg("preview_mask_size") = 364,
-              nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt,
+              nb::arg("cache_dir") = "", nb::arg("reviewed_border_offset") = std::nullopt, nb::kw_only(),
+              nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "",
               "Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.");
 
         m.def(
@@ -854,6 +875,14 @@ namespace lfs::python {
             nb::arg("times_s"), nb::arg("speeds_mps"), nb::arg("at_rest_spans"),
             nb::arg("vmax"), nb::arg("dp_scale") = 1.0f,
             "Render the SLAM Speed / Motion timeline lane in native C++.");
+
+        m.def(
+            "hdr_to_sdr_runtime_available",
+            []() {
+                nb::gil_scoped_release release;
+                return io::video::isHdrTonemapRuntimeAvailable();
+            },
+            "Return whether the Vulkan/libplacebo HDR-to-SDR tone-mapping runtime can initialize.");
 
         m.def(
             "render_slam_fit_lane",

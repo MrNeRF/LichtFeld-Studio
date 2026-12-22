@@ -58,6 +58,10 @@
           <span class="cs-facts">{{facts}}</span>
           <span class="cs-section-label" data-if="has_multi_video">{{clips_label}}</span>
           <div id="cs-clips" class="cs-clips" data-if="has_video_clips"></div>
+          <label data-if="can_export_hdr_to_sdr &amp;&amp; !loading">
+            <input type="checkbox" data-checked="dataset_export_hdr_to_sdr" data-attrif-disabled="hdr_conversion_locked"/>
+            <span>@tr:video_extractor.convert_hdr_to_sdr</span>
+          </label>
           <span class="cs-note" data-if="source_note != ''">{{source_note}}</span>
           <button type="button" class="btn btn--secondary" data-if="packed_layout_available &amp;&amp; packed_layout == '' &amp;&amp; !manual_equirectangular"
                   data-event-click="toggle_packed_options" data-attr-aria-expanded="packed_options_expanded"

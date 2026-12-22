@@ -6,7 +6,7 @@
 #include "core/include/core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "hdr_libplacebo.hpp"
-#include "hdr_tonemap.hpp"
+#include "io/hdr_tonemap.hpp"
 #include "video/frame_color_range.hpp"
 #include "video/probed_stream_rewind.hpp"
 #include "video/stream_display_rotation.hpp"

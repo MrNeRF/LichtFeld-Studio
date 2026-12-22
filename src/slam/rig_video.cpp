@@ -291,6 +291,19 @@ namespace lfs::slam {
                     for (size_t i = 0; i < candidate.cameras.size(); ++i) {
                         auto& camera = candidate.cameras[i];
                         camera = packed;
+                        if (i > 0) {
+                            // Packed lenses share one physical Video decoder; keep per-decoder frame
+                            // counts and conversion timings on camera 0 only so aggregation never double-counts.
+                            camera.decode_seconds = 0.0;
+                            camera.convert_seconds = 0.0;
+                            camera.preview_seconds = 0.0;
+                            camera.counters = {};
+                            camera.counters.hardware_active = packed.counters.hardware_active;
+                            camera.counters.cpu_fallback = packed.counters.cpu_fallback;
+                            camera.counters.video_stream_index = packed.counters.video_stream_index;
+                            camera.counters.resolved_color = packed.counters.resolved_color;
+                            camera.counters.color_conversion_backend = packed.counters.color_conversion_backend;
+                        }
                         camera.rgb = rgb[i].contiguous();
                         camera.preview_rgb = preview[i].is_valid() ? preview[i].contiguous() : core::Tensor{};
                         camera.mask = masks[i].is_valid() ? masks[i].contiguous() : core::Tensor{};

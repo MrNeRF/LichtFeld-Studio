@@ -1388,6 +1388,7 @@ namespace lfs::slam::engine {
             kf1->timestamp = init.ref_frame.timestamp;
             kf1->source_local_timestamp = init.ref_frame.source_local_timestamp;
             kf1->source_pts = init.ref_frame.source_pts;
+            kf1->video_stream_index = init.ref_frame.video_stream_index;
             kf1->source_video_path = init.ref_frame.source_video_path;
             kf1->source_image_path = init.ref_frame.source_image_path;
             kf1->source_mask_path = init.ref_frame.source_mask_path;
@@ -1418,6 +1419,7 @@ namespace lfs::slam::engine {
             kf2->timestamp = frame.timestamp;
             kf2->source_local_timestamp = frame.source_local_timestamp;
             kf2->source_pts = frame.source_pts;
+            kf2->video_stream_index = frame.video_stream_index;
             kf2->source_video_path = frame.source_video_path;
             kf2->source_image_path = frame.source_image_path;
             kf2->source_mask_path = frame.source_mask_path;
@@ -2130,6 +2132,7 @@ namespace lfs::slam::engine {
                         kf1->timestamp = sub_init.ref_frame.timestamp;
                         kf1->source_local_timestamp = sub_init.ref_frame.source_local_timestamp;
                         kf1->source_pts = sub_init.ref_frame.source_pts;
+                        kf1->video_stream_index = sub_init.ref_frame.video_stream_index;
                         kf1->source_video_path = sub_init.ref_frame.source_video_path;
                         kf1->source_image_path = sub_init.ref_frame.source_image_path;
                         kf1->source_mask_path = sub_init.ref_frame.source_mask_path;
@@ -2158,6 +2161,7 @@ namespace lfs::slam::engine {
                         kf2->timestamp = frame.timestamp;
                         kf2->source_local_timestamp = frame.source_local_timestamp;
                         kf2->source_pts = frame.source_pts;
+                        kf2->video_stream_index = frame.video_stream_index;
                         kf2->source_video_path = frame.source_video_path;
                         kf2->source_image_path = frame.source_image_path;
                         kf2->source_mask_path = frame.source_mask_path;
@@ -4053,6 +4057,7 @@ namespace lfs::slam::engine {
         kf->timestamp = frame.timestamp;
         kf->source_local_timestamp = frame.source_local_timestamp;
         kf->source_pts = frame.source_pts;
+        kf->video_stream_index = frame.video_stream_index;
         kf->source_video_path = frame.source_video_path;
         kf->source_image_path = frame.source_image_path;
         kf->source_mask_path = frame.source_mask_path;
@@ -12668,6 +12673,7 @@ namespace lfs::slam::engine {
                 req.source_pts = kf->source_pts;
                 req.source_width = kf->source_image_width;
                 req.source_height = kf->source_image_height;
+                req.video_stream_index = kf->video_stream_index;
                 req.source_video_path = kf->source_video_path;
                 req.source_image_path = kf->source_image_path;
                 requests.push_back(std::move(req));

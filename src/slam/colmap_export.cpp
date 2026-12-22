@@ -1795,7 +1795,8 @@ namespace lfs::slam {
                                 report_prep(++scored_count);
                             }
                         },
-                        {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/true);
+                        {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/true, 0,
+                        state.tracking_color, state.resolved_video_colors);
                 } catch (const std::exception& e) {
                     LOG_WARN("Frame sharpness fallback extraction failed: {}", e.what());
                 }
@@ -2470,6 +2471,80 @@ namespace lfs::slam {
         validateExportDestination(state, output_dir, true, extra_protected_sources);
     }
 
+    namespace {
+        [[nodiscard]] bool videoColorDiffersFromTracking(
+            const Snapshot& state, const ColmapImage& image,
+            const io::video::VideoColorOptions& requested_color,
+            const bool has_explicit_override) {
+            if (image.source_video_path.empty() || !has_explicit_override)
+                return false;
+            if (state.resolved_video_colors) {
+                if (const auto tracking_resolved =
+                        state.resolved_video_colors->find(image.source_video_path, image.video_stream_index);
+                    tracking_resolved && tracking_resolved->hdr_format != io::HdrFormat::UNKNOWN) {
+                    const auto requested_resolved =
+                        io::video::resolveVideoColor(requested_color, tracking_resolved->hdr_format);
+                    return requested_resolved.fingerprint != tracking_resolved->fingerprint;
+                }
+            }
+            return !(requested_color.mode == io::video::VideoColorMode::Original &&
+                     state.tracking_color.mode == io::video::VideoColorMode::Original);
+        }
+
+        [[nodiscard]] bool panoramaColorDiffersFromTracking(
+            const Snapshot& state,
+            const io::video::VideoColorOptions& requested_color) {
+            const std::filesystem::path panorama_source =
+                !state.source_video_path.empty()
+                    ? state.source_video_path
+                    : (!state.source_video_paths.empty() ? state.source_video_paths.front()
+                                                         : std::filesystem::path{});
+            if (state.resolved_video_colors && !panorama_source.empty()) {
+                if (const auto tracked = state.resolved_video_colors->find(panorama_source, -1)) {
+                    const auto requested =
+                        io::video::resolveVideoColor(requested_color, tracked->hdr_format);
+                    return requested.fingerprint != tracked->fingerprint;
+                }
+                const auto normalized = io::video::normalizeVideoColorPath(panorama_source);
+                bool matched_any = false;
+                for (const auto& [key, tracked] : state.resolved_video_colors->entries()) {
+                    if (key.path != normalized)
+                        continue;
+                    if (tracked.hdr_format == io::HdrFormat::UNKNOWN)
+                        return !(requested_color.mode == io::video::VideoColorMode::Original &&
+                                 state.tracking_color.mode == io::video::VideoColorMode::Original);
+                    matched_any = true;
+                    const auto requested =
+                        io::video::resolveVideoColor(requested_color, tracked.hdr_format);
+                    if (requested.fingerprint != tracked.fingerprint)
+                        return true;
+                }
+                if (matched_any)
+                    return false;
+            }
+            return !(requested_color.mode == io::video::VideoColorMode::Original &&
+                     state.tracking_color.mode == io::video::VideoColorMode::Original);
+        }
+
+        [[nodiscard]] std::shared_ptr<const io::video::VideoStreamColorTable> buildExportResolvedColorTable(
+            const Snapshot& state,
+            const io::video::VideoColorOptions& requested_color,
+            const bool has_explicit_override) {
+            if (!state.resolved_video_colors)
+                return nullptr;
+            if (!has_explicit_override)
+                return state.resolved_video_colors;
+            std::map<io::video::VideoColorStreamKey, io::video::ResolvedVideoColor> entries;
+            for (const auto& [key, tracked] : state.resolved_video_colors->entries()) {
+                if (key.stream_index < 0)
+                    continue;
+                entries.emplace(key, io::video::resolveVideoColor(requested_color, tracked.hdr_format));
+            }
+            return std::make_shared<const io::video::VideoStreamColorTable>(
+                io::video::VideoStreamColorTable::fromResolved(entries));
+        }
+    } // namespace
+
     void exportColmapDataset(const Snapshot& state,
                              const std::filesystem::path& output_dir,
                              const size_t max_points,
@@ -2480,6 +2555,11 @@ namespace lfs::slam {
             if (options.progress)
                 options.progress(phase, done, total);
         };
+        const bool has_explicit_color_override = options.color.has_value();
+        const io::video::VideoColorOptions requested_color = options.color.value_or(state.tracking_color);
+        (void)io::video::resolveVideoColor(requested_color, io::HdrFormat::SDR);
+        const auto export_resolved_colors =
+            buildExportResolvedColorTable(state, requested_color, has_explicit_color_override);
         report(DatasetExportPhase::Preparing);
 
         if (output_dir.empty())
@@ -2767,6 +2847,104 @@ namespace lfs::slam {
                 "Cannot export COLMAP dataset: only {} valid keyframe image(s) available (need at least 2)",
                 images.size()));
 
+        if (state.equirectangular && has_explicit_color_override &&
+            panoramaColorDiffersFromTracking(state, requested_color)) {
+            throw std::runtime_error(
+                "Cannot override video color conversion when exporting equirectangular panorama views; "
+                "re-run reconstruction with the desired color setting");
+        }
+
+        // Compute one unified materialization plan before clearing any destination directories so
+        // geometry checks, color-compatibility checks, and HDR stream preflight match execution 1:1.
+        enum class ExportImageAction : uint8_t {
+            CopySourceImage,
+            CopyStagedImage,
+            ExtractFromVideo,
+            SkipMissing,
+        };
+        struct VideoExtractGroup {
+            std::filesystem::path video_path;
+            int stream_index = -1;
+            std::vector<size_t> indices;
+        };
+        std::vector<ExportImageAction> materialization_plan(images.size(), ExportImageAction::SkipMissing);
+        std::map<std::pair<std::string, int>, VideoExtractGroup> video_extract_groups;
+
+        for (size_t idx = 0; idx < images.size(); ++idx) {
+            const auto& img = images[idx];
+            if (file_exists(img.source_image_path)) {
+                materialization_plan[idx] = ExportImageAction::CopySourceImage;
+                continue;
+            }
+            const auto& cam = cameras[img.camera_id - 1];
+            const int expected_w = static_cast<int>(cam.width);
+            const int expected_h = static_cast<int>(cam.height);
+            const int expected_raw_w = (img.rotate_cw_turns % 2 != 0) ? expected_h : expected_w;
+            const int expected_raw_h = (img.rotate_cw_turns % 2 != 0) ? expected_w : expected_h;
+            const bool sample_have_video = file_exists(img.source_video_path);
+            const bool color_mismatch =
+                videoColorDiffersFromTracking(state, img, requested_color, has_explicit_color_override);
+            if (color_mismatch && !sample_have_video) {
+                throw std::runtime_error(
+                    "Cannot export COLMAP dataset with a different video color conversion: source video '" +
+                    core::path_to_utf8(img.source_video_path) + "' is unavailable for re-extraction");
+            }
+            bool staged_is_native = false;
+            if (!color_mismatch && file_exists(img.staged_path)) {
+                if (!sample_have_video && img.source_video_path.empty()) {
+                    staged_is_native = true;
+                } else if (!sample_have_video) {
+                    int iw = 0;
+                    int ih = 0;
+                    try {
+                        const auto [w, h, ic] = core::get_image_info(img.staged_path);
+                        (void)ic;
+                        iw = w;
+                        ih = h;
+                    } catch (const std::exception& e) {
+                        throw std::runtime_error(std::format(
+                            "Cannot export COLMAP dataset: staged image '{}' could not be inspected ({}) and source video '{}' is unavailable",
+                            core::path_to_utf8(img.staged_path), e.what(), core::path_to_utf8(img.source_video_path)));
+                    }
+                    if (iw != expected_raw_w || ih != expected_raw_h) {
+                        throw std::runtime_error(std::format(
+                            "Cannot export COLMAP dataset: staged image '{}' ({}x{}) does not match camera geometry ({}x{}) and source video '{}' is unavailable",
+                            core::path_to_utf8(img.staged_path), iw, ih, expected_raw_w, expected_raw_h,
+                            core::path_to_utf8(img.source_video_path)));
+                    }
+                    staged_is_native = true;
+                } else if (!img.rotate_cw_turns) {
+                    try {
+                        const auto [iw, ih, ic] = core::get_image_info(img.staged_path);
+                        (void)ic;
+                        staged_is_native = (iw == expected_raw_w && ih == expected_raw_h);
+                    } catch (const std::exception& e) {
+                        LOG_WARN("COLMAP export could not inspect staged image '{}': {}",
+                                 core::path_to_utf8(img.staged_path), e.what());
+                        staged_is_native = false;
+                    }
+                }
+            }
+            if (staged_is_native) {
+                materialization_plan[idx] = ExportImageAction::CopyStagedImage;
+            } else if (sample_have_video) {
+                materialization_plan[idx] = ExportImageAction::ExtractFromVideo;
+                const auto group_key = std::make_pair(core::path_to_utf8(img.source_video_path), img.video_stream_index);
+                auto& group = video_extract_groups[group_key];
+                if (group.video_path.empty()) {
+                    group.video_path = img.source_video_path;
+                    group.stream_index = img.video_stream_index;
+                }
+                group.indices.push_back(idx);
+            }
+        }
+        for (const auto& [group_key, group] : video_extract_groups) {
+            (void)group_key;
+            const std::optional<int> stream_opt =
+                group.stream_index >= 0 ? std::optional<int>(group.stream_index) : std::nullopt;
+            preflightVideoColorStream(group.video_path, stream_opt, requested_color, export_resolved_colors);
+        }
+
         const auto undistortion = options.undistort ? planExportUndistortion(cameras) : ExportUndistortion{};
         const auto images_dir = output_dir / "images";
         const auto masks_dir = output_dir / "masks";
@@ -2784,62 +2962,27 @@ namespace lfs::slam {
         lfs::core::native_fs::create_directories(images_dir);
         lfs::core::native_fs::create_directories(sparse_dir);
 
-        // Stage original native files directly, or queue video frames for exact native-resolution extraction
-        // grouped by (source video file, video stream index) so multi-video SLAM extracts every clip's native frames.
-        struct VideoExtractGroup {
-            std::filesystem::path video_path;
-            int stream_index = -1;
-            std::vector<size_t> indices;
-        };
-        std::map<std::pair<std::string, int>, VideoExtractGroup> video_extract_groups;
+        // Execute the preflighted materialization plan.
         size_t materialized = 0;
         report(DatasetExportPhase::Images, 0, images.size());
         std::vector<uint8_t> image_materialized(images.size(), 0);
         for (size_t idx = 0; idx < images.size(); ++idx) {
             const auto& img = images[idx];
             const auto dest = images_dir / core::utf8_to_path(img.name);
-            if (file_exists(img.source_image_path)) {
+            if (materialization_plan[idx] == ExportImageAction::CopySourceImage) {
                 if (img.rotate_cw_turns)
                     rotateImageFileClockwise(img.source_image_path, dest, img.rotate_cw_turns);
                 else
                     stageImageFile(img.source_image_path, dest, /*allow_hardlink=*/false);
                 image_materialized[idx] = 1;
                 report(DatasetExportPhase::Images, ++materialized, images.size());
-                continue;
-            }
-            const auto& cam = cameras[img.camera_id - 1];
-            const bool sample_have_video = file_exists(img.source_video_path);
-            bool staged_is_native = false;
-            if (file_exists(img.staged_path)) {
-                if (!sample_have_video) {
-                    staged_is_native = true;
-                } else if (!img.rotate_cw_turns) {
-                    try {
-                        const auto [iw, ih, ic] = core::get_image_info(img.staged_path);
-                        (void)ic;
-                        staged_is_native = (iw == int(cam.width) && ih == int(cam.height));
-                    } catch (const std::exception& e) {
-                        LOG_WARN("COLMAP export could not inspect staged image '{}': {}",
-                                 core::path_to_utf8(img.staged_path), e.what());
-                        staged_is_native = false;
-                    }
-                }
-            }
-            if (staged_is_native) {
+            } else if (materialization_plan[idx] == ExportImageAction::CopyStagedImage) {
                 if (img.rotate_cw_turns)
                     rotateImageFileClockwise(img.staged_path, dest, img.rotate_cw_turns);
                 else
                     stageImageFile(img.staged_path, dest);
                 image_materialized[idx] = 1;
                 report(DatasetExportPhase::Images, ++materialized, images.size());
-            } else if (sample_have_video) {
-                const auto group_key = std::make_pair(core::path_to_utf8(img.source_video_path), img.video_stream_index);
-                auto& group = video_extract_groups[group_key];
-                if (group.video_path.empty()) {
-                    group.video_path = img.source_video_path;
-                    group.stream_index = img.video_stream_index;
-                }
-                group.indices.push_back(idx);
             }
         }
 
@@ -2880,7 +3023,8 @@ namespace lfs::slam {
                     ++materialized;
                     report(DatasetExportPhase::Images, materialized, images.size());
                 },
-                {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/false, writer_workers);
+                {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/false, writer_workers,
+                requested_color, export_resolved_colors);
             writer.finish();
             writer.rethrowIfError();
             report(DatasetExportPhase::Images, materialized, images.size());
@@ -4004,7 +4148,7 @@ namespace lfs::slam {
                     (void)ic;
                     staged_w = iw;
                     staged_h = ih;
-                    if (!sample_have_video) {
+                    if (!sample_have_video && img.source_video_path.empty()) {
                         staged_is_native = (iw > 0 && ih > 0);
                     } else {
                         staged_is_native = (iw == expected_raw_w && ih == expected_raw_h);
@@ -4014,6 +4158,13 @@ namespace lfs::slam {
                              core::path_to_utf8(img.staged_path), e.what());
                     staged_is_native = false;
                 }
+            }
+            if (!staged_is_native && !sample_have_video && !img.source_video_path.empty() &&
+                file_exists(img.staged_path)) {
+                throw std::runtime_error(std::format(
+                    "Cannot build in-memory 3DGS dataset: staged image '{}' ({}x{}) does not match camera geometry ({}x{}) and source video '{}' is unavailable",
+                    core::path_to_utf8(img.staged_path), staged_w, staged_h, expected_raw_w, expected_raw_h,
+                    core::path_to_utf8(img.source_video_path)));
             }
 
             if (staged_is_native) {
@@ -4084,7 +4235,8 @@ namespace lfs::slam {
                     ++materialized;
                     report(DatasetExportPhase::Images, materialized, images.size());
                 },
-                {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/false, writer_workers);
+                {}, state.packed_fisheye.has_value(), /*keep_decoded_device=*/false, writer_workers,
+                state.tracking_color, state.resolved_video_colors);
             writer.finish();
             writer.rethrowIfError();
             report(DatasetExportPhase::Images, materialized, images.size());

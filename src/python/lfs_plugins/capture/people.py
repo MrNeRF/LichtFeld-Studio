@@ -31,6 +31,7 @@ class PeopleProposal:
     limited: bool = False
     border_offset: int = 0
     adjusted_masks: dict[int, lf.Tensor] = field(default_factory=dict)
+    color_revision: int = 0
 
     @property
     def preview_masks(self) -> dict[int, lf.Tensor]:
@@ -69,10 +70,12 @@ class PeopleMaskingMixin:
                 self.people_status, self._people_range is not None)
 
     def can_find_people(self) -> bool:
+        color_rev = getattr(self, "color_revision", 0)
         return bool(self.stage == 3 and self.slam_phase == "ready" and self.source is not None
                     and not self.loading and not self.sam.busy and self._active_range_job is None
                     and self._stroke is None and self.people_proposal is None
                     and 1 <= self.lens_count <= 2 and self.displayed[0] == self.frame
+                    and getattr(self, "displayed_color_revision", color_rev) == color_rev
                     and self.mask_frame_is_kept(self.frame))
 
     def can_brush_people_proposal(self) -> bool:
@@ -93,7 +96,10 @@ class PeopleMaskingMixin:
             self.people_status = lf.ui.tr("image_preview.sam_semantic_resource_error")
             self.touch()
             return
-        proposal = PeopleProposal(self.source, self.frame, semantic)
+        proposal = PeopleProposal(
+            self.source, self.frame, semantic,
+            color_revision=getattr(self, "color_revision", 0),
+        )
         self.people_proposal = proposal
         self._set_sam_enabled(self._mask_clip(self.frame), True)
         self.brush_cursor = None
@@ -106,6 +112,7 @@ class PeopleMaskingMixin:
     def _people_context_matches(self, proposal: PeopleProposal) -> bool:
         return (self.source is proposal.source and self.frame == proposal.frame
                 and self.stage == 3 and self.slam_phase == "ready" and not self.loading
+                and getattr(self, "color_revision", 0) == proposal.color_revision
                 and self.mask_frame_is_kept(proposal.frame))
 
     def _submit_people_lens(self, proposal: PeopleProposal) -> None:
@@ -261,7 +268,11 @@ class PeopleMaskingMixin:
             tracking.completed[self._active_range_job] = tracking.job
             tracking.job = None
 
-        if tracking.cancelled or self.source is not tracking.proposal.source:
+        if (
+            tracking.cancelled
+            or self.source is not tracking.proposal.source
+            or getattr(self, "color_revision", 0) != tracking.proposal.color_revision
+        ):
             self._discard_people_range()
             return True
         if self.sam.busy:

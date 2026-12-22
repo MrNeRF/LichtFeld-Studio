@@ -123,11 +123,14 @@ pkg_check_modules(LFS_FFMPEG REQUIRED IMPORTED_TARGET
 pkg_check_modules(LIBPLACEBO REQUIRED IMPORTED_TARGET libplacebo)
 
 add_library(lfs_video STATIC
+        include/io/hdr_tonemap.hpp
+        include/io/video/video_color.hpp
         include/io/video/video_encoder_interface.hpp
         include/io/video/video_export_options.hpp
         include/io/video/video_frame_rate.hpp
         include/io/video/video_frame_geometry.hpp
         include/io/video/video_extensions.hpp
+        video/video_color.cpp
         video/video_encoder.hpp
         video/video_encoder.cpp
         video/color_convert.cuh
@@ -143,7 +146,6 @@ add_library(lfs_video STATIC
         sharpness_edge.hpp
         cuda/sharpness_score.cpp
         cuda/sharpness_score.cu
-        hdr_tonemap.hpp
         hdr_tonemap.cpp
         hdr_libplacebo.hpp
         hdr_libplacebo.cpp

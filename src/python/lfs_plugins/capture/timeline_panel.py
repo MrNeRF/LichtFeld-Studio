@@ -57,6 +57,7 @@ class CaptureTimelinePanel(Panel):
         self._transport = None
         self._transport_source = None
         self._transport_clip = None
+        self._transport_hdr_to_sdr = None
         self._transport_snapshot = None
         self._awaiting_exact = False
         self._exact_preview_revision = 0
@@ -68,6 +69,7 @@ class CaptureTimelinePanel(Panel):
         self._film = None
         self._film_n = 0
         self._film_source = None
+        self._film_hdr_to_sdr = True
         self._film_view = None
         self._film_cache = OrderedDict()
         self._film_clips = {}
@@ -850,10 +852,34 @@ class CaptureTimelinePanel(Panel):
         self._film_cache.clear()
         self._film_clips.clear()
 
+    def invalidate_color_caches(self):
+        self._close_transport()
+        self._playing = False
+        self._reset_film()
+        self._request_update()
+
+    @staticmethod
+    def _clip_has_hdr(clip) -> bool:
+        return bool(
+            clip.get("hdr_to_sdr_supported")
+            or clip.get("hdr")
+            or str(clip.get("color", "")).upper() == "HDR"
+        )
+
+    @staticmethod
+    def _controller_hdr_policy(s) -> tuple[bool, bool]:
+        effective_fn = getattr(s, "effective_hdr_to_sdr", None)
+        explicit_original = not bool(getattr(s, "dataset_export_hdr_to_sdr", True))
+        if callable(effective_fn):
+            return bool(effective_fn()), explicit_original
+        return not explicit_original, explicit_original
+
     def _sync_film_source(self, s):
         self._cancel_film_work()
         self._film = self._film_view = None
         self._film_source = s.source
+        hdr_to_sdr, explicit_original = self._controller_hdr_policy(s)
+        self._film_hdr_to_sdr = (hdr_to_sdr, explicit_original)
         self._film_n = 0
         self._film_clips = {}
         if getattr(s, "source_kind", "") == "video":
@@ -863,11 +889,13 @@ class CaptureTimelinePanel(Panel):
                     stat = Path(path).stat()
                 except OSError:
                     continue
+                clip_hdr = hdr_to_sdr or (not self._clip_has_hdr(clip) and not explicit_original)
                 self._film_clips[path] = (
                     path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
                     tuple(clip.get("stream_indices", ())), s.lens_count,
                     clip.get("packed_fisheye_layout"), clip.get("reverse_packed_lenses"),
                     bool(clip.get("assume_equirectangular")),
+                    clip_hdr,
                 )
         retained = set(self._film_clips.values())
         for key in tuple(self._film_cache):
@@ -897,7 +925,8 @@ class CaptureTimelinePanel(Panel):
         return (None, start, end), start, end
 
     @staticmethod
-    def _film_samples(source, clips, lenses, samples, cancel):
+    def _film_samples(source, clips, lenses, samples, cancel, *,
+                      convert_hdr_to_sdr: bool = True, explicit_original: bool = False):
         playback = None
         active_clip = None
         failed_seeks = {}
@@ -918,14 +947,21 @@ class CaptureTimelinePanel(Panel):
                 if cancel.is_set():
                     break
                 previews = ()
-                if clips:
+                clip = clips[clip_index] if clips else None
+                clip_convert_hdr = True
+                if clip is not None:
+                    clip_convert_hdr = bool(
+                        convert_hdr_to_sdr
+                        or (not CaptureTimelinePanel._clip_has_hdr(clip) and not explicit_original)
+                    )
                     if failed_seeks.get(clip_index, 0) < 3:
-                        clip = clips[clip_index]
                         try:
                             if playback is None:
                                 playback = lf.slam.RecordingPlayback()
                             if clip_index != active_clip:
-                                CaptureTimelinePanel._open_clip_playback(playback, clip, 160)
+                                CaptureTimelinePanel._open_clip_playback(
+                                    playback, clip, 160, convert_hdr_to_sdr=clip_convert_hdr
+                                )
                                 active_clip = clip_index
                             before = playback.snapshot().revision
                             playback.seek(max(0.0, timestamp - float(clip["start_time"])), approximate=True)
@@ -956,7 +992,14 @@ class CaptureTimelinePanel(Panel):
                     frame = previews[lens] if lens < len(previews) else None
                     if frame is None:
                         try:
-                            frame = source.read_preview(lens, source.nearest_frame(lens, timestamp), 160)
+                            frame_idx = source.nearest_frame(lens, timestamp)
+                            if not clip_convert_hdr:
+                                try:
+                                    frame = source.read_preview(lens, frame_idx, 160, convert_hdr_to_sdr=False)
+                                except TypeError:
+                                    frame = source.read_preview(lens, frame_idx, 160)
+                            else:
+                                frame = source.read_preview(lens, frame_idx, 160)
                         except (RuntimeError, ValueError, IndexError):
                             pass
                     frames.append(frame)
@@ -968,7 +1011,7 @@ class CaptureTimelinePanel(Panel):
     def _ensure_film(self, s, n: int):
         if s.loading:
             return self._film
-        if self._film_source is not s.source:
+        if self._film_source is not s.source or self._film_hdr_to_sdr != self._controller_hdr_policy(s):
             self._sync_film_source(s)
         if self._film_job is not None and self._film_job.done():
             try:
@@ -1001,6 +1044,10 @@ class CaptureTimelinePanel(Panel):
         src = s.source
         clips = tuple(s.clips) if s.source_kind == "video" else ()
         lenses = min(2, s.lens_count)
+        hdr_to_sdr, explicit_original = (
+            self._film_hdr_to_sdr if isinstance(self._film_hdr_to_sdr, tuple)
+            else (bool(self._film_hdr_to_sdr), False)
+        )
         cancel = Event()
 
         def _publish(rows):
@@ -1014,7 +1061,12 @@ class CaptureTimelinePanel(Panel):
             # Cover the timeline first, then fill the gaps in the same rows.
             order = [*range(0, n, 8), *range(4, n, 8), *range(2, n, 4), *range(1, n, 2)]
             samples = ((k, start + (end - start) * (k + 0.5) / n) for k in order)
-            for completed, (k, frames) in enumerate(self._film_samples(src, clips, lenses, samples, cancel), 1):
+            for completed, (k, frames) in enumerate(
+                self._film_samples(
+                    src, clips, lenses, samples, cancel,
+                    convert_hdr_to_sdr=hdr_to_sdr, explicit_original=explicit_original,
+                ), 1
+            ):
                 for row, frame in zip(rows, frames):
                     row[k] = frame
                 if completed < n and (completed == 1 or completed % 4 == 0):
@@ -1835,6 +1887,7 @@ class CaptureTimelinePanel(Panel):
             self._transport.pause()
             controller_mod.get().pool.submit(self._transport.close)
         self._transport = self._transport_source = self._transport_clip = None
+        self._transport_hdr_to_sdr = None
         self._transport_snapshot = None
         self._awaiting_exact = False
 
@@ -1842,19 +1895,22 @@ class CaptureTimelinePanel(Panel):
         s.seek(seconds, decode_preview=False)
         index = s.active_clip_index()
         clip = s.clips[index]
+        effective_hdr, explicit_original = self._controller_hdr_policy(s)
+        hdr_to_sdr = bool(effective_hdr or (not self._clip_has_hdr(clip) and not explicit_original))
         timestamp = s.playhead if self._playing else s.frame_times[s.frame]
         local_time = max(0.0, timestamp - float(clip["start_time"]))
         if self._transport_source is not s.source:
             self._close_transport()
             self._transport = lf.slam.RecordingPlayback()
             self._transport_source = s.source
-        if self._transport_clip != index:
+        if self._transport_clip != index or self._transport_hdr_to_sdr != hdr_to_sdr:
             try:
-                self._open_clip_playback(self._transport, clip, 320)
+                self._open_clip_playback(self._transport, clip, 320, convert_hdr_to_sdr=hdr_to_sdr)
             except (RuntimeError, ValueError):
                 self._recover_transport(s)
                 return
             self._transport_clip = index
+            self._transport_hdr_to_sdr = hdr_to_sdr
             self._transport_snapshot = None
         self._awaiting_exact = False
         try:
@@ -1872,14 +1928,23 @@ class CaptureTimelinePanel(Panel):
         self._request_update()
 
     @staticmethod
-    def _open_clip_playback(playback, clip, width):
+    def _open_clip_playback(playback, clip, width, *, convert_hdr_to_sdr: bool = True):
         layout = clip.get("packed_fisheye_layout")
         if layout:
-            playback._open_packed_fisheye(clip["path"], width, layout, clip["reverse_packed_lenses"])
-        elif clip.get("assume_equirectangular"):
-            playback.open(clip["path"], width=width, allow_proxy=True, assume_equirectangular=True)
+            if convert_hdr_to_sdr:
+                playback._open_packed_fisheye(clip["path"], width, layout, clip["reverse_packed_lenses"])
+            else:
+                playback._open_packed_fisheye(
+                    clip["path"], width, layout, clip["reverse_packed_lenses"],
+                    convert_hdr_to_sdr=False,
+                )
         else:
-            playback.open(clip["path"], width=width, allow_proxy=True)
+            kwargs = {"width": width, "allow_proxy": True}
+            if clip.get("assume_equirectangular"):
+                kwargs["assume_equirectangular"] = True
+            if not convert_hdr_to_sdr:
+                kwargs["convert_hdr_to_sdr"] = False
+            playback.open(clip["path"], **kwargs)
 
     def _recover_transport(self, s):
         self._close_transport()

@@ -302,7 +302,11 @@ class CaptureSource:
 
     def read_encoded(self, lens: int, frame_index: int) -> bytes: ...
 
-    def read_preview(self, lens: int, frame_index: int, max_dim: int = 364) -> object: ...
+    def set_color_options(self, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> None: ...
+
+    def color_options(self) -> dict: ...
+
+    def read_preview(self, lens: int, frame_index: int, max_dim: int = 364, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> object: ...
 
     def odometry(self) -> object: ...
 
@@ -312,9 +316,9 @@ class CaptureSource:
 
     def select_frames(self, range: CaptureRange, lens: int = 0) -> list[int]: ...
 
-    def export_frames(self, range: CaptureRange, output_dir: str, format: str = 'jpg', jpeg_quality: int = 95) -> dict: ...
+    def export_frames(self, range: CaptureRange, output_dir: str, format: str = 'jpg', jpeg_quality: int = 95, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> dict: ...
 
-    def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None) -> CaptureMaskRangeJob: ...
+    def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> CaptureMaskRangeJob: ...
 
 @overload
 def open(path: str, camera_vendor: str = 'auto', cancellation: OpenCancellation | None = None) -> CaptureSource:
@@ -328,7 +332,12 @@ def open(paths: Sequence[str], camera_vendor: str = 'auto', cancellation: OpenCa
     Open multiple videos together as one unified multi-video CaptureSource.
     """
 
-def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None) -> CaptureMaskRangeJob:
+def hdr_to_sdr_runtime_available() -> bool:
+    """
+    Return whether the Vulkan/libplacebo HDR-to-SDR tone-mapping runtime can initialize.
+    """
+
+def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> CaptureMaskRangeJob:
     """
     Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.
     """
