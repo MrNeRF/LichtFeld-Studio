@@ -154,6 +154,14 @@ namespace lfs::slam {
     [[nodiscard]] std::vector<std::pair<uint64_t, double>> selectOperatorProbeOrdinals(
         std::span<const std::pair<uint64_t, double>> eligible, size_t max_probes = 24);
 
+    // Advances reader to target_time. When exact_timestamps is true, reads paired frames from
+    // the rig origin without an intermediate per-stream cutoff so skewed dual-stream pairs
+    // cannot split, stopping at the first frame whose normalized nanosecond timestamp reaches
+    // target_time.
+    [[nodiscard]] bool decodeOperatorTargetFrame(
+        RigVideo& video, double target_time, double min_margin,
+        bool exact_timestamps, RigVideoFrame& out);
+
     // Validates a decoded observation strictly against clip bounds, kept temporal segments,
     // and the sorted eligible (local_ordinal, local_timestamp) set.
     [[nodiscard]] bool isOperatorObservationEligible(

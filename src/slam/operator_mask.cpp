@@ -137,23 +137,6 @@ namespace lfs::slam {
             return static_cast<int64_t>(std::llround(seconds * 1e9));
         }
 
-        // Advances reader to the target timestamp. Under exact presentation timestamps,
-        // passes the exact target time and skips any earlier decoded frame that passes
-        // Video::next()'s microsecond slack until normalized nanosecond identity reaches target.
-        bool decodeFrameAtTarget(RigVideo& video, const double target_time, const double min_margin,
-                                 const bool exact_timestamps, RigVideoFrame& out) {
-            if (!video.next(out, std::max(0.0, target_time - min_margin)))
-                return false;
-            if (!exact_timestamps)
-                return true;
-            const int64_t target_ns = rigTimestampNs(target_time);
-            while (rigTimestampNs(out.timestamp) < target_ns) {
-                if (!video.next(out, 0.0))
-                    return false;
-            }
-            return true;
-        }
-
         class Finder {
         public:
             Finder(const RigVideoOptions& reader, const SourceFrameClock clock, const OperatorMaskSpan& span,
@@ -181,7 +164,7 @@ namespace lfs::slam {
                     const double time = targets[i].second;
                     RigVideoFrame frame;
                     video.seek(std::max(0.0, time - seek_margin));
-                    if (!decodeFrameAtTarget(video, time, min_margin, span_.exact_timestamps, frame))
+                    if (!decodeOperatorTargetFrame(video, time, min_margin, span_.exact_timestamps, frame))
                         continue;
                     uint64_t actual_ord = 0;
                     if (!isEligibleObservation(frame, actual_ord))
@@ -257,7 +240,7 @@ namespace lfs::slam {
                             video.seek(std::max(0.0, target_t - seek_margin));
                         }
                         RigVideoFrame frame;
-                        if (!decodeFrameAtTarget(video, target_t, min_margin, span_.exact_timestamps, frame)) {
+                        if (!decodeOperatorTargetFrame(video, target_t, min_margin, span_.exact_timestamps, frame)) {
                             cursor = track_targets.size();
                             break;
                         }
@@ -591,6 +574,18 @@ namespace lfs::slam {
                 probes.push_back(eligible[idx]);
         }
         return probes;
+    }
+
+    bool decodeOperatorTargetFrame(RigVideo& video, const double target_time, const double min_margin,
+                                   const bool exact_timestamps, RigVideoFrame& out) {
+        if (!exact_timestamps)
+            return video.next(out, std::max(0.0, target_time - min_margin));
+        const int64_t target_ns = rigTimestampNs(target_time);
+        while (video.next(out, 0.0)) {
+            if (rigTimestampNs(out.timestamp) >= target_ns)
+                return true;
+        }
+        return false;
     }
 
     bool isOperatorObservationEligible(

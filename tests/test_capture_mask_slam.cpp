@@ -1166,6 +1166,34 @@ namespace {
             ASSERT_EQ(decoded_times.size(), demux_times.size());
             for (size_t i = 0; i < demux_times.size(); ++i)
                 EXPECT_NEAR(demux_times[i], decoded_times[i], 1e-6);
+
+            // Skewed dual-stream pair straddling (target - min_margin): camera 1 offset by +50 us
+            // so frame 1 sits at 1/60 s on cam 0 and 1/60 + 50 us on cam 1. Exact-mode decoding
+            // must preserve synchronized pairing and reach frame 2 without throwing skew error.
+            const lfs::test::licht::TemporaryDirectory skew_dir("lfs-rig-skew-cutoff");
+            const auto cam1_copy = skew_dir.path / "cam1.mp4";
+            ASSERT_TRUE(lfs::core::native_fs::copy_file(vfr_path, cam1_copy));
+            RigVideoOptions skew_opts;
+            skew_opts.cameras[0].path = vfr_path;
+            skew_opts.cameras[0].video_stream_index = 0;
+            skew_opts.cameras[0].source_to_rig_offset_ns = 0;
+            skew_opts.cameras[1].path = cam1_copy;
+            skew_opts.cameras[1].video_stream_index = 0;
+            skew_opts.cameras[1].source_to_rig_offset_ns = 50000; // +50 us skew
+            skew_opts.maximum_pair_skew_ns = 50000;
+            skew_opts.processing_width_per_camera = 160;
+            skew_opts.decoding.decoder = VideoDecoder::Software;
+            const auto skew_times = readRigPresentationTimes(skew_opts);
+            ASSERT_EQ(skew_times.size(), 4u);
+            const double target_t = skew_times[2];
+            // Place (target_t - min_margin) squarely between cam0 frame 1 (1/60) and cam1 frame 1 (1/60 + 50 us).
+            const double straddling_cutoff = (1.0 / 60.0) + 25e-6;
+            const double straddling_margin = target_t - straddling_cutoff;
+            RigVideo skew_reader(skew_opts);
+            RigVideoFrame target_frame;
+            ASSERT_TRUE(decodeOperatorTargetFrame(
+                skew_reader, target_t, straddling_margin, /*exact_timestamps=*/true, target_frame));
+            EXPECT_NEAR(target_frame.timestamp, target_t, 1e-9);
         }
 
         // 2. Nonuniform PTS perturbation on the 3-clip fixture:
