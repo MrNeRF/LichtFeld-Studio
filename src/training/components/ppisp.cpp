@@ -1806,8 +1806,19 @@ namespace lfs::training {
             col_steps.ndim() != 1 || col_steps.numel() != col_size) {
             throw std::runtime_error("Invalid PPISP sparse steps tensor shape or dtype");
         }
-        exposure_steps_ = exp_steps.cuda();
-        color_steps_ = col_steps.cuda();
+        const auto exp_cpu = exp_steps.cpu().contiguous();
+        const auto col_cpu = col_steps.cpu().contiguous();
+        const auto validate_steps = [](const lfs::core::Tensor& steps_cpu) {
+            const auto* ptr = steps_cpu.ptr<int32_t>();
+            for (size_t i = 0; i < steps_cpu.numel(); ++i) {
+                if (ptr[i] < 0 || static_cast<int64_t>(ptr[i]) > kMaxOptimizerSteps)
+                    throw std::runtime_error("Invalid PPISP sparse step count out of bounds");
+            }
+        };
+        validate_steps(exp_cpu);
+        validate_steps(col_cpu);
+        exposure_steps_ = exp_cpu.cuda();
+        color_steps_ = col_cpu.cuda();
     }
 
     bool PPISP::has_vignetting_step_state() const noexcept {
@@ -2248,7 +2259,7 @@ namespace lfs::training {
                     if (!std::isfinite(v))
                         return true;
                     const float val = invert_mask ? (1.0f - v) : v;
-                    const bool active = thresh > 0.0f ? (val >= thresh - 1e-6f) : (val > 0.005f);
+                    const bool active = thresh > 0.0f ? (val >= thresh - 1e-6f) : (val > 0.0f);
                     if (active)
                         return true;
                 } else if (b_ptr) {

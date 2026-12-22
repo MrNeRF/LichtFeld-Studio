@@ -138,6 +138,9 @@ class SlamHandoffMixin:
             "capture_source": self.source,
             "bulk_publish_interval": SLAM_BULK_PUBLISH_INTERVAL_S,
         }
+        if self.auto_operator_mask:
+            # Automatic operator masking requires offline non-causal prepass over the recorded capture.
+            start_kwargs["realtime"] = False
         if not self.calibration_info.get("cameras"):
             start_kwargs["capture_range"] = self.capture_range
         if work_directory:

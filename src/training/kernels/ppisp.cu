@@ -313,7 +313,10 @@ namespace lfs::training::kernels {
         const float parameter = params[idx];
         const float g = raw_g;
 
-        const int32_t next_step = param_steps[idx] + 1;
+        constexpr int32_t kMaxSparseSteps = 1'000'000'000;
+        const int32_t cur_step = param_steps[idx];
+        const int32_t next_step =
+            (cur_step < 0) ? 1 : (cur_step < kMaxSparseSteps ? (cur_step + 1) : kMaxSparseSteps);
         param_steps[idx] = next_step;
         float m = isfinite(exp_avg[idx]) ? exp_avg[idx] : 0.0f;
         float v = isfinite(exp_avg_sq[idx]) && exp_avg_sq[idx] >= 0.0f ? exp_avg_sq[idx] : 0.0f;

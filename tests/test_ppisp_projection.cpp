@@ -385,7 +385,8 @@ namespace {
             config.vig_channel = 0.0f;
             PPISP ppisp(1000, config);
             ppisp.register_frame(0, 1);
-            ppisp.set_vignetting_bounds(kBoundR2, kMinFalloff, /*radius_weighted_reg=*/true);
+            ppisp.set_vignetting_bounds(kBoundR2, kMinFalloff, /*radius_weighted_reg=*/true,
+                                        /*include_center_offset=*/true);
             ppisp.finalize();
             Tensor params = ppisp.vignetting_params();
             params.copy_from(Tensor::from_vector(vig, lfs::core::TensorShape({vig.size()}), Device::CUDA));
@@ -444,7 +445,8 @@ namespace {
         config.lr = 0.05;
         PPISP ppisp(1000, config);
         ppisp.register_frame(0, 1);
-        ppisp.set_vignetting_bounds(kBoundR2, kMinFalloff, /*radius_weighted_reg=*/true);
+        ppisp.set_vignetting_bounds(kBoundR2, kMinFalloff, /*radius_weighted_reg=*/true,
+                                    /*include_center_offset=*/true);
         ppisp.finalize();
         for (int64_t i = 0; i < ppisp.vignetting_start_step(); ++i)
             ppisp.scheduler_step();
@@ -591,7 +593,8 @@ namespace {
         config.lr = 0.05;
         PPISP ppisp(1000, config);
         ppisp.register_frame(0, 1);
-        ppisp.set_vignetting_bounds(kCornerR2, kMinFalloff, /*radius_weighted_reg=*/true);
+        ppisp.set_vignetting_bounds(kCornerR2, kMinFalloff, /*radius_weighted_reg=*/true,
+                                    /*include_center_offset=*/true);
         ppisp.finalize();
         for (int64_t i = 0; i < ppisp.vignetting_start_step(); ++i)
             ppisp.scheduler_step();
@@ -692,15 +695,37 @@ namespace {
         EXPECT_TRUE(seg_ign.shrinks_aperture);
         EXPECT_FALSE(seg_ign.invert);
         EXPECT_NEAR(seg_ign.active_threshold, lfs::core::kMaskIgnoreSegmentThreshold, 1e-6f);
-        // Three-class mask: corners in the background-segment band (0.5 >= 0.25) are RGB-supervised -> 0.50.
-        Tensor three_class = Tensor::full({kSize, kSize}, 128.0f, Device::CPU, lfs::core::DataType::UInt8);
-        EXPECT_NEAR(measure_mask_aperture_bound_r2(three_class, kSize, kSize, seg_ign.invert, seg_ign.active_threshold),
-                    0.50f, 1e-4f);
+        // Three-class mask: center circle is 128 (0.50 >= 0.25) and corners are 0 (ignored) ->
+        // strictly circular (~0.24, proving active pixels at 128 do not hit empty-mask fallback);
+        // conversely corners at 128 with center at 255 stay rectangular (0.50).
+        Tensor three_class_circ = Tensor::zeros({kSize, kSize}, Device::CPU, lfs::core::DataType::UInt8);
+        auto* tc = three_class_circ.ptr<uint8_t>();
+        for (size_t i = 0; i < size_t(kSize) * size_t(kSize); ++i)
+            tc[i] = circ[i] ? 128u : 0u;
+        const float tc_circ_r2 =
+            measure_mask_aperture_bound_r2(three_class_circ, kSize, kSize, seg_ign.invert, seg_ign.active_threshold);
+        EXPECT_NEAR(tc_circ_r2, circ_r2, 1e-6f);
+        Tensor three_class_full = Tensor::full({kSize, kSize}, 128.0f, Device::CPU, lfs::core::DataType::UInt8);
+        auto* tf = three_class_full.ptr<uint8_t>();
+        for (size_t i = 0; i < size_t(kSize) * size_t(kSize); ++i)
+            if (circ[i])
+                tf[i] = 255u;
+        EXPECT_NEAR(
+            measure_mask_aperture_bound_r2(three_class_full, kSize, kSize, seg_ign.invert, seg_ign.active_threshold),
+            0.50f, 1e-4f);
         // Ignore mode honors invert_masks and continuous vs binarized thresholds.
         const auto ign_cont = fisheye_mask_aperture_policy(MaskMode::Ignore, true, 0.0f);
         EXPECT_TRUE(ign_cont.shrinks_aperture);
         EXPECT_TRUE(ign_cont.invert);
         EXPECT_FLOAT_EQ(ign_cont.active_threshold, 0.0f);
+        // Continuous Float32 Ignore mask with small positive corner weights (1/255 = 0.00392 < 0.005)
+        // must still keep rectangular corner bound 0.50 since training retains every positive weight.
+        Tensor f32_cont = Tensor::full({kSize, kSize}, 1.0f / 255.0f, Device::CPU, lfs::core::DataType::Float32);
+        auto* fc = f32_cont.ptr<float>();
+        for (size_t i = 0; i < size_t(kSize) * size_t(kSize); ++i)
+            if (circ[i])
+                fc[i] = 1.0f;
+        EXPECT_NEAR(measure_mask_aperture_bound_r2(f32_cont, kSize, kSize, false, 0.0f), 0.50f, 1e-4f);
         const auto ign_bin = fisheye_mask_aperture_policy(MaskMode::Ignore, false, 0.6f);
         EXPECT_TRUE(ign_bin.shrinks_aperture);
         EXPECT_FALSE(ign_bin.invert);
@@ -756,7 +781,8 @@ namespace {
         config.lr = 0.05;
         PPISP ppisp(1000, config);
         ppisp.register_frame(0, 1);
-        ppisp.set_vignetting_bounds(0.25f, kMinFalloff, /*radius_weighted_reg=*/true);
+        ppisp.set_vignetting_bounds(0.25f, kMinFalloff, /*radius_weighted_reg=*/true,
+                                    /*include_center_offset=*/true);
         ppisp.finalize();
         for (int64_t i = 0; i < ppisp.vignetting_start_step(); ++i)
             ppisp.scheduler_step();

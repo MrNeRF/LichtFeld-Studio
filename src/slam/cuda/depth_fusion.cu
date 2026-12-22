@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 #include <limits>
 #include <map>
+#include <new>
 #include <numeric>
 #include <set>
 #include <stdexcept>
@@ -26,6 +27,7 @@
 #include <thrust/scan.h>
 #include <thrust/sequence.h>
 #include <thrust/sort.h>
+#include <thrust/system/system_error.h>
 #include <thrust/unique.h>
 #include <vector>
 
@@ -120,8 +122,25 @@ namespace lfs::slam {
                    (policy == SurfacePolicy::Balanced && neighbor_count >= 3);
         }
         void check(cudaError_t error) {
-            if (error != cudaSuccess)
-                throw std::runtime_error(cudaGetErrorString(error));
+            if (error == cudaSuccess)
+                return;
+            if (error == cudaErrorMemoryAllocation) {
+                throw core::MemoryAllocationError(core::AllocationFailure{
+                    .domain = core::MemoryDomain::CudaDevice,
+                    .operation = "slam_depth_fusion",
+                    .native_error = static_cast<long long>(error),
+                });
+            }
+            throw std::runtime_error(cudaGetErrorString(error));
+        }
+        bool is_allocation_exception(const std::exception& error) noexcept {
+            if (dynamic_cast<const core::MemoryAllocationError*>(&error) != nullptr ||
+                dynamic_cast<const std::bad_alloc*>(&error) != nullptr)
+                return true;
+            if (const auto* se = dynamic_cast<const thrust::system::system_error*>(&error);
+                se != nullptr && se->code().value() == static_cast<int>(cudaErrorMemoryAllocation))
+                return true;
+            return false;
         }
         __device__ float3 add(float3 a, float3 b) { return make_float3(a.x + b.x, a.y + b.y, a.z + b.z); }
         __device__ float3 sub(float3 a, float3 b) { return make_float3(a.x - b.x, a.y - b.y, a.z - b.z); }
@@ -2731,6 +2750,13 @@ namespace lfs::slam {
             return;
         const auto started = std::chrono::steady_clock::now();
         const auto stream = current_stream();
+        // Establish stream ordering on existing CUDA tensors before TSDF/projective readers inspect them.
+        if (result.points.is_valid())
+            home_cuda(result.points, stream);
+        if (result.normals.is_valid())
+            home_cuda(result.normals, stream);
+        if (result.colors.is_valid())
+            home_cuda(result.colors, stream);
         if (parameters.tsdf_surface &&
             build_tsdf_surface(result, views, scene_span, stream, stop)) {
             count = result.points.shape()[0];
@@ -3354,6 +3380,8 @@ namespace lfs::slam {
                             photo_contra = {};
                         }
                     } catch (const std::exception& error) {
+                        if (!is_allocation_exception(error))
+                            throw;
                         (void)cudaGetLastError();
                         through_margin = {};
                         sky_through = {};

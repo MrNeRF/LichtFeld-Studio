@@ -100,7 +100,7 @@ namespace lfs::training {
         void set_train_vignetting(bool train) { train_vignetting_ = train; }
         [[nodiscard]] bool train_vignetting() const { return train_vignetting_; }
         void set_vignetting_bounds(float bound_r2, float min_falloff, bool radius_weighted_reg = false,
-                                   bool include_center_offset = true) {
+                                   bool include_center_offset = false) {
             vig_bound_r2_ = std::clamp(bound_r2, 1e-4f, 2.0f);
             vig_min_falloff_ = std::clamp(min_falloff, 0.05f, 1.0f);
             vig_radius_weighted_reg_ = radius_weighted_reg;

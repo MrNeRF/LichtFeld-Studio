@@ -2046,7 +2046,9 @@ namespace lfs::training {
         }
         const auto& opt = override_params ? override_params->optimization : params_.optimization;
         ppisp_->set_train_vignetting(true);
-        ppisp_->set_vignetting_bounds(PPISP::kVignettingBoundR2, PPISP::kVignettingMinFalloff, false);
+        ppisp_->set_vignetting_bounds(
+            PPISP::kVignettingBoundR2, PPISP::kVignettingMinFalloff,
+            /*radius_weighted_reg=*/false, /*include_center_offset=*/false);
         const bool exposure_correction = opt.use_exposure_correction;
         const bool lidar_exposure = exposure_correction && opt.use_lidar_priors;
         const bool has_multiview_undistort = has_multiview_undistort_views();
@@ -2169,7 +2171,8 @@ namespace lfs::training {
         // Bound vignetting at the true active aperture radius (measured from active masks or
         // conservative rectangular corners) with radius-weighted regularization and per-channel
         // center-offset enforcement so active corners never darken below min_falloff.
-        ppisp_->set_vignetting_bounds(max_bound_r2, 0.50f, /*radius_weighted_reg=*/true);
+        ppisp_->set_vignetting_bounds(
+            max_bound_r2, 0.50f, /*radius_weighted_reg=*/true, /*include_center_offset=*/true);
     }
 
     std::expected<void, std::string> Trainer::initialize_ppisp() {

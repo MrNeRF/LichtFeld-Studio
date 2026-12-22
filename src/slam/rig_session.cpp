@@ -821,6 +821,9 @@ namespace lfs::slam {
                     src_times != nullptr && (entry.start_frame + frame_count) <= src_times->size();
                 const double clip_src_t0 = clip_has_src_times ? (*src_times)[entry.start_frame] : 0.0;
 
+                const double next_clip_offset =
+                    (i + 1 < clip_entries.size()) ? clip_entries[i + 1].start_offset
+                                                  : std::numeric_limits<double>::infinity();
                 double next_local_target_t = 0.0;
                 size_t density_kept_count = 0;
                 bool density_has_kept_time = false;
@@ -838,8 +841,23 @@ namespace lfs::slam {
                     if (use_range) {
                         if (options.range.out_time >= 0.0 && global_t > options.range.out_time + 1e-3)
                             break;
-                        if (!options.range.isTimeKept(global_t, 1e-3))
+                        if (!options.range.isTimeKept(global_t, 1e-3)) {
+                            // Mirror offline decode's seek-induced cadence reset across gaps > 1.5 s.
+                            double next_kept = -1.0;
+                            for (const auto& seg : global_kept) {
+                                if (seg.end > global_t + 1e-3) {
+                                    next_kept = std::max(seg.start, global_t + 1e-3);
+                                    break;
+                                }
+                            }
+                            if (next_kept < 0.0)
+                                break;
+                            if (next_kept >= next_clip_offset - 1e-3)
+                                break;
+                            if (next_kept > global_t + 1.5)
+                                next_local_target_t = std::max(0.0, next_kept - entry.start_offset);
                             continue;
+                        }
                         const size_t kept_ordinal = density_kept_count++;
                         if (clip_density_mode == io::CaptureDensityMode::EveryNth) {
                             if (every_n_step > 1 && (kept_ordinal % every_n_step) != 0)
