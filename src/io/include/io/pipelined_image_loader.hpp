@@ -80,7 +80,8 @@ namespace lfs::io {
         size_t output_queue_size = config::DEFAULT_OUTPUT_QUEUE_SIZE;
         // Maximum number of reusable decoded RGB frame slots. Zero keeps the
         // historical 14-slot limit; training normally narrows this to the
-        // tuned prefetch target plus two safety slots.
+        // tuned prefetch target plus headroom. The adaptive target may grow
+        // into all but two slots (one held by training and one in handoff).
         size_t decode_frame_ring_capacity = DECODE_FRAME_RING_CAPACITY;
         size_t decoder_pool_size = config::DEFAULT_BATCH_SIZE;
         size_t io_threads = config::DEFAULT_IO_THREADS;
@@ -161,7 +162,7 @@ namespace lfs::io {
     struct ReadyImage {
         size_t sequence_id;
         lfs::core::Tensor tensor;              // Image tensor [C,H,W], float32
-        std::optional<lfs::core::Tensor> mask; // Optional mask [H,W], float32
+        std::optional<lfs::core::Tensor> mask; // Optional mask [H,W]: uint8 {0,1} with a threshold, else float32
         cudaStream_t stream = nullptr;
         // Depth and normals arrive at the request's aux_target_* size, or at their
         // file's size when depth_own_size / normal_own_size below is set.
@@ -326,6 +327,7 @@ namespace lfs::io {
             bool is_cache_hit = false;
             bool is_original_jpeg = false;
             bool needs_processing = false;
+            bool cpu_decode = false; // PNG or WebP mask: decoded from its path, raw_bytes stays empty
             // Optional auxiliary image fields
             bool is_mask = false;        // True if this item is a mask (not an image)
             bool is_depth = false;       // True if this item is a depth map (not an image)
@@ -488,7 +490,7 @@ namespace lfs::io {
 
         void prefetch_thread_func();
         void gpu_batch_decode_thread_func();
-        void cold_process_thread_func();
+        void cold_process_thread_func(cudaStream_t stream);
 
         std::string make_cache_key(const std::filesystem::path& path, const LoadParams& params) const;
         bool decodes_16bit(const LoadParams& params) const { return config_.use_16bit_color || params.decode_16bit; }
@@ -519,11 +521,39 @@ namespace lfs::io {
         std::optional<HostDecodeKind> host_decode_kind(const std::filesystem::path& path, const LoadParams& params);
         static HostPixels decode_on_host(const std::filesystem::path& path, HostDecodeKind kind);
         std::optional<HostPixels> take_decoded_ahead(const std::filesystem::path& path, HostDecodeKind kind) const;
-        void write_derived_cache(NvCodecImageLoader& nvcodec,
-                                 const lfs::core::Tensor& tensor,
-                                 const std::string& cache_key,
-                                 void* cuda_stream,
-                                 const LoadParams& params);
+        // Whether stage_derived_cache will allocate a GPU HWC copy for nvImageCodec.
+        [[nodiscard]] bool needs_derived_cache_gpu_stage(const lfs::core::Tensor& tensor,
+                                                         const LoadParams& params) const;
+        // Copies a finished RGB image for its cache entry, on params.cuda_stream, so the image can be
+        // delivered before encode_derived_cache runs. Unquantized float entries are stored right here.
+        // Returns an invalid tensor when nothing is left to encode.
+        lfs::core::Tensor stage_derived_cache(const lfs::core::Tensor& tensor,
+                                              const std::string& cache_key,
+                                              const LoadParams& params);
+        // Encodes and stores a staged [H,W,3] copy. A failure only leaves the image uncached.
+        void encode_derived_cache(NvCodecImageLoader& nvcodec,
+                                  const lfs::core::Tensor& staged,
+                                  const std::string& cache_key,
+                                  const LoadParams& params);
+        [[nodiscard]] bool caches_losslessly(const LoadParams& params) const {
+            // A LUT magnifies JPEG losses, and later epochs must train on the pixels of the first.
+            return decodes_16bit(params) || params.input_lut;
+        }
+
+        // A cache entry that is encoded after its image was delivered. Whoever has received the image
+        // finds the entry: cache lookups and statistics wait for the encode to finish.
+        struct PendingCacheWrite {
+            std::string key;
+            size_t sequence_id = 0;
+            std::uint64_t loader_generation = 0;
+            bool delivered = false;
+        };
+        class CacheWriteGuard;
+        class DerivedCacheStageGuard;
+        class GpuDownscaleGuard;
+        void mark_cache_writes_delivered(std::uint64_t sequence_id, std::uint64_t loader_generation);
+        // Only delivered images are waited for, so a worker blocked on a full output queue never is.
+        void wait_for_delivered_cache_writes(const std::string* cache_key = nullptr) const;
 
         // Priors resized to the request's target are cached at that size after their
         // transform and undistortion (Depth, DepthFloat, Normal). Priors at their own
@@ -630,7 +660,9 @@ namespace lfs::io {
         mutable cudaStream_t decode_stream_ = nullptr;
         mutable std::mutex decode_ahead_mutex_;
         mutable std::optional<DecodeAhead> decode_ahead_;
-        cudaStream_t sidecar_stream_ = nullptr;
+        // One non-blocking stream per cold worker, so their uploads, kernels and waits do not queue
+        // behind each other. A null entry falls back to the default stream.
+        std::vector<cudaStream_t> cold_streams_;
 
         ThreadSafeQueue<ImageRequest> prefetch_queue_;
         ThreadSafeQueue<PrefetchedImage> hot_queue_;
@@ -692,6 +724,22 @@ namespace lfs::io {
         // Cleared on the first failed JPEG 2000 encode (e.g. nvjpeg2k extension not
         // built) so 16-bit runs degrade to uncached decoding with a single error.
         std::atomic<bool> jpeg2k_cache_available_{true};
+
+        mutable std::mutex cache_writes_mutex_;
+        mutable std::condition_variable cache_writes_cv_;
+        std::list<PendingCacheWrite> cache_writes_;
+
+        // Caps concurrent GPU HWC staging copies for derived RGB and normal caches to one,
+        // matching the serialized encoder without inflating peak VRAM across cold workers.
+        std::mutex derived_cache_stage_mutex_;
+        std::condition_variable derived_cache_stage_cv_;
+        bool derived_cache_stage_busy_ = false;
+
+        // Caps concurrent full-resolution GPU downscale uploads/decodes to match the
+        // tuned decoder concurrency budget (1 or 2) across both GPU and CPU-decoded sources.
+        mutable std::mutex gpu_downscale_mutex_;
+        mutable std::condition_variable gpu_downscale_cv_;
+        mutable size_t gpu_downscale_active_ = 0;
 
         mutable std::mutex stats_mutex_;
         mutable CacheStats stats_;

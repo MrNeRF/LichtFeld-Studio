@@ -21,6 +21,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <exception>
 #include <format>
 #include <limits>
 #include <memory>
@@ -33,6 +34,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace lfs::training {
@@ -270,7 +272,7 @@ namespace lfs::training {
         CameraWithImage data;
         size_t camera_batch_size = 1;
         lfs::core::Tensor target;                     // Empty tensor, not used
-        std::optional<lfs::core::Tensor> mask = {};   // Optional mask [H,W], float32
+        std::optional<lfs::core::Tensor> mask = {};   // Optional mask [H,W]: uint8 {0,1} when binarized, else float32
         std::optional<lfs::core::Tensor> depth = {};  // Optional depth [H,W], float32
         std::optional<lfs::core::Tensor> normal = {}; // Optional normals [3,H,W], float32 in [-1,1]
         CUevent_st* depth_ready_event = nullptr;
@@ -610,6 +612,8 @@ namespace lfs::training {
         std::optional<CameraExample> next() {
             if (shutdown_)
                 return std::nullopt;
+            if (deferred_prefetch_error_)
+                std::rethrow_exception(std::exchange(deferred_prefetch_error_, nullptr));
             prefetch_next_batch();
 
             try {
@@ -705,6 +709,14 @@ namespace lfs::training {
                     example.normal_own_size = ready.normal_own_size;
                 }
 
+                // Refill the freed position now, so the next image loads while this one trains.
+                // A request that fails here is reported by the next call; this example is complete.
+                try {
+                    prefetch_next_batch();
+                } catch (...) {
+                    // LFS-CENSUS-OK(empty-catch): deferred to next() via std::rethrow_exception
+                    deferred_prefetch_error_ = std::current_exception();
+                }
                 return example;
             } catch (const std::exception& e) {
                 LOG_ERROR("[PipelinedDataLoader] Error: {}", e.what());
@@ -713,6 +725,7 @@ namespace lfs::training {
         }
 
         void reset() {
+            deferred_prefetch_error_ = nullptr;
             clear_reorder_buffer();
             loader_->clear();
             sampler_.reset();
@@ -728,6 +741,7 @@ namespace lfs::training {
         // Restarts sampling from `sampler`. Queued requests are dropped, but the
         // loader and its decoded image cache stay warm.
         void restart(Sampler sampler) {
+            deferred_prefetch_error_ = nullptr;
             clear_reorder_buffer();
             loader_->clear();
             sampler_ = std::move(sampler);
@@ -915,6 +929,7 @@ namespace lfs::training {
         size_t next_sequence_id_ = 0;
         size_t next_expected_sequence_id_ = 0;
         size_t total_prefetched_ = 0;
+        std::exception_ptr deferred_prefetch_error_;
 
         bool shutdown_ = false;
     };

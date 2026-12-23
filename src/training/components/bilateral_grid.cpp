@@ -597,6 +597,7 @@ namespace lfs::training {
             throw std::out_of_range("BilateralGrid::optimizer_step: image_idx out of range");
         }
         const int slot = resident_slot(image_idx);
+        const cudaStream_t stream = core::getCurrentCUDAStream();
         slots_[static_cast<size_t>(slot)].dirty = true;
         float* const exp_avg = device_slice(resident_exp_avg_, slot);
         float* const exp_avg_sq = device_slice(resident_exp_avg_sq_, slot);
@@ -607,7 +608,7 @@ namespace lfs::training {
             const float scale_avg_sq = static_cast<float>(std::pow(config_.beta2, skipped));
             kernels::launch_bilateral_grid_scale_moments(
                 exp_avg, exp_avg_sq,
-                static_cast<int>(slice_elements()), scale_avg, scale_avg_sq, nullptr);
+                static_cast<int>(slice_elements()), scale_avg, scale_avg_sq, stream);
         }
         float bc1_rcp, bc2_sqrt_rcp;
         compute_bias_corrections(bc1_rcp, bc2_sqrt_rcp);
@@ -617,7 +618,7 @@ namespace lfs::training {
             static_cast<int>(slice_elements()),
             static_cast<float>(current_lr_),
             static_cast<float>(config_.beta1), static_cast<float>(config_.beta2),
-            bc1_rcp, bc2_sqrt_rcp, static_cast<float>(config_.eps), nullptr);
+            bc1_rcp, bc2_sqrt_rcp, static_cast<float>(config_.eps), stream);
         last_step_[static_cast<size_t>(image_idx)] = step_;
     }
 
@@ -626,15 +627,20 @@ namespace lfs::training {
         tv_backward(tv_weight, image_idx, normalization, periodic);
         nvtxRangePop();
 
-        const auto mean_old = channel_mean_of_image(image_idx);
+        const bool per_image_mean = parameterization_ == BilateralGridParameterization::ExposureChroma;
+        lfs::core::Tensor mean_old;
+        if (!per_image_mean)
+            mean_old = channel_mean_of_image(image_idx);
 
         nvtxRangePush("bilateral_grid_adam");
         optimizer_step(image_idx);
         nvtxRangePop();
 
         nvtxRangePush("bilateral_grid_project_mean");
-        if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
-            project_image(image_idx);
+        if (per_image_mean) {
+            // The slice mean was the identity before Adam and is again now, so the
+            // dataset sum and the shared offset stay as they are.
+            (void)project_slice(image_idx);
         } else {
             const auto mean_new = channel_mean_of_image(image_idx);
             const float spatial = static_cast<float>(
@@ -643,7 +649,7 @@ namespace lfs::training {
             kernels::launch_bilateral_grid_update_shared_offset(
                 channel_sum_.ptr<float>(), shared_offset_.ptr<float>(),
                 identity_mean_.ptr<float>(), mean_old.ptr<float>(), mean_new.ptr<float>(),
-                channels_, spatial, inv_n_spatial, nullptr);
+                channels_, spatial, inv_n_spatial, core::getCurrentCUDAStream());
         }
         nvtxRangePop();
 
@@ -782,11 +788,10 @@ namespace lfs::training {
         resident_exp_avg_sq_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
 
         const size_t elems = slice_elements();
-        const lfs::core::TensorShape staging_shape{static_cast<size_t>(kResidentSlots * 3), elems};
         staging_h2d_ = lfs::core::Tensor::empty(
-            staging_shape, lfs::core::Device::CPU, lfs::core::DataType::Float32, /*use_pinned=*/true);
+            {static_cast<size_t>(kUploadRows * 3), elems}, lfs::core::Device::CPU, lfs::core::DataType::Float32, /*use_pinned=*/true);
         staging_d2h_ = lfs::core::Tensor::empty(
-            staging_shape, lfs::core::Device::CPU, lfs::core::DataType::Float32, /*use_pinned=*/true);
+            {static_cast<size_t>(kResidentSlots * 3), elems}, lfs::core::Device::CPU, lfs::core::DataType::Float32, /*use_pinned=*/true);
 
         if (parameterization_ == BilateralGridParameterization::Affine) {
             std::vector<float> identity_slice(elems, 0.0f);
@@ -816,9 +821,9 @@ namespace lfs::training {
         copy_stream_.reset();
     }
 
-    float* BilateralGrid::staging_h2d_slice(const int slot, const int component) const {
+    float* BilateralGrid::staging_h2d_slice(const int row, const int component) const {
         return const_cast<lfs::core::Tensor&>(staging_h2d_).ptr<float>() +
-               static_cast<size_t>(slot * 3 + component) * slice_elements();
+               static_cast<size_t>(row * 3 + component) * slice_elements();
     }
 
     float* BilateralGrid::staging_d2h_slice(const int slot, const int component) const {
@@ -918,14 +923,15 @@ namespace lfs::training {
         const bool grid_mat = grid_materialized_[static_cast<size_t>(image_idx)] != 0;
         const bool moments_mat = moments_materialized_[static_cast<size_t>(image_idx)] != 0;
 
-        auto& dma = dma_[victim];
+        const int upload_row = v % kUploadRows;
+        auto& dma = dma_[static_cast<size_t>(upload_row)];
         if ((grid_mat || moments_mat) && dma.h2d_pending) {
             LFS_CUDA_CHECK(cudaEventSynchronize(dma.h2d_done));
             dma.h2d_pending = false;
         }
 
         if (grid_mat) {
-            float* const staged = staging_h2d_slice(v, 0);
+            float* const staged = staging_h2d_slice(upload_row, 0);
             std::memcpy(staged, grids_.ptr<float>() + host_offset, bytes);
             LFS_CUDA_CHECK(cudaMemcpyAsync(
                 device_slice(resident_grids_, v), staged, bytes, cudaMemcpyHostToDevice, stream));
@@ -939,8 +945,8 @@ namespace lfs::training {
         }
 
         if (moments_mat) {
-            float* const staged_avg = staging_h2d_slice(v, 1);
-            float* const staged_avg_sq = staging_h2d_slice(v, 2);
+            float* const staged_avg = staging_h2d_slice(upload_row, 1);
+            float* const staged_avg_sq = staging_h2d_slice(upload_row, 2);
             std::memcpy(staged_avg, exp_avg_.ptr<float>() + host_offset, bytes);
             std::memcpy(staged_avg_sq, exp_avg_sq_.ptr<float>() + host_offset, bytes);
             LFS_CUDA_CHECK(cudaMemcpyAsync(
@@ -1035,23 +1041,27 @@ namespace lfs::training {
         return resident_grids_.slice(0, slot, slot + 1).squeeze(0).flatten(1).mean(1);
     }
 
-    void BilateralGrid::project_image(int image_idx) {
-        if (image_idx < 0 || image_idx >= num_images_) {
-            throw std::out_of_range("BilateralGrid::project_image: image_idx out of range");
-        }
-        const auto mean = channel_mean_of_image(image_idx);
+    lfs::core::Tensor BilateralGrid::project_slice(int image_idx) {
+        auto mean = channel_mean_of_image(image_idx);
         const int slot = resident_slot(image_idx);
         slots_[static_cast<size_t>(slot)].dirty = true;
         kernels::launch_bilateral_grid_project_mean(
             device_slice(resident_grids_, slot), mean.ptr<float>(), identity_mean_.ptr<float>(),
-            1, channels_, grid_guidance_, grid_height_, grid_width_, 1, nullptr);
+            1, channels_, grid_guidance_, grid_height_, grid_width_, 1, core::getCurrentCUDAStream());
+        return mean;
+    }
+
+    void BilateralGrid::project_image(int image_idx) {
+        if (image_idx < 0 || image_idx >= num_images_) {
+            throw std::out_of_range("BilateralGrid::project_image: image_idx out of range");
+        }
+        const auto mean = project_slice(image_idx);
         const float spatial = static_cast<float>(grid_guidance_ * grid_height_ * grid_width_);
         const float inv_n_spatial = 1.0f / (static_cast<float>(num_images_) * spatial);
-        auto zeros = lfs::core::Tensor::zeros({static_cast<size_t>(channels_)}, lfs::core::Device::CUDA);
         kernels::launch_bilateral_grid_update_shared_offset(
             channel_sum_.ptr<float>(), shared_offset_.ptr<float>(),
-            identity_mean_.ptr<float>(), mean.ptr<float>(), zeros.ptr<float>(),
-            channels_, spatial, inv_n_spatial, nullptr);
+            identity_mean_.ptr<float>(), mean.ptr<float>(), identity_mean_.ptr<float>(),
+            channels_, spatial, inv_n_spatial, core::getCurrentCUDAStream());
     }
 
     void BilateralGrid::project_mean(bool per_image) {

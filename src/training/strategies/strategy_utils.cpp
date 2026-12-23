@@ -452,8 +452,6 @@ namespace lfs::training {
                              const AdamOptimizer* optimizer,
                              const size_t transient_bytes_per_gaussian,
                              const size_t additional_state_bytes_per_gaussian) {
-        // Blocks the pool caches without using would otherwise look taken.
-        lfs::core::Tensor::trim_device_memory_pool();
         size_t free_bytes = 0;
         size_t total_bytes = 0;
         if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess || total_bytes == 0) {
@@ -491,12 +489,6 @@ namespace lfs::training {
             static_cast<double>(lfs::core::RasterizerMemoryArena::growth_headroom_bytes(total_bytes));
         // Arena memory a refine took under pressure is free only until the next frame.
         double available = -static_cast<double>(arena_recommit);
-        // What the open refine holds is already part of its transient.
-        if (g_refine_window_open.load(std::memory_order_relaxed)) {
-            const size_t held = pool_attribute(default_device_pool(), cudaMemPoolAttrReservedMemCurrent);
-            const size_t start = g_refine_window_start.load(std::memory_order_relaxed);
-            available += static_cast<double>(held > start ? held - start : 0);
-        }
         // Rows the viewer-shared parameter block keeps committed past live N
         // need no new memory.
         if (const auto& means = splat_data.means(); means.external_storage_kind() == "splat.exportable" &&
@@ -504,10 +496,49 @@ namespace lfs::training {
             available += static_cast<double>(means.capacity() - n) *
                          static_cast<double>(ledger.params_bytes) / static_cast<double>(n);
         }
+        // Blocks the pool caches without using would otherwise look taken.
+        const cudaMemPool_t pool = default_device_pool();
+        const auto pool_idle_bytes = [&] {
+            const size_t reserved = pool_attribute(pool, cudaMemPoolAttrReservedMemCurrent);
+            const size_t used = pool_attribute(pool, cudaMemPoolAttrUsedMemCurrent);
+            return reserved > used ? reserved - used : 0;
+        };
+        size_t pool_idle = 0;
         const auto rooms = [&](const size_t free_now) {
-            const double usable = static_cast<double>(free_now) + available - reserve;
+            double usable = static_cast<double>(free_now) + static_cast<double>(pool_idle) + available - reserve;
+            // What the open refine holds is already part of its transient.
+            if (g_refine_window_open.load(std::memory_order_relaxed)) {
+                const size_t reserved = pool_attribute(pool, cudaMemPoolAttrReservedMemCurrent);
+                const size_t held = reserved - std::min(reserved, pool_idle);
+                const size_t start = g_refine_window_start.load(std::memory_order_relaxed);
+                usable += static_cast<double>(held > start ? held - start : 0);
+            }
             return std::pair{usable - arena_headroom, usable - static_cast<double>(transient) * static_cast<double>(n)};
         };
+        // The dominant phase can change after growth. Solve both monotone room
+        // constraints against the forecast at the candidate row count.
+        const auto cost_for = [&](size_t growth) {
+            return marginal_gaussian_bytes(n, ledger.total_bytes, additional_state_bytes_per_gaussian, memory, growth);
+        };
+        // Handing idle blocks back syncs the whole device. Skip it while the free
+        // VRAM alone would let the model double, more than a refine asks for, and
+        // only count the idle blocks as free.
+        constexpr size_t kAmpleFreeBytes = size_t{4} << 30;
+        const auto doubling_fits = [&] {
+            const auto [after_arena, after_refine] = rooms(free_bytes);
+            const double bytes = static_cast<double>(n) * cost_for(n);
+            return bytes <= after_arena &&
+                   bytes + static_cast<double>(n) * static_cast<double>(transient) <= after_refine;
+        };
+        if (free_bytes >= kAmpleFreeBytes && doubling_fits()) {
+            pool_idle = pool_idle_bytes();
+        } else {
+            lfs::core::Tensor::trim_device_memory_pool();
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return 0;
+            }
+        }
         // Lazy tensors' commit-ahead pages serve only the tensor that mapped
         // them, and a small growth leaves most of them unused, so they are not
         // counted as free. Once they matter for the room left, hand them back.
@@ -521,11 +552,6 @@ namespace lfs::training {
             }
             std::tie(room_after_arena, room_after_refine) = rooms(free_bytes);
         }
-        // The dominant phase can change after growth. Solve both monotone room
-        // constraints against the forecast at the candidate row count.
-        const auto cost_for = [&](size_t growth) {
-            return marginal_gaussian_bytes(n, ledger.total_bytes, additional_state_bytes_per_gaussian, memory, growth);
-        };
         const auto bounded = [](double bytes) {
             constexpr size_t max = std::numeric_limits<size_t>::max();
             return bytes >= static_cast<double>(max) ? max : static_cast<size_t>(std::max(0.0, bytes));

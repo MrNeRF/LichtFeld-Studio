@@ -721,8 +721,9 @@ namespace {
 
         const float l1_weight = 1.0f - ssim_weight;
 
-        __shared__ float sData[SHARED_Y][SHARED_X][3];
-        __shared__ float sScratch[CONV_Y][CONV_X][3];
+        constexpr int Planes = HasSigmaPartials ? 3 : 1;
+        __shared__ float sData[SHARED_Y][SHARED_X][Planes];
+        __shared__ float sScratch[CONV_Y][CONV_X][Planes];
 
         for (int c = 0; c < CH; ++c) {
             float p1 = 0.f, p2 = 0.f;
@@ -757,17 +758,15 @@ namespace {
                                 chain = grad_per_pixel;
                             }
                         }
-                        float vmu = get_pix_value(dm_dmu1, bIdx, c, gy, gx, CH, H, W);
-                        float vs1 = 0.f, vs12 = 0.f;
-                        if constexpr (HasSigmaPartials) {
-                            vs1 = get_pix_value(dm_dsigma1_sq, bIdx, c, gy, gx, CH, H, W);
-                            vs12 = get_pix_value(dm_dsigma12, bIdx, c, gy, gx, CH, H, W);
-                        }
-
                         // SSIM gradient needs -ssim_weight (d(1-ssim)/d(ssim) = -1)
+                        const float vmu = get_pix_value(dm_dmu1, bIdx, c, gy, gx, CH, H, W);
                         sData[row][col][0] = -ssim_weight * vmu * chain;
-                        sData[row][col][1] = -ssim_weight * vs1 * chain;
-                        sData[row][col][2] = -ssim_weight * vs12 * chain;
+                        if constexpr (HasSigmaPartials) {
+                            const float vs1 = get_pix_value(dm_dsigma1_sq, bIdx, c, gy, gx, CH, H, W);
+                            const float vs12 = get_pix_value(dm_dsigma12, bIdx, c, gy, gx, CH, H, W);
+                            sData[row][col][1] = -ssim_weight * vs1 * chain;
+                            sData[row][col][2] = -ssim_weight * vs12 * chain;
+                        }
                     }
                 }
             }
@@ -781,36 +780,15 @@ namespace {
                 for (int pass = 0; pass < 2; ++pass) {
                     int yy = ly + pass * BLOCK_Y;
                     if (yy < CONV_Y) {
-                        float accum0 = 0.f, accum1 = 0.f, accum2 = 0.f;
-
+                        float accum[Planes] = {};
 #pragma unroll
-                        for (int d = 1; d <= HALO; ++d) {
-                            float w = cGauss[HALO - d];
-                            float left0 = sData[yy][lx - d][0];
-                            float left1 = sData[yy][lx - d][1];
-                            float left2 = sData[yy][lx - d][2];
-
-                            float right0 = sData[yy][lx + d][0];
-                            float right1 = sData[yy][lx + d][1];
-                            float right2 = sData[yy][lx + d][2];
-
-                            accum0 += (left0 + right0) * w;
-                            accum1 += (left1 + right1) * w;
-                            accum2 += (left2 + right2) * w;
-                        }
-                        {
-                            float wc = cGauss[HALO];
-                            float c0 = sData[yy][lx][0];
-                            float c1 = sData[yy][lx][1];
-                            float c2 = sData[yy][lx][2];
-                            accum0 += c0 * wc;
-                            accum1 += c1 * wc;
-                            accum2 += c2 * wc;
-                        }
-
-                        sScratch[yy][threadIdx.x][0] = accum0;
-                        sScratch[yy][threadIdx.x][1] = accum1;
-                        sScratch[yy][threadIdx.x][2] = accum2;
+                        for (int d = 1; d <= HALO; ++d)
+#pragma unroll
+                            for (int k = 0; k < Planes; ++k)
+                                accum[k] += (sData[yy][lx - d][k] + sData[yy][lx + d][k]) * cGauss[HALO - d];
+#pragma unroll
+                        for (int k = 0; k < Planes; ++k)
+                            sScratch[yy][threadIdx.x][k] = accum[k] + sData[yy][lx][k] * cGauss[HALO];
                     }
                 }
             }
@@ -821,28 +799,20 @@ namespace {
                 int ly = threadIdx.y + HALO;
                 int lx = threadIdx.x;
 
-                float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f;
-
+                float sum[Planes] = {};
 #pragma unroll
-                for (int d = 1; d <= HALO; ++d) {
-                    float w = cGauss[HALO - d];
-                    float* top = sScratch[ly - d][lx];
-                    float* bot = sScratch[ly + d][lx];
+                for (int d = 1; d <= HALO; ++d)
+#pragma unroll
+                    for (int k = 0; k < Planes; ++k)
+                        sum[k] += (sScratch[ly - d][lx][k] + sScratch[ly + d][lx][k]) * cGauss[HALO - d];
+#pragma unroll
+                for (int k = 0; k < Planes; ++k)
+                    sum[k] += sScratch[ly][lx][k] * cGauss[HALO];
 
-                    sum0 += (top[0] + bot[0]) * w;
-                    sum1 += (top[1] + bot[1]) * w;
-                    sum2 += (top[2] + bot[2]) * w;
-                }
-                {
-                    float wc = cGauss[HALO];
-                    float* ctr = sScratch[ly][lx];
-                    sum0 += ctr[0] * wc;
-                    sum1 += ctr[1] * wc;
-                    sum2 += ctr[2] * wc;
-                }
-
-                // SSIM gradient
-                float grad_ssim = sum0 + (2.f * p1) * sum1 + p2 * sum2;
+                float ssim_sum = sum[0];
+                if constexpr (HasSigmaPartials)
+                    ssim_sum = sum[0] + (2.f * p1) * sum[1] + p2 * sum[2];
+                const float grad_ssim = ssim_sum;
 
                 // L1 gradient: sign(p1 - p2) * l1_weight * chain
                 int out_idx = bIdx * CH * num_pix + c * num_pix + pix_id;
@@ -867,35 +837,13 @@ namespace {
         }
     }
 
-    // Split windows exclude missing taps. Ordinary masks retain unit support
-    // for zero padding. Scratch storage is reused by the image
-    // convolution, so no per-pixel allocation or extra kernel is needed.
-    template <typename MaskT, int Moments>
-    __device__ float load_mask_window(
-        const MaskT* mask, int H, int W,
-        float (&tile)[SHARED_Y][SHARED_X],
-        float (&scratch)[CONV_Y][CONV_X][Moments], bool& full_support, bool separate = false, int row_offset = 0) {
-        const auto block = cg::this_thread_block();
-        const int start_y = block.group_index().y * BLOCK_Y + row_offset;
-        const int start_x = block.group_index().x * BLOCK_X;
-        // A common scale cancels from normalized moments and center/mass.
-        // Removing it improves second-moment precision for structure weights.
-        const int anchor_y = min(start_y + BLOCK_Y / 2, H - 1);
-        const int anchor_x = min(start_x + BLOCK_X / 2, W - 1);
-        const float inv_scale = separate ? 1.f : 1.0f / fmaxf(1.0f, mask_value(mask, anchor_y * W + anchor_x));
-        bool all_one = true;
-        for (int i = block.thread_rank(); i < SHARED_Y * SHARED_X; i += BLOCK_X * BLOCK_Y) {
-            const int y = i / SHARED_X;
-            const int x = i % SHARED_X;
-            const int gy = start_y + y - HALO;
-            const int gx = start_x + x - HALO;
-            const float value = (gx >= 0 && gx < W && gy >= 0 && gy < H
-                                     ? mask_value(mask, gy * W + gx)
-                                     : (separate ? 0.f : 1.f)) *
-                                inv_scale;
-            tile[y][x] = value;
-            all_one = all_one && value == 1.0f;
-        }
+    // Reciprocal Gaussian mass of this thread's window over the weights in tile; one when every weight of the
+    // block's tile is one. Starts with a barrier. Scratch storage is reused by the image convolution, so no
+    // per-pixel allocation or extra kernel is needed.
+    template <int Pitch, int Moments>
+    __device__ float window_mass_reciprocal(
+        const float (&tile)[SHARED_Y][Pitch],
+        float (&scratch)[CONV_Y][CONV_X][Moments], const bool all_one, bool& full_support) {
         // Most binary-mask tiles have full support; their Gaussian mass is one.
         full_support = __syncthreads_and(all_one);
         if (full_support)
@@ -908,7 +856,7 @@ namespace {
                 sum += (tile[y][x - d] + tile[y][x + d]) * cGauss[HALO - d];
             scratch[y][threadIdx.x][0] = sum;
         }
-        block.sync();
+        __syncthreads();
         const int y = threadIdx.y + HALO;
         float sum = scratch[y][threadIdx.x][0] * cGauss[HALO];
 #pragma unroll
@@ -918,6 +866,33 @@ namespace {
         // loss reduction's epsilon, and bounds the reciprocal even without FTZ.
         constexpr float min_window_mass = 1.0e-30f;
         return sum >= min_window_mass ? 1.0f / sum : 0.0f;
+    }
+
+    // Ordinary masks retain unit support for zero padding.
+    template <typename MaskT, int Moments>
+    __device__ float load_mask_window(
+        const MaskT* mask, int H, int W,
+        float (&tile)[SHARED_Y][SHARED_X],
+        float (&scratch)[CONV_Y][CONV_X][Moments], bool& full_support) {
+        const auto block = cg::this_thread_block();
+        const int start_y = block.group_index().y * BLOCK_Y;
+        const int start_x = block.group_index().x * BLOCK_X;
+        // A common scale cancels from normalized moments and center/mass.
+        // Removing it improves second-moment precision for structure weights.
+        const int anchor_y = min(start_y + BLOCK_Y / 2, H - 1);
+        const int anchor_x = min(start_x + BLOCK_X / 2, W - 1);
+        const float inv_scale = 1.0f / fmaxf(1.0f, mask_value(mask, anchor_y * W + anchor_x));
+        bool all_one = true;
+        for (int i = block.thread_rank(); i < SHARED_Y * SHARED_X; i += BLOCK_X * BLOCK_Y) {
+            const int y = i / SHARED_X;
+            const int x = i % SHARED_X;
+            const int gy = start_y + y - HALO;
+            const int gx = start_x + x - HALO;
+            const float value = (gx >= 0 && gx < W && gy >= 0 && gy < H ? mask_value(mask, gy * W + gx) : 1.f) * inv_scale;
+            tile[y][x] = value;
+            all_one = all_one && value == 1.0f;
+        }
+        return window_mass_reciprocal(tile, scratch, all_one, full_support);
     }
 
     // Full-support tiles retain the cheaper symmetric convolution.
@@ -1520,8 +1495,9 @@ namespace {
             return;
         }
 
-        __shared__ float sData[SHARED_Y][SHARED_X][3];
-        __shared__ float sScratch[CONV_Y][CONV_X][3];
+        constexpr int Planes = HasSigmaPartials ? 3 : 1;
+        __shared__ float sData[SHARED_Y][SHARED_X][Planes];
+        __shared__ float sScratch[CONV_Y][CONV_X][Planes];
 
         for (int c = 0; c < CH; ++c) {
             float p1 = 0.f, p2 = 0.f;
@@ -1552,15 +1528,13 @@ namespace {
                         float vmu = get_pix_value(dm_dmu1, bIdx, c, gy, gx, CH, H, W);
                         if constexpr (ScaledMeanPartial)
                             vmu *= 16.0f;
-                        float vs1 = 0.f, vs12 = 0.f;
-                        if constexpr (HasSigmaPartials) {
-                            vs1 = get_pix_value(dm_dsigma1_sq, bIdx, c, gy, gx, CH, H, W);
-                            vs12 = get_pix_value(dm_dsigma12, bIdx, c, gy, gx, CH, H, W);
-                        }
-
                         sData[row][col][0] = -ssim_weight * vmu * chain;
-                        sData[row][col][1] = -ssim_weight * vs1 * chain;
-                        sData[row][col][2] = -ssim_weight * vs12 * chain;
+                        if constexpr (HasSigmaPartials) {
+                            const float vs1 = get_pix_value(dm_dsigma1_sq, bIdx, c, gy, gx, CH, H, W);
+                            const float vs12 = get_pix_value(dm_dsigma12, bIdx, c, gy, gx, CH, H, W);
+                            sData[row][col][1] = -ssim_weight * vs1 * chain;
+                            sData[row][col][2] = -ssim_weight * vs12 * chain;
+                        }
                     }
                 }
             }
@@ -1574,25 +1548,15 @@ namespace {
                 for (int pass = 0; pass < 2; ++pass) {
                     int yy = ly + pass * BLOCK_Y;
                     if (yy < CONV_Y) {
-                        float accum0 = 0.f, accum1 = 0.f, accum2 = 0.f;
-
+                        float accum[Planes] = {};
 #pragma unroll
-                        for (int d = 1; d <= HALO; ++d) {
-                            float w = cGauss[HALO - d];
-                            accum0 += (sData[yy][lx - d][0] + sData[yy][lx + d][0]) * w;
-                            accum1 += (sData[yy][lx - d][1] + sData[yy][lx + d][1]) * w;
-                            accum2 += (sData[yy][lx - d][2] + sData[yy][lx + d][2]) * w;
-                        }
-                        {
-                            float wc = cGauss[HALO];
-                            accum0 += sData[yy][lx][0] * wc;
-                            accum1 += sData[yy][lx][1] * wc;
-                            accum2 += sData[yy][lx][2] * wc;
-                        }
-
-                        sScratch[yy][threadIdx.x][0] = accum0;
-                        sScratch[yy][threadIdx.x][1] = accum1;
-                        sScratch[yy][threadIdx.x][2] = accum2;
+                        for (int d = 1; d <= HALO; ++d)
+#pragma unroll
+                            for (int k = 0; k < Planes; ++k)
+                                accum[k] += (sData[yy][lx - d][k] + sData[yy][lx + d][k]) * cGauss[HALO - d];
+#pragma unroll
+                        for (int k = 0; k < Planes; ++k)
+                            sScratch[yy][threadIdx.x][k] = accum[k] + sData[yy][lx][k] * cGauss[HALO];
                     }
                 }
             }
@@ -1603,27 +1567,20 @@ namespace {
                 int ly = threadIdx.y + HALO;
                 int lx = threadIdx.x;
 
-                float sum0 = 0.f, sum1 = 0.f, sum2 = 0.f;
-
+                float sum[Planes] = {};
 #pragma unroll
-                for (int d = 1; d <= HALO; ++d) {
-                    float w = cGauss[HALO - d];
-                    float* top = sScratch[ly - d][lx];
-                    float* bot = sScratch[ly + d][lx];
+                for (int d = 1; d <= HALO; ++d)
+#pragma unroll
+                    for (int k = 0; k < Planes; ++k)
+                        sum[k] += (sScratch[ly - d][lx][k] + sScratch[ly + d][lx][k]) * cGauss[HALO - d];
+#pragma unroll
+                for (int k = 0; k < Planes; ++k)
+                    sum[k] += sScratch[ly][lx][k] * cGauss[HALO];
 
-                    sum0 += (top[0] + bot[0]) * w;
-                    sum1 += (top[1] + bot[1]) * w;
-                    sum2 += (top[2] + bot[2]) * w;
-                }
-                {
-                    float wc = cGauss[HALO];
-                    float* ctr = sScratch[ly][lx];
-                    sum0 += ctr[0] * wc;
-                    sum1 += ctr[1] * wc;
-                    sum2 += ctr[2] * wc;
-                }
-
-                float grad_ssim = mask_val * (sum0 + (2.f * p1) * sum1 + p2 * sum2);
+                float ssim_sum = sum[0];
+                if constexpr (HasSigmaPartials)
+                    ssim_sum = sum[0] + (2.f * p1) * sum[1] + p2 * sum[2];
+                const float grad_ssim = mask_val * ssim_sum;
 
                 // L1 gradient with mask
                 float sign_grad = (p1 == p2) ? 0.0f : copysignf(1.0f, p1 - p2);
@@ -3632,8 +3589,13 @@ namespace lfs::training::kernels {
             }
         };
 
+        struct alignas(8) Half4 { // the four partials of one pixel
+            __half2 lo, hi;
+        };
+
+        // raw mean, raw sigma^2, raw sigma12, corrected mean of the sharp branch
         struct Partials {
-            __half* p[4]; // raw mean, raw sigma^2, raw sigma12, corrected mean
+            Half4* narrow;
             // Independent centers can exceed the local window mass by an
             // arbitrary factor. Keep their derivatives in float throughout.
             float4* wide;
@@ -3641,12 +3603,21 @@ namespace lfs::training::kernels {
             float2* wide_vu;
         };
 
-        struct alignas(8) Half4 { // the four partials of one pixel
-            __half2 lo, hi;
-        };
+        // One 64-bit access per pixel.
+        __device__ __forceinline__ void store(Half4* const p, const float (&v)[4]) {
+            const Half4 h{__floats2half2_rn(v[0], v[1]), __floats2half2_rn(v[2], v[3])};
+            *reinterpret_cast<uint2*>(p) = reinterpret_cast<const uint2&>(h);
+        }
+        __device__ __forceinline__ float4 load(const Half4* const p) {
+            const uint2 bits = *reinterpret_cast<const uint2*>(p);
+            const Half4& h = reinterpret_cast<const Half4&>(bits);
+            return make_float4(__low2float(h.lo), __high2float(h.lo), __low2float(h.hi), __high2float(h.hi));
+        }
 
+        __device__ __forceinline__ void unpack(const float a, float (&v)[1]) { v[0] = a; }
         __device__ __forceinline__ void unpack(const float2 a, float (&v)[2]) { v[0] = a.x, v[1] = a.y; }
         __device__ __forceinline__ void unpack(const float4 a, float (&v)[4]) { v[0] = a.x, v[1] = a.y, v[2] = a.z, v[3] = a.w; }
+        __device__ __forceinline__ float pack(const float (&a)[1]) { return a[0]; }
         __device__ __forceinline__ float2 pack(const float (&a)[2]) { return make_float2(a[0], a[1]); }
         __device__ __forceinline__ float4 pack(const float (&a)[4]) { return make_float4(a[0], a[1], a[2], a[3]); }
 
@@ -3719,38 +3690,64 @@ namespace lfs::training::kernels {
 
         // A separable filter of the K planes of `source` over the Rows x Cols outputs at array position (R, R): rows
         // into `rows` (strips of 2), then columns (strips of SV) into store(y, x, sums) at output position (y, x).
+        // `rows` is column-major with an odd pitch, [Cols][Rows + 2 R + 1]: a warp writes one column and reads one row.
         template <int K, int R, int SV, int Rows, int Cols, typename Tap, typename Source, typename RowSums, typename Store>
         __device__ __forceinline__ void separable(const Tap tap, const Source& source, RowSums& rows, const Store& store) {
             filter_pass<K, R, 2, false, 0, R, Rows + 2 * R, Cols>(
                 tap, [&](const int y, const int x, float(&v)[K]) { unpack(source[y][x], v); },
-                [&](const int y, const int x, const float(&a)[K]) { rows[y][x - R] = pack(a); });
+                [&](const int y, const int x, const float(&a)[K]) { rows[x - R][y] = pack(a); });
             __syncthreads();
             filter_pass<K, R, SV, true, R, 0, Rows, Cols>(
-                tap, [&](const int y, const int x, float(&v)[K]) { unpack(rows[y][x], v); },
+                tap, [&](const int y, const int x, float(&v)[K]) { unpack(rows[x][y], v); },
                 [&](const int y, const int x, const float(&a)[K]) { store(y - R, x, a); });
         }
 
-        // Row sums of five window moments, column-major for conflict-free row writes and column reads.
+        // Row sums of the window moments, column-major for conflict-free row writes and column reads.
+        template <int K>
         struct MomentRows {
             float4 a[BLOCK_X][SHARED_Y + 1];
-            float b[BLOCK_X][SHARED_Y];
+            float b[BLOCK_X][SHARED_Y + 1];
+        };
+        template <>
+        struct MomentRows<4> {
+            float4 a[BLOCK_X][SHARED_Y + 1];
         };
 
-        // Five window moments at this thread's pixel from sample(r, q, v) at SSIM tile positions.
-        template <typename Sample>
-        __device__ __forceinline__ void window_moments(MomentRows& rows, const Sample& sample, const float inv_window, float (&m)[5]) {
-            filter_pass<5, HALO, 4, false, 0, HALO, SHARED_Y, BLOCK_X>(
-                WindowTaps{}, sample, [&](const int y, const int x, const float(&a)[5]) {
-                    rows.a[x - HALO][y] = make_float4(a[0], a[1], a[2], a[3]);
-                    rows.b[x - HALO][y] = a[4]; });
-            __syncthreads();
-            filter_pass<5, HALO, 1, true, HALO, 0, BLOCK_Y, BLOCK_X>(
-                WindowTaps{}, [&](const int y, const int x, float(&v)[5]) {
-                    unpack(rows.a[x][y], reinterpret_cast<float (&)[4]>(v));
-                    v[4] = rows.b[x][y]; },
-                [&](int, int, const float(&a)[5]) {
+        template <bool Weighted, int K, int Pitch, typename Sample>
+        __device__ __forceinline__ void moment_rows(MomentRows<K>& rows, const float (&weights)[SHARED_Y][Pitch], const Sample& sample) {
+            filter_pass<K, HALO, 4, false, 0, HALO, SHARED_Y, BLOCK_X>(
+                WindowTaps{}, [&](const int r, const int q, float(&v)[K]) {
+                    sample(r, q, v);
+                    if constexpr (Weighted) {
+                        const float w = weights[r][q];
 #pragma unroll
-                    for (int k = 0; k < 5; ++k)
+                        for (int k = 0; k < K; ++k)
+                            v[k] *= w;
+                    } },
+                [&](const int y, const int x, const float(&a)[K]) {
+                    rows.a[x - HALO][y] = make_float4(a[0], a[1], a[2], a[3]);
+                    if constexpr (K == 5)
+                        rows.b[x - HALO][y] = a[4]; });
+        }
+
+        // K window moments (4 or 5) at this thread's pixel from sample(r, q, v) at SSIM tile positions, each sample
+        // times its window weight. unit_weights, the same for the whole block, skips the weights when all are one.
+        template <bool Masked, int K, int Pitch, typename Sample>
+        __device__ __forceinline__ void window_moments(MomentRows<K>& rows, const float (&weights)[SHARED_Y][Pitch], const bool unit_weights,
+                                                       const Sample& sample, const float inv_window, float (&m)[K]) {
+            if (!Masked || unit_weights)
+                moment_rows<false>(rows, weights, sample);
+            else
+                moment_rows<Masked>(rows, weights, sample);
+            __syncthreads();
+            filter_pass<K, HALO, 1, true, HALO, 0, BLOCK_Y, BLOCK_X>(
+                WindowTaps{}, [&](const int y, const int x, float(&v)[K]) {
+                    unpack(rows.a[x][y], reinterpret_cast<float (&)[4]>(v));
+                    if constexpr (K == 5)
+                        v[4] = rows.b[x][y]; },
+                [&](int, int, const float(&a)[K]) {
+#pragma unroll
+                    for (int k = 0; k < K; ++k)
                         m[k] = a[k] * inv_window; });
             __syncthreads();
         }
@@ -3777,42 +3774,31 @@ namespace lfs::training::kernels {
         }
 
         // Forward: both branches from the same photo window statistics and their soft maximum. A photo window flatter
-        // than BLUR_TOLERANT_SSIM_FLAT_VARIANCE keeps the sharp branch alone.
-        template <bool Masked, int R, typename TargetT, typename MaskT>
+        // than BLUR_TOLERANT_SSIM_FLAT_VARIANCE keeps the sharp branch alone. The plain loss (Decoupled false) has one
+        // render, so it blurs one plane and takes its luminance from the raw means. blend_map covers the band only.
+        template <bool Decoupled, bool Masked, int R, typename TargetT, typename MaskT>
         __global__ void __launch_bounds__(BT_THREADS) blurTolerantForwardCUDA(
             const int H, const int W, const int CH, const float ssim_weight, const FloatImageView xc,
             const FloatImageView xr, const TargetT* __restrict__ y, const MaskT* mask, const float* centers,
             const BlurBand band, const BlurTaps taps, const Partials sharp, Half4* __restrict__ blurred, float* __restrict__ ssim_map,
             float* __restrict__ cs_map, float* __restrict__ blend_map) {
             constexpr int E = SHARED_X + 2 * R; // the SSIM tile and the blur's reach
+            constexpr int K = Decoupled ? 2 : 1, M = Decoupled ? 5 : 4;
+            using Render = std::conditional_t<Decoupled, float2, float>; // corrected, raw; or the one render
             const BtBlock<Masked, MaskT> at(H, W, mask, band.first_row);
             const int b = blockIdx.z, num_pix = H * W, pix = at.index(threadIdx.y, threadIdx.x);
             const bool in_image = at.inside(threadIdx.y, threadIdx.x);
-            __shared__ float2 source[E][E + 1]; // keep corrected, keep raw; G corrected, G raw over the tile once blurred
-            __shared__ float photo[SHARED_Y][SHARED_X + 1];
-            __shared__ float support[SHARED_Y][SHARED_X]; // n
-            __shared__ float weights[SHARED_Y][SHARED_X]; // window weights (masked loss)
-            __shared__ union {
-                float2 rows[E][SHARED_X];
-                MomentRows moments;
-                float mask_scratch[CONV_Y][CONV_X][1];
-            } s;
-
-            float inv_window = 1.f, center = 1.f;
             if constexpr (Masked) {
-                bool full_support;
-                inv_window = load_mask_window(mask, H, W, weights, s.mask_scratch, full_support, centers != nullptr, band.first_row);
-                center = centers && in_image ? centers[pix] : weights[threadIdx.y + HALO][threadIdx.x + HALO];
-                if (!__syncthreads_or(in_image && center != 0.0f)) { // no loss term in the block
+                const bool counts = in_image && (centers ? centers[pix] : mask_value(mask, pix)) != 0.f;
+                if (!__syncthreads_or(counts)) { // no loss term in the block
                     for (int c = 0; in_image && c < CH; ++c) {
                         const int q = band.index(b * CH + c, pix, W);
                         if (sharp.wide) {
                             sharp.wide[q] = sharp.wide_blur[q] = make_float4(0, 0, 0, 0);
                             continue;
                         }
-                        for (int k = 0; k < 4; ++k)
-                            sharp.p[k][q] = __float2half(0.f);
-                        blurred[q] = {__float2half2_rn(0.f), __float2half2_rn(0.f)};
+                        store(sharp.narrow + q, {0.f, 0.f, 0.f, 0.f});
+                        store(blurred + q, {0.f, 0.f, 0.f, 0.f});
                     }
                     if (in_image) {
                         const int out_idx = b * num_pix + pix;
@@ -3820,20 +3806,55 @@ namespace lfs::training::kernels {
                             ssim_map[out_idx] = 1.f;
                         if (cs_map)
                             cs_map[out_idx] = 1.f;
-                        blend_map[out_idx] = 1.f;
+                        blend_map[band.index(b, pix, W)] = 1.f;
                     }
                     return;
                 }
             }
-            bool region_kept = true; // n = 1 when the blur's reach is all kept
+            __shared__ Render source[E][E + 1]; // keep render; G render over the tile once blurred
+            __shared__ float photo[SHARED_Y][SHARED_X + 1];
+            __shared__ float support[SHARED_Y][SHARED_X];     // n
+            __shared__ float weights[SHARED_Y][SHARED_X + 1]; // window weights (masked loss)
+            __shared__ bool keep[E][E + 1];
+            __shared__ union {
+                Render rows[SHARED_X][E + 1];
+                float keep_rows[SHARED_X][E + 1];
+                MomentRows<M> moments;
+                float mask_scratch[CONV_Y][CONV_X][1];
+            } s;
+
+            // The blur's reach holds the SSIM tile, so one read of the mask gives the kept pixels and the window weights.
+            float inv_scale = 1.f; // as load_mask_window; independent centres need the weights unscaled
+            if constexpr (Masked) {
+                if (!centers)
+                    inv_scale = 1.f / fmaxf(1.f, mask_value(mask, at.index(min(BLOCK_Y / 2, H - 1 - at.y0), min(BLOCK_X / 2, W - 1 - at.x0))));
+            }
+            bool region_kept = true, all_one = true;
             for_region<E, E, -HALO - R, -HALO - R>([&](const int yy, const int xx) {
-                const bool keep = at.weight(yy, xx) > 0.f;
-                source[yy + HALO + R][xx + HALO + R] = make_float2(keep ? 1.f : 0.f, 0.f);
-                region_kept = region_kept && keep;
+                const bool inside = at.inside(yy, xx);
+                float m = inside ? 1.f : 0.f;
+                if constexpr (Masked) {
+                    if (inside)
+                        m = mask_value(mask, at.index(yy, xx));
+                    const int r = yy + HALO, q = xx + HALO;
+                    if (r >= 0 && r < SHARED_Y && q >= 0 && q < SHARED_X) {
+                        const float w = (inside || centers ? m : 1.f) * inv_scale;
+                        weights[r][q] = w;
+                        all_one = all_one && w == 1.f;
+                    }
+                }
+                keep[yy + HALO + R][xx + HALO + R] = m > 0.f;
+                region_kept = region_kept && m > 0.f;
             });
-            const bool all_kept = __syncthreads_and(region_kept);
+            float inv_window = 1.f, center = 1.f;
+            bool full_support = true;
+            if constexpr (Masked) {
+                inv_window = window_mass_reciprocal(weights, s.mask_scratch, all_one, full_support);
+                center = centers && in_image ? centers[pix] : weights[threadIdx.y + HALO][threadIdx.x + HALO];
+            }
+            const bool all_kept = __syncthreads_and(region_kept); // n = 1 when the blur's reach is all kept
             if (!all_kept)
-                separable<2, R, 2, SHARED_Y, SHARED_X>(taps, source, s.rows, [&](const int r, const int q, const float(&a)[2]) {
+                separable<1, R, 2, SHARED_Y, SHARED_X>(taps, keep, s.keep_rows, [&](const int r, const int q, const float(&a)[1]) {
                     support[r][q] = at.inside(r - HALO, q - HALO) && a[0] > 1.0e-30f ? 1.f / a[0] : 0.f;
                 });
 
@@ -3842,36 +3863,49 @@ namespace lfs::training::kernels {
                 const int plane = (b * CH + c) * num_pix;
                 __syncthreads();
                 for_region<E, E, -HALO - R, -HALO - R>([&](const int yy, const int xx) {
-                    const int g = plane + at.index(yy, xx);
-                    source[yy + HALO + R][xx + HALO + R] =
-                        at.weight(yy, xx) > 0.f ? make_float2(xc.load(static_cast<size_t>(g)), xr.load(static_cast<size_t>(g)))
-                                                : make_float2(0.f, 0.f);
+                    const auto g = static_cast<size_t>(plane + at.index(yy, xx));
+                    const int r = yy + HALO + R, q = xx + HALO + R;
+                    const bool kept = all_kept || keep[r][q];
+                    if constexpr (Decoupled)
+                        source[r][q] = kept ? make_float2(xc.load(g), xr.load(g)) : make_float2(0.f, 0.f);
+                    else
+                        source[r][q] = kept ? xr.load(g) : 0.f;
                 });
                 for_region<SHARED_Y, SHARED_X, -HALO, -HALO>([&](const int yy, const int xx) {
                     photo[yy + HALO][xx + HALO] = at.inside(yy, xx) ? pixel_value(y, plane + at.index(yy, xx)) : 0.f;
                 });
                 __syncthreads();
-                // Sharp moments: corrected, raw, raw^2, raw photo, photo; blurred: photo^2, G corrected, G raw,
-                // (G raw)^2, G raw photo.
-                float ms[5], mb[5];
-                window_moments(s.moments, [&](const int r, const int q, float(&v)[5]) {
-                    const float2 x = source[r + R][q + R];
-                    const float py = photo[r][q], w = Masked ? weights[r][q] : 1.f;
-                    v[0] = w * x.x, v[1] = w * x.y, v[2] = w * (x.y * x.y), v[3] = w * (x.y * py), v[4] = w * py; }, inv_window, ms);
-                separable<2, R, 2, SHARED_Y, SHARED_X>(taps, source, s.rows, [&](const int r, const int q, const float(&a)[2]) {
+                // Sharp moments: raw, raw^2, raw photo, photo; blurred: photo^2, G raw, (G raw)^2, G raw photo; each
+                // followed by the corrected mean of the decoupled loss.
+                float ms[M], mb[M];
+                window_moments<Masked>(s.moments, weights, full_support, [&](const int r, const int q, float(&v)[M]) {
+                    float x[K];
+                    unpack(source[r + R][q + R], x);
+                    const float py = photo[r][q], raw = x[K - 1];
+                    v[0] = raw, v[1] = raw * raw, v[2] = raw * py, v[3] = py;
+                    if constexpr (Decoupled)
+                        v[4] = x[0]; }, inv_window, ms);
+                separable<K, R, 2, SHARED_Y, SHARED_X>(taps, source, s.rows, [&](const int r, const int q, const float(&a)[K]) {
                     const float n = all_kept ? 1.f : support[r][q];
-                    source[r + R][q + R] = make_float2(a[0] * n, a[1] * n);
+                    float g[K];
+#pragma unroll
+                    for (int k = 0; k < K; ++k)
+                        g[k] = a[k] * n;
+                    source[r + R][q + R] = pack(g);
                 });
                 __syncthreads();
-                window_moments(s.moments, [&](const int r, const int q, float(&v)[5]) {
-                    const float2 g = source[r + R][q + R];
-                    const float py = photo[r][q], w = Masked ? weights[r][q] : 1.f;
-                    v[0] = w * (py * py), v[1] = w * g.x, v[2] = w * g.y, v[3] = w * (g.y * g.y), v[4] = w * (g.y * py); }, inv_window, mb);
+                window_moments<Masked>(s.moments, weights, full_support, [&](const int r, const int q, float(&v)[M]) {
+                    float g[K];
+                    unpack(source[r + R][q + R], g);
+                    const float py = photo[r][q], raw = g[K - 1];
+                    v[0] = py * py, v[1] = raw, v[2] = raw * raw, v[3] = raw * py;
+                    if constexpr (Decoupled)
+                        v[4] = g[0]; }, inv_window, mb);
                 if (!in_image)
                     continue;
                 float p0[4], p1[4], cs0, cs1;
-                const float s0 = bt_branch(ms[0], ms[1], ms[2], ms[4], mb[0], ms[3], ssim_weight, cs0, p0);
-                const float s1 = bt_branch(mb[1], mb[2], mb[3], ms[4], mb[0], mb[4], ssim_weight, cs1, p1);
+                const float s0 = bt_branch(ms[Decoupled ? 4 : 0], ms[0], ms[1], ms[3], mb[0], ms[2], ssim_weight, cs0, p0);
+                const float s1 = bt_branch(mb[Decoupled ? 4 : 1], mb[1], mb[2], ms[3], mb[0], mb[3], ssim_weight, cs1, p1);
                 // Recenter the split derivatives to reduce cancellation.
                 if (centers) {
                     p0[0] += p0[1] + .5f * p0[2];
@@ -3879,7 +3913,7 @@ namespace lfs::training::kernels {
                 }
                 const float d = BLUR_TOLERANT_SSIM_TEMPERATURE * (s0 - s1), e = expf(-fabsf(d));
                 const float high = 1.f / (1.f + e), low = e * high;                                                  // the soft-max weights of the larger, smaller branch
-                const bool flat = taps.weight[0] == 1.f || mb[0] - ms[4] * ms[4] < BLUR_TOLERANT_SSIM_FLAT_VARIANCE; // flat photo window: plain SSIM
+                const bool flat = taps.weight[0] == 1.f || mb[0] - ms[3] * ms[3] < BLUR_TOLERANT_SSIM_FLAT_VARIANCE; // flat photo window: plain SSIM
                 const float w0 = flat ? 1.f : (d >= 0.f ? high : low), w1 = flat ? 0.f : (d >= 0.f ? low : high);
                 ssim_sum += s0;
                 blend_sum += flat ? s0 : fmaxf(s0, s1) + (log1pf(e) - 0.69314718055994531f) / BLUR_TOLERANT_SSIM_TEMPERATURE;
@@ -3891,15 +3925,15 @@ namespace lfs::training::kernels {
                 for (int k = 0; k < 4; ++k) {
                     const float scale = Masked && k == 0 ? dw * (1.f / 16.f) : dw;
                     p0[k] *= w0 * scale;
-                    if (!sharp.wide)
-                        sharp.p[k][q] = __float2half(p0[k]);
                     p1[k] *= w1 * scale * (k == 3 ? ssim_weight : 1.f);
                 }
                 if (sharp.wide) {
                     sharp.wide[q] = make_float4(p0[0], p0[1], p0[2], p0[3]);
                     sharp.wide_blur[q] = make_float4(p1[0], p1[1], p1[2], p1[3]);
-                } else
-                    blurred[q] = {__floats2half2_rn(p1[0], p1[1]), __floats2half2_rn(p1[2], p1[3])};
+                } else {
+                    store(sharp.narrow + q, p0);
+                    store(blurred + q, p1);
+                }
             }
             if (in_image) {
                 const float inv_c = 1.f / static_cast<float>(CH);
@@ -3909,11 +3943,11 @@ namespace lfs::training::kernels {
                     ssim_map[out_idx] = kept ? ssim_sum * inv_c : 1.f;
                 if (cs_map)
                     cs_map[out_idx] = kept ? cs_sum * inv_c : 1.f;
-                blend_map[out_idx] = kept ? blend_sum * inv_c : 1.f;
+                blend_map[band.index(b, pix, W)] = kept ? blend_sum * inv_c : 1.f;
             }
         }
 
-        // Backward: the window adjoint of the partials and T of two planes per channel, then per pixel
+        // Backward: the window adjoint of the partials and T of the keep raw or v, u planes per channel, then per pixel
         //   branch (Gradient false): the blurred branch's backward at G raw = T(keep raw) / T(keep) and the photo,
         //     times weight * n: v, u for the corrected image and the raw render (fp16);
         //   gradient: the sharp backward (SSIM weight sw, L1 1 - sw) plus keep * T(v) and keep * T(u); without out_r
@@ -3946,9 +3980,27 @@ namespace lfs::training::kernels {
                 return;
             }
             __shared__ float4 data[SHARED_Y][SHARED_X + 1]; // the partials
-            __shared__ float4 conv[SHARED_Y][BLOCK_X];
-            __shared__ float2 source[F][F + 1]; // keep raw, keep; or v, u
-            __shared__ float2 rows[F][BLOCK_X];
+            __shared__ float4 conv[BLOCK_X][SHARED_Y + 1];
+            constexpr int K = Gradient ? 2 : 1;
+            using Source = std::conditional_t<Gradient, float2, float>; // v, u; or keep raw
+            __shared__ Source source[F][F + 1];
+            __shared__ Source rows[BLOCK_X][F + 1];
+            __shared__ bool keep[Gradient ? 1 : F][F + 1];
+            bool all_kept = true; // the branch's blur window: n = 1
+            float n = 1.f;
+            if constexpr (!Gradient) {
+                for_region<F, F, -R, -R>([&](const int yy, const int xx) {
+                    const bool kept = at.weight(yy, xx) > 0.f;
+                    keep[yy + R][xx + R] = kept;
+                    all_kept = all_kept && kept;
+                });
+                all_kept = __syncthreads_and(all_kept);
+                if (!all_kept) {
+                    float mass = 0.f; // T(keep), the same for every channel
+                    separable<1, R, 1, BLOCK_Y, BLOCK_X>(taps, keep, rows, [&](int, int, const float(&a)[1]) { mass = a[0]; });
+                    n = mass > 1.0e-30f ? 1.f / mass : 0.f;
+                }
+            }
             for (int c = 0; c < CH; ++c) {
                 const int plane = (b * CH + c) * num_pix;
                 __syncthreads();
@@ -3959,12 +4011,8 @@ namespace lfs::training::kernels {
                     if (local >= 0 && local < band.pixels && at.valid(yy, xx)) {
                         if (sharp.wide)
                             p = Gradient ? sharp.wide[g] : sharp.wide_blur[g];
-                        else if constexpr (Gradient)
-                            p = make_float4(__half2float(sharp.p[0][g]), __half2float(sharp.p[1][g]), __half2float(sharp.p[2][g]), __half2float(sharp.p[3][g]));
-                        else {
-                            const auto a = blurred[g];
-                            p = make_float4(__low2float(a.lo), __high2float(a.lo), __low2float(a.hi), __high2float(a.hi));
-                        }
+                        else
+                            p = load((Gradient ? sharp.narrow : blurred) + g);
                     }
                     data[yy + HALO][xx + HALO] = p;
                 });
@@ -3974,16 +4022,20 @@ namespace lfs::training::kernels {
                     if constexpr (Gradient)
                         source[yy + R][xx + R] = at.inside(yy, xx) ? (sharp.wide ? sharp.wide_vu[g] : __half22float2(vu[g])) : make_float2(0.f, 0.f);
                     else
-                        source[yy + R][xx + R] = at.weight(yy, xx) > 0.f ? make_float2(xr.load(static_cast<size_t>(g)), 1.f) : make_float2(0.f, 0.f);
+                        source[yy + R][xx + R] = all_kept || keep[yy + R][xx + R] ? xr.load(static_cast<size_t>(g)) : 0.f;
                 });
                 __syncthreads();
-                float m[4], t[2]; // W(partials), T(source) at this pixel
+                float m[4], t[K]; // W(partials), T(source) at this pixel
                 separable<4, HALO, 1, BLOCK_Y, BLOCK_X>(WindowTaps{}, data, conv, [&](int, int, const float(&a)[4]) {
 #pragma unroll
                     for (int k = 0; k < 4; ++k)
                         m[k] = a[k];
                 });
-                separable<2, R, 1, BLOCK_Y, BLOCK_X>(taps, source, rows, [&](int, int, const float(&a)[2]) { t[0] = a[0], t[1] = a[1]; });
+                separable<K, R, 1, BLOCK_Y, BLOCK_X>(taps, source, rows, [&](int, int, const float(&a)[K]) {
+#pragma unroll
+                    for (int k = 0; k < K; ++k)
+                        t[k] = a[k];
+                });
                 if (!in_image)
                     continue;
                 const int q = plane + pix;
@@ -4001,7 +4053,7 @@ namespace lfs::training::kernels {
                     else
                         out_c[q] = gc + gr;
                 } else {
-                    const float n = t[1] > 1.0e-30f ? 1.f / t[1] : 0.f, kn = center * n;
+                    const float kn = center * n;
                     const float2 value = make_float2(-kn * m[3], kn * (s0 - 2.f * (t[0] * n - midpoint) * m[1] - (p2 - midpoint) * m[2]));
                     const int dst = band.index(b * CH + c, pix, W);
                     if (sharp.wide)
@@ -4058,32 +4110,33 @@ namespace lfs::training::kernels {
             const bool banded = stride < blocks;
             // An output needs vu within R, hence partials within R + HALO. Round
             // out to whole blocks to preserve mask anchors and all-kept tests.
-            static_assert(2 * HALO <= BLOCK_Y);
+            static_assert(2 * HALO <= BLOCK_Y && L1_SSIM_TILE_ROWS == BLOCK_Y);
             const int rows = std::min(H, (stride + 2) * BLOCK_Y);
             const size_t pixels = static_cast<size_t>(N) * H * W;
             const size_t samples = static_cast<size_t>(N) * C * rows * W;
             const auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t{255}; };
             const size_t quads = aligned(samples * (centers ? sizeof(float4) : sizeof(Half4)));
             const size_t pairs = aligned(samples * (centers ? sizeof(float2) : sizeof(__half2)));
-            // In a single band reduction precedes vu, and raw_grad follows the last
-            // read of blurred. Across bands the map and output must survive reuse.
+            // Each band's reduction precedes its vu, so the band's blend map shares that
+            // memory. In a single band raw_grad follows the last read of blurred; across
+            // bands it must survive reuse, as the loss's partial sums do.
             const size_t scratch = 2 * quads + pairs;
-            const size_t blend = banded ? aligned(pixels * sizeof(float)) : 0;
+            const size_t sums = aligned(l1_ssim_band_sum_count(N, H, W) * sizeof(float));
             const size_t raw_bytes = banded && decoupled ? pixels * C * sizeof(float) : 0;
-            char* const base = arena.take_step_scratch(scratch + blend + raw_bytes, "loss.blur_tolerant");
+            char* const base = arena.take_step_scratch(scratch + sums + raw_bytes, "loss.blur_tolerant");
             Partials sharp{};
             if (centers) {
                 sharp.wide = reinterpret_cast<float4*>(base);
                 sharp.wide_blur = reinterpret_cast<float4*>(base + quads);
                 sharp.wide_vu = reinterpret_cast<float2*>(base + 2 * quads);
             } else {
-                for (int k = 0; k < 4; ++k)
-                    sharp.p[k] = reinterpret_cast<__half*>(base) + k * samples;
+                sharp.narrow = reinterpret_cast<Half4*>(base);
             }
             auto* blurred = centers ? nullptr : reinterpret_cast<Half4*>(base + quads);
             auto* vu = centers ? nullptr : reinterpret_cast<__half2*>(base + 2 * quads);
-            auto* blend_map = reinterpret_cast<float*>(base + (banded ? scratch : 2 * quads));
-            Tensor raw_grad = decoupled ? Tensor::from_blob(base + (banded ? scratch + blend : quads), corrected.shape(),
+            auto* blend_map = reinterpret_cast<float*>(base + 2 * quads);
+            auto* loss_sums = reinterpret_cast<float*>(base + scratch);
+            Tensor raw_grad = decoupled ? Tensor::from_blob(base + (banded ? scratch + sums : quads), corrected.shape(),
                                                             core::Device::CUDA, DataType::Float32, stream)
                                         : Tensor{};
             const auto* loss_centers = m;
@@ -4091,7 +4144,7 @@ namespace lfs::training::kernels {
                 if (centers)
                     loss_centers = centers;
             }
-            float chain;
+            float normalization;
             if constexpr (Masked) {
                 result.mask_sum_value = denominator;
                 if (denominator == 0.f) {
@@ -4101,12 +4154,13 @@ namespace lfs::training::kernels {
                 }
                 LFS_ASSERT_MSG(std::isfinite(result.mask_sum_value) && result.mask_sum_value > 0.0f,
                                "Masked loss normalization must be positive and finite");
-                chain = 1.f / result.mask_sum_value;
+                normalization = result.mask_sum_value;
                 result.loss = aws.masked_loss;
             } else {
-                chain = 1.f / static_cast<float>(static_cast<size_t>(N) * C * (H > 10 ? H - 10 : H) * (W > 10 ? W - 10 : W));
+                normalization = static_cast<float>(static_cast<size_t>(N) * C * (H > 10 ? H - 10 : H) * (W > 10 ? W - 10 : W));
                 result.loss = aws.reduction_result;
             }
+            const float chain = 1.f / normalization;
             const FloatImageView corrected_view(corrected);
             const FloatImageView raw_view(raw);
             dispatch_blur_radius(taps.radius, [&](auto radius) {
@@ -4118,23 +4172,20 @@ namespace lfs::training::kernels {
                     const dim3 extended(grid.x, last - first, N), interior(grid.x, end - start, N);
                     const int band_rows = std::min(H, last * BLOCK_Y) - first * BLOCK_Y;
                     BlurBand band{first * BLOCK_Y, band_rows * W, first * BLOCK_Y};
-                    blurTolerantForwardCUDA<Masked, R, TargetT, MaskT><<<extended, block, 0, stream>>>(
-                        H, W, C, ssim_weight, corrected_view, raw_view, y, m, centers, band, taps, sharp, blurred,
-                        aws.ssim_map.is_valid() ? aws.ssim_map.template ptr<float>() : nullptr,
-                        aws.cs_map.is_valid() ? aws.cs_map.template ptr<float>() : nullptr, blend_map);
-                    LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_forward");
-                    if (end == blocks) {
-                        // One full-frame reduction in the original order, including valid padding.
-                        if constexpr (Masked) {
-                            launch_masked_fused_l1_ssim_mean_device(corrected_view, y, blend_map, loss_centers, ssim_weight,
-                                                                    aws.reduction_temp.template ptr<float>(), result.loss.ptr<float>(),
-                                                                    aws.mask_sum.template ptr<float>(), N, C, H, W, stream, result.mask_sum_value);
-                        } else {
-                            launch_fused_l1_ssim_mean_device(corrected_view, y, blend_map, ssim_weight,
-                                                             aws.reduction_temp.template ptr<float>(), result.loss.ptr<float>(),
-                                                             N, C, H, W, true, stream);
-                        }
-                    }
+                    const auto forward = [&](auto two_renders) {
+                        blurTolerantForwardCUDA<decltype(two_renders)::value, Masked, R, TargetT, MaskT><<<extended, block, 0, stream>>>(
+                            H, W, C, ssim_weight, corrected_view, raw_view, y, m, centers, band, taps, sharp, blurred,
+                            aws.ssim_map.is_valid() ? aws.ssim_map.template ptr<float>() : nullptr,
+                            aws.cs_map.is_valid() ? aws.cs_map.template ptr<float>() : nullptr, blend_map);
+                        LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_forward");
+                    };
+                    if (decoupled)
+                        forward(std::true_type{});
+                    else
+                        forward(std::false_type{});
+                    launch_l1_ssim_band_sums(corrected_view, y, blend_map, loss_centers, ssim_weight, loss_sums,
+                                             {.N = N, .C = C, .H = H, .W = W, .map_first_row = first * BLOCK_Y, .map_rows = band_rows, .first_tile_row = start, .tile_rows = end - start},
+                                             stream);
                     blurTolerantBackwardCUDA<false, Masked, R, TargetT, MaskT><<<extended, block, 0, stream>>>(
                         H, W, C, ssim_weight, chain, corrected_view, raw_view, y, m, centers, band, taps, sharp, blurred, vu,
                         nullptr, nullptr);
@@ -4146,6 +4197,7 @@ namespace lfs::training::kernels {
                     LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_gradient");
                 }
             });
+            launch_l1_ssim_band_mean(loss_sums, result.loss.ptr<float>(), N, H, W, normalization, stream);
             result.grad_corrected = aws.grad_corrected;
             if (decoupled)
                 result.raw = DecoupledRawGradient{.raw_img = raw, .precomputed = raw_grad};

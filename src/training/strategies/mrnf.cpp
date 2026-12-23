@@ -54,6 +54,19 @@ namespace lfs::training {
         constexpr float MRNF_LOG_MIN_SCALE_THRESHOLD = -23.0258509f; // log(1e-10)
         constexpr float MRNF_SH_C0 = 0.28209479177387814f;
 
+        // Idle tensor-pool bytes a refine may leave cached. With ample free VRAM the next steps
+        // reuse the blocks; a tight device gets them back at once.
+        [[nodiscard]] size_t refine_trim_threshold_bytes() {
+            constexpr size_t AMPLE_FREE_BYTES = size_t{4} << 30;
+            size_t free_bytes = 0;
+            size_t total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                free_bytes = 0;
+            }
+            return free_bytes >= AMPLE_FREE_BYTES ? size_t{512} << 20 : size_t{32} << 20;
+        }
+
         [[nodiscard]] lfs::core::Tensor compact_bool_indices(
             const lfs::core::Tensor& mask, size_t count) {
             using namespace lfs::core;
@@ -1602,9 +1615,7 @@ namespace lfs::training {
             // steady state.
             lfs::core::Tensor::trim_memory_pool();
         } else if (!morton_next) {
-            constexpr std::size_t REFINE_TRIM_UNUSED_THRESHOLD = 32ULL << 20;
-            lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(
-                REFINE_TRIM_UNUSED_THRESHOLD);
+            lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(refine_trim_threshold_bytes());
         }
     }
 
@@ -2915,7 +2926,6 @@ namespace lfs::training {
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Scaling, target_indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Rotation, target_indices);
         reset_optimizer_state_at_indices(*_optimizer, ParamType::Opacity, target_indices);
-        zero_adam_grads_at_indices(*_optimizer, target_indices, layout_rest);
         for (auto* rows : {&_blend_peak, &_step_blend_peak, &_renders}) {
             if (rows->is_valid() && rows->numel() == current_size) {
                 rows->index_put_(

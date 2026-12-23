@@ -64,6 +64,11 @@ namespace lfs::training {
             return {view.fx * X / Z + view.cx, view.fy * Y / Z + view.cy, Z};
         }
 
+        // Camera poses normally live on the CPU already, where Tensor::cpu() would still clone them into pinned memory.
+        [[nodiscard]] Tensor host_view(const Tensor& tensor) {
+            return tensor.device() == Device::CPU ? tensor.contiguous() : tensor.to_pageable_host();
+        }
+
         [[nodiscard]] float percentile(std::vector<float>& values, const float q) {
             const auto k = static_cast<size_t>(q * static_cast<float>(values.size() - 1));
             std::nth_element(values.begin(), values.begin() + static_cast<std::ptrdiff_t>(k), values.end());
@@ -112,7 +117,7 @@ namespace lfs::training {
     }
 
     BlobSeeder::BlobSeeder(Tensor reference_points, const size_t max_detection_pixels)
-        : _reference_points(reference_points.cpu().contiguous()),
+        : _reference_points(reference_points.to_pageable_host()),
           _max_detection_pixels(max_detection_pixels) {
         assert(_reference_points.ndim() == 2 && _reference_points.shape()[1] == 3);
         assert(_reference_points.dtype() == DataType::Float32);
@@ -139,8 +144,8 @@ namespace lfs::training {
         const int width = static_cast<int>(rgb.shape()[2]);
 
         CapturedView view;
-        const auto R = camera.R().cpu().contiguous();
-        const auto T = camera.T().cpu().contiguous();
+        const auto R = host_view(camera.R());
+        const auto T = host_view(camera.T());
         assert(R.numel() == 9 && T.numel() == 3);
         std::copy_n(R.ptr<float>(), 9, view.geometry.R);
         std::copy_n(T.ptr<float>(), 3, view.geometry.t);
@@ -164,9 +169,10 @@ namespace lfs::training {
         view.geometry.density[0] = view.peaks.density[0];
         view.geometry.density[1] = view.peaks.density[1];
         // Results wait on the host until triangulation, so capturing allocates nothing on the device per view.
+        // Pageable, because up to CAPTURE_BUDGET_BYTES stay held and every view would pin new blocks.
         if (view.peaks.peaks.is_valid())
-            view.peaks.peaks = view.peaks.peaks.cpu();
-        view.peaks.bitmap = view.peaks.bitmap.cpu();
+            view.peaks.peaks = view.peaks.peaks.to_pageable_host();
+        view.peaks.bitmap = view.peaks.bitmap.to_pageable_host();
         _captured_bytes += view.peaks.bitmap.bytes() + view.peaks.peaks.bytes();
         _captured_uids.insert(camera.uid());
         _views.push_back(std::move(view));

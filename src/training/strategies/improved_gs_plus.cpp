@@ -36,6 +36,19 @@ namespace lfs::training {
         constexpr int64_t ERROR_CANDIDATE_FACTOR = 4;
         constexpr float EDGE_SCORE_WEIGHT = 0.25f;
 
+        // Idle tensor-pool bytes a refine may leave cached. With ample free VRAM the next steps
+        // reuse the blocks; a tight device gets them back at once.
+        [[nodiscard]] size_t refine_trim_threshold_bytes() {
+            constexpr size_t AMPLE_FREE_BYTES = size_t{4} << 30;
+            size_t free_bytes = 0;
+            size_t total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                free_bytes = 0;
+            }
+            return free_bytes >= AMPLE_FREE_BYTES ? size_t{512} << 20 : size_t{32} << 20;
+        }
+
         // Returns true if shape has any zero dimension (e.g., ShN at sh-degree 0)
         [[nodiscard]] inline bool has_zero_dimension(const lfs::core::TensorShape& shape) {
             for (size_t i = 0; i < shape.rank(); ++i) {
@@ -500,7 +513,7 @@ namespace lfs::training {
         // and places its own children. A q16 SH block touched by several
         // chunks is re-encoded once per chunk, so its values may differ from
         // a single pass by one quantization step.
-        constexpr size_t CHILD_CHUNK_BYTES = 256ull << 20;
+        constexpr size_t CHILD_CHUNK_BYTES = 32ull << 20;
         const size_t child_row_bytes = (3 + 4 + 3 + 3 + 1 + (use_shN ? layout_rest * 3 : 0)) * sizeof(float);
         // Each temporal child also stages its inherited motion and one zero row for Adam.
         const size_t motion_row_bytes = _temporal_motion ? 2 * sizeof(TemporalMotion) : 0;
@@ -798,7 +811,7 @@ namespace lfs::training {
                 });
             }
 
-            lfs::core::Tensor::trim_memory_pool();
+            lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(refine_trim_threshold_bytes());
 
             ensure_densification_info_shape_inplace(
                 _splat_data->_densification_info,

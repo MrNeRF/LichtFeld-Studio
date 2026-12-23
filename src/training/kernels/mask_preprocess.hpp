@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 namespace lfs::training::kernels {
 
@@ -41,6 +42,58 @@ namespace lfs::training::kernels {
         BinaryGt0 = 0,
         SegmentAndIgnore = 1,
     };
+
+#ifdef __CUDACC__
+    /// Per-pixel kernels hand each thread kLanes consecutive samples, so an aligned
+    /// group is one vector access. Partial tail groups and unaligned buffers go scalar.
+    inline constexpr int kLanes = 4;
+
+    [[nodiscard]] inline int lane_blocks(const size_t n, const int threads) {
+        const size_t samples = static_cast<size_t>(threads) * kLanes;
+        return static_cast<int>((n + samples - 1) / samples);
+    }
+
+    /// True when every pointer supports kLanes-wide vector access; null pointers are never read.
+    template <typename... T>
+    [[nodiscard]] bool lanes_aligned(const T*... pointers) {
+        return (... && (reinterpret_cast<uintptr_t>(pointers) % (kLanes * sizeof(T)) == 0));
+    }
+
+    /// Reads `count` samples; the remaining lanes are zero.
+    template <typename T>
+    __device__ __forceinline__ void load_lanes(const T* const source, const int count, const bool aligned,
+                                               T (&lanes)[kLanes]) {
+        static_assert(std::is_same_v<T, uint8_t> || std::is_same_v<T, float>);
+        if (aligned && count == kLanes) {
+            using Vector = std::conditional_t<std::is_same_v<T, uint8_t>, uchar4, float4>;
+            const Vector value = *reinterpret_cast<const Vector*>(source);
+            lanes[0] = value.x;
+            lanes[1] = value.y;
+            lanes[2] = value.z;
+            lanes[3] = value.w;
+            return;
+        }
+#pragma unroll
+        for (int k = 0; k < kLanes; ++k)
+            lanes[k] = k < count ? source[k] : T{};
+    }
+
+    __device__ __forceinline__ void store_lanes(float* const target, const int count, const bool aligned,
+                                                const float (&lanes)[kLanes]) {
+        if (aligned && count == kLanes) {
+            *reinterpret_cast<float4*>(target) = make_float4(lanes[0], lanes[1], lanes[2], lanes[3]);
+            return;
+        }
+#pragma unroll
+        for (int k = 0; k < kLanes; ++k)
+            if (k < count)
+                target[k] = lanes[k];
+    }
+
+    __device__ __forceinline__ bool all_lanes_zero(const float (&lanes)[kLanes]) {
+        return lanes[0] == 0.0f && lanes[1] == 0.0f && lanes[2] == 0.0f && lanes[3] == 0.0f;
+    }
+#endif
 
     /// Fuse SegmentAndIgnore / Segment / Ignore photometric remapping + optional ROI
     /// into a single float32 [H,W] weight map (allocation-free; writes into `out`).

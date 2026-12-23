@@ -10,11 +10,14 @@
 
 namespace lfs::training::kernels {
 
-    // The separable passes run over row bands so the intermediate stays a few MiB at any image size.
+    // The separable passes run over row bands so dedicated intermediates stay bounded (16 MiB, or up to 64 MiB from borrowed step scratch).
+    // `horizontal` holds one luminance plane followed by the three horizontal derivative planes.
     struct LFS_CUDA_API RidgeWorkspace {
         lfs::core::Tensor horizontal;
         lfs::core::Tensor reduction;
         size_t band_bytes = size_t{16} << 20;
+        // Borrowed step scratch is already reserved, so larger bands there cost no extra memory.
+        size_t borrowed_band_bytes = size_t{64} << 20;
         std::function<char*(size_t)> step_scratch;
         size_t step_scratch_bytes = 0;
         void bind_step_scratch(std::function<char*(size_t)> allocator, size_t available_bytes) {

@@ -254,7 +254,8 @@ namespace lfs::training {
                                                           const lfs::core::Tensor& controller_params,
                                                           int camera_idx);
 
-        /// Compute regularization loss (returns GPU tensor for async accumulation)
+        /// Compute regularization loss without a host sync. Returns the shared GPU scalar, which the next
+        /// call overwrites.
         lfs::core::Tensor reg_loss_gpu();
 
         /// Accumulate regularization gradients
@@ -389,13 +390,13 @@ namespace lfs::training {
         lfs::core::Tensor ctrl_bwd_color_;
         lfs::core::Tensor ctrl_bwd_vignetting_;
         lfs::core::Tensor ctrl_bwd_crf_;
-        lfs::core::Tensor ctrl_bwd_rgb_;
         lfs::core::Tensor ctrl_bwd_output_;
-        size_t ctrl_bwd_rgb_h_ = 0;
-        size_t ctrl_bwd_rgb_w_ = 0;
 
-        // Persistent GPU scalar for the fused vignetting regulariser (EC path).
+        // Persistent GPU scalar accumulating every active regulariser; reg_loss_gpu() returns it.
         lfs::core::Tensor vig_reg_loss_;
+
+        // Per-block partials of the exposure warm-start reduction.
+        lfs::core::Tensor warm_start_partials_;
 
         // Per-parameter step counts for sparse per-frame Adam + one-shot warm-start tracking (runtime only).
         lfs::core::Tensor exposure_steps_;

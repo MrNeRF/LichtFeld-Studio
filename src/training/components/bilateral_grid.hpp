@@ -149,7 +149,7 @@ namespace lfs::training {
         void destroy_dma_events() noexcept;
         void commit_pending_writeback(int slot) const;
         void materialize_all_host_grids() const;
-        [[nodiscard]] float* staging_h2d_slice(int slot, int component) const;
+        [[nodiscard]] float* staging_h2d_slice(int row, int component) const;
         [[nodiscard]] float* staging_d2h_slice(int slot, int component) const;
         // Device slot holding image_idx, uploading its grid and Adam moments on a miss.
         [[nodiscard]] int resident_slot(int image_idx);
@@ -160,20 +160,23 @@ namespace lfs::training {
         // Forgets device copies after the host tensors were changed directly.
         void drop_resident();
         lfs::core::Tensor channel_mean_of_image(int image_idx);
+        // Shifts the image's channel means to the identity; returns the means it had.
+        lfs::core::Tensor project_slice(int image_idx);
 
         // Per-image grids and Adam moments [N, C, L, H, W] live in demand-paged
         // pageable host memory; only kResidentSlots slices are staged on the device
         // and transferred via small pinned staging buffers so multi-thousand-view
         // runs never pin gigabytes of non-swappable Shmem.
-        static constexpr int kResidentSlots = 2;
+        static constexpr int kResidentSlots = 4;
+        static constexpr int kUploadRows = 4;
         struct ResidentSlot {
             int image = -1;
             bool dirty = false;
             uint64_t last_use = 0;
         };
         struct SlotDmaState {
-            cudaEvent_t h2d_done = nullptr;
-            cudaEvent_t d2h_done = nullptr;
+            cudaEvent_t h2d_done = nullptr; // indexed by upload row
+            cudaEvent_t d2h_done = nullptr; // indexed by slot
             bool h2d_pending = false;
             int d2h_pending_image = -1;
         };
@@ -182,7 +185,7 @@ namespace lfs::training {
         lfs::core::Tensor exp_avg_sq_;
         mutable std::vector<uint8_t> grid_materialized_;
         mutable std::vector<uint8_t> moments_materialized_;
-        lfs::core::Tensor staging_h2d_;            // pinned [kResidentSlots * 3, slice_elements]
+        lfs::core::Tensor staging_h2d_;            // pinned [kUploadRows * 3, slice_elements]
         lfs::core::Tensor staging_d2h_;            // pinned [kResidentSlots * 3, slice_elements]
         lfs::core::Tensor identity_grid_template_; // CUDA [C, L, H, W] for Affine untouched slots
         lfs::core::Tensor resident_grids_;         // [kResidentSlots, C, L, H, W]

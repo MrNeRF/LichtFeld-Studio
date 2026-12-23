@@ -38,24 +38,21 @@ namespace lfs::training::kernels {
         }
 
         template <typename MaskT>
-        __device__ __forceinline__ float photo_weight(
-            const MaskT* mask,
-            const int idx,
-            const MaskPhotoMode mode) {
+        __device__ __forceinline__ float photo_weight(const MaskT value, const MaskPhotoMode mode) {
             if (mode == MaskPhotoMode::SegmentAndIgnore) {
                 // Comparing authored bytes avoids an unnecessary conversion and
                 // exactly matches the normalized domain at the band midpoints.
-                if constexpr (std::is_same_v<std::remove_cv_t<MaskT>, uint8_t>)
-                    return mask[idx] > 250 ? 1.0f : 0.0f;
+                if constexpr (std::is_same_v<MaskT, uint8_t>)
+                    return value > 250 ? 1.0f : 0.0f;
                 else
-                    return mask[idx] > kMaskKeepMin ? 1.0f : 0.0f;
+                    return value > kMaskKeepMin ? 1.0f : 0.0f;
             }
             // BinaryGt0 matches the reference weight composition:
             //   UInt8/Bool → (v != 0) as float; Float32 → pass-through.
-            if constexpr (std::is_same_v<std::remove_cv_t<MaskT>, uint8_t>) {
-                return mask[idx] != 0 ? 1.0f : 0.0f;
+            if constexpr (std::is_same_v<MaskT, uint8_t>) {
+                return value != 0 ? 1.0f : 0.0f;
             } else {
-                return mask[idx];
+                return value;
             }
         }
 
@@ -82,15 +79,26 @@ namespace lfs::training::kernels {
             const float* __restrict__ roi_weight,
             float* __restrict__ out,
             const int n,
-            const MaskPhotoMode mode) {
-            const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (idx >= n)
+            const MaskPhotoMode mode,
+            const bool aligned) {
+            const int first = (static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x) * kLanes;
+            if (first >= n)
                 return;
-            float w = photo_weight(mask, idx, mode);
-            if (roi_weight != nullptr) {
-                w *= roi_weight[idx];
+            const int count = min(n - first, kLanes);
+            MaskT samples[kLanes];
+            load_lanes(mask + first, count, aligned, samples);
+            float weights[kLanes];
+#pragma unroll
+            for (int k = 0; k < kLanes; ++k)
+                weights[k] = photo_weight(samples[k], mode);
+            if (roi_weight != nullptr && !all_lanes_zero(weights)) {
+                float roi[kLanes];
+                load_lanes(roi_weight + first, count, aligned, roi);
+#pragma unroll
+                for (int k = 0; k < kLanes; ++k)
+                    weights[k] *= roi[k];
             }
-            out[idx] = w;
+            store_lanes(out + first, count, aligned, weights);
         }
 
         template <typename MaskT>
@@ -98,10 +106,26 @@ namespace lfs::training::kernels {
             float* __restrict__ values,
             const MaskT* __restrict__ mask,
             const int n,
-            const MaskPhotoMode mode) {
-            const int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (idx < n && photo_weight(mask, idx, mode) <= 0.0f)
-                values[idx] = 0.0f;
+            const MaskPhotoMode mode,
+            const bool aligned) {
+            const int first = (static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x) * kLanes;
+            if (first >= n)
+                return;
+            const int count = min(n - first, kLanes);
+            MaskT samples[kLanes];
+            load_lanes(mask + first, count, aligned, samples);
+            bool excluded[kLanes];
+#pragma unroll
+            for (int k = 0; k < kLanes; ++k)
+                excluded[k] = photo_weight(samples[k], mode) <= 0.0f;
+            if (excluded[0] && excluded[1] && excluded[2] && excluded[3]) {
+                store_lanes(values + first, count, aligned, {0.0f, 0.0f, 0.0f, 0.0f});
+                return;
+            }
+#pragma unroll
+            for (int k = 0; k < kLanes; ++k)
+                if (k < count && excluded[k])
+                    values[first + k] = 0.0f;
         }
 
         template <typename MaskT>
@@ -194,9 +218,8 @@ namespace lfs::training::kernels {
             const int n = H * W;
             if (n <= 0)
                 return;
-            const int blocks = num_blocks_1d(n);
-            fuse_photometric_mask_weight_kernel<MaskT><<<blocks, kBlock, 0, stream>>>(
-                mask, roi, out, n, mode);
+            fuse_photometric_mask_weight_kernel<MaskT><<<lane_blocks(n, kBlock), kBlock, 0, stream>>>(
+                mask, roi, out, n, mode, lanes_aligned(mask, roi, out));
             LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.photo_weight");
         }
 
@@ -212,8 +235,8 @@ namespace lfs::training::kernels {
             const int n = H * W;
             if (n <= 0)
                 return;
-            zero_where_photometric_weight_is_zero_kernel<MaskT><<<num_blocks_1d(n), kBlock, 0, stream>>>(
-                values, mask, n, mode);
+            zero_where_photometric_weight_is_zero_kernel<MaskT><<<lane_blocks(n, kBlock), kBlock, 0, stream>>>(
+                values, mask, n, mode, lanes_aligned(values, mask));
             LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.zero_excluded");
         }
 
@@ -238,8 +261,8 @@ namespace lfs::training::kernels {
             }
             if (scale == 0.0f) {
                 // Still zero grads for a clean steady state.
-                cudaMemsetAsync(grad_alpha, 0, static_cast<size_t>(n) * sizeof(float), stream);
-                cudaMemsetAsync(loss_out, 0, sizeof(float), stream);
+                LFS_CUDA_CHECK(cudaMemsetAsync(grad_alpha, 0, static_cast<size_t>(n) * sizeof(float), stream));
+                LFS_CUDA_CHECK(cudaMemsetAsync(loss_out, 0, sizeof(float), stream));
                 return;
             }
             const int blocks = reduce_blocks(n);
@@ -301,18 +324,21 @@ namespace lfs::training::kernels {
         }
 
         template <typename TargetT>
-        __device__ __forceinline__ void load_gt_rgb(const TargetT* gt_rgb, const int p, const int n,
-                                                    float& r, float& g, float& b) {
+        __device__ __forceinline__ float gt_unit(const TargetT value) {
             if constexpr (std::is_same_v<TargetT, uint8_t>) {
                 constexpr float kInv255 = 1.0f / 255.0f;
-                r = static_cast<float>(gt_rgb[p]) * kInv255;
-                g = static_cast<float>(gt_rgb[n + p]) * kInv255;
-                b = static_cast<float>(gt_rgb[2 * n + p]) * kInv255;
+                return static_cast<float>(value) * kInv255;
             } else {
-                r = gt_rgb[p];
-                g = gt_rgb[n + p];
-                b = gt_rgb[2 * n + p];
+                return value;
             }
+        }
+
+        // One channel in this range proves the pixel is unclipped without reading the other two:
+        // max(r,g,b) >= channel > kCensorLo1 and min(r,g,b) <= channel <= kCensorHi0. The lower
+        // bound sits above kCensorLo1 so the shadow smoothstep saturates to exactly 1 there.
+        constexpr float kUnclippedLo = 14.5f / 255.0f;
+        __device__ __forceinline__ bool channel_rules_out_clipping(const float channel) {
+            return channel >= kUnclippedLo && channel <= kCensorHi0;
         }
 
         __device__ __forceinline__ float load_base_weight(const float* base_f32, const uint8_t* base_u8, const int p) {
@@ -331,21 +357,50 @@ namespace lfs::training::kernels {
             const uint8_t* __restrict__ base_u8,
             const TargetT* __restrict__ gt_rgb,
             float* __restrict__ out,
-            const int n) {
-            const int p = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-            if (p >= n)
+            const int n,
+            const bool aligned) {
+            const int first = (static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x) * kLanes;
+            if (first >= n)
                 return;
-            float r, g, b;
-            load_gt_rgb(gt_rgb, p, n, r, g, b);
-            // Censor both crushed shadows (c_max near 0) and sensor-clipped white highlights
-            // (c_min near 1) from photometric L1/D-SSIM and raw gradient-residual supervision,
-            // while keeping saturated colors (e.g. (1, 0, 0) where c_max=1, c_min=0) at full weight.
-            const float c_max = fmaxf(r, fmaxf(g, b));
-            const float c_min = fminf(r, fminf(g, b));
-            const float w_shadow = smoothstep01(kCensorLo0, kCensorLo1, c_max);
-            const float w_highlight = 1.0f - smoothstep01(kCensorHi0, kCensorHi1, c_min);
-            const float m = load_base_weight(base_f32, base_u8, p);
-            out[p] = m * w_shadow * w_highlight;
+            const int count = min(n - first, kLanes);
+            float weights[kLanes] = {1.0f, 1.0f, 1.0f, 1.0f};
+            if (base_f32 != nullptr) {
+                load_lanes(base_f32 + first, count, aligned, weights);
+            } else if (base_u8 != nullptr) {
+                uint8_t base[kLanes];
+                load_lanes(base_u8 + first, count, aligned, base);
+#pragma unroll
+                for (int k = 0; k < kLanes; ++k)
+                    weights[k] = base[k] != 0 ? 1.0f : 0.0f;
+            }
+            if (all_lanes_zero(weights)) {
+                store_lanes(out + first, count, aligned, weights);
+                return;
+            }
+
+            TargetT r[kLanes];
+            load_lanes(gt_rgb + first, count, aligned, r);
+            bool unclipped = true;
+#pragma unroll
+            for (int k = 0; k < kLanes; ++k)
+                unclipped &= k >= count || channel_rules_out_clipping(gt_unit(r[k]));
+            if (!unclipped) {
+                TargetT g[kLanes], b[kLanes];
+                load_lanes(gt_rgb + n + first, count, aligned, g);
+                load_lanes(gt_rgb + 2 * static_cast<size_t>(n) + first, count, aligned, b);
+                // Censor both crushed shadows (c_max near 0) and sensor-clipped white highlights
+                // (c_min near 1) from photometric L1/D-SSIM and raw gradient-residual supervision,
+                // while keeping saturated colors (e.g. (1, 0, 0) where c_max=1, c_min=0) at full weight.
+#pragma unroll
+                for (int k = 0; k < kLanes; ++k) {
+                    const float c_max = fmaxf(gt_unit(r[k]), fmaxf(gt_unit(g[k]), gt_unit(b[k])));
+                    const float c_min = fminf(gt_unit(r[k]), fminf(gt_unit(g[k]), gt_unit(b[k])));
+                    const float w_shadow = smoothstep01(kCensorLo0, kCensorLo1, c_max);
+                    const float w_highlight = 1.0f - smoothstep01(kCensorHi0, kCensorHi1, c_min);
+                    weights[k] = weights[k] * w_shadow * w_highlight;
+                }
+            }
+            store_lanes(out + first, count, aligned, weights);
         }
 
         template <typename TargetT>
@@ -365,8 +420,11 @@ namespace lfs::training::kernels {
                 const float m = load_base_weight(base_f32, base_u8, p);
                 if (m <= 0.0f)
                     continue;
-                float r, g, b;
-                load_gt_rgb(gt_rgb, p, n, r, g, b);
+                const float r = gt_unit(gt_rgb[p]);
+                if (channel_rules_out_clipping(r))
+                    continue;
+                const float g = gt_unit(gt_rgb[n + p]);
+                const float b = gt_unit(gt_rgb[2 * n + p]);
                 const float c_max = fmaxf(r, fmaxf(g, b));
                 const float c_min = fminf(r, fminf(g, b));
                 const float shadow_pen = 1.0f - smoothstep01(kCensorLo0, kCensorLo1, c_max);
@@ -419,8 +477,9 @@ namespace lfs::training::kernels {
             const int n = H * W;
             if (n <= 0)
                 return;
-            apply_censored_clipping_weight_kernel<TargetT><<<num_blocks_1d(n), kBlock, 0, stream>>>(
-                base_f32, base_u8, gt_rgb, out, n);
+            apply_censored_clipping_weight_kernel<TargetT><<<lane_blocks(n, kBlock), kBlock, 0, stream>>>(
+                base_f32, base_u8, gt_rgb, out, n,
+                lanes_aligned(base_f32, base_u8, gt_rgb, gt_rgb + n, gt_rgb + 2 * static_cast<size_t>(n), out));
             LFS_CUDA_LAUNCH_CHECK(stream, "training.mask_preprocess.censored_weight");
         }
 

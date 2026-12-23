@@ -27,7 +27,8 @@ namespace lfs::training::kernels {
                                          int full_height, int num_cameras, int num_frames, int camera_idx,
                                          int frame_idx, cudaStream_t stream = nullptr, bool clamp_01 = false);
 
-    // Backward pass (CHW layout)
+    // Backward pass (CHW layout). grad_rgb_in may alias grad_rgb_out, or be null when only the
+    // parameter gradients are needed.
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,
                                    const float* color_params, const float* crf_params, FloatImageView rgb_in,
                                    const float* grad_rgb_out, float* grad_exposure_params,
@@ -57,20 +58,31 @@ namespace lfs::training::kernels {
                                           float beta2, float bc1_rcp, float bc2_sqrt_rcp, float eps,
                                           cudaStream_t stream = nullptr);
 
+    // Per-block partial of the exposure warm-start reduction.
+    struct PPISPWarmStartPartial {
+        float ev_sum = 0.0f;
+        int32_t count = 0;
+    };
+    inline constexpr int kPPISPWarmStartMaxBlocks = 1024;
+
     // One-shot GPU analytical exposure warm-start from unclipped opaque pixels on a frame's first draw.
+    // partials is uninitialised scratch for kPPISPWarmStartMaxBlocks entries, used on stream only.
+    // Without it a single block scans the whole image.
     void launch_ppisp_warm_start_exposure_f32(const float* raw_rgb, const float* gt_rgb, const float* alpha,
                                               const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
                                               bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
                                               const int32_t* exposure_steps, int frame_idx, int num_pixels,
                                               int width, int min_valid_pixels, float damping, float max_abs_ev,
-                                              cudaStream_t stream = nullptr, AppearanceGradientGate gate = {});
+                                              cudaStream_t stream = nullptr, AppearanceGradientGate gate = {},
+                                              PPISPWarmStartPartial* partials = nullptr);
 
     void launch_ppisp_warm_start_exposure_u8(const float* raw_rgb, const uint8_t* gt_rgb, const float* alpha,
                                              const float* mask_f32, const uint8_t* mask_u8, const float* roi_weight,
                                              bool segment_and_ignore, float* exposure_params, int32_t* warm_started,
                                              const int32_t* exposure_steps, int frame_idx, int num_pixels,
                                              int width, int min_valid_pixels, float damping, float max_abs_ev,
-                                             cudaStream_t stream = nullptr, AppearanceGradientGate gate = {});
+                                             cudaStream_t stream = nullptr, AppearanceGradientGate gate = {},
+                                             PPISPWarmStartPartial* partials = nullptr);
 
     // Fused vignetting regulariser. Layout [num_cameras, 3, 5]. Null grad or loss
     // skips that output. Grad is accumulated (+=). Caller zeros *loss if writing it.
@@ -79,6 +91,18 @@ namespace lfs::training::kernels {
                                      int num_cameras, float vig_center, float vig_channel, float vig_non_pos,
                                      float vig_magnitude, cudaStream_t stream = nullptr,
                                      float vig_magnitude_r2 = 0.0f);
+
+    // Smooth-L1 pull of the frame means toward zero: exposure [N] with beta 0.1, and the 8 ZCA colour
+    // offsets of colour [N, 8] with beta 0.005. A weight <= 0 skips its term. Null grads or loss skip
+    // those outputs. Grads and loss are accumulated (+=).
+    void launch_ppisp_frame_mean_reg(const float* exposure_params, const float* color_params, float* exposure_grad,
+                                     float* color_grad, float* loss, int num_frames, float exposure_mean,
+                                     float color_mean, cudaStream_t stream = nullptr);
+
+    // Cross-channel CRF variance (biased) averaged over [num_cameras, 4]. Layout [num_cameras, 3, 4].
+    // Null grad or loss skips that output. Grad and loss are accumulated (+=).
+    void launch_ppisp_crf_reg(const float* crf_params, float* crf_grad, float* loss, int num_cameras,
+                              float crf_channel, cudaStream_t stream = nullptr);
 
     // Adam on the vignetting group [num_cameras, 3, 5], then each channel's alphas are projected onto
     // alpha <= 0 with falloff 1 + a0 r^2 + a1 r^4 + a2 r^6 >= min_falloff at r^2 = eff_r2.

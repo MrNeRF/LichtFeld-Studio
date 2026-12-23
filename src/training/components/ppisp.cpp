@@ -368,19 +368,24 @@ namespace lfs::training {
             std::max(64, std::min(num_pixels / 4, std::max(4096, num_pixels / 20)));
         ++warm_start_attempts_[static_cast<size_t>(frame_idx)];
 
-        const cudaStream_t stream = raw_contig.stream();
+        const cudaStream_t stream =
+            raw_contig.stream() ? raw_contig.stream() : lfs::core::getCurrentCUDAStream();
+        if (warm_start_partials_.stream() != stream)
+            warm_start_partials_.set_stream(stream);
+        auto* const partials =
+            reinterpret_cast<kernels::PPISPWarmStartPartial*>(warm_start_partials_.ptr<int32_t>());
         if (gt_contig.dtype() == lfs::core::DataType::UInt8) {
             kernels::launch_ppisp_warm_start_exposure_u8(
                 raw_contig.ptr<float>(), gt_contig.ptr<uint8_t>(), alpha_ptr, mask_f32_ptr, mask_u8_ptr, roi_ptr,
                 segment_and_ignore, exposure_params_.ptr<float>(), exposure_warm_started_.ptr<int32_t>(),
                 exposure_steps_.ptr<int32_t>(), frame_idx, num_pixels, w, min_valid_pixels, damping, max_abs_ev, stream,
-                gate);
+                gate, partials);
         } else if (gt_contig.dtype() == lfs::core::DataType::Float32) {
             kernels::launch_ppisp_warm_start_exposure_f32(
                 raw_contig.ptr<float>(), gt_contig.ptr<float>(), alpha_ptr, mask_f32_ptr, mask_u8_ptr, roi_ptr,
                 segment_and_ignore, exposure_params_.ptr<float>(), exposure_warm_started_.ptr<int32_t>(),
                 exposure_steps_.ptr<int32_t>(), frame_idx, num_pixels, w, min_valid_pixels, damping, max_abs_ev, stream,
-                gate);
+                gate, partials);
         }
     }
 
@@ -482,6 +487,10 @@ namespace lfs::training {
         override_exposure_ = lfs::core::Tensor::zeros({1}, lfs::core::Device::CUDA);
         override_color_ = lfs::core::Tensor::zeros({8}, lfs::core::Device::CUDA);
         identity_color_ = lfs::core::Tensor::zeros({8}, lfs::core::Device::CUDA);
+        static_assert(sizeof(kernels::PPISPWarmStartPartial) == 2 * sizeof(int32_t));
+        warm_start_partials_ = lfs::core::Tensor::empty(
+            {static_cast<size_t>(kernels::kPPISPWarmStartMaxBlocks), 2}, lfs::core::Device::CUDA,
+            lfs::core::DataType::Int32);
 
         // ZCA pinv block-diagonal matrix for color mean regularization
         // 8x8 block-diagonal: [Blue 2x2, Red 2x2, Green 2x2, Neutral 2x2]
@@ -1098,13 +1107,6 @@ namespace lfs::training {
         const size_t h = shape[1];
         const size_t w = shape[2];
 
-        // Lazy-resize rgb scratch buffer if image dimensions changed
-        if (h != ctrl_bwd_rgb_h_ || w != ctrl_bwd_rgb_w_) {
-            ctrl_bwd_rgb_ = lfs::core::Tensor::empty({3, h, w}, lfs::core::Device::CUDA);
-            ctrl_bwd_rgb_h_ = h;
-            ctrl_bwd_rgb_w_ = w;
-        }
-
         auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1}).contiguous();
         auto color_temp = controller_params.slice(1, 1, 9).reshape({8}).contiguous();
 
@@ -1123,7 +1125,7 @@ namespace lfs::training {
         vignetting_params_.sync_to_stream(stream);
         crf_params_.sync_to_stream(stream);
         for (auto* buffer : {&ctrl_bwd_exposure_, &ctrl_bwd_color_, &ctrl_bwd_vignetting_,
-                             &ctrl_bwd_crf_, &ctrl_bwd_rgb_, &ctrl_bwd_output_}) {
+                             &ctrl_bwd_crf_, &ctrl_bwd_output_}) {
             if (buffer->stream() != stream) {
                 buffer->sync_to_stream(stream);
                 buffer->set_stream(stream);
@@ -1141,7 +1143,7 @@ namespace lfs::training {
                                            kernels::FloatImageView(rgb_contig), grad_contig.ptr<float>(),
                                            ctrl_bwd_exposure_.ptr<float>(), ctrl_bwd_vignetting_.ptr<float>(),
                                            ctrl_bwd_color_.ptr<float>(), ctrl_bwd_crf_.ptr<float>(),
-                                           ctrl_bwd_rgb_.ptr<float>(), static_cast<int>(h), static_cast<int>(w),
+                                           /*grad_rgb_in=*/nullptr, static_cast<int>(h), static_cast<int>(w),
                                            num_cameras_, 1, camera_idx, 0, stream);
         kernels::record_borrowed_loss_view_use(grad_contig, stream, grad_contig.stream());
 
@@ -1156,369 +1158,66 @@ namespace lfs::training {
         return ctrl_bwd_output_.reshape({1, 9});
     }
 
-    namespace {
-        // Smooth L1 loss (Huber loss): 0.5*x^2/beta if |x| < beta, else |x| - 0.5*beta
-        inline float smooth_l1(float x, float beta) {
-            const float abs_x = std::abs(x);
-            if (abs_x < beta) {
-                return 0.5f * x * x / beta;
-            }
-            return abs_x - 0.5f * beta;
-        }
-
-        // Gradient of smooth L1: x/beta if |x| < beta, else sign(x)
-        inline float smooth_l1_grad(float x, float beta) {
-            const float abs_x = std::abs(x);
-            if (abs_x < beta) {
-                return x / beta;
-            }
-            return (x > 0.0f) ? 1.0f : -1.0f;
-        }
-    } // namespace
-
     lfs::core::Tensor PPISP::reg_loss_gpu() {
-        const bool skip_mean = config_.exposure_mean <= 0.0f && config_.color_mean <= 0.0f;
-        const bool skip_crf = !config_.train_crf || config_.crf_channel <= 0.0f;
-        if (skip_mean && skip_crf) {
-            const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-            if (vig_reg_loss_.stream() != stream)
-                vig_reg_loss_.set_stream(stream);
-            LFS_CUDA_CHECK(cudaMemsetAsync(
-                vig_reg_loss_.ptr<float>(), 0, sizeof(float), stream));
-            if (vignetting_steps()) {
-                vignetting_params_.sync_to_stream(stream);
-                kernels::launch_ppisp_vignetting_reg(
-                    vignetting_params_.ptr<float>(), nullptr, vig_reg_loss_.ptr<float>(),
-                    num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
-                    kVignettingMagnitudeRatio * config_.vig_non_pos, stream,
-                    vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f);
-            }
-            return vig_reg_loss_;
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        if (vig_reg_loss_.stream() != stream)
+            vig_reg_loss_.set_stream(stream);
+        float* const loss = vig_reg_loss_.ptr<float>();
+        LFS_CUDA_CHECK(cudaMemsetAsync(loss, 0, sizeof(float), stream));
+
+        if (config_.exposure_mean > 0.0f || config_.color_mean > 0.0f) {
+            exposure_params_.sync_to_stream(stream);
+            color_params_.sync_to_stream(stream);
+            kernels::launch_ppisp_frame_mean_reg(exposure_params_.ptr<float>(), color_params_.ptr<float>(), nullptr,
+                                                 nullptr, loss, num_frames_, config_.exposure_mean,
+                                                 config_.color_mean, stream);
         }
-
-        // Compute regularization on CPU (small params, avoid kernel overhead)
-        // Transfer to CPU, compute, return GPU scalar for gradient flow
-        auto exposure_cpu = exposure_params_.cpu();
-        auto vignetting_cpu = vignetting_params_.cpu();
-        auto color_cpu = color_params_.cpu();
-        auto crf_cpu = crf_params_.cpu();
-
-        const float* exp_ptr = exposure_cpu.ptr<float>();
-        const float* vig_ptr = vignetting_cpu.ptr<float>();
-        const float* color_ptr = color_cpu.ptr<float>();
-        const float* crf_ptr = crf_cpu.ptr<float>();
-
-        float total_loss = 0.0f;
-
-        // 1. Exposure mean regularization: smooth_l1(mean(exposure), beta=0.1)
-        if (config_.exposure_mean > 0.0f) {
-            float exp_sum = 0.0f;
-            for (int i = 0; i < num_frames_; ++i) {
-                exp_sum += exp_ptr[i];
-            }
-            const float exp_mean = exp_sum / static_cast<float>(num_frames_);
-            total_loss += config_.exposure_mean * smooth_l1(exp_mean, 0.1f);
+        if (vignetting_steps()) {
+            vignetting_params_.sync_to_stream(stream);
+            kernels::launch_ppisp_vignetting_reg(
+                vignetting_params_.ptr<float>(), nullptr, loss, num_cameras_, config_.vig_center, config_.vig_channel,
+                config_.vig_non_pos, kVignettingMagnitudeRatio * config_.vig_non_pos, stream,
+                vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f);
         }
-
-        const bool vignetting_steps = this->vignetting_steps();
-        // Vignetting layout: [num_cameras * 3 * 5] = [cam][channel][cx, cy, alpha0, alpha1, alpha2]
-        // 2. Vignetting center loss: mean(cx^2 + cy^2)
-        if (vignetting_steps && config_.vig_center > 0.0f) {
-            float vig_center_sum = 0.0f;
-            for (int cam = 0; cam < num_cameras_; ++cam) {
-                for (int ch = 0; ch < 3; ++ch) {
-                    size_t base = static_cast<size_t>(cam) * 15 + static_cast<size_t>(ch) * 5;
-                    float cx = vig_ptr[base + 0];
-                    float cy = vig_ptr[base + 1];
-                    vig_center_sum += cx * cx + cy * cy;
-                }
-            }
-            total_loss += config_.vig_center * vig_center_sum / static_cast<float>(num_cameras_ * 3);
-        }
-
-        // 3. Vignetting non-positivity mean(relu(alphas)) and magnitude mean((alphas * rp)^2)
-        if (vignetting_steps && config_.vig_non_pos > 0.0f) {
-            float vig_non_pos_sum = 0.0f;
-            float vig_magnitude_sum = 0.0f;
-            const float mag_r2 = vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f;
-            for (int cam = 0; cam < num_cameras_; ++cam) {
-                for (int ch = 0; ch < 3; ++ch) {
-                    size_t base = static_cast<size_t>(cam) * 15 + static_cast<size_t>(ch) * 5;
-                    float rp = (mag_r2 > 0.0f) ? mag_r2 : 1.0f;
-                    for (int a = 0; a < 3; ++a) {
-                        float alpha = vig_ptr[base + 2 + a];
-                        const float scaled = alpha * rp;
-                        vig_magnitude_sum += scaled * scaled;
-                        if (alpha > 0.0f) {
-                            vig_non_pos_sum += alpha;
-                        }
-                        if (mag_r2 > 0.0f)
-                            rp *= mag_r2;
-                    }
-                }
-            }
-            total_loss += config_.vig_non_pos * (vig_non_pos_sum + kVignettingMagnitudeRatio * vig_magnitude_sum) /
-                          static_cast<float>(num_cameras_ * 3 * 3);
-        }
-
-        // 4. Vignetting channel variance: mean(var(vig, dim=channel))
-        if (vignetting_steps && config_.vig_channel > 0.0f) {
-            float vig_var_sum = 0.0f;
-            for (int cam = 0; cam < num_cameras_; ++cam) {
-                // For each of the 5 param indices, compute variance across 3 channels
-                for (int p = 0; p < 5; ++p) {
-                    float vals[3];
-                    for (int ch = 0; ch < 3; ++ch) {
-                        size_t idx = static_cast<size_t>(cam) * 15 + static_cast<size_t>(ch) * 5 + p;
-                        vals[ch] = vig_ptr[idx];
-                    }
-                    float mean = (vals[0] + vals[1] + vals[2]) / 3.0f;
-                    float var = 0.0f;
-                    for (int ch = 0; ch < 3; ++ch) {
-                        float diff = vals[ch] - mean;
-                        var += diff * diff;
-                    }
-                    var /= 3.0f; // unbiased=False
-                    vig_var_sum += var;
-                }
-            }
-            total_loss += config_.vig_channel * vig_var_sum / static_cast<float>(num_cameras_ * 5);
-        }
-
-        // 5. Color mean regularization: smooth_l1(mean(color @ pinv, dim=0), beta=0.005)
-        if (config_.color_mean > 0.0f) {
-            auto pinv_cpu = color_pinv_block_diag_.cpu();
-            const float* pinv_ptr = pinv_cpu.ptr<float>();
-
-            // Compute color_offsets = color_params @ pinv (matrix multiply [num_frames, 8] @ [8, 8])
-            // Then compute mean across frames for each of 8 outputs
-            float color_mean_offsets[8] = {0.0f};
-            for (int f = 0; f < num_frames_; ++f) {
-                for (int j = 0; j < 8; ++j) {
-                    float dot = 0.0f;
-                    for (int k = 0; k < 8; ++k) {
-                        dot += color_ptr[f * 8 + k] * pinv_ptr[k * 8 + j];
-                    }
-                    color_mean_offsets[j] += dot;
-                }
-            }
-            for (int j = 0; j < 8; ++j) {
-                color_mean_offsets[j] /= static_cast<float>(num_frames_);
-            }
-
-            // smooth_l1 for each mean offset
-            float color_loss = 0.0f;
-            for (int j = 0; j < 8; ++j) {
-                color_loss += smooth_l1(color_mean_offsets[j], 0.005f);
-            }
-            total_loss += config_.color_mean * color_loss / 8.0f;
-        }
-
-        // 6. CRF channel variance: mean(var(crf, dim=channel))
-        // CRF layout: [num_cameras * 3 * 4] = [cam][channel][toe, shoulder, gamma, center]
         if (config_.train_crf && config_.crf_channel > 0.0f) {
-            float crf_var_sum = 0.0f;
-            for (int cam = 0; cam < num_cameras_; ++cam) {
-                // For each of the 4 param indices, compute variance across 3 channels
-                for (int p = 0; p < 4; ++p) {
-                    float vals[3];
-                    for (int ch = 0; ch < 3; ++ch) {
-                        size_t idx = static_cast<size_t>(cam) * 12 + static_cast<size_t>(ch) * 4 + p;
-                        vals[ch] = crf_ptr[idx];
-                    }
-                    float mean = (vals[0] + vals[1] + vals[2]) / 3.0f;
-                    float var = 0.0f;
-                    for (int ch = 0; ch < 3; ++ch) {
-                        float diff = vals[ch] - mean;
-                        var += diff * diff;
-                    }
-                    var /= 3.0f; // unbiased=False
-                    crf_var_sum += var;
-                }
-            }
-            total_loss += config_.crf_channel * crf_var_sum / static_cast<float>(num_cameras_ * 4);
+            crf_params_.sync_to_stream(stream);
+            kernels::launch_ppisp_crf_reg(crf_params_.ptr<float>(), nullptr, loss, num_cameras_, config_.crf_channel,
+                                          stream);
         }
-
-        // Return as GPU scalar
-        auto loss = lfs::core::Tensor::full({1}, total_loss, lfs::core::Device::CUDA);
-        return loss;
+        return vig_reg_loss_;
     }
 
     void PPISP::reg_backward() {
-        const bool skip_mean = config_.exposure_mean <= 0.0f && config_.color_mean <= 0.0f;
-        const bool skip_crf = !config_.train_crf || config_.crf_channel <= 0.0f;
-        if (skip_mean && skip_crf) {
-            if (vignetting_steps()) {
-                const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-                vignetting_params_.sync_to_stream(stream);
-                if (vignetting_grad_.stream() != stream)
-                    vignetting_grad_.set_stream(stream);
-                kernels::launch_ppisp_vignetting_reg(
-                    vignetting_params_.ptr<float>(), vignetting_grad_.ptr<float>(), nullptr,
-                    num_cameras_, config_.vig_center, config_.vig_channel, config_.vig_non_pos,
-                    kVignettingMagnitudeRatio * config_.vig_non_pos, stream,
-                    vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f);
-            }
-            return;
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        const auto rehome = [stream](lfs::core::Tensor& grad) {
+            if (grad.stream() != stream)
+                grad.set_stream(stream);
+        };
+
+        if (config_.exposure_mean > 0.0f || config_.color_mean > 0.0f) {
+            exposure_params_.sync_to_stream(stream);
+            color_params_.sync_to_stream(stream);
+            rehome(exposure_grad_);
+            rehome(color_grad_);
+            kernels::launch_ppisp_frame_mean_reg(exposure_params_.ptr<float>(), color_params_.ptr<float>(),
+                                                 exposure_grad_.ptr<float>(), color_grad_.ptr<float>(), nullptr,
+                                                 num_frames_, config_.exposure_mean, config_.color_mean, stream);
         }
-
-        // Compute regularization gradients on CPU (matching reg_loss_gpu)
-        auto exposure_cpu = exposure_params_.cpu();
-        auto vignetting_cpu = vignetting_params_.cpu();
-        auto color_cpu = color_params_.cpu();
-        auto crf_cpu = crf_params_.cpu();
-
-        const float* exp_ptr = exposure_cpu.ptr<float>();
-        const float* vig_ptr = vignetting_cpu.ptr<float>();
-        const float* color_ptr = color_cpu.ptr<float>();
-        const float* crf_ptr = crf_cpu.ptr<float>();
-
-        // Allocate gradient buffers
-        std::vector<float> exp_grad(num_frames_, 0.0f);
-        std::vector<float> vig_grad(num_cameras_ * 3 * 5, 0.0f);
-        std::vector<float> color_grad(num_frames_ * 8, 0.0f);
-        std::vector<float> crf_grad(num_cameras_ * 3 * 4, 0.0f);
-
-        // 1. Exposure mean gradient
-        if (config_.exposure_mean > 0.0f) {
-            float exp_sum = 0.0f;
-            for (int i = 0; i < num_frames_; ++i) {
-                exp_sum += exp_ptr[i];
-            }
-            const float exp_mean = exp_sum / static_cast<float>(num_frames_);
-            const float grad_mean = smooth_l1_grad(exp_mean, 0.1f);
-            const float grad_per_elem = config_.exposure_mean * grad_mean / static_cast<float>(num_frames_);
-            for (int i = 0; i < num_frames_; ++i) {
-                exp_grad[i] += grad_per_elem;
-            }
+        if (vignetting_steps()) {
+            vignetting_params_.sync_to_stream(stream);
+            rehome(vignetting_grad_);
+            kernels::launch_ppisp_vignetting_reg(
+                vignetting_params_.ptr<float>(), vignetting_grad_.ptr<float>(), nullptr, num_cameras_,
+                config_.vig_center, config_.vig_channel, config_.vig_non_pos,
+                kVignettingMagnitudeRatio * config_.vig_non_pos, stream,
+                vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f);
         }
-
-        const bool vignetting_steps = this->vignetting_steps();
-        // 2. Vignetting center gradient: d/d(cx,cy) of (cx^2 + cy^2) = 2*cx, 2*cy
-        if (vignetting_steps && config_.vig_center > 0.0f) {
-            const float scale = config_.vig_center * 2.0f / static_cast<float>(num_cameras_ * 3);
-            for (int cam = 0; cam < num_cameras_; ++cam) {
-                for (int ch = 0; ch < 3; ++ch) {
-                    size_t base = static_cast<size_t>(cam) * 15 + static_cast<size_t>(ch) * 5;
-                    vig_grad[base + 0] += scale * vig_ptr[base + 0]; // d/d(cx)
-                    vig_grad[base + 1] += scale * vig_ptr[base + 1]; // d/d(cy)
-                }
-            }
-        }
-
-        // 3. Vignetting non-positivity and magnitude gradient: relu'(alpha) + ratio * 2 * alpha * rp^2
-        if (vignetting_steps && config_.vig_non_pos > 0.0f) {
-            const float scale = config_.vig_non_pos / static_cast<float>(num_cameras_ * 3 * 3);
-            const float mag_r2 = vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f;
-            for (int cam = 0; cam < num_cameras_; ++cam) {
-                for (int ch = 0; ch < 3; ++ch) {
-                    size_t base = static_cast<size_t>(cam) * 15 + static_cast<size_t>(ch) * 5;
-                    float rp = (mag_r2 > 0.0f) ? mag_r2 : 1.0f;
-                    for (int a = 0; a < 3; ++a) {
-                        const float alpha = vig_ptr[base + 2 + a];
-                        vig_grad[base + 2 + a] += scale * kVignettingMagnitudeRatio * 2.0f * alpha * rp * rp;
-                        if (alpha > 0.0f) {
-                            vig_grad[base + 2 + a] += scale;
-                        }
-                        if (mag_r2 > 0.0f)
-                            rp *= mag_r2;
-                    }
-                }
-            }
-        }
-
-        // 4. Vignetting channel variance gradient
-        if (vignetting_steps && config_.vig_channel > 0.0f) {
-            const float scale = config_.vig_channel / static_cast<float>(num_cameras_ * 5);
-            for (int cam = 0; cam < num_cameras_; ++cam) {
-                for (int p = 0; p < 5; ++p) {
-                    float vals[3];
-                    size_t idxs[3];
-                    for (int ch = 0; ch < 3; ++ch) {
-                        idxs[ch] = static_cast<size_t>(cam) * 15 + static_cast<size_t>(ch) * 5 + p;
-                        vals[ch] = vig_ptr[idxs[ch]];
-                    }
-                    float mean = (vals[0] + vals[1] + vals[2]) / 3.0f;
-                    // d/d(x_i) of var = 2*(x_i - mean) / n
-                    for (int ch = 0; ch < 3; ++ch) {
-                        vig_grad[idxs[ch]] += scale * 2.0f * (vals[ch] - mean) / 3.0f;
-                    }
-                }
-            }
-        }
-
-        // 5. Color mean gradient
-        if (config_.color_mean > 0.0f) {
-            auto pinv_cpu = color_pinv_block_diag_.cpu();
-            const float* pinv_ptr = pinv_cpu.ptr<float>();
-
-            // First compute mean offsets (same as forward)
-            float color_mean_offsets[8] = {0.0f};
-            for (int f = 0; f < num_frames_; ++f) {
-                for (int j = 0; j < 8; ++j) {
-                    float dot = 0.0f;
-                    for (int k = 0; k < 8; ++k) {
-                        dot += color_ptr[f * 8 + k] * pinv_ptr[k * 8 + j];
-                    }
-                    color_mean_offsets[j] += dot;
-                }
-            }
-            for (int j = 0; j < 8; ++j) {
-                color_mean_offsets[j] /= static_cast<float>(num_frames_);
-            }
-
-            // Gradient of smooth_l1
-            float grad_offsets[8];
-            for (int j = 0; j < 8; ++j) {
-                grad_offsets[j] = config_.color_mean * smooth_l1_grad(color_mean_offsets[j], 0.005f) / 8.0f;
-            }
-
-            // Chain rule: d/d(color) = grad_offsets @ pinv^T / num_frames
-            for (int f = 0; f < num_frames_; ++f) {
-                for (int k = 0; k < 8; ++k) {
-                    float grad = 0.0f;
-                    for (int j = 0; j < 8; ++j) {
-                        grad += grad_offsets[j] * pinv_ptr[k * 8 + j];
-                    }
-                    color_grad[f * 8 + k] += grad / static_cast<float>(num_frames_);
-                }
-            }
-        }
-
-        // 6. CRF channel variance gradient
         if (config_.train_crf && config_.crf_channel > 0.0f) {
-            const float scale = config_.crf_channel / static_cast<float>(num_cameras_ * 4);
-            for (int cam = 0; cam < num_cameras_; ++cam) {
-                for (int p = 0; p < 4; ++p) {
-                    float vals[3];
-                    size_t idxs[3];
-                    for (int ch = 0; ch < 3; ++ch) {
-                        idxs[ch] = static_cast<size_t>(cam) * 12 + static_cast<size_t>(ch) * 4 + p;
-                        vals[ch] = crf_ptr[idxs[ch]];
-                    }
-                    float mean = (vals[0] + vals[1] + vals[2]) / 3.0f;
-                    for (int ch = 0; ch < 3; ++ch) {
-                        crf_grad[idxs[ch]] += scale * 2.0f * (vals[ch] - mean) / 3.0f;
-                    }
-                }
-            }
+            crf_params_.sync_to_stream(stream);
+            rehome(crf_grad_);
+            kernels::launch_ppisp_crf_reg(crf_params_.ptr<float>(), crf_grad_.ptr<float>(), nullptr, num_cameras_,
+                                          config_.crf_channel, stream);
         }
-
-        // Add gradients to GPU gradient buffers (accumulate)
-        auto exp_grad_tensor = lfs::core::Tensor::from_vector(exp_grad, {static_cast<size_t>(num_frames_)},
-                                                              lfs::core::Device::CUDA);
-        auto vig_grad_tensor = lfs::core::Tensor::from_vector(vig_grad, {vig_grad.size()},
-                                                              lfs::core::Device::CUDA);
-        auto color_grad_tensor = lfs::core::Tensor::from_vector(color_grad, {color_grad.size()},
-                                                                lfs::core::Device::CUDA);
-        auto crf_grad_tensor = lfs::core::Tensor::from_vector(crf_grad, {crf_grad.size()},
-                                                              lfs::core::Device::CUDA);
-
-        // Accumulate into existing gradients
-        exposure_grad_ = exposure_grad_.add(exp_grad_tensor);
-        vignetting_grad_ = vignetting_grad_.add(vig_grad_tensor);
-        color_grad_ = color_grad_.add(color_grad_tensor);
-        crf_grad_ = crf_grad_.add(crf_grad_tensor);
     }
 
     void PPISP::optimizer_step() {
@@ -2180,8 +1879,6 @@ namespace lfs::training {
         color_steps_ = std::move(color_steps);
         exposure_warm_started_ = std::move(exposure_warm_started);
         warm_start_attempts_.assign(exposure_size, 255);
-        ctrl_bwd_rgb_h_ = 0;
-        ctrl_bwd_rgb_w_ = 0;
 
         init_runtime_tensors();
         finalized_ = true;
@@ -2212,11 +1909,9 @@ namespace lfs::training {
         std::swap(ctrl_bwd_color_, loaded.ctrl_bwd_color_);
         std::swap(ctrl_bwd_vignetting_, loaded.ctrl_bwd_vignetting_);
         std::swap(ctrl_bwd_crf_, loaded.ctrl_bwd_crf_);
-        std::swap(ctrl_bwd_rgb_, loaded.ctrl_bwd_rgb_);
         std::swap(ctrl_bwd_output_, loaded.ctrl_bwd_output_);
-        std::swap(ctrl_bwd_rgb_h_, loaded.ctrl_bwd_rgb_h_);
-        std::swap(ctrl_bwd_rgb_w_, loaded.ctrl_bwd_rgb_w_);
         std::swap(vig_reg_loss_, loaded.vig_reg_loss_);
+        std::swap(warm_start_partials_, loaded.warm_start_partials_);
         std::swap(exposure_steps_, loaded.exposure_steps_);
         std::swap(color_steps_, loaded.color_steps_);
         std::swap(exposure_warm_started_, loaded.exposure_warm_started_);

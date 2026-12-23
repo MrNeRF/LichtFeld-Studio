@@ -24,6 +24,19 @@
 namespace lfs::training {
 
     namespace {
+        // Idle tensor-pool bytes a refine may leave cached. With ample free VRAM the next steps
+        // reuse the blocks; a tight device gets them back at once.
+        [[nodiscard]] size_t refine_trim_threshold_bytes() {
+            constexpr size_t AMPLE_FREE_BYTES = size_t{4} << 30;
+            size_t free_bytes = 0;
+            size_t total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                free_bytes = 0;
+            }
+            return free_bytes >= AMPLE_FREE_BYTES ? size_t{512} << 20 : size_t{32} << 20;
+        }
+
         [[nodiscard]] std::uint64_t deterministic_mcmc_seed(const int iteration,
                                                             const std::uint64_t stream) {
             // Derive each stochastic operation from the absolute training
@@ -657,8 +670,8 @@ namespace lfs::training {
                           n_added, iter, _splat_data->size());
                 LFS_COUNTER_ADD("strategy.mcmc.added", n_added);
             }
-            // Release cached pool memory to avoid bloat (important after add_new_gs)
-            lfs::core::Tensor::trim_memory_pool();
+            // Release idle pool memory to avoid bloat (important after add_new_gs)
+            lfs::core::Tensor::trim_memory_pool_if_reserved_unused_exceeds(refine_trim_threshold_bytes());
 
             const size_t n = static_cast<size_t>(_splat_data->size());
             LFS_GAUGE("model.gaussians.live", n);

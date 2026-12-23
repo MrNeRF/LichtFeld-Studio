@@ -70,13 +70,20 @@ namespace lfs::training::kernels {
         constexpr int PIXELS_SHARED = BLOCK + 2 * HALO;
         constexpr int BLURRED_SHARED = BLOCK + 2 * HALO1;
         constexpr int FILTERED_SHARED = BLOCK + 2 * HALO2;
+        // A warp filling the next stage spans two of its rows. Pitches congruent to that stage's
+        // width modulo the 32 shared-memory banks keep each of its filter taps conflict-free.
+        constexpr int PIXELS_PITCH = BLURRED_SHARED + 32;
+        constexpr int BLURRED_PITCH = FILTERED_SHARED + 32;
+        static_assert(PIXELS_PITCH >= PIXELS_SHARED && BLURRED_PITCH >= BLURRED_SHARED);
 
         const int xid = blockIdx.x * BLOCK + threadIdx.x;
         const int yid = blockIdx.y * BLOCK + threadIdx.y;
         const int plane_size = height * width;
 
-        __shared__ float shared_pixels[PIXELS_SHARED][PIXELS_SHARED];
+        __shared__ float shared_pixels[PIXELS_SHARED][PIXELS_PITCH];
         __shared__ uint8_t shared_valid[PIXELS_SHARED][PIXELS_SHARED];
+        bool center_kept = false;
+        bool all_kept = true;
 #pragma unroll
         for (int batch = 0; batch < PIXELS_SHARED * PIXELS_SHARED; batch += BLOCK * BLOCK) {
             const int tid = batch + threadIdx.y * BLOCK + threadIdx.x;
@@ -90,6 +97,8 @@ namespace lfs::training::kernels {
                 if constexpr (!std::is_void_v<MaskT>) {
                     keep = canny_keeps(mask[idx], mode);
                     shared_valid[y][x] = keep;
+                    all_kept &= keep;
+                    center_kept |= keep && y >= HALO && y < HALO + BLOCK && x >= HALO && x < HALO + BLOCK;
                 }
                 shared_pixels[y][x] = keep
                                           ? 0.299f * canny_input_value(input, idx) +
@@ -98,9 +107,16 @@ namespace lfs::training::kernels {
                                           : 0.0f;
             }
         }
-        __syncthreads();
+        if constexpr (std::is_void_v<MaskT>) {
+            __syncthreads();
+        } else if (!__syncthreads_or(center_kept)) {
+            // An excluded pixel never carries an edge, so the filters have nothing to produce here.
+            if (yid < height && xid < width)
+                output[yid * width + xid] = 0.0f;
+            return;
+        }
 
-        __shared__ float shared_blurred[BLURRED_SHARED][BLURRED_SHARED];
+        __shared__ float shared_blurred[BLURRED_SHARED][BLURRED_PITCH];
 #pragma unroll
         for (int batch = 0; batch < BLURRED_SHARED * BLURRED_SHARED; batch += BLOCK * BLOCK) {
             const int tid = batch + threadIdx.y * BLOCK + threadIdx.x;
@@ -123,7 +139,10 @@ namespace lfs::training::kernels {
             }
             shared_blurred[y][x] = total;
         }
-        __syncthreads();
+        if constexpr (std::is_void_v<MaskT>)
+            __syncthreads();
+        else
+            all_kept = __syncthreads_and(all_kept) != 0;
 
         __shared__ float2 shared_filtered[FILTERED_SHARED][FILTERED_SHARED];
 #pragma unroll
@@ -157,12 +176,14 @@ namespace lfs::training::kernels {
         if (yid >= height || xid >= width)
             return;
         if constexpr (!std::is_void_v<MaskT>) {
-            for (int dy = -HALO; dy <= HALO; ++dy)
-                for (int dx = -HALO; dx <= HALO; ++dx)
-                    if (!shared_valid[threadIdx.y + HALO + dy][threadIdx.x + HALO + dx]) {
-                        output[yid * width + xid] = 0.0f;
-                        return;
-                    }
+            if (!all_kept) {
+                for (int dy = -HALO; dy <= HALO; ++dy)
+                    for (int dx = -HALO; dx <= HALO; ++dx)
+                        if (!shared_valid[threadIdx.y + HALO + dy][threadIdx.x + HALO + dx]) {
+                            output[yid * width + xid] = 0.0f;
+                            return;
+                        }
+            }
         }
         float2 gradient = shared_filtered[threadIdx.y + HALO2][threadIdx.x + HALO2];
         float mag = hypotf(gradient.x, gradient.y);
@@ -354,14 +375,8 @@ namespace lfs::training::kernels {
                     image.ptr<float>(), mask.ptr<uint8_t>(), edges.ptr<float>(), h, w, mask_mode, stream);
         }
 
-        if (mask.is_valid()) {
-            if (mask.dtype() == lfs::core::DataType::Float32) {
-                launch_zero_where_photometric_weight_is_zero_f32(edges.ptr<float>(), mask.ptr<float>(), h, w, mask_mode, stream);
-            } else {
-                launch_zero_where_photometric_weight_is_zero_u8(edges.ptr<float>(), mask.ptr<uint8_t>(), h, w, mask_mode, stream);
-            }
-        }
-
+        // The masked filter already wrote zero wherever its window, center included, touches an
+        // excluded pixel, so the map needs no separate zeroing pass.
         launch_normalize_by_positive_median(edges.ptr<float>(), height * width, stream);
     }
 
