@@ -1672,6 +1672,7 @@ void VulkanGSRenderer::executeLegacyDepthWaves(
     // raster paths. It never sizes storage or changes the wave budget.
     const bool use_batched_raster =
         uniforms.stochastic_mode == 0u && !selection_outline && !use_gut_rasterization && !depth_capture_ &&
+        (uniforms.mip_filter & 16u) == 0u &&
         buffers.num_indices >= kMinLoadBalancedRasterInstances &&
         buffers.num_indices / num_tiles >= kMinLoadBalancedAverageTileInstances;
     const size_t batch_capacity = denseTileBatchCapacity(capacity, alloc_tiles);

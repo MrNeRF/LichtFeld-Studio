@@ -58,7 +58,8 @@ namespace lfs::vis {
                                          kDofTiles,
                                          kDofDilate,
                                          kDofNear,
-                                         kDofFar };
+                                         kDofFar,
+                                         kDofFarBin };
         constexpr VkFormat kDofFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
         constexpr VkShaderStageFlags kDofStages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         constexpr std::uint32_t kDofSampledImages = 5;
@@ -378,7 +379,8 @@ namespace lfs::vis {
             return dof.images[static_cast<std::size_t>(image)].views.back();
         };
         const auto add = [&](std::string label, const std::size_t pipeline, const std::uint32_t argument, const std::uint32_t level,
-                             const std::initializer_list<std::pair<std::size_t, VkImageView>> used) {
+                             const std::initializer_list<std::pair<std::size_t, VkImageView>> used,
+                             const bool one_group_per_texel = false) {
             const auto descriptors = sets.at(dof.passes.size());
             // Every binding must be valid, also those that this pass does not use.
             std::array<VkDescriptorImageInfo, kDofSampledImages + kDofStorageImages> images{};
@@ -398,18 +400,24 @@ namespace lfs::vis {
             writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             writes[1].pImageInfo = images.data() + kDofSampledImages;
             vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
-            dof.passes.push_back({std::move(label), pipeline, static_cast<std::int32_t>(argument), level, descriptors});
+            dof.passes.push_back({std::move(label), pipeline, static_cast<std::int32_t>(argument), level,
+                                  one_group_per_texel, descriptors});
         };
 
         using enum DofImage;
-        // The half-resolution background uses FarResult until the first reduction has read it.
+        // The half-resolution background uses FarResult[0] until down.L0 has read it.
+        // Stratified far binning writes coarse far radii into FarResult[k] (k >= 1) until down.L{k-1} copies them into Radii[k].y.
         add("dof.setup", kDofSetup, 0, 1, {{5, view(Near)}, {6, view(Far)}, {7, view(Radii)}, {8, view(FarResult)}});
+        for (std::uint32_t k = 1; k < dof.schedule.layer_levels; ++k)
+            add(std::format("dof.far_bin.L{}", k), kDofFarBin, k, k + 1,
+                {{6, view(Far, k)}, {7, view(FarResult, k)}}, k >= 2);
         for (std::uint32_t i = 0; i < dof.schedule.background_levels; ++i)
             add(std::format("dof.down.L{}", i), kDofDown, i, i + 2,
                 {{0, view(Near, i)},
                  {1, view(Far, i)},
                  {2, view(Radii, i)},
                  {3, i == 0 ? view(FarResult) : view(Background, i - 1)},
+                 {4, view(FarResult, i + 1)},
                  {5, view(Near, i + 1)},
                  {6, view(Far, i + 1)},
                  {7, view(Radii, i + 1)},
@@ -424,17 +432,20 @@ namespace lfs::vis {
                  {3, view(NearResult, i + 1)},
                  {4, view(Tiles)},
                  {5, view(NearResult, i)}});
-        add("dof.far", kDofFar, 0, 1, {{1, all_levels(Far)}, {2, all_levels(Radii)}, {6, view(FarResult)}});
+        for (std::uint32_t k = 0; k < dof.schedule.layer_levels; ++k)
+            add(std::format("dof.far.L{}", k), kDofFar, k, k + 1,
+                {{1, all_levels(Far)}, {2, all_levels(Radii)}, {6, view(FarResult, k)}});
         add("dof.resolve", 0, 0, 0,
             {{0, view(NearResult)},
              {1, view(Far)},
-             {2, view(FarResult)},
+             {2, all_levels(FarResult)},
              {3, all_levels(Background)},
              {4, view(Tiles)}});
         return true;
     }
 
     void VulkanCameraEffectsPass::recordDof(const VkCommandBuffer cmd, Slot& slot, const VkExtent2D output,
+                                            const bool rectangle,
                                             const std::function<void(VkPipeline)>& draw) const {
         auto& dof = slot.dof;
         if (!dof.cleared) {
@@ -452,6 +463,9 @@ namespace lfs::vis {
         }
         for (const auto& pass : dof.passes) {
             const bool resolve = &pass == &dof.passes.back();
+            if (!resolve && rectangle &&
+                (pass.pipeline == kDofFarBin || (pass.pipeline == kDofFar && pass.argument > 0)))
+                continue;
             // Every pass waits for the one before it, and the first also for the clear.
             VkMemoryBarrier2 barrier{};
             barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -477,10 +491,11 @@ namespace lfs::vis {
             if (resolve) {
                 draw(dof_resolve_pipeline_);
             } else {
-                // 8x8 texels per group.
+                // 8x8 texels per group, or one 8x8 reduction group per texel for coarse far binning.
                 const auto groups = [&](const std::uint32_t size) {
                     const std::uint32_t texel = 1u << pass.level;
-                    return ((size + texel - 1) / texel + 7) / 8;
+                    const std::uint32_t count = (size + texel - 1) / texel;
+                    return pass.one_group_per_texel ? count : (count + 7) / 8;
                 };
                 vkCmdPushConstants(cmd, dof_layout_, kDofStages, offsetof(DofPush, pass_argument),
                                    sizeof(pass.argument), &pass.argument);
@@ -563,7 +578,7 @@ namespace lfs::vis {
         if (dof.lens.pupil_radius > 0.0f) {
             const auto scale = static_cast<std::uint32_t>(dof.lens.output_scale);
             output = {rect.extent.width / scale, rect.extent.height / scale};
-            if (!prepareDof(slot, output, create_pipeline)) {
+            if (output.width == 0 || output.height == 0 || !prepareDof(slot, output, create_pipeline)) {
                 // Live haze and aberration continue. An export must include every requested effect.
                 if (context.recordingOffscreenFrame() || (dof.air.w == 0.0f && dof.chromatic.x == 0.0f))
                     return false;
@@ -674,7 +689,7 @@ namespace lfs::vis {
             copy_scene();
             const DofPush dof_push{push.lens, slot.dof.schedule.radius_limit, 0, dof.half_extent};
             vkCmdPushConstants(cmd, dof_layout_, kDofStages, 0, sizeof(dof_push), &dof_push);
-            recordDof(cmd, slot, output, draw_quad);
+            recordDof(cmd, slot, output, dof.half_extent.x > 0.0f, draw_quad);
         }
         if (dof.chromatic.x != 0.0f) {
             auto chromatic = push;

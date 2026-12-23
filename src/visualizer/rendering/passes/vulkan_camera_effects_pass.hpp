@@ -68,6 +68,7 @@ namespace lfs::vis {
             std::size_t pipeline = 0;
             std::int32_t argument = 0;
             std::uint32_t level = 0; // Writes texels of 2^level output pixels.
+            bool one_group_per_texel = false;
             VkDescriptorSet descriptors = VK_NULL_HANDLE;
         };
         // Lives from the first frame with depth of field until releaseUnused().
@@ -98,7 +99,7 @@ namespace lfs::vis {
         bool prepareDof(Slot&, VkExtent2D output, const CreatePipeline&);
         bool createDofScratch(Slot&);
         bool createDofPasses(Slot&);
-        void recordDof(VkCommandBuffer, Slot&, VkExtent2D output,
+        void recordDof(VkCommandBuffer, Slot&, VkExtent2D output, bool rectangle,
                        const std::function<void(VkPipeline)>& draw) const;
         void destroyDof(Slot&);
 
@@ -118,7 +119,7 @@ namespace lfs::vis {
         VkSampler dof_sampler_ = VK_NULL_HANDLE;
         VkDescriptorSetLayout dof_descriptors_ = VK_NULL_HANDLE;
         VkPipelineLayout dof_layout_ = VK_NULL_HANDLE;
-        std::array<VkPipeline, 6> dof_pipelines_{}; // By PASS in camera_dof.comp.
+        std::array<VkPipeline, 7> dof_pipelines_{}; // By PASS in camera_dof.comp.
         VkPipeline dof_resolve_pipeline_ = VK_NULL_HANDLE;
         PFN_vkCmdBeginDebugUtilsLabelEXT begin_label_ = nullptr;
         PFN_vkCmdEndDebugUtilsLabelEXT end_label_ = nullptr;

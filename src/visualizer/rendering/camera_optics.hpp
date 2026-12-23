@@ -166,8 +166,8 @@ namespace lfs::vis {
                    background_levels == other.background_levels;
         }
 
-        // setup, down, tiles and two dilates, near, far, resolve.
-        [[nodiscard]] std::uint32_t passes() const { return background_levels + near_levels + 6; }
+        // setup, far_bin (layer_levels - 1), down, tiles and two dilates, near, far (layer_levels), resolve.
+        [[nodiscard]] std::uint32_t passes() const { return background_levels + near_levels + 2 * layer_levels + 4; }
 
         [[nodiscard]] std::array<Layer, static_cast<std::size_t>(DofImage::Count)> layers() const {
             return {{{"near", 2, layer_levels},
@@ -175,7 +175,7 @@ namespace lfs::vis {
                      {"radii", 2, layer_levels},
                      {"background", 4, background_levels},
                      {"near_result", 2, near_levels},
-                     {"far_result", 2, 1},
+                     {"far_result", 2, layer_levels},
                      {"tiles", 16, 1},
                      {"tiles_swap", 16, 1}}};
         }

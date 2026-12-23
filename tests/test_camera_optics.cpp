@@ -173,20 +173,20 @@ namespace {
         using lfs::vis::DofSchedule;
         constexpr double mib = 1024.0 * 1024.0;
         const DofSchedule hd(1080);
-        EXPECT_EQ(hd.passes(), 15u);
+        EXPECT_EQ(hd.passes(), 21u);
         EXPECT_EQ(hd.near_levels, 4u);
         EXPECT_EQ(hd.layer_levels, 4u);
         EXPECT_EQ(hd.background_levels, 5u); // 4 to 64 output pixels.
         EXPECT_EQ(hd.paddedSize(1080), 1152u);
-        EXPECT_NEAR(hd.scratchBytes(1920, 1080) / mib, 28.2, 0.1);
+        EXPECT_NEAR(hd.scratchBytes(1920, 1080) / mib, 29.6, 0.1);
 
         const DofSchedule uhd(2160);
-        EXPECT_EQ(uhd.passes(), 17u);
+        EXPECT_EQ(uhd.passes(), 25u);
         EXPECT_EQ(uhd.near_levels, 5u);
         EXPECT_EQ(uhd.layer_levels, 5u);
         EXPECT_EQ(uhd.background_levels, 6u); // 4 to 128 output pixels.
         EXPECT_EQ(uhd.paddedSize(2160), 2176u);
-        EXPECT_NEAR(uhd.scratchBytes(3840, 2160) / mib, 106.6, 0.1);
+        EXPECT_NEAR(uhd.scratchBytes(3840, 2160) / mib, 111.9, 0.1);
     }
 
     TEST(DofSchedule, EveryHeightCoversItsLargestRadiusWithWholeTexels) {
@@ -210,7 +210,7 @@ namespace {
         std::ifstream file(PROJECT_ROOT_PATH "/src/visualizer/rendering/resources/viewport/camera_optics.glsl");
         ASSERT_TRUE(file);
         const std::string source{std::istreambuf_iterator<char>(file), {}};
-        const auto start = source.find("DISK_MASS[139] = float[](");
+        const auto start = source.find("DISK_MASS[57] = float[](");
         ASSERT_NE(start, std::string::npos);
         std::istringstream lines(source.substr(source.find('(', start) + 1, source.find(';', start) - source.find('(', start) - 1));
         std::vector<double> table;
@@ -221,22 +221,20 @@ namespace {
             for (double value; values >> value;)
                 table.push_back(value);
         }
-        ASSERT_EQ(table.size(), 139u);
+        ASSERT_EQ(table.size(), 57u);
 
         struct Kernel {
-            double shrink, lift;
-            int first, count, reach;
+            int count, reach;
         };
-        for (const Kernel& kernel : {Kernel{0.0, 0.0, 0, 25, 4}, Kernel{2.0, 6.0, 25, 57, 8}, Kernel{3.0, 6.0, 82, 57, 8}}) {
+        for (const Kernel& kernel : {Kernel{25, 4}, Kernel{41, 6}, Kernel{57, 8}}) {
             for (int i = 0; i < kernel.count; ++i) {
                 const double q = (i + 4) / 8.0; // Entry 0 is half a texel.
-                const double size = std::max(q * q + kernel.shrink, 1.0);
                 double mass = 0.0;
                 for (int y = -kernel.reach; y <= kernel.reach; ++y)
                     for (int x = -kernel.reach; x <= kernel.reach; ++x)
                         if (const double d2 = x * x + y * y; d2 < kernel.reach * kernel.reach)
-                            mass += std::clamp(q - std::sqrt(d2) + 0.5, 0.0, 1.0) * (1.0 + kernel.lift * d2 / (size * size));
-                EXPECT_NEAR(table[kernel.first + i] / mass, 1.0, 1e-6) << "kernel at " << kernel.first << ", entry " << i;
+                            mass += std::clamp(q - std::sqrt(d2) + 0.5, 0.0, 1.0);
+                EXPECT_NEAR(table[i] / mass, 1.0, 1e-6) << "kernel reach " << kernel.reach << ", entry " << i;
             }
         }
     }

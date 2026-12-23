@@ -380,10 +380,12 @@ void main(
     #endif
     bool is_inside = (pix_coord.x < W && pix_coord.y < H);
     const uint pix_id = pix_coord.y * W + pix_coord.x;
+    const bool fringe_depth_fallback = (uniforms.mip_filter & 16u) != 0u;
     float4 curr_pixel_state = float4(0, 0, 0, 1);
     float median_depth = FAR_DEPTH;
     float weighted_depth = 0.0f;
     float weighted_alpha = 0.0f;
+    float fringe_depth_num = 0.0f;
     int32_t local_n_contrib = 0;
 #if LFS_STOCHASTIC_RASTER
     uint selected_id = 0xffffffffu;
@@ -400,7 +402,13 @@ void main(
             weighted_depth = final_pixel_depth[pix_id];
             weighted_alpha = pixel_depth_weight[pix_id];
         } else {
-            median_depth = final_pixel_depth[pix_id];
+            const float stored_depth = final_pixel_depth[pix_id];
+            if (fringe_depth_fallback && stored_depth < 0.0f) {
+                median_depth = FAR_DEPTH;
+                fringe_depth_num = (-stored_depth) * max(1.0f - curr_pixel_state.a, 0.0f);
+            } else {
+                median_depth = stored_depth;
+            }
         }
     }
 #if LFS_SELECTION_OUTLINE
@@ -758,6 +766,10 @@ void main(
                     weighted_depth += depth_weight * splat_depth;
                     weighted_alpha += depth_weight;
                 }
+                if (fringe_depth_fallback && median_depth >= FAR_DEPTH &&
+                    splat_depth > 0.0f && splat_depth < FAR_DEPTH) {
+                    fringe_depth_num += (gauss_rgba.a * curr_pixel_state.a) * splat_depth;
+                }
                 if (median_depth >= FAR_DEPTH && curr_pixel_state.a > 0.5f && new_pixel_state.a <= 0.5f) {
                     median_depth = splat_depth;
                 }
@@ -810,7 +822,14 @@ void main(
             final_pixel_depth[pix_id] = weighted_depth;
             pixel_depth_weight[pix_id] = weighted_alpha;
         } else {
-            final_pixel_depth[pix_id] = median_depth;
+            float out_depth = median_depth;
+            if (out_depth >= FAR_DEPTH && fringe_depth_fallback) {
+                const float fringe_alpha = max(1.0f - curr_pixel_state.a, 0.0f);
+                if (fringe_alpha > 1.0e-4f && fringe_depth_num > 0.0f) {
+                    out_depth = -clamp(fringe_depth_num / fringe_alpha, 1.0e-4f, 1.0e8f);
+                }
+            }
+            final_pixel_depth[pix_id] = out_depth;
         }
 #endif
     }

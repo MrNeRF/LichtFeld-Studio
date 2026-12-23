@@ -9157,6 +9157,9 @@ namespace lfs::vis {
                 resident_depth_wave_capacity_ > 0 ? resident_depth_wave_capacity_ : HIGS_DEPTH_WAVE_INSTANCES);
             if (request.depth_view || request.normal_view || request.require_exact_depth)
                 uniforms.mip_filter |= 2u;
+            if (request.fringe_depth_fallback && !request.frame_view.orthographic &&
+                !request.depth_view && !request.normal_view && !depth_capture_expected_)
+                uniforms.mip_filter |= 16u;
         }
 
         // This pass re-reads the resident sort buffers in shared arena scratch:
@@ -9937,6 +9940,10 @@ namespace lfs::vis {
         // anti-aliasing flag; the raster reads them independently.
         if (request.depth_view || request.normal_view || request.require_exact_depth) {
             uniforms.mip_filter |= 2u;
+        }
+        if (request.fringe_depth_fallback && !request.frame_view.orthographic &&
+            !request.depth_view && !request.normal_view && !depth_capture_expected_) {
+            uniforms.mip_filter |= 16u;
         }
         const bool higs_warmup_frame = prepared.warmup;
         const bool higs_active = prepared.inputs.survivors;

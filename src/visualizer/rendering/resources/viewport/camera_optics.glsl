@@ -66,8 +66,12 @@ float reciprocal_depth(ivec2 p) {
         if ((pc.flags & 2u) != 0u)
             uv.y = 1.0 - uv.y;
         float z = texture(splat_depth, min(uv * pc.depth_uv.xy, pc.depth_uv.zw)).r;
+        // Negative view depth encodes semi-transparent 3DGS fringe depth (ignored by
+        // perspective mesh occlusion/picking). Only use it where no opaque mesh wrote depth.
         if (z > 0.0 && z < 1e9)
             q = max(q, 1.0 / z);
+        else if (z < 0.0 && z > -1e9 && d >= 1.0)
+            q = -1.0 / z;
     }
     return q;
 }
@@ -76,16 +80,24 @@ float reciprocal_depth(ivec2 p) {
 
 // Depth of field averages light, so it uses the exact sRGB curve.
 // Haze keeps the 2.2 curve that defines its look.
+vec3 srgb_to_linear_exact(vec3 c) {
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+
+vec3 linear_to_srgb_exact(vec3 c) {
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+
 vec3 srgb_to_linear(vec3 c) {
     if ((pc.flags & 4u) != 0u)
         return c;
-    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+    return srgb_to_linear_exact(c);
 }
 
 vec3 linear_to_srgb(vec3 c) {
     if ((pc.flags & 4u) != 0u)
         return c;
-    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+    return linear_to_srgb_exact(c);
 }
 
 const float TINY = 6.103515625e-5; // Smallest normal half float. Less counts as empty.
@@ -106,6 +118,34 @@ ivec2 level_size(int level) {
 // Bilinear read at a position in texels. The padding beyond the used size gets weight 0.
 vec4 read_level(sampler2D image, vec2 position, int lod, ivec2 size) {
     return textureLod(image, clamp(position, vec2(0.5), vec2(size) - 0.5) / vec2(textureSize(image, lod)), float(lod));
+}
+
+// 4-tap non-negative cubic B-spline upsample in texel coordinates of `lod`.
+// Strictly C2-continuous (no Mach bands), exact partition of unity, zero padding leak.
+vec4 read_level_bspline(sampler2D image, vec2 position, int lod, ivec2 size) {
+    vec2 tc = position - 0.5;
+    vec2 base = floor(tc);
+    vec2 f = tc - base;
+    vec2 omf = 1.0 - f;
+    vec2 f2 = f * f;
+    vec2 f3 = f2 * f;
+    vec2 w0 = (omf * omf * omf) * (1.0 / 6.0);
+    vec2 w1 = (3.0 * f3 - 6.0 * f2 + 4.0) * (1.0 / 6.0);
+    vec2 w2 = (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) * (1.0 / 6.0);
+    vec2 w3 = f3 * (1.0 / 6.0);
+    vec2 s0 = w0 + w1;
+    vec2 s1 = w2 + w3;
+    vec2 lo = vec2(0.5);
+    vec2 hi = vec2(size) - 0.5;
+    vec2 inv_tex = 1.0 / vec2(textureSize(image, lod));
+    vec2 p0 = clamp(base - 0.5 + w1 / s0, lo, hi) * inv_tex;
+    vec2 p1 = clamp(base + 1.5 + w3 / s1, lo, hi) * inv_tex;
+    float fl = float(lod);
+    vec4 row0 = s0.x * textureLod(image, vec2(p0.x, p0.y), fl) +
+                s1.x * textureLod(image, vec2(p1.x, p0.y), fl);
+    vec4 row1 = s0.x * textureLod(image, vec2(p0.x, p1.y), fl) +
+                s1.x * textureLod(image, vec2(p1.x, p1.y), fl);
+    return s0.y * row0 + s1.y * row1;
 }
 
 // Signed blur radius in output pixels: negative in front of the focus plane.
@@ -142,38 +182,30 @@ float background_weight(float signed_r) {
 }
 
 struct DiskKernel {
-    float shrink; // Squared texels that the pyramid has already blurred.
-    float lift; // Raises the rim, which bilinear reads soften.
+    float shrink; // Squared texels that the pyramid and upsampling have already blurred.
     int first; // Entries of this kernel in DISK_MASS.
     int count;
 };
-const DiskKernel DISK_SLIGHT = DiskKernel(0.0, 0.0, 0, 25);
-const DiskKernel DISK_FINE = DiskKernel(2.0, 6.0, 25, 57);
-const DiskKernel DISK_COARSE = DiskKernel(3.0, 6.0, 82, 57);
+const DiskKernel DISK_SLIGHT = DiskKernel(0.0, 0, 25); // Full-resolution, q <= 3.5.
+const DiskKernel DISK_NEAR_FINE = DiskKernel(2.0, 0, 57); // Tent + B-spline at L0 (var 2.083).
+const DiskKernel DISK_NEAR_COARSE = DiskKernel(2.5, 0, 57); // Tent + B-spline at L>=1 (tuned for L1/L2 accuracy).
+const DiskKernel DISK_FAR_FINE = DiskKernel(0.5, 0, 41); // Box + bilinear at L0 (var 0.42).
+const DiskKernel DISK_FAR_COARSE = DiskKernel(1.0, 0, 41); // Box + B-spline at L>=1 (var 1.00).
 
-// Sum of disk_node() over all taps for q = 4/8, 5/8, ...
-const float DISK_MASS[139] = float[](
-    // DISK_SLIGHT
-    1.0, 1.5, 2.0, 2.5, 3.3431458, 4.343146, 5.343146, 6.343146, 7.343146, 8.343145, 9.454602, 11.454602, 13.111456,
-    14.611456, 16.111456, 17.797749, 19.797749, 21.797749, 24.388071, 26.388071, 28.388071, 30.54366, 33.54366,
-    36.35737, 38.85737,
-    // DISK_FINE
-    1.0, 2.0249264, 2.9137418, 3.6766734, 5.134007, 6.698456, 8.031402, 9.191653, 10.228558, 11.599075, 13.023285,
-    16.038815, 18.204336, 19.919485, 21.471312, 23.249792, 25.443819, 27.68422, 30.786142, 32.99301, 35.057896,
-    37.263195, 40.63535, 43.603207, 46.06817, 48.578068, 51.56775, 54.739468, 58.11325, 62.236317, 65.23134, 68.16473,
-    71.051315, 75.47551, 79.61414, 83.12241, 87.45612, 90.921555, 94.79922, 99.21079, 104.343, 108.47528, 112.45435,
-    116.8726, 121.823105, 126.892136, 131.88742, 137.07408, 141.5057, 146.298, 151.6536, 158.1648, 163.39574, 168.4345,
-    174.1189, 179.62874, 185.64673,
-    // DISK_COARSE
-    1.0, 1.7609527, 2.472761, 3.1346998, 4.350505, 5.723579, 6.9821296, 8.145862, 9.234039, 10.546952, 11.943084,
-    14.739652, 16.853165, 18.600925, 20.224188, 22.06086, 24.289034, 26.554081, 29.63202, 31.872469, 33.992577,
-    36.251675, 39.628124, 42.631172, 45.153496, 47.712883, 50.729458, 53.925728, 57.32506, 61.45995, 64.49308,
-    67.46747, 70.39614, 74.83174, 78.986404, 82.52174, 86.87177, 90.36436, 94.264946, 98.69476, 103.83991, 107.99197,
-    111.990974, 116.42615, 121.388664, 126.470375, 131.47942, 136.67888, 141.12741, 145.9335, 151.29971, 157.81665,
-    163.05885, 168.10986, 173.804, 179.32407, 185.35094);
+// Sum of flat anti-aliased disk_node() over x^2 + y^2 < 64 for q = 4/8, 5/8, ..., 60/8.
+// Entries 0..24 match x^2 + y^2 < 16 (DISK_SLIGHT); entries 0..40 match x^2 + y^2 < 36 (DISK_FAR_*).
+const float DISK_MASS[57] = float[](
+    1.0, 1.5, 2.0, 2.5, 3.3431458, 4.3431458, 5.3431458, 6.3431458,
+    7.3431458, 8.3431458, 9.4546019, 11.454602, 13.111456, 14.611456, 16.111456, 17.797748,
+    19.797748, 21.797748, 24.38807, 26.38807, 28.38807, 30.54366, 33.54366, 36.357369,
+    38.857369, 41.372524, 44.200182, 47.200182, 50.423094, 54.267505, 57.267505, 60.267505,
+    63.267505, 67.460194, 71.430756, 74.930756, 79.126525, 82.626525, 86.499108, 90.851493,
+    95.851493, 99.981549, 103.98155, 108.38511, 113.24143, 118.24143, 123.20322, 128.35083,
+    132.85083, 137.66012, 142.9713, 149.32686, 154.55186, 159.62567, 165.2913, 170.8093,
+    176.8093);
 
-float disk_node(float q, float d, DiskKernel kernel) {
-    return clamp(q - d + 0.5, 0.0, 1.0) * (1.0 + kernel.lift * d * d / square(max(q * q + kernel.shrink, 1.0)));
+float disk_node(float q, float d) {
+    return clamp(q - d + 0.5, 0.0, 1.0);
 }
 
 // Radius in eighths of a texel. Exactly 4 up to half a texel, where the disk is one pixel.
@@ -189,8 +221,9 @@ int disk_entry(float position, DiskKernel kernel) {
 float disk(float radius, float d, DiskKernel kernel) {
     float x = disk_position(radius, kernel);
     int i = disk_entry(x, kernel);
-    return mix(disk_node(float(i) / 8.0, d, kernel) / DISK_MASS[kernel.first + i - 4],
-               disk_node(float(i + 1) / 8.0, d, kernel) / DISK_MASS[kernel.first + i - 3], x - float(i));
+    float f = clamp(x - float(i), 0.0, 1.0);
+    return mix(disk_node(float(i) / 8.0, d) / DISK_MASS[kernel.first + i - 4],
+               disk_node(float(i + 1) / 8.0, d) / DISK_MASS[kernel.first + i - 3], f);
 }
 
 bool uses_rectangle() {

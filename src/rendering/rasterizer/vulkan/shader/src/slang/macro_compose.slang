@@ -79,11 +79,13 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
                                 float2 center_pix_coord,
                                 uint splat_render_profile,
                                 bool spark_rad_opacity_path,
+                                bool fringe_depth_fallback,
 #if LFS_RASTER_OVERLAYS
                                 OverlayUniformState overlay_state,
 #endif
                                 inout float4 curr_pixel_state,
                                 inout float median_depth,
+                                inout float fringe_depth_num,
                                 inout bool thread_active) {
     const uint lane = WaveGetLaneIndex();
     const uint width = WaveGetLaneCount();
@@ -200,6 +202,10 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
 
             const float3 color = curr_pixel_state.rgb + gauss_rgba.rgb * curr_pixel_state.a;
             const float transmittance = curr_pixel_state.a * (1.0f - gauss_rgba.a);
+            if (fringe_depth_fallback && median_depth >= FAR_DEPTH &&
+                splat_depth > 0.0f && splat_depth < FAR_DEPTH) {
+                fringe_depth_num += (gauss_rgba.a * curr_pixel_state.a) * splat_depth;
+            }
             if (median_depth >= FAR_DEPTH &&
                 curr_pixel_state.a > 0.5f &&
                 transmittance <= 0.5f) {
@@ -259,17 +265,25 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
 
     // The per-pixel blend state persists in the output buffers between waves;
     // wave 0 initializes it.
+    const bool fringe_depth_fallback = (uniforms.mip_filter & 16u) != 0u;
     float4 curr_pixel_state;
     float median_depth;
     float depth_transmittance;
+    float fringe_depth_num = 0.0f;
     if (!is_inside || (uniforms.depth_wave == 0u && uniforms.wave_base == 0u)) {
         curr_pixel_state = float4(0.0f, 0.0f, 0.0f, 1.0f);
         median_depth = FAR_DEPTH;
         depth_transmittance = 1.0f;
     } else {
         curr_pixel_state = final_pixel_state[pix_id];
-        median_depth = final_pixel_depth[pix_id];
         depth_transmittance = exact_depth ? exact_depth_transmittance[pix_id] : 1.0f;
+        const float stored_depth = final_pixel_depth[pix_id];
+        if (fringe_depth_fallback && exact_depth && stored_depth < 0.0f) {
+            median_depth = FAR_DEPTH;
+            fringe_depth_num = (-stored_depth) * max(1.0f - depth_transmittance, 0.0f);
+        } else {
+            median_depth = stored_depth;
+        }
     }
     bool thread_active = is_inside && curr_pixel_state.a >= 0.0001f;
     const uint32_t local_tile_mask = 1u << local_tile_idx;
@@ -294,11 +308,13 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
                          center_pix_coord,
                          uniforms.splat_render_profile,
                          spark_rad_opacity_path,
+                         fringe_depth_fallback,
 #if LFS_RASTER_OVERLAYS
                          overlay_state,
 #endif
                          replay_state,
                          median_depth,
+                         fringe_depth_num,
                          replay_active);
         }
         depth_transmittance = replay_state.a;
@@ -338,8 +354,15 @@ bool depth_intersects_pixels(Splat_2D_AlphaBlend g, uint2 origin, uint2 maximum,
     // Out-of-output lanes still participate in depth wave broadcasts, but
     // crop-leading unsigned coordinates must never alias a valid output pixel.
     if (is_inside) {
+        float out_depth = median_depth;
+        if (out_depth >= FAR_DEPTH && exact_depth && fringe_depth_fallback) {
+            const float fringe_alpha = max(1.0f - depth_transmittance, 0.0f);
+            if (fringe_alpha > 1.0e-4f && fringe_depth_num > 0.0f) {
+                out_depth = -clamp(fringe_depth_num / fringe_alpha, 1.0e-4f, 1.0e8f);
+            }
+        }
         exact_depth_transmittance[pix_id] = exact_depth ? depth_transmittance : 0.0f;
         final_pixel_state[pix_id] = curr_pixel_state;
-        final_pixel_depth[pix_id] = median_depth;
+        final_pixel_depth[pix_id] = out_depth;
     }
 }

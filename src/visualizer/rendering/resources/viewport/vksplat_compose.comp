@@ -153,10 +153,14 @@ void main() {
     const uint idx = gid.y * pc.width + gid.x;
     const vec4 state = pixel_state[idx];
     const float depth = pixel_depth[idx];
-    imageStore(out_depth, ivec2(gid), vec4(depth, 0.0, 0.0, 0.0));
-
     const float transmittance = clamp(state.a, 0.0, 1.0);
     const float alpha = 1.0 - transmittance;
+    const bool is_ortho = (pc.normal_projection.x & 255u) == 1u;
+    // Perspective negative depths carry semi-transparent 3DGS fringe depth for DOF.
+    // Drop faint (<20% alpha) Gaussian skirts after wave accumulation finishes so
+    // nearly-transparent tails do not cut dark notches out of bokeh behind silhouettes.
+    const float out_depth_val = (!is_ortho && depth < 0.0 && alpha < 0.20) ? 1.0e10 : depth;
+    imageStore(out_depth, ivec2(gid), vec4(out_depth_val, 0.0, 0.0, 0.0));
 
     if (pc.normal_view != 0u) {
         imageStore(out_image, ivec2(gid), vec4(normalColor(ivec2(gid)), 1.0));

@@ -675,4 +675,116 @@ namespace {
         settings.focus_point = {0.0f, 0.0f, 0.0f};
         EXPECT_FLOAT_EQ(settings.focusDistanceForView(glm::mat4(1.0f)), 0.0f);
     }
+
+    TEST_F(CameraEffectsPassTest, FarEdgeFallsOffWithoutRings) {
+        distance = 5.0f;
+        constexpr float focus = 4.0f;
+        for (const float blur : {8.0f, 15.0f}) {
+            SCOPED_TRACE(testing::Message() << "far blur radius " << blur);
+            // Bright blurred plate on the left against an empty infinite black background on the right.
+            wall = makePlates({{-100.0f, 0.0f, distance, 0.8f}});
+            const auto image = render(focus, blur);
+            const float bright = light(brightness(image, -100.0f));
+            ASSERT_GT(bright, 0.3f);
+            float previous = 1.0f;
+            for (int k = 0; k < 60; ++k) {
+                const float share = light(brightness(image, static_cast<float>(k) + 0.5f)) / bright;
+                // Strictly monotone falloff: no concentric ripple crests into the black background.
+                EXPECT_LE(share, previous + 0.005f) << "pixel " << k;
+                EXPECT_NEAR(share, diskShare((static_cast<float>(k) + 0.5) / blur), 0.07) << "pixel " << k;
+                previous = share;
+            }
+            // No leaked grey halo past the true blur reach (+4 px for upsampling tail).
+            for (int k = static_cast<int>(std::ceil(blur)) + 6; k < 60; ++k)
+                EXPECT_LE(brightness(image, static_cast<float>(k) + 0.5f), 2) << "leaked halo at pixel " << k;
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, OrthographicFarEdgeFallsOffWithoutRings) {
+        constexpr float ortho_scale = 80.0f;
+        distance = 5.0f;
+        constexpr float focus = 2.0f;
+        constexpr float blur = 15.0f;
+        wall = makePlates({{-100.0f, 0.0f, distance, 0.8f}});
+        const auto image = render(0.0f, 0.0f, 0.0f, 1.0f, [&](FrameView& view, CameraDepthOfField& dof) {
+            view.orthographic = true;
+            view.ortho_scale = ortho_scale;
+            view.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
+            dof.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
+            dof.lens.orthographic = true;
+            dof.lens.focus_distance = focus;
+            dof.lens.intrinsics = view.getCameraIntrinsics();
+            dof.lens.pupil_radius = blur / (ortho_scale * (distance - focus));
+        });
+        ASSERT_TRUE(recorded);
+        const float bright = light(brightness(image, -100.0f));
+        ASSERT_GT(bright, 0.3f);
+        float previous = 1.0f;
+        for (int k = 0; k < 60; ++k) {
+            const float share = light(brightness(image, static_cast<float>(k) + 0.5f)) / bright;
+            EXPECT_LE(share, previous + 0.005f) << "pixel " << k;
+            EXPECT_NEAR(share, diskShare((static_cast<float>(k) + 0.5) / blur), 0.07) << "pixel " << k;
+            previous = share;
+        }
+        for (int k = static_cast<int>(std::ceil(blur)) + 6; k < 60; ++k)
+            EXPECT_LE(brightness(image, static_cast<float>(k) + 0.5f), 2) << "leaked halo at pixel " << k;
+    }
+
+    TEST_F(CameraEffectsPassTest, FarBokehDiskIsFlatWithoutHollowRing) {
+        distance = 5.0f;
+        constexpr float focus = 4.0f;
+        for (const float blur : {8.0f, 16.0f}) {
+            SCOPED_TRACE(testing::Message() << "emitter blur radius " << blur);
+            // Small emitter against empty infinite black background (2x2 px so 8-bit quantization does not clip the r=16 tail).
+            wall = makePlates({{-pixel(), pixel(), distance, 1.0f, -pixel(), pixel()}});
+            const double emitted = totalLight(render(0.0f));
+            ASSERT_GT(emitted, 1.5);
+            const auto image = render(focus, blur);
+            EXPECT_NEAR(totalLight(image) / emitted, 1.0, 0.06);
+
+            // Center brightness must not dip into a hollow donut ring relative to outer radii.
+            const float center = light(brightness(image, 0.5f));
+            ASSERT_GT(center, 0.0f);
+            for (int k = 1; k < static_cast<int>(blur * 0.85f); ++k) {
+                const float radial = light(brightness(image, static_cast<float>(k) + 0.5f));
+                EXPECT_LE(radial, center * 1.08f + 0.003f) << "hollow ring spike at pixel " << k;
+            }
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, HoleFillTransitionAcrossTileBoundaryIsSmooth) {
+        distance = 5.0f;
+        constexpr float focus = 10.0f;
+        const float half_width = 18.0f * pixel();
+        // A 36-px solid near bar over a sharp 0.8 / 0.05 step edge.
+        wall = makePlates({{-100.0f, 0.0f, focus, 0.8f},
+                           {0.0f, 100.0f, focus, 0.05f},
+                           {-half_width, half_width, distance, 0.0f}});
+        const auto a = render(focus, 19.8f);
+        const auto b = render(focus, 20.2f);
+        // Crossing tile.x = 20 (reach = 24) must not jump discretely across background mip levels.
+        for (int k = -16; k <= 16; ++k) {
+            const float diff = std::abs(light(brightness(a, static_cast<float>(k) + 0.5f)) -
+                                        light(brightness(b, static_cast<float>(k) + 0.5f)));
+            EXPECT_LE(diff, 0.03f) << "hole_fill mip pop at pixel " << k;
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, NearBarOverSharpWallBesideFarSkyKeepsSharpWall) {
+        distance = 5.0f;
+        constexpr float focus = 10.0f;
+        const float bar_half = 4.0f * pixel();
+        const float wall_pixel = focus / distance * pixel();
+        // Bright sharp wall covers left half up to x = +16 px; empty infinite black sky on the right
+        // (within the 28.8 px far-sky blur reach of the bar).
+        wall = makePlates({{-100.0f, 16.0f * wall_pixel, focus, 0.8f},
+                           {-bar_half, bar_half, distance, 0.0f}});
+        const auto blurred = render(focus, 12.0f);
+        const float bright = light(brightness(blurred, -100.0f));
+        ASSERT_GT(bright, 0.3f);
+        // Behind the near bar (over the sharp wall), the hole must fill from the sharp wall,
+        // NOT be blackened by renormalized distant sky bokeh from the right side.
+        const float expected = static_cast<float>(1.0 - diskShare(-4.0 / 12.0) + diskShare(4.0 / 12.0));
+        EXPECT_NEAR(light(brightness(blurred, 0.5f)) / bright, expected, 0.08f);
+    }
 } // namespace

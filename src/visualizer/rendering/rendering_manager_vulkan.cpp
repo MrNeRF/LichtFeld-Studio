@@ -5014,9 +5014,12 @@ namespace lfs::vis {
             const bool depth_effect = (context.on_screen || context.offscreen_capture) &&
                                       cameraEffectsNeedDepth(frame_settings) &&
                                       viewportDepthOfFieldEligible(frame_settings, scene_manager);
-            if (depth_effect && !request.gut) {
-                request.require_exact_depth = true;
-                request.exact_depth_sample_mask.clear();
+            if (depth_effect) {
+                request.fringe_depth_fallback = true;
+                if (!request.gut) {
+                    request.require_exact_depth = true;
+                    request.exact_depth_sample_mask.clear();
+                }
             }
             std::vector<std::uint32_t> lod_touched_chunks;
             if (lfs::rendering::isVkSplatBackend(request.raster_backend) &&
