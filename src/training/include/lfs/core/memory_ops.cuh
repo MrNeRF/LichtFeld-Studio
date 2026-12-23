@@ -36,15 +36,15 @@ namespace lfs::core {
     /**
      * @brief RGB triplet for vectorized loads
      */
-    struct RGB {
+    struct RgbTriplet {
         float r, g, b;
 
-        __device__ __forceinline__ RGB() : r(0),
-                                           g(0),
-                                           b(0) {}
-        __device__ __forceinline__ RGB(float r_, float g_, float b_) : r(r_),
-                                                                       g(g_),
-                                                                       b(b_) {}
+        __device__ __forceinline__ RgbTriplet() : r(0),
+                                                  g(0),
+                                                  b(0) {}
+        __device__ __forceinline__ RgbTriplet(float r_, float g_, float b_) : r(r_),
+                                                                              g(g_),
+                                                                              b(b_) {}
     };
 
     /**
@@ -53,8 +53,8 @@ namespace lfs::core {
      * Loads 3 consecutive floats with cache bypass.
      * More efficient than 3 separate loads due to coalescing.
      */
-    __device__ __forceinline__ RGB load_rgb_cs(const float* ptr) {
-        RGB result;
+    __device__ __forceinline__ RgbTriplet load_rgb_cs(const float* ptr) {
+        RgbTriplet result;
         result.r = load_cs(ptr + 0);
         result.g = load_cs(ptr + 1);
         result.b = load_cs(ptr + 2);
@@ -64,8 +64,8 @@ namespace lfs::core {
     /**
      * @brief Load RGB triplet with read-only cache hint
      */
-    __device__ __forceinline__ RGB load_rgb_ro(const float* ptr) {
-        RGB result;
+    __device__ __forceinline__ RgbTriplet load_rgb_ro(const float* ptr) {
+        RgbTriplet result;
         result.r = load_ro(ptr + 0);
         result.g = load_ro(ptr + 1);
         result.b = load_ro(ptr + 2);
