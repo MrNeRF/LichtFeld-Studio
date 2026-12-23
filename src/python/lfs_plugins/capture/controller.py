@@ -4846,9 +4846,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 or not self.can_edit_masks() or self.mask_edit_locked()
                 or not self.mask_frame_is_kept(frame) or self.sam.busy):
             return
-        if self.source.kind == "video" and (
-            self.displayed[0] != frame or self.displayed_color_revision != self.color_revision
-        ):
+        if self.source.kind == "video" and self._sam_preview_input(lens, frame) is None:
             return
         self._submit_sam_preview(lens, frame)
 
