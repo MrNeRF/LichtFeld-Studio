@@ -943,7 +943,9 @@ namespace lfs::vis {
                 .custom_reveal = sequencer_custom_reveal_,
                 .environment_map = environment_map_path_,
                 .skybox = scene_manager.learnedSkyboxVisible() ? learned_skybox_ : nullptr,
-                .rasterization_scale = exportRasterizationScale(target_height, reference_height)};
+                .rasterization_scale = exportRasterizationScale(target_height, reference_height),
+                .orthographic = settings_.orthographic,
+                .ortho_scale = settings_.ortho_scale};
     }
 
     std::optional<float> RenderingManager::exportOrthoScale(const std::optional<float> scale,

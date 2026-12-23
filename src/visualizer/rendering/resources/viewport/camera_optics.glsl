@@ -18,10 +18,10 @@ layout(push_constant) uniform Optics {
     ivec2 origin;
     ivec2 extent; // Target pixels.
     vec4 depth_uv;
-    vec4 optics; // inverse focus, pupil radius times focal length in target pixels, near, far
-    uint flags; // bit 0: linear splat depth available, bit 1: flip depth Y, bit 2: sRGB attachment, bit 3: chromatic pass, bit 4: atmosphere pass
+    vec4 optics; // perspective: inverse focus, pupil*fy, near, far; orthographic: focus, slope*ortho_scale (haze: ortho_scale), near, far
+    uint flags; // bit 0: linear splat depth available, bit 1: flip depth Y, bit 2: sRGB attachment, bit 3: chromatic pass, bit 4: atmosphere pass, bit 5: orthographic projection
     float render_scale; // Target pixels per output pixel. A whole number for depth of field.
-    vec2 chromatic; // Haze reads the principal point here, in target pixels from the center.
+    vec2 chromatic; // Haze reads principal-point offset (perspective) or oblique shear (orthographic) here.
 #ifdef LFS_CAMERA_ATMOSPHERE
     vec4 air; // Display color and strength.
     vec4 atmosphere; // Clear distance, signed reciprocal range, bank scale, turbulence.
@@ -36,6 +36,25 @@ layout(push_constant) uniform Optics {
 
 ivec2 valid_pixel(ivec2 p) {
     return clamp(p, ivec2(0), pc.extent - 1);
+}
+
+bool is_orthographic() {
+    return (pc.flags & 32u) != 0u;
+}
+
+float ortho_depth(ivec2 p) {
+    p = valid_pixel(p);
+    float d = texelFetch(framebuffer_depth, pc.origin + p, 0).r;
+    float z = d < 1.0 ? mix(pc.optics.z, pc.optics.w, d) : 1e30;
+    if ((pc.flags & 1u) != 0u) {
+        vec2 uv = (vec2(p) + 0.5) / vec2(pc.extent);
+        if ((pc.flags & 2u) != 0u)
+            uv.y = 1.0 - uv.y;
+        float s = texture(splat_depth, min(uv * pc.depth_uv.xy, pc.depth_uv.zw)).r;
+        if (s > -1e9 && s < 1e9)
+            z = min(z, s);
+    }
+    return z;
 }
 
 float reciprocal_depth(ivec2 p) {
@@ -93,6 +112,13 @@ vec4 read_level(sampler2D image, vec2 position, int lod, ivec2 size) {
 // The only place that converts from target pixels.
 float signed_radius(ivec2 p) {
     float cell = max(pc.half_extent.x, pc.half_extent.y);
+    if (is_orthographic()) {
+        float z = ortho_depth(p);
+        if (z >= 1e9)
+            return pc.radius_limit;
+        float radius = pc.optics.y * (z - pc.optics.x) / pc.render_scale;
+        return clamp(cell > 0.0 ? cell * radius : radius, -pc.radius_limit, pc.radius_limit);
+    }
     float radius = pc.optics.y * (pc.optics.x - reciprocal_depth(p)) / pc.render_scale;
     return clamp(cell > 0.0 ? cell * radius : radius, -pc.radius_limit, pc.radius_limit);
 }

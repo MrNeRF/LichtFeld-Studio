@@ -36,6 +36,7 @@ namespace lfs::vis {
         float rotation_radians = 0.0f;
         bool equirectangular_view = false;
         bool orthographic = false;
+        glm::vec2 ortho_shear{0.0f};
     };
 
     // Combines visualizer camera rotation, Y-axis environment rotation, and visualizer->data world basis.

@@ -160,9 +160,10 @@ float3 project_point_pinhole(float3 point, Camera cam) {
 [Differentiable]
 float3 project_point_ortho(float3 point, Camera cam) {
     float3 view_point = geom_transform_points(point, cam.world_view_transform);
+    float dz = view_point.z - cam.dist_coeffs.z;
     return {
-        cam.fx * view_point.x + cam.cx,
-        cam.fy * view_point.y + cam.cy,
+        cam.fx * (view_point.x + cam.dist_coeffs.x * dz) + cam.cx,
+        cam.fy * (view_point.y + cam.dist_coeffs.y * dz) + cam.cy,
         view_point.z
     };
 }
@@ -210,8 +211,8 @@ float3x3 compute_jacobian_pinhole(float3 xyz_ws, Camera cam) {
 
 [Differentiable]
 float3x3 compute_jacobian_ortho(float3 xyz_ws, Camera cam) {
-    return float3x3(cam.fx, 0.0, 0.0,
-                    0.0, cam.fy, 0.0,
+    return float3x3(cam.fx, 0.0, cam.fx * cam.dist_coeffs.x,
+                    0.0, cam.fy, cam.fy * cam.dist_coeffs.y,
                     0.0, 0.0, 0.0);
 }
 
@@ -515,10 +516,11 @@ WorldRay pixel_to_world_ray(float2 pixel, Camera cam) {
         return { camera_origin, direction, isfinite(dot(camera_origin, camera_origin)) && isfinite(dot(direction, direction)) };
     }
     float3 ray_camera = cam.model == int(CameraModel::ORTHO)
-                            ? float3(0.0f, 0.0f, 1.0f)
+                            ? safe_normalize(float3(-cam.dist_coeffs.x, -cam.dist_coeffs.y, 1.0f))
                             : safe_normalize(float3(uv, 1.0f));
     float3 origin = cam.model == int(CameraModel::ORTHO)
-                        ? camera_origin + mul(view_to_world_rotation, float3(uv, 0.0f))
+                        ? camera_origin + mul(view_to_world_rotation,
+                                              float3(uv + cam.dist_coeffs.xy * cam.dist_coeffs.z, 0.0f))
                         : camera_origin;
     float3 direction = safe_normalize(mul(view_to_world_rotation, ray_camera));
     return { origin, direction, isfinite(dot(origin, origin)) && isfinite(dot(direction, direction)) };
@@ -536,7 +538,8 @@ float3 view_direction_to_point(float3 world_point, Camera cam) {
     float4x3 world_view_t = transpose(cam.world_view_transform);
     float3x3 view_to_world_rotation = float3x3(world_view_t);
     if (cam.model == int(CameraModel::ORTHO)) {
-        return safe_normalize(mul(view_to_world_rotation, float3(0.0f, 0.0f, 1.0f)));
+        return safe_normalize(mul(view_to_world_rotation,
+                                  float3(-cam.dist_coeffs.x, -cam.dist_coeffs.y, 1.0f)));
     }
     float3 camera_origin = -mul(view_to_world_rotation, world_view_t[3]);
     return safe_normalize(world_point - camera_origin);

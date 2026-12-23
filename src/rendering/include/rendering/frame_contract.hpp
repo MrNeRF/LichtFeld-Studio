@@ -44,6 +44,9 @@ namespace lfs::rendering {
         // Pixels per world unit of this frame's raster target (cameraSize), not of the
         // on-screen viewport: see orthoScaleForRasterHeight.
         float ortho_scale = DEFAULT_ORTHO_SCALE;
+        // Oblique orthographic shear around the focus plane (camera right, up per unit axial depth offset).
+        glm::vec2 ortho_shear{0.0f};
+        float ortho_focus_distance = 0.0f;
         glm::vec3 background_color{0.0f, 0.0f, 0.0f};
 
         [[nodiscard]] glm::mat4 getViewMatrix() const {
@@ -109,6 +112,12 @@ namespace lfs::rendering {
                 sanitizeRasterOrthoScale(ortho_scale),
                 near_plane_override,
                 far_plane_override);
+            if (orthographic && (ortho_shear.x != 0.0f || ortho_shear.y != 0.0f)) {
+                projection[2][0] -= projection[0][0] * ortho_shear.x;
+                projection[3][0] -= projection[0][0] * ortho_shear.x * ortho_focus_distance;
+                projection[2][1] -= projection[1][1] * ortho_shear.y;
+                projection[3][1] -= projection[1][1] * ortho_shear.y * ortho_focus_distance;
+            }
             if (!orthographic && intrinsics_override) {
                 const auto camera_size = cameraSize();
                 const auto intrinsics = getCameraIntrinsics();

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <glm/glm.hpp>
+#include <limits>
 
 namespace lfs::vis {
 
@@ -26,30 +27,57 @@ namespace lfs::vis {
     struct ApertureCamera {
         glm::vec3 translation{0.0f};
         rendering::CameraIntrinsics intrinsics;
+        glm::vec2 ortho_shear{0.0f}; // Camera right and up per unit axial depth offset.
     };
+
+    // Entrance pupil radius in scene units for a perspective thin lens.
+    [[nodiscard]] inline float depthOfFieldPupilRadius(const float focal_length_mm, const float aperture_fstop,
+                                                       const float scene_units_per_meter) {
+        return focal_length_mm * scene_units_per_meter / (2000.0f * aperture_fstop);
+    }
+
+    // Object-space ray slope tan(theta) = M / (2 * fstop) for an orthographic thin lens.
+    // Matches the perspective CoC slope at the equivalent framing distance d_eq = f_y / ortho_scale.
+    [[nodiscard]] inline float depthOfFieldOrthoSlope(const float aperture_fstop, const float scene_units_per_meter,
+                                                      const float vertical_world_extent) {
+        if (!std::isfinite(vertical_world_extent) || vertical_world_extent <= 0.0f)
+            return 0.0f;
+        return rendering::SENSOR_HEIGHT_35MM * scene_units_per_meter /
+               (2000.0f * aperture_fstop * vertical_world_extent);
+    }
 
     // Thin lens shared by the viewport and export. The field of view does not
     // change with focus.
     struct CameraOptics {
-        float focus_distance = 0.0f;              // Along the view axis, scene units.
-        float pupil_radius = 0.0f;                // Scene units, 0 = off.
-        rendering::CameraIntrinsics intrinsics{}; // Pixels of the composed target.
+        float focus_distance = 0.0f;              // Signed axial depth along the view axis, scene units.
+        float pupil_radius = 0.0f;                // Perspective: scene units; orthographic: ray slope tan(theta). 0 = off.
+        rendering::CameraIntrinsics intrinsics{}; // Pixels of the composed target (orthographic: focal = ortho_scale).
         float output_scale = 1.0f;                // Target pixels per output pixel.
+        bool orthographic = false;
 
         // An ellipse would need its own blur kernels.
         [[nodiscard]] bool hasSquarePixels() const {
-            return std::abs(intrinsics.focal_x / intrinsics.focal_y - 1.0f) <= 1e-3f;
+            return intrinsics.focal_y > 0.0f &&
+                   std::abs(intrinsics.focal_x / intrinsics.focal_y - 1.0f) <= 1e-3f;
         }
 
         // Signed radius in target pixels: negative in front of the focus plane.
         [[nodiscard]] float circleOfConfusion(const float depth) const {
+            if (orthographic) {
+                if (!std::isfinite(depth))
+                    return std::numeric_limits<float>::infinity();
+                return pupil_radius * intrinsics.focal_y * (depth - focus_distance);
+            }
             return pupil_radius * intrinsics.focal_y * (1.0f / focus_distance - 1.0f / depth);
         }
 
-        // Moves the camera within the pupil without rotating it. The principal
-        // point follows, so the focus plane stays on the same pixels.
+        // Perspective: moves the camera within the pupil without rotating it, shifting
+        // the principal point so the focus plane stays on the same pixels.
+        // Orthographic: keeps the eye fixed and shears parallel rays around the focus plane.
         [[nodiscard]] ApertureCamera apertureCamera(const glm::mat3& rotation, const glm::vec3& translation,
                                                     const glm::vec2 position) const {
+            if (orthographic)
+                return {translation, intrinsics, pupil_radius * position};
             const glm::vec2 offset = pupil_radius * position;
             ApertureCamera camera{translation + rotation * glm::vec3(offset, 0.0f), intrinsics};
             camera.intrinsics.center_x += intrinsics.focal_x * offset.x / focus_distance;

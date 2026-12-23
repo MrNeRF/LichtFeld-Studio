@@ -77,7 +77,7 @@ vec3 ray_direction_local() {
         return lfs_equirect_direction(screen_uv);
     }
     if (push.flags.z > 0.5) {
-        return vec3(0.0, 0.0, -1.0);
+        return normalize(vec3(-push.intrinsics.x, -push.intrinsics.y, -1.0));
     }
     vec2 viewport = push.viewport_exposure.xy;
     vec2 pixel = screen_uv * viewport;

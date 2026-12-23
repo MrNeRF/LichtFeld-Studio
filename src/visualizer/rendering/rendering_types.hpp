@@ -5,6 +5,7 @@
 #pragma once
 
 #include "geometry/euclidean_transform.hpp"
+#include "rendering/camera_optics.hpp"
 #include "rendering/frame_contract.hpp"
 #include "rendering/rasterizer/vulkan/src/gt_loss_heatmap.h"
 #include "rendering/render_constants.hpp"
@@ -588,13 +589,20 @@ namespace lfs::vis {
         [[nodiscard]] float focusDistanceForView(const glm::mat4& view) const {
             if (focus_point_locked) {
                 const float depth = -(view * glm::vec4(focus_point, 1.0f)).z;
-                if (std::isfinite(depth) && depth > 0.0f)
+                if (std::isfinite(depth) && (orthographic || depth > 0.0f))
                     return depth;
             }
             return focus_distance;
         }
         [[nodiscard]] float depthOfFieldPupilRadius() const { // Scene units, 0 = off.
-            return depth_of_field ? focal_length_mm * lens_scene_units_per_meter / (2000.0f * aperture_fstop) : 0.0f;
+            return depth_of_field
+                       ? lfs::vis::depthOfFieldPupilRadius(focal_length_mm, aperture_fstop, lens_scene_units_per_meter)
+                       : 0.0f;
+        }
+        [[nodiscard]] float depthOfFieldOrthoSlope(const float vertical_world_extent) const {
+            return depth_of_field
+                       ? lfs::vis::depthOfFieldOrthoSlope(aperture_fstop, lens_scene_units_per_meter, vertical_world_extent)
+                       : 0.0f;
         }
         float scaling_modifier = 1.0f;
         bool antialiasing = false;

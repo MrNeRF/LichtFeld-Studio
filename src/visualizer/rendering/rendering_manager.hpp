@@ -130,6 +130,8 @@ namespace lfs::vis {
             int offscreen_reference_height = 0;
             float offscreen_render_scale = 1.0f;
             std::optional<lfs::rendering::CameraIntrinsics> intrinsics_override = std::nullopt; // Off-axis camera, in offscreen pixels.
+            glm::vec2 ortho_shear{0.0f};
+            float ortho_focus_distance = 0.0f;
             bool preparing_import = false;
             core::Uuid provisional_import_node;
             bool on_screen = false; // the viewer shows the frame, so its custom effects count as displayed
@@ -400,6 +402,8 @@ namespace lfs::vis {
             std::shared_ptr<const std::filesystem::path> environment_map;
             std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox;
             float rasterization_scale = 1.0f; // Follows the height of the live view.
+            bool orthographic = false;
+            float ortho_scale = 0.0f;
             bool operator==(const OffscreenRevision&) const = default;
         };
         [[nodiscard]] OffscreenRevision offscreenRevision(const SceneManager& scene_manager, int target_height, int reference_height) const;

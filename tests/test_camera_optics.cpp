@@ -60,6 +60,81 @@ namespace {
         EXPECT_EQ(optics.circleOfConfusion(4.0f), 0.0f);
     }
 
+    TEST(CameraOptics, OrthographicApertureShearMatchesThinLens) {
+        FrameView base;
+        base.size = {1920, 1080};
+        base.orthographic = true;
+        base.ortho_scale = 320.0f;
+        base.rotation = glm::mat3(glm::rotate(glm::mat4(1.0f), 0.7f, glm::normalize(glm::vec3(1.0f, 2.0f, -0.5f))));
+        base.translation = {0.3f, -0.2f, 0.5f};
+
+        for (const float focus : {-2.5f, 0.0f, 4.0f}) {
+            CameraOptics optics{.focus_distance = focus,
+                                .pupil_radius = 0.04f,
+                                .intrinsics = base.getCameraIntrinsics(),
+                                .orthographic = true};
+            for (const float depth : {-6.0f, -2.5f, 0.0f, 2.0f, 4.0f, 12.0f}) {
+                const glm::vec3 point = base.rotation * glm::vec3(0.4f, -0.3f, -depth) + base.translation;
+                const glm::vec2 center = projectToPixels(base, point);
+                for (const glm::vec2 position : {glm::vec2(0.6f, 0.7f), glm::vec2(-0.6f, 0.7f),
+                                                 glm::vec2(0.6f, -0.7f), glm::vec2(-0.6f, -0.7f)}) {
+                    SCOPED_TRACE(testing::Message() << "focus " << focus << ", depth " << depth
+                                                    << ", pupil " << position.x << ' ' << position.y);
+                    const auto camera = optics.apertureCamera(base.rotation, base.translation, position);
+                    FrameView shifted = base;
+                    shifted.translation = camera.translation;
+                    shifted.ortho_shear = camera.ortho_shear;
+                    shifted.ortho_focus_distance = focus;
+                    ASSERT_TRUE(lfs::rendering::isOrthographicProjection(shifted.getProjectionMatrix()));
+
+                    const glm::vec2 moved = projectToPixels(shifted, point) - center;
+                    const float coc = optics.circleOfConfusion(depth);
+                    const glm::vec2 expected{coc * position.x, -coc * position.y};
+                    EXPECT_NEAR(moved.x, expected.x, 1e-3f);
+                    EXPECT_NEAR(moved.y, expected.y, 1e-3f);
+                }
+            }
+            EXPECT_LT(optics.circleOfConfusion(focus - 1.0f), 0.0f);
+            EXPECT_EQ(optics.circleOfConfusion(focus), 0.0f);
+            EXPECT_GT(optics.circleOfConfusion(focus + 1.0f), 0.0f);
+            EXPECT_TRUE(std::isinf(optics.circleOfConfusion(std::numeric_limits<float>::infinity())));
+        }
+    }
+
+    TEST(CameraOptics, OrthographicMatchesPerspectiveSlopeAtEquivalentDistance) {
+        constexpr float focal_length_mm = 50.0f;
+        constexpr float aperture_fstop = 2.0f;
+        constexpr float scene_units_per_meter = 3.0f;
+
+        FrameView persp;
+        persp.size = {1920, 1080};
+        persp.focal_length_mm = focal_length_mm;
+        const float focus = 5.0f;
+        const auto persp_intr = persp.getCameraIntrinsics();
+        const float ortho_scale = persp_intr.focal_y / focus;
+        const float vertical_extent = static_cast<float>(persp.size.y) / ortho_scale;
+
+        CameraOptics persp_optics{.focus_distance = focus,
+                                  .pupil_radius = lfs::vis::depthOfFieldPupilRadius(focal_length_mm, aperture_fstop, scene_units_per_meter),
+                                  .intrinsics = persp_intr};
+        FrameView ortho = persp;
+        ortho.orthographic = true;
+        ortho.ortho_scale = ortho_scale;
+        CameraOptics ortho_optics{.focus_distance = focus,
+                                  .pupil_radius = lfs::vis::depthOfFieldOrthoSlope(aperture_fstop, scene_units_per_meter, vertical_extent),
+                                  .intrinsics = ortho.getCameraIntrinsics(),
+                                  .orthographic = true};
+
+        const float persp_analytical = persp_optics.pupil_radius * persp_intr.focal_y / (focus * focus);
+        const float ortho_analytical = ortho_optics.pupil_radius * ortho_scale;
+        EXPECT_NEAR(ortho_analytical, persp_analytical, 1e-5f);
+
+        constexpr float dz = 1e-2f;
+        const float persp_slope = (persp_optics.circleOfConfusion(focus + dz) - persp_optics.circleOfConfusion(focus - dz)) / (2.0f * dz);
+        const float ortho_slope = (ortho_optics.circleOfConfusion(focus + dz) - ortho_optics.circleOfConfusion(focus - dz)) / (2.0f * dz);
+        EXPECT_NEAR(ortho_slope, persp_slope, 1e-3f);
+    }
+
     TEST(CameraOptics, ApertureLatticeKeepsDiskMoments) {
         const auto& samples = lfs::vis::apertureLattice();
         ASSERT_EQ(samples.size(), 60u);

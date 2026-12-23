@@ -1268,10 +1268,17 @@ namespace lfs::vis {
                 r[2][0], r[2][1], r[2][2], 0.0f,
                 0.0f, 0.0f, 0.0f, 1.0f};
             std::memcpy(push.cam_to_world, m, sizeof(push.cam_to_world));
-            push.intrinsics[0] = params.intrinsics.x;
-            push.intrinsics[1] = params.intrinsics.y;
-            push.intrinsics[2] = params.intrinsics.z;
-            push.intrinsics[3] = params.intrinsics.w;
+            if (params.orthographic) {
+                push.intrinsics[0] = params.ortho_shear.x;
+                push.intrinsics[1] = params.ortho_shear.y;
+                push.intrinsics[2] = 0.0f;
+                push.intrinsics[3] = 0.0f;
+            } else {
+                push.intrinsics[0] = params.intrinsics.x;
+                push.intrinsics[1] = params.intrinsics.y;
+                push.intrinsics[2] = params.intrinsics.z;
+                push.intrinsics[3] = params.intrinsics.w;
+            }
             push.viewport_exposure[0] = params.viewport_size.x;
             push.viewport_exposure[1] = params.viewport_size.y;
             push.viewport_exposure[2] = params.exposure;

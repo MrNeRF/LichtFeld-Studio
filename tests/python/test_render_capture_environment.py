@@ -579,14 +579,14 @@ for options, error in checks:
     else:
         raise AssertionError("Invalid supersampling export was accepted")
 s.depth_of_field = True
-lf.set_orthographic(True)
-assert lf.get_current_view().orthographic
+s.equirectangular = True
 try:
     lf.export_viewport_image({str(rejected)!r}, dof_supersampling=2)
 except ValueError as exc:
     assert "active depth of field" in str(exc), exc
 else:
-    raise AssertionError("Orthographic supersampling export was accepted")
+    raise AssertionError("Equirectangular supersampling export was accepted")
+s.equirectangular = False
 """)
     assert not rejected.exists()
 
@@ -754,9 +754,9 @@ rejects(ValueError, "opaque export", dof_samples=64, transparent=True)
 s.depth_of_field = False
 rejects(ValueError, "active depth of field", dof_samples=64)
 s.depth_of_field = True
-lf.set_orthographic(True)
+s.equirectangular = True
 rejects(ValueError, "active depth of field", dof_samples=64)
-lf.set_orthographic(False)
+s.equirectangular = False
 
 import threading
 finished = threading.Event()
@@ -778,6 +778,98 @@ assert not failure, failure
     finally:
         _settings(aperture_scene, split_view_mode=0)
     assert not rejected.exists()
+
+
+@pytest.mark.parametrize("backend", ["3dgs", "3dgut"])
+def test_orthographic_dof_live_and_exports(tmp_path, backend):
+    from PIL import Image, ImageFilter, ImageStat
+
+    model = tmp_path / "ortho-dof.ply"
+    _splat_fixture(model)
+    with isolated_app(tmp_path) as endpoint:
+        _tool(endpoint, "scene_load_ply", {"path": str(model)})
+        job = _tool(endpoint, "runtime_job_wait", {"job_id": "import.dataset", "timeout_ms": 60000})
+        assert job["success"], job
+        _editor(endpoint, f"""import lichtfeld as lf
+lf.set_camera((0, 0, 2), (0, 0, 0))
+lf.set_orthographic(True, extent_world=1.6)
+s = lf.get_render_settings()
+s.raster_backend = {backend!r}
+s.show_grid = False
+s.show_pivot = False
+s.show_coord_axes = False
+s.aperture_fstop = 1.0
+s.lens_scene_units_per_meter = 5.0
+s.focus_distance = 2.0
+s.depth_of_field = False
+assert lf.get_current_view().orthographic
+assert lf.viewport_depth_of_field_eligible()
+""")
+        pinhole_live = _image(endpoint)
+        _editor(endpoint, "s.depth_of_field = True")
+        focused_live = _image(endpoint)
+        assert _difference(focused_live, _image(endpoint)) == 0
+        _editor(endpoint, "s.focus_distance = 0.6")
+        near_live = _image(endpoint)
+        _editor(endpoint, "s.focus_distance = 3.5")
+        far_live = _image(endpoint)
+        width, height = focused_live.size
+        region = (width // 4, height // 4, 3 * width // 4, 3 * height // 4)
+
+        def edge_energy(image):
+            return ImageStat.Stat(image.convert("L").filter(ImageFilter.FIND_EDGES).crop(region)).mean[0]
+
+        assert edge_energy(focused_live) > edge_energy(near_live) * 1.1
+        assert edge_energy(focused_live) > edge_energy(far_live) * 1.1
+        _editor(endpoint, "s.depth_of_field = False")
+        assert _difference(pinhole_live, _image(endpoint)) == 0
+
+        def export(name, **options):
+            path = tmp_path / f"{name}.png"
+            args = ", ".join(f"{k}={v!r}" for k, v in options.items())
+            _editor(endpoint, f"lf.export_viewport_image({str(path)!r}, width=320, height=240, include_provenance=False{', ' + args if args else ''})")
+            with Image.open(path) as image:
+                assert image.size == (320, 240)
+                return image.convert("RGB")
+
+        pinhole = export("pinhole")
+        _editor(endpoint, "s.depth_of_field = True; s.focus_distance = 0.6")
+        mode_a = export("mode_a")
+        mode_a_ss = export("mode_a_ss", dof_supersampling=2)
+        mode_b = export("mode_b", dof_samples=64)
+        mode_b_repeat = export("mode_b_repeat", dof_samples=64)
+        assert mode_b.tobytes() == mode_b_repeat.tobytes()
+        assert _difference(pinhole, mode_a) > 0.5
+        assert _difference(pinhole, mode_b) > 0.5
+        assert _difference(mode_a, mode_a_ss) < 3.0
+        assert _difference(mode_a, mode_b) < 10.0
+
+        # Focused plane stays sharp with orthographic haze under dof_samples=64.
+        _editor(endpoint, """s.focus_distance = 2.0
+s.haze_enabled = True
+s.haze_mode = "fog"
+s.haze_color = (0.25, 0.55, 0.9)
+s.haze_visibility = 3
+s.haze_strength = 65
+s.haze_start = 0
+s.haze_variation = 0
+""")
+        focused_haze_a = export("focused_haze_a")
+        focused_haze_b = export("focused_haze_b", dof_samples=64)
+        assert _difference(focused_haze_a, focused_haze_b) < 1.0
+
+        # Geometry behind the eye plane (negative signed depth) still blurs cleanly.
+        _editor(endpoint, """s.haze_enabled = False
+lf.set_camera((0, 0, -2), (0, 0, -4))
+s.depth_of_field = False
+""")
+        neg_pinhole = export("neg_pinhole")
+        _editor(endpoint, "s.depth_of_field = True; s.focus_distance = 0.01")
+        neg_mode_a = export("neg_mode_a")
+        neg_mode_b = export("neg_mode_b", dof_samples=64)
+        assert _difference(neg_pinhole, neg_mode_a) > 0.5
+        assert _difference(neg_pinhole, neg_mode_b) > 0.5
+        assert _difference(neg_mode_a, neg_mode_b) < 10.0
 
 
 @pytest.fixture(params=[False, True], ids=["plain", "appearance"])

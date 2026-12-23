@@ -3265,8 +3265,7 @@ namespace lfs::vis {
         if (supersampling < 1 || supersampling > 4)
             throw std::invalid_argument("dof_supersampling must be between 1 and 4");
         const glm::ivec2 size{export_request.width, export_request.height};
-        if (export_request.mode == ExportPostProcessMode::Transparent ||
-            export_request.orthographic_override.value_or(false))
+        if (export_request.mode == ExportPostProcessMode::Transparent)
             return {};
         if (!isOnViewerThread() || vr_active_ || !rendering_manager_ || !window_manager_ ||
             !gui_manager_ || !scene_manager_ || size.x <= 0 || size.y <= 0) {
@@ -3307,6 +3306,12 @@ namespace lfs::vis {
                                                     render_extent.width, render_extent.height));
         }
 
+        const bool orthographic = export_request.orthographic_override.value_or(settings.orthographic);
+        settings.orthographic = orthographic;
+        if (export_request.ortho_scale_override &&
+            rendering::isValidRasterOrthoScale(*export_request.ortho_scale_override)) {
+            settings.ortho_scale = *export_request.ortho_scale_override;
+        }
         if (std::isfinite(export_request.focal_length_mm) && export_request.focal_length_mm > 0.0f)
             settings.focal_length_mm = export_request.focal_length_mm;
         if (export_request.mode == ExportPostProcessMode::Opaque)
@@ -3316,24 +3321,42 @@ namespace lfs::vis {
             .viewport = viewport_,
             .size = size,
             .reference_height = export_request.reference_height});
+        if (export_request.ortho_scale_override &&
+            rendering::isValidRasterOrthoScale(*export_request.ortho_scale_override)) {
+            aperture->viewport.ortho_scale_override.reset();
+        }
         const glm::ivec2 render_size = size * supersampling;
         aperture->viewport.setViewMatrix(export_request.rotation, export_request.translation);
         aperture->viewport.windowSize = render_size;
         aperture->viewport.frameBufferSize = render_size;
+        const int ortho_ref_height =
+            export_request.reference_height > 0 ? export_request.reference_height : render_size.y;
+        const float render_ortho_scale = aperture->viewport.rasterOrthoScale(
+            settings.ortho_scale, render_size.y, static_cast<float>(ortho_ref_height));
+        const float ortho_extent_world =
+            orthographic ? static_cast<float>(render_size.y) / rendering::sanitizeRasterOrthoScale(render_ortho_scale)
+                         : 0.0f;
         rendering::FrameView view;
         view.size = render_size;
         view.focal_length_mm = settings.focal_length_mm;
+        view.orthographic = orthographic;
+        view.ortho_scale = render_ortho_scale;
         aperture->lens = {.focus_distance = settings.focusDistanceForView(aperture->viewport.getViewMatrix()),
-                          .pupil_radius = settings.depthOfFieldPupilRadius(),
+                          .pupil_radius = orthographic ? settings.depthOfFieldOrthoSlope(ortho_extent_world)
+                                                       : settings.depthOfFieldPupilRadius(),
                           .intrinsics = view.getCameraIntrinsics(),
-                          .output_scale = static_cast<float>(scale)};
+                          .output_scale = static_cast<float>(scale),
+                          .orthographic = orthographic};
         if (sample_aperture) {
             const auto& samples = apertureLattice();
             aperture->samples.assign(samples.begin(), samples.end());
-            constexpr float largest_cell = 0.125f; // Half extent of a full lattice cell, in pupil radii.
-            const float background_radius = aperture->lens.circleOfConfusion(std::numeric_limits<float>::infinity()) / aperture->lens.output_scale;
-            if (largest_cell * background_radius > dof_schedule.radius_limit)
-                LOG_WARN("Depth of field export: the background blur of {:.0f} pixels is too wide to fill evenly", background_radius);
+            if (!orthographic) {
+                constexpr float largest_cell = 0.125f; // Half extent of a full lattice cell, in pupil radii.
+                const float background_radius =
+                    aperture->lens.circleOfConfusion(std::numeric_limits<float>::infinity()) / aperture->lens.output_scale;
+                if (largest_cell * background_radius > dof_schedule.radius_limit)
+                    LOG_WARN("Depth of field export: the background blur of {:.0f} pixels is too wide to fill evenly", background_radius);
+            }
         }
         aperture->revision = rendering_manager_->offscreenRevision(*scene_manager_, render_size.y, aperture->reference_height);
         return aperture;
@@ -3362,6 +3385,7 @@ namespace lfs::vis {
         viewport.setViewMatrix(viewport.getRotationMatrix(), camera.translation);
         auto lens = aperture.lens;
         lens.intrinsics = camera.intrinsics;
+        const glm::vec2 ortho_shear = several && lens.orthographic ? camera.ortho_shear : glm::vec2(0.0f);
         RenderingManager::VulkanMeshFrame mesh;
         const RenderingManager::RenderContext request{
             .viewport = viewport,
@@ -3374,7 +3398,9 @@ namespace lfs::vis {
             .offscreen_mesh_frame = &mesh,
             .offscreen_reference_height = aperture.reference_height,
             .offscreen_render_scale = lens.output_scale,
-            .intrinsics_override = several ? std::optional(camera.intrinsics) : std::nullopt};
+            .intrinsics_override = several && !lens.orthographic ? std::optional(camera.intrinsics) : std::nullopt,
+            .ortho_shear = ortho_shear,
+            .ortho_focus_distance = lens.focus_distance};
         VkClearValue clear{};
         clear.color.float32[3] = 1.f;
         VulkanContext::Frame frame{};
@@ -3393,7 +3419,8 @@ namespace lfs::vis {
         }
         aperture.frame_slots.insert(frame.frame_slot);
         if (!gui_manager_->recordOffscreenViewport(*context, frame, *offscreen_interop_, std::move(mesh),
-                                                   aperture.settings, viewport.getViewMatrix(), lens, sample.half_extent))
+                                                   aperture.settings, viewport.getViewMatrix(), lens,
+                                                   sample.half_extent, ortho_shear))
             throw std::runtime_error("Unable to compose the offscreen viewport with camera effects");
         const auto capture = context->captureAndEndActiveFrameRgba(false, several);
         if (!capture)

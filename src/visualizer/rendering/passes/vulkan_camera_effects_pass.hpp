@@ -22,6 +22,8 @@ namespace lfs::vis {
     struct CameraDepthOfField {
         CameraOptics lens; // Without intrinsics, the pass derives them from its target size.
         float focal_length_mm = 0.0f;
+        float ortho_extent_world = 0.0f; // Vertical world extent (scene units) when deriving orthographic intrinsics.
+        glm::vec2 ortho_shear{0.0f};     // Oblique orthographic ray tilt (right, up per unit axial depth offset).
         float near_plane = 0.0f;
         float far_plane = 0.0f;
         glm::vec2 chromatic{0.0f};

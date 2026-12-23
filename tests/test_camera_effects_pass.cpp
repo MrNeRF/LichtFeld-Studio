@@ -6,6 +6,7 @@
 #include "diagnostics/vram_profiler.hpp"
 #include "rendering/frame_contract.hpp"
 #include "rendering/passes/vulkan_viewport_pass.hpp"
+#include "rendering/rendering_types.hpp"
 #include "window/vulkan_context.hpp"
 
 #include <SDL3/SDL.h>
@@ -525,5 +526,153 @@ namespace {
             ASSERT_GT(mean, 0.0);
             EXPECT_LE(std::sqrt(squares / count - mean * mean) / mean, 0.05);
         }
+    }
+
+    TEST_F(CameraEffectsPassTest, OrthographicBlursBothSidesAndBehindTheEyePlane) {
+        constexpr float ortho_scale = 80.0f;
+        const auto render_ortho = [&](const float focus_distance, const float blur_radius, const float output_scale = 1.0f) {
+            return render(0.0f, 0.0f, 0.0f, output_scale, [&](FrameView& view, CameraDepthOfField& dof) {
+                view.orthographic = true;
+                view.ortho_scale = ortho_scale;
+                view.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
+                dof.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
+                dof.lens.orthographic = true;
+                dof.lens.intrinsics = view.getCameraIntrinsics();
+                if (blur_radius > 0.0f) {
+                    dof.lens.focus_distance = focus_distance;
+                    const float delta = std::abs(distance - focus_distance);
+                    dof.lens.pupil_radius = blur_radius / (ortho_scale * std::max(delta, 1.0f));
+                }
+            });
+        };
+
+        for (const auto [wall_distance, focus_distance] : {std::pair(10.0f, 5.0f),
+                                                           std::pair(5.0f, 10.0f),
+                                                           std::pair(-2.0f, -7.0f),
+                                                           std::pair(-7.0f, -2.0f),
+                                                           std::pair(-3.0f, 0.0f)}) {
+            for (const float output_scale : {1.0f, 2.0f}) {
+                SCOPED_TRACE(testing::Message() << "ortho wall " << wall_distance << ", focus " << focus_distance
+                                                << ", supersampling " << output_scale);
+                placeWall(wall_distance);
+                const auto sharp = render_ortho(0.0f, 0.0f);
+                const int bright = brightness(sharp, -2.0f);
+                const int dark = brightness(sharp, 2.0f);
+                ASSERT_GT(bright, dark + 60);
+
+                const auto blurred = render_ortho(focus_distance, radius, output_scale);
+                ASSERT_TRUE(recorded);
+                ASSERT_EQ(blurred.rgba.size(), sharp.rgba.size());
+                EXPECT_NEAR(brightness(blurred, -1.35f * radius), bright, 1);
+                EXPECT_NEAR(brightness(blurred, 1.35f * radius), dark, 1);
+                EXPECT_LT(brightness(blurred, -0.6f * radius), bright - 4);
+                EXPECT_GT(brightness(blurred, 0.6f * radius), dark + 8);
+                const float middle = 0.5f * (light(brightness(blurred, -0.5f)) + light(brightness(blurred, 0.5f)));
+                EXPECT_NEAR(middle, 0.5f * (light(bright) + light(dark)), 0.02f);
+            }
+        }
+
+        // Focus plane stays pixel-exact even behind the eye plane.
+        for (const float focused : {-3.0f, 0.0f, 5.0f}) {
+            SCOPED_TRACE(testing::Message() << "ortho focused at " << focused);
+            placeWall(focused);
+            const auto sharp = render_ortho(0.0f, 0.0f);
+            const auto in_focus = render_ortho(focused, radius);
+            ASSERT_TRUE(recorded);
+            EXPECT_EQ(in_focus.rgba, sharp.rgba);
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, OrthographicApertureSamplesAverageToTheLensDisk) {
+        constexpr float disk = 16.0f;
+        constexpr float ortho_scale = 80.0f;
+        for (const auto [wall_distance, focus_distance] : {std::pair(10.0f, 5.0f),
+                                                           std::pair(5.0f, 10.0f),
+                                                           std::pair(5.0f, 5.0f),
+                                                           std::pair(-6.0f, -1.0f),
+                                                           std::pair(-2.0f, -2.0f)}) {
+            SCOPED_TRACE(testing::Message() << "ortho wall " << wall_distance << ", focus " << focus_distance);
+            placeWall(wall_distance);
+            const auto sharp = render(0.0f, 0.0f, 0.0f, 1.0f, [&](FrameView& view, CameraDepthOfField& dof) {
+                view.orthographic = true;
+                view.ortho_scale = ortho_scale;
+                view.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
+                dof.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
+                dof.lens.orthographic = true;
+            });
+            const bool focused = wall_distance == focus_distance;
+            const auto row = static_cast<std::size_t>(sharp.height / 2) * static_cast<std::size_t>(sharp.width);
+            std::vector<double> sum(static_cast<std::size_t>(sharp.width));
+            for (const auto& sample : lfs::vis::apertureLattice()) {
+                const auto image = render(0.0f, 0.0f, 0.0f, 1.0f, [&](FrameView& view, CameraDepthOfField& dof) {
+                    view.orthographic = true;
+                    view.ortho_scale = ortho_scale;
+                    view.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
+                    dof.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
+                    dof.lens.orthographic = true;
+                    dof.lens.focus_distance = focus_distance;
+                    dof.lens.intrinsics = view.getCameraIntrinsics();
+                    dof.lens.pupil_radius = focused ? 0.05f : disk / (ortho_scale * std::abs(wall_distance - focus_distance));
+                    const auto camera = dof.lens.apertureCamera(view.rotation, view.translation, sample.position);
+                    view.ortho_shear = camera.ortho_shear;
+                    view.ortho_focus_distance = focus_distance;
+                    dof.ortho_shear = camera.ortho_shear;
+                    dof.half_extent = sample.half_extent;
+                });
+                ASSERT_TRUE(recorded);
+                for (std::size_t x = 0; x < sum.size(); ++x)
+                    sum[x] += sample.weight * light(image.rgba[(row + x) * 4]);
+            }
+            const float bright = light(brightness(sharp, -40.0f));
+            const float dark = light(brightness(sharp, 40.0f));
+            for (int k = -30; k < 30; ++k) {
+                const double share = focused ? (k < 0 ? 1.0 : 0.0) : diskShare((k + 0.5) / disk);
+                const double coverage = (sum[static_cast<std::size_t>(sharp.width / 2 + k)] - dark) / (bright - dark);
+                EXPECT_NEAR(coverage, share, focused ? 0.005 : 0.02) << "pixel " << k;
+            }
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, OrthographicHazeUsesLinearDepth) {
+        constexpr float ortho_scale = 80.0f;
+        const auto render_haze = [&](const float wall_distance, const float haze_start) {
+            placeWall(wall_distance);
+            return render(0.0f, 0.0f, 1.0f, 1.0f, [&](FrameView& view, CameraDepthOfField& dof) {
+                view.orthographic = true;
+                view.ortho_scale = ortho_scale;
+                view.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
+                dof.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
+                dof.lens.orthographic = true;
+                dof.ortho_extent_world = static_cast<float>(view.size.y) / ortho_scale;
+                dof.atmosphere = {haze_start, 0.05f, 1.0f, 0.0f};
+            });
+        };
+        placeWall(10.0f);
+        const auto plain = render(0.0f, 0.0f, 0.0f, 1.0f, [&](FrameView& view, CameraDepthOfField&) {
+            view.orthographic = true;
+            view.ortho_scale = ortho_scale;
+            view.near_plane = lfs::rendering::ORTHO_NEAR_PLANE;
+        });
+        const auto clear = render_haze(3.0f, 10.0f);
+        const auto behind_eye = render_haze(-5.0f, 0.0f);
+        const auto hazy = render_haze(3.0f, 0.0f);
+        const auto farther = render_haze(20.0f, 0.0f);
+        EXPECT_NEAR(brightness(clear, 40.0f), brightness(plain, 40.0f), 1);
+        EXPECT_NEAR(brightness(behind_eye, 40.0f), brightness(plain, 40.0f), 1);
+        EXPECT_GT(brightness(hazy, 40.0f), brightness(plain, 40.0f) + 20);
+        EXPECT_GT(brightness(farther, 40.0f), brightness(hazy, 40.0f) + 20);
+    }
+
+    TEST(CameraEffectsSettingsTest, LockedFocusPointSupportsSignedOrthographicDepth) {
+        lfs::vis::RenderSettings settings;
+        settings.focus_point_locked = true;
+        settings.focus_distance = 5.0f;
+        settings.focus_point = {0.0f, 0.0f, 3.0f}; // Axial depth -3.0 for an identity view.
+        settings.orthographic = false;
+        EXPECT_FLOAT_EQ(settings.focusDistanceForView(glm::mat4(1.0f)), 5.0f);
+        settings.orthographic = true;
+        EXPECT_FLOAT_EQ(settings.focusDistanceForView(glm::mat4(1.0f)), -3.0f);
+        settings.focus_point = {0.0f, 0.0f, 0.0f};
+        EXPECT_FLOAT_EQ(settings.focusDistanceForView(glm::mat4(1.0f)), 0.0f);
     }
 } // namespace
