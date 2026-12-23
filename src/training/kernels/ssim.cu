@@ -4172,17 +4172,17 @@ namespace lfs::training::kernels {
                     const dim3 extended(grid.x, last - first, N), interior(grid.x, end - start, N);
                     const int band_rows = std::min(H, last * BLOCK_Y) - first * BLOCK_Y;
                     BlurBand band{first * BLOCK_Y, band_rows * W, first * BLOCK_Y};
-                    const auto forward = [&](auto two_renders) {
-                        blurTolerantForwardCUDA<decltype(two_renders)::value, Masked, R, TargetT, MaskT><<<extended, block, 0, stream>>>(
+                    const auto forward = [&](auto two_renders, auto use_mask) {
+                        blurTolerantForwardCUDA<decltype(two_renders)::value, decltype(use_mask)::value, R, TargetT, MaskT><<<extended, block, 0, stream>>>(
                             H, W, C, ssim_weight, corrected_view, raw_view, y, m, centers, band, taps, sharp, blurred,
                             aws.ssim_map.is_valid() ? aws.ssim_map.template ptr<float>() : nullptr,
                             aws.cs_map.is_valid() ? aws.cs_map.template ptr<float>() : nullptr, blend_map);
                         LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim.blur_tolerant_forward");
                     };
                     if (decoupled)
-                        forward(std::true_type{});
+                        forward(std::true_type{}, std::bool_constant<Masked>{});
                     else
-                        forward(std::false_type{});
+                        forward(std::false_type{}, std::bool_constant<Masked>{});
                     launch_l1_ssim_band_sums(corrected_view, y, blend_map, loss_centers, ssim_weight, loss_sums,
                                              {.N = N, .C = C, .H = H, .W = W, .map_first_row = first * BLOCK_Y, .map_rows = band_rows, .first_tile_row = start, .tile_rows = end - start},
                                              stream);
