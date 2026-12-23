@@ -1347,7 +1347,7 @@ namespace fast_lfs::rasterization::kernels::forward {
 
     // blend_quadrant_cu with a depth channel: the same layout and coverage record, and the depth
     // arithmetic of blend_cu<false, true>. A separate kernel leaves the RGB one as it is.
-    __global__ void __launch_bounds__(64, 16) blend_quadrant_depth_cu(
+    static __global__ void __launch_bounds__(64, 16) blend_quadrant_depth_cu(
         const uint2* __restrict__ tile_instance_ranges,
         const uint* __restrict__ tile_order,
         const uint* __restrict__ instance_primitive_indices,
