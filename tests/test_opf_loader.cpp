@@ -462,6 +462,10 @@ TEST_F(OpfLoaderTest, UsesCalibratedIntrinsicsAndAcceptsOpf10WithoutDistortionTy
     EXPECT_EQ(cam.camera_model_type(), lfs::core::CameraModelType::PINHOLE);
     EXPECT_EQ(cam.camera_width(), 640);
     EXPECT_EQ(cam.camera_height(), 480);
+    ASSERT_TRUE(cam.is_undistort_precomputed());
+    EXPECT_FALSE(cam.is_undistort_prepared());
+    EXPECT_FLOAT_EQ(cam.undistort_params().src_fx, 985.5f);
+    EXPECT_FLOAT_EQ(cam.undistort_params().src_cx, 322.25f);
 
     const auto rad = cam.radial_distortion().cpu();
     const auto tan = cam.tangential_distortion().cpu();

@@ -4588,6 +4588,8 @@ namespace lfs::vis {
                     snap.radial_distortion = cloneCpuTensor(cam->radial_distortion());
                     snap.tangential_distortion = cloneCpuTensor(cam->tangential_distortion());
                     snap.camera_model_type = cam->camera_model_type();
+                    if (cam->is_undistort_precomputed())
+                        snap.undistort = cam->undistort_params();
                     snap.image_name = cam->image_name();
                     snap.image_path = cam->image_path();
                     snap.mask_path = cam->mask_path();
@@ -4769,6 +4771,8 @@ namespace lfs::vis {
                             snap.depth_path,
                             snap.normal_path);
                         cam->set_has_alpha(snap.has_alpha);
+                        if (snap.undistort)
+                            cam->adopt_undistortion(*snap.undistort);
                         cam->set_has_image(snap.has_image);
                         cam->set_capture_seconds(snap.capture_seconds);
                         cam->set_extra_mask_paths(snap.extra_mask_paths);

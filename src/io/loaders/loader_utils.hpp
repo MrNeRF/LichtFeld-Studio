@@ -318,6 +318,18 @@ namespace lfs::io {
         PriorResolutionSummary prior_resolutions;
         std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
         cameras.reserve(camera_infos.size());
+        using CalibrationKey = std::tuple<float, float, float, float, int, int,
+                                          lfs::core::CameraModelType, std::vector<float>, std::vector<float>>;
+        std::map<CalibrationKey, std::optional<lfs::core::UndistortParams>> preview_lenses;
+        const auto coefficients = [](const lfs::core::Tensor& tensor) {
+            std::vector<float> result;
+            if (tensor.is_valid() && tensor.numel() != 0) {
+                const auto data = tensor.cpu().contiguous();
+                const auto* values = data.ptr<float>();
+                result.assign(values, values + data.numel());
+            }
+            return result;
+        };
 
         for (size_t i = 0; i < camera_infos.size(); ++i) {
             if ((i % 64) == 0)
@@ -520,6 +532,28 @@ namespace lfs::io {
                 preserve_camera_id ? static_cast<int>(info._camera_ID) : 0,
                 depth_path,
                 normal_path);
+            if (cam->has_distortion()) {
+                // Transforms permits per-frame overrides, so camera IDs alone
+                // cannot identify the lens used by the photo and GT renderer.
+                const auto [lens, inserted] = preview_lenses.try_emplace(CalibrationKey{
+                    info._focal_x, info._focal_y, info._center_x, info._center_y,
+                    info._width, info._height, info._camera_model_type,
+                    coefficients(info._radial_distortion), coefficients(info._tangential_distortion)});
+                if (inserted) {
+                    try {
+                        cam->precompute_undistortion();
+                        lens->second = cam->undistort_params();
+                        if (lens->second->crop_solve_failed)
+                            LOG_WARN("Preview rectification could not determine a crop for '{}'", info._image_name);
+                    } catch (const std::invalid_argument& error) {
+                        LOG_WARN("Preview rectification unavailable for '{}': {}", info._image_name, error.what());
+                    } catch (const std::runtime_error& error) {
+                        LOG_WARN("Preview rectification failed for '{}': {}", info._image_name, error.what());
+                    }
+                } else if (lens->second) {
+                    cam->adopt_undistortion(*lens->second);
+                }
+            }
             cam->set_prior_sizes(depth_size, normal_size);
             cam->set_has_image(info._has_image);
             cameras.push_back(std::move(cam));

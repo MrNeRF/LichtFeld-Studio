@@ -4328,6 +4328,8 @@ namespace lfs::slam {
         std::vector<io::ColmapBinaryCameraRecord> persistent_cameras;
         std::vector<io::ColmapBinaryImageRecord> persistent_images;
         std::map<std::tuple<uint32_t, int, int>, uint32_t> persistent_camera_ids;
+        std::map<std::tuple<uint32_t, int, int>, std::optional<core::UndistortParams>> preview_lenses;
+        std::optional<bool> preview_cuda_available;
         glm::dvec3 cam_centroid(0.0);
         glm::dvec3 cam_min(std::numeric_limits<double>::infinity());
         glm::dvec3 cam_max(-std::numeric_limits<double>::infinity());
@@ -4595,6 +4597,32 @@ namespace lfs::slam {
                 actual_h,
                 static_cast<int>(out_cameras.size()),
                 static_cast<int>(img.camera_id));
+            if (cam_obj->has_distortion()) {
+                // A SLAM frame can share its calibration with many other poses.
+                // Keep the rectification ready for previews without applying it to training.
+                const auto [lens, inserted] =
+                    preview_lenses.try_emplace(std::tuple{img.camera_id, actual_w, actual_h});
+                if (!preview_cuda_available) {
+                    int devices = 0;
+                    preview_cuda_available = cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
+                }
+                if (inserted) {
+                    if (*preview_cuda_available) {
+                        try {
+                            cam_obj->precompute_undistortion();
+                            lens->second = cam_obj->undistort_params();
+                            if (lens->second->crop_solve_failed)
+                                LOG_WARN("SLAM camera {} preview rectification could not determine a crop", img.camera_id);
+                        } catch (const std::invalid_argument& error) {
+                            LOG_WARN("SLAM camera {} preview rectification unavailable: {}", img.camera_id, error.what());
+                        } catch (const std::runtime_error& error) {
+                            LOG_WARN("SLAM camera {} preview rectification failed: {}", img.camera_id, error.what());
+                        }
+                    }
+                } else if (lens->second) {
+                    cam_obj->adopt_undistortion(*lens->second);
+                }
+            }
             if (in_memory_mask.is_valid())
                 cam_obj->set_mask_tensor(std::move(in_memory_mask));
             if (deferred_frame_mask)

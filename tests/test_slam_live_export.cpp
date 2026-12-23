@@ -3248,7 +3248,7 @@ TEST(SlamQualityPolish, RigSeedMatchesSingleLensDensityAndKeepsNearLandmarks) {
     }
     // Exceeds the 360k dense pruning budget so both flat-ratio pruning and near-landmark retention run.
     constexpr size_t kSide = 650;
-    std::vector<float> points, normals, near, tracks_parallax;
+    std::vector<float> points, normals, near_points, tracks_parallax;
     points.reserve(kSide * kSide * 3);
     normals.reserve(kSide * kSide * 3);
     for (size_t i = 0; i < kSide * kSide; ++i) {
@@ -3261,10 +3261,10 @@ TEST(SlamQualityPolish, RigSeedMatchesSingleLensDensityAndKeepsNearLandmarks) {
     // A well-triangulated object next to the path, inside the range the plain supplement drops.
     constexpr size_t kNear = 600;
     for (size_t i = 0; i < kNear; ++i) {
-        near.insert(near.end(), {0.5f + float(i % 20) * 0.015f, float(i / 20) * 0.015f - 0.2f, 0.4f});
+        near_points.insert(near_points.end(), {0.5f + float(i % 20) * 0.015f, float(i / 20) * 0.015f - 0.2f, 0.4f});
         tracks_parallax.push_back(8.0f);
     }
-    snap.points = lfs::core::Tensor::from_vector(near, {kNear, 3}, lfs::core::Device::CPU);
+    snap.points = lfs::core::Tensor::from_vector(near_points, {kNear, 3}, lfs::core::Device::CPU);
     snap.colors = lfs::core::Tensor::full({kNear, 3}, 0.5f, lfs::core::Device::CPU);
     snap.point_track_lengths = lfs::core::Tensor::full({kNear}, 8, lfs::core::Device::CPU, lfs::core::DataType::Int32);
     snap.point_parallax_deg = lfs::core::Tensor::from_vector(tracks_parallax, {kNear}, lfs::core::Device::CPU);
@@ -3945,6 +3945,28 @@ TEST_F(PersistentSlamHandoffTest, WritesTheIntrinsicsUsedByTheInMemoryCamera) {
         EXPECT_FLOAT_EQ(saved[i]->focal_y(), memory[i]->focal_y());
         EXPECT_FLOAT_EQ(saved[i]->center_x(), memory[i]->center_x());
         EXPECT_FLOAT_EQ(saved[i]->center_y(), memory[i]->center_y());
+    }
+}
+
+TEST_F(PersistentSlamHandoffTest, PrecomputesDistortedPreviewWithoutPreparingTrainingCamera) {
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
+        GTEST_SKIP() << "CUDA device required to compute rectification";
+
+    state.fisheye = true;
+    state.radial_distortion = {0.01, -0.02, 0.003, -0.001};
+    const auto built = lfs::slam::buildLoadedSceneFromSnapshot(state, staging);
+    const auto& cameras = std::get<lfs::io::LoadedScene>(built.load_result.data).cameras;
+    ASSERT_EQ(cameras.size(), 2u);
+    for (const auto& camera : cameras) {
+        EXPECT_EQ(camera->camera_model_type(), lfs::core::CameraModelType::FISHEYE);
+        ASSERT_TRUE(camera->is_undistort_precomputed());
+        EXPECT_FALSE(camera->is_undistort_prepared());
+        EXPECT_FLOAT_EQ(camera->focal_x(), 24.0f);
+        EXPECT_EQ(camera->camera_width(), 32);
+        EXPECT_EQ(camera->undistort_params().src_width, 32);
+        EXPECT_FLOAT_EQ(camera->undistort_params().distortion[0], 0.01f);
+        EXPECT_EQ(camera->undistort_params().dst_width, cameras.front()->undistort_params().dst_width);
     }
 }
 

@@ -587,6 +587,7 @@ namespace lfs::vis {
             lfs::core::Tensor radial_distortion;
             lfs::core::Tensor tangential_distortion;
             lfs::core::CameraModelType camera_model_type = lfs::core::CameraModelType::PINHOLE;
+            std::optional<lfs::core::UndistortParams> undistort;
             std::string image_name;
             std::filesystem::path image_path;
             std::filesystem::path mask_path;
