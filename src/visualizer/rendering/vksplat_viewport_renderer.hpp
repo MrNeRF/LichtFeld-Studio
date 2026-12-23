@@ -219,6 +219,9 @@ namespace lfs::vis {
         // Release viewer-owned scratch after an idle boundary. Shared training
         // scratch is released only when the caller explicitly permits it.
         void releaseScratchOnIdle(bool release_shared, bool allow_shared_reclaim = false);
+        // Lets the trainer reclaim the viewer's shared prefix again without
+        // releasing private scratch. The next viewer render clears it.
+        void markSharedScratchReclaimEligible() noexcept;
         // Retain the next idle arena window after a bounded contention timeout.
         // The arena also expires the request, so an abandoned retry cannot stall
         // training indefinitely.
@@ -234,6 +237,9 @@ namespace lfs::vis {
         // whether the arena can be claimed immediately.
         [[nodiscard]] bool pollOrReserveArenaForRender(bool is_explicit_edit,
                                                        bool trainer_actively_running = true);
+        // Smoothed time a passive training preview waits for the arena, during
+        // which training starts no new step.
+        [[nodiscard]] double passiveHandoffWaitMs() const noexcept { return passive_handoff_wait_ms_; }
         // Coordinates a multi-panel split-view render during live training as a
         // single shared-scratch arena turn so the left panel cannot starve the
         // right panel behind its own GPU release event.
@@ -994,6 +1000,12 @@ namespace lfs::vis {
         cudaStream_t render_stream_ = nullptr;
         std::uint64_t arena_handoff_token_ = 0;
         std::chrono::steady_clock::time_point handoff_wait_started_at_{};
+        std::chrono::steady_clock::time_point passive_handoff_wait_started_at_{};
+        double passive_handoff_wait_ms_ = 0.0;
+        // The parked preview's wait is recorded; its render polls the arena once more.
+        bool passive_handoff_wait_recorded_ = false;
+        void resetPassiveHandoffWait() noexcept;
+        void recordPassiveHandoffPoll(bool ready, std::chrono::steady_clock::time_point now) noexcept;
         bool camera_navigating_ = false;
 
         std::function<void(std::uint64_t)> live_submit_callback_;

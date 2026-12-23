@@ -2309,7 +2309,8 @@ namespace lfs::io::project {
                           const ProjectDocumentOpenOptions& options) {
         const auto open_started =
             std::chrono::steady_clock::now();
-        auto normalized = options.retained_source ? lfs::Result<std::filesystem::path>(options.retained_source->path()) : normalized_absolute_path(path);
+        auto normalized = normalized_absolute_path(
+            options.retained_source ? options.retained_source->path() : path);
         if (!normalized) {
             return std::move(normalized).error();
         }

@@ -3726,6 +3726,95 @@ namespace {
                 source));
     }
 
+    struct CurrentPathGuard {
+        explicit CurrentPathGuard(const fs::path& path) : previous(fs::current_path()) {
+            fs::current_path(path);
+        }
+        CurrentPathGuard(const CurrentPathGuard&) = delete;
+        CurrentPathGuard& operator=(const CurrentPathGuard&) = delete;
+        ~CurrentPathGuard() {
+            std::error_code ignored;
+            fs::current_path(previous, ignored);
+        }
+
+        fs::path previous;
+    };
+
+    TEST(ProjectDocumentTest, RetainedSourceOpenedByRelativePathSavesRepeatedly) {
+        TemporaryDirectory temporary;
+        const fs::path relative_path = "relative.licht";
+        const auto absolute_path = fs::canonical(temporary.path) / relative_path;
+        ASSERT_TRUE(make_empty_document(fixed_uuid(19520), 100)->save(absolute_path, save_options(19521, 200)));
+
+        // Declared after the directory, so the working directory is restored before the directory is removed.
+        const CurrentPathGuard working_directory(temporary.path);
+        const auto reader = require_result(ProjectReader::open(relative_path));
+        ASSERT_TRUE(reader.path().is_relative());
+        ASSERT_EQ(reader.commit().generation, 1u);
+        auto document = require_result_ptr(ProjectDocument::open(
+            relative_path, {.defer_geometry_payloads = true, .retained_source = &reader}));
+        ASSERT_TRUE(document->source_path());
+        EXPECT_EQ(*document->source_path(), absolute_path);
+
+        require_status(document->set_license(ProjectLicense{"CC BY", "First save"}));
+        const auto first = document->save(relative_path, save_options(19524, 300));
+        ASSERT_TRUE(first) << lfs::format_for_developer(first.error());
+        EXPECT_EQ(first->generation, 2u);
+
+        require_status(document->set_license(ProjectLicense{"CC BY", "Second save"}));
+        const auto second = document->save(relative_path, save_options(19527, 400));
+        ASSERT_TRUE(second) << lfs::format_for_developer(second.error());
+        EXPECT_EQ(second->generation, 3u);
+        ASSERT_TRUE(document->source_path());
+        EXPECT_EQ(*document->source_path(), absolute_path);
+        EXPECT_FALSE(document->dirty());
+
+        const auto saved_reader = require_result(ProjectReader::open(absolute_path));
+        EXPECT_EQ(saved_reader.commit().generation, 3u);
+        EXPECT_EQ(saved_reader.commit().commit_uuid, second->commit_uuid);
+        require_status(saved_reader.verify_all());
+        const auto reopened = require_result_ptr(ProjectDocument::open(absolute_path));
+        EXPECT_EQ(reopened->project_uuid(), fixed_uuid(19520));
+        EXPECT_EQ(require_result(reopened->project().license()),
+                  (std::optional{ProjectLicense{"CC BY", "Second save"}}));
+    }
+
+#ifndef _WIN32
+    TEST(ProjectDocumentTest, RetainedSourceOpenedThroughSymlinkedDirectorySaves) {
+        TemporaryDirectory temporary;
+        const auto directory = temporary.path / "projects";
+        const auto link = temporary.path / "projects-link";
+        fs::create_directory(directory);
+        fs::create_directory_symlink(directory, link);
+        const auto real_path = fs::canonical(directory) / "linked.licht";
+        const auto symlink_path = link / "linked.licht";
+        ASSERT_TRUE(make_empty_document(fixed_uuid(19530), 100)->save(real_path, save_options(19531, 200)));
+
+        const auto reader = require_result(ProjectReader::open(symlink_path));
+        ASSERT_EQ(reader.path(), symlink_path);
+        ASSERT_EQ(reader.commit().generation, 1u);
+        auto document = require_result_ptr(ProjectDocument::open(
+            symlink_path, {.defer_geometry_payloads = true, .retained_source = &reader}));
+        ASSERT_TRUE(document->source_path());
+        EXPECT_EQ(*document->source_path(), real_path);
+
+        require_status(document->set_license(ProjectLicense{"CC BY", "Saved through a link"}));
+        const auto saved = document->save(symlink_path, save_options(19534, 300));
+        ASSERT_TRUE(saved) << lfs::format_for_developer(saved.error());
+        EXPECT_EQ(saved->generation, 2u);
+        EXPECT_FALSE(document->dirty());
+        EXPECT_TRUE(fs::is_symlink(link));
+
+        const auto saved_reader = require_result(ProjectReader::open(real_path));
+        EXPECT_EQ(saved_reader.commit().commit_uuid, saved->commit_uuid);
+        require_status(saved_reader.verify_all());
+        const auto reopened = require_result_ptr(ProjectDocument::open(symlink_path));
+        EXPECT_EQ(reopened->project_uuid(), fixed_uuid(19530));
+        EXPECT_EQ(require_result(reopened->project().license()),
+                  (std::optional{ProjectLicense{"CC BY", "Saved through a link"}}));
+    }
+#endif
+
     TEST(ProjectDocumentTest,
          SaveAsCanAssignNewProjectIdentityAndRekeySingletons) {
         TemporaryDirectory temporary;

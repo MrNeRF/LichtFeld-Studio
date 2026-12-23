@@ -481,11 +481,13 @@ namespace lfs::vis {
             using OwnerRunner = std::function<void(std::function<void()>)>;
 
             explicit TrainingSceneInitializationRollback(lfs::core::Scene& scene,
-                                                         OwnerRunner run_on_owner = {})
+                                                         OwnerRunner run_on_owner = {},
+                                                         std::function<void()> release_gpu_before_restore = {})
                 : scene(&scene),
                   initial_point_cloud(scene.getInitialPointCloud()),
                   point_cloud_modified(scene.isPointCloudModified()),
-                  run_on_owner(std::move(run_on_owner)) {
+                  run_on_owner(std::move(run_on_owner)),
+                  release_gpu_before_restore(std::move(release_gpu_before_restore)) {
                 const auto* const model_node =
                     scene.getNodeByUuid(scene.getTrainingModelNodeUuid());
                 // Training starts from the dataset over a transient preview
@@ -495,8 +497,13 @@ namespace lfs::vis {
                 } else if (model_node && model_node->model) {
                     had_model = true;
                     model_name = model_node->name;
+                    // Kept in host memory: a second device copy would raise the
+                    // VRAM peak while the training storage is allocated.
+                    const auto& means = model_node->model->means_raw();
+                    original_model_device =
+                        means.is_valid() ? means.device() : lfs::core::Device::CUDA;
                     original_model = std::make_unique<lfs::core::SplatData>(
-                        model_node->model->clone());
+                        model_node->model->to(lfs::core::Device::CPU));
                 }
 
                 for (const auto& camera : scene.getAllCameras()) {
@@ -540,7 +547,14 @@ namespace lfs::vis {
                 }
             }
 
-            void commit() noexcept { committed = true; }
+            void commit() noexcept {
+                committed = true;
+                original_model.reset();
+                point_cloud.reset();
+                crop_volumes.clear();
+                initial_point_cloud.reset();
+                camera_splits.clear();
+            }
             std::optional<core::Scene::RestoreNodeDesc> takePointCloud() { return std::exchange(point_cloud, std::nullopt); }
             core::Uuid pointCloudParent() const { return point_cloud_parent; }
             bool pointCloudWasModified() const { return point_cloud_modified; }
@@ -577,6 +591,113 @@ namespace lfs::vis {
                 return result;
             }
 
+            void releaseDeviceStorage() noexcept {
+                if (!release_gpu_before_restore) {
+                    return;
+                }
+                try {
+                    release_gpu_before_restore();
+                } catch (const std::exception& error) {
+                    LOG_ERROR("Training rollback could not release the training storage: {}", error.what());
+                } catch (...) {
+                    LOG_ERROR("Training rollback could not release the training storage");
+                }
+            }
+
+            // Leaves the host copy intact, so a failed upload loses nothing.
+            [[nodiscard]] std::unique_ptr<lfs::core::SplatData> uploadOriginalModel() const {
+                const auto allocator = makeViewerSplatTensorAllocator(/*preserve_float_shN=*/true);
+                if (!allocator) {
+                    return std::make_unique<lfs::core::SplatData>(
+                        original_model->to(lfs::core::Device::CUDA));
+                }
+                // The viewport draws only Vulkan-external tensors. Moving them one by one
+                // from host memory avoids a second full copy on a device that just ran out.
+                auto restored = std::make_unique<lfs::core::SplatData>(
+                    original_model->to(lfs::core::Device::CPU));
+                lfs::core::param::TrainingParameters params;
+                params.optimization.max_cap = 0;
+                if (auto migrated = lfs::training::migrateTrainingModelToAllocator(params, *restored, allocator);
+                    !migrated) {
+                    throw std::runtime_error(migrated.error());
+                }
+                for (auto* const tensor :
+                     {&restored->deleted(), &restored->_densification_info, &restored->_max_screen_share}) {
+                    if (tensor->is_valid()) {
+                        *tensor = tensor->to(lfs::core::Device::CUDA);
+                    }
+                }
+                return restored;
+            }
+
+            void restoreOriginalModel() {
+                // Observers see one change. The node is empty in between, which must
+                // not resize the selection.
+                lfs::core::Scene::Transaction transaction(*scene);
+                std::unique_ptr<lfs::core::SplatData> replaced;
+                {
+                    lfs::core::Scene::Transaction staging(*scene, /*transient=*/true);
+                    replaced = scene->swapNodeModel(model_name, nullptr);
+                }
+                // Frees the tensors but keeps the object: the strategy of a resumed
+                // trainer still points at it.
+                if (replaced) {
+                    *replaced = lfs::core::SplatData{};
+                }
+                releaseDeviceStorage();
+
+                const auto install = [&](std::unique_ptr<lfs::core::SplatData> model) {
+                    if (replaced) {
+                        *replaced = std::move(*model);
+                        model = std::move(replaced);
+                    }
+                    scene->replaceNodeModel(model_name, std::move(model));
+                };
+                if (original_model_device != lfs::core::Device::CUDA) {
+                    install(std::move(original_model));
+                    return;
+                }
+
+                std::unique_ptr<lfs::core::SplatData> uploaded;
+                std::string upload_error;
+                try {
+                    uploaded = uploadOriginalModel();
+                } catch (const std::exception& error) {
+                    upload_error = error.what();
+                    LOG_ERROR("Training rollback could not copy model '{}' back to the device; "
+                              "keeping it in host memory: {}",
+                              model_name, upload_error);
+                } catch (...) {
+                    upload_error = "unknown error";
+                    LOG_ERROR("Training rollback could not copy model '{}' back to the device; "
+                              "keeping it in host memory: {}",
+                              model_name, upload_error);
+                }
+                if (uploaded) {
+                    install(std::move(uploaded));
+                    original_model.reset();
+                    return;
+                }
+                // The viewport cannot draw a host model, but saving and exporting can read it.
+                install(std::move(original_model));
+                lfs::ErrorBus::instance().publish({
+                    .error = lfs::make_error({
+                        .code = lfs::ErrorCode::ResourceExhausted,
+                        .domain = lfs::ErrorDomain::Training,
+                        .severity = lfs::Severity::Warning,
+                        .user_message = std::format(
+                            "Not enough GPU memory to display '{}' again. The model is intact in system "
+                            "memory: save the project, free GPU memory, and reopen it.",
+                            model_name),
+                        .detail = std::move(upload_error),
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }),
+                    .surface = lfs::ErrorSurface::Toast,
+                    .actions = {},
+                    .operation_id = lfs::OperationId::generate(),
+                });
+            }
+
             void restore() noexcept {
                 try {
                     for (const auto& [camera, split] : camera_splits) {
@@ -586,7 +707,7 @@ namespace lfs::vis {
                     }
 
                     if (had_model) {
-                        scene->replaceNodeModel(model_name, std::move(original_model));
+                        restoreOriginalModel();
                     } else if (graph_mutated) {
                         const auto model_id = scene->getTrainingModelNodeId();
                         if (model_id != lfs::core::NULL_NODE &&
@@ -608,6 +729,9 @@ namespace lfs::vis {
                                                         ? transient_model_uuid
                                                         : lfs::core::Uuid{});
                     }
+                    if (!had_model) {
+                        releaseDeviceStorage();
+                    }
                     scene->setInitialPointCloud(initial_point_cloud);
                     scene->setPointCloudModified(point_cloud_modified);
                 } catch (const std::exception& error) {
@@ -623,6 +747,7 @@ namespace lfs::vis {
             lfs::core::Uuid transient_model_uuid;
             std::string model_name;
             std::unique_ptr<lfs::core::SplatData> original_model;
+            lfs::core::Device original_model_device = lfs::core::Device::CUDA;
             std::optional<lfs::core::Scene::RestoreNodeDesc> point_cloud;
             core::Uuid point_cloud_parent;
             std::vector<lfs::core::Scene::RestoreNodeDesc> crop_volumes;
@@ -630,9 +755,29 @@ namespace lfs::vis {
             bool point_cloud_modified = false;
             std::vector<std::pair<std::shared_ptr<lfs::core::Camera>, lfs::core::CameraSplit>> camera_splits;
             OwnerRunner run_on_owner;
+            std::function<void()> release_gpu_before_restore;
             bool committed = false;
             bool graph_mutated = false;
         };
+
+        // Noise infill rows come on top of max_cap and are known only once the mesh is voxelized, so the reserve then
+        // follows device memory, as without a cap (0).
+        [[nodiscard]] std::size_t configuredSplatCapacity(const lfs::core::param::TrainingParameters& params) {
+            return params.optimization.max_cap > 0 && params.optimization.noise_infill_mesh.empty()
+                       ? static_cast<std::size_t>(params.optimization.max_cap)
+                       : 0;
+        }
+
+        // Rows that fit in total device memory: the reserve of a run without a configured capacity. 0 if unknown.
+        [[nodiscard]] std::size_t deviceSplatCapacity(const int sh_degree) {
+            std::size_t free_bytes = 0;
+            std::size_t total_bytes = 0;
+            if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+                return 0;
+            }
+            const std::size_t per_splat = lfs::core::SplatExportableStorage::layoutBytesPerSplat(sh_degree);
+            return std::min(total_bytes / std::max<std::size_t>(per_splat, 1), std::size_t{0x7fffffff});
+        }
     } // namespace
 
     struct TrainerManager::ResetSeed {
@@ -1022,12 +1167,7 @@ namespace lfs::vis {
         splat_storage_.reset();
         lfs::core::SplatTensorAllocator tensor_allocator;
 
-        // Noise infill rows come on top of max_cap and are known only once the mesh is voxelized, so the reserve then
-        // follows device memory, as without a cap.
-        const std::size_t configured_capacity =
-            params.optimization.max_cap > 0 && params.optimization.noise_infill_mesh.empty()
-                ? static_cast<std::size_t>(params.optimization.max_cap)
-                : 0;
+        const std::size_t configured_capacity = configuredSplatCapacity(params);
         const int sh_degree = params.optimization.sh_degree;
 
         // size the exportable block to live N (+ 1.5× headroom), not
@@ -1041,19 +1181,25 @@ namespace lfs::vis {
             live_estimate = 1;
         }
 
-        const std::size_t exportable_capacity =
+        std::size_t exportable_capacity =
             lfs::core::SplatExportableStorage::growthCapacity(live_estimate, configured_capacity);
+        // As in growExportableForDensify: headroom past the live rows must not
+        // take the free VRAM the rasterizer arena needs. The whole block is new
+        // here and coexists with the source model, so it must fit as well.
+        std::size_t free_bytes = 0;
+        std::size_t total_bytes = 0;
+        if (exportable_capacity > live_estimate &&
+            cudaMemGetInfo(&free_bytes, &total_bytes) == cudaSuccess) {
+            const std::size_t per_splat = lfs::core::SplatExportableStorage::layoutBytesPerSplat(sh_degree);
+            const std::size_t headroom_bytes = (exportable_capacity - live_estimate) * per_splat;
+            if (free_bytes < exportable_capacity * per_splat ||
+                free_bytes < headroom_bytes + 2 * lfs::core::RasterizerMemoryArena::growth_headroom_bytes(total_bytes)) {
+                exportable_capacity = live_estimate;
+            }
+        }
         std::size_t reserve_capacity = configured_capacity;
         if (reserve_capacity == 0) {
-            std::size_t free_mem = 0;
-            std::size_t total_mem = 0;
-            if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess && total_mem > 0) {
-                const std::size_t per_splat =
-                    lfs::core::SplatExportableStorage::layoutBytesPerSplat(sh_degree);
-                reserve_capacity = total_mem / std::max<std::size_t>(per_splat, 1);
-                reserve_capacity = std::min(reserve_capacity, std::size_t{0x7fffffff});
-            }
-            reserve_capacity = std::max(reserve_capacity, exportable_capacity);
+            reserve_capacity = std::max(deviceSplatCapacity(sh_degree), exportable_capacity);
             LOG_INFO("Exportable splat reserve derived from device memory: reserve_capacity={} "
                      "(exportable_capacity={}, sh_degree={})",
                      reserve_capacity,
@@ -1554,6 +1700,7 @@ namespace lfs::vis {
             if (scene_ && trainer_) {
                 scene_->setLiveModelMutex(&trainer_->getRenderMutex());
             }
+            active_run_pose_opt_.store(false, std::memory_order_release);
         }
         if (auto* reset = prepared.reset) {
             reset->lifecycle.commitTrainingSnapshot(std::move(reset->snapshot), /*replacing=*/true);
@@ -1594,6 +1741,7 @@ namespace lfs::vis {
                     scene_->setLiveModelMutex(&trainer_->getRenderMutex());
                 }
                 trainer_->prewarm_image_decoders();
+                active_run_pose_opt_.store(pending_opt_params_.pose_opt, std::memory_order_release);
             }
             internal::TrainerReady{}.emit();
 
@@ -1932,6 +2080,7 @@ namespace lfs::vis {
             }
             released_trainer = trainer_ != nullptr;
             trainer_.reset();
+            active_run_pose_opt_.store(false, std::memory_order_release);
             reset_seed_.reset();
             trainer_generation_.fetch_add(1, std::memory_order_release);
             // Model tensors retain their own shared ownership while edit/view mode
@@ -2307,11 +2456,30 @@ namespace lfs::vis {
             std::string snapshot_cancel;
             runOnSceneOwnerThread(
                 [&] {
-                    scene_rollback.emplace(*scene_, [this](std::function<void()> work) {
-                        runOnSceneOwnerThread(std::move(work), [] {
-                            LOG_WARN("Training scene rollback skipped because the owner thread cancelled the work");
+                    scene_rollback.emplace(
+                        *scene_,
+                        [this](std::function<void()> work) {
+                            runOnSceneOwnerThread(std::move(work), [] {
+                                LOG_WARN("Training scene rollback skipped because the owner thread cancelled the work");
+                            });
+                        },
+                        // Runs on the scene owner thread while this worker waits in the rollback
+                        // destructor. No training thread exists yet, so nothing else uses the storage.
+                        // render_mutex stays free, as for the graph install: the owner may take it shared.
+                        [this] {
+                            // Drawn frames keep the storage they read until the next frame retires them.
+                            // Wait for them here, so the upload that follows gets their memory.
+                            if (auto* const rendering = viewer_ ? viewer_->getRenderingManager() : nullptr) {
+                                rendering->releaseSceneModelResources();
+                            }
+                            if (trainer_) {
+                                trainer_->setSplatTensorAllocator({});
+                            }
+                            splat_interop_allocator_ = {};
+                            splat_interop_parent_.reset();
+                            splat_storage_.reset();
+                            lfs::core::Tensor::trim_memory_pool();
                         });
-                    });
                     graph_capture = lfs::training::captureTrainingModelGraph(*scene_);
                     if (!trainer_->isInitialized()) {
                         all_scene_cameras = scene_->getAllCameras();
@@ -2352,12 +2520,38 @@ namespace lfs::vis {
             if (scene_) {
                 auto* const model = graph_capture->training_model;
                 const std::size_t model_size = model ? static_cast<std::size_t>(model->size()) : 0;
-                const bool force_reallocation = splat_storage_.has_value();
-                auto tensor_allocator_result = createTrainingSplatTensorAllocator(params, model_size);
-                if (!tensor_allocator_result) {
-                    return lfs::Result<void>::failure(std::move(tensor_allocator_result.error()));
+                const std::size_t configured_capacity = configuredSplatCapacity(params);
+                // Densification cannot grow past the reserve, so a block reserved for
+                // an earlier, smaller cap does not serve a raised or removed one.
+                const std::size_t needed_reserve =
+                    configured_capacity > 0 ? configured_capacity
+                                            : deviceSplatCapacity(params.optimization.sh_degree);
+                bool force_reallocation = splat_storage_.has_value();
+                lfs::core::SplatTensorAllocator tensor_allocator;
+                if (splat_storage_ && splat_storage_->valid() && splat_interop_allocator_ &&
+                    splat_storage_->capacity() >= model_size &&
+                    splat_storage_->shDegree() == params.optimization.sh_degree &&
+                    splat_storage_->reservedCapacity() >= needed_reserve) {
+                    // A new block would coexist with this one until the model has
+                    // moved over. Copy only a model whose tensors left the block.
+                    tensor_allocator = splat_interop_allocator_;
+                    const auto block_begin =
+                        reinterpret_cast<std::uintptr_t>(splat_storage_->block->device_ptr);
+                    const auto means_address =
+                        model && model->means_raw().is_valid()
+                            ? reinterpret_cast<std::uintptr_t>(model->means_raw().data_ptr())
+                            : std::uintptr_t{0};
+                    const bool model_in_block =
+                        means_address >= block_begin &&
+                        means_address - block_begin < splat_storage_->block->reserved_bytes;
+                    force_reallocation = model && !model_in_block;
+                } else {
+                    auto tensor_allocator_result = createTrainingSplatTensorAllocator(params, model_size);
+                    if (!tensor_allocator_result) {
+                        return lfs::Result<void>::failure(std::move(tensor_allocator_result.error()));
+                    }
+                    tensor_allocator = std::move(*tensor_allocator_result);
                 }
-                auto tensor_allocator = std::move(*tensor_allocator_result);
                 if (tensor_allocator) {
                     trainer_->setSplatTensorAllocator(tensor_allocator);
                     if (model) {
@@ -2374,6 +2568,9 @@ namespace lfs::vis {
             }
             if (scene_) {
                 installExportableDensifyBarrier();
+            }
+            if (params.optimization.pose_opt) {
+                active_run_pose_opt_.store(true, std::memory_order_release);
             }
             LOG_DEBUG("Resuming from iteration {}", trainer_->get_current_iteration());
         } else {
@@ -2511,6 +2708,7 @@ namespace lfs::vis {
                 return lfs::Result<void>::failure(
                     training_initialization_error(result.error()));
             }
+            active_run_pose_opt_.store(params.optimization.pose_opt, std::memory_order_release);
             lfs::core::Tensor::trim_memory_pool();
             if (scene_) {
                 installExportableDensifyBarrier();

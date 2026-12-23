@@ -1171,6 +1171,8 @@ namespace lfs::vis {
         };
 
         static constexpr auto CAMERA_METRICS_REFRESH_INTERVAL = std::chrono::milliseconds(500);
+        // Each refresh runs a full trainer forward and SSIM pass, which competes with running training.
+        static constexpr auto CAMERA_METRICS_TRAINING_REFRESH_INTERVAL = std::chrono::milliseconds(2000);
         static constexpr auto GT_COMPARISON_IMAGE_GRACE_PERIOD = std::chrono::milliseconds(300);
         static constexpr auto GT_COMPARISON_IMAGE_RETRY_COOLDOWN = std::chrono::seconds(2);
 
@@ -1325,6 +1327,10 @@ namespace lfs::vis {
         std::atomic<bool> vksplat_terminal_release_pending_{false};
         std::chrono::steady_clock::time_point vksplat_idle_since_{};
         bool vksplat_scratch_released_ = false;
+        // The arena pressure query takes the CUDA driver lock, so idle passes reuse its result.
+        static constexpr auto ARENA_PRESSURE_CHECK_INTERVAL = std::chrono::milliseconds(250);
+        std::chrono::steady_clock::time_point last_arena_pressure_check_{};
+        bool last_arena_under_pressure_ = false;
         VkImage vulkan_external_viewport_image_ = VK_NULL_HANDLE;
         VkImageView vulkan_external_viewport_image_view_ = VK_NULL_HANDLE;
         VkImageLayout vulkan_external_viewport_image_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;

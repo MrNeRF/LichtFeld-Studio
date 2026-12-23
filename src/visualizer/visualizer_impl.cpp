@@ -167,7 +167,9 @@ namespace lfs::vis {
         }
 
         constexpr double kResizeSettleMinWaitSeconds = 0.001;
-        constexpr double kArenaRetryPollSeconds = 0.004;
+        // Step of the wait loops that poll a parked arena retry. Never a wake of the full frame loop.
+        constexpr double kArenaRetryWaitStepSeconds = 0.001;
+        constexpr std::string_view kArenaReadyWake = "arena_ready";
         // The runtime reports session changes only through polled events.
         constexpr double kVrSessionPollSeconds = 0.01;
 
@@ -2989,8 +2991,6 @@ namespace lfs::vis {
             const double settle_wait = rendering_manager_->secondsUntilViewportResizeSettleReady();
             consider_timeout(std::max(kResizeSettleMinWaitSeconds, settle_wait), "resize_settle");
         }
-        if (rendering_manager_ && rendering_manager_->hasParkedArenaRetry())
-            consider_timeout(kArenaRetryPollSeconds, "arena_retry");
         if (vr_active_)
             consider_timeout(kVrSessionPollSeconds, "vr_session");
         if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning()) {
@@ -2999,6 +2999,12 @@ namespace lfs::vis {
                 consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, settle_wait), "camera_settle");
         }
         const bool defer_training_preview = isPreparingTrainingPreview();
+        const bool poll_arena_retry = !defer_training_preview && rendering_manager_ &&
+                                      rendering_manager_->hasParkedArenaRetry();
+        // The window manager ends a wait early for its own work, such as a due swapchain
+        // resize, without reporting an event. One frame per display interval picks that up.
+        if (poll_arena_retry)
+            consider_timeout(displayFrameInterval(), "arena_retry");
         if (defer_training_preview) {
             consider_timeout(0.1, "training_preparation");
         } else if (rendering_manager_ && trainer_manager_ && trainer_manager_->isRunning()) {
@@ -3045,7 +3051,27 @@ namespace lfs::vis {
             consider_timeout(std::max(kScheduledRedrawMinWaitSeconds, flush_wait), "pipeline_cache");
         }
 
-        window_manager_->waitEvents(wait_seconds);
+        if (poll_arena_retry) {
+            // Poll only the arena here. A frame starts once it is ready or another wake is due.
+            const auto wait_started = std::chrono::steady_clock::now();
+            const bool was_closing = window_manager_->shouldClose();
+            double remaining = *wait_seconds;
+            do {
+                window_manager_->waitEvents(std::min(kArenaRetryWaitStepSeconds, remaining));
+                if (window_manager_->frameInput().had_event || hasPendingWork() ||
+                    (!was_closing && window_manager_->shouldClose()))
+                    break;
+                rendering_manager_->pollParkedArenaRetry();
+                if (!rendering_manager_->hasParkedArenaRetry()) {
+                    timeout_source = kArenaReadyWake;
+                    break;
+                }
+                remaining = *wait_seconds -
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - wait_started).count();
+            } while (remaining > 0.0);
+        } else {
+            window_manager_->waitEvents(wait_seconds);
+        }
         last_wake_reason_ = window_manager_->frameInput().had_event ? "event" : "timeout";
         last_wake_timeout_source_ = window_manager_->frameInput().had_event ? "none" : timeout_source;
     }
@@ -3396,21 +3422,33 @@ namespace lfs::vis {
         // Frames no input asked for (GUI animation, Python redraws, training updates) would run far
         // above the display rate when presenting does not block. Wakes without input start at most
         // one display interval after the last presented frame started; requests stay queued for this
-        // frame, and work posted meanwhile is picked up by the next wait.
+        // frame. Posted work and an arena turn granted to a parked retry end the wait: training
+        // blocks on both.
         // Stochastic refinement is finite work, not a periodic animation. Keep
         // polling input between samples, but let available GPU slots advance it.
         const bool refinement_pending = rendering_manager_ &&
                                         rendering_manager_->frameDemandLedger().hasPendingRequest(
                                             FrameReason::StochasticAccumulation);
-        if (!vr_active_ && last_presented_frame_start_ && !refinement_pending) {
+        // The preceding wait may already have been granted the arena turn.
+        const bool arena_ready = last_wake_timeout_source_ == kArenaReadyWake;
+        if (!vr_active_ && last_presented_frame_start_ && !refinement_pending && !arena_ready) {
             const auto ready_at = *last_presented_frame_start_ +
                                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                                       std::chrono::duration<double>(displayFrameInterval()));
-            while (!window_manager_->frameInput().hasUserInput()) {
-                const double remaining =
+            while (!window_manager_->frameInput().hasUserInput() && !window_manager_->shouldClose()) {
+                if (hasPendingWork())
+                    break;
+                double remaining =
                     std::chrono::duration<double>(ready_at - std::chrono::steady_clock::now()).count();
                 if (remaining <= 0.0)
                     break;
+                if (rendering_manager_ && rendering_manager_->hasParkedArenaRetry() &&
+                    !isPreparingTrainingPreview()) {
+                    rendering_manager_->pollParkedArenaRetry();
+                    if (!rendering_manager_->hasParkedArenaRetry())
+                        break;
+                    remaining = std::min(remaining, kArenaRetryWaitStepSeconds);
+                }
                 window_manager_->waitEvents(remaining);
             }
         }
@@ -3717,7 +3755,9 @@ namespace lfs::vis {
             capture_view_rendered = vulkan_frame.rendered;
             if (!vulkan_frame.rendered)
                 viewport_presentations.clear();
-            rendering_manager_->retainVksplatScratch();
+            // Passive training previews must not restart the idle scratch release timer.
+            if (!(is_training && preview_refresh_only))
+                rendering_manager_->retainVksplatScratch();
             if (vulkan_frame.rendered)
                 rendering_manager_->countViewRendered(ledger_plan);
             last_rendered_view_fingerprint_ = current_view_fingerprint;

@@ -1973,7 +1973,7 @@ namespace lfs::vis {
 
     // Park busy shared-scratch retries (both passive SPLATS refreshes and
     // explicit camera/edit requests) so the GUI thread stays non-blocking and
-    // resumes as soon as the 4 ms arena poll sees a ready window.
+    // resumes as soon as the 1 ms arena poll sees a ready window.
     void RenderingManager::queueSharedScratchRetry(const DirtyMask retry_dirty) {
         if (retry_dirty == 0) {
             return;
@@ -1993,12 +1993,17 @@ namespace lfs::vis {
         const auto* const arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
         const auto stats = arena ? arena->turn_stats() : lfs::core::RasterizerMemoryArena::TurnStats{};
         const double viewer_turn_ms = stats.viewer_turn_ms + stats.viewer_record_ms;
+        // Training starts no step while a preview waits for its pipeline to drain.
+        // The cap keeps a slow drain from stretching the preview interval too far.
+        const double handoff_wait_ms =
+            vksplat_viewport_renderer_ ? std::min(vksplat_viewport_renderer_->passiveHandoffWaitMs(), 100.0) : 0.0;
         // Recording holds the arena too; include it in the idle training budget.
         // The budget helper gives training's rest time. The refresh period also
-        // includes the viewer turn itself.
+        // includes the viewer turn and the handoff wait themselves. The wait stays
+        // out of the budget, which would multiply it by the training share.
         return static_cast<float>(std::max<double>(
             FramerateSettings{}.training_frame_refresh_time_sec,
-            idlePreviewIntervalSec(viewer_turn_ms) + viewer_turn_ms * 1e-3));
+            idlePreviewIntervalSec(viewer_turn_ms) + (viewer_turn_ms + handoff_wait_ms) * 1e-3));
     }
 
     void RenderingManager::pollTrainingRefresh(const bool is_training, const int current_iteration) {
@@ -3857,7 +3862,12 @@ namespace lfs::vis {
                                            : lookup.error;
                         }
 
-                        if (gtComparisonUsesRGBReference(gt_mode)) {
+                        // Neighbor decodes would compete with starting or running training for VRAM
+                        // and GPU time. A paused run keeps them, so stepping through cameras stays fast.
+                        const bool training_uses_gpu =
+                            trainer_manager && (trainer_manager->isRunning() ||
+                                                trainer_manager->getState() == TrainingState::Starting);
+                        if (!training_uses_gpu && gtComparisonUsesRGBReference(gt_mode)) {
                             const auto current_camera_it = gt_camera_index_by_uid_.find(camera->uid());
                             if (current_camera_it != gt_camera_index_by_uid_.end() &&
                                 !gt_camera_index_cameras_.empty()) {
@@ -3879,9 +3889,10 @@ namespace lfs::vis {
                                         const glm::ivec2 neighbor_size =
                                             detail::gtComparisonPreviewSize(*neighbor, gt_comparison_size);
                                         const bool neighbor_undistort =
-                                            neighbor->camera_model_type() !=
-                                                lfs::core::CameraModelType::EQUIRECTANGULAR &&
-                                            neighbor->is_undistort_precomputed();
+                                            neighbor->is_undistort_precomputed() &&
+                                            (lfs::core::is_view(neighbor->undistort_params()) ||
+                                             neighbor->camera_model_type() !=
+                                                 lfs::core::CameraModelType::EQUIRECTANGULAR);
                                         queueGTComparisonImagePrefetch({.camera_uid = neighbor->uid(),
                                                                         .mode = gt_mode,
                                                                         .image_path = neighbor->image_path(),
@@ -4386,8 +4397,9 @@ namespace lfs::vis {
 
                                 if (gt_image) {
                                     const bool gt_undistorted =
-                                        camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR &&
-                                        camera->is_undistort_precomputed();
+                                        active_camera->is_undistort_precomputed() &&
+                                        (lfs::core::is_view(active_camera->undistort_params()) ||
+                                         active_camera->camera_model_type() != lfs::core::CameraModelType::EQUIRECTANGULAR);
                                     if (auto cuda_gt = ensure_cuda_gt_viewport_image(
                                             gt_image,
                                             camera->uid(),

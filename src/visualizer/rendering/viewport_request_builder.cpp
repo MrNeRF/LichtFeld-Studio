@@ -9,6 +9,8 @@
 #include "frustum_depth_coverage.hpp"
 #include "rendering/model_renderability.hpp"
 #include "scene/scene_manager.hpp"
+#include "training/trainer.hpp"
+#include "training/training_manager.hpp"
 #include <algorithm>
 #include <array>
 #include <type_traits>
@@ -18,6 +20,26 @@
 namespace lfs::vis {
 
     namespace {
+        [[nodiscard]] const lfs::training::Trainer* activeTrainer(const FrameContext& ctx) {
+            const auto* const manager = ctx.scene_manager ? ctx.scene_manager->getTrainerManager() : nullptr;
+            return manager ? manager->getTrainer() : nullptr;
+        }
+
+        // Pose refinement moves the cameras, and so their frustums, while training runs.
+        // The parameter can be edited mid-run without stopping the refinement, so the
+        // manager's record of how the run was initialized counts as well.
+        [[nodiscard]] bool trainingMovesCameras(const FrameContext& ctx) {
+            if (!ctx.training_active)
+                return false;
+            const auto* const tm = ctx.scene_manager ? ctx.scene_manager->getTrainerManager() : nullptr;
+            if (!tm)
+                return false;
+            const auto* const trainer = tm->getTrainer();
+            return tm->isPoseOptimizationActive() ||
+                   (trainer && trainer->isInitialized() && trainer->getParams().optimization.pose_opt);
+        }
+
+        // Callers exclude frames for which trainingMovesCameras() holds.
         [[nodiscard]] std::vector<uint32_t> frustumDepthSampleMask(
             const FrameContext& ctx, const lfs::rendering::FrameView& view) {
             // Offscreen/custom projections retain full exact depth.
@@ -39,6 +61,7 @@ namespace lfs::vis {
             struct Cache {
                 const lfs::core::Scene* scene = nullptr;
                 uint64_t generation = 0, camera_generation = 0;
+                bool training_active = false, trainer_initialized = false;
                 float scale = 0;
                 std::vector<std::weak_ptr<const lfs::core::Camera>> cameras;
                 std::vector<glm::mat4> transforms;
@@ -48,15 +71,21 @@ namespace lfs::vis {
             };
             // Camera extrinsics may be on the GPU. Rebuild only when the scene
             // or calibration changes, not every time the viewer camera moves.
+            // Training steps advance the render generation without moving a
+            // camera, so it does not invalidate the cache while training.
             static thread_local Cache cache;
             const float scale = ctx.settings.camera_frustum_scale;
-            if (cache.scene != &scene || cache.generation != scene.renderGeneration() ||
+            const auto* const trainer = activeTrainer(ctx);
+            const bool trainer_initialized = trainer && trainer->isInitialized();
+            if (cache.scene != &scene || cache.training_active != ctx.training_active ||
+                cache.trainer_initialized != trainer_initialized ||
+                (!ctx.training_active && cache.generation != scene.renderGeneration()) ||
                 cache.camera_generation != scene.cameraListGeneration() || cache.scale != scale ||
                 cache.cameras.size() != cameras.size() ||
                 !std::equal(cache.cameras.begin(), cache.cameras.end(), cameras.begin(),
                             [](const auto& cached, const auto& camera) { return cached.lock() == camera; }) ||
                 cache.transforms != transforms) {
-                cache = {.scene = &scene, .generation = scene.renderGeneration(), .camera_generation = scene.cameraListGeneration(), .scale = scale, .cameras = {}, .transforms = transforms, .points = {}, .lens_bounds = {}};
+                cache = {.scene = &scene, .generation = scene.renderGeneration(), .camera_generation = scene.cameraListGeneration(), .training_active = ctx.training_active, .trainer_initialized = trainer_initialized, .scale = scale, .cameras = {}, .transforms = transforms, .points = {}, .lens_bounds = {}};
                 cache.cameras.assign(cameras.begin(), cameras.end());
                 for (size_t i = 0; i < cameras.size(); ++i) {
                     if (!cameras[i] || scale <= 0)
@@ -799,11 +828,12 @@ namespace lfs::vis {
         request.frame_view.subregion_origin = subregion_origin;
         request.frame_view.subregion_full_size = subregion_full_size;
         // Align can sample anywhere, including away from camera overlays.
-        if (!ctx.exact_surface_picking && ctx.settings.show_camera_frustums && !ctx.training_active && !request.gut && !request.depth_view && !request.normal_view &&
+        if (!ctx.exact_surface_picking && ctx.settings.show_camera_frustums && !request.gut && !request.depth_view && !request.normal_view &&
             ctx.settings.split_view_mode == SplitViewMode::Disabled &&
             !render_panel && (!source_viewport || source_viewport == &ctx.viewport) &&
             std::none_of(ctx.scene_state.meshes.begin(), ctx.scene_state.meshes.end(),
-                         [](const auto& mesh) { return mesh.mesh != nullptr; }))
+                         [](const auto& mesh) { return mesh.mesh != nullptr; }) &&
+            !trainingMovesCameras(ctx))
             request.exact_depth_sample_mask = frustumDepthSampleMask(ctx, request.frame_view);
         return request;
     }

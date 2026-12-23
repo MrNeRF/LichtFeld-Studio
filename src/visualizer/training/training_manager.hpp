@@ -302,6 +302,11 @@ namespace lfs::vis {
             bool include_ssim,
             const lfs::training::Trainer::CameraMetricsAppearanceConfig& appearance) const;
         [[nodiscard]] bool hasInitializedTrainer() const;
+        // True for the whole life of a trainer that was initialized with pose refinement.
+        // Later edits of the parameter do not stop the refinement from moving cameras.
+        [[nodiscard]] bool isPoseOptimizationActive() const noexcept {
+            return active_run_pose_opt_.load(std::memory_order_acquire);
+        }
 
         // Pending parameters (editable in Ready state, applied on start)
         lfs::core::param::OptimizationParameters& getEditableOptParams() { return pending_opt_params_; }
@@ -453,6 +458,7 @@ namespace lfs::vis {
         mutable std::mutex state_mutex_;
         mutable std::mutex trainer_lifetime_mutex_;
         std::atomic<std::uint64_t> trainer_generation_{0};
+        std::atomic<bool> active_run_pose_opt_{false};
 
         // Synchronization
         std::condition_variable completion_cv_;

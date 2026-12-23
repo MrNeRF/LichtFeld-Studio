@@ -2247,8 +2247,43 @@ namespace lfs::vis {
         arena_handoff_token_ = arena.request_render_handoff(arena_handoff_token_);
     }
 
+    void VksplatViewportRenderer::resetPassiveHandoffWait() noexcept {
+        passive_handoff_wait_started_at_ = {};
+        passive_handoff_wait_ms_ = 0.0;
+        passive_handoff_wait_recorded_ = false;
+    }
+
+    void VksplatViewportRenderer::recordPassiveHandoffPoll(
+        const bool ready,
+        const std::chrono::steady_clock::time_point now) noexcept {
+        const bool waiting = passive_handoff_wait_started_at_ != std::chrono::steady_clock::time_point{};
+        if (!ready) {
+            if (!waiting) {
+                passive_handoff_wait_started_at_ = now;
+            }
+            passive_handoff_wait_recorded_ = false;
+            return;
+        }
+        if (waiting) {
+            const double wait_ms = std::clamp(
+                std::chrono::duration<double, std::milli>(now - passive_handoff_wait_started_at_).count(),
+                0.0, 200.0);
+            passive_handoff_wait_ms_ = passive_handoff_wait_ms_ > 0.0
+                                           ? 0.7 * passive_handoff_wait_ms_ + 0.3 * wait_ms
+                                           : wait_ms;
+            passive_handoff_wait_started_at_ = {};
+            passive_handoff_wait_recorded_ = true;
+        } else if (!std::exchange(passive_handoff_wait_recorded_, false)) {
+            passive_handoff_wait_ms_ *= 0.7;
+        }
+    }
+
     void VksplatViewportRenderer::cancelArenaHandoff() {
         handoff_wait_started_at_ = {};
+        // Keep the smoothed wait: idle scratch release cancels handoffs while
+        // training runs, and the preview budget still needs the estimate.
+        passive_handoff_wait_started_at_ = {};
+        passive_handoff_wait_recorded_ = false;
         if (arena_handoff_token_ == 0) {
             return;
         }
@@ -2288,6 +2323,8 @@ namespace lfs::vis {
         arena_handoff_token_ = arena.request_render_handoff(arena_handoff_token_);
         if (arena_handoff_token_ == 0) {
             handoff_wait_started_at_ = {};
+            passive_handoff_wait_started_at_ = {};
+            passive_handoff_wait_recorded_ = false;
             return false;
         }
         const auto now = std::chrono::steady_clock::now();
@@ -2296,6 +2333,7 @@ namespace lfs::vis {
             // immediately so passive and explicit refreshes never starve.
             arena.withdraw_render_handoff_training_frames(arena_handoff_token_);
             handoff_wait_started_at_ = {};
+            resetPassiveHandoffWait();
         } else {
             if (handoff_wait_started_at_ == std::chrono::steady_clock::time_point{}) {
                 handoff_wait_started_at_ = now;
@@ -2304,9 +2342,16 @@ namespace lfs::vis {
                 // active trainer retains its owed turns.
                 arena.withdraw_render_handoff_training_frames(arena_handoff_token_);
             }
-            (void)is_explicit_edit;
         }
         const bool ready = arena.render_frame_ready(arena_handoff_token_);
+        if (trainer_actively_running) {
+            if (is_explicit_edit) {
+                passive_handoff_wait_started_at_ = {};
+                passive_handoff_wait_recorded_ = false;
+            } else {
+                recordPassiveHandoffPoll(ready, now);
+            }
+        }
         if (ready) {
             handoff_wait_started_at_ = {};
         }
@@ -2569,6 +2614,7 @@ namespace lfs::vis {
         // Arena boundary callbacks take sync_mutex_ before readback_mutex_. Keep
         // cancellation in that same order so reset cannot invert the pair.
         cancelArenaHandoff();
+        resetPassiveHandoffWait();
         clearPendingSharedScratchTimings();
         pending_group_scratch_bytes_ = 0;
         pending_lod_engine_wait_value_ = 0;
@@ -3965,8 +4011,12 @@ namespace lfs::vis {
         shared_scratch_.viewer_idle_reclaim_eligible.store(false, std::memory_order_release);
 
         // 12.5% headroom keeps sparse chunk regrows infrequent without
-        // over-committing 50% dead tail above the live requirement.
-        const std::size_t slack = required_bytes / 8;
+        // over-committing 50% dead tail above the live requirement. Only the
+        // first allocation adds it, and only while VRAM is not short.
+        const auto* const pressure_arena =
+            shared_scratch_.block ? nullptr : lfs::core::GlobalArenaManager::instance().try_get_arena();
+        const bool under_pressure = pressure_arena && pressure_arena->is_under_memory_pressure();
+        const std::size_t slack = under_pressure ? 0 : required_bytes / 8;
         const std::size_t target_bytes = alignUp(
             std::max(required_bytes + slack, kSharedScratchMinBytes),
             kSharedScratchPageBytes);
@@ -4696,6 +4746,8 @@ namespace lfs::vis {
         cancelArenaHandoff();
         clearPendingSharedScratchTimings();
         if (release_shared) {
+            // No training run shares this scratch any more, or its arena is rebuilt.
+            resetPassiveHandoffWait();
             pending_group_scratch_bytes_ = 0;
         }
         if (shared_scratch_group_) {
@@ -4731,6 +4783,12 @@ namespace lfs::vis {
         releaseIdleReadbackStagingBuffersLocked();
         drainOutputImagePool(false, /*readback_mutex_held=*/true);
         trimOutputImagePoolIdle();
+    }
+
+    void VksplatViewportRenderer::markSharedScratchReclaimEligible() noexcept {
+        if (shared_scratch_.block) {
+            shared_scratch_.viewer_idle_reclaim_eligible.store(true, std::memory_order_release);
+        }
     }
 
     bool VksplatViewportRenderer::prepareSharedScratchForArenaShrink(

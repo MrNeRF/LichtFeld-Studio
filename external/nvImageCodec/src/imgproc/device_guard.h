@@ -41,7 +41,7 @@ namespace nvimgcodec {
             ~PrimaryContext() {
                 if (handle.load(std::memory_order::acquire) != nullptr) {
                     CUresult err = cuDevicePrimaryCtxRelease(device);
-                    if (err != CUDA_SUCCESS) {
+                    if (err != CUDA_SUCCESS && err != CUDA_ERROR_DEINITIALIZED) {
                         std::cerr << "cuDevicePrimaryCtxRelease failed: " << err << std::endl;
                     }
                 }

@@ -8,6 +8,7 @@
 #include "core/event_bridge/localization_manager.hpp"
 #include "core/events.hpp"
 #include "core/logger.hpp"
+#include "core/memory_pressure.hpp"
 #include "core/path_utils.hpp"
 #include "gui/string_keys.hpp"
 #include "point_cloud_vulkan_renderer.hpp"
@@ -760,13 +761,26 @@ namespace lfs::vis {
             return;
         }
 
-        auto* const arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
-        const bool under_pressure = arena != nullptr && arena->is_under_memory_pressure();
+        const auto now = std::chrono::steady_clock::now();
+        bool under_pressure = lfs::core::MemoryPressureCoordinator::instance().pressure_active();
+        if (!under_pressure) {
+            if (now - last_arena_pressure_check_ >= ARENA_PRESSURE_CHECK_INTERVAL) {
+                const auto* const arena = lfs::core::GlobalArenaManager::instance().try_get_arena();
+                last_arena_under_pressure_ = arena != nullptr && arena->is_under_memory_pressure();
+                last_arena_pressure_check_ = now;
+            }
+            under_pressure = last_arena_under_pressure_;
+        }
         if (vksplat_scratch_released_ && !under_pressure) {
+            // A passive preview claims the shared prefix again but does not end
+            // the idle period, so hand the prefix back to the trainer. Private
+            // scratch stays allocated for the next preview.
+            if (training_active) {
+                vksplat_viewport_renderer_->markSharedScratchReclaimEligible();
+            }
             return;
         }
 
-        const auto now = std::chrono::steady_clock::now();
         if (vksplat_idle_since_ == std::chrono::steady_clock::time_point{}) {
             vksplat_idle_since_ = now;
         }
@@ -778,7 +792,7 @@ namespace lfs::vis {
             // shared scratch and trim cached CUDA pool pages after idle settle.
             vksplat_viewport_renderer_->releaseScratchOnIdle(
                 !training_active,
-                training_active && release_private_scratch);
+                training_active && (release_private_scratch || under_pressure));
             if (viewport_interop_ && last_vulkan_context_) {
                 viewport_interop_->trimIdle(*last_vulkan_context_);
             }
@@ -1631,9 +1645,12 @@ namespace lfs::vis {
                                           latest_camera_metrics_->camera_id == current_camera_id &&
                                           !latest_camera_metrics_->ssim.has_value();
                 const bool immediate_refresh = missing_metrics || wrong_camera || missing_ssim;
+                const auto refresh_interval = trainer_mgr->isRunning()
+                                                  ? CAMERA_METRICS_TRAINING_REFRESH_INTERVAL
+                                                  : CAMERA_METRICS_REFRESH_INTERVAL;
                 const bool refresh_interval_elapsed =
                     last_camera_metrics_refresh_time_.time_since_epoch().count() == 0 ||
-                    (now - last_camera_metrics_refresh_time_) >= CAMERA_METRICS_REFRESH_INTERVAL;
+                    (now - last_camera_metrics_refresh_time_) >= refresh_interval;
                 const bool same_as_pending =
                     pending_camera_metrics_request_ &&
                     request_matches(*pending_camera_metrics_request_, request);
