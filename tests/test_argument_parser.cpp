@@ -6,12 +6,14 @@
 
 #include "app/slam_cli_progress.hpp"
 #include "core/argument_parser.hpp"
+#include "core/image_io.hpp"
 #include "core/optimization_properties.hpp"
 #include "core/parameter_manager.hpp"
 #include "core/parameters.hpp"
 #include "core/path_utils.hpp"
 #include "core/property_registry.hpp"
 #include "io/project_path.hpp"
+#include "io/video/video_color.hpp"
 #include "licht_test_support.hpp"
 
 using lfs::core::param::apply_explicit_training_overrides;
@@ -2125,6 +2127,61 @@ TEST(ArgumentParserTest, SharpenFlagsLandInLoadingParamsAndRejectOutOfRangeValue
     }
 }
 
+TEST(ArgumentParserTest, InputLutIsCheckedAndStored) {
+    const auto data_path = make_test_path("lfs_arg_parser_input_lut_data");
+    const auto output_path = make_test_path("lfs_arg_parser_input_lut_output");
+    const auto lut_path = std::filesystem::temp_directory_path() / "lfs_arg_parser_input_lut.cube";
+    const auto broken_path = std::filesystem::temp_directory_path() / "lfs_arg_parser_input_lut_broken.cube";
+    std::ofstream(lut_path) << "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    std::ofstream(broken_path) << "LUT_3D_SIZE 2\n0 0 0\n";
+    lfs::core::param::set_input_lut_check(&lfs::io::video::inputLutProblem);
+    const auto parse = [&](const std::string& value) {
+        const std::vector<std::string> args{"LichtFeld-Studio", "--headless", "--data-path", data_path,
+                                            "--output-path", output_path, "--input-lut", value};
+        std::vector<const char*> argv;
+        for (const auto& arg : args)
+            argv.push_back(arg.c_str());
+        return lfs::core::args::parse_args_and_params(static_cast<int>(argv.size()), argv.data());
+    };
+
+    // Stored absolute, so that a run resumed from another directory finds the file.
+    const auto relative = lfs::core::path_to_utf8(std::filesystem::proximate(lut_path));
+    for (const auto& [value, stored] : {std::pair<std::string, std::string>{"builtin:dji-dlog-m", "builtin:dji-dlog-m"},
+                                        std::pair<std::string, std::string>{relative, lfs::core::path_to_utf8(lut_path)}}) {
+        const auto parsed = parse(value);
+        ASSERT_TRUE(parsed.has_value()) << parsed.error();
+        EXPECT_EQ((*parsed)->dataset.loading_params.input_lut, stored);
+        const auto overlay = nlohmann::json::parse((*parsed)->overrides.dataset_json);
+        EXPECT_EQ(overlay["loading_params"]["input_lut"], stored);
+    }
+
+    for (const auto& [value, expected] : {std::pair<std::string, std::string>{"builtin:no-such-log", "sony-slog3"},
+                                          std::pair<std::string, std::string>{"/no/such/look.cube", "look.cube"},
+                                          std::pair<std::string, std::string>{lfs::core::path_to_utf8(broken_path), "broken.cube"},
+                                          std::pair<std::string, std::string>{"photo.png", "photo.png"},
+                                          std::pair<std::string, std::string>{"", "requires"}}) {
+        const auto rejected = parse(value);
+        ASSERT_FALSE(rejected.has_value()) << value;
+        EXPECT_NE(rejected.error().find("--input-lut"), std::string::npos) << rejected.error();
+        EXPECT_NE(rejected.error().find(expected), std::string::npos) << rejected.error();
+    }
+    lfs::core::param::set_input_lut_check({});
+    std::error_code ec;
+    std::filesystem::remove(lut_path, ec);
+    std::filesystem::remove(broken_path, ec);
+}
+
+TEST(ArgumentParserTest, LoadingFlagsAloneReachAResumedRun) {
+    const auto data_path = make_test_path("lfs_arg_parser_loading_flags_data");
+    const auto output_path = make_test_path("lfs_arg_parser_loading_flags_output");
+    const char* argv[] = {"LichtFeld-Studio", "--headless", "--data-path", data_path.c_str(),
+                          "--output-path", output_path.c_str(), "--no-cpu-cache"};
+    const auto parsed = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(argv)), argv);
+    ASSERT_TRUE(parsed.has_value()) << parsed.error();
+    const auto overlay = nlohmann::json::parse((*parsed)->overrides.dataset_json);
+    EXPECT_EQ(overlay["loading_params"]["use_cpu_memory"], false);
+}
+
 TEST(ArgumentParserTest, NegativeShDegreeIntervalReportsSuppliedValue) {
     const auto data_path = make_test_path("lfs_arg_parser_sh_interval_data");
     const auto output_path = make_test_path("lfs_arg_parser_sh_interval_output");
@@ -4058,6 +4115,16 @@ TEST(ArgumentParserTest, SlamFlagRunsHeadlessColmapOnlyModeAndRejectsInvalidComb
         EXPECT_TRUE((*eq)->slam_equirectangular);
         EXPECT_TRUE((*eq)->slam_packed_fisheye.empty());
 
+        EXPECT_TRUE((*eq)->slam_color.empty());
+        const char* color_argv[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
+                                 "--slam-color", "Looks/My Look.cube"};
+        const auto color = lfs::core::args::parse_args_and_params(static_cast<int>(std::size(color_argv)), color_argv);
+        ASSERT_TRUE(color.has_value()) << color.error();
+        EXPECT_EQ((*color)->slam_color, "Looks/My Look.cube");
+        const char* no_color[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
+                               "--slam-color", ""};
+        EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(no_color)), no_color));
+
         const char* bad_layout[]{"LichtFeld-Studio", "--slam", "-d", clip.c_str(), "-o", out_str.c_str(),
                                  "--slam-packed-fisheye", "diagonal"};
         EXPECT_FALSE(lfs::core::args::parse_args_and_params(static_cast<int>(std::size(bad_layout)), bad_layout));
@@ -4399,4 +4466,159 @@ TEST(ArgumentParserTest, PpispExplicitActivationRemainsAbsolute) {
     EXPECT_EQ((*parsed)->optimization.ppisp_controller_activation_step, 1'234);
     EXPECT_EQ((*parsed)->optimization.resolved_ppisp_controller_activation_step(90'000),
               1'234);
+}
+
+TEST(ArgumentParserTest, CameraMaskSpecParserHandlesWindowsDrivesAndInvalidSpecs) {
+    using lfs::core::param::parse_camera_mask_spec;
+    {
+        const auto s = parse_camera_mask_spec("outline.png");
+        ASSERT_TRUE(s.has_value());
+        EXPECT_TRUE(s->camera.empty());
+        EXPECT_EQ(lfs::core::path_to_utf8(s->file), "outline.png");
+    }
+    {
+        const auto s = parse_camera_mask_spec("cam0:/tmp/cam0_mask.png");
+        ASSERT_TRUE(s.has_value());
+        EXPECT_EQ(s->camera, "cam0");
+        EXPECT_EQ(lfs::core::path_to_utf8(s->file), "/tmp/cam0_mask.png");
+    }
+    {
+        const auto win_bs = parse_camera_mask_spec("C:\\masks\\rim.png");
+        ASSERT_TRUE(win_bs.has_value());
+        EXPECT_TRUE(win_bs->camera.empty());
+        EXPECT_EQ(lfs::core::path_to_utf8(win_bs->file), "C:\\masks\\rim.png");
+    }
+    {
+        const auto win_fs = parse_camera_mask_spec("D:/masks/rim.png");
+        ASSERT_TRUE(win_fs.has_value());
+        EXPECT_TRUE(win_fs->camera.empty());
+        EXPECT_EQ(lfs::core::path_to_utf8(win_fs->file), "D:/masks/rim.png");
+    }
+    for (const char* bad : {"", ":mask.png", "cam0:", ".:mask.png", "..:mask.png", "a/b:mask.png", "a\\b:mask.png"}) {
+        EXPECT_FALSE(parse_camera_mask_spec(bad).has_value()) << bad;
+    }
+}
+
+TEST(ArgumentParserTest, CameraMaskFlagRepeatableDefaultsOverridesAndJsonRoundTrip) {
+    lfs::test::licht::TemporaryDirectory temp("arg-parser-camera-mask");
+    const auto data_path = temp.path / "data";
+    const auto out_path = temp.path / "out";
+    std::filesystem::create_directories(data_path);
+    std::filesystem::create_directories(out_path);
+
+    const std::vector<uint8_t> pixels(16 * 16, 255);
+    const auto mask_a = temp.path / "cam0_mask.png";
+    const auto mask_b = temp.path / "cam1_mask.png";
+    const auto mask_g = temp.path / "global_mask.png";
+    ASSERT_TRUE(lfs::core::save_png(mask_a, pixels.data(), 16, 16, 1, 8, 0));
+    ASSERT_TRUE(lfs::core::save_png(mask_b, pixels.data(), 16, 16, 1, 8, 0));
+    ASSERT_TRUE(lfs::core::save_png(mask_g, pixels.data(), 16, 16, 1, 8, 0));
+
+    const std::string data_s = lfs::core::path_to_utf8(data_path);
+    const std::string out_s = lfs::core::path_to_utf8(out_path);
+    const std::string spec_a = "cam0:" + lfs::core::path_to_utf8(mask_a);
+    const std::string spec_b = "cam1:" + lfs::core::path_to_utf8(mask_b);
+    const std::string spec_g = lfs::core::path_to_utf8(mask_g);
+
+    // Repeatable --camera-mask auto-enables MaskMode::Ignore when --mask-mode is omitted.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "-d", data_s.c_str(), "-o", out_s.c_str(),
+            "--camera-mask", spec_a.c_str(),
+            "--camera-mask", spec_b.c_str(),
+            "--camera-mask", spec_g.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv, false, true);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->optimization.mask_mode, lfs::core::param::MaskMode::Ignore);
+        ASSERT_EQ((*parsed)->dataset.camera_masks.size(), 3u);
+        EXPECT_EQ((*parsed)->dataset.camera_masks[0].camera, "cam0");
+        EXPECT_EQ((*parsed)->dataset.camera_masks[0].file, mask_a);
+        EXPECT_EQ((*parsed)->dataset.camera_masks[1].camera, "cam1");
+        EXPECT_EQ((*parsed)->dataset.camera_masks[1].file, mask_b);
+        EXPECT_TRUE((*parsed)->dataset.camera_masks[2].camera.empty());
+        EXPECT_EQ((*parsed)->dataset.camera_masks[2].file, mask_g);
+        EXPECT_TRUE((*parsed)->overrides.has_dataset_key("camera_masks"));
+        EXPECT_FALSE((*parsed)->overrides.has_optimization_key("mask_mode"));
+
+        // JSON round-trip preserves camera_masks, while default DatasetConfig omits the key (v0.5.4 compat).
+        const auto default_json = lfs::core::param::DatasetConfig{}.to_json();
+        EXPECT_FALSE(default_json.contains("camera_masks"));
+        const auto serialized = (*parsed)->dataset.to_json();
+        ASSERT_TRUE(serialized.contains("camera_masks"));
+        const auto restored = lfs::core::param::DatasetConfig::from_json(serialized);
+        EXPECT_EQ(restored.camera_masks, (*parsed)->dataset.camera_masks);
+    }
+
+    // Explicit --mask-mode segment is preserved.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "-d", data_s.c_str(), "-o", out_s.c_str(),
+            "--mask-mode", "segment",
+            "--camera-mask", spec_a.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv, false, true);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->optimization.mask_mode, lfs::core::param::MaskMode::Segment);
+        ASSERT_EQ((*parsed)->dataset.camera_masks.size(), 1u);
+    }
+
+    // Explicit --mask-mode none conflicts with non-empty --camera-mask.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "-d", data_s.c_str(), "-o", out_s.c_str(),
+            "--mask-mode", "none",
+            "--camera-mask", spec_a.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv, false, true);
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("--mask-mode none"), std::string::npos);
+    }
+
+    // --camera-mask=none clears earlier entries and clears remembered camera_masks on overlay apply.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "-d", data_s.c_str(), "-o", out_s.c_str(),
+            "--camera-mask", spec_a.c_str(),
+            "--camera-mask=none"};
+        const auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv, false, true);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_TRUE((*parsed)->dataset.camera_masks.empty());
+        EXPECT_TRUE((*parsed)->overrides.has_dataset_key("camera_masks"));
+
+        lfs::core::param::TrainingParameters target;
+        target.dataset.camera_masks = {{.camera = "cam0", .file = mask_a}};
+        apply_explicit_training_overrides(target, (*parsed)->overrides);
+        EXPECT_TRUE(target.dataset.camera_masks.empty());
+    }
+
+    // Missing file and non-image file are rejected.
+    {
+        const std::string missing = "cam0:" + lfs::core::path_to_utf8(temp.path / "missing.png");
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "-d", data_s.c_str(), "-o", out_s.c_str(),
+            "--camera-mask", missing.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv, false, true);
+        ASSERT_FALSE(parsed);
+        EXPECT_NE(parsed.error().find("does not exist"), std::string::npos);
+    }
+    {
+        const auto not_img = temp.path / "not_an_image.txt";
+        std::ofstream(not_img) << "not an image";
+        const std::string spec = "cam0:" + lfs::core::path_to_utf8(not_img);
+        const char* argv[] = {
+            "LichtFeld-Studio", "--headless",
+            "-d", data_s.c_str(), "-o", out_s.c_str(),
+            "--camera-mask", spec.c_str()};
+        const auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv, false, true);
+        ASSERT_FALSE(parsed);
+    }
 }

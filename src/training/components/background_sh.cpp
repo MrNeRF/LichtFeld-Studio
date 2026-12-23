@@ -7,6 +7,7 @@
 #include "core/camera.hpp"
 #include "core/camera_lens_geometry.hpp"
 #include "core/cuda/initial_scales.hpp"
+#include "core/cuda/lanczos_resize/lanczos_resize.hpp"
 #include "core/cuda/mask_normalization.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
@@ -744,7 +745,7 @@ namespace lfs::training {
                     LFS_ASSERT_MSG(m.device() == Device::CUDA, "sky mask must reside on CUDA");
                     LFS_ASSERT_MSG(m.dtype() == DataType::Float32 || m.dtype() == DataType::UInt8,
                                    "sky mask must have Float32 or UInt8 dtype");
-                    contiguous = m.is_contiguous() ? m : m.contiguous();
+                    contiguous = m.contiguous();
                     contiguous.sync_to_stream(stream);
                     if (contiguous.dtype() == DataType::Float32)
                         result.mask_f32 = contiguous.ptr<float>();
@@ -757,7 +758,7 @@ namespace lfs::training {
                 if (fg.device() == Device::CUDA && fg.dtype() == DataType::UInt8 &&
                     ((fg.ndim() == 2 && fg.shape() == lfs::core::TensorShape{height, width}) ||
                      (fg.ndim() == 3 && fg.shape() == lfs::core::TensorShape{1, height, width}))) {
-                    fg_bwd_contiguous = fg.is_contiguous() ? fg : fg.contiguous();
+                    fg_bwd_contiguous = fg.contiguous();
                     fg_bwd_contiguous.sync_to_stream(stream);
                     result.sky_fg_bwd_mask = fg_bwd_contiguous.ptr<uint8_t>();
                 }
@@ -766,7 +767,7 @@ namespace lfs::training {
         }
 
         [[nodiscard]] Tensor contiguous_on(const Tensor& tensor, const cudaStream_t stream) {
-            Tensor result = tensor.is_contiguous() ? tensor : tensor.contiguous();
+            Tensor result = tensor.contiguous();
             result.sync_to_stream(stream);
             return result;
         }
@@ -1047,6 +1048,7 @@ namespace lfs::training {
             std::filesystem::path image_path;
             lfs::core::Tensor memory_mask;
             std::filesystem::path mask_path;
+            std::vector<std::filesystem::path> extra_mask_paths;
             bool alpha_mask = false;
             std::array<double, 9> r_w2c{};
             glm::dvec3 cam_center{0.0};
@@ -1085,8 +1087,16 @@ namespace lfs::training {
             CameraJob job{.image_path = cam->image_path()};
             if (masks.ignored_below > 0.0f) {
                 job.memory_mask = cam->raw_mask_tensor();
-                if (!job.memory_mask.is_valid() && cam->has_mask())
-                    job.mask_path = cam->mask_path();
+                if (job.memory_mask.is_valid()) {
+                    job.extra_mask_paths = cam->extra_mask_paths();
+                } else if (cam->has_mask()) {
+                    const auto all_masks = cam->all_mask_paths();
+                    if (!all_masks.empty()) {
+                        job.mask_path = all_masks.front();
+                        if (all_masks.size() > 1)
+                            job.extra_mask_paths.assign(all_masks.begin() + 1, all_masks.end());
+                    }
+                }
                 job.alpha_mask = !job.memory_mask.is_valid() && job.mask_path.empty() && masks.use_alpha &&
                                  cam->has_alpha();
             }
@@ -1255,12 +1265,18 @@ namespace lfs::training {
             const auto& job = jobs[selected[slot]];
             if (decoded[slot].width <= 0)
                 continue;
+            std::string mask_key;
             if (job.memory_mask.is_valid())
-                slots_by_mask[std::format("memory:{}", job.memory_mask.data_ptr())].push_back(slot);
+                mask_key = std::format("memory:{}", job.memory_mask.data_ptr());
             else if (!job.mask_path.empty())
-                slots_by_mask["file:" + lfs::core::path_to_utf8(job.mask_path)].push_back(slot);
+                mask_key = "file:" + lfs::core::path_to_utf8(job.mask_path);
             else if (job.alpha_mask)
-                slots_by_mask["alpha:" + lfs::core::path_to_utf8(job.image_path)].push_back(slot);
+                mask_key = "alpha:" + lfs::core::path_to_utf8(job.image_path);
+            if (!mask_key.empty()) {
+                for (const auto& extra : job.extra_mask_paths)
+                    mask_key += "|extra:" + lfs::core::path_to_utf8(extra);
+                slots_by_mask[std::move(mask_key)].push_back(slot);
+            }
         }
         std::vector<const std::vector<size_t>*> mask_groups;
         mask_groups.reserve(slots_by_mask.size());
@@ -1286,6 +1302,21 @@ namespace lfs::training {
                     mask = mask.squeeze(2);
                 if (mask.ndim() != 2 || mask.numel() == 0)
                     throw std::runtime_error("mask is not a single-channel image");
+                for (const auto& extra_path : job.extra_mask_paths) {
+                    auto extra = lfs::io::load_mask_image_cpu_decoded(extra_path, lfs::io::LoadParams{});
+                    if (extra.ndim() == 3 && extra.shape()[0] == 1)
+                        extra = extra.squeeze(0);
+                    else if (extra.ndim() == 3 && extra.shape()[2] == 1)
+                        extra = extra.squeeze(2);
+                    if (extra.ndim() != 2 || extra.numel() == 0)
+                        throw std::runtime_error("extra camera mask is not a single-channel image");
+                    if (extra.shape()[0] != mask.shape()[0] || extra.shape()[1] != mask.shape()[1]) {
+                        extra = lfs::core::lanczos_resize_grayscale(
+                            extra, static_cast<int>(mask.shape()[0]), static_cast<int>(mask.shape()[1]),
+                            2, nullptr, false, lfs::core::MaskSampling::Continuous);
+                    }
+                    mask = masks.invert ? mask.maximum(extra) : mask.minimum(extra);
+                }
                 mask = mask.cpu().contiguous();
                 std::vector<uint8_t> kept;
                 const lfs::core::PreviewFootprint* kept_footprint = nullptr;
@@ -2020,84 +2051,18 @@ namespace lfs::training {
         std::copy(k.begin(), k.end(), view.distortion);
         if (!kernels::finite_intrinsics(view) || !std::ranges::all_of(k, [](const float v) { return std::isfinite(v); }))
             return view; // no limit: the lens sees nothing
-        float fold;
-        {
-            const std::lock_guard lock(lens_fold_mutex_);
-            const auto [it, inserted] = lens_folds_.try_emplace({k[0], k[1], k[2], k[3]}, 0.0f);
-            if (inserted)
-                it->second = static_cast<float>(lfs::core::fisheye_radial_limit(k.data()));
-            fold = it->second;
-        }
-        // Exact host copy of OpenCVFisheyeCameraModel's max_angle in gsplat Cameras.cuh
-        // (compute_opencv_fisheye_max_angle for k4 == 0, 20-iteration Newton otherwise, clamped to pi and the
-        // farthest sensor corner); Cameras.cuh pulls in CUDA and GLM, so it is not shared. Change both together.
-        const auto compute_gut_max_angle = [&](const std::array<float, 12>& coeff) -> float {
-            const float k1 = coeff[0], k2 = coeff[1], k3 = coeff[2], k4 = coeff[3];
-            float gut_fold = std::numeric_limits<float>::max();
-            if (k4 == 0.0f) {
-                const float a = 3.0f * k1, b = 5.0f * k2, c = 7.0f * k3;
-                float s = std::numeric_limits<float>::infinity();
-                if (c == 0.0f) {
-                    if (b == 0.0f) {
-                        if (a < 0.0f)
-                            s = -1.0f / a;
-                    } else {
-                        const float d = a * a - 4.0f * b;
-                        if (d >= 0.0f) {
-                            const float denom = std::sqrt(d) - a;
-                            if (denom > 0.0f)
-                                s = 2.0f / denom;
-                        }
-                    }
-                } else {
-                    const float boc = b / c;
-                    const float boc2 = boc * boc;
-                    const float t1 = (9.0f * a * boc - 2.0f * b * boc2 - 27.0f) / c;
-                    const float t2 = 3.0f * a / c - boc2;
-                    const float disc = t1 * t1 + 4.0f * t2 * t2 * t2;
-                    if (disc >= 0.0f) {
-                        const float cr = std::cbrt((std::sqrt(disc) + t1) / 2.0f);
-                        if (cr != 0.0f) {
-                            const float sol = (cr - (t2 / cr) - boc) / 3.0f;
-                            if (sol > 0.0f)
-                                s = sol;
-                        }
-                    } else {
-                        const float ang = std::atan2(std::sqrt(-disc), t1) / 3.0f;
-                        const float t3 = 2.0f * std::sqrt(-t2);
-                        for (const int i : {-1, 0, 1}) {
-                            const float sol = (t3 * std::cos(ang + static_cast<float>(i) * (2.0f * static_cast<float>(kPi) / 3.0f)) - boc) / 3.0f;
-                            if (sol > 0.0f)
-                                s = std::min(s, sol);
-                        }
-                    }
-                }
-                gut_fold = std::sqrt(s);
-            } else {
-                float x = 1.57f;
-                bool converged = false;
-                for (int j = 0; j < 20; ++j) {
-                    const float x2 = x * x;
-                    const float f = 1.0f + x2 * (3.0f * k1 + x2 * (5.0f * k2 + x2 * (7.0f * k3 + x2 * (9.0f * k4))));
-                    const float df = x * (6.0f * k1 + x2 * (20.0f * k2 + x2 * (42.0f * k3 + x2 * (72.0f * k4))));
-                    const float dx = f / df;
-                    x -= dx;
-                    if (std::fabs(dx) < 1e-6f) {
-                        converged = true;
-                        break;
-                    }
-                }
-                if (converged && x > 0.0f)
-                    gut_fold = x;
-            }
-            const float dx = std::max(static_cast<float>(view.width) - view.cx, view.cx);
-            const float dy = std::max(static_cast<float>(view.height) - view.cy, view.cy);
-            const float corner = std::sqrt(dx * dx + dy * dy);
-            return std::min(std::min(gut_fold, static_cast<float>(kPi)),
-                            std::max(corner / view.fx, corner / view.fy));
-        };
-        view.gut_max_angle = compute_gut_max_angle(k);
-        view.radial_limit = std::min(fold, view.gut_max_angle);
+        // Exact double-precision match to OpenCVFisheyeCameraModel / ThinPrismFisheyeCameraModel
+        // max_angle_d in gsplat Cameras.cuh so FP32 rounding never admits post-fold roots.
+        const double fold_d = kernels::compute_fisheye_first_fold_angle_d(k[0], k[1], k[2], k[3]);
+        const double dx_d =
+            std::max(static_cast<double>(view.width) - static_cast<double>(view.cx), static_cast<double>(view.cx));
+        const double dy_d =
+            std::max(static_cast<double>(view.height) - static_cast<double>(view.cy), static_cast<double>(view.cy));
+        const double corner_d = std::hypot(dx_d, dy_d);
+        view.gut_max_angle_d = std::min(
+            fold_d, std::max(corner_d / static_cast<double>(view.fx), corner_d / static_cast<double>(view.fy)));
+        view.gut_max_angle = static_cast<float>(view.gut_max_angle_d);
+        view.radial_limit = view.gut_max_angle;
         return view;
     }
 
@@ -2826,7 +2791,7 @@ namespace lfs::training {
             return false;
         if (raw_render_chw.device() != Device::CUDA || corr_render_chw.device() != Device::CUDA ||
             photo_chw.device() != Device::CUDA || raw_render_chw.dtype() != DataType::Float32 ||
-            corr_render_chw.dtype() != DataType::Float32 ||
+            (corr_render_chw.dtype() != DataType::Float32 && corr_render_chw.dtype() != DataType::Float16) ||
             (photo_chw.dtype() != DataType::Float32 && photo_chw.dtype() != DataType::UInt8) ||
             raw_render_chw.ndim() != 3 || raw_render_chw.shape()[0] != 3 ||
             corr_render_chw.ndim() != 3 || corr_render_chw.shape()[0] != 3 ||
@@ -2930,7 +2895,7 @@ namespace lfs::training {
         kernels::launch_accumulate_sfm_sky_evidence(
             means_in.ptr<float>(), raw_opacities_in.ptr<float>(), n, view,
             values_.ptr<float>(), degree_, use_res ? &res : nullptr,
-            raw_in.ptr<float>(), corr_in.ptr<float>(), photo,
+            raw_in.ptr<float>(), kernels::FloatImageView(corr_in), photo,
             sd_ptr, fg_bwd_ptr, vm_ptr, ra_ptr, rd_ptr, camera.cam_position_ptr(), up_v,
             reinterpret_cast<uint32_t*>(vis_cnt.ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(sky_cnt.ptr<int32_t>()),

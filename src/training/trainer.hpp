@@ -165,6 +165,8 @@ namespace lfs::training {
             int resize_factor = 1;
             int max_width = 0;
             bool undistort = false;
+            bool dataset_loaded = false;
+            std::shared_ptr<const lfs::io::video::CubeLut> input_lut; // as resolved for the loaded dataset
         };
 
         struct CameraMetricsAppearanceConfig {
@@ -180,9 +182,18 @@ namespace lfs::training {
         };
 
         struct CameraMetricsInputCacheEntry {
+            struct MaskFileStamp {
+                bool exists = false;
+                std::uintmax_t size = 0;
+                std::int64_t mtime_ticks = 0;
+                bool operator==(const MaskFileStamp&) const = default;
+            };
             int camera_uid = -1;
             std::filesystem::path image_path;
             std::filesystem::path mask_path;
+            std::vector<std::filesystem::path> extra_mask_paths;
+            std::vector<MaskFileStamp> mask_file_stamps;
+            std::uint64_t mask_revision = 0;
             GTLoadConfigSnapshot gt_config{};
             int mask_mode = 0;
             bool use_alpha_as_mask = false;

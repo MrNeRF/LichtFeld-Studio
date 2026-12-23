@@ -86,6 +86,7 @@ namespace lfs::training {
                 model.get_scene_scale(),
                 q16 ? core::SplatData::ShNLayout::Swizzled : core::SplatData::ShNLayout::Canonical);
             staged_model.set_active_sh_degree(model.get_active_sh_degree(), std::move(sh_bounds));
+            staged_model.set_antialiased(model.is_antialiased());
             staged_model.set_frozen_ranges(model.frozen_ranges());
             remap_frozen_ranges_after_compaction(staged_model, keep_indices, old_size);
 

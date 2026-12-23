@@ -3,8 +3,12 @@
 
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/stream_lifetime.hpp"
 #include "gradient_residual.hpp"
 #include "lfs/core/warp_reduce.cuh"
+#include "lfs/kernels/float_image_view.hpp"
+#include "lfs/kernels/ssim.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -36,11 +40,13 @@ namespace lfs::training::kernels {
         }
 
         template <typename T>
-        __device__ float residual_luminance(const float* image, const T* target, const int n, const int i) {
+        __device__ float residual_luminance(const FloatImageView image, const T* target, const int n, const int i) {
             const float scale = std::is_same_v<T, uint8_t> ? 1.0f / 255.0f : 1.0f;
-            return 0.2126f * (image[i] - scale * target[i]) +
-                   0.7152f * (image[n + i] - scale * target[n + i]) +
-                   0.0722f * (image[2 * n + i] - scale * target[2 * n + i]);
+            const size_t ns = static_cast<size_t>(n);
+            const size_t is = static_cast<size_t>(i);
+            return 0.2126f * (image.load(is) - scale * target[i]) +
+                   0.7152f * (image.load(ns + is) - scale * target[n + i]) +
+                   0.0722f * (image.load(2u * ns + is) - scale * target[2 * n + i]);
         }
 
         __device__ bool interior(const int x, const int y, const int height, const int width) {
@@ -59,12 +65,20 @@ namespace lfs::training::kernels {
                         0.0722f * static_cast<float>(img[2 * n + i]));
         }
 
+        __device__ __forceinline__ float load_luma(const FloatImageView img, const int n, const int i) {
+            const size_t ns = static_cast<size_t>(n);
+            const size_t is = static_cast<size_t>(i);
+            return 0.2126f * img.load(is) +
+                   0.7152f * img.load(ns + is) +
+                   0.0722f * img.load(2u * ns + is);
+        }
+
         constexpr float SIGMA_EPS = 0.005f;
         constexpr float HAAR_ENERGY_EPS = 0.002f;
 
         template <typename T, typename M>
         __global__ void contrast_deficit_error_map_kernel(
-            const float* __restrict__ image, const T* __restrict__ target, const M* __restrict__ mask,
+            const FloatImageView image, const T* __restrict__ target, const M* __restrict__ mask,
             float* __restrict__ error_map, const int height, const int width, const float boost_weight) {
             const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
             const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
@@ -121,7 +135,7 @@ namespace lfs::training::kernels {
 
         template <typename T, typename M>
         __global__ void haar_2x2_from_rgb_kernel(
-            const float* __restrict__ img, const T* __restrict__ tgt, const M* __restrict__ mask,
+            const FloatImageView img, const T* __restrict__ tgt, const M* __restrict__ mask,
             const float* __restrict__ measure,
             float* __restrict__ hp, float* __restrict__ ht, float* __restrict__ hm,
             const int src_h, const int src_w, const int dst_h, const int dst_w) {
@@ -416,7 +430,7 @@ namespace lfs::training::kernels {
 
         template <typename T, typename M>
         __global__ void gradient_residual_forward(
-            const float* image, const T* target, const M* mask, float* partial,
+            const FloatImageView image, const T* target, const M* mask, float* partial,
             const int height, const int width, const float epsilon, const float* measure) {
             const int n = height * width;
             float loss_sum = 0.0f, weight_sum = 0.0f;
@@ -470,7 +484,7 @@ namespace lfs::training::kernels {
         // Recomputes the forward coefficients of the tile and its one-pixel ring from a two-pixel residual halo,
         // so no full-resolution coefficient map is stored between the passes.
         template <typename T, typename M>
-        __global__ void gradient_residual_backward(const float* image, const T* target, const M* mask,
+        __global__ void gradient_residual_backward(const FloatImageView image, const T* target, const M* mask,
                                                    const float* totals, float* gradient,
                                                    const int height, const int width, const float epsilon, const float* measure) {
             __shared__ float residual[TILE_Y + 4][TILE_X + 4];
@@ -546,11 +560,17 @@ namespace lfs::training::kernels {
         using namespace lfs::core;
         if (weight == 0.0f)
             return {};
-        LFS_ASSERT(image.device() == Device::CUDA && image.dtype() == DataType::Float32);
+        LFS_ASSERT(image.is_valid() && target.is_valid());
+        (void)image.data_ptr();
+        (void)target.data_ptr();
+        LFS_ASSERT(image.device() == Device::CUDA &&
+                   (image.dtype() == DataType::Float32 || image.dtype() == DataType::Float16));
         LFS_ASSERT(image.ndim() == 3 && image.shape()[0] == 3 && image.is_contiguous());
         LFS_ASSERT(target.shape() == image.shape() && target.device() == Device::CUDA && target.is_contiguous());
         LFS_ASSERT(target.dtype() == DataType::Float32 || target.dtype() == DataType::UInt8);
         if (gradient) {
+            LFS_ASSERT(gradient->is_valid());
+            (void)gradient->data_ptr();
             LFS_ASSERT(gradient->shape() == image.shape() && gradient->device() == Device::CUDA);
             LFS_ASSERT(gradient->dtype() == DataType::Float32 && gradient->is_contiguous());
         }
@@ -559,29 +579,46 @@ namespace lfs::training::kernels {
         LFS_ASSERT(height > 0 && width > 0);
         const int n = height * width;
         if (pixel_weight.is_valid()) {
+            (void)pixel_weight.data_ptr();
             LFS_ASSERT((pixel_weight.shape() == TensorShape{static_cast<size_t>(height), static_cast<size_t>(width)}));
             LFS_ASSERT(pixel_weight.device() == Device::CUDA && pixel_weight.is_contiguous());
             LFS_ASSERT(pixel_weight.dtype() == DataType::Float32 || pixel_weight.dtype() == DataType::UInt8 ||
                        pixel_weight.dtype() == DataType::Bool);
         }
         workspace.ensure_allocated();
-        const auto stream = image.stream();
+        const cudaStream_t current = core::getCurrentCUDAStream();
+        const cudaStream_t fallback = image.stream();
+        const cudaStream_t stream =
+            current ? current : (core::is_stream_retired(fallback) ? nullptr : fallback);
+        image.sync_to_stream(stream);
+        target.sync_to_stream(stream);
+        if (pixel_weight.is_valid())
+            pixel_weight.sync_to_stream(stream);
         if (measure.is_valid()) {
+            (void)measure.data_ptr();
             LFS_ASSERT((measure.shape() == TensorShape{size_t(height), size_t(width)}));
             LFS_ASSERT(measure.device() == Device::CUDA && measure.is_contiguous() && measure.dtype() == DataType::Float32);
             measure.sync_to_stream(stream);
         }
-        workspace.partial.set_stream(stream);
-        workspace.totals.set_stream(stream);
-        workspace.loss.set_stream(stream);
-        if (gradient)
-            gradient->set_stream(stream);
+        for (auto* ws_buf : {&workspace.partial, &workspace.totals, &workspace.loss}) {
+            ws_buf->sync_to_stream(stream);
+            if (ws_buf->stream() != stream)
+                ws_buf->set_stream(stream);
+        }
+        std::optional<cudaStream_t> gradient_producer_stream;
+        if (gradient) {
+            gradient_producer_stream = gradient->stream();
+            gradient->sync_to_stream(stream);
+            if (gradient->stream() != stream)
+                gradient->set_stream(stream);
+        }
         const int blocks = std::min((n + BLOCK_SIZE - 1) / BLOCK_SIZE, MAX_BLOCKS);
         const dim3 tiles((width + TILE_X - 1) / TILE_X, (height + TILE_Y - 1) / TILE_Y);
         const dim3 tile_threads(TILE_X, TILE_Y);
         auto launch = [&]<typename T, typename M>(const T* target_ptr, const M* mask) {
+            const FloatImageView image_view(image);
             gradient_residual_forward<<<blocks, BLOCK_SIZE, 0, stream>>>(
-                image.ptr<float>(), target_ptr, mask, workspace.partial.ptr<float>(), height, width, GRADIENT_LOSS_EPSILON, measure.is_valid() ? measure.ptr<float>() : nullptr);
+                image_view, target_ptr, mask, workspace.partial.ptr<float>(), height, width, GRADIENT_LOSS_EPSILON, measure.is_valid() ? measure.ptr<float>() : nullptr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.gradient_residual.forward");
             gradient_residual_reduce<<<1, BLOCK_SIZE, 0, stream>>>(
                 workspace.partial.ptr<float>(), workspace.totals.ptr<float>(), workspace.loss.ptr<float>(), blocks, weight);
@@ -589,9 +626,10 @@ namespace lfs::training::kernels {
             if (!gradient)
                 return;
             gradient_residual_backward<<<tiles, tile_threads, 0, stream>>>(
-                image.ptr<float>(), target_ptr, mask, workspace.totals.ptr<float>(), gradient->ptr<float>(),
+                image_view, target_ptr, mask, workspace.totals.ptr<float>(), gradient->ptr<float>(),
                 height, width, GRADIENT_LOSS_EPSILON, measure.is_valid() ? measure.ptr<float>() : nullptr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.gradient_residual.backward");
+            record_borrowed_loss_view_use(*gradient, stream, gradient_producer_stream);
         };
         auto launch_masked = [&]<typename T>(const T* target_ptr) {
             if (pixel_weight.is_valid() && pixel_weight.dtype() != DataType::Float32)
@@ -626,7 +664,11 @@ namespace lfs::training::kernels {
         using namespace lfs::core;
         if (!(weight > 0.0f) || !image.is_valid() || !target.is_valid() || !gradient.is_valid())
             return {};
-        LFS_ASSERT(image.device() == Device::CUDA && image.dtype() == DataType::Float32);
+        (void)image.data_ptr();
+        (void)target.data_ptr();
+        (void)gradient.data_ptr();
+        LFS_ASSERT(image.device() == Device::CUDA &&
+                   (image.dtype() == DataType::Float32 || image.dtype() == DataType::Float16));
         LFS_ASSERT(image.ndim() == 3 && image.shape()[0] == 3 && image.is_contiguous());
         LFS_ASSERT(target.shape() == image.shape() && target.device() == Device::CUDA && target.is_contiguous());
         LFS_ASSERT(target.dtype() == DataType::Float32 || target.dtype() == DataType::UInt8);
@@ -651,27 +693,38 @@ namespace lfs::training::kernels {
                                  measure.numel() == static_cast<size_t>(height) * static_cast<size_t>(width);
         const bool has_mask = has_pixel_mask || has_measure;
         if (has_pixel_mask) {
+            (void)pixel_weight.data_ptr();
             LFS_ASSERT(pixel_weight.device() == Device::CUDA && pixel_weight.is_contiguous());
             LFS_ASSERT(pixel_weight.dtype() == DataType::Float32 || pixel_weight.dtype() == DataType::UInt8 ||
                        pixel_weight.dtype() == DataType::Bool);
         }
         if (has_measure) {
+            (void)measure.data_ptr();
             LFS_ASSERT(measure.device() == Device::CUDA && measure.is_contiguous() &&
                        measure.dtype() == DataType::Float32);
         }
 
         workspace.ensure_allocated();
-        const auto stream = image.stream();
+        const cudaStream_t current = core::getCurrentCUDAStream();
+        const cudaStream_t fallback = image.stream();
+        const cudaStream_t stream =
+            current ? current : (core::is_stream_retired(fallback) ? nullptr : fallback);
+        image.sync_to_stream(stream);
         target.sync_to_stream(stream);
         if (has_pixel_mask)
             pixel_weight.sync_to_stream(stream);
         if (has_measure)
             measure.sync_to_stream(stream);
-        workspace.partial.set_stream(stream);
-        workspace.totals.set_stream(stream);
-        workspace.haar_loss.set_stream(stream);
+        for (auto* ws_buf : {&workspace.partial, &workspace.totals, &workspace.haar_loss}) {
+            ws_buf->sync_to_stream(stream);
+            if (ws_buf->stream() != stream)
+                ws_buf->set_stream(stream);
+        }
         workspace.haar_loss.zero_();
-        gradient.set_stream(stream);
+        const auto gradient_producer_stream = gradient.stream();
+        gradient.sync_to_stream(stream);
+        if (gradient.stream() != stream)
+            gradient.set_stream(stream);
 
         const int hs[2] = {h0, h1};
         const int ws[2] = {w0, w1};
@@ -706,7 +759,7 @@ namespace lfs::training::kernels {
             const float* measure_ptr = has_measure ? measure.ptr<float>() : nullptr;
             auto launch_h0 = [&]<typename T, typename M>(const T* tp, const M* mp) {
                 haar_2x2_from_rgb_kernel<<<grid, block, 0, stream>>>(
-                    image.ptr<float>(), tp, mp, measure_ptr,
+                    FloatImageView(image), tp, mp, measure_ptr,
                     workspace.haar_p[0].ptr<float>(), workspace.haar_t[0].ptr<float>(), hm0,
                     height, width, h0, w0);
                 LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.fwd0");
@@ -781,6 +834,7 @@ namespace lfs::training::kernels {
                 h0, w0, height, width, GRADIENT_LOSS_EPSILON, kExcessRatio);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.energy_bwd0");
         }
+        record_borrowed_loss_view_use(gradient, stream, gradient_producer_stream);
         return workspace.haar_loss;
     }
 
@@ -795,30 +849,54 @@ namespace lfs::training::kernels {
         const int width = static_cast<int>(image.shape()[2]);
         if (height < 10 || width < 10 || error_map.numel() != static_cast<size_t>(height) * width)
             return;
-        const auto stream = error_map.stream();
-        image.sync_to_stream(stream);
-        target.sync_to_stream(stream);
+        const cudaStream_t current = core::getCurrentCUDAStream();
+        const cudaStream_t fallback = error_map.stream();
+        const cudaStream_t stream =
+            current ? current : (core::is_stream_retired(fallback) ? nullptr : fallback);
+        LFS_ASSERT(image.device() == lfs::core::Device::CUDA &&
+                   (image.dtype() == lfs::core::DataType::Float32 || image.dtype() == lfs::core::DataType::Float16));
+        LFS_ASSERT(target.device() == lfs::core::Device::CUDA &&
+                   (target.dtype() == lfs::core::DataType::Float32 || target.dtype() == lfs::core::DataType::UInt8));
+        (void)error_map.data_ptr();
+        LFS_ASSERT(error_map.device() == lfs::core::Device::CUDA &&
+                   error_map.dtype() == lfs::core::DataType::Float32 && error_map.is_contiguous());
+        const auto image_contig = image.contiguous();
+        const auto target_contig = target.contiguous();
+        const auto error_map_producer_stream = error_map.stream();
+        image_contig.sync_to_stream(stream);
+        target_contig.sync_to_stream(stream);
+        error_map.sync_to_stream(stream);
+        if (error_map.stream() != stream)
+            error_map.set_stream(stream);
         const dim3 block(16, 16);
         const dim3 grid((width + 15) / 16, (height + 15) / 16);
         const bool has_m = valid_mask != nullptr && valid_mask->is_valid() &&
                            valid_mask->numel() == static_cast<size_t>(height) * width;
-        if (has_m)
-            valid_mask->sync_to_stream(stream);
+        lfs::core::Tensor mask_contig;
+        if (has_m) {
+            LFS_ASSERT(valid_mask->device() == lfs::core::Device::CUDA &&
+                       (valid_mask->dtype() == lfs::core::DataType::Float32 ||
+                        valid_mask->dtype() == lfs::core::DataType::UInt8 ||
+                        valid_mask->dtype() == lfs::core::DataType::Bool));
+            mask_contig = valid_mask->contiguous();
+            mask_contig.sync_to_stream(stream);
+        }
         auto launch = [&]<typename T, typename M>(const T* tp, const M* mp) {
             contrast_deficit_error_map_kernel<<<grid, block, 0, stream>>>(
-                image.ptr<float>(), tp, mp, error_map.ptr<float>(), height, width, boost_weight);
+                FloatImageView(image_contig), tp, mp, error_map.ptr<float>(), height, width, boost_weight);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.contrast_deficit_error_map");
         };
-        if (target.dtype() == lfs::core::DataType::UInt8) {
-            if (has_m && valid_mask->dtype() != lfs::core::DataType::Float32)
-                launch(target.ptr<uint8_t>(), valid_mask->ptr<uint8_t>());
+        if (target_contig.dtype() == lfs::core::DataType::UInt8) {
+            if (has_m && mask_contig.dtype() != lfs::core::DataType::Float32)
+                launch(target_contig.ptr<uint8_t>(), mask_contig.ptr<uint8_t>());
             else
-                launch(target.ptr<uint8_t>(), has_m ? valid_mask->ptr<float>() : static_cast<const float*>(nullptr));
+                launch(target_contig.ptr<uint8_t>(), has_m ? mask_contig.ptr<float>() : static_cast<const float*>(nullptr));
         } else {
-            if (has_m && valid_mask->dtype() != lfs::core::DataType::Float32)
-                launch(target.ptr<float>(), valid_mask->ptr<uint8_t>());
+            if (has_m && mask_contig.dtype() != lfs::core::DataType::Float32)
+                launch(target_contig.ptr<float>(), mask_contig.ptr<uint8_t>());
             else
-                launch(target.ptr<float>(), has_m ? valid_mask->ptr<float>() : static_cast<const float*>(nullptr));
+                launch(target_contig.ptr<float>(), has_m ? mask_contig.ptr<float>() : static_cast<const float*>(nullptr));
         }
+        record_borrowed_loss_view_use(error_map, stream, error_map_producer_stream);
     }
 } // namespace lfs::training::kernels

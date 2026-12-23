@@ -21,7 +21,9 @@ LOCALES = ROOT / "src" / "visualizer" / "gui" / "resources" / "locales"
 
 
 @pytest.fixture
-def capture_modules():
+def capture_modules(monkeypatch, tmp_path):
+    # Keep test files out of the developer's own recent captures.
+    monkeypatch.setenv("LFS_RESOLVED_DATA_DIR", str(tmp_path))
     package = ModuleType("_capture_mv_test")
     package.__path__ = [str(ROOT / "src" / "python" / "lfs_plugins")]
     capture_strings = json.loads((LOCALES / "en.json").read_text(encoding="utf-8"))["capture"]
@@ -42,7 +44,11 @@ def capture_modules():
             open_slam_capture_file_dialog=Mock(return_value=""),
             open_video_file_dialog=Mock(return_value=""),
         ),
-        capture=SimpleNamespace(OpenCancellation=lambda: SimpleNamespace(cancel=Mock()), CaptureRange=lambda: SimpleNamespace(clip_density=[], is_time_kept=lambda _: True)),
+        capture=SimpleNamespace(OpenCancellation=lambda: SimpleNamespace(cancel=Mock()), CaptureRange=lambda: SimpleNamespace(clip_density=[], is_time_kept=lambda _: True),
+                                log_profiles=lambda: [
+                                    {"id": "sony-slog3", "name": "Sony S-Log3", "approximate": False},
+                                    {"id": "dji-dlog-m", "name": "DJI D-Log M", "approximate": True},
+                                ]),
     )
     modules = {
         package.__name__: package,
@@ -612,6 +618,139 @@ def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modul
     assert not module.lf.load_file.called
 
 
+@pytest.mark.parametrize("format_name, undistort", [("txt", False), ("bin", True), ("txt", True)])
+@pytest.mark.parametrize("cli_destination", [False, True])
+def test_prepare_training_honors_colmap_output_options(
+    capture_modules, monkeypatch, tmp_path, format_name, undistort, cli_destination
+):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.capture_path = str(tmp_path / "source.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.dataset_export_format = format_name
+    ctrl.dataset_export_undistort = undistort
+    target = tmp_path / "dataset"
+    picker = Mock(return_value=target)
+    monkeypatch.setattr(ctrl, "_choose_dataset_destination", picker)
+    if cli_destination:
+        ctrl._cli_output_path = str(target)
+    params = SimpleNamespace(has_params=lambda: True, undistort=True, gut=True, pose_opt=False)
+    monkeypatch.setattr(lf, "optimization_params", lambda: params, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", lambda: None, raising=False)
+    monkeypatch.setattr(lf, "MaskMode", SimpleNamespace(NONE="none", IGNORE="ignore"), raising=False)
+    monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
+    monkeypatch.setattr(lf, "load_file", Mock(), raising=False)
+    placement = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                 0.0, 0.0, 1.0, 0.0, 3.0, 2.0, 4.0, 1.0)
+    ctrl.publisher = SimpleNamespace(dataset_output_transform=lambda: placement)
+
+    def write(staging, *_args, **kwargs):
+        assert kwargs["binary"] == (format_name == "bin")
+        assert kwargs["undistort"] is undistort
+        assert kwargs["output_transform"] == placement
+        sparse = Path(staging) / "sparse"
+        sparse.mkdir()
+        (sparse / f"cameras.{format_name}").write_text("dataset", encoding="utf-8")
+
+    prepare = Mock()
+    export = Mock(side_effect=write)
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare, export_colmap=export,
+                                   _validate_dataset_destination=Mock())
+    try:
+        ctrl.train(choose_destination=True)
+        assert picker.call_count == (0 if cli_destination else 1)
+        assert ctrl.handoff_phase == "exporting"
+        assert ctrl._export_has_undistort is undistort
+        ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "loading"
+        assert ctrl.dataset_dir == str(target)
+        assert ctrl.exported_dataset_dir == str(target)
+        assert not ctrl.handoff_counts["in_memory"]
+        assert params.undistort is False
+        assert params.pose_opt is True
+    finally:
+        ctrl.pool.shutdown(wait=True)
+    prepare.assert_not_called()
+    export.assert_called_once()
+    assert (target / "sparse" / f"cameras.{format_name}").is_file()
+    assert lf.load_file.call_args.args == (str(target),)
+
+
+def test_prepare_training_disk_reload_waits_for_scene_epoch_and_errors_on_timeout(
+    capture_modules, monkeypatch, tmp_path
+):
+    import os
+    import time
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.capture_path = str(tmp_path / "source.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.dataset_export_format = "txt"
+    ctrl.dataset_export_undistort = True
+    target = tmp_path / "undistorted_ds"
+    monkeypatch.setattr(ctrl, "_choose_dataset_destination", lambda: target)
+    params = SimpleNamespace(has_params=lambda: True, undistort=True, gut=True, pose_opt=False)
+    monkeypatch.setattr(lf, "optimization_params", lambda: params, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", lambda: None, raising=False)
+    monkeypatch.setattr(lf, "MaskMode", SimpleNamespace(NONE="none", IGNORE="ignore"), raising=False)
+    monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
+    monkeypatch.setattr(lf, "load_file", Mock(), raising=False)
+
+    epoch = [10]
+    monkeypatch.setattr(lf.slam, "_scene_epoch", lambda: epoch[0], raising=False)
+    stale_scene_cam = SimpleNamespace(type="CAMERA", name="old_slam_cam.jpg")
+    monkeypatch.setattr(lf, "get_scene", lambda: SimpleNamespace(get_nodes=lambda: [stale_scene_cam]), raising=False)
+    loaded_data_path = [""]
+    monkeypatch.setattr(
+        lf,
+        "dataset_params",
+        lambda: SimpleNamespace(has_params=lambda: bool(loaded_data_path[0]), data_path=loaded_data_path[0]),
+        raising=False,
+    )
+
+    def write(staging, *_args, **_kwargs):
+        (Path(staging) / "sparse").mkdir()
+
+    # Session without _prepare_handoff must still dispatch cleanly to disk export.
+    ctrl.session = SimpleNamespace(export_colmap=Mock(side_effect=write), _validate_dataset_destination=Mock())
+    try:
+        ctrl.train(choose_destination=True)
+        ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "loading"
+        # Old SLAM cameras are still in the scene at the same epoch: must keep waiting.
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "loading"
+
+        # If the disk load times out without advancing the scene, report an error instead of settling on old cameras.
+        ctrl.handoff_t -= 25.0
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "error"
+        assert ctrl.status[5] == "error"
+        assert ctrl.error
+
+        # Now verify normal completion once the scene epoch advances and dataset matches.
+        ctrl.handoff_phase = "loading"
+        ctrl.status[5] = "running"
+        ctrl.error = ""
+        ctrl._handoff_session = ctrl.session
+        ctrl._handoff_load_epoch = epoch[0]
+        ctrl._handoff_load_target = os.path.normcase(os.path.abspath(str(target)))
+        ctrl._handoff_had_scene_cameras = True
+        ctrl.handoff_t = time.monotonic()
+        epoch[0] = 11
+        loaded_data_path[0] = str(target)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "settling"
+        assert ctrl._handoff_load_target is None
+        assert ctrl._handoff_session is None
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+
 def test_dataset_export_shows_current_phase_and_completed_count(capture_modules, monkeypatch):
     state = SimpleNamespace(
         handoff_phase="exporting",
@@ -763,6 +902,103 @@ def test_in_memory_handoff_forwards_progress_callback_and_requests_redraw(captur
     finally:
         gate.set()
         ctrl.pool.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("mode", ["export", "disk_training", "memory", "persistent_memory"])
+def test_capture_dataset_placement_is_snapshotted_before_background_work(capture_modules, tmp_path, mode):
+    module = capture_modules.controller
+    ctrl = module.CaptureController()
+    transform = tuple(float(i) for i in range(16))
+    changed = tuple(float(i + 100) for i in range(16))
+    current = [transform]
+    gui_thread = get_ident()
+    entered = Event()
+    release = Event()
+    received = []
+
+    def snapshot():
+        assert get_ident() == gui_thread
+        return current[0]
+
+    def wait_and_check(value):
+        assert get_ident() != gui_thread
+        entered.set()
+        assert release.wait(timeout=5)
+        received.append(tuple(value))
+
+    def export(path, *_args, output_transform=None, **_kwargs):
+        wait_and_check(output_transform)
+        sparse = Path(path) / "sparse"
+        sparse.mkdir()
+        (sparse / "fresh.bin").write_bytes(b"dataset")
+
+    def prepare(_selection, _epoch, *, progress, output_transform=None, staging_dir=""):
+        wait_and_check(output_transform)
+        if staging_dir:
+            sparse = Path(staging_dir) / "sparse"
+            sparse.mkdir()
+            (sparse / "fresh.bin").write_bytes(b"dataset")
+        return lambda *_: {"staging_root": str(tmp_path), "masks": 0}
+
+    ctrl.publisher = SimpleNamespace(dataset_output_transform=snapshot)
+    ctrl.session = SimpleNamespace(export_colmap=export, _validate_dataset_destination=Mock())
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    target = tmp_path / "dataset"
+    try:
+        if mode in ("memory", "persistent_memory"):
+            ctrl._start_memory_handoff(ctrl.session, prepare, None, 1,
+                                       target=target if mode == "persistent_memory" else None, overwrite=False)
+            future = ctrl.handoff_future
+        elif mode == "export":
+            ctrl._choose_dataset_destination = lambda: target
+            ctrl.export_dataset()
+            future = ctrl.export_future
+        else:
+            ctrl.train(str(target))
+            future = ctrl.export_future
+        assert entered.wait(timeout=5)
+        current[0] = changed
+        release.set()
+        future.result(timeout=5)
+        assert received == [transform]
+    finally:
+        release.set()
+        ctrl.pool.shutdown(wait=True)
+
+
+def test_legacy_reconstruction_captures_dataset_placement_before_export(capture_modules, tmp_path):
+    panel = object.__new__(capture_modules.legacy.SlamPanel)
+    panel._video = str(tmp_path / "source.mp4")
+    panel._state = {"keyframes": 2}
+    panel._export_future = None
+    panel._export_executor = None
+    panel._cli_output_path = str(tmp_path / "dataset")
+    panel._fs_sharp_only = False
+    panel._fs_spatial = False
+    panel._fs_max_frames = 0
+    panel._fs_min_sharpness_pct = 80
+    panel._fs_max_overlap_pct = 70
+    panel._dirty = Mock()
+    placement = tuple(float(i) for i in range(16))
+    gui_thread = get_ident()
+
+    def snapshot():
+        assert get_ident() == gui_thread
+        return placement
+
+    def export(*_args, output_transform):
+        assert get_ident() != gui_thread
+        assert output_transform == placement
+
+    panel._publisher = SimpleNamespace(dataset_output_transform=snapshot)
+    panel._session = SimpleNamespace(export_colmap=export)
+    try:
+        panel._reconstruct_3dgs()
+        panel._export_future.result(timeout=5)
+    finally:
+        if panel._export_executor is not None:
+            panel._export_executor.shutdown(wait=True)
 
 
 def test_colmap_export_failure_does_not_publish_a_partial_dataset(capture_modules, tmp_path):
@@ -1424,9 +1660,14 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
 
     selection = {"sharp_only": True}
     monkeypatch.setattr(studio, "frame_selection_dict", lambda: selection)
+    placement = tuple(float(i) for i in range(16))
+    publisher = Mock(return_value=placement)
+    studio.publisher = SimpleNamespace(dataset_output_transform=publisher)
 
-    def write_dataset(path, _budget, frame_selection, **_kwargs):
+    def write_dataset(path, _budget, frame_selection, *, output_transform, binary, undistort, **_kwargs):
+        assert binary is True and undistort is False
         assert frame_selection == selection
+        assert output_transform == placement
         (Path(path) / "sparse").mkdir()
 
     studio.session = SimpleNamespace(
@@ -1438,6 +1679,9 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
         studio.train()
         assert studio.handoff_future.exception(timeout=5) is not None
         monkeypatch.setattr(studio, "frame_selection_dict", lambda: {"sharp_only": False})
+        publisher.return_value = None
+        studio.dataset_export_format = "txt"
+        studio.dataset_export_undistort = True
         studio._poll_handoff()
         studio.export_future.result(timeout=5)
         studio._poll_handoff()
@@ -1449,9 +1693,40 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
     assert Path(studio.dataset_dir) == existing.with_name(existing.name + "_2")
     assert module.lf.load_file.call_args.args == (studio.dataset_dir,)
     assert sentinel.read_text(encoding="utf-8") == "unchanged"
+    publisher.assert_called_once_with()
 
 
-def test_training_disk_fallback_accepts_scene_clear_by_apply(capture_modules, monkeypatch, tmp_path):
+def test_invalid_dataset_placement_does_not_retry_disk_export(capture_modules, monkeypatch, tmp_path):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.capture_path = str(tmp_path / "source.mp4")
+    monkeypatch.delenv("LFS_CAPTURE_EXPORT_DIR", raising=False)
+    monkeypatch.setattr(lf.ui, "tr", lambda key: "Export failed: {error}" if key == "capture.err_export_failed" else key)
+    placement = (2.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    ctrl.publisher = SimpleNamespace(dataset_output_transform=lambda: placement)
+    export = Mock()
+    prepare = Mock(side_effect=ValueError("Invalid dataset placement"))
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare, export_colmap=export)
+    try:
+        ctrl.train()
+        assert isinstance(ctrl.handoff_future.exception(timeout=5), ValueError)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == ctrl.status[5] == "error"
+        assert ctrl.error == "Export failed: Invalid dataset placement"
+        assert ctrl.handoff_future is None and ctrl.export_future is None
+        assert ctrl._handoff_session is None and ctrl._handoff_scene_generation is None
+    finally:
+        ctrl.pool.shutdown(wait=True)
+    assert prepare.call_args.kwargs["output_transform"] == placement
+    export.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("apply_value_error", [False, True])
+def test_training_disk_fallback_accepts_scene_clear_by_apply(capture_modules, monkeypatch, tmp_path, apply_value_error):
     lf = capture_modules.lf
     ctrl = capture_modules.controller.CaptureController()
     ctrl.slam_phase = "done"
@@ -1461,15 +1736,25 @@ def test_training_disk_fallback_accepts_scene_clear_by_apply(capture_modules, mo
     monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
     monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
     monkeypatch.setattr(lf, "load_file", Mock(), raising=False)
+    placement = ((1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                  0.0, 0.0, 1.0, 0.0, 3.0, 2.0, 4.0, 1.0) if apply_value_error else None)
+    publisher = Mock(return_value=placement)
+    ctrl.publisher = SimpleNamespace(dataset_output_transform=publisher)
 
     def rejected_apply():
         monkeypatch.setattr(lf.slam, "_scene_epoch", lambda: 2)
-        raise RuntimeError("Apply failed after clearing scene")
+        publisher.return_value = tuple(float(i) for i in range(16))
+        error = ValueError if apply_value_error else RuntimeError
+        raise error("Apply failed after clearing scene")
+
+    def export(path, *_args, **kwargs):
+        assert kwargs.get("output_transform") == placement
+        (Path(path) / "sparse").mkdir()
 
     ctrl.session = SimpleNamespace(
         _prepare_handoff=Mock(return_value=rejected_apply),
         _validate_dataset_destination=Mock(),
-        export_colmap=lambda path, *_args, **_kwargs: (Path(path) / "sparse").mkdir(),
+        export_colmap=export,
     )
     try:
         ctrl.train()
@@ -1484,6 +1769,7 @@ def test_training_disk_fallback_accepts_scene_clear_by_apply(capture_modules, mo
     lf.load_file.assert_called_once()
     assert ctrl.handoff_phase == "loading"
     assert ctrl.session is not None
+    publisher.assert_called_once_with()
 
 
 @pytest.mark.parametrize("fails", [False, True])
@@ -1614,7 +1900,7 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
     panel = capture_modules.timeline.CaptureTimelinePanel()
 
     panel._toggle_play()
-    transport.open.assert_called_once_with("a.mp4", width=320, allow_proxy=True)
+    transport.open.assert_called_once_with("a.mp4", width=320, allow_proxy=True, color_transform="original")
     transport.seek.assert_called_once_with(0.5)
     transport.play.assert_called_once()
 
@@ -1622,7 +1908,7 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
         error="", loading=False, lens_count=1, timestamp=1.9, finished=mode == "range", revision=1,
     )
     panel._poll_transport(state)
-    transport.open.assert_called_with("b.mp4", width=320, allow_proxy=True)
+    transport.open.assert_called_with("b.mp4", width=320, allow_proxy=True, color_transform="original")
     transport.seek.assert_called_with(0.0)
     assert state.playhead == 2.0
     state.request_frame_decode.assert_not_called()
@@ -1640,12 +1926,12 @@ def test_capture_timeline_hands_continuous_playback_to_the_next_clip(capture_mod
 def test_capture_timeline_only_forces_manually_selected_panorama(capture_modules, manual_override):
     playback = Mock()
     clip = {"path": "sphere.mp4", "projection": "equirectangular"}
-    expected = {"width": 320, "allow_proxy": True}
+    expected = {"width": 320, "allow_proxy": True, "color_transform": "original"}
     if manual_override:
         clip["assume_equirectangular"] = True
         expected["assume_equirectangular"] = True
 
-    capture_modules.timeline.CaptureTimelinePanel._open_clip_playback(playback, clip, 320)
+    capture_modules.timeline.CaptureTimelinePanel._open_clip_playback(playback, clip, 320, "original")
 
     playback.open.assert_called_once_with(clip["path"], **expected)
     playback._open_packed_fisheye.assert_not_called()
@@ -1933,7 +2219,7 @@ def test_filmstrip_retries_the_fast_seek_after_one_failure(capture_modules):
 
     assert samples == [(0, [fallback]), (1, [fresh])]
     second.seek.assert_called_once_with(0.5, approximate=True)
-    source.read_preview.assert_called_once_with(0, 0.1, 160)
+    source.read_preview.assert_called_once_with(0, 0.1, 160, color_transform="original")
     first.close.assert_called_once()
     second.close.assert_called_once()
 
@@ -2321,11 +2607,12 @@ def test_stage4_color_modes_visual_toggles_and_rml_bindings(capture_modules):
     panel = rail_mod.CaptureRailPanel()
     bound_funcs = {}
     bound_events = {}
-    mock_handle = SimpleNamespace(dirty=lambda *_: None, dirty_all=lambda: None)
+    mock_handle = SimpleNamespace(dirty=lambda *_: None, dirty_all=lambda: None, update_record_list=lambda *_: None)
     mock_model = SimpleNamespace(
         bind_func=lambda name, fn: bound_funcs.__setitem__(name, fn),
         bind_event=lambda name, fn: bound_events.__setitem__(name, fn),
         bind=lambda name, getter, setter=None: bound_funcs.__setitem__(name, getter),
+        bind_record_list=lambda _name: None,
         get_handle=lambda: mock_handle,
     )
     mock_ctx = SimpleNamespace(create_data_model=lambda _name: mock_model)
@@ -2605,7 +2892,7 @@ def test_single_video_slam_reuses_capture_source(capture_modules, tmp_path, pano
     ctrl.source = object()
     ctrl.metadata = {"equirectangular_tracking": True, "assume_equirectangular": True} if panorama else {}
     ctrl.clips = [{"hdr_to_sdr_supported": hdr_supported}]
-    ctrl.dataset_export_hdr_to_sdr = enabled
+    ctrl.input_color = "auto" if enabled else "original"
     ctrl.slam_work_directory_override = str(tmp_path)
     ctrl.build_mask_spec = lambda: None
 
@@ -2616,7 +2903,8 @@ def test_single_video_slam_reuses_capture_source(capture_modules, tmp_path, pano
     assert start.call_args.kwargs["capture_source"] is ctrl.source
     assert start.call_args.kwargs.get("assume_equirectangular", False) is panorama
     assert start.call_args.kwargs["save_camera_images"] is not panorama
-    assert start.call_args.kwargs.get("convert_hdr_to_sdr", False) is (hdr_supported and enabled and not panorama)
+    assert start.call_args.kwargs["color_transform"] == (
+        "auto" if hdr_supported and enabled and not panorama else "original")
 
 
 def test_hdr_toggle_locks_during_slam_and_syncs_preview_playback_and_sam2(capture_modules, monkeypatch, tmp_path):
@@ -2647,15 +2935,15 @@ def test_hdr_toggle_locks_during_slam_and_syncs_preview_playback_and_sam2(captur
     ctrl.slam_work_directory_override = str(tmp_path)
     ctrl.build_mask_spec = lambda: None
 
-    assert ctrl.can_export_hdr_to_sdr() is True
-    assert ctrl.hdr_conversion_locked() is False
-    assert ctrl.effective_hdr_to_sdr() is True
+    assert ctrl.input_color_available() is True
+    assert ctrl.input_color_locked() is False
+    assert ctrl.effective_color_transform() == "auto"
 
     # Disabling HDR->SDR before tracking updates CaptureSource, invalidates timeline/SAM, and re-decodes frame.
-    ctrl.set_dataset_export_hdr_to_sdr(False)
-    assert ctrl.dataset_export_hdr_to_sdr is False
-    assert ctrl.effective_hdr_to_sdr() is False
-    source.set_color_options.assert_called_once_with(convert_hdr_to_sdr=False)
+    ctrl.set_input_color("original")
+    assert ctrl.input_color == "original"
+    assert ctrl.effective_color_transform() == "original"
+    source.set_color_options.assert_called_once_with(color_transform="original")
     timeline_panel.invalidate_color_caches.assert_called_once()
     ctrl.sam.close.assert_called_once()
     ctrl.request_frame_decode.assert_called_once_with(1)
@@ -2667,40 +2955,40 @@ def test_hdr_toggle_locks_during_slam_and_syncs_preview_playback_and_sam2(captur
     ctrl.sam_points = {(0, 1): [(0.5, 0.5, True)]}
     ctrl.sam_seeds = {0: (0, 1)}
     assert ctrl.apply_mask_range() is True
-    assert launch.call_args.kwargs["convert_hdr_to_sdr"] is False
+    assert launch.call_args.kwargs["color_transform"] == "original"
 
     # Re-enabling HDR->SDR updates SAM2 and timeline playback reopening.
     ctrl._active_range_job = None
-    ctrl.set_dataset_export_hdr_to_sdr(True)
-    assert source.set_color_options.call_args.kwargs == {"convert_hdr_to_sdr": True}
+    ctrl.set_input_color("auto")
+    assert source.set_color_options.call_args.kwargs == {"color_transform": "auto"}
     assert ctrl.apply_mask_range() is True
-    assert launch.call_args.kwargs["convert_hdr_to_sdr"] is True
+    assert launch.call_args.kwargs["color_transform"] == "auto"
 
-    # Timeline transport playback passes convert_hdr_to_sdr=False when unchecked and omits when checked.
+    # Timeline transport playback passes the effective color transform.
     playback = Mock()
     capture_modules.timeline.CaptureTimelinePanel._open_clip_playback(
-        playback, ctrl.clips[0], 320, convert_hdr_to_sdr=False
+        playback, ctrl.clips[0], 320, "original"
     )
-    playback.open.assert_called_once_with(ctrl.clips[0]["path"], width=320, allow_proxy=True, convert_hdr_to_sdr=False)
+    playback.open.assert_called_once_with(ctrl.clips[0]["path"], width=320, allow_proxy=True, color_transform="original")
     playback.open.reset_mock()
     capture_modules.timeline.CaptureTimelinePanel._open_clip_playback(
-        playback, ctrl.clips[0], 320, convert_hdr_to_sdr=True
+        playback, ctrl.clips[0], 320, "auto"
     )
-    playback.open.assert_called_once_with(ctrl.clips[0]["path"], width=320, allow_proxy=True)
+    playback.open.assert_called_once_with(ctrl.clips[0]["path"], width=320, allow_proxy=True, color_transform="auto")
 
-    # Filmstrip cache invalidates when dataset_export_hdr_to_sdr toggles.
+    # Filmstrip cache invalidates when the input color changes.
     clip_file = tmp_path / "hdr_dual.insv"
     clip_file.touch()
     timeline_panel._sync_film_source(ctrl)
     enabled_key = timeline_panel._film_clips[ctrl.clips[0]["path"]]
     timeline_panel._film_cache[(enabled_key, 0)] = "tonemapped"
-    ctrl.dataset_export_hdr_to_sdr = False
+    ctrl.input_color = "original"
     timeline_panel._sync_film_source(ctrl)
     assert timeline_panel._film_clips[ctrl.clips[0]["path"]] != enabled_key
     assert not timeline_panel._film_cache
 
-    # Starting dual-fisheye HDR SLAM keeps operator_mask and convert_hdr_to_sdr independent, and locks checkbox.
-    ctrl.dataset_export_hdr_to_sdr = True
+    # Starting dual-fisheye HDR SLAM keeps operator_mask and the input color independent, and locks the selector.
+    ctrl.input_color = "auto"
     ctrl.auto_operator_mask = True
     start = Mock()
     publisher = Mock(name="pub")
@@ -2714,13 +3002,13 @@ def test_hdr_toggle_locks_during_slam_and_syncs_preview_playback_and_sam2(captur
     start.assert_called_once()
     assert start.call_args.kwargs["operator_mask"] is True
     assert start.call_args.kwargs["realtime"] is False
-    assert start.call_args.kwargs["convert_hdr_to_sdr"] is True
-    assert ctrl.hdr_conversion_locked() is True
+    assert start.call_args.kwargs["color_transform"] == "auto"
+    assert ctrl.input_color_locked() is True
 
     # Toggling while locked is ignored.
     source.set_color_options.reset_mock()
-    ctrl.set_dataset_export_hdr_to_sdr(False)
-    assert ctrl.dataset_export_hdr_to_sdr is True
+    ctrl.set_input_color("original")
+    assert ctrl.input_color == "auto"
     source.set_color_options.assert_not_called()
 
 
@@ -2772,8 +3060,7 @@ def test_capture_hdr_timeline_and_controller_policy_parity(capture_modules, monk
     # 1. Unavailable HDR tone-mapping runtime disables HDR in BOTH controller and Timeline transport/filmstrip.
     monkeypatch.setattr(fake_lf.capture, "hdr_to_sdr_runtime_available", lambda: False, raising=False)
     ctrl._hdr_runtime_available = None
-    assert ctrl.can_export_hdr_to_sdr() is False
-    assert ctrl.effective_hdr_to_sdr() is False
+    assert ctrl.effective_color_transform() == "original"
 
     transport = Mock()
     transport.snapshot.return_value = SimpleNamespace(error="", loading=False, lens_count=1, revision=1, preview=[])
@@ -2781,9 +3068,9 @@ def test_capture_hdr_timeline_and_controller_policy_parity(capture_modules, monk
     ctrl.frame = 1
     ctrl.playhead = 1.0
     timeline_panel._seek_transport(ctrl, 1.0)
-    transport.open.assert_called_once_with(str(hdr_path), width=320, allow_proxy=True, convert_hdr_to_sdr=False)
+    transport.open.assert_called_once_with(str(hdr_path), width=320, allow_proxy=True, color_transform="original")
 
-    # Filmstrip playback & fallback preview also pass convert_hdr_to_sdr=False for HDR when runtime is unavailable.
+    # Filmstrip playback & fallback preview also keep HDR as recorded when runtime is unavailable.
     film_playback = Mock()
     film_playback.snapshot.return_value = SimpleNamespace(error="fail", loading=False, lens_count=0, revision=1, preview=[])
     film_playback.has_pending_seek.return_value = False
@@ -2791,17 +3078,17 @@ def test_capture_hdr_timeline_and_controller_policy_parity(capture_modules, monk
     from threading import Event
     rows = list(
         capture_modules.timeline.CaptureTimelinePanel._film_samples(
-            source, ctrl.clips, 1, [(0, 1.0)], Event(), convert_hdr_to_sdr=ctrl.effective_hdr_to_sdr()
+            source, ctrl.clips, 1, [(0, 1.0)], Event(), color_transform=ctrl.effective_color_transform()
         )
     )
     assert rows == [(0, ["fallback-frame"])]
-    film_playback.open.assert_called_once_with(str(hdr_path), width=160, allow_proxy=True, convert_hdr_to_sdr=False)
-    source.read_preview.assert_called_once_with(0, 1, 160, convert_hdr_to_sdr=False)
+    film_playback.open.assert_called_once_with(str(hdr_path), width=160, allow_proxy=True, color_transform="original")
+    source.read_preview.assert_called_once_with(0, 1, 160, color_transform="original")
 
     # 2. When runtime IS available, excluding the sole HDR clip disables HDR in BOTH controller and Timeline.
     monkeypatch.setattr(fake_lf.capture, "hdr_to_sdr_runtime_available", lambda: True, raising=False)
     ctrl._hdr_runtime_available = None
-    assert ctrl.effective_hdr_to_sdr() is True
+    assert ctrl.effective_color_transform() == "auto"
     timeline_panel._sync_film_source(ctrl)
     hdr_enabled_key = timeline_panel._film_clips[str(hdr_path)]
     rev_before = ctrl.color_revision
@@ -2813,9 +3100,9 @@ def test_capture_hdr_timeline_and_controller_policy_parity(capture_modules, monk
         raising=False,
     )
     ctrl.toggle_clip_exclusion(1)
-    assert ctrl.effective_hdr_to_sdr() is False
+    assert ctrl.effective_color_transform() == "original"
     assert ctrl.color_revision == rev_before + 1
-    assert source.set_color_options.call_args.kwargs == {"convert_hdr_to_sdr": False}
+    assert source.set_color_options.call_args.kwargs == {"color_transform": "original"}
     timeline_panel._sync_film_source(ctrl)
     assert timeline_panel._film_clips[str(hdr_path)] != hdr_enabled_key
 
@@ -2826,7 +3113,7 @@ def test_capture_hdr_timeline_and_controller_policy_parity(capture_modules, monk
     ctrl.frame = 1
     ctrl.playhead = 1.0
     timeline_panel._seek_transport(ctrl, 1.0)
-    transport2.open.assert_called_once_with(str(hdr_path), width=320, allow_proxy=True, convert_hdr_to_sdr=False)
+    transport2.open.assert_called_once_with(str(hdr_path), width=320, allow_proxy=True, color_transform="original")
 
 
 def test_capture_source_reopen_preserves_disabled_hdr_before_initial_preview(capture_modules, monkeypatch, tmp_path):
@@ -2837,7 +3124,8 @@ def test_capture_source_reopen_preserves_disabled_hdr_before_initial_preview(cap
     ctrl = capture_modules.controller.CaptureController()
     ctrl.source = SimpleNamespace(kind="video")
     ctrl.source_kind = "video"
-    ctrl.dataset_export_hdr_to_sdr = False
+    ctrl.capture_path = str(video_path)
+    ctrl.input_color = "original"
 
     call_log = []
 
@@ -2867,8 +3155,8 @@ def test_capture_source_reopen_preserves_disabled_hdr_before_initial_preview(cap
         def odometry(self):
             return None
 
-        def set_color_options(self, *, convert_hdr_to_sdr):
-            call_log.append(("set_color_options", convert_hdr_to_sdr))
+        def set_color_options(self, *, color_transform):
+            call_log.append(("set_color_options", color_transform))
 
         def read_preview(self, lens, frame_index, max_dim):
             call_log.append(("read_preview", lens, frame_index))
@@ -2911,12 +3199,12 @@ def test_capture_source_reopen_preserves_disabled_hdr_before_initial_preview(cap
     fut.result(timeout=5.0)
     ctrl._poll_jobs()
 
-    # Color option must be set to False BEFORE initial frame 0 preview decoding.
-    assert call_log[0] == ("set_color_options", False)
+    # The color selection must be applied BEFORE initial frame 0 preview decoding.
+    assert call_log[0] == ("set_color_options", "original")
     assert call_log[1] == ("read_preview", 0, 0)
     assert call_log[2] == ("read_preview", 1, 0)
-    assert ctrl.dataset_export_hdr_to_sdr is False
-    assert ctrl.effective_hdr_to_sdr() is False
+    assert ctrl.input_color == "original"
+    assert ctrl.effective_color_transform() == "original"
     assert ctrl.displayed[0] == 0
     assert ctrl.displayed[1].tag == "orig-0"
     ctrl.request_frame_decode.assert_not_called()
@@ -2969,7 +3257,7 @@ def test_capture_color_revision_invalidates_stale_async_work_and_preserves_manua
     ctrl.people_proposal = old_proposal
 
     # Toggle HDR->SDR off: bumps revision, cancels active derived work, preserves manual edits.
-    ctrl.set_dataset_export_hdr_to_sdr(False)
+    ctrl.set_input_color("original")
     assert ctrl.color_revision == old_rev + 1
     old_range_job.cancel.assert_called_once()
     assert not ctrl.mask_range_jobs
@@ -3071,7 +3359,7 @@ def test_capture_sam_defers_on_stale_displayed_tensor_and_undo_drops_stale_sam_m
     clear_all_undo, _ = undo_stack[-1]
 
     # Toggle HDR->SDR off: bumps color_revision and marks self.displayed stale.
-    ctrl.set_dataset_export_hdr_to_sdr(False)
+    ctrl.set_input_color("original")
     assert ctrl.displayed_color_revision != ctrl.color_revision
 
     # 1. Submitting SAM before fresh frame arrives must NOT consume the stale displayed tensor;
@@ -3106,6 +3394,462 @@ def test_capture_sam_defers_on_stale_displayed_tensor_and_undo_drops_stale_sam_m
     assert not ctrl.sam_single
 
 
+def _input_color_controller(capture_modules, monkeypatch, tmp_path, *clips, vulkan=True):
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = SimpleNamespace(set_color_options=Mock())
+    ctrl.source_kind = "video"
+    ctrl.clips = [{"path": str(tmp_path / f"{i}.mp4"), "start_time": float(i), "start_frame": i,
+                   "frame_count": 1, **clip} for i, clip in enumerate(clips)]
+    ctrl.request_frame_decode = Mock()
+    capture_modules.lf.ui.get_panel_object = lambda _id: None
+    probe = Mock(return_value=vulkan)
+    monkeypatch.setattr(capture_modules.lf.capture, "hdr_to_sdr_runtime_available", probe, raising=False)
+    monkeypatch.setattr(capture_modules.lf.ui, "tr", lambda key: {
+        "capture.input_color_status_log": "log {profile}",
+        "capture.input_color_status_log_approximate": "approximate {profile}",
+        "capture.input_color_status_cube": "lut {name}",
+        "capture.err_input_color": "failed: {error}",
+    }.get(key, key.rsplit("_", 1)[-1]))
+    return ctrl, probe
+
+
+@pytest.mark.parametrize("selected, clips, vulkan, effective, status, probes", [
+    ("auto", [{}], True, "original", "original", 0),
+    ("auto", [{"log_profile": "dji-dlog-m"}], False, "auto", "approximate DJI D-Log M", 0),
+    ("auto", [{"log_profile": "sony-slog3"}, {}], False, "auto", "log Sony S-Log3 · original", 0),
+    ("auto", [{"log_profile": "sony-slog3"}, {"hdr_to_sdr_supported": True}], True, "auto", "log Sony S-Log3 · hdr", 1),
+    ("auto", [{"log_profile": "sony-slog3"}, {"hdr_to_sdr_supported": True}], False,
+     "auto", "log Sony S-Log3 · unavailable", 1),
+    ("hdr_to_sdr", [{"log_profile": "sony-slog3"}], True, "original", "original", 0),
+    ("original", [{"log_profile": "sony-slog3"}, {"hdr_to_sdr_supported": True}], True, "original", "original", 0),
+    ("builtin:sony-slog3", [{}, {"hdr_to_sdr_supported": True}], False, "builtin:sony-slog3", "log Sony S-Log3", 0),
+    ("/luts/look.cube", [{"hdr_to_sdr_supported": True}], False, "/luts/look.cube", "lut look.cube", 0),
+])
+def test_input_color_resolves_to_what_the_clips_need(capture_modules, monkeypatch, tmp_path, selected, clips,
+                                                     vulkan, effective, status, probes):
+    ctrl, probe = _input_color_controller(capture_modules, monkeypatch, tmp_path, *clips, vulkan=vulkan)
+    ctrl.input_color = selected
+    assert ctrl.effective_color_transform() == effective
+    assert ctrl.input_color_status() == status
+    assert probe.call_count == probes
+
+
+def test_clip_input_colors_override_the_capture_and_follow_their_files(capture_modules, monkeypatch, tmp_path):
+    ctrl, _ = _input_color_controller(
+        capture_modules, monkeypatch, tmp_path,
+        {"log_profile": "dji-dlog-m"}, {"log_profile": "sony-slog3"}, {})
+    log_a, log_b, plain = (clip["path"] for clip in ctrl.clips)
+    sent = ctrl.source.set_color_options
+
+    # Without overrides every clip follows the capture and the decoders get no extra argument.
+    assert ctrl.color_arguments() == {"color_transform": "auto"}
+
+    ctrl.set_clip_input_color(log_a, "original")
+    sent.assert_called_once_with(color_transform="auto", clip_color_transforms={log_a: "original"})
+    assert ctrl.color_revision == 1
+    ctrl.set_clip_input_color(plain, "/luts/look.cube")
+    assert ctrl.color_arguments() == {
+        "color_transform": "auto", "clip_color_transforms": {log_a: "original", plain: "/luts/look.cube"}}
+    assert ctrl.input_color_status() == "original · log Sony S-Log3 · lut look.cube"
+
+    # The capture default changes only the clips without an override.
+    ctrl.set_input_color("builtin:sony-slog3")
+    assert ctrl.color_arguments() == {
+        "color_transform": "builtin:sony-slog3",
+        "clip_color_transforms": {log_a: "original", plain: "/luts/look.cube"}}
+    ctrl.set_clip_input_color(log_a, "auto")
+    assert ctrl.effective_clip_color_transforms()[log_a] == "auto"
+
+    # Automatic on both levels is the same as following the capture.
+    ctrl.set_input_color("auto")
+    assert ctrl.clip_input_colors == {plain: "/luts/look.cube"}
+
+    # An override equal to what the clip gets anyway does not discard any preview.
+    revision = ctrl.color_revision
+    ctrl.set_clip_input_color(log_b, "auto")
+    assert log_b not in ctrl.clip_input_colors
+    assert ctrl.color_revision == revision
+    ctrl.set_clip_input_color(plain, "")
+    assert ctrl.color_arguments() == {"color_transform": "auto"}
+
+    # A LUT that cannot be loaded keeps the previous selections.
+    sent.side_effect = ValueError("bad LUT")
+    ctrl.set_clip_input_color(log_a, "/luts/broken.cube")
+    assert ctrl.clip_input_colors == {}
+    assert ctrl.error == "failed: bad LUT"
+
+
+def test_unavailable_hdr_clip_does_not_turn_off_log_conversion(capture_modules, monkeypatch, tmp_path):
+    ctrl, _ = _input_color_controller(
+        capture_modules, monkeypatch, tmp_path, {"log_profile": "sony-slog3"},
+        {"hdr_to_sdr_supported": True, "color": "HDR", "hdr_type": "HDR10"}, vulkan=False)
+    assert ctrl.color_arguments() == {
+        "color_transform": "auto", "clip_color_transforms": {ctrl.clips[1]["path"]: "original"}}
+    assert ctrl.clip_color_badges(0) == (("pill-ok", "Sony S-Log3"), None)
+    assert ctrl.clip_color_badges(1) == (("pill-warn", "HDR10"), None)
+
+
+@pytest.mark.parametrize("remaining, selected, overrides", [
+    ((2, 0, 1), "auto", {0: "original", 2: "builtin:sony-slog3"}),
+    ((1, 2), "auto", {2: "builtin:sony-slog3"}),
+    # A clip left on its own has only the capture's selector, which takes over its override.
+    ((2,), "builtin:sony-slog3", {}),
+    ((1,), "auto", {}),
+])
+def test_clip_input_colors_survive_reordering_and_removal(capture_modules, remaining, selected, overrides):
+    paths = ["/v/a.mp4", "/v/b.mp4", "/v/c.mp4"]
+    colors = {paths[0]: "original", paths[2]: "builtin:sony-slog3"}
+    assert capture_modules.controller.CaptureController._selections_for_clips(
+        "auto", colors, [{"path": paths[index]} for index in remaining]
+    ) == (selected, {paths[index]: color for index, color in overrides.items()})
+
+
+def test_clip_input_colors_apply_to_the_reopened_source_before_its_first_preview(
+        capture_modules, monkeypatch, tmp_path):
+    from concurrent.futures import Future
+
+    ctrl, _ = _input_color_controller(
+        capture_modules, monkeypatch, tmp_path, {"log_profile": "sony-slog3"}, {"log_profile": "dji-dlog-m"}, {})
+    first, second, third = (clip["path"] for clip in ctrl.clips)
+    for clip in ctrl.clips:
+        Path(clip["path"]).touch()
+    ctrl.video_paths = [first, second, third]
+    ctrl.clip_input_colors = {first: "original", third: "/luts/look.cube"}
+    reordered = [ctrl.clips[2], ctrl.clips[0]]
+    calls = []
+    source = SimpleNamespace(
+        kind="video", duration=2, lens_count=1, video_paths=[third, first], metadata=lambda: {},
+        clips=lambda: [dict(clip) for clip in reordered], lenses=lambda: [], frame_times=lambda _: [0.0, 1.0],
+        frame_count=lambda _: 2, odometry=lambda: None,
+        set_color_options=lambda **kwargs: calls.append(kwargs),
+        read_preview=lambda *_a: calls.append("preview"),
+    )
+    ctrl.source = SimpleNamespace(with_videos=lambda *_a, **_k: source, clip_index_for_frame=lambda _f: 0)
+    capture_modules.lf.capture.CaptureRange = Mock()
+    capture_modules.lf.Tensor = SimpleNamespace(full=Mock())
+    ctrl._sync_range_fields = ctrl._update_coverage = ctrl._start_background_analysis = Mock()
+    ctrl.close_capture = Mock(side_effect=lambda: setattr(ctrl, "clip_input_colors", {}))
+    job = Future()
+    ctrl.pool = Mock()
+    ctrl.pool.submit.return_value = job
+
+    ctrl._open_source([third, first], 1, False, "", "", (), True)
+    job.set_result(ctrl.pool.submit.call_args.args[0]())
+    assert ctrl._poll_jobs()
+
+    expected = {"color_transform": "original", "clip_color_transforms": {third: "/luts/look.cube"}}
+    assert calls[0] == expected
+    assert "preview" in calls
+    assert ctrl.source is source
+    assert ctrl.clip_input_colors == {first: "original", third: "/luts/look.cube"}
+    assert ctrl.color_arguments() == expected
+
+
+@pytest.mark.parametrize("opened, selected, overrides", [
+    (["new.mp4"], "auto", {}),
+    (["new.mp4", "other.mp4"], "auto", {}),
+    (["1.mp4", "0.mp4"], "/luts/look.cube", {"0.mp4": "original"}),
+    (["1.mp4"], "/luts/look.cube", {}),
+    (["0.mp4", "1.mp4", "new.mp4"], "/luts/look.cube", {"0.mp4": "original"}),
+    (["0.mp4", "1.mp4"], "/luts/look.cube", {"0.mp4": "original"}),
+], ids=["replaced", "replaced_by_several", "reordered", "removed", "appended", "same"])
+def test_input_colors_stay_with_their_recording(capture_modules, monkeypatch, tmp_path, opened, selected, overrides):
+    from concurrent.futures import Future
+
+    ctrl, _ = _input_color_controller(capture_modules, monkeypatch, tmp_path, {}, {})
+    first = ctrl.clips[0]["path"]
+    ctrl.capture_path = first
+    ctrl.video_paths = [clip["path"] for clip in ctrl.clips]
+    ctrl.input_color, ctrl.clip_input_colors = "/luts/look.cube", {first: "original"}
+    paths = [str(tmp_path / name) for name in opened]
+    for path in paths:
+        Path(path).touch()
+    calls = []
+    source = SimpleNamespace(
+        kind="video", duration=2, lens_count=1, video_paths=paths, metadata=lambda: {},
+        clips=lambda: [{"path": path, "start_time": float(i), "start_frame": i, "frame_count": 1}
+                       for i, path in enumerate(paths)],
+        lenses=lambda: [], frame_times=lambda _: [0.0, 1.0], frame_count=lambda _: 2, odometry=lambda: None,
+        set_color_options=lambda **kwargs: calls.append(kwargs), read_preview=lambda *_a: None,
+    )
+    ctrl.source.with_videos = ctrl.source.without_video = lambda *_a, **_k: source
+    capture_modules.lf.capture.open = lambda *_a, **_k: source
+    capture_modules.lf.capture.CaptureRange = Mock()
+    capture_modules.lf.Tensor = SimpleNamespace(full=Mock())
+    ctrl._sync_range_fields = ctrl._update_coverage = ctrl._start_background_analysis = Mock()
+    ctrl.close_capture = Mock()
+    job = Future()
+    ctrl.pool = Mock()
+    ctrl.pool.submit.return_value = job
+
+    ctrl._open_source(paths if len(paths) > 1 else paths[0], 1, False, "", "", (), True)
+    job.set_result(ctrl.pool.submit.call_args.args[0]())
+    assert ctrl._poll_jobs()
+
+    assert ctrl.source is source
+    assert ctrl.input_color == selected
+    assert ctrl.clip_input_colors == {str(tmp_path / name): color for name, color in overrides.items()}
+    assert calls[0] == ctrl.color_arguments()
+
+
+def test_clip_input_color_discards_only_that_clips_derived_work(capture_modules, monkeypatch, tmp_path):
+    ctrl, _ = _input_color_controller(
+        capture_modules, monkeypatch, tmp_path, {"log_profile": "sony-slog3"}, {"log_profile": "sony-slog3"})
+    for clip in ctrl.clips:
+        Path(clip["path"]).touch()
+    changed, kept = (clip["path"] for clip in ctrl.clips)
+    ctrl.source.clip_index_for_frame = lambda frame: frame
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+    capture_modules.lf.ui.get_panel_object = lambda _id: panel
+    panel._sync_film_source(ctrl)
+    views = {path: (panel._film_clips[path], 0, 1, 1.0) for path in (changed, kept)}
+    panel._film_cache.update({**{view: ("film", 1) for view in views.values()}, (None, 0.0, 2.0): ("both", 1)})
+    jobs = {(0, 0): Mock(), (1, 0): Mock()}
+    ctrl.mask_range_jobs = dict(jobs)
+    ctrl._mask_range_color_revision = dict.fromkeys(jobs, ctrl.color_revision)
+    ctrl._active_range_job = (1, 0)
+    ctrl.sam_single = {(0, 0): "changed", (0, 1): "kept"}
+
+    ctrl.set_clip_input_color(changed, "original")
+
+    jobs[0, 0].cancel.assert_called_once_with()
+    jobs[1, 0].cancel.assert_not_called()
+    assert ctrl.mask_range_jobs == {(1, 0): jobs[1, 0]}
+    assert ctrl._mask_range_color_revision == {(1, 0): ctrl.color_revision}
+    assert ctrl._active_range_job == (1, 0)
+    assert ctrl.sam_single == {(0, 1): "kept"}
+    assert list(panel._film_cache) == [views[kept]]
+    panel._sync_film_source(ctrl)
+    assert panel._film_clips[changed][-1] == "original"
+    assert panel._film_clips[kept] == views[kept][0]
+
+
+def test_clip_input_colors_reach_playback_thumbnails_masks_and_slam(capture_modules, monkeypatch, tmp_path):
+    ctrl, _ = _input_color_controller(
+        capture_modules, monkeypatch, tmp_path, {"log_profile": "sony-slog3"}, {})
+    first, second = (clip["path"] for clip in ctrl.clips)
+    ctrl.clip_input_colors = {second: "builtin:dji-dlog-m"}
+    ctrl.source.nearest_frame = lambda _lens, seconds: int(seconds)
+    ctrl.source.clip_index_for_frame = lambda frame: frame
+    ctrl.source.read_preview = Mock(return_value="frame")
+    ctrl.frame_times = [0.0, 1.0]
+    ctrl.frame_count = 2
+    expected = {"color_transform": "auto", "clip_color_transforms": {second: "builtin:dji-dlog-m"}}
+
+    playback = Mock()
+    playback.snapshot.return_value = SimpleNamespace(
+        error="unreadable", loading=False, lens_count=0, revision=1, preview=[])
+    playback.has_pending_seek.return_value = False
+    capture_modules.lf.slam.RecordingPlayback = lambda: playback
+    panel = capture_modules.timeline.CaptureTimelinePanel
+    list(panel._film_samples(ctrl.source, ctrl.clips, 1, [(0, 0.0), (1, 1.0)], Event(),
+                             color_transform=ctrl.effective_color_transform(),
+                             clip_colors=ctrl.effective_clip_color_transforms()))
+    assert [(call.args[0], call.kwargs["color_transform"]) for call in playback.open.call_args_list] == [
+        (first, "auto"), (second, "builtin:dji-dlog-m")]
+    assert [call.kwargs["color_transform"] for call in ctrl.source.read_preview.call_args_list] == [
+        "auto", "builtin:dji-dlog-m"]
+
+    mask_range = Mock()
+    monkeypatch.setattr(capture_modules.lf.capture, "mask_range", mask_range, raising=False)
+    monkeypatch.setattr(capture_modules.controller, "_work_root", lambda: str(tmp_path))
+    ctrl._launch_mask_range(0, 0, None, selection=object())
+    assert expected.items() <= mask_range.call_args.kwargs.items()
+
+    start = Mock()
+    capture_modules.lf.slam.Session = lambda: SimpleNamespace(start=start)
+    capture_modules.lf.slam.ScenePublisher = lambda: Mock(name="publisher")
+    capture_modules.lf.slam._validate_work_directory = Mock()
+    ctrl.video_paths = [first, second]
+    ctrl.capture_path = ctrl.resolved_slam_path = first
+    ctrl.slam_work_directory_override = str(tmp_path)
+    ctrl.build_mask_spec = lambda: None
+    ctrl.start_slam()
+    assert expected.items() <= start.call_args.kwargs.items()
+    # Overrides are locked while SLAM runs.
+    ctrl.set_clip_input_color(second, "original")
+    assert ctrl.clip_input_colors == {second: "builtin:dji-dlog-m"}
+
+
+def _clip_rows(capture_modules, monkeypatch, ctrl):
+    """Build the rail's clip list and return its markup and elements."""
+    monkeypatch.setattr(capture_modules.rail.controller_mod, "get", lambda: ctrl)
+    elements = {}
+
+    class Element:
+        def __init__(self):
+            self.rml, self.listeners = "", {}
+
+        def set_inner_rml(self, rml):
+            self.rml = rml
+
+        def add_event_listener(self, name, callback):
+            self.listeners[name] = callback
+
+        set_attribute = set_class = set_property = remove_property = focus = lambda *_a: None
+
+    doc = SimpleNamespace(get_element_by_id=lambda key: elements.setdefault(key, Element()))
+    panel = capture_modules.rail.CaptureRailPanel()
+    ctrl.capture_path = ctrl.clips[0]["path"]
+    ctrl.source.clip_index_for_frame = lambda _frame: 0
+    panel.on_update(doc)
+    return panel, doc, elements
+
+
+def test_clip_rows_show_and_change_their_input_color(capture_modules, monkeypatch, tmp_path):
+    ctrl, _ = _input_color_controller(
+        capture_modules, monkeypatch, tmp_path, {"log_profile": "dji-dlog-m"}, {},
+        {"hdr_to_sdr_supported": True, "color": "HDR", "hdr_type": "HLG"})
+    base_tr = capture_modules.lf.ui.tr
+    monkeypatch.setattr(capture_modules.lf.ui, "tr", lambda key: {
+        "capture.input_color_auto_detected": "Auto ({format})",
+        "capture.input_color_inherit": "Same as capture ({name})",
+        "capture.input_color_detected": "Detected: {format}",
+    }.get(key, base_tr(key)))
+    ctrl.seek = Mock()
+    panel, doc, elements = _clip_rows(capture_modules, monkeypatch, ctrl)
+    first = ctrl.clips[0]["path"]
+    rows = elements["cs-clips"].rml
+
+    assert rows.count("<select") == rows.count("cs-clip-pill") == 3
+    assert '<option value="" selected>Auto (DJI D-Log M)</option>' in rows
+    assert '<option value="" selected>Auto (HLG)</option>' in rows
+    assert '<option value="" selected>auto</option>' in rows
+    for value in ("original", "hdr_to_sdr", "builtin:sony-slog3", "builtin:dji-dlog-m", "cube"):
+        assert rows.count(f'<option value="{value}">') == 3
+    assert 'pill-ok" title="approximate DJI D-Log M">DJI D-Log M</span>' in rows
+    assert "is-override" not in rows
+
+    # Using the selector does not seek to the clip.
+    event = SimpleNamespace(stop_propagation=Mock(), get_parameter=lambda _k, _d="": "")
+    elements["cs-clip-color-0"].listeners["click"](event)
+    event.stop_propagation.assert_called_once_with()
+    ctrl.seek.assert_not_called()
+
+    # The selector reporting its own value changes nothing.
+    elements["cs-clip-color-0"].listeners["change"](event)
+    ctrl.source.set_color_options.assert_not_called()
+
+    event.get_parameter = lambda _k, _d="": "builtin:sony-slog3"
+    elements["cs-clip-color-0"].listeners["change"](event)
+    assert ctrl.clip_input_colors == {first: "builtin:sony-slog3"}
+    panel.on_update(doc)
+    rows = elements["cs-clips"].rml
+    assert '<option value="builtin:sony-slog3" selected>Sony S-Log3</option>' in rows
+    assert ('pill-neutral is-override" title="log Sony S-Log3 · Detected: DJI D-Log M">Sony S-Log3</span>') in rows
+    assert rows.count("is-override") == 1
+
+    # A cancelled file dialog puts the selector back; a chosen file is listed by name.
+    dialog = Mock(return_value="")
+    monkeypatch.setattr(capture_modules.lf.ui, "open_cube_file_dialog", dialog, raising=False)
+    event.get_parameter = lambda _k, _d="": "cube"
+    elements["cs-clip-color-0"].listeners["change"](event)
+    assert ctrl.clip_input_colors == {first: "builtin:sony-slog3"}
+    elements["cs-clips"].rml = ""
+    panel.on_update(doc)
+    assert '<option value="builtin:sony-slog3" selected>' in elements["cs-clips"].rml
+    dialog.return_value = "/luts/a & b.cube"
+    elements["cs-clip-color-0"].listeners["change"](event)
+    panel.on_update(doc)
+    assert '<option value="/luts/a &amp; b.cube" selected>a &amp; b.cube</option>' in elements["cs-clips"].rml
+
+    # Another capture default is offered as such, next to the clip's own Automatic.
+    ctrl.set_input_color("original")
+    panel.on_update(doc)
+    rows = elements["cs-clips"].rml
+    assert '<option value="" selected>Same as capture (original)</option><option value="auto">Auto (HLG)</option>' in rows
+
+    assert "disabled" not in rows
+    ctrl.slam_phase = "running"
+    panel.on_update(doc)
+    assert elements["cs-clips"].rml.count('disabled="disabled"') == 3
+
+
+def test_clip_color_selectors_need_several_clips_outside_range_review(capture_modules, monkeypatch, tmp_path):
+    ctrl, _ = _input_color_controller(capture_modules, monkeypatch, tmp_path, {"log_profile": "sony-slog3"})
+    panel, _, elements = _clip_rows(capture_modules, monkeypatch, ctrl)
+    assert "cs-clip-row" in elements["cs-clips"].rml
+    assert "<select" not in elements["cs-clips"].rml
+    # A lone video shows its badges next to the capture's selector instead.
+    assert [panel._capture_color_badge(i) for i in (0, 1)] == [("pill-ok", "Sony S-Log3"), ("", "")]
+    ctrl.input_color = "/luts/look.cube"
+    assert [panel._capture_color_badge(i) for i in (0, 1)] == [
+        ("pill-dim", "Sony S-Log3"), ("pill-neutral", "look.cube")]
+
+    ctrl.clips.append({**ctrl.clips[0], "path": str(tmp_path / "second.mp4")})
+    assert panel._capture_color_badge(0) == ("", "")
+    ctrl.stage = 2
+    ctrl.review_clip_span = lambda _i: None
+    ctrl.clip_is_excluded = lambda _i: False
+    _, _, elements = _clip_rows(capture_modules, monkeypatch, ctrl)
+    assert "cs-range-clip" in elements["cs-range-clips"].rml
+    assert "<select" not in elements["cs-range-clips"].rml
+
+
+def test_input_color_reaches_playback_and_keeps_unaffected_thumbnails(capture_modules, monkeypatch, tmp_path):
+    ctrl, _ = _input_color_controller(capture_modules, monkeypatch, tmp_path, {}, {"log_profile": "sony-slog3"})
+    for clip in ctrl.clips:
+        Path(clip["path"]).touch()
+    panel = capture_modules.timeline.CaptureTimelinePanel()
+
+    def film_colors():
+        panel._sync_film_source(ctrl)
+        return [panel._film_clips[clip["path"]][-1] for clip in ctrl.clips]
+
+    assert film_colors() == ["original", "auto"]
+    ctrl.set_input_color("original")
+    assert film_colors() == ["original", "original"]
+    ctrl.set_input_color("builtin:sony-slog3")
+    assert film_colors() == ["builtin:sony-slog3"] * 2
+    ctrl.source.set_color_options.assert_called_with(color_transform="builtin:sony-slog3")
+
+    playback = Mock()
+    packed = {"path": "packed.mp4", "packed_fisheye_layout": "side_by_side", "reverse_packed_lenses": False}
+    panel._open_clip_playback(playback, packed, 320, "builtin:sony-slog3")
+    playback._open_packed_fisheye.assert_called_once_with(
+        "packed.mp4", 320, "side_by_side", False, color_transform="builtin:sony-slog3")
+
+
+def test_input_color_custom_cube_selection(capture_modules, monkeypatch, tmp_path):
+    ctrl, _ = _input_color_controller(capture_modules, monkeypatch, tmp_path, {})
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    rail = capture_modules.rail.CaptureRailPanel
+    dialog = Mock(return_value="")
+    monkeypatch.setattr(capture_modules.lf.ui, "open_cube_file_dialog", dialog, raising=False)
+
+    # A cancelled dialog keeps the selection.
+    rail._set_input_color("cube")
+    assert ctrl.input_color == "auto"
+    ctrl.source.set_color_options.assert_not_called()
+
+    dialog.return_value = "/luts/look.cube"
+    rail._set_input_color("cube")
+    assert ctrl.input_color == "/luts/look.cube"
+    assert rail._input_color() == "cube"
+    assert ctrl.color_revision == 1
+
+    # The select reporting its own value back must not open the dialog; choosing the file again reloads it.
+    rail._set_input_color("cube")
+    assert dialog.call_count == 2
+    ctrl.choose_cube_lut()
+    assert ctrl.color_revision == 2
+
+    # A LUT that cannot be loaded leaves the working selection and the previews untouched.
+    dialog.return_value = "/luts/broken.cube"
+    ctrl.source.set_color_options.side_effect = ValueError("bad LUT")
+    ctrl.choose_cube_lut()
+    assert ctrl.input_color == "/luts/look.cube"
+    assert ctrl.error == "failed: bad LUT"
+    assert ctrl.color_revision == 2
+
+    ctrl.slam_phase = "running"
+    dialog.reset_mock()
+    ctrl.choose_cube_lut()
+    ctrl.set_input_color("original")
+    dialog.assert_not_called()
+    assert ctrl.input_color == "/luts/look.cube"
+
+
 def test_capture_original_mode_does_not_probe_hdr_runtime(capture_modules, monkeypatch, tmp_path):
     fake_lf = capture_modules.lf
     probe = Mock(return_value=True)
@@ -3115,7 +3859,7 @@ def test_capture_original_mode_does_not_probe_hdr_runtime(capture_modules, monke
     ctrl.source_kind = "video"
     ctrl.clips = [{"path": str(tmp_path / "hdr.mp4"), "start_time": 0.0, "start_frame": 0,
                    "frame_count": 4, "hdr_to_sdr_supported": True, "color": "HDR"}]
-    ctrl.dataset_export_hdr_to_sdr = False
+    ctrl.input_color = "original"
 
     # Bind the actual CaptureRailPanel model to verify rail rendering never probes Vulkan in Original mode.
     monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
@@ -3128,22 +3872,24 @@ def test_capture_original_mode_does_not_probe_hdr_runtime(capture_modules, monke
             bound_getters.__setitem__(name, getter),
             bound_setters.__setitem__(name, setter),
         ),
-        get_handle=lambda: SimpleNamespace(dirty=lambda *_: None, dirty_all=lambda: None),
+        bind_record_list=lambda _name: None,
+        get_handle=lambda: SimpleNamespace(dirty=lambda *_: None, dirty_all=lambda: None, update_record_list=lambda *_: None),
     )
     capture_modules.rail.CaptureRailPanel().on_bind_model(
         SimpleNamespace(create_data_model=lambda _name: mock_model)
     )
 
-    # Original mode: rail checkbox visibility, checkbox state, and effective policy make 0 runtime probes.
-    assert bound_getters["can_export_hdr_to_sdr"]() is True
-    assert bound_getters["dataset_export_hdr_to_sdr"]() is False
-    assert ctrl.effective_hdr_to_sdr() is False
+    # Original mode: selector visibility, value, status and effective policy make 0 runtime probes.
+    assert bound_getters["input_color_available"]() is True
+    assert bound_getters["input_color"]() == "original"
+    assert bound_getters["input_color_status"]() == "capture.input_color_status_original"
+    assert ctrl.effective_color_transform() == "original"
     probe.assert_not_called()
 
     # Toggling HDR->SDR on through the rail binding probes the runtime lazily once.
-    bound_setters["dataset_export_hdr_to_sdr"](True)
-    assert ctrl.effective_hdr_to_sdr() is True
-    assert bound_getters["can_export_hdr_to_sdr"]() is True
+    bound_setters["input_color"]("auto")
+    assert ctrl.effective_color_transform() == "auto"
+    assert bound_getters["input_color_status"]() == "capture.input_color_status_hdr"
     probe.assert_called_once()
 
 
@@ -3346,7 +4092,8 @@ def test_capture_drop_forwards_calibration_and_masks(capture_modules, tmp_path, 
     ctrl._update_coverage = Mock()
     ctrl._start_background_analysis = Mock()
     job = Mock()
-    job.result.return_value = (src, {}, [], [], None, (None, None), paths[0], {}, paths, [])
+    job.result.return_value = (
+        src, {}, [], [], None, (None, None), paths[0], {}, paths, [], "auto", ctrl._color_plan())
     ctrl.pool = SimpleNamespace(submit=lambda *_a: job)
     ctrl.request_frame_decode = Mock()
     inputs = [str(v1), str(v2), str(mask_png), str(mask_dir)]
@@ -3633,7 +4380,10 @@ def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp
     assert empty.status[1] == "error" and not empty.loading
 
 
-def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(capture_modules, tmp_path):
+@pytest.mark.parametrize("format_name, undistort", [("bin", False), ("txt", False), ("bin", True), ("txt", True)])
+def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(
+    capture_modules, tmp_path, format_name, undistort
+):
     ctrl_mod = capture_modules.controller
     fake_lf = capture_modules.lf
 
@@ -3652,7 +4402,9 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
 
         _validate_dataset_destination = Mock()
 
-        def export_colmap(self, out_dir, *_args, **_kwargs):
+        def export_colmap(self, out_dir, *_args, **kwargs):
+            assert kwargs["binary"] == (format_name == "bin")
+            assert kwargs["undistort"] is undistort
             export_calls.append(out_dir)
             (Path(out_dir) / "sparse").mkdir()
 
@@ -3680,7 +4432,9 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     ctrl.handoff_phase = "ready"
     ctrl.session = FakeSession()
 
-    # 1. Default train() uses zero-copy in-memory handoff (no disk COLMAP export or load_file!).
+    # A transient handoff should stay in memory regardless of persistent export options.
+    ctrl.dataset_export_format = format_name
+    ctrl.dataset_export_undistort = undistort
     ctrl.train()
     ctrl.handoff_future.result(timeout=5)
     assert not handoff_calls
@@ -3942,8 +4696,11 @@ def test_capture_rail_and_timeline_slam_steps_stay_in_sync(capture_modules, monk
         def bind_event(self, _name, _fn):
             pass
 
+        def bind_record_list(self, _name):
+            pass
+
         def get_handle(self):
-            return SimpleNamespace(dirty=lambda *_: None, dirty_all=lambda: None)
+            return SimpleNamespace(dirty=lambda *_: None, dirty_all=lambda: None, update_record_list=lambda *_: None)
 
     rail_model = ModelCapture()
     timeline_model = ModelCapture()
@@ -4025,4 +4782,589 @@ def test_capture_rail_and_timeline_slam_steps_stay_in_sync(capture_modules, monk
     step_bars = [el.get("data-if") for el in steps_box.iter("progress") if "cs-step-progress" in el.get("class", "").split()]
     assert step_bars == ["step0_on", "step3_has_progress"]
 
+
+def test_capture_operator_mask_stage3_flow_live_preview_and_slam_overlay(capture_modules, monkeypatch):
+    fake_lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.rail.controller_mod, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.timeline.controller_mod, "get", lambda: ctrl)
+    fake_pal = SimpleNamespace(
+        primary=(0.2, 0.5, 0.9, 1.0), primary_dim=(0.2, 0.5, 0.9, 0.4),
+        success=(0.2, 0.8, 0.4, 1.0), warning=(0.9, 0.7, 0.2, 1.0), error=(0.9, 0.3, 0.3, 1.0),
+        info=(0.3, 0.7, 0.9, 1.0), text=(1.0, 1.0, 1.0, 1.0), text_dim=(0.7, 0.7, 0.7, 1.0),
+        border=(0.3, 0.3, 0.3, 1.0), surface=(0.1, 0.1, 0.1, 1.0),
+        surface_bright=(0.2, 0.2, 0.2, 1.0), background=(0.05, 0.05, 0.05, 1.0),
+    )
+    monkeypatch.setattr(fake_lf.ui, "theme", lambda: SimpleNamespace(palette=fake_pal), raising=False)
+
+    class FakeTensor:
+        def __init__(self, shape, tag="t"):
+            self.shape = shape
+            self.tag = tag
+            self.numel = 1
+            for d in shape:
+                self.numel *= d
+
+        def clone(self):
+            return FakeTensor(self.shape, self.tag)
+
+    class FakeMaskSpec:
+        def __init__(self):
+            self.enable_lens_circle = False
+            self.lens_circle_radius_fraction = 0.455
+            self.enable_rim_occluder = False
+            self.merged_operator_jobs = []
+
+        def merge_operator_job(self, job):
+            self.merged_operator_jobs.append(job)
+
+        def set_static_lens_mask(self, *_a):
+            pass
+
+        def set_static_lens_unmask(self, *_a):
+            pass
+
+        def set_clip_mask(self, *_a):
+            pass
+
+        def set_clip_unmask(self, *_a):
+            pass
+
+        def set_frame_mask(self, *_a, **_k):
+            pass
+
+        def set_frame_mask_path(self, *_a):
+            pass
+
+    monkeypatch.setattr(fake_lf.capture, "CaptureMaskSpec", FakeMaskSpec, raising=False)
+    monkeypatch.setattr(fake_lf.capture, "valid_to_masked_u8", lambda t, h, w: FakeTensor((h, w), f"inv:{t.tag}"), raising=False)
+    monkeypatch.setattr(fake_lf.capture, "mask_any_nonzero", lambda t: t is not None, raising=False)
+    monkeypatch.setattr(
+        fake_lf.capture,
+        "mask_coverage",
+        lambda _h, _w, _c, _o, op, _p=None: {"rim": 0.0, "paint": 0.0, "sam": 0.12 if op is not None else 0.0, "masked": 0.35 if op is not None else 0.23},
+        raising=False,
+    )
+    compose_calls = []
+    monkeypatch.setattr(
+        fake_lf.capture,
+        "compose_mask_well",
+        lambda **kw: (compose_calls.append(kw), FakeTensor((364, 364, 3), "composed"))[1],
+        raising=False,
+    )
+
+    jobs_created = []
+
+    class FakeOperatorJob:
+        def __init__(self, status_seq, previews=None, frames=120):
+            self._status_seq = list(status_seq)
+            self._idx = 0
+            self._previews = list(previews or [])
+            self._pidx = 0
+            self._frames = frames
+            self.cancelled = False
+
+        def cancel(self):
+            self.cancelled = True
+            self._status_seq[-1] = {
+                "running": False,
+                "done": True,
+                "cancelled": True,
+                "phase": "cancelled",
+                "progress": 0.4,
+                "operator_status": "cancelled",
+                "error": "",
+            }
+            self._idx = len(self._status_seq) - 1
+
+        def status(self):
+            return dict(self._status_seq[min(self._idx, len(self._status_seq) - 1)])
+
+        def advance(self):
+            if self._idx + 1 < len(self._status_seq):
+                self._idx += 1
+            if self._pidx + 1 < len(self._previews):
+                self._pidx += 1
+
+        def live_preview(self):
+            if not self._previews:
+                return (None, None, 0)
+            return self._previews[min(self._pidx, len(self._previews) - 1)]
+
+        def preview_mask(self, lens, frame_idx, w=364, h=364):
+            return FakeTensor((h, w), f"op_l{lens}_f{frame_idx}") if self._frames > 0 else None
+
+        def frame_count(self, _lens):
+            return self._frames
+
+        def masked_frame_indices(self, _lens):
+            return [0, 3, 6] if self._frames > 0 else []
+
+    next_job_factory = [None]
+
+    source = SimpleNamespace(
+        kind="video",
+        lens_count=2,
+        nearest_frame=lambda _lens, t: min(9, max(0, int(round(t)))),
+        clip_index_for_frame=lambda _idx: 0,
+        set_color_options=Mock(),
+        select_frames=lambda _rng: list(range(10)),
+        find_operator_masks=lambda rng, fps=30.0, **kw: (
+            jobs_created.append((rng, fps, kw, next_job_factory[0]())) or jobs_created[-1][3]
+        ),
+    )
+
+    ctrl.capture_path = "/tmp/tata.osv"
+    ctrl.source = source
+    ctrl.source_kind = "video"
+    ctrl.is_fisheye = True
+    ctrl.lens_count = 2
+    ctrl.frame_count = 10
+    ctrl.duration = 10.0
+    ctrl.frame_times = [float(i) for i in range(10)]
+    ctrl.range_in = 0.0
+    ctrl.range_out = 10.0
+    ctrl.clips = [{"path": "/tmp/tata.osv", "start_time": 0.0, "duration": 10.0, "start_frame": 0, "frame_count": 10, "fps": 30.0}]
+    ctrl.displayed = (0, FakeTensor((364, 364, 3), "disp0"), FakeTensor((364, 364, 3), "disp1"))
+    ctrl.status = {1: "done", 2: "done", 3: "ready", 4: "ready", 5: "locked"}
+    ctrl.stage = 4
+    ctrl.auto_operator_mask = True
+    ctrl.capture_range = SimpleNamespace(
+        in_time=0.0, out_time=10.0, excluded_spans=[], clip_density=[], clip_density_param=[],
+        normalize=lambda _d: None, is_time_kept=lambda _t: True,
+    )
+
+    # Non-video dual-fisheye (e.g. Tersus MCAP) does not expose video operator masking.
+    ctrl.source_kind = "tersus_mcap"
+    assert not ctrl.operator_mask_supported()
+    ctrl.source_kind = "video"
+    assert ctrl.operator_mask_supported() and ctrl.operator_mask_job_supported()
+
+    live0 = FakeTensor((364, 364, 3), "live0")
+    live1 = FakeTensor((364, 364, 3), "live1")
+    next_job_factory[0] = lambda: FakeOperatorJob(
+        status_seq=[
+            {"running": True, "done": False, "cancelled": False, "phase": "loading", "completed": 0, "total": 0, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 0.0, "operator_status": "off", "error": ""},
+            {"running": True, "done": False, "cancelled": False, "phase": "locating", "completed": 8, "total": 24, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 0.1, "operator_status": "off", "error": ""},
+            {"running": True, "done": False, "cancelled": False, "phase": "tracking", "completed": 48, "total": 160, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 0.51, "operator_status": "off", "error": ""},
+            {"running": False, "done": True, "cancelled": False, "phase": "done", "completed": 160, "total": 160, "clip_index": 0, "clip_count": 1, "lens": 1, "progress": 1.0, "operator_status": "masked", "error": ""},
+        ],
+        previews=[(None, None, 0), (live0, live1, 1), (live0, live1, 2)],
+        frames=120,
+    )
+
+    start_calls = []
+    publisher = Mock(name="pub")
+    publisher.name = ""
+    fake_lf.slam = SimpleNamespace(
+        Session=lambda: SimpleNamespace(start=lambda *a, **kw: start_calls.append((a, kw))),
+        ScenePublisher=lambda: publisher,
+        _validate_work_directory=Mock(),
+    )
+
+    # Clicking Start SLAM from Stage 4 redirects cleanly to Stage 3 operator masking first.
+    ctrl.start_slam()
+    assert len(start_calls) == 0
+    assert len(jobs_created) == 1
+    assert ctrl.stage == 3
+    assert ctrl.timeline_mode == "mask"
+    assert ctrl.operator_mask_running()
+    assert ctrl.mask_edit_locked()
+    assert ctrl.input_color_locked()
+    assert ctrl.source_change_blocked()
+
+    # Cannot leave Stage 3 while operator masking runs.
+    ctrl.open_stage(4)
+    assert ctrl.stage == 3
+
+    job = jobs_created[0][3]
+    tl = capture_modules.timeline.CaptureTimelinePanel()
+    rail = capture_modules.rail.CaptureRailPanel()
+
+    # Phase 2: locating with live previews
+    job.advance()
+    assert ctrl._poll_operator_mask()
+    assert "8 / 24" in rail._mask_busy_text()
+    assert rail._mask_busy_has_progress()
+    assert float(rail._mask_busy_progress()) == pytest.approx(0.1)
+    k0, img0, _ = tl._well_image(ctrl, 0)
+    k1, img1, _ = tl._well_image(ctrl, 1)
+    assert k0[0] == "operator-live" and img0 is live0
+    assert k1[0] == "operator-live" and img1 is live1
+
+    # Phase 3: tracking with frame counts & %
+    job.advance()
+    assert ctrl._poll_operator_mask()
+    assert "48 / 160" in rail._mask_busy_text()
+    assert "51%" in rail._mask_busy_text()
+    assert "48 / 160" in tl._lens_foot(0)
+
+    # Phase 4: completion automatically starts SLAM with precomputed automatic masks (operator_mask=False -> no duplicate pass!)
+    job.advance()
+    assert ctrl._poll_operator_mask()
+    assert not ctrl.operator_mask_running()
+    assert ctrl.operator_mask_has_masks()
+    assert ctrl.stage == 4
+    assert ctrl.timeline_mode == "match"
+    assert len(start_calls) == 1
+    assert start_calls[0][1]["operator_mask"] is False
+    assert start_calls[0][1]["realtime"] is False
+    assert start_calls[0][1]["capture_masks"].merged_operator_jobs == [job]
+
+    # During Stage 4 startup ("opening"), _track_progress reports startup_progress (not stuck at 0)
+    # and match preview does NOT overlay stale frame-0 masks onto startup frames.
+    ctrl.match_images = [FakeTensor((364, 364, 3), "m0"), FakeTensor((364, 364, 3), "m1")]
+    ctrl.snap = {"phase": "opening", "startup_progress": 0.42, "timestamp": 0.0}
+    assert float(rail._track_progress()) == pytest.approx(0.42)
+    compose_calls.clear()
+    _mk, img_open, _ = tl._well_image(ctrl, 0)
+    assert len(compose_calls) == 0
+    assert img_open is ctrl.match_images[0]
+
+    # During Stage 4 live tracking, LENS 1 / LENS 2 overlay the operator mask!
+    ctrl.snap = {"phase": "tracking", "timestamp": 3.0}
+    ctrl.match_lens_rev = [2, 2]
+    _mk, img_trk, _ = tl._well_image(ctrl, 0)
+    assert len(compose_calls) == 1
+    assert compose_calls[0]["sam_masked"].tag == "inv:op_l0_f3"
+    assert img_trk.tag == "composed"
+
+    # Toggling vis_slam_mask hides the live overlay cleanly.
+    ctrl.visual_opts["show_slam_mask"] = False
+    ctrl.match_lens_rev = [3, 3]
+    compose_calls.clear()
+    _mk, img_no_mask, _ = tl._well_image(ctrl, 0)
+    assert len(compose_calls) == 0
+    assert img_no_mask is ctrl.match_images[0]
+
+    # Cancel flow: stopping operator masking must NOT auto-start SLAM.
+    ctrl.slam_phase = "ready"
+    ctrl.stage = 3
+    ctrl.invalidate_operator_mask()
+    start_calls.clear()
+    next_job_factory[0] = lambda: FakeOperatorJob(
+        status_seq=[
+            {"running": True, "done": False, "cancelled": False, "phase": "locating", "completed": 2, "total": 24, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 0.05, "operator_status": "off", "error": ""},
+            {"running": False, "done": True, "cancelled": False, "phase": "done", "completed": 24, "total": 24, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 1.0, "operator_status": "masked", "error": ""},
+        ],
+    )
+    ctrl.start_slam()
+    assert ctrl.operator_mask_running()
+    ctrl.cancel_operator_mask()
+    ctrl._poll_operator_mask()
+    assert len(start_calls) == 0
+    assert ctrl.stage == 3
+    assert ctrl.operator_mask_needs_run()
+
+    # not_found flow: completes without infinite loop and surfaces status in Stage 5 _result_masks.
+    next_job_factory[0] = lambda: FakeOperatorJob(
+        status_seq=[
+            {"running": True, "done": False, "cancelled": False, "phase": "locating", "completed": 10, "total": 24, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 0.2, "operator_status": "off", "error": ""},
+            {"running": False, "done": True, "cancelled": False, "phase": "done", "completed": 24, "total": 24, "clip_index": 0, "clip_count": 1, "lens": 0, "progress": 1.0, "operator_status": "not_found", "error": ""},
+        ],
+        frames=0,
+    )
+    ctrl.start_slam()
+    jobs_created[-1][3].advance()
+    ctrl._poll_operator_mask()
+    assert len(start_calls) == 1
+    assert start_calls[0][1]["operator_mask"] is False
+    ctrl.snap = {"operator_mask": "off"}
+    assert "capture.operator_not_found" in rail._result_masks()
+
+    # Changing slam_fps invalidates cached operator masks cleanly.
+    ctrl.slam_phase = "ready"
+    assert ctrl.operator_mask_has_result()
+    ctrl.set_slam_fps(15.0)
+    assert not ctrl.operator_mask_has_result()
+    assert ctrl.operator_mask_needs_run()
+
+
+def test_capture_operator_mask_edge_cases_and_undo(capture_modules, monkeypatch):
+    fake_lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    monkeypatch.setattr(capture_modules.controller, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.rail.controller_mod, "get", lambda: ctrl)
+    monkeypatch.setattr(capture_modules.timeline.controller_mod, "get", lambda: ctrl)
+    undo_stack = []
+    monkeypatch.setattr(
+        fake_lf,
+        "undo",
+        SimpleNamespace(push=lambda _lbl, u, r, **_k: undo_stack.append((u, r))),
+        raising=False,
+    )
+    fake_pal = SimpleNamespace(
+        primary=(0.2, 0.5, 0.9, 1.0), primary_dim=(0.2, 0.5, 0.9, 0.4),
+        success=(0.2, 0.8, 0.4, 1.0), warning=(0.9, 0.7, 0.2, 1.0), error=(0.9, 0.3, 0.3, 1.0),
+        info=(0.3, 0.7, 0.9, 1.0), text=(1.0, 1.0, 1.0, 1.0), text_dim=(0.7, 0.7, 0.7, 1.0),
+        border=(0.3, 0.3, 0.3, 1.0), surface=(0.1, 0.1, 0.1, 1.0),
+        surface_bright=(0.2, 0.2, 0.2, 1.0), background=(0.05, 0.05, 0.05, 1.0),
+    )
+    monkeypatch.setattr(fake_lf.ui, "theme", lambda: SimpleNamespace(palette=fake_pal), raising=False)
+
+    class FakeTensor:
+        def __init__(self, shape, tag="t", nonzero=True):
+            self.shape = shape
+            self.tag = tag
+            self.nonzero = nonzero
+            self.numel = 1
+            for d in shape:
+                self.numel *= d
+
+        def clone(self):
+            return FakeTensor(self.shape, self.tag, self.nonzero)
+
+    monkeypatch.setattr(
+        fake_lf,
+        "Tensor",
+        SimpleNamespace(full=staticmethod(lambda shape, val, **_k: FakeTensor(tuple(shape), f"full:{val}", val != 0))),
+        raising=False,
+    )
+    monkeypatch.setattr(fake_lf.capture, "valid_to_masked_u8", lambda t, h, w: FakeTensor((h, w), f"inv:{t.tag}", t.nonzero), raising=False)
+    monkeypatch.setattr(fake_lf.capture, "mask_any_nonzero", lambda t: bool(t is not None and getattr(t, "nonzero", True)), raising=False)
+    monkeypatch.setattr(
+        fake_lf.capture, "combine_paint_masked_u8",
+        lambda h, w, a, b, erase=None: FakeTensor((h, w), "erased", nonzero=False) if erase is not None else (a or b),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        fake_lf.capture, "mask_coverage",
+        lambda _h, _w, _c, _o, op, _p=None: {"rim": 0.0, "paint": 0.0, "sam": 0.1 if op else 0.0, "masked": 0.1 if op else 0.0},
+        raising=False,
+    )
+    compose_calls = []
+    monkeypatch.setattr(
+        fake_lf.capture, "compose_mask_well",
+        lambda **kw: (compose_calls.append(kw), FakeTensor((364, 364, 3), "comp"))[1],
+        raising=False,
+    )
+
+    next_job = [None]
+    source = SimpleNamespace(
+        kind="video",
+        lens_count=2,
+        nearest_frame=lambda _lens, t: min(19, max(0, int(round(t)))),
+        clip_index_for_frame=lambda idx: 0 if idx < 10 else 1,
+        set_color_options=Mock(),
+        select_frames=lambda _rng: list(range(20)),
+        find_operator_masks=lambda *_a, **_kw: next_job[0](),
+    )
+    ctrl.capture_path = "/tmp/clip0.osv"
+    ctrl.source = source
+    ctrl.source_kind = "video"
+    ctrl.is_fisheye = True
+    ctrl.lens_count = 2
+    ctrl.frame_count = 20
+    ctrl.duration = 20.0
+    ctrl.frame_times = [float(i) for i in range(20)]
+    ctrl.range_in = 0.0
+    ctrl.range_out = 20.0
+    ctrl.clips = [
+        {"path": "/tmp/clip0.osv", "start_time": 0.0, "duration": 10.0, "start_frame": 0, "frame_count": 10, "fps": 30.0},
+        {"path": "/tmp/clip1.osv", "start_time": 10.0, "duration": 10.0, "start_frame": 10, "frame_count": 10, "fps": 30.0},
+    ]
+    ctrl.displayed = (0, FakeTensor((364, 364, 3), "d0"), FakeTensor((364, 364, 3), "d1"))
+    ctrl.status = {1: "done", 2: "done", 3: "ready", 4: "ready", 5: "locked"}
+    ctrl.stage = 3
+    ctrl.timeline_mode = "mask"
+    ctrl.auto_operator_mask = True
+    ctrl.capture_range = SimpleNamespace(
+        in_time=0.0, out_time=20.0, excluded_spans=[],
+        density=0, every_n=1, min_distance_m=0.0, target_fps=0.0,
+        clip_density=[(10, 1)], clip_density_param=[(10, 2.0)],
+        normalize=lambda _d: None, is_time_kept=lambda _t: True,
+    )
+
+    start_calls = []
+    fake_lf.slam = SimpleNamespace(
+        Session=lambda: SimpleNamespace(start=lambda *a, **kw: start_calls.append((a, kw))),
+        ScenePublisher=lambda: Mock(name="pub", spec=[]),
+        _validate_work_directory=Mock(),
+    )
+
+    # 1. Immediate completion (missing_weights) must run terminal transition ONCE, set error, and NOT start SLAM.
+    imm_job = SimpleNamespace(
+        cancel=Mock(),
+        wait=Mock(),
+        status=lambda: {"running": False, "done": True, "cancelled": False, "phase": "done", "progress": 1.0, "operator_status": "missing_weights", "error": ""},
+        live_preview=lambda: (None, None, None, None, 0),
+        frame_count=lambda _l: 0,
+        masked_pair_count=lambda: 0,
+    )
+    next_job[0] = lambda: imm_job
+    ctrl.start_slam()
+    assert ctrl.operator_mask_running()
+    assert ctrl._poll_operator_mask() is True
+    assert ctrl._poll_operator_mask() is False
+    assert not ctrl.operator_mask_running()
+    assert not ctrl.operator_mask_has_result()
+    assert ctrl.operator_mask_has_terminal_status()
+    assert ctrl.error == "capture.operator_missing_weights"
+    assert len(start_calls) == 0
+
+    # 2. Live 5-tuple raw preview + mask honors mask_show and mask_alpha, then completes as partial.
+    raw_l = FakeTensor((364, 364, 3), "raw_l")
+    raw_r = FakeTensor((364, 364, 3), "raw_r")
+    mask_l = FakeTensor((364, 364), "mask_l")
+    done_flag = [False]
+    live_job = SimpleNamespace(
+        cancel=Mock(),
+        wait=Mock(),
+        status=lambda: (
+            {"running": False, "done": True, "cancelled": False, "phase": "done", "progress": 1.0, "operator_status": "partial", "error": ""}
+            if done_flag[0]
+            else {"running": True, "done": False, "cancelled": False, "phase": "tracking", "completed": 5, "total": 20, "lens": 0, "progress": 0.4, "operator_status": "off", "error": ""}
+        ),
+        live_preview=lambda: (raw_l, raw_r, mask_l, None, 7),
+        preview_mask=lambda lens, frame_idx, w=364, h=364: FakeTensor((h, w), f"pm_l{lens}_f{frame_idx}"),
+        frame_count=lambda _l: 5,
+        masked_pair_count=lambda: 6,
+        coverage=lambda _l: [(0, True), (1, False), (2, True), (3, False)],
+    )
+    next_job[0] = lambda: live_job
+    ctrl.error = ""
+    assert ctrl.start_operator_mask()
+    assert ctrl._poll_operator_mask()
+    tl = capture_modules.timeline.CaptureTimelinePanel()
+    rail = capture_modules.rail.CaptureRailPanel()
+    compose_calls.clear()
+    ctrl.mask_show = True
+    _k, out_on, _ = tl._well_image(ctrl, 0)
+    assert out_on.tag == "comp" and len(compose_calls) == 1
+    ctrl.mask_show = False
+    _k, out_off, _ = tl._well_image(ctrl, 0)
+    assert out_off is raw_l
+
+    done_flag[0] = True
+    assert ctrl._poll_operator_mask()
+    assert ctrl.operator_mask_has_result() and ctrl.operator_mask_has_masks()
+    assert ctrl.operator_mask_frame_count() == 6
+
+    # 3. Switching playhead between clips with different clip densities does NOT invalidate cached result.
+    ctrl.frame = 0
+    assert ctrl.operator_mask_has_result()
+    ctrl.frame = 12
+    assert ctrl.operator_mask_has_result()
+    assert not ctrl.operator_mask_needs_run()
+
+    # 4. Partial outcome surfaces as partial in Stage 5 even when snapshot reports masked.
+    ctrl.snap = {"operator_mask": "masked"}
+    assert "capture.operator_partial" in rail._result_masks()
+
+    # 5. Multi-clip transport scrub mask lookup converts clip-local timestamp to global capture time.
+    ctrl.mask_show = True
+    ctrl.timeline_mode = "mask"
+    tl._transport = object()
+    tl._transport_clip = 1
+    tl._transport_snapshot = SimpleNamespace(timestamp=1.0, revision=9, lens_count=2, preview=[raw_l, raw_r])
+    tl._playing = True
+    compose_calls.clear()
+    tl._well_image(ctrl, 0)
+    assert compose_calls[-1]["sam_masked"].tag == "inv:pm_l0_f11"
+    tl._playing = False
+    tl._transport = None
+
+    # 6. Stage 4 match preview uses exact preview_source_frame_left AND preview_source_lens_left (swapped rig).
+    ctrl.timeline_mode = "match"
+    ctrl.snap = {"phase": "tracking", "timestamp": 18.0}
+    ctrl.match_images = [raw_l, raw_r]
+    ctrl.match_source_frames = [4, 4]
+    ctrl.match_source_lenses = [1, 0]
+    ctrl.match_lens_rev = [5, 5]
+    compose_calls.clear()
+    tl._well_image(ctrl, 0)
+    assert compose_calls[-1]["sam_masked"].tag == "inv:pm_l1_f4"
+
+    # 7. Filmstrip fallback scrubbing uses thumbnail's relative offset from view start (survives clip removal).
+    ctrl.timeline_mode = "mask"
+    ctrl.mask_show = True
+    ctrl.frame = 18
+    ctrl.playhead = 18.0
+    ctrl.displayed = (0, raw_l, raw_r)
+    tl._film_source = ctrl.source
+    tl._film_view, fstart, _fend = tl._film_sampling_view(ctrl)
+    tl._film = [[raw_l, raw_l], [raw_r, raw_r]]
+    tl._film_times = [2.0 - fstart, 12.0 - fstart]
+    tl._drag = ("scrub",)
+    tl._scrub_is_dragging = True
+    tl._transport = None
+    compose_calls.clear()
+    tl._well_image(ctrl, 0)
+    assert compose_calls[-1]["sam_masked"].tag == "inv:pm_l0_f12"
+    tl._drag = None
+    tl._scrub_is_dragging = False
+
+    # 8. Mixed SAM + automatic coverage: gap navigation ignores automatic absences and lands on SAM gap.
+    sam_job = SimpleNamespace(
+        coverage=lambda: [
+            {"frame": 0, "time_s": 0.0, "found": True},
+            {"frame": 7, "time_s": 7.0, "found": False},
+            {"frame": 8, "time_s": 8.0, "found": True},
+        ],
+        preview_mask=lambda f: None,
+        status=lambda: {"done": True, "cancelled": False},
+    )
+    ctrl.sam_clip_enabled[0] = True
+    ctrl.mask_range_jobs[(0, 0)] = sam_job
+    ctrl.mask_range_status[(0, 0)] = {"done": True, "cancelled": False}
+    ctrl.frame = 0
+    ctrl.playhead = 0.0
+    tl._mask_cov_cache_key = None
+    cov = tl._mask_coverage(ctrl)
+    assert any(e.get("automatic") and not e.get("found") for e in cov.get(1, ()))
+    assert ctrl.mask_gap_times(cov) == [7.0]
+    assert ctrl.next_mask_gap_time(1, cov) == 7.0
+
+    # 9. Clear frame checks raw operator mask BEFORE user erase (never resurrects an already-erased operator mask).
+    ctrl.timeline_mode = "mask"
+    ctrl.frame = 2
+    ctrl.frame_erase[(0, 2)] = FakeTensor((364, 364), "user_erase", nonzero=True)
+    ctrl.frame_add[(0, 2)] = FakeTensor((364, 364), "user_add", nonzero=True)
+    ctrl.clear_frame_masks()
+    assert (0, 2) in ctrl.frame_erase
+
+    # 10. Clear all persists through handoff (auto_operator_mask=False) and Undo restores BOTH auto + SAM range jobs.
+    undo_stack.clear()
+    ctrl.clear_all_masks()
+    assert ctrl.auto_operator_mask is False
+    assert not ctrl.operator_mask_has_result()
+    assert not ctrl.operator_mask_needs_run()
+    assert len(ctrl.mask_range_jobs) == 0
+    undo_stack[-1][0]()
+    assert ctrl.auto_operator_mask is True
+    assert ctrl.operator_mask_has_result()
+    assert ctrl._operator_mask_job is live_job
+    assert ctrl.mask_range_jobs.get((0, 0)) is sam_job
+
+    # 11. Failed synchronous operator rerun clears old job, updates coverage, and bumps wells_rev/lanes_rev.
+    wells_before_err = ctrl.wells_rev
+    lanes_before_err = ctrl.lanes_rev
+    def _boom():
+        raise RuntimeError("launch error")
+    next_job[0] = _boom
+    assert ctrl.start_operator_mask() is False
+    assert ctrl.operator_mask_frame_count() == 0
+    assert ctrl.wells_rev > wells_before_err
+    assert ctrl.lanes_rev > lanes_before_err
+
+    # Restore job to verify FPS invalidation bumps wells_rev and lanes_rev and refreshes coverage immediately.
+    ctrl._operator_mask_job = live_job
+    ctrl.operator_mask_status = {"done": True, "cancelled": False, "operator_status": "partial"}
+    ctrl.operator_mask_result_status = "partial"
+    ctrl._operator_mask_key = ctrl._operator_mask_cache_key()
+    ctrl._operator_mask_terminal_handled = True
+    wells_before = ctrl.wells_rev
+    lanes_before = ctrl.lanes_rev
+    ctrl.set_slam_fps(15.0)
+    assert not ctrl.operator_mask_has_masks()
+    assert ctrl.wells_rev > wells_before
+    assert ctrl.lanes_rev > lanes_before
+
+    # 12. Stopped SLAM allows full Stage 3 mask editing and disabling auto_operator_mask.
+    ctrl.slam_phase = "stopped"
+    assert ctrl.can_edit_masks()
+    assert ctrl.can_run_operator_mask()
+    ctrl.set_auto_operator_mask(False)
+    assert ctrl.auto_operator_mask is False
 

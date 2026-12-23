@@ -13,12 +13,14 @@ add_library(lfs_io_cuda STATIC
         cuda/image_format_kernels.cu
         cuda/masked_image_fill.cu
         cuda/image_sharpen.cu
+        video/cube_lut.cu
 )
 
 target_include_directories(lfs_io_cuda
         PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}
         PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CMAKE_SOURCE_DIR}/src/core/include
         ${CMAKE_SOURCE_DIR}/src
 )
@@ -124,12 +126,20 @@ pkg_check_modules(LIBPLACEBO REQUIRED IMPORTED_TARGET libplacebo)
 
 add_library(lfs_video STATIC
         include/io/hdr_tonemap.hpp
+        include/io/video/cube_lut.cuh
+        include/io/video/cube_lut.hpp
+        include/io/video/log_luts.hpp
         include/io/video/video_color.hpp
         include/io/video/video_encoder_interface.hpp
         include/io/video/video_export_options.hpp
         include/io/video/video_frame_rate.hpp
         include/io/video/video_frame_geometry.hpp
         include/io/video/video_extensions.hpp
+        video/cube_lut.cpp
+        video/dji_wire.hpp
+        video/log_detection.hpp
+        video/log_detection.cpp
+        video/log_luts.cpp
         video/video_color.cpp
         video/video_encoder.hpp
         video/video_encoder.cpp
@@ -170,6 +180,7 @@ target_include_directories(lfs_video SYSTEM PRIVATE
 target_link_libraries(lfs_video
         PRIVATE
         lfs_core
+        lfs_io_cuda
         PkgConfig::LFS_FFMPEG
         spdlog::spdlog
         CUDA::cudart
@@ -461,7 +472,7 @@ target_link_libraries(lfs_io
         OpenSSL::Crypto
         xxHash::xxhash         # REFS fingerprints and embedded-payload provenance
         CUDA::cudart           # CUDA runtime for nvImageCodec
-        lfs_io_cuda            # IO-specific CUDA kernels (morton, e-means)
+        lfs_io_cuda            # IO-specific CUDA kernels (morton, e-means, input LUT)
         lfs_io_rad_quant_cuda  # RAD encode quantization (bit-exact, no fast math)
         lfs_core_cuda          # Core CUDA utilities (lanczos_resize for nvcodec)
         assimp::assimp         # Multi-format mesh import
@@ -479,6 +490,10 @@ if(TARGET nvimgcodec)
 else()
     message(WARNING "nvImageCodec target not found - JPEG hardware decode will not work")
 endif()
+
+# video_frame_extractor.cpp uses NvCodecImageLoader from lfs_io. Keeping the
+# edge strictly lfs_video -> lfs_io -> lfs_io_cuda avoids static link cycles.
+target_link_libraries(lfs_video PRIVATE lfs_io)
 
 if(TARGET nvimgcodec_imgproc_static)
     target_compile_options(nvimgcodec_imgproc_static PRIVATE

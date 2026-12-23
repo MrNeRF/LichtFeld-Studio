@@ -8,17 +8,27 @@
 #include "core/tensor.hpp"
 #include <filesystem>
 #include <functional>
+#include <memory>
+
+namespace lfs::io::video {
+    class CubeLut;
+} // namespace lfs::io::video
 
 namespace lfs::core {
+
+    struct UndistortParams;
 
     struct ImageLoadParams {
         std::filesystem::path path;
         int resize_factor = 1;
         int max_width = 0;
         void* stream = nullptr;
+        const UndistortParams* undistort = nullptr; // applied to RGB images ahead of input_lut
         bool output_uint8 = false;
         bool skip_blob_cache = false;
         bool mask_grayscale = false;
+        // Color conversion of RGB images; opaque here and applied by the installed loader.
+        std::shared_ptr<const lfs::io::video::CubeLut> input_lut;
     };
 
     using ImageLoadFunc = std::function<Tensor(const ImageLoadParams&)>;

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -567,6 +568,12 @@ namespace lfs::core {
         // The sets of an eval_mask_report list in order, the first being the headline set; empty for an empty list.
         [[nodiscard]] LFS_CORE_API lfs::Result<std::vector<EvalPixelSet>> parse_eval_pixel_sets(std::string_view list);
 
+        // Names what is wrong with a LoadingParams::input_lut value, or returns nothing. The LUT reader lives above
+        // lfs_core, so the application installs the check at startup; until then every value passes.
+        using InputLutCheck = std::function<std::optional<std::string>(const std::string&)>;
+        LFS_CORE_API void set_input_lut_check(InputLutCheck check);
+        [[nodiscard]] LFS_CORE_API std::optional<std::string> check_input_lut(const std::string& spec);
+
         struct LFS_CORE_API LoadingParams {
             bool use_cpu_memory = true;
             float min_cpu_free_memory_ratio = 0.1f; // make sure at least 10% RAM is free
@@ -576,9 +583,21 @@ namespace lfs::core {
             bool use_16bit_color = false;
             // Training images only; evaluation and the GT view load the photos unchanged.
             SharpenParams sharpen;
+            // Color conversion of every dataset photo, evaluation and the GT view included: builtin:<profile id>,
+            // the path of a .cube file, or empty for the colors as stored.
+            std::string input_lut;
             nlohmann::json to_json() const;
             static LoadingParams from_json(const nlohmann::json& j);
         };
+
+        struct CameraMaskSpec {
+            std::string camera;
+            std::filesystem::path file;
+            bool operator==(const CameraMaskSpec&) const = default;
+        };
+
+        // Parses --camera-mask=[CAMERA:]FILE. Leading Windows drive letters (e.g. C:\...) keep camera empty.
+        [[nodiscard]] LFS_CORE_API std::optional<CameraMaskSpec> parse_camera_mask_spec(std::string_view text);
 
         struct LFS_CORE_API DatasetConfig {
             std::filesystem::path data_path = "";
@@ -605,6 +624,8 @@ namespace lfs::core {
             // Mask loading parameters (copied from optimization params)
             bool invert_masks = false;
             float mask_threshold = 0.5f;
+            // Static per-camera outline masks applied additively (pixel-wise min) with per-frame masks.
+            std::vector<CameraMaskSpec> camera_masks = {};
 
             // Dataset import option; persisted in training configs and project PRMS.
             std::string centralize_dataset = "off";
@@ -661,6 +682,11 @@ namespace lfs::core {
         LFS_CORE_API void apply_explicit_training_overrides(
             TrainingParameters& target,
             const ExplicitTrainingOverrides& overrides);
+        // Centralizes mask-mode resolution after merging saved parameters and CLI overrides:
+        // rejects explicit --mask-mode none with active camera_masks, and promotes MaskMode::None -> Ignore
+        // when camera_masks is active and mask_mode was not explicitly set.
+        [[nodiscard]] LFS_CORE_API std::string resolve_camera_mask_mode(
+            TrainingParameters& params, bool mask_mode_explicitly_set);
 
         struct LFS_CORE_API TrainingParameters {
             DatasetConfig dataset;
@@ -732,6 +758,7 @@ namespace lfs::core {
             std::string slam_packed_fisheye;
             bool slam_reverse_packed_lenses = false;
             bool slam_equirectangular = false;
+            std::string slam_color; // empty keeps the original colors
             std::filesystem::path slam_calibration;
             std::filesystem::path slam_floorplan;
             double slam_floorplan_resolution = 0.01;

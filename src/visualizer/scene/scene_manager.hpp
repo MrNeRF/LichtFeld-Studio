@@ -153,14 +153,14 @@ namespace lfs::vis {
                                                         bool is_visible,
                                                         lfs::io::LoadResult load_result,
                                                         bool replace_scene,
-                                                        bool defer_import_license = false, core::Uuid* imported_uuid = nullptr, uint32_t* import_selection_generation = nullptr, bool internal_import = false);
+                                                        bool defer_import_license = false, core::Uuid* imported_uuid = nullptr, uint32_t* import_selection_generation = nullptr, bool internal_import = false, bool defer_mip_sync = false);
         [[nodiscard]] std::string attachLoadedSplatNode(const std::filesystem::path& path,
                                                         const std::string& name_hint,
                                                         bool is_visible,
                                                         lfs::io::LoadResult load_result,
                                                         bool preserve_raw = false,
                                                         core::NodeId parent = core::NULL_NODE,
-                                                        bool defer_import_license = false, core::Uuid* imported_uuid = nullptr, uint32_t* import_selection_generation = nullptr);
+                                                        bool defer_import_license = false, core::Uuid* imported_uuid = nullptr, uint32_t* import_selection_generation = nullptr, bool defer_mip_sync = false);
         void setImportLicenseCallback(std::function<void(const std::optional<std::vector<uint8_t>>&)> callback) {
             import_license_callback_ = std::move(callback);
         }
@@ -439,6 +439,8 @@ namespace lfs::vis {
         void initSelectionService();
         [[nodiscard]] SelectionService* getSelectionService() { return selection_service_.get(); }
         void completePendingSelectionCounts() const;
+        // True while removeNodeImpl clears an emptied scene that will be pushed onto undo history.
+        [[nodiscard]] bool isUndoableSceneClearInProgress() const { return undoable_scene_clear_in_progress_; }
 
         void setAppearanceModel(std::unique_ptr<lfs::training::PPISP> ppisp,
                                 std::unique_ptr<lfs::training::PPISPControllerPool> controller_pool = nullptr,
@@ -538,6 +540,7 @@ namespace lfs::vis {
         core::Scene scene_;
         // Lock ordering: state_mutex_ before selection_.mutex() when both needed
         mutable std::mutex state_mutex_;
+        bool undoable_scene_clear_in_progress_ = false;
 
         ContentType content_type_ = ContentType::Empty;
         // Durable splat identity to source path. Display-name adapters above

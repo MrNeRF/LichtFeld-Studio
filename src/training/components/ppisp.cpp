@@ -10,6 +10,7 @@
 #include "core/path_utils.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
+#include "lfs/kernels/ssim.cuh"
 #include "mask_policy.hpp"
 #include <algorithm>
 #include <array>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -61,6 +63,23 @@ namespace lfs::training {
             float color_mean;
             float crf_channel;
         };
+
+        void validate_chw_tensor(const lfs::core::Tensor& tensor, const bool allow_fp16, const char* op) {
+            LFS_ASSERT_MSG(tensor.is_valid() && tensor.device() == lfs::core::Device::CUDA,
+                           std::format("{}: expects valid CUDA tensor", op));
+            const bool dtype_ok = tensor.dtype() == lfs::core::DataType::Float32 ||
+                                  (allow_fp16 && tensor.dtype() == lfs::core::DataType::Float16);
+            LFS_ASSERT_MSG(dtype_ok,
+                           std::format("{}: expects {}", op, allow_fp16 ? "Float32 or Float16" : "Float32"));
+            const auto& shape = tensor.shape();
+            LFS_ASSERT_MSG(shape.rank() == 3 && shape[0] == 3 && shape[1] > 0 && shape[2] > 0,
+                           std::format("{}: expects non-empty [3,H,W] CHW tensor", op));
+            LFS_ASSERT_MSG(
+                shape[1] <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                    shape[2] <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                    shape[1] <= (static_cast<size_t>(std::numeric_limits<int>::max()) / 3u) / shape[2],
+                std::format("{}: image dimensions exceed supported RGB range", op));
+        }
 
         void serialize_config(std::ostream& os, const PPISP::Config& config) {
             using config_serialization_detail::write_little_endian;
@@ -387,7 +406,7 @@ namespace lfs::training {
 
     int PPISP::camera_for_frame(int uid) const {
         auto it = uid_to_camera_id_.find(uid);
-        assert(it != uid_to_camera_id_.end() && "Unknown frame UID");
+        LFS_ASSERT_MSG(it != uid_to_camera_id_.end(), "PPISP: unknown frame UID");
         return it->second;
     }
 
@@ -395,13 +414,13 @@ namespace lfs::training {
 
     int PPISP::translate_camera(int camera_id) const {
         auto it = camera_id_to_idx_.find(camera_id);
-        assert(it != camera_id_to_idx_.end() && "Unknown camera_id");
+        LFS_ASSERT_MSG(it != camera_id_to_idx_.end(), "PPISP: unknown camera_id");
         return it->second;
     }
 
     int PPISP::translate_frame(int uid) const {
         auto it = uid_to_frame_idx_.find(uid);
-        assert(it != uid_to_frame_idx_.end() && "Unknown frame UID");
+        LFS_ASSERT_MSG(it != uid_to_frame_idx_.end(), "PPISP: unknown frame UID");
         return it->second;
     }
 
@@ -487,30 +506,37 @@ namespace lfs::training {
 
     lfs::core::Tensor PPISP::apply_forward(const lfs::core::Tensor& rgb, int camera_idx, int frame_idx,
                                            const float* exposure, const float* color, int num_frames,
-                                           const PPISPRegion& region) {
-        const auto& shape = rgb.shape();
-        assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
+                                           const PPISPRegion& region, const lfs::core::DataType output_dtype,
+                                           const bool clamp_01) {
+        validate_chw_tensor(rgb, /*allow_fp16=*/true, "PPISP::apply");
+        LFS_ASSERT_MSG(output_dtype == lfs::core::DataType::Float32 || output_dtype == lfs::core::DataType::Float16,
+                       "PPISP::apply expects Float32 or Float16 output");
 
+        const auto& shape = rgb.shape();
         const int h = static_cast<int>(shape[1]);
         const int w = static_cast<int>(shape[2]);
         const int full_h = region.full_height > 0 ? region.full_height : h;
-        assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
+        LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
+                       "PPISP region out of bounds");
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        rgb.sync_to_stream(stream);
+        const auto rgb_contig = rgb.contiguous();
+        rgb_contig.sync_to_stream(stream);
         vignetting_params_.sync_to_stream(stream);
         crf_params_.sync_to_stream(stream);
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
+        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA, output_dtype);
 
         kernels::launch_ppisp_forward_chw_region(exposure, vignetting_params_.ptr<float>(), color,
-                                                 crf_params_.ptr<float>(), rgb.ptr<float>(), output.ptr<float>(), h, w,
+                                                 crf_params_.ptr<float>(), kernels::FloatImageView(rgb_contig),
+                                                 kernels::MutableFloatImageView(output), h, w,
                                                  region.y_offset, full_h, num_cameras_, num_frames, camera_idx,
-                                                 frame_idx, stream);
+                                                 frame_idx, stream, clamp_01);
 
         return output;
     }
 
-    lfs::core::Tensor PPISP::apply(const lfs::core::Tensor& rgb, int camera_id, int uid, const PPISPRegion& region) {
+    lfs::core::Tensor PPISP::apply(const lfs::core::Tensor& rgb, int camera_id, int uid, const PPISPRegion& region,
+                                   const lfs::core::DataType output_dtype, const bool clamp_01) {
         assert(finalized_ && "Must call finalize() before apply()");
         const int camera_idx = translate_camera(camera_id);
         const int frame_idx = translate_frame(uid);
@@ -518,7 +544,37 @@ namespace lfs::training {
         exposure_params_.sync_to_stream(stream);
         color_params_.sync_to_stream(stream);
         return apply_forward(rgb, camera_idx, frame_idx, exposure_params_.ptr<float>(), color_params_.ptr<float>(),
-                             num_frames_, region);
+                             num_frames_, region, output_dtype, clamp_01);
+    }
+
+    void PPISP::apply_in_place(lfs::core::Tensor& rgb, int camera_id, int uid, const PPISPRegion& region,
+                               const bool clamp_01) {
+        assert(finalized_ && "Must call finalize() before apply_in_place()");
+        validate_chw_tensor(rgb, /*allow_fp16=*/true, "PPISP::apply_in_place");
+        (void)rgb.data_ptr();
+        LFS_ASSERT_MSG(rgb.is_contiguous(), "PPISP::apply_in_place expects contiguous CUDA CHW tensor");
+        const int camera_idx = translate_camera(camera_id);
+        const int frame_idx = translate_frame(uid);
+        const int h = static_cast<int>(rgb.shape()[1]);
+        const int w = static_cast<int>(rgb.shape()[2]);
+        const int full_h = region.full_height > 0 ? region.full_height : h;
+        LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
+                       "PPISP region out of bounds");
+
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        rgb.sync_to_stream(stream);
+        if (rgb.stream() != stream)
+            rgb.set_stream(stream);
+        exposure_params_.sync_to_stream(stream);
+        vignetting_params_.sync_to_stream(stream);
+        color_params_.sync_to_stream(stream);
+        crf_params_.sync_to_stream(stream);
+
+        kernels::launch_ppisp_forward_chw_region(exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(),
+                                                 color_params_.ptr<float>(), crf_params_.ptr<float>(),
+                                                 kernels::FloatImageView(rgb), kernels::MutableFloatImageView(rgb),
+                                                 h, w, region.y_offset, full_h, num_cameras_, num_frames_, camera_idx,
+                                                 frame_idx, stream, clamp_01);
     }
 
     lfs::core::Tensor PPISP::apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
@@ -580,19 +636,20 @@ namespace lfs::training {
                                                                float exposure_ev,
                                                                const PPISPRenderOverrides& ov,
                                                                const PPISPRegion& region) {
-        assert(finalized_ && "Must call finalize() before apply_with_exposure_and_overrides()");
+        LFS_ASSERT_MSG(finalized_, "Must call finalize() before apply_with_exposure_and_overrides()");
+        validate_chw_tensor(rgb, /*allow_fp16=*/false, "PPISP::apply_with_exposure_and_overrides");
         const int camera_idx = translate_camera(camera_id);
 
         const auto& shape = rgb.shape();
-        assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
-
         const int h = static_cast<int>(shape[1]);
         const int w = static_cast<int>(shape[2]);
         const int full_h = region.full_height > 0 ? region.full_height : h;
-        assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
+        LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
+                       "PPISP region out of bounds");
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        rgb.sync_to_stream(stream);
+        const auto rgb_contig = rgb.contiguous();
+        rgb_contig.sync_to_stream(stream);
         auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
 
         const float clamped = std::clamp(exposure_ev + ov.exposure_offset, -16.0f, 16.0f);
@@ -661,44 +718,55 @@ namespace lfs::training {
 
         kernels::launch_ppisp_forward_chw_region(override_exposure_.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  override_color_.ptr<float>(), crf_modified.ptr<float>(),
-                                                 rgb.ptr<float>(), output.ptr<float>(), h, w, region.y_offset, full_h,
-                                                 num_cameras_, 1, camera_idx, 0, stream);
+                                                 rgb_contig.ptr<float>(), output.ptr<float>(), h, w, region.y_offset,
+                                                 full_h, num_cameras_, 1, camera_idx, 0, stream);
         return output;
     }
 
     lfs::core::Tensor PPISP::apply_with_controller_params(const lfs::core::Tensor& rgb,
                                                           const lfs::core::Tensor& controller_params,
                                                           int camera_idx,
-                                                          const PPISPRegion& region) {
-        assert(controller_params.shape().rank() == 2 && "Expected [1,9]");
-        assert(controller_params.shape()[0] == 1 && controller_params.shape()[1] == 9);
-        assert(camera_idx >= 0 && camera_idx < num_cameras_ && "camera_idx out of range");
+                                                          const PPISPRegion& region,
+                                                          const lfs::core::DataType output_dtype) {
+        LFS_ASSERT_MSG(controller_params.is_valid() && controller_params.device() == lfs::core::Device::CUDA &&
+                           controller_params.dtype() == lfs::core::DataType::Float32 &&
+                           controller_params.shape().rank() == 2 && controller_params.shape()[0] == 1 &&
+                           controller_params.shape()[1] == 9,
+                       "PPISP::apply_with_controller_params expects CUDA Float32 [1,9] controller_params");
+        LFS_ASSERT_MSG(camera_idx >= 0 && camera_idx < num_cameras_,
+                       "PPISP::apply_with_controller_params camera_idx out of range");
+
+        validate_chw_tensor(rgb, /*allow_fp16=*/true, "PPISP::apply_with_controller_params");
+        LFS_ASSERT_MSG(output_dtype == lfs::core::DataType::Float32 || output_dtype == lfs::core::DataType::Float16,
+                       "PPISP::apply_with_controller_params expects Float32 or Float16 output");
 
         const auto& shape = rgb.shape();
-        assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
-
         const int h = static_cast<int>(shape[1]);
         const int w = static_cast<int>(shape[2]);
         const int full_h = region.full_height > 0 ? region.full_height : h;
-        assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
+        LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
+                       "PPISP region out of bounds");
 
         // Extract exposure (index 0) and color params (indices 1-8) from controller output
-        auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1});
-        auto color_temp = controller_params.slice(1, 1, 9).reshape({8});
+        auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1}).contiguous();
+        auto color_temp = controller_params.slice(1, 1, 9).reshape({8}).contiguous();
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        controller_params.sync_to_stream(stream);
-        rgb.sync_to_stream(stream);
+        const auto rgb_contig = rgb.contiguous();
+        exposure_temp.sync_to_stream(stream);
+        color_temp.sync_to_stream(stream);
+        rgb_contig.sync_to_stream(stream);
         vignetting_params_.sync_to_stream(stream);
         crf_params_.sync_to_stream(stream);
 
-        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
+        auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA, output_dtype);
 
         // Use controller-predicted exposure and color, but existing vignetting and CRF from camera
         kernels::launch_ppisp_forward_chw_region(exposure_temp.ptr<float>(), vignetting_params_.ptr<float>(),
-                                                 color_temp.ptr<float>(), crf_params_.ptr<float>(), rgb.ptr<float>(),
-                                                 output.ptr<float>(), h, w, region.y_offset, full_h, num_cameras_, 1,
-                                                 camera_idx, 0, stream);
+                                                 color_temp.ptr<float>(), crf_params_.ptr<float>(),
+                                                 kernels::FloatImageView(rgb_contig),
+                                                 kernels::MutableFloatImageView(output), h, w, region.y_offset, full_h,
+                                                 num_cameras_, 1, camera_idx, 0, stream);
 
         return output;
     }
@@ -708,20 +776,25 @@ namespace lfs::training {
                                                                         int camera_idx,
                                                                         const PPISPRenderOverrides& ov,
                                                                         const PPISPRegion& region) {
-        assert(controller_params.shape().rank() == 2 && "Expected [1,9]");
-        assert(controller_params.shape()[0] == 1 && controller_params.shape()[1] == 9);
-        assert(camera_idx >= 0 && camera_idx < num_cameras_ && "camera_idx out of range");
+        LFS_ASSERT_MSG(controller_params.is_valid() && controller_params.device() == lfs::core::Device::CUDA &&
+                           controller_params.dtype() == lfs::core::DataType::Float32 &&
+                           controller_params.shape().rank() == 2 && controller_params.shape()[0] == 1 &&
+                           controller_params.shape()[1] == 9,
+                       "PPISP::apply_with_controller_params_and_overrides expects CUDA Float32 [1,9] controller_params");
+        LFS_ASSERT_MSG(camera_idx >= 0 && camera_idx < num_cameras_,
+                       "PPISP::apply_with_controller_params_and_overrides camera_idx out of range");
+        validate_chw_tensor(rgb, /*allow_fp16=*/false, "PPISP::apply_with_controller_params_and_overrides");
 
         const auto& shape = rgb.shape();
-        assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
-
         const int h = static_cast<int>(shape[1]);
         const int w = static_cast<int>(shape[2]);
         const int full_h = region.full_height > 0 ? region.full_height : h;
-        assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
+        LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
+                       "PPISP region out of bounds");
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        rgb.sync_to_stream(stream);
+        const auto rgb_contig = rgb.contiguous();
+        rgb_contig.sync_to_stream(stream);
         controller_params.sync_to_stream(stream);
         auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
 
@@ -804,29 +877,30 @@ namespace lfs::training {
         }
 
         kernels::launch_ppisp_forward_chw_region(exposure_temp.ptr<float>(), vignetting_modified.ptr<float>(),
-                                                 color_temp.ptr<float>(), crf_modified.ptr<float>(), rgb.ptr<float>(),
-                                                 output.ptr<float>(), h, w, region.y_offset, full_h, num_cameras_, 1,
-                                                 camera_idx, 0, stream);
+                                                 color_temp.ptr<float>(), crf_modified.ptr<float>(),
+                                                 rgb_contig.ptr<float>(), output.ptr<float>(), h, w, region.y_offset,
+                                                 full_h, num_cameras_, 1, camera_idx, 0, stream);
 
         return output;
     }
 
     lfs::core::Tensor PPISP::apply_with_overrides(const lfs::core::Tensor& rgb, int camera_id, int uid,
                                                   const PPISPRenderOverrides& ov, const PPISPRegion& region) {
-        assert(finalized_ && "Must call finalize() before apply_with_overrides()");
+        LFS_ASSERT_MSG(finalized_, "Must call finalize() before apply_with_overrides()");
+        validate_chw_tensor(rgb, /*allow_fp16=*/false, "PPISP::apply_with_overrides");
         const int camera_idx = translate_camera(camera_id);
         const int frame_idx = translate_frame(uid);
 
         const auto& shape = rgb.shape();
-        assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
-
         const int h = static_cast<int>(shape[1]);
         const int w = static_cast<int>(shape[2]);
         const int full_h = region.full_height > 0 ? region.full_height : h;
-        assert(region.y_offset >= 0 && region.y_offset + h <= full_h && "PPISP region out of bounds");
+        LFS_ASSERT_MSG(region.y_offset >= 0 && h <= full_h && region.y_offset <= full_h - h,
+                       "PPISP region out of bounds");
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        rgb.sync_to_stream(stream);
+        const auto rgb_contig = rgb.contiguous();
+        rgb_contig.sync_to_stream(stream);
         auto output = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
 
         // Exposure: add offset to learned value
@@ -913,8 +987,8 @@ namespace lfs::training {
 
         kernels::launch_ppisp_forward_chw_region(exposure_modified.ptr<float>(), vignetting_modified.ptr<float>(),
                                                  color_modified.ptr<float>(), crf_modified.ptr<float>(),
-                                                 rgb.ptr<float>(), output.ptr<float>(), h, w, region.y_offset, full_h,
-                                                 num_cameras_, num_frames_, camera_idx, frame_idx, stream);
+                                                 rgb_contig.ptr<float>(), output.ptr<float>(), h, w, region.y_offset,
+                                                 full_h, num_cameras_, num_frames_, camera_idx, frame_idx, stream);
 
         return output;
     }
@@ -925,30 +999,41 @@ namespace lfs::training {
         const int camera_idx = translate_camera(camera_id);
         const int frame_idx = translate_frame(uid);
 
-        const auto& shape = rgb.shape();
-        assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
+        validate_chw_tensor(rgb, /*allow_fp16=*/true, "PPISP::backward");
+        validate_chw_tensor(grad_output, /*allow_fp16=*/false, "PPISP::backward grad_output");
+        LFS_ASSERT_MSG(grad_output.shape() == rgb.shape(), "PPISP::backward grad_output shape must match rgb");
 
+        const auto& shape = rgb.shape();
         const int h = static_cast<int>(shape[1]);
         const int w = static_cast<int>(shape[2]);
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        rgb.sync_to_stream(stream);
-        grad_output.sync_to_stream(stream);
+        const auto rgb_contig = rgb.contiguous();
+        const auto grad_contig = grad_output.contiguous();
+        if (grad_contig.data_ptr() != grad_output.data_ptr()) {
+            kernels::record_borrowed_loss_view_use(grad_output, grad_contig.stream(), grad_output.stream());
+        }
+        rgb_contig.sync_to_stream(stream);
+        grad_contig.sync_to_stream(stream);
         for (const auto* in : {&exposure_params_, &vignetting_params_, &color_params_, &crf_params_}) {
             in->sync_to_stream(stream);
         }
         for (auto* grad : {&exposure_grad_, &vignetting_grad_, &color_grad_, &crf_grad_}) {
-            if (grad->stream() != stream)
+            if (grad->stream() != stream) {
+                grad->sync_to_stream(stream);
                 grad->set_stream(stream);
+            }
         }
 
         auto grad_rgb = lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA);
 
         kernels::launch_ppisp_backward_chw(
             exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
-            crf_params_.ptr<float>(), rgb.ptr<float>(), grad_output.ptr<float>(), exposure_grad_.ptr<float>(),
-            vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(), crf_grad_.ptr<float>(), grad_rgb.ptr<float>(), h,
-            w, num_cameras_, num_frames_, camera_idx, frame_idx, stream, /*restoring_highlight_clamp=*/true);
+            crf_params_.ptr<float>(), kernels::FloatImageView(rgb_contig), grad_contig.ptr<float>(),
+            exposure_grad_.ptr<float>(), vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(),
+            crf_grad_.ptr<float>(), grad_rgb.ptr<float>(), h, w, num_cameras_, num_frames_, camera_idx, frame_idx,
+            stream, /*restoring_highlight_clamp=*/true);
+        kernels::record_borrowed_loss_view_use(grad_contig, stream, grad_contig.stream());
 
         return grad_rgb;
     }
@@ -956,18 +1041,24 @@ namespace lfs::training {
     void PPISP::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
                                   kernels::AppearanceGradientGate gate) {
         assert(finalized_ && "Must call finalize() before backward_in_place()");
-        LFS_ASSERT(grad.is_contiguous() && grad.shape() == rgb.shape());
+        validate_chw_tensor(rgb, /*allow_fp16=*/true, "PPISP::backward_in_place");
+        validate_chw_tensor(grad, /*allow_fp16=*/false, "PPISP::backward_in_place grad");
+        LFS_ASSERT_MSG(grad.shape() == rgb.shape(), "PPISP::backward_in_place grad shape must match rgb");
+        (void)grad.data_ptr();
+        LFS_ASSERT_MSG(grad.is_contiguous(), "PPISP::backward_in_place expects contiguous grad");
         const int camera_idx = translate_camera(camera_id);
         const int frame_idx = translate_frame(uid);
 
         const auto& shape = rgb.shape();
-        assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
         LFS_ASSERT_MSG(
             kernels::appearance_gradient_gate_valid(gate, static_cast<int>(shape[2]), static_cast<int>(shape[1])),
             "PPISP appearance gate is incomplete");
 
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        rgb.sync_to_stream(stream);
+        const auto rgb_contig = rgb.contiguous();
+        const auto grad_producer_stream = grad.stream();
+        rgb_contig.sync_to_stream(stream);
+        grad.sync_to_stream(stream);
         for (const auto* in : {&exposure_params_, &vignetting_params_, &color_params_, &crf_params_}) {
             in->sync_to_stream(stream);
         }
@@ -978,10 +1069,11 @@ namespace lfs::training {
 
         kernels::launch_ppisp_backward_chw(
             exposure_params_.ptr<float>(), vignetting_params_.ptr<float>(), color_params_.ptr<float>(),
-            crf_params_.ptr<float>(), rgb.ptr<float>(), grad.ptr<float>(), exposure_grad_.ptr<float>(),
-            vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(), crf_grad_.ptr<float>(), grad.ptr<float>(),
-            static_cast<int>(shape[1]), static_cast<int>(shape[2]), num_cameras_, num_frames_, camera_idx, frame_idx,
-            stream, /*restoring_highlight_clamp=*/true, gate);
+            crf_params_.ptr<float>(), kernels::FloatImageView(rgb_contig), grad.ptr<float>(),
+            exposure_grad_.ptr<float>(), vignetting_grad_.ptr<float>(), color_grad_.ptr<float>(),
+            crf_grad_.ptr<float>(), grad.ptr<float>(), static_cast<int>(shape[1]), static_cast<int>(shape[2]),
+            num_cameras_, num_frames_, camera_idx, frame_idx, stream, /*restoring_highlight_clamp=*/true, gate);
+        kernels::record_borrowed_loss_view_use(grad, stream, grad_producer_stream);
     }
 
     lfs::core::Tensor PPISP::backward_with_controller_params(const lfs::core::Tensor& rgb,
@@ -989,13 +1081,20 @@ namespace lfs::training {
                                                              const lfs::core::Tensor& controller_params,
                                                              int camera_idx) {
         assert(finalized_ && "Must call finalize() before backward_with_controller_params()");
-        assert(controller_params.shape().rank() == 2 && "Expected [1,9]");
-        assert(controller_params.shape()[0] == 1 && controller_params.shape()[1] == 9);
-        assert(camera_idx >= 0 && camera_idx < num_cameras_ && "camera_idx out of range");
+        LFS_ASSERT_MSG(controller_params.is_valid() && controller_params.device() == lfs::core::Device::CUDA &&
+                           controller_params.dtype() == lfs::core::DataType::Float32 &&
+                           controller_params.shape().rank() == 2 && controller_params.shape()[0] == 1 &&
+                           controller_params.shape()[1] == 9,
+                       "PPISP::backward_with_controller_params expects CUDA Float32 [1,9] controller_params");
+        LFS_ASSERT_MSG(camera_idx >= 0 && camera_idx < num_cameras_,
+                       "PPISP::backward_with_controller_params camera_idx out of range");
+
+        validate_chw_tensor(rgb, /*allow_fp16=*/true, "PPISP::backward_with_controller_params");
+        validate_chw_tensor(grad_output, /*allow_fp16=*/false, "PPISP::backward_with_controller_params grad_output");
+        LFS_ASSERT_MSG(grad_output.shape() == rgb.shape(),
+                       "PPISP::backward_with_controller_params grad_output shape must match rgb");
 
         const auto& shape = rgb.shape();
-        assert(shape.rank() == 3 && shape[0] == 3 && "Expected CHW layout with 3 channels");
-
         const size_t h = shape[1];
         const size_t w = shape[2];
 
@@ -1006,21 +1105,29 @@ namespace lfs::training {
             ctrl_bwd_rgb_w_ = w;
         }
 
-        auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1});
-        auto color_temp = controller_params.slice(1, 1, 9).reshape({8});
+        auto exposure_temp = controller_params.slice(1, 0, 1).reshape({1}).contiguous();
+        auto color_temp = controller_params.slice(1, 1, 9).reshape({8}).contiguous();
 
         // Zero preallocated gradient scratch buffers on the active CUDA stream
         // (ColorPPISPParams requires 8-byte alignment, so keep exposure/color scratch separate).
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        controller_params.sync_to_stream(stream);
-        rgb.sync_to_stream(stream);
-        grad_output.sync_to_stream(stream);
+        const auto rgb_contig = rgb.contiguous();
+        const auto grad_contig = grad_output.contiguous();
+        if (grad_contig.data_ptr() != grad_output.data_ptr()) {
+            kernels::record_borrowed_loss_view_use(grad_output, grad_contig.stream(), grad_output.stream());
+        }
+        exposure_temp.sync_to_stream(stream);
+        color_temp.sync_to_stream(stream);
+        rgb_contig.sync_to_stream(stream);
+        grad_contig.sync_to_stream(stream);
         vignetting_params_.sync_to_stream(stream);
         crf_params_.sync_to_stream(stream);
         for (auto* buffer : {&ctrl_bwd_exposure_, &ctrl_bwd_color_, &ctrl_bwd_vignetting_,
                              &ctrl_bwd_crf_, &ctrl_bwd_rgb_, &ctrl_bwd_output_}) {
-            if (buffer->stream() != stream)
+            if (buffer->stream() != stream) {
+                buffer->sync_to_stream(stream);
                 buffer->set_stream(stream);
+            }
         }
         LFS_CUDA_CHECK(cudaMemsetAsync(ctrl_bwd_exposure_.ptr<float>(), 0, sizeof(float), stream));
         LFS_CUDA_CHECK(cudaMemsetAsync(ctrl_bwd_color_.ptr<float>(), 0, 8 * sizeof(float), stream));
@@ -1030,12 +1137,13 @@ namespace lfs::training {
             ctrl_bwd_crf_.ptr<float>(), 0, ctrl_bwd_crf_.numel() * sizeof(float), stream));
 
         kernels::launch_ppisp_backward_chw(exposure_temp.ptr<float>(), vignetting_params_.ptr<float>(),
-                                           color_temp.ptr<float>(), crf_params_.ptr<float>(), rgb.ptr<float>(),
-                                           grad_output.ptr<float>(), ctrl_bwd_exposure_.ptr<float>(),
-                                           ctrl_bwd_vignetting_.ptr<float>(), ctrl_bwd_color_.ptr<float>(),
-                                           ctrl_bwd_crf_.ptr<float>(), ctrl_bwd_rgb_.ptr<float>(),
-                                           static_cast<int>(h), static_cast<int>(w), num_cameras_, 1, camera_idx, 0,
-                                           stream);
+                                           color_temp.ptr<float>(), crf_params_.ptr<float>(),
+                                           kernels::FloatImageView(rgb_contig), grad_contig.ptr<float>(),
+                                           ctrl_bwd_exposure_.ptr<float>(), ctrl_bwd_vignetting_.ptr<float>(),
+                                           ctrl_bwd_color_.ptr<float>(), ctrl_bwd_crf_.ptr<float>(),
+                                           ctrl_bwd_rgb_.ptr<float>(), static_cast<int>(h), static_cast<int>(w),
+                                           num_cameras_, 1, camera_idx, 0, stream);
+        kernels::record_borrowed_loss_view_use(grad_contig, stream, grad_contig.stream());
 
         // Assemble [exposure(1), color(8)] -> [9] via D2D copy into preallocated output
         LFS_CUDA_CHECK(cudaMemcpyAsync(
@@ -2372,14 +2480,15 @@ namespace lfs::training {
             for (const auto* cam : cams) {
                 if (!cam || cam->has_in_memory_mask())
                     continue;
-                const auto path = cam->mask_path();
-                if (!path.empty()) {
+                for (const auto& path : cam->all_mask_paths()) {
                     unique_mask_files.insert(lfs::core::path_to_utf8(path));
                     if (unique_mask_files.size() > kMaxMeasuredMaskFiles) {
                         can_probe_disk_masks = false;
                         break;
                     }
                 }
+                if (!can_probe_disk_masks)
+                    break;
             }
         }
 
@@ -2424,43 +2533,101 @@ namespace lfs::training {
             float cam_r2 = rect_r2;
 
             if (mask_policy.shrinks_aperture && cam->has_mask()) {
+                const auto probe_disk_mask_r2 = [&](const std::vector<std::filesystem::path>& paths) -> float {
+                    if (paths.empty())
+                        return rect_r2;
+                    std::string key;
+                    for (size_t pi = 0; pi < paths.size(); ++pi) {
+                        if (pi > 0)
+                            key += ';';
+                        key += lfs::core::path_to_utf8(paths[pi]);
+                    }
+                    key += "|" + std::to_string(w) + "x" + std::to_string(h) +
+                           "|" + std::to_string(resize_factor) + "|" + std::to_string(max_width);
+                    if (const auto it = measured_file_r2.find(key); it != measured_file_r2.end())
+                        return it->second;
+
+                    float probed_r2 = rect_r2;
+                    try {
+                        lfs::core::Tensor combined_mask;
+                        int mw = 0, mh = 0;
+                        const auto pixel_luma = [](const unsigned char* raw, const size_t idx, const int mc) -> uint8_t {
+                            const size_t base = idx * static_cast<size_t>(mc);
+                            if (mc >= 3) {
+                                // Match cache_image_loader.cpp BT.601 integer grayscale conversion.
+                                return static_cast<uint8_t>(
+                                    (77 * static_cast<int>(raw[base]) + 150 * static_cast<int>(raw[base + 1]) +
+                                     29 * static_cast<int>(raw[base + 2])) >>
+                                    8);
+                            }
+                            return raw[base];
+                        };
+                        for (const auto& path : paths) {
+                            auto [raw, cw, ch, mc] = lfs::core::load_image(path);
+                            const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> guard(
+                                raw, lfs::core::free_image);
+                            if (!raw || cw <= 0 || ch <= 0 || (mc != 1 && mc != 3 && mc != 4)) {
+                                combined_mask = lfs::core::Tensor{};
+                                break;
+                            }
+                            if (!combined_mask.is_valid()) {
+                                mw = cw;
+                                mh = ch;
+                                combined_mask = lfs::core::Tensor::empty(
+                                    {static_cast<size_t>(mh), static_cast<size_t>(mw), 1},
+                                    lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+                                uint8_t* dst = combined_mask.ptr<uint8_t>();
+                                const size_t n = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+                                for (size_t idx = 0; idx < n; ++idx)
+                                    dst[idx] = pixel_luma(raw, idx, mc);
+                            } else if (cw == mw && ch == mh) {
+                                uint8_t* dst = combined_mask.ptr<uint8_t>();
+                                const size_t n = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+                                for (size_t idx = 0; idx < n; ++idx) {
+                                    const uint8_t v = pixel_luma(raw, idx, mc);
+                                    dst[idx] = mask_policy.invert ? std::max(dst[idx], v) : std::min(dst[idx], v);
+                                }
+                            } else {
+                                auto single_t = lfs::core::Tensor::empty(
+                                    {static_cast<size_t>(ch), static_cast<size_t>(cw), 1},
+                                    lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+                                uint8_t* sdst = single_t.ptr<uint8_t>();
+                                const size_t n = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+                                for (size_t idx = 0; idx < n; ++idx)
+                                    sdst[idx] = pixel_luma(raw, idx, mc);
+                                probed_r2 = std::min(
+                                    probed_r2,
+                                    measure_mask_aperture_bound_r2(
+                                        single_t, w, h, mask_policy.invert, mask_policy.active_threshold,
+                                        mask_will_resize(cw, ch)));
+                            }
+                        }
+                        if (combined_mask.is_valid()) {
+                            probed_r2 = std::min(
+                                probed_r2,
+                                measure_mask_aperture_bound_r2(
+                                    combined_mask, w, h, mask_policy.invert, mask_policy.active_threshold,
+                                    mask_will_resize(mw, mh)));
+                        }
+                    } catch (const std::exception&) {
+                        // LFS-CENSUS-OK(empty-catch): Fall back conservatively to rectangular bounds.
+                    }
+                    measured_file_r2.emplace(key, probed_r2);
+                    return probed_r2;
+                };
+
                 if (cam->has_in_memory_mask()) {
                     const auto raw_mask = cam->raw_mask_tensor();
                     const auto [mw, mh] = tensor_mask_dims(raw_mask);
                     cam_r2 = measure_mask_aperture_bound_r2(
                         raw_mask, w, h, mask_policy.invert, mask_policy.active_threshold,
                         mask_will_resize(mw, mh));
-                } else if (can_probe_disk_masks) {
-                    const auto path = cam->mask_path();
-                    const std::string key =
-                        lfs::core::path_to_utf8(path) + "|" + std::to_string(w) + "x" + std::to_string(h) +
-                        "|" + std::to_string(resize_factor) + "|" + std::to_string(max_width);
-                    auto it = measured_file_r2.find(key);
-                    if (it != measured_file_r2.end()) {
-                        cam_r2 = it->second;
-                    } else {
-                        float probed_r2 = rect_r2;
-                        try {
-                            auto [raw, mw, mh, mc] = lfs::core::load_image(path);
-                            const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> guard(
-                                raw, lfs::core::free_image);
-                            if (raw && mw > 0 && mh > 0 && (mc == 1 || mc == 3 || mc == 4)) {
-                                auto mask_t = lfs::core::Tensor::empty(
-                                    {static_cast<size_t>(mh), static_cast<size_t>(mw), static_cast<size_t>(mc)},
-                                    lfs::core::Device::CPU, lfs::core::DataType::UInt8);
-                                std::memcpy(mask_t.ptr<uint8_t>(), raw,
-                                            static_cast<size_t>(mw) * static_cast<size_t>(mh) *
-                                                static_cast<size_t>(mc));
-                                probed_r2 = measure_mask_aperture_bound_r2(
-                                    mask_t, w, h, mask_policy.invert, mask_policy.active_threshold,
-                                    mask_will_resize(mw, mh));
-                            }
-                        } catch (const std::exception&) {
-                            // LFS-CENSUS-OK(empty-catch): Fall back conservatively to rectangular bounds.
-                        }
-                        measured_file_r2.emplace(key, probed_r2);
-                        cam_r2 = probed_r2;
+                    if (can_probe_disk_masks) {
+                        if (const auto extras = cam->extra_mask_paths(); !extras.empty())
+                            cam_r2 = std::min(cam_r2, probe_disk_mask_r2(extras));
                     }
+                } else if (can_probe_disk_masks) {
+                    cam_r2 = probe_disk_mask_r2(cam->all_mask_paths());
                 }
             }
             max_bound_r2 = std::max(max_bound_r2, cam_r2);

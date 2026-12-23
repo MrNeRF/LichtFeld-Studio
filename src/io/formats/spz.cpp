@@ -225,7 +225,7 @@ namespace lfs::io {
             spz::GaussianCloud cloud;
             cloud.numPoints = num_points;
             cloud.shDegree = sh_degree;
-            cloud.antialiased = false;
+            cloud.antialiased = splat.is_antialiased();
 
             LOG_TIMER_DEBUG("SPZ export: pack");
             cloud.positions.resize(num_points * 3);
@@ -716,6 +716,7 @@ namespace lfs::io {
                     std::move(rotation),
                     std::move(opacity),
                     SCENE_SCALE);
+                splat.set_antialiased(packed.antialiased);
             }
             if (glb_transform) {
                 lfs::core::transform(splat, *glb_transform);

@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "bilateral_coordinates.cuh"
+#include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "lfs/core/memory_ops.cuh"
 #include "ppisp_math.cuh"
@@ -21,14 +22,19 @@ namespace lfs::training::kernels {
         return shared_offset ? shared_offset[ci] : 0.0f;
     }
 
+    __device__ __forceinline__ float finalize_bilateral_channel(const float v, const bool clamp_01) {
+        const float safe = isfinite(v) ? v : 0.5f;
+        return clamp_01 ? fminf(1.0f, fmaxf(0.0f, safe)) : safe;
+    }
+
     template <bool Mapped>
     __global__ void bilateral_grid_slice_forward_kernel(
         const float* __restrict__ grid,
-        const float* rgb,
-        float* output,
+        FloatImageView rgb,
+        MutableFloatImageView output,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset, GridCoordinates coords) {
+        const float* __restrict__ shared_offset, GridCoordinates coords, const bool clamp_01) {
 
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx >= h * w)
@@ -36,12 +42,14 @@ namespace lfs::training::kernels {
 
         const int hi = idx / w;
         const int wi = idx % w;
-        const int rgb_idx = idx * 3;
+        const size_t rgb_idx = static_cast<size_t>(idx) * 3u;
 
-        const RGB color = load_rgb_cs(&rgb[rgb_idx]);
-        const float sr = isfinite(color.r) ? color.r : 0.5f;
-        const float sg = isfinite(color.g) ? color.g : 0.5f;
-        const float sb = isfinite(color.b) ? color.b : 0.5f;
+        const float r_raw = rgb.load(rgb_idx + 0u);
+        const float g_raw = rgb.load(rgb_idx + 1u);
+        const float b_raw = rgb.load(rgb_idx + 2u);
+        const float sr = isfinite(r_raw) ? r_raw : 0.5f;
+        const float sg = isfinite(g_raw) ? g_raw : 0.5f;
+        const float sb = isfinite(b_raw) ? b_raw : 0.5f;
         float dr = 0.0f, dg = 0.0f, db = 0.0f;
 
         const auto position = grid_position<Mapped>(coords, wi, hi, w, h, W, H);
@@ -87,23 +95,27 @@ namespace lfs::training::kernels {
                                                                      : 1.0f);
         }
 
-        output[rgb_idx + 0] = isfinite(dr) ? dr : 0.5f;
-        output[rgb_idx + 1] = isfinite(dg) ? dg : 0.5f;
-        output[rgb_idx + 2] = isfinite(db) ? db : 0.5f;
+        output.store(rgb_idx + 0u, finalize_bilateral_channel(dr, clamp_01));
+        output.store(rgb_idx + 1u, finalize_bilateral_channel(dg, clamp_01));
+        output.store(rgb_idx + 2u, finalize_bilateral_channel(db, clamp_01));
     }
 
     void launch_bilateral_grid_slice_forward(
-        const float* grid, const float* rgb, float* output,
+        const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords) {
+        cudaStream_t stream, GridCoordinates coords, bool clamp_01) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        LFS_ASSERT_MSG(static_cast<bool>(rgb) && static_cast<bool>(output),
+                       "BilateralGrid forward requires valid input and output image pointers");
+        LFS_ASSERT_MSG(!(rgb.data == output.data && rgb.fp16 != output.fp16),
+                       "BilateralGrid forward does not support mixed-width in-place aliasing");
         stream = resolve_stream(stream);
 
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const auto launch = [&]<bool Mapped>() {
             bilateral_grid_slice_forward_kernel<Mapped><<<blocks, BLOCK_SIZE, 0, stream>>>(
-                grid, rgb, output, L, H, W, h, w, shared_offset, coords);
+                grid, rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward");
         };
         if (coords.uv)
@@ -116,11 +128,11 @@ namespace lfs::training::kernels {
     template <bool Mapped>
     __global__ void bilateral_grid_slice_forward_chw_kernel(
         const float* __restrict__ grid,
-        const float* rgb,
-        float* output,
+        FloatImageView rgb,
+        MutableFloatImageView output,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset, GridCoordinates coords) {
+        const float* __restrict__ shared_offset, GridCoordinates coords, const bool clamp_01) {
 
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         const int hw = h * w;
@@ -130,9 +142,14 @@ namespace lfs::training::kernels {
         const int hi = idx / w;
         const int wi = idx % w;
 
-        const float sr = isfinite(rgb[0 * hw + idx]) ? rgb[0 * hw + idx] : 0.5f;
-        const float sg = isfinite(rgb[1 * hw + idx]) ? rgb[1 * hw + idx] : 0.5f;
-        const float sb = isfinite(rgb[2 * hw + idx]) ? rgb[2 * hw + idx] : 0.5f;
+        const size_t n = static_cast<size_t>(hw);
+        const size_t p = static_cast<size_t>(idx);
+        const float r_raw = rgb.load(p);
+        const float g_raw = rgb.load(n + p);
+        const float b_raw = rgb.load(2u * n + p);
+        const float sr = isfinite(r_raw) ? r_raw : 0.5f;
+        const float sg = isfinite(g_raw) ? g_raw : 0.5f;
+        const float sb = isfinite(b_raw) ? b_raw : 0.5f;
         float dr = 0.0f, dg = 0.0f, db = 0.0f;
 
         const auto position = grid_position<Mapped>(coords, wi, hi, w, h, W, H);
@@ -178,23 +195,27 @@ namespace lfs::training::kernels {
                                                                      : 1.0f);
         }
 
-        output[0 * hw + idx] = isfinite(dr) ? dr : 0.5f;
-        output[1 * hw + idx] = isfinite(dg) ? dg : 0.5f;
-        output[2 * hw + idx] = isfinite(db) ? db : 0.5f;
+        output.store(p, finalize_bilateral_channel(dr, clamp_01));
+        output.store(n + p, finalize_bilateral_channel(dg, clamp_01));
+        output.store(2u * n + p, finalize_bilateral_channel(db, clamp_01));
     }
 
     void launch_bilateral_grid_slice_forward_chw(
-        const float* grid, const float* rgb, float* output,
+        const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords) {
+        cudaStream_t stream, GridCoordinates coords, bool clamp_01) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        LFS_ASSERT_MSG(static_cast<bool>(rgb) && static_cast<bool>(output),
+                       "BilateralGrid forward requires valid input and output image pointers");
+        LFS_ASSERT_MSG(!(rgb.data == output.data && rgb.fp16 != output.fp16),
+                       "BilateralGrid forward does not support mixed-width in-place aliasing");
         stream = resolve_stream(stream);
 
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const auto launch = [&]<bool Mapped>() {
             bilateral_grid_slice_forward_chw_kernel<Mapped><<<blocks, BLOCK_SIZE, 0, stream>>>(
-                grid, rgb, output, L, H, W, h, w, shared_offset, coords);
+                grid, rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_chw");
         };
         if (coords.uv)
@@ -256,11 +277,11 @@ namespace lfs::training::kernels {
     template <bool Mapped>
     __global__ void bilateral_grid_slice_forward_exposure_chroma_kernel(
         const float* __restrict__ grid,
-        const float* rgb,
-        float* output,
+        FloatImageView rgb,
+        MutableFloatImageView output,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset, GridCoordinates coords) {
+        const float* __restrict__ shared_offset, GridCoordinates coords, const bool clamp_01) {
 
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         if (idx >= h * w)
@@ -268,12 +289,14 @@ namespace lfs::training::kernels {
 
         const int hi = idx / w;
         const int wi = idx % w;
-        const int rgb_idx = idx * 3;
+        const size_t rgb_idx = static_cast<size_t>(idx) * 3u;
 
-        const RGB color = load_rgb_cs(&rgb[rgb_idx]);
-        const float sr = isfinite(color.r) ? color.r : 0.5f;
-        const float sg = isfinite(color.g) ? color.g : 0.5f;
-        const float sb = isfinite(color.b) ? color.b : 0.5f;
+        const float r_raw = rgb.load(rgb_idx + 0u);
+        const float g_raw = rgb.load(rgb_idx + 1u);
+        const float b_raw = rgb.load(rgb_idx + 2u);
+        const float sr = isfinite(r_raw) ? r_raw : 0.5f;
+        const float sg = isfinite(g_raw) ? g_raw : 0.5f;
+        const float sb = isfinite(b_raw) ? b_raw : 0.5f;
 
         const auto position = grid_position<Mapped>(coords, wi, hi, w, h, W, H);
         const float x = position.x, y = position.y;
@@ -296,23 +319,27 @@ namespace lfs::training::kernels {
         float dr, dg, db;
         apply_sampled_exposure_chroma(sr, sg, sb, sampled, dr, dg, db);
 
-        output[rgb_idx + 0] = isfinite(dr) ? dr : 0.5f;
-        output[rgb_idx + 1] = isfinite(dg) ? dg : 0.5f;
-        output[rgb_idx + 2] = isfinite(db) ? db : 0.5f;
+        output.store(rgb_idx + 0u, finalize_bilateral_channel(dr, clamp_01));
+        output.store(rgb_idx + 1u, finalize_bilateral_channel(dg, clamp_01));
+        output.store(rgb_idx + 2u, finalize_bilateral_channel(db, clamp_01));
     }
 
     void launch_bilateral_grid_slice_forward_exposure_chroma(
-        const float* grid, const float* rgb, float* output,
+        const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords) {
+        cudaStream_t stream, GridCoordinates coords, bool clamp_01) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        LFS_ASSERT_MSG(static_cast<bool>(rgb) && static_cast<bool>(output),
+                       "BilateralGrid forward requires valid input and output image pointers");
+        LFS_ASSERT_MSG(!(rgb.data == output.data && rgb.fp16 != output.fp16),
+                       "BilateralGrid forward does not support mixed-width in-place aliasing");
         stream = resolve_stream(stream);
 
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const auto launch = [&]<bool Mapped>() {
             bilateral_grid_slice_forward_exposure_chroma_kernel<Mapped><<<blocks, BLOCK_SIZE, 0, stream>>>(
-                grid, rgb, output, L, H, W, h, w, shared_offset, coords);
+                grid, rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma");
         };
         if (coords.uv)
@@ -324,11 +351,11 @@ namespace lfs::training::kernels {
     template <bool Mapped>
     __global__ void bilateral_grid_slice_forward_exposure_chroma_chw_kernel(
         const float* __restrict__ grid,
-        const float* rgb,
-        float* output,
+        FloatImageView rgb,
+        MutableFloatImageView output,
         const int L, const int H, const int W,
         const int h, const int w,
-        const float* __restrict__ shared_offset, GridCoordinates coords) {
+        const float* __restrict__ shared_offset, GridCoordinates coords, const bool clamp_01) {
 
         const int idx = blockIdx.x * blockDim.x + threadIdx.x;
         const int hw = h * w;
@@ -338,9 +365,14 @@ namespace lfs::training::kernels {
         const int hi = idx / w;
         const int wi = idx % w;
 
-        const float sr = isfinite(rgb[0 * hw + idx]) ? rgb[0 * hw + idx] : 0.5f;
-        const float sg = isfinite(rgb[1 * hw + idx]) ? rgb[1 * hw + idx] : 0.5f;
-        const float sb = isfinite(rgb[2 * hw + idx]) ? rgb[2 * hw + idx] : 0.5f;
+        const size_t n = static_cast<size_t>(hw);
+        const size_t p = static_cast<size_t>(idx);
+        const float r_raw = rgb.load(p);
+        const float g_raw = rgb.load(n + p);
+        const float b_raw = rgb.load(2u * n + p);
+        const float sr = isfinite(r_raw) ? r_raw : 0.5f;
+        const float sg = isfinite(g_raw) ? g_raw : 0.5f;
+        const float sb = isfinite(b_raw) ? b_raw : 0.5f;
 
         const auto position = grid_position<Mapped>(coords, wi, hi, w, h, W, H);
         const float x = position.x, y = position.y;
@@ -363,23 +395,27 @@ namespace lfs::training::kernels {
         float dr, dg, db;
         apply_sampled_exposure_chroma(sr, sg, sb, sampled, dr, dg, db);
 
-        output[0 * hw + idx] = isfinite(dr) ? dr : 0.5f;
-        output[1 * hw + idx] = isfinite(dg) ? dg : 0.5f;
-        output[2 * hw + idx] = isfinite(db) ? db : 0.5f;
+        output.store(p, finalize_bilateral_channel(dr, clamp_01));
+        output.store(n + p, finalize_bilateral_channel(dg, clamp_01));
+        output.store(2u * n + p, finalize_bilateral_channel(db, clamp_01));
     }
 
     void launch_bilateral_grid_slice_forward_exposure_chroma_chw(
-        const float* grid, const float* rgb, float* output,
+        const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords) {
+        cudaStream_t stream, GridCoordinates coords, bool clamp_01) {
         assert(L > 0 && H > 0 && W > 0 && h > 0 && w > 0);
+        LFS_ASSERT_MSG(static_cast<bool>(rgb) && static_cast<bool>(output),
+                       "BilateralGrid forward requires valid input and output image pointers");
+        LFS_ASSERT_MSG(!(rgb.data == output.data && rgb.fp16 != output.fp16),
+                       "BilateralGrid forward does not support mixed-width in-place aliasing");
         stream = resolve_stream(stream);
 
         const int blocks = (h * w + BLOCK_SIZE - 1) / BLOCK_SIZE;
         const auto launch = [&]<bool Mapped>() {
             bilateral_grid_slice_forward_exposure_chroma_chw_kernel<Mapped><<<blocks, BLOCK_SIZE, 0, stream>>>(
-                grid, rgb, output, L, H, W, h, w, shared_offset, coords);
+                grid, rgb, output, L, H, W, h, w, shared_offset, coords, clamp_01);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.slice_forward_exposure_chroma_chw");
         };
         if (coords.uv)

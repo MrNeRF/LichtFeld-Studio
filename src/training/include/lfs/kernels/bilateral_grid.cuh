@@ -4,6 +4,7 @@
 
 #pragma once
 #include "lfs/kernels/appearance_gradient_gate.hpp"
+#include "lfs/kernels/float_image_view.hpp"
 #include <cuda_runtime.h>
 
 namespace lfs::training::kernels {
@@ -13,19 +14,21 @@ namespace lfs::training::kernels {
         bool periodic = false;
     };
 
-    // Slice forwards may write output over rgb, and slice backwards may write grad_rgb over grad_output: every
-    // pixel is read before it is written, and the grid gradient is taken before grad_rgb.
+    // Slice forwards support exact same-dtype in-place aliasing (rgb.data == output.data && rgb.fp16 == output.fp16);
+    // mixed-width aliasing and partial buffer overlap are unsupported.
+    // Slice backwards may write grad_rgb over grad_output (exact same-address aliasing): the grid gradient is
+    // taken before grad_rgb is overwritten.
 
     // HWC layout kernels
 
     void launch_bilateral_grid_slice_forward(
-        const float* grid, const float* rgb, float* output,
+        const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, bool clamp_01 = false);
 
     void launch_bilateral_grid_slice_backward(
-        const float* grid, const float* rgb, const float* grad_output,
+        const float* grid, FloatImageView rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
@@ -34,39 +37,39 @@ namespace lfs::training::kernels {
     // CHW layout kernels (zero-copy for rasterizer output)
 
     void launch_bilateral_grid_slice_forward_chw(
-        const float* grid, const float* rgb, float* output,
+        const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, bool clamp_01 = false);
 
     void launch_bilateral_grid_slice_backward_chw(
-        const float* grid, const float* rgb, const float* grad_output,
+        const float* grid, FloatImageView rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
         cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
 
     void launch_bilateral_grid_slice_forward_exposure_chroma(
-        const float* grid, const float* rgb, float* output,
+        const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, bool clamp_01 = false);
 
     void launch_bilateral_grid_slice_backward_exposure_chroma(
-        const float* grid, const float* rgb, const float* grad_output,
+        const float* grid, FloatImageView rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
         cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
 
     void launch_bilateral_grid_slice_forward_exposure_chroma_chw(
-        const float* grid, const float* rgb, float* output,
+        const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, bool clamp_01 = false);
 
     void launch_bilateral_grid_slice_backward_exposure_chroma_chw(
-        const float* grid, const float* rgb, const float* grad_output,
+        const float* grid, FloatImageView rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,

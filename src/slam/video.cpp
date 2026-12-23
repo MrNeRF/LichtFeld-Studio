@@ -4,6 +4,9 @@
 #include "cuda/video_preprocess.cuh"
 #include "image_sequence.hpp"
 #include "io/hdr_libplacebo.hpp"
+#include "io/video/cube_lut.cuh"
+#include "io/video/frame_color_range.hpp"
+#include "io/video/log_detection.hpp"
 #include "io/video/stream_display_rotation.hpp"
 #include "io/video/video_metadata.hpp"
 #include "motion.hpp"
@@ -111,6 +114,16 @@ namespace lfs::slam {
             return color_known ? color.hdr_format : io::HdrFormat::UNKNOWN;
         }
 
+        io::video::ResolvedVideoColor resolveStreamColor(const io::video::VideoColorOptions& options,
+                                                         const AVFormatContext& format, const int stream,
+                                                         const std::filesystem::path& path) {
+            const auto color = options.forPath(path);
+            io::video::VideoSourceColor source(probeStreamHdrFormat(format.streams[stream]->codecpar));
+            if (color.mode == io::video::VideoColorMode::Auto)
+                source.log_profile = io::video::detectLogProfile(&format, path);
+            return io::video::resolveVideoColor(color, source);
+        }
+
         const char* hw_decoder_name(const AVCodecID id) {
             switch (id) {
             case AV_CODEC_ID_H264: return "h264_cuvid";
@@ -139,6 +152,17 @@ namespace lfs::slam {
             case VideoColorMatrix::BT601: return 1;
             case VideoColorMatrix::SoftwareDefault:
             default: return 1; // SWS_CS_DEFAULT: BT.601/470BG for YUV video.
+            }
+        }
+
+        // VideoDiagnostics::selected_color_matrix of an AVColorSpace the LUT path converts with.
+        int matrix_code(const int matrix) {
+            switch (matrix) {
+            case AVCOL_SPC_RGB: return 0;
+            case AVCOL_SPC_BT709: return 2;
+            case AVCOL_SPC_BT2020_NCL:
+            case AVCOL_SPC_BT2020_CL: return 3;
+            default: return 1;
             }
         }
 
@@ -663,15 +687,14 @@ namespace lfs::slam {
             std::optional<io::video::ResolvedVideoColor> authoritative = options.resolved_color_override;
             if (!authoritative && options.resolved_colors) {
                 if (const auto found = options.resolved_colors->find(path, d.stream);
-                    found && found->hdr_format != io::HdrFormat::UNKNOWN) {
+                    found && found->settled()) {
                     authoritative = found;
                 }
             }
             if (authoritative) {
                 d.resolved_color = *authoritative;
             } else {
-                d.resolved_color = io::video::resolveVideoColor(
-                    options.color, probeStreamHdrFormat(stream->codecpar));
+                d.resolved_color = resolveStreamColor(options.color, *d.format, d.stream, path);
             }
             d.diagnostics.resolved_color = d.resolved_color;
             if (d.resolved_color.operation == io::video::ResolvedVideoColor::Operation::HdrToSdr) {
@@ -1069,6 +1092,7 @@ namespace lfs::slam {
             const auto receive_started = std::chrono::steady_clock::now();
             const int received = avcodec_receive_frame(d.codec, d.frame);
             if (received == 0) {
+                io::video::restoreCuvidFullRange(d.frame, d.codec, d.format->streams[d.stream]->codecpar);
                 if (d.decoded == 0 && d.display_rotation == 0)
                     d.display_rotation = io::video::frameDisplayRotation(*d.frame);
                 const double time = d.frame->best_effort_timestamp == AV_NOPTS_VALUE
@@ -1122,6 +1146,7 @@ namespace lfs::slam {
                 const bool decoded_on_hw = d.using_hw_decode && d.frame->format == AV_PIX_FMT_CUDA;
                 bool converted_on_gpu = false;
                 AVFrame* source = d.frame;
+                const io::video::CubeLut* const lut = d.resolved_color.lut.get();
                 if (decoded_on_hw) {
                     const auto* frames = d.frame->hw_frames_ctx
                                              ? reinterpret_cast<const AVHWFramesContext*>(d.frame->hw_frames_ctx->data)
@@ -1143,14 +1168,23 @@ namespace lfs::slam {
                         output.rgb.set_stream(d.cuda_stream);
                         if (cudaEventRecord(d.convert_begin, d.cuda_stream) != cudaSuccess)
                             throw std::runtime_error("Cannot record video CUDA conversion timing");
-                        cuda::yuv_to_rgb_resize({d.frame->data[0], d.frame->data[1],
-                                                 static_cast<size_t>(d.frame->linesize[0]),
-                                                 static_cast<size_t>(d.frame->linesize[1]),
-                                                 d.frame->width, d.frame->height, p010,
-                                                 full_range, chroma.selected},
-                                                output.rgb,
-                                                configured_matrix(d.options.color_matrix),
-                                                d.cuda_stream);
+                        std::optional<io::video::YuvSurface> lut_surface;
+                        if (lut) {
+                            lut_surface = io::video::yuvSurfaceFromFrame(
+                                *d.frame, d.format->streams[d.stream]->codecpar, true,
+                                d.resolved_color.default_full_range);
+                            io::video::yuvToRgbLutCuda(*lut_surface, lut, output.rgb.ptr<uint8_t>(),
+                                                       d.width, d.height, d.cuda_stream);
+                        } else {
+                            cuda::yuv_to_rgb_resize({d.frame->data[0], d.frame->data[1],
+                                                     static_cast<size_t>(d.frame->linesize[0]),
+                                                     static_cast<size_t>(d.frame->linesize[1]),
+                                                     d.frame->width, d.frame->height, p010,
+                                                     full_range, chroma.selected},
+                                                    output.rgb,
+                                                    configured_matrix(d.options.color_matrix),
+                                                    d.cuda_stream);
+                        }
                         // Optional high-res luma capture on GPU (~18us) for keyframe-only final BA refinement.
                         if (d.options.native_luma_max_width > d.width &&
                             d.frame->width * 4 >= d.width * 5) {
@@ -1160,11 +1194,17 @@ namespace lfs::slam {
                                 output.highres_luma = core::Tensor::empty(
                                     {size_t(lh), size_t(lw)}, core::Device::CUDA, core::DataType::UInt8);
                                 output.highres_luma.set_stream(d.cuda_stream);
-                                cuda::extract_luma_u8_resize({d.frame->data[0], nullptr,
-                                                              static_cast<size_t>(d.frame->linesize[0]), 0,
-                                                              d.frame->width, d.frame->height, p010,
-                                                              full_range, chroma.selected},
-                                                             output.highres_luma, d.cuda_stream);
+                                if (lut_surface) {
+                                    // Features must see the same transformed picture as the RGB image.
+                                    io::video::yuvToLumaLutCuda(*lut_surface, lut, output.highres_luma.ptr<uint8_t>(),
+                                                                lw, lh, d.cuda_stream);
+                                } else {
+                                    cuda::extract_luma_u8_resize({d.frame->data[0], nullptr,
+                                                                  static_cast<size_t>(d.frame->linesize[0]), 0,
+                                                                  d.frame->width, d.frame->height, p010,
+                                                                  full_range, chroma.selected},
+                                                                 output.highres_luma, d.cuda_stream);
+                                }
                             }
                         }
                         // The conversion kernel was queued above. Record its
@@ -1172,7 +1212,7 @@ namespace lfs::slam {
                         if (cudaEventRecord(d.convert_end, d.cuda_stream) != cudaSuccess)
                             throw std::runtime_error("Cannot record video CUDA conversion timing");
                         converted_on_gpu = true;
-                        d.diagnostics.color_conversion_backend = "cuda";
+                        d.diagnostics.color_conversion_backend = lut ? "cuda_lut3d" : "cuda";
                     } else {
                         av_frame_unref(d.transfer_frame);
                         if (av_hwframe_transfer_data(d.transfer_frame, d.frame, 0) < 0)
@@ -1203,6 +1243,16 @@ namespace lfs::slam {
                     d.diagnostics.hdr_tonemap_seconds +=
                         timing.render_seconds + timing.readback_seconds + timing.rgba_to_rgb_seconds;
                     d.diagnostics.hdr_tonemap_readback_seconds += timing.readback_seconds;
+                } else if (!converted_on_gpu && lut) {
+                    d.diagnostics.color_conversion_backend = "cpu_lut3d";
+                    record_color_diagnostics(d.diagnostics, d.options, source, d.codec,
+                                             frame_full_range(source, d.codec),
+                                             resolve_chroma_location(source, d.codec, d.options.color_matrix), true);
+                    output.rgb = core::Tensor::empty({size_t(d.height), size_t(d.width), 3},
+                                                     core::Device::CPU, core::DataType::UInt8);
+                    io::video::frameToRgbLutCpu(*source, d.format->streams[d.stream]->codecpar, *lut,
+                                                d.resolved_color.default_full_range, output.rgb.ptr<uint8_t>(),
+                                                d.width, d.height);
                 } else if (!converted_on_gpu) {
                     d.diagnostics.color_conversion_backend = "swscale";
                     d.diagnostics.source_is_p010 =
@@ -1247,6 +1297,21 @@ namespace lfs::slam {
                     if (sws_scale(d.scaler, source->data, source->linesize, 0, source->height,
                                   destination, strides) != d.height)
                         throw std::runtime_error("Video conversion failed");
+                }
+                if (lut) {
+                    // The LUT path follows the stream's own colorimetry, not options.color_matrix.
+                    const auto used = io::video::frameColorimetry(*source, d.format->streams[d.stream]->codecpar,
+                                                                  true, d.resolved_color.default_full_range);
+                    d.diagnostics.selected_color_matrix = matrix_code(used.matrix);
+                    d.diagnostics.selected_color_matrix_name =
+                        ffmpeg_enum_name(av_color_space_name(static_cast<AVColorSpace>(used.matrix)));
+                    d.diagnostics.selected_chroma_location = used.chroma_location;
+                    d.diagnostics.selected_chroma_location_name =
+                        ffmpeg_enum_name(av_chroma_location_name(static_cast<AVChromaLocation>(used.chroma_location)));
+                    d.diagnostics.source_full_range = used.full_range;
+                    d.diagnostics.selected_color_range_name = used.full_range ? "full" : "limited";
+                    d.diagnostics.chroma_location_legacy_forced = false;
+                    ++d.diagnostics.color_converted_frames;
                 }
                 output.hardware = decoded_on_hw;
                 output.convert_seconds = elapsed(conversion_started);
@@ -1638,14 +1703,12 @@ namespace lfs::slam {
         std::optional<io::video::ResolvedVideoColor> resolved;
         if (resolved_colors) {
             if (const auto found = resolved_colors->find(source, stream_idx);
-                found && found->hdr_format != io::HdrFormat::UNKNOWN) {
+                found && found->settled()) {
                 resolved = found;
             }
         }
-        if (!resolved) {
-            resolved = io::video::resolveVideoColor(
-                color, probeStreamHdrFormat(fmt->streams[stream_idx]->codecpar));
-        }
+        if (!resolved)
+            resolved = resolveStreamColor(color, *fmt, stream_idx, source);
         fmt.reset();
         preflightSingleHdrStream(source, stream_idx, *resolved, stop, decoder, allow_cpu_fallback);
     }

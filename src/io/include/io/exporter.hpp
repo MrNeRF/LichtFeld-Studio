@@ -53,6 +53,9 @@ namespace lfs::io {
         std::vector<PlyAttributeBlock> extra_attributes = {};
         std::optional<core::TemporalSplatTimeRange> temporal_time_range;
         std::optional<core::ProvenanceStamp> provenance{}; // always written to the format's metadata slot; caller chooses full vs minimal, writers fall back to minimal
+        // When true, writes `comment SplatRenderMode: mip` in the PLY header.
+        // Defaults to splat_data.is_antialiased() in save_ply(const SplatData&, ...).
+        std::optional<bool> antialiased{};
     };
 
     /**

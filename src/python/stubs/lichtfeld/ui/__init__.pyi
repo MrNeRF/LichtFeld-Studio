@@ -2048,6 +2048,11 @@ def open_json_file_dialog() -> str:
     Open a file dialog to select a JSON config file. Returns empty string if cancelled.
     """
 
+def open_cube_file_dialog() -> str:
+    """
+    Open a file dialog to select a .cube 3D LUT file. Returns empty string if cancelled.
+    """
+
 def open_csv_file_dialog() -> str:
     """
     Open a file dialog to select a CSV file. Returns empty string if cancelled.

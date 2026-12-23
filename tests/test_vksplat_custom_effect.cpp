@@ -637,6 +637,81 @@ LfsElement effect(LfsElement e, LfsContext ctx) {
         dispatchCases([](Path, std::size_t, auto) {});
     }
 
+    // Active Vulkan 3DGUT path (evaluate_gut_splat_lod) must reject antipodal rays behind the camera
+    // for both ordinary splats and genuinely dispatched Spark RAD LOD parents.
+    TEST_F(CustomEffectTest, GutEquirectangularRejectsAntipodalGhosts) {
+        constexpr std::size_t kW = 128, kH = 64;
+        const std::vector<std::uint32_t> slots{0u};
+        Arrays a;
+        a.nodes = {0};
+        // Straight ahead of default camera (-Z) with wide horizontal extent so equirect projection
+        // wraps across the full width into antipodal (+Z) tiles at x = 0 and x = W - 1, while
+        // keeping the camera strictly outside the ellipsoid along Z (1.2 / 0.25 = 4.8 sigma).
+        a.means = {0.0f, 0.0f, -1.2f};
+        a.sh0 = {1.5f, 0.8f, 0.2f};
+        a.shN.assign(9, 0.0f);
+        a.scales = {std::log(1.5f), std::log(0.25f), std::log(0.25f)};
+        a.rotations = {1.0f, 0.0f, 0.0f, 0.0f};
+        a.opacities = {1.8f};
+
+        Frame ordinary_lod_frame, rad_lod_frame;
+        for (const int mode : {0, 1, 2}) {
+            const bool use_lod = mode > 0;
+            const bool rad_lod = mode == 2;
+            SCOPED_TRACE(mode == 0 ? "ordinary-3dgut" : (rad_lod ? "spark-rad-lod" : "ordinary-lod"));
+
+            const auto scene = use_lod ? lodModel(a, rad_lod) : model(a);
+            auto r = request(Path::Gut);
+            r.frame_view.size = {kW, kH};
+            r.equirectangular = true;
+            r.gut = true;
+            r.sh_degree = 0;
+            r.scene.model_transforms = nullptr;
+            r.scene.transform_indices = nullptr;
+            if (use_lod) {
+                r.lod_indices = slots.data();
+                r.lod_count = slots.size();
+            }
+
+            // Two draws for LOD models so quantized pages become resident and the RAD pipeline actually dispatches.
+            if (use_lod)
+                (void)draw(scene, r, Path::Gut);
+            const auto frame = draw(scene, r, Path::Gut);
+            if (use_lod)
+                EXPECT_TRUE(Access::quantPool(*viewport_));
+
+            ASSERT_EQ(frame.pixels.size(), kW * kH * 4u);
+            auto rgba = [&](std::size_t x, std::size_t y) {
+                const std::size_t idx = (y * kW + x) * 4u;
+                return glm::vec4(frame.pixels[idx], frame.pixels[idx + 1], frame.pixels[idx + 2], frame.pixels[idx + 3]);
+            };
+            const glm::vec4 front = rgba(kW / 2, kH / 2);
+            const glm::vec4 back_left = rgba(0, kH / 2);
+            const glm::vec4 back_right = rgba(kW - 1, kH / 2);
+            for (int c = 0; c < 4; ++c) {
+                EXPECT_TRUE(std::isfinite(front[c]));
+                EXPECT_TRUE(std::isfinite(back_left[c]));
+                EXPECT_TRUE(std::isfinite(back_right[c]));
+            }
+            // Output image composites onto black background: front center sees the bright splat,
+            // while antipodal (+Z) pixels at the horizontal seam remain pure background (0, 0, 0).
+            EXPECT_GT(front.r, 0.5f);
+            EXPECT_FLOAT_EQ(back_left.r, 0.0f);
+            EXPECT_FLOAT_EQ(back_left.g, 0.0f);
+            EXPECT_FLOAT_EQ(back_left.b, 0.0f);
+            EXPECT_FLOAT_EQ(back_right.r, 0.0f);
+            EXPECT_FLOAT_EQ(back_right.g, 0.0f);
+            EXPECT_FLOAT_EQ(back_right.b, 0.0f);
+
+            if (mode == 1)
+                ordinary_lod_frame = frame;
+            if (mode == 2)
+                rad_lod_frame = frame;
+        }
+        // Confirm the RAD opacity encoding actually changed the rendered image vs ordinary LOD.
+        EXPECT_GT(compareImages(rad_lod_frame.pixels, ordinary_lod_frame.pixels).max, 0.05f);
+    }
+
     // The table the hosts read: header, context, parameter blocks, then object records.
     TEST(CustomEffectTail, PacksTheLayoutTheHostsRead) {
         namespace overlay = lfs::vis::vksplat_overlay;

@@ -16,6 +16,7 @@
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "noise_infill.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "strategies/istrategy.hpp"
@@ -744,6 +745,7 @@ namespace lfs::training {
             params_json["optimization"] =
                 params.optimization.to_json();
             params_json["dataset"] = params.dataset.to_json();
+            params_json["antialiased"] = model.is_antialiased();
             if (params.depth_anchor_seed_v1)
                 params_json["depth_anchor_seed_v1"] = *params.depth_anchor_seed_v1;
             if (params.init_path) {
@@ -971,6 +973,7 @@ namespace lfs::training {
             // before POPSpa saved neither that key nor popspa_* settings; current
             // builds save only the popspa_* settings.
             bool saved_admm_sparsity = false;
+            bool saved_antialiased = false;
             if (header.params_json_size > 0) {
                 file.seekg(static_cast<std::streamoff>(header.params_json_offset));
                 std::string params_str(header.params_json_size, '\0');
@@ -984,6 +987,7 @@ namespace lfs::training {
                     saved_admm_sparsity = method != optimization.end() ? *method != "popspa"
                                                                        : !optimization.contains("popspa_target_count");
                 }
+                saved_antialiased = lfs::core::parse_checkpoint_antialiased_json(params_str);
 
                 const auto cli_data_path =
                     loaded_params.dataset.data_path;
@@ -1015,6 +1019,8 @@ namespace lfs::training {
 
                 loaded_params = lfs::core::parse_checkpoint_params_json(params_str, std::move(loaded_params));
                 saved_optimization = loaded_params.optimization;
+                const auto saved_dataset_root = lfs::io::resolve_dataset_root(loaded_params.dataset.data_path);
+                const auto saved_images_folder = loaded_params.dataset.images;
 
                 if (!cli_data_path.empty()) {
                     loaded_params.dataset.data_path = cli_data_path;
@@ -1048,6 +1054,22 @@ namespace lfs::training {
                     cli_bg_color_set;
                 lfs::core::param::apply_explicit_training_overrides(
                     loaded_params, loaded_params.overrides);
+                if (!loaded_params.overrides.has_dataset_key("camera_masks")) {
+                    const auto effective_root = lfs::io::resolve_dataset_root(loaded_params.dataset.data_path);
+                    lfs::io::rebase_camera_mask_specs(
+                        loaded_params.dataset.camera_masks, saved_dataset_root, effective_root);
+                    if (!effective_root.empty() && loaded_params.dataset.images != saved_images_folder) {
+                        lfs::io::rebase_camera_mask_specs(
+                            loaded_params.dataset.camera_masks,
+                            effective_root / lfs::core::utf8_to_path(saved_images_folder),
+                            effective_root / lfs::core::utf8_to_path(loaded_params.dataset.images));
+                    }
+                }
+                if (const auto cm_error = lfs::core::param::resolve_camera_mask_mode(
+                        loaded_params, loaded_params.overrides.has_optimization_key("mask_mode"));
+                    !cm_error.empty()) {
+                    return std::unexpected(cm_error);
+                }
             } else {
                 loaded_params.depth_anchor_seed_v1.reset();
             }
@@ -1103,6 +1125,7 @@ namespace lfs::training {
                 throw std::runtime_error("Invalid checkpoint: model count does not match header");
             if (loaded_model.get_max_sh_degree() != header.sh_degree)
                 throw std::runtime_error("Invalid checkpoint: model SH degree does not match header");
+            loaded_model.set_antialiased(saved_antialiased);
             const auto splat_finished = std::chrono::steady_clock::now();
 
             auto loaded_strategy_result = StrategyFactory::instance().create(saved_type, loaded_model);

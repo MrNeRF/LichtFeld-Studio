@@ -6,6 +6,7 @@
 #include "core/assert.hpp"
 #include "core/cuda_safe_format.hpp"
 #include "core/tensor.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 
 #include <climits>
 #include <cmath>
@@ -38,7 +39,8 @@ namespace lfs::training::kernels {
             const bool valid_dtype = target
                                          ? input.dtype() == lfs::core::DataType::Float32 ||
                                                input.dtype() == lfs::core::DataType::UInt8
-                                         : input.dtype() == lfs::core::DataType::Float32;
+                                         : input.dtype() == lfs::core::DataType::Float32 ||
+                                               input.dtype() == lfs::core::DataType::Float16;
             LFS_ASSERT_MSG(valid_dtype,
                            lfs::core::detail::format_cuda_safe("{} has an unsupported dtype ({})", name,
                                                                static_cast<int>(input.dtype())));
@@ -59,6 +61,7 @@ namespace lfs::training::kernels {
             auto prepared = input.contiguous();
             if (prepared.ndim() == 3)
                 prepared = prepared.unsqueeze(0);
+            prepared.sync_to_stream(lfs::core::getCurrentCUDAStream());
             return prepared;
         }
 
@@ -112,6 +115,7 @@ namespace lfs::training::kernels {
                            mask.shape()[1] == prepared_image.shape()[3],
                        lfs::core::detail::format_cuda_safe("Loss mask dimensions must match the image (mask={}, image={})",
                                                            mask.shape().str(), prepared_image.shape().str()));
+        mask.sync_to_stream(lfs::core::getCurrentCUDAStream());
         return mask;
     }
 
@@ -120,6 +124,10 @@ namespace lfs::training::kernels {
         const lfs::core::Tensor& target,
         const int height,
         const int width) {
+        LFS_ASSERT_MSG(prediction.is_valid() && target.is_valid(),
+                       "Loss backward context images must be valid");
+        (void)prediction.data_ptr();
+        (void)target.data_ptr();
         LFS_ASSERT_MSG(prediction.is_contiguous() && target.is_contiguous(),
                        "Loss backward context images must be contiguous");
         const auto prepared = prepare_loss_images(prediction, target);

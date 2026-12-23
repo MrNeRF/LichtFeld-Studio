@@ -945,14 +945,7 @@ float4 evaluate_splat_spark_rad(Splat_2D_AlphaBlend g,
 [ForceInline]
 float4 evaluate_gut_splat(Splat_3D_GUT_AlphaBlend g, float3 ray_origin, float3 ray_direction)
 {
-    // Same world-space 3DGUT alpha test as the CUDA path: transform the pixel
-    // ray into the Gaussian's normalized local frame and measure ray distance.
-    float3 gro = mul(g.iscl_rot, ray_origin - g.xyz_ws);
-    float3 grd = safe_normalize(mul(g.iscl_rot, ray_direction));
-    float3 gcrod = cross(grd, gro);
-    float power = -0.5f * dot(gcrod, gcrod);
-    float alpha = float(clipOpacity(g.opacity * exp(power)));
-    return float4(clamp(g.rgb, float3(0.0f), float3(MAX_BLEND_COLOR)) * alpha, alpha);
+    return evaluate_gut_splat_lod(g, ray_origin, ray_direction, false, 0u);
 }
 
 [ForceInline]
@@ -978,10 +971,16 @@ float evaluate_splat_alpha(
 [ForceInline]
 float4 evaluate_gut_splat_lod(Splat_3D_GUT_AlphaBlend g, float3 ray_origin, float3 ray_direction,
                               bool spark_rad, uint profile) {
+    // Same world-space 3DGUT forward-ray test as the CUDA path: reject rays
+    // whose closest approach lies behind the camera (t* <= 0) or is non-finite.
     float3 gro = mul(g.iscl_rot, ray_origin - g.xyz_ws);
     float3 grd = safe_normalize(mul(g.iscl_rot, ray_direction));
+    if (!(dot(grd, gro) < 0.0f))
+        return float4(0.0f);
     float3 distance = cross(grd, gro);
     float sigma_over_2 = 0.5f * dot(distance, distance);
+    if (!(sigma_over_2 >= 0.0f) || !isfinite(sigma_over_2) || !(g.opacity > 0.0f) || !isfinite(g.opacity))
+        return float4(0.0f);
     float value = exp(-sigma_over_2);
     float alpha;
     // Spark RAD leaves (opacity <= 1) blend like ordinary splats; only high-density LOD parents
@@ -990,10 +989,15 @@ float4 evaluate_gut_splat_lod(Splat_3D_GUT_AlphaBlend g, float3 ray_origin, floa
         alpha = spark_rad_alpha_from_value(
             g.opacity, sigma_over_2 > power_threshold_for_spark_rad_opacity(g.opacity) ? 0.0f : value);
     } else {
-        alpha = clipOpacity(g.opacity * value);
+        float raw_alpha = g.opacity * value;
+        if (!(raw_alpha > 0.0f) || !isfinite(raw_alpha))
+            return float4(0.0f);
+        alpha = clipOpacity(raw_alpha);
         if (!spark_rad && profile == 1u && alpha < (1.0f / 255.0f))
             alpha = 0.0f;
     }
+    if (!(alpha > 0.0f) || !isfinite(alpha))
+        return float4(0.0f);
     return float4(clamp(g.rgb, float3(0.0f), float3(MAX_BLEND_COLOR)) * alpha, alpha);
 }
 

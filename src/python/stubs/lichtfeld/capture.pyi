@@ -1,6 +1,6 @@
 """Unified capture source, range, and SAM 2 range masking"""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import enum
 from typing import overload
 
@@ -190,7 +190,7 @@ class CaptureMaskSpec:
 
     def set_clip_unmask(self, lens: int, first: int, stop: int, mask: lichtfeld.Tensor) -> None: ...
 
-    def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor, replaces_static: bool = False) -> None:
+    def set_frame_mask(self, lens: int, frame_index: int, mask: lichtfeld.Tensor, replaces_static: bool = False, unmask: lichtfeld.Tensor | None = None) -> None:
         """
         Set per-frame valid-pixel mask (uint8 2D tensor, nonzero=valid, 0=masked).
         """
@@ -203,6 +203,20 @@ class CaptureMaskSpec:
         """
         Copy all tracked per-frame preview masks and native mask paths from a CaptureMaskRangeJob.
         """
+
+    def merge_operator_job(self, job: CaptureOperatorMaskJob) -> None:
+        """
+        Copy automatic operator masks from a completed CaptureOperatorMaskJob.
+        """
+
+    @property
+    def has_automatic_masks(self) -> bool: ...
+
+    @property
+    def automatic_masks_partial(self) -> bool: ...
+
+    @automatic_masks_partial.setter
+    def automatic_masks_partial(self, arg: bool, /) -> None: ...
 
     @property
     def has_external_masks(self) -> bool: ...
@@ -232,6 +246,33 @@ class CaptureMaskRangeJob:
     def mask_paths(self) -> dict: ...
 
     def mask_count(self) -> int: ...
+
+    def populate_mask_spec(self, spec: CaptureMaskSpec) -> None: ...
+
+class CaptureOperatorMaskJob:
+    """
+    Async automatic camera-operator detection and tracking job for dual-fisheye video CaptureSources.
+    """
+
+    def cancel(self) -> None: ...
+
+    def wait(self) -> None: ...
+
+    def status(self) -> dict: ...
+
+    def live_preview(self) -> tuple: ...
+
+    def preview_mask(self, lens: int, source_frame: int, width: int = 364, height: int = 364) -> object: ...
+
+    def masked_fraction(self, lens: int) -> float: ...
+
+    def frame_count(self, lens: int) -> int: ...
+
+    def masked_pair_count(self) -> int: ...
+
+    def masked_frame_indices(self, lens: int) -> list[int]: ...
+
+    def coverage(self, lens: int) -> list[tuple[int, bool]]: ...
 
     def populate_mask_spec(self, spec: CaptureMaskSpec) -> None: ...
 
@@ -302,11 +343,14 @@ class CaptureSource:
 
     def read_encoded(self, lens: int, frame_index: int) -> bytes: ...
 
-    def set_color_options(self, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> None: ...
+    def set_color_options(self, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> None:
+        """
+        Set the input color conversion used by previews, exports and mask tracking: 'auto', 'original', 'hdr_to_sdr', 'builtin:<id>' (see log_profiles()) or the path of a 3D .cube LUT. clip_color_transforms maps the paths of individual videos to their own conversion.
+        """
 
     def color_options(self) -> dict: ...
 
-    def read_preview(self, lens: int, frame_index: int, max_dim: int = 364, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> object: ...
+    def read_preview(self, lens: int, frame_index: int, max_dim: int = 364, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> object: ...
 
     def odometry(self) -> object: ...
 
@@ -316,9 +360,11 @@ class CaptureSource:
 
     def select_frames(self, range: CaptureRange, lens: int = 0) -> list[int]: ...
 
-    def export_frames(self, range: CaptureRange, output_dir: str, format: str = 'jpg', jpeg_quality: int = 95, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> dict: ...
+    def export_frames(self, range: CaptureRange, output_dir: str, format: str = 'jpg', jpeg_quality: int = 95, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> dict: ...
 
-    def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> CaptureMaskRangeJob: ...
+    def mask_range(self, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> CaptureMaskRangeJob: ...
+
+    def find_operator_masks(self, range: CaptureRange, fps: float = 30.0, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> CaptureOperatorMaskJob: ...
 
 @overload
 def open(path: str, camera_vendor: str = 'auto', cancellation: OpenCancellation | None = None) -> CaptureSource:
@@ -337,9 +383,19 @@ def hdr_to_sdr_runtime_available() -> bool:
     Return whether the Vulkan/libplacebo HDR-to-SDR tone-mapping runtime can initialize.
     """
 
-def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> CaptureMaskRangeJob:
+def log_profiles() -> list:
+    """
+    Built-in camera Log conversions, usable as color_transform='builtin:<id>'. 'approximate' marks an encoding whose vendor publishes no curve.
+    """
+
+def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> CaptureMaskRangeJob:
     """
     Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.
+    """
+
+def find_operator_masks(source: CaptureSource, range: CaptureRange, fps: float = 30.0, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> CaptureOperatorMaskJob:
+    """
+    Run automatic camera-operator detection and tracking on a dual-fisheye video CaptureSource.
     """
 
 def load_binary_pcd(path: str, keep_every: int = 1) -> tuple:

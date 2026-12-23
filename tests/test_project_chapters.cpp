@@ -926,6 +926,7 @@ namespace {
         records[2].camera->tangential_distortion = {123456.789f, -0.0f};
         records[3].camera->translation = {0.1f, 2.5e-9f, -7.123456f};
         records[3].camera->mask_path = "masks/cam_00001.png";
+        records[3].camera->extra_mask_paths = {"masks/cam0_outline.png", "masks/global_outline.png"};
         records[3].camera->has_alpha = true;
         records[3].camera->has_image = false;
         records[3].camera->split = "eval";
@@ -1323,6 +1324,80 @@ namespace {
         EXPECT_EQ(params.dataset.data_path, std::filesystem::path("/data/scene"));
         EXPECT_EQ(params.dataset.output_path, std::filesystem::path("out"));
         EXPECT_TRUE(params.dataset.output_path_explicit);
+    }
+
+    TEST(ProjectChapterTest, CameraMasksRoundTripAndAdoptAutoEnablesMaskMode) {
+        using lfs::core::param::CameraMaskSpec;
+        using lfs::core::param::MaskMode;
+        using lfs::core::param::TrainingParameters;
+
+        ParametersChapter chapter;
+        auto snap = parameter_snapshot();
+        snap.dataset.camera_masks = {
+            CameraMaskSpec{.camera = "cam0", .file = "/masks/cam0.png"},
+            CameraMaskSpec{.camera = "", .file = "/masks/global.png"},
+        };
+        ASSERT_TRUE(chapter.set_snapshot(snap));
+        auto parsed_chapter = require_result(ParametersChapter::from_bytes(chapter.to_bytes()));
+        auto parsed = require_result(parsed_chapter.snapshot());
+        ASSERT_EQ(parsed.dataset.camera_masks.size(), 2u);
+        EXPECT_EQ(parsed.dataset.camera_masks[0].camera, "cam0");
+        EXPECT_EQ(parsed.dataset.camera_masks[0].file, std::filesystem::path("/masks/cam0.png"));
+        EXPECT_EQ(parsed.dataset.camera_masks[1].camera, "");
+        EXPECT_EQ(parsed.dataset.camera_masks[1].file, std::filesystem::path("/masks/global.png"));
+
+        // Empty camera_masks must omit the JSON key for v0.5.4 compatibility.
+        ParametersChapter empty_chapter;
+        auto empty_snap = parameter_snapshot();
+        empty_snap.dataset.camera_masks.clear();
+        ASSERT_TRUE(empty_chapter.set_snapshot(empty_snap));
+        const auto empty_bytes = empty_chapter.to_bytes();
+        const std::string empty_text(reinterpret_cast<const char*>(empty_bytes.data()), empty_bytes.size());
+        EXPECT_EQ(empty_text.find("camera_masks"), std::string::npos);
+
+        // Adopting a MaskMode::None project with a CLI --camera-mask override promotes to Ignore,
+        // while a saved non-None mode (Segment) is preserved.
+        TrainingParameters promoted;
+        promoted.overrides.dataset_json = R"({"camera_masks":[{"camera":"","file":"/masks/global.png"}]})";
+        adopt_project_training_parameters(promoted, empty_snap, "/data/scene", "images", {}, {});
+        EXPECT_EQ(promoted.optimization.mask_mode, MaskMode::Ignore);
+
+        auto seg_snap = empty_snap;
+        seg_snap.active_strategy = "mcmc";
+        seg_snap.mcmc_current.mask_mode = MaskMode::Segment;
+        TrainingParameters preserved;
+        preserved.overrides.dataset_json = R"({"camera_masks":[{"camera":"","file":"/masks/global.png"}]})";
+        adopt_project_training_parameters(preserved, seg_snap, "/data/scene", "images", {}, {});
+        EXPECT_EQ(preserved.optimization.mask_mode, MaskMode::Segment);
+
+        // Relocating a deserialized untrained project with a combined --images override must
+        // rebase dataset root first, then images folder, while leaving explicit CLI overrides untouched.
+        ParametersChapter reloc_chapter;
+        auto reloc_snap = empty_snap;
+        const auto old_root = std::filesystem::current_path() / "old" / "scene";
+        const auto new_root = std::filesystem::current_path() / "new" / "scene";
+        reloc_snap.dataset.images = "images";
+        reloc_snap.dataset.camera_masks = {
+            CameraMaskSpec{.camera = "cam0", .file = old_root / "images" / "cam0.png"},
+            CameraMaskSpec{.camera = "", .file = "/external/global.png"},
+        };
+        ASSERT_TRUE(reloc_chapter.set_snapshot(reloc_snap));
+        auto parsed_reloc = require_result(
+            require_result(ParametersChapter::from_bytes(reloc_chapter.to_bytes())).snapshot());
+        EXPECT_TRUE(parsed_reloc.dataset.data_path.empty());
+        parsed_reloc.dataset.data_path = old_root;
+        TrainingParameters rebased;
+        rebased.overrides.dataset_json = R"({"images":"images_2"})";
+        adopt_project_training_parameters(rebased, parsed_reloc, new_root, "images", {}, {});
+        ASSERT_EQ(rebased.dataset.camera_masks.size(), 2u);
+        EXPECT_EQ(rebased.dataset.camera_masks[0].file, new_root / "images_2" / "cam0.png");
+        EXPECT_EQ(rebased.dataset.camera_masks[1].file, std::filesystem::path("/external/global.png"));
+
+        TrainingParameters overridden;
+        overridden.overrides.dataset_json = R"({"camera_masks":[{"camera":"cam0","file":"/old/scene/masks/cli.png"}]})";
+        adopt_project_training_parameters(overridden, parsed_reloc, "/new/scene", "images", {}, {});
+        ASSERT_EQ(overridden.dataset.camera_masks.size(), 1u);
+        EXPECT_EQ(overridden.dataset.camera_masks[0].file, std::filesystem::path("/old/scene/masks/cli.png"));
     }
 
 } // namespace

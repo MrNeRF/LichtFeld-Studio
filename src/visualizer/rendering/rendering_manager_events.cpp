@@ -309,6 +309,7 @@ namespace lfs::vis {
     void RenderingManager::handleSceneLoaded() {
         LOG_DEBUG("Scene loaded, marking render dirty");
         markDirty(DirtyFlag::ALL, lfs::vis::FrameReason::SceneChange);
+        invalidateGTComparisonImageCache();
         invalidateCameraMetricsRequests(true);
         camera_interaction_service_.clearCurrentCamera();
         camera_interaction_service_.clearHoveredCamera();

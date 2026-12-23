@@ -49,6 +49,7 @@ namespace lfs::training {
         int32_t* last_ids_ptr = nullptr;     // [C, H, W]
         float* compensations_ptr = nullptr;  // [C, N] or nullptr
         float* dilations_ptr = nullptr;      // [C, N] or nullptr
+        float* conics_ptr = nullptr;         // [C, N, 3] footprint slabs for batched replay
 
         // Borrowed from the gsplat TLS VMM intersection cache (do NOT free).
         // Valid from forward through backward on this thread; released by the
@@ -113,6 +114,10 @@ namespace lfs::training {
         uint64_t frame_id = 0;
         // Stream the forward chained the arena frame on; release/backward match.
         cudaStream_t stream = nullptr;
+        // Adaptive macro-bin tuner correlation token (0 = not tracked).
+        uint64_t tuner_token = 0;
+        uint32_t tuner_requested_tile_size = 0;
+        bool tuner_exact_sort_capacity = false;
 
         // Tile-based training (0 = full image)
         int render_tile_x_offset = 0;
@@ -165,6 +170,20 @@ namespace lfs::training {
 
     // Release per-thread renderer caches before the owning CUDA stream is torn down.
     bool release_gsplat_rasterizer_thread_local_caches() noexcept;
+
+    // Query or reset the thread-local adaptive macro-bin tuner (diagnostics / tests).
+    struct GsplatMacroBinTunerStats {
+        uint32_t active_bin = 16u;
+        uint64_t completed_steps = 0;
+        uint64_t completed_probes = 0;
+        uint64_t rollbacks = 0;
+        uint64_t pair_trims = 0;
+        int32_t last_n_sort = 0;
+        bool probe_active = false;
+    };
+    uint32_t gsplat_active_macro_bin_size() noexcept;
+    GsplatMacroBinTunerStats gsplat_macro_bin_tuner_stats() noexcept;
+    void gsplat_reset_macro_bin_tuner() noexcept;
 
     // Convenience wrapper for inference (no backward needed)
     inline RenderOutput gsplat_rasterize(

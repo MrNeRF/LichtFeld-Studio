@@ -5,8 +5,9 @@
 #pragma once
 
 #include "core/native_fs.hpp"
+#include "core/parameters.hpp"
 #include "core/path_utils.hpp"
-#include "io/loader.hpp"
+#include "io/error.hpp"
 
 #include <algorithm>
 #include <array>
@@ -878,6 +879,28 @@ namespace lfs::io {
             root = normalize_dir_path(root.parent_path());
         }
         return root;
+    }
+
+    // Rebases persisted static camera-mask paths that lived under old_root onto new_root
+    // when a dataset or images folder is relocated on resume.
+    inline void rebase_camera_mask_specs(
+        std::vector<lfs::core::param::CameraMaskSpec>& camera_masks,
+        const std::filesystem::path& old_root,
+        const std::filesystem::path& new_root) {
+        if (camera_masks.empty() || old_root.empty() || new_root.empty())
+            return;
+        const auto norm_old = normalize_absolute_dir_path(old_root);
+        const auto norm_new = normalize_absolute_dir_path(new_root);
+        if (norm_old == norm_new)
+            return;
+        for (auto& cm : camera_masks) {
+            if (cm.file.empty())
+                continue;
+            const auto norm_file = detail::normalize_absolute_file_path(cm.file);
+            if (const auto rel = detail::strictly_relative_to(norm_file, norm_old); !rel.empty()) {
+                cm.file = (new_root / rel).lexically_normal();
+            }
+        }
     }
 
     // Shared mask lookup key rule: COLMAP preserves subdirectories in image_name and keys

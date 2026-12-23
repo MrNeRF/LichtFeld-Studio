@@ -81,6 +81,16 @@ TEST(LlmDetContract, ResizeGeometryMatchesHuggingFaceAndRejectsTooFewProposals) 
     EXPECT_TRUE(LlmDet::input_size(74, 3000));
 }
 
+TEST(LlmDetContract, StaysSmallEnoughForWorkerThreadStacks) {
+    using nn::models::LlmDet;
+    using nn::models::LlmDetDecoder;
+    EXPECT_LT(sizeof(BertText), 4096u);
+    EXPECT_LT(sizeof(SwinTiny), 4096u);
+    EXPECT_LT(sizeof(LlmDetEncoder), 4096u);
+    EXPECT_LT(sizeof(LlmDetDecoder), 8192u);
+    EXPECT_LT(sizeof(LlmDet), 16384u);
+}
+
 TEST(LlmDetContract, RejectsMissingWeightsAndUnboundedDescriptions) {
     using nn::models::LlmDet;
     const LlmDet unloaded;

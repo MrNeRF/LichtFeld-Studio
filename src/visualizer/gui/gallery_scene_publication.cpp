@@ -217,6 +217,7 @@ namespace lfs::vis::gui {
                 node.snapshot.world_transform = single.world_transform;
                 node.snapshot.row_count = single.data->size();
                 node.snapshot.active_sh_degree = single.data->get_active_sh_degree();
+                node.snapshot.antialiased = single.data->is_antialiased();
                 node.snapshot.data = std::move(single.data);
                 node.metadata_known = true;
                 request.nodes.clear();
@@ -310,6 +311,7 @@ namespace lfs::vis::gui {
             combined.snapshot.world_transform = merged_transform;
             combined.snapshot.row_count = merged->size();
             combined.snapshot.active_sh_degree = merged->get_active_sh_degree();
+            combined.snapshot.antialiased = merged->is_antialiased();
             combined.snapshot.data = std::shared_ptr<core::SplatData>(std::move(merged));
             combined.metadata_known = true;
             request.nodes.push_back(std::move(combined));

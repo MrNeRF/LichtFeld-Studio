@@ -71,8 +71,9 @@ class PeopleMaskingMixin:
 
     def can_find_people(self) -> bool:
         color_rev = getattr(self, "color_revision", 0)
-        return bool(self.stage == 3 and self.slam_phase == "ready" and self.source is not None
-                    and not self.loading and not self.sam.busy and self._active_range_job is None
+        return bool(self.stage == 3 and self.can_edit_masks() and self.source is not None
+                    and not self.sam.busy and self._active_range_job is None
+                    and not self.operator_mask_running()
                     and self._stroke is None and self.people_proposal is None
                     and 1 <= self.lens_count <= 2 and self.displayed[0] == self.frame
                     and getattr(self, "displayed_color_revision", color_rev) == color_rev
@@ -111,7 +112,7 @@ class PeopleMaskingMixin:
 
     def _people_context_matches(self, proposal: PeopleProposal) -> bool:
         return (self.source is proposal.source and self.frame == proposal.frame
-                and self.stage == 3 and self.slam_phase == "ready" and not self.loading
+                and self.stage == 3 and self.can_edit_masks()
                 and getattr(self, "color_revision", 0) == proposal.color_revision
                 and self.mask_frame_is_kept(proposal.frame))
 

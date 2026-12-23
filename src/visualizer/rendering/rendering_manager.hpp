@@ -70,6 +70,10 @@ namespace lfs::core {
     class Tensor;
 } // namespace lfs::core
 
+namespace lfs::io::video {
+    class CubeLut;
+}
+
 namespace lfs::io {
     class PipelinedImageLoader;
 }
@@ -1148,6 +1152,7 @@ namespace lfs::vis {
             glm::vec3 background_color{0.0f};
             std::shared_ptr<lfs::core::Camera> camera;
             std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader;
+            std::shared_ptr<const lfs::io::video::CubeLut> input_lut; // color conversion of the photos; RGB only
             std::chrono::steady_clock::time_point queued_at{};
         };
 
@@ -1200,7 +1205,14 @@ namespace lfs::vis {
             glm::ivec2 preview_gt_size,
             const RenderSettings& settings,
             std::shared_ptr<lfs::core::Camera> camera_ref = {},
-            std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader = {});
+            std::shared_ptr<lfs::io::PipelinedImageLoader> image_loader = {},
+            std::shared_ptr<const lfs::io::video::CubeLut> input_lut = {});
+        // The color conversion of the photos the GT comparison shows.
+        struct ShownInputLut {
+            std::shared_ptr<const lfs::io::video::CubeLut> lut;
+            std::string error; // why the setting is unusable
+        };
+        [[nodiscard]] ShownInputLut shownInputLut() const;
         [[nodiscard]] GTComparisonImageLookup getOrQueueGTComparisonImage(
             GTComparisonImageJobRequest request);
         [[nodiscard]] GTComparisonImageLookup peekGTComparisonImage(
@@ -1358,6 +1370,7 @@ namespace lfs::vis {
             GTComparisonMode mode = GTComparisonMode::RGB;
             bool undistort_requested = false;
             std::filesystem::path image_path;
+            std::uint64_t input_lut_hash = 0; // CubeLut::contentHash(), 0 without a LUT
             glm::ivec2 image_size{0, 0};
             lfs::rendering::DepthVisualizationMode depth_visualization_mode =
                 lfs::rendering::DepthVisualizationMode::Palette;
@@ -1374,6 +1387,14 @@ namespace lfs::vis {
         static constexpr std::size_t GT_COMPARISON_IMAGE_CACHE_MAX_ENTRIES = 6;
         static constexpr std::size_t GT_COMPARISON_IMAGE_CACHE_MAX_BYTES = 128ULL * 1024ULL * 1024ULL;
         static constexpr std::size_t GT_COMPARISON_IMAGE_PREFETCH_MAX_ENTRIES = 4;
+        // The LUT of a dataset that is not loaded for training yet, kept so that frames do not reread its file.
+        struct UntrainedInputLut {
+            std::string spec;
+            ShownInputLut shown;
+            std::chrono::steady_clock::time_point resolved_at{};
+        };
+        mutable std::mutex untrained_input_lut_mutex_;
+        mutable UntrainedInputLut untrained_input_lut_;
         std::list<GTComparisonImageCacheEntry> gt_comparison_image_cache_;
         std::size_t gt_comparison_image_cache_bytes_ = 0;
         mutable std::mutex gt_comparison_image_mutex_;

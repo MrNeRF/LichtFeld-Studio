@@ -6,11 +6,15 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <core/error.hpp>
 #include <core/tensor.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <span>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -78,6 +82,9 @@ namespace lfs::slam {
         // overwrite static brush paint or rim occluders, and per-frame brush erasers do not
         // erase the external lens mask.
         std::vector<core::Tensor> external_static_lens_valid_mask{2};
+        // Additional additive external file-backed static lens mask layers per lens, retained at
+        // their native resolution and resampled once at composition time so stacking is associative.
+        std::vector<std::vector<core::Tensor>> extra_external_static_lens_masks{2};
 
         struct ClipMask {
             size_t lens;
@@ -128,6 +135,20 @@ namespace lfs::slam {
         // Automatic operator masks per lens, ascending by frame within each clip span.
         // User unmask layers restore pixels masked here.
         std::vector<std::vector<AutomaticMask>> automatic_masks{2};
+        bool automatic_masks_partial = false;
+
+        // Per-clip source-frame spans [first, stop) where fixed rig calibration swaps
+        // calibrated lens 0 <-> lens 1 relative to source-stream order.
+        struct LensSwapSpan {
+            uint64_t first = 0;
+            uint64_t stop = 0;
+        };
+        std::vector<LensSwapSpan> swapped_dual_lens_spans;
+        // True when automatic_masks were generated directly in calibrated lens order.
+        bool automatic_masks_in_calibrated_order = false;
+
+        [[nodiscard]] size_t sourceLensFor(size_t lens, uint64_t source_frame_index) const noexcept;
+        [[nodiscard]] size_t automaticLensFor(size_t lens, uint64_t source_frame_index) const noexcept;
 
         [[nodiscard]] CaptureMaskSpec clone() const;
         [[nodiscard]] std::shared_ptr<const CaptureMaskSpec> snapshot() const;
@@ -136,11 +157,21 @@ namespace lfs::slam {
 
         void ensureLensCount(size_t n);
         bool setStaticLensMaskFromFile(size_t lens, const std::filesystem::path& image_path);
+        // Combines another static mask file additively (pixel-wise min) onto `lens`.
+        bool addStaticLensMaskFromFile(size_t lens, const std::filesystem::path& image_path);
         size_t loadFrameMasksFromDirectory(size_t lens, const std::filesystem::path& dir_path);
 
         [[nodiscard]] bool hasExternalMasksForLens(size_t lens) const noexcept;
         [[nodiscard]] bool hasExternalMasks() const noexcept;
+        [[nodiscard]] bool hasAutomaticMasks() const noexcept;
         [[nodiscard]] bool hasFrameMask(size_t lens, uint64_t source_frame_index) const noexcept;
+
+        // Renders the clip-scoped, gap-bounded automatic operator mask for (lens, source_frame_index)
+        // into a CPU uint8 [height, width] valid-pixel tensor (255 = keep, 0 = masked), or invalid if none.
+        [[nodiscard]] core::Tensor renderAutomaticMask(size_t lens,
+                                                       uint64_t source_frame_index,
+                                                       int width,
+                                                       int height) const;
 
         // Evaluates whether normalized image coordinate (u_norm, v_norm) in [0, 1]^2 is valid
         // across base_mask (if provided), static_lens_valid_mask[lens], and frame_valid_masks[lens][frame].
@@ -243,5 +274,12 @@ namespace lfs::slam {
         AutoMaskOptions options_;
         std::vector<LensState> lenses_;
     };
+
+    // Resolves a CLI --camera-mask selector against the active SLAM capture layout.
+    [[nodiscard]] lfs::Result<size_t> resolveSlamCameraMaskTarget(
+        std::string_view camera,
+        size_t lens_count,
+        std::span<const std::string> lens_names = {},
+        std::span<const std::filesystem::path> lens_paths = {});
 
 } // namespace lfs::slam

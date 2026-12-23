@@ -184,7 +184,8 @@ namespace lfs::io {
                                           const glm::vec3& camera_position,
                                           const glm::vec3& camera_target,
                                           const std::optional<core::ProvenanceStamp>& provenance,
-                                          const std::optional<glm::vec3>& background_color) {
+                                          const std::optional<glm::vec3>& background_color,
+                                          const bool antialiased) {
             auto resource_dir_result = resolve_viewer_resources_dir();
             if (!resource_dir_result)
                 return std::unexpected(resource_dir_result.error());
@@ -248,11 +249,17 @@ namespace lfs::io {
             settings_stream << "settings:{\"camera\":{\"fov\":50,\"position\":[" << camera_position.x << "," << camera_position.y << "," << camera_position.z << "],\"target\":[" << camera_target.x << "," << camera_target.y << "," << camera_target.z << "],\"startAnim\":\"none\"},\"background\":{\"color\":[" << bg.r << "," << bg.g << "," << bg.b << "]},\"animTracks\":[]}";
             html = replace_placeholder(html, settings_fetch, settings_stream.str());
 
+            const std::string aa_default = "aa: url.searchParams.has('aa'),";
+            const std::string aa_expr =
+                antialiased
+                    ? "aa: url.searchParams.has('aa') ? (url.searchParams.get('aa') !== 'false' && url.searchParams.get('aa') !== '0') : true,"
+                    : "aa: url.searchParams.has('aa') ? (url.searchParams.get('aa') !== 'false' && url.searchParams.get('aa') !== '0') : false,";
+            html = replace_placeholder(html, aa_default, aa_expr);
+            html = replace_placeholder(html, ".compressed.ply", ".sog");
+
             const std::string content_fetch = "fetch(contentUrl)";
             const std::string base64_fetch = "fetch(\"data:application/octet-stream;base64," + base64_sog + "\")";
             html = replace_placeholder(html, content_fetch, base64_fetch);
-
-            html = replace_placeholder(html, ".compressed.ply", ".sog");
 
             if (provenance) {
                 const std::string json = core::provenance_to_json(*provenance);
@@ -374,7 +381,7 @@ namespace lfs::io {
         const glm::vec3 camera_position{render_center.x + diag, render_center.y + vert_dist, render_center.z - diag};
         const glm::vec3 camera_target{render_center.x, render_center.y, render_center.z};
 
-        auto html_result = generate_html(base64_data, camera_position, camera_target, options.provenance, options.background_color);
+        auto html_result = generate_html(base64_data, camera_position, camera_target, options.provenance, options.background_color, splat_data.is_antialiased());
         if (!html_result) {
             return std::unexpected(html_result.error());
         }

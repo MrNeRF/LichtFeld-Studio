@@ -10,7 +10,9 @@
 #include "core/cuda_error.hpp"
 #include "core/logger.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/stream_lifetime.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
+#include "lfs/kernels/ssim.cuh"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -197,11 +199,16 @@ namespace lfs::training {
 
         [[nodiscard]] ImageLayout validate_image_tensor(
             const lfs::core::Tensor& tensor,
-            const std::string_view operation) {
+            const std::string_view operation,
+            const bool allow_fp16 = false) {
             if (!tensor.is_valid())
                 throw std::invalid_argument(std::string(operation) + ": image tensor is invalid");
-            if (tensor.device() != lfs::core::Device::CUDA || tensor.dtype() != lfs::core::DataType::Float32)
-                throw std::invalid_argument(std::string(operation) + ": image tensor must be CUDA Float32");
+            const bool dtype_ok = tensor.dtype() == lfs::core::DataType::Float32 ||
+                                  (allow_fp16 && tensor.dtype() == lfs::core::DataType::Float16);
+            if (tensor.device() != lfs::core::Device::CUDA || !dtype_ok)
+                throw std::invalid_argument(std::string(operation) +
+                                            (allow_fp16 ? ": image tensor must be CUDA Float32 or Float16"
+                                                        : ": image tensor must be CUDA Float32"));
             if (tensor.ndim() != 3)
                 throw std::invalid_argument(std::string(operation) + ": image tensor must have rank 3");
 
@@ -216,8 +223,8 @@ namespace lfs::training {
             if (height == 0 || width == 0 ||
                 height > static_cast<size_t>(std::numeric_limits<int>::max()) ||
                 width > static_cast<size_t>(std::numeric_limits<int>::max()) ||
-                height > static_cast<size_t>(std::numeric_limits<int>::max()) / width) {
-                throw std::invalid_argument(std::string(operation) + ": image dimensions must be positive signed ints");
+                height > (static_cast<size_t>(std::numeric_limits<int>::max()) / 3u) / width) {
+                throw std::invalid_argument(std::string(operation) + ": image dimensions exceed supported RGB range");
             }
             return {
                 .chw = chw,
@@ -362,74 +369,108 @@ namespace lfs::training {
         return *this;
     }
 
-    lfs::core::Tensor BilateralGrid::apply(const lfs::core::Tensor& rgb, int image_idx, kernels::GridCoordinates coords) {
-        const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::apply");
+    lfs::core::Tensor BilateralGrid::apply(const lfs::core::Tensor& rgb, int image_idx,
+                                           kernels::GridCoordinates coords,
+                                           const lfs::core::DataType output_dtype, const bool clamp_01) {
+        const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::apply", /*allow_fp16=*/true);
+        if (output_dtype != lfs::core::DataType::Float32 && output_dtype != lfs::core::DataType::Float16)
+            throw std::invalid_argument("BilateralGrid::apply: output dtype must be Float32 or Float16");
         const auto& shape = rgb.shape();
         auto output = layout.chw
-                          ? lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA)
-                          : lfs::core::Tensor::empty({shape[0], shape[1], 3}, lfs::core::Device::CUDA);
-        apply_into(rgb.contiguous(), output, image_idx, coords);
+                          ? lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA, output_dtype)
+                          : lfs::core::Tensor::empty({shape[0], shape[1], 3}, lfs::core::Device::CUDA, output_dtype);
+        apply_into(rgb.contiguous(), output, image_idx, coords, clamp_01);
         return output;
     }
 
-    void BilateralGrid::apply_in_place(lfs::core::Tensor& rgb, int image_idx, kernels::GridCoordinates coords) {
-        LFS_ASSERT(rgb.is_contiguous());
-        apply_into(rgb, rgb, image_idx, coords);
+    void BilateralGrid::apply_in_place(lfs::core::Tensor& rgb, int image_idx, kernels::GridCoordinates coords,
+                                       const bool clamp_01) {
+        if (!rgb.is_valid())
+            throw std::invalid_argument("BilateralGrid::apply_in_place: image tensor is invalid");
+        (void)rgb.data_ptr();
+        LFS_ASSERT_MSG(rgb.is_contiguous(), "BilateralGrid::apply_in_place requires contiguous storage");
+        apply_into(rgb, rgb, image_idx, coords, clamp_01);
     }
 
-    void BilateralGrid::apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx, kernels::GridCoordinates coords) {
+    void BilateralGrid::apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx,
+                                   kernels::GridCoordinates coords, const bool clamp_01) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::apply: image_idx out of range");
         }
 
-        const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::apply");
-        const float* grid_ptr = device_slice(resident_grids_, resident_slot(image_idx));
+        const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::apply", /*allow_fp16=*/true);
+        const ImageLayout out_layout = validate_image_tensor(output, "BilateralGrid::apply", /*allow_fp16=*/true);
+        if (rgb.shape() != output.shape() || layout.chw != out_layout.chw)
+            throw std::invalid_argument("BilateralGrid::apply: rgb and output shapes must match");
+
+        const auto rgb_cont = rgb.contiguous();
+        (void)output.data_ptr();
+        LFS_ASSERT_MSG(output.is_contiguous(), "BilateralGrid::apply: output tensor must be contiguous");
+        LFS_ASSERT_MSG(!(rgb_cont.data_ptr() == output.data_ptr() && rgb_cont.dtype() != output.dtype()),
+                       "BilateralGrid::apply: mixed-width in-place aliasing is unsupported");
+
+        const cudaStream_t stream = core::getCurrentCUDAStream();
+        const int slot = resident_slot(image_idx);
+        rgb_cont.sync_to_stream(stream);
+        resident_grids_.sync_to_stream(stream);
+        shared_offset_.sync_to_stream(stream);
+        if (output.data_ptr() != rgb_cont.data_ptr())
+            output.sync_to_stream(stream);
+        if (output.stream() != stream)
+            output.set_stream(stream);
+
+        const float* grid_ptr = device_slice(resident_grids_, slot);
         const float* offset_ptr = shared_offset_.ptr<float>();
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
+        const kernels::FloatImageView in_view(rgb_cont);
+        const kernels::MutableFloatImageView out_view(output);
 
         if (layout.chw) {
             if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
                 kernels::launch_bilateral_grid_slice_forward_exposure_chroma_chw(
-                    grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
+                    grid_ptr, in_view, out_view,
                     grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, nullptr, coords);
+                    offset_ptr, stream, coords, clamp_01);
             } else {
                 kernels::launch_bilateral_grid_slice_forward_chw(
-                    grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
+                    grid_ptr, in_view, out_view,
                     grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                    offset_ptr, nullptr, coords);
+                    offset_ptr, stream, coords, clamp_01);
             }
             return;
         }
 
         if (parameterization_ == BilateralGridParameterization::ExposureChroma) {
             kernels::launch_bilateral_grid_slice_forward_exposure_chroma(
-                grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
+                grid_ptr, in_view, out_view,
                 grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, nullptr, coords);
+                offset_ptr, stream, coords, clamp_01);
         } else {
             kernels::launch_bilateral_grid_slice_forward(
-                grid_ptr, rgb.ptr<float>(), output.ptr<float>(),
+                grid_ptr, in_view, out_view,
                 grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
-                offset_ptr, nullptr, coords);
+                offset_ptr, stream, coords, clamp_01);
         }
     }
 
     lfs::core::Tensor BilateralGrid::backward(const lfs::core::Tensor& rgb,
                                               const lfs::core::Tensor& grad_output,
                                               int image_idx, kernels::GridCoordinates coords) {
-        const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::backward");
+        const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::backward", /*allow_fp16=*/true);
         const auto& shape = rgb.shape();
         auto grad_rgb = layout.chw
                             ? lfs::core::Tensor::empty({3, shape[1], shape[2]}, lfs::core::Device::CUDA)
                             : lfs::core::Tensor::empty({shape[0], shape[1], 3}, lfs::core::Device::CUDA);
-        backward_into(rgb, grad_output.contiguous(), grad_rgb, image_idx, coords);
+        backward_into(rgb, grad_output, grad_rgb, image_idx, coords);
         return grad_rgb;
     }
 
     void BilateralGrid::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
                                           kernels::GridCoordinates coords, kernels::AppearanceGradientGate gate) {
-        LFS_ASSERT(grad.is_contiguous());
+        if (!grad.is_valid())
+            throw std::invalid_argument("BilateralGrid::backward_in_place: grad tensor is invalid");
+        (void)grad.data_ptr();
+        LFS_ASSERT_MSG(grad.is_contiguous(), "BilateralGrid::backward_in_place requires contiguous storage");
         backward_into(rgb, grad, grad, image_idx, coords, gate);
     }
 
@@ -442,26 +483,52 @@ namespace lfs::training {
             throw std::out_of_range("BilateralGrid::backward: image_idx out of range");
         }
 
-        const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::backward");
+        const ImageLayout layout = validate_image_tensor(rgb, "BilateralGrid::backward", /*allow_fp16=*/true);
         const ImageLayout grad_layout = validate_image_tensor(grad_output, "BilateralGrid::backward");
-        if (rgb.shape() != grad_output.shape() || layout.chw != grad_layout.chw)
-            throw std::invalid_argument("BilateralGrid::backward: rgb and grad_output shapes must match");
+        const ImageLayout out_layout = validate_image_tensor(grad_rgb, "BilateralGrid::backward");
+        if (rgb.shape() != grad_output.shape() || layout.chw != grad_layout.chw ||
+            rgb.shape() != grad_rgb.shape() || layout.chw != out_layout.chw)
+            throw std::invalid_argument("BilateralGrid::backward: rgb, grad_output, and grad_rgb shapes must match");
         LFS_ASSERT_MSG(kernels::appearance_gradient_gate_valid(gate, layout.width, layout.height),
                        "BilateralGrid appearance gate is incomplete");
 
         const auto rgb_cont = rgb.contiguous();
-        const float* grid_ptr = device_slice(resident_grids_, resident_slot(image_idx));
+        const auto grad_out_cont = grad_output.contiguous();
+        if (grad_out_cont.data_ptr() != grad_output.data_ptr()) {
+            kernels::record_borrowed_loss_view_use(grad_output, grad_out_cont.stream(), grad_output.stream());
+        }
+        (void)grad_rgb.data_ptr();
+        LFS_ASSERT_MSG(grad_rgb.is_contiguous(), "BilateralGrid::backward: grad_rgb must be contiguous");
+
+        const cudaStream_t stream = core::getCurrentCUDAStream();
+        const int slot = resident_slot(image_idx);
+        const auto grad_out_producer_stream = grad_out_cont.stream();
+        const auto grad_rgb_producer_stream = grad_rgb.stream();
+        rgb_cont.sync_to_stream(stream);
+        grad_out_cont.sync_to_stream(stream);
+        resident_grids_.sync_to_stream(stream);
+        shared_offset_.sync_to_stream(stream);
+        if (grad_rgb.data_ptr() != grad_out_cont.data_ptr())
+            grad_rgb.sync_to_stream(stream);
+        if (grad_rgb.stream() != stream)
+            grad_rgb.set_stream(stream);
+        slice_grad_.sync_to_stream(stream);
+        if (slice_grad_.stream() != stream)
+            slice_grad_.set_stream(stream);
+
+        const float* grid_ptr = device_slice(resident_grids_, slot);
         const float* offset_ptr = shared_offset_.ptr<float>();
         float* grad_grid_ptr = slice_grad_.ptr<float>();
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
 
         LFS_CUDA_CHECK(cudaMemsetAsync(
-            grad_grid_ptr, 0, slice_elements() * sizeof(float), core::getCurrentCUDAStream()));
+            grad_grid_ptr, 0, slice_elements() * sizeof(float), stream));
 
         const bool chroma = parameterization_ == BilateralGridParameterization::ExposureChroma;
+        const kernels::FloatImageView rgb_view(rgb_cont);
         const auto dispatch = [&](auto kernel) {
-            kernel(grid_ptr, rgb_cont.ptr<float>(), grad_output.ptr<float>(), grad_grid_ptr, grad_rgb.ptr<float>(),
-                   grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr, nullptr, coords,
+            kernel(grid_ptr, rgb_view, grad_out_cont.ptr<float>(), grad_grid_ptr, grad_rgb.ptr<float>(),
+                   grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr, stream, coords,
                    gate);
         };
         if (layout.chw && chroma)
@@ -472,6 +539,9 @@ namespace lfs::training {
             dispatch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma);
         else
             dispatch(kernels::launch_bilateral_grid_slice_backward);
+        kernels::record_borrowed_loss_view_use(grad_out_cont, stream, grad_out_producer_stream);
+        if (grad_rgb.data_ptr() != grad_out_cont.data_ptr())
+            kernels::record_borrowed_loss_view_use(grad_rgb, stream, grad_rgb_producer_stream);
     }
 
     lfs::core::Tensor BilateralGrid::tv_loss_gpu() {
@@ -803,10 +873,28 @@ namespace lfs::training {
 
     int BilateralGrid::resident_slot(const int image_idx) {
         assert(image_idx >= 0 && image_idx < num_images_);
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+        auto sync_stream_and_resident = [&]() {
+            if (copy_stream_) {
+                if (lfs::core::is_stream_retired(*copy_stream_)) {
+                    copy_stream_.reset();
+                } else if (*copy_stream_ != stream) {
+                    LFS_CUDA_CHECK(cudaStreamSynchronize(*copy_stream_));
+                }
+            }
+            copy_stream_ = stream;
+            for (auto* resident : {&resident_grids_, &resident_exp_avg_, &resident_exp_avg_sq_}) {
+                resident->sync_to_stream(stream);
+                if (resident->stream() != stream)
+                    resident->set_stream(stream);
+            }
+        };
+
         size_t victim = 0;
         for (size_t s = 0; s < slots_.size(); ++s) {
             if (slots_[s].image == image_idx) {
                 slots_[s].last_use = ++slot_clock_;
+                sync_stream_and_resident();
                 return static_cast<int>(s);
             }
             if (slots_[s].last_use < slots_[victim].last_use) {
@@ -822,11 +910,7 @@ namespace lfs::training {
         }
         write_back(static_cast<int>(victim));
 
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        if (copy_stream_ && *copy_stream_ != stream) {
-            LFS_CUDA_CHECK(cudaStreamSynchronize(*copy_stream_));
-        }
-        copy_stream_ = stream;
+        sync_stream_and_resident();
         const size_t elements = slice_elements();
         const size_t bytes = elements * sizeof(float);
         const size_t host_offset = static_cast<size_t>(image_idx) * elements;
@@ -846,6 +930,7 @@ namespace lfs::training {
             LFS_CUDA_CHECK(cudaMemcpyAsync(
                 device_slice(resident_grids_, v), staged, bytes, cudaMemcpyHostToDevice, stream));
         } else if (parameterization_ == BilateralGridParameterization::Affine) {
+            identity_grid_template_.sync_to_stream(stream);
             LFS_CUDA_CHECK(cudaMemcpyAsync(
                 device_slice(resident_grids_, v), identity_grid_template_.ptr<float>(),
                 bytes, cudaMemcpyDeviceToDevice, stream));
@@ -883,11 +968,18 @@ namespace lfs::training {
         }
         commit_pending_writeback(slot);
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        if (copy_stream_ && *copy_stream_ != stream) {
-            LFS_CUDA_CHECK(cudaStreamSynchronize(*copy_stream_));
+        if (copy_stream_) {
+            if (lfs::core::is_stream_retired(*copy_stream_)) {
+                copy_stream_.reset();
+            } else if (*copy_stream_ != stream) {
+                LFS_CUDA_CHECK(cudaStreamSynchronize(*copy_stream_));
+            }
         }
         copy_stream_ = stream;
         auto& self = const_cast<BilateralGrid&>(*this);
+        for (auto* resident : {&self.resident_grids_, &self.resident_exp_avg_, &self.resident_exp_avg_sq_}) {
+            resident->sync_to_stream(stream);
+        }
         const size_t bytes = slice_elements() * sizeof(float);
         LFS_CUDA_CHECK(cudaMemcpyAsync(
             staging_d2h_slice(slot, 0), device_slice(self.resident_grids_, slot),
@@ -912,7 +1004,11 @@ namespace lfs::training {
             commit_pending_writeback(s);
         }
         if (copy_stream_) {
-            LFS_CUDA_CHECK(cudaStreamSynchronize(*copy_stream_));
+            if (lfs::core::is_stream_retired(*copy_stream_)) {
+                copy_stream_.reset();
+            } else {
+                LFS_CUDA_CHECK(cudaStreamSynchronize(*copy_stream_));
+            }
         }
     }
 

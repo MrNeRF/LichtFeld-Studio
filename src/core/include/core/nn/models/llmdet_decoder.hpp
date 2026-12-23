@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 namespace lfs::core::nn::models {
     struct LlmDetPredictions {
@@ -56,7 +57,7 @@ namespace lfs::core::nn::models {
         Tensor query_pos_embed_;
         NormWeights final_norm_;
         LinearWeights ref_head_0_, ref_head_1_;
-        std::array<LayerWeights, 6> layers_{};
+        std::vector<LayerWeights> layers_;
         Tensor sine_divisors_;
         mutable std::unordered_map<uint64_t, ProposalCache> proposal_cache_;
         DataType compute_dtype_ = DataType::Float32;

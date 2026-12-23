@@ -7,6 +7,10 @@
 #include "io/project_document.hpp"
 #include "io/project_operations.hpp"
 #include "licht_test_support.hpp"
+#ifndef LFS_FORMAT_TEST_TARGET
+#include "io/exporter.hpp"
+#include "io/formats/ply.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -897,6 +901,64 @@ namespace {
         flip_byte(legacy_repair_src, HEAD_SLOT_OFFSETS[1] + 200);
         static_cast<void>(require_result(repair_project(legacy_repair_src, legacy_repair_dst)));
         expect_normalized(legacy_repair_dst);
+    }
+
+    TEST(ProjectOperations, EmbeddedSplatRoundTripPreservesAntialiased) {
+#ifndef LFS_FORMAT_TEST_TARGET
+        // 1. Raw LFSPLT2 payload encodes antialiased in header bytes 28..31 without changing version/reserved.
+        for (const bool mip : {false, true}) {
+            auto model = make_splat(4);
+            model->set_antialiased(mip);
+            auto payload = require_result(SplatChapterPayload::capture(
+                *model, SplatSourceKind::ImportedPly, false));
+            const auto bytes = payload.bytes();
+            ASSERT_GE(bytes.size(), 40u);
+            EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[8]), 2u);
+            EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[9]), 0u);
+            EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[10]), 0u);
+            EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[11]), 0u);
+            EXPECT_EQ(std::to_integer<std::uint8_t>(bytes[28]), mip ? 1u : 0u);
+
+            auto hydrated = require_result(payload.hydrate());
+            EXPECT_EQ(hydrated->is_antialiased(), mip);
+
+            std::string raw(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            std::istringstream stream(raw, std::ios::binary);
+            auto streamed = require_result(SplatChapterPayload::hydrate_lfsp_stream(stream, bytes.size()));
+            EXPECT_EQ(streamed.splat->is_antialiased(), mip);
+        }
+
+        // 2. Tagged mip PLY -> embedded .licht project -> reopen & hydrate -> export PLY keeps SplatRenderMode: mip.
+        TemporaryDirectory temporary;
+        for (const bool mip : {true, false}) {
+            auto model = make_splat(8);
+            model->set_antialiased(mip);
+            const auto suffix = mip ? "mip" : "default";
+            const auto input_ply = temporary.path / std::format("in_{}.ply", suffix);
+            const auto project_path = temporary.path / std::format("proj_{}.licht", suffix);
+            const auto output_ply = temporary.path / std::format("out_{}.ply", suffix);
+
+            const auto saved_in = lfs::io::save_ply(*model, {.output_path = input_ply, .binary = true});
+            ASSERT_TRUE(saved_in.has_value()) << saved_in.error().format();
+
+            require_status(create_splat_project(input_ply, project_path, true, true));
+
+            auto reopened = require_result(ProjectDocument::open(project_path));
+            lfs::core::Scene scene;
+            static_cast<void>(require_result(reopened.hydrate(scene)));
+            ASSERT_NE(scene.getCombinedModel(), nullptr);
+            EXPECT_EQ(scene.getCombinedModel()->is_antialiased(), mip);
+
+            const auto exported = require_result(export_project_as(
+                project_path, ProjectExportFormat::Ply, output_ply));
+            EXPECT_EQ(exported.gaussian_count, 8u);
+            const auto reloaded = lfs::io::load_ply(output_ply);
+            ASSERT_TRUE(reloaded.has_value()) << reloaded.error().detail();
+            EXPECT_EQ(reloaded->value.is_antialiased(), mip);
+        }
+#else
+        GTEST_SKIP() << "Embedded splat round-trip requires the full I/O test composition";
+#endif
     }
 
 } // namespace

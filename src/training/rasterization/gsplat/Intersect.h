@@ -30,7 +30,7 @@ namespace gsplat_lfs {
         int64_t* isect_ids,       // [n_isects] optional (for second pass)
         int32_t* flatten_ids,     // [n_isects] optional (for second pass)
         cudaStream_t stream = nullptr,
-        int64_t max_isects = -1, TileRange tiles = {});
+        int64_t max_isects = -1, TileRange tiles = {}, const float* slabs = nullptr);
 
     void launch_fill_isect_sentinels_kernel(
         int64_t* isect_ids,

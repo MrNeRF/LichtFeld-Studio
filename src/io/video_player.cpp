@@ -7,7 +7,9 @@
 #include "core/path_utils.hpp"
 #include "hdr_libplacebo.hpp"
 #include "io/hdr_tonemap.hpp"
+#include "io/video/cube_lut.cuh"
 #include "video/frame_color_range.hpp"
+#include "video/log_detection.hpp"
 #include "video/probed_stream_rewind.hpp"
 #include "video/stream_display_rotation.hpp"
 #include "video/sws_packed_rgb.hpp"
@@ -32,6 +34,7 @@ extern "C" {
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <stdexcept>
 #include <thread>
 
 namespace lfs::io {
@@ -163,6 +166,8 @@ namespace lfs::io {
             is_hdr_ = metadata.is_hdr;
             hdr_format_ = metadata.hdr_format;
             hdr_info_ = hdrFormatLabel(hdr_format_);
+            log_profile_ = video::detectLogProfile(fmt_ctx_, path);
+            path_ = path;
             const bool has_dolby_vision = metadata.has_dolby_vision;
             if (is_hdr_) {
                 LOG_INFO("VideoPlayer: detected HDR format {} (transfer={}, primaries={}, matrix={}, pixel_format={})",
@@ -408,10 +413,15 @@ namespace lfs::io {
             using_hw_decode_ = false;
             is_hdr_ = false;
             hdr_to_sdr_ = false;
+            {
+                std::lock_guard lock(lut_mutex_);
+                lut_.reset();
+            }
             preview_rotation_ = 0;
             logged_hdr_rgba_preview_path_ = false;
             hdr_capability_error_reported_ = false;
             hdr_format_ = HdrFormat::SDR;
+            log_profile_.clear();
             source_colorspace_ = AVCOL_SPC_UNSPECIFIED;
             source_range_ = AVCOL_RANGE_UNSPECIFIED;
             current_time_ = 0;
@@ -692,10 +702,20 @@ namespace lfs::io {
             return false;
         }
         [[nodiscard]] std::string hdrInfo() const { return hdr_info_; }
+        [[nodiscard]] video::VideoSourceColor sourceColor() const { return {hdr_format_, log_profile_}; }
         void setHdrToSdr(const bool enabled) {
             const bool value = enabled && isHdrConversionSupported();
             if (hdr_to_sdr_.exchange(value) != value && hdr_renderer_)
                 hdr_renderer_->reset();
+        }
+        void setColorOptions(const video::VideoColorOptions& options) {
+            const auto resolved = video::resolveVideoColor(options.forPath(path_), sourceColor());
+            {
+                std::lock_guard lock(lut_mutex_);
+                lut_ = resolved.lut;
+                lut_full_range_ = resolved.default_full_range;
+            }
+            setHdrToSdr(resolved.operation == video::ResolvedVideoColor::Operation::HdrToSdr);
         }
         void setPreviewRotation(const int degrees) {
             const int normalized = ((degrees % 360) + 360) % 360;
@@ -1047,7 +1067,27 @@ namespace lfs::io {
                                      : 1.0;
             const int output_width = std::max(1, static_cast<int>(width_ * scale));
             const int output_height = std::max(1, static_cast<int>(height_ * scale));
-            if (is_hdr_ && hdr_to_sdr_) {
+            const auto [lut, default_full_range] = [this] {
+                std::lock_guard lock(lut_mutex_);
+                return std::pair(lut_, lut_full_range_);
+            }();
+            if (lut) {
+                try {
+                    decoded_frame_.data.resize(static_cast<size_t>(output_width) * output_height * 3);
+                    video::frameToRgbLutCpu(*src_frame, fmt_ctx_->streams[video_stream_idx_]->codecpar, *lut,
+                                            default_full_range, decoded_frame_.data.data(),
+                                            output_width, output_height);
+                } catch (const std::exception& error) {
+                    // LFS-CENSUS-OK(empty-catch): reported as the player's error
+                    decoded_frame_.data.clear();
+                    setError(error.what());
+                    return false;
+                }
+                decoded_frame_.channels = 3;
+                decoded_frame_.width = output_width;
+                decoded_frame_.height = output_height;
+                decoded_frame_.gpu_rotation = false;
+            } else if (is_hdr_ && hdr_to_sdr_) {
                 video::inheritHdrStreamColorimetry(src_frame, fmt_ctx_->streams[video_stream_idx_]->codecpar, hdr_format_);
                 if (!hdr_renderer_)
                     hdr_renderer_ = std::make_unique<HdrLibplaceboRenderer>();
@@ -1142,6 +1182,11 @@ namespace lfs::io {
         AVColorSpace source_colorspace_ = AVCOL_SPC_UNSPECIFIED;
         AVColorRange source_range_ = AVCOL_RANGE_UNSPECIFIED;
         std::atomic<bool> hdr_to_sdr_{false};
+        std::string log_profile_;
+        std::filesystem::path path_;
+        std::mutex lut_mutex_;
+        std::shared_ptr<const video::CubeLut> lut_;
+        bool lut_full_range_ = false; // ResolvedVideoColor::default_full_range
         std::atomic<int> preview_rotation_{0};
         bool skip_video_conversion_ = false;
         bool logged_hdr_rgba_preview_path_ = false;
@@ -1217,7 +1262,9 @@ namespace lfs::io {
     bool VideoPlayer::isHdr() const { return impl_->isHdr(); }
     bool VideoPlayer::isHdrConversionSupported() { return impl_->isHdrConversionSupported(); }
     std::string VideoPlayer::hdrInfo() const { return impl_->hdrInfo(); }
+    video::VideoSourceColor VideoPlayer::sourceColor() const { return impl_->sourceColor(); }
     void VideoPlayer::setHdrToSdr(const bool enabled) { impl_->setHdrToSdr(enabled); }
+    void VideoPlayer::setColorOptions(const video::VideoColorOptions& options) { impl_->setColorOptions(options); }
     void VideoPlayer::setPreviewRotation(const int degrees) { impl_->setPreviewRotation(degrees); }
     std::string VideoPlayer::takeError() { return impl_->takeError(); }
 

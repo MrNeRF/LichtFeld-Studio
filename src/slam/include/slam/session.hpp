@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <core/error.hpp>
 #include <core/nn/models/anycalib_default.hpp>
 #include <core/nn/models/da3_default.hpp>
 #include <core/tensor.hpp>
@@ -22,6 +23,7 @@
 #include <slam/covisibility.hpp>
 #include <slam/gravity_alignment.hpp>
 #include <slam/recording.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -656,6 +658,12 @@ namespace lfs::slam {
         uint64_t preview_revision_right = 0;
         uint64_t preview_ref_revision_left = 0;
         uint64_t preview_ref_revision_right = 0;
+        uint64_t preview_source_frame_left = 0;
+        uint64_t preview_source_frame_right = 0;
+        bool has_preview_source_frame_left = false;
+        bool has_preview_source_frame_right = false;
+        uint8_t preview_source_lens_left = 0;
+        uint8_t preview_source_lens_right = 1;
         unsigned lens_count = 1;
         std::array<int64_t, 2> source_pts{};
         int64_t pair_skew_ns = 0;
@@ -727,6 +735,8 @@ namespace lfs::slam {
         bool undistort = false;
         DatasetExportProgress progress;
         std::optional<io::video::VideoColorOptions> color; // Defaults to Snapshot::tracking_color.
+        // Placement in the gravity-aligned output coordinates (translation, rotation, uniform scale).
+        std::optional<glm::dmat4> output_transform;
     };
 
     struct DatasetFrameSelectionOptions {
@@ -794,7 +804,8 @@ namespace lfs::slam {
             size_t max_points = 0,
             const DatasetFrameSelectionOptions& frame_selection = {},
             const DatasetExportProgress& progress = {},
-            bool persist_dataset = false) const;
+            bool persist_dataset = false,
+            const std::optional<glm::dmat4>& output_transform = std::nullopt) const;
         uint64_t poseRevision() const;
         std::vector<CovisibilityKeyframe> covisibility() const;
         CovisibilityChanges covisibilityChanges(uint64_t since_revision = 0) const;
@@ -806,4 +817,10 @@ namespace lfs::slam {
         struct Impl;
         std::unique_ptr<Impl> impl_;
     };
+
+    // Validates CLI --camera-mask specifications against the resolved SLAM capture layout and
+    // builds a frozen CaptureMaskSpec snapshot ready for Session::start.
+    [[nodiscard]] lfs::Result<std::shared_ptr<const CaptureMaskSpec>>
+    buildSlamCaptureMasks(const Options& options,
+                          std::span<const core::param::CameraMaskSpec> camera_masks);
 } // namespace lfs::slam

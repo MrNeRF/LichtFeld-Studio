@@ -2810,12 +2810,265 @@ TEST(BackgroundShTest, CalibratedFisheyeLensDomainGutFastGsAndParallax) {
             bad += (h != g) || (h && (std::abs(d[0] - gr[4 * i]) > 1e-4f || std::abs(d[1] - gr[4 * i + 1]) > 1e-4f || std::abs(d[2] - gr[4 * i + 2]) > 1e-4f));
         }
         EXPECT_TRUE(seen > 9000 && bad == 0);
-        if (prism)
-            EXPECT_TRUE(gut::unproject(gut::ThinPrismCamera{{50, 50}, {50, 50}, {W, W}, rad, {0, 0, 0.005f, 0}}, {96.5f, 6.5f})[3] == 0.f &&
-                        !sky_kernels::calibrated_camera_ray(BackgroundSHTestAccess::sky_camera(sky_bg, *make_eye_cam(model, W, W, 50.f, 1, {rad.begin(), rad.end()}, {0, 0, 0.005f, 0})), 96, 6, d));
-        else
-            EXPECT_TRUE(gut::unproject(gut::OpenCvFisheyeCamera{{20, 20}, {50, 50}, {W, W}, {0, 0, 0, -2.5e-5f}}, {96.5f, 50.5f})[3] == 0.f &&
-                        !sky_kernels::calibrated_camera_ray(BackgroundSHTestAccess::sky_camera(sky_bg, *make_eye_cam(model, W, W, 20.f, 2, {0, 0, 0, -2.5e-5f})), 96, 50, d));
+        if (prism) {
+            const auto sx1_v = BackgroundSHTestAccess::sky_camera(sky_bg, *make_eye_cam(model, W, W, 50.f, 1, {rad.begin(), rad.end()}, {0, 0, 0.005f, 0}));
+            // Pixel (96.5, 6.5) has |uv| > pure-radial max_normalized_dist due to sx1, but true theta = 1.405 < sqrt(2):
+            // coupled 2D Newton in both GUT and BackgroundSH must accept it and agree on the ray.
+            const auto g_sx1_in = gut::unproject(gut::ThinPrismCamera{{50, 50}, {50, 50}, {W, W}, rad, {0, 0, 0.005f, 0}}, {96.5f, 6.5f});
+            EXPECT_TRUE(g_sx1_in[3] != 0.f && sky_kernels::calibrated_camera_ray(sx1_v, 96, 6, d) &&
+                        std::abs(d[0] - g_sx1_in[0]) < 1e-4f && std::abs(d[1] - g_sx1_in[1]) < 1e-4f &&
+                        std::abs(d[2] - g_sx1_in[2]) < 1e-4f);
+            // Pixel (99.5, 0.5) genuinely exceeds max_angle (theta ~ 1.59 > sqrt(2)): both must reject it.
+            EXPECT_TRUE(gut::unproject(gut::ThinPrismCamera{{50, 50}, {50, 50}, {W, W}, rad, {0, 0, 0.005f, 0}}, {99.5f, 0.5f})[3] == 0.f &&
+                        !sky_kernels::calibrated_camera_ray(sx1_v, 99, 0, d));
+            const std::array<float, 4> k4_multi{-0.4f, 0.06f, 0.f, 0.0001f};
+            const auto g_in = gut::unproject(gut::ThinPrismCamera{{500, 500}, {1024.f, 1024.f}, {2048, 2048}, k4_multi, {}}, {1334.5f, 1024.5f});
+            const auto bg_v = BackgroundSHTestAccess::sky_camera(sky_bg, *make_eye_cam(model, 2048, 2048, 500.f, 3, {k4_multi.begin(), k4_multi.end()}, {0, 0, 0, 0}));
+            EXPECT_TRUE(g_in[3] != 0.f && sky_kernels::calibrated_camera_ray(bg_v, 1334, 1024, d) &&
+                        std::abs(d[0] - g_in[0]) < 1e-4f && std::abs(d[2] - g_in[2]) < 1e-4f);
+            EXPECT_TRUE(gut::unproject(gut::ThinPrismCamera{{500, 500}, {1024.f, 1024.f}, {2048, 2048}, k4_multi, {}}, {1360.5f, 1024.5f})[3] == 0.f &&
+                        !sky_kernels::calibrated_camera_ray(bg_v, 1360, 1024, d));
+            // Damped coupled Newton past near-inflection plateau (pixel (1541, 1024) at theta=1.95851 < 2.0):
+            // both GUT and BackgroundSH must accept and agree on the ray.
+            const std::array<float, 4> damped_rad{-0.749666690826416f, 0.2999500036239624f, -0.0357142873108387f, 0.f};
+            const std::array<float, 4> damped_tp{0.f, 0.001f, 0.f, 0.f};
+            Camera damped_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 500.f, 500.f,
+                              1024.5f, 1024.5f,
+                              Tensor::from_vector(std::vector<float>(damped_rad.begin(), damped_rad.end()), {4}, Device::CPU),
+                              Tensor::from_vector(std::vector<float>(damped_tp.begin(), damped_tp.end()), {4}, Device::CPU),
+                              model, "c4", {}, {}, 2048, 2048, 4);
+            const auto damped_v = BackgroundSHTestAccess::sky_camera(sky_bg, damped_cam);
+            const auto g_damped = gut::unproject(
+                gut::ThinPrismCamera{{500, 500}, {1024.5f, 1024.5f}, {2048, 2048}, damped_rad, damped_tp},
+                {1541.5f, 1024.5f});
+            EXPECT_TRUE(g_damped[3] != 0.f && sky_kernels::calibrated_camera_ray(damped_v, 1541, 1024, d) &&
+                        std::abs(d[0] - g_damped[0]) < 1e-4f && std::abs(d[2] - g_damped[2]) < 1e-4f);
+            // Shared GUT inverse branch parity on negative-x pixels (767, 1024) and (768, 1024)
+            // where an independent parent::unproject solver stalls on the inner turning point.
+            for (const int probe_x : {767, 768}) {
+                const auto g_neg = gut::unproject(
+                    gut::ThinPrismCamera{{500, 500}, {1024.5f, 1024.5f}, {2048, 2048}, damped_rad, damped_tp},
+                    {probe_x + 0.5f, 1024.5f});
+                EXPECT_TRUE(g_neg[3] != 0.f && sky_kernels::calibrated_camera_ray(damped_v, probe_x, 1024, d) &&
+                            std::abs(d[0] - g_neg[0]) < 1e-4f && std::abs(d[2] - g_neg[2]) < 1e-4f);
+            }
+            // Steep pure-radial k4=0.015625 at (1813, 1024) where adjacent FP32 angles exceed 2.5e-13:
+            // double-precision residual refinement keeps both GUT and BackgroundSH accepting the reachable ray.
+            const std::array<float, 4> steep_rad{0.f, 0.f, 0.f, 0.015625f};
+            const std::array<float, 4> zero_tp{0.f, 0.f, 0.f, 0.f};
+            Camera steep_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 256.f, 256.f,
+                             1024.5f, 1024.5f,
+                             Tensor::from_vector(std::vector<float>(steep_rad.begin(), steep_rad.end()), {4}, Device::CPU),
+                             Tensor::from_vector(std::vector<float>(zero_tp.begin(), zero_tp.end()), {4}, Device::CPU),
+                             model, "c6", {}, {}, 2048, 2048, 6);
+            const auto steep_v = BackgroundSHTestAccess::sky_camera(sky_bg, steep_cam);
+            const auto g_steep = gut::unproject(
+                gut::ThinPrismCamera{{256, 256}, {1024.5f, 1024.5f}, {2048, 2048}, steep_rad, zero_tp},
+                {1813.5f, 1024.5f});
+            EXPECT_TRUE(g_steep[3] != 0.f && sky_kernels::calibrated_camera_ray(steep_v, 1813, 1024, d) &&
+                        std::abs(d[0] - g_steep[0]) < 1e-4f && std::abs(d[2] - g_steep[2]) < 1e-4f);
+            // Unreachable boundary pixel (1751, 1024) at u=0.72667 > max_reachable=0.7266667:
+            // tightened double-precision residual threshold ensures both GUT and BackgroundSH reject it.
+            const std::array<float, 4> bnd_rad{-1.f / 3.f, 0.f, 0.f, 0.f};
+            const std::array<float, 4> bnd_tp{0.f, 0.02f, 0.f, 0.f};
+            Camera bnd_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 1000.f, 1000.f,
+                           1024.83f, 1024.5f,
+                           Tensor::from_vector(std::vector<float>(bnd_rad.begin(), bnd_rad.end()), {4}, Device::CPU),
+                           Tensor::from_vector(std::vector<float>(bnd_tp.begin(), bnd_tp.end()), {4}, Device::CPU),
+                           model, "c5", {}, {}, 2048, 2048, 5);
+            const auto bnd_v = BackgroundSHTestAccess::sky_camera(sky_bg, bnd_cam);
+            EXPECT_TRUE(gut::unproject(
+                            gut::ThinPrismCamera{{1000, 1000}, {1024.83f, 1024.5f}, {2048, 2048}, bnd_rad, bnd_tp},
+                            {1751.5f, 1024.5f})[3] == 0.f &&
+                        !sky_kernels::calibrated_camera_ray(bnd_v, 1751, 1024, d));
+            // Unreachable tangential fold boundary pixels (p2=-0.125 and tighter p2=-0.1248132586479187 where
+            // u - u_max = 3.80e-12): Kantorovich certification rejects (1707, 1024) in both GUT and BackgroundSH
+            // while (1706, 1024) is accepted and matches.
+            const std::array<float, 4> zero_rad{0.f, 0.f, 0.f, 0.f};
+            for (const auto [cx_tf, p2_tf, uid_tf] :
+                 {std::tuple{1024.833251953125f, -0.125f, 8},
+                  std::tuple{1023.81195068359375f, -0.1248132586479187f, 10}}) {
+                const std::array<float, 4> fold_tp{0.f, p2_tf, 0.f, 0.f};
+                Camera fold_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 1024.f, 1024.f,
+                                cx_tf, 1024.5f,
+                                Tensor::from_vector(std::vector<float>(zero_rad.begin(), zero_rad.end()), {4}, Device::CPU),
+                                Tensor::from_vector(std::vector<float>(fold_tp.begin(), fold_tp.end()), {4}, Device::CPU),
+                                model, "c_fold", {}, {}, 2048, 2048, uid_tf);
+                const auto fold_v = BackgroundSHTestAccess::sky_camera(sky_bg, fold_cam);
+                EXPECT_TRUE(gut::unproject(
+                                gut::ThinPrismCamera{{1024, 1024}, {cx_tf, 1024.5f}, {2048, 2048}, zero_rad, fold_tp},
+                                {1707.5f, 1024.5f})[3] == 0.f &&
+                            !sky_kernels::calibrated_camera_ray(fold_v, 1707, 1024, d));
+                const auto g_fold_ok = gut::unproject(
+                    gut::ThinPrismCamera{{1024, 1024}, {cx_tf, 1024.5f}, {2048, 2048}, zero_rad, fold_tp},
+                    {1706.5f, 1024.5f});
+                EXPECT_TRUE(g_fold_ok[3] != 0.f && sky_kernels::calibrated_camera_ray(fold_v, 1706, 1024, d) &&
+                            std::abs(d[0] - g_fold_ok[0]) < 1e-4f && std::abs(d[2] - g_fold_ok[2]) < 1e-4f);
+            }
+            // Unfolded principal branch selection (k1=-0.15, k2=0.011, p2=-0.125, f=500):
+            // (344, 1024) selects unfolded (-0.8872353, 0, 0.4613172) and (334, 1234) succeeds in both GUT & BackgroundSH.
+            {
+                const std::array<float, 4> ub_rad{-0.15f, 0.011f, 0.f, 0.f};
+                const std::array<float, 4> ub_tp{0.f, -0.125f, 0.f, 0.f};
+                Camera ub_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 500.f, 500.f,
+                              1024.5f, 1024.5f,
+                              Tensor::from_vector(std::vector<float>(ub_rad.begin(), ub_rad.end()), {4}, Device::CPU),
+                              Tensor::from_vector(std::vector<float>(ub_tp.begin(), ub_tp.end()), {4}, Device::CPU),
+                              model, "c_ub", {}, {}, 2048, 2048, 11);
+                const auto ub_v = BackgroundSHTestAccess::sky_camera(sky_bg, ub_cam);
+                const auto g_ub_a = gut::unproject(
+                    gut::ThinPrismCamera{{500, 500}, {1024.5f, 1024.5f}, {2048, 2048}, ub_rad, ub_tp},
+                    {344.5f, 1024.5f});
+                EXPECT_TRUE(g_ub_a[3] != 0.f && sky_kernels::calibrated_camera_ray(ub_v, 344, 1024, d) &&
+                            std::abs(g_ub_a[0] - (-0.8872353f)) < 1e-4f && std::abs(g_ub_a[2] - 0.4613172f) < 1e-4f &&
+                            std::abs(d[0] - g_ub_a[0]) < 1e-4f && std::abs(d[2] - g_ub_a[2]) < 1e-4f);
+                const auto g_ub_b = gut::unproject(
+                    gut::ThinPrismCamera{{500, 500}, {1024.5f, 1024.5f}, {2048, 2048}, ub_rad, ub_tp},
+                    {334.5f, 1234.5f});
+                EXPECT_TRUE(g_ub_b[3] != 0.f && sky_kernels::calibrated_camera_ray(ub_v, 334, 1234, d) &&
+                            std::abs(d[0] - g_ub_b[0]) < 1e-4f && std::abs(d[1] - g_ub_b[1]) < 1e-4f &&
+                            std::abs(d[2] - g_ub_b[2]) < 1e-4f);
+            }
+            // Polar-detour outer-ring unfolded rays (k1=-0.15, k2=0.011, p2=-0.02, f=500):
+            // (1498, 1024), (1499, 1024), and (1500, 1024) all succeed and agree between GUT and BackgroundSH.
+            {
+                const std::array<float, 4> pd_rad{-0.15f, 0.011f, 0.f, 0.f};
+                const std::array<float, 4> pd_tp{0.f, -0.02f, 0.f, 0.f};
+                Camera pd_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 500.f, 500.f,
+                              1024.5f, 1024.5f,
+                              Tensor::from_vector(std::vector<float>(pd_rad.begin(), pd_rad.end()), {4}, Device::CPU),
+                              Tensor::from_vector(std::vector<float>(pd_tp.begin(), pd_tp.end()), {4}, Device::CPU),
+                              model, "c_pd", {}, {}, 2048, 2048, 13);
+                const auto pd_v = BackgroundSHTestAccess::sky_camera(sky_bg, pd_cam);
+                for (const int px_pd : {1498, 1499, 1500}) {
+                    const auto g_pd = gut::unproject(
+                        gut::ThinPrismCamera{{500, 500}, {1024.5f, 1024.5f}, {2048, 2048}, pd_rad, pd_tp},
+                        {px_pd + 0.5f, 1024.5f});
+                    EXPECT_TRUE(g_pd[3] != 0.f && sky_kernels::calibrated_camera_ray(pd_v, px_pd, 1024, d) &&
+                                std::abs(d[0] - g_pd[0]) < 1e-4f && std::abs(d[2] - g_pd[2]) < 1e-4f);
+                }
+            }
+            // Near-singular reachable tangential-fold pixel (p2=-0.11924339830875397f, pp=(1008.6492919921875, 1024.5),
+            // f=1000, u_max - u = +2.54e-14): 106-bit secondary certificate admits (1707, 1024) in both GUT & BackgroundSH.
+            {
+                const std::array<float, 4> nf_tp{0.f, -0.11924339830875397f, 0.f, 0.f};
+                Camera nf_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 1000.f, 1000.f,
+                              1008.6492919921875f, 1024.5f,
+                              Tensor::from_vector(std::vector<float>(zero_rad.begin(), zero_rad.end()), {4}, Device::CPU),
+                              Tensor::from_vector(std::vector<float>(nf_tp.begin(), nf_tp.end()), {4}, Device::CPU),
+                              model, "c_nf", {}, {}, 2048, 2048, 14);
+                const auto nf_v = BackgroundSHTestAccess::sky_camera(sky_bg, nf_cam);
+                const auto g_nf = gut::unproject(
+                    gut::ThinPrismCamera{{1000, 1000}, {1008.6492919921875f, 1024.5f}, {2048, 2048}, zero_rad, nf_tp},
+                    {1707.5f, 1024.5f});
+                EXPECT_TRUE(g_nf[3] != 0.f && sky_kernels::calibrated_camera_ray(nf_v, 1707, 1024, d) &&
+                            std::abs(d[0] - g_nf[0]) < 1e-4f && std::abs(d[2] - g_nf[2]) < 1e-4f);
+            }
+            // Exact double radial-fold ceiling rejects post-fold root at (1751, 1024) (k1=-1/3, p2=0.020277781412005424f).
+            {
+                const std::array<float, 4> pf_rad{-1.f / 3.f, 0.f, 0.f, 0.f};
+                const std::array<float, 4> pf_tp{0.f, 0.020277781412005424f, 0.f, 0.f};
+                Camera pf_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 1000.f, 1000.f,
+                              1024.0f, 1024.5f,
+                              Tensor::from_vector(std::vector<float>(pf_rad.begin(), pf_rad.end()), {4}, Device::CPU),
+                              Tensor::from_vector(std::vector<float>(pf_tp.begin(), pf_tp.end()), {4}, Device::CPU),
+                              model, "c_pf", {}, {}, 2048, 2048, 15);
+                const auto pf_v = BackgroundSHTestAccess::sky_camera(sky_bg, pf_cam);
+                EXPECT_TRUE(gut::unproject(
+                                gut::ThinPrismCamera{{1000, 1000}, {1024.0f, 1024.5f}, {2048, 2048}, pf_rad, pf_tp},
+                                {1751.5f, 1024.5f})[3] == 0.f &&
+                            !sky_kernels::calibrated_camera_ray(pf_v, 1751, 1024, d));
+            }
+            // Adaptive polar radial bracketing (k=(-0.2133, 0.03304, -0.001883, 0), p2=-0.02, f=500):
+            // pixel (1460, 1024) recovers theta=2.237514 in both GUT and BackgroundSH.
+            {
+                const std::array<float, 4> ab_rad{-0.2133f, 0.03304f, -0.001883f, 0.f};
+                const std::array<float, 4> ab_tp{0.f, -0.02f, 0.f, 0.f};
+                Camera ab_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 500.f, 500.f,
+                              1024.5f, 1024.5f,
+                              Tensor::from_vector(std::vector<float>(ab_rad.begin(), ab_rad.end()), {4}, Device::CPU),
+                              Tensor::from_vector(std::vector<float>(ab_tp.begin(), ab_tp.end()), {4}, Device::CPU),
+                              model, "c_ab", {}, {}, 2048, 2048, 16);
+                const auto ab_v = BackgroundSHTestAccess::sky_camera(sky_bg, ab_cam);
+                const auto g_ab = gut::unproject(
+                    gut::ThinPrismCamera{{500, 500}, {1024.5f, 1024.5f}, {2048, 2048}, ab_rad, ab_tp},
+                    {1460.5f, 1024.5f});
+                EXPECT_TRUE(g_ab[3] != 0.f && sky_kernels::calibrated_camera_ray(ab_v, 1460, 1024, d) &&
+                            std::abs(std::acos(std::clamp(g_ab[2], -1.f, 1.f)) - 2.2375140f) < 1e-4f &&
+                            std::abs(d[0] - g_ab[0]) < 1e-4f && std::abs(d[2] - g_ab[2]) < 1e-4f);
+            }
+            // Convergence-aware DD polish preserving principal root theta=1.0 at (1552, 1024)
+            // instead of falling through to outer root theta=1.0545.
+            {
+                const std::array<float, 4> pr_rad{-0.5f, 0.1513671875f, 0.0029296893626451492f, 0.f};
+                const std::array<float, 4> pr_tp{0.f, -0.046875f, 0.0019531231373548508f, 0.f};
+                Camera pr_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 1024.f, 1024.f,
+                              1024.5f, 1024.5f,
+                              Tensor::from_vector(std::vector<float>(pr_rad.begin(), pr_rad.end()), {4}, Device::CPU),
+                              Tensor::from_vector(std::vector<float>(pr_tp.begin(), pr_tp.end()), {4}, Device::CPU),
+                              model, "c_pr", {}, {}, 2048, 2048, 17);
+                const auto pr_v = BackgroundSHTestAccess::sky_camera(sky_bg, pr_cam);
+                const auto g_pr = gut::unproject(
+                    gut::ThinPrismCamera{{1024, 1024}, {1024.5f, 1024.5f}, {2048, 2048}, pr_rad, pr_tp},
+                    {1552.5f, 1024.5f});
+                EXPECT_TRUE(g_pr[3] != 0.f && sky_kernels::calibrated_camera_ray(pr_v, 1552, 1024, d) &&
+                            std::abs(std::acos(std::clamp(g_pr[2], -1.f, 1.f)) - 1.0f) < 1e-4f &&
+                            std::abs(d[0] - g_pr[0]) < 1e-4f && std::abs(d[2] - g_pr[2]) < 1e-4f);
+            }
+        } else {
+            const auto k4_v = BackgroundSHTestAccess::sky_camera(sky_bg, *make_eye_cam(model, W, W, 20.f, 2, {0, 0, 0, -2.5e-5f}));
+            const auto g_ok = gut::unproject(gut::OpenCvFisheyeCamera{{20, 20}, {50, 50}, {W, W}, {0, 0, 0, -2.5e-5f}}, {96.5f, 50.5f});
+            EXPECT_TRUE(g_ok[3] != 0.f && sky_kernels::calibrated_camera_ray(k4_v, 96, 50, d) &&
+                        std::abs(d[0] - g_ok[0]) < 1e-4f && std::abs(d[2] - g_ok[2]) < 1e-4f);
+            EXPECT_TRUE(gut::unproject(gut::OpenCvFisheyeCamera{{20, 20}, {50, 50}, {W, W}, {0, 0, 0, -2.5e-5f}}, {99.5f, 65.5f})[3] == 0.f &&
+                        !sky_kernels::calibrated_camera_ray(k4_v, 99, 65, d));
+        }
+        // Double-precision pi ceiling (f=302, pp=(1017.739013671875, 1024.5), zero distortion):
+        // pixel (1966, 1024) has radius 3.141592670 > double pi and is rejected by both GUT and BackgroundSH.
+        {
+            const std::array<float, 4> z4{0.f, 0.f, 0.f, 0.f};
+            Camera pi_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 302.f, 302.f,
+                          1017.739013671875f, 1024.5f,
+                          Tensor::from_vector(std::vector<float>(z4.begin(), z4.end()), {4}, Device::CPU),
+                          prism ? Tensor::from_vector(std::vector<float>(z4.begin(), z4.end()), {4}, Device::CPU) : Tensor{},
+                          model, "c_pi", {}, {}, 2048, 2048, 12);
+            const auto pi_v = BackgroundSHTestAccess::sky_camera(sky_bg, pi_cam);
+            const auto g_past = prism
+                                    ? gut::unproject(gut::ThinPrismCamera{{302, 302}, {1017.739013671875f, 1024.5f}, {2048, 2048}, z4, z4},
+                                                     {1966.5f, 1024.5f})
+                                    : gut::unproject(gut::OpenCvFisheyeCamera{{302, 302}, {1017.739013671875f, 1024.5f}, {2048, 2048}, z4},
+                                                     {1966.5f, 1024.5f});
+            EXPECT_TRUE(g_past[3] == 0.f && !sky_kernels::calibrated_camera_ray(pi_v, 1966, 1024, d));
+        }
+        // Pre-fold boundary rays (k1=-1/3): double radial ceiling + double image normalization admit both
+        // (1707, 1024) at pp=(1024.833374, 1024.5) and (800, 1436) at pp=(256.174957275390625, 1024.5).
+        {
+            const std::array<float, 4> pre_rad{-1.f / 3.f, 0.f, 0.f, 0.f};
+            const std::array<float, 4> pre_tp{0.f, 0.f, 0.f, 0.f};
+            struct PreCase {
+                float cx;
+                int px;
+                int py;
+                int uid;
+            };
+            for (const auto& c : {PreCase{1024.8333740234375f, 1707, 1024, 7},
+                                  PreCase{256.174957275390625f, 800, 1436, 9}}) {
+                Camera pre_cam(Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 1024.f, 1024.f,
+                               c.cx, 1024.5f,
+                               Tensor::from_vector(std::vector<float>(pre_rad.begin(), pre_rad.end()), {4}, Device::CPU),
+                               prism ? Tensor::from_vector(std::vector<float>(pre_tp.begin(), pre_tp.end()), {4}, Device::CPU) : Tensor{},
+                               model, "c_pre", {}, {}, 2048, 2048, c.uid);
+                const auto pre_v = BackgroundSHTestAccess::sky_camera(sky_bg, pre_cam);
+                const auto g_pre = prism
+                                       ? gut::unproject(gut::ThinPrismCamera{{1024, 1024}, {c.cx, 1024.5f}, {2048, 2048}, pre_rad, pre_tp},
+                                                        {c.px + 0.5f, c.py + 0.5f})
+                                       : gut::unproject(gut::OpenCvFisheyeCamera{{1024, 1024}, {c.cx, 1024.5f}, {2048, 2048}, pre_rad},
+                                                        {c.px + 0.5f, c.py + 0.5f});
+                EXPECT_TRUE(g_pre[3] != 0.f && sky_kernels::calibrated_camera_ray(pre_v, c.px, c.py, d) &&
+                            std::abs(d[0] - g_pre[0]) < 1e-4f && std::abs(d[1] - g_pre[1]) < 1e-4f &&
+                            std::abs(d[2] - g_pre[2]) < 1e-4f);
+            }
+        }
         float3 hd, sd;
         ASSERT_TRUE(lfs::training::parent::unproject(sky_kernels::calibrated_lens(view), 96.05f, 6.95f, view.radial_limit, hd) &&
                     lfs::training::parent::unproject(sky_kernels::calibrated_lens(view), 80.3f, 20.3f, view.radial_limit, sd));
@@ -2958,4 +3211,72 @@ TEST(BackgroundShTest, CalibratedNativeSkyFloaterVotes) {
     const auto ocv = make_eye_cam(CameraModelType::PINHOLE, static_cast<int>(W), static_cast<int>(H), 80.f, 0, {-0.12f, 0.03f}, {0.001f, -0.001f});
     const auto [vis, sv, fv] = run_case(*ocv, {-2.f, -6.f, 20.f, 3.f, -3.f, 10.f, 9.f, -9.f, 30.f}, make_float3(3.f, -3.f, 10.f), 10.f);
     EXPECT_TRUE(vis == (std::vector<int>{1, 1, 0}) && sv == (std::vector<int>{1, 0, 0}) && fv == (std::vector<int>{0, 1, 0}));
+}
+
+TEST(BackgroundShTest, GutFisheyeNearInflectionMonotonicPixelRemainsValid) {
+    for (const auto model : {CameraModelType::FISHEYE, CameraModelType::THIN_PRISM_FISHEYE}) {
+        auto cam = make_eye_cam(model, 1280, 1280, 500.f, 0, {-0.3f, 0.041f, 0.f, 0.f},
+                                model == CameraModelType::THIN_PRISM_FISHEYE ? std::vector<float>{0.f, 0.f, 0.f, 0.f} : std::vector<float>{});
+        BackgroundSH sky_bg(3);
+        sky_bg.set_gut_lens_domain(true);
+        const auto view = BackgroundSHTestAccess::sky_camera(sky_bg, *cam);
+        EXPECT_TRUE(sky_kernels::gut_fisheye_unproject_valid(view, 980, 640));
+    }
+    // ThinPrismFisheye with tangential p2=0.02 pushing |uv| (0.7056) above pure-radial max_normalized_dist (0.6667):
+    auto prism_cam = make_eye_cam(CameraModelType::THIN_PRISM_FISHEYE, 2048, 2048, 1250.f, 0,
+                                  {-1.f / 3.f, 0.f, 0.f, 0.f}, {0.f, 0.02f, 0.f, 0.f});
+    BackgroundSH prism_sky(3);
+    prism_sky.set_gut_lens_domain(true);
+    auto prism_view = BackgroundSHTestAccess::sky_camera(prism_sky, *prism_cam);
+    prism_view.cx = 1024.5f;
+    prism_view.cy = 1024.5f;
+    EXPECT_TRUE(sky_kernels::gut_fisheye_unproject_valid(prism_view, 1906, 1024));
+
+    // Exact 1D algebraic reduction parity on off-axis tangential-shifted ThinPrismFisheye roots:
+    auto offaxis_cam = make_eye_cam(CameraModelType::THIN_PRISM_FISHEYE, 2048, 2048, 500.f, 0,
+                                    {-0.2133f, 0.03304f, -0.001883f, 0.f}, {0.f, -0.02f, 0.f, 0.f});
+    BackgroundSH offaxis_sky(3);
+    offaxis_sky.set_gut_lens_domain(true);
+    auto offaxis_view = BackgroundSHTestAccess::sky_camera(offaxis_sky, *offaxis_cam);
+    offaxis_view.cx = 1024.5f;
+    offaxis_view.cy = 1024.5f;
+    struct OffAxisCase {
+        int px;
+        int py;
+        float theta;
+        float phi;
+    };
+    for (const auto& c : {OffAxisCase{1460, 1024, 2.2375038f, 0.0f},
+                          OffAxisCase{1454, 1100, 2.0587582f, 0.1595285f},
+                          OffAxisCase{1454, 948, 2.0587582f, -0.1595285f},
+                          OffAxisCase{1449, 1130, 1.9999229f, 0.2241422f},
+                          OffAxisCase{1449, 918, 1.9999229f, -0.2241422f}}) {
+        float3 dir{};
+        ASSERT_TRUE(sky_kernels::gut_fisheye_unproject(offaxis_view, c.px, c.py, dir));
+        EXPECT_NEAR(std::acos(std::clamp(dir.z, -1.f, 1.f)), c.theta, 1e-4f);
+        EXPECT_NEAR(std::atan2(dir.y, dir.x), c.phi, 1e-4f);
+    }
+
+    // Grazing extremum cancellation parity (reachable k4 accepted, k4 - 1 ULP rejected):
+    const float k4_ok = 2.243021957407e-12f;
+    const float k4_no = std::nextafter(k4_ok, -INFINITY);
+    auto gx_ok_cam = make_eye_cam(CameraModelType::THIN_PRISM_FISHEYE, 2048, 2048, 500.f, 0,
+                                  {-0.2133f, 0.03304f, -0.001883f, k4_ok}, {0.f, -0.03999934718013f, 0.059999018907547f, 0.f});
+    BackgroundSH gx_ok_sky(3);
+    gx_ok_sky.set_gut_lens_domain(true);
+    auto gx_ok_view = BackgroundSHTestAccess::sky_camera(gx_ok_sky, *gx_ok_cam);
+    gx_ok_view.cx = 1023.9078369140625f;
+    gx_ok_view.cy = 1024.5f;
+    float3 gx_dir{};
+    ASSERT_TRUE(sky_kernels::gut_fisheye_unproject(gx_ok_view, 1460, 1024, gx_dir));
+    EXPECT_NEAR(std::acos(std::clamp(gx_dir.z, -1.f, 1.f)), 2.3603835f, 1e-4f);
+
+    auto gx_no_cam = make_eye_cam(CameraModelType::THIN_PRISM_FISHEYE, 2048, 2048, 500.f, 0,
+                                  {-0.2133f, 0.03304f, -0.001883f, k4_no}, {0.f, -0.03999934718013f, 0.059999018907547f, 0.f});
+    BackgroundSH gx_no_sky(3);
+    gx_no_sky.set_gut_lens_domain(true);
+    auto gx_no_view = BackgroundSHTestAccess::sky_camera(gx_no_sky, *gx_no_cam);
+    gx_no_view.cx = 1023.9078369140625f;
+    gx_no_view.cy = 1024.5f;
+    EXPECT_FALSE(sky_kernels::gut_fisheye_unproject(gx_no_view, 1460, 1024, gx_dir));
 }

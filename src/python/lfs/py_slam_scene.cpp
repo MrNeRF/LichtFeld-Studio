@@ -4,6 +4,7 @@
 
 #include "py_slam_scene.hpp"
 #include "py_tensor.hpp"
+#include "python/python_runtime.hpp"
 #include "visualizer/scene/slam_scene_publisher.hpp"
 
 #include <nanobind/stl/array.h>
@@ -26,6 +27,9 @@ namespace lfs::python {
                  nanobind::arg("publish_dense") = true)
             .def("sync_proposed_cameras", [](vis::SlamScenePublisher& self, const slam::Session& session, const std::optional<std::vector<uint32_t>>& selected_ids) { return self.syncProposedCameras(session, selected_ids); }, nanobind::arg("session"), nanobind::arg("selected_ids") = std::nullopt)
             .def("tick_visuals", &vis::SlamScenePublisher::tickVisuals)
+            .def("dataset_output_transform", [](const vis::SlamScenePublisher& self) -> std::optional<std::array<double, 16>> {
+                const auto* scene = get_application_scene();
+                return scene ? self.datasetOutputTransform(*scene) : std::nullopt; }, "Capture the SLAM root placement relative to gravity alignment (column-major matrix).")
             .def("viewport_state", [](const vis::SlamScenePublisher& self) {
                      nanobind::dict result;
                      const auto state = self.viewportState();

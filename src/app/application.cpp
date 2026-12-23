@@ -33,6 +33,7 @@
 #include "core/user_paths.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "io/cache_image_loader.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/embedded_dataset.hpp"
 #include "io/project_document.hpp"
 #include "io/project_recovery.hpp"
@@ -68,6 +69,7 @@
 #include "visualizer/preferences.hpp"
 #include "visualizer/window/window_manager.hpp"
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cuda_runtime.h>
@@ -115,9 +117,11 @@ namespace lfs::app {
                 {.resize_factor = p.resize_factor,
                  .max_width = p.max_width,
                  .cuda_stream = p.stream,
+                 .undistort = p.undistort,
                  .output_uint8 = p.output_uint8,
                  .skip_blob_cache = p.skip_blob_cache,
-                 .mask_grayscale = p.mask_grayscale});
+                 .mask_grayscale = p.mask_grayscale,
+                 .input_lut = p.input_lut});
         });
     }
 
@@ -232,10 +236,16 @@ namespace lfs::app {
             // Prefer the original dataset folder recorded in REFS when it is
             // still reachable, so nothing has to be unpacked.
             std::optional<std::filesystem::path> dataset_root;
+            std::filesystem::path original_dataset_root = snapshot->dataset.data_path;
             std::string images_folder = snapshot->dataset.images;
             if (const auto dataset_ref =
                     document->project().dataset_reference();
                 dataset_ref && *dataset_ref) {
+                if (const auto record = document->references().find(**dataset_ref);
+                    record && *record && (*record)->locator.absolute_fallback &&
+                    !(*record)->locator.absolute_fallback->empty()) {
+                    original_dataset_root = core::utf8_to_path(*(*record)->locator.absolute_fallback);
+                }
                 auto external = io::project::resolve_path_reference(
                     document->references(), path.parent_path(),
                     **dataset_ref);
@@ -335,9 +345,19 @@ namespace lfs::app {
             // Without -o, exports land beside the project.
             if (!params.dataset.output_path_explicit)
                 params.dataset.output_path = path.parent_path();
+            if (snapshot->dataset.data_path.empty() && !original_dataset_root.empty())
+                snapshot->dataset.data_path = original_dataset_root;
             io::project::adopt_project_training_parameters(
                 params, std::move(*snapshot), dataset_load_target,
                 std::move(images_folder), document->references(), path.parent_path());
+            if (const auto cm_error = core::param::resolve_camera_mask_mode(
+                    params, params.overrides.has_optimization_key("mask_mode"));
+                !cm_error.empty()) {
+                return lfs::Status::failure(training_project_error(
+                    lfs::ErrorCode::InvalidArgument,
+                    cm_error,
+                    LFS_SOURCE_SITE_CURRENT()));
+            }
             // The dataset load disables these cameras again, matched by uid
             // as for a checkpoint's disabled cameras.
             auto disabled = io::project::disabled_camera_uids(document->scene_graph());
@@ -367,6 +387,8 @@ namespace lfs::app {
             auto checkpoint_params = std::move(*params_result);
             // Standalone checkpoints load their cameras from a disk dataset.
             checkpoint_params.dataset.colmap_from_scene = false;
+            const auto saved_dataset_root = io::resolve_dataset_root(checkpoint_params.dataset.data_path);
+            const auto saved_images_folder = checkpoint_params.dataset.images;
 
             if (!params.dataset.data_path.empty())
                 checkpoint_params.dataset.data_path = params.dataset.data_path;
@@ -391,6 +413,22 @@ namespace lfs::app {
             checkpoint_params.overrides = params.overrides;
             core::param::apply_explicit_training_overrides(
                 checkpoint_params, checkpoint_params.overrides);
+            if (!checkpoint_params.overrides.has_dataset_key("camera_masks")) {
+                const auto effective_root = io::resolve_dataset_root(checkpoint_params.dataset.data_path);
+                io::rebase_camera_mask_specs(
+                    checkpoint_params.dataset.camera_masks, saved_dataset_root, effective_root);
+                if (!effective_root.empty() && checkpoint_params.dataset.images != saved_images_folder) {
+                    io::rebase_camera_mask_specs(
+                        checkpoint_params.dataset.camera_masks,
+                        effective_root / core::utf8_to_path(saved_images_folder),
+                        effective_root / core::utf8_to_path(checkpoint_params.dataset.images));
+                }
+            }
+            if (const auto cm_error = core::param::resolve_camera_mask_mode(
+                    checkpoint_params, checkpoint_params.overrides.has_optimization_key("mask_mode"));
+                !cm_error.empty()) {
+                return std::unexpected(cm_error);
+            }
 
             if (checkpoint_params.temporal_training) {
                 checkpoint_params.export_formats = params.export_formats;
@@ -709,6 +747,14 @@ namespace lfs::app {
             checkpoint_params.overrides = cli_params.overrides;
             core::param::apply_explicit_training_overrides(
                 checkpoint_params, checkpoint_params.overrides);
+            if (const auto cm_error = core::param::resolve_camera_mask_mode(
+                    checkpoint_params, checkpoint_params.overrides.has_optimization_key("mask_mode"));
+                !cm_error.empty()) {
+                return training_project_error(
+                    lfs::ErrorCode::InvalidArgument,
+                    cm_error,
+                    LFS_SOURCE_SITE_CURRENT());
+            }
 
             if (checkpoint_params.temporal_training) {
                 checkpoint_params.export_formats = cli_params.export_formats;
@@ -744,14 +790,26 @@ namespace lfs::app {
                 effective_dataset_root != checkpoint_dataset_root;
             const bool images_folder_changed =
                 checkpoint_params.dataset.images != checkpoint_images_folder;
+            const bool camera_masks_overridden =
+                checkpoint_params.overrides.has_dataset_key("camera_masks");
             if (dataset_root_changed) {
                 scene.rebaseCameraAssetPaths(
                     checkpoint_dataset_root, effective_dataset_root);
+                if (!camera_masks_overridden) {
+                    io::rebase_camera_mask_specs(
+                        checkpoint_params.dataset.camera_masks,
+                        checkpoint_dataset_root, effective_dataset_root);
+                }
             }
             if (images_folder_changed) {
-                scene.rebaseCameraAssetPaths(
-                    effective_dataset_root / core::utf8_to_path(checkpoint_images_folder),
-                    effective_dataset_root / core::utf8_to_path(checkpoint_params.dataset.images));
+                const auto old_images_dir = effective_dataset_root / core::utf8_to_path(checkpoint_images_folder);
+                const auto new_images_dir = effective_dataset_root / core::utf8_to_path(checkpoint_params.dataset.images);
+                scene.rebaseCameraAssetPaths(old_images_dir, new_images_dir);
+                if (!camera_masks_overridden) {
+                    io::rebase_camera_mask_specs(
+                        checkpoint_params.dataset.camera_masks,
+                        old_images_dir, new_images_dir);
+                }
             }
             if (dataset_root_changed || images_folder_changed) {
                 const auto missing_images = scene.revalidateCameraImagePresence();
@@ -771,7 +829,9 @@ namespace lfs::app {
                 }
             }
             // The temporal capture loader resolves sidecars inside each frame dataset.
-            if (!checkpoint_params.temporal_training && checkpoint_params.optimization.mask_mode != core::param::MaskMode::None) {
+            if (!checkpoint_params.temporal_training &&
+                (checkpoint_params.optimization.mask_mode != core::param::MaskMode::None ||
+                 camera_masks_overridden)) {
                 auto mask_source = io::Loader::create()->load(
                     checkpoint_params.dataset.data_path,
                     io::LoadOptions{
@@ -780,6 +840,7 @@ namespace lfs::app {
                         .images_folder = checkpoint_params.dataset.images,
                         .min_track_length = checkpoint_params.dataset.min_track_length,
                         .load_masks = true,
+                        .camera_masks = checkpoint_params.dataset.camera_masks,
                     });
                 if (!mask_source) {
                     return training_project_error(
@@ -796,21 +857,85 @@ namespace lfs::app {
                         "The resumed dataset did not load as a camera scene",
                         LFS_SOURCE_SITE_CURRENT());
                 }
-                std::unordered_map<std::string, std::filesystem::path> masks_by_image;
+                struct LoadedMaskBinding {
+                    std::filesystem::path primary;
+                    std::vector<std::filesystem::path> extras;
+                };
+                const auto norm_root = io::normalize_absolute_dir_path(effective_dataset_root);
+                const auto norm_images = io::normalize_absolute_dir_path(
+                    effective_dataset_root / core::utf8_to_path(checkpoint_params.dataset.images));
+                const auto make_camera_key = [&](const core::Camera& cam) {
+                    std::string key = io::dataset_mask_lookup_name(
+                        cam.image_path(), cam.image_name(), norm_root, norm_images);
+                    std::replace(key.begin(), key.end(), '\\', '/');
+                    return key;
+                };
+                std::unordered_map<std::string, LoadedMaskBinding> masks_by_image;
+                std::unordered_set<std::string> ambiguous_image_keys;
                 for (const auto& camera : loaded_scene->cameras) {
-                    if (camera && camera->has_mask()) {
-                        masks_by_image.try_emplace(camera->image_name(), camera->mask_path());
-                    }
+                    if (!camera)
+                        continue;
+                    const std::string key = make_camera_key(*camera);
+                    const auto [it, inserted] = masks_by_image.try_emplace(
+                        key,
+                        LoadedMaskBinding{
+                            .primary = camera->mask_path(),
+                            .extras = camera->extra_mask_paths(),
+                        });
+                    if (!inserted)
+                        ambiguous_image_keys.insert(key);
                 }
                 size_t bound_mask_count = 0;
                 for (const auto& camera : scene.getAllCameras()) {
-                    if (!camera || camera->has_mask()) {
+                    if (!camera) {
                         continue;
                     }
-                    const auto mask = masks_by_image.find(camera->image_name());
-                    if (mask != masks_by_image.end()) {
-                        camera->set_mask_path(mask->second);
-                        ++bound_mask_count;
+                    const std::string key = make_camera_key(*camera);
+                    if (ambiguous_image_keys.contains(key)) {
+                        return training_project_error(
+                            lfs::ErrorCode::InvalidArgument,
+                            std::format(
+                                "Ambiguous camera image key '{}' when rebinding masks for resumed project",
+                                key),
+                            LFS_SOURCE_SITE_CURRENT());
+                    }
+                    const auto it = masks_by_image.find(key);
+                    if (it == masks_by_image.end()) {
+                        continue;
+                    }
+                    const auto& loaded = it->second;
+                    if (camera_masks_overridden) {
+                        if (!camera->has_in_memory_mask() && !camera->mask_asset_uuid() &&
+                            camera->mask_path().empty() && !loaded.primary.empty()) {
+                            camera->set_mask_path(loaded.primary);
+                            ++bound_mask_count;
+                        }
+                        camera->set_extra_mask_paths(loaded.extras);
+                        if (!loaded.extras.empty())
+                            ++bound_mask_count;
+                    } else {
+                        if (!camera->has_in_memory_mask() && !camera->mask_asset_uuid() &&
+                            camera->mask_path().empty() && !loaded.primary.empty()) {
+                            camera->set_mask_path(loaded.primary);
+                            ++bound_mask_count;
+                        }
+                        if (!loaded.extras.empty()) {
+                            std::vector<std::filesystem::path> extras = camera->extra_mask_paths();
+                            for (const auto& ep : loaded.extras) {
+                                if (!ep.empty() &&
+                                    (camera->mask_path().empty() ||
+                                     !io::paths_equivalent_or_lexically_equal(camera->mask_path(), ep)) &&
+                                    std::ranges::none_of(extras, [&](const auto& existing) {
+                                        return io::paths_equivalent_or_lexically_equal(existing, ep);
+                                    })) {
+                                    extras.push_back(ep);
+                                }
+                            }
+                            if (extras.size() != camera->extra_mask_paths().size()) {
+                                camera->set_extra_mask_paths(std::move(extras));
+                                ++bound_mask_count;
+                            }
+                        }
                     }
                 }
                 scene.rebaseCameraAssetPaths(
@@ -1118,6 +1243,12 @@ namespace lfs::app {
                     params.slam_packed_fisheye, params.slam_reverse_packed_lenses);
             }
             slam_options.assume_equirectangular = params.slam_equirectangular;
+            try {
+                slam_options.color = lfs::io::video::parseVideoColorOptions(params.slam_color);
+            } catch (const std::exception& e) {
+                LOG_ERROR("Invalid --slam-color: {}", e.what());
+                return 1;
+            }
             slam_options.trajectory_output_dir = params.dataset.output_path;
             if (!params.slam_calibration.empty()) {
                 slam_options.calibration = params.slam_calibration;
@@ -1139,6 +1270,14 @@ namespace lfs::app {
                     LOG_INFO("Auto-discovered SLAM calibration file: {}",
                              lfs::core::path_to_utf8(bundle.calibration_json.filename()));
                 }
+            }
+            if (!params.dataset.camera_masks.empty()) {
+                auto built_masks = lfs::slam::buildSlamCaptureMasks(slam_options, params.dataset.camera_masks);
+                if (!built_masks) {
+                    LOG_ERROR("{}", built_masks.error().user_message());
+                    return 1;
+                }
+                slam_options.capture_masks = std::move(*built_masks);
             }
             const bool will_export_colmap = !params.dataset.output_path.empty();
             TerminalProgressBar progress_bar("SLAM");

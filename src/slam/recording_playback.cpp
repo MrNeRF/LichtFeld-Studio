@@ -331,8 +331,10 @@ namespace lfs::slam {
                                 const int stream_idx = track.value("stream_index", -1);
                                 const auto it = metadata.stream_hdr_formats.find(
                                     io::video::VideoColorStreamKey::make(track_path, stream_idx));
-                                const auto hdr_fmt = it != metadata.stream_hdr_formats.end() ? it->second : io::HdrFormat::SDR;
-                                return io::video::resolveVideoColor(input->color, hdr_fmt).operation !=
+                                const auto source_color = it != metadata.stream_hdr_formats.end()
+                                                              ? it->second
+                                                              : io::video::VideoSourceColor{};
+                                return io::video::resolveVideoColor(input->color, source_color).operation !=
                                        io::video::ResolvedVideoColor::Operation::Identity;
                             });
                             if (!input->packed && input->allow_proxy && !any_hdr_or_transformed)
@@ -626,13 +628,14 @@ namespace lfs::slam {
         if (requested_video.empty() || width <= 0 || width > 4096)
             throw std::invalid_argument("Invalid playback input");
         cameraVendorName(vendor);
-        (void)io::video::resolveVideoColor(color, io::HdrFormat::SDR);
+        io::video::validateVideoColorOptions(color);
         std::filesystem::path video = requested_video;
         std::error_code resolve_ec;
         if (lfs::core::native_fs::is_directory(video, resolve_ec)) {
             if (const auto resolved = lfs::core::resolve_slam_capture_path(video); resolved && *resolved != video)
                 video = *resolved;
         }
+        color = color.forPath(video);
         auto& d = *impl_;
         {
             std::lock_guard lock(d.mutex);

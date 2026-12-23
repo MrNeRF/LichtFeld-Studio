@@ -189,6 +189,7 @@ target_link_libraries(lfs_training
         fastlfs_backend         # LibTorch-free FastGS rasterization and optimizer kernels
         gsplat_backend_lfs      # LibTorch-free gsplat rasterization backend
     PRIVATE
+        lfs_video               # Input LUT of the dataset images
         lfs_depth_anchor        # Shared depth-anchor fit + sidecar cache
         lfs_preprocessing       # DA3 depth and normal auto-generate
         lfs_python_utils

@@ -10,6 +10,7 @@
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "formats/opf.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/error.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/loaders/loader_utils.hpp"
@@ -62,6 +63,23 @@ namespace lfs::io {
             auto& parsed = *parsed_res;
 
             if (options.validate_only) {
+                if (!options.camera_masks.empty()) {
+                    const auto norm_base = normalize_absolute_dir_path(project_path.parent_path());
+                    std::vector<CameraMaskLayoutEntry> layout_entries;
+                    layout_entries.reserve(parsed.cameras.size());
+                    for (const auto& info : parsed.cameras) {
+                        layout_entries.push_back(CameraMaskLayoutEntry{
+                            .lookup_name = dataset_mask_lookup_name(info._image_path, info._image_name, norm_base),
+                            .camera_id = static_cast<int>(info._camera_ID),
+                            .image_path = info._has_image ? info._image_path : std::filesystem::path{},
+                        });
+                    }
+                    if (auto valid = validate_camera_masks_for_layout(
+                            layout_entries, options.camera_masks, project_path.parent_path(), options.load_masks);
+                        !valid) {
+                        return std::unexpected(valid.error());
+                    }
+                }
                 if (options.progress)
                     options.progress(100.0f, "OPF validation complete");
                 const auto end_time = std::chrono::high_resolution_clock::now();

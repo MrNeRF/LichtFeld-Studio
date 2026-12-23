@@ -290,7 +290,7 @@ class LaneRenderer:
                 frame_idx = item.get("frame")
                 if not found and frame_idx is not None and (lens, int(frame_idx)) in manual_masked:
                     found = True
-                state = 1 if found else 2
+                state = 1 if found else (0 if item.get("automatic") else 2)
                 x0 = self._x(t, d, w, t0)
                 x1 = min(w, x0 + cell_w)
                 for x in range(x0, x1):

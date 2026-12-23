@@ -221,6 +221,7 @@ namespace lfs::training {
                     .undistort = undistort ? &camera.undistort_params() : nullptr,
                     // Held-out photographs stay out of the image cache the training images use.
                     .skip_blob_cache = true,
+                    .input_lut = settings.input_lut,
                 });
             if (target.device() != Device::CUDA)
                 target = target.to(Device::CUDA);

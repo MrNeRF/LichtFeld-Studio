@@ -124,6 +124,8 @@ namespace lfs::io {
         LoadParams params;
         // Optional mask to load alongside the image
         std::optional<std::filesystem::path> mask_path;
+        // Optional static per-camera masks combined additively (pixel-wise min) with mask_path / rgb_mask.
+        std::vector<std::filesystem::path> extra_mask_paths;
         // Optional depth map to load alongside the image
         std::optional<std::filesystem::path> depth_path;
         // Optional normal map to load alongside the image
@@ -344,6 +346,7 @@ namespace lfs::io {
             bool skip_sidecar_cache = false;
             std::optional<std::filesystem::path> rgb_mask_path;
             std::optional<lfs::core::Tensor> rgb_mask;
+            std::vector<std::filesystem::path> extra_mask_paths;
             // Cold RGB and its sidecar share the decoded source mask. The sidecar
             // is queued first so a single cold worker can satisfy the future.
             std::shared_ptr<std::promise<lfs::core::Tensor>> mask_source_promise;
@@ -677,6 +680,7 @@ namespace lfs::io {
         size_t spill_queued_bytes_ = 0;
         std::uint64_t spill_generation_ = 0;
         std::filesystem::path run_spill_folder_;
+        std::atomic<bool> warned_8bit_input_lut_{false};
         size_t spill_cache_bytes_ = 0;
         std::uint64_t spill_sequence_ = 0;
         bool spill_floor_reported_ = false;
@@ -733,6 +737,10 @@ namespace lfs::io {
         std::atomic<std::uint64_t> cancelled_sequences_{0};
         std::atomic<std::uint64_t> loader_generation_{0};
         bool nvcodec_retained_ = false;
+        mutable std::mutex extra_mask_cache_mutex_;
+        std::unordered_map<std::string, lfs::core::Tensor> extra_mask_cpu_cache_;
+        size_t extra_mask_cache_bytes_ = 0;
+        [[nodiscard]] lfs::core::Tensor load_extra_mask_gpu(const std::filesystem::path& path, cudaStream_t stream);
         [[nodiscard]] bool use_nvcodec() const;
     };
 

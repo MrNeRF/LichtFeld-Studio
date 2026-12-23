@@ -1,6 +1,8 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "core/bhatt_lod.hpp"
+#include "core/octree_lod.hpp"
 #include "core/splat_data.hpp"
 #include "core/splat_simplify.hpp"
 #include "core/splat_simplify_history.hpp"
@@ -1301,4 +1303,52 @@ TEST(SplatSimplify, Q16DeletedMaskPreservesCanonicalSH) {
     EXPECT_EQ(out, kN - 3);
     EXPECT_LT(max_abs, 0.05f);
     EXPECT_GT(max_mag, 0.01f);
+}
+
+TEST(SplatSimplify, PreservesAntialiasedAcrossSimplifyAndLod) {
+    constexpr size_t kN = 32;
+    auto means = Tensor::zeros({kN, size_t{3}}, Device::CUDA, DataType::Float32);
+    auto means_cpu = means.cpu();
+    auto* m = means_cpu.ptr<float>();
+    for (size_t i = 0; i < kN; ++i) {
+        m[i * 3 + 0] = static_cast<float>(i % 4) * 0.5f;
+        m[i * 3 + 1] = static_cast<float>((i / 4) % 4) * 0.5f;
+        m[i * 3 + 2] = static_cast<float>(i / 16) * 0.5f;
+    }
+    means = means_cpu.to(Device::CUDA);
+    auto sh0 = Tensor::full({kN, size_t{1}, size_t{3}}, 0.25f, Device::CUDA);
+    auto scaling = Tensor::full({kN, size_t{3}}, std::log(0.1f), Device::CUDA);
+    auto rotation = Tensor::zeros({kN, size_t{4}}, Device::CUDA, DataType::Float32);
+    auto rot_cpu = rotation.cpu();
+    for (size_t i = 0; i < kN; ++i) {
+        rot_cpu.ptr<float>()[i * 4] = 1.0f;
+    }
+    rotation = rot_cpu.to(Device::CUDA);
+    auto opacity = Tensor::full({kN, size_t{1}}, 2.0f, Device::CUDA);
+
+    for (const bool mip : {true, false}) {
+        SplatData source(0, means.clone(), sh0.clone(), Tensor{}, scaling.clone(), rotation.clone(), opacity.clone(), 1.0f);
+        source.set_antialiased(mip);
+
+        SplatSimplifyOptions opts;
+        opts.ratio = 0.5;
+        opts.opacity_prune_threshold = 0.0f;
+
+        auto simplified = lfs::core::simplify_splats(source, opts, {});
+        ASSERT_TRUE(simplified.has_value()) << simplified.error();
+        EXPECT_EQ((*simplified)->is_antialiased(), mip);
+
+        auto with_history = lfs::core::simplify_splats_with_history(source, opts, {});
+        ASSERT_TRUE(with_history.has_value()) << with_history.error();
+        ASSERT_NE(with_history->splat, nullptr);
+        EXPECT_EQ(with_history->splat->is_antialiased(), mip);
+
+        auto bhatt = lfs::core::build_bhatt_lod(source, 0.5f);
+        ASSERT_TRUE(bhatt.has_value()) << bhatt.error();
+        EXPECT_EQ((*bhatt)->is_antialiased(), mip);
+
+        auto octree = lfs::core::build_octree_lod(source);
+        ASSERT_TRUE(octree.has_value()) << octree.error();
+        EXPECT_EQ((*octree)->is_antialiased(), mip);
+    }
 }

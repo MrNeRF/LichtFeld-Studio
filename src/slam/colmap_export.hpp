@@ -96,5 +96,6 @@ namespace lfs::slam {
         const DatasetFrameSelectionOptions& frame_selection = {},
         std::unordered_map<uint32_t, float>* sharpness_cache = nullptr,
         const DatasetExportProgress& progress = {},
-        bool persist_dataset = false);
+        bool persist_dataset = false,
+        const std::optional<glm::dmat4>& output_transform = std::nullopt);
 } // namespace lfs::slam

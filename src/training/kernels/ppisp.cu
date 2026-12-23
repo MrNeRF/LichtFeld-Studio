@@ -27,13 +27,14 @@ namespace lfs::training::kernels {
     // Forward kernel (CHW layout). Processes a full-width row band starting at
     // y_offset within an image of full_height rows; vignetting is evaluated in
     // full-image coordinates so banded application matches the full-image pass.
+    // rgb_in and rgb_out may alias (all 3 channels are read before any write).
     __global__ void ppisp_forward_chw_kernel(int height, int width, int y_offset, int full_height, int num_cameras,
                                              int num_frames, const float* __restrict__ exposure_params,
                                              const VignettingChannelParams* __restrict__ vignetting_params,
                                              const ColorPPISPParams* __restrict__ color_params,
                                              const CRFPPISPChannelParams* __restrict__ crf_params,
-                                             const float* __restrict__ rgb_in, float* __restrict__ rgb_out,
-                                             int camera_idx, int frame_idx) {
+                                             FloatImageView rgb_in, MutableFloatImageView rgb_out,
+                                             int camera_idx, int frame_idx, bool clamp_01) {
         int idx = blockIdx.x * blockDim.x + threadIdx.x;
         int num_pixels = height * width;
         if (idx >= num_pixels)
@@ -43,8 +44,9 @@ namespace lfs::training::kernels {
         int x = idx % width;
 
         // Load RGB from CHW layout
-        float3 rgb =
-            make_float3(rgb_in[0 * num_pixels + idx], rgb_in[1 * num_pixels + idx], rgb_in[2 * num_pixels + idx]);
+        const size_t n = static_cast<size_t>(num_pixels);
+        const size_t p = static_cast<size_t>(idx);
+        float3 rgb = make_float3(rgb_in.load(p), rgb_in.load(n + p), rgb_in.load(2u * n + p));
 
         // Pixel coordinates (center of pixel, full-image space)
         float2 pixel_coord = make_float2(x + 0.5f, y_offset + y + 0.5f);
@@ -67,10 +69,16 @@ namespace lfs::training::kernels {
             ppisp_apply_crf(rgb, &crf_params[camera_idx * 3], rgb);
         }
 
+        if (clamp_01) {
+            rgb.x = isnan(rgb.x) ? rgb.x : fminf(1.0f, fmaxf(0.0f, rgb.x));
+            rgb.y = isnan(rgb.y) ? rgb.y : fminf(1.0f, fmaxf(0.0f, rgb.y));
+            rgb.z = isnan(rgb.z) ? rgb.z : fminf(1.0f, fmaxf(0.0f, rgb.z));
+        }
+
         // Store output (CHW layout)
-        rgb_out[0 * num_pixels + idx] = rgb.x;
-        rgb_out[1 * num_pixels + idx] = rgb.y;
-        rgb_out[2 * num_pixels + idx] = rgb.z;
+        rgb_out.store(p, rgb.x);
+        rgb_out.store(n + p, rgb.y);
+        rgb_out.store(2u * n + p, rgb.z);
     }
 
     // Backward kernel (CHW layout): grid-stride pixel loop with warp-shuffle + single-barrier
@@ -81,7 +89,7 @@ namespace lfs::training::kernels {
                                               const VignettingChannelParams* __restrict__ vignetting_params,
                                               const ColorPPISPParams* __restrict__ color_params,
                                               const CRFPPISPChannelParams* __restrict__ crf_params,
-                                              const float* __restrict__ rgb_in, const float* grad_rgb_out,
+                                              FloatImageView rgb_in, const float* grad_rgb_out,
                                               float* __restrict__ grad_exposure_params,
                                               VignettingChannelParams* __restrict__ grad_vignetting_params,
                                               ColorPPISPParams* __restrict__ grad_color_params,
@@ -99,6 +107,7 @@ namespace lfs::training::kernels {
         ColorPPISPParams grad_color_local = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
         CRFPPISPChannelParams grad_crf_local[3] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
 
+        const size_t n = static_cast<size_t>(num_pixels);
         for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < num_pixels; idx += stride) {
             const int y = idx / width;
             const int x = idx % width;
@@ -107,8 +116,8 @@ namespace lfs::training::kernels {
                 train_params = appearance_parameters_trainable(gate, x, y, width);
 
             // Load input from CHW
-            const float3 rgb_input = make_float3(rgb_in[0 * num_pixels + idx], rgb_in[1 * num_pixels + idx],
-                                                 rgb_in[2 * num_pixels + idx]);
+            const size_t p = static_cast<size_t>(idx);
+            const float3 rgb_input = make_float3(rgb_in.load(p), rgb_in.load(n + p), rgb_in.load(2u * n + p));
             const float2 pixel_coord = make_float2(x + 0.5f, y + 0.5f);
 
             // Recompute forward pass
@@ -138,8 +147,7 @@ namespace lfs::training::kernels {
             }
 
             // Backward pass (reverse order)
-            float3 grad_rgb = make_float3(grad_rgb_out[0 * num_pixels + idx], grad_rgb_out[1 * num_pixels + idx],
-                                          grad_rgb_out[2 * num_pixels + idx]);
+            float3 grad_rgb = make_float3(grad_rgb_out[p], grad_rgb_out[n + p], grad_rgb_out[2u * n + p]);
 
             if (camera_idx != -1) {
                 ppisp_apply_crf_bwd(rgb_after_color, &crf_params[camera_idx * 3], grad_rgb, grad_rgb, grad_crf_local,
@@ -165,9 +173,9 @@ namespace lfs::training::kernels {
             }
 
             // Store RGB input gradient (CHW)
-            grad_rgb_in[0 * num_pixels + idx] = grad_rgb.x;
-            grad_rgb_in[1 * num_pixels + idx] = grad_rgb.y;
-            grad_rgb_in[2 * num_pixels + idx] = grad_rgb.z;
+            grad_rgb_in[p] = grad_rgb.x;
+            grad_rgb_in[n + p] = grad_rgb.y;
+            grad_rgb_in[2u * n + p] = grad_rgb.z;
         }
 
         // Single-barrier block reduction across all 36 parameter gradients.
@@ -698,12 +706,17 @@ namespace lfs::training::kernels {
     // Regularization backward kernel
     // Launch functions
     void launch_ppisp_forward_chw_region(const float* exposure_params, const float* vignetting_params,
-                                         const float* color_params, const float* crf_params, const float* rgb_in,
-                                         float* rgb_out, int band_height, int width, int y_offset, int full_height,
-                                         int num_cameras, int num_frames, int camera_idx, int frame_idx,
-                                         cudaStream_t stream) {
-        assert(band_height > 0 && width > 0);
-        assert(y_offset >= 0 && y_offset + band_height <= full_height);
+                                         const float* color_params, const float* crf_params, FloatImageView rgb_in,
+                                         MutableFloatImageView rgb_out, int band_height, int width, int y_offset,
+                                         int full_height, int num_cameras, int num_frames, int camera_idx,
+                                         int frame_idx, cudaStream_t stream, bool clamp_01) {
+        LFS_ASSERT_MSG(band_height > 0 && width > 0 && y_offset >= 0 &&
+                           band_height <= full_height && y_offset <= full_height - band_height,
+                       "PPISP forward region out of bounds");
+        LFS_ASSERT_MSG(static_cast<bool>(rgb_in) && static_cast<bool>(rgb_out),
+                       "PPISP forward requires valid input and output image pointers");
+        LFS_ASSERT_MSG(!(rgb_in.data == rgb_out.data && rgb_in.fp16 != rgb_out.fp16),
+                       "PPISP forward does not support mixed-width in-place aliasing");
         stream = resolve_stream(stream);
         int num_pixels = band_height * width;
         int threads = PPISP_BLOCK_SIZE;
@@ -713,22 +726,23 @@ namespace lfs::training::kernels {
             band_height, width, y_offset, full_height, num_cameras, num_frames, exposure_params,
             reinterpret_cast<const VignettingChannelParams*>(vignetting_params),
             reinterpret_cast<const ColorPPISPParams*>(color_params),
-            reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, rgb_out, camera_idx, frame_idx);
+            reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, rgb_out, camera_idx, frame_idx,
+            clamp_01);
 
         LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP forward kernel launch failed");
     }
 
     void launch_ppisp_forward_chw(const float* exposure_params, const float* vignetting_params,
-                                  const float* color_params, const float* crf_params, const float* rgb_in,
-                                  float* rgb_out, int height, int width, int num_cameras, int num_frames,
-                                  int camera_idx, int frame_idx, cudaStream_t stream) {
+                                  const float* color_params, const float* crf_params, FloatImageView rgb_in,
+                                  MutableFloatImageView rgb_out, int height, int width, int num_cameras, int num_frames,
+                                  int camera_idx, int frame_idx, cudaStream_t stream, bool clamp_01) {
         launch_ppisp_forward_chw_region(exposure_params, vignetting_params, color_params, crf_params, rgb_in, rgb_out,
                                         height, width, 0, height, num_cameras, num_frames, camera_idx, frame_idx,
-                                        stream);
+                                        stream, clamp_01);
     }
 
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,
-                                   const float* color_params, const float* crf_params, const float* rgb_in,
+                                   const float* color_params, const float* crf_params, FloatImageView rgb_in,
                                    const float* grad_rgb_out, float* grad_exposure_params,
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,

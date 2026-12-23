@@ -107,7 +107,7 @@ namespace lfs::slam {
         int frame_color_space = 2;
         int frame_color_range = 0;
         int frame_chroma_location = 0;
-        // selected_color_matrix: 1 = BT.601, 2 = BT.709.
+        // selected_color_matrix: 0 = none (RGB source), 1 = BT.601, 2 = BT.709, 3 = BT.2020.
         int selected_color_matrix = 1;
         int selected_chroma_location = 2; // FFmpeg CENTER; legacy default.
         bool chroma_location_from_frame = false;
@@ -192,7 +192,7 @@ namespace lfs::slam {
             if (diag.color_conversion_backend &&
                 std::string_view(diag.color_conversion_backend) != "none" &&
                 (color_conversion_backend == "none" ||
-                 std::string_view(diag.color_conversion_backend) == "libplacebo_vulkan")) {
+                 diag.resolved_color.operation != io::video::ResolvedVideoColor::Operation::Identity)) {
                 color_conversion_backend = diag.color_conversion_backend;
             }
         }

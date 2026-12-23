@@ -919,6 +919,7 @@ set(TEST_FILES
     test_ply_error_taxonomy.cpp
     test_ply_io_throughput.cpp
     test_gsplat_rasterizer.cpp
+    test_gsplat_macro_bins.cpp
     test_spz_format.cpp
     test_provenance.cpp
     test_converter_usd.cpp
@@ -1016,6 +1017,7 @@ set(TEST_FILES
     test_expanded_tensor_ops.cpp
     test_bool_any_all.cpp
     test_fused_l1_ssim.cpp
+    test_fp16_appearance_intermediates.cpp
     test_blur_tolerant_ssim.cpp
     test_masked_ssim_window.cpp
     test_densify_error_map.cpp
@@ -1122,6 +1124,7 @@ set(TEST_FILES
     test_pipelined_loader_ledger.cpp
     test_pipelined_loader_sidecar_jpeg2k.cpp
     test_image_sharpen.cpp
+    test_image_input_lut.cpp
     test_operator_return_value.cpp
     test_sdl_rml_key_mapping.cpp
     test_rml_path_utils.cpp
@@ -2525,7 +2528,7 @@ endif()
 add_test(NAME ColorVarianceContracts COMMAND color_variance_tests)
 set_tests_properties(ColorVarianceContracts PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
 
-add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp)
+add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp test_gsplat_macro_bins.cpp)
 target_compile_features(gsplat_tests PRIVATE cxx_std_23)
 target_include_directories(gsplat_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training ${CUDAToolkit_INCLUDE_DIRS})
@@ -2598,6 +2601,13 @@ if(TARGET lfs_slam)
     target_compile_features(slam_live_export_tests PRIVATE cxx_std_23)
     add_test(NAME slam_live_export_tests COMMAND $<TARGET_FILE:slam_live_export_tests> --gtest_color=no)
     set_tests_properties(slam_live_export_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "slam;live" TIMEOUT 300)
+
+    add_executable(video_color_lut_tests test_video_color_lut.cpp)
+    target_include_directories(video_color_lut_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(video_color_lut_tests PRIVATE lfs_video lfs_core PkgConfig::LFS_SLAM_TEST_FFMPEG GTest::gtest_main CUDA::cudart)
+    target_compile_features(video_color_lut_tests PRIVATE cxx_std_23)
+    add_test(NAME video_color_lut_tests COMMAND $<TARGET_FILE:video_color_lut_tests> --gtest_color=no)
+    set_tests_properties(video_color_lut_tests PROPERTIES WORKING_DIRECTORY ${PROJECT_SOURCE_DIR} LABELS "io;fast" TIMEOUT 120)
 
     add_executable(slam_lidar_tests test_slam_lidar.cpp)
     target_include_directories(slam_lidar_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/slam)

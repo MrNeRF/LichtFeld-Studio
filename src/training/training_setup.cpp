@@ -677,6 +677,7 @@ namespace lfs::training {
                 model.get_scene_scale(),
                 lfs::core::SplatData::ShNLayout::Swizzled);
             merged_with_base_scale.set_active_sh_degree(merged->get_active_sh_degree());
+            merged_with_base_scale.set_antialiased(merged->is_antialiased());
             applyTrainingSHDegree(merged_with_base_scale, sh_degree);
             merged_with_base_scale.set_frozen_ranges(std::move(frozen_ranges));
             model = std::move(merged_with_base_scale);
@@ -901,6 +902,7 @@ namespace lfs::training {
                 const int max_sh = model.get_max_sh_degree();
                 const int active_sh = model.get_active_sh_degree();
                 const float scene_scale = model.get_scene_scale();
+                const bool antialiased = model.is_antialiased();
                 auto frozen_ranges = model.frozen_ranges();
                 lfs::core::Tensor deleted = model.has_deleted_mask() ? model.deleted() : lfs::core::Tensor{};
                 lfs::core::Tensor densification_info = model._densification_info;
@@ -1017,6 +1019,7 @@ namespace lfs::training {
                                               scene_scale,
                                               lfs::core::SplatData::ShNLayout::Swizzled);
                 migrated.set_active_sh_degree(active_sh, std::move(shN_bounds));
+                migrated.set_antialiased(antialiased);
                 if (deleted.is_valid()) {
                     migrated.deleted() = std::move(deleted);
                     migrated.refresh_deleted_count();
@@ -1093,7 +1096,8 @@ namespace lfs::training {
                     .emit(); },
             .allow_random_seed = allow_random_seed,
             .load_seed_points = load_seed_points,
-            .colmap_timed_observations = {colmap_observations.begin(), colmap_observations.end()}};
+            .colmap_timed_observations = {colmap_observations.begin(), colmap_observations.end()},
+            .camera_masks = params.dataset.camera_masks};
         if (stop.stop_possible())
             load_options.cancel_requested = [stop] { return stop.stop_requested(); };
 
@@ -1335,7 +1339,7 @@ namespace lfs::training {
         if (!frames)
             return std::unexpected(std::move(frames.error()));
 
-        std::map<double, std::map<std::filesystem::path, const core::Camera*>> observations;
+        std::map<double, std::map<std::filesystem::path, core::Camera*>> observations;
         for (const auto& camera : active) {
             if (!camera || !camera->has_image())
                 continue;
@@ -1359,14 +1363,16 @@ namespace lfs::training {
         auto captures = loadTemporalCapture(params, *frames, stop, load_seed_points);
         if (!captures)
             return captures;
+        const bool sync_scene_camera_masks = params.overrides.has_dataset_key("camera_masks");
+        std::vector<std::pair<core::Camera*, std::vector<std::filesystem::path>>> synced_scene_extras;
         for (auto& frame : *captures) {
             auto& selected = observations.at(frame.seconds);
-            std::multimap<std::string, const core::Camera*> by_name;
+            std::multimap<std::string, core::Camera*> by_name;
             for (const auto& [path, camera] : selected)
                 by_name.emplace(camera->image_name(), camera);
             std::unordered_set<const core::Camera*> matched;
             for (auto& camera : frame.capture.cameras) {
-                const core::Camera* saved = nullptr;
+                core::Camera* saved = nullptr;
                 if (const auto it = selected.find(camera->image_path()); it != selected.end()) {
                     saved = it->second;
                 } else {
@@ -1390,6 +1396,11 @@ namespace lfs::training {
                     camera->set_mask_path(scene_camera.mask_path(), scene_camera.mask_asset_uuid(),
                                           scene_camera.mask_asset_owner());
                 }
+                if (sync_scene_camera_masks) {
+                    synced_scene_extras.emplace_back(saved, camera->extra_mask_paths());
+                } else if (auto extras = scene_camera.extra_mask_paths(); !extras.empty()) {
+                    camera->set_extra_mask_paths(std::move(extras));
+                }
                 if (scene_camera.has_in_memory_mask())
                     camera->set_mask_tensor(scene_camera.raw_mask_tensor());
             }
@@ -1399,6 +1410,9 @@ namespace lfs::training {
                     return temporalObservationError(std::format("Active camera '{}' is absent from capture frame {} ({} seconds)",
                                                                 core::path_to_utf8(path), frame.frame, frame.seconds));
             }
+        }
+        for (auto& [scene_cam, extras] : synced_scene_extras) {
+            scene_cam->set_extra_mask_paths(std::move(extras));
         }
         return captures;
     }
@@ -2158,7 +2172,8 @@ namespace lfs::training {
             .load_depths = training_depth_priors_enabled(params.optimization),
             .load_normals = training_normal_priors_enabled(params.optimization),
             .normal_auto_generate = params.optimization.normal_auto_generate,
-            .depth_auto_generate = training_depth_auto_generate_enabled(params.optimization)};
+            .depth_auto_generate = training_depth_auto_generate_enabled(params.optimization),
+            .camera_masks = params.dataset.camera_masks};
 
         auto result = data_loader->load(params.dataset.data_path, load_options);
         if (!result) {
@@ -2408,8 +2423,9 @@ namespace lfs::training {
         // A metadata save can change PRMS after the last CKPT was captured.
         // Explicit command-line overrides still take precedence on resume.
         auto resumed_params = trainer->getParams();
-        // Retain the effective folder used to hydrate cameras and load sidecar masks.
+        // Retain the effective folder and rebased/overridden camera masks used to hydrate cameras.
         resumed_params.dataset.images = params.dataset.images;
+        resumed_params.dataset.camera_masks = params.dataset.camera_masks;
         if (!params.overrides.has_optimization_key("keep_all_checkpoints")) {
             auto retention = document.parameters().checkpoint_retention(
                 resumed_params.optimization.strategy, resumed_params.optimization.keep_all_checkpoints);

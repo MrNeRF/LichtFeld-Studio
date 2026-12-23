@@ -1,6 +1,6 @@
 """Native calibrated camera tracking"""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import overload
 
 import lichtfeld
@@ -39,7 +39,7 @@ def classify_capture_drop(paths: Sequence[str]) -> dict:
 class Session:
     def __init__(self) -> None: ...
 
-    def start(self, video: object, calibration: str = '', width: int = 1920, fps: float = 30.0, realtime: bool = True, use_orientation: bool = True, depth_detail: bool = True, decoder: str = 'auto', progressive_depth: bool = True, maximum_frames: int = 0, color_matrix: str = 'legacy', feature_overlap: bool = True, camera_vendor: str = 'auto', start_time: float = 0.0, depth_method: str = 'auto', learned_depth_refinement: bool = True, learned_depth_refinement_sources: int = 5, learned_depth_refinement_diverse: bool = True, learned_depth_refinement_pyramid: bool = True, surface_policy: str = 'balanced', final_drain_budget_seconds: float = 30.0, no_dense: bool = False, feature_extract_width: int = 0, sift_octaves: int = 4, sift_filter_max_extrema: int = 4000, sift_pipeline_overlap: bool = False, tracker_cpu_affinity: bool = False, save_camera_images: bool = False, final_sparse_ba_budget_seconds: float = 30.0, rig_display_interval_s: float = 0.5, gravity_leveling: bool = True, depth_calibration: str = 'scale', depth_view_gate: str = 'permissive', depth_tokens: int = 972, surface_consolidation: str = 'on', rig_face_size: int = 512, capture_range: lichtfeld.capture.CaptureRange | None = None, capture_masks: lichtfeld.capture.CaptureMaskSpec | None = None, videos: Sequence[str] = [], bulk_publish_interval: float = 0.2, parallel_submap_workers: int = 0, auto_order_clips: bool = True, auto_dynamic_mask: bool = False, work_directory: str = '', packed_fisheye_layout: str = '', reverse_packed_lenses: bool = False, assume_equirectangular: bool = False, capture_source: lichtfeld.capture.CaptureSource | None = None, operator_mask: bool = True, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> None: ...
+    def start(self, video: object, calibration: str = '', width: int = 1920, fps: float = 30.0, realtime: bool = True, use_orientation: bool = True, depth_detail: bool = True, decoder: str = 'auto', progressive_depth: bool = True, maximum_frames: int = 0, color_matrix: str = 'legacy', feature_overlap: bool = True, camera_vendor: str = 'auto', start_time: float = 0.0, depth_method: str = 'auto', learned_depth_refinement: bool = True, learned_depth_refinement_sources: int = 5, learned_depth_refinement_diverse: bool = True, learned_depth_refinement_pyramid: bool = True, surface_policy: str = 'balanced', final_drain_budget_seconds: float = 30.0, no_dense: bool = False, feature_extract_width: int = 0, sift_octaves: int = 4, sift_filter_max_extrema: int = 4000, sift_pipeline_overlap: bool = False, tracker_cpu_affinity: bool = False, save_camera_images: bool = False, final_sparse_ba_budget_seconds: float = 30.0, rig_display_interval_s: float = 0.5, gravity_leveling: bool = True, depth_calibration: str = 'scale', depth_view_gate: str = 'permissive', depth_tokens: int = 972, surface_consolidation: str = 'on', rig_face_size: int = 512, capture_range: lichtfeld.capture.CaptureRange | None = None, capture_masks: lichtfeld.capture.CaptureMaskSpec | None = None, videos: Sequence[str] = [], bulk_publish_interval: float = 0.2, parallel_submap_workers: int = 0, auto_order_clips: bool = True, auto_dynamic_mask: bool = False, work_directory: str = '', packed_fisheye_layout: str = '', reverse_packed_lenses: bool = False, assume_equirectangular: bool = False, capture_source: lichtfeld.capture.CaptureSource | None = None, operator_mask: bool = True, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> None: ...
 
     def gravity_alignment(self) -> dict: ...
 
@@ -52,14 +52,14 @@ class Session:
         Propose sharp, spatially distinct frames post-hoc for 3DGS dataset creation using target_export_fps (or default_export_fps) without an artificial frame cap.
         """
 
-    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None, *, binary: bool = True, undistort: bool = False, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', progress: Callable | None = None) -> str:
+    def export_colmap(self, output_dir: str, max_points: int = 4000000, frame_selection: dict | None = None, *, binary: bool = True, undistort: bool = False, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}, progress: Callable | None = None, output_transform: Sequence[float] | None = None) -> str:
         """
-        Export a COLMAP dataset with optional image and mask undistortion, HDR video tone mapping to SDR, and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model.
+        Export a COLMAP dataset with optional image and mask undistortion, HDR video tone mapping to SDR, and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model. output_transform optionally places the gravity-aligned dataset using a column-major 4x4 similarity matrix.
         """
 
-    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: dict | None = None) -> dict:
+    def handoff_to_scene(self, image_cache_dir: str = '', max_points: int = 0, frame_selection: dict | None = None, *, output_transform: Sequence[float] | None = None) -> dict:
         """
-        Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip.
+        Zero-copy in-memory SLAM -> 3DGS scene handoff skipping disk COLMAP round-trip. output_transform optionally places the gravity-aligned dataset using a column-major 4x4 similarity matrix.
         """
 
     def trajectory(self) -> list:
@@ -95,6 +95,11 @@ class ScenePublisher:
     def sync_proposed_cameras(self, session: Session, selected_ids: Sequence[int] | None = None) -> int: ...
 
     def tick_visuals(self) -> bool: ...
+
+    def dataset_output_transform(self) -> list[float] | None:
+        """
+        Capture the SLAM root placement relative to gravity alignment (column-major matrix).
+        """
 
     def viewport_state(self) -> dict: ...
 
@@ -172,7 +177,7 @@ class RecordingPlaybackSnapshot:
 class RecordingPlayback:
     def __init__(self) -> None: ...
 
-    def open(self, video: str, vendor: str = 'auto', width: int = 640, allow_proxy: bool = False, assume_equirectangular: bool = False, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '') -> None: ...
+    def open(self, video: str, vendor: str = 'auto', width: int = 640, allow_proxy: bool = False, assume_equirectangular: bool = False, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> None: ...
 
     def play(self) -> None: ...
 

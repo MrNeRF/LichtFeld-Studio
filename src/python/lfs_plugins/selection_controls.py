@@ -24,9 +24,15 @@ _DEPTH_MIN = 0.0
 _DEPTH_MAX = 1000.0
 _DEPTH_GAP = 0.01
 _DEPTH_SLIDER_MIN_STEP = 0.001
-_DEPTH_SLIDER_STEPS = 260
+_DEPTH_SLIDER_TICKS = 1000
+_DEPTH_SLIDER_ARROW_TICKS = 10
 _DEPTH_SLIDER_ECHO_UPDATES = 2
-_DEPTH_SLIDER_CEILINGS = (0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0)
+_DEPTH_SLIDER_KNEE_RATIO = 0.15
+_DEPTH_SLIDER_MAX_RATIO = 15.0
+_DEPTH_SLIDER_MIN_KNEE = 0.001
+_DEPTH_SLIDER_MAX_KNEE = 150.0
+_DEPTH_SLIDER_MIN_SPAN = 0.25
+_DEFAULT_DEPTH_REF_DISTANCE = 8.544091
 _DEPTH_USER_EDIT_MARK_TTL = 0.75
 # The installed RmlUi horizontal slider (WidgetSlider.cpp) handles only Left and Right.
 _SLIDER_KEY_DIRECTIONS = {
@@ -85,44 +91,104 @@ def _depth_near_floor():
     return -_DEPTH_MAX if orthographic else _DEPTH_MIN
 
 
-class _SliderRange(NamedTuple):
-    low: float
-    high: float
-    step: float
+def _depth_reference_distance():
+    selection = getattr(lf, "selection", None)
+    getter = getattr(selection, "get_depth_filter_reference_distance", None) if selection is not None else None
+    if callable(getter):
+        try:
+            value = _parse_float(getter(), _DEFAULT_DEPTH_REF_DISTANCE)
+            if value > 1e-4:
+                return _clamp(value, 0.02, 500.0)
+        except Exception:
+            pass
+    return _DEFAULT_DEPTH_REF_DISTANCE
 
 
-def _next_slider_ceiling(depth):
-    """Smallest discrete ruler ceiling that comfortably holds a depth."""
-    target = max(float(depth), _DEPTH_SLIDER_CEILINGS[0])
-    for ceiling in _DEPTH_SLIDER_CEILINGS:
-        if ceiling >= target - 1e-9:
-            return ceiling
-    return _DEPTH_MAX
+class _SliderCurve(NamedTuple):
+    low_tick: int
+    high_tick: int
+    step_tick: int
+    knee: float
+    scale_max: float
+    signed: bool
 
 
-def _f32(value):
-    return struct.unpack("f", struct.pack("f", float(value)))[0]
+def _quantize_f32(value):
+    return struct.unpack("<f", struct.pack("<f", float(value)))[0]
 
 
-def _rmlui_quantized_slider_value(published_value, slider_range):
-    """Matches RmlUi WidgetSlider float32 quantization of a published 3-decimal value."""
-    low = _f32(slider_range.low)
-    high = _f32(slider_range.high)
-    step = _f32(slider_range.step)
-    val = _f32(float(f"{float(published_value):.3f}"))
-    if step <= 0.0:
-        return _clamp(val, low, high)
-    quot = _f32(_f32(val - low) / step)
-    steps = _f32(math.floor(_f32(quot + _f32(0.5))))
-    return _clamp(_f32(low + _f32(steps * step)), low, high)
+def _nice_scale_ceiling(value):
+    """Round an out-of-range track ceiling up to two clean significant digits."""
+    target = _clamp(float(value), _DEPTH_SLIDER_MIN_SPAN, _DEPTH_MAX)
+    exponent = math.floor(math.log10(target))
+    step = 10.0 ** (exponent - 1.0)
+    rounded = math.ceil(target / step - 1e-9) * step
+    return min(_quantize_f32(round(rounded, 6)), _DEPTH_MAX)
 
 
-def _slider_range(low, high):
-    high = max(high, low)
-    target = max((high - low) / _DEPTH_SLIDER_STEPS, _DEPTH_SLIDER_MIN_STEP)
-    decade = 10.0 ** math.floor(math.log10(target) + 1e-9)
-    step = next(m * decade for m in (5.0, 2.0, 1.0) if m * decade <= target * (1.0 + 1e-9))
-    return _SliderRange(low, high, step)
+def _build_slider_curve(ref_distance, *, signed, required_max=0.0, existing_max=None):
+    """Fixed-track smooth nonlinear curve anchored to the scene's reference distance."""
+    safe_ref = _clamp(_parse_float(ref_distance, _DEFAULT_DEPTH_REF_DISTANCE), 0.02, 500.0)
+    knee = _clamp(safe_ref * _DEPTH_SLIDER_KNEE_RATIO, _DEPTH_SLIDER_MIN_KNEE, _DEPTH_SLIDER_MAX_KNEE)
+    base_max = _quantize_f32(_clamp(safe_ref * _DEPTH_SLIDER_MAX_RATIO, _DEPTH_SLIDER_MIN_SPAN, _DEPTH_MAX))
+    scale_max = max(base_max, existing_max) if existing_max is not None else base_max
+    overflow_tol = max(1e-4, scale_max * 1e-4)
+    if required_max > scale_max + overflow_tol:
+        scale_max = max(scale_max, _nice_scale_ceiling(required_max * 1.15))
+    scale_max = min(_quantize_f32(scale_max), _DEPTH_MAX)
+    low_tick = -_DEPTH_SLIDER_TICKS if signed else 0
+    return _SliderCurve(low_tick, _DEPTH_SLIDER_TICKS, 1, knee, scale_max, signed)
+
+
+def _tick_to_depth(tick, curve):
+    t = _clamp(float(tick), float(curve.low_tick), float(curve.high_tick))
+    if t == 0.0:
+        return 0.0
+    if t >= float(curve.high_tick):
+        return curve.scale_max
+    if curve.signed and t <= float(curve.low_tick):
+        return -curve.scale_max
+    u = t / float(_DEPTH_SLIDER_TICKS)
+    if curve.signed:
+        return curve.knee * math.sinh(u * math.asinh(curve.scale_max / curve.knee))
+    return curve.knee * math.expm1(u * math.log1p(curve.scale_max / curve.knee))
+
+
+def _depth_to_tick(depth, curve):
+    value = float(depth)
+    if curve.signed:
+        if value >= curve.scale_max:
+            return curve.high_tick
+        if value <= -curve.scale_max:
+            return curve.low_tick
+        u = math.asinh(value / curve.knee) / math.asinh(curve.scale_max / curve.knee)
+        return int(round(_clamp(u, -1.0, 1.0) * _DEPTH_SLIDER_TICKS))
+    if value <= 0.0:
+        return 0
+    if value >= curve.scale_max:
+        return curve.high_tick
+    u = math.log1p(value / curve.knee) / math.log1p(curve.scale_max / curve.knee)
+    return int(round(_clamp(u, 0.0, 1.0) * _DEPTH_SLIDER_TICKS))
+
+
+def _round_drag_depth(depth, tick, curve):
+    if tick == 0:
+        return 0.0
+    if tick >= curve.high_tick:
+        return curve.scale_max
+    if curve.signed and tick <= curve.low_tick:
+        return -curve.scale_max
+    abs_d = abs(depth)
+    if abs_d < 1.0:
+        rounded = round(depth, 3)
+    elif abs_d < 10.0:
+        rounded = round(depth, 2)
+    elif abs_d < 100.0:
+        rounded = round(depth, 1)
+    else:
+        rounded = round(depth, 0)
+    low_bound = -curve.scale_max if curve.signed else 0.0
+    return _clamp(rounded, low_bound, curve.scale_max)
 
 
 def _format_depth(depth):
@@ -181,6 +247,7 @@ class SelectionControlsController:
         self._depth_near = _DEFAULT_DEPTH_NEAR
         self._depth_far = _DEFAULT_DEPTH_FAR
         self._depth_near_floor = _DEPTH_MIN
+        self._depth_ref_distance = _DEFAULT_DEPTH_REF_DISTANCE
         # 0: the range spans the whole viewport, which is all this panel sets up. A
         # positive value is a finite box an API caller asked for; range edits keep it.
         self._depth_box_half_width = 0.0
@@ -195,12 +262,12 @@ class SelectionControlsController:
         self._typed_depth_text = set()
         self._slider_drag = None
         self._slider_keyboard_edit = {}
-        self._crossing_clamp_echo = {}
+        self._drag_echo_ticks = {}
         self._sliders_follow_text = False
-        self._slider_scale_low = None
-        self._slider_scale_high = None
-        self._slider_ranges = self._current_slider_ranges()
-        self._previous_slider_ranges = self._slider_ranges
+        self._slider_ref_distance = None
+        self._slider_scale_max = None
+        self._slider_curve = self._current_slider_curve()
+        self._previous_slider_curve = self._slider_curve
         self._slider_settle = 0
         self._escape_revert = w.EscapeRevertController()
 
@@ -231,12 +298,12 @@ class SelectionControlsController:
         )
         model.bind(
             "selection_depth_near_value",
-            lambda: f"{self._depth_near:.3f}",
+            lambda: str(_depth_to_tick(self._depth_near, self._slider_curve)),
             lambda value: self._set_depth_from_slider("near", value),
         )
-        model.bind_func("selection_depth_near_slider_min", lambda: f"{self._slider_ranges['near'].low:.3f}")
-        model.bind_func("selection_depth_near_slider_max", lambda: f"{self._slider_ranges['near'].high:.3f}")
-        model.bind_func("selection_depth_near_slider_step", lambda: f"{self._slider_ranges['near'].step:g}")
+        model.bind_func("selection_depth_near_slider_min", lambda: str(self._slider_curve.low_tick))
+        model.bind_func("selection_depth_near_slider_max", lambda: str(self._slider_curve.high_tick))
+        model.bind_func("selection_depth_near_slider_step", lambda: str(self._slider_curve.step_tick))
         model.bind(
             "selection_depth_far_str",
             lambda: self._depth_text_value("selection_depth_far_str"),
@@ -244,12 +311,12 @@ class SelectionControlsController:
         )
         model.bind(
             "selection_depth_far_value",
-            lambda: f"{self._depth_far:.3f}",
+            lambda: str(_depth_to_tick(self._depth_far, self._slider_curve)),
             lambda value: self._set_depth_from_slider("far", value),
         )
-        model.bind_func("selection_depth_far_slider_min", lambda: f"{self._slider_ranges['far'].low:.3f}")
-        model.bind_func("selection_depth_far_slider_max", lambda: f"{self._slider_ranges['far'].high:.3f}")
-        model.bind_func("selection_depth_far_slider_step", lambda: f"{self._slider_ranges['far'].step:g}")
+        model.bind_func("selection_depth_far_slider_min", lambda: str(self._slider_curve.low_tick))
+        model.bind_func("selection_depth_far_slider_max", lambda: str(self._slider_curve.high_tick))
+        model.bind_func("selection_depth_far_slider_step", lambda: str(self._slider_curve.step_tick))
         model.bind_event("selection_action", self._on_action)
 
         self._handle = model.get_handle()
@@ -295,21 +362,24 @@ class SelectionControlsController:
             dirty_reasons.append("visibility")
 
         if not visible:
-            self.end_slider_drag(expand_edge=False)
-            self._slider_scale_low = None
-            self._slider_scale_high = None
+            self.end_slider_drag()
+            self._slider_ref_distance = None
+            self._slider_scale_max = None
             self._last_state_key = None
             self._last_state_items = None
             return ",".join(dirty_reasons) if dirty else None
 
         previous_depth = (self._depth_near, self._depth_far)
+        was_depth_enabled = self._depth_enabled
         self._refresh_state()
         # RmlUi range inputs echo stale values when attributes update in the same frame.
         if (self._depth_near, self._depth_far) != previous_depth:
             self._depth_echo_holdoff = 2
         else:
             self._depth_echo_holdoff = max(0, self._depth_echo_holdoff - 1)
-        self._refresh_slider_ranges(force_fit=self._last_state_key is None)
+        self._refresh_slider_curve(
+            force_fit=self._last_state_key is None or (self._depth_enabled and not was_depth_enabled)
+        )
         if self._slider_settle:
             self._slider_settle -= 1
             if not self._slider_settle:
@@ -338,10 +408,10 @@ class SelectionControlsController:
         self._depth_user_edit_pending.clear()
         self._typed_depth_text.clear()
         self._slider_keyboard_edit.clear()
-        self._crossing_clamp_echo.clear()
-        self.end_slider_drag(expand_edge=False)
-        self._slider_scale_low = None
-        self._slider_scale_high = None
+        self._drag_echo_ticks.clear()
+        self.end_slider_drag()
+        self._slider_ref_distance = None
+        self._slider_scale_max = None
         self._escape_revert.clear()
 
     def _get_active_tool(self):
@@ -388,12 +458,13 @@ class SelectionControlsController:
         was_enabled = self._depth_enabled
         self._depth_enabled = bool(enabled)
         if was_enabled and not self._depth_enabled:
-            self.end_slider_drag(expand_edge=False)
+            self.end_slider_drag()
             self._slider_keyboard_edit.clear()
-            self._crossing_clamp_echo.clear()
-            self._slider_scale_low = None
-            self._slider_scale_high = None
+            self._drag_echo_ticks.clear()
+            self._slider_ref_distance = None
+            self._slider_scale_max = None
         self._depth_near_floor = _depth_near_floor()
+        self._depth_ref_distance = _depth_reference_distance()
         self._depth_near = _clamp(
             _parse_float(near, _DEFAULT_DEPTH_NEAR), self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP
         )
@@ -414,9 +485,9 @@ class SelectionControlsController:
             ("can_undo", self._can_undo),
             ("can_redo", self._can_redo),
             ("depth_enabled", self._depth_enabled),
-            ("depth_near", round(self._depth_near, 3)),
-            ("depth_far", round(self._depth_far, 3)),
-            ("slider_ranges", tuple(self._slider_ranges.values())),
+            ("depth_near", (_depth_to_tick(self._depth_near, self._slider_curve), _format_depth(self._depth_near))),
+            ("depth_far", (_depth_to_tick(self._depth_far, self._slider_curve), _format_depth(self._depth_far))),
+            ("slider_curve", self._slider_curve),
         )
 
     def _state_key(self, state_items=None):
@@ -430,59 +501,40 @@ class SelectionControlsController:
         previous = dict(self._last_state_items)
         return [name for name, value in state_items if previous.get(name) != value]
 
-    def _current_slider_ranges(self, *, force_fit=False, expand_key=None):
-        """Both sliders share one stable discrete ruler so editing Near or Far (including
-        Alt+scroll) never moves the opposite slider's thumb."""
-        near, far = self._depth_near, self._depth_far
-        near_floor = self._depth_near_floor
-        prev_step = self._slider_ranges["far"].step if hasattr(self, "_slider_ranges") else 0.0
+    def _current_slider_curve(self, *, force_fit=False):
+        """Both sliders share one fixed smooth symlog curve anchored to scene scale."""
+        signed = self._depth_near_floor < 0.0
+        ref = self._depth_ref_distance
+        ref_changed = (
+            self._slider_ref_distance is None
+            or abs(ref - self._slider_ref_distance) > max(1e-3, 0.05 * self._slider_ref_distance)
+        )
+        required_max = max(abs(self._depth_near), abs(self._depth_far)) if self._depth_enabled else 0.0
+        existing_max = None if (force_fit or ref_changed) else self._slider_scale_max
+        curve = _build_slider_curve(
+            ref,
+            signed=signed,
+            required_max=required_max,
+            existing_max=existing_max,
+        )
+        self._slider_ref_distance = ref
+        self._slider_scale_max = curve.scale_max
+        return curve
 
-        high = self._slider_scale_high
-        ortho_pos_floor = abs(near) * 0.5 if near_floor < 0.0 else 0.0
-        min_high_target = max(far * 1.33, ortho_pos_floor, _DEPTH_SLIDER_CEILINGS[0])
-        if force_fit or high is None:
-            high = _next_slider_ceiling(min_high_target)
-        elif far > high:
-            high = _next_slider_ceiling(far * 1.33)
-        elif expand_key == "far" and far >= high - prev_step - 1e-6 and high < _DEPTH_MAX:
-            high = _next_slider_ceiling(high * 1.5)
-        elif high > _DEPTH_SLIDER_CEILINGS[0] and max(far, ortho_pos_floor) < 0.05 * high:
-            high = _next_slider_ceiling(min_high_target)
-        if near_floor < 0.0:
-            required_ortho_high = _next_slider_ceiling(max(ortho_pos_floor, _DEPTH_SLIDER_CEILINGS[0]))
-            if high < required_ortho_high:
-                high = required_ortho_high
-        high = min(high, _DEPTH_MAX)
-
-        if near_floor >= 0.0:
-            low = 0.0
-        else:
-            low = self._slider_scale_low
-            min_neg_span = max(abs(near) * 1.33, high)
-            if force_fit or low is None or low >= 0.0:
-                low = -_next_slider_ceiling(min_neg_span)
-            elif near < low:
-                low = -_next_slider_ceiling(abs(near) * 1.33)
-            elif expand_key == "near" and near <= low + prev_step + 1e-6 and low > near_floor:
-                low = -_next_slider_ceiling(abs(low) * 1.5)
-            elif abs(low) > max(high, _DEPTH_SLIDER_CEILINGS[0]) and abs(near) < 0.05 * abs(low):
-                low = -_next_slider_ceiling(min_neg_span)
-            low = max(low, near_floor)
-
-        self._slider_scale_low = low
-        self._slider_scale_high = high
-        shared = _slider_range(low, high)
-        return {"near": shared, "far": shared}
-
-    def _refresh_slider_ranges(self, *, force_fit=False, expand_key=None):
-        """Ranges follow the depths on discrete boundaries, and never move under a dragged thumb."""
+    def _refresh_slider_curve(self, *, force_fit=False):
+        """Hold the curve completely still during drags; re-anchor only on scene/projection/overflow."""
         if self._slider_drag is not None and not force_fit:
             return
-        ranges = self._current_slider_ranges(force_fit=force_fit, expand_key=expand_key)
-        if ranges != self._slider_ranges:
-            self._previous_slider_ranges = self._slider_ranges
-            self._slider_ranges = ranges
-            self._slider_settle = _DEPTH_SLIDER_ECHO_UPDATES
+        curve = self._current_slider_curve(force_fit=force_fit)
+        if curve != self._slider_curve:
+            attrs_changed = (
+                (curve.low_tick, curve.high_tick, curve.step_tick)
+                != (self._slider_curve.low_tick, self._slider_curve.high_tick, self._slider_curve.step_tick)
+            )
+            self._previous_slider_curve = self._slider_curve
+            self._slider_curve = curve
+            if attrs_changed:
+                self._slider_settle = _DEPTH_SLIDER_ECHO_UPDATES
 
     def _on_slider_focus(self, key):
         self._sliders_follow_text = False
@@ -511,27 +563,33 @@ class SelectionControlsController:
         if event.get_bool_parameter("cancelled", False):
             self.end_slider_drag()
 
-    def end_slider_drag(self, *, expand_edge=True):
+    def end_slider_drag(self):
         dragged_key = self._slider_drag
         self._slider_drag = None
-        self._crossing_clamp_echo.clear()
-        if dragged_key is not None and expand_edge:
-            self._refresh_slider_ranges(expand_key=dragged_key)
+        self._drag_echo_ticks.clear()
+        if dragged_key is not None:
+            self._refresh_slider_curve()
 
-    def _is_slider_echo(self, key, value, keyboard_edit=False):
-        """RmlUi reports its own rounding and clamping of a published value as a change."""
+    def _is_slider_echo(self, key, incoming_tick, keyboard_edit=False):
+        """Ignore RmlUi change echoes that mirror the already-published integer tick."""
         if self._slider_drag == key or keyboard_edit:
             return False
         if self._sliders_follow_text:
             return True
-        ranges = [self._slider_ranges[key]]
+        current = self._depth_near if key == "near" else self._depth_far
+        tick = int(round(incoming_tick))
+        if tick == _depth_to_tick(current, self._slider_curve):
+            return True
         if self._slider_settle:
-            ranges.append(self._previous_slider_ranges[key])
-            if any(abs(value - edge) <= _DEPTH_SLIDER_MIN_STEP for r in ranges for edge in (r.low, r.high)):
+            prev = self._previous_slider_curve
+            if tick == _depth_to_tick(current, prev) or tick in (
+                self._slider_curve.low_tick,
+                self._slider_curve.high_tick,
+                prev.low_tick,
+                prev.high_tick,
+            ):
                 return True
-        # The slider gets three decimals and rounds them to a step in float32.
-        published = round(self._depth_near if key == "near" else self._depth_far, 3)
-        return abs(value - published) <= 0.501 * max(r.step for r in ranges) + 1e-6 * abs(value)
+        return False
 
     def _scene_available(self):
         getter = getattr(lf, "has_scene", None)
@@ -578,58 +636,69 @@ class SelectionControlsController:
         except Exception:
             return False
 
-    def _record_crossing_clamp_echo(self, key, clamped, slider_range):
-        pre_snapped = _rmlui_quantized_slider_value(clamped, slider_range)
-        self._crossing_clamp_echo[key] = (slider_range, pre_snapped)
-
     def _set_depth_from_slider(self, key, value):
         if not self._depth_setter_allowed(key):
             return
         kb = self._slider_keyboard_edit.pop(key, None)
         kb_dir = kb[1] if (kb is not None and time.monotonic() - kb[0] <= _DEPTH_USER_EDIT_MARK_TTL) else None
         self._refresh_depth_state()
-        value = _parse_float(value, None)
-        if value is None or self._is_slider_echo(key, value, keyboard_edit=kb_dir is not None):
+        incoming_tick = _parse_float(value, None)
+        if incoming_tick is None or self._is_slider_echo(key, incoming_tick, keyboard_edit=kb_dir is not None):
             return
         current = self._depth_near if key == "near" else self._depth_far
-        clamp_record = self._crossing_clamp_echo.pop(key, None)
-        if clamp_record is not None:
-            clamp_range, pre_snapped = clamp_record
-            post_snapped = _rmlui_quantized_slider_value(current, clamp_range)
-            if any(
-                abs(snapped - current) > 1e-5 and abs(value - snapped) <= max(1e-4, 1e-5 * abs(snapped))
-                for snapped in (pre_snapped, post_snapped)
-            ):
-                return
-        # Steps count from the range minimum, so the raw values are off the round numbers.
-        slider_range = self._slider_ranges[key]
-        step = slider_range.step
+        curve = self._slider_curve
+        echo_ticks = self._drag_echo_ticks.pop(key, None)
+        if echo_ticks is not None and kb_dir is None and int(round(incoming_tick)) in echo_ticks:
+            return
         if kb_dir:
-            # Native storage is float32; snap values within bounded ULP tolerance of a grid tick.
-            grid_pos = current / step
-            tol = min(0.2, max(1e-4, abs(grid_pos) * 5e-7))
-            nearest = round(grid_pos)
-            if abs(grid_pos - nearest) <= tol:
-                target_tick = nearest + kb_dir
-            elif kb_dir > 0:
-                target_tick = math.ceil(grid_pos)
-            else:
-                target_tick = math.floor(grid_pos)
-            value = round(target_tick * step, 6)
+            current_tick = _depth_to_tick(current, curve)
+            endpoint_tick = curve.high_tick if kb_dir > 0 else curve.low_tick
+            endpoint_depth = _tick_to_depth(endpoint_tick, curve)
+            target_tick = int(_clamp(current_tick + kb_dir * _DEPTH_SLIDER_ARROW_TICKS, curve.low_tick, curve.high_tick))
+            depth = _round_drag_depth(_tick_to_depth(target_tick, curve), target_tick, curve)
+            if (depth - current) * kb_dir < _DEPTH_SLIDER_MIN_STEP:
+                if (endpoint_depth - current) * kb_dir <= 0.0:
+                    depth = current
+                elif abs(endpoint_depth - current) < _DEPTH_SLIDER_MIN_STEP:
+                    depth = endpoint_depth
+                else:
+                    step_tick = target_tick
+                    depth = endpoint_depth
+                    while step_tick != endpoint_tick:
+                        step_tick += kb_dir
+                        candidate = _round_drag_depth(_tick_to_depth(step_tick, curve), step_tick, curve)
+                        if (candidate - current) * kb_dir >= _DEPTH_SLIDER_MIN_STEP:
+                            depth = candidate
+                            break
         else:
-            value = round(value / step) * step
+            target_tick = int(_clamp(round(incoming_tick), curve.low_tick, curve.high_tick))
+            depth = _round_drag_depth(_tick_to_depth(target_tick, curve), target_tick, curve)
         if key == "near":
             limit = self._depth_far - _DEPTH_GAP
-            clamped = min(value, limit)
-            if value > limit:
-                self._record_crossing_clamp_echo("near", clamped, slider_range)
+            clamped = min(depth, limit)
+            did_clamp = depth > limit
+            pre_tick = _depth_to_tick(clamped, curve) if did_clamp else None
             self._set_depth_near(clamped)
+            if kb_dir is None:
+                self._refresh_depth_state()
+                post_tick = _depth_to_tick(self._depth_near, self._slider_curve)
+                if did_clamp:
+                    self._drag_echo_ticks["near"] = {pre_tick, post_tick}
+                elif post_tick != target_tick:
+                    self._drag_echo_ticks["near"] = {post_tick}
         else:
             limit = self._depth_near + _DEPTH_GAP
-            clamped = max(value, limit)
-            if value < limit:
-                self._record_crossing_clamp_echo("far", clamped, slider_range)
+            clamped = max(depth, limit)
+            did_clamp = depth < limit
+            pre_tick = _depth_to_tick(clamped, curve) if did_clamp else None
             self._set_depth_far(clamped)
+            if kb_dir is None:
+                self._refresh_depth_state()
+                post_tick = _depth_to_tick(self._depth_far, self._slider_curve)
+                if did_clamp:
+                    self._drag_echo_ticks["far"] = {pre_tick, post_tick}
+                elif post_tick != target_tick:
+                    self._drag_echo_ticks["far"] = {post_tick}
 
     # A typed bound is honored as is; the opposite plane moves along when the two would cross.
     def _set_depth_near(self, near):
@@ -659,11 +728,11 @@ class SelectionControlsController:
         was_enabled = self._depth_enabled
         self._depth_enabled = bool(enabled)
         if was_enabled and not self._depth_enabled:
-            self.end_slider_drag(expand_edge=False)
+            self.end_slider_drag()
             self._slider_keyboard_edit.clear()
-            self._crossing_clamp_echo.clear()
-            self._slider_scale_low = None
-            self._slider_scale_high = None
+            self._drag_echo_ticks.clear()
+            self._slider_ref_distance = None
+            self._slider_scale_max = None
         self._depth_near = _clamp(near, self._depth_near_floor, _DEPTH_MAX - _DEPTH_GAP)
         self._depth_far = _clamp(far, self._depth_near + _DEPTH_GAP, _DEPTH_MAX)
 
@@ -730,7 +799,7 @@ class SelectionControlsController:
                     self._set_depth_near(parsed)
                 else:
                     self._set_depth_far(parsed)
-                self._refresh_slider_ranges(force_fit=True)
+                self._refresh_slider_curve()
         self._sync_depth_text_bufs(force=True)
         self._escape_revert.rebase([key])
 
@@ -761,7 +830,20 @@ class SelectionControlsController:
         if action == "toggle_depth":
             self._depth_echo_holdoff = 0
             self._refresh_depth_state()
-            self._apply_depth_range(not self._depth_enabled, self._depth_near, self._depth_far)
+            enable_setter = getattr(lf.selection, "set_depth_filter_enabled", None)
+            if callable(enable_setter):
+                try:
+                    enable_setter(not self._depth_enabled)
+                except Exception as exc:
+                    self._report_error(
+                        str(exc).strip()
+                        or _ui_label("selection.update_depth_failed", "Could not update selection depth filter.")
+                    )
+                self._refresh_depth_state()
+                self._refresh_slider_curve(force_fit=True)
+                self._sync_depth_text_bufs(force=True)
+            else:
+                self._apply_depth_range(not self._depth_enabled, self._depth_near, self._depth_far)
         elif action == "delete":
             self._execute_selection_stage(lambda: lf.pipeline.edit.delete_())
         elif action == "select_all":
@@ -855,7 +937,7 @@ class SelectionControlsController:
             return
 
         dirty_fields = []
-        if "slider_ranges" in changed_fields:
+        if "slider_curve" in changed_fields:
             self._dirty_sliders()
         for changed in changed_fields:
             if changed in {"active_tool", "language_generation"}:

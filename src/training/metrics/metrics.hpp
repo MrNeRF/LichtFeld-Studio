@@ -388,7 +388,8 @@ namespace lfs::training {
         lfs::io::PipelinedImageLoader* image_loader = nullptr,
         const EvaluationMaskSources& mask_sources = {},
         const lfs::core::Tensor& background = {},
-        int warp_supersample = kEvaluationWarpSupersample);
+        int warp_supersample = kEvaluationWarpSupersample,
+        const std::shared_ptr<const lfs::io::video::CubeLut>& input_lut = nullptr);
 
     // A loader sized for decoding one evaluation image at a time.
     [[nodiscard]] std::unique_ptr<lfs::io::PipelinedImageLoader> make_eval_image_loader(

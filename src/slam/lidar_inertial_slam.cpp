@@ -2503,8 +2503,11 @@ namespace lfs::slam {
             for (size_t l = 0; l < 2 && l < cap.cameras.size(); ++l) {
                 const bool has_static = l < capture_masks->static_lens_valid_mask.size() &&
                                         capture_masks->static_lens_valid_mask[l].is_valid();
-                const bool has_ext_static = l < capture_masks->external_static_lens_valid_mask.size() &&
-                                            capture_masks->external_static_lens_valid_mask[l].is_valid();
+                const bool has_ext_static =
+                    (l < capture_masks->external_static_lens_valid_mask.size() &&
+                     capture_masks->external_static_lens_valid_mask[l].is_valid()) ||
+                    (l < capture_masks->extra_external_static_lens_masks.size() &&
+                     !capture_masks->extra_external_static_lens_masks[l].empty());
                 if (has_static || has_ext_static) {
                     CaptureMaskSpec static_only;
                     static_only.enable_lens_circle = capture_masks->enable_lens_circle;
@@ -2512,8 +2515,12 @@ namespace lfs::slam {
                     static_only.enable_rim_occluder = capture_masks->enable_rim_occluder;
                     if (has_static)
                         static_only.static_lens_valid_mask[l] = capture_masks->static_lens_valid_mask[l];
-                    if (has_ext_static)
+                    if (l < capture_masks->external_static_lens_valid_mask.size() &&
+                        capture_masks->external_static_lens_valid_mask[l].is_valid())
                         static_only.external_static_lens_valid_mask[l] = capture_masks->external_static_lens_valid_mask[l];
+                    if (l < capture_masks->extra_external_static_lens_masks.size() &&
+                        !capture_masks->extra_external_static_lens_masks[l].empty())
+                        static_only.extra_external_static_lens_masks[l] = capture_masks->extra_external_static_lens_masks[l];
                     static_native_masks[l] = static_only.composeNativeValidMask(
                         l, 0, cap.cameras[l].width, cap.cameras[l].height, native_masks[l]);
                 }

@@ -38,6 +38,7 @@
 #include "gui/gui_manager.hpp"
 #include "gui/string_keys.hpp"
 #include "gui/utils/native_file_dialog.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/embedded_dataset.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/loader.hpp"
@@ -791,6 +792,10 @@ namespace lfs::vis::project {
                     scene_manager.getScene()
                         .rebaseCameraAssetPaths(
                             old_root, new_root);
+                if (!ckpt_params.overrides.has_dataset_key("camera_masks")) {
+                    lfs::io::rebase_camera_mask_specs(
+                        ckpt_params.dataset.camera_masks, old_root, new_root);
+                }
                 LOG_INFO(
                     "Rebased {} camera asset path(s) from {} to {}",
                     rebased,
@@ -814,6 +819,8 @@ namespace lfs::vis::project {
                     data_loader->getParameters();
                 loader_params.dataset.data_path =
                     ckpt_params.dataset.data_path;
+                loader_params.dataset.camera_masks =
+                    ckpt_params.dataset.camera_masks;
                 if (!ckpt_params.dataset.output_path
                          .empty()) {
                     loader_params.dataset.output_path =
@@ -825,6 +832,8 @@ namespace lfs::vis::project {
                     viewer.getParameterManager()) {
                 param_mgr->getDatasetConfig().data_path =
                     ckpt_params.dataset.data_path;
+                param_mgr->getDatasetConfig().camera_masks =
+                    ckpt_params.dataset.camera_masks;
             }
 
             auto* trainer_manager =
@@ -1018,6 +1027,14 @@ namespace lfs::vis::project {
             auto params =
                 parameter_manager->createForDataset(
                     *training_source, output_path);
+            if (!old_root.empty() &&
+                old_root.lexically_normal() !=
+                    new_root.lexically_normal()) {
+                lfs::io::rebase_camera_mask_specs(
+                    params.dataset.camera_masks, old_root, new_root);
+                parameter_manager->getDatasetConfig().camera_masks =
+                    params.dataset.camera_masks;
+            }
             if (temporal) {
                 params.temporal_training = true;
                 params.apply_temporal_defaults();

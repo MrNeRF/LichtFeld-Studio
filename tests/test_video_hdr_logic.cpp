@@ -233,7 +233,7 @@ TEST(VideoColorResolution, SupportedHdrResolvesDistinctFromIdentityAndMatchesAut
     EXPECT_NE(hdr10_explicit.fingerprint, hlg.fingerprint);
 }
 
-TEST(VideoColorResolution, ParsesSupportedModesAndRejectsFutureModesInPhaseZero) {
+TEST(VideoColorResolution, ParsesModesAndRejectsUnusableLuts) {
     using namespace lfs::io::video;
 
     EXPECT_EQ(parseVideoColorOptions(""), VideoColorOptions::original());
@@ -242,19 +242,20 @@ TEST(VideoColorResolution, ParsesSupportedModesAndRejectsFutureModesInPhaseZero)
     EXPECT_EQ(parseVideoColorOptions("hdr-to-sdr"), VideoColorOptions::hdrToSdr());
     EXPECT_EQ(parseVideoColorOptions("hdr_to_sdr"), VideoColorOptions::hdrToSdr());
 
-    EXPECT_THROW((void)parseVideoColorOptions("builtin:gopro-gplog2"), std::invalid_argument);
-    EXPECT_THROW((void)parseVideoColorOptions("/tmp/look.cube"), std::invalid_argument);
+    EXPECT_EQ(parseVideoColorOptions("builtin:GoPro-GPLog2"), VideoColorOptions::builtin("gopro-gplog2"));
+    EXPECT_THROW((void)parseVideoColorOptions("builtin:unknown"), std::invalid_argument);
+    EXPECT_THROW((void)parseVideoColorOptions("/nonexistent/look.cube"), std::runtime_error);
     EXPECT_THROW((void)parseVideoColorOptions("unknown_mode"), std::invalid_argument);
-    EXPECT_THROW((void)resolveVideoColor({VideoColorMode::Builtin, "gopro-gplog2", {}}, HdrFormat::SDR),
+    EXPECT_THROW((void)resolveVideoColor({VideoColorMode::Builtin, "unknown", {}, {}}, HdrFormat::SDR),
                  std::invalid_argument);
-    EXPECT_THROW((void)resolveVideoColor({VideoColorMode::Cube, {}, "/tmp/look.cube"}, HdrFormat::SDR),
+    EXPECT_THROW((void)resolveVideoColor({VideoColorMode::Cube, {}, "/tmp/look.cube", {}}, HdrFormat::SDR),
                  std::invalid_argument);
 }
 
 TEST(VideoColorResolution, StreamTableCreatesFileFallbackOnlyWhenAllStreamsMatch) {
     using namespace lfs::io::video;
 
-    std::map<VideoColorStreamKey, HdrFormat> formats;
+    VideoStreamSourceColors formats;
     formats[VideoColorStreamKey::make("/tmp/uniform.mp4", 0)] = HdrFormat::SDR;
     formats[VideoColorStreamKey::make("/tmp/uniform.mp4", 1)] = HdrFormat::SDR;
     formats[VideoColorStreamKey::make("/tmp/mixed.mp4", 0)] = HdrFormat::SDR;
@@ -282,7 +283,7 @@ TEST(VideoColorResolution, MixedHdrAndUntaggedContainerNeverLeaksHdrToUntaggedSt
     using namespace lfs::io::video;
 
     // Container with stream 0 = HDR10 and stream 1 = UNKNOWN (untagged).
-    std::map<VideoColorStreamKey, HdrFormat> mixed_unknown;
+    VideoStreamSourceColors mixed_unknown;
     mixed_unknown[VideoColorStreamKey::make("/tmp/mixed_untagged.mp4", 0)] = HdrFormat::HDR10;
     mixed_unknown[VideoColorStreamKey::make("/tmp/mixed_untagged.mp4", 1)] = HdrFormat::UNKNOWN;
 
@@ -298,7 +299,7 @@ TEST(VideoColorResolution, MixedHdrAndUntaggedContainerNeverLeaksHdrToUntaggedSt
     EXPECT_EQ(s1->hdr_format, HdrFormat::UNKNOWN);
 
     // Even if only stream 0 is recorded, explicit lookup for stream 1 must return nullopt (no HDR leak).
-    std::map<VideoColorStreamKey, HdrFormat> partial;
+    VideoStreamSourceColors partial;
     partial[VideoColorStreamKey::make("/tmp/partial.mp4", 0)] = HdrFormat::HDR10;
     const auto partial_table = buildVideoStreamColorTable(partial, VideoColorOptions::hdrToSdr());
     ASSERT_TRUE(partial_table.find("/tmp/partial.mp4", 0).has_value());
@@ -306,7 +307,7 @@ TEST(VideoColorResolution, MixedHdrAndUntaggedContainerNeverLeaksHdrToUntaggedSt
     ASSERT_TRUE(partial_table.find("/tmp/partial.mp4", -1).has_value());
 
     // Single UNKNOWN stream must not produce a file-level fallback entry.
-    std::map<VideoColorStreamKey, HdrFormat> only_unknown;
+    VideoStreamSourceColors only_unknown;
     only_unknown[VideoColorStreamKey::make("/tmp/unknown_only.mp4", 0)] = HdrFormat::UNKNOWN;
     const auto unknown_table = buildVideoStreamColorTable(only_unknown, VideoColorOptions::hdrToSdr());
     EXPECT_FALSE(unknown_table.find("/tmp/unknown_only.mp4", -1).has_value());

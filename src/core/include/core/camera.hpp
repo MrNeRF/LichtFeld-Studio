@@ -232,6 +232,8 @@ namespace lfs::core {
         };
         [[nodiscard]] SourceState source_state() const;
         std::filesystem::path mask_path() const;
+        std::vector<std::filesystem::path> extra_mask_paths() const;
+        std::vector<std::filesystem::path> all_mask_paths() const;
         std::filesystem::path depth_path() const;
         std::filesystem::path normal_path() const;
         void set_depth_path(std::filesystem::path path);
@@ -239,6 +241,7 @@ namespace lfs::core {
         // A project mask retains its cache-file lease independently of the document.
         void set_mask_path(std::filesystem::path path, std::optional<Uuid> asset_uuid = std::nullopt,
                            std::shared_ptr<const void> asset_owner = {});
+        void set_extra_mask_paths(std::vector<std::filesystem::path> paths);
         std::optional<Uuid> mask_asset_uuid() const;
         std::shared_ptr<const void> mask_asset_owner() const;
 
@@ -393,6 +396,7 @@ namespace lfs::core {
         Tensor normal_prior(int resize_factor, int max_width, const NormalPriorDecode& decode,
                             bool apply_undistortion, bool publish) const;
         std::filesystem::path _mask_path;
+        std::vector<std::filesystem::path> _extra_mask_paths;
         std::filesystem::path _depth_path;
         std::filesystem::path _normal_path;
         PriorSize _depth_prior_size;
@@ -427,6 +431,13 @@ namespace lfs::core {
         bool _cached_mask_binarize = true;
         bool _cached_mask_was_undistorted = false;
         MaskSampling _cached_mask_sampling = MaskSampling::Continuous;
+        struct MaskFileStamp {
+            std::uintmax_t size = 0;
+            std::int64_t mtime_ticks = 0;
+            bool operator==(const MaskFileStamp&) const = default;
+        };
+        std::optional<MaskFileStamp> _cached_primary_mask_stamp;
+        std::vector<MaskFileStamp> _cached_extra_mask_stamps;
         // Raw, pre-supplied in-memory mask (used by direct-scene plugins) —
         // takes precedence over _mask_path when set. Processed on first use.
         Tensor _in_memory_mask_raw;

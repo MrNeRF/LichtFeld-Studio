@@ -7,6 +7,7 @@
 #include "core/crop_polygon.hpp"
 #include "core/native_fs.hpp"
 #include "core/optimization_step_schedule.hpp"
+#include "io/filesystem_utils.hpp"
 
 #include "core/path_utils.hpp"
 #include "core/utc_time.hpp"
@@ -2603,6 +2604,8 @@ namespace lfs::io::project {
                 required<std::string>(value, "image_path", "SCNG", field);
             auto mask_path =
                 required<std::string>(value, "mask_path", "SCNG", field);
+            auto extra_mask_paths =
+                optional<std::vector<std::string>>(value, "extra_mask_paths", "SCNG", field);
             auto mask_asset_uuid = parse_optional_uuid(value, "mask_asset_uuid", "SCNG", field);
             auto depth_path =
                 required<std::string>(value, "depth_path", "SCNG", field);
@@ -2638,8 +2641,8 @@ namespace lfs::io::project {
             if (auto error =
                     first_error(uid, camera_id, focal_x, focal_y, center_x, center_y,
                                 model, camera_width, camera_height, image_width,
-                                image_height, image_name, image_path, mask_path, mask_asset_uuid,
-                                depth_path, normal_path, has_alpha, has_image,
+                                image_height, image_name, image_path, mask_path, extra_mask_paths,
+                                mask_asset_uuid, depth_path, normal_path, has_alpha, has_image,
                                 split, capture_seconds)) {
                 return std::move(*error);
             }
@@ -2673,6 +2676,7 @@ namespace lfs::io::project {
                 .image_name = std::move(*image_name),
                 .image_path = std::move(*image_path),
                 .mask_path = std::move(*mask_path),
+                .extra_mask_paths = extra_mask_paths->value_or(std::vector<std::string>{}),
                 .mask_asset_uuid = *mask_asset_uuid,
                 .depth_path = std::move(*depth_path),
                 .normal_path = std::move(*normal_path),
@@ -2716,6 +2720,8 @@ namespace lfs::io::project {
                 fields.emplace_back("sfm_observations", value.sfm_observation_count);
             if (value.mask_asset_uuid)
                 fields.emplace_back("mask_asset_uuid", value.mask_asset_uuid->to_string());
+            if (!value.extra_mask_paths.empty())
+                fields.emplace_back("extra_mask_paths", value.extra_mask_paths);
             return Json(std::move(fields));
         }
 
@@ -3437,6 +3443,17 @@ namespace lfs::io::project {
             };
             if (value.colmap_from_scene)
                 result["colmap_from_scene"] = true;
+            if (!value.camera_masks.empty()) {
+                Json::array_t arr;
+                arr.reserve(value.camera_masks.size());
+                for (const auto& cm : value.camera_masks) {
+                    arr.push_back(Json{
+                        {"camera", cm.camera},
+                        {"file", lfs::core::path_to_utf8(cm.file)},
+                    });
+                }
+                result["camera_masks"] = std::move(arr);
+            }
             return result;
         }
 
@@ -3510,6 +3527,39 @@ namespace lfs::io::project {
             result.invert_masks = *invert;
             result.mask_threshold = *threshold;
             result.centralize_dataset = std::move(*centralize);
+            if (const auto cm_it = value.find("camera_masks"); cm_it != value.end()) {
+                if (!cm_it->is_array()) {
+                    return fail<lfs::core::param::DatasetConfig>(
+                        lfs::ErrorCode::DataLoss,
+                        "The pending dataset parameters are invalid.",
+                        "PRMS.dataset.camera_masks must be an array", "PRMS", "dataset.camera_masks");
+                }
+                for (const auto& entry : *cm_it) {
+                    if (entry.is_object() && entry.contains("file") && entry["file"].is_string() &&
+                        (!entry.contains("camera") || entry["camera"].is_string())) {
+                        result.camera_masks.push_back(lfs::core::param::CameraMaskSpec{
+                            .camera = entry.contains("camera") ? entry["camera"].get<std::string>() : std::string{},
+                            .file = lfs::core::utf8_to_path(entry["file"].get<std::string>()),
+                        });
+                    } else if (entry.is_string()) {
+                        auto parsed = lfs::core::param::parse_camera_mask_spec(entry.get<std::string>());
+                        if (!parsed) {
+                            return fail<lfs::core::param::DatasetConfig>(
+                                lfs::ErrorCode::DataLoss,
+                                "The pending dataset parameters are invalid.",
+                                "PRMS.dataset.camera_masks contains an invalid spec", "PRMS",
+                                "dataset.camera_masks");
+                        }
+                        result.camera_masks.push_back(std::move(*parsed));
+                    } else {
+                        return fail<lfs::core::param::DatasetConfig>(
+                            lfs::ErrorCode::DataLoss,
+                            "The pending dataset parameters are invalid.",
+                            "PRMS.dataset.camera_masks entry must be an object with string 'file' or spec string",
+                            "PRMS", "dataset.camera_masks");
+                    }
+                }
+            }
             result.data_path.clear();
             result.output_path.clear();
             result.output_name.clear();
@@ -4343,6 +4393,8 @@ namespace lfs::io::project {
         const ReferencesChapter& references,
         const std::filesystem::path& project_root) {
         resolve_parameter_path_references(references, project_root, snapshot);
+        const auto saved_dataset_root = lfs::io::resolve_dataset_root(snapshot.dataset.data_path);
+        const auto saved_images_folder = snapshot.dataset.images;
 
         // Take the stored options and supply the resolved and command-line locations.
         auto dataset = std::move(snapshot.dataset);
@@ -4363,6 +4415,19 @@ namespace lfs::io::project {
         params.optimization = std::move(optimization);
 
         lfs::core::param::apply_explicit_training_overrides(params, params.overrides);
+        if (!params.overrides.has_dataset_key("camera_masks")) {
+            const auto effective_root = lfs::io::resolve_dataset_root(params.dataset.data_path);
+            lfs::io::rebase_camera_mask_specs(
+                params.dataset.camera_masks, saved_dataset_root, effective_root);
+            if (!effective_root.empty() && params.dataset.images != saved_images_folder) {
+                lfs::io::rebase_camera_mask_specs(
+                    params.dataset.camera_masks,
+                    effective_root / core::utf8_to_path(saved_images_folder),
+                    effective_root / core::utf8_to_path(params.dataset.images));
+            }
+        }
+        if (!params.overrides.has_optimization_key("mask_mode"))
+            (void)lfs::core::param::resolve_camera_mask_mode(params, false);
     }
 
     lfs::Result<std::vector<int>> disabled_camera_uids(const SceneGraphChapter& scene_graph) {

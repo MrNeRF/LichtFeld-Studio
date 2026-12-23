@@ -203,7 +203,8 @@ namespace lfs::training {
         }
 
         lfs::io::LoadParams evaluation_load_params(const lfs::core::Camera& camera,
-                                                   const lfs::core::param::TrainingParameters& params) {
+                                                   const lfs::core::param::TrainingParameters& params,
+                                                   std::shared_ptr<const lfs::io::video::CubeLut> input_lut) {
             lfs::io::LoadParams load_params;
             load_params.resize_factor = params.dataset.resize_factor;
             load_params.max_width = params.dataset.max_width;
@@ -220,6 +221,7 @@ namespace lfs::training {
             load_params.cuda_stream = lfs::core::getCurrentCUDAStream();
             if (camera.is_undistort_prepared() && !score_distorted_grid(params))
                 load_params.undistort = &camera.undistort_params();
+            load_params.input_lut = std::move(input_lut);
             return load_params;
         }
     } // namespace
@@ -242,7 +244,8 @@ namespace lfs::training {
                                                               const lfs::core::Camera& camera,
                                                               const lfs::core::param::TrainingParameters& params,
                                                               const bool undistort) {
-        auto load_params = evaluation_load_params(camera, params);
+        // The input LUT belongs to the dataset's photos; a test image already has the converted colors.
+        auto load_params = evaluation_load_params(camera, params, nullptr);
         if (!undistort)
             load_params.undistort = nullptr;
         if (load_params.output_uint8 &&
@@ -844,7 +847,7 @@ namespace lfs::training {
         const EvaluationMaskSources& mask_sources,
         const lfs::core::Tensor& background,
         const int warp_supersample, const bool depth_is_alpha_accumulated,
-        ParentRender* parent) {
+        ParentRender* parent, const std::shared_ptr<const lfs::io::video::CubeLut>& input_lut) {
         assert(warp_supersample >= 1);
         const auto* mesh = mask_sources.mesh;
         const auto* points = mask_sources.points;
@@ -872,7 +875,7 @@ namespace lfs::training {
                     image_loader = fallback_image_loader.get();
                 }
                 inputs.bit_depth = evaluation_bit_depth(camera.image_path(), params.optimization.eval_bit_depth);
-                const auto load_params = evaluation_load_params(camera, params);
+                const auto load_params = evaluation_load_params(camera, params, input_lut);
                 inputs.gt_image = image_loader->load_image_immediate(camera.image_path(), load_params);
                 if (!inputs.gt_image.is_valid() || inputs.gt_image.ndim() != 3 ||
                     inputs.gt_image.shape()[0] != 3)
@@ -995,6 +998,8 @@ namespace lfs::training {
                     camera.camera_model_type(), camera.image_name(), camera.image_path(),
                     camera.mask_path(), inputs.source_width, inputs.source_height,
                     camera.uid(), camera.camera_id(), camera.depth_path(), camera.normal_path());
+                if (auto extras = camera.extra_mask_paths(); !extras.empty())
+                    scoped_camera->set_extra_mask_paths(std::move(extras));
                 render_camera = &*scoped_camera;
                 const auto [fx, fy, cx, cy] = render_camera->get_intrinsics();
                 geometry = {
@@ -1273,16 +1278,17 @@ namespace lfs::training {
         core::Camera& camera, const core::param::TrainingParameters& params,
         const EvaluationRenderFn& render, const EvaluationViewInputs* cached_inputs,
         lfs::io::PipelinedImageLoader* image_loader, const EvaluationMaskSources& mask_sources,
-        const core::Tensor& background, int warp_supersample) {
+        const core::Tensor& background, int warp_supersample,
+        const std::shared_ptr<const lfs::io::video::CubeLut>& input_lut) {
         // An individual live preview has only one chart available.
         if (camera.is_undistort_prepared() && is_view(camera.undistort_params()) && score_distorted_grid(params)) {
             auto local = params;
             local.optimization.eval_space = core::param::EvalSpace::Undistorted;
             return prepare_view(camera, local, render, cached_inputs, image_loader, mask_sources, background,
-                                warp_supersample, false, nullptr);
+                                warp_supersample, false, nullptr, input_lut);
         }
         return prepare_view(camera, params, render, cached_inputs, image_loader, mask_sources, background,
-                            warp_supersample, false, nullptr);
+                            warp_supersample, false, nullptr, input_lut);
     }
 
     std::optional<float> mean_normal_angle_deg(
@@ -1894,6 +1900,7 @@ namespace lfs::training {
             throw std::runtime_error("Evaluation is not enabled");
         }
 
+        const auto& input_lut = val_dataset->get_input_lut();
         std::unique_ptr<lfs::io::PipelinedImageLoader> fallback_image_loader;
         if (!image_loader) {
             fallback_image_loader = make_eval_image_loader(_params);
@@ -1964,7 +1971,7 @@ namespace lfs::training {
         // Start decoding the first reference photograph while LPIPS weights/events initialize.
         if (val_dataset_size > 0 && image_loader) {
             const auto* const first = val_dataset->get_camera(0);
-            image_loader->decode_ahead(first->image_path(), evaluation_load_params(*first, _params));
+            image_loader->decode_ahead(first->image_path(), evaluation_load_params(*first, _params, input_lut));
         }
 
         if (!_lpips_load_attempted && _lpips_weights_preparer) {
@@ -2041,7 +2048,7 @@ namespace lfs::training {
                 image_loader,
                 mask_sources(),
                 background,
-                source.warp_supersample, source.depth_is_alpha_accumulated, parent);
+                source.warp_supersample, source.depth_is_alpha_accumulated, parent, input_lut);
             if (parent) {
                 const auto& diag = parent->stitched;
                 raw_error += diag.raw_error;
@@ -2060,7 +2067,7 @@ namespace lfs::training {
             // The next reference decodes on the host while this view is scored; its upload waits for its turn.
             if (!parent && image_idx + 1 < val_dataset_size) {
                 const auto* const next = val_dataset->get_camera(image_idx + 1);
-                image_loader->decode_ahead(next->image_path(), evaluation_load_params(*next, _params));
+                image_loader->decode_ahead(next->image_path(), evaluation_load_params(*next, _params, input_lut));
             }
             if (!prepared) {
                 LOG_WARN("Eval: skipping camera '{}' (view preparation failed: {})",

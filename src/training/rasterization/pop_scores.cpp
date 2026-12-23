@@ -4,6 +4,7 @@
 #include "fastgs/rasterization/include/pop_scores.h"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "fast_rasterizer.hpp"
+#include "gsplat/Ops.h"
 #include "gsplat/PopScores.h"
 #include "gsplat_rasterizer.hpp"
 #include <format>
@@ -30,7 +31,8 @@ namespace lfs::training {
             }));
         }
         lfs::Status validate_pop(const core::Tensor& scores, size_t n, uint32_t width, uint32_t height,
-                                 const core::Tensor& background, const core::Tensor& image) {
+                                 const core::Tensor& background, const core::Tensor& image,
+                                 uint32_t bg_channels = 3u) {
             if (!scores.is_valid() || scores.ndim() != 2 || scores.shape()[0] != n || scores.shape()[1] != sizeof(double) ||
                 scores.dtype() != core::DataType::UInt8 || scores.device() != core::Device::CUDA || !scores.is_contiguous() ||
                 reinterpret_cast<uintptr_t>(scores.data_ptr()) % alignof(double) != 0)
@@ -44,13 +46,15 @@ namespace lfs::training {
             for (const auto* tensor : {&background, &image}) {
                 if (!tensor->is_valid() || tensor->is_empty())
                     continue;
-                const size_t expected = tensor == &image ? 3 * pixels : 3;
+                const size_t expected = tensor == &image
+                                            ? static_cast<size_t>(bg_channels) * pixels
+                                            : static_cast<size_t>(bg_channels);
                 if (tensor->device() != core::Device::CUDA || tensor->dtype() != core::DataType::Float32 ||
                     !tensor->is_contiguous() || tensor->numel() != expected ||
-                    (tensor == &image && (tensor->ndim() != 3 || tensor->shape()[0] != 3 ||
+                    (tensor == &image && (tensor->ndim() != 3 || tensor->shape()[0] != bg_channels ||
                                           tensor->shape()[1] != height || tensor->shape()[2] != width)))
-                    return invalid_pop(std::format("background must be contiguous CUDA Float32 with {} elements and image layout [3,{},{}] (numel={}, ndim={}, dtype={}, device={})",
-                                                   expected, height, width, tensor->numel(), tensor->ndim(), core::dtype_name(tensor->dtype()), int(tensor->device())));
+                    return invalid_pop(std::format("background must be contiguous CUDA Float32 with {} elements and image layout [{},{},{}] (numel={}, ndim={}, dtype={}, device={})",
+                                                   expected, bg_channels, height, width, tensor->numel(), tensor->ndim(), core::dtype_name(tensor->dtype()), int(tensor->device())));
             }
             return {};
         }
@@ -87,11 +91,17 @@ namespace lfs::training {
     }
 
     lfs::Status gsplat_accumulate_pop_scores(const GsplatRasterizeContext& ctx, core::Tensor& scores) try {
-        if (auto status = validate_pop(scores, ctx.N, ctx.image_width, ctx.image_height, ctx.bg_color, ctx.bg_image); !status)
-            return status;
+        const bool batched = !ctx.batches.empty();
+        const bool has_list = batched
+                                  ? (ctx.means2d_ptr && ctx.radii_ptr && ctx.depths_ptr &&
+                                     ctx.tiles_per_gauss_ptr && ctx.tile_offsets_ptr &&
+                                     ctx.tile_width > 0 && ctx.tile_height > 0)
+                                  : (ctx.tile_offsets_ptr && ctx.flatten_ids_ptr);
         if (ctx.channels < 3 || ctx.channels > 4 || ctx.tile_size == 0 || ctx.n_isects < 0 || !ctx.viewmat_ptr || !ctx.K_ptr ||
-            (ctx.n_isects > 0 && (!ctx.colors_ptr || !ctx.tile_offsets_ptr || !ctx.flatten_ids_ptr)))
-            return invalid_pop(std::format("gsplat RGB context must be live (channels={}, tile_size={}, intersections={})", ctx.channels, ctx.tile_size, ctx.n_isects));
+            (ctx.n_isects > 0 && (!ctx.colors_ptr || !has_list)))
+            return invalid_pop(std::format("gsplat RGB context must be live (channels={}, tile_size={}, intersections={}, batched={})", ctx.channels, ctx.tile_size, ctx.n_isects, batched));
+        if (auto status = validate_pop(scores, ctx.N, ctx.image_width, ctx.image_height, ctx.bg_color, ctx.bg_image, ctx.channels); !status)
+            return status;
         if (ctx.n_isects == 0)
             return {};
         for (const auto* tensor : {&ctx.means, &ctx.quats, &ctx.scales, &ctx.opacities}) {
@@ -102,14 +112,55 @@ namespace lfs::training {
                 return invalid_pop(std::format("gsplat input must be contiguous CUDA Float32 with {} elements (valid={}, numel={})", expected,
                                                tensor->is_valid(), tensor->is_valid() ? tensor->numel() : 0));
         }
-        const gsplat_lfs::PopScoreInputs inputs{
-            ctx.means.ptr<float>(), ctx.quats.ptr<float>(), ctx.scales.ptr<float>(), ctx.opacities.ptr<float>(), ctx.compensations_ptr, ctx.dilations_ptr, ctx.colors_ptr,
-            optional_float(ctx.bg_color), optional_float(ctx.bg_image), ctx.viewmat_ptr, ctx.K_ptr,
-            ctx.radial_ptr, ctx.tangential_ptr, ctx.thin_prism_ptr, ctx.tile_offsets_ptr, ctx.flatten_ids_ptr,
-            ctx.image_width, ctx.image_height, ctx.tile_size, ctx.channels, ctx.camera_model};
+        gsplat_lfs::PopScoreInputs inputs{
+            ctx.means.ptr<float>(),
+            ctx.quats.ptr<float>(),
+            ctx.scales.ptr<float>(),
+            ctx.opacities.ptr<float>(),
+            ctx.compensations_ptr,
+            ctx.dilations_ptr,
+            ctx.colors_ptr,
+            optional_float(ctx.bg_color),
+            optional_float(ctx.bg_image),
+            ctx.viewmat_ptr,
+            ctx.K_ptr,
+            ctx.radial_ptr,
+            ctx.tangential_ptr,
+            ctx.thin_prism_ptr,
+            ctx.tile_offsets_ptr,
+            ctx.flatten_ids_ptr,
+            ctx.image_width,
+            ctx.image_height,
+            ctx.tile_size,
+            ctx.channels,
+            ctx.camera_model,
+            {}};
         const auto stream = core::prepare_inputs_for_stream({&scores, &ctx.means, &ctx.quats, &ctx.scales, &ctx.opacities}, ctx.stream ? ctx.stream : core::getCurrentCUDAStream());
         prepare_background(ctx.bg_color, ctx.bg_image, stream);
-        gsplat_lfs::launch_pop_scores(inputs, reinterpret_cast<double*>(scores.data_ptr()), stream);
+        if (!batched) {
+            gsplat_lfs::launch_pop_scores(inputs, reinterpret_cast<double*>(scores.data_ptr()), stream);
+            gsplat_lfs::record_intersect_scratch_use(stream);
+        } else {
+            for (const auto& saved : ctx.batches) {
+                if (saved.count == 0)
+                    continue;
+                const auto batch = gsplat_lfs::intersect_tile(
+                    ctx.means2d_ptr, ctx.radii_ptr, ctx.depths_ptr, nullptr, nullptr,
+                    1u, ctx.N, ctx.tile_size, ctx.tile_width, ctx.tile_height, true,
+                    ctx.tiles_per_gauss_ptr, stream, ctx.tile_offsets_ptr, saved.tiles,
+                    ctx.conics_ptr, ctx.tuner_exact_sort_capacity,
+                    static_cast<size_t>(saved.count));
+                if (batch.n_isects != saved.count || batch.n_sort <= 0) {
+                    return invalid_pop(std::format(
+                        "gsplat batched PopScores replay mismatch (expected={}, actual={}, n_sort={})",
+                        saved.count, batch.n_isects, batch.n_sort));
+                }
+                inputs.ids = batch.flatten_ids;
+                inputs.tiles = saved.tiles;
+                gsplat_lfs::launch_pop_scores(inputs, reinterpret_cast<double*>(scores.data_ptr()), stream);
+                gsplat_lfs::record_intersect_scratch_use(stream);
+            }
+        }
         scores.set_stream(stream);
         return {};
     } catch (const lfs::Exception& e) {

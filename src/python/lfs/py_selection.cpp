@@ -532,6 +532,51 @@ namespace lfs::python {
             "frustum_half_width is 0 for a range across the whole viewport.");
 
         sel.def(
+            "set_depth_filter_enabled", [](bool enabled) {
+                if (auto* const tool = get_selection_tool()) {
+                    const bool was_tool_enabled = tool->isDepthFilterEnabled();
+                    const auto* const rm = get_rm();
+                    const bool was_render_enabled = rm && rm->getSettings().depth_filter_enabled;
+                    if (enabled && was_render_enabled && (!tool->isEnabled() || was_tool_enabled)) {
+                        return;
+                    }
+                    if (enabled && !was_tool_enabled) {
+                        tool->toggleDepthFilter();
+                    } else {
+                        tool->setDepthFilterEnabled(enabled);
+                    }
+                    if (!tool->isEnabled() || was_render_enabled != enabled) {
+                        tool->syncDepthFilterToRenderSettings();
+                    }
+                    lfs::python::markProjectSessionChapterCommitted("VIEW");
+                    return;
+                }
+                const auto [was_enabled, depth_near, depth_far, half_width] = read_python_depth_filter_range();
+                (void)was_enabled;
+                apply_python_depth_filter(enabled, depth_near, depth_far, half_width);
+            },
+            nb::arg("enabled"), "Enable or disable the selection depth filter, initializing a sane scene-aware range on first enable.");
+
+        sel.def(
+            "get_depth_filter_reference_distance", []() -> float {
+                if (const auto* const tool = get_selection_tool()) {
+                    return tool->getDepthFilterReferenceDistance();
+                }
+                if (auto* const gm = get_gui_manager(); gm && gm->getViewer()) {
+                    const auto& vp = gm->getViewer()->getViewport();
+                    float ref_dist = glm::length(vp.camera.home_pivot - vp.camera.home_t);
+                    if (!std::isfinite(ref_dist) || ref_dist <= 1.0e-4f) {
+                        ref_dist = glm::length(vp.camera.pivot - vp.camera.t);
+                    }
+                    if (std::isfinite(ref_dist) && ref_dist > 1.0e-4f) {
+                        return std::clamp(ref_dist, 0.02f, 500.0f);
+                    }
+                }
+                return vis::kDefaultDepthFilterHomeDistance;
+            },
+            "Return the owner viewport's stable scene-scale reference distance for depth filter sliders.");
+
+        sel.def(
             "is_depth_filter_orthographic", []() -> bool {
                 if (const auto* const tool = get_selection_tool()) {
                     return tool->isDepthFilterOrthographic();

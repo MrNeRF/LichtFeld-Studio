@@ -1251,6 +1251,11 @@ elseif(WIN32)
             RUNTIME_OUTPUT_DIRECTORY              "${CMAKE_BINARY_DIR}/$<CONFIG>"
         )
     endif()
+    # Match Linux's 8 MiB default stack reservation so worker threads (std::thread inherits
+    # the executable's SizeOfStackReserve) do not hit Windows' 1 MiB default limit.
+    if(MSVC)
+        target_link_options(${PROJECT_NAME} PRIVATE "/STACK:8388608")
+    endif()
 endif()
 
 if(UNIX)

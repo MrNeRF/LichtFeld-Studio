@@ -1088,6 +1088,7 @@ namespace lfs::core {
                 std::move(opacity_tensor),
                 1.0f // scene_scale
             );
+            result->set_antialiased(input.is_antialiased());
 
             // Populate SplatLodTree
             auto lod_tree = std::make_unique<SplatLodTree>();

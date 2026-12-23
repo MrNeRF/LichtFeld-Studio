@@ -122,7 +122,8 @@ class CaptureExpandedPreview(Panel):
                len(s.sam_points.get(seed, ())) if seed is not None else 0,
                s.sam_boxes.get(seed) if seed is not None else None,
                tuple(sorted(s.mask_range_status.items())),
-               s.tracked_mask_count(), s._people_ui_key())
+               s.tracked_mask_count(), s._people_ui_key(),
+               s._operator_mask_ui_key() if hasattr(s, "_operator_mask_ui_key") else ())
         if key == self._frame_key:
             if cursor_changed:
                 self._handle.request_update()

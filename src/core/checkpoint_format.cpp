@@ -108,6 +108,58 @@ namespace lfs::core {
             return header;
         }
 
+        nlohmann::json read_checkpoint_params_json_object(
+            std::istream& stream,
+            const CheckpointHeader& header) {
+            if (header.params_json_size == 0) {
+                return nlohmann::json::object();
+            }
+            stream.seekg(static_cast<std::streamoff>(header.params_json_offset));
+            if (!stream) {
+                throw std::runtime_error("Invalid checkpoint: cannot seek to parameter JSON");
+            }
+            std::string params_str(header.params_json_size, '\0');
+            serialization_detail::read_exact(stream, params_str.data(), params_str.size(), "checkpoint parameters");
+            return params_str.empty() ? nlohmann::json::object() : nlohmann::json::parse(params_str);
+        }
+
+        bool extract_checkpoint_antialiased(const nlohmann::json& params_json) {
+            if (!params_json.is_object()) {
+                throw std::runtime_error("Invalid checkpoint parameters: root must be an object");
+            }
+            if (const auto explicit_aa = params_json.find("antialiased"); explicit_aa != params_json.end()) {
+                if (!explicit_aa->is_boolean()) {
+                    throw std::runtime_error("Invalid checkpoint parameters: antialiased must be a boolean");
+                }
+                return explicit_aa->get<bool>();
+            }
+            const nlohmann::json* opt = &params_json;
+            if (const auto it = params_json.find("optimization"); it != params_json.end()) {
+                if (!it->is_object()) {
+                    throw std::runtime_error("Invalid checkpoint parameters: optimization must be an object");
+                }
+                opt = &(*it);
+            }
+            if (const auto gut = opt->find("gut"); gut != opt->end()) {
+                if (!gut->is_boolean()) {
+                    throw std::runtime_error("Invalid checkpoint parameters: gut must be a boolean");
+                }
+                if (gut->get<bool>() && !opt->contains("calibration_correction")) {
+                    // Released builds through v0.5.4.2 trained GUT without mip filtering
+                    // even when mip_filter was enabled. v0.5.4.3+ (which serialize
+                    // calibration_correction) apply mip_filter to GUT.
+                    return false;
+                }
+            }
+            if (const auto mip = opt->find("mip_filter"); mip != opt->end()) {
+                if (!mip->is_boolean()) {
+                    throw std::runtime_error("Invalid checkpoint parameters: mip_filter must be a boolean");
+                }
+                return mip->get<bool>();
+            }
+            return false;
+        }
+
     } // namespace
 
     std::expected<void, std::string> validate_checkpoint_header(
@@ -205,6 +257,9 @@ namespace lfs::core {
             if (splat.get_max_sh_degree() != header->sh_degree)
                 return std::unexpected("Invalid checkpoint: model SH degree does not match header");
 
+            const auto params_json = read_checkpoint_params_json_object(file, *header);
+            splat.set_antialiased(extract_checkpoint_antialiased(params_json));
+
             LOG_DEBUG("SplatData loaded: {} Gaussians, iter {}", header->num_gaussians, header->iteration);
             return splat;
 
@@ -235,6 +290,10 @@ namespace lfs::core {
             if (splat.get_max_sh_degree() != header->sh_degree)
                 return std::unexpected("Invalid checkpoint: model SH degree does not match header");
 
+            const auto model_end = stream.tellg();
+            const auto params_json = read_checkpoint_params_json_object(stream, *header);
+            splat.set_antialiased(extract_checkpoint_antialiased(params_json));
+
             if (playback_rows || playback_range) {
                 std::vector<TemporalSplatRow> rows;
                 std::optional<TemporalSplatTimeRange> range;
@@ -244,18 +303,13 @@ namespace lfs::core {
                     const bool legacy = header->version == CHECKPOINT_VERSION_HAS_TEMPORAL_MOTION;
                     const uint64_t bytes = uint64_t{header->num_gaussians} * sizeof(TemporalSplatRow);
                     const uint64_t block = bytes + (legacy ? sizeof(TensorFileHeader) + 2 * sizeof(uint64_t) : 0);
-                    const auto model_end = stream.tellg();
                     if (model_end < 0 || header->params_json_offset > file_size || header->params_json_offset < 3 * block ||
                         header->params_json_offset - 3 * block < static_cast<uint64_t>(model_end))
                         return std::unexpected("Invalid checkpoint: truncated temporal motion block");
                     uint64_t motion_offset = header->params_json_offset - 3 * block;
                     // v5 and original v6 files use the fixed trailer. New v6
                     // writers also record the actual cursor and training times.
-                    stream.seekg(header->params_json_offset);
-                    std::string json(header->params_json_size, '\0');
-                    serialization_detail::read_exact(stream, json.data(), json.size(), "checkpoint parameters");
-                    const auto params = json.empty() ? nlohmann::json::object() : nlohmann::json::parse(json);
-                    if (const auto it = params.find("temporal_playback"); it != params.end()) {
+                    if (const auto it = params_json.find("temporal_playback"); it != params_json.end()) {
                         if (!it->at("motion_offset").is_number_unsigned())
                             return std::unexpected("Invalid checkpoint: inconsistent temporal motion offset");
                         const auto recorded_offset = it->at("motion_offset").get<uint64_t>();
@@ -280,6 +334,7 @@ namespace lfs::core {
                 if (playback_rows)
                     *playback_rows = std::move(rows);
             }
+
             LOG_DEBUG("SplatData loaded from bounded CKPT: {} Gaussians, iter {}",
                       header->num_gaussians, header->iteration);
             return splat;
@@ -433,6 +488,13 @@ namespace lfs::core {
         }
         validate_splat_composition(base_params);
         return base_params;
+    }
+
+    bool parse_checkpoint_antialiased_json(const std::string_view json_text) {
+        if (json_text.empty()) {
+            return false;
+        }
+        return extract_checkpoint_antialiased(nlohmann::json::parse(json_text));
     }
 
 } // namespace lfs::core

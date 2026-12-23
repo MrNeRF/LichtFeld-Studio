@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #pragma once
+#include "lfs/kernels/float_image_view.hpp"
 #include <cstdint>
 #include <cuda_runtime.h>
 
@@ -45,7 +46,7 @@ namespace lfs::training::kernels {
      * is a channel-mean map with shape [N, 1, H, W].
      */
     void launch_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const float* img2,
         const float* ssim_map,
         float ssim_weight,
@@ -56,7 +57,7 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr);
 
     void launch_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const uint8_t* img2,
         const float* ssim_map,
         float ssim_weight,
@@ -74,7 +75,7 @@ namespace lfs::training::kernels {
      * `temp_buffer` must provide room for 2 * min(1024, total_pixels/256) floats.
      */
     void launch_masked_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const float* img2,
         const float* ssim_map,
         const float* mask,
@@ -86,7 +87,7 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr, float denominator = 0.0f);
 
     void launch_masked_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const float* img2,
         const float* ssim_map,
         const uint8_t* mask,
@@ -98,7 +99,7 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr, float denominator = 0.0f);
 
     void launch_masked_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const uint8_t* img2,
         const float* ssim_map,
         const float* mask,
@@ -110,7 +111,7 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr, float denominator = 0.0f);
 
     void launch_masked_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const uint8_t* img2,
         const float* ssim_map,
         const uint8_t* mask,

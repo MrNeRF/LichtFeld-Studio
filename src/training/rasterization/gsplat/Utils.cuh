@@ -82,34 +82,131 @@ namespace gsplat_lfs {
         return vec3(expf(raw.x), expf(raw.y), expf(raw.z));
     }
 
+    inline __device__ float safe_hypot2(const float a, const float b) {
+        const float aa = fabsf(a);
+        const float bb = fabsf(b);
+        const float hi = fmaxf(aa, bb);
+        if (!(hi > 0.0f) || !isfinite(hi))
+            return hi;
+        const float r = fminf(aa, bb) / hi;
+        return hi * sqrtf(1.0f + r * r);
+    }
+
     // The mip filter's low-pass: every squared scale grows by the world variance sigma2 of the camera and splat.
+    // Rescaled via safe_hypot2 so extreme scales (e.g. 1e20) never overflow when squared in FP32.
     inline __device__ vec3 dilated_scale(const vec3 scale, const float sigma2) {
-        return glm::sqrt(scale * scale + sigma2);
+        if (!(sigma2 > 0.0f) || !isfinite(sigma2))
+            return scale;
+        const float sigma = sqrtf(sigma2);
+        return vec3(
+            safe_hypot2(scale.x, sigma),
+            safe_hypot2(scale.y, sigma),
+            safe_hypot2(scale.z, sigma));
     }
 
     inline __device__ mat3 inverse_scale_matrix(const vec3 scale) {
         return mat3(1.0f / scale[0], 0.f, 0.f, 0.f, 1.0f / scale[1], 0.f, 0.f, 0.f, 1.0f / scale[2]);
     }
 
-    inline __device__ int32_t chw_pix(const uint32_t channel,
-                                      const int32_t pix_id,
+    inline __device__ int64_t chw_pix(const uint32_t channel,
+                                      const int64_t pix_id,
                                       const uint32_t image_height,
                                       const uint32_t image_width) {
-        return static_cast<int32_t>(channel * image_height * image_width) + pix_id;
+        return static_cast<int64_t>(channel) *
+                   static_cast<int64_t>(image_height) *
+                   static_cast<int64_t>(image_width) +
+               pix_id;
     }
 
     ///////////////////////////////
     // Quaternion
     ///////////////////////////////
 
+    // Exact power-of-two rescaling factor keeping |m * s| inside [2^-64, 2^+64] so
+    // reciprocals never flush to zero under --use_fast_math (FTZ) or overflow fp32.
+    inline __device__ float safe_rescale_factor(const float m) {
+        return m > 0x1.0p+64f ? 0x1.0p-64f : (m < 0x1.0p-64f ? 0x1.0p+64f : 1.0f);
+    }
+
+    inline __device__ float decode_scaled_f32(const uint32_t u, const int shift_exp) {
+        const uint32_t abs_u = u & 0x7fffffffu;
+        if (abs_u == 0u)
+            return 0.0f;
+        const float sign = (u & 0x80000000u) ? -1.0f : 1.0f;
+        const int raw_exp = static_cast<int>((abs_u >> 23) & 0xffu);
+        const uint32_t mant = abs_u & 0x007fffffu;
+        if (raw_exp == 0) {
+            // Subnormal: (-1)^s * mant * 2^-149; shift into normal range before any FP32 op (FTZ-proof).
+            return ldexpf(sign * __uint2float_rn(mant), shift_exp - 149);
+        }
+        return ldexpf(sign * __uint2float_rn(0x00800000u | mant), raw_exp - 150 + shift_exp);
+    }
+
+    // Exact FTZ-proof conversion of IEEE-754 float bits to double (avoids cvt.ftz.f64.f32 under --use_fast_math).
+    inline __device__ double decode_exact_f64(const uint32_t u) {
+        const uint32_t abs_u = u & 0x7fffffffu;
+        if (abs_u == 0u)
+            return 0.0;
+        const double sign = (u & 0x80000000u) ? -1.0 : 1.0;
+        const int raw_exp = static_cast<int>((abs_u >> 23) & 0xffu);
+        const uint32_t mant = abs_u & 0x007fffffu;
+        if (raw_exp == 0)
+            return ldexp(sign * static_cast<double>(mant), -149);
+        return ldexp(sign * static_cast<double>(0x00800000u | mant), raw_exp - 150);
+    }
+
+    // FTZ-proof rescaled quaternion normalization covering the full finite nonzero IEEE-754 float range,
+    // including subnormals (e.g. 1e-40f) and extreme magnitudes (e.g. 1e38f), while rejecting NaN/Inf/zero.
+    inline __device__ bool normalize_quat_safe(
+        const vec4 quat,
+        vec4& out,
+        int* out_q_exp = nullptr,
+        float* out_inv_qu = nullptr) {
+        const uint32_t u0 = __float_as_uint(quat[0]);
+        const uint32_t u1 = __float_as_uint(quat[1]);
+        const uint32_t u2 = __float_as_uint(quat[2]);
+        const uint32_t u3 = __float_as_uint(quat[3]);
+        const uint32_t a0 = u0 & 0x7fffffffu;
+        const uint32_t a1 = u1 & 0x7fffffffu;
+        const uint32_t a2 = u2 & 0x7fffffffu;
+        const uint32_t a3 = u3 & 0x7fffffffu;
+        if (a0 >= 0x7f800000u || a1 >= 0x7f800000u || a2 >= 0x7f800000u || a3 >= 0x7f800000u)
+            return false;
+        const uint32_t max_bits = max(max(a0, a1), max(a2, a3));
+        if (max_bits == 0u)
+            return false;
+        const int max_exp = static_cast<int>((max_bits >> 23) & 0xffu);
+        int q_exp = 0; // frexpf-equivalent exponent: max_i |quat[i]| * 2^(-q_exp) in [0.5, 1.0).
+        if (max_exp > 0) {
+            q_exp = max_exp - 126;
+        } else {
+            const uint32_t max_mant = max_bits & 0x007fffffu;
+            q_exp = (31 - __clz(max_mant)) - 148;
+        }
+        const vec4 qu(
+            decode_scaled_f32(u0, -q_exp),
+            decode_scaled_f32(u1, -q_exp),
+            decode_scaled_f32(u2, -q_exp),
+            decode_scaled_f32(u3, -q_exp));
+        const float inv_norm = rsqrtf(glm::dot(qu, qu));
+        out = qu * inv_norm;
+        if (!isfinite(out[0]) || !isfinite(out[1]) || !isfinite(out[2]) || !isfinite(out[3]))
+            return false;
+        if (out_q_exp != nullptr)
+            *out_q_exp = q_exp;
+        if (out_inv_qu != nullptr)
+            *out_inv_qu = inv_norm;
+        return true;
+    }
+
     inline __device__ mat3 quat_to_rotmat(const vec4 quat) {
-        float w = quat[0], x = quat[1], y = quat[2], z = quat[3];
-        // normalize
-        float inv_norm = rsqrt(x * x + y * y + z * z + w * w);
-        x *= inv_norm;
-        y *= inv_norm;
-        z *= inv_norm;
-        w *= inv_norm;
+        vec4 qn;
+        if (!normalize_quat_safe(quat, qn))
+            return mat3(1.0f);
+        const float w = qn[0];
+        const float x = qn[1];
+        const float y = qn[2];
+        const float z = qn[3];
         float x2 = x * x, y2 = y * y, z2 = z * z;
         float xy = x * y, xz = x * z, yz = y * z;
         float wx = w * x, wy = w * y, wz = w * z;
@@ -126,28 +223,57 @@ namespace gsplat_lfs {
         );
     }
 
+    // Overflow- and FTZ-safe VJP for R(quat) given pre-scaled v_R = uR * 2^vr_exp (entries of uR O(1)).
+    // Combines the exponent of v_R with 1/|quat| before reconstructing fp32 dq so extreme anisotropic
+    // inverse-scale products never overflow v_R before dividing by |quat|.
+    inline __device__ void
+    quat_to_rotmat_vjp_scaled(const vec4 quat, const mat3 uR, const int vr_exp, vec4& v_quat) {
+        vec4 qn;
+        int q_exp = 0;
+        float inv_qu = 0.0f;
+        if (!normalize_quat_safe(quat, qn, &q_exp, &inv_qu))
+            return;
+        const float w = qn[0], x = qn[1], y = qn[2], z = qn[3];
+
+        const vec4 v_qn(
+            2.f * (x * (uR[1][2] - uR[2][1]) + y * (uR[2][0] - uR[0][2]) +
+                   z * (uR[0][1] - uR[1][0])),
+            2.f *
+                (-2.f * x * (uR[1][1] + uR[2][2]) + y * (uR[0][1] + uR[1][0]) +
+                 z * (uR[0][2] + uR[2][0]) + w * (uR[1][2] - uR[2][1])),
+            2.f * (x * (uR[0][1] + uR[1][0]) - 2.f * y * (uR[0][0] + uR[2][2]) +
+                   z * (uR[1][2] + uR[2][1]) + w * (uR[2][0] - uR[0][2])),
+            2.f * (x * (uR[0][2] + uR[2][0]) + y * (uR[1][2] + uR[2][1]) -
+                   2.f * z * (uR[0][0] + uR[1][1]) + w * (uR[0][1] - uR[1][0])));
+
+        const vec4 base = (v_qn - glm::dot(v_qn, qn) * qn) * inv_qu;
+        const int net_exp = vr_exp - q_exp;
+        const vec4 dq(
+            ldexpf(base[0], net_exp),
+            ldexpf(base[1], net_exp),
+            ldexpf(base[2], net_exp),
+            ldexpf(base[3], net_exp));
+        if (isfinite(dq[0]) && isfinite(dq[1]) && isfinite(dq[2]) && isfinite(dq[3])) {
+            v_quat += dq;
+        }
+    }
+
     inline __device__ void
     quat_to_rotmat_vjp(const vec4 quat, const mat3 v_R, vec4& v_quat) {
-        float w = quat[0], x = quat[1], y = quat[2], z = quat[3];
-        // normalize
-        float inv_norm = rsqrt(x * x + y * y + z * z + w * w);
-        x *= inv_norm;
-        y *= inv_norm;
-        z *= inv_norm;
-        w *= inv_norm;
-        vec4 v_quat_n = vec4(
-            2.f * (x * (v_R[1][2] - v_R[2][1]) + y * (v_R[2][0] - v_R[0][2]) +
-                   z * (v_R[0][1] - v_R[1][0])),
-            2.f *
-                (-2.f * x * (v_R[1][1] + v_R[2][2]) + y * (v_R[0][1] + v_R[1][0]) +
-                 z * (v_R[0][2] + v_R[2][0]) + w * (v_R[1][2] - v_R[2][1])),
-            2.f * (x * (v_R[0][1] + v_R[1][0]) - 2.f * y * (v_R[0][0] + v_R[2][2]) +
-                   z * (v_R[1][2] + v_R[2][1]) + w * (v_R[2][0] - v_R[0][2])),
-            2.f * (x * (v_R[0][2] + v_R[2][0]) + y * (v_R[1][2] + v_R[2][1]) -
-                   2.f * z * (v_R[0][0] + v_R[1][1]) + w * (v_R[0][1] - v_R[1][0])));
-
-        vec4 quat_n = vec4(w, x, y, z);
-        v_quat += (v_quat_n - glm::dot(v_quat_n, quat_n) * quat_n) * inv_norm;
+        const float vr_max = fmaxf(
+            fmaxf(fmaxf(fabsf(v_R[0][0]), fabsf(v_R[0][1])), fabsf(v_R[0][2])),
+            fmaxf(
+                fmaxf(fmaxf(fabsf(v_R[1][0]), fabsf(v_R[1][1])), fabsf(v_R[1][2])),
+                fmaxf(fmaxf(fabsf(v_R[2][0]), fabsf(v_R[2][1])), fabsf(v_R[2][2]))));
+        if (!(vr_max > 0.0f) || !isfinite(vr_max))
+            return;
+        int vr_exp = 0;
+        (void)frexpf(vr_max, &vr_exp);
+        const mat3 uR(
+            vec3(ldexpf(v_R[0][0], -vr_exp), ldexpf(v_R[0][1], -vr_exp), ldexpf(v_R[0][2], -vr_exp)),
+            vec3(ldexpf(v_R[1][0], -vr_exp), ldexpf(v_R[1][1], -vr_exp), ldexpf(v_R[1][2], -vr_exp)),
+            vec3(ldexpf(v_R[2][0], -vr_exp), ldexpf(v_R[2][1], -vr_exp), ldexpf(v_R[2][2], -vr_exp)));
+        quat_to_rotmat_vjp_scaled(quat, uR, vr_exp, v_quat);
     }
 
     inline __device__ void quat_scale_to_preci_half_vjp(
@@ -161,7 +287,6 @@ namespace gsplat_lfs {
         // grad inputs
         vec4& v_quat,
         vec3& v_scale) {
-        float w = quat[0], x = quat[1], y = quat[2], z = quat[3];
         float sx = 1.0f / scale[0], sy = 1.0f / scale[1], sz = 1.0f / scale[2];
 
         // M = R * S
@@ -180,6 +305,111 @@ namespace gsplat_lfs {
         v_scale[2] +=
             -sz * sz *
             (R[2][0] * v_M[2][0] + R[2][1] * v_M[2][1] + R[2][2] * v_M[2][2]);
+    }
+
+    // Direct log-scale VJP for M^T = S * R^T: avoids squaring 1/scale and handles both
+    // overflow (v_R > FLT_MAX while v_R / |quat| is finite) and FTZ under extreme scale ratios.
+    inline __device__ void quat_log_scale_to_preci_half_vjp(
+        const vec4 quat,
+        const vec3 scale,
+        const mat3 R,
+        const mat3 v_M,
+        const vec3 v_gro,
+        const vec3 gro,
+        const vec3 v_grd,
+        const vec3 grd,
+        vec4& v_quat,
+        vec3& v_log_scale) {
+        const float vm_max = fmaxf(
+            fmaxf(fmaxf(fabsf(v_M[0][0]), fabsf(v_M[0][1])), fabsf(v_M[0][2])),
+            fmaxf(
+                fmaxf(fmaxf(fabsf(v_M[1][0]), fabsf(v_M[1][1])), fabsf(v_M[1][2])),
+                fmaxf(fmaxf(fabsf(v_M[2][0]), fabsf(v_M[2][1])), fabsf(v_M[2][2]))));
+        if (vm_max > 0.0f && isfinite(vm_max) &&
+            scale[0] > 0.0f && isfinite(scale[0]) &&
+            scale[1] > 0.0f && isfinite(scale[1]) &&
+            scale[2] > 0.0f && isfinite(scale[2])) {
+            int em = 0, es0 = 0, es1 = 0, es2 = 0;
+            (void)frexpf(vm_max, &em);
+            const float ms0 = frexpf(scale[0], &es0);
+            const float ms1 = frexpf(scale[1], &es1);
+            const float ms2 = frexpf(scale[2], &es2);
+            const int e_min_s = min(es0, min(es1, es2));
+            const int e_max_s = max(es0, max(es1, es2));
+            const int vr_exp = em - e_min_s;
+            if ((e_max_s - e_min_s) <= 32 && vr_exp <= 100) {
+                auto scale_col = [&](const vec3& col, const float ms, const int es) -> vec3 {
+                    const float inv_ms = 1.0f / ms;
+                    const int shift = (e_min_s - es) - em;
+                    return vec3(
+                        ldexpf(col[0], shift) * inv_ms,
+                        ldexpf(col[1], shift) * inv_ms,
+                        ldexpf(col[2], shift) * inv_ms);
+                };
+                const mat3 uR(
+                    scale_col(v_M[0], ms0, es0),
+                    scale_col(v_M[1], ms1, es1),
+                    scale_col(v_M[2], ms2, es2));
+                quat_to_rotmat_vjp_scaled(quat, uR, vr_exp, v_quat);
+            } else {
+                // High-exponent-spread or near-overflow path: decode IEEE-754 quaternion bits directly
+                // into double precision (FTZ-proof for subnormals) and evaluate the 9-entry linear VJP.
+                const uint32_t u0 = __float_as_uint(quat[0]);
+                const uint32_t u1 = __float_as_uint(quat[1]);
+                const uint32_t u2 = __float_as_uint(quat[2]);
+                const uint32_t u3 = __float_as_uint(quat[3]);
+                if ((u0 & 0x7fffffffu) < 0x7f800000u && (u1 & 0x7fffffffu) < 0x7f800000u &&
+                    (u2 & 0x7fffffffu) < 0x7f800000u && (u3 & 0x7fffffffu) < 0x7f800000u) {
+                    const double qw = decode_exact_f64(u0);
+                    const double qx = decode_exact_f64(u1);
+                    const double qy = decode_exact_f64(u2);
+                    const double qz = decode_exact_f64(u3);
+                    const double q_norm = sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+                    if (q_norm > 0.0 && isfinite(q_norm)) {
+                        const double inv_q = 1.0 / q_norm;
+                        const double w = qw * inv_q, x = qx * inv_q, y = qy * inv_q, z = qz * inv_q;
+                        const double inv_s0 = 1.0 / static_cast<double>(scale[0]);
+                        const double inv_s1 = 1.0 / static_cast<double>(scale[1]);
+                        const double inv_s2 = 1.0 / static_cast<double>(scale[2]);
+                        const double r00 = static_cast<double>(v_M[0][0]) * inv_s0;
+                        const double r01 = static_cast<double>(v_M[0][1]) * inv_s0;
+                        const double r02 = static_cast<double>(v_M[0][2]) * inv_s0;
+                        const double r10 = static_cast<double>(v_M[1][0]) * inv_s1;
+                        const double r11 = static_cast<double>(v_M[1][1]) * inv_s1;
+                        const double r12 = static_cast<double>(v_M[1][2]) * inv_s1;
+                        const double r20 = static_cast<double>(v_M[2][0]) * inv_s2;
+                        const double r21 = static_cast<double>(v_M[2][1]) * inv_s2;
+                        const double r22 = static_cast<double>(v_M[2][2]) * inv_s2;
+
+                        const double vq0 = 2.0 * (x * (r12 - r21) + y * (r20 - r02) + z * (r01 - r10));
+                        const double vq1 = 2.0 * (-2.0 * x * (r11 + r22) + y * (r01 + r10) +
+                                                  z * (r02 + r20) + w * (r12 - r21));
+                        const double vq2 = 2.0 * (x * (r01 + r10) - 2.0 * y * (r00 + r22) +
+                                                  z * (r12 + r21) + w * (r20 - r02));
+                        const double vq3 = 2.0 * (x * (r02 + r20) + y * (r12 + r21) -
+                                                  2.0 * z * (r00 + r11) + w * (r01 - r10));
+                        const double proj = vq0 * w + vq1 * x + vq2 * y + vq3 * z;
+                        const float dq0 = static_cast<float>((vq0 - proj * w) * inv_q);
+                        const float dq1 = static_cast<float>((vq1 - proj * x) * inv_q);
+                        const float dq2 = static_cast<float>((vq2 - proj * y) * inv_q);
+                        const float dq3 = static_cast<float>((vq3 - proj * z) * inv_q);
+                        if (isfinite(dq0) && isfinite(dq1) && isfinite(dq2) && isfinite(dq3)) {
+                            v_quat[0] += dq0;
+                            v_quat[1] += dq1;
+                            v_quat[2] += dq2;
+                            v_quat[3] += dq3;
+                        }
+                    }
+                }
+            }
+        }
+        const vec3 d_log = -(v_gro * gro + v_grd * grd);
+        if (isfinite(d_log.x))
+            v_log_scale.x += d_log.x;
+        if (isfinite(d_log.y))
+            v_log_scale.y += d_log.y;
+        if (isfinite(d_log.z))
+            v_log_scale.z += d_log.z;
     }
 
     ///////////////////////////////
@@ -204,18 +434,30 @@ namespace gsplat_lfs {
     }
 
     inline __device__ vec3 safe_normalize(vec3 v) {
-        const float l = v.x * v.x + v.y * v.y + v.z * v.z;
-        return l > 0.0f ? (v * rsqrtf(l)) : v;
+        const float m = fmaxf(fabsf(v.x), fmaxf(fabsf(v.y), fabsf(v.z)));
+        if (!(m > 0.0f) || !isfinite(m))
+            return vec3(0.0f);
+        const float s = safe_rescale_factor(m);
+        const float inv_ms = 1.0f / (m * s);
+        const vec3 u = (v * s) * inv_ms;
+        const float l = glm::dot(u, u);
+        return l > 0.0f ? (u * rsqrtf(l)) : vec3(0.0f);
     }
 
     inline __device__ vec3 safe_normalize_bw(const vec3& v, const vec3& d_out) {
-        const float l = v.x * v.x + v.y * v.y + v.z * v.z;
-        if (l > 0.0f) {
-            const float il = rsqrtf(l);
-            const float il3 = (il * il * il);
-            return il * d_out - il3 * glm::dot(d_out, v) * v;
-        }
-        return d_out;
+        const float m = fmaxf(fabsf(v.x), fmaxf(fabsf(v.y), fabsf(v.z)));
+        if (!(m > 0.0f) || !isfinite(m))
+            return d_out;
+        const float s = safe_rescale_factor(m);
+        const float inv_ms = 1.0f / (m * s);
+        const vec3 u = (v * s) * inv_ms;
+        const float l = glm::dot(u, u);
+        if (!(l > 0.0f))
+            return d_out;
+        const float il = rsqrtf(l);
+        const vec3 vn = u * il;
+        const vec3 proj = d_out - vn * glm::dot(d_out, vn);
+        return ((proj * il) * s) * inv_ms;
     }
 
     inline __device__ float3 load_float3(const float* p) {

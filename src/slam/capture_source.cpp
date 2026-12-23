@@ -5,6 +5,7 @@
 #include "slam/capture_source.hpp"
 
 #include "image_sequence.hpp"
+#include "operator_mask.hpp"
 #include "preview.hpp"
 #include "recording_calibration.hpp"
 #include "recording_metadata.hpp"
@@ -33,6 +34,7 @@
 #include <tbb/parallel_for.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -201,7 +203,7 @@ namespace lfs::slam {
         mutable size_t playback_clip_index = std::numeric_limits<size_t>::max();
         io::video::VideoColorOptions color_options = io::video::VideoColorOptions::hdrToSdr();
         mutable io::video::VideoColorOptions playback_color = io::video::VideoColorOptions::hdrToSdr();
-        std::map<io::video::VideoColorStreamKey, io::HdrFormat> stream_hdr_formats;
+        io::video::VideoStreamSourceColors stream_hdr_formats;
         int video_playback_width = 0;
 
         [[nodiscard]] std::shared_ptr<const io::video::VideoStreamColorTable> resolvedColorTable(
@@ -786,11 +788,15 @@ namespace lfs::slam {
     }
 
     void CaptureSource::setColorOptions(io::video::VideoColorOptions color) {
-        (void)io::video::resolveVideoColor(color, io::HdrFormat::SDR);
+        io::video::validateVideoColorOptions(color);
         std::lock_guard lock(impl_->video_mutex);
         if (impl_->color_options == color)
             return;
         impl_->color_options = std::move(color);
+        // Changing another clip's colors keeps the open preview.
+        if (impl_->playback && impl_->playback_clip_index < impl_->clips.size() &&
+            impl_->color_options.forPath(impl_->clips[impl_->playback_clip_index].path) == impl_->playback_color)
+            return;
         impl_->playback.reset();
         impl_->playback_clip_index = std::numeric_limits<size_t>::max();
         impl_->playback_preview_frame.reset();
@@ -850,7 +856,7 @@ namespace lfs::slam {
             const double target_t = impl_->exact_video_times ? frameTime(lens, frame_index) - clip.start_time
                                                              : double(local_frame) / std::max(1e-3, clip.fps);
             std::lock_guard lock(impl_->video_mutex);
-            const io::video::VideoColorOptions effective_color = color.value_or(impl_->color_options);
+            const auto effective_color = color.value_or(impl_->color_options).forPath(clip.path);
             if (!impl_->playback || impl_->video_playback_width != dim || impl_->playback_clip_index != clip_idx ||
                 impl_->playback_color != effective_color) {
                 impl_->playback = std::make_unique<RecordingPlayback>();
@@ -1124,7 +1130,7 @@ namespace lfs::slam {
         const std::function<bool()>& cancel,
         const std::optional<io::video::VideoColorOptions> color) const {
         const io::video::VideoColorOptions resolved_color = color.value_or(colorOptions());
-        (void)io::video::resolveVideoColor(resolved_color, io::HdrFormat::SDR);
+        io::video::validateVideoColorOptions(resolved_color);
         const auto selected = selectFrames(range);
         CaptureExportResult res;
         res.output_dir = output_dir;
@@ -1390,7 +1396,7 @@ namespace lfs::slam {
             throw std::invalid_argument("CaptureMaskRangeJob: invalid lens index");
         const io::video::VideoColorOptions effective_color =
             request.color.value_or(source->colorOptions());
-        (void)io::video::resolveVideoColor(effective_color, io::HdrFormat::SDR);
+        io::video::validateVideoColorOptions(effective_color);
         request.color = effective_color;
         const auto resolved_colors = source->impl_->resolvedColorTable(effective_color);
 
@@ -1883,6 +1889,369 @@ namespace lfs::slam {
         CaptureMaskRangeRequest request) const {
         auto job = std::make_shared<CaptureMaskRangeJob>();
         job->start(shared_from_this(), range, std::move(request));
+        return job;
+    }
+
+    // ------------------------------------------------------------------ CaptureOperatorMaskJob
+
+    struct CaptureOperatorMaskJob::Impl {
+        mutable std::mutex mutex;
+        std::mutex join_mutex;
+        std::atomic<bool> started{false};
+        CaptureOperatorMaskStatus status;
+        CaptureOperatorLivePreview preview;
+        CaptureMaskSpec result_spec;
+        std::array<double, 2> masked_fractions{0.0, 0.0};
+        std::array<size_t, 2> masked_frame_counts{0, 0};
+        size_t masked_pair_count = 0;
+        std::stop_source stop_source;
+        std::thread worker;
+    };
+
+    CaptureOperatorMaskJob::CaptureOperatorMaskJob() : impl_(std::make_unique<Impl>()) {}
+
+    CaptureOperatorMaskJob::~CaptureOperatorMaskJob() {
+        cancel();
+        wait();
+    }
+
+    void CaptureOperatorMaskJob::cancel() {
+        impl_->stop_source.request_stop();
+    }
+
+    void CaptureOperatorMaskJob::wait() {
+        std::lock_guard lock(impl_->join_mutex);
+        if (impl_->worker.joinable())
+            impl_->worker.join();
+    }
+
+    CaptureOperatorMaskStatus CaptureOperatorMaskJob::status() const {
+        std::lock_guard lock(impl_->mutex);
+        return impl_->status;
+    }
+
+    CaptureOperatorLivePreview CaptureOperatorMaskJob::livePreview() const {
+        std::lock_guard lock(impl_->mutex);
+        return impl_->preview;
+    }
+
+    core::Tensor CaptureOperatorMaskJob::previewMask(
+        const size_t lens, const uint64_t source_frame, const int width, const int height) const {
+        std::lock_guard lock(impl_->mutex);
+        if (!impl_->status.done || impl_->status.cancelled)
+            return {};
+        return impl_->result_spec.renderAutomaticMask(lens, source_frame, width, height);
+    }
+
+    double CaptureOperatorMaskJob::maskedFraction(const size_t lens) const {
+        std::lock_guard lock(impl_->mutex);
+        return lens < 2 ? impl_->masked_fractions[lens] : 0.0;
+    }
+
+    size_t CaptureOperatorMaskJob::frameCount(const size_t lens) const {
+        std::lock_guard lock(impl_->mutex);
+        if (!impl_->status.done || impl_->status.cancelled || lens >= impl_->masked_frame_counts.size())
+            return 0;
+        return impl_->masked_frame_counts[lens];
+    }
+
+    size_t CaptureOperatorMaskJob::maskedPairCount() const {
+        std::lock_guard lock(impl_->mutex);
+        if (!impl_->status.done || impl_->status.cancelled)
+            return 0;
+        return impl_->masked_pair_count;
+    }
+
+    std::vector<uint64_t> CaptureOperatorMaskJob::maskedFrameIndices(const size_t lens) const {
+        std::lock_guard lock(impl_->mutex);
+        std::vector<uint64_t> out;
+        if (!impl_->status.done || impl_->status.cancelled || lens >= impl_->result_spec.automatic_masks.size())
+            return out;
+        const auto& entries = impl_->result_spec.automatic_masks[lens];
+        out.reserve(entries.size());
+        for (const auto& entry : entries) {
+            if (std::ranges::any_of(entry.masked, [](const uint64_t w) { return w != 0; }))
+                out.push_back(entry.frame);
+        }
+        return out;
+    }
+
+    std::vector<std::pair<uint64_t, bool>> CaptureOperatorMaskJob::coverage(const size_t lens) const {
+        std::lock_guard lock(impl_->mutex);
+        std::vector<std::pair<uint64_t, bool>> out;
+        if (!impl_->status.done || impl_->status.cancelled || lens >= impl_->result_spec.automatic_masks.size())
+            return out;
+        const auto& entries = impl_->result_spec.automatic_masks[lens];
+        out.reserve(entries.size());
+        for (const auto& entry : entries) {
+            const bool has_bits = std::ranges::any_of(entry.masked, [](const uint64_t w) { return w != 0; });
+            out.emplace_back(entry.frame, has_bits);
+        }
+        return out;
+    }
+
+    void CaptureOperatorMaskJob::populateMaskSpec(CaptureMaskSpec& spec) const {
+        std::lock_guard lock(impl_->mutex);
+        if (!impl_->status.done || impl_->status.cancelled || !impl_->result_spec.hasAutomaticMasks())
+            return;
+        spec.ensureLensCount(2);
+        for (size_t lens = 0; lens < 2; ++lens) {
+            const auto& src = impl_->result_spec.automatic_masks[lens];
+            auto& dst = spec.automatic_masks[lens];
+            dst.insert(dst.end(), src.begin(), src.end());
+            std::ranges::stable_sort(dst, {}, &CaptureMaskSpec::AutomaticMask::frame);
+        }
+        if (impl_->status.operator_status == OperatorMaskStatus::Partial)
+            spec.automatic_masks_partial = true;
+    }
+
+    void CaptureOperatorMaskJob::start(std::shared_ptr<const CaptureSource> source,
+                                       io::CaptureRange range,
+                                       const double target_fps,
+                                       std::optional<io::video::VideoColorOptions> color) {
+        if (!source)
+            throw std::invalid_argument("CaptureOperatorMaskJob: null source");
+        if (source->kind() != CaptureSourceKind::Video || source->lensCount() != 2)
+            throw std::invalid_argument("CaptureOperatorMaskJob: requires a dual-fisheye video source");
+        if (impl_->started.exchange(true))
+            throw std::logic_error("CaptureOperatorMaskJob can only be started once");
+        const double fps_eff = (std::isfinite(target_fps) && target_fps > 0.0) ? target_fps : 30.0;
+        const io::video::VideoColorOptions effective_color = color.value_or(source->colorOptions());
+        io::video::validateVideoColorOptions(effective_color);
+        const auto resolved_colors = source->impl_->resolvedColorTable(effective_color);
+
+        impl_->stop_source = std::stop_source{};
+        {
+            std::lock_guard lock(impl_->mutex);
+            impl_->status = {};
+            impl_->status.running = true;
+            impl_->status.phase = "loading";
+            impl_->preview = {};
+            impl_->result_spec = {};
+            impl_->masked_fractions = {0.0, 0.0};
+        }
+
+        impl_->worker = std::thread([this, source = std::move(source), range = std::move(range),
+                                     fps_eff, effective_color,
+                                     resolved_colors = std::move(resolved_colors)]() mutable {
+            const auto t_start = Clock::now();
+            const std::stop_token stop = impl_->stop_source.get_token();
+            try {
+                const auto& clips = source->impl_->clips;
+                const auto& src_times = source->frameTimes(0);
+                std::vector<RigClipTimelineInfo> timeline_infos;
+                timeline_infos.reserve(clips.size());
+                std::vector<RigVideoOptions> clip_readers(clips.size());
+
+                for (size_t i = 0; i < clips.size() && !stop.stop_requested(); ++i) {
+                    const auto& clip = clips[i];
+                    RigVideoOptions reader;
+                    reader.decoding.retain_cpu_preview = false;
+                    reader.decoding.read_motion_metadata = false;
+                    reader.decoding.color = effective_color;
+                    reader.decoding.resolved_colors = resolved_colors;
+                    if (source->impl_->packed_fisheye) {
+                        reader.packed_layout = source->impl_->packed_fisheye->layout;
+                        reader.reverse_packed_lenses = source->impl_->packed_fisheye->reverse_lenses;
+                    }
+                    const RecordingMetadata* clip_meta = nullptr;
+                    if (const auto sp = source->impl_->split_video_tracks.find(clip.path);
+                        sp != source->impl_->split_video_tracks.end() && sp->second.paired_probe) {
+                        clip_meta = &sp->second.paired_probe->metadata;
+                    } else if (const auto vp = source->impl_->video_probes.find(clip.path);
+                               vp != source->impl_->video_probes.end() && vp->second) {
+                        clip_meta = &vp->second->metadata;
+                    }
+                    if (clip_meta) {
+                        const std::array<size_t, 2> track_indices =
+                            clip.stream_indices.size() >= 2
+                                ? recordingRigTrackIndices(*clip_meta, {clip.stream_indices[0], clip.stream_indices[1]})
+                                : std::array<size_t, 2>{0, 1};
+                        configureRecordingRigInputs(reader, *clip_meta, clip.path, track_indices);
+                    } else {
+                        for (size_t lens = 0; lens < 2; ++lens) {
+                            reader.cameras[lens].path = clip.path;
+                            reader.cameras[lens].video_stream_index =
+                                lens < clip.stream_indices.size() ? clip.stream_indices[lens] : int(lens);
+                        }
+                    }
+                    clip_readers[i] = reader;
+                    RigClipTimelineInfo info;
+                    info.start_offset = clip.start_time;
+                    info.start_frame = clip.start_frame;
+                    info.duration = clip.duration;
+                    info.fps = clip.fps > 0.0 ? clip.fps : fps_eff;
+                    info.frame_count = clip.frame_count;
+                    if (clip.duration > 0.0)
+                        info.frame_times = readRigPresentationTimes(reader, stop);
+                    timeline_infos.push_back(std::move(info));
+                }
+
+                if (stop.stop_requested()) {
+                    std::lock_guard lock(impl_->mutex);
+                    impl_->status.running = false;
+                    impl_->status.done = true;
+                    impl_->status.cancelled = true;
+                    impl_->status.phase = "cancelled";
+                    impl_->status.operator_status = OperatorMaskStatus::Cancelled;
+                    impl_->status.wall_seconds = std::chrono::duration<double>(Clock::now() - t_start).count();
+                    impl_->preview = {};
+                    return;
+                }
+
+                const double begin_t = std::max(0.0, range.in_time);
+                const auto planned_spans = planOperatorMaskSpans(
+                    timeline_infos, range, source->duration(), begin_t,
+                    fps_eff, 0, src_times.empty() ? nullptr : &src_times);
+
+                size_t total_active_clips = 0;
+                for (size_t i = 0; i < clips.size(); ++i) {
+                    if (clips[i].duration > 0.0 && !planned_spans[i].eligible_frames.empty())
+                        ++total_active_clips;
+                }
+
+                std::array<std::vector<CaptureMaskSpec::AutomaticMask>, 2> collected;
+                size_t masked_clips = 0;
+                size_t partial_clips = 0;
+                size_t failed_clips = 0;
+                size_t missing_clips = 0;
+                size_t attempted_clips = 0;
+                bool any_cancelled = false;
+
+                for (size_t i = 0; i < clips.size() && !stop.stop_requested(); ++i) {
+                    const auto& clip = clips[i];
+                    const auto& span = planned_spans[i];
+                    if (clip.duration <= 0.0 || span.eligible_frames.empty())
+                        continue;
+                    const double src_fps = clip.fps > 0.0 ? clip.fps : fps_eff;
+                    const size_t active_idx = attempted_clips;
+                    ++attempted_clips;
+                    auto found = lfs::slam::findOperatorMasks(
+                        clip_readers[i], {clip.start_frame, src_fps}, span, {true, true}, stop,
+                        [&](const OperatorMaskProgress& update) {
+                            const double denom = double(std::max<size_t>(1, total_active_clips));
+                            const double overall = std::clamp((double(active_idx) + update.fraction) / denom, 0.0, 1.0);
+                            std::lock_guard lock(impl_->mutex);
+                            impl_->status.phase =
+                                update.phase == OperatorMaskPhase::LoadingWeights
+                                    ? "loading"
+                                    : (update.phase == OperatorMaskPhase::Locating ? "locating" : "tracking");
+                            impl_->status.completed = update.completed;
+                            impl_->status.total = update.total;
+                            impl_->status.clip_index = active_idx;
+                            impl_->status.clip_count = total_active_clips;
+                            impl_->status.lens = update.lens;
+                            impl_->status.source_frame = update.source_frame;
+                            impl_->status.progress = overall;
+                            impl_->status.wall_seconds = std::chrono::duration<double>(Clock::now() - t_start).count();
+                            if (update.preview_left.is_valid() || update.preview_right.is_valid()) {
+                                impl_->preview.left = update.preview_left;
+                                impl_->preview.right = update.preview_right;
+                                impl_->preview.mask_left = update.preview_mask_left;
+                                impl_->preview.mask_right = update.preview_mask_right;
+                                ++impl_->preview.revision;
+                            }
+                        });
+                    if (found.status == OperatorMaskStatus::Masked || found.status == OperatorMaskStatus::Partial) {
+                        ++masked_clips;
+                        if (found.status == OperatorMaskStatus::Partial)
+                            ++partial_clips;
+                        for (size_t lens = 0; lens < 2; ++lens)
+                            std::ranges::move(found.lenses[lens], std::back_inserter(collected[lens]));
+                    } else if (found.status == OperatorMaskStatus::Cancelled) {
+                        any_cancelled = true;
+                    } else if (found.status == OperatorMaskStatus::MissingWeights) {
+                        ++missing_clips;
+                        break;
+                    } else if (found.status == OperatorMaskStatus::Failed) {
+                        ++failed_clips;
+                    }
+                }
+
+                OperatorMaskStatus final_status = OperatorMaskStatus::NotFound;
+                if (stop.stop_requested() || any_cancelled)
+                    final_status = OperatorMaskStatus::Cancelled;
+                else if (attempted_clips == 0)
+                    final_status = OperatorMaskStatus::Failed;
+                else if (masked_clips > 0 && (failed_clips > 0 || missing_clips > 0 || partial_clips > 0))
+                    final_status = OperatorMaskStatus::Partial;
+                else if (failed_clips > 0)
+                    final_status = OperatorMaskStatus::Failed;
+                else if (masked_clips > 0)
+                    final_status = OperatorMaskStatus::Masked;
+                else if (missing_clips > 0)
+                    final_status = OperatorMaskStatus::MissingWeights;
+
+                constexpr double kCircleBits =
+                    0.25 * 3.14159265358979323846 * double(CaptureMaskSpec::kAutomaticSide) * double(CaptureMaskSpec::kAutomaticSide);
+                std::array<double, 2> fracs{0.0, 0.0};
+                std::array<size_t, 2> counts{0, 0};
+                std::unordered_set<uint64_t> pair_frames;
+                if (final_status == OperatorMaskStatus::Masked || final_status == OperatorMaskStatus::Partial) {
+                    for (size_t lens = 0; lens < 2; ++lens) {
+                        std::ranges::stable_sort(collected[lens], {}, &CaptureMaskSpec::AutomaticMask::frame);
+                        if (!collected[lens].empty()) {
+                            double sum = 0.0;
+                            for (const auto& entry : collected[lens]) {
+                                size_t bits = 0;
+                                for (const uint64_t w : entry.masked)
+                                    bits += static_cast<size_t>(std::popcount(w));
+                                if (bits > 0) {
+                                    ++counts[lens];
+                                    pair_frames.insert(entry.frame);
+                                }
+                                sum += std::clamp(double(bits) / kCircleBits, 0.0, 1.0);
+                            }
+                            fracs[lens] = sum / double(collected[lens].size());
+                        }
+                    }
+                } else {
+                    collected = {};
+                }
+
+                std::lock_guard lock(impl_->mutex);
+                impl_->result_spec = {};
+                impl_->result_spec.ensureLensCount(2);
+                impl_->result_spec.automatic_masks[0] = std::move(collected[0]);
+                impl_->result_spec.automatic_masks[1] = std::move(collected[1]);
+                impl_->masked_fractions = fracs;
+                impl_->masked_frame_counts = counts;
+                impl_->masked_pair_count = pair_frames.size();
+                impl_->preview = {};
+                impl_->status.running = false;
+                impl_->status.done = true;
+                impl_->status.cancelled = (final_status == OperatorMaskStatus::Cancelled);
+                impl_->status.phase = impl_->status.cancelled ? "cancelled" : "done";
+                impl_->status.operator_status = final_status;
+                impl_->status.progress = impl_->status.cancelled ? impl_->status.progress : 1.0;
+                impl_->status.wall_seconds = std::chrono::duration<double>(Clock::now() - t_start).count();
+                LOG_INFO("CaptureOperatorMaskJob finished: status={} lens1={} lens2={} wall={:.2f}s",
+                         operatorMaskStatusName(final_status),
+                         impl_->result_spec.automatic_masks[0].size(),
+                         impl_->result_spec.automatic_masks[1].size(),
+                         impl_->status.wall_seconds);
+            } catch (const std::exception& e) {
+                LOG_WARN("CaptureOperatorMaskJob failed: {}", e.what());
+                std::lock_guard lock(impl_->mutex);
+                impl_->preview = {};
+                impl_->status.running = false;
+                impl_->status.done = true;
+                impl_->status.cancelled = stop.stop_requested();
+                impl_->status.phase = impl_->status.cancelled ? "cancelled" : "error";
+                impl_->status.operator_status =
+                    impl_->status.cancelled ? OperatorMaskStatus::Cancelled : OperatorMaskStatus::Failed;
+                impl_->status.error = e.what();
+                impl_->status.wall_seconds = std::chrono::duration<double>(Clock::now() - t_start).count();
+            }
+        });
+    }
+
+    std::shared_ptr<CaptureOperatorMaskJob> CaptureSource::findOperatorMasks(
+        const io::CaptureRange& range,
+        const double target_fps,
+        std::optional<io::video::VideoColorOptions> color) const {
+        auto job = std::make_shared<CaptureOperatorMaskJob>();
+        job->start(shared_from_this(), range, target_fps, std::move(color));
         return job;
     }
 

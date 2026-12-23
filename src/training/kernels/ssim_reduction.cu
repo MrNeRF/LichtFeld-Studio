@@ -74,7 +74,7 @@ namespace lfs::training::kernels {
 
         template <typename TargetT>
         __global__ void fused_l1_ssim_sum_kernel(
-            const float* __restrict__ img1,
+            FloatImageView img1,
             const TargetT* __restrict__ img2,
             const float* __restrict__ ssim_map,
             float* __restrict__ partial_sums,
@@ -98,7 +98,7 @@ namespace lfs::training::kernels {
                 const int w = static_cast<int>(rem % W);
 
                 if (h >= h_start && h < h_end && w >= w_start && w < w_end) {
-                    const float l1 = fabsf(img1[idx] - target_value(img2, idx));
+                    const float l1 = fabsf(img1.load(idx) - target_value(img2, idx));
                     const size_t batch_idx = idx / (static_cast<size_t>(C) * H * W);
                     const float ssim = ssim_map[batch_idx * H * W + rem];
                     local_sum += l1_weight * l1 + ssim_weight * (1.0f - ssim);
@@ -113,7 +113,7 @@ namespace lfs::training::kernels {
 
         template <typename TargetT, typename MaskT>
         __global__ void masked_fused_l1_ssim_sum_kernel(
-            const float* __restrict__ img1,
+            FloatImageView img1,
             const TargetT* __restrict__ img2,
             const float* __restrict__ ssim_map,
             const MaskT* __restrict__ mask,
@@ -131,7 +131,7 @@ namespace lfs::training::kernels {
                 const int h = static_cast<int>(rem / W);
                 const int w = static_cast<int>(rem % W);
                 const float mask_weight = mask_value(mask, h * W + w);
-                const float l1 = fabsf(img1[idx] - target_value(img2, idx));
+                const float l1 = fabsf(img1.load(idx) - target_value(img2, idx));
                 const size_t batch_idx = idx / (static_cast<size_t>(C) * H * W);
                 const float ssim = ssim_map[batch_idx * H * W + rem];
                 const float loss = l1_weight * l1 + ssim_weight * (1.0f - ssim);
@@ -266,7 +266,7 @@ namespace lfs::training::kernels {
 
     template <typename TargetT>
     void launch_fused_l1_ssim_mean_device_impl(
-        const float* img1,
+        FloatImageView img1,
         const TargetT* img2,
         const float* ssim_map,
         float ssim_weight,
@@ -294,7 +294,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const float* img2,
         const float* ssim_map,
         float ssim_weight,
@@ -310,7 +310,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const uint8_t* img2,
         const float* ssim_map,
         float ssim_weight,
@@ -327,7 +327,7 @@ namespace lfs::training::kernels {
 
     template <typename TargetT, typename MaskT>
     void launch_masked_fused_l1_ssim_mean_device_impl(
-        const float* img1,
+        FloatImageView img1,
         const TargetT* img2,
         const float* ssim_map,
         const MaskT* mask,
@@ -374,7 +374,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_masked_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const float* img2,
         const float* ssim_map,
         const float* mask,
@@ -391,7 +391,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_masked_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const float* img2,
         const float* ssim_map,
         const uint8_t* mask,
@@ -408,7 +408,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_masked_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const uint8_t* img2,
         const float* ssim_map,
         const float* mask,
@@ -425,7 +425,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_masked_fused_l1_ssim_mean_device(
-        const float* img1,
+        FloatImageView img1,
         const uint8_t* img2,
         const float* ssim_map,
         const uint8_t* mask,

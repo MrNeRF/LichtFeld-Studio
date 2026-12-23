@@ -722,16 +722,15 @@ namespace lfs::core {
 
         // Invert mask if inverse mode
         auto selection_mask = inverse ? inside_mask.logical_not() : inside_mask;
-        const int points_selected = selection_mask.sum_scalar();
+        auto indices = selection_mask.nonzero();
+        if (indices.ndim() == 2) {
+            indices = indices.squeeze(1);
+        }
+        const size_t points_selected = static_cast<size_t>(indices.numel());
 
         if (points_selected == 0) {
             LOG_WARN("No points selected, returning empty SplatData");
             return SplatData();
-        }
-
-        auto indices = selection_mask.nonzero();
-        if (indices.ndim() == 2) {
-            indices = indices.squeeze(1);
         }
 
         auto cropped_means = splat_data._means.index_select(0, indices).contiguous();
@@ -808,6 +807,7 @@ namespace lfs::core {
             new_scene_scale);
 
         cropped_splat.set_active_sh_degree(splat_data._active_sh_degree);
+        cropped_splat.set_antialiased(splat_data._antialiased);
         if (splat_data.has_temporal_motion())
             cropped_splat.copy_temporal_rows_from(splat_data, indices.to(DataType::Int32).to_vector_int());
         else if (splat_data.temporal_time_range)
@@ -1370,14 +1370,13 @@ namespace lfs::core {
         }
 
         const auto selection_mask = mask.to(DataType::Bool);
-        const int count = selection_mask.sum_scalar();
-        if (count == 0) {
-            return SplatData();
-        }
-
         auto indices = selection_mask.nonzero();
         if (indices.ndim() == 2) {
             indices = indices.squeeze(1);
+        }
+        const size_t count = static_cast<size_t>(indices.numel());
+        if (count == 0) {
+            return SplatData();
         }
 
         Tensor shN_selected;
@@ -1441,6 +1440,7 @@ namespace lfs::core {
             splat_data._opacity.index_select(0, indices).contiguous(),
             splat_data._scene_scale);
         result.set_active_sh_degree(splat_data._active_sh_degree);
+        result.set_antialiased(splat_data._antialiased);
         if (splat_data.has_temporal_motion())
             result.copy_temporal_rows_from(splat_data, indices.to(DataType::Int32).to_vector_int());
         else if (splat_data.temporal_time_range)
@@ -1509,6 +1509,7 @@ namespace lfs::core {
             splat_data.shN_value_quantized() && splat_data.shN_value_bounds().is_valid()
                 ? splat_data.shN_value_bounds()
                 : Tensor{});
+        view->set_antialiased(splat_data.is_antialiased());
 
         std::vector<bool> interior(rows);
         for (size_t i = 0; i < rows; ++i) {

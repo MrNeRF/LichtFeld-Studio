@@ -87,7 +87,26 @@ namespace gsplat_lfs {
         bool sort,
         int32_t* tiles_per_gauss_out, // [C, N] pre-allocated output
         cudaStream_t stream = nullptr,
-        int32_t* isect_offsets = nullptr, TileRange tiles = {}); // [C * tile_h * tile_w + 1]
+        int32_t* isect_offsets = nullptr, TileRange tiles = {}, const float* slabs = nullptr,
+        bool exact_sort_capacity = false,
+        size_t min_pair_budget = 0); // [C * tile_h * tile_w + 1]
+
+    struct IntersectScratchSnapshot {
+        size_t cum_tiles_bytes = 0;
+        size_t isect_ids_bytes = 0;
+        size_t isect_values_bytes = 0;
+        size_t sort_ids_bytes = 0;
+        size_t sort_values_bytes = 0;
+        size_t cub_workspace_bytes = 0;
+        uint64_t growth_generation = 0;
+    };
+
+    [[nodiscard]] IntersectScratchSnapshot snapshot_intersect_scratch() noexcept;
+    bool rollback_intersect_scratch(const IntersectScratchSnapshot& snapshot,
+                                    cudaStream_t stream = nullptr);
+    bool trim_intersect_scratch_to_pairs(size_t target_pairs,
+                                         cudaStream_t stream = nullptr);
+    void record_intersect_scratch_use(cudaStream_t stream) noexcept;
 
     bool release_intersect_thread_local_cache() noexcept;
 
@@ -309,6 +328,14 @@ namespace gsplat_lfs {
         int32_t* flatten_ids; // [n_sort]
         int64_t n_isects;
         int32_t n_sort = 0;
+        // Active macro-bin size used for intersections and rasterization.
+        uint32_t tile_size = 0;
+        // Optional upper bound (> tile_size) allowing overflow auto-coarsening
+        // (16 -> 32 -> 64) before falling back to batched TileRange subdivision.
+        uint32_t max_auto_tile_size = 0;
+        // When true, sort only the frame's exact intersection count rather than
+        // sentinel-padding to the cache's high-water mark (used during probing).
+        bool exact_sort_capacity = false;
         std::vector<TileBatch> batches; // Empty on the ordinary single-batch path
     };
 
@@ -426,6 +453,8 @@ namespace gsplat_lfs {
         const float* sh_value_bounds = nullptr,
         const ShGradientTarget& sh_grads = {},
         bool surface_depth = false,
-        bool value_only_geometry_grad = false);
+        bool value_only_geometry_grad = false,
+        const float* slabs = nullptr,
+        bool exact_sort_capacity = false);
 
 } // namespace gsplat_lfs

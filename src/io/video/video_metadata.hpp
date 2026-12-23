@@ -27,6 +27,7 @@ namespace lfs::io::video {
         bool has_dolby_vision = false;
         bool dolby_vision_single_layer = false;
         HdrFormat hdr_format = HdrFormat::SDR;
+        std::string log_profile; // built-in Log profile, filled by probeVideoFileMetadata() only
     };
 
     void readVideoHdrMetadata(const AVCodecParameters* parameters, VideoMetadata& metadata);

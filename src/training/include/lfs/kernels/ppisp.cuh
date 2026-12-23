@@ -3,29 +3,33 @@
 
 #pragma once
 #include "lfs/kernels/appearance_gradient_gate.hpp"
+#include "lfs/kernels/float_image_view.hpp"
 #include <cstdint>
 #include <cuda_runtime.h>
 
 namespace lfs::training::kernels {
 
-    // Forward pass (CHW layout, matches rasterizer output)
+    // Forward pass (CHW layout, matches rasterizer output).
+    // Exact same-dtype aliasing (rgb_in.data == rgb_out.data && rgb_in.fp16 == rgb_out.fp16) is supported;
+    // mixed-width aliasing and partial buffer overlap are unsupported.
     void launch_ppisp_forward_chw(const float* exposure_params, const float* vignetting_params,
-                                  const float* color_params, const float* crf_params, const float* rgb_in,
-                                  float* rgb_out, int height, int width, int num_cameras, int num_frames,
-                                  int camera_idx, int frame_idx, cudaStream_t stream = nullptr);
+                                  const float* color_params, const float* crf_params, FloatImageView rgb_in,
+                                  MutableFloatImageView rgb_out, int height, int width, int num_cameras, int num_frames,
+                                  int camera_idx, int frame_idx, cudaStream_t stream = nullptr,
+                                  bool clamp_01 = false);
 
     // Forward pass on a full-width row band [y_offset, y_offset + band_height) of an
     // image with full_height rows; vignetting uses full-image coordinates so banded
     // output is bit-identical to the full-image pass.
     void launch_ppisp_forward_chw_region(const float* exposure_params, const float* vignetting_params,
-                                         const float* color_params, const float* crf_params, const float* rgb_in,
-                                         float* rgb_out, int band_height, int width, int y_offset, int full_height,
-                                         int num_cameras, int num_frames, int camera_idx, int frame_idx,
-                                         cudaStream_t stream = nullptr);
+                                         const float* color_params, const float* crf_params, FloatImageView rgb_in,
+                                         MutableFloatImageView rgb_out, int band_height, int width, int y_offset,
+                                         int full_height, int num_cameras, int num_frames, int camera_idx,
+                                         int frame_idx, cudaStream_t stream = nullptr, bool clamp_01 = false);
 
     // Backward pass (CHW layout)
     void launch_ppisp_backward_chw(const float* exposure_params, const float* vignetting_params,
-                                   const float* color_params, const float* crf_params, const float* rgb_in,
+                                   const float* color_params, const float* crf_params, FloatImageView rgb_in,
                                    const float* grad_rgb_out, float* grad_exposure_params,
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,

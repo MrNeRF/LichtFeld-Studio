@@ -7,6 +7,7 @@
 #include "core/alloc_counter.hpp"
 #include "core/camera.hpp"
 #include "core/checked_arithmetic.hpp"
+#include "core/image_loader.hpp"
 #include "core/image_sharpen.hpp"
 #include "core/logger.hpp"
 #include "core/normal_prior_rotation.hpp"
@@ -294,6 +295,7 @@ namespace lfs::training {
         int max_width = 0;
         int test_every = 8;
         lfs::core::SharpenParams sharpen;
+        std::shared_ptr<const lfs::io::video::CubeLut> input_lut;
     };
 
     /// Sort cameras into a canonical, loader-independent order so the same
@@ -404,7 +406,12 @@ namespace lfs::training {
             auto& cam = cameras_[camera_idx];
 
             // Load image using the new LibTorch-free Camera
-            lfs::core::Tensor image = cam->load_and_get_image(config_.resize_factor, config_.max_width, true);
+            lfs::core::Tensor image = cam->load_and_get_image(
+                config_.resize_factor, config_.max_width, true, true,
+                [this](lfs::core::ImageLoadParams params) {
+                    params.input_lut = config_.input_lut;
+                    return lfs::core::load_image_cached(params);
+                });
 
             return CameraExample{
                 .data = {cam.get(), std::move(image)},
@@ -459,6 +466,7 @@ namespace lfs::training {
         int get_resize_factor() const { return config_.resize_factor; }
         int get_max_width() const { return config_.max_width; }
         const lfs::core::SharpenParams& get_sharpen() const { return config_.sharpen; }
+        const std::shared_ptr<const lfs::io::video::CubeLut>& get_input_lut() const { return config_.input_lut; }
 
         /// Returns fraction of non-JPEG images (0.0 = all JPEG, 1.0 = none)
         [[nodiscard]] float get_non_jpeg_ratio() const { return non_jpeg_ratio(cameras_); }
@@ -522,9 +530,9 @@ namespace lfs::training {
     // Compact 8-bit JPEG datasets decode fast enough on CPU threads without
     // holding the ~45 MiB GPU nvImageCodec decoder context and ring buffers.
     // Keep GPU decode for high-res (>2.5 MP) source files, 16-bit color,
-    // sidecar-cached runs, sharpened runs, or cameras requiring undistortion
-    // (the CPU path bypasses the processed-image blob cache, so undistortion
-    // or sharpening would otherwise re-run on every visit).
+    // sidecar-cached runs, sharpened or LUT-converted runs, or cameras requiring
+    // undistortion (the CPU path bypasses the processed-image blob cache, so
+    // that work would otherwise re-run on every visit).
     inline constexpr size_t GPU_JPEG_DECODE_MIN_PIXELS = 2'500'000;
 
     [[nodiscard]] inline bool dataset_wants_gpu_jpeg_decode(
@@ -532,8 +540,8 @@ namespace lfs::training {
         const bool use_16bit_color,
         const bool uses_sidecars,
         const bool undistort = false,
-        const bool sharpen = false) {
-        if (use_16bit_color || uses_sidecars || sharpen || cameras.empty()) {
+        const bool filtered = false) {
+        if (use_16bit_color || uses_sidecars || filtered || cameras.empty()) {
             return true;
         }
         size_t max_pixels = 0;
@@ -764,6 +772,7 @@ namespace lfs::training {
             request.params.max_width = dataset_->get_max_width();
             request.params.output_uint8 = !config_.use_16bit_color;
             request.params.sharpen = dataset_->get_sharpen();
+            request.params.input_lut = dataset_->get_input_lut();
             if (!cam->image_size_loaded() ||
                 (dataset_->get_max_width() > 0 &&
                  (cam->image_height() > dataset_->get_max_width() ||
@@ -787,16 +796,22 @@ namespace lfs::training {
             if (aux_config_.load_masks && cam->has_in_memory_mask()) {
                 request.rgb_mask = cam->raw_mask_tensor();
                 request.rgb_mask_revision = cam->mask_revision();
+                request.extra_mask_paths = cam->extra_mask_paths();
                 request.mask_params = {
                     .invert = invert_masks,
                     .threshold = mask_threshold,
                     .sampling = mask_sampling,
                 };
             } else if (aux_config_.load_masks && cam->has_mask()) {
-                request.mask_path = cam->mask_path();
-                request.mask_params.invert = invert_masks;
-                request.mask_params.threshold = mask_threshold;
-                request.mask_params.sampling = mask_sampling;
+                const auto all_masks = cam->all_mask_paths();
+                if (!all_masks.empty()) {
+                    request.mask_path = all_masks.front();
+                    if (all_masks.size() > 1)
+                        request.extra_mask_paths.assign(all_masks.begin() + 1, all_masks.end());
+                    request.mask_params.invert = invert_masks;
+                    request.mask_params.threshold = mask_threshold;
+                    request.mask_params.sampling = mask_sampling;
+                }
             } else if (aux_config_.use_alpha_as_mask && cam->has_alpha()) {
                 request.extract_alpha_as_mask = true;
                 request.alpha_is_transparency = aux_config_.alpha_is_transparency;

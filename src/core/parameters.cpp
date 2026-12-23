@@ -267,6 +267,16 @@ namespace lfs::core {
                     return error;
                 if (auto error = check("centralize_dataset", "string", [](const auto& v) { return v.is_string(); }))
                     return error;
+                if (auto error = check("camera_masks", "array of camera mask specs", [](const nlohmann::json& v) {
+                        return v.is_array() && std::ranges::all_of(v, [](const nlohmann::json& item) {
+                                   if (item.is_string())
+                                       return parse_camera_mask_spec(item.get<std::string>()).has_value();
+                                   return item.is_object() &&
+                                          item.contains("file") && item["file"].is_string() &&
+                                          (!item.contains("camera") || item["camera"].is_string());
+                               });
+                    }))
+                    return error;
                 if (auto error = check("loading_params", "object", [](const auto& v) { return v.is_object(); }))
                     return error;
                 if (json.contains("loading_params")) {
@@ -280,6 +290,8 @@ namespace lfs::core {
                         if (loading.contains(key) && !loading.at(key).is_number())
                             return std::format("Invalid type for dataset.loading_params.{}; expected number", key);
                     }
+                    if (loading.contains("input_lut") && !loading.at("input_lut").is_string())
+                        return "Invalid type for dataset.loading_params.input_lut; expected string";
                     if (loading.contains("sharpen_kernel")) {
                         const auto& kernel = loading.at("sharpen_kernel");
                         if (!kernel.is_string() || !sharpen_kernel_from_string(kernel.get<std::string>()))
@@ -553,6 +565,20 @@ namespace lfs::core {
                     dataset.mask_threshold = j["mask_threshold"].get<float>();
                 if (j.contains("centralize_dataset"))
                     dataset.centralize_dataset = j["centralize_dataset"].get<std::string>();
+                if (j.contains("camera_masks") && j["camera_masks"].is_array()) {
+                    dataset.camera_masks.clear();
+                    for (const auto& entry : j["camera_masks"]) {
+                        if (entry.is_object() && entry.contains("file") && entry["file"].is_string()) {
+                            dataset.camera_masks.push_back(CameraMaskSpec{
+                                .camera = entry.value("camera", std::string{}),
+                                .file = utf8_to_path(entry["file"].get<std::string>()),
+                            });
+                        } else if (entry.is_string()) {
+                            if (auto parsed = parse_camera_mask_spec(entry.get<std::string>()))
+                                dataset.camera_masks.push_back(std::move(*parsed));
+                        }
+                    }
+                }
                 if (j.contains("loading_params") && j["loading_params"].is_object()) {
                     const auto& loading = j["loading_params"];
                     auto merged = dataset.loading_params.to_json();
@@ -1469,6 +1495,34 @@ namespace lfs::core {
             return {};
         }
 
+        std::optional<CameraMaskSpec> parse_camera_mask_spec(const std::string_view text) {
+            if (text.empty())
+                return std::nullopt;
+            const auto colon = text.find(':');
+            const bool windows_drive =
+                colon == 1 && std::isalpha(static_cast<unsigned char>(text[0])) && text.size() >= 3 &&
+                (text[2] == '\\' || text[2] == '/');
+            if (colon == std::string_view::npos || windows_drive)
+                return CameraMaskSpec{.camera = {}, .file = utf8_to_path(std::string(text))};
+            const auto camera = text.substr(0, colon);
+            const auto file = text.substr(colon + 1);
+            if (camera.empty() || file.empty() || camera == "." || camera == ".." ||
+                camera.find('/') != std::string_view::npos || camera.find('\\') != std::string_view::npos)
+                return std::nullopt;
+            return CameraMaskSpec{.camera = std::string(camera), .file = utf8_to_path(std::string(file))};
+        }
+
+        std::string resolve_camera_mask_mode(TrainingParameters& params, const bool mask_mode_explicitly_set) {
+            if (params.dataset.camera_masks.empty())
+                return {};
+            if (params.optimization.mask_mode == MaskMode::None) {
+                if (mask_mode_explicitly_set)
+                    return "--camera-mask cannot be combined with --mask-mode none";
+                params.optimization.mask_mode = MaskMode::Ignore;
+            }
+            return {};
+        }
+
         std::string DatasetConfig::validate() const {
             // Exports go to output_path / output_name, so the name must stay inside it.
             if (const auto name = lfs::core::utf8_to_path(output_name);
@@ -1995,6 +2049,22 @@ namespace lfs::core {
             }
         }
 
+        namespace {
+            InputLutCheck& input_lut_check() {
+                static InputLutCheck check;
+                return check;
+            }
+        } // namespace
+
+        void set_input_lut_check(InputLutCheck check) {
+            input_lut_check() = std::move(check);
+        }
+
+        std::optional<std::string> check_input_lut(const std::string& spec) {
+            const auto& check = input_lut_check();
+            return check && !spec.empty() ? check(spec) : std::nullopt;
+        }
+
         LoadingParams LoadingParams::from_json(const nlohmann::json& j) {
 
             LoadingParams params;
@@ -2031,6 +2101,8 @@ namespace lfs::core {
                 params.sharpen.radius = j["sharpen_radius"].get<float>();
             if (j.contains("sharpen_threshold"))
                 params.sharpen.threshold = j["sharpen_threshold"].get<float>();
+            if (j.contains("input_lut"))
+                params.input_lut = j["input_lut"].get<std::string>();
 
             return params;
         }
@@ -2047,6 +2119,7 @@ namespace lfs::core {
             loading_json["sharpen_amount"] = sharpen.amount;
             loading_json["sharpen_radius"] = sharpen.radius;
             loading_json["sharpen_threshold"] = sharpen.threshold;
+            loading_json["input_lut"] = input_lut;
 
             return loading_json;
         }
@@ -2097,6 +2170,16 @@ namespace lfs::core {
             json["centralize_dataset"] = centralize_dataset;
             if (!output_name.empty())
                 json["output_name"] = output_name;
+            if (!camera_masks.empty()) {
+                auto arr = nlohmann::json::array();
+                for (const auto& cm : camera_masks) {
+                    arr.push_back(nlohmann::json{
+                        {"camera", cm.camera},
+                        {"file", path_to_utf8(cm.file)},
+                    });
+                }
+                json["camera_masks"] = std::move(arr);
+            }
 
             return json;
         }
@@ -2142,6 +2225,20 @@ namespace lfs::core {
             }
             if (j.contains("centralize_dataset")) {
                 dataset.centralize_dataset = j["centralize_dataset"].get<std::string>();
+            }
+            if (j.contains("camera_masks") && j["camera_masks"].is_array()) {
+                dataset.camera_masks.clear();
+                for (const auto& entry : j["camera_masks"]) {
+                    if (entry.is_object() && entry.contains("file") && entry["file"].is_string()) {
+                        dataset.camera_masks.push_back(CameraMaskSpec{
+                            .camera = entry.value("camera", std::string{}),
+                            .file = utf8_to_path(entry["file"].get<std::string>()),
+                        });
+                    } else if (entry.is_string()) {
+                        if (auto parsed = parse_camera_mask_spec(entry.get<std::string>()))
+                            dataset.camera_masks.push_back(std::move(*parsed));
+                    }
+                }
             }
 
             return dataset;

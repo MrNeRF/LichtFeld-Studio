@@ -662,6 +662,7 @@ namespace lfs::slam {
         std::string calibration_source;
         AutoDynamicMasker auto_masker;
         OperatorMaskStatus operator_status = OperatorMaskStatus::Off;
+        bool operator_mask_computed_internally = false;
         std::atomic<size_t> camera_images_written{0};
         std::atomic<size_t> jpeg_failures{0};
         Clock::time_point last_preview{};
@@ -769,7 +770,15 @@ namespace lfs::slam {
         }
         // Adds the operator to the capture masks before calibration, depth or export reads them.
         void maskOperator(const double begin, const double total_duration,
-                          const SelfCalibProgressCallback& startup_progress) {
+                          const SelfCalibProgressCallback& startup_progress,
+                          const double progress_begin, const double progress_end) {
+            if (options.capture_masks && options.capture_masks->hasAutomaticMasks()) {
+                operator_status = options.capture_masks->automatic_masks_partial
+                                      ? OperatorMaskStatus::Partial
+                                      : OperatorMaskStatus::Masked;
+                operator_mask_computed_internally = false;
+                return;
+            }
             if (options.realtime) {
                 operator_status = OperatorMaskStatus::Off;
                 return;
@@ -792,8 +801,17 @@ namespace lfs::slam {
                 timeline_infos, options.range, total_duration, begin,
                 target_fps, options.maximum_frames, src_times);
 
+            size_t total_active_clips = 0;
+            for (size_t i = 0; i < clip_entries.size(); ++i) {
+                if (!clip_entries[i].metadata->vi_mcap && clip_entries[i].duration > 0.0 &&
+                    !planned_spans[i].eligible_frames.empty()) {
+                    ++total_active_clips;
+                }
+            }
+
             std::array<std::vector<CaptureMaskSpec::AutomaticMask>, 2> collected;
             size_t masked_clips = 0;
+            size_t partial_clips = 0;
             size_t failed_clips = 0;
             size_t missing_clips = 0;
             size_t attempted_clips = 0;
@@ -804,19 +822,55 @@ namespace lfs::slam {
                 if (entry.metadata->vi_mcap || entry.duration <= 0.0 || span.eligible_frames.empty())
                     continue;
                 const double src_fps = entry.fps > 0.0 ? entry.fps : target_fps;
+                const size_t active_idx = attempted_clips;
                 ++attempted_clips;
                 auto found = findOperatorMasks(
                     clipReaderOptions(entry), {entry.start_frame, src_fps}, span, lenses, stop,
-                    [&](const double fraction) {
-                        if (startup_progress)
-                            startup_progress(SelfCalibProgress{
-                                .state = "Finding the operator",
-                                .message = "Masking the person carrying the rig",
-                                .progress = 0.02 * (double(i) + fraction) / double(clip_entries.size()),
-                            });
+                    [&](const OperatorMaskProgress& update) {
+                        if (!startup_progress)
+                            return;
+                        const double denom = double(std::max<size_t>(1, total_active_clips));
+                        const double overall = std::clamp((double(active_idx) + update.fraction) / denom, 0.0, 1.0);
+                        const double mapped_progress = std::clamp(
+                            progress_begin + overall * std::max(0.0, progress_end - progress_begin),
+                            0.0, 1.0);
+                        const std::string prefix =
+                            total_active_clips > 1
+                                ? std::format("Clip {}/{} · ", active_idx + 1, total_active_clips)
+                                : std::string{};
+                        std::string state_text = "Masking operator";
+                        std::string msg;
+                        if (update.phase == OperatorMaskPhase::LoadingWeights) {
+                            state_text = "Loading operator detector";
+                            msg = prefix + "Loading detector weights…";
+                        } else if (update.phase == OperatorMaskPhase::Locating) {
+                            state_text = "Finding operator";
+                            msg = update.total > 0
+                                      ? std::format("{}Scanning frames · {} / {}", prefix, update.completed, update.total)
+                                      : prefix + "Scanning frames…";
+                        } else {
+                            const int pct = int(std::lround(100.0 * overall));
+                            msg = update.total > 0
+                                      ? std::format("{}Masking operator · Lens {} · {} / {} ({}%)",
+                                                    prefix, update.lens + 1, update.completed, update.total, pct)
+                                      : std::format("{}Masking operator ({}%)", prefix, pct);
+                        }
+                        startup_progress(SelfCalibProgress{
+                            .state = std::move(state_text),
+                            .message = std::move(msg),
+                            .progress = mapped_progress,
+                            .preview_left = update.preview_left.is_valid()
+                                                ? renderOperatorPreviewWithTint(update.preview_left, update.preview_mask_left)
+                                                : core::Tensor{},
+                            .preview_right = update.preview_right.is_valid()
+                                                 ? renderOperatorPreviewWithTint(update.preview_right, update.preview_mask_right)
+                                                 : core::Tensor{},
+                        });
                     });
-                if (found.status == OperatorMaskStatus::Masked) {
+                if (found.status == OperatorMaskStatus::Masked || found.status == OperatorMaskStatus::Partial) {
                     ++masked_clips;
+                    if (found.status == OperatorMaskStatus::Partial)
+                        ++partial_clips;
                     for (size_t lens = 0; lens < 2; ++lens)
                         std::ranges::move(found.lenses[lens], std::back_inserter(collected[lens]));
                 } else if (found.status == OperatorMaskStatus::Cancelled) {
@@ -845,10 +899,13 @@ namespace lfs::slam {
                     std::ranges::move(collected[lens], std::back_inserter(masks->automatic_masks[lens]));
                     std::ranges::stable_sort(masks->automatic_masks[lens], {}, &CaptureMaskSpec::AutomaticMask::frame);
                 }
+                masks->automatic_masks_in_calibrated_order = true;
+                masks->automatic_masks_partial = (failed_clips > 0 || missing_clips > 0 || partial_clips > 0);
                 masks->markFrozen();
                 options.capture_masks = std::move(masks);
+                operator_mask_computed_internally = true;
             }
-            if (masked_clips > 0 && (failed_clips > 0 || missing_clips > 0))
+            if (masked_clips > 0 && (failed_clips > 0 || missing_clips > 0 || partial_clips > 0))
                 operator_status = OperatorMaskStatus::Partial;
             else if (failed_clips > 0)
                 operator_status = OperatorMaskStatus::Failed;
@@ -951,6 +1008,11 @@ namespace lfs::slam {
              const SelfCalibProgressCallback& startup_progress = {}) : options(o), stop(token) {
             if (options.capture_masks && !options.capture_masks->isFrozen())
                 options.capture_masks = options.capture_masks->snapshot();
+            if (options.capture_masks && options.capture_masks->hasAutomaticMasks()) {
+                operator_status = options.capture_masks->automatic_masks_partial
+                                      ? OperatorMaskStatus::Partial
+                                      : OperatorMaskStatus::Masked;
+            }
             const std::vector<std::filesystem::path> clip_paths =
                 !options.videos.empty() ? options.videos : std::vector<std::filesystem::path>{options.video};
             const auto shared_timeline = resolveClipTimeline(metadata.report, clip_paths, 30.0);
@@ -1010,7 +1072,7 @@ namespace lfs::slam {
             }
             options.video = clip_paths[decode_clip_index];
 
-            std::map<io::video::VideoColorStreamKey, io::HdrFormat> rig_stream_formats;
+            io::video::VideoStreamSourceColors rig_stream_formats;
             for (const auto& entry : clip_entries) {
                 if (!entry.metadata)
                     continue;
@@ -1044,8 +1106,11 @@ namespace lfs::slam {
             const bool self_calibrate_mode = !vi_mcap_fully_calibrated && !has_rig_file &&
                                              options.calibration.empty() && can_self_calibrate;
 
+            const bool run_internal_self_calib_operator_mask =
+                self_calibrate_mode && !options.realtime && options.operator_mask &&
+                !(options.capture_masks && options.capture_masks->hasAutomaticMasks());
             if (self_calibrate_mode && !options.realtime && options.operator_mask)
-                maskOperator(initial_seek_time, total_duration, startup_progress);
+                maskOperator(initial_seek_time, total_duration, startup_progress, 0.03, 0.45);
 
             if (self_calibrate_mode) {
                 std::unordered_map<uint64_t, uint8_t> key_to_body;
@@ -1085,8 +1150,9 @@ namespace lfs::slam {
                     }
                     SelfCalibProgressCallback body_progress;
                     if (startup_progress) {
-                        const double span = 0.90 / double(bodies.size());
-                        const double base = 0.02 + double(b) * span;
+                        const double calib_start = run_internal_self_calib_operator_mask ? 0.45 : 0.02;
+                        const double span = (0.92 - calib_start) / double(bodies.size());
+                        const double base = calib_start + double(b) * span;
                         body_progress = [&, b, base, span](SelfCalibProgress p) {
                             p.progress = std::clamp(base + p.progress * span, 0.0, 0.92);
                             if (bodies.size() > 1) {
@@ -1249,8 +1315,21 @@ namespace lfs::slam {
                 }
             }
 
+            std::vector<CaptureMaskSpec::LensSwapSpan> swapped_spans;
+            for (const auto& entry : clip_entries) {
+                if (entry.track_indices == std::array<size_t, 2>{1, 0}) {
+                    swapped_spans.push_back({entry.start_frame, entry.start_frame + entry.frame_count});
+                }
+            }
+            if (!swapped_spans.empty() && options.capture_masks) {
+                auto remapped = std::make_shared<CaptureMaskSpec>(*options.capture_masks);
+                remapped->swapped_dual_lens_spans = std::move(swapped_spans);
+                remapped->markFrozen();
+                options.capture_masks = std::move(remapped);
+            }
+
             if (!self_calibrate_mode && !options.realtime && options.operator_mask)
-                maskOperator(initial_seek_time, total_duration, startup_progress);
+                maskOperator(initial_seek_time, total_duration, startup_progress, 0.25, 0.90);
 
             live_depth_enabled = liveDepthInventoryEnabled(options);
             std::vector<rig::RigFrontendOptions> all_body_cams;
@@ -2894,21 +2973,42 @@ namespace lfs::slam {
             if (state.lens_features.size() < 2)
                 state.lens_features.assign(2, 0);
             state.lens_features[lens] = display.size();
-            auto preview = renderLiveFlowPreview(frame.preview_rgb, display, match_input, state);
+            core::Tensor auto_overlay;
+            if (p.operator_mask_computed_internally && p.options.capture_masks &&
+                frame.preview_rgb.is_valid() && frame.preview_rgb.ndim() == 3) {
+                auto_overlay = p.options.capture_masks->renderAutomaticMask(
+                    lens, p.frame.source_frame_index,
+                    int(frame.preview_rgb.shape()[1]), int(frame.preview_rgb.shape()[0]));
+            }
+            auto preview = renderLiveFlowPreview(
+                frame.preview_rgb, display, match_input, state,
+                auto_overlay.is_valid() ? &auto_overlay : nullptr);
             auto ref_preview = match_input.ref_rgb.is_valid()
                                    ? renderRefPreview(match_input.ref_rgb, state)
                                    : renderRefPreview(frame.preview_rgb, state);
+            const uint8_t src_lens =
+                prepared.clip_id < p.clip_entries.size()
+                    ? static_cast<uint8_t>(p.clip_entries[prepared.clip_id].track_indices[lens])
+                    : static_cast<uint8_t>(lens);
             if (lens == 0) {
                 state.preview = std::move(preview);
-                if (state.preview.is_valid())
+                if (state.preview.is_valid()) {
                     ++state.preview_revision_left;
+                    state.preview_source_frame_left = p.frame.source_frame_index;
+                    state.has_preview_source_frame_left = true;
+                    state.preview_source_lens_left = src_lens;
+                }
                 state.preview_ref = std::move(ref_preview);
                 if (state.preview_ref.is_valid())
                     ++state.preview_ref_revision_left;
             } else {
                 state.preview_right = std::move(preview);
-                if (state.preview_right.is_valid())
+                if (state.preview_right.is_valid()) {
                     ++state.preview_revision_right;
+                    state.preview_source_frame_right = p.frame.source_frame_index;
+                    state.has_preview_source_frame_right = true;
+                    state.preview_source_lens_right = src_lens;
+                }
                 state.preview_ref_right = std::move(ref_preview);
                 if (state.preview_ref_right.is_valid())
                     ++state.preview_ref_revision_right;

@@ -94,9 +94,19 @@ def get_depth_filter_range() -> tuple[bool, float, float, float]:
     Get selection depth filter state: (enabled, depth_near, depth_far, frustum_half_width). frustum_half_width is 0 for a range across the whole viewport.
     """
 
+def set_depth_filter_enabled(enabled: bool) -> None:
+    """
+    Enable or disable the selection depth filter, initializing a sane scene-aware range on first enable.
+    """
+
+def get_depth_filter_reference_distance() -> float:
+    """
+    Return the owner viewport's stable scene-scale reference distance for depth filter sliders.
+    """
+
 def is_depth_filter_orthographic() -> bool:
     """
-    Return whether the active depth-filter owning view uses orthographic projection (respecting dataset cameras in GT comparison).
+    Return whether the selection depth filter's owner panel uses orthographic projection.
     """
 
 def set_crop_filter(enabled: bool) -> None:

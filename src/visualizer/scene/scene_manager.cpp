@@ -24,6 +24,7 @@
 #include "geometry/euclidean_transform.hpp"
 #include "gui/gui_manager.hpp"
 #include "io/cache_image_loader.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
 #include "io/splat_path.hpp"
@@ -290,6 +291,7 @@ namespace lfs::vis {
             result->set_active_sh_degree(
                 src.get_active_sh_degree(),
                 src.shN_value_quantized() ? src.shN_value_bounds().cpu() : lfs::core::Tensor{});
+            result->set_antialiased(src.is_antialiased());
             result->temporal_rows = src.temporal_rows;
             result->temporal_time_range = src.temporal_time_range;
             result->playback_timeline = src.playback_timeline;
@@ -311,6 +313,7 @@ namespace lfs::vis {
             result->set_active_sh_degree(
                 src.get_active_sh_degree(),
                 src.shN_value_quantized() ? src.shN_value_bounds().cuda() : lfs::core::Tensor{});
+            result->set_antialiased(src.is_antialiased());
             result->temporal_rows = src.temporal_rows;
             result->temporal_time_range = src.temporal_time_range;
             result->playback_timeline = src.playback_timeline;
@@ -1372,9 +1375,8 @@ namespace lfs::vis {
                                                     const bool is_visible,
                                                     lfs::io::LoadResult load_result,
                                                     const bool replace_scene,
-                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation, const bool internal_import) {
+                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation, const bool internal_import, const bool defer_mip_sync) {
         LOG_TIMER("SceneManager::attachLoadedSplatFile");
-        (void)is_visible;
 
         try {
             core::Scene::Transaction txn(scene_);
@@ -1426,6 +1428,7 @@ namespace lfs::vis {
                 if (node_id == core::NULL_NODE) {
                     throw std::runtime_error("Failed to add mesh node '" + name + "'");
                 }
+                scene_.setNodeVisibility(node_id, is_visible);
                 const auto* const added = scene_.getNodeById(node_id);
                 assert(added);
                 const std::string added_name = added ? added->name : name;
@@ -1451,13 +1454,14 @@ namespace lfs::vis {
                     .uuid = added->uuid,
                     .node_gaussians = 0,
                     .total_gaussians = scene_.getTotalGaussianCount(),
-                    .is_visible = true,
+                    .is_visible = is_visible,
                     .parent_name = "",
                     .is_group = false,
                     .node_type = static_cast<int>(core::NodeType::MESH)}
                     .emit();
 
-                selectNode(node_id, import_selection_generation);
+                if (is_visible)
+                    selectNode(node_id, import_selection_generation);
 
                 attached_name = added_name;
             } else {
@@ -1476,6 +1480,7 @@ namespace lfs::vis {
                 if (node_id == core::NULL_NODE) {
                     throw std::runtime_error("Failed to add splat node '" + name + "'");
                 }
+                scene_.setNodeVisibility(node_id, is_visible);
                 scene_.getNodeById(node_id)->point_cloud_source = load_result.point_cloud_source;
                 const auto* const added = scene_.getNodeById(node_id);
                 assert(added);
@@ -1502,7 +1507,7 @@ namespace lfs::vis {
                     .uuid = added->uuid,
                     .node_gaussians = gaussian_count,
                     .total_gaussians = scene_.getTotalGaussianCount(),
-                    .is_visible = true,
+                    .is_visible = is_visible,
                     .parent_name = "",
                     .is_group = false,
                     .node_type = static_cast<int>(core::NodeType::SPLAT)}
@@ -1519,6 +1524,18 @@ namespace lfs::vis {
                     if (auto* rm = services().renderingOrNull()) {
                         rm->setLodAvailable(has_lod_tree);
                         rm->setLodEnabled(is_rad);
+                        if (!defer_mip_sync && scene_.isNodeEffectivelyVisible(node_id) &&
+                            splat_for_cropbox->model) {
+                            const bool loaded_antialiased = splat_for_cropbox->model->is_antialiased();
+                            auto settings = rm->getSettings();
+                            if ((replace_scene && settings.mip_filter != loaded_antialiased) ||
+                                (!replace_scene && loaded_antialiased && !settings.mip_filter)) {
+                                settings.mip_filter = loaded_antialiased;
+                                rm->updateSettings(settings);
+                                LOG_INFO("Synced viewer mip filter with loaded splat: {}",
+                                         loaded_antialiased ? "enabled" : "disabled");
+                            }
+                        }
                     }
                     if (is_rad) {
                         LOG_INFO("RAD file loaded; LOD viewer mode auto-enabled (tree: {})",
@@ -1549,7 +1566,8 @@ namespace lfs::vis {
                     updateCropBoxToFitScene(true);
                 }
 
-                selectNode(node_id, import_selection_generation);
+                if (is_visible)
+                    selectNode(node_id, import_selection_generation);
 
                 // Check for companion PPISP file
                 auto ppisp_path = lfs::training::find_ppisp_companion(path);
@@ -1651,7 +1669,7 @@ namespace lfs::vis {
                                                     const bool is_visible,
                                                     lfs::io::LoadResult load_result,
                                                     const bool preserve_raw, const core::NodeId parent,
-                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation) {
+                                                    const bool defer_import_license, core::Uuid* imported_uuid, uint32_t* import_selection_generation, const bool defer_mip_sync) {
         LOG_TIMER_TRACE("SceneManager::attachLoadedSplatNode");
 
         try {
@@ -1745,6 +1763,15 @@ namespace lfs::vis {
                 if (auto* rm = services().renderingOrNull()) {
                     rm->setLodAvailable(has_lod_tree);
                     rm->setLodEnabled(is_rad);
+                    if (!defer_mip_sync && scene_.isNodeEffectivelyVisible(node_id) &&
+                        splat_for_cropbox->model && splat_for_cropbox->model->is_antialiased()) {
+                        auto settings = rm->getSettings();
+                        if (!settings.mip_filter) {
+                            settings.mip_filter = true;
+                            rm->updateSettings(settings);
+                            LOG_INFO("Synced viewer mip filter with added splat: enabled");
+                        }
+                    }
                 }
                 if (is_rad) {
                     LOG_INFO("RAD file added; LOD viewer mode auto-enabled (tree: {})",
@@ -1905,12 +1932,14 @@ namespace lfs::vis {
 
                 struct PendingPublish {
                     uint64_t generation = 0;
+                    uint64_t deleted_mask_version = 0;
                     std::shared_ptr<const core::SplatData> old_model;
                     std::shared_ptr<core::SplatData> compacted_model;
                     std::vector<core::Scene::ConsolidatedNodeSlot> compacted_slots;
                 };
                 auto state = std::make_shared<PendingPublish>(PendingPublish{
                     .generation = snapshot.generation,
+                    .deleted_mask_version = snapshot.deleted_mask_version,
                     .old_model = std::move(snapshot.model),
                     .compacted_model = std::move(compacted_model),
                     .compacted_slots = std::move(compacted_slots),
@@ -1926,7 +1955,8 @@ namespace lfs::vis {
                         installed = scene_.installConsolidatedCompaction(
                             state->compacted_model,
                             std::move(state->compacted_slots),
-                            state->generation);
+                            state->generation,
+                            state->deleted_mask_version);
                         if (installed) {
                             scene_.notifyMutation(core::Scene::MutationType::MODEL_CHANGED);
                             if (auto* rendering = services().renderingOrNull()) {
@@ -2360,6 +2390,16 @@ namespace lfs::vis {
         }
 
         if (scene_.getNodeCount() == 0) {
+            struct ScopedUndoableClear {
+                bool& flag;
+                bool previous;
+                explicit ScopedUndoableClear(bool& target, const bool active)
+                    : flag(target), previous(target) {
+                    if (active)
+                        flag = true;
+                }
+                ~ScopedUndoableClear() { flag = previous; }
+            } undoable_clear_guard(undoable_scene_clear_in_progress_, history_before.has_value());
             if (!replaceScene(trainer_cleared, internal_import)) {
                 return std::unexpected("Cannot finish scene reset while the training worker is still stopping");
             }
@@ -2459,8 +2499,6 @@ namespace lfs::vis {
             return {};
         }
 
-        auto history_options = sceneGraphCaptureOptions(true, true);
-        history_options.scoped_topology = true;
         std::vector<core::Uuid> payload_uuids;
         for (const auto& [id, impact] : planned_removals) {
             (void)impact;
@@ -2470,6 +2508,61 @@ namespace lfs::vis {
                 collectSubtreeUuids(scene_, id, payload_uuids);
             }
         }
+        if (auto* gui = services().guiOrNull(); payload_uuids.size() == scene_.getNodeCount() && gui) {
+            std::vector<core::Uuid> planned_uuids;
+            planned_uuids.reserve(planned_removals.size());
+            for (const auto& [id, impact] : planned_removals) {
+                (void)impact;
+                if (const auto* n = scene_.getNodeById(id))
+                    planned_uuids.push_back(n->uuid);
+            }
+            auto expected_payload_uuids = payload_uuids;
+            std::ranges::sort(expected_payload_uuids, {}, &core::Uuid::bytes);
+            if (gui->asyncTasks().deferSceneReplacement([this, planned_uuids = std::move(planned_uuids),
+                                                         expected_payload_uuids = std::move(expected_payload_uuids),
+                                                         keep_children] {
+                    std::vector<core::NodeId> live_ids;
+                    live_ids.reserve(planned_uuids.size());
+                    std::unordered_set<core::NodeId> live_id_set;
+                    live_id_set.reserve(planned_uuids.size());
+                    std::vector<core::Uuid> live_payload_uuids;
+                    live_payload_uuids.reserve(expected_payload_uuids.size());
+                    for (const auto& uuid : planned_uuids) {
+                        const auto* n = scene_.getNodeByUuid(uuid);
+                        if (!n)
+                            return;
+                        live_ids.push_back(n->id);
+                        live_id_set.insert(n->id);
+                        if (keep_children) {
+                            live_payload_uuids.push_back(n->uuid);
+                        } else {
+                            collectSubtreeUuids(scene_, n->id, live_payload_uuids);
+                        }
+                    }
+                    for (const core::NodeId id : live_ids) {
+                        for (auto parent_id = scene_.getNodeById(id)->parent_id;
+                             parent_id != core::NULL_NODE;) {
+                            if (live_id_set.contains(parent_id))
+                                return;
+                            const auto* parent = scene_.getNodeById(parent_id);
+                            if (!parent)
+                                break;
+                            parent_id = parent->parent_id;
+                        }
+                    }
+                    std::ranges::sort(live_payload_uuids, {}, &core::Uuid::bytes);
+                    if (live_payload_uuids != expected_payload_uuids)
+                        return;
+                    if (!live_ids.empty()) {
+                        if (const auto result = removeNodesByIdsWithResult(live_ids, keep_children); !result)
+                            LOG_ERROR("Deferred node removal failed: {}", result.error());
+                    }
+                })) {
+                return {};
+            }
+        }
+        auto history_options = sceneGraphCaptureOptions(true, true);
+        history_options.scoped_topology = true;
         history_options.payload_uuids = std::move(payload_uuids);
         const bool preserve_node_ids = planned_removals.size() == 1 &&
                                        scene_.getNodeById(planned_removals.front().first)->type ==
@@ -2479,9 +2572,20 @@ namespace lfs::vis {
             *this, scene_.getRootNodes(), history_options);
 
         op::TransactionGuard transaction("Delete Nodes");
-        for (const auto& [id, impact] : planned_removals) {
-            if (const auto result = removeNodeImpl(id, keep_children, HistoryMode::Skip, impact); !result) {
-                return result;
+        {
+            struct ScopedUndoableClear {
+                bool& flag;
+                bool previous;
+                ScopedUndoableClear(bool& target, const bool active) : flag(target), previous(target) {
+                    if (active)
+                        flag = true;
+                }
+                ~ScopedUndoableClear() { flag = previous; }
+            } undoable_clear_guard(undoable_scene_clear_in_progress_, true);
+            for (const auto& [id, impact] : planned_removals) {
+                if (const auto result = removeNodeImpl(id, keep_children, HistoryMode::Skip, impact); !result) {
+                    return result;
+                }
             }
         }
         transaction.commit();
@@ -4957,15 +5061,36 @@ namespace lfs::vis {
         auto checkpoint_params = *params_result;
         // Standalone checkpoints load their cameras from a disk dataset.
         checkpoint_params.dataset.colmap_from_scene = false;
+        const auto saved_dataset_root = lfs::io::resolve_dataset_root(checkpoint_params.dataset.data_path);
+        const auto saved_images_folder = checkpoint_params.dataset.images;
 
         checkpoint_params.no_download = params.no_download;
 
-        // Explicit path overrides
+        // Explicit path and parameter overrides
         if (!params.dataset.data_path.empty()) {
             checkpoint_params.dataset.data_path = params.dataset.data_path;
         }
         if (!params.dataset.output_path.empty()) {
             checkpoint_params.dataset.output_path = params.dataset.output_path;
+        }
+        checkpoint_params.overrides = params.overrides;
+        lfs::core::param::apply_explicit_training_overrides(
+            checkpoint_params, checkpoint_params.overrides);
+        if (!checkpoint_params.overrides.has_dataset_key("camera_masks")) {
+            const auto effective_root = lfs::io::resolve_dataset_root(checkpoint_params.dataset.data_path);
+            lfs::io::rebase_camera_mask_specs(
+                checkpoint_params.dataset.camera_masks, saved_dataset_root, effective_root);
+            if (!effective_root.empty() && checkpoint_params.dataset.images != saved_images_folder) {
+                lfs::io::rebase_camera_mask_specs(
+                    checkpoint_params.dataset.camera_masks,
+                    effective_root / lfs::core::utf8_to_path(saved_images_folder),
+                    effective_root / lfs::core::utf8_to_path(checkpoint_params.dataset.images));
+            }
+        }
+        if (const auto cm_error = lfs::core::param::resolve_camera_mask_mode(
+                checkpoint_params, checkpoint_params.overrides.has_optimization_key("mask_mode"));
+            !cm_error.empty()) {
+            throw std::runtime_error(cm_error);
         }
 
         if (checkpoint_params.dataset.data_path.empty()) {
@@ -5037,6 +5162,8 @@ namespace lfs::vis {
         if (!init_result) {
             throw std::runtime_error("Failed to initialize trainer: " + init_result.error());
         }
+        checkpoint_params.optimization.mask_mode = trainer->getParams().optimization.mask_mode;
+        checkpoint_params.dataset.camera_masks = trainer->getParams().dataset.camera_masks;
 
         return {nullptr, std::move(trainer), std::move(checkpoint_params), checkpoint_iteration, num_gaussians};
     }
@@ -8205,7 +8332,8 @@ namespace lfs::vis {
 
         const auto add_selected_chunk = [&](const lfs::core::SplatData& src,
                                             lfs::core::Tensor mask,
-                                            const glm::mat4& world_transform) {
+                                            const glm::mat4& world_transform,
+                                            const std::optional<bool> antialiased_override = std::nullopt) {
             LOG_TIMER("SceneManager::copySelectedGaussians.prepare_chunk");
             if (mask.numel() != static_cast<size_t>(src.size()))
                 return;
@@ -8225,6 +8353,9 @@ namespace lfs::vis {
             }
             if (extracted->size() == 0)
                 return;
+            if (antialiased_override.has_value()) {
+                extracted->set_antialiased(*antialiased_override);
+            }
 
             // Partial extraction drops the LOD tree. Restore the ordinary splat's
             // logit-space opacity before the clipboard loses the RAD encoding.
@@ -8239,6 +8370,7 @@ namespace lfs::vis {
             const auto* combined = scene_.getCombinedModel();
             const auto transform_indices = scene_.getTransformIndices();
             const auto transforms = scene_.getVisibleNodeTransforms();
+            const auto slot_antialiased = scene_.getVisibleNodeAntialiased();
             if (!combined || !transform_indices || !transform_indices->is_valid() ||
                 static_cast<size_t>(combined->size()) != selected_mask.numel() ||
                 transform_indices->numel() != selected_mask.numel()) {
@@ -8247,7 +8379,10 @@ namespace lfs::vis {
 
             for (size_t slot = 0; slot < transforms.size(); ++slot) {
                 auto slot_mask = selected_mask.logical_and(transform_indices->eq(static_cast<int>(slot)));
-                add_selected_chunk(*combined, std::move(slot_mask), transforms[slot]);
+                const std::optional<bool> aa = slot < slot_antialiased.size()
+                                                   ? std::optional<bool>(slot_antialiased[slot] != 0)
+                                                   : std::nullopt;
+                add_selected_chunk(*combined, std::move(slot_mask), transforms[slot], aa);
             }
         } else {
             const size_t full_total = scene_.getSelectionGaussianCount();
@@ -9126,8 +9261,57 @@ namespace lfs::vis {
         std::optional<op::SceneGraphStateSnapshot> graph_before;
         if (!plan->removed_node_names.empty()) {
             std::vector<core::Uuid> payload_uuids;
+            std::vector<core::Uuid> target_uuids;
             for (const auto& name : plan->removed_node_names) {
-                collectSubtreeUuids(scene_, scene_.getNodeIdByName(name), payload_uuids);
+                const core::NodeId id = scene_.getNodeIdByName(name);
+                if (id == core::NULL_NODE)
+                    continue;
+                if (scene_.isNodeEffectivelyLocked(id)) {
+                    return std::unexpected(std::format("Cannot delete '{}': node is locked", name));
+                }
+                const auto impact = classifyTrainingRemovalImpact(id);
+                if (const auto result = validateNodeRemoval(id, impact); !result) {
+                    return result;
+                }
+                if (const auto* node = scene_.getNodeById(id)) {
+                    target_uuids.push_back(node->uuid);
+                }
+                collectSubtreeUuids(scene_, id, payload_uuids);
+            }
+            if (auto* gui = services().guiOrNull(); payload_uuids.size() == scene_.getNodeCount() && gui) {
+                const uint64_t expected_selection_gen = scene_.selectionGeneration();
+                auto expected_payload_uuids = payload_uuids;
+                std::ranges::sort(expected_payload_uuids, {}, &core::Uuid::bytes);
+                if (gui->asyncTasks().deferSceneReplacement([this, target_uuids = std::move(target_uuids),
+                                                             expected_payload_uuids = std::move(expected_payload_uuids),
+                                                             expected_selection_gen] {
+                        if (scene_.selectionGeneration() != expected_selection_gen)
+                            return;
+                        auto live_plan = buildSelectedGaussianDeletionPlan();
+                        if (!live_plan || live_plan->removed_node_names.size() != target_uuids.size())
+                            return;
+                        std::vector<core::Uuid> live_uuids;
+                        live_uuids.reserve(live_plan->removed_node_names.size());
+                        std::vector<core::Uuid> live_payload_uuids;
+                        live_payload_uuids.reserve(expected_payload_uuids.size());
+                        for (const auto& name : live_plan->removed_node_names) {
+                            const core::NodeId id = scene_.getNodeIdByName(name);
+                            const auto* node = id != core::NULL_NODE ? scene_.getNodeById(id) : nullptr;
+                            if (!node)
+                                return;
+                            live_uuids.push_back(node->uuid);
+                            collectSubtreeUuids(scene_, id, live_payload_uuids);
+                        }
+                        if (live_uuids != target_uuids)
+                            return;
+                        std::ranges::sort(live_payload_uuids, {}, &core::Uuid::bytes);
+                        if (live_payload_uuids != expected_payload_uuids)
+                            return;
+                        if (const auto result = deleteSelectedGaussiansWithHistory(); !result)
+                            LOG_ERROR("Deferred Gaussian deletion failed: {}", result.error());
+                    })) {
+                    return {};
+                }
             }
             history_options.payload_uuids = std::move(payload_uuids);
             graph_before = op::SceneGraphPatchEntry::captureState(*this, plan->removed_node_names, history_options);
@@ -9138,8 +9322,19 @@ namespace lfs::vis {
         entry->captureTopology();
         entry->captureSelection();
 
-        if (const auto result = applySelectedGaussianDeletionPlan(*plan); !result) {
-            return result;
+        {
+            struct ScopedUndoableClear {
+                bool& flag;
+                bool previous;
+                ScopedUndoableClear(bool& target, const bool active) : flag(target), previous(target) {
+                    if (active)
+                        flag = true;
+                }
+                ~ScopedUndoableClear() { flag = previous; }
+            } undoable_clear_guard(undoable_scene_clear_in_progress_, graph_before.has_value());
+            if (const auto result = applySelectedGaussianDeletionPlan(*plan); !result) {
+                return result;
+            }
         }
 
         if (graph_before && !plan->consolidated && plan->partial_slices.empty()) {

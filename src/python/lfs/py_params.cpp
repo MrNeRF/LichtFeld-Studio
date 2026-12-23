@@ -390,6 +390,17 @@ namespace lfs::python {
                 c.loading_params.sharpen.threshold = checked_sharpen_value("sharpen_threshold", v, 0.0f, 1.0f);
             });
 
+        add_string(
+            "input_lut", "Input LUT", "",
+            "Color conversion of the dataset images, evaluation included: builtin:<profile> or a .cube path; empty keeps the stored colors",
+            false,
+            [](const DatasetConfig& c) { return c.loading_params.input_lut; },
+            [](DatasetConfig& c, const std::string& v) {
+                if (const auto problem = lfs::core::param::check_input_lut(v))
+                    throw std::invalid_argument("input_lut: " + *problem);
+                c.loading_params.input_lut = v;
+            });
+
         PropertyRegistry::instance().register_group(std::move(group));
     }
 
@@ -1740,6 +1751,12 @@ namespace lfs::python {
                 [](const PyDatasetConfig& self) { return self.params().loading_params.sharpen.threshold; },
                 [](PyDatasetConfig& self, float v) { self.set("sharpen_threshold", nb::cast(v)); },
                 "Luma differences below this value (0 to 1) stay unsharpened")
+            .def_prop_rw(
+                "input_lut",
+                [](const PyDatasetConfig& self) { return self.params().loading_params.input_lut; },
+                [](PyDatasetConfig& self, const std::string& v) { self.set("input_lut", nb::cast(v)); },
+                "Color conversion of the dataset images, evaluation included: 'builtin:<profile>' or a .cube path; "
+                "empty keeps the stored colors")
             .def_prop_ro(
                 "centralize_dataset",
                 [](const PyDatasetConfig& self) { return self.params().centralize_dataset; },

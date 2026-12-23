@@ -328,7 +328,7 @@ namespace lfs::vis::project {
         template <typename Owner, typename Member>
         JsonField<Owner> required_field(
             const std::string_view name,
-            Member Owner::*member) {
+            Member Owner::* member) {
             return {
                 .name = name,
                 .write = [member](const Owner& source) { return Json(source.*member); },
@@ -347,7 +347,7 @@ namespace lfs::vis::project {
         template <typename Owner, typename Member>
         JsonField<Owner> optional_field(
             const std::string_view name,
-            Member Owner::*member) {
+            Member Owner::* member) {
             return {
                 .name = name,
                 .write = [member](const Owner& source) { return Json(source.*member); },
@@ -375,7 +375,7 @@ namespace lfs::vis::project {
         }
 
         template <typename Owner>
-        JsonField<Owner> optional_vec3_field(const std::string_view name, glm::vec3 Owner::*member) {
+        JsonField<Owner> optional_vec3_field(const std::string_view name, glm::vec3 Owner::* member) {
             return {.name = name,
                     .write = [member](const Owner& source) { return vec3_json(source.*member); },
                     .read = [member](const Json& json, Owner& destination, const std::string_view prefix, const std::string_view field) {
@@ -389,7 +389,7 @@ namespace lfs::vis::project {
         template <typename Owner>
         JsonField<Owner> vec3_field(
             const std::string_view name,
-            glm::vec3 Owner::*member) {
+            glm::vec3 Owner::* member) {
             return {
                 .name = name,
                 .write = [member](const Owner& source) { return vec3_json(source.*member); },
@@ -413,7 +413,7 @@ namespace lfs::vis::project {
                   typename AfterAssign = std::nullptr_t>
         JsonField<Owner> enum_field(
             const std::string_view name,
-            Enum Owner::*member,
+            Enum Owner::* member,
             const int minimum,
             const int maximum,
             AfterAssign after_assign = nullptr) {
@@ -501,7 +501,7 @@ namespace lfs::vis::project {
         template <typename Owner, std::size_t Size>
         JsonField<Owner> array_field(
             const std::string_view name,
-            std::array<float, Size> Owner::*member) {
+            std::array<float, Size> Owner::* member) {
             return custom_field<Owner>(
                 name,
                 [member](const Owner& source) {
@@ -537,7 +537,7 @@ namespace lfs::vis::project {
         template <typename Owner>
         JsonField<Owner> nullable_positive_float_field(
             const std::string_view name,
-            std::optional<float> Owner::*member) {
+            std::optional<float> Owner::* member) {
             return custom_field<Owner>(
                 name,
                 [member](const Owner& source) {
@@ -1834,7 +1834,7 @@ namespace lfs::vis::project {
             using Panel = gui::PanelProjectState;
             const auto nullable_float = [](
                                             const std::string_view name,
-                                            float Panel::*member) {
+                                            float Panel::* member) {
                 return custom_field<Panel>(
                     name,
                     [member](const Panel& panel) {
@@ -2501,6 +2501,7 @@ namespace lfs::vis::project {
             {"depth_box_half_width", state.depth_box_half_width},
             {"depth_box_auto", state.depth_box_auto},
             {"depth_box_mode", depth_box_mode},
+            {"depth_range_configured", state.depth_range_configured},
             {"filter_panel", state.filter_panel == SplitViewPanelId::Right ? "right" : "left"},
             {"restrict_to_selected_nodes", state.restrict_to_selected_nodes},
         };
@@ -2518,6 +2519,9 @@ namespace lfs::vis::project {
             state.depth_near = clamped.depth_near;
             state.depth_far = clamped.depth_far;
         }
+        const auto configured = scalar<bool>(selection_json, "depth_range_configured");
+        state.depth_range_configured =
+            configured.has_value() ? *configured : (depth_near.has_value() && depth_far.has_value());
         state.depth_box_half_width = sanitizeDepthFilterHalfWidth(
             scalar<float>(selection_json, "depth_box_half_width").value_or(0.0f));
         const auto depth_box_mode = scalar<std::string>(selection_json, "depth_box_mode");
@@ -3092,6 +3096,7 @@ namespace lfs::vis::project {
                       .depth_far = selection_tool ? selection_tool->getDepthFar() : kDefaultDepthFilterFar,
                       .depth_box_half_width = selection_tool ? selection_tool->getDepthFrustumHalfWidth() : 0.0f,
                       .depth_box_auto = !selection_tool || selection_tool->usesAutoDepthBox(),
+                      .depth_range_configured = selection_tool && selection_tool->isDepthRangeConfigured(),
                       .filter_panel = selection_tool ? selection_tool->getFilterPanel() : SplitViewPanelId::Left,
                       .restrict_to_selected_nodes = !selection_tool || selection_tool->restrictToSelectedNodes(),
                   })},
@@ -4380,7 +4385,8 @@ namespace lfs::vis::project {
                         scalar<float>(*selection, "depth_far").has_value();
                     selection_tool->restoreDepthFilterRange(
                         tool_state.depth_near, tool_state.depth_far,
-                        tool_state.depth_box_half_width, tool_state.depth_box_auto);
+                        tool_state.depth_box_half_width, tool_state.depth_box_auto,
+                        tool_state.depth_range_configured);
                     if (render_json != root.end()) {
                         if (auto settings =
                                 renderSettingsFromProjectJson(

@@ -57,7 +57,7 @@ class CaptureTimelinePanel(Panel):
         self._transport = None
         self._transport_source = None
         self._transport_clip = None
-        self._transport_hdr_to_sdr = None
+        self._transport_color = None
         self._transport_snapshot = None
         self._awaiting_exact = False
         self._exact_preview_revision = 0
@@ -67,9 +67,14 @@ class CaptureTimelinePanel(Panel):
         self._panorama_key = None
         self._film_revision = 0
         self._film = None
+        self._film_times = None
+        self._film_times_cache = {}
+        self._film_job_times = None
+        self._last_scrub_tile_ts = None
         self._film_n = 0
         self._film_source = None
-        self._film_hdr_to_sdr = True
+        self._film_color = None
+        self._film_clip_colors = {}
         self._film_view = None
         self._film_cache = OrderedDict()
         self._film_clips = {}
@@ -102,7 +107,11 @@ class CaptureTimelinePanel(Panel):
         b("panorama_label", lambda: self._panorama_label(st()))
         b("can_panorama", lambda: self._can_panorama(st()))
         b("panorama_active", lambda: self._panorama_active)
-        b("has_frames", lambda: st().displayed[1] is not None or st().timeline_mode == "match")
+        b("has_frames", lambda: (
+            st().displayed[1] is not None
+            or st().timeline_mode == "match"
+            or (callable(getattr(st(), "operator_mask_running", None)) and st().operator_mask_running())
+        ))
         b("match_mode", lambda: st().timeline_mode == "match")
         b("hold_ref", lambda: bool(getattr(st(), "hold_ref", False)))
         b("show_second_well", lambda: st().lens_count > 1)
@@ -596,12 +605,19 @@ class CaptureTimelinePanel(Panel):
         nearest = min(len(row) - 1, max(0, int((s.playhead - start) / step)))
         if nearest < 0 or row[nearest] is None:
             return None
+        tile_ts = (
+            start + float(self._film_times[nearest])
+            if (self._film_times is not None and nearest < len(self._film_times)
+                and self._film_times[nearest] is not None)
+            else (start + (nearest + 0.5) * step)
+        )
         if snapshot is not None and self._transport_clip is not None:
             clip_start = float(s.clips[self._transport_clip]["start_time"])
             snapshot_error = abs(s.playhead - clip_start - snapshot.timestamp)
-            tile_error = abs(s.playhead - (start + (nearest + 0.5) * step))
+            tile_error = abs(s.playhead - tile_ts)
             if snapshot_error <= max(0.10, tile_error):
                 return None
+        self._last_scrub_tile_ts = tile_ts
         return row[nearest]
 
     def _well_image(self, s, lens: int):
@@ -616,35 +632,56 @@ class CaptureTimelinePanel(Panel):
             # Per-lens revision avoids re-uploading lens B when only lens A received a new frame.
             revs = getattr(s, "match_ref_rev" if use_ref else "match_lens_rev", None)
             rev = int(revs[lens]) if (revs and lens < len(revs)) else int(s.match_rev)
+            snap_phase = str((getattr(s, "snap", None) or {}).get("phase", "")).lower()
             show_mask = bool(
                 not use_ref
                 and img is not None
+                and snap_phase not in ("opening", "initializing")
                 and getattr(s, "visual_opts", {}).get("show_slam_mask", True)
                 and getattr(s, "source", None) is not None
                 and callable(getattr(s, "has_any_mask", None))
                 and s.has_any_mask()
             )
             frame_idx = None
+            src_lenses = getattr(s, "match_source_lenses", None)
+            mask_lens = int(src_lenses[lens]) if (src_lenses and lens < len(src_lenses)) else lens
             if show_mask:
-                ts = float((getattr(s, "snap", None) or {}).get("timestamp", 0.0) or 0.0)
-                nf = getattr(s.source, "nearest_frame", None)
-                if callable(nf):
-                    try:
-                        frame_idx = int(nf(lens, ts))
-                        if s.frame_count > 0:
-                            frame_idx = max(0, min(s.frame_count - 1, frame_idx))
-                    except Exception:
-                        frame_idx = None
+                src_frames = getattr(s, "match_source_frames", None)
+                if src_frames and lens < len(src_frames) and src_frames[lens] is not None:
+                    frame_idx = int(src_frames[lens])
+                    if s.frame_count > 0:
+                        frame_idx = max(0, min(s.frame_count - 1, frame_idx))
+                else:
+                    ts = float((getattr(s, "snap", None) or {}).get("timestamp", 0.0) or 0.0)
+                    nf = getattr(s.source, "nearest_frame", None)
+                    if callable(nf):
+                        try:
+                            frame_idx = int(nf(mask_lens, ts))
+                            if s.frame_count > 0:
+                                frame_idx = max(0, min(s.frame_count - 1, frame_idx))
+                        except Exception:
+                            frame_idx = None
                 if frame_idx is None:
                     show_mask = False
-            key = ("match", rev, lens, use_ref, frame_idx) if show_mask else ("match", rev, lens, use_ref)
+            if show_mask:
+                key = (
+                    ("match", rev, lens, use_ref, frame_idx)
+                    if mask_lens == lens
+                    else ("match", rev, lens, use_ref, frame_idx, mask_lens)
+                )
+            else:
+                key = ("match", rev, lens, use_ref)
             if show_mask and key == self._well_key[lens]:
                 return key, None, aspect
             if show_mask and frame_idx is not None:
-                circ = s.circles[lens] if (s.mask_presets.get("circle", True) and lens < len(s.circles)) else None
-                occ = s.effective_occluder(lens, frame_idx) if hasattr(s, "effective_occluder") else None
-                op = s.sam_mask_for(lens, frame_idx) if hasattr(s, "sam_mask_for") else None
-                paint = s.user_paint(lens, frame_idx) if hasattr(s, "user_paint") else None
+                circ = s.circles[mask_lens] if (s.mask_presets.get("circle", True) and mask_lens < len(s.circles)) else None
+                occ = s.effective_occluder(mask_lens, frame_idx) if hasattr(s, "effective_occluder") else None
+                op = (
+                    s.tracked_overlay_mask_for(mask_lens, frame_idx)
+                    if hasattr(s, "tracked_overlay_mask_for")
+                    else (s.sam_mask_for(mask_lens, frame_idx) if hasattr(s, "sam_mask_for") else None)
+                )
+                paint = s.user_paint(mask_lens, frame_idx) if hasattr(s, "user_paint") else None
                 if any(m is not None for m in (circ, occ, op, paint)):
                     pal = s.palette()
                     img = mk.compose_mask_well(
@@ -662,6 +699,41 @@ class CaptureTimelinePanel(Panel):
                     )
             return key, img, aspect
 
+        if mode == "mask" and callable(getattr(s, "operator_mask_running", None)) and s.operator_mask_running():
+            previews = getattr(s, "_operator_mask_preview", None)
+            live = previews[lens] if (previews and lens < len(previews)) else None
+            if live is not None:
+                aspect = float(live.shape[1]) / max(1.0, float(live.shape[0]))
+                live_masks = getattr(s, "_operator_mask_preview_masks", None)
+                raw_mask = live_masks[lens] if (live_masks and lens < len(live_masks)) else None
+                show_overlay = bool(getattr(s, "mask_show", True))
+                alpha = float(getattr(s, "mask_alpha", 0.55))
+                if raw_mask is not None and show_overlay:
+                    pal = s.palette()
+                    error_rgb = controller_mod._rgb255(pal["error"])
+                    warning_rgb = controller_mod._rgb255(pal["warning"])
+                    key = (
+                        "operator-live",
+                        int(getattr(s, "_operator_mask_preview_rev", 0)),
+                        lens,
+                        True,
+                        round(alpha, 3),
+                        error_rgb,
+                        warning_rgb,
+                    )
+                    if key == self._well_key[lens]:
+                        return key, None, aspect
+                    lh, lw = int(live.shape[0]), int(live.shape[1])
+                    op_masked = mk.valid_to_masked(raw_mask, lh, lw)
+                    comp = mk.compose_mask_well(
+                        live, None, None, op_masked, alpha, error_rgb, warning_rgb, True, []
+                    )
+                    return key, comp, aspect
+                key = ("operator-live", int(getattr(s, "_operator_mask_preview_rev", 0)), lens, False)
+                if key == self._well_key[lens]:
+                    return key, None, aspect
+                return key, live, aspect
+
         def _maybe_compose_scrub_mask(raw_frame, frame_idx: int, base_key):
             if mode != "mask" or not getattr(s, "mask_show", False):
                 return base_key, raw_frame
@@ -677,7 +749,11 @@ class CaptureTimelinePanel(Panel):
             occ = s.effective_occluder(lens, frame_idx) if hasattr(s, "effective_occluder") else (
                 s.occluders[lens] if (s.mask_presets.get("rim", False) and lens < len(s.occluders)) else None
             )
-            op = s.sam_mask_for(lens, frame_idx) if hasattr(s, "sam_mask_for") else None
+            op = (
+                s.tracked_overlay_mask_for(lens, frame_idx)
+                if hasattr(s, "tracked_overlay_mask_for")
+                else (s.sam_mask_for(lens, frame_idx) if hasattr(s, "sam_mask_for") else None)
+            )
             paint = s.user_paint(lens, frame_idx) if hasattr(s, "user_paint") else None
             if not any(m is not None for m in (circ, occ, op, paint)):
                 return key, raw_frame
@@ -709,11 +785,21 @@ class CaptureTimelinePanel(Panel):
             or (self._transport is None and (self._drag == ("scrub",) or self._playing) and s.displayed[0] != s.frame)
         )
         if want_scrub_tile:
+            self._last_scrub_tile_ts = None
             tile = self._scrub_tile(s, lens, snapshot)
             if tile is not None:
                 aspect = float(tile.shape[1]) / max(1.0, float(tile.shape[0]))
+                tile_idx = s.frame
+                tile_ts = self._last_scrub_tile_ts
+                if tile_ts is not None and mode == "mask" and getattr(s, "source", None) is not None:
+                    nf = getattr(s.source, "nearest_frame", None)
+                    if callable(nf):
+                        try:
+                            tile_idx = max(0, min(max(0, s.frame_count - 1), int(nf(lens, float(tile_ts)))))
+                        except Exception:
+                            tile_idx = s.frame
                 base_key = ("film-scrub", s.source, id(tile), lens)
-                key, out = _maybe_compose_scrub_mask(tile, s.frame, base_key)
+                key, out = _maybe_compose_scrub_mask(tile, tile_idx, base_key)
                 if key == self._well_key[lens]:
                     return key, None, self._well_aspect[lens]
                 return key, out, aspect
@@ -727,7 +813,13 @@ class CaptureTimelinePanel(Panel):
                     snap_ts = getattr(snapshot, "timestamp", None)
                     if callable(nf) and snap_ts is not None:
                         try:
-                            snap_idx = max(0, min(max(0, s.frame_count - 1), int(nf(lens, float(snap_ts)))))
+                            clips = getattr(s, "clips", None) or ()
+                            clip_start = (
+                                float(clips[self._transport_clip]["start_time"])
+                                if (self._transport_clip is not None and 0 <= self._transport_clip < len(clips))
+                                else 0.0
+                            )
+                            snap_idx = max(0, min(max(0, s.frame_count - 1), int(nf(lens, clip_start + float(snap_ts)))))
                         except Exception:
                             snap_idx = s.frame
                 base_key = ("transport", self._transport, snapshot.revision, lens)
@@ -757,7 +849,11 @@ class CaptureTimelinePanel(Panel):
             occ = s.effective_occluder(lens, idx) if hasattr(s, "effective_occluder") else (
                 s.occluders[lens] if s.mask_presets.get("rim", False) else None
             )
-            op = s.sam_mask_for(lens, idx)
+            op = (
+                s.tracked_overlay_mask_for(lens, idx)
+                if hasattr(s, "tracked_overlay_mask_for")
+                else s.sam_mask_for(lens, idx)
+            )
             pts = s.sam_points.get((lens, idx), []) if s.mask_show else []
             paint = s.user_paint(lens, idx, include_people=s.mask_show)
             static = s._static_paint_for(idx)[lens]
@@ -852,34 +948,45 @@ class CaptureTimelinePanel(Panel):
         self._film_cache.clear()
         self._film_clips.clear()
 
-    def invalidate_color_caches(self):
+    def invalidate_color_caches(self, clip_path=None):
         self._close_transport()
         self._playing = False
-        self._reset_film()
+        if clip_path is None:
+            self._reset_film()
+        else:
+            # Views of several clips have no fingerprint of their own.
+            self._cancel_film_work()
+            self._film_source = None
+            for view in tuple(self._film_cache):
+                if view[0] is None or view[0][0] == clip_path:
+                    del self._film_cache[view]
         self._request_update()
 
     @staticmethod
-    def _clip_has_hdr(clip) -> bool:
-        return bool(
-            clip.get("hdr_to_sdr_supported")
-            or clip.get("hdr")
-            or str(clip.get("color", "")).upper() == "HDR"
-        )
+    def _color_transform(s) -> str:
+        effective = getattr(s, "effective_color_transform", None)
+        return effective() if callable(effective) else "original"
 
     @staticmethod
-    def _controller_hdr_policy(s) -> tuple[bool, bool]:
-        effective_fn = getattr(s, "effective_hdr_to_sdr", None)
-        explicit_original = not bool(getattr(s, "dataset_export_hdr_to_sdr", True))
-        if callable(effective_fn):
-            return bool(effective_fn()), explicit_original
-        return not explicit_original, explicit_original
+    def _clip_colors(s) -> dict:
+        effective = getattr(s, "effective_clip_color_transforms", None)
+        return effective() if callable(effective) else {}
+
+    @staticmethod
+    def _clip_color(clip, transform: str, clip_colors=None) -> str:
+        """Clips that Automatic or HDR to SDR leaves alone keep their thumbnails when the selection changes."""
+        transform = (clip_colors or {}).get(clip.get("path"), transform)
+        if transform in ("auto", "hdr_to_sdr") and not (
+                clip.get("hdr_to_sdr_supported") or transform == "auto" and clip.get("log_profile")):
+            return "original"
+        return transform
 
     def _sync_film_source(self, s):
         self._cancel_film_work()
-        self._film = self._film_view = None
+        self._film = self._film_times = self._film_view = None
         self._film_source = s.source
-        hdr_to_sdr, explicit_original = self._controller_hdr_policy(s)
-        self._film_hdr_to_sdr = (hdr_to_sdr, explicit_original)
+        self._film_color = self._color_transform(s)
+        self._film_clip_colors = self._clip_colors(s)
         self._film_n = 0
         self._film_clips = {}
         if getattr(s, "source_kind", "") == "video":
@@ -889,18 +996,18 @@ class CaptureTimelinePanel(Panel):
                     stat = Path(path).stat()
                 except OSError:
                     continue
-                clip_hdr = hdr_to_sdr or (not self._clip_has_hdr(clip) and not explicit_original)
                 self._film_clips[path] = (
                     path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
                     tuple(clip.get("stream_indices", ())), s.lens_count,
                     clip.get("packed_fisheye_layout"), clip.get("reverse_packed_lenses"),
                     bool(clip.get("assume_equirectangular")),
-                    clip_hdr,
+                    self._clip_color(clip, self._film_color, self._film_clip_colors),
                 )
         retained = set(self._film_clips.values())
         for key in tuple(self._film_cache):
             if key[0] not in retained:
                 del self._film_cache[key]
+                self._film_times_cache.pop(key, None)
         self._lane_keys.pop("film", None)
         self._lane_keys.pop("film2", None)
 
@@ -925,8 +1032,8 @@ class CaptureTimelinePanel(Panel):
         return (None, start, end), start, end
 
     @staticmethod
-    def _film_samples(source, clips, lenses, samples, cancel, *,
-                      convert_hdr_to_sdr: bool = True, explicit_original: bool = False):
+    def _film_samples(source, clips, lenses, samples, cancel, *, color_transform: str = "original",
+                      clip_colors=None, out_times: dict[int, float] | None = None):
         playback = None
         active_clip = None
         failed_seeks = {}
@@ -947,20 +1054,18 @@ class CaptureTimelinePanel(Panel):
                 if cancel.is_set():
                     break
                 previews = ()
+                actual_ts = timestamp
                 clip = clips[clip_index] if clips else None
-                clip_convert_hdr = True
+                clip_color = ""
                 if clip is not None:
-                    clip_convert_hdr = bool(
-                        convert_hdr_to_sdr
-                        or (not CaptureTimelinePanel._clip_has_hdr(clip) and not explicit_original)
-                    )
+                    clip_color = CaptureTimelinePanel._clip_color(clip, color_transform, clip_colors)
                     if failed_seeks.get(clip_index, 0) < 3:
                         try:
                             if playback is None:
                                 playback = lf.slam.RecordingPlayback()
                             if clip_index != active_clip:
                                 CaptureTimelinePanel._open_clip_playback(
-                                    playback, clip, 160, convert_hdr_to_sdr=clip_convert_hdr
+                                    playback, clip, 160, clip_color
                                 )
                                 active_clip = clip_index
                             before = playback.snapshot().revision
@@ -973,6 +1078,9 @@ class CaptureTimelinePanel(Panel):
                                         break
                                     if snapshot.lens_count and not snapshot.loading:
                                         previews = [frame.cpu() if frame is not None else None for frame in snapshot.preview]
+                                        snap_ts = getattr(snapshot, "timestamp", None)
+                                        if snap_ts is not None:
+                                            actual_ts = float(clip["start_time"]) + float(snap_ts)
                                         break
                                 cancel.wait(0.005)
                         except (RuntimeError, ValueError):
@@ -993,16 +1101,13 @@ class CaptureTimelinePanel(Panel):
                     if frame is None:
                         try:
                             frame_idx = source.nearest_frame(lens, timestamp)
-                            if not clip_convert_hdr:
-                                try:
-                                    frame = source.read_preview(lens, frame_idx, 160, convert_hdr_to_sdr=False)
-                                except TypeError:
-                                    frame = source.read_preview(lens, frame_idx, 160)
-                            else:
-                                frame = source.read_preview(lens, frame_idx, 160)
+                            frame = source.read_preview(lens, frame_idx, 160, color_transform=clip_color)
+                            actual_ts = timestamp
                         except (RuntimeError, ValueError, IndexError):
                             pass
                     frames.append(frame)
+                if out_times is not None:
+                    out_times[index] = actual_ts
                 yield index, frames
         finally:
             if playback is not None:
@@ -1011,24 +1116,31 @@ class CaptureTimelinePanel(Panel):
     def _ensure_film(self, s, n: int):
         if s.loading:
             return self._film
-        if self._film_source is not s.source or self._film_hdr_to_sdr != self._controller_hdr_policy(s):
+        if (self._film_source is not s.source or self._film_color != self._color_transform(s)
+                or self._film_clip_colors != self._clip_colors(s)):
             self._sync_film_source(s)
         if self._film_job is not None and self._film_job.done():
             try:
                 self._film = self._film_job.result()
+                self._film_times = self._film_job_times
                 if any(any(frame is not None for frame in row) for row in self._film):
                     self._film_cache[self._film_view] = (self._film, self._film_n)
+                    if self._film_times is not None:
+                        self._film_times_cache[self._film_view] = self._film_times
                     while len(self._film_cache) > 4:
-                        self._film_cache.popitem(last=False)
+                        evicted_key, _ = self._film_cache.popitem(last=False)
+                        self._film_times_cache.pop(evicted_key, None)
             except Exception:
                 self._film = ()
-            self._film_job = self._film_cancel = None
+                self._film_times = None
+            self._film_job = self._film_cancel = self._film_job_times = None
             self._film_revision += 1
         view, start, end = self._film_sampling_view(s)
         if self._film_view != view:
             self._cancel_film_work()
             self._film_view = view
             self._film, self._film_n = self._film_cache.get(view, (None, 0))
+            self._film_times = self._film_times_cache.get(view)
             if view in self._film_cache:
                 self._film_cache.move_to_end(view)
             self._film_revision += 1
@@ -1044,38 +1156,41 @@ class CaptureTimelinePanel(Panel):
         src = s.source
         clips = tuple(s.clips) if s.source_kind == "video" else ()
         lenses = min(2, s.lens_count)
-        hdr_to_sdr, explicit_original = (
-            self._film_hdr_to_sdr if isinstance(self._film_hdr_to_sdr, tuple)
-            else (bool(self._film_hdr_to_sdr), False)
-        )
+        color_transform, clip_colors = self._film_color, self._film_clip_colors
         cancel = Event()
 
-        def _publish(rows):
+        def _publish(rows, times):
             if self._film_cancel is cancel and not cancel.is_set():
                 self._film = rows
+                self._film_times = times
                 self._film_revision += 1
                 self._request_update()
 
+        times_out: list[float | None] = [None] * n
+
         def _work():
             rows = [[None] * n for _ in range(lenses)]
+            decoded_times: dict[int, float] = {}
             # Cover the timeline first, then fill the gaps in the same rows.
             order = [*range(0, n, 8), *range(4, n, 8), *range(2, n, 4), *range(1, n, 2)]
             samples = ((k, start + (end - start) * (k + 0.5) / n) for k in order)
             for completed, (k, frames) in enumerate(
-                self._film_samples(
-                    src, clips, lenses, samples, cancel,
-                    convert_hdr_to_sdr=hdr_to_sdr, explicit_original=explicit_original,
-                ), 1
+                self._film_samples(src, clips, lenses, samples, cancel, color_transform=color_transform,
+                                   clip_colors=clip_colors, out_times=decoded_times), 1
             ):
                 for row, frame in zip(rows, frames):
                     row[k] = frame
+                if k in decoded_times:
+                    times_out[k] = float(decoded_times[k]) - start
                 if completed < n and (completed == 1 or completed % 4 == 0):
                     snapshot = [row.copy() for row in rows]
-                    s.post(lambda snapshot=snapshot: _publish(snapshot))
+                    times_snap = times_out.copy()
+                    s.post(lambda snapshot=snapshot, times_snap=times_snap: _publish(snapshot, times_snap))
             return rows
 
         self._film_n = n
         self._film_cancel = cancel
+        self._film_job_times = times_out
         self._film_job = s.pool.submit(_work)
         self._film_job.add_done_callback(lambda _f: s.post(self._request_update))
         return self._film
@@ -1195,8 +1310,9 @@ class CaptureTimelinePanel(Panel):
                     s.has_static_paint_for_lens(l) if hasattr(s, "has_static_paint_for_lens") else s.has_static_paint()
                     for l in range(lens_n)
                 )
+                op_frames = s.operator_mask_frame_count() if hasattr(s, "operator_mask_frame_count") else 0
                 key = (
-                    w, h, s.range_rev, s.lanes_rev, s.tracked_mask_count(),
+                    w, h, s.range_rev, s.lanes_rev, s.tracked_mask_count(), op_frames,
                     len(self._mask_gap_times), static_sig, lens_n,
                 )
             elif lane == "range":
@@ -1512,7 +1628,8 @@ class CaptureTimelinePanel(Panel):
         lens_n = min(2, max(1, int(getattr(s, "lens_count", 1) or 1)))
         sam_on = s.sam_enabled_for(s.frame) if hasattr(s, "sam_enabled_for") else True
         tracked = s.tracked_mask_count() if hasattr(s, "tracked_mask_count") else 0
-        key = (id(s.source), clip, s.lanes_rev, s.range_rev, tracked, sam_on, lens_n)
+        op_frames = s.operator_mask_frame_count() if hasattr(s, "operator_mask_frame_count") else 0
+        key = (id(s.source), clip, s.lanes_rev, s.range_rev, tracked, op_frames, sam_on, lens_n)
         if key != self._mask_cov_cache_key:
             self._mask_cov_cache_key = key
             if hasattr(s, "mask_range_coverage_by_lens"):
@@ -1525,13 +1642,21 @@ class CaptureTimelinePanel(Panel):
                 lens: [float(entry.get("time_s", 0.0)) for entry in entries]
                 for lens, entries in cov_by_lens.items()
             }
-            gaps = s.mask_gap_times(cov_by_lens) if hasattr(s, "mask_gap_times") else []
+            sam_only_cov = {
+                lens: [e for e in entries if not e.get("automatic")]
+                for lens, entries in cov_by_lens.items()
+            }
+            sam_only_cov = {lens: entries for lens, entries in sam_only_cov.items() if entries}
+            gaps = s.mask_gap_times(sam_only_cov) if (sam_only_cov and hasattr(s, "mask_gap_times")) else []
             self._set_mask_gaps(gaps)
             total = sum(len(entries) for entries in cov_by_lens.values())
-            if total > 0 and not gaps:
-                self._set_mask_lane_detail("100%")
-            elif total > 0:
-                self._set_mask_lane_detail("")
+            if total > 0:
+                found_n = sum(1 for entries in cov_by_lens.values() for e in entries if e.get("found", False))
+                if sam_only_cov:
+                    self._set_mask_lane_detail("100%" if not gaps else "")
+                else:
+                    pct = int(round(100.0 * found_n / max(1, total)))
+                    self._set_mask_lane_detail(f"{pct}%" if found_n > 0 else "")
             else:
                 all_static = all(
                     s.has_static_paint_for_lens(l) if hasattr(s, "has_static_paint_for_lens") else s.has_static_paint()
@@ -1602,7 +1727,7 @@ class CaptureTimelinePanel(Panel):
                     frame_idx = entry.get("frame")
                     if not found and frame_idx is not None and (lens, int(frame_idx)) in manual_masked:
                         found = True
-                    st = 1 if found else 2
+                    st = 1 if found else (0 if entry.get("automatic") else 2)
                     if st > state:
                         state = st
 
@@ -1660,7 +1785,12 @@ class CaptureTimelinePanel(Panel):
         if not self._can_transport(s) or s.timeline_mode != "mask":
             return
         cov_by_lens = self._mask_coverage(s)
-        target = s.next_mask_gap_time(direction, cov_by_lens) if hasattr(s, "next_mask_gap_time") else None
+        sam_only_cov = {
+            lens: [e for e in entries if not e.get("automatic")]
+            for lens, entries in cov_by_lens.items()
+        }
+        sam_only_cov = {lens: entries for lens, entries in sam_only_cov.items() if entries}
+        target = s.next_mask_gap_time(direction, sam_only_cov) if (sam_only_cov and hasattr(s, "next_mask_gap_time")) else None
         if target is None:
             return
         self._scrub_to(s, target)
@@ -1761,8 +1891,11 @@ class CaptureTimelinePanel(Panel):
         if s.loading:
             return
         can_brush_people = callable(getattr(s, "can_brush_people_proposal", None)) and s.can_brush_people_proposal()
+        can_edit = s.can_edit_masks() if callable(getattr(s, "can_edit_masks", None)) else (
+            not getattr(s, "loading", False) and getattr(s, "slam_phase", "ready") in ("ready", "stopped")
+        )
         if ((s.mask_edit_locked() and not can_brush_people) or s.timeline_mode != "mask" or s.stage != 3
-                or s.slam_phase != "ready" or not s.mask_frame_is_kept(s.frame)):
+                or not can_edit or not s.mask_frame_is_kept(s.frame)):
             return
         uv = self._well_norm(lens, event, image)
         if uv is None:
@@ -1851,8 +1984,11 @@ class CaptureTimelinePanel(Panel):
         if self._drag is None or self._drag[0] not in ("brush", "box"):
             return False
         source, frame = self._drag[-1]
+        can_edit = s.can_edit_masks() if callable(getattr(s, "can_edit_masks", None)) else (
+            not getattr(s, "loading", False) and getattr(s, "slam_phase", "ready") in ("ready", "stopped")
+        )
         if (source is s.source and frame == s.frame == s.displayed[0]
-                and s.timeline_mode == "mask" and s.stage == 3 and s.slam_phase == "ready"):
+                and s.timeline_mode == "mask" and s.stage == 3 and can_edit):
             return False
         self._finish_drag(s, commit=False)
         return True
@@ -1887,7 +2023,7 @@ class CaptureTimelinePanel(Panel):
             self._transport.pause()
             controller_mod.get().pool.submit(self._transport.close)
         self._transport = self._transport_source = self._transport_clip = None
-        self._transport_hdr_to_sdr = None
+        self._transport_color = None
         self._transport_snapshot = None
         self._awaiting_exact = False
 
@@ -1895,22 +2031,21 @@ class CaptureTimelinePanel(Panel):
         s.seek(seconds, decode_preview=False)
         index = s.active_clip_index()
         clip = s.clips[index]
-        effective_hdr, explicit_original = self._controller_hdr_policy(s)
-        hdr_to_sdr = bool(effective_hdr or (not self._clip_has_hdr(clip) and not explicit_original))
+        color = self._clip_color(clip, self._color_transform(s), self._clip_colors(s))
         timestamp = s.playhead if self._playing else s.frame_times[s.frame]
         local_time = max(0.0, timestamp - float(clip["start_time"]))
         if self._transport_source is not s.source:
             self._close_transport()
             self._transport = lf.slam.RecordingPlayback()
             self._transport_source = s.source
-        if self._transport_clip != index or self._transport_hdr_to_sdr != hdr_to_sdr:
+        if self._transport_clip != index or self._transport_color != color:
             try:
-                self._open_clip_playback(self._transport, clip, 320, convert_hdr_to_sdr=hdr_to_sdr)
+                self._open_clip_playback(self._transport, clip, 320, color)
             except (RuntimeError, ValueError):
                 self._recover_transport(s)
                 return
             self._transport_clip = index
-            self._transport_hdr_to_sdr = hdr_to_sdr
+            self._transport_color = color
             self._transport_snapshot = None
         self._awaiting_exact = False
         try:
@@ -1928,22 +2063,15 @@ class CaptureTimelinePanel(Panel):
         self._request_update()
 
     @staticmethod
-    def _open_clip_playback(playback, clip, width, *, convert_hdr_to_sdr: bool = True):
+    def _open_clip_playback(playback, clip, width, color_transform: str):
         layout = clip.get("packed_fisheye_layout")
         if layout:
-            if convert_hdr_to_sdr:
-                playback._open_packed_fisheye(clip["path"], width, layout, clip["reverse_packed_lenses"])
-            else:
-                playback._open_packed_fisheye(
-                    clip["path"], width, layout, clip["reverse_packed_lenses"],
-                    convert_hdr_to_sdr=False,
-                )
+            playback._open_packed_fisheye(
+                clip["path"], width, layout, clip["reverse_packed_lenses"], color_transform=color_transform)
         else:
-            kwargs = {"width": width, "allow_proxy": True}
+            kwargs = {"width": width, "allow_proxy": True, "color_transform": color_transform}
             if clip.get("assume_equirectangular"):
                 kwargs["assume_equirectangular"] = True
-            if not convert_hdr_to_sdr:
-                kwargs["convert_hdr_to_sdr"] = False
             playback.open(clip["path"], **kwargs)
 
     def _recover_transport(self, s):
@@ -2111,7 +2239,8 @@ class CaptureTimelinePanel(Panel):
 
     @staticmethod
     def _can_transport(s):
-        return (not s.loading and s.source is not None and s.frame_count > 0
+        op_running = callable(getattr(s, "operator_mask_running", None)) and s.operator_mask_running()
+        return (not s.loading and not op_running and s.source is not None and s.frame_count > 0
                 and (s.timeline_mode != "mask" or s.mask_review_span() is not None))
 
     def _step_frame(self, delta):
@@ -2354,6 +2483,8 @@ class CaptureTimelinePanel(Panel):
     def _lens_foot(lens: int) -> str:
         s = controller_mod.get()
         if s.timeline_mode == "mask":
+            if callable(getattr(s, "operator_mask_running", None)) and s.operator_mask_running():
+                return mk.operator_mask_status_text(s)
             if lens < len(s.coverage):
                 return f"{100.0 * s.coverage[lens]['masked']:.1f}% masked"
             return ""
@@ -2479,7 +2610,12 @@ class CaptureTimelinePanel(Panel):
                     return dm
             return str(s.snap.get("message") or "")
         if s.timeline_mode == "mask":
+            if callable(getattr(s, "operator_mask_running", None)) and s.operator_mask_running():
+                return mk.operator_mask_status_text(s)
             tracked = s.tracked_mask_count()
+            op_frames = s.operator_mask_frame_count() if hasattr(s, "operator_mask_frame_count") else 0
+            if op_frames > 0 and tracked <= 0:
+                return mk.operator_mask_status_text(s)
             if tracked > 0:
                 return f"Unified mask stack active ({tracked} tracked SAM 2 frames) — applied during SLAM & 3DGS export"
             return "Unified masks (lens circle + rim + paint + SAM 2) are applied during SLAM tracking and 3DGS export."

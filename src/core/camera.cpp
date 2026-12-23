@@ -276,6 +276,7 @@ namespace lfs::core {
         view->_has_image = source.has_image;
         {
             const std::lock_guard lock(_mask_mutex);
+            view->_extra_mask_paths = _extra_mask_paths;
             view->_mask_asset_uuid = _mask_asset_uuid;
             view->_mask_asset_owner = _mask_asset_owner;
             view->_in_memory_mask_raw = _in_memory_mask_raw;
@@ -323,6 +324,7 @@ namespace lfs::core {
           _image_path(std::move(other._image_path)),
           _image_name(std::move(other._image_name)),
           _mask_path(std::move(other._mask_path)),
+          _extra_mask_paths(std::move(other._extra_mask_paths)),
           _depth_path(std::move(other._depth_path)),
           _normal_path(std::move(other._normal_path)),
           _depth_prior_size(other._depth_prior_size),
@@ -410,6 +412,7 @@ namespace lfs::core {
             _image_path = std::move(other._image_path);
             _image_name = std::move(other._image_name);
             _mask_path = std::move(other._mask_path);
+            _extra_mask_paths = std::move(other._extra_mask_paths);
             _depth_path = std::move(other._depth_path);
             _normal_path = std::move(other._normal_path);
             _depth_prior_size = other._depth_prior_size;
@@ -435,6 +438,8 @@ namespace lfs::core {
             _cached_mask_binarize = other._cached_mask_binarize;
             _cached_mask_was_undistorted = other._cached_mask_was_undistorted;
             _cached_mask_sampling = other._cached_mask_sampling;
+            _cached_primary_mask_stamp = other._cached_primary_mask_stamp;
+            _cached_extra_mask_stamps = std::move(other._cached_extra_mask_stamps);
             _in_memory_mask_raw = std::move(other._in_memory_mask_raw);
             _mask_revision = other._mask_revision;
             _mask_asset_uuid = other._mask_asset_uuid;
@@ -482,6 +487,7 @@ namespace lfs::core {
         _world_view_transform = transform;
         {
             const std::lock_guard lock(other._mask_mutex);
+            _extra_mask_paths = other._extra_mask_paths;
             _mask_asset_uuid = other._mask_asset_uuid;
             _mask_asset_owner = other._mask_asset_owner;
         }
@@ -706,8 +712,24 @@ namespace lfs::core {
                                     const std::filesystem::path& new_root) {
         {
             const std::lock_guard lock(_mask_mutex);
-            if (!_mask_asset_uuid)
+            bool mask_changed = false;
+            if (!_mask_asset_uuid) {
+                const auto previous_mask_path = _mask_path;
                 rebase_path_if_under(_mask_path, old_root, new_root);
+                mask_changed = (_mask_path != previous_mask_path);
+            }
+            for (auto& extra : _extra_mask_paths) {
+                const auto previous_extra = extra;
+                rebase_path_if_under(extra, old_root, new_root);
+                mask_changed = mask_changed || (extra != previous_extra);
+            }
+            if (mask_changed) {
+                ++_mask_revision;
+                _cached_mask = Tensor();
+                _mask_loaded = false;
+                _cached_primary_mask_stamp.reset();
+                _cached_extra_mask_stamps.clear();
+            }
         }
         {
             const std::lock_guard lock(_prior_mutex);
@@ -833,12 +855,54 @@ namespace lfs::core {
         ++_mask_revision;
         _cached_mask = Tensor();
         _mask_loaded = false;
+        _cached_primary_mask_stamp.reset();
+        _cached_extra_mask_stamps.clear();
+    }
+
+    void Camera::set_extra_mask_paths(std::vector<std::filesystem::path> paths) {
+        const std::lock_guard lock(_mask_mutex);
+        _extra_mask_paths = std::move(paths);
+        ++_mask_revision;
+        _cached_mask = Tensor();
+        _mask_loaded = false;
+        _cached_primary_mask_stamp.reset();
+        _cached_extra_mask_stamps.clear();
+    }
+
+    std::vector<std::filesystem::path> Camera::extra_mask_paths() const {
+        const std::lock_guard lock(_mask_mutex);
+        return _extra_mask_paths;
+    }
+
+    std::vector<std::filesystem::path> Camera::all_mask_paths() const {
+        const std::lock_guard lock(_mask_mutex);
+        std::vector<std::filesystem::path> paths;
+        paths.reserve((_mask_path.empty() ? 0u : 1u) + _extra_mask_paths.size());
+        const auto append_unique = [&](const std::filesystem::path& candidate) {
+            if (candidate.empty())
+                return;
+            const auto norm = candidate.lexically_normal();
+            for (const auto& existing : paths) {
+                std::error_code ec;
+                if (lfs::core::native_fs::equivalent(existing, candidate, ec) ||
+                    (ec && existing.lexically_normal() == norm)) {
+                    return;
+                }
+            }
+            paths.push_back(candidate);
+        };
+        append_unique(_mask_path);
+        for (const auto& extra : _extra_mask_paths)
+            append_unique(extra);
+        return paths;
     }
 
     void Camera::release_cached_mask() {
         const std::lock_guard lock(_mask_mutex);
         _cached_mask = Tensor();
         _mask_loaded = false;
+        _cached_primary_mask_stamp.reset();
+        _cached_extra_mask_stamps.clear();
     }
 
     bool Camera::has_cached_mask() const {
@@ -878,13 +942,21 @@ namespace lfs::core {
 
     bool Camera::has_mask() const {
         std::filesystem::path path;
+        std::vector<std::filesystem::path> extras;
         {
             const std::lock_guard lock(_mask_mutex);
             if (_in_memory_mask_raw.is_valid())
                 return true;
             path = _mask_path;
+            extras = _extra_mask_paths;
         }
-        return !path.empty() && lfs::core::native_fs::exists(path);
+        if (!path.empty() && lfs::core::native_fs::exists(path))
+            return true;
+        for (const auto& extra : extras) {
+            if (!extra.empty())
+                return true;
+        }
+        return false;
     }
 
     void Camera::set_mask_tensor(Tensor mask) {
@@ -894,6 +966,8 @@ namespace lfs::core {
         // Force reprocessing on the next load_and_get_mask call.
         _cached_mask = Tensor();
         _mask_loaded = false;
+        _cached_primary_mask_stamp.reset();
+        _cached_extra_mask_stamps.clear();
     }
 
     Tensor Camera::read_mask_image(
@@ -1010,11 +1084,20 @@ namespace lfs::core {
                               bool binarize, bool apply_undistortion, MaskSampling sampling, bool publish) {
         Tensor raw;
         std::filesystem::path path;
+        std::vector<std::filesystem::path> extra_paths;
+        std::optional<MaskFileStamp> cached_primary_stamp;
+        std::vector<MaskFileStamp> cached_extra_stamps;
+        Tensor cached_candidate;
+        bool cache_params_match = false;
         std::uint64_t revision = 0;
         const auto source = source_state();
         const bool undistort = source.undistort_prepared && apply_undistortion;
         {
             const std::lock_guard lock(_mask_mutex);
+            raw = _in_memory_mask_raw;
+            path = _mask_path;
+            extra_paths = _extra_mask_paths;
+            revision = _mask_revision;
             if (_mask_loaded && _cached_mask.is_valid() &&
                 _cached_mask_resize_factor == resize_factor &&
                 _cached_mask_max_width == max_width &&
@@ -1023,16 +1106,99 @@ namespace lfs::core {
                 _cached_mask_binarize == binarize &&
                 _cached_mask_was_undistorted == undistort &&
                 _cached_mask_sampling == sampling) {
-                return _cached_mask;
+                if (raw.is_valid() && extra_paths.empty())
+                    return _cached_mask;
+                cache_params_match = true;
+                cached_candidate = _cached_mask;
+                cached_primary_stamp = _cached_primary_mask_stamp;
+                cached_extra_stamps = _cached_extra_mask_stamps;
             }
-            raw = _in_memory_mask_raw;
-            path = _mask_path;
-            revision = _mask_revision;
+        }
+
+        const auto probe_stamp = [](const std::filesystem::path& file) -> std::optional<MaskFileStamp> {
+            std::error_code ec;
+            if (file.empty() || !lfs::core::native_fs::is_regular_file(file, ec) || ec)
+                return std::nullopt;
+            MaskFileStamp stamp{};
+            ec.clear();
+            const auto sz = lfs::core::native_fs::file_size(file, ec);
+            if (!ec)
+                stamp.size = sz;
+            ec.clear();
+            const auto mtime = lfs::core::native_fs::last_write_time(file, ec);
+            if (!ec)
+                stamp.mtime_ticks = static_cast<std::int64_t>(mtime.time_since_epoch().count());
+            return stamp;
+        };
+
+        const std::optional<MaskFileStamp> current_primary_stamp =
+            (!raw.is_valid() && !path.empty()) ? probe_stamp(path) : std::nullopt;
+        std::vector<std::filesystem::path> existing_extras;
+        std::vector<MaskFileStamp> current_extra_stamps;
+        existing_extras.reserve(extra_paths.size());
+        current_extra_stamps.reserve(extra_paths.size());
+        for (const auto& extra : extra_paths) {
+            if (extra.empty())
+                continue;
+            const auto stamp = probe_stamp(extra);
+            if (!stamp) {
+                throw std::runtime_error(std::format(
+                    "Camera mask file does not exist or is not a regular file: '{}'",
+                    path_to_utf8(extra)));
+            }
+            existing_extras.push_back(extra);
+            current_extra_stamps.push_back(*stamp);
+        }
+        if (cache_params_match &&
+            current_primary_stamp == cached_primary_stamp &&
+            current_extra_stamps == cached_extra_stamps) {
+            return cached_candidate;
         }
         // The decode runs without the lock: it calls the installed image loader and, short of memory, the
         // pressure clients. A mask set meanwhile changes the revision, and this load then caches nothing.
         const cudaStream_t stream = camera_stream();
         const CUDAStreamGuard stream_guard(stream);
+
+        const auto load_source_mask_gpu = [&](const std::filesystem::path& file) -> Tensor {
+            const ImageLoadParams load_params{
+                .path = file,
+                .resize_factor = 1,
+                .max_width = 0,
+                .stream = stream,
+                .mask_grayscale = true};
+            Tensor m = load_image_cached(load_params);
+            if (m.device() != Device::CUDA) {
+                m = m.to(Device::CUDA, stream);
+                if (stream) {
+                    LFS_CUDA_TRY(cudaStreamSynchronize(stream), stream, "mask upload sync");
+                }
+            }
+            if (m.ndim() == 3 && m.shape()[0] >= 3) {
+                const auto r = m.slice(0, 0, 1).squeeze(0);
+                const auto g = m.slice(0, 1, 2).squeeze(0);
+                const auto b = m.slice(0, 2, 3).squeeze(0);
+                m = (r + g + b) / 3.0f;
+            } else if (m.ndim() == 3 && m.shape()[0] == 1) {
+                m = m.squeeze(0);
+            }
+            if (m.dtype() == DataType::UInt8) {
+                m = cuda::normalize_mask_bytes(m);
+            } else if (m.dtype() != DataType::Float32) {
+                m = m.to(DataType::Float32);
+            }
+            return m.contiguous();
+        };
+
+        const auto combine_source_mask = [&](Tensor base, const Tensor& extra) -> Tensor {
+            Tensor rhs = extra;
+            if (rhs.ndim() == 2 && base.ndim() == 2 &&
+                (rhs.shape()[0] != base.shape()[0] || rhs.shape()[1] != base.shape()[1])) {
+                rhs = lanczos_resize_grayscale(
+                    rhs, static_cast<int>(base.shape()[0]), static_cast<int>(base.shape()[1]),
+                    2, stream, false, sampling);
+            }
+            return invert_mask ? base.maximum(rhs) : base.minimum(rhs);
+        };
 
         Tensor mask;
         if (raw.is_valid()) {
@@ -1059,6 +1225,9 @@ namespace lfs::core {
             }
             if (mask.ndim() == 2)
                 mask = mask.contiguous();
+            for (const auto& extra : existing_extras) {
+                mask = combine_source_mask(std::move(mask), load_source_mask_gpu(extra));
+            }
             if (sampling == MaskSampling::ThreeClass && invert_mask)
                 mask = Tensor::full(mask.shape(), 1.0f, mask.device()) - mask;
             if (mask.ndim() == 2 && !undistort && (resize_factor > 1 || max_width > 0)) {
@@ -1099,11 +1268,45 @@ namespace lfs::core {
                     mask, static_cast<int>(mask.shape()[0]), static_cast<int>(mask.shape()[1]),
                     2, stream, false, sampling);
             }
-        } else if (!path.empty() && lfs::core::native_fs::exists(path)) {
-            mask = read_mask_image(path, resize_factor, max_width, invert_mask, apply_undistortion, sampling, source,
-                                   stream);
         } else {
-            return Tensor();
+            const bool primary_exists = !path.empty() && lfs::core::native_fs::exists(path);
+            if (!primary_exists && existing_extras.empty()) {
+                return Tensor();
+            }
+            if (primary_exists && existing_extras.empty()) {
+                mask = read_mask_image(path, resize_factor, max_width, invert_mask, apply_undistortion, sampling,
+                                       source, stream);
+            } else if (!primary_exists && existing_extras.size() == 1) {
+                mask = read_mask_image(existing_extras.front(), resize_factor, max_width, invert_mask,
+                                       apply_undistortion, sampling, source, stream);
+            } else {
+                size_t start_idx = 0;
+                if (primary_exists) {
+                    mask = load_source_mask_gpu(path);
+                } else {
+                    mask = load_source_mask_gpu(existing_extras.front());
+                    start_idx = 1;
+                }
+                for (size_t i = start_idx; i < existing_extras.size(); ++i) {
+                    mask = combine_source_mask(std::move(mask), load_source_mask_gpu(existing_extras[i]));
+                }
+                if (sampling == MaskSampling::ThreeClass && invert_mask)
+                    mask = Tensor::full(mask.shape(), 1.0f, mask.device()) - mask;
+                if (undistort) {
+                    const auto scaled = prepare_undistort_params(
+                        source.undistort_params, static_cast<int>(mask.shape()[1]), static_cast<int>(mask.shape()[0]),
+                        resize_factor, max_width);
+                    mask = undistort_mask_area(mask, scaled, stream, sampling);
+                } else {
+                    const int src_h = static_cast<int>(mask.shape()[0]);
+                    const int src_w = static_cast<int>(mask.shape()[1]);
+                    const auto [target_w, target_h] = resized_image_dimensions(src_w, src_h, resize_factor, max_width);
+                    if (target_w != src_w || target_h != src_h || sampling == MaskSampling::ThreeClass) {
+                        mask = lanczos_resize_grayscale(mask, target_h, target_w, 2, stream, false, sampling);
+                    }
+                }
+                cuda::quantize_mask_to_byte_grid(mask, false);
+            }
         }
 
         mask = finish_mask(std::move(mask), resize_factor, max_width, invert_mask, mask_threshold, binarize,
@@ -1123,6 +1326,8 @@ namespace lfs::core {
             _cached_mask_binarize = binarize;
             _cached_mask_was_undistorted = undistort;
             _cached_mask_sampling = sampling;
+            _cached_primary_mask_stamp = current_primary_stamp;
+            _cached_extra_mask_stamps = std::move(current_extra_stamps);
         }
         return mask;
     }

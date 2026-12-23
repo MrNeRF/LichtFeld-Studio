@@ -65,6 +65,38 @@ namespace {
 
 } // namespace
 
+TEST(SlamScenePublisherTest, DatasetPlacementExcludesPublishedGravityAlignment) {
+    lfs::core::Scene scene;
+    lfs::vis::SlamScenePublisher publisher;
+    auto snapshot = makeSnapshot(1, 0, {}, 0);
+    snapshot->gravity_alignment.rotation = glm::mat3_cast(glm::angleAxis(0.7, glm::dvec3(1, 0, 0)));
+    ASSERT_NO_THROW(publisher.publishSnapshot(snapshot, scene, false));
+    const auto* root = scene.getNode("Camera Tracking");
+    ASSERT_NE(root, nullptr);
+    EXPECT_FALSE(publisher.datasetOutputTransform(scene).has_value());
+
+    const auto alignment = glm::mat4(snapshot->outputAlignment());
+    glm::mat4 user(glm::mat3_cast(glm::angleAxis(1.2f, glm::vec3(0, 0, 1))) * 1.5f);
+    user[3] = glm::vec4(5, -4, 2, 1);
+    scene.setNodeTransform(root->id, user * alignment);
+    const auto placed = publisher.datasetOutputTransform(scene);
+    ASSERT_TRUE(placed.has_value());
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r)
+            EXPECT_NEAR((*placed)[4 * c + r], user[c][r], 1e-5);
+
+    auto updated = makeSnapshot(2, 0, {}, 0);
+    updated->gravity_alignment.rotation = glm::mat3_cast(glm::angleAxis(0.3, glm::dvec3(0, 1, 0)));
+    ASSERT_NO_THROW(publisher.publishSnapshot(updated, scene, false));
+    const auto new_placement = publisher.datasetOutputTransform(scene);
+    ASSERT_TRUE(new_placement.has_value());
+    for (int c = 0; c < 4; ++c)
+        for (int r = 0; r < 4; ++r)
+            EXPECT_NEAR((*new_placement)[4 * c + r], user[c][r], 1e-5);
+    lfs::core::Scene unrelated;
+    EXPECT_FALSE(publisher.datasetOutputTransform(unrelated).has_value());
+}
+
 TEST(SlamScenePublisherTest, IncrementalLidarAppendHandlesCapacityGrowthAndCountMismatch) {
     lfs::core::Scene scene;
     lfs::vis::SlamScenePublisher publisher;
@@ -173,14 +205,30 @@ TEST(SlamScenePublisherTest, SparseGapFillKeepsUncoveredRegionsVisibleAndHidesCo
     s1->map_points = 8;
     s1->points = lfs::core::Tensor::from_vector(
         std::vector<float>{
-            1.0f, 1.0f, 0.0f,  // covered by region A
-            2.0f, 2.0f, 0.0f,  // covered by region A
-            5.0f, 2.0f, 0.0f,  // covered by region A
-            8.0f, 3.0f, 0.0f,  // covered by region A
-            50.0f, 0.0f, 0.0f, // uncovered region B
-            51.0f, 0.0f, 0.0f, // uncovered region B
-            52.0f, 0.0f, 0.0f, // uncovered region B
-            53.0f, 0.0f, 0.0f, // uncovered region B
+            1.0f,
+            1.0f,
+            0.0f, // covered by region A
+            2.0f,
+            2.0f,
+            0.0f, // covered by region A
+            5.0f,
+            2.0f,
+            0.0f, // covered by region A
+            8.0f,
+            3.0f,
+            0.0f, // covered by region A
+            50.0f,
+            0.0f,
+            0.0f, // uncovered region B
+            51.0f,
+            0.0f,
+            0.0f, // uncovered region B
+            52.0f,
+            0.0f,
+            0.0f, // uncovered region B
+            53.0f,
+            0.0f,
+            0.0f, // uncovered region B
         },
         {8, 3}, lfs::core::Device::CPU);
     s1->colors = lfs::core::Tensor::ones({8, 3}, lfs::core::Device::CPU);
@@ -505,9 +553,15 @@ TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVis
     // (angle ~94.6 deg from +Z, visible to a 200-deg fisheye), and directly behind the rig (-Z, seen by lens 1).
     s->points = lfs::core::Tensor::from_vector(
         std::vector<float>{
-            0.0f, 0.0f, 2.5f,  // in front of lens 0
-            2.5f, 0.0f, -0.2f, // ~94.6 deg off lens 0 axis (super-hemispherical)
-            0.0f, 0.0f, -2.5f, // directly in front of rear lens 1
+            0.0f,
+            0.0f,
+            2.5f, // in front of lens 0
+            2.5f,
+            0.0f,
+            -0.2f, // ~94.6 deg off lens 0 axis (super-hemispherical)
+            0.0f,
+            0.0f,
+            -2.5f, // directly in front of rear lens 1
         },
         {3, 3}, lfs::core::Device::CPU);
     s->colors = lfs::core::Tensor::from_vector(

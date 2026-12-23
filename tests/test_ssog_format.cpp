@@ -945,3 +945,22 @@ TEST(SsogFormat, SogDirectoriesWithUppercaseSuffixRemainLoadable) {
         expect_identical_splats(*std::get<std::shared_ptr<SplatData>>(loaded->data), *direct);
     }
 }
+
+TEST(SsogFormat, AntialiasedMetadataRoundTrip) {
+    ScopedSsogDirectory dir;
+    auto mip = synthetic(64, 0);
+    mip.set_antialiased(true);
+    const auto mip_path = dir.path / "mip.ssog";
+    ASSERT_TRUE(save_ssog(mip, options(mip_path)));
+    auto loaded_mip = load_ssog(mip_path);
+    ASSERT_TRUE(loaded_mip) << loaded_mip.error().format();
+    EXPECT_TRUE(loaded_mip->is_antialiased());
+
+    auto def = synthetic(64, 0);
+    def.set_antialiased(false);
+    const auto def_path = dir.path / "default.ssog";
+    ASSERT_TRUE(save_ssog(def, options(def_path)));
+    auto loaded_def = load_ssog(def_path);
+    ASSERT_TRUE(loaded_def) << loaded_def.error().format();
+    EXPECT_FALSE(loaded_def->is_antialiased());
+}

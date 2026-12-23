@@ -18,6 +18,8 @@
 #include "gpu_service.hpp"
 #include "image_sequence.hpp"
 #include "insv_metadata.hpp"
+#include "io/formats/colmap.hpp"
+#include "io/formats/ply.hpp"
 #include "io/video/video_encoder.hpp"
 #include "motion.hpp"
 #include "recording_calibration.hpp"
@@ -1209,6 +1211,161 @@ TEST(RigVideo, PackedMp4DecodesAndSeeksBothLensesTogether) {
 
         options.packed_layout = horizontal ? PackedFisheyeLayout::TopBottom : PackedFisheyeLayout::SideBySide;
         EXPECT_THROW((void)RigVideo{options}, std::invalid_argument);
+    }
+}
+
+TEST(SlamDatasetPlacement, PreservesCamerasPointsNormalsAndSidecarInBothExports) {
+    const auto root = lfs::core::native_fs::temp_directory_path() /
+                      ("lfs_dataset_placement_" + lfs::core::generate_uuid_v4().to_string());
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(path, ec);
+        }
+    } cleanup{root};
+    const auto input = root / "input";
+    lfs::core::native_fs::create_directories(input);
+    auto rgb = lfs::core::Tensor::empty({24, 32, 3}, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    std::fill_n(rgb.ptr<uint8_t>(), 24 * 32 * 3, 150);
+    Snapshot state;
+    state.lens_count = 1;
+    state.image_width = 32;
+    state.image_height = 24;
+    state.fx = state.fy = 24.0;
+    state.cx = 16.0;
+    state.cy = 12.0;
+    state.gravity_alignment.rotation = glm::mat3_cast(glm::angleAxis(0.7, glm::dvec3(1, 0, 0)));
+    for (unsigned i = 0; i < 2; ++i) {
+        CameraSample sample;
+        sample.id = i + 1;
+        sample.timestamp = i;
+        sample.is_slam_keyframe = true;
+        sample.image_path = sample.source_image_path = input / ("frame" + std::to_string(i) + ".jpg");
+        lfs::core::save_image_u8(sample.image_path, rgb, 90);
+        sample.image_width = 32;
+        sample.image_height = 24;
+        sample.rotation = glm::mat3_cast(glm::angleAxis(0.2 * (i + 1), glm::dvec3(0, 1, 0)));
+        sample.center = glm::dvec3(i + 1.0, 2.0, 3.0);
+        state.cameras.push_back(sample);
+    }
+    // LiDAR surfels and their normals, with an independent far-field visual sidecar.
+    constexpr size_t count = 1200;
+    std::vector<float> positions, normals;
+    for (size_t i = 0; i < count; ++i) {
+        positions.insert(positions.end(), {float(i % 40) * 0.1f, 1.5f, float(i / 40) * 0.1f + 4.0f});
+        normals.insert(normals.end(), {0.0f, -1.0f, 0.0f});
+    }
+    state.lidar_rmse_m = 0.025;
+    state.depth_points = lfs::core::Tensor::from_vector(positions, {count, 3}, lfs::core::Device::CPU);
+    state.depth_normals = lfs::core::Tensor::from_vector(normals, {count, 3}, lfs::core::Device::CPU);
+    state.depth_colors = lfs::core::Tensor::full({count, 3}, 90, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    state.visual_points = lfs::core::Tensor::from_vector(std::vector<float>{40.0f, 20.0f, 60.0f}, {1, 3}, lfs::core::Device::CPU);
+
+    const auto rotation = glm::mat3_cast(glm::angleAxis(1.2, glm::dvec3(0, 0, 1)));
+    const double scale = 1.5;
+    const glm::dvec3 translation(5.0, -4.0, 2.0);
+    glm::dmat4 placement(rotation * scale);
+    placement[3] = glm::dvec4(translation, 1.0);
+    const auto expect_vec = [](const glm::dvec3& actual, const glm::dvec3& expected) {
+        for (int i = 0; i < 3; ++i)
+            EXPECT_NEAR(actual[i], expected[i], 1e-4);
+    };
+    const auto world_point = [&](const glm::dvec3& raw) {
+        return scale * (rotation * state.outputAlignment() * raw) + translation;
+    };
+    const auto unplaced = buildLoadedSceneFromSnapshot(state, root / "unplaced");
+    const auto staging = root / "persistent";
+    lfs::core::native_fs::create_directories(staging);
+    const auto placed = buildLoadedSceneFromSnapshot(state, staging, {}, {}, nullptr, {}, true, placement);
+    const auto transient = buildLoadedSceneFromSnapshot(state, root / "transient", {}, {}, nullptr, {}, false, placement);
+    ASSERT_EQ(placed.point_count, unplaced.point_count);
+    ASSERT_EQ(transient.point_count, placed.point_count);
+    ASSERT_EQ(placed.camera_count, 2u);
+    const auto& scene = std::get<lfs::io::LoadedScene>(placed.load_result.data);
+    const auto& transient_scene = std::get<lfs::io::LoadedScene>(transient.load_result.data);
+    const auto& original_scene = std::get<lfs::io::LoadedScene>(unplaced.load_result.data);
+    const auto expected_normal = rotation * state.outputAlignment() * glm::dvec3(0, -1, 0);
+    const auto as_vec = [](const lfs::core::Tensor& tensor) {
+        auto value = tensor.cpu().contiguous();
+        const float* p = value.ptr<float>();
+        return glm::dvec3(p[0], p[1], p[2]);
+    };
+    for (size_t i = 0; i < scene.cameras.size(); ++i) {
+        const auto expected = world_point(state.cameras[i].center);
+        expect_vec(as_vec(scene.cameras[i]->cam_position()), expected);
+        expect_vec(as_vec(transient_scene.cameras[i]->cam_position()), expected);
+        const auto expected_R = glm::transpose(rotation * state.outputAlignment() * state.cameras[i].rotation);
+        const auto actual = scene.cameras[i]->R().cpu().contiguous();
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                EXPECT_NEAR(actual.ptr<float>()[r * 3 + c], expected_R[c][r], 1e-5);
+    }
+    expect_vec(as_vec(placed.load_result.scene_center), world_point((state.cameras[0].center + state.cameras[1].center) * 0.5));
+    const auto original_points = original_scene.point_cloud->means.cpu().contiguous();
+    const auto transformed_points = scene.point_cloud->means.cpu().contiguous();
+    const auto transformed_normals = scene.point_cloud->normals.cpu().contiguous();
+    for (size_t i = 0; i < placed.point_count; ++i) {
+        const float* src = original_points.ptr<float>() + 3 * i;
+        const float* dst = transformed_points.ptr<float>() + 3 * i;
+        const float* normal = transformed_normals.ptr<float>() + 3 * i;
+        expect_vec(glm::dvec3(dst[0], dst[1], dst[2]), scale * rotation * glm::dvec3(src[0], src[1], src[2]) + translation);
+        expect_vec(glm::dvec3(normal[0], normal[1], normal[2]), expected_normal);
+    }
+    DatasetExportOptions options;
+    options.output_transform = placement;
+    const auto disk = root / "disk";
+    exportColmapDataset(state, disk, kDefaultColmapExportMaxPoints, {}, nullptr, options);
+    for (const auto& dir : {disk, staging}) {
+        const auto sparse = dir / "sparse" / "0";
+        const auto images = lfs::io::read_colmap_images_binary(sparse / "images.bin");
+        ASSERT_TRUE(images.has_value());
+        ASSERT_EQ(images->value.size(), 2u);
+        for (size_t i = 0; i < 2; ++i) {
+            const auto& img = images->value[i];
+            const glm::dmat3 R = glm::mat3_cast(glm::dquat(img.qvec[0], img.qvec[1], img.qvec[2], img.qvec[3]));
+            expect_vec(-(glm::transpose(R) * glm::dvec3(img.tvec[0], img.tvec[1], img.tvec[2])), world_point(state.cameras[i].center));
+            const auto expected_R = glm::transpose(rotation * state.outputAlignment() * state.cameras[i].rotation);
+            for (int c = 0; c < 3; ++c)
+                expect_vec(R[c], expected_R[c]);
+        }
+        const auto points = lfs::io::read_colmap_point3D_binary_records(sparse / "points3D.bin");
+        ASSERT_TRUE(points.has_value());
+        ASSERT_EQ(points->value.size(), placed.point_count);
+        for (size_t i = 0; i < placed.point_count; ++i) {
+            const auto& xyz = points->value[i].xyz;
+            const float* dst = transformed_points.ptr<float>() + 3 * i;
+            expect_vec(glm::dvec3(xyz[0], xyz[1], xyz[2]), glm::dvec3(dst[0], dst[1], dst[2]));
+        }
+        const auto vis = lfs::io::load_ply_point_cloud(sparse / "points3D_visual.ply");
+        ASSERT_TRUE(vis.has_value());
+        ASSERT_EQ(vis->means.shape()[0], 1u);
+        expect_vec(as_vec(vis->means), world_point(glm::dvec3(40, 20, 60)));
+    }
+    options.binary = false;
+    const auto text_export = root / "text";
+    exportColmapDataset(state, text_export, kDefaultColmapExportMaxPoints, {}, nullptr, options);
+    const auto text_cameras = lfs::io::read_colmap_cameras_and_images_text(text_export);
+    ASSERT_TRUE(text_cameras.has_value());
+    const auto& text_views = std::get<0>(text_cameras->value);
+    ASSERT_EQ(text_views.size(), 2u);
+    for (size_t i = 0; i < text_views.size(); ++i)
+        expect_vec(as_vec(text_views[i]->cam_position()), world_point(state.cameras[i].center));
+
+    std::array<glm::dmat4, 5> invalid;
+    invalid.fill(glm::dmat4(1.0));
+    invalid[0][1][1] = 2.0;  // Non-uniform scale.
+    invalid[1][0][0] = -1.0; // Reflection.
+    invalid[2][1][0] = 0.1;  // Shear.
+    invalid[3][3][0] = std::numeric_limits<double>::quiet_NaN();
+    invalid[4][0][0] = 0.0; // Degenerate scale.
+    const auto rejected = root / "rejected";
+    for (const auto& transform : invalid) {
+        options.output_transform = transform;
+        EXPECT_THROW(exportColmapDataset(state, rejected, kDefaultColmapExportMaxPoints, {}, nullptr, options), std::invalid_argument);
+        EXPECT_FALSE(lfs::core::native_fs::exists(rejected));
+        EXPECT_THROW((void)buildLoadedSceneFromSnapshot(state, rejected, {}, {}, nullptr, {}, false, transform), std::invalid_argument);
+        EXPECT_FALSE(lfs::core::native_fs::exists(rejected));
     }
 }
 
@@ -13276,6 +13433,60 @@ TEST(MultiBodyDualFisheye, LegacyInsvTrailerValidatesDescriptorBounds) {
     EXPECT_EQ(resolveRecordingVideoPaths({secondary}, CameraVendor::Auto), (std::vector{primary}));
 }
 
+TEST(SlamCapturePath, IgnoresInsta360PreviewFilesInVideoFolders) {
+    namespace fs = std::filesystem;
+    const auto root = lfs::core::native_fs::temp_directory_path() /
+                      ("lfs_slam_insta360_proxy_" + lfs::core::generate_uuid_v4().to_string());
+    const auto folder = root / "videos";
+    lfs::core::native_fs::create_directories(folder);
+    struct Cleanup {
+        fs::path root;
+        ~Cleanup() {
+            std::error_code ec;
+            lfs::core::native_fs::remove_all(root, ec);
+        }
+    } cleanup{root};
+    for (const char* name : {"VID_20201031_094049_00_188.insv", "VID_20201031_094049_10_188.insv",
+                             "LRV_20201031_094049_11_188.insv", "lrv_20201031_094049_01_188.INSV",
+                             "VID_20221023_104947_00_238.insv", "VID_20221023_104947_10_238.insv",
+                             "LRV_20221023_104947_11_238.lrv", "LRV_custom.insv",
+                             "LRV_20201031_094049_00_188.insv", "LRV_2020103X_094049_11_188.insv",
+                             "LRV_20201031_094049_11_18A.insv"}) {
+        std::ofstream(lfs::core::native_fs::native_path(folder / name), std::ios::binary) << "ftypmp42";
+    }
+    const std::vector<fs::path> expected{
+        folder / "LRV_2020103X_094049_11_188.insv",
+        folder / "LRV_20201031_094049_00_188.insv", folder / "LRV_20201031_094049_11_18A.insv",
+        folder / "LRV_custom.insv",
+        folder / "VID_20201031_094049_00_188.insv", folder / "VID_20201031_094049_10_188.insv",
+        folder / "VID_20221023_104947_00_238.insv", folder / "VID_20221023_104947_10_238.insv"};
+    EXPECT_EQ(lfs::core::discover_slam_video_files(folder), expected);
+    EXPECT_EQ(lfs::core::discover_slam_video_files(root), expected);
+    const auto bundle = lfs::core::classify_slam_capture_drop({root});
+    EXPECT_EQ(bundle.videos, expected);
+    EXPECT_TRUE(bundle.is_clean_slam_drop());
+
+    const auto proxies_only = root / "proxies";
+    lfs::core::native_fs::create_directories(proxies_only);
+    std::ofstream(lfs::core::native_fs::native_path(proxies_only / "LRV_20201031_094049_11_188.insv"), std::ios::binary) << "ftypmp42";
+    std::ofstream(lfs::core::native_fs::native_path(proxies_only / "LRV_20221023_104947_11_238.lrv"), std::ios::binary) << "ftypmp42";
+    EXPECT_TRUE(lfs::core::discover_slam_video_files(proxies_only).empty());
+    EXPECT_FALSE(lfs::core::resolve_slam_capture_path(proxies_only).has_value());
+    // Explicit file selection retains its existing semantics, while folder
+    // discovery with a master and preview returns only the master.
+    const auto proxy = proxies_only / "LRV_20201031_094049_11_188.insv";
+    EXPECT_EQ(lfs::core::discover_slam_video_files(proxy), (std::vector{proxy}));
+    const auto master = proxies_only / "VID_20201031_094049_00_188.insv";
+    std::ofstream(lfs::core::native_fs::native_path(master), std::ios::binary) << "ftypmp42";
+    EXPECT_EQ(lfs::core::discover_slam_video_files(proxies_only), (std::vector{master}));
+    EXPECT_EQ(lfs::core::resolve_slam_capture_path(proxies_only), std::optional{master});
+    EXPECT_EQ(lfs::core::classify_slam_capture_drop({master, proxy}).videos, (std::vector{proxy, master}));
+    ASSERT_TRUE(lfs::core::native_fs::remove(master));
+    const auto movie = proxies_only / "clip.mp4";
+    std::ofstream(lfs::core::native_fs::native_path(movie), std::ios::binary) << "ftypmp42";
+    EXPECT_EQ(lfs::core::discover_slam_video_files(proxies_only), (std::vector{movie}));
+}
+
 TEST(MultiBodyDualFisheye, SplitInsvExportsCommonTailAndRejectsRemovedLens) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0)
@@ -13321,6 +13532,13 @@ TEST(MultiBodyDualFisheye, SplitInsvExportsCommonTailAndRejectsRemovedLens) {
         output << input.rdbuf();
         ASSERT_TRUE(output);
     }
+
+    const auto proxy = dir / "LRV_20200101_010101_11_001.insv";
+    ASSERT_TRUE(lfs::core::native_fs::copy_file(primary, proxy));
+    const auto folder_source = CaptureSource::open(dir);
+    ASSERT_EQ(folder_source->clipCount(), 1u);
+    ASSERT_EQ(folder_source->lensCount(), 2u);
+    EXPECT_EQ(folder_source->videoPaths(), (std::vector{primary}));
 
     const auto source = CaptureSource::open(std::vector{secondary, primary});
     ASSERT_EQ(source->clipCount(), 1u);
@@ -13744,9 +13962,13 @@ TEST(MultiBodyDualFisheye, JointGlobalBaOptimizesCrossBodySharedLandmarks) {
 
     // Every sensor across both bodies must achieve sub-pixel reprojection after joint Global BA.
     std::array<std::vector<double>, 4> errs;
+    std::array<size_t, 2> active_keyframes{};
     {
         std::lock_guard lock(map.mutex);
         for (const auto& kf : kfs) {
+            if (kf->erased)
+                continue;
+            ++active_keyframes[kf->mono_camera_index];
             for (size_t oi = 0; oi < kf->observations.size(); ++oi) {
                 const uint32_t lid = kf->landmark_ids[oi];
                 if (lid == 0)
@@ -13761,16 +13983,22 @@ TEST(MultiBodyDualFisheye, JointGlobalBaOptimizesCrossBodySharedLandmarks) {
             }
         }
     }
+    ASSERT_GE(active_keyframes[0], 2u);
+    ASSERT_GE(active_keyframes[1], 2u);
     for (unsigned s = 0; s < 4; ++s) {
         ASSERT_GT(errs[s].size(), 100u) << "sensor=" << s;
         std::nth_element(errs[s].begin(), errs[s].begin() + errs[s].size() / 2, errs[s].end());
         EXPECT_LT(errs[s][errs[s].size() / 2], 0.35) << "sensor=" << s;
     }
 
-    // Cross-body relative orientation between Body 0 KF 0 and Body 1 KFs converges accurately.
+    // Global BA may cull a keyframe while this fixture still owns its shared_ptr.
+    // Check cross-body relative orientation only for poses retained in the map.
+    ASSERT_FALSE(kfs[0]->erased);
     double max_rot_err_deg = 0.0;
     const Eigen::Matrix3d R_align = kfs[0]->pose_cw.R.transpose() * gt_poses[0].R;
     for (size_t ki = 10; ki < kfs.size(); ++ki) {
+        if (kfs[ki]->erased)
+            continue;
         const Eigen::Matrix3d R_est_aligned = kfs[ki]->pose_cw.R * R_align;
         const double err_deg =
             logSO3(R_est_aligned * gt_poses[ki].R.transpose()).norm() * 180.0 / std::numbers::pi;

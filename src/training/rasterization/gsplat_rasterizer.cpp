@@ -7,10 +7,12 @@
 #include "core/cuda/memory_arena.hpp"
 #include "core/cuda/sh_layout.cuh"
 #include "core/cuda_error.hpp"
+#include "core/environment.hpp"
 #include "core/error.hpp"
 #include "core/logger.hpp"
 #include "core/splat_exportable_storage.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
+#include "core/tensor/internal/stream_lifetime.hpp"
 #include "gsplat/GeometryFeatures.h"
 #include "gsplat/Ops.h"
 #include "lfs/training/splat_dilation.hpp"
@@ -19,11 +21,15 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <climits>
+#include <cmath>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <format>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 
 namespace lfs::training {
 
@@ -88,8 +94,839 @@ namespace lfs::training {
             }
         };
 
+        class MacroBinTuner {
+        public:
+            static constexpr uint32_t kMinBin = 16u;
+            static constexpr uint32_t kMaxBin = 64u;
+            static constexpr uint32_t kWarmupSteps = 12u;
+            static constexpr uint32_t kRetunePeriod = 250u;
+            static constexpr uint32_t kProbeHysteresisSteps = 20u;
+            static constexpr uint32_t kSamplesPerCandidate = 5u;
+            static constexpr uint32_t kMaxAttemptsPerCandidate = 8u;
+            static constexpr uint32_t kMaxProbeMismatchSteps = 4u;
+            static constexpr uint32_t kMaxRecordFailures = 2u;
+            static constexpr uint32_t kMaxUnmatchedInferenceSkips = 16u;
+            static constexpr float kSwitchImproveFactor = 0.94f;
+            static constexpr size_t kRingSize = 4u;
+
+            struct Plan {
+                uint32_t tile_size = kMinBin;
+                uint32_t max_auto_tile_size = kMaxBin;
+                uint64_t token = 0;
+                uint64_t scratch_gen_before = 0;
+                bool track_events = false;
+                bool exact_sort_capacity = false;
+            };
+
+            struct EnvMode {
+                bool pinned = false;
+                uint32_t bin_size = kMinBin;
+            };
+
+            [[nodiscard]] static EnvMode read_env_mode() noexcept {
+                const auto value = core::environment::value("LFS_GSPLAT_BIN_SIZE");
+                if (!value || value->empty() || *value == "auto") {
+                    return EnvMode{.pinned = false, .bin_size = kMinBin};
+                }
+                if (*value == "16") {
+                    return EnvMode{.pinned = true, .bin_size = 16u};
+                }
+                if (*value == "32") {
+                    return EnvMode{.pinned = true, .bin_size = 32u};
+                }
+                if (*value == "64") {
+                    return EnvMode{.pinned = true, .bin_size = 64u};
+                }
+                static thread_local bool warned_invalid = false;
+                if (!warned_invalid) {
+                    warned_invalid = true;
+                    LOG_WARN("Ignoring unsupported LFS_GSPLAT_BIN_SIZE='{}' (expected 16, 32, 64, or auto)",
+                             *value);
+                }
+                return EnvMode{.pinned = false, .bin_size = kMinBin};
+            }
+
+            [[nodiscard]] static bool bin_eligible(const uint32_t bin,
+                                                   const uint32_t width,
+                                                   const uint32_t height) noexcept {
+                if (bin <= kMinBin) {
+                    return true;
+                }
+                if (width == 0u || height == 0u) {
+                    return false;
+                }
+                const uint64_t tw = (static_cast<uint64_t>(width) + bin - 1u) / bin;
+                const uint64_t th = (static_cast<uint64_t>(height) + bin - 1u) / bin;
+                return tw * th >= 2u;
+            }
+
+            [[nodiscard]] static uint32_t clamp_eligible_bin(uint32_t bin,
+                                                             const uint32_t width,
+                                                             const uint32_t height) noexcept {
+                while (bin > kMinBin && !bin_eligible(bin, width, height)) {
+                    bin /= 2u;
+                }
+                return std::max(bin, kMinBin);
+            }
+
+            [[nodiscard]] uint32_t active_bin_size() const noexcept {
+                const EnvMode env = read_env_mode();
+                return env.pinned ? env.bin_size : active_bin_;
+            }
+
+            [[nodiscard]] GsplatMacroBinTunerStats stats() const noexcept {
+                return GsplatMacroBinTunerStats{
+                    .active_bin = active_bin_size(),
+                    .completed_steps = completed_steps_,
+                    .completed_probes = completed_probes_,
+                    .rollbacks = rollbacks_,
+                    .pair_trims = pair_trims_,
+                    .last_n_sort = last_n_sort_,
+                    .probe_active = probe_active_,
+                };
+            }
+
+            void reset() noexcept {
+                for (auto& slot : ring_) {
+                    slot.in_use = false;
+                    slot.end_recorded = false;
+                    slot.token = 0;
+                    slot.probe_epoch = 0;
+                }
+                active_bin_ = kMinBin;
+                completed_steps_ = 0;
+                completed_probes_ = 0;
+                rollbacks_ = 0;
+                pair_trims_ = 0;
+                last_n_sort_ = 0;
+                steps_since_probe_ = 0;
+                has_probed_once_ = false;
+                probe_followup_ = false;
+                active_overflow_seen_ = false;
+                tuned_width_ = 0;
+                tuned_height_ = 0;
+                tuned_n_ = 0;
+                tuned_channels_ = 0;
+                probe_active_ = false;
+                probe_abort_pending_ = false;
+                probe_any_grew_ = false;
+                probe_discarded_grew_ = false;
+                reprobe_blocked_until_training_step_ = false;
+                probe_count_ = 0;
+                probe_cursor_ = 0;
+                probe_mismatch_steps_ = 0;
+                probe_record_failures_ = 0;
+                probe_unmatched_skips_ = 0;
+                ++probe_epoch_;
+                pending_rollback_ = false;
+                pending_pair_trim_ = false;
+                pending_pair_trim_target_ = 0;
+            }
+
+            void release() noexcept {
+                reset();
+                for (auto& slot : ring_) {
+                    destroy_event(slot.start_event);
+                    destroy_event(slot.end_event);
+                }
+                events_initialized_ = false;
+                events_available_ = false;
+            }
+
+            ~MacroBinTuner() { release(); }
+
+            Plan begin_forward(const uint32_t width,
+                               const uint32_t height,
+                               const uint32_t n,
+                               const uint32_t channels,
+                               const cudaStream_t stream) {
+                const EnvMode env = read_env_mode();
+                // Any slot without an end event belongs to an inference-only
+                // forward on this thread (TLS gsplat buffers are single-slot).
+                discard_unmatched_slots(stream);
+                if (probe_active_ && probe_abort_pending_) {
+                    abort_probe(stream, /*rollback_trial=*/true);
+                }
+                harvest_completed(stream);
+
+                if (env.pinned) {
+                    if (probe_active_) {
+                        abort_probe(stream, /*rollback_trial=*/true);
+                    }
+                    flush_pending_maintenance(stream);
+                    return Plan{
+                        .tile_size = env.bin_size,
+                        .max_auto_tile_size = 0u,
+                        .token = 0,
+                        .scratch_gen_before = 0,
+                        .track_events = false,
+                        .exact_sort_capacity = false,
+                    };
+                }
+
+                const uint32_t effective_bin = clamp_eligible_bin(active_bin_, width, height);
+                flush_pending_maintenance(stream);
+
+                if (n == 0u || width == 0u || height == 0u) {
+                    return Plan{
+                        .tile_size = effective_bin,
+                        .max_auto_tile_size = kMaxBin,
+                        .token = 0,
+                        .scratch_gen_before = 0,
+                        .track_events = false,
+                        .exact_sort_capacity = false,
+                    };
+                }
+
+                if (!probe_active_ && should_start_probe(width, height, n, channels)) {
+                    start_probe(effective_bin, width, height, n, channels);
+                }
+
+                const uint64_t token = next_token_++;
+                if (probe_active_) {
+                    if (width == probe_width_ &&
+                        height == probe_height_ &&
+                        channels == probe_channels_) {
+                        probe_mismatch_steps_ = 0;
+                        const int cand_idx = select_next_candidate();
+                        if (cand_idx >= 0) {
+                            if (!ensure_events()) {
+                                abort_probe(stream, /*rollback_trial=*/true);
+                            } else if (Slot* const slot = acquire_slot()) {
+                                if (cudaEventRecord(slot->start_event, stream) == cudaSuccess) {
+                                    auto& cand = probe_candidates_[static_cast<size_t>(cand_idx)];
+                                    const uint64_t scratch_gen =
+                                        gsplat_lfs::snapshot_intersect_scratch().growth_generation;
+                                    slot->in_use = true;
+                                    slot->end_recorded = false;
+                                    slot->token = token;
+                                    slot->probe_epoch = probe_epoch_;
+                                    slot->candidate_idx = cand_idx;
+                                    slot->stream = stream;
+                                    slot->scratch_gen_before = scratch_gen;
+                                    slot->n_isects = 0;
+                                    slot->grew_scratch = false;
+                                    slot->overflowed = false;
+                                    ++cand.in_flight;
+                                    return Plan{
+                                        .tile_size = cand.bin,
+                                        .max_auto_tile_size = kMaxBin,
+                                        .token = token,
+                                        .scratch_gen_before = scratch_gen,
+                                        .track_events = true,
+                                        .exact_sort_capacity = true,
+                                    };
+                                } else if (++probe_record_failures_ >= kMaxRecordFailures) {
+                                    abort_probe(stream, /*rollback_trial=*/true);
+                                }
+                            }
+                        }
+                    } else if (++probe_mismatch_steps_ >= kMaxProbeMismatchSteps) {
+                        abort_probe(stream, /*rollback_trial=*/true);
+                    }
+                }
+
+                return Plan{
+                    .tile_size = effective_bin,
+                    .max_auto_tile_size = kMaxBin,
+                    .token = token,
+                    .scratch_gen_before = 0,
+                    .track_events = false,
+                    .exact_sort_capacity = false,
+                };
+            }
+
+            void record_forward_outcome(const Plan& plan,
+                                        const uint32_t actual_bin,
+                                        const int64_t n_isects,
+                                        const int32_t n_sort,
+                                        const bool had_batches) noexcept {
+                last_n_sort_ = n_sort;
+                if (!plan.track_events || plan.token == 0) {
+                    return;
+                }
+                Slot* const slot = find_open_slot(plan.token);
+                if (!slot) {
+                    return;
+                }
+                slot->n_isects = n_isects;
+                const uint64_t gen_after =
+                    gsplat_lfs::snapshot_intersect_scratch().growth_generation;
+                if (gen_after != plan.scratch_gen_before) {
+                    mark_slot_scratch_grew(*slot);
+                }
+                if (actual_bin != plan.tile_size || had_batches) {
+                    // Deferred to harvest_completed() so inference-only forwards
+                    // cannot bias training candidate selection.
+                    slot->overflowed = true;
+                }
+            }
+
+            void abort_forward(const uint64_t token) noexcept {
+                if (token == 0) {
+                    return;
+                }
+                Slot* const slot = find_open_slot(token);
+                if (!slot) {
+                    return;
+                }
+                const uint64_t gen_now =
+                    gsplat_lfs::snapshot_intersect_scratch().growth_generation;
+                if (gen_now != slot->scratch_gen_before) {
+                    mark_slot_scratch_grew(*slot);
+                }
+                if (probe_active_ && slot->probe_epoch == probe_epoch_) {
+                    if (slot->grew_scratch) {
+                        probe_discarded_grew_ = true;
+                    }
+                    if (slot->candidate_idx >= 0 && slot->candidate_idx < probe_count_) {
+                        auto& cand = probe_candidates_[static_cast<size_t>(slot->candidate_idx)];
+                        if (cand.in_flight > 0u) {
+                            --cand.in_flight;
+                        }
+                        ++cand.completed_attempts;
+                    }
+                }
+                slot->in_use = false;
+                slot->end_recorded = false;
+                slot->token = 0;
+            }
+
+            void end_backward(const GsplatRasterizeContext& ctx,
+                              const cudaStream_t stream,
+                              const uint64_t scratch_gen_before_bwd) noexcept {
+                const EnvMode env = read_env_mode();
+                if (env.pinned || ctx.tuner_token == 0) {
+                    return;
+                }
+
+                ++completed_steps_;
+                ++steps_since_probe_;
+                reprobe_blocked_until_training_step_ = false;
+
+                if (Slot* const slot = find_open_slot(ctx.tuner_token)) {
+                    probe_unmatched_skips_ = 0;
+                    if (slot->stream == stream) {
+                        const uint64_t gen_after =
+                            gsplat_lfs::snapshot_intersect_scratch().growth_generation;
+                        if (gen_after != slot->scratch_gen_before ||
+                            gen_after != scratch_gen_before_bwd) {
+                            mark_slot_scratch_grew(*slot);
+                        }
+                        if (cudaEventRecord(slot->end_event, stream) == cudaSuccess) {
+                            probe_record_failures_ = 0;
+                            slot->end_recorded = true;
+                            return;
+                        }
+                        if (++probe_record_failures_ >= kMaxRecordFailures) {
+                            probe_abort_pending_ = true;
+                        }
+                    }
+                    // Stream mismatch or event record failure: retire slot cleanly.
+                    abort_forward(ctx.tuner_token);
+                    return;
+                }
+
+                // Non-probe steady-state step: note overflow so the next eligible
+                // boundary can evaluate coarser bins.
+                if (!probe_active_ &&
+                    ((ctx.tuner_requested_tile_size != 0u &&
+                      ctx.tile_size != ctx.tuner_requested_tile_size) ||
+                     !ctx.batches.empty())) {
+                    active_overflow_seen_ = true;
+                }
+            }
+
+        private:
+            struct Candidate {
+                uint32_t bin = kMinBin;
+                uint32_t completed_attempts = 0;
+                uint32_t in_flight = 0;
+                uint32_t clean_count = 0;
+                int64_t max_pairs = 0;
+                std::array<float, kSamplesPerCandidate> samples_ms{};
+                bool grew_scratch = false;
+                bool overflowed = false;
+            };
+
+            struct Slot {
+                cudaEvent_t start_event = nullptr;
+                cudaEvent_t end_event = nullptr;
+                cudaStream_t stream = nullptr;
+                uint64_t token = 0;
+                uint64_t probe_epoch = 0;
+                uint64_t scratch_gen_before = 0;
+                int64_t n_isects = 0;
+                int candidate_idx = -1;
+                bool in_use = false;
+                bool end_recorded = false;
+                bool grew_scratch = false;
+                bool overflowed = false;
+            };
+
+            static void destroy_event(cudaEvent_t& event) noexcept {
+                cudaEvent_t handle = std::exchange(event, nullptr);
+                if (!handle || core::gpu_process_teardown_started()) {
+                    return;
+                }
+                const cudaError_t status = cudaEventDestroy(handle);
+                if (status != cudaSuccess && status != cudaErrorCudartUnloading) {
+                    core::ensure_cuda_success(
+                        status, "cudaEventDestroy(gsplat macro-bin tuner)", {},
+                        LFS_SOURCE_SITE_CURRENT(),
+                        core::CudaFailureDisposition::LogOnlyNoLatch);
+                }
+            }
+
+            void mark_slot_scratch_grew(Slot& slot) noexcept {
+                slot.grew_scratch = true;
+                if (probe_active_ && slot.probe_epoch == probe_epoch_) {
+                    probe_any_grew_ = true;
+                    if (slot.candidate_idx >= 0 && slot.candidate_idx < probe_count_) {
+                        probe_candidates_[static_cast<size_t>(slot.candidate_idx)].grew_scratch = true;
+                    }
+                }
+            }
+
+            bool ensure_events() noexcept {
+                if (events_initialized_) {
+                    return events_available_;
+                }
+                events_initialized_ = true;
+                events_available_ = true;
+                for (auto& slot : ring_) {
+                    if (cudaEventCreate(&slot.start_event) != cudaSuccess ||
+                        cudaEventCreate(&slot.end_event) != cudaSuccess) {
+                        events_available_ = false;
+                        break;
+                    }
+                }
+                if (!events_available_) {
+                    for (auto& slot : ring_) {
+                        destroy_event(slot.start_event);
+                        destroy_event(slot.end_event);
+                    }
+                }
+                return events_available_;
+            }
+
+            Slot* find_open_slot(const uint64_t token) noexcept {
+                for (auto& slot : ring_) {
+                    if (slot.in_use && !slot.end_recorded && slot.token == token) {
+                        return &slot;
+                    }
+                }
+                return nullptr;
+            }
+
+            Slot* acquire_slot() noexcept {
+                for (auto& slot : ring_) {
+                    if (!slot.in_use) {
+                        return &slot;
+                    }
+                }
+                return nullptr;
+            }
+
+            void discard_unmatched_slots(const cudaStream_t stream) {
+                bool discarded_probe_slot = false;
+                for (auto& slot : ring_) {
+                    if (!slot.in_use || slot.end_recorded) {
+                        continue;
+                    }
+                    const uint64_t gen_now =
+                        gsplat_lfs::snapshot_intersect_scratch().growth_generation;
+                    if (gen_now != slot.scratch_gen_before) {
+                        mark_slot_scratch_grew(slot);
+                    }
+                    if (probe_active_ && slot.probe_epoch == probe_epoch_) {
+                        if (slot.grew_scratch) {
+                            probe_discarded_grew_ = true;
+                        }
+                        if (slot.candidate_idx >= 0 && slot.candidate_idx < probe_count_) {
+                            auto& cand = probe_candidates_[static_cast<size_t>(slot.candidate_idx)];
+                            if (cand.in_flight > 0u) {
+                                --cand.in_flight;
+                            }
+                            discarded_probe_slot = true;
+                        }
+                    }
+                    slot.in_use = false;
+                    slot.token = 0;
+                }
+                if (discarded_probe_slot && probe_active_ &&
+                    ++probe_unmatched_skips_ >= kMaxUnmatchedInferenceSkips) {
+                    abort_probe(stream, /*rollback_trial=*/true);
+                }
+            }
+
+            void harvest_completed(const cudaStream_t stream) {
+                for (auto& slot : ring_) {
+                    if (!slot.in_use || !slot.end_recorded) {
+                        continue;
+                    }
+                    const cudaError_t status = cudaEventQuery(slot.end_event);
+                    if (status == cudaErrorNotReady) {
+                        continue;
+                    }
+                    float elapsed_ms = -1.0f;
+                    const bool ok =
+                        (status == cudaSuccess) &&
+                        (cudaEventElapsedTime(&elapsed_ms, slot.start_event, slot.end_event) == cudaSuccess) &&
+                        std::isfinite(elapsed_ms) && elapsed_ms >= 0.0f;
+
+                    if (probe_active_ && slot.probe_epoch == probe_epoch_ &&
+                        slot.candidate_idx >= 0 && slot.candidate_idx < probe_count_) {
+                        auto& cand = probe_candidates_[static_cast<size_t>(slot.candidate_idx)];
+                        if (cand.in_flight > 0u) {
+                            --cand.in_flight;
+                        }
+                        ++cand.completed_attempts;
+                        if (slot.grew_scratch) {
+                            cand.grew_scratch = true;
+                            probe_any_grew_ = true;
+                            if (!ok) {
+                                probe_discarded_grew_ = true;
+                            }
+                        }
+                        if (slot.overflowed) {
+                            cand.overflowed = true;
+                        }
+                        if (slot.n_isects > cand.max_pairs) {
+                            cand.max_pairs = slot.n_isects;
+                        }
+                        if (ok && !slot.grew_scratch && cand.clean_count < kSamplesPerCandidate) {
+                            cand.samples_ms[cand.clean_count++] = elapsed_ms;
+                        }
+                    }
+
+                    slot.in_use = false;
+                    slot.end_recorded = false;
+                    slot.token = 0;
+                }
+
+                if (probe_active_ && probe_is_resolved()) {
+                    finalize_probe(stream);
+                }
+            }
+
+            [[nodiscard]] bool should_start_probe(const uint32_t width,
+                                                  const uint32_t height,
+                                                  const uint32_t n,
+                                                  const uint32_t channels) const noexcept {
+                if (events_initialized_ && !events_available_) {
+                    return false;
+                }
+                if (reprobe_blocked_until_training_step_) {
+                    return false;
+                }
+                if (completed_steps_ < kWarmupSteps) {
+                    return false;
+                }
+                if (!bin_eligible(32u, width, height)) {
+                    return false;
+                }
+                if (!has_probed_once_) {
+                    return true;
+                }
+                if (steps_since_probe_ < kProbeHysteresisSteps) {
+                    return false;
+                }
+                if (probe_followup_ || active_overflow_seen_) {
+                    return true;
+                }
+                if (steps_since_probe_ >= kRetunePeriod) {
+                    return true;
+                }
+                if (width != tuned_width_ || height != tuned_height_ || channels != tuned_channels_) {
+                    return true;
+                }
+                const uint32_t diff_n = (n > tuned_n_) ? (n - tuned_n_) : (tuned_n_ - n);
+                const uint32_t threshold_n = std::max<uint32_t>(1u, tuned_n_ / 4u);
+                return diff_n >= threshold_n;
+            }
+
+            void start_probe(const uint32_t baseline_bin,
+                             const uint32_t width,
+                             const uint32_t height,
+                             const uint32_t n,
+                             const uint32_t channels) noexcept {
+                probe_candidates_ = {};
+                probe_count_ = 0;
+
+                auto push_candidate = [&](const uint32_t bin) {
+                    if (!bin_eligible(bin, width, height)) {
+                        return;
+                    }
+                    for (int i = 0; i < probe_count_; ++i) {
+                        if (probe_candidates_[static_cast<size_t>(i)].bin == bin) {
+                            return;
+                        }
+                    }
+                    probe_candidates_[static_cast<size_t>(probe_count_++)].bin = bin;
+                };
+
+                // Candidate 0 is always the currently effective bin; add immediate neighbors.
+                push_candidate(baseline_bin);
+                if (baseline_bin == 16u) {
+                    push_candidate(32u);
+                    if (active_overflow_seen_) {
+                        push_candidate(64u);
+                    }
+                } else if (baseline_bin == 32u) {
+                    push_candidate(16u);
+                    push_candidate(64u);
+                } else {
+                    push_candidate(32u);
+                }
+
+                if (probe_count_ < 2) {
+                    return;
+                }
+
+                probe_active_ = true;
+                probe_abort_pending_ = false;
+                probe_any_grew_ = false;
+                probe_discarded_grew_ = false;
+                probe_cursor_ = 0;
+                probe_mismatch_steps_ = 0;
+                probe_record_failures_ = 0;
+                probe_unmatched_skips_ = 0;
+                ++probe_epoch_;
+                probe_width_ = width;
+                probe_height_ = height;
+                probe_n_ = n;
+                probe_channels_ = channels;
+                probe_baseline_snapshot_ = gsplat_lfs::snapshot_intersect_scratch();
+            }
+
+            [[nodiscard]] int select_next_candidate() noexcept {
+                for (int step = 0; step < probe_count_; ++step) {
+                    const int idx = (probe_cursor_ + step) % probe_count_;
+                    const auto& cand = probe_candidates_[static_cast<size_t>(idx)];
+                    const uint32_t total_scheduled = cand.completed_attempts + cand.in_flight;
+                    if (cand.clean_count + cand.in_flight < kSamplesPerCandidate &&
+                        total_scheduled < kMaxAttemptsPerCandidate) {
+                        probe_cursor_ = (idx + 1) % probe_count_;
+                        return idx;
+                    }
+                }
+                return -1;
+            }
+
+            [[nodiscard]] bool probe_is_resolved() const noexcept {
+                for (int i = 0; i < probe_count_; ++i) {
+                    const auto& cand = probe_candidates_[static_cast<size_t>(i)];
+                    if (cand.in_flight > 0u) {
+                        return false;
+                    }
+                    if (cand.clean_count < kSamplesPerCandidate &&
+                        cand.completed_attempts < kMaxAttemptsPerCandidate) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            [[nodiscard]] static float trimmed_mean_ms(const Candidate& cand) noexcept {
+                std::array<float, kSamplesPerCandidate> sorted = cand.samples_ms;
+                std::sort(sorted.begin(), sorted.begin() + cand.clean_count);
+                const uint32_t keep = (cand.clean_count >= 3u) ? (cand.clean_count - 1u) : cand.clean_count;
+                float sum = 0.0f;
+                for (uint32_t i = 0; i < keep; ++i) {
+                    sum += sorted[i];
+                }
+                return sum / static_cast<float>(keep);
+            }
+
+            void finalize_probe(const cudaStream_t stream) {
+                const uint32_t prev_bin = active_bin_;
+                int winner_idx = 0;
+
+                bool have_all_scores = true;
+                std::array<float, 3> scores{};
+                for (int i = 0; i < probe_count_; ++i) {
+                    const auto& cand = probe_candidates_[static_cast<size_t>(i)];
+                    if (cand.clean_count < 2u) {
+                        have_all_scores = false;
+                        break;
+                    }
+                    scores[static_cast<size_t>(i)] = trimmed_mean_ms(cand);
+                }
+
+                if (!have_all_scores) {
+                    abort_probe(stream, /*rollback_trial=*/true);
+                    return;
+                }
+
+                const bool active_overflowed = probe_candidates_[0].overflowed;
+                int best_non_overflow = -1;
+                int best_any = 0;
+                for (int i = 0; i < probe_count_; ++i) {
+                    const auto& cand = probe_candidates_[static_cast<size_t>(i)];
+                    if (scores[static_cast<size_t>(i)] < scores[static_cast<size_t>(best_any)]) {
+                        best_any = i;
+                    }
+                    if (!cand.overflowed &&
+                        (best_non_overflow < 0 ||
+                         scores[static_cast<size_t>(i)] <
+                             scores[static_cast<size_t>(best_non_overflow)])) {
+                        best_non_overflow = i;
+                    }
+                }
+
+                if (active_overflowed && best_non_overflow > 0) {
+                    winner_idx = best_non_overflow;
+                } else {
+                    const int best_idx = (best_non_overflow >= 0) ? best_non_overflow : best_any;
+                    if (best_idx != 0 &&
+                        scores[static_cast<size_t>(best_idx)] <=
+                            scores[0] * kSwitchImproveFactor) {
+                        winner_idx = best_idx;
+                    }
+                }
+
+                const auto& winner_cand = probe_candidates_[static_cast<size_t>(winner_idx)];
+                const uint32_t winner_bin = winner_cand.bin;
+
+                // Roll back VMM/CUB scratch if any rejected candidate or discarded
+                // (inference/failed) sample expanded scratch during the probe so
+                // trial probing retains zero VRAM bloat.
+                bool needs_rollback = probe_discarded_grew_;
+                if (!needs_rollback) {
+                    for (int i = 0; i < probe_count_; ++i) {
+                        const auto& cand = probe_candidates_[static_cast<size_t>(i)];
+                        if (cand.grew_scratch && i != winner_idx) {
+                            needs_rollback = true;
+                            break;
+                        }
+                    }
+                }
+
+                active_bin_ = winner_bin;
+                has_probed_once_ = true;
+                ++completed_probes_;
+                tuned_width_ = probe_width_;
+                tuned_height_ = probe_height_;
+                tuned_n_ = probe_n_;
+                tuned_channels_ = probe_channels_;
+                steps_since_probe_ = 0;
+                active_overflow_seen_ = false;
+                probe_followup_ = (prev_bin == 16u && winner_bin == 32u &&
+                                   bin_eligible(64u, probe_width_, probe_height_));
+
+                const int64_t winner_max_pairs = winner_cand.max_pairs;
+                probe_active_ = false;
+                probe_abort_pending_ = false;
+                probe_any_grew_ = false;
+                probe_discarded_grew_ = false;
+                probe_count_ = 0;
+                ++probe_epoch_;
+
+                if (needs_rollback) {
+                    pending_rollback_ = true;
+                    pending_rollback_snapshot_ = probe_baseline_snapshot_;
+                }
+                if (winner_bin > prev_bin && winner_max_pairs > 0) {
+                    const size_t target = static_cast<size_t>(winner_max_pairs);
+                    pending_pair_trim_ = true;
+                    pending_pair_trim_target_ = target + target / 8u;
+                }
+                flush_pending_maintenance(stream);
+            }
+
+            void abort_probe(const cudaStream_t stream, const bool rollback_trial) {
+                bool any_grew = probe_any_grew_;
+                if (!any_grew) {
+                    for (int i = 0; i < probe_count_; ++i) {
+                        if (probe_candidates_[static_cast<size_t>(i)].grew_scratch) {
+                            any_grew = true;
+                            break;
+                        }
+                    }
+                }
+                probe_active_ = false;
+                probe_abort_pending_ = false;
+                probe_any_grew_ = false;
+                probe_discarded_grew_ = false;
+                reprobe_blocked_until_training_step_ = true;
+                probe_count_ = 0;
+                ++probe_epoch_;
+                if (rollback_trial && any_grew) {
+                    pending_rollback_ = true;
+                    pending_rollback_snapshot_ = probe_baseline_snapshot_;
+                    flush_pending_maintenance(stream);
+                }
+            }
+
+            void flush_pending_maintenance(const cudaStream_t stream) {
+                if (pending_rollback_) {
+                    const bool reclaimed =
+                        gsplat_lfs::rollback_intersect_scratch(pending_rollback_snapshot_, stream);
+                    pending_rollback_ = false;
+                    if (reclaimed) {
+                        ++rollbacks_;
+                    }
+                }
+                if (pending_pair_trim_) {
+                    const bool reclaimed =
+                        gsplat_lfs::trim_intersect_scratch_to_pairs(pending_pair_trim_target_, stream);
+                    pending_pair_trim_ = false;
+                    pending_pair_trim_target_ = 0;
+                    if (reclaimed) {
+                        ++pair_trims_;
+                    }
+                }
+            }
+
+            std::array<Slot, kRingSize> ring_{};
+            bool events_initialized_ = false;
+            bool events_available_ = false;
+
+            uint32_t active_bin_ = kMinBin;
+            uint64_t next_token_ = 1;
+            uint64_t completed_steps_ = 0;
+            uint64_t completed_probes_ = 0;
+            uint64_t rollbacks_ = 0;
+            uint64_t pair_trims_ = 0;
+            int32_t last_n_sort_ = 0;
+            uint64_t steps_since_probe_ = 0;
+            bool has_probed_once_ = false;
+            bool probe_followup_ = false;
+            bool active_overflow_seen_ = false;
+
+            uint32_t tuned_width_ = 0;
+            uint32_t tuned_height_ = 0;
+            uint32_t tuned_n_ = 0;
+            uint32_t tuned_channels_ = 0;
+
+            bool probe_active_ = false;
+            bool probe_abort_pending_ = false;
+            bool probe_any_grew_ = false;
+            bool probe_discarded_grew_ = false;
+            bool reprobe_blocked_until_training_step_ = false;
+            int probe_count_ = 0;
+            int probe_cursor_ = 0;
+            uint32_t probe_mismatch_steps_ = 0;
+            uint32_t probe_record_failures_ = 0;
+            uint32_t probe_unmatched_skips_ = 0;
+            uint64_t probe_epoch_ = 0;
+            uint32_t probe_width_ = 0;
+            uint32_t probe_height_ = 0;
+            uint32_t probe_n_ = 0;
+            uint32_t probe_channels_ = 0;
+            std::array<Candidate, 3> probe_candidates_{};
+            gsplat_lfs::IntersectScratchSnapshot probe_baseline_snapshot_{};
+
+            bool pending_rollback_ = false;
+            gsplat_lfs::IntersectScratchSnapshot pending_rollback_snapshot_{};
+            bool pending_pair_trim_ = false;
+            size_t pending_pair_trim_target_ = 0;
+        };
+
         struct GsplatThreadLocalCaches {
             PinnedDeviceFloats staging;
+            MacroBinTuner macro_bin_tuner;
             core::Tensor K;
             core::Tensor radial;
             core::Tensor tangential;
@@ -125,6 +962,7 @@ namespace lfs::training {
         auto& arena = core::GlobalArenaManager::instance().get_arena();
         uint64_t frame_id = arena.begin_frame(core::getCurrentCUDAStream());
         auto arena_allocator = arena.get_allocator(frame_id, "gsplat.forward");
+        uint64_t tuner_token = 0;
         try {
 
             // Full image dimensions
@@ -269,7 +1107,6 @@ namespace lfs::training {
             constexpr float near_plane = 0.01f;
             constexpr float far_plane = 10000.0f;
             constexpr float radius_clip = 0.0f;
-            constexpr uint32_t tile_size = 16;
             const bool calc_compensations = mip_filter;
             const float* K_ptr = K_tensor.ptr<float>();
 
@@ -383,8 +1220,19 @@ namespace lfs::training {
             const uint32_t K = (sh_degree + 1u) * (sh_degree + 1u); // active SH coefficients including sh0
             const uint32_t H = image_height;
             const uint32_t W = image_width;
-            const uint32_t num_tiles_y = (H + tile_size - 1) / tile_size;
-            const uint32_t num_tiles_x = (W + tile_size - 1) / tile_size;
+            if (static_cast<uint64_t>(W) * H > static_cast<uint64_t>(INT32_MAX)) {
+                throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
+                    .code = lfs::ErrorCode::BoundsViolation,
+                    .domain = lfs::ErrorDomain::Rendering,
+                    .user_message = "Render dimensions exceed supported gsplat image size.",
+                    .detail = std::format("gsplat_rasterize_forward: image {}x{} exceeds INT32_MAX pixels", W, H),
+                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                }));
+            }
+            // Allocate tile_offsets for the finest macro-bin size (16px) so any
+            // active or auto-coarsened bin (16/32/64) fits without reallocation.
+            const uint32_t max_tiles_y = (H + MacroBinTuner::kMinBin - 1u) / MacroBinTuner::kMinBin;
+            const uint32_t max_tiles_x = (W + MacroBinTuner::kMinBin - 1u) / MacroBinTuner::kMinBin;
 
             // Determine channels based on render mode
             uint32_t channels = 3;
@@ -429,19 +1277,24 @@ namespace lfs::training {
                 return (size + alignment - 1) & ~(alignment - 1);
             };
 
-            // Buffer sizes in bytes
-            const size_t radii_size = align(C * N * 2 * sizeof(int32_t));
-            const size_t means2d_size = align(C * N * 2 * sizeof(float));
-            const size_t depths_size = align(C * N * sizeof(float));
-            const size_t dirs_size = (sh_degree > 0) ? align(C * N * 3 * sizeof(float)) : 0;
-            const size_t conics_size = align(C * N * 3 * sizeof(float));
+            // Buffer sizes in bytes (wide arithmetic to avoid 32-bit overflow)
+            const size_t c_sz = C;
+            const size_t n_sz = N;
+            const size_t h_sz = H;
+            const size_t w_sz = W;
+            const size_t ch_sz = channels;
+            const size_t radii_size = align(c_sz * n_sz * 2u * sizeof(int32_t));
+            const size_t means2d_size = align(c_sz * n_sz * 2u * sizeof(float));
+            const size_t depths_size = align(c_sz * n_sz * sizeof(float));
+            const size_t dirs_size = (sh_degree > 0) ? align(c_sz * n_sz * 3u * sizeof(float)) : 0;
+            const size_t conics_size = align(c_sz * n_sz * 3u * sizeof(float));
             // The mip filter writes the compensations and, after them, the dilations.
-            const size_t compensations_size = calc_compensations ? align(2 * C * N * sizeof(float)) : 0;
-            const size_t tiles_per_gauss_size = align(C * N * sizeof(int32_t));
+            const size_t compensations_size = calc_compensations ? align(2u * c_sz * n_sz * sizeof(float)) : 0;
+            const size_t tiles_per_gauss_size = align(c_sz * n_sz * sizeof(int32_t));
             const size_t tile_offsets_size =
-                align((C * num_tiles_y * num_tiles_x + 1u) * sizeof(int32_t));
-            const size_t colors_size = align(C * N * channels * sizeof(float));
-            const size_t last_ids_size = align(C * H * W * sizeof(int32_t));
+                align((c_sz * static_cast<size_t>(max_tiles_y) * max_tiles_x + 1u) * sizeof(int32_t));
+            const size_t colors_size = align(c_sz * n_sz * ch_sz * sizeof(float));
+            const size_t last_ids_size = align(c_sz * h_sz * w_sz * sizeof(int32_t));
 
             const size_t total_size = radii_size + means2d_size + depths_size + dirs_size +
                                       conics_size + compensations_size + tiles_per_gauss_size +
@@ -507,6 +1360,10 @@ namespace lfs::training {
             float* const render_colors_ptr_out = cached_image_chw.ptr<float>();
             float* const render_alphas_ptr_out = cached_alpha_chw.ptr<float>();
 
+            const MacroBinTuner::Plan tuner_plan =
+                gsplat_thread_caches.macro_bin_tuner.begin_forward(W, H, N, channels, fwd_stream);
+            tuner_token = tuner_plan.token;
+
             // Setup result struct
             gsplat_lfs::RasterizeWithSHResult result{
                 .render_colors = render_colors_ptr_out,
@@ -524,7 +1381,11 @@ namespace lfs::training {
                 .dilations = dilations_ptr_out,
                 .isect_ids = nullptr,
                 .flatten_ids = nullptr,
-                .n_isects = 0};
+                .n_isects = 0,
+                .n_sort = 0,
+                .tile_size = tuner_plan.tile_size,
+                .max_auto_tile_size = tuner_plan.max_auto_tile_size,
+                .exact_sort_capacity = tuner_plan.exact_sort_capacity};
 
             // Call raw pointer forward API
             gsplat_lfs::rasterize_from_world_with_sh_fwd(
@@ -544,7 +1405,7 @@ namespace lfs::training {
                 K,
                 image_width,
                 image_height,
-                tile_size,
+                tuner_plan.tile_size,
                 viewmat_ptr,
                 nullptr, // viewmats1 (rolling shutter)
                 K_ptr,
@@ -565,6 +1426,13 @@ namespace lfs::training {
                 fwd_stream, sh_value_bounds, surface_depth);
             // isect_ids / flatten_ids are borrowed from the TLS VMM cache —
             // never transfer ownership or free on error paths.
+            const uint32_t active_tile_size =
+                (result.tile_size > 0u) ? result.tile_size : tuner_plan.tile_size;
+            const uint32_t num_tiles_y = (H + active_tile_size - 1u) / active_tile_size;
+            const uint32_t num_tiles_x = (W + active_tile_size - 1u) / active_tile_size;
+            gsplat_thread_caches.macro_bin_tuner.record_forward_outcome(
+                tuner_plan, active_tile_size, result.n_isects, result.n_sort,
+                !result.batches.empty());
 
             RenderOutput render_output;
             render_output.alpha = cached_alpha_chw;
@@ -633,6 +1501,7 @@ namespace lfs::training {
             ctx.last_ids_ptr = last_ids_ptr_out;
             ctx.compensations_ptr = compensations_ptr_out;
             ctx.dilations_ptr = dilations_ptr_out;
+            ctx.conics_ptr = conics_ptr_out;
 
             // Borrowed TLS VMM pointers (valid through backward; do not free)
             ctx.isect_ids_ptr = result.isect_ids;
@@ -681,7 +1550,7 @@ namespace lfs::training {
             ctx.sh_layout_degree = sh_layout_degree;
             ctx.image_width = image_width;
             ctx.image_height = image_height;
-            ctx.tile_size = tile_size;
+            ctx.tile_size = active_tile_size;
             ctx.tile_width = num_tiles_x;
             ctx.tile_height = num_tiles_y;
             ctx.eps2d = eps2d;
@@ -695,6 +1564,9 @@ namespace lfs::training {
             ctx.camera_model = camera_model;
             ctx.frame_id = frame_id;
             ctx.stream = fwd_stream;
+            ctx.tuner_token = tuner_plan.token;
+            ctx.tuner_requested_tile_size = tuner_plan.tile_size;
+            ctx.tuner_exact_sort_capacity = tuner_plan.exact_sort_capacity;
             ctx.render_tile_x_offset = tile_x_offset;
             ctx.render_tile_y_offset = tile_y_offset;
             ctx.render_tile_width = tile_width;
@@ -702,6 +1574,7 @@ namespace lfs::training {
 
             return std::pair{render_output, ctx};
         } catch (const lfs::Exception& exception) {
+            gsplat_thread_caches.macro_bin_tuner.abort_forward(tuner_token);
             arena.end_frame(frame_id, core::getCurrentCUDAStream());
             auto error = exception.error();
             lfs::SmallFields fields;
@@ -713,6 +1586,7 @@ namespace lfs::training {
             // End on the same stream begin_frame used (same guard → same value),
             // not the streamless device-sync path, so the arena frame chain stays
             // intact for the next frame instead of falling back to a full sync.
+            gsplat_thread_caches.macro_bin_tuner.abort_forward(tuner_token);
             arena.end_frame(frame_id, core::getCurrentCUDAStream());
             throw;
         }
@@ -745,6 +1619,8 @@ namespace lfs::training {
                                         : (core::getCurrentCUDAStream()
                                                ? core::getCurrentCUDAStream()
                                                : ctx.means.stream());
+        const uint64_t scratch_gen_before_bwd =
+            gsplat_lfs::snapshot_intersect_scratch().growth_generation;
         try {
             // A caller may produce loss gradients on a different stream from
             // the saved forward context. Order every raw-pointer read explicitly.
@@ -791,16 +1667,20 @@ namespace lfs::training {
             const bool have_color_grad = channels == 3 && grad_image.is_valid() && grad_image.numel() > 0;
             const bool expected_depth = ctx.render_mode == GsplatRenderMode::ED || ctx.render_mode == GsplatRenderMode::RGB_ED;
             const bool have_alpha_grad = !expected_depth && grad_alpha.is_valid() && grad_alpha.numel() > 0;
-            size_t v_render_colors_size = have_color_grad ? 0 : align(H * W * channels * sizeof(float));
-            size_t v_render_alphas_size = have_alpha_grad ? 0 : align(H * W * sizeof(float));
+            const size_t h_sz = H;
+            const size_t w_sz = W;
+            const size_t ch_sz = channels;
+            const size_t n_sz = N;
+            size_t v_render_colors_size = have_color_grad ? 0 : align(h_sz * w_sz * ch_sz * sizeof(float));
+            size_t v_render_alphas_size = have_alpha_grad ? 0 : align(h_sz * w_sz * sizeof(float));
             // Gaussian gradients add straight into the optimizer's gradients.
             // Stage posed gradients for the temporal chain rule, or means alone for densification.
             const bool stage_densification = densification_rows.weight != nullptr && pixel_error_map_ptr == nullptr;
             const bool stage_temporal = ctx.temporal.has_value() && N != 0;
             const bool stage_means = stage_temporal || stage_densification;
-            const size_t v_means_size = stage_means ? align(N * 3 * sizeof(float)) : 0;
-            const size_t v_quats_size = stage_temporal ? align(N * 4 * sizeof(float)) : 0;
-            const size_t v_opacities_size = stage_temporal ? align(N * sizeof(float)) : 0;
+            const size_t v_means_size = stage_means ? align(n_sz * 3u * sizeof(float)) : 0;
+            const size_t v_quats_size = stage_temporal ? align(n_sz * 4u * sizeof(float)) : 0;
+            const size_t v_opacities_size = stage_temporal ? align(n_sz * sizeof(float)) : 0;
             if (stage_temporal && !ctx.temporal->gradient.is_valid())
                 throw std::invalid_argument("Temporal backward requires a motion gradient buffer");
 
@@ -988,7 +1868,8 @@ namespace lfs::training {
                 edge_weight_map_ptr,
                 edge_score_out_ptr,
                 stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads,
-                ctx.surface_depth, value_only_geometry_grad);
+                ctx.surface_depth, value_only_geometry_grad, ctx.conics_ptr,
+                ctx.tuner_exact_sort_capacity);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             if (!stage_temporal)
@@ -1042,10 +1923,14 @@ namespace lfs::training {
                 shares.set_stream(stream);
             }
 
+            gsplat_thread_caches.macro_bin_tuner.end_backward(
+                ctx, stream, scratch_gen_before_bwd);
+
             // Isect/flatten ids stay in the TLS VMM cache for the next forward.
             // Arena still ends with the frame.
             arena.end_frame(ctx.frame_id, stream);
         } catch (...) {
+            gsplat_thread_caches.macro_bin_tuner.abort_forward(ctx.tuner_token);
             arena.end_frame(ctx.frame_id, stream);
             throw;
         }
@@ -1053,6 +1938,7 @@ namespace lfs::training {
 
     bool release_gsplat_rasterizer_thread_local_caches() noexcept {
         gsplat_thread_caches.staging.release();
+        gsplat_thread_caches.macro_bin_tuner.release();
         gsplat_thread_caches.K = {};
         gsplat_thread_caches.radial = {};
         gsplat_thread_caches.tangential = {};
@@ -1067,6 +1953,18 @@ namespace lfs::training {
                !gsplat_thread_caches.image_chw.is_valid() &&
                !gsplat_thread_caches.alpha_chw.is_valid() &&
                !gsplat_thread_caches.depth_chw.is_valid();
+    }
+
+    uint32_t gsplat_active_macro_bin_size() noexcept {
+        return gsplat_thread_caches.macro_bin_tuner.active_bin_size();
+    }
+
+    GsplatMacroBinTunerStats gsplat_macro_bin_tuner_stats() noexcept {
+        return gsplat_thread_caches.macro_bin_tuner.stats();
+    }
+
+    void gsplat_reset_macro_bin_tuner() noexcept {
+        gsplat_thread_caches.macro_bin_tuner.reset();
     }
 
     namespace {

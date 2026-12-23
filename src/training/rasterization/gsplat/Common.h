@@ -193,6 +193,8 @@ namespace gsplat_lfs {
     /// Grow-only CUB temp storage shared by gsplat scan/sort (thread-local).
     /// Returns a workspace of at least @p bytes; never shrinks until release.
     [[nodiscard]] void* ensure_gsplat_cub_workspace(size_t bytes, cudaStream_t stream);
+    [[nodiscard]] size_t gsplat_cub_workspace_capacity_bytes() noexcept;
+    [[nodiscard]] uint64_t gsplat_cub_workspace_growth_generation() noexcept;
     bool release_gsplat_cub_workspace() noexcept;
 
     /// Grow-only intermediate for fused SH backward color grads (thread-local).

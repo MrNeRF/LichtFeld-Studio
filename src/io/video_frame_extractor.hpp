@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "core/extracted_frame.hpp"
 #include "io/hdr_tonemap.hpp"
 #include "io/sharpness_score.hpp"
+#include "io/video/video_color.hpp"
 
 namespace lfs::io {
 
@@ -118,6 +120,8 @@ namespace lfs::io {
             bool generate_metadata = false;
             int rotation = 0; // 0, 90, 180, 270
             bool convert_hdr_to_sdr = false;
+            // Replaces convert_hdr_to_sdr when set.
+            std::optional<video::VideoColorOptions> color;
         };
 
         struct ValidatedLayout {

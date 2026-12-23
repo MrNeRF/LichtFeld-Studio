@@ -18,6 +18,48 @@ namespace gsplat_lfs {
 
     namespace cg = cooperative_groups;
 
+    inline __device__ void slab_row_x_range(
+        const vec3& slab,
+        const uint32_t row,
+        const uint32_t tile_size,
+        uint32_t& x_begin,
+        uint32_t& x_end) {
+        if (x_begin >= x_end)
+            return;
+        const float ts = static_cast<float>(tile_size);
+        const float h = 0.5f * static_cast<float>(tile_size - 1);
+        const float margin = 1.0001f + fabsf(slab.x) * h + fabsf(slab.y) * h;
+        const float cy = (static_cast<float>(row) + 0.5f) * ts;
+        const float base = slab.y * cy - slab.z;
+        const float ax = slab.x * ts;
+        if (!isfinite(margin) || !isfinite(base) || !isfinite(ax))
+            return;
+        if (fabsf(ax) > 1e-12f) {
+            const float a = (-margin - base) / ax - 0.5f;
+            const float b = (margin - base) / ax - 0.5f;
+            if (isnan(a) || isnan(b))
+                return;
+            const float j_lo = fminf(a, b);
+            const float j_hi = fmaxf(a, b);
+            const float xb_f = static_cast<float>(x_begin);
+            const float xe_m1_f = static_cast<float>(x_end - 1u);
+            if (!(j_hi >= xb_f) || !(j_lo <= xe_m1_f)) {
+                x_begin = x_end;
+                return;
+            }
+            const float lo_c = ceilf(fminf(fmaxf(j_lo, xb_f), xe_m1_f));
+            const float hi_c = floorf(fminf(fmaxf(j_hi, xb_f), xe_m1_f));
+            if (!(lo_c <= hi_c)) {
+                x_begin = x_end;
+                return;
+            }
+            x_begin = static_cast<uint32_t>(lo_c);
+            x_end = static_cast<uint32_t>(hi_c) + 1u;
+        } else if (fabsf(base) > margin) {
+            x_begin = x_end;
+        }
+    }
+
     template <typename scalar_t, bool kBatched>
     __global__ void intersect_tile_kernel(
         const bool packed,
@@ -29,6 +71,7 @@ namespace gsplat_lfs {
         const scalar_t* __restrict__ means2d,
         const int32_t* __restrict__ radii,
         const scalar_t* __restrict__ depths,
+        const scalar_t* __restrict__ slabs,
         const int64_t* __restrict__ cum_tiles_per_gauss,
         const uint32_t tile_size,
         const uint32_t tile_width,
@@ -44,51 +87,90 @@ namespace gsplat_lfs {
             return;
         }
 
-        const float radius_x = radii[idx * 2];
-        const float radius_y = radii[idx * 2 + 1];
-        if (radius_x <= 0 || radius_y <= 0) {
+        const float radius_x = static_cast<float>(radii[idx * 2]);
+        const float radius_y = static_cast<float>(radii[idx * 2 + 1]);
+        if (radius_x <= 0.0f || radius_y <= 0.0f) {
             if (first_pass) {
                 tiles_per_gauss[idx] = 0;
             }
             return;
         }
 
-        vec2 mean2d = glm::make_vec2(means2d + 2 * idx);
+        const vec2 mean2d = glm::make_vec2(means2d + 2 * idx);
+        if (!isfinite(mean2d.x) || !isfinite(mean2d.y)) {
+            if (first_pass) {
+                tiles_per_gauss[idx] = 0;
+            }
+            return;
+        }
 
-        float tile_radius_x = radius_x / static_cast<float>(tile_size);
-        float tile_radius_y = radius_y / static_cast<float>(tile_size);
-        float tile_x = mean2d.x / static_cast<float>(tile_size);
-        float tile_y = mean2d.y / static_cast<float>(tile_size);
+        const float inv_tile_size = 1.0f / static_cast<float>(tile_size);
+        const float tile_radius_x = radius_x * inv_tile_size;
+        const float tile_radius_y = radius_y * inv_tile_size;
+        const float tile_x = mean2d.x * inv_tile_size;
+        const float tile_y = mean2d.y * inv_tile_size;
 
+        const float tw_f = static_cast<float>(tile_width);
+        const float th_f = static_cast<float>(tile_height);
         uint2 tile_min, tile_max;
-        tile_min.x = min(max(0, (uint32_t)floor(tile_x - tile_radius_x)), tile_width);
-        tile_min.y = min(max(0, (uint32_t)floor(tile_y - tile_radius_y)), tile_height);
-        tile_max.x = min(max(0, (uint32_t)ceil(tile_x + tile_radius_x)), tile_width);
-        tile_max.y = min(max(0, (uint32_t)ceil(tile_y + tile_radius_y)), tile_height);
+        tile_min.x = static_cast<uint32_t>(fminf(fmaxf(floorf(tile_x - tile_radius_x), 0.0f), tw_f));
+        tile_min.y = static_cast<uint32_t>(fminf(fmaxf(floorf(tile_y - tile_radius_y), 0.0f), th_f));
+        tile_max.x = static_cast<uint32_t>(fminf(fmaxf(ceilf(tile_x + tile_radius_x), 0.0f), tw_f));
+        tile_max.y = static_cast<uint32_t>(fminf(fmaxf(ceilf(tile_y + tile_radius_y), 0.0f), th_f));
+
+        // Decide slab eligibility from the full-frame rectangle before batch Y-clipping so
+        // batched and unbatched intersections emit identical candidate lists per tile.
+        const bool multi_tile_box = (tile_max.y > tile_min.y + 1u && tile_max.x > tile_min.x + 1u);
 
         // Intersection of the original rectangle with a linear tile interval.
-        // Count prefix rectangles in O(1); no new geometric predicate.
+        // Count prefix rectangles in O(1); optional diagonal slab narrows each row in O(1).
         if constexpr (kBatched) {
             tile_min.y = max(tile_min.y, tiles.begin / tile_width);
             tile_max.y = min(tile_max.y, (tiles.end - 1) / tile_width + 1);
         }
+
+        vec3 slab(0.0f);
+        bool use_slab = false;
+        if (slabs != nullptr && multi_tile_box) {
+            slab = vec3(slabs[idx * 3], slabs[idx * 3 + 1], slabs[idx * 3 + 2]);
+            use_slab = isfinite(slab.x) && isfinite(slab.y) && isfinite(slab.z) &&
+                       (slab.x != 0.0f || slab.y != 0.0f);
+        }
+
         if (first_pass) {
-            if constexpr (!kBatched) {
-                tiles_per_gauss[idx] = static_cast<int32_t>(
-                    (tile_max.y - tile_min.y) * (tile_max.x - tile_min.x));
+            if (!use_slab) {
+                if constexpr (!kBatched) {
+                    tiles_per_gauss[idx] = static_cast<int32_t>(
+                        (tile_max.y - tile_min.y) * (tile_max.x - tile_min.x));
+                    return;
+                }
+                int64_t count = 0;
+                if (tile_max.y > tile_min.y && tile_max.x > tile_min.x) {
+                    count = int64_t(tile_max.y - tile_min.y) * (tile_max.x - tile_min.x);
+                    if constexpr (kBatched) {
+                        if (tile_min.y == tiles.begin / tile_width)
+                            count -= min(tile_max.x - tile_min.x,
+                                         max(tiles.begin % tile_width, tile_min.x) - tile_min.x);
+                        if (tile_max.y == (tiles.end - 1) / tile_width + 1)
+                            count -= tile_max.x - min(tile_max.x,
+                                                      max((tiles.end - 1) % tile_width + 1, tile_min.x));
+                    }
+                }
+                tiles_per_gauss[idx] = static_cast<int32_t>(count);
                 return;
             }
             int64_t count = 0;
-            if (tile_max.y > tile_min.y && tile_max.x > tile_min.x) {
-                count = int64_t(tile_max.y - tile_min.y) * (tile_max.x - tile_min.x);
+            for (uint32_t i = tile_min.y; i < tile_max.y; ++i) {
+                uint32_t x_begin = tile_min.x, x_end = tile_max.x;
                 if constexpr (kBatched) {
-                    if (tile_min.y == tiles.begin / tile_width)
-                        count -= min(tile_max.x - tile_min.x,
-                                     max(tiles.begin % tile_width, tile_min.x) - tile_min.x);
-                    if (tile_max.y == (tiles.end - 1) / tile_width + 1)
-                        count -= tile_max.x - min(tile_max.x,
-                                                  max((tiles.end - 1) % tile_width + 1, tile_min.x));
+                    if (i == tiles.begin / tile_width)
+                        x_begin = max(x_begin, tiles.begin % tile_width);
+                    if (i == (tiles.end - 1) / tile_width)
+                        x_end = min(x_end, (tiles.end - 1) % tile_width + 1);
                 }
+                slab_row_x_range(slab, i, tile_size, x_begin, x_end);
+                if (x_end > x_begin)
+                    count += static_cast<int64_t>(x_end - x_begin);
             }
             tiles_per_gauss[idx] = static_cast<int32_t>(count);
             return;
@@ -106,7 +188,7 @@ namespace gsplat_lfs {
         int64_t depth_id_enc = static_cast<uint32_t>(depth_i32);
 
         int64_t cur_idx = (idx == 0) ? 0 : cum_tiles_per_gauss[idx - 1];
-        for (int32_t i = tile_min.y; i < tile_max.y; ++i) {
+        for (uint32_t i = tile_min.y; i < tile_max.y; ++i) {
             uint32_t x_begin = tile_min.x, x_end = tile_max.x;
             if constexpr (kBatched) {
                 if (i == tiles.begin / tile_width)
@@ -114,11 +196,14 @@ namespace gsplat_lfs {
                 if (i == (tiles.end - 1) / tile_width)
                     x_end = min(x_end, (tiles.end - 1) % tile_width + 1);
             }
-            for (int32_t j = x_begin; j < x_end; ++j) {
+            if (use_slab) {
+                slab_row_x_range(slab, i, tile_size, x_begin, x_end);
+            }
+            for (uint32_t j = x_begin; j < x_end; ++j) {
                 if (max_isects >= 0 && cur_idx >= max_isects) {
                     return;
                 }
-                int64_t tile_id = i * tile_width + j;
+                int64_t tile_id = static_cast<int64_t>(i) * tile_width + j;
                 isect_ids[cur_idx] = cid_enc | (tile_id << 32) | depth_id_enc;
                 flatten_ids[cur_idx] = static_cast<int32_t>(idx);
                 ++cur_idx;
@@ -144,7 +229,7 @@ namespace gsplat_lfs {
         int64_t* isect_ids,
         int32_t* flatten_ids,
         cudaStream_t stream,
-        int64_t max_isects, TileRange tiles) {
+        int64_t max_isects, TileRange tiles, const float* slabs) {
         int64_t n_elements = packed ? nnz : C * N;
 
         uint32_t n_tiles = tile_width * tile_height;
@@ -162,7 +247,7 @@ namespace gsplat_lfs {
                 packed,
                 C, N, nnz,
                 camera_ids, gaussian_ids,
-                means2d, radii, depths,
+                means2d, radii, depths, slabs,
                 cum_tiles_per_gauss,
                 tile_size, tile_width, tile_height, tile_n_bits,
                 tiles_per_gauss, isect_ids, flatten_ids, max_isects, tiles);

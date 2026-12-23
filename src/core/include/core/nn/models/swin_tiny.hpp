@@ -48,7 +48,7 @@ namespace lfs::core::nn::models {
 
         Tensor patch_weight_, patch_bias_;
         NormWeights embed_norm_;
-        std::array<StageWeights, 4> stages_{};
+        std::vector<StageWeights> stages_;
         mutable std::unordered_map<uint64_t, ShiftedWindows> shifted_cache_;
         DataType compute_dtype_ = DataType::Float32;
         size_t weights_bytes_ = 0;

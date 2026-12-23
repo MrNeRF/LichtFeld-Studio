@@ -1178,7 +1178,8 @@ namespace lfs::app {
         // Depth filter writes. depth_filter_near/far set a depth range across the whole
         // viewport, measured along the view axis. depth_filter_min/max set a raw box in the
         // filter frame instead. Without an explicit frame a range takes the current view.
-        lfs::Status apply_depth_filter_patch(const json& args, vis::RenderSettingsProxy& settings) {
+        lfs::Status apply_depth_filter_patch(const json& args, vis::RenderSettingsProxy& settings,
+                                             const bool prior_depth_filter_enabled) {
             const auto invalid = [](std::string message) {
                 return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
                     .code = lfs::ErrorCode::InvalidArgument,
@@ -1236,7 +1237,8 @@ namespace lfs::app {
                 settings.depth_filter_rotation = {unit.w, unit.x, unit.y, unit.z};
             }
 
-            const bool enabling = args.contains("depth_filter_enabled") && settings.depth_filter_enabled;
+            const bool enabling =
+                args.contains("depth_filter_enabled") && settings.depth_filter_enabled && !prior_depth_filter_enabled;
             if ((has_range || enabling) && !has_rotation && !args.contains("depth_filter_translation") &&
                 depth_filter_spans_viewport(settings)) {
                 if (const auto view = vis::get_current_view_info()) {
@@ -1487,6 +1489,7 @@ namespace lfs::app {
             set_bool("mesh_backface_culling", settings.mesh_backface_culling);
             set_bool("mesh_shadow_enabled", settings.mesh_shadow_enabled);
             set_int("mesh_shadow_resolution", settings.mesh_shadow_resolution);
+            const bool prior_depth_filter_enabled = settings.depth_filter_enabled;
             set_bool("depth_filter_enabled", settings.depth_filter_enabled);
             if (auto result = set_vec3("background_color", settings.background_color); !result)
                 return result;
@@ -1511,7 +1514,7 @@ namespace lfs::app {
             if (auto result = set_vec3("depth_filter_translation", settings.depth_filter_translation); !result)
                 return result;
             if (touches_depth_filter(args)) {
-                if (const auto status = apply_depth_filter_patch(args, settings); !status)
+                if (const auto status = apply_depth_filter_patch(args, settings, prior_depth_filter_enabled); !status)
                     return std::unexpected(std::string(status.error().user_message()));
                 touched = true;
             }
@@ -3941,6 +3944,7 @@ namespace lfs::app {
                     auto settings = vis::get_render_settings();
                     if (!settings)
                         return json{{"error", "Render settings bridge is not available"}};
+                    const bool prior_depth_filter_enabled = settings->depth_filter_enabled;
 
                     if (auto result = apply_render_settings_patch(args, *settings); !result)
                         return json{{"error", result.error()}};
@@ -3958,6 +3962,8 @@ namespace lfs::app {
                             const bool sets_explicit_geometry =
                                 args.contains("depth_filter_near") || args.contains("depth_filter_far") ||
                                 args.contains("depth_filter_min") || args.contains("depth_filter_max");
+                            const bool sets_explicit_transform =
+                                args.contains("depth_filter_translation") || args.contains("depth_filter_rotation");
                             if (sets_explicit_geometry) {
                                 selection_tool->setDepthFilterRange(
                                     settings->depth_filter_enabled,
@@ -3965,14 +3971,23 @@ namespace lfs::app {
                                     -settings->depth_filter_min[2],
                                     depth_filter_spans_viewport(*settings) ? 0.0f : settings->depth_filter_max[0]);
                             } else if (args.contains("depth_filter_enabled")) {
-                                if (selection_tool->usesAutoDepthBox()) {
-                                    selection_tool->setDepthFilterEnabled(settings->depth_filter_enabled);
-                                } else {
-                                    selection_tool->setDepthFilterRange(
-                                        settings->depth_filter_enabled,
-                                        -settings->depth_filter_max[2],
-                                        -settings->depth_filter_min[2],
-                                        depth_filter_spans_viewport(*settings) ? 0.0f : settings->depth_filter_max[0]);
+                                const bool redundant_enable =
+                                    !selection_tool->isEnabled() &&
+                                    settings->depth_filter_enabled &&
+                                    prior_depth_filter_enabled;
+                                if (!redundant_enable) {
+                                    if (selection_tool->usesAutoDepthBox()) {
+                                        selection_tool->setDepthFilterEnabled(settings->depth_filter_enabled);
+                                        if (!selection_tool->isEnabled()) {
+                                            selection_tool->syncDepthFilterToRenderSettings(!sets_explicit_transform);
+                                        }
+                                    } else {
+                                        selection_tool->setDepthFilterRange(
+                                            settings->depth_filter_enabled,
+                                            -settings->depth_filter_max[2],
+                                            -settings->depth_filter_min[2],
+                                            depth_filter_spans_viewport(*settings) ? 0.0f : settings->depth_filter_max[0]);
+                                    }
                                 }
                             }
                         }
