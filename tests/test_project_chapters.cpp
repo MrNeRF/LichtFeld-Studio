@@ -1374,21 +1374,23 @@ namespace {
         // rebase dataset root first, then images folder, while leaving explicit CLI overrides untouched.
         ParametersChapter reloc_chapter;
         auto reloc_snap = empty_snap;
+        const auto old_root = std::filesystem::current_path() / "old" / "scene";
+        const auto new_root = std::filesystem::current_path() / "new" / "scene";
         reloc_snap.dataset.images = "images";
         reloc_snap.dataset.camera_masks = {
-            CameraMaskSpec{.camera = "cam0", .file = "/old/scene/images/cam0.png"},
+            CameraMaskSpec{.camera = "cam0", .file = old_root / "images" / "cam0.png"},
             CameraMaskSpec{.camera = "", .file = "/external/global.png"},
         };
         ASSERT_TRUE(reloc_chapter.set_snapshot(reloc_snap));
         auto parsed_reloc = require_result(
             require_result(ParametersChapter::from_bytes(reloc_chapter.to_bytes())).snapshot());
         EXPECT_TRUE(parsed_reloc.dataset.data_path.empty());
-        parsed_reloc.dataset.data_path = "/old/scene";
+        parsed_reloc.dataset.data_path = old_root;
         TrainingParameters rebased;
         rebased.overrides.dataset_json = R"({"images":"images_2"})";
-        adopt_project_training_parameters(rebased, parsed_reloc, "/new/scene", "images", {}, {});
+        adopt_project_training_parameters(rebased, parsed_reloc, new_root, "images", {}, {});
         ASSERT_EQ(rebased.dataset.camera_masks.size(), 2u);
-        EXPECT_EQ(rebased.dataset.camera_masks[0].file, std::filesystem::path("/new/scene/images_2/cam0.png"));
+        EXPECT_EQ(rebased.dataset.camera_masks[0].file, new_root / "images_2" / "cam0.png");
         EXPECT_EQ(rebased.dataset.camera_masks[1].file, std::filesystem::path("/external/global.png"));
 
         TrainingParameters overridden;
