@@ -1317,8 +1317,8 @@ namespace lfs::python {
             if (rendering && vis::RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene))
                 return true;
             if (vis::RenderingManager::viewportDepthOfFieldTrainingBlocked(scene))
-                throw std::invalid_argument("dof_supersampling and dof_samples require training to finish");
-            throw std::invalid_argument("dof_supersampling and dof_samples require active depth of field in a supported viewport");
+                throw std::invalid_argument("Using dof_supersampling or dof_samples requires training to finish");
+            throw std::invalid_argument("Using dof_supersampling or dof_samples requires active depth of field in a supported viewport");
         }
 
         // Return draw failures through the shader lease so it can
@@ -1456,7 +1456,7 @@ namespace lfs::python {
                     }
                 }
                 if (dof_supersampling != 1)
-                    throw std::invalid_argument("dof_supersampling and dof_samples require active depth of field in a supported viewport");
+                    throw std::invalid_argument("Using dof_supersampling or dof_samples requires active depth of field in a supported viewport");
                 auto direct = rendering_manager->renderExportImage(scene_manager, request);
                 if (!direct && mode == vis::ExportPostProcessMode::Transparent) {
                     LOG_DEBUG("transparent viewport export direct RGBA render failed, falling back to BW2A: {}", direct.error());
@@ -1768,7 +1768,7 @@ namespace lfs::python {
         const bool sample_aperture = dof_samples != 1;
         const bool needs_depth_of_field = sample_aperture || dof_supersampling != 1;
         if (needs_depth_of_field && transparent)
-            throw std::invalid_argument("dof_supersampling and dof_samples require an opaque export");
+            throw std::invalid_argument("Using dof_supersampling or dof_samples requires an opaque export");
         auto* const viewer = get_visualizer();
         if (sample_aperture && viewer && viewer->isOnViewerThread())
             throw std::invalid_argument("dof_samples=64 must run in a script, not in a panel or operator callback");
@@ -1794,7 +1794,7 @@ namespace lfs::python {
             render_settings && render_settings->split_view_mode != static_cast<int>(vis::SplitViewMode::Disabled);
 
         if (needs_depth_of_field && split_view)
-            throw std::invalid_argument("dof_supersampling and dof_samples require a single viewport");
+            throw std::invalid_argument("Using dof_supersampling or dof_samples requires a single viewport");
 
         core::Tensor image;
         // Only the live viewport composes split-view panels; every other export renders the scene.
