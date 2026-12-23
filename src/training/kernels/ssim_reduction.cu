@@ -47,7 +47,7 @@ namespace lfs::training::kernels {
             int N, int C, int H, int W,
             bool apply_valid_padding) {
 
-            float local_sum = 0.0f;
+            double local_sum = 0.0;
 
             const int h_start = apply_valid_padding && H > 10 ? 5 : 0;
             const int h_end = apply_valid_padding && H > 10 ? H - 5 : H;
@@ -62,29 +62,30 @@ namespace lfs::training::kernels {
                 const int w = static_cast<int>(rem % W);
 
                 if (h >= h_start && h < h_end && w >= w_start && w < w_end) {
-                    local_sum += ssim_map[idx];
+                    local_sum += static_cast<double>(ssim_map[idx]);
                 }
             }
 
             local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
-                partial_sums[blockIdx.x] = local_sum;
+                partial_sums[blockIdx.x] = static_cast<float>(local_sum);
             }
         }
 
         // Loss of one pixel summed over its channels; Channels 0 takes the count from C.
         template <int Channels, typename TargetT>
-        __device__ __forceinline__ float pixel_loss(
+        __device__ __forceinline__ double pixel_loss(
             const FloatImageView img1, const TargetT* __restrict__ img2, const float ssim, const float ssim_weight,
             const size_t image, const size_t pixel, const size_t num_pix, const int C) {
             const int channels = Channels > 0 ? Channels : C;
             const size_t first = image * channels * num_pix + pixel;
-            float l1 = 0.0f;
+            double l1 = 0.0;
             for (int c = 0; c < channels; ++c) {
                 const size_t idx = first + c * num_pix;
-                l1 += fabsf(img1.load(idx) - target_value(img2, idx));
+                l1 += static_cast<double>(fabsf(img1.load(idx) - target_value(img2, idx)));
             }
-            return (1.0f - ssim_weight) * l1 + ssim_weight * static_cast<float>(channels) * (1.0f - ssim);
+            const double w = static_cast<double>(ssim_weight);
+            return (1.0 - w) * l1 + w * static_cast<double>(channels) * (1.0 - static_cast<double>(ssim));
         }
 
         // Pixels within 5 of the border have no loss term under valid padding.
@@ -102,7 +103,7 @@ namespace lfs::training::kernels {
             int N, int C, int H, int W,
             bool apply_valid_padding) {
 
-            float local_sum = 0.0f;
+            double local_sum = 0.0;
             const size_t num_pix = static_cast<size_t>(H) * W;
 
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -116,7 +117,7 @@ namespace lfs::training::kernels {
 
             local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
-                partial_sums[blockIdx.x] = local_sum;
+                partial_sums[blockIdx.x] = static_cast<float>(local_sum);
             }
         }
 
@@ -130,7 +131,7 @@ namespace lfs::training::kernels {
             float ssim_weight,
             int N, int C, int H, int W) {
 
-            float local_sum = 0.0f;
+            double local_sum = 0.0;
             const size_t num_pix = static_cast<size_t>(H) * W;
 
             for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -138,13 +139,13 @@ namespace lfs::training::kernels {
                  idx += static_cast<size_t>(blockDim.x) * gridDim.x) {
                 const size_t image = N == 1 ? 0 : idx / num_pix;
                 const size_t pixel = idx - image * num_pix;
-                local_sum += mask_value(mask, pixel) *
+                local_sum += static_cast<double>(mask_value(mask, pixel)) *
                              pixel_loss<Channels>(img1, img2, ssim_map[idx], ssim_weight, image, pixel, num_pix, C);
             }
 
             local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
-                partial_sums[blockIdx.x] = local_sum;
+                partial_sums[blockIdx.x] = static_cast<float>(local_sum);
             }
         }
 
@@ -166,22 +167,22 @@ namespace lfs::training::kernels {
             const size_t first = static_cast<size_t>(first_row) * W;
             const float* const map = ssim_map + image * band.map_rows * W + static_cast<size_t>(first_row - band.map_first_row) * W;
 
-            float local_sum = 0.0f;
+            double local_sum = 0.0;
             for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += splits * blockDim.x) {
                 const size_t pixel = first + i;
                 if constexpr (!Masked)
                     if (!in_valid_region(first_row + i / W, i % W, H, W))
                         continue;
-                const float loss = pixel_loss<Channels>(img1, img2, map[i], ssim_weight, image, pixel, num_pix, band.C);
+                const double loss = pixel_loss<Channels>(img1, img2, map[i], ssim_weight, image, pixel, num_pix, band.C);
                 if constexpr (Masked)
-                    local_sum += loss * mask_value(mask, pixel);
+                    local_sum += loss * static_cast<double>(mask_value(mask, pixel));
                 else
                     local_sum += loss;
             }
 
             local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0)
-                sums[(image * l1_ssim_tile_rows(H) + tile_row) * splits + blockIdx.x] = local_sum;
+                sums[(image * l1_ssim_tile_rows(H) + tile_row) * splits + blockIdx.x] = static_cast<float>(local_sum);
         }
 
         // Kernels unroll the usual three channels.
@@ -199,18 +200,18 @@ namespace lfs::training::kernels {
             float* __restrict__ partial_sums,
             int H, int W) {
 
-            float local_sum = 0.0f;
+            double local_sum = 0.0;
             const size_t total = static_cast<size_t>(H) * W;
 
             for (size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
                  idx < total;
                  idx += blockDim.x * gridDim.x) {
-                local_sum += mask_value(mask, idx);
+                local_sum += static_cast<double>(mask_value(mask, idx));
             }
 
             local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
             if (threadIdx.x == 0) {
-                partial_sums[blockIdx.x] = local_sum;
+                partial_sums[blockIdx.x] = static_cast<float>(local_sum);
             }
         }
 
@@ -220,14 +221,14 @@ namespace lfs::training::kernels {
             int num_blocks,
             size_t total_valid_pixels) {
 
-            float sum = 0.0f;
+            double sum = 0.0;
             for (int i = threadIdx.x; i < num_blocks; i += blockDim.x) {
-                sum += partial_sums[i];
+                sum += static_cast<double>(partial_sums[i]);
             }
 
             sum = lfs::core::warp_ops::block_reduce_sum(sum);
             if (threadIdx.x == 0) {
-                result[0] = sum / static_cast<float>(total_valid_pixels);
+                result[0] = static_cast<float>(sum / static_cast<double>(total_valid_pixels));
             }
         }
 
@@ -241,34 +242,34 @@ namespace lfs::training::kernels {
             int N,
             int C) {
 
-            float loss_sum = 0.0f;
+            double loss_sum = 0.0;
             for (int i = threadIdx.x; i < loss_num_blocks; i += blockDim.x) {
-                loss_sum += partial_loss_sums[i];
+                loss_sum += static_cast<double>(partial_loss_sums[i]);
             }
 
-            float mask_sum = 0.0f;
+            double mask_sum = 0.0;
             for (int i = threadIdx.x; i < mask_num_blocks; i += blockDim.x) {
-                mask_sum += partial_mask_sums[i];
+                mask_sum += static_cast<double>(partial_mask_sums[i]);
             }
 
             loss_sum = lfs::core::warp_ops::block_reduce_sum(loss_sum);
             __syncthreads();
             mask_sum = lfs::core::warp_ops::block_reduce_sum(mask_sum);
             if (threadIdx.x == 0) {
-                const float normalized_mask_sum =
-                    mask_sum * static_cast<float>(N) * static_cast<float>(C) + SSIM_EPSILON;
+                const double normalized_mask_sum =
+                    mask_sum * static_cast<double>(N) * static_cast<double>(C) + static_cast<double>(SSIM_EPSILON);
                 if (loss_result)
-                    loss_result[0] = loss_sum / normalized_mask_sum;
-                mask_sum_result[0] = normalized_mask_sum;
+                    loss_result[0] = static_cast<float>(loss_sum / normalized_mask_sum);
+                mask_sum_result[0] = static_cast<float>(normalized_mask_sum);
             }
         }
         __global__ void fixed_denominator_mean_kernel(const float* partial_sums, float* result, int blocks, float denominator) {
-            float sum = 0.0f;
+            double sum = 0.0;
             for (int i = threadIdx.x; i < blocks; i += blockDim.x)
-                sum += partial_sums[i];
+                sum += static_cast<double>(partial_sums[i]);
             sum = lfs::core::warp_ops::block_reduce_sum(sum);
             if (threadIdx.x == 0)
-                result[0] = sum / denominator;
+                result[0] = static_cast<float>(sum / static_cast<double>(denominator));
         }
     } // namespace
 
