@@ -120,12 +120,14 @@ namespace lfs::io {
             return out;
         }
 
-        // Chunk paths stay inside the scene folder; a leading slash means the folder root.
+        // Chunk paths stay strictly relative inside the scene folder.
         fs::path chunk_path(const fs::path& base, std::string name) {
-            while (!name.empty() && (name.front() == '/' || name.front() == '\\'))
-                name.erase(0, 1);
+            if (name.empty() || name.front() == '/' || name.front() == '\\' ||
+                (name.size() >= 2 && std::isalpha(static_cast<unsigned char>(name[0])) && name[1] == ':'))
+                throw std::runtime_error("Invalid chunk path '" + name + "'");
+            std::ranges::replace(name, '\\', '/');
             const auto relative = core::utf8_to_path(name).lexically_normal();
-            if (name.empty() || relative.has_root_name() || relative.has_root_directory())
+            if (relative.empty() || relative.has_root_name() || relative.has_root_directory())
                 throw std::runtime_error("Invalid chunk path '" + name + "'");
             for (const auto& part : relative)
                 if (part == "..")
@@ -175,6 +177,8 @@ namespace lfs::io {
                         if (!f.is_string())
                             throw std::runtime_error("root.files holds a non-string entry");
                         auto name = f.get<std::string>();
+                        if (name.starts_with('/'))
+                            name.erase(0, 1);
                         if (!name.ends_with(".sog"))
                             name += ".sog";
                         files.push_back(std::move(name));
@@ -258,7 +262,7 @@ namespace lfs::io {
                 non_default("scale", 1.0))
                 LOG_WARN("LCC2: the manifest's epsg/offset/shift/scale are not applied; the scene loads in its local frame");
             if (!m.version.empty() && !m.version.starts_with("0."))
-                LOG_WARN("LCC2: manifest version {} is newer than the 0.0.3 this reader follows", m.version);
+                LOG_WARN("LCC2: manifest version {} is newer than the 0.x format supported by this reader", m.version);
             return m;
         }
 

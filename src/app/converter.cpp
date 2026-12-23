@@ -68,7 +68,8 @@ namespace lfs::app {
                 return {path};
             if (lfs::core::native_fs::is_directory(path)) {
                 for (const auto& entry : lfs::core::native_fs::directory_iterator(path)) {
-                    if (&valid_extensions[0] == &CONVERT_EXTENSIONS[0] && lfs::io::is_ssog_path(entry.path())) {
+                    if (&valid_extensions[0] == &CONVERT_EXTENSIONS[0] &&
+                        (lfs::io::is_ssog_path(entry.path()) || lfs::io::is_lcc2_path(entry.path()))) {
                         files.push_back(lfs::core::native_fs::entry_path(path, entry.path()));
                         continue;
                     }

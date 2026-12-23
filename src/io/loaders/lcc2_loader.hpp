@@ -3,7 +3,7 @@
 #pragma once
 #include "io/loader_interface.hpp"
 namespace lfs::io {
-    // XGRIDS LCC2 scenes: a .lcc2 manifest, or a folder holding exactly one.
+    // LCC2 scenes: a .lcc2 manifest, or a folder holding exactly one.
     class Lcc2Loader final : public IDataLoader {
     public:
         Result<LoadResult> load(const std::filesystem::path&, const LoadOptions& = {}) override;

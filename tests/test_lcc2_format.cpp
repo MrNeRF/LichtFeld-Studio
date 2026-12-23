@@ -149,9 +149,15 @@ TEST(Lcc2Format, RejectsUnsafeOrInvalidManifests) {
     auto escape = two_level_manifest();
     escape["root"]["splatFiles"][1] = "../outside.ply";
     EXPECT_TRUE(rejects(escape));
+    auto backslash_escape = two_level_manifest();
+    backslash_escape["root"]["splatFiles"][1] = "..\\outside.ply";
+    EXPECT_TRUE(rejects(backslash_escape));
     auto absolute = two_level_manifest();
     absolute["root"]["splatFiles"][1] = lfs::core::path_to_utf8(fs::absolute(dir.path / "a.ply"));
     EXPECT_TRUE(rejects(absolute));
+    auto drive_absolute = two_level_manifest();
+    drive_absolute["root"]["splatFiles"][1] = "C:/outside.ply";
+    EXPECT_TRUE(rejects(drive_absolute));
     auto out_of_range = two_level_manifest();
     out_of_range["root"]["child"]["0"]["data"]["3dgs"]["name"] = 9;
     EXPECT_TRUE(rejects(out_of_range));

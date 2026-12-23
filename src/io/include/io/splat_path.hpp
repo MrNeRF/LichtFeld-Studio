@@ -16,7 +16,7 @@ namespace lfs::io {
                (lfs::core::native_fs::is_directory(p, ec) && lfs::core::native_fs::is_regular_file(p / "lod-meta.json", ec));
     }
 
-    // An XGRIDS LCC2 scene: its .lcc2 manifest, or a folder holding exactly one.
+    // An LCC2 scene: its .lcc2 manifest, or a folder holding exactly one.
     inline std::optional<std::filesystem::path> lcc2_manifest_path(const std::filesystem::path& p) {
         namespace fs = lfs::core::native_fs;
         std::error_code ec;

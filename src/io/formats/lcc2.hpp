@@ -10,10 +10,10 @@
 #include <vector>
 
 namespace lfs::io {
-    // XGRIDS LCC2 (Lixel CyberColor 2): a .lcc2 JSON manifest describing an LOD tree whose
-    // nodes point into standard .sog/.spz/.ply splat files, usually under data/3dgs/.
-    // Reading follows the XGRIDS LCC2 white paper (version 0.0.3) and the behaviour of
-    // PlayCanvas splat-transform's reader (MIT), including its legacy field names.
+    // LCC2 (.lcc2) JSON manifest describing an LOD tree whose nodes point into standard
+    // .sog/.spz/.ply splat files, usually under data/3dgs/.
+    // Clean-room import-only reader aligned with PlayCanvas splat-transform's LCC2 reader
+    // (MIT, Copyright (c) 2011-2026 PlayCanvas Ltd.), including its legacy field names.
 
     struct Lcc2Chunk {
         std::filesystem::path path;
