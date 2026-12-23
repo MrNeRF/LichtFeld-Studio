@@ -3223,15 +3223,15 @@ namespace lfs::vis {
         const auto aperture = beginApertureExport(export_request, supersampling, false);
         if (!aperture)
             return {};
+        bool rendered = false;
         try {
-            if (!renderApertureSample(*aperture, 0))
-                return {};
+            rendered = renderApertureSample(*aperture, 0);
         } catch (...) {
             releaseApertureExport(*aperture);
             throw;
         }
         releaseApertureExport(*aperture);
-        return std::make_shared<core::Tensor>(encodeApertureExport(*aperture));
+        return rendered ? std::make_shared<core::Tensor>(encodeApertureExport(*aperture)) : nullptr;
     }
 
     std::unique_ptr<ApertureExport> VisualizerImpl::beginApertureExport(const ExportImageRequest& export_request,

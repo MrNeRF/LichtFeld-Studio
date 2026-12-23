@@ -460,6 +460,23 @@ namespace {
         }
     }
 
+    TEST_F(CameraEffectsPassTest, LoneLineDoesNotSpreadBehindANearBar) {
+        distance = 5.0f;
+        constexpr float focus = 10.0f;
+        const float pixel_behind = focus / distance * pixel();
+        const auto inside = [&](const float line_brightness) { // A one pixel line touches the right edge of the bar.
+            wall = makePlates({{-100.0f, 100.0f, focus, 0.8f},
+                               {8.0f * pixel_behind, 9.0f * pixel_behind, 0.999f * focus, line_brightness},
+                               {-8.0f * pixel(), 8.0f * pixel(), distance, 0.05f}});
+            return render(focus, 24.0f);
+        };
+        const auto plain = inside(0.8f);
+        const auto line = inside(0.05f);
+        ASSERT_LT(brightness(line, 8.5f), brightness(plain, 8.5f) - 40);
+        for (int k = -8; k < 6; ++k) // The two pixels next to the line may continue it.
+            EXPECT_GE(brightness(line, static_cast<float>(k) + 0.5f), brightness(plain, static_cast<float>(k) + 0.5f) - 25) << "pixel " << k;
+    }
+
     TEST_F(CameraEffectsPassTest, ApertureSamplesFillTheDiskAtAQuarterPixel) {
         // The ripple between the samples is strongest near this radius and phase.
         constexpr float blur = 10.0f;

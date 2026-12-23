@@ -74,6 +74,7 @@ void main() {
     bool hole = radius < 0.0 && near.a < 0.999;
     vec4 near_sum = vec4(0.0);
     vec4 far_sum = vec4(0.0); // For a hole, the background next to it.
+    vec4 around = vec4(0.0); // The same background, weighted evenly.
     float near_radius = 0.0;
     int reach = uses_rectangle() || hole ? 4 : 3;
     for (int y = -reach; y <= reach && (slight_near || slight_far || hole); ++y) {
@@ -84,8 +85,9 @@ void main() {
             float r = signed_radius(q);
             float near_weight = r < 0.0 && slight_near ? (1.0 - pyramid_share(-r)) * footprint(-r, ivec2(x, y), DISK_SLIGHT) : 0.0;
             float far_weight = 0.0;
-            if (hole) // The closest pixels continue a texture best. They must be clearly farther than this one.
-                far_weight = exp(-0.5 * float(x * x + y * y)) * (1.0 - smoothstep(0.25, 0.75, r / radius));
+            float behind = hole ? 1.0 - smoothstep(0.25, 0.75, r / radius) : 0.0; // Clearly farther than this pixel.
+            if (hole) // The closest pixels continue a texture best.
+                far_weight = exp(-0.5 * float(x * x + y * y)) * behind;
             else if (r >= 0.0 && slight_far)
                 far_weight = footprint(min(min(r, radius), 3.5), ivec2(x, y), DISK_SLIGHT);
             if (near_weight + far_weight <= 0.0)
@@ -94,6 +96,7 @@ void main() {
             near_sum += near_weight * light;
             near_radius -= near_weight * r;
             far_sum += far_weight * light;
+            around += behind * light;
         }
     }
     if (near_sum.a > 0.0) {
@@ -103,8 +106,13 @@ void main() {
 
     vec3 back = vec3(0.0);
     if (hole) {
-        // The limit fades the pixels out before they leave the loop.
-        back = hole_fill(far_sum / max(far_sum.a, 1e-3), position, 1.2 * tile.x);
+        // A line that only the closest pixels show may end behind the surface. It needs more support than
+        // an even area. Both limits fade the pixels out before they leave the loop.
+        vec3 closest = far_sum.rgb / max(far_sum.a, 1e-12);
+        vec3 even = around.rgb / max(around.a, 1e-12);
+        vec3 change = abs(closest - even) / (max(closest, even) + 0.01);
+        float support = mix(0.03, 0.4, smoothstep(0.3, 0.8, max(change.r, max(change.g, change.b))));
+        back = hole_fill(far_sum / max(far_sum.a, support), position, 1.2 * tile.x);
     } else if (radius >= 0.0) {
         vec3 slight = far_sum.rgb / max(far_sum.a, 1e-12);
         back = far_found ? mix(slight, far.rgb / far.a, share) : slight;
