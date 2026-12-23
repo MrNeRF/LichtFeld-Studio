@@ -2765,10 +2765,15 @@ namespace fast_lfs::rasterization::kernels {
 
     // Long-tail counterpart of compute_exact_n_touched_tiles: 32 lanes cooperate over the rows of
     // one source lane at a time, for the active lanes that scan at least 32 rows. The other lanes
-    // get 0 and count their own rows. Every lane of the warp must call this. Isolated so the
-    // caller does not inherit its register footprint.
+    // get 0 and count their own rows. Every lane of the warp must call this. Isolated under whole-
+    // program compilation so the caller does not inherit its register footprint; force-inlined
+    // under -rdc=true so ptxas applies the caller's 64-register launch bound instead of ABI regs.
     template <bool NATIVE>
+#if defined(__CUDACC_RDC__)
+    __device__ __forceinline__ uint compute_exact_n_touched_tiles_coop_warp(
+#else
     __device__ __noinline__ uint compute_exact_n_touched_tiles_coop_warp(
+#endif
         const float2 mean2d,
         const float3 conic,
         const uint4 screen_bounds,
