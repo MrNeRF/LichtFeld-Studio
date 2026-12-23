@@ -618,6 +618,53 @@ def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modul
     assert not module.lf.load_file.called
 
 
+@pytest.mark.parametrize("format_name, undistort", [("txt", False), ("bin", True), ("txt", True)])
+def test_prepare_training_honors_colmap_output_options(capture_modules, monkeypatch, tmp_path, format_name, undistort):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.capture_path = str(tmp_path / "source.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.dataset_export_format = format_name
+    ctrl.dataset_export_undistort = undistort
+    target = tmp_path / "dataset"
+    monkeypatch.setattr(ctrl, "_choose_dataset_destination", lambda: target)
+    monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
+    monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
+    monkeypatch.setattr(lf, "load_file", Mock(), raising=False)
+    placement = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                 0.0, 0.0, 1.0, 0.0, 3.0, 2.0, 4.0, 1.0)
+    ctrl.publisher = SimpleNamespace(dataset_output_transform=lambda: placement)
+
+    def write(staging, *_args, **kwargs):
+        assert kwargs["binary"] == (format_name == "bin")
+        assert kwargs["undistort"] is undistort
+        assert kwargs["output_transform"] == placement
+        sparse = Path(staging) / "sparse"
+        sparse.mkdir()
+        (sparse / f"cameras.{format_name}").write_text("dataset", encoding="utf-8")
+
+    prepare = Mock()
+    export = Mock(side_effect=write)
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare, export_colmap=export,
+                                   _validate_dataset_destination=Mock())
+    try:
+        ctrl.train(choose_destination=True)
+        assert ctrl.handoff_phase == "exporting"
+        assert ctrl._export_has_undistort is undistort
+        ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "loading"
+        assert ctrl.dataset_dir == str(target)
+        assert not ctrl.handoff_counts["in_memory"]
+    finally:
+        ctrl.pool.shutdown(wait=True)
+    prepare.assert_not_called()
+    export.assert_called_once()
+    assert (target / "sparse" / f"cameras.{format_name}").is_file()
+    assert lf.load_file.call_args.args == (str(target),)
+
+
 def test_dataset_export_shows_current_phase_and_completed_count(capture_modules, monkeypatch):
     state = SimpleNamespace(
         handoff_phase="exporting",

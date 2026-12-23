@@ -1107,7 +1107,11 @@ class SlamHandoffMixin:
 
         prepare = getattr(session, "_prepare_handoff", None)
         requested = Path(output_dir or self._cli_output_path) if output_dir or self._cli_output_path else None
-        use_memory = picked_destination or (requested is None and callable(prepare))
+        binary = self.dataset_export_format == "bin"
+        undistort = self.dataset_export_undistort
+        # The in-memory handoff writes the native binary dataset. Other output
+        # choices use the existing COLMAP exporter and load the resulting dataset.
+        use_memory = binary and not undistort and (picked_destination or (requested is None and callable(prepare)))
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
 
         def launch(destination=requested, *, do_overwrite=overwrite) -> None:
@@ -1122,7 +1126,8 @@ class SlamHandoffMixin:
                 )
             else:
                 self._export_for_training(destination, frame_sel, overwrite=do_overwrite,
-                                          output_transform=self._dataset_output_transform())
+                                          output_transform=self._dataset_output_transform(),
+                                          binary=binary, undistort=undistort)
 
         if requested is not None and not overwrite and (picked_destination or not output_dir):
             if self._prompt_existing_export_destination(
@@ -1177,7 +1182,7 @@ class SlamHandoffMixin:
 
     def _export_for_training(
         self, output_dir, frame_sel, *, exact_path: bool | None = None, overwrite: bool = False,
-        output_transform,
+        output_transform, binary: bool = True, undistort: bool = False,
     ) -> None:
         explicit_export = bool(output_dir or self._cli_output_path)
         override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
@@ -1187,7 +1192,7 @@ class SlamHandoffMixin:
             parent, name = _capture_dataset_location(self.capture_path)
             target = (Path(override) if override else parent) / name
         self._start_colmap_export(
-            target, frame_sel, binary=True, undistort=False,
+            target, frame_sel, binary=binary, undistort=undistort,
             allow_work_root=not explicit_export and not override,
             exact_path=explicit_export if exact_path is None else exact_path,
             overwrite=overwrite,
