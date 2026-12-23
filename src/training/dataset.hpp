@@ -796,16 +796,22 @@ namespace lfs::training {
             if (aux_config_.load_masks && cam->has_in_memory_mask()) {
                 request.rgb_mask = cam->raw_mask_tensor();
                 request.rgb_mask_revision = cam->mask_revision();
+                request.extra_mask_paths = cam->extra_mask_paths();
                 request.mask_params = {
                     .invert = invert_masks,
                     .threshold = mask_threshold,
                     .sampling = mask_sampling,
                 };
             } else if (aux_config_.load_masks && cam->has_mask()) {
-                request.mask_path = cam->mask_path();
-                request.mask_params.invert = invert_masks;
-                request.mask_params.threshold = mask_threshold;
-                request.mask_params.sampling = mask_sampling;
+                const auto all_masks = cam->all_mask_paths();
+                if (!all_masks.empty()) {
+                    request.mask_path = all_masks.front();
+                    if (all_masks.size() > 1)
+                        request.extra_mask_paths.assign(all_masks.begin() + 1, all_masks.end());
+                    request.mask_params.invert = invert_masks;
+                    request.mask_params.threshold = mask_threshold;
+                    request.mask_params.sampling = mask_sampling;
+                }
             } else if (aux_config_.use_alpha_as_mask && cam->has_alpha()) {
                 request.extract_alpha_as_mask = true;
                 request.alpha_is_transparency = aux_config_.alpha_is_transparency;

@@ -23,6 +23,7 @@
 #include "sift_matcher.hpp"
 #include "submap_merge.hpp"
 #include "tensor_sift.hpp"
+#include "tersus_mvp_s1.hpp"
 #include "tracker.hpp"
 #include "vi_metric_align.hpp"
 #include "video.hpp"
@@ -4213,5 +4214,178 @@ namespace lfs::slam {
             .mask_count = built.mask_count,
             .staging_root = std::move(built.staging_root),
         };
+    }
+
+    lfs::Result<std::shared_ptr<const CaptureMaskSpec>>
+    buildSlamCaptureMasks(const Options& options,
+                          const std::span<const core::param::CameraMaskSpec> camera_masks) {
+        using MaskResult = lfs::Result<std::shared_ptr<const CaptureMaskSpec>>;
+        const auto fail = [](std::string message) -> MaskResult {
+            return lfs::make_error({
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::IO,
+                .user_message = std::move(message),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        };
+        if (camera_masks.empty())
+            return std::shared_ptr<const CaptureMaskSpec>{};
+
+        try {
+            std::vector<std::filesystem::path> videos;
+            std::filesystem::path video = options.video;
+            if (!options.videos.empty()) {
+                for (const auto& entry : options.videos) {
+                    std::error_code ec;
+                    if (core::native_fs::is_directory(entry, ec)) {
+                        auto discovered = core::discover_slam_video_files(entry);
+                        if (discovered.empty())
+                            return fail("No video files found in directory");
+                        videos.insert(videos.end(), discovered.begin(), discovered.end());
+                    } else if (core::native_fs::is_regular_file(entry, ec)) {
+                        videos.push_back(entry);
+                    } else {
+                        return fail("Choose existing video files for multi-video SLAM");
+                    }
+                }
+                if (videos.empty())
+                    return fail("Choose at least one existing video file");
+                video = videos.front();
+            } else {
+                std::error_code resolve_ec;
+                if (core::native_fs::is_directory(video, resolve_ec)) {
+                    if (const auto resolved = core::resolve_slam_capture_path(video);
+                        resolved && *resolved != video) {
+                        video = *resolved;
+                    } else {
+                        auto discovered = core::discover_slam_video_files(video);
+                        if (discovered.size() >= 2) {
+                            videos = std::move(discovered);
+                            video = videos.front();
+                        }
+                    }
+                }
+            }
+            if (!options.packed_fisheye && !options.assume_equirectangular) {
+                if (!videos.empty()) {
+                    const bool had_multiple = videos.size() > 1;
+                    videos = resolveRecordingVideoPaths(videos, options.camera_vendor);
+                    video = videos.front();
+                    if (had_multiple && videos.size() == 1)
+                        videos.clear();
+                } else if (!video.empty()) {
+                    video = resolveRecordingVideoPaths({video}, options.camera_vendor).front();
+                }
+            }
+
+            const std::vector<std::filesystem::path> candidate_videos =
+                videos.empty() ? std::vector<std::filesystem::path>{video} : videos;
+
+            size_t lens_count = 1;
+            std::vector<std::string> lens_names;
+            std::vector<std::filesystem::path> lens_paths;
+            std::vector<bool> active_lenses;
+
+            if (options.assume_equirectangular) {
+                lens_count = 1;
+                lens_names = {"equirectangular"};
+            } else if (options.packed_fisheye) {
+                lens_count = 2;
+                lens_names = {"lens0", "lens1"};
+            } else if (const auto multi_rig = resolveMultiCameraRigCalibration(
+                           options.calibration, candidate_videos)) {
+                lens_count = multi_rig->sensors.size();
+                lens_names.reserve(lens_count);
+                active_lenses.reserve(lens_count);
+                for (size_t i = 0; i < lens_count; ++i) {
+                    lens_names.push_back(multi_rig->sensors[i].name);
+                    active_lenses.push_back(multi_rig->uses_sensor(i));
+                }
+                lens_paths = candidate_videos;
+            } else if (isTersusMvpS1Capture(video)) {
+                const auto cap = loadTersusMvpS1Capture(video);
+                const auto summary = io::readMcapSummary(cap.mcap_path);
+                lens_count = cap.cameras.size();
+                lens_names.reserve(lens_count);
+                active_lenses.reserve(lens_count);
+                for (const auto& c : cap.cameras) {
+                    lens_names.push_back(c.name);
+                    const auto cid = summary.findChannelByTopic(c.topic);
+                    const bool recorded =
+                        cid.has_value() &&
+                        (summary.channel_message_counts.empty() || summary.channelMessageCount(*cid) > 0);
+                    active_lenses.push_back(recorded);
+                }
+            } else if (isImageSequenceDirectory(video)) {
+                const auto seq = discoverImageSequence(video);
+                lens_count = seq.tracks.size();
+                lens_names.reserve(lens_count);
+                lens_paths.reserve(lens_count);
+                for (const auto& t : seq.tracks) {
+                    lens_names.push_back(t.name);
+                    lens_paths.push_back(t.directory);
+                }
+            } else {
+                const auto meta = readRecordingMetadata(video, options.camera_vendor);
+                if (meta.report.contains("video_tracks") && meta.report.at("video_tracks").is_array() &&
+                    !meta.report.at("video_tracks").empty()) {
+                    const auto& tracks = meta.report.at("video_tracks");
+                    lens_count = tracks.size();
+                    lens_names.reserve(lens_count);
+                    for (const auto& tr : tracks)
+                        lens_names.push_back(tr.value("name", std::string{}));
+                }
+                if (lens_count == 1 && candidate_videos.size() == 1)
+                    lens_paths = candidate_videos;
+            }
+
+            if (lens_count == 0 || lens_count > CaptureMaskSpec::kMaxMaskLenses) {
+                return fail(std::format(
+                    "Unsupported SLAM capture lens count {}", lens_count));
+            }
+            if (active_lenses.empty())
+                active_lenses.assign(lens_count, true);
+            const bool any_active_lens = std::ranges::any_of(active_lenses, [](const bool v) { return v; });
+            if (!any_active_lens) {
+                return fail("SLAM capture has no active recorded camera channels");
+            }
+
+            CaptureMaskSpec mask_spec;
+            mask_spec.ensureLensCount(lens_count);
+            for (const auto& cm : camera_masks) {
+                if (cm.camera.empty()) {
+                    for (size_t lens = 0; lens < lens_count; ++lens) {
+                        if (!active_lenses[lens])
+                            continue;
+                        if (!mask_spec.addStaticLensMaskFromFile(lens, cm.file)) {
+                            return fail(std::format(
+                                "Failed to load camera mask '{}' for SLAM lens {}",
+                                core::path_to_utf8(cm.file), lens));
+                        }
+                    }
+                } else {
+                    const auto target = resolveSlamCameraMaskTarget(cm.camera, lens_count, lens_names, lens_paths);
+                    if (!target) {
+                        return fail(std::format(
+                            "Camera mask '{}': {}",
+                            core::path_to_utf8(cm.file.filename()), target.error().user_message()));
+                    }
+                    if (!active_lenses[*target]) {
+                        return fail(std::format(
+                            "Camera mask '{}': SLAM camera '{}' (lens {}) is not active or recorded in this capture",
+                            core::path_to_utf8(cm.file.filename()), cm.camera, *target));
+                    }
+                    if (!mask_spec.addStaticLensMaskFromFile(*target, cm.file)) {
+                        return fail(std::format(
+                            "Failed to load camera mask '{}' for SLAM lens {}",
+                            core::path_to_utf8(cm.file), *target));
+                    }
+                }
+            }
+            return mask_spec.snapshot();
+        } catch (const std::exception& e) {
+            // LFS-CENSUS-OK(empty-catch): translate probe exception into typed lfs::Result error
+            return fail(std::format("Failed to resolve SLAM camera masks: {}", e.what()));
+        }
     }
 } // namespace lfs::slam

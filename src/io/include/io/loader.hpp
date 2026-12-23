@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/export.hpp"
+#include "core/parameters.hpp"
 #include "core/tensor.hpp"
 #include "io/error.hpp"
 #include <array>
@@ -101,6 +102,7 @@ namespace lfs::io {
         bool allow_random_seed = true;
         bool load_seed_points = true;
         std::vector<ColmapTimedObservation> colmap_timed_observations = {};
+        std::vector<lfs::core::param::CameraMaskSpec> camera_masks = {};
     };
 
     class LoadCancelledError : public std::runtime_error {

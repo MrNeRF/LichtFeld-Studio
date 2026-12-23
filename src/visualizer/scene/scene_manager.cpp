@@ -24,6 +24,7 @@
 #include "geometry/euclidean_transform.hpp"
 #include "gui/gui_manager.hpp"
 #include "io/cache_image_loader.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
 #include "io/splat_path.hpp"
@@ -5015,15 +5016,36 @@ namespace lfs::vis {
         auto checkpoint_params = *params_result;
         // Standalone checkpoints load their cameras from a disk dataset.
         checkpoint_params.dataset.colmap_from_scene = false;
+        const auto saved_dataset_root = lfs::io::resolve_dataset_root(checkpoint_params.dataset.data_path);
+        const auto saved_images_folder = checkpoint_params.dataset.images;
 
         checkpoint_params.no_download = params.no_download;
 
-        // Explicit path overrides
+        // Explicit path and parameter overrides
         if (!params.dataset.data_path.empty()) {
             checkpoint_params.dataset.data_path = params.dataset.data_path;
         }
         if (!params.dataset.output_path.empty()) {
             checkpoint_params.dataset.output_path = params.dataset.output_path;
+        }
+        checkpoint_params.overrides = params.overrides;
+        lfs::core::param::apply_explicit_training_overrides(
+            checkpoint_params, checkpoint_params.overrides);
+        if (!checkpoint_params.overrides.has_dataset_key("camera_masks")) {
+            const auto effective_root = lfs::io::resolve_dataset_root(checkpoint_params.dataset.data_path);
+            lfs::io::rebase_camera_mask_specs(
+                checkpoint_params.dataset.camera_masks, saved_dataset_root, effective_root);
+            if (!effective_root.empty() && checkpoint_params.dataset.images != saved_images_folder) {
+                lfs::io::rebase_camera_mask_specs(
+                    checkpoint_params.dataset.camera_masks,
+                    effective_root / lfs::core::utf8_to_path(saved_images_folder),
+                    effective_root / lfs::core::utf8_to_path(checkpoint_params.dataset.images));
+            }
+        }
+        if (const auto cm_error = lfs::core::param::resolve_camera_mask_mode(
+                checkpoint_params, checkpoint_params.overrides.has_optimization_key("mask_mode"));
+            !cm_error.empty()) {
+            throw std::runtime_error(cm_error);
         }
 
         if (checkpoint_params.dataset.data_path.empty()) {
@@ -5095,6 +5117,8 @@ namespace lfs::vis {
         if (!init_result) {
             throw std::runtime_error("Failed to initialize trainer: " + init_result.error());
         }
+        checkpoint_params.optimization.mask_mode = trainer->getParams().optimization.mask_mode;
+        checkpoint_params.dataset.camera_masks = trainer->getParams().dataset.camera_masks;
 
         return {nullptr, std::move(trainer), std::move(checkpoint_params), checkpoint_iteration, num_gaussians};
     }

@@ -1510,4 +1510,99 @@ namespace {
         EXPECT_EQ(tiny_res.status, OperatorMaskStatus::Failed);
     }
 
+    TEST(CaptureMaskSlamTest, AddStaticLensMaskFromFileCombinesAdditively) {
+        const auto dir = std::filesystem::temp_directory_path() / "lfs_capture_mask_additive_test";
+        std::filesystem::create_directories(dir);
+        struct Cleanup {
+            std::filesystem::path p;
+            ~Cleanup() {
+                std::error_code ec;
+                std::filesystem::remove_all(p, ec);
+            }
+        } cleanup{dir};
+
+        // Mask A (8x8): left half masked (0), right half kept (255).
+        std::vector<uint8_t> mask_a(8 * 8, 255);
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 4; ++x)
+                mask_a[size_t(y * 8 + x)] = 0;
+        // Mask B (16x16): top half masked (0), bottom half kept (255).
+        std::vector<uint8_t> mask_b(16 * 16, 255);
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 16; ++x)
+                mask_b[size_t(y * 16 + x)] = 0;
+
+        const auto path_a = dir / "mask_a.png";
+        const auto path_b = dir / "mask_b.png";
+        ASSERT_TRUE(lfs::core::save_png(path_a, mask_a.data(), 8, 8, 1, 8, 0));
+        ASSERT_TRUE(lfs::core::save_png(path_b, mask_b.data(), 16, 16, 1, 8, 0));
+
+        CaptureMaskSpec spec;
+        ASSERT_TRUE(spec.addStaticLensMaskFromFile(0, path_a));
+        ASSERT_TRUE(spec.addStaticLensMaskFromFile(0, path_b));
+        EXPECT_TRUE(spec.hasExternalMasksForLens(0));
+        EXPECT_FALSE(spec.hasExternalMasksForLens(1));
+
+        // Only bottom-right quadrant (u > 0.5, v > 0.5) remains valid.
+        EXPECT_FALSE(spec.isPixelValid(0, 0, 0.25, 0.25)); // masked by both
+        EXPECT_FALSE(spec.isPixelValid(0, 0, 0.25, 0.75)); // masked by A
+        EXPECT_FALSE(spec.isPixelValid(0, 0, 0.75, 0.25)); // masked by B
+        EXPECT_TRUE(spec.isPixelValid(0, 0, 0.75, 0.75));  // kept by both
+
+        // Stacking different resolutions must be order-independent (associative).
+        const std::vector<uint8_t> m2{0, 255};
+        const std::vector<uint8_t> m3{255, 255, 255};
+        const std::vector<uint8_t> m4{255, 255, 255, 255};
+        const auto p2 = dir / "w2.png";
+        const auto p3 = dir / "w3.png";
+        const auto p4 = dir / "w4.png";
+        ASSERT_TRUE(lfs::core::save_png(p2, m2.data(), 2, 1, 1, 8, 0));
+        ASSERT_TRUE(lfs::core::save_png(p3, m3.data(), 3, 1, 1, 8, 0));
+        ASSERT_TRUE(lfs::core::save_png(p4, m4.data(), 4, 1, 1, 8, 0));
+
+        CaptureMaskSpec order_234, order_243;
+        ASSERT_TRUE(order_234.addStaticLensMaskFromFile(0, p2));
+        ASSERT_TRUE(order_234.addStaticLensMaskFromFile(0, p3));
+        ASSERT_TRUE(order_234.addStaticLensMaskFromFile(0, p4));
+        ASSERT_TRUE(order_243.addStaticLensMaskFromFile(0, p2));
+        ASSERT_TRUE(order_243.addStaticLensMaskFromFile(0, p4));
+        ASSERT_TRUE(order_243.addStaticLensMaskFromFile(0, p3));
+
+        const auto nat_234 = order_234.composeNativeValidMask(0, 0, 4, 1, {});
+        const auto nat_243 = order_243.composeNativeValidMask(0, 0, 4, 1, {});
+        ASSERT_TRUE(nat_234.is_valid() && nat_243.is_valid());
+        const std::vector<uint8_t> expected_4{0, 0, 255, 255};
+        EXPECT_EQ(std::vector<uint8_t>(nat_234.ptr<uint8_t>(), nat_234.ptr<uint8_t>() + 4), expected_4);
+        EXPECT_EQ(std::vector<uint8_t>(nat_243.ptr<uint8_t>(), nat_243.ptr<uint8_t>() + 4), expected_4);
+        EXPECT_EQ(order_234.composeLowresValidMask(0, 0, 4, 1, {}), expected_4);
+        EXPECT_EQ(order_243.composeLowresValidMask(0, 0, 4, 1, {}), expected_4);
+    }
+
+    TEST(CaptureMaskSlamTest, ResolveSlamCameraMaskTargetValidatesLensCountAndAmbiguity) {
+        // 2-lens dual-fisheye capture.
+        EXPECT_EQ(resolveSlamCameraMaskTarget("lens0", 2).value(), 0u);
+        EXPECT_EQ(resolveSlamCameraMaskTarget("cam1", 2).value(), 1u);
+        EXPECT_EQ(resolveSlamCameraMaskTarget("front", 2).value(), 0u);
+        EXPECT_EQ(resolveSlamCameraMaskTarget("back", 2).value(), 1u);
+        EXPECT_FALSE(resolveSlamCameraMaskTarget("lens17", 2).has_value());
+        EXPECT_FALSE(resolveSlamCameraMaskTarget("2", 2).has_value());
+
+        // 1-lens mono capture rejects lens1 / back / right.
+        EXPECT_EQ(resolveSlamCameraMaskTarget("0", 1).value(), 0u);
+        EXPECT_EQ(resolveSlamCameraMaskTarget("lens0", 1).value(), 0u);
+        EXPECT_FALSE(resolveSlamCameraMaskTarget("lens1", 1).has_value());
+        EXPECT_FALSE(resolveSlamCameraMaskTarget("back", 1).has_value());
+
+        // Multi-camera rig: unique stem matches, shared parent directory is rejected as ambiguous.
+        const std::vector<std::string> names{"sensor_left", "sensor_right"};
+        const std::vector<std::filesystem::path> paths{
+            std::filesystem::path("/capture/rig/camA.mp4"),
+            std::filesystem::path("/capture/rig/camB.mp4"),
+        };
+        EXPECT_EQ(resolveSlamCameraMaskTarget("sensor_left", 2, names, paths).value(), 0u);
+        EXPECT_EQ(resolveSlamCameraMaskTarget("camB", 2, names, paths).value(), 1u);
+        const auto ambiguous = resolveSlamCameraMaskTarget("rig", 2, names, paths);
+        EXPECT_FALSE(ambiguous.has_value());
+    }
+
 } // namespace

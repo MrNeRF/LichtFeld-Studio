@@ -590,6 +590,15 @@ namespace lfs::core {
             static LoadingParams from_json(const nlohmann::json& j);
         };
 
+        struct CameraMaskSpec {
+            std::string camera;
+            std::filesystem::path file;
+            bool operator==(const CameraMaskSpec&) const = default;
+        };
+
+        // Parses --camera-mask=[CAMERA:]FILE. Leading Windows drive letters (e.g. C:\...) keep camera empty.
+        [[nodiscard]] LFS_CORE_API std::optional<CameraMaskSpec> parse_camera_mask_spec(std::string_view text);
+
         struct LFS_CORE_API DatasetConfig {
             std::filesystem::path data_path = "";
             std::filesystem::path output_path = "";
@@ -615,6 +624,8 @@ namespace lfs::core {
             // Mask loading parameters (copied from optimization params)
             bool invert_masks = false;
             float mask_threshold = 0.5f;
+            // Static per-camera outline masks applied additively (pixel-wise min) with per-frame masks.
+            std::vector<CameraMaskSpec> camera_masks = {};
 
             // Dataset import option; persisted in training configs and project PRMS.
             std::string centralize_dataset = "off";
@@ -671,6 +682,11 @@ namespace lfs::core {
         LFS_CORE_API void apply_explicit_training_overrides(
             TrainingParameters& target,
             const ExplicitTrainingOverrides& overrides);
+        // Centralizes mask-mode resolution after merging saved parameters and CLI overrides:
+        // rejects explicit --mask-mode none with active camera_masks, and promotes MaskMode::None -> Ignore
+        // when camera_masks is active and mask_mode was not explicitly set.
+        [[nodiscard]] LFS_CORE_API std::string resolve_camera_mask_mode(
+            TrainingParameters& params, bool mask_mode_explicitly_set);
 
         struct LFS_CORE_API TrainingParameters {
             DatasetConfig dataset;

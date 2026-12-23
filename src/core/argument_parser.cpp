@@ -6,6 +6,7 @@
 #include "core/environment.hpp"
 #include "core/error.hpp"
 #include "core/file_extensions.hpp"
+#include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/native_fs.hpp"
 #include "core/optimization_properties.hpp"
@@ -982,6 +983,10 @@ namespace {
                                                                                    {"alpha_consistent", lfs::core::param::MaskMode::AlphaConsistent}});
             ::args::Flag invert_masks(mask_group, "invert_masks", lfs::core::args::optimization_cli_help("--invert-masks"), {"invert-masks"});
             ::args::Flag no_alpha_as_mask(mask_group, "no_alpha_as_mask", lfs::core::args::optimization_cli_help("--no-alpha-as-mask"), {"no-alpha-as-mask"});
+            ::args::ValueFlagList<std::string> camera_masks(
+                mask_group, "[camera:]file",
+                "Apply one static outline mask FILE to every image of CAMERA (camera subfolder, or COLMAP camera ID for flat datasets; omit CAMERA for all images), combined additively (pixel-wise min) with per-frame masks. Repeat per camera or to stack masks; --camera-mask=none clears remembered camera masks",
+                {"camera-mask"});
             ::args::Flag use_depth_loss(mask_group, "use_depth_loss", lfs::core::args::optimization_cli_help("--use-depth-loss"), {"use-depth-loss"});
             ::args::ValueFlag<float> depth_loss_weight(mask_group, "depth_loss_weight", lfs::core::args::optimization_cli_help("--depth-loss-weight"), {"depth-loss-weight"});
             ::args::ValueFlag<std::string> depth_loss_mode(mask_group, "depth_loss_mode", lfs::core::args::optimization_cli_help("--depth-loss-mode"), {"depth-loss-mode"});
@@ -1305,6 +1310,48 @@ namespace {
                 return calib_path;
             };
 
+            const bool camera_mask_given = cli_option_present({"--camera-mask"});
+            std::vector<lfs::core::param::CameraMaskSpec> parsed_camera_masks;
+            if (camera_mask_given) {
+                for (const auto& raw_spec : ::args::get(camera_masks)) {
+                    if (raw_spec == "none") {
+                        parsed_camera_masks.clear();
+                        continue;
+                    }
+                    auto parsed = lfs::core::param::parse_camera_mask_spec(raw_spec);
+                    if (!parsed) {
+                        return std::unexpected(std::format(
+                            "ERROR: Invalid --camera-mask '{}'. Expected [CAMERA:]FILE or 'none'",
+                            raw_spec));
+                    }
+                    parsed->file = absolute_input_path(lfs::core::path_to_utf8(parsed->file));
+                    std::error_code ec;
+                    if (!lfs::core::native_fs::exists(parsed->file, ec)) {
+                        return std::unexpected(std::format(
+                            "ERROR: Camera mask file does not exist: '{}'",
+                            lfs::core::path_to_utf8(parsed->file)));
+                    }
+                    if (!lfs::core::native_fs::is_regular_file(parsed->file, ec)) {
+                        return std::unexpected(std::format(
+                            "ERROR: Camera mask path is not a regular file: '{}'",
+                            lfs::core::path_to_utf8(parsed->file)));
+                    }
+                    try {
+                        const auto [w, h, c] = lfs::core::get_image_info(parsed->file);
+                        if (w < 1 || h < 1 || c < 1) {
+                            return std::unexpected(std::format(
+                                "ERROR: Camera mask file is not a readable image: '{}'",
+                                lfs::core::path_to_utf8(parsed->file)));
+                        }
+                    } catch (const std::exception& e) {
+                        return std::unexpected(std::format(
+                            "ERROR: Camera mask file '{}' could not be read: {}",
+                            lfs::core::path_to_utf8(parsed->file), e.what()));
+                    }
+                    parsed_camera_masks.push_back(std::move(*parsed));
+                }
+            }
+
             if (slam_only) {
                 if (view_ply || render_camera_path || import_cameras || resume_checkpoint ||
                     temporal_training || init_path || tcp_connection) {
@@ -1418,10 +1465,12 @@ namespace {
                     if (auto error = ensure_training_output_directory(params.dataset.output_path))
                         return std::unexpected(*error);
                 }
+                params.dataset.camera_masks = parsed_camera_masks;
                 return std::make_tuple(
                     ParseResult::Success,
-                    std::function<void()>([&params]() {
+                    std::function<void()>([&params, parsed_camera_masks]() {
                         params.optimization.headless = true;
+                        params.dataset.camera_masks = parsed_camera_masks;
                     }));
             }
 
@@ -1941,6 +1990,8 @@ namespace {
                                         profile_stop_val = parsed_profile_stop,
                                         // Mask parameters
                                         mask_mode_val = cli_option_present({"--mask-mode"}) ? std::optional<lfs::core::param::MaskMode>(::args::get(mask_mode)) : std::optional<lfs::core::param::MaskMode>(),
+                                        camera_mask_given,
+                                        camera_masks_val = parsed_camera_masks,
                                         depth_loss_weight_val = cli_option_present({"--depth-loss-weight"}) ? std::optional<float>(::args::get(depth_loss_weight)) : std::optional<float>(),
                                         depth_loss_mode_val = cli_option_present({"--depth-loss-mode"}) ? std::optional<std::string>(::args::get(depth_loss_mode)) : std::optional<std::string>(),
                                         surface_depth_flag = bool(surface_depth),
@@ -2266,6 +2317,13 @@ namespace {
                 setFlag(invert_masks_flag, opt.invert_masks);
                 if (no_alpha_as_mask_flag)
                     opt.use_alpha_as_mask = false;
+                if (camera_mask_given) {
+                    ds.camera_masks = camera_masks_val;
+                    if (!ds.camera_masks.empty() && !mask_mode_val.has_value() &&
+                        opt.mask_mode == lfs::core::param::MaskMode::None) {
+                        opt.mask_mode = lfs::core::param::MaskMode::Ignore;
+                    }
+                }
                 setFlag(use_depth_loss_flag, opt.use_depth_loss);
                 setVal(depth_loss_weight_val, opt.depth_loss_weight);
                 if (depth_loss_mode_val) {
@@ -2316,6 +2374,7 @@ namespace {
                 note_ds("timelapse_every", timelapse_every_val.has_value());
                 note_ds("output_name", output_name_val.has_value());
                 note_ds("invert_masks", invert_masks_flag);
+                note_ds("camera_masks", camera_mask_given);
                 note_ds("centralize_dataset", centralize_val.has_value());
                 note_opt("max_cap", max_cap_val.has_value());
                 note_opt("thin_structure_weight", thin_structure_weight_val.has_value());
@@ -2446,6 +2505,8 @@ namespace {
                             cli_ds[key] = serialized[key];
                         else if (std::string_view(key) == "centralize_dataset")
                             cli_ds[key] = ds.centralize_dataset;
+                        else if (std::string_view(key) == "camera_masks")
+                            cli_ds[key] = nlohmann::json::array();
                     }
                     if (no_cpu_cache_flag)
                         cli_ds["loading_params"]["use_cpu_memory"] = false;
@@ -2655,6 +2716,9 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
     if (params->temporal_training)
         params->apply_temporal_defaults();
 
+    if (const auto cm_error = lfs::core::param::resolve_camera_mask_mode(*params, flag_given("--mask-mode"));
+        !cm_error.empty())
+        return std::unexpected("ERROR: " + cm_error);
     if (auto error = params->validate(); !error.empty())
         return std::unexpected("ERROR: " + error);
     const auto& input_lut = params->dataset.loading_params.input_lut;

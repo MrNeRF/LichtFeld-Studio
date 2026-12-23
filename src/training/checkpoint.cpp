@@ -16,6 +16,7 @@
 #include "core/path_utils.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor/internal/tensor_serialization.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "noise_infill.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "strategies/istrategy.hpp"
@@ -1018,6 +1019,8 @@ namespace lfs::training {
 
                 loaded_params = lfs::core::parse_checkpoint_params_json(params_str, std::move(loaded_params));
                 saved_optimization = loaded_params.optimization;
+                const auto saved_dataset_root = lfs::io::resolve_dataset_root(loaded_params.dataset.data_path);
+                const auto saved_images_folder = loaded_params.dataset.images;
 
                 if (!cli_data_path.empty()) {
                     loaded_params.dataset.data_path = cli_data_path;
@@ -1051,6 +1054,22 @@ namespace lfs::training {
                     cli_bg_color_set;
                 lfs::core::param::apply_explicit_training_overrides(
                     loaded_params, loaded_params.overrides);
+                if (!loaded_params.overrides.has_dataset_key("camera_masks")) {
+                    const auto effective_root = lfs::io::resolve_dataset_root(loaded_params.dataset.data_path);
+                    lfs::io::rebase_camera_mask_specs(
+                        loaded_params.dataset.camera_masks, saved_dataset_root, effective_root);
+                    if (!effective_root.empty() && loaded_params.dataset.images != saved_images_folder) {
+                        lfs::io::rebase_camera_mask_specs(
+                            loaded_params.dataset.camera_masks,
+                            effective_root / lfs::core::utf8_to_path(saved_images_folder),
+                            effective_root / lfs::core::utf8_to_path(loaded_params.dataset.images));
+                    }
+                }
+                if (const auto cm_error = lfs::core::param::resolve_camera_mask_mode(
+                        loaded_params, loaded_params.overrides.has_optimization_key("mask_mode"));
+                    !cm_error.empty()) {
+                    return std::unexpected(cm_error);
+                }
             } else {
                 loaded_params.depth_anchor_seed_v1.reset();
             }

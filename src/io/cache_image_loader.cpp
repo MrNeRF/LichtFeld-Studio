@@ -242,6 +242,20 @@ namespace lfs::io {
                 ? std::format("_lut{:016x}_{}", params.input_lut->contentHash(),
                               params.output_uint8 ? "u8" : "f")
                 : std::string{};
+        const auto mask_suffix = [&]() -> std::string {
+            if (!params.mask_grayscale)
+                return {};
+            std::string suffix = "_mask";
+            std::error_code ec;
+            const auto sz = lfs::core::native_fs::file_size(path, ec);
+            if (!ec)
+                suffix += "#" + std::to_string(sz);
+            ec.clear();
+            const auto mtime = lfs::core::native_fs::last_write_time(path, ec);
+            if (!ec)
+                suffix += "@" + std::to_string(mtime.time_since_epoch().count());
+            return suffix;
+        };
         if (params.undistort) {
             constexpr std::uint64_t offset = 14695981039346656037ULL;
             constexpr std::uint64_t prime = 1099511628211ULL;
@@ -287,13 +301,13 @@ namespace lfs::io {
             if (include_output_format)
                 key << (params.output_uint8 ? "_u8" : "_f32");
             key << input_lut_suffix;
-            return params.mask_grayscale ? key.str() + "_mask" : key.str();
+            return key.str() + mask_suffix();
         }
         auto key = std::format("{}:rf{}_mw{}", lfs::core::path_to_utf8(path), params.resize_factor, params.max_width);
         if (include_output_format)
             key += params.output_uint8 ? "_u8" : "_f32";
         key += input_lut_suffix;
-        return params.mask_grayscale ? key + "_mask" : key;
+        return key + mask_suffix();
     }
 
     namespace {

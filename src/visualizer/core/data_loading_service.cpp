@@ -667,6 +667,7 @@ namespace lfs::vis {
             overrides.dataset.data_path = dataset_path;
             overrides.dataset.output_path = output_path;
             overrides.no_download = params_.no_download;
+            overrides.overrides = params_.overrides;
             params_ = scene_manager_->loadCheckpointForTraining(checkpoint_path, overrides);
             return {};
         } catch (const std::exception& e) {
@@ -682,6 +683,7 @@ namespace lfs::vis {
         overrides.dataset.data_path = params_.dataset.data_path;
         overrides.dataset.output_path = params_.dataset.output_path;
         overrides.no_download = params_.no_download;
+        overrides.overrides = params_.overrides;
         auto stage = core::Scene::createRestoreStage(scene_manager_->getScene());
         auto job = std::make_unique<StartupCheckpoint>();
         job->path = path;

@@ -6,11 +6,15 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <core/error.hpp>
 #include <core/tensor.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <span>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -78,6 +82,9 @@ namespace lfs::slam {
         // overwrite static brush paint or rim occluders, and per-frame brush erasers do not
         // erase the external lens mask.
         std::vector<core::Tensor> external_static_lens_valid_mask{2};
+        // Additional additive external file-backed static lens mask layers per lens, retained at
+        // their native resolution and resampled once at composition time so stacking is associative.
+        std::vector<std::vector<core::Tensor>> extra_external_static_lens_masks{2};
 
         struct ClipMask {
             size_t lens;
@@ -150,6 +157,8 @@ namespace lfs::slam {
 
         void ensureLensCount(size_t n);
         bool setStaticLensMaskFromFile(size_t lens, const std::filesystem::path& image_path);
+        // Combines another static mask file additively (pixel-wise min) onto `lens`.
+        bool addStaticLensMaskFromFile(size_t lens, const std::filesystem::path& image_path);
         size_t loadFrameMasksFromDirectory(size_t lens, const std::filesystem::path& dir_path);
 
         [[nodiscard]] bool hasExternalMasksForLens(size_t lens) const noexcept;
@@ -265,5 +274,12 @@ namespace lfs::slam {
         AutoMaskOptions options_;
         std::vector<LensState> lenses_;
     };
+
+    // Resolves a CLI --camera-mask selector against the active SLAM capture layout.
+    [[nodiscard]] lfs::Result<size_t> resolveSlamCameraMaskTarget(
+        std::string_view camera,
+        size_t lens_count,
+        std::span<const std::string> lens_names = {},
+        std::span<const std::filesystem::path> lens_paths = {});
 
 } // namespace lfs::slam

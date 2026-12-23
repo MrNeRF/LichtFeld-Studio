@@ -9,6 +9,7 @@
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/error.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/formats/colmap.hpp"
@@ -525,6 +526,13 @@ namespace lfs::io {
         }
 
         prior_resolutions.log();
+        if (!options.camera_masks.empty()) {
+            if (auto applied = apply_camera_masks_to_cameras(
+                    cameras, options.camera_masks, absolute_base_path, {}, options.load_masks);
+                !applied) {
+                return std::unexpected(applied.error());
+            }
+        }
         return cameras;
     }
 

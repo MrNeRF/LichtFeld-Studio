@@ -10,6 +10,7 @@
 #include "core/native_fs.hpp"
 #include "core/path_utils.hpp"
 #include "io/atomic_output.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/colmap_writer.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/loaders/invalid_dataset_cameras.hpp"
@@ -943,6 +944,7 @@ namespace lfs::io {
             caches.normals = std::make_unique<NormalDirCache>(base, options.cancel_requested);
         });
         tasks.wait();
+
         return caches;
     }
 
@@ -987,6 +989,13 @@ namespace lfs::io {
             }
         }
 
+        const auto norm_base = normalize_absolute_dir_path(base);
+        const auto norm_images = normalize_absolute_dir_path(images_path);
+        std::vector<CameraMaskLayoutEntry> camera_mask_layout_entries;
+        if (!options.camera_masks.empty()) {
+            camera_mask_layout_entries.reserve(images.size());
+        }
+
         for (size_t i = 0; i < images.size(); ++i) {
             if (should_poll_cancel(i)) {
                 throw_if_load_cancel_requested(options, "COLMAP dataset validation cancelled");
@@ -1010,6 +1019,14 @@ namespace lfs::io {
             }
 
             if (auto image_lookup = caches.images->lookup(image_rel_path); image_lookup.found()) {
+                if (!options.camera_masks.empty()) {
+                    camera_mask_layout_entries.push_back(CameraMaskLayoutEntry{
+                        .lookup_name = dataset_mask_lookup_name(
+                            image_lookup.path, image.name, norm_base, norm_images),
+                        .camera_id = static_cast<int>(image.camera_id),
+                        .image_path = image_lookup.path,
+                    });
+                }
                 if (options.load_masks && caches.masks->lookup(image.name).ambiguous()) {
                     return make_ambiguous_mask_reference_error(base, image.name);
                 }
@@ -1025,6 +1042,13 @@ namespace lfs::io {
                 return make_ambiguous_image_reference_error(images_path, image.name);
             } else {
                 missing_images.push_back(image.name);
+                if (!options.camera_masks.empty()) {
+                    camera_mask_layout_entries.push_back(CameraMaskLayoutEntry{
+                        .lookup_name = image.name,
+                        .camera_id = static_cast<int>(image.camera_id),
+                        .image_path = {},
+                    });
+                }
             }
         }
 
@@ -1035,6 +1059,14 @@ namespace lfs::io {
                     missing_images,
                     lfs::core::path_to_utf8(images_path)),
                 images_path);
+        }
+
+        if (!options.camera_masks.empty()) {
+            if (auto valid = validate_camera_masks_for_layout(
+                    camera_mask_layout_entries, options.camera_masks, base, options.load_masks);
+                !valid) {
+                return std::unexpected(valid.error());
+            }
         }
 
         return caches;
@@ -3535,6 +3567,15 @@ namespace lfs::io {
         }
 
         prior_resolutions.log();
+
+        if (!options.camera_masks.empty()) {
+            if (auto applied = apply_camera_masks_to_cameras(
+                    cameras, options.camera_masks, normalize_absolute_dir_path(base_path),
+                    normalize_absolute_dir_path(images_path), options.load_masks);
+                !applied) {
+                return std::unexpected(applied.error());
+            }
+        }
 
         std::atomic<bool> observation_cancelled = false;
         {

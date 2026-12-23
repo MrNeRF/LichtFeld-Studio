@@ -2372,14 +2372,15 @@ namespace lfs::training {
             for (const auto* cam : cams) {
                 if (!cam || cam->has_in_memory_mask())
                     continue;
-                const auto path = cam->mask_path();
-                if (!path.empty()) {
+                for (const auto& path : cam->all_mask_paths()) {
                     unique_mask_files.insert(lfs::core::path_to_utf8(path));
                     if (unique_mask_files.size() > kMaxMeasuredMaskFiles) {
                         can_probe_disk_masks = false;
                         break;
                     }
                 }
+                if (!can_probe_disk_masks)
+                    break;
             }
         }
 
@@ -2424,43 +2425,101 @@ namespace lfs::training {
             float cam_r2 = rect_r2;
 
             if (mask_policy.shrinks_aperture && cam->has_mask()) {
+                const auto probe_disk_mask_r2 = [&](const std::vector<std::filesystem::path>& paths) -> float {
+                    if (paths.empty())
+                        return rect_r2;
+                    std::string key;
+                    for (size_t pi = 0; pi < paths.size(); ++pi) {
+                        if (pi > 0)
+                            key += ';';
+                        key += lfs::core::path_to_utf8(paths[pi]);
+                    }
+                    key += "|" + std::to_string(w) + "x" + std::to_string(h) +
+                           "|" + std::to_string(resize_factor) + "|" + std::to_string(max_width);
+                    if (const auto it = measured_file_r2.find(key); it != measured_file_r2.end())
+                        return it->second;
+
+                    float probed_r2 = rect_r2;
+                    try {
+                        lfs::core::Tensor combined_mask;
+                        int mw = 0, mh = 0;
+                        const auto pixel_luma = [](const unsigned char* raw, const size_t idx, const int mc) -> uint8_t {
+                            const size_t base = idx * static_cast<size_t>(mc);
+                            if (mc >= 3) {
+                                // Match cache_image_loader.cpp BT.601 integer grayscale conversion.
+                                return static_cast<uint8_t>(
+                                    (77 * static_cast<int>(raw[base]) + 150 * static_cast<int>(raw[base + 1]) +
+                                     29 * static_cast<int>(raw[base + 2])) >>
+                                    8);
+                            }
+                            return raw[base];
+                        };
+                        for (const auto& path : paths) {
+                            auto [raw, cw, ch, mc] = lfs::core::load_image(path);
+                            const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> guard(
+                                raw, lfs::core::free_image);
+                            if (!raw || cw <= 0 || ch <= 0 || (mc != 1 && mc != 3 && mc != 4)) {
+                                combined_mask = lfs::core::Tensor{};
+                                break;
+                            }
+                            if (!combined_mask.is_valid()) {
+                                mw = cw;
+                                mh = ch;
+                                combined_mask = lfs::core::Tensor::empty(
+                                    {static_cast<size_t>(mh), static_cast<size_t>(mw), 1},
+                                    lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+                                uint8_t* dst = combined_mask.ptr<uint8_t>();
+                                const size_t n = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+                                for (size_t idx = 0; idx < n; ++idx)
+                                    dst[idx] = pixel_luma(raw, idx, mc);
+                            } else if (cw == mw && ch == mh) {
+                                uint8_t* dst = combined_mask.ptr<uint8_t>();
+                                const size_t n = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+                                for (size_t idx = 0; idx < n; ++idx) {
+                                    const uint8_t v = pixel_luma(raw, idx, mc);
+                                    dst[idx] = mask_policy.invert ? std::max(dst[idx], v) : std::min(dst[idx], v);
+                                }
+                            } else {
+                                auto single_t = lfs::core::Tensor::empty(
+                                    {static_cast<size_t>(ch), static_cast<size_t>(cw), 1},
+                                    lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+                                uint8_t* sdst = single_t.ptr<uint8_t>();
+                                const size_t n = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+                                for (size_t idx = 0; idx < n; ++idx)
+                                    sdst[idx] = pixel_luma(raw, idx, mc);
+                                probed_r2 = std::min(
+                                    probed_r2,
+                                    measure_mask_aperture_bound_r2(
+                                        single_t, w, h, mask_policy.invert, mask_policy.active_threshold,
+                                        mask_will_resize(cw, ch)));
+                            }
+                        }
+                        if (combined_mask.is_valid()) {
+                            probed_r2 = std::min(
+                                probed_r2,
+                                measure_mask_aperture_bound_r2(
+                                    combined_mask, w, h, mask_policy.invert, mask_policy.active_threshold,
+                                    mask_will_resize(mw, mh)));
+                        }
+                    } catch (const std::exception&) {
+                        // LFS-CENSUS-OK(empty-catch): Fall back conservatively to rectangular bounds.
+                    }
+                    measured_file_r2.emplace(key, probed_r2);
+                    return probed_r2;
+                };
+
                 if (cam->has_in_memory_mask()) {
                     const auto raw_mask = cam->raw_mask_tensor();
                     const auto [mw, mh] = tensor_mask_dims(raw_mask);
                     cam_r2 = measure_mask_aperture_bound_r2(
                         raw_mask, w, h, mask_policy.invert, mask_policy.active_threshold,
                         mask_will_resize(mw, mh));
-                } else if (can_probe_disk_masks) {
-                    const auto path = cam->mask_path();
-                    const std::string key =
-                        lfs::core::path_to_utf8(path) + "|" + std::to_string(w) + "x" + std::to_string(h) +
-                        "|" + std::to_string(resize_factor) + "|" + std::to_string(max_width);
-                    auto it = measured_file_r2.find(key);
-                    if (it != measured_file_r2.end()) {
-                        cam_r2 = it->second;
-                    } else {
-                        float probed_r2 = rect_r2;
-                        try {
-                            auto [raw, mw, mh, mc] = lfs::core::load_image(path);
-                            const std::unique_ptr<unsigned char, decltype(&lfs::core::free_image)> guard(
-                                raw, lfs::core::free_image);
-                            if (raw && mw > 0 && mh > 0 && (mc == 1 || mc == 3 || mc == 4)) {
-                                auto mask_t = lfs::core::Tensor::empty(
-                                    {static_cast<size_t>(mh), static_cast<size_t>(mw), static_cast<size_t>(mc)},
-                                    lfs::core::Device::CPU, lfs::core::DataType::UInt8);
-                                std::memcpy(mask_t.ptr<uint8_t>(), raw,
-                                            static_cast<size_t>(mw) * static_cast<size_t>(mh) *
-                                                static_cast<size_t>(mc));
-                                probed_r2 = measure_mask_aperture_bound_r2(
-                                    mask_t, w, h, mask_policy.invert, mask_policy.active_threshold,
-                                    mask_will_resize(mw, mh));
-                            }
-                        } catch (const std::exception&) {
-                            // LFS-CENSUS-OK(empty-catch): Fall back conservatively to rectangular bounds.
-                        }
-                        measured_file_r2.emplace(key, probed_r2);
-                        cam_r2 = probed_r2;
+                    if (can_probe_disk_masks) {
+                        if (const auto extras = cam->extra_mask_paths(); !extras.empty())
+                            cam_r2 = std::min(cam_r2, probe_disk_mask_r2(extras));
                     }
+                } else if (can_probe_disk_masks) {
+                    cam_r2 = probe_disk_mask_r2(cam->all_mask_paths());
                 }
             }
             max_bound_r2 = std::max(max_bound_r2, cam_r2);

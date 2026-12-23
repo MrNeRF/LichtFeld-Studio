@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <core/error.hpp>
 #include <core/nn/models/anycalib_default.hpp>
 #include <core/nn/models/da3_default.hpp>
 #include <core/tensor.hpp>
@@ -22,6 +23,7 @@
 #include <slam/covisibility.hpp>
 #include <slam/gravity_alignment.hpp>
 #include <slam/recording.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -815,4 +817,10 @@ namespace lfs::slam {
         struct Impl;
         std::unique_ptr<Impl> impl_;
     };
+
+    // Validates CLI --camera-mask specifications against the resolved SLAM capture layout and
+    // builds a frozen CaptureMaskSpec snapshot ready for Session::start.
+    [[nodiscard]] lfs::Result<std::shared_ptr<const CaptureMaskSpec>>
+    buildSlamCaptureMasks(const Options& options,
+                          std::span<const core::param::CameraMaskSpec> camera_masks);
 } // namespace lfs::slam

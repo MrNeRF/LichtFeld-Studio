@@ -262,6 +262,8 @@ namespace lfs::python {
                         spec.static_lens_unmask_mask[lens] = {};
                     if (lens < spec.external_static_lens_valid_mask.size())
                         spec.external_static_lens_valid_mask[lens] = {};
+                    if (lens < spec.extra_external_static_lens_masks.size())
+                        spec.extra_external_static_lens_masks[lens].clear();
                 },
                 nb::arg("lens"))
             .def(

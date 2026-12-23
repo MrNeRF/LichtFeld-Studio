@@ -2,7 +2,9 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #include "core/camera_views.hpp"
 #include "core/image_io.hpp"
+#include "core/image_loader.hpp"
 #include "io/cache_image_loader.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/nvcodec_image_loader.hpp"
 #include "io/pipelined_image_loader.hpp"
 #include "licht_test_support.hpp"
@@ -369,5 +371,460 @@ namespace {
         ASSERT_EQ(third.size(), first.size());
         EXPECT_TRUE(std::all_of(third.begin(), third.end(), [](float value) { return value == 0.f; }));
         EXPECT_NE(first, third);
+    }
+
+    TEST_F(MaskRgbCache, CameraMaskResolverAndAdditiveMinComposition) {
+        auto& cache = lfs::io::CacheLoader::getInstance(false);
+        cache.reset_cache();
+        cache.update_cache_params(false, 0, lfs::io::DEFAULT_MIN_FREE_GB, lfs::io::DEFAULT_MIN_FREE_MEMORY_RATIO,
+                                  true, lfs::io::DEFAULT_PRINT_STATUS_FREQ);
+        set_image_loader([](const ImageLoadParams& p) {
+            return lfs::io::CacheLoader::getInstance().load_cached_image(
+                p.path, {.resize_factor = p.resize_factor,
+                         .max_width = p.max_width,
+                         .cuda_stream = p.stream,
+                         .output_uint8 = p.output_uint8,
+                         .mask_grayscale = p.mask_grayscale});
+        });
+
+        const auto root = temp.path / "camera-mask-dataset";
+        const auto cam0_dir = root / "images" / "cam0";
+        const auto cam1_dir = root / "images" / "cam1";
+        std::filesystem::create_directories(cam0_dir);
+        std::filesystem::create_directories(cam1_dir);
+
+        constexpr size_t w = 64, h = 48;
+        std::vector<uint8_t> rgb(w * h * 3, 200);
+        const auto img_cam0_a = cam0_dir / "0001.png";
+        const auto img_cam0_b = cam0_dir / "0002.png";
+        const auto img_cam1_a = cam1_dir / "0001.png";
+        ASSERT_TRUE(save_png(img_cam0_a, rgb.data(), w, h, 3, 8, 0));
+        ASSERT_TRUE(save_png(img_cam0_b, rgb.data(), w, h, 3, 8, 0));
+        ASSERT_TRUE(save_png(img_cam1_a, rgb.data(), w, h, 3, 8, 0));
+
+        // Per-frame mask for cam0/0001: masks left quarter [0..16), segments middle-left [16..24) at 180.
+        std::vector<uint8_t> frame_mask(w * h, 255);
+        for (size_t y = 0; y < h; ++y) {
+            for (size_t x = 0; x < 16; ++x)
+                frame_mask[y * w + x] = 0;
+            for (size_t x = 16; x < 24; ++x)
+                frame_mask[y * w + x] = 180;
+        }
+        // Static camera mask for cam0: masks top strip y in [0..12).
+        std::vector<uint8_t> cam0_static(w * h, 255);
+        for (size_t y = 0; y < 12; ++y)
+            for (size_t x = 0; x < w; ++x)
+                cam0_static[y * w + x] = 0;
+        // Global camera mask: masks right strip x in [48..64).
+        std::vector<uint8_t> global_static(w * h, 255);
+        for (size_t y = 0; y < h; ++y)
+            for (size_t x = 48; x < w; ++x)
+                global_static[y * w + x] = 0;
+        // Wrong-size static mask.
+        std::vector<uint8_t> bad_size_mask(16 * 16, 255);
+
+        const auto frame_mask_path = root / "masks" / "cam0" / "0001.png";
+        std::filesystem::create_directories(frame_mask_path.parent_path());
+        const auto cam0_mask_path = temp.path / "cam0_outline.png";
+        const auto global_mask_path = temp.path / "global_outline.png";
+        const auto bad_size_path = temp.path / "bad_size.png";
+        ASSERT_TRUE(save_png(frame_mask_path, frame_mask.data(), w, h, 1, 8, 0));
+        ASSERT_TRUE(save_png(cam0_mask_path, cam0_static.data(), w, h, 1, 8, 0));
+        ASSERT_TRUE(save_png(global_mask_path, global_static.data(), w, h, 1, 8, 0));
+        ASSERT_TRUE(save_png(bad_size_path, bad_size_mask.data(), 16, 16, 1, 8, 0));
+
+        const auto make_cam = [&](const std::string& name, const std::filesystem::path& img,
+                                  const std::filesystem::path& mask, const int uid, const int cam_id) {
+            return std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 50.f, 50.f,
+                w / 2.f, h / 2.f, Tensor{}, Tensor{}, CameraModelType::PINHOLE,
+                name, img, mask, static_cast<int>(w), static_cast<int>(h), uid, cam_id);
+        };
+
+        auto c0a = make_cam("cam0/0001.png", img_cam0_a, frame_mask_path, 0, 1);
+        auto c0b = make_cam("cam0/0002.png", img_cam0_b, {}, 1, 1);
+        auto c1a = make_cam("cam1/0001.png", img_cam1_a, {}, 2, 2);
+        std::vector<std::shared_ptr<Camera>> cams{c0a, c0b, c1a};
+
+        // Unmatched camera folder fails cleanly without mutating cameras.
+        {
+            const std::vector<lfs::core::param::CameraMaskSpec> bad_specs{
+                {.camera = "cam99", .file = cam0_mask_path}};
+            const auto res = lfs::io::apply_camera_masks_to_cameras(cams, bad_specs, root, root / "images", true);
+            ASSERT_FALSE(res);
+            EXPECT_EQ(res.error().code, lfs::io::ErrorCode::INVALID_DATASET);
+            EXPECT_TRUE(c0b->mask_path().empty());
+        }
+        // Size mismatch fails atomically without mutating any camera.
+        {
+            const std::vector<lfs::core::param::CameraMaskSpec> bad_specs{
+                {.camera = "cam0", .file = bad_size_path}};
+            const auto res = lfs::io::apply_camera_masks_to_cameras(cams, bad_specs, root, root / "images", true);
+            ASSERT_FALSE(res);
+            EXPECT_EQ(res.error().code, lfs::io::ErrorCode::MASK_SIZE_MISMATCH);
+            EXPECT_TRUE(c0b->mask_path().empty());
+            EXPECT_TRUE(c0a->extra_mask_paths().empty());
+        }
+
+        // Valid repeatable additive specs: cam0 gets per-frame + cam0_static + global; cam1 gets global only.
+        const std::vector<lfs::core::param::CameraMaskSpec> specs{
+            {.camera = "cam0", .file = cam0_mask_path},
+            {.camera = "", .file = global_mask_path},
+            {.camera = "cam0", .file = cam0_mask_path}, // duplicate is deduplicated
+        };
+        const auto applied = lfs::io::apply_camera_masks_to_cameras(cams, specs, root, root / "images", true);
+        ASSERT_TRUE(applied) << applied.error().format();
+        EXPECT_EQ(*applied, 3u);
+
+        EXPECT_EQ(c0a->mask_path(), frame_mask_path);
+        ASSERT_EQ(c0a->extra_mask_paths().size(), 2u);
+        EXPECT_EQ(c0a->extra_mask_paths()[0], cam0_mask_path);
+        EXPECT_EQ(c0a->extra_mask_paths()[1], global_mask_path);
+
+        EXPECT_TRUE(c0b->mask_path().empty());
+        ASSERT_EQ(c0b->extra_mask_paths().size(), 2u);
+        EXPECT_EQ(c0b->extra_mask_paths()[0], cam0_mask_path);
+        EXPECT_EQ(c0b->extra_mask_paths()[1], global_mask_path);
+
+        EXPECT_TRUE(c1a->mask_path().empty());
+        ASSERT_EQ(c1a->extra_mask_paths().size(), 1u);
+        EXPECT_EQ(c1a->extra_mask_paths()[0], global_mask_path);
+
+        // Verify exact pixel-wise min across Camera::load_and_get_mask AND PipelinedDataLoader (both Continuous and ThreeClass).
+        for (const auto mode : {lfs::core::param::MaskMode::Ignore, lfs::core::param::MaskMode::SegmentAndIgnore}) {
+            SCOPED_TRACE(static_cast<int>(mode));
+            const auto sampling = mode == lfs::core::param::MaskMode::SegmentAndIgnore
+                                      ? MaskSampling::ThreeClass
+                                      : MaskSampling::Continuous;
+            const bool binarize = mode == lfs::core::param::MaskMode::Ignore;
+            const auto direct = c0a->load_and_get_mask(1, 0, false, binarize ? 0.5f : 0.0f, binarize, false, sampling)
+                                    .to(DataType::Float32)
+                                    .cpu()
+                                    .to_vector();
+            ASSERT_EQ(direct.size(), w * h);
+
+            auto ds = std::make_shared<lfs::training::CameraDataset>(
+                std::vector<std::shared_ptr<Camera>>{c0a}, lfs::training::DatasetConfig{});
+            lfs::training::PipelinedAuxiliaryImageConfig aux;
+            aux.load_masks = true;
+            aux.mask_mode = mode;
+            aux.mask_threshold = binarize ? 0.5f : 0.0f;
+            lfs::training::PipelinedDataLoader<lfs::training::InfiniteRandomSampler> loader(
+                ds, lfs::training::InfiniteRandomSampler(1, 11), config(), aux);
+            for (int visit = 0; visit < 2; ++visit) {
+                const auto ready = loader.next();
+                ASSERT_TRUE(ready);
+                ASSERT_TRUE(ready->mask);
+                const auto streamed = ready->mask->to(DataType::Float32).cpu().to_vector();
+                ASSERT_EQ(streamed.size(), w * h);
+                for (size_t i = 0; i < w * h; ++i) {
+                    EXPECT_NEAR(streamed[i], direct[i], 1e-4f) << "visit=" << visit << " idx=" << i;
+                }
+            }
+
+            // Check specific pixels representing each mask layer and their intersection:
+            // (4, 24): masked by per-frame mask -> 0
+            EXPECT_NEAR(direct[24 * w + 4], 0.0f, 1e-4f);
+            // (32, 4): masked by static cam0 mask -> 0
+            EXPECT_NEAR(direct[4 * w + 32], 0.0f, 1e-4f);
+            // (56, 24): masked by global static mask -> 0
+            EXPECT_NEAR(direct[24 * w + 56], 0.0f, 1e-4f);
+            // (32, 24): kept by all three -> 1
+            EXPECT_NEAR(direct[24 * w + 32], 1.0f, 1e-4f);
+            // (20, 24): per-frame=180/255 (segment band [128..250]), static=255, global=255 -> canonical 128/255 in ThreeClass, 1.0 when binarized@0.5
+            if (mode == lfs::core::param::MaskMode::SegmentAndIgnore) {
+                EXPECT_NEAR(direct[24 * w + 20], 128.0f / 255.0f, 2.0f / 255.0f);
+                // (20, 4): per-frame=180/255, static=0 -> min=0 (ignore beats segment)
+                EXPECT_NEAR(direct[4 * w + 20], 0.0f, 1e-4f);
+            } else {
+                EXPECT_NEAR(direct[24 * w + 20], 1.0f, 1e-4f);
+            }
+        }
+
+        // Verify inverted-mask polarity: min(1 - A, 1 - B) = 1 - max(A, B) matches between Camera and PipelinedDataLoader.
+        {
+            const auto direct_inv = c0a->load_and_get_mask(1, 0, true, 0.5f, true, false, MaskSampling::Continuous)
+                                        .to(DataType::Float32)
+                                        .cpu()
+                                        .to_vector();
+            ASSERT_EQ(direct_inv.size(), w * h);
+            auto ds = std::make_shared<lfs::training::CameraDataset>(
+                std::vector<std::shared_ptr<Camera>>{c0a}, lfs::training::DatasetConfig{});
+            lfs::training::PipelinedAuxiliaryImageConfig aux;
+            aux.load_masks = true;
+            aux.mask_mode = lfs::core::param::MaskMode::Ignore;
+            aux.invert_masks = true;
+            aux.mask_threshold = 0.5f;
+            lfs::training::PipelinedDataLoader<lfs::training::InfiniteRandomSampler> loader(
+                ds, lfs::training::InfiniteRandomSampler(1, 13), config(), aux);
+            for (int visit = 0; visit < 2; ++visit) {
+                const auto ready = loader.next();
+                ASSERT_TRUE(ready);
+                ASSERT_TRUE(ready->mask);
+                const auto streamed_inv = ready->mask->to(DataType::Float32).cpu().to_vector();
+                ASSERT_EQ(streamed_inv.size(), w * h);
+                for (size_t i = 0; i < w * h; ++i) {
+                    EXPECT_NEAR(streamed_inv[i], direct_inv[i], 1e-4f) << "inv visit=" << visit << " idx=" << i;
+                }
+            }
+            // Under invert_masks=true, raw 255 -> 0 (excluded) and raw 0 -> 1 (kept).
+            // (32, 24) is 255 in all three -> max=255 -> inverted=0.
+            EXPECT_NEAR(direct_inv[24 * w + 32], 0.0f, 1e-4f);
+            // (4, 4) is 0 in frame_mask & 0 in cam0_static, 255 in global_static -> max=255 -> inverted=0.
+            EXPECT_NEAR(direct_inv[4 * w + 4], 0.0f, 1e-4f);
+            // Only a pixel that is 0 in ALL masks stays 1 after invert; test that on c0b with a shared-0 mask.
+            std::vector<uint8_t> inv_a(w * h, 255), inv_b(w * h, 255);
+            for (size_t y = 0; y < 12; ++y)
+                for (size_t x = 0; x < 16; ++x) {
+                    inv_a[y * w + x] = 0;
+                    inv_b[y * w + x] = 0;
+                }
+            for (size_t y = 0; y < 12; ++y)
+                for (size_t x = 16; x < 32; ++x)
+                    inv_a[y * w + x] = 0; // only inv_a has 0 here; inv_b has 255 -> inverted min must be 0
+            const auto inv_a_path = temp.path / "inv_a.png";
+            const auto inv_b_path = temp.path / "inv_b.png";
+            ASSERT_TRUE(save_png(inv_a_path, inv_a.data(), w, h, 1, 8, 0));
+            ASSERT_TRUE(save_png(inv_b_path, inv_b.data(), w, h, 1, 8, 0));
+            auto ci = make_cam("cam0/0001.png", img_cam0_a, inv_a_path, 9, 1);
+            ci->set_extra_mask_paths({inv_b_path});
+            const auto inv_res = ci->load_and_get_mask(1, 0, true, 0.5f, true, false, MaskSampling::Continuous)
+                                     .to(DataType::Float32)
+                                     .cpu()
+                                     .to_vector();
+            EXPECT_NEAR(inv_res[4 * w + 4], 1.0f, 1e-4f);  // 0 in both -> 1 in both -> min=1
+            EXPECT_NEAR(inv_res[4 * w + 20], 0.0f, 1e-4f); // 0 in A, 255 in B -> 1 vs 0 -> min=0
+        }
+
+        // Verify flat multi-camera dataset matches COLMAP camera_id cleanly.
+        {
+            const auto flat_dir = root / "flat_images";
+            std::filesystem::create_directories(flat_dir);
+            const auto f1 = flat_dir / "rig_001.png";
+            const auto f2 = flat_dir / "rig_002.png";
+            ASSERT_TRUE(save_png(f1, rgb.data(), w, h, 3, 8, 0));
+            ASSERT_TRUE(save_png(f2, rgb.data(), w, h, 3, 8, 0));
+            auto fc1 = make_cam("rig_001.png", f1, {}, 0, 1);
+            auto fc2 = make_cam("rig_002.png", f2, {}, 1, 2);
+            std::vector<std::shared_ptr<Camera>> flat_cams{fc1, fc2};
+            const std::vector<lfs::core::param::CameraMaskSpec> flat_specs{
+                {.camera = "1", .file = cam0_mask_path}};
+            const auto ok = lfs::io::apply_camera_masks_to_cameras(flat_cams, flat_specs, root, flat_dir, true);
+            ASSERT_TRUE(ok) << ok.error().format();
+            EXPECT_EQ(*ok, 1u);
+            EXPECT_TRUE(fc1->mask_path().empty());
+            ASSERT_EQ(fc1->extra_mask_paths().size(), 1u);
+            EXPECT_EQ(fc1->extra_mask_paths()[0], cam0_mask_path);
+            EXPECT_TRUE(fc2->mask_path().empty());
+            EXPECT_TRUE(fc2->extra_mask_paths().empty());
+        }
+
+        // Verify attaching an in-memory Float32 mask AFTER static camera masks keeps static masks
+        // additive AND preserves exact 0.5f threshold semantics without byte truncation under fill_masked_rgb.
+        {
+            auto cm = make_cam("cam0/0002.png", img_cam0_b, {}, 10, 1);
+            cm->set_extra_mask_paths({cam0_mask_path});
+            // In-memory mask: 0.5f everywhere except bottom 12 rows (0.0f).
+            std::vector<float> mem_vals(w * h, 0.5f);
+            for (size_t y = h - 12; y < h; ++y)
+                for (size_t x = 0; x < w; ++x)
+                    mem_vals[y * w + x] = 0.0f;
+            cm->set_mask_tensor(Tensor::from_vector(mem_vals, TensorShape{h, w}, Device::CPU));
+
+            const auto direct = cm->load_and_get_mask(1, 0, false, 0.5f, true, false, MaskSampling::Continuous)
+                                    .to(DataType::Float32)
+                                    .cpu()
+                                    .to_vector();
+            ASSERT_EQ(direct.size(), w * h);
+            EXPECT_NEAR(direct[4 * w + 32], 0.0f, 1e-4f);       // masked by static cam0 mask (top strip)
+            EXPECT_NEAR(direct[(h - 4) * w + 32], 0.0f, 1e-4f); // masked by in-memory mask (bottom strip)
+            EXPECT_NEAR(direct[24 * w + 32], 1.0f, 1e-4f);      // 0.5f >= 0.5f threshold -> kept!
+
+            auto ds = std::make_shared<lfs::training::CameraDataset>(
+                std::vector<std::shared_ptr<Camera>>{cm}, lfs::training::DatasetConfig{});
+            lfs::training::PipelinedAuxiliaryImageConfig aux;
+            aux.load_masks = true;
+            aux.fill_masked_rgb = true;
+            aux.mask_mode = lfs::core::param::MaskMode::Ignore;
+            aux.mask_threshold = 0.5f;
+            lfs::training::PipelinedDataLoader<lfs::training::InfiniteRandomSampler> loader(
+                ds, lfs::training::InfiniteRandomSampler(1, 17), config(), aux);
+            std::vector<float> first_rgb;
+            for (int visit = 0; visit < 2; ++visit) {
+                const auto ready = loader.next();
+                ASSERT_TRUE(ready);
+                ASSERT_TRUE(ready->mask);
+                const auto streamed_mask = ready->mask->to(DataType::Float32).cpu().to_vector();
+                ASSERT_EQ(streamed_mask.size(), w * h);
+                EXPECT_NEAR(streamed_mask[4 * w + 32], 0.0f, 1e-4f) << "visit=" << visit;
+                EXPECT_NEAR(streamed_mask[(h - 4) * w + 32], 0.0f, 1e-4f) << "visit=" << visit;
+                EXPECT_NEAR(streamed_mask[24 * w + 32], 1.0f, 1e-4f) << "visit=" << visit;
+                const auto rgb_vec = ready->data.image.to(DataType::Float32).cpu().to_vector();
+                if (visit == 0) {
+                    first_rgb = rgb_vec;
+                } else {
+                    ASSERT_EQ(rgb_vec.size(), first_rgb.size());
+                    for (size_t i = 0; i < rgb_vec.size(); ++i)
+                        EXPECT_NEAR(rgb_vec[i], first_rgb[i], 1e-4f) << "rgb parity idx=" << i;
+                }
+            }
+        }
+
+        // Verify resized (resize_factor=2) cold vs cached RGB fill parity with stacked masks.
+        {
+            lfs::training::DatasetConfig ds_cfg;
+            ds_cfg.resize_factor = 2;
+            auto ds = std::make_shared<lfs::training::CameraDataset>(
+                std::vector<std::shared_ptr<Camera>>{c0a}, ds_cfg);
+            lfs::training::PipelinedAuxiliaryImageConfig aux;
+            aux.load_masks = true;
+            aux.fill_masked_rgb = true;
+            aux.mask_mode = lfs::core::param::MaskMode::Ignore;
+            aux.mask_threshold = 0.5f;
+            const auto direct_half = c0a->load_and_get_mask(2, 0, false, 0.5f, true, false, MaskSampling::Continuous)
+                                         .to(DataType::Float32)
+                                         .cpu()
+                                         .to_vector();
+            lfs::training::PipelinedDataLoader<lfs::training::InfiniteRandomSampler> loader(
+                ds, lfs::training::InfiniteRandomSampler(1, 19), config(), aux);
+            std::vector<float> cold_rgb;
+            for (int visit = 0; visit < 2; ++visit) {
+                const auto ready = loader.next();
+                ASSERT_TRUE(ready);
+                ASSERT_TRUE(ready->mask);
+                const auto streamed_mask = ready->mask->to(DataType::Float32).cpu().to_vector();
+                ASSERT_EQ(streamed_mask.size(), direct_half.size());
+                for (size_t i = 0; i < direct_half.size(); ++i)
+                    EXPECT_NEAR(streamed_mask[i], direct_half[i], 1e-4f) << "visit=" << visit << " idx=" << i;
+                const auto rgb_vec = ready->data.image.to(DataType::Float32).cpu().to_vector();
+                if (visit == 0) {
+                    cold_rgb = rgb_vec;
+                } else {
+                    ASSERT_EQ(rgb_vec.size(), cold_rgb.size());
+                    for (size_t i = 0; i < rgb_vec.size(); ++i)
+                        EXPECT_NEAR(rgb_vec[i], cold_rgb[i], 1e-4f) << "resized rgb parity idx=" << i;
+                }
+            }
+        }
+
+        // Verify missing extra mask file fails loudly even after warming Camera::_cached_mask,
+        // and in-place replacement invalidates Camera::_cached_mask (both primary & extra) and PipelinedDataLoader.
+        {
+            const auto live_primary = temp.path / "live_primary.png";
+            const auto live_extra = temp.path / "live_extra.png";
+            ASSERT_TRUE(save_png(live_primary, frame_mask.data(), w, h, 1, 8, 0));
+            ASSERT_TRUE(save_png(live_extra, cam0_static.data(), w, h, 1, 8, 0));
+            auto cv = make_cam("cam0/0002.png", img_cam0_b, live_primary, 11, 1);
+            cv->set_extra_mask_paths({live_extra});
+            const auto first = cv->load_and_get_mask(1, 0, false, 0.5f, true, false, MaskSampling::Continuous)
+                                   .to(DataType::Float32)
+                                   .cpu()
+                                   .to_vector();
+            EXPECT_NEAR(first[24 * w + 4], 0.0f, 1e-4f);  // left strip masked by primary
+            EXPECT_NEAR(first[4 * w + 32], 0.0f, 1e-4f);  // top strip masked by extra
+            EXPECT_NEAR(first[24 * w + 32], 1.0f, 1e-4f); // middle kept initially
+
+            // Warm a SINGLE PipelinedDataLoader's hot cache on the initial stack, replace BOTH
+            // masks in place while the loader is live, and verify the SAME loader invalidates
+            // its hot cache and yields the updated all-white mask (and Camera::_cached_mask too).
+            auto ds = std::make_shared<lfs::training::CameraDataset>(
+                std::vector<std::shared_ptr<Camera>>{cv}, lfs::training::DatasetConfig{});
+            lfs::training::PipelinedAuxiliaryImageConfig aux;
+            aux.load_masks = true;
+            aux.fill_masked_rgb = true;
+            aux.mask_mode = lfs::core::param::MaskMode::Ignore;
+            aux.mask_threshold = 0.5f;
+            auto live_cfg = config();
+            live_cfg.prefetch_count = 1;
+            lfs::training::PipelinedDataLoader<lfs::training::InfiniteRandomSampler> loader(
+                ds, lfs::training::InfiniteRandomSampler(1, 23), live_cfg, aux);
+            for (int visit = 0; visit < 2; ++visit) {
+                const auto sample = loader.next();
+                ASSERT_TRUE(sample && sample->mask);
+                const auto m = sample->mask->to(DataType::Float32).cpu().to_vector();
+                EXPECT_NEAR(m[24 * w + 4], 0.0f, 1e-4f) << "visit=" << visit;
+                EXPECT_NEAR(m[4 * w + 32], 0.0f, 1e-4f) << "visit=" << visit;
+            }
+
+            // Step 1: Replace ONLY the primary mask in place; extra mask must still mask top strip.
+            std::vector<uint8_t> all_white(w * h, 255);
+            ASSERT_TRUE(save_png(live_primary, all_white.data(), w, h, 1, 8, 0));
+            std::filesystem::last_write_time(
+                live_primary,
+                std::filesystem::last_write_time(live_primary) + std::chrono::seconds(2));
+
+            const auto primary_only = cv->load_and_get_mask(1, 0, false, 0.5f, true, false, MaskSampling::Continuous)
+                                          .to(DataType::Float32)
+                                          .cpu()
+                                          .to_vector();
+            EXPECT_NEAR(primary_only[24 * w + 4], 1.0f, 1e-4f); // primary updated
+            EXPECT_NEAR(primary_only[4 * w + 32], 0.0f, 1e-4f); // extra still masks top strip
+
+            bool observed_primary_only = false;
+            for (int attempt = 0; attempt < 16; ++attempt) {
+                const auto sample = loader.next();
+                ASSERT_TRUE(sample && sample->mask);
+                const auto m = sample->mask->to(DataType::Float32).cpu().to_vector();
+                if (m[24 * w + 4] > 0.99f && m[4 * w + 32] < 0.01f) {
+                    observed_primary_only = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(observed_primary_only);
+
+            // Step 2: Now replace ONLY the extra mask in place; both strips must become 1.0f.
+            ASSERT_TRUE(save_png(live_extra, all_white.data(), w, h, 1, 8, 0));
+            std::filesystem::last_write_time(
+                live_extra,
+                std::filesystem::last_write_time(live_extra) + std::chrono::seconds(2));
+
+            const auto updated = cv->load_and_get_mask(1, 0, false, 0.5f, true, false, MaskSampling::Continuous)
+                                     .to(DataType::Float32)
+                                     .cpu()
+                                     .to_vector();
+            EXPECT_NEAR(updated[24 * w + 4], 1.0f, 1e-4f);
+            EXPECT_NEAR(updated[4 * w + 32], 1.0f, 1e-4f);
+
+            bool observed_fresh = false;
+            for (int attempt = 0; attempt < 16; ++attempt) {
+                const auto sample = loader.next();
+                ASSERT_TRUE(sample && sample->mask);
+                const auto m = sample->mask->to(DataType::Float32).cpu().to_vector();
+                if (m[24 * w + 4] > 0.99f && m[4 * w + 32] > 0.99f) {
+                    observed_fresh = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(observed_fresh);
+
+            // Deleting the cached static file must throw immediately instead of serving _cached_mask.
+            ASSERT_TRUE(std::filesystem::remove(live_extra));
+            EXPECT_TRUE(cv->has_mask());
+            EXPECT_THROW(
+                (void)cv->load_and_get_mask(1, 0, false, 0.5f, true, false, MaskSampling::Continuous),
+                std::runtime_error);
+        }
+
+        // Verify independent static ownership: if a static spec matches the existing primary file,
+        // attaching an in-memory mask later must still preserve the static mask layer.
+        {
+            auto cs = make_cam("cam0/0001.png", img_cam0_a, frame_mask_path, 12, 1);
+            std::vector<std::shared_ptr<Camera>> single{cs};
+            const std::vector<lfs::core::param::CameraMaskSpec> same_as_primary{
+                {.camera = "cam0", .file = frame_mask_path}};
+            const auto res = lfs::io::apply_camera_masks_to_cameras(single, same_as_primary, root, root / "images", true);
+            ASSERT_TRUE(res) << res.error().format();
+            ASSERT_EQ(cs->extra_mask_paths().size(), 1u);
+            EXPECT_EQ(cs->extra_mask_paths()[0], frame_mask_path);
+
+            // Attach an all-white in-memory mask; static frame_mask_path (left strip masked) must still apply.
+            cs->set_mask_tensor(Tensor::full(TensorShape{h, w}, 1.0f, Device::CPU));
+            const auto combined = cs->load_and_get_mask(1, 0, false, 0.5f, true, false, MaskSampling::Continuous)
+                                      .to(DataType::Float32)
+                                      .cpu()
+                                      .to_vector();
+            EXPECT_NEAR(combined[24 * w + 4], 0.0f, 1e-4f);  // still masked by static layer
+            EXPECT_NEAR(combined[24 * w + 32], 1.0f, 1e-4f); // kept by both
+        }
     }
 } // namespace

@@ -6996,4 +6996,128 @@ namespace {
         trainer.shutdown();
     }
 
+    TEST(CheckpointResumeRoundtripTest, CameraMaskOverrideModeResolutionOnCheckpointLoad) {
+        using lfs::core::param::MaskMode;
+
+        const auto temp_dir = std::filesystem::temp_directory_path() / "lfs_ckpt_camera_mask_mode_resolution";
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        std::filesystem::create_directories(temp_dir / "checkpoints");
+        struct Cleanup {
+            std::filesystem::path p;
+            ~Cleanup() {
+                std::error_code cleanup_ec;
+                std::filesystem::remove_all(p, cleanup_ec);
+            }
+        } cleanup{temp_dir};
+
+        const auto save_ckpt = [&](const std::filesystem::path& dir, const MaskMode saved_mode) {
+            std::filesystem::create_directories(dir / "checkpoints");
+            lfs::core::param::TrainingParameters params;
+            params.dataset.output_path = dir;
+            params.optimization.strategy = "mcmc";
+            params.optimization.max_cap = 64;
+            params.optimization.mask_mode = saved_mode;
+            auto model = make_checkpoint_test_splat(16, lfs::core::Device::CUDA, 1);
+            lfs::training::MCMC strategy(*model);
+            strategy.initialize(params.optimization);
+            const auto wrote = lfs::test::write_checkpoint_fixture(dir, 10, strategy, params, nullptr, nullptr, nullptr);
+            EXPECT_TRUE(wrote.has_value()) << (wrote ? "" : wrote.error());
+            return lfs::test::checkpoint_fixture_path(dir);
+        };
+
+        const auto none_ckpt = save_ckpt(temp_dir / "none_ckpt", MaskMode::None);
+        const auto seg_ckpt = save_ckpt(temp_dir / "seg_ckpt", MaskMode::Segment);
+
+        // 1) Resuming a MaskMode::None checkpoint with --camera-mask activates Ignore automatically.
+        {
+            auto model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA, 1);
+            lfs::training::MCMC strategy(*model);
+            lfs::core::param::TrainingParameters load_params;
+            load_params.optimization.strategy = "mcmc";
+            load_params.overrides.dataset_json = R"({"camera_masks":[{"camera":"","file":"/tmp/outline.png"}]})";
+            strategy.initialize(load_params.optimization);
+            const auto res = lfs::training::load_checkpoint(none_ckpt, strategy, load_params, nullptr, nullptr, nullptr);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            EXPECT_EQ(load_params.optimization.mask_mode, MaskMode::Ignore);
+            ASSERT_EQ(load_params.dataset.camera_masks.size(), 1u);
+        }
+
+        // 2) Resuming a MaskMode::Segment checkpoint with --camera-mask preserves Segment.
+        {
+            auto model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA, 1);
+            lfs::training::MCMC strategy(*model);
+            lfs::core::param::TrainingParameters load_params;
+            load_params.optimization.strategy = "mcmc";
+            load_params.overrides.dataset_json = R"({"camera_masks":[{"camera":"","file":"/tmp/outline.png"}]})";
+            strategy.initialize(load_params.optimization);
+            const auto res = lfs::training::load_checkpoint(seg_ckpt, strategy, load_params, nullptr, nullptr, nullptr);
+            ASSERT_TRUE(res.has_value()) << res.error();
+            EXPECT_EQ(load_params.optimization.mask_mode, MaskMode::Segment);
+        }
+
+        // 3) Explicit --mask-mode none combined with --camera-mask is rejected after checkpoint merge.
+        {
+            auto model = make_checkpoint_test_splat(1, lfs::core::Device::CUDA, 1);
+            lfs::training::MCMC strategy(*model);
+            lfs::core::param::TrainingParameters load_params;
+            load_params.optimization.strategy = "mcmc";
+            load_params.overrides.dataset_json = R"({"camera_masks":[{"camera":"","file":"/tmp/outline.png"}]})";
+            load_params.overrides.optimization_json = R"({"mask_mode":"none"})";
+            strategy.initialize(load_params.optimization);
+            const auto res = lfs::training::load_checkpoint(seg_ckpt, strategy, load_params, nullptr, nullptr, nullptr);
+            ASSERT_FALSE(res.has_value());
+            EXPECT_NE(res.error().find("cannot be combined"), std::string::npos) << res.error();
+        }
+    }
+
+    TEST(TrainerBackgroundEnclosureTest, CameraMaskNoneClearsImplicitMaskModeOnTrainerCheckpointResume) {
+        using Access = lfs::training::TrainerBackgroundTestAccess;
+        using lfs::core::param::BackgroundMode;
+        using lfs::core::param::MaskMode;
+
+        SyntheticLidarBoxFixture fixture("camera-mask-none-resume", /*include_ceiling=*/false);
+        const auto static_mask = fixture.temp_dir.path / "outline.png";
+        {
+            std::vector<uint8_t> white(128 * 128, 255);
+            ASSERT_TRUE(lfs::core::save_png(static_mask, white.data(), 128, 128, 1, 8, 0));
+        }
+
+        const auto masked_ckpt = fixture.temp_dir.path / "masked_by_camera_mask.resume";
+        {
+            lfs::core::Scene scene;
+            fixture.populate_scene(scene, /*include_ceiling=*/false, /*include_lidar_cloud=*/false);
+            for (const auto& cam : scene.getAllCameras())
+                cam->set_extra_mask_paths({static_mask});
+            auto params = fixture.make_params(2, /*lidar=*/false, BackgroundMode::SolidColor);
+            params.dataset.camera_masks = {lfs::core::param::CameraMaskSpec{.camera = "", .file = static_mask}};
+            params.optimization.mask_mode = MaskMode::Ignore;
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            ASSERT_TRUE(trainer.train());
+            const auto wrote = Access::write_checkpoint(trainer, masked_ckpt, 2);
+            ASSERT_TRUE(wrote) << wrote.error();
+            trainer.shutdown();
+        }
+
+        // Resuming with --camera-mask=none (no other masks) must succeed and disable implicit mask mode
+        // even after Trainer::load_checkpoint restores saved optimization parameters.
+        {
+            lfs::core::Scene scene;
+            fixture.populate_scene(scene, /*include_ceiling=*/false, /*include_lidar_cloud=*/false);
+            auto params = fixture.make_params(4, /*lidar=*/false, BackgroundMode::SolidColor);
+            params.cli_iterations_set = true;
+            params.optimization.mask_mode = MaskMode::Ignore;
+            params.overrides.dataset_json = R"({"camera_masks":[]})";
+            lfs::training::Trainer trainer(scene);
+            ASSERT_TRUE(trainer.initialize(params));
+            EXPECT_EQ(trainer.getParams().optimization.mask_mode, MaskMode::None);
+            const auto restored = trainer.load_checkpoint(masked_ckpt);
+            ASSERT_TRUE(restored) << restored.error();
+            EXPECT_EQ(trainer.getParams().optimization.mask_mode, MaskMode::None);
+            EXPECT_TRUE(trainer.getParams().dataset.camera_masks.empty());
+            trainer.shutdown();
+        }
+    }
+
 } // namespace

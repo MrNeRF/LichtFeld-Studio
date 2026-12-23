@@ -25,9 +25,14 @@ namespace lfs::io {
     namespace {
 
         [[nodiscard]] bool needs_mask_discovery(const lfs::core::Camera& cam) {
-            return !cam.has_mask() &&
-                   !cam.mask_asset_uuid().has_value() &&
-                   (!cam.image_name().empty() || !cam.image_path().empty());
+            if (cam.has_in_memory_mask() || cam.mask_asset_uuid().has_value())
+                return false;
+            if (cam.image_name().empty() && cam.image_path().empty())
+                return false;
+            if (cam.mask_path().empty())
+                return true;
+            std::error_code ec;
+            return !lfs::core::native_fs::is_regular_file(cam.mask_path(), ec) || ec;
         }
 
         [[nodiscard]] std::string format_ambiguous_mask_message(

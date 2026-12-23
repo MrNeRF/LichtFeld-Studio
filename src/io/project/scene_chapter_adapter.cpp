@@ -232,6 +232,10 @@ namespace lfs::io::project {
             result.image_name = camera.image_name();
             result.image_path = lfs::core::path_to_utf8(camera.image_path());
             result.mask_path = lfs::core::path_to_utf8(camera.mask_path());
+            for (const auto& extra : camera.extra_mask_paths()) {
+                if (!extra.empty())
+                    result.extra_mask_paths.push_back(lfs::core::path_to_utf8(extra));
+            }
             result.mask_asset_uuid = camera.mask_asset_uuid();
             if (result.mask_asset_uuid)
                 result.mask_path.clear();
@@ -497,6 +501,16 @@ namespace lfs::io::project {
                 }
             }
             camera->set_image_dimensions(value.image_width, value.image_height);
+            if (!value.extra_mask_paths.empty()) {
+                std::vector<std::filesystem::path> extras;
+                extras.reserve(value.extra_mask_paths.size());
+                for (const auto& extra : value.extra_mask_paths) {
+                    if (!extra.empty())
+                        extras.push_back(lfs::core::utf8_to_path(extra));
+                }
+                if (!extras.empty())
+                    camera->set_extra_mask_paths(std::move(extras));
+            }
             camera->set_has_alpha(value.has_alpha);
             camera->set_has_image(value.has_image);
             camera->set_capture_seconds(value.capture_seconds);

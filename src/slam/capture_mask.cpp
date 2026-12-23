@@ -8,13 +8,16 @@
 
 #include <core/image_io.hpp>
 #include <core/native_fs.hpp>
+#include <core/path_utils.hpp>
 #include <core/slam_capture_path.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <charconv>
 #include <cmath>
 #include <cstring>
+#include <format>
 #include <memory>
 
 namespace lfs::slam {
@@ -22,7 +25,7 @@ namespace lfs::slam {
         [[nodiscard]] bool isValidCpuMaskU8(const core::Tensor& t) noexcept {
             return t.is_valid() && t.device() == core::Device::CPU &&
                    t.dtype() == core::DataType::UInt8 && t.ndim() == 2 &&
-                   t.shape()[0] > 0 && t.shape()[1] > 0;
+                   t.is_contiguous() && t.shape()[0] > 0 && t.shape()[1] > 0;
         }
 
         [[nodiscard]] bool sampleTensorMaskClear(const core::Tensor& mask,
@@ -197,6 +200,38 @@ namespace lfs::slam {
                 }
             }
         }
+        [[nodiscard]] std::optional<core::Tensor> loadExternalBinaryMaskU8(const std::filesystem::path& image_path) {
+            if (image_path.empty())
+                return std::nullopt;
+            std::error_code ec;
+            if (!core::native_fs::is_regular_file(image_path, ec))
+                return std::nullopt;
+            try {
+                auto [raw, mw, mh, mc] = core::load_image(image_path);
+                const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(raw, core::free_image);
+                if (!raw || mw <= 0 || mh <= 0 || mc < 1)
+                    return std::nullopt;
+                auto mask = core::Tensor::empty({static_cast<size_t>(mh), static_cast<size_t>(mw)},
+                                                core::Device::CPU, core::DataType::UInt8);
+                uint8_t* dst = mask.ptr<uint8_t>();
+                const size_t n = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+                for (size_t i = 0; i < n; ++i) {
+                    const size_t base = i * static_cast<size_t>(mc);
+                    const uint8_t luma =
+                        mc >= 3 ? static_cast<uint8_t>(
+                                      (77 * static_cast<int>(raw[base]) + 150 * static_cast<int>(raw[base + 1]) +
+                                       29 * static_cast<int>(raw[base + 2])) >>
+                                      8)
+                                : raw[base];
+                    dst[i] = luma > 127 ? 255 : 0;
+                }
+                return mask;
+            } catch (...) {
+                // LFS-CENSUS-OK(empty-catch): corrupt/unreadable external mask image is ignored safely
+                return std::nullopt;
+            }
+        }
+
     } // namespace
 
     CaptureMaskSpec CaptureMaskSpec::clone() const {
@@ -216,6 +251,12 @@ namespace lfs::slam {
         copy.external_static_lens_valid_mask.resize(external_static_lens_valid_mask.size());
         for (size_t i = 0; i < external_static_lens_valid_mask.size(); ++i)
             copy.external_static_lens_valid_mask[i] = clone_tensor(external_static_lens_valid_mask[i]);
+        copy.extra_external_static_lens_masks.resize(extra_external_static_lens_masks.size());
+        for (size_t i = 0; i < extra_external_static_lens_masks.size(); ++i) {
+            copy.extra_external_static_lens_masks[i].reserve(extra_external_static_lens_masks[i].size());
+            for (const auto& layer : extra_external_static_lens_masks[i])
+                copy.extra_external_static_lens_masks[i].push_back(clone_tensor(layer));
+        }
         copy.clip_masks.reserve(clip_masks.size());
         for (const auto& cm : clip_masks)
             copy.clip_masks.push_back({cm.lens, cm.first, cm.stop, clone_tensor(cm.valid)});
@@ -256,6 +297,8 @@ namespace lfs::slam {
             static_lens_unmask_mask.resize(target);
         if (external_static_lens_valid_mask.size() < target)
             external_static_lens_valid_mask.resize(target);
+        if (extra_external_static_lens_masks.size() < target)
+            extra_external_static_lens_masks.resize(target);
         if (frame_valid_masks.size() < target)
             frame_valid_masks.resize(target);
         if (frame_mask_paths.size() < target)
@@ -267,27 +310,27 @@ namespace lfs::slam {
     bool CaptureMaskSpec::setStaticLensMaskFromFile(const size_t lens, const std::filesystem::path& image_path) {
         if (lens >= kMaxMaskLenses || image_path.empty())
             return false;
-        std::error_code ec;
-        if (!core::native_fs::is_regular_file(image_path, ec))
+        auto mask = loadExternalBinaryMaskU8(image_path);
+        if (!mask)
             return false;
-        try {
-            auto [raw, mw, mh, mc] = core::load_image(image_path);
-            const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(raw, core::free_image);
-            if (!raw || mw <= 0 || mh <= 0 || mc < 1)
-                return false;
-            auto mask = core::Tensor::empty({static_cast<size_t>(mh), static_cast<size_t>(mw)},
-                                            core::Device::CPU, core::DataType::UInt8);
-            uint8_t* dst = mask.ptr<uint8_t>();
-            const size_t n = static_cast<size_t>(mw) * static_cast<size_t>(mh);
-            for (size_t i = 0; i < n; ++i)
-                dst[i] = raw[i * static_cast<size_t>(mc)] > 127 ? 255 : 0;
-            ensureLensCount(lens + 1);
-            external_static_lens_valid_mask[lens] = std::move(mask);
-            return true;
-        } catch (...) {
-            // LFS-CENSUS-OK(empty-catch): corrupt/unreadable external mask image is ignored safely
+        ensureLensCount(lens + 1);
+        external_static_lens_valid_mask[lens] = std::move(*mask);
+        extra_external_static_lens_masks[lens].clear();
+        return true;
+    }
+
+    bool CaptureMaskSpec::addStaticLensMaskFromFile(const size_t lens, const std::filesystem::path& image_path) {
+        if (lens >= kMaxMaskLenses || image_path.empty())
             return false;
-        }
+        ensureLensCount(lens + 1);
+        if (!isValidCpuMaskU8(external_static_lens_valid_mask[lens]))
+            return setStaticLensMaskFromFile(lens, image_path);
+
+        auto mask = loadExternalBinaryMaskU8(image_path);
+        if (!mask)
+            return false;
+        extra_external_static_lens_masks[lens].push_back(std::move(*mask));
+        return true;
     }
 
     size_t CaptureMaskSpec::loadFrameMasksFromDirectory(const size_t lens, const std::filesystem::path& dir_path) {
@@ -332,7 +375,9 @@ namespace lfs::slam {
         const auto raw_has = [this](const size_t l) noexcept {
             const bool has_static = l < static_lens_valid_mask.size() && isValidCpuMaskU8(static_lens_valid_mask[l]);
             const bool has_ext_static =
-                l < external_static_lens_valid_mask.size() && isValidCpuMaskU8(external_static_lens_valid_mask[l]);
+                (l < external_static_lens_valid_mask.size() && isValidCpuMaskU8(external_static_lens_valid_mask[l])) ||
+                (l < extra_external_static_lens_masks.size() &&
+                 std::ranges::any_of(extra_external_static_lens_masks[l], isValidCpuMaskU8));
             const bool has_frame = l < frame_valid_masks.size() && !frame_valid_masks[l].empty();
             const bool has_path = l < frame_mask_paths.size() && !frame_mask_paths[l].empty();
             const bool has_automatic = l < automatic_masks.size() && !automatic_masks[l].empty();
@@ -434,6 +479,12 @@ namespace lfs::slam {
             isValidCpuMaskU8(external_static_lens_valid_mask[src_lens]) &&
             !sampleTensorMaskClear(external_static_lens_valid_mask[src_lens], u_norm, v_norm, ref_w, clearance_px))
             return false;
+        if (src_lens < extra_external_static_lens_masks.size()) {
+            for (const auto& layer : extra_external_static_lens_masks[src_lens]) {
+                if (isValidCpuMaskU8(layer) && !sampleTensorMaskClear(layer, u_norm, v_norm, ref_w, clearance_px))
+                    return false;
+            }
+        }
         const auto* frame = frameMask(lens, source_frame_index);
         if (frame && !sampleTensorMaskClear(frame->valid, u_norm, v_norm, ref_w, clearance_px))
             return false;
@@ -483,6 +534,14 @@ namespace lfs::slam {
             const auto& m = external_static_lens_valid_mask[src_lens];
             applyMaskAndNearest(out.data(), lw, lh, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        if (src_lens < extra_external_static_lens_masks.size()) {
+            for (const auto& m : extra_external_static_lens_masks[src_lens]) {
+                if (isValidCpuMaskU8(m)) {
+                    applyMaskAndNearest(out.data(), lw, lh, m.ptr<uint8_t>(),
+                                        static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+                }
+            }
         }
         const core::Tensor* clip_unmask = clipUnmaskMask(lens, source_frame_index);
         const core::Tensor* static_unmask =
@@ -542,8 +601,10 @@ namespace lfs::slam {
         const auto* frame = frameMask(lens, source_frame_index);
         const bool has_frame_tensor = frame && isValidCpuMaskU8(frame->valid);
         const bool has_ext_static =
-            src_lens < external_static_lens_valid_mask.size() &&
-            isValidCpuMaskU8(external_static_lens_valid_mask[src_lens]);
+            (src_lens < external_static_lens_valid_mask.size() &&
+             isValidCpuMaskU8(external_static_lens_valid_mask[src_lens])) ||
+            (src_lens < extra_external_static_lens_masks.size() &&
+             std::ranges::any_of(extra_external_static_lens_masks[src_lens], isValidCpuMaskU8));
         const bool has_static = !(has_frame_tensor && frame->replaces_static) &&
                                 src_lens < static_lens_valid_mask.size() &&
                                 isValidCpuMaskU8(static_lens_valid_mask[src_lens]);
@@ -578,10 +639,19 @@ namespace lfs::slam {
             }
         }
 
-        if (has_ext_static) {
+        if (src_lens < external_static_lens_valid_mask.size() &&
+            isValidCpuMaskU8(external_static_lens_valid_mask[src_lens])) {
             const auto& m = external_static_lens_valid_mask[src_lens];
             applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
                                 static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+        }
+        if (src_lens < extra_external_static_lens_masks.size()) {
+            for (const auto& m : extra_external_static_lens_masks[src_lens]) {
+                if (isValidCpuMaskU8(m)) {
+                    applyMaskAndNearest(dst, native_w, native_h, m.ptr<uint8_t>(),
+                                        static_cast<int>(m.shape()[1]), static_cast<int>(m.shape()[0]));
+                }
+            }
         }
 
         const core::Tensor* clip_unmask = clipUnmaskMask(lens, source_frame_index);
@@ -1279,6 +1349,102 @@ namespace lfs::slam {
             apply_automatic(automatic_only->ptr<uint8_t>(), work_w, work_h);
         }
         return out;
+    }
+
+    lfs::Result<size_t> resolveSlamCameraMaskTarget(
+        const std::string_view camera,
+        const size_t lens_count,
+        const std::span<const std::string> lens_names,
+        const std::span<const std::filesystem::path> lens_paths) {
+        const auto fail = [](std::string message) -> lfs::Result<size_t> {
+            return lfs::make_error({
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::IO,
+                .user_message = std::move(message),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        };
+        if (lens_count == 0)
+            return fail("SLAM capture has no active lenses");
+        const size_t active_lenses = std::min(lens_count, CaptureMaskSpec::kMaxMaskLenses);
+
+        std::vector<size_t> name_matches;
+        const size_t name_limit = std::min(lens_names.size(), active_lenses);
+        for (size_t i = 0; i < name_limit; ++i) {
+            if (!lens_names[i].empty() && lens_names[i] == camera)
+                name_matches.push_back(i);
+        }
+        if (name_matches.size() == 1)
+            return name_matches.front();
+        if (name_matches.size() > 1) {
+            return fail(std::format(
+                "Ambiguous SLAM camera selector '{}' matches {} lenses", camera, name_matches.size()));
+        }
+
+        std::vector<size_t> path_matches;
+        const size_t path_limit = std::min(lens_paths.size(), active_lenses);
+        for (size_t i = 0; i < path_limit; ++i) {
+            if (lens_paths[i].empty())
+                continue;
+            const auto stem = core::path_to_utf8(lens_paths[i].stem());
+            const auto filename = core::path_to_utf8(lens_paths[i].filename());
+            const auto parent = core::path_to_utf8(lens_paths[i].parent_path().filename());
+            if ((!stem.empty() && camera == stem) ||
+                (!filename.empty() && camera == filename) ||
+                (!parent.empty() && camera == parent)) {
+                path_matches.push_back(i);
+            }
+        }
+        if (path_matches.size() == 1)
+            return path_matches.front();
+        if (path_matches.size() > 1) {
+            return fail(std::format(
+                "Ambiguous SLAM camera selector '{}' matches {} capture sources", camera, path_matches.size()));
+        }
+
+        std::string lower(camera);
+        std::ranges::transform(lower, lower.begin(), [](const unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (lower == "front" || lower == "left") {
+            if (active_lenses == 2)
+                return size_t{0};
+            return fail(std::format(
+                "SLAM camera selector '{}' requires a 2-lens capture (capture has {} lens(es))",
+                camera, active_lenses));
+        }
+        if (lower == "back" || lower == "rear" || lower == "right") {
+            if (active_lenses == 2)
+                return size_t{1};
+            return fail(std::format(
+                "SLAM camera selector '{}' requires a 2-lens capture (capture has {} lens(es))",
+                camera, active_lenses));
+        }
+
+        std::string_view digits = lower;
+        for (const std::string_view prefix : {"lens_", "lens", "cam_", "cam"}) {
+            if (digits.starts_with(prefix)) {
+                digits.remove_prefix(prefix.size());
+                break;
+            }
+        }
+        if (!digits.empty() && std::ranges::all_of(digits, [](const char c) {
+                return std::isdigit(static_cast<unsigned char>(c)) != 0;
+            })) {
+            size_t idx = 0;
+            auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), idx);
+            if (ec == std::errc{} && ptr == digits.data() + digits.size()) {
+                if (idx < active_lenses)
+                    return idx;
+                return fail(std::format(
+                    "SLAM camera selector '{}' targets lens {}, but capture has only {} lens(es)",
+                    camera, idx, active_lenses));
+            }
+        }
+
+        return fail(std::format(
+            "Unknown SLAM camera selector '{}' (capture has {} lens(es); use 0..{}, lens0/cam0, or omit CAMERA: for all lenses)",
+            camera, active_lenses, active_lenses - 1));
     }
 
 } // namespace lfs::slam

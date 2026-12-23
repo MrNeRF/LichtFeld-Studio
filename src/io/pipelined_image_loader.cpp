@@ -1039,9 +1039,92 @@ namespace lfs::io {
         cleanup_run_spill_directory();
     }
 
+    namespace {
+        std::optional<std::string> mask_file_version_token(const std::filesystem::path& path) {
+            if (path.empty() || !is_regular_file_no_throw(path))
+                return std::nullopt;
+            std::string token = lfs::core::path_to_utf8(path.lexically_normal());
+            std::error_code ec;
+            const auto sz = lfs::core::native_fs::file_size(path, ec);
+            if (!ec)
+                token += "#" + std::to_string(sz);
+            ec.clear();
+            const auto mtime = lfs::core::native_fs::last_write_time(path, ec);
+            if (!ec)
+                token += "@" + std::to_string(mtime.time_since_epoch().count());
+            return token;
+        }
+
+        bool is_tiff_mask_path(const std::filesystem::path& path) {
+            auto ext = lfs::core::path_to_utf8(path.extension());
+            std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) {
+                return static_cast<char>(std::tolower(ch));
+            });
+            return ext == ".tif" || ext == ".tiff";
+        }
+    } // namespace
+
+    lfs::core::Tensor PipelinedImageLoader::load_extra_mask_gpu(
+        const std::filesystem::path& path, const cudaStream_t stream) {
+        const auto version_token = mask_file_version_token(path);
+        if (!version_token) {
+            throw std::runtime_error(std::format(
+                "Camera mask file does not exist or is not a regular file: '{}'",
+                lfs::core::path_to_utf8(path)));
+        }
+        const auto gen = loader_generation_.load(std::memory_order_acquire);
+        const std::string& key = *version_token;
+        lfs::core::Tensor cached_cpu;
+        {
+            const std::lock_guard lock(extra_mask_cache_mutex_);
+            if (const auto it = extra_mask_cpu_cache_.find(key); it != extra_mask_cpu_cache_.end())
+                cached_cpu = it->second;
+        }
+        if (cached_cpu.is_valid()) {
+            auto gpu = cached_cpu.to(lfs::core::Device::CUDA, stream);
+            if (gpu.dtype() == lfs::core::DataType::UInt8)
+                gpu = lfs::core::cuda::normalize_mask_bytes(gpu);
+            return gpu;
+        }
+
+        LoadParams lp;
+        lp.resize_factor = 1;
+        lp.max_width = 0;
+        lp.cuda_stream = stream;
+        auto gpu = load_mask_image_cpu_decoded(path, lp).squeeze(0);
+        if (!gpu.is_valid() || gpu.ndim() != 2)
+            throw std::runtime_error("Extra camera mask produced an invalid tensor");
+        if (gpu.dtype() == lfs::core::DataType::UInt8)
+            gpu = lfs::core::cuda::normalize_mask_bytes(gpu);
+        else if (gpu.dtype() != lfs::core::DataType::Float32)
+            gpu = gpu.to(lfs::core::DataType::Float32);
+
+        auto ext = lfs::core::path_to_utf8(path.extension());
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        const bool is_tiff = (ext == ".tif" || ext == ".tiff");
+        // Keep the total extra-mask host cache strictly bounded (64 MiB total, UInt8 for 8-bit formats).
+        constexpr size_t kMaxTotalExtraMaskCacheBytes = 64ULL * 1024 * 1024;
+        const size_t entry_bytes = is_tiff ? gpu.bytes() : gpu.numel();
+        if (entry_bytes <= kMaxTotalExtraMaskCacheBytes) {
+            lfs::core::Tensor cpu_copy = is_tiff
+                                             ? gpu.cpu().contiguous()
+                                             : lfs::core::cuda::mask_values_to_byte_grid(gpu).cpu().contiguous();
+            const std::lock_guard lock(extra_mask_cache_mutex_);
+            if (loader_generation_.load(std::memory_order_acquire) == gen &&
+                !extra_mask_cpu_cache_.contains(key) &&
+                extra_mask_cache_bytes_ + cpu_copy.bytes() <= kMaxTotalExtraMaskCacheBytes) {
+                extra_mask_cache_bytes_ += cpu_copy.bytes();
+                extra_mask_cpu_cache_.emplace(std::move(key), std::move(cpu_copy));
+            }
+        }
+        return gpu;
+    }
+
     void PipelinedImageLoader::prefetch(const std::vector<ImageRequest>& requests) {
         for (const auto& request : requests) {
-            if ((request.mask_path || request.rgb_mask) &&
+            if ((request.mask_path || request.rgb_mask || !request.extra_mask_paths.empty()) &&
                 request.mask_params.sampling == lfs::core::MaskSampling::ThreeClass &&
                 request.mask_params.invert) {
                 throw std::invalid_argument(
@@ -1368,6 +1451,11 @@ namespace lfs::io {
         reconcile_ledger_on_shutdown();
         reset_pipeline_gpu_bytes();
         in_flight_ = 0;
+        {
+            const std::lock_guard lock(extra_mask_cache_mutex_);
+            extra_mask_cpu_cache_.clear();
+            extra_mask_cache_bytes_ = 0;
+        }
     }
 
     void PipelinedImageLoader::reclaim_idle_decoded_frames() {
@@ -3088,6 +3176,21 @@ namespace lfs::io {
             }
 
             auto rgb_key = make_cache_key(request.path, request.params);
+            const std::filesystem::path* missing_rgb_extra = nullptr;
+            std::optional<std::string> primary_mask_version;
+            std::vector<std::string> extra_mask_versions;
+            if (request.mask_path)
+                primary_mask_version = mask_file_version_token(*request.mask_path);
+            extra_mask_versions.reserve(request.extra_mask_paths.size());
+            for (const auto& extra : request.extra_mask_paths) {
+                if (auto tok = mask_file_version_token(extra)) {
+                    extra_mask_versions.push_back(std::move(*tok));
+                } else {
+                    if (!missing_rgb_extra)
+                        missing_rgb_extra = &extra;
+                    extra_mask_versions.push_back(lfs::core::path_to_utf8(extra));
+                }
+            }
             if (request.fill_masked_rgb && (request.mask_path || request.rgb_mask || request.extract_alpha_as_mask)) {
                 const auto& policy = request.extract_alpha_as_mask ? request.alpha_mask_params : request.mask_params;
                 rgb_key += "_maskfill_" + std::to_string(std::bit_cast<uint32_t>(policy.threshold)) +
@@ -3100,7 +3203,16 @@ namespace lfs::io {
                     rgb_key += "_memory_" + std::to_string(request.rgb_mask_revision) +
                                "_" + std::to_string(reinterpret_cast<std::uintptr_t>(request.rgb_mask->data_ptr()));
                 else
-                    rgb_key += "_sidecar_" + lfs::core::path_to_utf8(*request.mask_path);
+                    rgb_key += "_sidecar_" + (primary_mask_version ? *primary_mask_version : lfs::core::path_to_utf8(*request.mask_path));
+                for (const auto& tok : extra_mask_versions) {
+                    rgb_key += "_extra_" + tok;
+                }
+            }
+            if (request.fill_masked_rgb && missing_rgb_extra) {
+                fail_image_request(std::format(
+                    "Camera mask file does not exist or is not a regular file: '{}'",
+                    lfs::core::path_to_utf8(*missing_rgb_extra)));
+                continue;
             }
             if (request.extract_alpha_as_mask) {
                 const auto alpha_key = make_mask_cache_key(
@@ -3172,6 +3284,7 @@ namespace lfs::io {
                                        ? request.mask_path
                                        : std::nullopt;
             result.rgb_mask = request.rgb_mask;
+            result.extra_mask_paths = request.extra_mask_paths;
             result.mask_params = request.mask_params;
             result.is_mask = false;
             result.undistort = request.undistort;
@@ -3259,23 +3372,40 @@ namespace lfs::io {
                 mask_result.params = request.params;
                 mask_result.cache_key = make_mask_cache_key(
                     *request.mask_path, request.params, request.mask_params.sampling);
+                if (primary_mask_version)
+                    mask_result.cache_key += "_v_" + *primary_mask_version;
+                if (!request.extra_mask_paths.empty()) {
+                    for (const auto& tok : extra_mask_versions) {
+                        mask_result.cache_key += "_extra_" + tok;
+                    }
+                    if (request.mask_params.invert)
+                        mask_result.cache_key += "_inv";
+                }
                 mask_result.is_mask = true;
                 mask_result.mask_params = request.mask_params;
+                mask_result.extra_mask_paths = request.extra_mask_paths;
                 mask_result.undistort = request.undistort;
 
                 try {
-                    if (auto cached = gpu_decode ? load_cached_jpeg_blob(mask_result.cache_key, mask_result.params) : nullptr) {
-                        mask_result.jpeg_data = cached;
-                        mask_result.is_cache_hit = true;
-                        hot_queue_.push(std::move(mask_result));
-                        std::lock_guard<std::mutex> lock(stats_mutex_);
-                        ++stats_.mask_cache_hits;
-                    } else if (!is_regular_file_no_throw(*request.mask_path)) {
+                    if (missing_rgb_extra) {
+                        LOG_DEBUG("[PipelinedImageLoader] Skipping missing extra mask {}",
+                                  lfs::core::path_to_utf8(*missing_rgb_extra));
+                        std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
+                        fail_sidecar_locked(request.sequence_id, request.loader_generation,
+                                            SidecarKind::Mask, *missing_rgb_extra,
+                                            "file does not exist or is not a regular file", lock);
+                    } else if (!primary_mask_version) {
                         LOG_DEBUG("[PipelinedImageLoader] Skipping missing mask {}", lfs::core::path_to_utf8(*request.mask_path));
                         std::unique_lock<std::mutex> lock(pending_pairs_mutex_);
                         fail_sidecar_locked(request.sequence_id, request.loader_generation,
                                             SidecarKind::Mask, *request.mask_path,
                                             "file does not exist or is not a regular file", lock);
+                    } else if (auto cached = gpu_decode ? load_cached_jpeg_blob(mask_result.cache_key, mask_result.params) : nullptr) {
+                        mask_result.jpeg_data = cached;
+                        mask_result.is_cache_hit = true;
+                        hot_queue_.push(std::move(mask_result));
+                        std::lock_guard<std::mutex> lock(stats_mutex_);
+                        ++stats_.mask_cache_hits;
                     } else {
                         if (gpu_decode) {
                             auto mask_ext = lfs::core::path_to_utf8(request.mask_path->extension());
@@ -3723,9 +3853,11 @@ namespace lfs::io {
             try {
                 // Wait before acquiring a decoder: with one cold worker/decoder,
                 // the sidecar queued ahead of this image must remain runnable.
+                bool got_shared_mask = false;
                 if (item.rgb_mask_source.valid()) {
                     try {
                         item.rgb_mask = item.rgb_mask_source.get();
+                        got_shared_mask = true;
                     } catch (...) {
                         LOG_DEBUG("Source mask sharing unavailable; retrying the regular fill decode");
                     }
@@ -3867,10 +3999,12 @@ namespace lfs::io {
                         if (!is_png && !is_webp) {
                             try {
                                 const NvcodecSlotGuard slot;
-                                const int rf = item.undistort || item.mask_source_promise || semantic_mask
+                                const int rf = item.undistort || item.mask_source_promise || semantic_mask ||
+                                                       !item.extra_mask_paths.empty()
                                                    ? 1
                                                    : item.params.resize_factor;
-                                const int mw = item.undistort || item.mask_source_promise || semantic_mask
+                                const int mw = item.undistort || item.mask_source_promise || semantic_mask ||
+                                                       !item.extra_mask_paths.empty()
                                                    ? 0
                                                    : item.params.max_width;
                                 const auto fmt = item.is_mask ? DecodeFormat::Mask : DecodeFormat::Grayscale;
@@ -3890,16 +4024,38 @@ namespace lfs::io {
                     if (!used_gpu && item.is_mask) {
                         auto mask_params = item.params;
                         mask_params.cuda_stream = aux_stream;
-                        mask_params.resize_factor = item.undistort || item.mask_source_promise || semantic_mask
+                        mask_params.resize_factor = item.undistort || item.mask_source_promise || semantic_mask ||
+                                                            !item.extra_mask_paths.empty()
                                                         ? 1
                                                         : item.params.resize_factor;
-                        mask_params.max_width = item.undistort || item.mask_source_promise || semantic_mask
+                        mask_params.max_width = item.undistort || item.mask_source_promise || semantic_mask ||
+                                                        !item.extra_mask_paths.empty()
                                                     ? 0
                                                     : item.params.max_width;
                         aux_tensor = load_mask_image_cpu_decoded(item.path, mask_params).squeeze(0);
                         used_gpu = true;
                     }
-                    if ((item.mask_source_promise || semantic_mask) && used_gpu) {
+                    if (item.is_mask && used_gpu && !item.extra_mask_paths.empty()) {
+                        if (!aux_tensor.is_valid() || aux_tensor.ndim() != 2)
+                            throw std::runtime_error("Mask preprocessing produced an invalid tensor");
+                        if (aux_tensor.dtype() == lfs::core::DataType::UInt8)
+                            aux_tensor = lfs::core::cuda::normalize_mask_bytes(aux_tensor);
+                        else if (aux_tensor.dtype() != lfs::core::DataType::Float32)
+                            aux_tensor = aux_tensor.to(lfs::core::DataType::Float32);
+                        const bool combine_invert = item.mask_params.invert;
+                        for (const auto& extra_path : item.extra_mask_paths) {
+                            auto extra = load_extra_mask_gpu(extra_path, aux_stream);
+                            if (extra.shape()[0] != aux_tensor.shape()[0] ||
+                                extra.shape()[1] != aux_tensor.shape()[1]) {
+                                extra = lfs::core::lanczos_resize_grayscale(
+                                    extra, static_cast<int>(aux_tensor.shape()[0]),
+                                    static_cast<int>(aux_tensor.shape()[1]),
+                                    2, aux_stream, true, item.mask_params.sampling);
+                            }
+                            aux_tensor = combine_invert ? aux_tensor.maximum(extra) : aux_tensor.minimum(extra);
+                        }
+                    }
+                    if ((item.mask_source_promise || semantic_mask || !item.extra_mask_paths.empty()) && used_gpu) {
                         if (!aux_tensor.is_valid() || aux_tensor.ndim() != 2)
                             throw std::runtime_error("Mask preprocessing produced an invalid tensor");
                         const int src_h = static_cast<int>(aux_tensor.shape()[0]);
@@ -4246,11 +4402,9 @@ namespace lfs::io {
                     std::optional<MaskedImageFill> fill;
                     if (item.fill_masked_rgb && (item.rgb_mask_path || item.rgb_mask)) {
                         lfs::core::Tensor mask;
-                        auto mask_extension = item.rgb_mask_path ? lfs::core::path_to_utf8(item.rgb_mask_path->extension()) : std::string{};
-                        std::transform(mask_extension.begin(), mask_extension.end(), mask_extension.begin(), [](unsigned char ch) {
-                            return static_cast<char>(std::tolower(ch));
-                        });
-                        const bool tiff_sidecar = mask_extension == ".tif" || mask_extension == ".tiff";
+                        const bool tiff_sidecar = item.rgb_mask_path && is_tiff_mask_path(*item.rgb_mask_path);
+                        const bool any_tiff_sidecar =
+                            tiff_sidecar || std::ranges::any_of(item.extra_mask_paths, is_tiff_mask_path);
                         const bool from_sidecar = !item.rgb_mask || item.rgb_mask_source.valid();
                         if (item.rgb_mask)
                             mask = *item.rgb_mask;
@@ -4269,7 +4423,31 @@ namespace lfs::io {
                                 mask = load_mask_image_cpu_decoded(*item.rgb_mask_path, cpu_mask_params).squeeze(0);
                             }
                         }
-                        if (from_sidecar && tiff_sidecar && mask.dtype() == lfs::core::DataType::Float32)
+                        if (!got_shared_mask && !item.extra_mask_paths.empty()) {
+                            if (mask.device() != lfs::core::Device::CUDA)
+                                mask = mask.to(lfs::core::Device::CUDA, rgb_stream);
+                            if (mask.ndim() == 3 && mask.shape()[0] == 1)
+                                mask = mask.squeeze(0);
+                            else if (mask.ndim() == 3 && mask.shape()[2] == 1)
+                                mask = mask.squeeze(2);
+                            if (mask.dtype() == lfs::core::DataType::UInt8)
+                                mask = lfs::core::cuda::normalize_mask_bytes(mask);
+                            else if (mask.dtype() != lfs::core::DataType::Float32)
+                                mask = mask.to(lfs::core::DataType::Float32);
+                            const bool combine_invert = item.mask_params.invert;
+                            for (const auto& extra_path : item.extra_mask_paths) {
+                                auto extra = load_extra_mask_gpu(extra_path, rgb_stream);
+                                if (extra.shape()[0] != mask.shape()[0] ||
+                                    extra.shape()[1] != mask.shape()[1]) {
+                                    extra = lfs::core::lanczos_resize_grayscale(
+                                        extra, static_cast<int>(mask.shape()[0]),
+                                        static_cast<int>(mask.shape()[1]),
+                                        2, rgb_stream, true, item.mask_params.sampling);
+                                }
+                                mask = combine_invert ? mask.maximum(extra) : mask.minimum(extra);
+                            }
+                        }
+                        if (from_sidecar && any_tiff_sidecar && mask.dtype() == lfs::core::DataType::Float32)
                             mask = lfs::core::cuda::mask_values_to_byte_grid(mask);
                         fill.emplace(MaskedImageFill{.mask = std::move(mask), .invert = item.mask_params.invert, .threshold = item.mask_params.threshold, .keep_high_band = item.mask_keep_high_band, .resize_factor = item.params.resize_factor, .max_width = item.params.max_width});
                         item.params.masked_fill = &*fill;

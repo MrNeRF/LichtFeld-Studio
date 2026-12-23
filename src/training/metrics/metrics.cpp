@@ -998,6 +998,8 @@ namespace lfs::training {
                     camera.camera_model_type(), camera.image_name(), camera.image_path(),
                     camera.mask_path(), inputs.source_width, inputs.source_height,
                     camera.uid(), camera.camera_id(), camera.depth_path(), camera.normal_path());
+                if (auto extras = camera.extra_mask_paths(); !extras.empty())
+                    scoped_camera->set_extra_mask_paths(std::move(extras));
                 render_camera = &*scoped_camera;
                 const auto [fx, fy, cx, cy] = render_camera->get_intrinsics();
                 geometry = {

@@ -507,3 +507,28 @@ TEST_F(SceneSidecarSyncGpuTest, PostImportMaskDiscoveryMatchesBlenderLoader) {
     EXPECT_EQ(post_cameras[0]->mask_path(), fresh_cameras[0]->mask_path());
     EXPECT_EQ(fresh_cameras[0]->mask_path(), nested_mask);
 }
+
+TEST(SidecarDiscoveryTest, DiscoversPerFrameMaskWhenStaticCameraMasksPresent) {
+    const ScopedTempDir temp("lfs_sidecar_with_static_camera_mask");
+    const fs::path root = temp.path;
+
+    const fs::path img = root / "images" / "cam0" / "frame.png";
+    const fs::path per_frame_mask = root / "masks" / "cam0" / "frame.png";
+    const fs::path static_mask = root / "outline.png";
+    write_png_file(img);
+    write_png_file(per_frame_mask);
+    write_png_file(static_mask);
+
+    auto cam = make_camera("cam0/frame.png", img);
+    cam->set_extra_mask_paths({static_mask});
+    ASSERT_TRUE(cam->has_mask());
+    ASSERT_TRUE(cam->mask_path().empty());
+
+    const std::vector<std::shared_ptr<lfs::core::Camera>> cameras{cam};
+    const auto result = lfs::io::associate_dataset_masks(cameras, root);
+    ASSERT_TRUE(result.has_value()) << lfs::format_for_developer(result.error());
+    EXPECT_EQ(result->masks_bound, 1u);
+    EXPECT_EQ(cam->mask_path(), per_frame_mask);
+    ASSERT_EQ(cam->extra_mask_paths().size(), 1u);
+    EXPECT_EQ(cam->extra_mask_paths()[0], static_mask);
+}

@@ -11,6 +11,7 @@
 #include "core/path_utils.hpp"
 #include "core/point_cloud.hpp"
 #include "formats/transforms.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "io/error.hpp"
 #include "io/filesystem_utils.hpp"
 #include "io/loaders/loader_utils.hpp"
@@ -99,7 +100,9 @@ namespace lfs::io {
                 }
 
                 const auto base_path = transforms_file.parent_path();
+                const auto norm_base = normalize_absolute_dir_path(base_path);
                 std::vector<std::string> missing_images;
+                std::vector<CameraMaskLayoutEntry> layout_entries;
                 size_t referenced_images = 0;
                 for (const auto& frame : j["frames"]) {
                     if (!frame.is_object() || !frame.contains("file_path") ||
@@ -108,8 +111,16 @@ namespace lfs::io {
                     }
                     ++referenced_images;
                     const std::string file_path = frame["file_path"].get<std::string>();
-                    if (!safe_is_regular_file(GetTransformImagePath(base_path, file_path))) {
+                    const auto resolved_img = GetTransformImagePath(base_path, file_path);
+                    if (!safe_is_regular_file(resolved_img)) {
                         missing_images.push_back(file_path);
+                    } else if (!options.camera_masks.empty()) {
+                        layout_entries.push_back(CameraMaskLayoutEntry{
+                            .lookup_name = dataset_mask_lookup_name(
+                                resolved_img, lfs::core::path_to_utf8(resolved_img.filename()), norm_base),
+                            .camera_id = 0,
+                            .image_path = resolved_img,
+                        });
                     }
                 }
                 if (referenced_images > 0 && missing_images.size() == referenced_images) {
@@ -119,6 +130,13 @@ namespace lfs::io {
                             missing_images,
                             lfs::core::path_to_utf8(base_path)),
                         base_path);
+                }
+                if (!options.camera_masks.empty()) {
+                    if (auto valid = validate_camera_masks_for_layout(
+                            layout_entries, options.camera_masks, base_path, options.load_masks);
+                        !valid) {
+                        return std::unexpected(valid.error());
+                    }
                 }
             } catch (const std::exception& e) {
                 return make_error(ErrorCode::MALFORMED_JSON,
