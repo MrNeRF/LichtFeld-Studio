@@ -57,6 +57,15 @@ def timeline_tick_step(duration: float, span_px: float, min_label_px: float = 58
 
 
 def visible_range_handles(studio, view):
+    if studio.excluded:
+        intervals = studio.range_intervals()
+        span = studio.review_clip_span()
+        if span is None or intervals != (studio.clip_trim_frames(span),):
+            start, end = view
+            return tuple(((interval, edge), studio.frame_times[frame])
+                         for interval in intervals
+                         for edge, frame in (("in", interval[0]), ("out", interval[1] - 1))
+                         if start <= studio.frame_times[frame] <= end)
     span = studio.review_clip_span()
     if span is not None:
         kept = studio.clip_trim_frames(span)

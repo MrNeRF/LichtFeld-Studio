@@ -103,6 +103,13 @@
           <option value="fps_15" data-if="show_fps_15">@tr:capture.density_fps_15</option>
         </select>
         <div class="cs-spacer cs-phase"><span class="cs-tv" data-if="scrub_mode && can_transport">{{capture_phase}}</span><span class="cs-phase-sub" data-if="match_mode">{{match_phase_sub}}</span></div>
+        <div class="cs-interval-tools cs-interval-tools--toolbar" data-if="show_interval_tools">
+          <span class="cs-interval-instruction" data-if="range_tool_active">@tr:video_extractor.draw_interval_hint</span>
+          <button type="button" class="btn btn--secondary cs-tbtn cs-interval-action cs-interval-action--add" data-event-click="range_tool_add"
+                  data-class-is-active="range_add_active" data-attr-aria-pressed="range_add_active ? 'true' : 'false'" data-attr-title="range_add_hint" data-attr-aria-label="range_add_label"><img class="cs-interval-check" src="../icon/check.png" aria-hidden="true"/><img class="cs-step-icon cs-interval-compact-icon" src="../icon/cursor/select-add.png" aria-hidden="true"/><span class="cs-interval-label">@tr:video_extractor.add_interval</span></button>
+          <button type="button" class="btn btn--secondary cs-tbtn cs-interval-action cs-interval-action--cut" data-event-click="range_tool_cut"
+                  data-class-is-active="range_cut_active" data-attr-aria-pressed="range_cut_active ? 'true' : 'false'" data-attr-title="range_cut_hint" data-attr-aria-label="range_cut_label"><img class="cs-interval-check" src="../icon/check.png" aria-hidden="true"/><img class="cs-step-icon cs-interval-compact-icon" src="../icon/cursor/select-remove.png" aria-hidden="true"/><span class="cs-interval-label">@tr:video_extractor.exclude_interval</span></button>
+        </div>
         <div class="cs-stage-stepper" data-if="match_mode">
           <span class="cs-step-pill" data-class-is-active="step0_active" data-class-is-done="step0_done"><span class="cs-step-dot"></span><span class="cs-step-num">1</span><span>@tr:capture.crumb_track</span></span>
           <span class="cs-step-arrow">→</span>
@@ -174,8 +181,13 @@
             </div>
             <div id="cs-tex-mask" class="cs-tex"></div>
           </div>
-          <div class="cs-lane cs-lane-range" data-if="show_range">
-            <span class="cs-gut cs-gut--review"><span class="cs-gut-title">@tr:capture.lane_range</span><span class="cs-gut-sub" data-if="range_detail != ''">{{range_detail}}</span></span>
+          <div class="cs-lane cs-lane-range" data-if="show_range" data-class-is-adding="range_add_active" data-class-is-excluding="range_cut_active">
+            <span class="cs-gut cs-gut--review">
+              <span class="cs-gut-title" data-if="!range_tool_active">@tr:capture.lane_range</span>
+              <span class="cs-gut-title" data-if="range_add_active" data-attr-title="range_add_hint">@tr:video_extractor.add_interval</span>
+              <span class="cs-gut-title" data-if="range_cut_active" data-attr-title="range_cut_hint">@tr:video_extractor.exclude_interval</span>
+              <span class="cs-gut-sub" data-if="!range_tool_active &amp;&amp; range_detail != ''">{{range_detail}}</span>
+            </span>
             <div id="cs-tex-range" class="cs-tex"></div>
           </div>
           <div class="cs-lane cs-lane-slam-fit" data-if="show_slam_lane">
@@ -195,7 +207,10 @@
             <div id="cs-playhead" class="cs-playhead" data-if="can_transport"><div class="cs-playhead-cap"></div></div>
             <div id="cs-hover-line" class="cs-hover-line"></div>
             <div id="cs-hover-chip" class="cs-hover-chip">{{hover_text}}</div>
-            <div id="cs-hit" class="cs-hit" data-pointer-drag="0"></div>
+            <div id="cs-hit" class="cs-hit" data-pointer-drag="0">
+              <div id="cs-interval-feedback" class="cs-interval-selection"></div>
+              <div id="cs-range-targets"></div>
+            </div>
             <div id="cs-inset" class="cs-inset">
               <div id="cs-inset-tex" class="cs-inset-tex"></div>
               <span class="cs-inset-label">{{inset_text}}</span>

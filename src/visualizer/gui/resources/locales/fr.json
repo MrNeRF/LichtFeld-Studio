@@ -2655,6 +2655,13 @@
     "select_output_location": "Sélectionner l'Emplacement de Sortie"
   },
   "video_extractor": {
+    "playhead_outside_clip": "Placez la tête de lecture dans le clip sélectionné pour marquer cette limite.",
+    "cut_span": "Couper",
+    "kept_ranges": "Intervalles conservés",
+    "add_interval": "Ajouter un intervalle",
+    "exclude_interval": "Exclure un intervalle",
+    "interval_timeline_hint": "Choisissez Ajouter un intervalle ou Exclure un intervalle au-dessus de la timeline, puis faites glisser sur la piste. Sélectionnez une ligne pour la modifier.",
+    "draw_interval_hint": "Faites glisser sur la piste des intervalles pour délimiter le passage.",
     "title": "Extraire des images d'une vidéo",
     "select_preview": "Sélectionnez une vidéo pour l'aperçu",
     "panorama_preview": "Vue à 360°",
@@ -4453,6 +4460,10 @@
     "vis_mask_overlay_hint": "Teinter les zones masquées sur les aperçus caméra SLAM en direct pour vérifier les zones exclues."
   },
   "capture": {
+    "range_reset_all_intervals": "Réinitialiser tous les intervalles et la densité d’images",
+    "range_reset_clip_intervals": "Réinitialiser les intervalles de ce clip",
+    "range_keep_one_frame": "Conservez au moins une image dans ce clip ou excluez-le depuis la liste.",
+    "range_editor_invalid": "Saisissez des numéros d’image entre 1 et {count}, avec un début antérieur ou égal à la fin.",
     "assumed_sdr": "Métadonnées de couleur absentes. Affichage en SDR.",
     "expanded_preview": "Agrandir l’aperçu",
     "approximate_panorama": "Vue à 360° approximative",

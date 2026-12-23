@@ -2655,6 +2655,13 @@
     "select_output_location": "Ausgabeort auswählen"
   },
   "video_extractor": {
+    "playhead_outside_clip": "Setze den Abspielkopf in den ausgewählten Clip, um diese Grenze zu markieren.",
+    "cut_span": "Ausschneiden",
+    "kept_ranges": "Beibehaltene Zeitbereiche",
+    "add_interval": "Intervall hinzufügen",
+    "exclude_interval": "Intervall ausschließen",
+    "interval_timeline_hint": "Wähle oberhalb der Zeitleiste Intervall hinzufügen oder Intervall ausschließen und ziehe auf der Bereichsspur. Wähle eine Zeile zum Bearbeiten.",
+    "draw_interval_hint": "Ziehe auf der Bereichsspur, um das Intervall zu markieren.",
     "title": "Frames aus Video extrahieren",
     "select_preview": "Videodatei zur Vorschau auswählen",
     "panorama_preview": "360°-Ansicht",
@@ -4453,6 +4460,10 @@
     "vis_mask_overlay_hint": "Maskierte Bereiche in der Live-SLAM-Kameravorschau einfärben, um ausgeschlossene Bereiche zu prüfen."
   },
   "capture": {
+    "range_reset_all_intervals": "Alle Bereiche und die Bilddichte zurücksetzen",
+    "range_reset_clip_intervals": "Intervalle dieses Clips zurücksetzen",
+    "range_keep_one_frame": "Behalte mindestens ein Bild in diesem Clip oder schließe ihn über die Liste aus.",
+    "range_editor_invalid": "Gib Bildnummern zwischen 1 und {count} ein, wobei der Anfang nicht nach dem Ende liegen darf.",
     "assumed_sdr": "Farbmetadaten fehlen. Anzeige als SDR.",
     "expanded_preview": "Vorschau vergrößern",
     "approximate_panorama": "Ungefähre 360°-Ansicht",

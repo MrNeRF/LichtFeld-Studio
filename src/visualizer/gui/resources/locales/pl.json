@@ -2655,6 +2655,13 @@
     "select_output_location": "Wybierz Lokalizację Wyjściową"
   },
   "video_extractor": {
+    "playhead_outside_clip": "Przesuń głowicę odtwarzania do wybranego klipu, aby zaznaczyć tę granicę.",
+    "cut_span": "Wytnij",
+    "kept_ranges": "Zachowane przedziały",
+    "add_interval": "Dodaj przedział",
+    "exclude_interval": "Wyklucz przedział",
+    "interval_timeline_hint": "Wybierz Dodaj przedział lub Wyklucz przedział nad osią czasu, a następnie przeciągnij na ścieżce zakresu. Wybierz wiersz, aby go edytować.",
+    "draw_interval_hint": "Przeciągnij na ścieżce zakresu, aby zaznaczyć przedział.",
     "title": "Wyodrębnij klatki z wideo",
     "select_preview": "Wybierz plik wideo do podglądu",
     "panorama_preview": "Widok 360°",
@@ -4453,6 +4460,10 @@
     "vis_mask_overlay_hint": "Podświetl zamaskowane obszary w podglądzie kamer SLAM na żywo, aby sprawdzić wykluczone miejsca."
   },
   "capture": {
+    "range_reset_all_intervals": "Zresetuj wszystkie przedziały i gęstość klatek",
+    "range_reset_clip_intervals": "Zresetuj przedziały tego klipu",
+    "range_keep_one_frame": "Zachowaj co najmniej jedną klatkę w tym klipie lub wyklucz go z listy.",
+    "range_editor_invalid": "Wprowadź numery klatek od 1 do {count}, tak aby początek nie był późniejszy niż koniec.",
     "assumed_sdr": "Brak metadanych koloru. Obraz wyświetlany jako SDR.",
     "expanded_preview": "Powiększ podgląd",
     "approximate_panorama": "Przybliżony widok 360°",
