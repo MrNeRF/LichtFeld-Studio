@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cuda.h>
 #include <cuda_runtime.h>
 #include <filesystem>
 #include <gtest/gtest.h>
@@ -25,6 +26,7 @@
 #include <optional>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace lfs::core;
@@ -258,6 +260,19 @@ namespace {
     }
 
 } // namespace
+
+TEST(GsplatMacroBinsTest, ReleasingUnusedCacheDoesNotBindCudaContext) {
+    REQUIRE_CUDA_DEVICE();
+    std::thread worker([] {
+        CUcontext context = nullptr;
+        ASSERT_EQ(cuCtxGetCurrent(&context), CUDA_SUCCESS);
+        ASSERT_EQ(context, nullptr);
+        EXPECT_TRUE(gsplat_lfs::release_intersect_thread_local_cache());
+        ASSERT_EQ(cuCtxGetCurrent(&context), CUDA_SUCCESS);
+        EXPECT_EQ(context, nullptr);
+    });
+    worker.join();
+}
 
 TEST(GsplatMacroBinsTest, ParityAcrossMacroBinsAndCameraModels) {
     REQUIRE_CUDA_DEVICE();
@@ -704,6 +719,9 @@ TEST(GsplatMacroBinsTest, ScratchSnapshotRollbackDecommitsEachVmmBufferAndCub) {
         auto img64 = gsplat_rasterize(cam, *splat, bg, 1.f, false, GsplatRenderMode::RGB, true).image.clone();
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         EXPECT_EQ(max_abs_diff(ref_img, img64), 0.f);
+        ASSERT_TRUE(gsplat_lfs::release_intersect_thread_local_cache());
+        auto reopened = gsplat_rasterize(cam, *splat, bg, 1.f, false, GsplatRenderMode::RGB, true);
+        EXPECT_EQ(max_abs_diff(ref_img, reopened.image), 0.f);
     }
 
     // Verify trim_intersect_scratch_to_pairs reclaims oversized single-chunk (<128 MiB)
