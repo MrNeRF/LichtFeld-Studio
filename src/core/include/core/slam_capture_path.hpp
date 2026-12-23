@@ -478,16 +478,22 @@ namespace lfs::core {
         if (paths.empty())
             return out;
 
-        std::vector<std::filesystem::path> deferred_image_files;
-        std::vector<std::filesystem::path> deferred_image_dirs;
+        std::vector<std::pair<size_t, std::filesystem::path>> all_videos;
+        std::vector<std::pair<size_t, std::filesystem::path>> all_mcaps;
+        std::vector<std::pair<size_t, std::filesystem::path>> explicit_image_dirs;
+        std::vector<std::pair<size_t, std::filesystem::path>> explicit_masks;
+        std::vector<std::pair<size_t, std::filesystem::path>> deferred_image_files;
+        std::vector<std::pair<size_t, std::filesystem::path>> deferred_image_dirs;
         std::vector<std::filesystem::path> inspected_source_dirs;
         std::set<std::string> seen_videos;
         std::set<std::string> seen_masks;
 
-        auto push_video = [&](const std::filesystem::path& p) {
+        auto push_video = [&](const std::filesystem::path& p, const size_t input_idx) {
             const std::string key = path_to_utf8(p);
-            if (seen_videos.insert(key).second)
+            if (seen_videos.insert(key).second) {
                 out.videos.push_back(p);
+                all_videos.emplace_back(input_idx, p);
+            }
         };
         auto push_mask = [&](const std::filesystem::path& p) {
             const std::string key = path_to_utf8(p);
@@ -495,7 +501,8 @@ namespace lfs::core {
                 out.mask_paths.push_back(p);
         };
 
-        for (const auto& p : paths) {
+        for (size_t input_idx = 0; input_idx < paths.size(); ++input_idx) {
+            const auto& p = paths[input_idx];
             if (p.empty())
                 continue;
             std::error_code ec;
@@ -512,6 +519,7 @@ namespace lfs::core {
                 }
                 if (detail::is_mcap_capture_dir(p)) {
                     out.mcap_paths.push_back(p);
+                    all_mcaps.emplace_back(input_idx, p);
                     inspected_source_dirs.push_back(p);
                     continue;
                 }
@@ -519,18 +527,18 @@ namespace lfs::core {
                 if ((lower_dir_name == "mask" || lower_dir_name == "masks" ||
                      lower_dir_name.find("mask") != std::string::npos) &&
                     detail::count_images_up_to(p, 1) >= 1) {
-                    push_mask(p);
+                    explicit_masks.emplace_back(input_idx, p);
                     continue;
                 }
                 if (const auto discovered = discover_slam_video_files(p); !discovered.empty()) {
                     for (const auto& v : discovered)
-                        push_video(v);
+                        push_video(v, input_idx);
                     inspected_source_dirs.push_back(p);
                     continue;
                 }
                 const auto subdirs = detail::collect_child_dirs(p);
                 if (detail::has_image_sequence_layout(p, subdirs)) {
-                    deferred_image_dirs.push_back(p);
+                    deferred_image_dirs.emplace_back(input_idx, p);
                     continue;
                 }
                 out.unhandled.push_back(p);
@@ -540,19 +548,21 @@ namespace lfs::core {
             const auto ext = detail::to_lower_ascii(path_to_utf8(p.extension()));
             if (ext == ".mcap") {
                 out.mcap_paths.push_back(p);
+                all_mcaps.emplace_back(input_idx, p);
             } else if (detail::is_slam_video_extension(ext)) {
-                push_video(p);
+                push_video(p, input_idx);
             } else if (ext == ".json" && is_slam_calibration_json(p)) {
                 if (out.calibration_json.empty())
                     out.calibration_json = p;
             } else if (detail::is_slam_image_extension(p)) {
-                deferred_image_files.push_back(p);
+                deferred_image_files.emplace_back(input_idx, p);
             } else {
                 out.unhandled.push_back(p);
             }
         }
 
         // Auto-discover adjacent calibration JSON or masks/ subfolder inside dropped capture directories.
+        std::vector<std::filesystem::path> discovered_mask_dirs;
         for (const auto& dir : inspected_source_dirs) {
             std::error_code ec;
             auto it = lfs::core::native_fs::directory_iterator(dir, ec);
@@ -565,7 +575,7 @@ namespace lfs::core {
                 } else if (it->is_directory(e_ec) && !e_ec) {
                     const auto lower = detail::to_lower_ascii(path_to_utf8(entry_path.filename()));
                     if ((lower == "mask" || lower == "masks") && detail::count_images_up_to(entry_path, 1) >= 1)
-                        push_mask(entry_path);
+                        discovered_mask_dirs.push_back(entry_path);
                 }
             }
         }
@@ -575,26 +585,61 @@ namespace lfs::core {
         // - When no videos/MCAPs are present, image folders are image-sequence captures, while
         //   explicitly named mask images stay as masks and non-mask single images stay unhandled.
         const bool has_video_or_mcap = !out.videos.empty() || !out.mcap_paths.empty();
-        for (const auto& img_dir : deferred_image_dirs) {
-            if (has_video_or_mcap)
-                push_mask(img_dir);
-            else
+        for (const auto& [idx, img_dir] : deferred_image_dirs) {
+            if (has_video_or_mcap) {
+                explicit_masks.emplace_back(idx, img_dir);
+            } else {
                 out.image_sequence_dirs.push_back(img_dir);
+                explicit_image_dirs.emplace_back(idx, img_dir);
+            }
         }
-        for (const auto& img_file : deferred_image_files) {
+        for (const auto& [idx, img_file] : deferred_image_files) {
             const auto lower = detail::to_lower_ascii(path_to_utf8(img_file.filename()));
             if (has_video_or_mcap || !out.image_sequence_dirs.empty() || !out.calibration_json.empty() ||
                 lower.find("mask") != std::string::npos) {
-                push_mask(img_file);
+                explicit_masks.emplace_back(idx, img_file);
             } else {
                 out.unhandled.push_back(img_file);
             }
         }
 
+        // Preserve explicit caller order for user-dropped masks; when an explicit multi-source drop
+        // is naturally sorted and has a 1:1 mask list, apply the same sort permutation to the masks
+        // so positional pairing stays aligned with the sorted sources.
+        std::stable_sort(explicit_masks.begin(), explicit_masks.end(),
+                         [](const auto& a, const auto& b) { return a.first < b.first; });
+        const auto permute_masks_for_sources =
+            [&](const std::vector<std::pair<size_t, std::filesystem::path>>& sources) {
+                if (sources.size() <= 1 || explicit_masks.size() != sources.size())
+                    return;
+                std::vector<size_t> order(sources.size());
+                for (size_t i = 0; i < sources.size(); ++i)
+                    order[i] = i;
+                std::stable_sort(order.begin(), order.end(), [&](const size_t a, const size_t b) {
+                    return detail::natural_path_less(sources[a].second, sources[b].second);
+                });
+                std::vector<std::pair<size_t, std::filesystem::path>> reordered;
+                reordered.reserve(explicit_masks.size());
+                for (const size_t slot : order)
+                    reordered.push_back(std::move(explicit_masks[slot]));
+                explicit_masks = std::move(reordered);
+            };
+        if (!all_videos.empty()) {
+            permute_masks_for_sources(all_videos);
+        } else if (!all_mcaps.empty()) {
+            permute_masks_for_sources(all_mcaps);
+        } else if (!explicit_image_dirs.empty()) {
+            permute_masks_for_sources(explicit_image_dirs);
+        }
+        for (const auto& [_, mask_path] : explicit_masks)
+            push_mask(mask_path);
+        std::sort(discovered_mask_dirs.begin(), discovered_mask_dirs.end(), detail::natural_path_less);
+        for (const auto& mask_dir : discovered_mask_dirs)
+            push_mask(mask_dir);
+
         std::sort(out.videos.begin(), out.videos.end(), detail::natural_path_less);
         std::sort(out.mcap_paths.begin(), out.mcap_paths.end(), detail::natural_path_less);
         std::sort(out.image_sequence_dirs.begin(), out.image_sequence_dirs.end(), detail::natural_path_less);
-        std::sort(out.mask_paths.begin(), out.mask_paths.end(), detail::natural_path_less);
         return out;
     }
 

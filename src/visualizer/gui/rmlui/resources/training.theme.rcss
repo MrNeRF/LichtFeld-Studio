@@ -70,6 +70,35 @@
     background-color: @{panel.primary_border_faint};
 }
 
+.camera-masks-list {
+    border-left-color: @{primary};
+}
+
+.camera-mask-group {
+    border-color: @{border};
+    border-radius: @{radius.control}dp;
+    background-color: @{alpha(background,0.5)};
+}
+
+.camera-mask-group-name {
+    color: @{text};
+}
+
+.camera-mask-group-meta,
+.camera-mask-file-name {
+    color: @{text_dim};
+}
+
+.camera-mask-remove-btn {
+    color: @{error};
+    background-color: transparent;
+    border-width: 0;
+}
+
+.camera-mask-remove-btn:hover {
+    background-color: @{alpha(error,0.12)};
+}
+
 /* Densification VRAM: green with room left, red when full. */
 .densify-vram progress fill { decorator: none; }
 .densify-vram--level-0 progress fill { background-color: @{blend(surface,success,0.7)}; }

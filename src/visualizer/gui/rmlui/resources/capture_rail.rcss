@@ -154,3 +154,13 @@ body { width: 100%; height: 100%; }
 
 .cs-source-calibration { margin-top: 6dp; }
 .cs-calibration-mapping { white-space: pre-line; }
+
+.cs-camera-masks { display: flex; flex-direction: column; gap: 4dp; }
+.cs-cam-mask-group { display: flex; flex-direction: column; gap: 2dp; padding: 3dp 5dp; border-width: 1dp; }
+.cs-cam-mask-head { display: flex; flex-direction: row; align-items: center; gap: 6dp; min-width: 0; }
+.cs-cam-mask-label { font-size: 10.5dp; font-weight: 600; flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cs-cam-mask-add { height: 20dp; line-height: 14dp; padding: 0 7dp; font-size: 10dp; flex-shrink: 0; }
+.cs-cam-mask-files { display: flex; flex-direction: column; gap: 2dp; }
+.cs-cam-mask-file { display: flex; flex-direction: row; align-items: center; gap: 4dp; min-width: 0; }
+.cs-cam-mask-name { font-size: 10dp; flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cs-cam-mask-rm { width: 16dp; height: 16dp; line-height: 14dp; padding: 0; font-size: 12dp; flex-shrink: 0; text-align: center; cursor: pointer; }

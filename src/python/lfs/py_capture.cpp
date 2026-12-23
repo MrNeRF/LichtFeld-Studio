@@ -243,6 +243,15 @@ namespace lfs::python {
                 nb::arg("lens"), nb::arg("path"),
                 "Load a static per-lens valid-pixel mask image from disk.")
             .def(
+                "add_static_lens_mask_file",
+                [](slam::CaptureMaskSpec& spec, const size_t lens, const std::string& path) {
+                    if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
+                        throw std::out_of_range("lens index exceeds maximum supported lenses (32)");
+                    return spec.addStaticLensMaskFromFile(lens, core::utf8_to_path(path));
+                },
+                nb::arg("lens"), nb::arg("path"),
+                "Combine another static per-lens valid-pixel mask image additively from disk.")
+            .def(
                 "load_mask_directory",
                 [](slam::CaptureMaskSpec& spec, const size_t lens, const std::string& dir_path) {
                     if (lens >= slam::CaptureMaskSpec::kMaxMaskLenses)
@@ -865,6 +874,17 @@ namespace lfs::python {
             nb::arg("occluder_masked") = std::nullopt, nb::arg("sam_masked") = std::nullopt,
             nb::arg("paint_masked") = std::nullopt,
             "Compute per-layer masked fraction inside the valid lens area.");
+
+        m.def(
+            "load_static_mask_valid_u8",
+            [](const std::string& path) -> nb::object {
+                auto loaded = slam::loadExternalBinaryMaskU8(core::utf8_to_path(path));
+                if (!loaded)
+                    return nb::none();
+                return nb::cast(PyTensor(std::move(*loaded)));
+            },
+            nb::arg("path"),
+            "Load an external binary mask image as a CPU uint8 [H, W] valid-pixel tensor (255=valid, 0=masked), or None on error.");
 
         m.def(
             "compose_mask_well",

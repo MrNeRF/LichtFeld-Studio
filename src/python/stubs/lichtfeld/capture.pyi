@@ -179,6 +179,11 @@ class CaptureMaskSpec:
     def set_static_lens_mask_file(self, lens: int, path: str) -> bool:
         """Load a static per-lens valid-pixel mask image from disk."""
 
+    def add_static_lens_mask_file(self, lens: int, path: str) -> bool:
+        """
+        Combine another static per-lens valid-pixel mask image additively from disk.
+        """
+
     def load_mask_directory(self, lens: int, dir_path: str) -> int:
         """
         Attach naturally ordered per-frame mask images from a directory for the given lens.
@@ -205,9 +210,7 @@ class CaptureMaskSpec:
         """
 
     def merge_operator_job(self, job: CaptureOperatorMaskJob) -> None:
-        """
-        Copy automatic operator masks from a completed CaptureOperatorMaskJob.
-        """
+        """Copy automatic operator masks from a completed CaptureOperatorMaskJob."""
 
     @property
     def has_automatic_masks(self) -> bool: ...
@@ -378,16 +381,6 @@ def open(paths: Sequence[str], camera_vendor: str = 'auto', cancellation: OpenCa
     Open multiple videos together as one unified multi-video CaptureSource.
     """
 
-def hdr_to_sdr_runtime_available() -> bool:
-    """
-    Return whether the Vulkan/libplacebo HDR-to-SDR tone-mapping runtime can initialize.
-    """
-
-def log_profiles() -> list:
-    """
-    Built-in camera Log conversions, usable as color_transform='builtin:<id>'. 'approximate' marks an encoding whose vendor publishes no curve.
-    """
-
 def mask_range(source: CaptureSource, range: CaptureRange, lens: int = 0, seed_frame: int = 0, points: Sequence[Sequence[float]] = [], box: Sequence[float] | None = None, seed_mask: lichtfeld.Tensor | None = None, frame_window: tuple[int, int] | None = None, weights: str = '', dilation: int = 12, apply_lens_circle: bool = True, circle_radius_fraction: float = 0.455, direction: str = 'both', keep_subject: bool = False, preview_mask_size: int = 364, cache_dir: str = '', reviewed_border_offset: int | None = None, *, convert_hdr_to_sdr: bool | None = None, color_transform: str = '', clip_color_transforms: Mapping[str, str] = {}) -> CaptureMaskRangeJob:
     """
     Run bidirectional SAM 2 video-sequence masking directly on a CaptureSource + CaptureRange.
@@ -463,6 +456,11 @@ def offset_masked_boundary_u8(mask: lichtfeld.Tensor, offset: int) -> lichtfeld.
 def mask_coverage(h: int, w: int, circle_valid: lichtfeld.Tensor | None = None, occluder_masked: lichtfeld.Tensor | None = None, sam_masked: lichtfeld.Tensor | None = None, paint_masked: lichtfeld.Tensor | None = None) -> dict:
     """Compute per-layer masked fraction inside the valid lens area."""
 
+def load_static_mask_valid_u8(path: str) -> object:
+    """
+    Load an external binary mask image as a CPU uint8 [H, W] valid-pixel tensor (255=valid, 0=masked), or None on error.
+    """
+
 def compose_mask_well(frame_rgb: lichtfeld.Tensor, circle_valid: lichtfeld.Tensor | None = None, occluder_masked: lichtfeld.Tensor | None = None, sam_masked: lichtfeld.Tensor | None = None, paint_masked: lichtfeld.Tensor | None = None, static_masked: lichtfeld.Tensor | None = None, alpha: float = 0.550000011920929, error_rgb: Sequence[float] = [235.0, 82.0, 72.0], warning_rgb: Sequence[float] = [240.0, 178.0, 64.0], show_overlay: bool = True, points: Sequence[tuple[float, float, bool]] = [], box: Sequence[float] | None = None, cursor: tuple[float, float, float, str] | None = None, show_training_view: bool = True) -> lichtfeld.Tensor:
     """
     Compose a uint8 RGB editing preview, optionally followed by the training view.
@@ -478,6 +476,16 @@ def render_slam_loops_lane(w: int, h: int, duration: float, ts: float, kf_times:
 
 def render_slam_motion_lane(w: int, h: int, duration: float, ts: float, times_s: Sequence[float], speeds_mps: Sequence[float], at_rest_spans: Sequence[tuple[float, float]], vmax: float, dp_scale: float = 1.0) -> lichtfeld.Tensor:
     """Render the SLAM Speed / Motion timeline lane in native C++."""
+
+def hdr_to_sdr_runtime_available() -> bool:
+    """
+    Return whether the Vulkan/libplacebo HDR-to-SDR tone-mapping runtime can initialize.
+    """
+
+def log_profiles() -> list:
+    """
+    Built-in camera Log conversions, usable as color_transform='builtin:<id>'. 'approximate' marks an encoding whose vendor publishes no curve.
+    """
 
 def render_slam_fit_lane(w: int, h: int, duration: float, ts: float, trace_times: Sequence[float], trace_values: Sequence[float], ymax: float, thresh: float, dp_scale: float = 1.0) -> lichtfeld.Tensor:
     """Render the SLAM LiDAR Fit / Reprojection timeline lane in native C++."""

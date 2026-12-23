@@ -3204,6 +3204,30 @@ class DatasetParams:
         Dataset centralization mode used for the last load: 'off', 'by_pointcloud', 'by_cameras'
         """
 
+    @property
+    def camera_groups(self) -> list:
+        """
+        Per-camera mask target groups in the loaded dataset (camera folder or COLMAP camera ID)
+        """
+
+    @property
+    def camera_masks(self) -> list:
+        """Active static per-camera masks (--camera-mask=[CAMERA:]FILE)"""
+
+    def set_camera_masks(self, specs: Sequence) -> None:
+        """
+        Replace and apply static per-camera masks onto the loaded dataset cameras
+        """
+
+    def add_camera_mask(self, camera: str, file: str) -> None:
+        """Add a static per-camera mask (empty camera targets all cameras)"""
+
+    def remove_camera_mask(self, index: int) -> None:
+        """Remove a static per-camera mask by index"""
+
+    def clear_camera_masks(self, camera: str | None = None) -> None:
+        """Clear all static per-camera masks, or only those targeting `camera`"""
+
 def dataset_params() -> DatasetParams:
     """Get the dataset parameters object"""
 

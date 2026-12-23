@@ -1931,4 +1931,52 @@ namespace {
         }
     }
 
+    TEST(ParameterManagerTest, ReopenedProjectRevertsAutoIgnoreWhenLastCameraMaskRemoved) {
+        lfs::vis::ParameterManager writer;
+        ASSERT_TRUE(writer.ensureLoaded());
+        writer.setDatasetCameraMasks({{.camera = "cam0", .file = "/tmp/mask.png"}});
+        writer.syncCameraMaskAutoMode(/*has_camera_masks=*/true,
+                                      /*any_dataset_file_mask=*/false,
+                                      /*any_camera_has_alpha=*/false);
+        ASSERT_EQ(writer.getActiveParams().mask_mode, lfs::core::param::MaskMode::Ignore);
+
+        const auto snapshot = writer.capturePendingProjectState();
+        ASSERT_TRUE(snapshot);
+
+        // 1. Reopen on a maskless dataset and remove the last camera mask -> reverts to None.
+        lfs::vis::ParameterManager reopened;
+        ASSERT_TRUE(reopened.ensureLoaded());
+        reopened.installValidatedPendingProjectState(*snapshot);
+        ASSERT_EQ(reopened.getActiveParams().mask_mode, lfs::core::param::MaskMode::Ignore);
+        reopened.setDatasetCameraMasks({});
+        reopened.syncCameraMaskAutoMode(/*has_camera_masks=*/false,
+                                        /*any_dataset_file_mask=*/false,
+                                        /*any_camera_has_alpha=*/false);
+        EXPECT_EQ(reopened.getActiveParams().mask_mode, lfs::core::param::MaskMode::None);
+
+        // 2. Reopen on a dataset that still has dataset masks -> stays Ignore after camera mask removal.
+        lfs::vis::ParameterManager reopened_with_ds_masks;
+        ASSERT_TRUE(reopened_with_ds_masks.ensureLoaded());
+        reopened_with_ds_masks.installValidatedPendingProjectState(*snapshot);
+        reopened_with_ds_masks.setDatasetCameraMasks({});
+        reopened_with_ds_masks.syncCameraMaskAutoMode(/*has_camera_masks=*/false,
+                                                      /*any_dataset_file_mask=*/true,
+                                                      /*any_camera_has_alpha=*/false);
+        EXPECT_EQ(reopened_with_ds_masks.getActiveParams().mask_mode,
+                  lfs::core::param::MaskMode::Ignore);
+
+        // 3. Reopen when the user explicitly set Ignore -> stays Ignore after camera mask removal.
+        auto explicit_snapshot = *snapshot;
+        explicit_snapshot.mask_mode_explicit.fill(true);
+        lfs::vis::ParameterManager reopened_explicit;
+        ASSERT_TRUE(reopened_explicit.ensureLoaded());
+        reopened_explicit.installValidatedPendingProjectState(explicit_snapshot);
+        reopened_explicit.setDatasetCameraMasks({});
+        reopened_explicit.syncCameraMaskAutoMode(/*has_camera_masks=*/false,
+                                                 /*any_dataset_file_mask=*/false,
+                                                 /*any_camera_has_alpha=*/false);
+        EXPECT_EQ(reopened_explicit.getActiveParams().mask_mode,
+                  lfs::core::param::MaskMode::Ignore);
+    }
+
 } // namespace

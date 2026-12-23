@@ -69,6 +69,29 @@ namespace lfs::vis {
 
         [[nodiscard]] lfs::core::param::DatasetConfig& getDatasetConfig() { return dataset_config_; }
         [[nodiscard]] const lfs::core::param::DatasetConfig& getDatasetConfig() const { return dataset_config_; }
+        [[nodiscard]] lfs::core::param::DatasetConfig copyDatasetConfig() const {
+            std::lock_guard lock(params_mutex_);
+            return dataset_config_;
+        }
+        void setDatasetConfig(lfs::core::param::DatasetConfig config) {
+            std::lock_guard lock(params_mutex_);
+            dataset_config_ = std::move(config);
+        }
+        void setDatasetDataPathAndCameraMasks(std::filesystem::path data_path,
+                                              std::vector<lfs::core::param::CameraMaskSpec> specs) {
+            std::lock_guard lock(params_mutex_);
+            dataset_config_.data_path = std::move(data_path);
+            dataset_config_.camera_masks = std::move(specs);
+        }
+        void setDatasetCameraMasks(std::vector<lfs::core::param::CameraMaskSpec> specs) {
+            std::lock_guard lock(params_mutex_);
+            dataset_config_.camera_masks = std::move(specs);
+        }
+        template <typename F>
+        decltype(auto) modifyDatasetConfig(F&& fn) {
+            std::lock_guard lock(params_mutex_);
+            return fn(dataset_config_);
+        }
 
         // Reset current to session defaults
         void resetToDefaults(std::string_view strategy = "");
@@ -84,6 +107,10 @@ namespace lfs::vis {
 
         // Import params: overwrites both session and current for active strategy
         void importParams(const lfs::core::param::OptimizationParameters& params);
+
+        // Parse and validate an editable configuration file without mutating live state.
+        [[nodiscard]] std::expected<lfs::core::param::TrainingParameters, lfs::Error> previewConfigFileImport(
+            const std::filesystem::path& path, bool import_dataset = true, bool temporal_training = false) const;
 
         // Import editable configuration, preserving loaded dataset paths and omitted fields.
         std::expected<void, lfs::Error> importConfigFile(const std::filesystem::path& path, bool import_dataset = true, bool temporal_training = false);
@@ -121,6 +148,19 @@ namespace lfs::vis {
             const std::filesystem::path& output_path) const;
 
         [[nodiscard]] bool applyDatasetMaskDefault(bool dataset_has_masks, bool preview = false);
+        void syncCameraMaskAutoMode(bool has_camera_masks,
+                                    bool any_dataset_file_mask,
+                                    bool any_camera_has_alpha);
+        void clearCameraMasksAndReconcile();
+        using CameraMaskAutoState = std::array<bool, lfs::io::project::temporal_auto_roles.size()>;
+        [[nodiscard]] CameraMaskAutoState captureCameraMaskAutoState() const {
+            std::lock_guard lock(params_mutex_);
+            return mask_mode_auto_from_camera_masks_;
+        }
+        void restoreCameraMaskAutoState(const CameraMaskAutoState& state) {
+            std::lock_guard lock(params_mutex_);
+            mask_mode_auto_from_camera_masks_ = state;
+        }
 
         [[nodiscard]] bool isLoaded() const { return loaded_; }
 
@@ -184,8 +224,12 @@ namespace lfs::vis {
                 const bool previous_scaler_enabled = active.steps_scaler > 0.0f;
                 fn(active);
                 const auto mask_modes = maskModesLocked();
-                for (size_t role = 0; role < mask_modes.size(); ++role)
-                    mask_mode_explicit_[role] = mask_mode_explicit_[role] || mask_modes[role] != previous_mask_modes[role];
+                for (size_t role = 0; role < mask_modes.size(); ++role) {
+                    if (mask_modes[role] != previous_mask_modes[role]) {
+                        mask_mode_explicit_[role] = true;
+                        mask_mode_auto_from_camera_masks_[role] = false;
+                    }
+                }
                 const auto& updated_active = getActiveParams();
                 const bool strategy_changed = active_strategy_ != previous_strategy;
                 const bool undistort_changed = updated_active.undistort != previous_undistort;
@@ -270,6 +314,9 @@ namespace lfs::vis {
         // Per temporal_auto_roles entry: the user, CLI or an imported value chose the mask mode.
         // Follows editable session state across dataset reloads; reset and clear drop the choice.
         std::array<bool, lfs::io::project::temporal_auto_roles.size()> mask_mode_explicit_{};
+        // Tracks mask modes automatically promoted from None -> Ignore solely because UI static
+        // camera masks were added, so clearing them only reverts automatic promotion.
+        std::array<bool, lfs::io::project::temporal_auto_roles.size()> mask_mode_auto_from_camera_masks_{};
         mutable std::mutex auto_schedule_callback_mutex_;
         std::function<void()> auto_schedule_reconcile_callback_;
         std::atomic<bool> dirty_{false};

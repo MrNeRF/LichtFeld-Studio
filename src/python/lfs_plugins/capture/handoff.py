@@ -80,7 +80,10 @@ class SlamHandoffMixin:
             self.touch()
             return
         if self.calibration_path:
-            self._refresh_calibration()
+            if hasattr(self, "_apply_calibration_change"):
+                self._apply_calibration_change(self.calibration_path)
+            else:
+                self._refresh_calibration()
             if self.calibration_error:
                 self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=self.calibration_error)
                 self.touch()
@@ -134,7 +137,12 @@ class SlamHandoffMixin:
         if self.operator_mask_needs_run():
             self.start_operator_mask(continue_action=("start_slam", confirmed_rig_order), from_slam=True)
             return
-        mask_spec = self.build_mask_spec()
+        try:
+            mask_spec = self.build_mask_spec()
+        except Exception as error:
+            self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
+            self.touch()
+            return
         session = lf.slam.Session()
         vpaths = list(getattr(self, "video_paths", []) or [])
         calib_path = str(getattr(self, "calibration_path", "") or "")
@@ -836,14 +844,32 @@ class SlamHandoffMixin:
 
     def _protected_source_paths(self) -> list[str]:
         paths: list[str] = []
+        seen: set[str] = set()
+
+        def _add(value) -> None:
+            if not value:
+                return
+            s = str(value)
+            key = os.path.normcase(s)
+            if key not in seen:
+                seen.add(key)
+                paths.append(s)
+
         for attr in ("capture_path", "calibration_path"):
-            value = getattr(self, attr, "")
-            if value:
-                paths.append(str(value))
+            _add(getattr(self, attr, ""))
         for attr in ("video_paths", "dropped_mask_paths"):
             for value in getattr(self, attr, ()) or ():
-                if value:
-                    paths.append(str(value))
+                _add(value)
+        for value in (getattr(self, "all_static_mask_paths", lambda: ())() or ()):
+            _add(value)
+        for bucket in (getattr(self, "dropped_mask_dirs", None) or {}).values():
+            for value in bucket:
+                _add(value)
+        for files, dirs in (getattr(self, "_stashed_video_masks", None) or {}).values():
+            for value in files:
+                _add(value)
+            for value in dirs:
+                _add(value)
         return paths
 
     @staticmethod

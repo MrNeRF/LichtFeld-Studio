@@ -1155,7 +1155,7 @@ namespace lfs::vis {
         }
         const auto* const params = services().paramsOrNull();
         const std::string spec = trainer  ? trainer->getParams().dataset.loading_params.input_lut
-                                 : params ? params->getDatasetConfig().loading_params.input_lut
+                                 : params ? params->copyDatasetConfig().loading_params.input_lut
                                           : std::string{};
 
         const auto now = std::chrono::steady_clock::now();

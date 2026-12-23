@@ -220,6 +220,15 @@ namespace lfs::vis {
         temporal_auto_dataset_.clear();
         dataset_config_ = snapshot.dataset;
         mask_mode_explicit_ = snapshot.mask_mode_explicit;
+        mask_mode_auto_from_camera_masks_ = {};
+        if (!dataset_config_.camera_masks.empty()) {
+            for (size_t role = 0; role < lfs::io::project::temporal_auto_roles.size(); ++role) {
+                const auto& role_params = getCurrentParams(lfs::io::project::temporal_auto_roles[role]);
+                mask_mode_auto_from_camera_masks_[role] =
+                    !mask_mode_explicit_[role] &&
+                    role_params.mask_mode == core::param::MaskMode::Ignore;
+            }
+        }
         loaded_ = true;
         dirty_.store(false, std::memory_order_release);
         bumpScheduleRevision();
@@ -275,10 +284,12 @@ namespace lfs::vis {
         if (strategy.empty()) {
             temporal_auto_ = {};
             mask_mode_explicit_ = {};
+            mask_mode_auto_from_camera_masks_ = {};
         } else {
             if (core::param::is_valid_strategy_name(strategy)) {
                 temporal_auto_[temporalRoleIndex(strategy)] = {};
                 mask_mode_explicit_[temporalRoleIndex(strategy)] = false;
+                mask_mode_auto_from_camera_masks_[temporalRoleIndex(strategy)] = false;
             }
         }
         if (strategy.empty() || strategy == "mcmc") {
@@ -342,6 +353,7 @@ namespace lfs::vis {
         server_config_ = lfs::core::param::ServerConfig{};
         export_formats_.clear();
         mask_mode_explicit_ = {};
+        mask_mode_auto_from_camera_masks_ = {};
         dirty_.store(false, std::memory_order_release);
         bumpScheduleRevision();
     }
@@ -382,7 +394,11 @@ namespace lfs::vis {
                 &igs_current_references_;
         }
         temporal_auto_[temporalRoleIndex(active_strategy_)] = {};
-        mask_mode_explicit_[temporalRoleIndex(active_strategy_)] = params.overrides.has_optimization_key("mask_mode");
+        const bool mask_mode_explicit = params.overrides.has_optimization_key("mask_mode");
+        mask_mode_explicit_[temporalRoleIndex(active_strategy_)] = mask_mode_explicit;
+        mask_mode_auto_from_camera_masks_[temporalRoleIndex(active_strategy_)] =
+            !mask_mode_explicit && !params.dataset.camera_masks.empty() &&
+            opt.mask_mode == core::param::MaskMode::Ignore;
         *session = opt;
         *current = opt;
         *session_references = {};
@@ -406,6 +422,7 @@ namespace lfs::vis {
         dataset_config_.timelapse_every = ds.timelapse_every;
         dataset_config_.invert_masks = ds.invert_masks;
         dataset_config_.mask_threshold = ds.mask_threshold;
+        dataset_config_.camera_masks = ds.camera_masks;
         dataset_config_.output_path_explicit = ds.output_path_explicit;
         if (ds.output_path_explicit) {
             dataset_config_.output_path = ds.output_path;
@@ -422,6 +439,7 @@ namespace lfs::vis {
         }
         temporal_auto_[temporalRoleIndex(active_strategy_)] = {};
         mask_mode_explicit_[temporalRoleIndex(active_strategy_)] = true;
+        mask_mode_auto_from_camera_masks_[temporalRoleIndex(active_strategy_)] = false;
         if (active_strategy_ == "mcmc") {
             mcmc_session_ = params;
             mcmc_current_ = params;
@@ -442,19 +460,21 @@ namespace lfs::vis {
         LOG_INFO("Imported params: strategy={}, iter={}, sh={}", params.strategy, params.iterations, params.sh_degree);
     }
 
-    std::expected<void, lfs::Error> ParameterManager::importConfigFile(const std::filesystem::path& path, const bool import_dataset, const bool temporal_training) {
-        auto defaults = createForDataset(dataset_config_.data_path, dataset_config_.output_path);
+    std::expected<lfs::core::param::TrainingParameters, lfs::Error> ParameterManager::previewConfigFileImport(
+        const std::filesystem::path& path, const bool import_dataset, const bool temporal_training) const {
+        const auto current_dataset = copyDatasetConfig();
+        auto defaults = createForDataset(current_dataset.data_path, current_dataset.output_path);
         defaults.temporal_training = temporal_training;
         auto candidate = lfs::core::param::read_training_parameters_from_json(path, defaults);
         if (!candidate)
             return std::unexpected(candidate.error());
 
         if (!import_dataset)
-            candidate->dataset = dataset_config_;
+            candidate->dataset = current_dataset;
         // Config files change settings, not the loaded dataset or its output destination.
-        candidate->dataset.data_path = dataset_config_.data_path;
-        candidate->dataset.output_path = dataset_config_.output_path;
-        candidate->dataset.output_path_explicit = dataset_config_.output_path_explicit;
+        candidate->dataset.data_path = current_dataset.data_path;
+        candidate->dataset.output_path = current_dataset.output_path;
+        candidate->dataset.output_path_explicit = current_dataset.output_path_explicit;
         candidate->optimization.apply_step_scaling();
         if (const auto error = candidate->optimization.validate(); !error.empty())
             return std::unexpected(parameter_project_error(lfs::ErrorCode::InvalidArgument, "Scaled config: " + error));
@@ -462,8 +482,16 @@ namespace lfs::vis {
             if (const auto error = candidate->validate_temporal_options(); !error.empty())
                 return std::unexpected(parameter_project_error(lfs::ErrorCode::InvalidArgument, error));
         }
+        return candidate;
+    }
+
+    std::expected<void, lfs::Error> ParameterManager::importConfigFile(const std::filesystem::path& path, const bool import_dataset, const bool temporal_training) {
+        auto candidate = previewConfigFileImport(path, import_dataset, temporal_training);
+        if (!candidate)
+            return std::unexpected(candidate.error());
         // Only a mask_mode key in the file is an explicit choice.
         importTrainingParams(*candidate, candidate->overrides.has_optimization_key("mask_mode"));
+        syncCameraMaskAutoMode(!candidate->dataset.camera_masks.empty(), false, false);
         markDirty();
         return {};
     }
@@ -483,6 +511,7 @@ namespace lfs::vis {
 
         temporal_auto_[temporalRoleIndex(active_strategy_)] = {};
         mask_mode_explicit_[temporalRoleIndex(active_strategy_)] = mask_mode_explicit;
+        mask_mode_auto_from_camera_masks_[temporalRoleIndex(active_strategy_)] = false;
         const auto assign = [&](auto& slot) {
             auto opt = params.optimization;
             if (params.temporal_training) {
@@ -671,6 +700,7 @@ namespace lfs::vis {
         }
         if (default_mask) {
             getActiveParams().mask_mode = core::param::MaskMode::Ignore;
+            mask_mode_auto_from_camera_masks_[temporalRoleIndex(active_strategy_)] = false;
             markDirty();
         }
         temporal_auto_dataset_ = std::move(temporal_path);
@@ -837,9 +867,80 @@ namespace lfs::vis {
         if (preview)
             return true;
         active = std::move(proposed);
+        mask_mode_auto_from_camera_masks_[temporalRoleIndex(active_strategy_)] = false;
         markDirty();
         LOG_INFO("Dataset masks detected; default mask mode changed to ignore");
         return true;
+    }
+
+    void ParameterManager::syncCameraMaskAutoMode(const bool has_camera_masks,
+                                                  const bool any_dataset_file_mask,
+                                                  const bool any_camera_has_alpha) {
+        if (const auto result = ensureLoaded(); !result) {
+            LOG_ERROR("Failed to load params: {}", result.error());
+            return;
+        }
+        std::lock_guard lock(params_mutex_);
+        bool changed = false;
+        for (size_t role = 0; role < lfs::io::project::temporal_auto_roles.size(); ++role) {
+            if (mask_mode_explicit_[role])
+                continue;
+            auto& role_params = getCurrentParams(lfs::io::project::temporal_auto_roles[role]);
+            const bool role_has_dataset_mask =
+                any_dataset_file_mask || (role_params.use_alpha_as_mask && any_camera_has_alpha);
+            if (has_camera_masks) {
+                if (role_params.mask_mode == core::param::MaskMode::None) {
+                    auto proposed = role_params;
+                    proposed.mask_mode = core::param::MaskMode::Ignore;
+                    if (proposed.validate().empty()) {
+                        role_params = std::move(proposed);
+                        mask_mode_auto_from_camera_masks_[role] = !role_has_dataset_mask;
+                        changed = true;
+                    }
+                } else if (role_has_dataset_mask) {
+                    mask_mode_auto_from_camera_masks_[role] = false;
+                }
+            } else if (role_has_dataset_mask) {
+                mask_mode_auto_from_camera_masks_[role] = false;
+                if (role_params.mask_mode == core::param::MaskMode::None) {
+                    auto proposed = role_params;
+                    proposed.mask_mode = core::param::MaskMode::Ignore;
+                    if (proposed.validate().empty()) {
+                        role_params = std::move(proposed);
+                        changed = true;
+                    }
+                }
+            } else if (mask_mode_auto_from_camera_masks_[role] &&
+                       role_params.mask_mode == core::param::MaskMode::Ignore) {
+                role_params.mask_mode = core::param::MaskMode::None;
+                mask_mode_auto_from_camera_masks_[role] = false;
+                changed = true;
+            }
+        }
+        if (changed)
+            markDirty();
+    }
+
+    void ParameterManager::clearCameraMasksAndReconcile() {
+        if (const auto result = ensureLoaded(); !result) {
+            LOG_ERROR("Failed to load params: {}", result.error());
+            return;
+        }
+        std::lock_guard lock(params_mutex_);
+        bool changed = !dataset_config_.camera_masks.empty();
+        dataset_config_.camera_masks.clear();
+        for (size_t role = 0; role < lfs::io::project::temporal_auto_roles.size(); ++role) {
+            auto& role_params = getCurrentParams(lfs::io::project::temporal_auto_roles[role]);
+            if (mask_mode_auto_from_camera_masks_[role] &&
+                !mask_mode_explicit_[role] &&
+                role_params.mask_mode == core::param::MaskMode::Ignore) {
+                role_params.mask_mode = core::param::MaskMode::None;
+                changed = true;
+            }
+            mask_mode_auto_from_camera_masks_[role] = false;
+        }
+        if (changed)
+            markDirty();
     }
 
 } // namespace lfs::vis

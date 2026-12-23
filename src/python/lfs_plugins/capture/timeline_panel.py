@@ -742,7 +742,12 @@ class CaptureTimelinePanel(Panel):
             pal = s.palette()
             error_rgb = controller_mod._rgb255(pal["error"])
             warning_rgb = controller_mod._rgb255(pal["warning"])
-            key = (*base_key, "mask", frame_idx, s.wells_rev, s.paint_rev[lens], error_rgb, warning_rgb)
+            ext_sig = (
+                s.external_static_mask_signature(lens, frame_idx)
+                if hasattr(s, "external_static_mask_signature")
+                else ()
+            )
+            key = (*base_key, "mask", frame_idx, s.wells_rev, s.paint_rev[lens], ext_sig, error_rgb, warning_rgb)
             if key == self._well_key[lens]:
                 return key, None
             circ = s.circles[lens] if (s.mask_presets.get("circle", True) and lens < len(s.circles)) else None
@@ -757,7 +762,11 @@ class CaptureTimelinePanel(Panel):
             paint = s.user_paint(lens, frame_idx) if hasattr(s, "user_paint") else None
             if not any(m is not None for m in (circ, occ, op, paint)):
                 return key, raw_frame
-            static = s._static_paint_for(frame_idx)[lens] if hasattr(s, "_static_paint_for") else None
+            static = (
+                s.static_overlay_for(lens, frame_idx)
+                if hasattr(s, "static_overlay_for")
+                else (s._static_paint_for(frame_idx)[lens] if hasattr(s, "_static_paint_for") else None)
+            )
             comp = mk.compose_mask_well(
                 raw_frame,
                 circ,
@@ -842,7 +851,12 @@ class CaptureTimelinePanel(Panel):
             pal = s.palette()
             error_rgb = controller_mod._rgb255(pal["error"])
             warning_rgb = controller_mod._rgb255(pal["warning"])
-            key = ("mask", s.source, idx, lens, s.wells_rev, s.paint_rev[lens], box, error_rgb, warning_rgb)
+            ext_sig = (
+                s.external_static_mask_signature(lens, idx)
+                if hasattr(s, "external_static_mask_signature")
+                else ()
+            )
+            key = ("mask", s.source, idx, lens, s.wells_rev, s.paint_rev[lens], ext_sig, box, error_rgb, warning_rgb)
             if key == self._well_key[lens]:
                 return key, None, aspect
             circ = s.circles[lens] if s.mask_presets.get("circle", True) else None
@@ -856,7 +870,7 @@ class CaptureTimelinePanel(Panel):
             )
             pts = s.sam_points.get((lens, idx), []) if s.mask_show else []
             paint = s.user_paint(lens, idx, include_people=s.mask_show)
-            static = s._static_paint_for(idx)[lens]
+            static = s.static_overlay_for(lens, idx) if hasattr(s, "static_overlay_for") else s._static_paint_for(idx)[lens]
             comp = mk.compose_mask_well(
                 frame,
                 circ,

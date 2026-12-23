@@ -251,6 +251,15 @@
           </div>
         </div>
       </div>
+      <div class="camera-masks-section" data-if="has_dataset &amp;&amp; show_camera_masks &amp;&amp; !pv_search_active"
+           data-class-disabled-overlay="dataset_disabled">
+        <div class="setting-row" data-tooltip="training.tooltip.camera_masks">
+          <span class="prop-label">{{label_camera_masks}}</span>
+          <span class="text-disabled camera-masks-summary">{{camera_masks_summary}}</span>
+        </div>
+        <div id="training-camera-masks-list" class="camera-masks-list"></div>
+        <span class="status-text status-error camera-masks-error" data-if="camera_masks_error != ''">{{camera_masks_error}}</span>
+      </div>
       <div class="setting-row" data-for="row : pv_basic_depth_toggle_rows"
            data-attr-data-tooltip="row.tooltip_key">
         <span class="prop-label" data-attr-data-reset-prop="row.id">{{row.label}}</span>

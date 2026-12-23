@@ -1312,7 +1312,7 @@ namespace lfs::vis::gui {
             snapshot.has_children = !node->children.empty() || !snapshot.camera_view_labels.empty();
             snapshot.has_mask = node->type == core::NodeType::CAMERA &&
                                 (!node->mask_path.empty() ||
-                                 (node->camera && node->camera->has_in_memory_mask()));
+                                 (node->camera && node->camera->has_mask()));
 
             switch (node->type) {
             case core::NodeType::SPLAT:

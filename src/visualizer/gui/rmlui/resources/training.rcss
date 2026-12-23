@@ -294,3 +294,106 @@ loss-graph {
     height: 1dp;
     margin: 4dp 0 2dp;
 }
+
+.camera-masks-section {
+    margin: 2dp 0 6dp;
+}
+
+.camera-masks-summary {
+    font-size: 11dp;
+    white-space: nowrap;
+}
+
+.camera-masks-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4dp;
+    margin: 2dp 0 2dp 8dp;
+    padding: 2dp 0 2dp 8dp;
+    border-left-width: 1dp;
+}
+
+.camera-mask-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2dp;
+    padding: 3dp 5dp;
+    border-width: 1dp;
+}
+
+.camera-mask-group-head {
+    display: flex;
+    align-items: center;
+    gap: 6dp;
+    min-width: 0;
+}
+
+.camera-mask-group-title {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 0;
+    min-width: 0;
+}
+
+.camera-mask-group-name {
+    font-size: 11dp;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.camera-mask-group-meta {
+    font-size: 10dp;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.camera-mask-add-btn {
+    height: 20dp;
+    line-height: 14dp;
+    padding: 0 7dp;
+    font-size: 10.5dp;
+    flex-shrink: 0;
+}
+
+.camera-mask-files {
+    display: flex;
+    flex-direction: column;
+    gap: 2dp;
+}
+
+.camera-mask-file-row {
+    display: flex;
+    align-items: center;
+    gap: 4dp;
+    min-width: 0;
+}
+
+.camera-mask-file-name {
+    font-size: 10.5dp;
+    flex: 1 1 0;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.camera-mask-remove-btn {
+    width: 16dp;
+    height: 16dp;
+    line-height: 14dp;
+    padding: 0;
+    font-size: 12dp;
+    flex-shrink: 0;
+    text-align: center;
+    cursor: pointer;
+}
+
+.camera-masks-error {
+    display: block;
+    margin-left: 8dp;
+    font-size: 10.5dp;
+    white-space: normal;
+}

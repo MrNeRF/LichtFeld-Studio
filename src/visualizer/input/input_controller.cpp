@@ -3722,6 +3722,18 @@ namespace lfs::vis {
                 cmd::ChooseVideoDropAction{.path = dropped_path}.emit();
                 return;
             }
+            if (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail") ||
+                gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                auto aux_bundle = lfs::core::classify_slam_capture_drop({dropped_path});
+                if (aux_bundle.unhandled.empty() && !aux_bundle.has_capture_sources() &&
+                    aux_bundle.has_auxiliary_slam_inputs()) {
+                    cmd::OpenSlamCapture{
+                        .calibration_path = std::move(aux_bundle.calibration_json),
+                        .mask_paths = std::move(aux_bundle.mask_paths)}
+                        .emit();
+                    return;
+                }
+            }
         } else if (paths.size() >= 2) {
             std::vector<std::filesystem::path> dropped_paths;
             dropped_paths.reserve(paths.size());
@@ -3729,6 +3741,16 @@ namespace lfs::vis {
                 dropped_paths.push_back(lfs::core::utf8_to_path(path_str));
 
             auto bundle = lfs::core::classify_slam_capture_drop(dropped_paths);
+            if (bundle.unhandled.empty() && !bundle.has_capture_sources() &&
+                bundle.has_auxiliary_slam_inputs() &&
+                (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail") ||
+                 gui::PanelRegistry::instance().is_panel_enabled("lfs.slam"))) {
+                cmd::OpenSlamCapture{
+                    .calibration_path = std::move(bundle.calibration_json),
+                    .mask_paths = std::move(bundle.mask_paths)}
+                    .emit();
+                return;
+            }
             if (bundle.is_clean_slam_drop()) {
                 if (bundle.is_plain_video_only() &&
                     !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {

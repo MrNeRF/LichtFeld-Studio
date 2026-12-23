@@ -200,39 +200,39 @@ namespace lfs::slam {
                 }
             }
         }
-        [[nodiscard]] std::optional<core::Tensor> loadExternalBinaryMaskU8(const std::filesystem::path& image_path) {
-            if (image_path.empty())
-                return std::nullopt;
-            std::error_code ec;
-            if (!core::native_fs::is_regular_file(image_path, ec))
-                return std::nullopt;
-            try {
-                auto [raw, mw, mh, mc] = core::load_image(image_path);
-                const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(raw, core::free_image);
-                if (!raw || mw <= 0 || mh <= 0 || mc < 1)
-                    return std::nullopt;
-                auto mask = core::Tensor::empty({static_cast<size_t>(mh), static_cast<size_t>(mw)},
-                                                core::Device::CPU, core::DataType::UInt8);
-                uint8_t* dst = mask.ptr<uint8_t>();
-                const size_t n = static_cast<size_t>(mw) * static_cast<size_t>(mh);
-                for (size_t i = 0; i < n; ++i) {
-                    const size_t base = i * static_cast<size_t>(mc);
-                    const uint8_t luma =
-                        mc >= 3 ? static_cast<uint8_t>(
-                                      (77 * static_cast<int>(raw[base]) + 150 * static_cast<int>(raw[base + 1]) +
-                                       29 * static_cast<int>(raw[base + 2])) >>
-                                      8)
-                                : raw[base];
-                    dst[i] = luma > 127 ? 255 : 0;
-                }
-                return mask;
-            } catch (...) {
-                // LFS-CENSUS-OK(empty-catch): corrupt/unreadable external mask image is ignored safely
-                return std::nullopt;
-            }
-        }
-
     } // namespace
+
+    std::optional<core::Tensor> loadExternalBinaryMaskU8(const std::filesystem::path& image_path) {
+        if (image_path.empty())
+            return std::nullopt;
+        std::error_code ec;
+        if (!core::native_fs::is_regular_file(image_path, ec))
+            return std::nullopt;
+        try {
+            auto [raw, mw, mh, mc] = core::load_image(image_path);
+            const std::unique_ptr<unsigned char, decltype(&core::free_image)> pixels(raw, core::free_image);
+            if (!raw || mw <= 0 || mh <= 0 || mc < 1)
+                return std::nullopt;
+            auto mask = core::Tensor::empty({static_cast<size_t>(mh), static_cast<size_t>(mw)},
+                                            core::Device::CPU, core::DataType::UInt8);
+            uint8_t* dst = mask.ptr<uint8_t>();
+            const size_t n = static_cast<size_t>(mw) * static_cast<size_t>(mh);
+            for (size_t i = 0; i < n; ++i) {
+                const size_t base = i * static_cast<size_t>(mc);
+                const uint8_t luma =
+                    mc >= 3 ? static_cast<uint8_t>(
+                                  (77 * static_cast<int>(raw[base]) + 150 * static_cast<int>(raw[base + 1]) +
+                                   29 * static_cast<int>(raw[base + 2])) >>
+                                  8)
+                            : raw[base];
+                dst[i] = luma > 127 ? 255 : 0;
+            }
+            return mask;
+        } catch (...) {
+            // LFS-CENSUS-OK(empty-catch): corrupt/unreadable external mask image is ignored safely
+            return std::nullopt;
+        }
+    }
 
     CaptureMaskSpec CaptureMaskSpec::clone() const {
         CaptureMaskSpec copy;

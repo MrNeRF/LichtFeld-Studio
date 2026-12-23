@@ -12,10 +12,12 @@
 #include "io/filesystem_utils.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
 #include <format>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -125,6 +127,62 @@ namespace lfs::io {
             }
             return use_folders;
         }
+        struct ResolvedCameraKeys {
+            std::vector<std::string> folders;
+            std::set<std::string> present_folders;
+            std::set<std::string> present_camera_ids;
+            bool use_folders = false;
+
+            [[nodiscard]] std::string key_for(const size_t i, const lfs::core::Camera& cam) const {
+                return use_folders ? folders[i] : std::to_string(cam.camera_id());
+            }
+        };
+
+        [[nodiscard]] inline ResolvedCameraKeys resolve_camera_keys(
+            const std::span<const std::shared_ptr<lfs::core::Camera>> cameras,
+            const std::filesystem::path& norm_dataset_root,
+            const std::filesystem::path& norm_images_dir) {
+            ResolvedCameraKeys out;
+            out.folders.resize(cameras.size());
+            for (size_t i = 0; i < cameras.size(); ++i) {
+                const auto& cam = cameras[i];
+                if (!cam)
+                    continue;
+                const auto lookup = dataset_mask_lookup_name(
+                    cam->image_path(), cam->image_name(), norm_dataset_root, norm_images_dir);
+                out.folders[i] = camera_folder_of_lookup_name(lookup);
+                if (!out.folders[i].empty())
+                    out.present_folders.insert(out.folders[i]);
+                if (cam->camera_id() >= 0)
+                    out.present_camera_ids.insert(std::to_string(cam->camera_id()));
+            }
+            out.use_folders = !out.present_folders.empty();
+            return out;
+        }
+        [[nodiscard]] inline Result<std::pair<int, int>> resolve_camera_image_dimensions(
+            const lfs::core::Camera& cam,
+            const bool allow_disk_probe) {
+            const auto src = cam.source_state();
+            if (src.source_image_width > 0 && src.source_image_height > 0)
+                return std::pair{src.source_image_width, src.source_image_height};
+            if (allow_disk_probe && src.has_image && !src.image_path.empty() &&
+                safe_is_regular_file(src.image_path)) {
+                try {
+                    const auto [w, h, c] = lfs::core::get_image_info(src.image_path);
+                    (void)c;
+                    if (w > 0 && h > 0)
+                        return std::pair{w, h};
+                } catch (const std::exception& e) {
+                    return make_error(ErrorCode::INVALID_DATASET,
+                                      std::format("Failed to read image header for '{}': {}",
+                                                  cam.image_name(), e.what()),
+                                      src.image_path);
+                }
+            }
+            const int fallback_w = src.camera_width > 0 ? src.camera_width : cam.image_width();
+            const int fallback_h = src.camera_height > 0 ? src.camera_height : cam.image_height();
+            return std::pair{fallback_w, fallback_h};
+        }
     } // namespace detail
 
     [[nodiscard]] inline Result<void> validate_camera_masks_for_layout(
@@ -216,27 +274,11 @@ namespace lfs::io {
         if (cameras.empty())
             return size_t{0};
 
-        std::vector<std::string> folders(cameras.size());
-        std::set<std::string> present_folders;
-        std::set<std::string> present_camera_ids;
-        for (size_t i = 0; i < cameras.size(); ++i) {
-            const auto& cam = cameras[i];
-            if (!cam)
-                continue;
-            const auto lookup = dataset_mask_lookup_name(
-                cam->image_path(), cam->image_name(), norm_dataset_root, norm_images_dir);
-            folders[i] = camera_folder_of_lookup_name(lookup);
-            if (!folders[i].empty())
-                present_folders.insert(folders[i]);
-            if (cam->camera_id() >= 0)
-                present_camera_ids.insert(std::to_string(cam->camera_id()));
-        }
-
+        const auto keys = detail::resolve_camera_keys(cameras, norm_dataset_root, norm_images_dir);
         const auto use_folders_res = detail::validate_camera_mask_selectors(
-            camera_masks, present_folders, present_camera_ids, norm_dataset_root);
+            camera_masks, keys.present_folders, keys.present_camera_ids, norm_dataset_root);
         if (!use_folders_res)
             return std::unexpected(use_folders_res.error());
-        const bool use_folders = *use_folders_res;
 
         // First validate all dimensions before mutating any camera so errors stay atomic.
         struct PlannedAttachment {
@@ -250,7 +292,7 @@ namespace lfs::io {
             const auto& cam = cameras[i];
             if (!cam)
                 continue;
-            const std::string cam_key = use_folders ? folders[i] : std::to_string(cam->camera_id());
+            const std::string cam_key = keys.key_for(i, *cam);
 
             std::vector<size_t> matched_indices;
             for (size_t m = 0; m < camera_masks.size(); ++m) {
@@ -322,6 +364,257 @@ namespace lfs::io {
             cam->set_extra_mask_paths(std::move(extras));
         }
         return plan.size();
+    }
+
+    struct DatasetCameraGroup {
+        std::string key;
+        int width = 0;
+        int height = 0;
+        size_t image_count = 0;
+        size_t total_image_count = 0;
+        bool is_folder = false;
+    };
+
+    // Summarizes the camera mask target groups present in `cameras` using the same
+    // folder-vs-camera-ID selector resolution as apply_camera_masks_to_cameras().
+    [[nodiscard]] inline std::vector<DatasetCameraGroup> describe_dataset_camera_groups(
+        const std::span<const std::shared_ptr<lfs::core::Camera>> cameras,
+        const std::filesystem::path& norm_dataset_root,
+        const std::filesystem::path& norm_images_dir = {}) {
+        if (cameras.empty())
+            return {};
+
+        const auto keys = detail::resolve_camera_keys(cameras, norm_dataset_root, norm_images_dir);
+        const bool use_folders = keys.use_folders;
+
+        std::map<std::string, DatasetCameraGroup> by_key;
+        size_t total_cameras = 0;
+        for (size_t i = 0; i < cameras.size(); ++i) {
+            const auto& cam = cameras[i];
+            if (!cam)
+                continue;
+            ++total_cameras;
+            const std::string key = keys.key_for(i, *cam);
+            if (key.empty())
+                continue;
+            auto& group = by_key[key];
+            if (group.image_count == 0) {
+                group.key = key;
+                group.is_folder = use_folders;
+            }
+            if (group.width <= 0 || group.height <= 0) {
+                if (const auto dims = detail::resolve_camera_image_dimensions(*cam, /*allow_disk_probe=*/true);
+                    dims && dims->first > 0 && dims->second > 0) {
+                    group.width = dims->first;
+                    group.height = dims->second;
+                } else {
+                    const auto src = cam->source_state();
+                    group.width = src.camera_width > 0 ? src.camera_width : cam->image_width();
+                    group.height = src.camera_height > 0 ? src.camera_height : cam->image_height();
+                }
+            }
+            ++group.image_count;
+        }
+
+        std::vector<DatasetCameraGroup> groups;
+        groups.reserve(by_key.size());
+        for (auto& [_, group] : by_key) {
+            group.total_image_count = total_cameras;
+            groups.push_back(std::move(group));
+        }
+
+        if (!use_folders) {
+            const auto parse_id = [](const std::string_view s) -> std::optional<long long> {
+                long long val = 0;
+                const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+                if (ec == std::errc{} && ptr == s.data() + s.size())
+                    return val;
+                return std::nullopt;
+            };
+            std::ranges::sort(groups, [&](const DatasetCameraGroup& a, const DatasetCameraGroup& b) {
+                const auto ai = parse_id(a.key);
+                const auto bi = parse_id(b.key);
+                if (ai && bi && *ai != *bi)
+                    return *ai < *bi;
+                return a.key < b.key;
+            });
+        }
+        return groups;
+    }
+
+    // Atomically validates `camera_masks` and reconciles each camera's static
+    // `extra_mask_paths` to match the exact set of specs targeting that camera.
+    // Primary per-image masks (`mask_path`) and in-memory masks remain untouched.
+    // When `tolerate_invalid_specs` is true (used only during removal/clearing),
+    // remaining specs that are missing, unreadable, or mismatched are skipped
+    // rather than blocking the user from repairing a broken mask list.
+    [[nodiscard]] inline Result<size_t> sync_camera_masks_on_cameras(
+        const std::span<const std::shared_ptr<lfs::core::Camera>> cameras,
+        const std::span<const lfs::core::param::CameraMaskSpec> camera_masks,
+        const std::filesystem::path& norm_dataset_root,
+        const std::filesystem::path& norm_images_dir = {},
+        const bool check_dimensions = true,
+        const bool tolerate_invalid_specs = false) {
+        if (cameras.empty()) {
+            if (camera_masks.empty() || tolerate_invalid_specs)
+                return size_t{0};
+            auto probed_res = detail::probe_camera_mask_specs(camera_masks);
+            if (!probed_res)
+                return std::unexpected(probed_res.error());
+            return size_t{0};
+        }
+
+        std::vector<detail::ProbedCameraMask> probed(camera_masks.size());
+        std::vector<bool> spec_active(camera_masks.size(), true);
+        if (!camera_masks.empty()) {
+            if (!tolerate_invalid_specs) {
+                auto probed_res = detail::probe_camera_mask_specs(camera_masks);
+                if (!probed_res)
+                    return std::unexpected(probed_res.error());
+                probed = std::move(*probed_res);
+            } else {
+                for (size_t m = 0; m < camera_masks.size(); ++m) {
+                    auto single = detail::probe_camera_mask_specs(camera_masks.subspan(m, 1));
+                    if (single && !single->empty()) {
+                        probed[m] = (*single)[0];
+                    } else {
+                        spec_active[m] = false;
+                    }
+                }
+            }
+        }
+
+        const auto keys = detail::resolve_camera_keys(cameras, norm_dataset_root, norm_images_dir);
+        if (!camera_masks.empty()) {
+            if (!tolerate_invalid_specs) {
+                const auto use_folders_res = detail::validate_camera_mask_selectors(
+                    camera_masks, keys.present_folders, keys.present_camera_ids, norm_dataset_root);
+                if (!use_folders_res)
+                    return std::unexpected(use_folders_res.error());
+            } else {
+                const auto& valid_keys = keys.use_folders ? keys.present_folders : keys.present_camera_ids;
+                for (size_t m = 0; m < camera_masks.size(); ++m) {
+                    if (!spec_active[m])
+                        continue;
+                    const auto& cm = camera_masks[m];
+                    if (!cm.camera.empty() && !valid_keys.contains(cm.camera))
+                        spec_active[m] = false;
+                }
+            }
+        }
+
+        // Precompute canonical filesystem equivalence IDs across active mask specs once
+        // so per-camera matching never repeats filesystem stat/equivalent calls O(N * M^2).
+        std::vector<size_t> spec_canonical_id(camera_masks.size(), 0);
+        for (size_t m = 0; m < camera_masks.size(); ++m) {
+            spec_canonical_id[m] = m;
+            if (!spec_active[m])
+                continue;
+            for (size_t prev = 0; prev < m; ++prev) {
+                if (!spec_active[prev])
+                    continue;
+                if (paths_equivalent_or_lexically_equal(camera_masks[prev].file, camera_masks[m].file)) {
+                    spec_canonical_id[m] = spec_canonical_id[prev];
+                    break;
+                }
+            }
+        }
+
+        // First collect all matching specs per camera and validate source image dimensions across
+        // every camera before deduplicating surviving attachments, so tolerant invalidation of one
+        // spec (e.g. a global spec failing on camera B) never drops another still-valid spec
+        // referencing the same file (e.g. a camera-A-specific spec).
+        std::vector<std::vector<size_t>> matched_per_camera(cameras.size());
+        for (size_t i = 0; i < cameras.size(); ++i) {
+            const auto& cam = cameras[i];
+            if (!cam)
+                continue;
+            const std::string cam_key = keys.key_for(i, *cam);
+
+            auto& matched_indices = matched_per_camera[i];
+            for (size_t m = 0; m < camera_masks.size(); ++m) {
+                if (!spec_active[m])
+                    continue;
+                const auto& cm = camera_masks[m];
+                if (!cm.camera.empty() && cm.camera != cam_key)
+                    continue;
+                matched_indices.push_back(m);
+            }
+            if (matched_indices.empty() || !check_dimensions)
+                continue;
+
+            const auto dims = detail::resolve_camera_image_dimensions(*cam, /*allow_disk_probe=*/true);
+            if (!dims) {
+                if (!tolerate_invalid_specs)
+                    return std::unexpected(dims.error());
+                continue;
+            }
+            const auto [img_w, img_h] = *dims;
+            if (img_w > 0 && img_h > 0) {
+                for (const size_t m : matched_indices) {
+                    if (!spec_active[m])
+                        continue;
+                    const auto& cm = camera_masks[m];
+                    if (img_w != probed[m].width || img_h != probed[m].height) {
+                        if (!tolerate_invalid_specs) {
+                            return make_error(
+                                ErrorCode::MASK_SIZE_MISMATCH,
+                                std::format("Camera mask '{}' is {}x{} but image '{}' is {}x{}",
+                                            lfs::core::path_to_utf8(cm.file.filename()),
+                                            probed[m].width, probed[m].height,
+                                            cam->image_name(), img_w, img_h),
+                                cm.file);
+                        }
+                        spec_active[m] = false;
+                    }
+                }
+            }
+        }
+
+        std::vector<std::vector<std::filesystem::path>> desired(cameras.size());
+        size_t masked_cameras = 0;
+        for (size_t i = 0; i < cameras.size(); ++i) {
+            const auto& matched_indices = matched_per_camera[i];
+            if (matched_indices.empty())
+                continue;
+            desired[i].reserve(matched_indices.size());
+            std::vector<size_t> emitted_cids;
+            emitted_cids.reserve(matched_indices.size());
+            for (const size_t m : matched_indices) {
+                if (!spec_active[m])
+                    continue;
+                const size_t cid = spec_canonical_id[m];
+                if (std::ranges::find(emitted_cids, cid) != emitted_cids.end())
+                    continue;
+                emitted_cids.push_back(cid);
+                desired[i].push_back(camera_masks[m].file);
+            }
+            if (!desired[i].empty())
+                ++masked_cameras;
+        }
+
+        // Compare normalized path identity (not filesystem equivalence) so replacing a mask path
+        // with a symlink/hardlink alias updates stored camera attachments to the new path.
+        const auto paths_equal = [](const std::vector<std::filesystem::path>& a,
+                                    const std::vector<std::filesystem::path>& b) {
+            if (a.size() != b.size())
+                return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i].lexically_normal() != b[i].lexically_normal())
+                    return false;
+            }
+            return true;
+        };
+
+        for (size_t i = 0; i < cameras.size(); ++i) {
+            const auto& cam = cameras[i];
+            if (!cam)
+                continue;
+            if (!paths_equal(cam->extra_mask_paths(), desired[i])) {
+                cam->set_extra_mask_paths(std::move(desired[i]));
+            }
+        }
+        return masked_cameras;
     }
 
 } // namespace lfs::io

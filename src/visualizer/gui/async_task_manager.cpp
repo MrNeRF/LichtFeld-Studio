@@ -35,6 +35,7 @@
 #include "io/atomic_output.hpp"
 #include "io/collision_export.hpp"
 #include "io/exporter.hpp"
+#include "io/filesystem_utils.hpp"
 #include "io/formats/colmap.hpp"
 #include "io/schematic.hpp"
 #include "io/temporal_export.hpp"
@@ -2058,14 +2059,43 @@ namespace lfs::vis::gui {
                 LOG_ERROR("LoadFile: no data loader");
                 return;
             }
+            auto is_same_dataset_identity = [](const std::filesystem::path& prev_path,
+                                               const std::filesystem::path& next_path) {
+                if (prev_path.empty())
+                    return false;
+                if (lfs::io::paths_equivalent_or_lexically_equal(prev_path, next_path))
+                    return true;
+                auto is_explicit_file_path = [](const std::filesystem::path& p) {
+                    if (lfs::io::safe_is_regular_file(p))
+                        return true;
+                    if (lfs::io::safe_is_directory(p))
+                        return false;
+                    return lfs::core::has_extension(p, ".json") || lfs::core::has_extension(p, ".opf");
+                };
+                if (is_explicit_file_path(prev_path) && is_explicit_file_path(next_path))
+                    return false;
+                return lfs::io::paths_equivalent_or_lexically_equal(
+                    lfs::io::resolve_dataset_root(prev_path),
+                    lfs::io::resolve_dataset_root(next_path));
+            };
             lfs::core::param::TrainingParameters params;
             if (auto* const param_mgr = viewer_->getParameterManager();
                 param_mgr && param_mgr->ensureLoaded()) {
+                const auto prev_path = param_mgr->copyDatasetConfig().data_path;
+                const bool replacing_different_dataset =
+                    !prev_path.empty() && !is_same_dataset_identity(prev_path, cmd.path);
+                if (replacing_different_dataset)
+                    param_mgr->clearCameraMasksAndReconcile();
                 params = param_mgr->createForDataset(cmd.path, output_path);
             } else {
                 params = data_loader->getParameters();
+                const bool replacing_different_dataset =
+                    !params.dataset.data_path.empty() &&
+                    !is_same_dataset_identity(params.dataset.data_path, cmd.path);
                 params.dataset.data_path = cmd.path;
                 params.dataset.output_path = output_path;
+                if (replacing_different_dataset)
+                    params.dataset.camera_masks.clear();
             }
             params.init_path = std::nullopt;
             params.resume_checkpoint = std::nullopt;
@@ -2086,7 +2116,7 @@ namespace lfs::vis::gui {
             if (cmd.min_track_length.has_value() && *cmd.min_track_length >= 0)
                 params.dataset.min_track_length = *cmd.min_track_length;
             if (auto* const param_mgr = viewer_->getParameterManager()) {
-                param_mgr->getDatasetConfig() = params.dataset;
+                param_mgr->setDatasetConfig(params.dataset);
             }
             data_loader->setParameters(params);
             import_state_.apply_auto_crop.store(cmd.apply_auto_crop);
@@ -3690,7 +3720,8 @@ namespace lfs::vis::gui {
                             last_msg = msg;
                             publishImportOverlayState();
                         } },
-                        .cancel_requested = [&stop_token]() { return stop_token.stop_requested(); }};
+                        .cancel_requested = [&stop_token]() { return stop_token.stop_requested(); },
+                        .camera_masks = local_params.dataset.camera_masks};
 
                     auto loader = lfs::io::Loader::create();
                     auto result = local_params.temporal_training

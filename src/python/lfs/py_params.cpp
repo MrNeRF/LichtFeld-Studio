@@ -16,6 +16,7 @@
 #include "training/trainer.hpp"
 #include "visualizer/core/parameter_manager.hpp"
 #include "visualizer/post_work_utils.hpp"
+#include "visualizer/scene/scene_manager.hpp"
 #include "visualizer/training/training_manager.hpp"
 
 #include <nanobind/stl/optional.h>
@@ -492,7 +493,151 @@ namespace lfs::python {
 
         template <typename F>
         void modify_dataset(PyDatasetConfig& self, F&& fn) {
-            notify_changes("dataset", write_tracking_changes("dataset", self.params(), fn));
+            std::vector<PropertyChange> changes;
+            on_viewer_thread([&] {
+                if (!self.can_edit()) {
+                    throw std::runtime_error("Cannot edit dataset params during training");
+                }
+                if (auto* pm = get_parameter_manager()) {
+                    pm->modifyDatasetConfig([&](DatasetConfig& cfg) {
+                        changes = write_tracking_changes("dataset", cfg, fn);
+                    });
+                } else {
+                    changes = write_tracking_changes("dataset", self.params(), fn);
+                }
+            });
+            notify_changes("dataset", changes);
+        }
+
+        template <typename Fn>
+        void run_dataset_camera_mask_mutation(Fn&& fn, const bool tolerate_invalid_specs = false) {
+            auto invoke = [&]() -> lfs::Status {
+                auto* sm = get_scene_manager();
+                if (!sm) {
+                    return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::FailedPrecondition,
+                        .domain = lfs::ErrorDomain::App,
+                        .user_message = "No active SceneManager available",
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                }
+                auto* pm = get_parameter_manager();
+                if (!pm) {
+                    return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::FailedPrecondition,
+                        .domain = lfs::ErrorDomain::App,
+                        .user_message = "No active ParameterManager available",
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                }
+                if (const auto* tm = get_trainer_manager(); tm && !tm->isDatasetEditable()) {
+                    return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                        .code = lfs::ErrorCode::FailedPrecondition,
+                        .domain = lfs::ErrorDomain::App,
+                        .user_message = "Cannot edit dataset params during training",
+                        .detection = LFS_SOURCE_SITE_CURRENT(),
+                    }));
+                }
+                auto specs = pm->copyDatasetConfig().camera_masks;
+                if (auto status = fn(specs); !status)
+                    return status;
+                return sm->setDatasetCameraMasks(std::move(specs), tolerate_invalid_specs);
+            };
+            lfs::Status result;
+            if (auto* viewer = get_visualizer(); viewer && !viewer->isOnViewerThread()) {
+                nb::gil_scoped_release release;
+                vis::post_work_and_wait(
+                    [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
+                    [&]() { result = invoke(); },
+                    [&]() {
+                        result = lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                            .code = lfs::ErrorCode::Cancelled,
+                            .domain = lfs::ErrorDomain::App,
+                            .user_message = "Viewer is shutting down",
+                            .detection = LFS_SOURCE_SITE_CURRENT(),
+                        }));
+                    });
+            } else {
+                result = invoke();
+            }
+            if (!result) {
+                const std::string msg(result.error().user_message());
+                if (result.error().code() == lfs::ErrorCode::FailedPrecondition ||
+                    result.error().code() == lfs::ErrorCode::Cancelled)
+                    throw std::runtime_error(msg);
+                if (result.error().code() == lfs::ErrorCode::NotFound)
+                    throw std::out_of_range(msg);
+                throw std::invalid_argument(msg);
+            }
+        }
+
+        std::vector<lfs::io::DatasetCameraGroup> get_dataset_camera_groups_marshaled() {
+            if (auto* viewer = get_visualizer(); viewer && !viewer->isOnViewerThread()) {
+                std::vector<lfs::io::DatasetCameraGroup> groups;
+                nb::gil_scoped_release release;
+                vis::post_work_and_wait(
+                    [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
+                    [&groups]() {
+                        if (const auto* sm = get_scene_manager())
+                            groups = sm->getDatasetCameraGroups();
+                    },
+                    []() {});
+                return groups;
+            }
+            if (const auto* sm = get_scene_manager())
+                return sm->getDatasetCameraGroups();
+            return {};
+        }
+
+        std::vector<CameraMaskSpec> get_dataset_camera_masks_marshaled() {
+            auto read = []() -> std::vector<CameraMaskSpec> {
+                if (const auto* pm = get_parameter_manager())
+                    return pm->copyDatasetConfig().camera_masks;
+                return {};
+            };
+            if (auto* viewer = get_visualizer(); viewer && !viewer->isOnViewerThread()) {
+                std::vector<CameraMaskSpec> masks;
+                nb::gil_scoped_release release;
+                vis::post_work_and_wait(
+                    [viewer](vis::Visualizer::WorkItem work) { return viewer->postWork(std::move(work)); },
+                    [&masks, &read]() { masks = read(); },
+                    []() {});
+                return masks;
+            }
+            return read();
+        }
+
+        CameraMaskSpec parse_python_camera_mask_spec(const nb::handle item) {
+            if (nb::isinstance<nb::str>(item)) {
+                const auto raw = nb::cast<std::string>(item);
+                auto parsed = lfs::core::param::parse_camera_mask_spec(raw);
+                if (!parsed)
+                    throw std::invalid_argument(std::format("Invalid camera mask specification: '{}'", raw));
+                return std::move(*parsed);
+            }
+            if (nb::isinstance<nb::dict>(item)) {
+                const auto d = nb::borrow<nb::dict>(item);
+                const std::string camera = d.contains("camera") && !d["camera"].is_none()
+                                               ? nb::cast<std::string>(d["camera"])
+                                               : std::string{};
+                if (!d.contains("file") || d["file"].is_none())
+                    throw std::invalid_argument("Camera mask entry requires a 'file' path");
+                const std::string file = nb::cast<std::string>(d["file"]);
+                if (file.empty())
+                    throw std::invalid_argument("Camera mask 'file' path must not be empty");
+                return CameraMaskSpec{.camera = camera, .file = lfs::core::utf8_to_path(file)};
+            }
+            if (nb::isinstance<nb::tuple>(item) || nb::isinstance<nb::list>(item)) {
+                const auto seq = nb::borrow<nb::sequence>(item);
+                if (nb::len(seq) != 2)
+                    throw std::invalid_argument("Camera mask tuple must be (camera, file)");
+                const std::string camera = seq[0].is_none() ? std::string{} : nb::cast<std::string>(seq[0]);
+                const std::string file = nb::cast<std::string>(seq[1]);
+                if (file.empty())
+                    throw std::invalid_argument("Camera mask file path must not be empty");
+                return CameraMaskSpec{.camera = camera, .file = lfs::core::utf8_to_path(file)};
+            }
+            throw std::invalid_argument("Camera mask entry must be a string, (camera, file) pair, or dict");
         }
 
         void set_active_strategy(const std::string_view strategy) {
@@ -1013,10 +1158,12 @@ namespace lfs::python {
     }
 
     bool PyDatasetConfig::can_edit() const {
-        const auto* tm = get_trainer_manager();
-        if (!tm)
-            return false;
-        return tm->hasTrainer() && tm->isDatasetEditable();
+        return on_viewer_thread([]() {
+            const auto* tm = get_trainer_manager();
+            if (!tm)
+                return false;
+            return tm->hasTrainer() && tm->isDatasetEditable();
+        });
     }
 
     std::string PyDatasetConfig::init_path() const {
@@ -1036,19 +1183,21 @@ namespace lfs::python {
     }
 
     core::param::DatasetConfig PyDatasetConfig::params() const {
-        const auto* tm = get_trainer_manager();
-        if (!tm) {
-            throw std::runtime_error("TrainerManager not available");
-        }
-        if (can_edit()) {
-            return tm->getEditableDatasetParams();
-        }
-        if (tm->hasTrainer()) {
-            if (const auto* trainer = tm->getTrainer()) {
-                return trainer->getParams().dataset;
+        return on_viewer_thread([this]() -> core::param::DatasetConfig {
+            const auto* tm = get_trainer_manager();
+            if (!tm) {
+                throw std::runtime_error("TrainerManager not available");
             }
-        }
-        return tm->getEditableDatasetParams();
+            if (!can_edit() && tm->hasTrainer()) {
+                if (const auto* trainer = tm->getTrainer()) {
+                    return trainer->getParams().dataset;
+                }
+            }
+            if (const auto* pm = get_parameter_manager()) {
+                return pm->copyDatasetConfig();
+            }
+            return tm->getEditableDatasetParams();
+        });
     }
 
     nb::object PyDatasetConfig::get(const std::string& prop_id) const {
@@ -1087,15 +1236,7 @@ namespace lfs::python {
             throw std::runtime_error("Property is read-only: " + prop_id);
         }
 
-        if (!can_edit()) {
-            throw std::runtime_error("Cannot edit dataset params during training");
-        }
-
-        auto& p = params();
-        auto ref = PropertyObjectRef::cpp(&p);
-        std::any old_value = meta->getter(ref);
         std::any new_value;
-
         switch (meta->type) {
         case PropType::Bool:
             new_value = nb::cast<bool>(value);
@@ -1116,7 +1257,24 @@ namespace lfs::python {
             throw std::runtime_error("Unsupported property type");
         }
 
-        meta->setter(ref, new_value);
+        std::any old_value;
+        on_viewer_thread([&] {
+            if (!can_edit()) {
+                throw std::runtime_error("Cannot edit dataset params during training");
+            }
+            if (auto* pm = get_parameter_manager()) {
+                pm->modifyDatasetConfig([&](DatasetConfig& p) {
+                    auto ref = PropertyObjectRef::cpp(&p);
+                    old_value = meta->getter(ref);
+                    meta->setter(ref, new_value);
+                });
+            } else {
+                auto& p = params();
+                auto ref = PropertyObjectRef::cpp(&p);
+                old_value = meta->getter(ref);
+                meta->setter(ref, new_value);
+            }
+        });
         PropertyRegistry::instance().notify("dataset", prop_id, old_value, new_value);
     }
 
@@ -1661,62 +1819,60 @@ namespace lfs::python {
                 "test_every",
                 [](const PyDatasetConfig& self) { return self.params().test_every; },
                 [](PyDatasetConfig& self, int v) {
-                    if (!self.can_edit())
-                        throw std::runtime_error("Cannot edit dataset params during training");
-                    if (v < 1)
-                        throw std::invalid_argument("test_every must be at least 1");
-                    modify_dataset(self, [v](auto& c) { c.test_every = v; });
+                    modify_dataset(self, [v](auto& c) {
+                        if (v < 1)
+                            throw std::invalid_argument("test_every must be at least 1");
+                        c.test_every = v;
+                    });
                 },
                 "Use every Nth image for testing")
             .def_prop_rw(
                 "resize_factor",
                 [](const PyDatasetConfig& self) { return self.params().resize_factor; },
                 [](PyDatasetConfig& self, int v) {
-                    if (!self.can_edit())
-                        throw std::runtime_error("Cannot edit dataset params during training");
-                    validate_resize_factor(v);
-                    modify_dataset(self, [v](auto& c) { c.resize_factor = v; });
+                    modify_dataset(self, [v](auto& c) {
+                        validate_resize_factor(v);
+                        c.resize_factor = v;
+                    });
                 },
                 "Image resize factor (-1 = auto)")
             .def_prop_rw(
                 "max_width",
                 [](const PyDatasetConfig& self) { return self.params().max_width; },
                 [](PyDatasetConfig& self, int v) {
-                    if (!self.can_edit())
-                        throw std::runtime_error("Cannot edit dataset params during training");
-                    if (v < 0)
-                        throw std::invalid_argument("max_width must be non-negative; 0 disables the cap");
-                    modify_dataset(self, [v](auto& c) { c.max_width = v; });
+                    modify_dataset(self, [v](auto& c) {
+                        if (v < 0)
+                            throw std::invalid_argument("max_width must be non-negative; 0 disables the cap");
+                        c.max_width = v;
+                    });
                 },
                 "Maximum image width in pixels; 0 disables the cap")
             .def_prop_rw(
                 "min_track_length",
                 [](const PyDatasetConfig& self) { return self.params().min_track_length; },
                 [](PyDatasetConfig& self, int v) {
-                    if (!self.can_edit())
-                        throw std::runtime_error("Cannot edit dataset params during training");
-                    if (v < 0)
-                        throw std::invalid_argument("min_track_length must be non-negative; 0 disables filtering");
-                    modify_dataset(self, [v](auto& c) { c.min_track_length = v; });
+                    modify_dataset(self, [v](auto& c) {
+                        if (v < 0)
+                            throw std::invalid_argument("min_track_length must be non-negative; 0 disables filtering");
+                        c.min_track_length = v;
+                    });
                 },
                 "Minimum COLMAP sparse point track length; 0 disables filtering")
             .def_prop_rw(
                 "dataloader_seed",
                 [](const PyDatasetConfig& self) { return self.params().dataloader_seed; },
                 [](PyDatasetConfig& self, int v) {
-                    if (!self.can_edit())
-                        throw std::runtime_error("Cannot edit dataset params during training");
-                    if (v < 0)
-                        throw std::invalid_argument("dataloader_seed must be non-negative");
-                    modify_dataset(self, [v](auto& c) { c.dataloader_seed = v; });
+                    modify_dataset(self, [v](auto& c) {
+                        if (v < 0)
+                            throw std::invalid_argument("dataloader_seed must be non-negative");
+                        c.dataloader_seed = v;
+                    });
                 },
                 "Seed controlling training image shuffle order")
             .def_prop_rw(
                 "use_cpu_cache",
                 [](const PyDatasetConfig& self) { return self.params().loading_params.use_cpu_memory; },
                 [](PyDatasetConfig& self, bool v) {
-                    if (!self.can_edit())
-                        throw std::runtime_error("Cannot edit dataset params during training");
                     modify_dataset(self, [v](auto& c) { c.loading_params.use_cpu_memory = v; });
                 },
                 "Cache images in CPU memory")
@@ -1724,8 +1880,6 @@ namespace lfs::python {
                 "use_16bit_color",
                 [](const PyDatasetConfig& self) { return self.params().loading_params.use_16bit_color; },
                 [](PyDatasetConfig& self, bool v) {
-                    if (!self.can_edit())
-                        throw std::runtime_error("Cannot edit dataset params during training");
                     modify_dataset(self, [v](auto& c) { c.loading_params.use_16bit_color = v; });
                 },
                 "Train with 16-bit color images (HDR); caches losslessly as JPEG 2000")
@@ -1760,7 +1914,107 @@ namespace lfs::python {
             .def_prop_ro(
                 "centralize_dataset",
                 [](const PyDatasetConfig& self) { return self.params().centralize_dataset; },
-                "Dataset centralization mode used for the last load: 'off', 'by_pointcloud', 'by_cameras'");
+                "Dataset centralization mode used for the last load: 'off', 'by_pointcloud', 'by_cameras'")
+            .def_prop_ro(
+                "camera_groups",
+                [](const PyDatasetConfig&) {
+                    nb::list out;
+                    for (const auto& g : get_dataset_camera_groups_marshaled()) {
+                        nb::dict item;
+                        item["key"] = g.key;
+                        item["width"] = g.width;
+                        item["height"] = g.height;
+                        item["image_count"] = g.image_count;
+                        item["total_image_count"] = g.total_image_count;
+                        item["is_folder"] = g.is_folder;
+                        out.append(std::move(item));
+                    }
+                    return out;
+                },
+                "Per-camera mask target groups in the loaded dataset (camera folder or COLMAP camera ID)")
+            .def_prop_ro(
+                "camera_masks",
+                [](const PyDatasetConfig&) {
+                    nb::list out;
+                    for (const auto& cm : get_dataset_camera_masks_marshaled()) {
+                        const auto file_utf8 = lfs::core::path_to_utf8(cm.file);
+                        nb::dict item;
+                        item["camera"] = cm.camera;
+                        item["file"] = file_utf8;
+                        item["spec"] = cm.camera.empty() ? file_utf8 : (cm.camera + ":" + file_utf8);
+                        out.append(std::move(item));
+                    }
+                    return out;
+                },
+                "Active static per-camera masks (--camera-mask=[CAMERA:]FILE)")
+            .def(
+                "set_camera_masks",
+                [](PyDatasetConfig&, const nb::sequence specs) {
+                    std::vector<CameraMaskSpec> parsed;
+                    parsed.reserve(nb::len(specs));
+                    for (const nb::handle entry : specs)
+                        parsed.push_back(parse_python_camera_mask_spec(entry));
+                    run_dataset_camera_mask_mutation([parsed = std::move(parsed)](auto& current) mutable -> lfs::Status {
+                        current = std::move(parsed);
+                        return {};
+                    });
+                },
+                nb::arg("specs"),
+                "Replace and apply static per-camera masks onto the loaded dataset cameras")
+            .def(
+                "add_camera_mask",
+                [](PyDatasetConfig&, const std::string& camera, const std::string& file) {
+                    if (file.empty())
+                        throw std::invalid_argument("Camera mask file path must not be empty");
+                    const auto candidate_path = lfs::core::utf8_to_path(file);
+                    run_dataset_camera_mask_mutation([&](auto& specs) -> lfs::Status {
+                        const bool exists = std::ranges::any_of(specs, [&](const CameraMaskSpec& existing) {
+                            return existing.camera == camera &&
+                                   lfs::io::paths_equivalent_or_lexically_equal(existing.file, candidate_path);
+                        });
+                        if (!exists)
+                            specs.push_back(CameraMaskSpec{.camera = camera, .file = candidate_path});
+                        return {};
+                    });
+                },
+                nb::arg("camera"), nb::arg("file"),
+                "Add a static per-camera mask (empty camera targets all cameras)")
+            .def(
+                "remove_camera_mask",
+                [](PyDatasetConfig&, const size_t index) {
+                    run_dataset_camera_mask_mutation(
+                        [index](auto& specs) -> lfs::Status {
+                            if (index >= specs.size()) {
+                                return lfs::Status::failure(lfs::make_error(lfs::ErrorInit{
+                                    .code = lfs::ErrorCode::NotFound,
+                                    .domain = lfs::ErrorDomain::App,
+                                    .user_message = "Camera mask index out of range",
+                                    .detection = LFS_SOURCE_SITE_CURRENT(),
+                                }));
+                            }
+                            specs.erase(specs.begin() + static_cast<std::ptrdiff_t>(index));
+                            return {};
+                        },
+                        /*tolerate_invalid_specs=*/true);
+                },
+                nb::arg("index"),
+                "Remove a static per-camera mask by index")
+            .def(
+                "clear_camera_masks",
+                [](PyDatasetConfig&, const std::optional<std::string>& camera) {
+                    run_dataset_camera_mask_mutation(
+                        [&camera](auto& specs) -> lfs::Status {
+                            if (!camera.has_value()) {
+                                specs.clear();
+                            } else {
+                                std::erase_if(specs, [&](const CameraMaskSpec& cm) { return cm.camera == *camera; });
+                            }
+                            return {};
+                        },
+                        /*tolerate_invalid_specs=*/true);
+                },
+                nb::arg("camera") = std::nullopt,
+                "Clear all static per-camera masks, or only those targeting `camera`");
 
         m.def(
             "dataset_params", []() { return PyDatasetConfig{}; },

@@ -830,10 +830,9 @@ namespace lfs::vis::project {
             }
             if (auto* param_mgr =
                     viewer.getParameterManager()) {
-                param_mgr->getDatasetConfig().data_path =
-                    ckpt_params.dataset.data_path;
-                param_mgr->getDatasetConfig().camera_masks =
-                    ckpt_params.dataset.camera_masks;
+                param_mgr->setDatasetDataPathAndCameraMasks(
+                    ckpt_params.dataset.data_path,
+                    ckpt_params.dataset.camera_masks);
             }
 
             auto* trainer_manager =
@@ -1032,8 +1031,8 @@ namespace lfs::vis::project {
                     new_root.lexically_normal()) {
                 lfs::io::rebase_camera_mask_specs(
                     params.dataset.camera_masks, old_root, new_root);
-                parameter_manager->getDatasetConfig().camera_masks =
-                    params.dataset.camera_masks;
+                parameter_manager->setDatasetCameraMasks(
+                    params.dataset.camera_masks);
             }
             if (temporal) {
                 params.temporal_training = true;

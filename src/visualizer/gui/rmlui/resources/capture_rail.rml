@@ -177,6 +177,10 @@
       <div class="cs-card-body" data-if="open3" data-class-source-loading="loading">
         <span class="cs-readout cs-mask-readout">{{cov0}}</span>
         <span class="cs-readout cs-mask-readout" data-if="has_second_lens">{{cov1}}</span>
+        <div class="cs-visuals" data-if="has_capture">
+          <span class="cs-section-label" title="@tr:capture.static_camera_masks_hint">@tr:capture.static_camera_masks</span>
+          <div id="cs-camera-masks" class="cs-camera-masks"></div>
+        </div>
         <progress class="cs-step-progress" max="1" data-attr-value="mask_busy_progress" data-if="mask_busy_has_progress"></progress>
         <span class="cs-slam-msg" data-if="mask_busy_text != ''">{{mask_busy_text}}</span>
         <button type="button" class="btn btn--secondary cs-full" data-if="operator_mask_running" data-event-click="cancel_operator_mask">@tr:capture.mask_operator_stop</button>

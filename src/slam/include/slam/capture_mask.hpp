@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -281,5 +282,8 @@ namespace lfs::slam {
         size_t lens_count,
         std::span<const std::string> lens_names = {},
         std::span<const std::filesystem::path> lens_paths = {});
+
+    // Loads an external mask image from disk as a CPU uint8 [H, W] valid-pixel tensor (255=valid, 0=masked).
+    [[nodiscard]] std::optional<core::Tensor> loadExternalBinaryMaskU8(const std::filesystem::path& image_path);
 
 } // namespace lfs::slam

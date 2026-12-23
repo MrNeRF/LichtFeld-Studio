@@ -1363,7 +1363,8 @@ namespace lfs::training {
         auto captures = loadTemporalCapture(params, *frames, stop, load_seed_points);
         if (!captures)
             return captures;
-        const bool sync_scene_camera_masks = params.overrides.has_dataset_key("camera_masks");
+        const bool sync_scene_camera_masks =
+            params.overrides.has_dataset_key("camera_masks") || !params.dataset.camera_masks.empty();
         std::vector<std::pair<core::Camera*, std::vector<std::filesystem::path>>> synced_scene_extras;
         for (auto& frame : *captures) {
             auto& selected = observations.at(frame.seconds);

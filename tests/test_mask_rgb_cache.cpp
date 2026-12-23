@@ -3,6 +3,7 @@
 #include "core/camera_views.hpp"
 #include "core/image_io.hpp"
 #include "core/image_loader.hpp"
+#include "core/slam_capture_path.hpp"
 #include "io/cache_image_loader.hpp"
 #include "io/camera_mask_resolver.hpp"
 #include "io/nvcodec_image_loader.hpp"
@@ -826,5 +827,237 @@ namespace {
             EXPECT_NEAR(combined[24 * w + 4], 0.0f, 1e-4f);  // still masked by static layer
             EXPECT_NEAR(combined[24 * w + 32], 1.0f, 1e-4f); // kept by both
         }
+    }
+
+    TEST_F(MaskRgbCache, DescribeGroupsAndSyncCameraMasksAtomicReconciliation) {
+        const auto root = temp.path / "ds";
+        const auto cam0_dir = root / "images" / "cam0";
+        const auto cam1_dir = root / "images" / "cam1";
+        std::filesystem::create_directories(cam0_dir);
+        std::filesystem::create_directories(cam1_dir);
+
+        constexpr size_t w = 32, h = 24;
+        std::vector<uint8_t> rgb(w * h * 3, 180);
+        std::vector<uint8_t> valid_mask(w * h, 255);
+        std::vector<uint8_t> wrong_mask(16 * 16, 255);
+        const auto img0 = cam0_dir / "a.png";
+        const auto img1 = cam1_dir / "b.png";
+        const auto primary_mask = root / "masks" / "cam0" / "a.png";
+        std::filesystem::create_directories(primary_mask.parent_path());
+        const auto mask_a = temp.path / "mask_a.png";
+        const auto mask_b = temp.path / "mask_b.png";
+        const auto mask_bad = temp.path / "mask_bad.png";
+        ASSERT_TRUE(save_png(img0, rgb.data(), w, h, 3, 8, 0));
+        ASSERT_TRUE(save_png(img1, rgb.data(), w, h, 3, 8, 0));
+        ASSERT_TRUE(save_png(primary_mask, valid_mask.data(), w, h, 1, 8, 0));
+        ASSERT_TRUE(save_png(mask_a, valid_mask.data(), w, h, 1, 8, 0));
+        ASSERT_TRUE(save_png(mask_b, valid_mask.data(), w, h, 1, 8, 0));
+        ASSERT_TRUE(save_png(mask_bad, wrong_mask.data(), 16, 16, 1, 8, 0));
+
+        const auto make_cam = [&](const std::string& name, const std::filesystem::path& img,
+                                  const std::filesystem::path& mask, const int uid, const int cam_id) {
+            return std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 30.f, 30.f,
+                w / 2.f, h / 2.f, Tensor{}, Tensor{}, CameraModelType::PINHOLE,
+                name, img, mask, w, h, uid, cam_id);
+        };
+
+        // 1. Folder-based grouping.
+        auto c0 = make_cam("cam0/a.png", img0, primary_mask, 0, 1);
+        auto c1 = make_cam("cam1/b.png", img1, {}, 1, 2);
+        std::vector<std::shared_ptr<Camera>> folder_cams{c0, c1};
+        const auto groups = lfs::io::describe_dataset_camera_groups(folder_cams, root, root / "images");
+        ASSERT_EQ(groups.size(), 2u);
+        EXPECT_EQ(groups[0].key, "cam0");
+        EXPECT_TRUE(groups[0].is_folder);
+        EXPECT_EQ(groups[0].image_count, 1u);
+        EXPECT_EQ(groups[0].width, static_cast<int>(w));
+        EXPECT_EQ(groups[0].height, static_cast<int>(h));
+        EXPECT_EQ(groups[1].key, "cam1");
+
+        // 2. Sync attaches additive masks without disturbing primary mask_path.
+        const std::vector<lfs::core::param::CameraMaskSpec> two_masks{
+            {.camera = "cam0", .file = mask_a},
+            {.camera = "", .file = mask_b},
+        };
+        auto synced = lfs::io::sync_camera_masks_on_cameras(folder_cams, two_masks, root, root / "images", true);
+        ASSERT_TRUE(synced) << synced.error().format();
+        EXPECT_EQ(*synced, 2u);
+        EXPECT_EQ(c0->mask_path(), primary_mask);
+        ASSERT_EQ(c0->extra_mask_paths().size(), 2u);
+        ASSERT_EQ(c1->extra_mask_paths().size(), 1u);
+
+        // 3. Atomic failure on size mismatch leaves previous bindings intact.
+        const std::vector<lfs::core::param::CameraMaskSpec> bad_specs{
+            {.camera = "cam0", .file = mask_a},
+            {.camera = "cam1", .file = mask_bad},
+        };
+        const auto failed = lfs::io::sync_camera_masks_on_cameras(folder_cams, bad_specs, root, root / "images", true);
+        ASSERT_FALSE(failed);
+        EXPECT_EQ(failed.error().code, lfs::io::ErrorCode::MASK_SIZE_MISMATCH);
+        EXPECT_EQ(c0->extra_mask_paths().size(), 2u);
+        EXPECT_EQ(c1->extra_mask_paths().size(), 1u);
+
+        // 4. Removing one mask reconciles cleanly; clearing removes all static masks while keeping primary mask_path.
+        const std::vector<lfs::core::param::CameraMaskSpec> cam0_only{
+            {.camera = "cam0", .file = mask_a},
+        };
+        synced = lfs::io::sync_camera_masks_on_cameras(folder_cams, cam0_only, root, root / "images", true);
+        ASSERT_TRUE(synced) << synced.error().format();
+        EXPECT_EQ(c0->extra_mask_paths().size(), 1u);
+        EXPECT_TRUE(c1->extra_mask_paths().empty());
+
+        synced = lfs::io::sync_camera_masks_on_cameras(folder_cams, {}, root, root / "images", true);
+        ASSERT_TRUE(synced) << synced.error().format();
+        EXPECT_EQ(*synced, 0u);
+        EXPECT_TRUE(c0->extra_mask_paths().empty());
+        EXPECT_EQ(c0->mask_path(), primary_mask);
+
+        // 5. Flat COLMAP datasets group by numeric camera_id in numeric order (1, 2, 10).
+        const auto flat_img = root / "images" / "flat.png";
+        ASSERT_TRUE(save_png(flat_img, rgb.data(), w, h, 3, 8, 0));
+        auto f10 = make_cam("img10.png", flat_img, {}, 10, 10);
+        auto f2 = make_cam("img2.png", flat_img, {}, 2, 2);
+        auto f1 = make_cam("img1.png", flat_img, {}, 1, 1);
+        std::vector<std::shared_ptr<Camera>> flat_cams{f10, f2, f1};
+        const auto flat_groups = lfs::io::describe_dataset_camera_groups(flat_cams, root, root / "images");
+        ASSERT_EQ(flat_groups.size(), 3u);
+        EXPECT_FALSE(flat_groups[0].is_folder);
+        EXPECT_EQ(flat_groups[0].key, "1");
+        EXPECT_EQ(flat_groups[1].key, "2");
+        EXPECT_EQ(flat_groups[2].key, "10");
+
+        // 6. Source image dimensions override mismatched COLMAP calibration dimensions (P1.1).
+        {
+            auto scaled_cam = std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 60.f, 60.f,
+                32.f, 24.f, Tensor{}, Tensor{}, CameraModelType::PINHOLE,
+                "cam0/a.png", img0, std::filesystem::path{}, 64, 48, 20, 1);
+            std::vector<std::shared_ptr<Camera>> scaled_cams{scaled_cam};
+
+            // Group metadata must report actual 32x24 source image dimensions, not 64x48 calibration.
+            const auto scaled_groups =
+                lfs::io::describe_dataset_camera_groups(scaled_cams, root, root / "images");
+            ASSERT_EQ(scaled_groups.size(), 1u);
+            EXPECT_EQ(scaled_groups[0].width, static_cast<int>(w));
+            EXPECT_EQ(scaled_groups[0].height, static_cast<int>(h));
+
+            // 64x48 mask matching calibration must be rejected; 32x24 mask matching actual image must pass.
+            std::vector<uint8_t> calib_mask(64 * 48, 255);
+            const auto mask_calib = temp.path / "mask_calib_64x48.png";
+            ASSERT_TRUE(save_png(mask_calib, calib_mask.data(), 64, 48, 1, 8, 0));
+            const std::vector<lfs::core::param::CameraMaskSpec> wrong_calib_spec{
+                {.camera = "cam0", .file = mask_calib},
+            };
+            const auto rej = lfs::io::sync_camera_masks_on_cameras(
+                scaled_cams, wrong_calib_spec, root, root / "images", true);
+            ASSERT_FALSE(rej);
+            EXPECT_EQ(rej.error().code, lfs::io::ErrorCode::MASK_SIZE_MISMATCH);
+
+            const std::vector<lfs::core::param::CameraMaskSpec> ok_src_spec{
+                {.camera = "cam0", .file = mask_a},
+            };
+            const auto acc = lfs::io::sync_camera_masks_on_cameras(
+                scaled_cams, ok_src_spec, root, root / "images", true);
+            ASSERT_TRUE(acc) << acc.error().format();
+            ASSERT_EQ(scaled_cam->extra_mask_paths().size(), 1u);
+            EXPECT_EQ(scaled_cam->extra_mask_paths()[0], mask_a);
+        }
+
+        // 7. Tolerant reconciliation lets removal proceed when another configured mask disappeared (P2.5).
+        {
+            const auto gone_a = temp.path / "gone_a.png";
+            const auto gone_b = temp.path / "gone_b.png";
+            c0->set_extra_mask_paths({mask_a, gone_a, gone_b});
+            const std::vector<lfs::core::param::CameraMaskSpec> remaining_with_missing{
+                {.camera = "cam0", .file = mask_a},
+                {.camera = "cam0", .file = gone_b},
+            };
+            // Strict mode rejects missing mask; tolerant removal mode keeps valid mask_a and skips gone_b.
+            EXPECT_FALSE(lfs::io::sync_camera_masks_on_cameras(
+                folder_cams, remaining_with_missing, root, root / "images", true, false));
+            const auto repaired = lfs::io::sync_camera_masks_on_cameras(
+                folder_cams, remaining_with_missing, root, root / "images", true, true);
+            ASSERT_TRUE(repaired) << repaired.error().format();
+            ASSERT_EQ(c0->extra_mask_paths().size(), 1u);
+            EXPECT_EQ(c0->extra_mask_paths()[0], mask_a);
+        }
+
+        // 8. Tolerant reconciliation validates all specs before deduplicating per camera (P2.2),
+        //    and mixed flat+folder datasets report true total_image_count (P2.3).
+        {
+            const auto flat_root_img = root / "images" / "root_flat.png";
+            ASSERT_TRUE(save_png(flat_root_img, rgb.data(), w, h, 3, 8, 0));
+            auto flat_cam = make_cam("root_flat.png", flat_root_img, {}, 30, 3);
+            std::vector<std::shared_ptr<Camera>> mixed_cams{c0, flat_cam};
+            const auto mixed_groups =
+                lfs::io::describe_dataset_camera_groups(mixed_cams, root, root / "images");
+            ASSERT_EQ(mixed_groups.size(), 1u);
+            EXPECT_EQ(mixed_groups[0].key, "cam0");
+            EXPECT_EQ(mixed_groups[0].image_count, 1u);
+            EXPECT_EQ(mixed_groups[0].total_image_count, 2u);
+
+            // Global 32x24 mask fails on 64x48 cam1, while cam0-specific spec with same file stays attached.
+            const auto big_dir = root / "images" / "cam_big";
+            std::filesystem::create_directories(big_dir);
+            const auto big_img = big_dir / "big.png";
+            std::vector<uint8_t> big_rgb(64 * 48 * 3, 128);
+            ASSERT_TRUE(save_png(big_img, big_rgb.data(), 64, 48, 3, 8, 0));
+            auto c_big = std::make_shared<Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU), 60.f, 60.f,
+                32.f, 24.f, Tensor{}, Tensor{}, CameraModelType::PINHOLE,
+                "cam_big/big.png", big_img, std::filesystem::path{}, 64, 48, 31, 4);
+            std::vector<std::shared_ptr<Camera>> heterog{c0, c_big};
+            const std::vector<lfs::core::param::CameraMaskSpec> global_and_specific{
+                {.camera = "", .file = mask_a},
+                {.camera = "cam0", .file = mask_a},
+            };
+            const auto tol = lfs::io::sync_camera_masks_on_cameras(
+                heterog, global_and_specific, root, root / "images", true, true);
+            ASSERT_TRUE(tol) << tol.error().format();
+            ASSERT_EQ(c0->extra_mask_paths().size(), 1u);
+            EXPECT_EQ(c0->extra_mask_paths()[0], mask_a);
+            EXPECT_TRUE(c_big->extra_mask_paths().empty());
+        }
+    }
+
+    TEST(SlamCaptureDropClassify, FolderVideoAndMaskDropPreservesPairing) {
+        lfs::test::licht::TemporaryDirectory temp{"slam-drop-folder-mask"};
+        const auto touch = [](const std::filesystem::path& p) {
+            std::filesystem::create_directories(p.parent_path());
+            std::ofstream(p, std::ios::binary) << "stub";
+        };
+
+        // 1. Two video folders dropped in reverse natural order with matching masks.
+        const auto dir_z = temp.path / "z_cam";
+        const auto dir_a = temp.path / "a_cam";
+        const auto vid_z = dir_z / "vz.mp4";
+        const auto vid_a = dir_a / "va.mp4";
+        const auto mask_z = temp.path / "mz.png";
+        const auto mask_a = temp.path / "ma.png";
+        touch(vid_z);
+        touch(vid_a);
+        touch(mask_z);
+        touch(mask_a);
+
+        const auto folders_bundle = lfs::core::classify_slam_capture_drop({dir_z, dir_a, mask_z, mask_a});
+        EXPECT_EQ(folders_bundle.videos, (std::vector<std::filesystem::path>{vid_a, vid_z}));
+        EXPECT_EQ(folders_bundle.mask_paths, (std::vector<std::filesystem::path>{mask_a, mask_z}));
+
+        // 2. One video folder + one loose video file with matching masks.
+        const auto rig_dir = temp.path / "rig";
+        const auto folder_sub = rig_dir / "folder";
+        const auto vid_sub = folder_sub / "cam1.mp4";
+        const auto vid_file = rig_dir / "cam2.mp4";
+        const auto m1 = temp.path / "m1.png";
+        const auto m2 = temp.path / "m2.png";
+        touch(vid_sub);
+        touch(vid_file);
+        touch(m1);
+        touch(m2);
+
+        const auto mixed_bundle = lfs::core::classify_slam_capture_drop({folder_sub, vid_file, m1, m2});
+        EXPECT_EQ(mixed_bundle.videos, (std::vector<std::filesystem::path>{vid_file, vid_sub}));
+        EXPECT_EQ(mixed_bundle.mask_paths, (std::vector<std::filesystem::path>{m2, m1}));
     }
 } // namespace

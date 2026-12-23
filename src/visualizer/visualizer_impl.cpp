@@ -4299,10 +4299,12 @@ namespace lfs::vis {
         }
         std::optional<lfs::io::project::ParameterManagerSnapshot>
             parameter_snapshot;
+        std::optional<ParameterManager::CameraMaskAutoState> camera_mask_auto_state;
         bool parameters_dirty = false;
         if (auto* const param_mgr = getParameterManager();
             param_mgr && param_mgr->ensureLoaded()) {
             parameters_dirty = param_mgr->isDirty();
+            camera_mask_auto_state = param_mgr->captureCameraMaskAutoState();
             if (auto captured =
                     param_mgr->capturePendingProjectState();
                 captured) {
@@ -4325,6 +4327,9 @@ namespace lfs::vis {
             param_mgr && parameter_snapshot) {
             param_mgr->installValidatedPendingProjectState(
                 *parameter_snapshot);
+            if (camera_mask_auto_state) {
+                param_mgr->restoreCameraMaskAutoState(*camera_mask_auto_state);
+            }
             if (parameters_dirty) {
                 param_mgr->markDirty();
             }
@@ -5887,11 +5892,31 @@ namespace lfs::vis {
 
     void VisualizerImpl::handleLoadConfigFile(const std::filesystem::path& path) {
         const bool dataset_editable = !trainer_manager_ || trainer_manager_->isDatasetEditable();
-        auto result = parameter_manager_->importConfigFile(path, dataset_editable, getTrainer() && getTrainer()->isTemporalTraining());
-        if (!result) {
-            state::ConfigLoadFailed{.path = path, .error = std::string(result.error().detail())}.emit();
+        const bool is_temporal = getTrainer() && getTrainer()->isTemporalTraining();
+        auto candidate = parameter_manager_->previewConfigFileImport(path, dataset_editable, is_temporal);
+        if (!candidate) {
+            state::ConfigLoadFailed{.path = path, .error = std::string(candidate.error().detail())}.emit();
             return;
         }
+        if (dataset_editable && scene_manager_ &&
+            (scene_manager_->hasDataset() || scene_manager_->getScene().hasTrainingData())) {
+            if (auto status = scene_manager_->reconcileCameraMasksForConfigImport(
+                    candidate->dataset.camera_masks, candidate->dataset.images);
+                !status) {
+                state::ConfigLoadFailed{.path = path, .error = std::string(status.error().user_message())}.emit();
+                return;
+            }
+        }
+        parameter_manager_->importTrainingParams(
+            *candidate, candidate->overrides.has_optimization_key("mask_mode"));
+        if (scene_manager_ &&
+            (scene_manager_->hasDataset() || scene_manager_->getScene().hasTrainingData())) {
+            scene_manager_->reconcileAutoMaskModeAfterConfigImport();
+        } else {
+            parameter_manager_->syncCameraMaskAutoMode(
+                !candidate->dataset.camera_masks.empty(), false, false);
+        }
+        parameter_manager_->markDirty();
 
         // Bump scene generation so all panels (e.g. training panel) pick up
         // the new parameter values.  Without this, importing a config after a

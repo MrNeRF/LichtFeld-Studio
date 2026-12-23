@@ -27,6 +27,7 @@
 #include "core/tensor/internal/tensor_ops.hpp"
 #include "core/transform_utils.hpp"
 #include "gui/gui_manager.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "python/gil.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/vulkan_external_tensor.hpp"
@@ -810,7 +811,7 @@ namespace lfs::vis {
         auto* const parameters = services().paramsOrNull();
         if (!parameters || !scene_)
             return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
-        auto_schedule_policy_.bindDataset(parameters->getDatasetConfig().data_path);
+        auto_schedule_policy_.bindDataset(parameters->copyDatasetConfig().data_path);
 
         auto result = executeAutoSchedule(
             *parameters, autoSchedulePrepareOptions({}, false));
@@ -875,7 +876,7 @@ namespace lfs::vis {
         const bool locked, const bool resume_manual) {
         auto* const parameters = services().paramsOrNull();
         if (parameters)
-            auto_schedule_policy_.bindDataset(parameters->getDatasetConfig().data_path);
+            auto_schedule_policy_.bindDataset(parameters->copyDatasetConfig().data_path);
         const bool temporal_manual = parameters && parameters->temporalAutoManual();
         if (!auto_schedule_policy_.shouldRelock(locked, temporal_manual))
             return {.outcome = AutoSchedulePolicy::Outcome::Unchanged, .error = {}};
@@ -919,7 +920,7 @@ namespace lfs::vis {
         auto* const parameters = services().paramsOrNull();
         if (!parameters || !scene_)
             return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
-        auto_schedule_policy_.bindDataset(parameters->getDatasetConfig().data_path);
+        auto_schedule_policy_.bindDataset(parameters->copyDatasetConfig().data_path);
         auto result = executeAutoSchedule(
             *parameters, autoSchedulePrepareOptions({}, false));
         publishAutoScheduleResult(result, false);
@@ -931,7 +932,7 @@ namespace lfs::vis {
         auto* const parameters = services().paramsOrNull();
         if (!parameters)
             return {.outcome = AutoSchedulePolicy::Outcome::Skipped, .error = {}};
-        auto_schedule_policy_.bindDataset(parameters->getDatasetConfig().data_path);
+        auto_schedule_policy_.bindDataset(parameters->copyDatasetConfig().data_path);
         const bool temporal = trainer_ && trainer_->getParams().temporal_training;
         const bool eligible = !trainer_ ||
                               ((getState() == TrainingState::Ready || finalizing_ready_publication_) &&
@@ -2295,6 +2296,7 @@ namespace lfs::vis {
         core::Uuid installed_model_uuid;
         std::optional<lfs::training::TrainingModelGraphCapture> graph_capture;
         std::vector<std::shared_ptr<core::Camera>> frozen_cameras;
+        std::vector<std::shared_ptr<core::Camera>> all_scene_cameras;
         if (frozen_start)
             frozen_cameras = std::move(frozen_start->eligible_cameras);
         if (scene_) {
@@ -2311,6 +2313,9 @@ namespace lfs::vis {
                         });
                     });
                     graph_capture = lfs::training::captureTrainingModelGraph(*scene_);
+                    if (!trainer_->isInitialized()) {
+                        all_scene_cameras = scene_->getAllCameras();
+                    }
                     if (!trainer_->isInitialized() && !frozen_start) {
                         for (const auto* node : scene_->getNodes()) {
                             if (node && core::Scene::contributesTrainingImage(*node)) {
@@ -2392,6 +2397,42 @@ namespace lfs::vis {
                     return lfs::Result<void>::failure(training_initialization_error("The prepared temporal scene has no training model"));
             } else {
                 capture_cameras = std::move(frozen_cameras);
+                if (!params.dataset.camera_masks.empty()) {
+                    const auto norm_root =
+                        params.dataset.data_path.empty()
+                            ? std::filesystem::path{}
+                            : lfs::io::normalize_absolute_dir_path(
+                                  lfs::io::resolve_dataset_root(params.dataset.data_path));
+                    const auto norm_images =
+                        (!norm_root.empty() && !params.dataset.images.empty())
+                            ? lfs::io::normalize_absolute_dir_path(
+                                  norm_root / lfs::core::utf8_to_path(params.dataset.images))
+                            : std::filesystem::path{};
+                    const auto& validation_cameras =
+                        !all_scene_cameras.empty() ? all_scene_cameras : capture_cameras;
+                    if (auto synced = lfs::io::sync_camera_masks_on_cameras(
+                            validation_cameras, params.dataset.camera_masks, norm_root, norm_images,
+                            /*check_dimensions=*/true, /*tolerate_invalid_specs=*/false);
+                        !synced) {
+                        return lfs::Result<void>::failure(
+                            training_initialization_error(synced.error().message));
+                    }
+                    if (scene_) {
+                        runOnSceneOwnerThread(
+                            [this] {
+                                if (scene_) {
+                                    const size_t nodes_synced =
+                                        scene_->syncCameraAssetPaths(true, /*transient=*/false);
+                                    if (nodes_synced == 0) {
+                                        scene_->notifyMutation(
+                                            core::Scene::MutationType::CAMERA_MASK_CHANGED,
+                                            /*transient=*/false);
+                                    }
+                                }
+                            },
+                            [] {});
+                    }
+                }
             }
             if (scene_) {
                 // The shared tensor storage is sized from the assembled model: splats appended with
@@ -3927,14 +3968,16 @@ namespace lfs::vis {
 
     lfs::core::param::TrainingParameters TrainerManager::getEditableTrainingParams(
         const ParameterManager& parameter_manager) const {
-        const auto& configured_dataset = parameter_manager.getDatasetConfig();
+        const auto configured_dataset = parameter_manager.copyDatasetConfig();
         auto params = parameter_manager.createForDataset(
             configured_dataset.data_path,
             configured_dataset.output_path);
         if (hasTrainer() && trainer_->isInitialized() && !isDatasetEditable()) {
             params.dataset = trainer_->getParams().dataset;
-        } else if (services().paramsOrNull() || hasTrainer() || !pending_dataset_params_.data_path.empty()) {
-            params.dataset = getEditableDatasetParams();
+        } else if (services().paramsOrNull()) {
+            params.dataset = configured_dataset;
+        } else if (hasTrainer() || !pending_dataset_params_.data_path.empty()) {
+            params.dataset = pending_dataset_params_;
         }
         return params;
     }

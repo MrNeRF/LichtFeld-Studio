@@ -2957,6 +2957,16 @@ namespace lfs::training {
             return {};
         }
 
+        // Valid configured --camera-mask selectors can exclusively target excluded or evaluation cameras;
+        // allow the remaining training cameras to train unmasked while preserving the configured selectors.
+        if (!params_.dataset.camera_masks.empty() && scene_ &&
+            std::ranges::any_of(scene_->getAllCameras(), [](const auto& cam) {
+                return cam && cam->has_mask();
+            })) {
+            LOG_INFO("Configured camera masks apply only to excluded or evaluation cameras; active training cameras train unmasked");
+            return {};
+        }
+
         // Clearing remembered --camera-mask with --camera-mask=none disables implicit masking when no other masks exist.
         if (params_.overrides.has_dataset_key("camera_masks") &&
             params_.dataset.camera_masks.empty() &&

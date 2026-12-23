@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Training Panel - RmlUI with native data binding."""
 
+import html as html_lib
 import os
 import threading
 import time
@@ -319,6 +320,12 @@ class TrainingPanel(Panel):
         self._psnr_tick_min = ""
         self._last_language_generation = -1
         self._last_scene_generation = -1
+        self._last_camera_masks_sig = None
+        self._last_camera_masks_gate = None
+        self._camera_masks_revision = 0
+        self._cached_camera_groups_key = None
+        self._cached_camera_groups = []
+        self._camera_masks_error = ""
         self._reactive_binding = PanelStateBinding()
         self._param_subscriptions = []
         self._params_subscription_generation = 0
@@ -500,6 +507,7 @@ class TrainingPanel(Panel):
         model.bind_func("label_ppisp_sidecar_clear", lambda: tr("training_panel.clear"))
         model.bind_func("label_bg_color", lambda: tr("training_params.bg_color"))
         model.bind_func("label_bg_image", lambda: tr("training_params.bg_image"))
+        model.bind_func("label_camera_masks", lambda: tr("training_params.camera_masks"))
         model.bind_func("label_eval_mask", lambda: tr("training_params.eval_mask"))
         model.bind_func("label_noise_infill_mesh", lambda: tr("training.init.noise_infill_mesh"))
         model.bind_func("label_use_cropbox", lambda: tr("training_params.eval_mask_use_cropbox"))
@@ -1559,6 +1567,9 @@ class TrainingPanel(Panel):
             ),
         )
         model.bind_func("eval_mask_path_display", lambda: _eval_mask_display(p()))
+        model.bind_func("show_camera_masks", lambda: bool(self._dataset_camera_groups(d()) or self._dataset_camera_masks(d())))
+        model.bind_func("camera_masks_summary", lambda: self._camera_masks_summary(d()))
+        model.bind_func("camera_masks_error", lambda: self._camera_masks_error)
         model.bind_func(
             "noise_infill_mesh_display",
             lambda: (
@@ -1613,6 +1624,9 @@ class TrainingPanel(Panel):
 
     def on_mount(self, doc):
         self._doc = doc
+        self._last_camera_masks_gate = None
+        self._last_camera_masks_sig = None
+        self._cached_camera_groups_key = None
         self._popup_el = doc.get_element_by_id("color-picker-popup")
         if self._popup_el:
             self._popup_el.add_event_listener("click", self._on_popup_click)
@@ -1866,6 +1880,7 @@ class TrainingPanel(Panel):
         dirty |= self._update_progress()
         dirty |= self._update_densify_vram()
         dirty |= self._update_save_steps(doc)
+        dirty |= self._update_camera_masks(doc)
         dirty |= self._update_color_swatch(doc)
         dirty |= self._update_loss_graph()
         dirty |= self._update_psnr_graph()
@@ -1926,6 +1941,211 @@ class TrainingPanel(Panel):
             return True
         return False
 
+    def _dataset_camera_groups(self, dp):
+        if not dp or not dp.has_params():
+            return []
+        if not hasattr(type(dp), "camera_groups") and "camera_groups" not in getattr(dp, "__dict__", {}):
+            return []
+        cache_key = (
+            RuntimeState.scene_generation.value,
+            id(dp),
+            self._camera_masks_revision,
+        )
+        if getattr(self, "_cached_camera_groups_key", None) == cache_key:
+            return self._cached_camera_groups
+        try:
+            groups = list(dp.camera_groups)
+        except Exception:
+            groups = []
+        self._cached_camera_groups_key = cache_key
+        self._cached_camera_groups = groups
+        return groups
+
+    @staticmethod
+    def _dataset_camera_masks(dp):
+        if not dp or not dp.has_params():
+            return []
+        if not hasattr(type(dp), "camera_masks") and "camera_masks" not in getattr(dp, "__dict__", {}):
+            return []
+        try:
+            return list(dp.camera_masks)
+        except Exception:
+            return []
+
+    def _camera_masks_summary(self, dp):
+        masks = self._dataset_camera_masks(dp)
+        if not masks:
+            return tr("training.value.none")
+        return tr("training_params.camera_masks_count").format(count=len(masks))
+
+    def _refresh_after_camera_mask_edit(self):
+        self._camera_masks_revision = getattr(self, "_camera_masks_revision", 0) + 1
+        self._cached_camera_groups_key = None
+        self._last_camera_masks_gate = None
+        self._last_camera_masks_sig = None
+        for binding in self._pv_bindings:
+            binding.publish()
+        if self._handle:
+            self._handle.dirty_all()
+        if self._doc is not None:
+            self._update_camera_masks(self._doc)
+
+    def _on_add_camera_mask(self, camera_key: str):
+        dp = lf.dataset_params()
+        if not dp or not dp.has_params() or not dp.can_edit():
+            return
+        start_dir = ""
+        existing = self._dataset_camera_masks(dp)
+        for item in reversed(existing):
+            if str(item.get("camera", "")) == camera_key and item.get("file"):
+                start_dir = os.path.dirname(str(item["file"]))
+                break
+        if not start_dir and dp.data_path:
+            start_dir = str(dp.data_path)
+        selected = lf.ui.open_image_dialog(start_dir)
+        if not selected:
+            return
+        try:
+            dp.add_camera_mask(camera_key, selected)
+            self._camera_masks_error = ""
+        except Exception as exc:
+            self._camera_masks_error = str(exc)
+        self._refresh_after_camera_mask_edit()
+
+    def _on_remove_camera_mask(self, mask_index: int):
+        dp = lf.dataset_params()
+        if not dp or not dp.has_params() or not dp.can_edit():
+            return
+        try:
+            dp.remove_camera_mask(int(mask_index))
+            self._camera_masks_error = ""
+        except Exception as exc:
+            self._camera_masks_error = str(exc)
+        self._refresh_after_camera_mask_edit()
+
+    def _update_camera_masks(self, doc):
+        container = doc.get_element_by_id("training-camera-masks-list") if doc is not None else None
+        if container is None:
+            self._last_camera_masks_gate = None
+            self._last_camera_masks_sig = None
+            return False
+        dp = lf.dataset_params()
+        editable = bool(dp and dp.has_params() and dp.can_edit())
+        gate = (
+            id(doc),
+            RuntimeState.scene_generation.value,
+            RuntimeState.language_generation.value,
+            editable,
+            getattr(self, "_camera_masks_revision", 0),
+        )
+        if gate == getattr(self, "_last_camera_masks_gate", None):
+            return False
+        self._last_camera_masks_gate = gate
+        groups = self._dataset_camera_groups(dp)
+        masks = self._dataset_camera_masks(dp)
+        sig = (
+            tuple(
+                (str(g.get("key", "")), int(g.get("width", 0)), int(g.get("height", 0)),
+                 int(g.get("image_count", 0)), bool(g.get("is_folder", False)))
+                for g in groups
+            ),
+            tuple((str(m.get("camera", "")), str(m.get("file", ""))) for m in masks),
+            editable,
+            RuntimeState.language_generation.value,
+        )
+        if sig == self._last_camera_masks_sig:
+            return False
+        self._last_camera_masks_sig = sig
+
+        add_label = html_lib.escape(tr("training_params.camera_masks_add"))
+        rm_label = html_lib.escape(tr("training_params.camera_masks_remove"), quote=True)
+        disabled = "" if editable else ' disabled="disabled"'
+
+        has_global = any(str(m.get("camera", "")) == "" for m in masks)
+        grouped_images = sum(int(g.get("image_count", 0)) for g in groups)
+        total_images = max((int(g.get("total_image_count", 0)) for g in groups), default=0) or grouped_images
+        rows_spec = []
+        if len(groups) > 1 or has_global or total_images > grouped_images or (
+            len(groups) == 1 and bool(groups[0].get("is_folder", False))
+        ):
+            rows_spec.append(("", tr("training_params.camera_masks_all"),
+                              tr("training_params.camera_masks_images").format(count=f"{total_images:,}"),
+                              bool(groups)))
+        for g in groups:
+            key = str(g.get("key", ""))
+            is_folder = bool(g.get("is_folder", False))
+            label = key if is_folder else tr("training_params.camera_masks_camera_id").format(id=key)
+            w_px = int(g.get("width", 0))
+            h_px = int(g.get("height", 0))
+            count = int(g.get("image_count", 0))
+            count_txt = tr("training_params.camera_masks_images").format(count=f"{count:,}")
+            meta = f"{w_px}×{h_px} · {count_txt}" if w_px > 0 and h_px > 0 else count_txt
+            rows_spec.append((key, label, meta, True))
+        known_keys = {cam_key for cam_key, _, _, _ in rows_spec}
+        for item in masks:
+            cam_key = str(item.get("camera", ""))
+            if cam_key not in known_keys:
+                known_keys.add(cam_key)
+                label = cam_key if cam_key else tr("training_params.camera_masks_all")
+                rows_spec.append((cam_key, label, "", False))
+
+        html_parts = []
+        add_bindings = []
+        rm_bindings = []
+        for group_idx, (cam_key, label, meta, allow_add) in enumerate(rows_spec):
+            add_btn_html = ""
+            if allow_add:
+                add_id = f"training-cam-mask-add-{group_idx}"
+                add_bindings.append((add_id, cam_key))
+                add_btn_html = (
+                    f'<button type="button" class="btn btn--secondary camera-mask-add-btn"'
+                    f' id="{add_id}"{disabled}>{add_label}</button>'
+                )
+            files_html = []
+            for mask_idx, item in enumerate(masks):
+                if str(item.get("camera", "")) != cam_key:
+                    continue
+                file_path = str(item.get("file", ""))
+                file_name = html_lib.escape(os.path.basename(file_path))
+                full_title = html_lib.escape(file_path, quote=True)
+                rm_id = f"training-cam-mask-rm-{mask_idx}"
+                rm_bindings.append((rm_id, mask_idx))
+                files_html.append(
+                    f'<div class="camera-mask-file-row" title="{full_title}">'
+                    f'<span class="camera-mask-file-name">{file_name}</span>'
+                    f'<button type="button" class="camera-mask-remove-btn" id="{rm_id}"'
+                    f' title="{rm_label}" aria-label="{rm_label}"{disabled}>&#215;</button>'
+                    f'</div>'
+                )
+            files_block = f'<div class="camera-mask-files">{"".join(files_html)}</div>' if files_html else ""
+            meta_html = f'<span class="camera-mask-group-meta">{html_lib.escape(meta)}</span>' if meta else ""
+            html_parts.append(
+                f'<div class="camera-mask-group">'
+                f'<div class="camera-mask-group-head">'
+                f'<div class="camera-mask-group-title">'
+                f'<span class="camera-mask-group-name">{html_lib.escape(label)}</span>'
+                f'{meta_html}'
+                f'</div>'
+                f'{add_btn_html}'
+                f'</div>'
+                f'{files_block}'
+                f'</div>'
+            )
+
+        container.set_inner_rml("".join(html_parts))
+        for add_id, cam_key in add_bindings:
+            btn = doc.get_element_by_id(add_id)
+            if btn is not None:
+                btn.add_event_listener("click", lambda _ev, key=cam_key: self._on_add_camera_mask(key))
+        for rm_id, mask_idx in rm_bindings:
+            btn = doc.get_element_by_id(rm_id)
+            if btn is not None:
+                btn.add_event_listener("click", lambda _ev, idx=mask_idx: self._on_remove_camera_mask(idx))
+        if self._handle:
+            self._handle.dirty("show_camera_masks")
+            self._handle.dirty("camera_masks_summary")
+        return True
+
     def _update_color_swatch(self, doc):
         params = lf.optimization_params()
         if not params or not params.has_params():
@@ -1948,6 +2168,10 @@ class TrainingPanel(Panel):
 
     def on_scene_changed(self, doc):
         self._sync_render_background_to_training()
+        self._camera_masks_error = ""
+        self._last_camera_masks_gate = None
+        self._last_camera_masks_sig = None
+        self._cached_camera_groups_key = None
         if self._handle:
             self._sync_text_bufs()
             self._handle.dirty_all()
@@ -1957,6 +2181,9 @@ class TrainingPanel(Panel):
         self._cancel_deferred_updates()
         doc.remove_data_model("training")
         self._handle = None
+        self._last_camera_masks_gate = None
+        self._last_camera_masks_sig = None
+        self._cached_camera_groups_key = None
         self._pv_bindings = ()
         self._pv_binding_by_prop = {}
         self._pv_publish_pending = []
