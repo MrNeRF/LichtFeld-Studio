@@ -3320,7 +3320,7 @@ def test_capture_sam_defers_on_stale_displayed_tensor_and_undo_drops_stale_sam_m
     ctrl.request_frame_decode = Mock()
     ctrl._update_coverage = Mock()
     ctrl.sam.submit = Mock()
-    ctrl.sam.close = Mock()
+    ctrl.sam.close = Mock(side_effect=lambda: setattr(ctrl.sam, "phase", "idle"))
 
     # Accept initial frame under revision 0 and record a SAM box + derived SAM mask + manual paint.
     old_frame = SimpleNamespace(shape=(48, 64, 3), tag="hdr-frame")
@@ -3364,6 +3364,8 @@ def test_capture_sam_defers_on_stale_displayed_tensor_and_undo_drops_stale_sam_m
 
     # 1. Submitting SAM before fresh frame arrives must NOT consume the stale displayed tensor;
     #    instead it defers until the fresh frame at the new color_revision is accepted.
+    ctrl.capture_range.is_time_kept = lambda _: True
+    ctrl._set_sam_enabled(0, True)
     ctrl.sam_points[(0, 1)] = [(0.4, 0.4, True)]
     ctrl._posted.clear()
     ctrl._submit_sam_preview(0, 1)

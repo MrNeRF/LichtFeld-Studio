@@ -374,7 +374,7 @@ def test_people_request_is_discarded_when_sam_worker_retires(lf, monkeypatch):
     assert not studio.frame_add
 
 
-@pytest.mark.parametrize("scenario", ["retry", "seek", "late_close"])
+@pytest.mark.parametrize("scenario", ["retry", "seek", "color", "late_close", "disable"])
 def test_manual_sam_waits_for_cancelled_people_request(lf, tmp_path, monkeypatch, scenario):
     from unittest.mock import Mock
 
@@ -383,6 +383,7 @@ def test_manual_sam_waits_for_cancelled_people_request(lf, tmp_path, monkeypatch
 
     phases = ["idle", "closing", "idle"] if scenario == "late_close" else ["closing", "closing", "idle"]
     fake_lf, state = _install_fake_lf(phases)
+    fake_lf.io = lf.io
     submit = Mock(side_effect=[0, 7] if scenario == "late_close" else [7])
     fake_lf.ui.sam_preview_submit = submit
     monkeypatch.setattr(masks, "lf", fake_lf)
@@ -394,16 +395,24 @@ def test_manual_sam_waits_for_cancelled_people_request(lf, tmp_path, monkeypatch
     studio.stage, studio.frame, studio.slam_phase = 3, 4, "ready"
     studio.mask_tool = "sam"
     studio.touch = Mock()
-    studio.post = lambda callback: callback()
     studio._update_coverage = Mock()
     studio.mask_frame_is_kept = lambda _: True
     studio.sam = masks.SamBridge(str(tmp_path))
+    bridge_submit = Mock(wraps=studio.sam.submit)
+    studio.sam.submit = bridge_submit
+    if scenario == "color":
+        studio.source = types.SimpleNamespace(kind="video", lens_count=1)
+        old_image = lf.Tensor.full([16, 16, 3], 40, device="cpu", dtype="uint8")
+        fresh_image = lf.Tensor.full([16, 16, 3], 80, device="cpu", dtype="uint8")
+        studio.displayed = (4, old_image, None)
     studio.sam.request = 2
     studio.people_proposal = PeopleProposal(studio.source, studio.frame, {})
 
     studio.cancel_people()
     studio.mask_click(0, 0.3, 0.5)
     studio.mask_click(0, 0.6, 0.5, positive=False)
+    while studio._posted:
+        studio._posted.pop(0)()
     assert studio.sam.phase == "closing"
     assert state["closed"] == 1
     initial_calls = int(scenario == "late_close")
@@ -412,9 +421,25 @@ def test_manual_sam_waits_for_cancelled_people_request(lf, tmp_path, monkeypatch
     assert submit.call_count == initial_calls
     if scenario == "seek":
         studio.frame += 1
+    elif scenario == "color":
+        studio._on_effective_color_changed(None)
+    elif scenario == "disable":
+        studio.set_mask_preset("operator", False)
     studio._poll_sam()
-    assert studio._retry_sam_preview is None
-    if scenario == "seek":
+    if scenario in ("seek", "color"):
+        assert studio._pending_sam_preview == (0, 4)
+        submit.assert_not_called()
+        if scenario == "seek":
+            studio.frame = 4
+            studio._poll_sam()
+        else:
+            assert studio._accept_frame_preview(studio.source, 4, fresh_image, None)
+    while studio._posted:
+        studio._posted.pop(0)()
+    if scenario == "color":
+        assert bridge_submit.call_args.args[2] is fresh_image
+    assert studio._pending_sam_preview is None
+    if scenario == "disable":
         submit.assert_not_called()
     else:
         assert submit.call_count == initial_calls + 1

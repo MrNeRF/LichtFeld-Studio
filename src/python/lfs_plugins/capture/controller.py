@@ -14,7 +14,7 @@ import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from _lfs_path_io import Path, logical_path
-from typing import Any, Callable
+from typing import Any
 
 import lichtfeld as lf
 
@@ -333,7 +333,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.color_revision: int = 0
         self.displayed_color_revision: int = 0
         self._pending_sam_preview: tuple[int, int] | None = None
-        self._retry_sam_preview: Callable[[], None] | None = None
         self._hdr_runtime_available: bool | None = None
         self._sam_submit_color_revision: int = 0
         self._mask_range_color_revision: dict[tuple[int, int], int] = {}
@@ -1753,14 +1752,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.wells_rev += 1
         if self.stage == 3:
             self._update_coverage()
-        pending = getattr(self, "_pending_sam_preview", None)
-        if pending is not None and pending[1] == index:
-            self._pending_sam_preview = None
-            if (
-                pending not in getattr(self, "sam_single", {})
-                and (getattr(self, "sam_points", {}).get(pending) or getattr(self, "sam_boxes", {}).get(pending) is not None)
-            ):
-                self._submit_sam_preview(pending[0], pending[1])
+        self._resume_sam_preview()
         return True
 
     def seek(self, seconds: float, *, decode_preview: bool = True) -> None:
@@ -2180,7 +2172,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def _on_effective_color_changed(self, clip_index: int | None = None) -> None:
         self.color_revision = getattr(self, "color_revision", 0) + 1
         self.displayed_color_revision = -1
-        self._pending_sam_preview = None
         self._stop_timeline_transport()
         try:
             panel = lf.ui.get_panel_object("lfs.capture_timeline")
@@ -4023,6 +4014,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         has_auto_enabled = bool(self.auto_operator_mask and self.operator_mask_supported())
         if not self.has_any_mask() and not has_auto_enabled:
             return
+        self._pending_sam_preview = None
         self.sam.close()
         snap_color_rev = getattr(self, "color_revision", 0)
         op_before = (
@@ -4297,6 +4289,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self.mask_edit_locked() or self.loading:
             return
         clip = self._mask_clip(self.frame)
+        pending = getattr(self, "_pending_sam_preview", None)
+        if pending is not None and self._mask_clip(pending[1]) == clip:
+            self._pending_sam_preview = None
         points = {key: list(val) for key, val in self.sam_points.items() if self._mask_clip(key[1]) == clip}
         boxes = {key: val for key, val in self.sam_boxes.items() if self._mask_clip(key[1]) == clip}
         singles = {key: val for key, val in self.sam_single.items() if self._mask_clip(key[1]) == clip}
@@ -4616,6 +4611,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             clip = self._mask_clip(self.frame)
             changed = self._set_sam_enabled(clip, enabled)
             if not enabled:
+                pending = getattr(self, "_pending_sam_preview", None)
+                if pending is not None and self._mask_clip(pending[1]) == clip:
+                    self._pending_sam_preview = None
                 if ((self._people_range is not None and self._people_range.clip == clip)
                         or (self._active_range_job is not None and self._active_range_job[0] == clip)):
                     self.cancel_mask_range()
@@ -4725,6 +4723,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def _restore_mask_box(self, key, state) -> None:
         lens, frame = key
+        if self._pending_sam_preview == key:
+            self._pending_sam_preview = None
         box, mask, seed, points, *rest = state
         mask_rev = rest[0] if rest else getattr(self, "color_revision", 0)
         clip = self._mask_clip(frame)
@@ -4769,8 +4769,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self.mask_edit_locked():
             return
         self.cancel_people()
-        self._retry_sam_preview = None
         key = (lens, frame_idx)
+        if self.sam.phase == "closing":
+            self._pending_sam_preview = key
+            return
+        self._pending_sam_preview = None
         pts = list(self.sam_points.get(key, []))
         box = self.sam_boxes.get(key)
         source = self.source
@@ -4784,17 +4787,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             ):
                 self._pending_sam_preview = key
             return
-        self._pending_sam_preview = None
         out_shape = self._lens_shape(lens)
-        if self.sam.phase != "closing":
-            self.sam.phase = "queued"
+        self.sam.phase = "queued"
         self.sam.error = ""
-
-        def _retry():
-            # The worker may become idle after Capture moved to another frame or stage.
-            if (self.source is source and self.stage == 3 and self.frame == frame_idx and self.can_edit_masks()
-                    and self.mask_frame_is_kept(frame_idx) and self.sam_enabled_for(frame_idx)):
-                _submit()
 
         def _submit():
             if (self.source is not source or self.mask_edit_locked()
@@ -4802,13 +4797,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     or self.sam_boxes.get(key) != box or self.sam_points.get(key, []) != pts):
                 return
             if self.sam.phase == "closing":
-                self._retry_sam_preview = _retry
+                self._pending_sam_preview = key
                 return
             try:
                 self._sam_submit_color_revision = color_rev
                 self.sam.submit(lens, frame_idx, image, pts, box, out_shape)
                 if self.sam.phase == "closing":
-                    self._retry_sam_preview = _retry
+                    self._pending_sam_preview = key
             except Exception as error:
                 self.sam.phase = "error"
                 self.sam.error = str(error)
@@ -4818,6 +4813,28 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.post(_submit)
         self.wells_rev += 1
         self.touch()
+
+    def _resume_sam_preview(self) -> None:
+        key = getattr(self, "_pending_sam_preview", None)
+        if key is None:
+            return
+        lens, frame = key
+        if self.source is None or not self.sam_enabled_for(frame) or not (
+            self.sam_points.get(key) or self.sam_boxes.get(key) is not None
+        ):
+            self._pending_sam_preview = None
+            return
+        # A deferred prompt belongs to its frame. Resolve its image again after
+        # the worker and the currently displayed color revision are ready.
+        if (self.stage != 3 or self.frame != frame
+                or not self.can_edit_masks() or self.mask_edit_locked()
+                or not self.mask_frame_is_kept(frame) or self.sam.busy):
+            return
+        if self.source.kind == "video" and (
+            self.displayed[0] != frame or self.displayed_color_revision != self.color_revision
+        ):
+            return
+        self._submit_sam_preview(lens, frame)
 
     def _poll_sam(self) -> bool:
         worker_was_busy = self.sam.busy
@@ -4843,12 +4860,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.sam.key = None
             changed = True
         changed |= worker_was_busy != self.sam.busy
-        retry = getattr(self, "_retry_sam_preview", None)
-        if retry is not None and self.sam.phase != "closing":
-            self._retry_sam_preview = None
-            if self.sam.phase == "idle":
-                retry()
-                changed = True
+        self._resume_sam_preview()
         if self._people_range is not None:
             changed |= self._poll_people_range()
         elif self._active_range_job is not None:
