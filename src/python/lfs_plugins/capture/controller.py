@@ -14,7 +14,7 @@ import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from _lfs_path_io import Path, logical_path
-from typing import Any
+from typing import Any, Callable
 
 import lichtfeld as lf
 
@@ -333,6 +333,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.color_revision: int = 0
         self.displayed_color_revision: int = 0
         self._pending_sam_preview: tuple[int, int] | None = None
+        self._retry_sam_preview: Callable[[], None] | None = None
         self._hdr_runtime_available: bool | None = None
         self._sam_submit_color_revision: int = 0
         self._mask_range_color_revision: dict[tuple[int, int], int] = {}
@@ -4768,6 +4769,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self.mask_edit_locked():
             return
         self.cancel_people()
+        self._retry_sam_preview = None
         key = (lens, frame_idx)
         pts = list(self.sam_points.get(key, []))
         box = self.sam_boxes.get(key)
@@ -4784,17 +4786,29 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         self._pending_sam_preview = None
         out_shape = self._lens_shape(lens)
-        self.sam.phase = "queued"
+        if self.sam.phase != "closing":
+            self.sam.phase = "queued"
         self.sam.error = ""
+
+        def _retry():
+            # The worker may become idle after Capture moved to another frame or stage.
+            if (self.source is source and self.stage == 3 and self.frame == frame_idx and self.can_edit_masks()
+                    and self.mask_frame_is_kept(frame_idx) and self.sam_enabled_for(frame_idx)):
+                _submit()
 
         def _submit():
             if (self.source is not source or self.mask_edit_locked()
                     or getattr(self, "color_revision", 0) != color_rev
                     or self.sam_boxes.get(key) != box or self.sam_points.get(key, []) != pts):
                 return
+            if self.sam.phase == "closing":
+                self._retry_sam_preview = _retry
+                return
             try:
                 self._sam_submit_color_revision = color_rev
                 self.sam.submit(lens, frame_idx, image, pts, box, out_shape)
+                if self.sam.phase == "closing":
+                    self._retry_sam_preview = _retry
             except Exception as error:
                 self.sam.phase = "error"
                 self.sam.error = str(error)
@@ -4829,6 +4843,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.sam.key = None
             changed = True
         changed |= worker_was_busy != self.sam.busy
+        retry = getattr(self, "_retry_sam_preview", None)
+        if retry is not None and self.sam.phase != "closing":
+            self._retry_sam_preview = None
+            if self.sam.phase == "idle":
+                retry()
+                changed = True
         if self._people_range is not None:
             changed |= self._poll_people_range()
         elif self._active_range_job is not None:

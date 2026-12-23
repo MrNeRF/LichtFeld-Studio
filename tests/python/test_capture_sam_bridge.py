@@ -374,6 +374,58 @@ def test_people_request_is_discarded_when_sam_worker_retires(lf, monkeypatch):
     assert not studio.frame_add
 
 
+@pytest.mark.parametrize("scenario", ["retry", "seek", "late_close"])
+def test_manual_sam_waits_for_cancelled_people_request(lf, tmp_path, monkeypatch, scenario):
+    from unittest.mock import Mock
+
+    from lfs_plugins.capture import controller as capture, masks
+    from lfs_plugins.capture.people import PeopleProposal
+
+    phases = ["idle", "closing", "idle"] if scenario == "late_close" else ["closing", "closing", "idle"]
+    fake_lf, state = _install_fake_lf(phases)
+    submit = Mock(side_effect=[0, 7] if scenario == "late_close" else [7])
+    fake_lf.ui.sam_preview_submit = submit
+    monkeypatch.setattr(masks, "lf", fake_lf)
+
+    image = tmp_path / "preview.png"
+    image.touch()
+    studio = capture.CaptureController()
+    studio.source = types.SimpleNamespace(kind="image_folder", image_frame_path=lambda *_: str(image))
+    studio.stage, studio.frame, studio.slam_phase = 3, 4, "ready"
+    studio.mask_tool = "sam"
+    studio.touch = Mock()
+    studio.post = lambda callback: callback()
+    studio._update_coverage = Mock()
+    studio.mask_frame_is_kept = lambda _: True
+    studio.sam = masks.SamBridge(str(tmp_path))
+    studio.sam.request = 2
+    studio.people_proposal = PeopleProposal(studio.source, studio.frame, {})
+
+    studio.cancel_people()
+    studio.mask_click(0, 0.3, 0.5)
+    studio.mask_click(0, 0.6, 0.5, positive=False)
+    assert studio.sam.phase == "closing"
+    assert state["closed"] == 1
+    initial_calls = int(scenario == "late_close")
+    assert submit.call_count == initial_calls
+    studio._poll_sam()
+    assert submit.call_count == initial_calls
+    if scenario == "seek":
+        studio.frame += 1
+    studio._poll_sam()
+    assert studio._retry_sam_preview is None
+    if scenario == "seek":
+        submit.assert_not_called()
+    else:
+        assert submit.call_count == initial_calls + 1
+        assert submit.call_args.kwargs["points"] == [[0.3, 0.5, 1.0], [0.6, 0.5, 0.0]]
+        mask = object()
+        monkeypatch.setattr(masks, "overlay_to_masked", lambda *_: mask)
+        fake_lf.ui.sam_preview_poll = lambda: {"phase": "ready", "request": 7, "overlays": [object()]}
+        studio._poll_sam()
+        assert studio.sam_single[(0, 4)] is mask
+
+
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
 def test_people_range_publishes_both_lenses_together(lf, monkeypatch, outcome):
     from lfs_plugins.capture import controller as capture
