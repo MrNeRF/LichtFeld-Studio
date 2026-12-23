@@ -29,5 +29,5 @@ def test_vksplat_shaders_project_and_raytrace_orthographic_cameras():
     assert "project_point_ortho" in utils
     assert "compute_jacobian_ortho" in utils
     assert 'cam.model == int(CameraModel::ORTHO)' in utils
-    assert "camera_origin + mul(view_to_world_rotation, float3(uv, 0.0f))" in utils
-    assert "float3(0.0f, 0.0f, 1.0f)" in utils
+    assert "float3(uv + cam.dist_coeffs.xy * cam.dist_coeffs.z, 0.0f)" in utils
+    assert "float3(-cam.dist_coeffs.x, -cam.dist_coeffs.y, 1.0f)" in utils
