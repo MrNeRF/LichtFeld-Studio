@@ -51,6 +51,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -5956,7 +5957,7 @@ TEST_F(GsplatRasterizerTest, CameraRayOctCacheParityAndLifetime) {
                 ctx.render_colors_ptr, ctx.render_alphas_ptr, ctx.last_ids_ptr, ctx.stream);
             ctx.camera_rays_oct_ref.reset();
         } else if (mode == Rays::ReleasedBeforeBackward) {
-            EXPECT_TRUE(gsplat_lfs::release_gsplat_ray_workspace());
+            EXPECT_TRUE(gsplat_lfs::release_gsplat_camera_ray_cache());
             EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 0u);
             EXPECT_EQ(ctx.camera_rays_oct_ref.use_count(), 1);
         }
@@ -6018,7 +6019,7 @@ TEST_F(GsplatRasterizerTest, CameraRayOctCacheParityAndLifetime) {
     }
 
     // One entry per set of intrinsics, whatever the pose.
-    ASSERT_TRUE(gsplat_lfs::release_gsplat_ray_workspace());
+    ASSERT_TRUE(gsplat_lfs::release_gsplat_camera_ray_cache());
     auto make_view = [&](const float shift_x, const float focal) {
         auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CUDA);
         auto T = Tensor::from_vector({shift_x, 0.f, 3.f}, {3}, Device::CUDA);
@@ -6052,6 +6053,43 @@ TEST_F(GsplatRasterizerTest, CameraRayOctCacheParityAndLifetime) {
     EXPECT_EQ(forward_rays(make_camera(kW, kH)), nullptr);
     EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 3u);
 
+    // Releasing TLS caches on a fresh thread must not bind a CUDA context or evict the shared
+    // process-wide camera ray cache populated by this thread.
+    {
+        using CuCtxGetCurrentFn = CUresult(CUDAAPI*)(CUcontext*);
+        void* fn_ptr = nullptr;
+        cudaDriverEntryPointQueryResult driver_status{};
+        const cudaError_t query_err = cudaGetDriverEntryPoint(
+            "cuCtxGetCurrent", &fn_ptr, cudaEnableDefault, &driver_status);
+        ASSERT_EQ(query_err, cudaSuccess);
+        ASSERT_EQ(driver_status, cudaDriverEntryPointSuccess);
+        const auto get_current_ctx = reinterpret_cast<CuCtxGetCurrentFn>(fn_ptr);
+
+        CUresult before_res = CUDA_ERROR_UNKNOWN;
+        CUresult after_res = CUDA_ERROR_UNKNOWN;
+        CUcontext ctx_before = reinterpret_cast<CUcontext>(0x1);
+        CUcontext ctx_after = reinterpret_cast<CUcontext>(0x1);
+        bool intersect_ok = false;
+        bool ray_ws_ok = false;
+        bool rast_tls_ok = false;
+        std::thread unused_thread([&] {
+            before_res = get_current_ctx(&ctx_before);
+            intersect_ok = gsplat_lfs::release_intersect_thread_local_cache();
+            ray_ws_ok = gsplat_lfs::release_gsplat_ray_workspace();
+            rast_tls_ok = release_gsplat_rasterizer_thread_local_caches();
+            after_res = get_current_ctx(&ctx_after);
+        });
+        unused_thread.join();
+        EXPECT_EQ(before_res, CUDA_SUCCESS);
+        EXPECT_EQ(ctx_before, nullptr);
+        EXPECT_TRUE(intersect_ok);
+        EXPECT_TRUE(ray_ws_ok);
+        EXPECT_TRUE(rast_tls_ok);
+        EXPECT_EQ(after_res, CUDA_SUCCESS);
+        EXPECT_EQ(ctx_after, nullptr);
+        EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 3u);
+    }
+
     // The cache stays bounded, drops the oldest entry first, and an evicted entry stays usable.
     for (int i = 0; i < 10; ++i)
         ASSERT_NE(forward_rays(make_view(0.f, 41.f + static_cast<float>(i))), nullptr);
@@ -6060,7 +6098,7 @@ TEST_F(GsplatRasterizerTest, CameraRayOctCacheParityAndLifetime) {
     EXPECT_NE(first->data(), nullptr);
     EXPECT_NE(forward_rays(make_view(0.f, 40.f)), first);
 
-    EXPECT_TRUE(gsplat_lfs::release_gsplat_ray_workspace());
+    EXPECT_TRUE(gsplat_lfs::release_gsplat_camera_ray_cache());
     EXPECT_EQ(gsplat_lfs::gsplat_camera_ray_cache_entries(), 0u);
 }
 

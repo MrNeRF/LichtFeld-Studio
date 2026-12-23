@@ -215,7 +215,7 @@ namespace gsplat_lfs {
 
     /// Grow-only per-pixel world rays for one row band (thread-local).
     [[nodiscard]] void* ensure_gsplat_ray_workspace(size_t bytes, cudaStream_t stream);
-    /// Releases the thread's ray workspace and every cached camera ray buffer.
+    /// Releases this thread's ray workspace (strictly TLS; makes no CUDA calls when unused).
     bool release_gsplat_ray_workspace() noexcept;
 
     /// Everything camera-space rays depend on. Floats are compared by their bits.
@@ -266,6 +266,9 @@ namespace gsplat_lfs {
         const float* thin_prism,
         cudaStream_t stream);
     [[nodiscard]] size_t gsplat_camera_ray_cache_entries() noexcept;
+    /// Releases every entry from the process-wide camera ray cache (live render contexts keep
+    /// their own shared_ptr alive until destroyed).
+    bool release_gsplat_camera_ray_cache() noexcept;
 
     /// Run a CUB query+execute pair against the pooled grow-only workspace.
     template <typename Operation>

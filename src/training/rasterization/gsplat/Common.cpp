@@ -389,9 +389,11 @@ namespace gsplat_lfs {
     }
 
     bool release_gsplat_ray_workspace() noexcept {
-        const bool workspace_released = ray_cache().release();
-        const bool camera_rays_released = camera_ray_oct_cache().release();
-        return workspace_released && camera_rays_released;
+        return ray_cache().release();
+    }
+
+    bool release_gsplat_camera_ray_cache() noexcept {
+        return camera_ray_oct_cache().release();
     }
 
     CameraRayOctEntry::CameraRayOctEntry(const size_t bytes, const cudaStream_t stream)

@@ -1973,6 +1973,7 @@ namespace lfs::training {
     }
 
     bool release_gsplat_rasterizer_thread_local_caches() noexcept {
+        const bool had_gsplat_activity = gsplat_thread_caches.K.is_valid();
         gsplat_thread_caches.staging.release();
         gsplat_thread_caches.macro_bin_tuner.release();
         gsplat_thread_caches.K = {};
@@ -1985,7 +1986,11 @@ namespace lfs::training {
         gsplat_thread_caches.camera_rays = {};
         gsplat_thread_caches.geometry_bg = {};
         const bool rays_released = gsplat_lfs::release_gsplat_ray_workspace();
-        return rays_released &&
+        // Only drop the process-wide camera-ray cache when this thread actually ran gsplat so
+        // an unused thread cleaning up TLS never binds a CUDA context or evicts another thread.
+        const bool camera_rays_released =
+            had_gsplat_activity ? gsplat_lfs::release_gsplat_camera_ray_cache() : true;
+        return rays_released && camera_rays_released &&
                !gsplat_thread_caches.K.is_valid() &&
                !gsplat_thread_caches.image_chw.is_valid() &&
                !gsplat_thread_caches.alpha_chw.is_valid() &&
@@ -2005,10 +2010,11 @@ namespace lfs::training {
     }
 
     namespace {
-        // main-thread TLS gsplat caches released before pool shutdown.
+        // main-thread TLS gsplat caches and process-wide camera ray cache released before pool shutdown.
         const bool g_gsplat_tls_release_hook_registered = [] {
             lfs::core::register_gpu_pre_shutdown_hook([]() noexcept {
                 (void)release_gsplat_rasterizer_thread_local_caches();
+                (void)gsplat_lfs::release_gsplat_camera_ray_cache();
                 (void)gsplat_lfs::release_intersect_thread_local_cache();
             });
             return true;
