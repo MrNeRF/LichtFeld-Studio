@@ -1107,12 +1107,13 @@ class SlamHandoffMixin:
 
         prepare = getattr(session, "_prepare_handoff", None)
         requested = Path(output_dir or self._cli_output_path) if output_dir or self._cli_output_path else None
-        binary = self.dataset_export_format == "bin"
-        undistort = self.dataset_export_undistort
-        # A transient handoff has no COLMAP format to choose. Persistent text
-        # output and undistortion require the existing COLMAP exporter.
-        use_memory = not undistort and (
-            (picked_destination and binary) or (requested is None and callable(prepare))
+        # Dataset export options apply to a requested output, including the
+        # destination selected by the Prepare for Training button. A transient
+        # handoff keeps the native cameras and does not create an export.
+        binary = requested is None or self.dataset_export_format == "bin"
+        undistort = requested is not None and self.dataset_export_undistort
+        use_memory = binary and not undistort and (
+            picked_destination or (requested is None and callable(prepare))
         )
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
 

@@ -4306,9 +4306,9 @@ def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp
     assert empty.status[1] == "error" and not empty.loading
 
 
-@pytest.mark.parametrize("format_name", ["bin", "txt"])
+@pytest.mark.parametrize("format_name, undistort", [("bin", False), ("txt", False), ("bin", True), ("txt", True)])
 def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(
-    capture_modules, tmp_path, format_name
+    capture_modules, tmp_path, format_name, undistort
 ):
     ctrl_mod = capture_modules.controller
     fake_lf = capture_modules.lf
@@ -4328,7 +4328,9 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
 
         _validate_dataset_destination = Mock()
 
-        def export_colmap(self, out_dir, *_args, **_kwargs):
+        def export_colmap(self, out_dir, *_args, **kwargs):
+            assert kwargs["binary"] == (format_name == "bin")
+            assert kwargs["undistort"] is undistort
             export_calls.append(out_dir)
             (Path(out_dir) / "sparse").mkdir()
 
@@ -4356,8 +4358,9 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     ctrl.handoff_phase = "ready"
     ctrl.session = FakeSession()
 
-    # A transient handoff should stay in memory regardless of the COLMAP format.
+    # A transient handoff should stay in memory regardless of persistent export options.
     ctrl.dataset_export_format = format_name
+    ctrl.dataset_export_undistort = undistort
     ctrl.train()
     ctrl.handoff_future.result(timeout=5)
     assert not handoff_calls
