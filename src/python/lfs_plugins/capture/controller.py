@@ -299,6 +299,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._handoff_destination = None
         self._handoff_scene_generation = None
         self._handoff_session = None
+        self._handoff_save_exported_dir = False
+        self._handoff_load_epoch = None
+        self._handoff_load_target = None
+        self._handoff_had_scene_cameras = False
         self.dataset_export_cancel = None
         self.dataset_export_progress = None
         self._shown_export_progress = None

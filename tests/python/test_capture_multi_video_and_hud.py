@@ -666,6 +666,7 @@ def test_prepare_training_honors_colmap_output_options(
         ctrl._poll_handoff()
         assert ctrl.handoff_phase == "loading"
         assert ctrl.dataset_dir == str(target)
+        assert ctrl.exported_dataset_dir == str(target)
         assert not ctrl.handoff_counts["in_memory"]
         assert params.undistort is False
         assert params.pose_opt is True
@@ -675,6 +676,79 @@ def test_prepare_training_honors_colmap_output_options(
     export.assert_called_once()
     assert (target / "sparse" / f"cameras.{format_name}").is_file()
     assert lf.load_file.call_args.args == (str(target),)
+
+
+def test_prepare_training_disk_reload_waits_for_scene_epoch_and_errors_on_timeout(
+    capture_modules, monkeypatch, tmp_path
+):
+    import os
+    import time
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.capture_path = str(tmp_path / "source.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.dataset_export_format = "txt"
+    ctrl.dataset_export_undistort = True
+    target = tmp_path / "undistorted_ds"
+    monkeypatch.setattr(ctrl, "_choose_dataset_destination", lambda: target)
+    params = SimpleNamespace(has_params=lambda: True, undistort=True, gut=True, pose_opt=False)
+    monkeypatch.setattr(lf, "optimization_params", lambda: params, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", lambda: None, raising=False)
+    monkeypatch.setattr(lf, "MaskMode", SimpleNamespace(NONE="none", IGNORE="ignore"), raising=False)
+    monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
+    monkeypatch.setattr(lf, "load_file", Mock(), raising=False)
+
+    epoch = [10]
+    monkeypatch.setattr(lf.slam, "_scene_epoch", lambda: epoch[0], raising=False)
+    stale_scene_cam = SimpleNamespace(type="CAMERA", name="old_slam_cam.jpg")
+    monkeypatch.setattr(lf, "get_scene", lambda: SimpleNamespace(get_nodes=lambda: [stale_scene_cam]), raising=False)
+    loaded_data_path = [""]
+    monkeypatch.setattr(
+        lf,
+        "dataset_params",
+        lambda: SimpleNamespace(has_params=lambda: bool(loaded_data_path[0]), data_path=loaded_data_path[0]),
+        raising=False,
+    )
+
+    def write(staging, *_args, **_kwargs):
+        (Path(staging) / "sparse").mkdir()
+
+    # Session without _prepare_handoff must still dispatch cleanly to disk export.
+    ctrl.session = SimpleNamespace(export_colmap=Mock(side_effect=write), _validate_dataset_destination=Mock())
+    try:
+        ctrl.train(choose_destination=True)
+        ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "loading"
+        # Old SLAM cameras are still in the scene at the same epoch: must keep waiting.
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "loading"
+
+        # If the disk load times out without advancing the scene, report an error instead of settling on old cameras.
+        ctrl.handoff_t -= 25.0
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "error"
+        assert ctrl.status[5] == "error"
+        assert ctrl.error
+
+        # Now verify normal completion once the scene epoch advances and dataset matches.
+        ctrl.handoff_phase = "loading"
+        ctrl.status[5] = "running"
+        ctrl.error = ""
+        ctrl._handoff_session = ctrl.session
+        ctrl._handoff_load_epoch = epoch[0]
+        ctrl._handoff_load_target = os.path.normcase(os.path.abspath(str(target)))
+        ctrl._handoff_had_scene_cameras = True
+        ctrl.handoff_t = time.monotonic()
+        epoch[0] = 11
+        loaded_data_path[0] = str(target)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "settling"
+        assert ctrl._handoff_load_target is None
+        assert ctrl._handoff_session is None
+    finally:
+        ctrl.pool.shutdown(wait=True)
 
 
 def test_dataset_export_shows_current_phase_and_completed_count(capture_modules, monkeypatch):

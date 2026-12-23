@@ -1112,8 +1112,11 @@ class SlamHandoffMixin:
         # handoff keeps the native cameras and does not create an export.
         binary = requested is None or self.dataset_export_format == "bin"
         undistort = requested is not None and self.dataset_export_undistort
-        use_memory = binary and not undistort and (
-            picked_destination or (requested is None and callable(prepare))
+        use_memory = (
+            callable(prepare)
+            and binary
+            and not undistort
+            and (picked_destination or requested is None)
         )
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
 
@@ -1123,6 +1126,10 @@ class SlamHandoffMixin:
             self.exported_dataset_dir = ""
             self._handoff_scene_generation = scene_generation
             self._handoff_session = session
+            self._handoff_save_exported_dir = bool(destination is not None)
+            self._handoff_load_epoch = None
+            self._handoff_load_target = None
+            self._handoff_had_scene_cameras = False
             if use_memory:
                 self._start_memory_handoff(
                     session, prepare, frame_sel, scene_generation, target=destination, overwrite=do_overwrite,
@@ -1209,9 +1216,11 @@ class SlamHandoffMixin:
             pass
 
     def _handoff_scene_stale(self) -> bool:
+        session_changed = self._handoff_session is not None and self.session is not self._handoff_session
+        if getattr(self, "_handoff_load_target", None) is not None:
+            return session_changed
         return (self._handoff_scene_generation is not None
-                and (lf.slam._scene_epoch() != self._handoff_scene_generation
-                     or (self._handoff_session is not None and self.session is not self._handoff_session)))
+                and (lf.slam._scene_epoch() != self._handoff_scene_generation or session_changed))
 
     def _cancel_pending_handoff(self) -> None:
         future = getattr(self, "handoff_future", None)
@@ -1260,6 +1269,10 @@ class SlamHandoffMixin:
         self._handoff_destination = None
         self._handoff_scene_generation = None
         self._handoff_session = None
+        self._handoff_save_exported_dir = False
+        self._handoff_load_epoch = None
+        self._handoff_load_target = None
+        self._handoff_had_scene_cameras = False
         self.handoff_phase = self.status[5] = "ready"
         self.touch()
 
@@ -1356,6 +1369,10 @@ class SlamHandoffMixin:
                 return
             self._handoff_scene_generation = None
             self._handoff_session = None
+            self._handoff_save_exported_dir = False
+            self._handoff_load_epoch = None
+            self._handoff_load_target = None
+            self._handoff_had_scene_cameras = False
             self.dataset_dir = str(result["staging_root"])
             self.handoff_counts["masks"] = int(result["masks"])
             self.handoff_counts["in_memory"] = True
@@ -1396,8 +1413,10 @@ class SlamHandoffMixin:
                 if backup is not None:
                     self._schedule_handoff_cleanup(self._clean_export_backup, backup)
                 self._handoff_scene_generation = None
-                self._handoff_session = None
                 self.dataset_dir = saved_path
+                if getattr(self, "_handoff_save_exported_dir", False):
+                    self.exported_dataset_dir = saved_path
+                self._handoff_save_exported_dir = False
                 masks_dir = os.path.join(self.dataset_dir, "masks")
                 has_masks = os.path.isdir(masks_dir) and any(os.scandir(masks_dir))
                 self._configure_training_params_for_handoff(has_masks=has_masks)
@@ -1405,6 +1424,9 @@ class SlamHandoffMixin:
                 self.handoff_counts["in_memory"] = False
                 self.timeline_visible = False
                 self._sync_timeline_dock(force=True)
+                self._handoff_load_target = os.path.normcase(os.path.abspath(self.dataset_dir))
+                self._handoff_load_epoch = lf.slam._scene_epoch()
+                self._handoff_had_scene_cameras = bool(self._scene_camera_names())
                 lf.load_file(
                     self.dataset_dir,
                     is_dataset=True,
@@ -1423,6 +1445,10 @@ class SlamHandoffMixin:
             except Exception as error:
                 self._handoff_scene_generation = None
                 self._handoff_session = None
+                self._handoff_save_exported_dir = False
+                self._handoff_load_epoch = None
+                self._handoff_load_target = None
+                self._handoff_had_scene_cameras = False
                 self.handoff_phase = "error"
                 self.status[5] = "error"
                 if saved_path is not None:
@@ -1434,14 +1460,52 @@ class SlamHandoffMixin:
                 return
         elif self.handoff_phase == "loading":
             names = self._scene_camera_names()
-            if names or time.monotonic() - self.handoff_t > 20.0:
+            load_target = getattr(self, "_handoff_load_target", None)
+            load_epoch = getattr(self, "_handoff_load_epoch", None)
+            had_cams = bool(getattr(self, "_handoff_had_scene_cameras", False))
+            epoch_changed = load_epoch is None or lf.slam._scene_epoch() != load_epoch
+            dataset_matches = True
+            if load_target is not None:
+                dp_fn = getattr(lf, "dataset_params", None)
+                dp = dp_fn() if callable(dp_fn) else None
+                loaded_path = ""
+                if dp is not None and getattr(dp, "has_params", lambda: False)():
+                    loaded_path = str(getattr(dp, "data_path", "") or "")
+                if loaded_path:
+                    if os.path.normcase(os.path.abspath(loaded_path)) != load_target:
+                        if epoch_changed:
+                            self._discard_stale_handoff()
+                            return
+                        dataset_matches = False
+            ready = bool(names) and (not had_cams or epoch_changed) and dataset_matches
+            if ready:
+                self._handoff_session = None
+                self._handoff_load_epoch = None
+                self._handoff_load_target = None
+                self._handoff_had_scene_cameras = False
                 self._apply_range_to_cameras(names)
+            elif time.monotonic() - self.handoff_t > 20.0:
+                self._handoff_session = None
+                self._handoff_load_epoch = None
+                self._handoff_load_target = None
+                self._handoff_had_scene_cameras = False
+                if load_target is not None:
+                    self.handoff_phase = "error"
+                    self.status[5] = "error"
+                    self.error = lf.ui.tr("capture.dataset_saved_training_failed").format(
+                        path=self.dataset_dir,
+                        error=lf.ui.tr("training_panel.no_dataset_loaded"),
+                    )
+                    self.touch()
+                else:
+                    self._apply_range_to_cameras(names)
         elif self.handoff_phase in ("settling", "handed_off"):
             self._settle_view()
 
     @staticmethod
     def _scene_camera_names() -> list[str]:
-        scene = lf.get_scene()
+        getter = getattr(lf, "get_scene", None)
+        scene = getter() if callable(getter) else None
         if scene is None:
             return []
         names = []
