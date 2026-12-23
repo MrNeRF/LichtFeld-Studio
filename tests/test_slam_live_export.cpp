@@ -3248,7 +3248,7 @@ TEST(SlamQualityPolish, RigSeedMatchesSingleLensDensityAndKeepsNearLandmarks) {
     }
     // Exceeds the 360k dense pruning budget so both flat-ratio pruning and near-landmark retention run.
     constexpr size_t kSide = 650;
-    std::vector<float> points, normals, near, tracks_parallax;
+    std::vector<float> points, normals, near_points, tracks_parallax;
     points.reserve(kSide * kSide * 3);
     normals.reserve(kSide * kSide * 3);
     for (size_t i = 0; i < kSide * kSide; ++i) {
@@ -3261,10 +3261,10 @@ TEST(SlamQualityPolish, RigSeedMatchesSingleLensDensityAndKeepsNearLandmarks) {
     // A well-triangulated object next to the path, inside the range the plain supplement drops.
     constexpr size_t kNear = 600;
     for (size_t i = 0; i < kNear; ++i) {
-        near.insert(near.end(), {0.5f + float(i % 20) * 0.015f, float(i / 20) * 0.015f - 0.2f, 0.4f});
+        near_points.insert(near_points.end(), {0.5f + float(i % 20) * 0.015f, float(i / 20) * 0.015f - 0.2f, 0.4f});
         tracks_parallax.push_back(8.0f);
     }
-    snap.points = lfs::core::Tensor::from_vector(near, {kNear, 3}, lfs::core::Device::CPU);
+    snap.points = lfs::core::Tensor::from_vector(near_points, {kNear, 3}, lfs::core::Device::CPU);
     snap.colors = lfs::core::Tensor::full({kNear, 3}, 0.5f, lfs::core::Device::CPU);
     snap.point_track_lengths = lfs::core::Tensor::full({kNear}, 8, lfs::core::Device::CPU, lfs::core::DataType::Int32);
     snap.point_parallax_deg = lfs::core::Tensor::from_vector(tracks_parallax, {kNear}, lfs::core::Device::CPU);
