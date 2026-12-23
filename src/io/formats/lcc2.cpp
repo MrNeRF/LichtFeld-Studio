@@ -22,7 +22,7 @@
 
 namespace lfs::io {
     namespace {
-        namespace fs = std::filesystem;
+        namespace fs = core::native_fs;
         using Json = nlohmann::json;
 
         constexpr int kMaxTreeDepth = 64;
@@ -56,8 +56,8 @@ namespace lfs::io {
                 throw std::runtime_error("Cannot read " + core::path_to_utf8(path));
             if (size > kMaxManifestBytes)
                 throw std::runtime_error("Manifest is too large");
-            std::ifstream in(core::native_fs::native_path(path), std::ios::binary);
-            if (!in)
+            std::ifstream in;
+            if (!core::open_file_for_read(path, std::ios::binary, in))
                 throw std::runtime_error("Cannot open " + core::path_to_utf8(path));
             std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
             if (text.starts_with("\xEF\xBB\xBF"))
