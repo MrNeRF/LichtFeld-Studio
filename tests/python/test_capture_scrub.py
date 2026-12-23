@@ -1517,66 +1517,64 @@ def test_capture_frame_density_presets_per_clip_and_source_filtering(capture_tim
     assert "images" in capture_timeline.CaptureTimelinePanel._density_tooltip()
 
 
-def test_capture_handoff_range_filter_does_not_double_thin_density(capture_timeline):
+@pytest.mark.parametrize("prefix", ["rig_", "clip01_rig_"])
+def test_capture_handoff_keeps_native_selected_cameras_after_trim(capture_timeline, monkeypatch, prefix):
     module = capture_timeline.controller_mod
-    disabled_calls = []
-    module.lf.set_camera_training_enabled = lambda name, enabled: disabled_calls.append((name, enabled))
+    batch = Mock()
+    single = Mock()
+    monkeypatch.setattr(module.lf, "set_camera_training_flags", batch, raising=False)
+    monkeypatch.setattr(module.lf, "set_camera_training_enabled", single, raising=False)
 
     studio = module.CaptureController.__new__(module.CaptureController)
-    studio.frame_count = 6
-    studio.frame_times = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
-    # Simulate a trimmed range [1.0, 4.0] with ByDistance where preview odometry picked {2, 4}
-    # while live IESKF SLAM kept {1, 3} (both inside [1.0, 4.0]) plus one out-of-range camera {5}.
-    studio.kept_set = lambda: {2, 4}
-    studio.capture_range = SimpleNamespace(
-        is_time_kept=lambda t, tol=0.0: 1.0 - tol <= t <= 4.0 + tol,
-    )
+    # The source runs at 25 fps, with a trim starting at 10 seconds.
+    # SLAM assigns its emitted pairs independent indices starting at zero.
+    studio.frame_times = [i / 25.0 for i in range(500)]
+    studio.capture_range = SimpleNamespace(is_time_kept=lambda t, tol=0.0: t >= 10.0 - tol)
     studio.handoff_counts = {}
-    studio.touch = Mock()
-
-    studio._apply_range_to_cameras([
-        "rig_000000000001_lens1.jpg",
-        "rig_000000000003_lens1.jpg",
-        "rig_000000000005_lens1.jpg",
-    ])
-    # Only the genuinely out-of-range camera (pair 5, t=5.0s) is disabled; pairs 1 & 3 are NOT double-thinned!
-    assert studio.disabled_cameras == ["rig_000000000005_lens1.jpg"]
-    assert disabled_calls == [("rig_000000000005_lens1.jpg", False)]
-
-
-def test_capture_handoff_range_filter_commits_out_of_range_cameras_in_single_batch(capture_timeline):
-    module = capture_timeline.controller_mod
-    batch_calls = []
-    single_calls = []
-    module.lf.set_camera_training_flags = lambda flags: batch_calls.append(list(flags))
-    module.lf.set_camera_training_enabled = lambda name, enabled: single_calls.append((name, enabled))
-
-    studio = module.CaptureController.__new__(module.CaptureController)
-    studio.frame_count = 6
-    studio.frame_times = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
-    studio.capture_range = SimpleNamespace(
-        is_time_kept=lambda t, tol=0.0: 1.0 - tol <= t <= 3.0 + tol,
-    )
-    studio.handoff_counts = {}
-    studio.touch = Mock()
-
-    studio._apply_range_to_cameras([
-        "rig_000000000000_lens0.jpg",
-        "rig_000000000001_lens0.jpg",
-        "rig_000000000004_lens0.jpg",
-        "rig_000000000005_lens0.jpg",
-    ])
-    assert batch_calls == [[
-        ("rig_000000000000_lens0.jpg", False),
-        ("rig_000000000004_lens0.jpg", False),
-        ("rig_000000000005_lens0.jpg", False),
-    ]]
-    assert single_calls == []
-    assert studio.disabled_cameras == [
-        "rig_000000000000_lens0.jpg",
-        "rig_000000000004_lens0.jpg",
-        "rig_000000000005_lens0.jpg",
+    studio.handoff_phase = "loading"
+    studio.handoff_future = None
+    studio.dataset_export_progress = None
+    studio._handoff_scene_stale = lambda: False
+    studio._scene_camera_names = lambda: [
+        f"{prefix}{pair:012d}_lens{lens}.jpg" for pair in range(25) for lens in (1, 2)
     ]
+    studio.touch = Mock()
+
+    studio._poll_handoff()
+
+    batch.assert_not_called()
+    single.assert_not_called()
+    assert studio.handoff_counts == {"cameras": 50, "disabled": 0}
+    assert studio.handoff_phase == "settling"
+
+
+def test_capture_handoff_keeps_camera_frustums_enabled_on_settle(capture_timeline, monkeypatch):
+    module = capture_timeline.controller_mod
+    settings = SimpleNamespace(
+        show_camera_frustums=False,
+        point_cloud_mode=True,
+        show_grid=True,
+        background_color=(0.0, 0.0, 0.0),
+    )
+    monkeypatch.setattr(module.lf, "get_render_settings", lambda: settings, raising=False)
+
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.settle = {"t0": 0.0, "framed_at": None, "rechecked": False}
+    studio.final_bounds = None
+    studio.status = {5: "running"}
+    studio.handoff_phase = "settling"
+    studio._configure_lens_params_for_handoff = Mock()
+    studio._set_iteration_budget = Mock()
+    studio.loaded_bounds = Mock(return_value=None)
+    studio.open_training_tab = Mock()
+    studio.touch = Mock()
+
+    studio._settle_view()
+
+    assert settings.show_camera_frustums is True
+    assert settings.point_cloud_mode is False
+    assert studio.handoff_phase == "handed_off"
+    assert studio.status[5] == "done"
 
 
 def test_capture_expanded_preview_compacts_and_restores_bottom_dock_height(capture_timeline):

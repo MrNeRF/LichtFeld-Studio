@@ -1426,13 +1426,14 @@ class SlamHandoffMixin:
         elif self.handoff_phase == "loading":
             names = self._scene_camera_names()
             if names or time.monotonic() - self.handoff_t > 20.0:
-                self._apply_range_to_cameras(names)
+                self._finish_camera_loading(names)
         elif self.handoff_phase in ("settling", "handed_off"):
             self._settle_view()
 
     @staticmethod
     def _scene_camera_names() -> list[str]:
-        scene = lf.get_scene()
+        getter = getattr(lf, "get_scene", None)
+        scene = getter() if callable(getter) else None
         if scene is None:
             return []
         names = []
@@ -1444,53 +1445,11 @@ class SlamHandoffMixin:
             return []
         return names
 
-    def _apply_range_to_cameras(self, names: list[str]) -> None:
-        times = getattr(self, "frame_times", ()) or ()
-        rng = getattr(self, "capture_range", None)
-        to_disable = []
-        seen = set()
-        for name in names:
-            base = os.path.splitext(os.path.basename(name))[0]
-            pair = None
-            if base.startswith("rig_"):
-                try:
-                    pair = int(base.split("_")[1])
-                except (IndexError, ValueError):
-                    pair = None
-            elif base.startswith("clip") and "_rig_" in base:
-                try:
-                    pair = int(base.split("_rig_", 1)[1].split("_")[0])
-                except (IndexError, ValueError):
-                    pair = None
-            if (pair is not None and 0 <= pair < len(times)
-                    and rng is not None and not rng.is_time_kept(float(times[pair]), 0.05)
-                    and name not in seen):
-                seen.add(name)
-                to_disable.append(name)
-        disabled = []
-        if to_disable:
-            batch = getattr(lf, "set_camera_training_flags", None)
-            if callable(batch):
-                try:
-                    batch([(name, False) for name in to_disable])
-                    disabled = list(to_disable)
-                except Exception:
-                    for name in to_disable:
-                        try:
-                            lf.set_camera_training_enabled(name, False)
-                            disabled.append(name)
-                        except Exception:
-                            pass
-            else:
-                for name in to_disable:
-                    try:
-                        lf.set_camera_training_enabled(name, False)
-                        disabled.append(name)
-                    except Exception:
-                        pass
-        self.disabled_cameras = disabled
+    def _finish_camera_loading(self, names: list[str]) -> None:
+        # SLAM and dataset selection already determine which cameras are exported.
+        # The rig filename pair index identifies an emitted SLAM pair, not a source frame.
         self.handoff_counts["cameras"] = len(names)
-        self.handoff_counts["disabled"] = len(disabled)
+        self.handoff_counts["disabled"] = 0
         self.handoff_phase = "settling"
         self.settle = {"t0": time.monotonic(), "framed_at": None, "rechecked": False}
         self.touch()
@@ -1529,7 +1488,7 @@ class SlamHandoffMixin:
             settings = lf.get_render_settings()
             if settings is not None:
                 if hasattr(settings, "show_camera_frustums"):
-                    settings.show_camera_frustums = False
+                    settings.show_camera_frustums = True
                 settings.point_cloud_mode = False
                 settings.show_grid = False
                 settings.background_color = (0.038, 0.056, 0.088)
