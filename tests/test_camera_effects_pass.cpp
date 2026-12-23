@@ -27,29 +27,43 @@ namespace {
     using lfs::vis::CameraDepthOfField;
     using lfs::vis::VulkanContext;
 
-    // A wall that is bright on the left and dark on the right, seen face-on.
-    lfs::core::MeshData makeWall(const float distance) {
+    // A rectangle seen face-on. It fills the height by default.
+    struct Plate {
+        float left = 0.0f; // Scene units.
+        float right = 0.0f;
+        float distance = 0.0f;
+        float brightness = 0.0f;
+        float bottom = -100.0f;
+        float top = 100.0f;
+    };
+
+    lfs::core::MeshData makePlates(const std::vector<Plate>& plates) {
         using lfs::core::Device;
         using lfs::core::Tensor;
-        auto vertices = Tensor::zeros({8, 3}, Device::CPU);
-        auto colors = Tensor::ones({8, 4}, Device::CPU);
-        auto indices = Tensor::zeros({4, 3}, Device::CPU, lfs::core::DataType::Int32);
-        for (int side = 0; side < 2; ++side) {
-            for (int corner = 0; corner < 4; ++corner) {
-                const int vertex = 4 * side + corner;
+        auto vertices = Tensor::zeros({4 * plates.size(), 3}, Device::CPU);
+        auto colors = Tensor::ones({4 * plates.size(), 4}, Device::CPU);
+        auto indices = Tensor::zeros({2 * plates.size(), 3}, Device::CPU, lfs::core::DataType::Int32);
+        for (std::size_t i = 0; i < plates.size(); ++i) {
+            for (std::size_t corner = 0; corner < 4; ++corner) {
+                const auto vertex = 4 * i + corner;
                 auto* const position = vertices.ptr<float>() + 3 * vertex;
-                position[0] = 100.0f * static_cast<float>(side - 1 + corner % 2);
-                position[1] = corner < 2 ? -100.0f : 100.0f;
-                position[2] = -distance;
-                std::fill_n(colors.ptr<float>() + 4 * vertex, 3, side == 0 ? 0.8f : 0.05f);
+                position[0] = corner % 2 == 0 ? plates[i].left : plates[i].right;
+                position[1] = corner < 2 ? plates[i].bottom : plates[i].top;
+                position[2] = -plates[i].distance;
+                std::fill_n(colors.ptr<float>() + 4 * vertex, 3, plates[i].brightness);
             }
-            for (int i = 0; i < 6; ++i)
-                indices.ptr<std::int32_t>()[6 * side + i] = 4 * side + std::array{0, 1, 3, 0, 3, 2}[i];
+            for (std::size_t k = 0; k < 6; ++k)
+                indices.ptr<std::int32_t>()[6 * i + k] = static_cast<std::int32_t>(4 * i) + std::array{0, 1, 3, 0, 3, 2}[k];
         }
-        lfs::core::MeshData wall(std::move(vertices), std::move(indices));
-        wall.colors = std::move(colors);
-        wall.compute_normals();
-        return wall;
+        lfs::core::MeshData mesh(std::move(vertices), std::move(indices));
+        mesh.colors = std::move(colors);
+        mesh.compute_normals();
+        return mesh;
+    }
+
+    // A wall that is bright on the left and dark on the right.
+    lfs::core::MeshData makeWall(const float distance) {
+        return makePlates({{-100.0f, 0.0f, distance, 0.8f}, {0.0f, 100.0f, distance, 0.05f}});
     }
 
     std::size_t liveBytes(const std::string_view scope) {
@@ -139,6 +153,13 @@ namespace {
             wall = makeWall(at);
         }
 
+        // Size of one pixel at the distance of the wall.
+        float pixel() const {
+            FrameView view;
+            view.size = {640, 480};
+            return distance / view.getCameraIntrinsics().focal_x;
+        }
+
         float distance = 0.0f;
         bool offscreen = false;
         bool recorded = false;
@@ -150,7 +171,16 @@ namespace {
         return image.rgba.at((static_cast<std::size_t>(image.height / 2) * image.width + x) * 4);
     }
 
-    float light(const int value) { return std::pow((static_cast<float>(value) / 255.0f + 0.055f) / 1.055f, 2.4f); }
+    float light(const int value) {
+        const float encoded = static_cast<float>(value) / 255.0f;
+        return encoded <= 0.04045f ? encoded / 12.92f : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
+    }
+
+    // Share of a uniform disk of radius 1 beyond a line at distance t from its center.
+    double diskShare(const double t) {
+        const double x = std::clamp(t, -1.0, 1.0);
+        return (std::acos(x) - x * std::sqrt(1.0 - x * x)) / std::numbers::pi;
+    }
 
     TEST_F(CameraEffectsPassTest, BlursBothSidesOfTheFocusPlaneByTheLensRadius) {
         for (const auto [wall_distance, focus_distance] : {std::pair(10.0f, 5.0f), std::pair(5.0f, 10.0f)}) {
@@ -244,9 +274,7 @@ namespace {
             const float bright = light(brightness(sharp, -40.0f));
             const float dark = light(brightness(sharp, 40.0f));
             for (int k = -30; k < 30; ++k) {
-                const double t = std::clamp((k + 0.5) / disk, -1.0, 1.0);
-                const double share = focused ? (k < 0 ? 1.0 : 0.0)
-                                             : (std::acos(t) - t * std::sqrt(1.0 - t * t)) / std::numbers::pi;
+                const double share = focused ? (k < 0 ? 1.0 : 0.0) : diskShare((k + 0.5) / disk);
                 const double coverage = (sum[static_cast<std::size_t>(sharp.width / 2 + k)] - dark) / (bright - dark);
                 EXPECT_NEAR(coverage, share, focused ? 0.005 : 0.02) << "pixel " << k;
             }
@@ -306,5 +334,58 @@ namespace {
         EXPECT_EQ(liveBytes("vulkan.camera.scene_copy"), 0u);
         context->discardOffscreenFrame();
         profiler.setEnabled(profiled);
+    }
+
+    TEST_F(CameraEffectsPassTest, BlursANearBarOverASharpBackground) {
+        distance = 5.0f;
+        const float half_width = 20.0f;
+        for (const float blur : {8.0f, 12.0f, 20.0f}) { // The last one needs the second near level.
+            SCOPED_TRACE(testing::Message() << "blur radius " << blur);
+            wall = makePlates({{-100.0f, 100.0f, 10.0f, 0.05f}, {-half_width * pixel(), half_width * pixel(), distance, 0.8f}});
+            const auto sharp = render(0.0f);
+            const float bright = light(brightness(sharp, 0.0f));
+            const float dark = light(brightness(sharp, 60.0f));
+            const auto blurred = render(10.0f, blur);
+            for (int k = -50; k < 50; ++k) {
+                const float x = static_cast<float>(k) + 0.5f;
+                const double coverage = (light(brightness(blurred, x)) - dark) / (bright - dark);
+                EXPECT_NEAR(coverage, diskShare((x - half_width) / blur) - diskShare((x + half_width) / blur), 0.06) << "pixel " << k;
+            }
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, SharpPostDoesNotDarkenTheBlurBehindIt) {
+        distance = 10.0f;
+        const float post = 5.0f / distance * pixel(); // One pixel at the distance of the post.
+        std::vector<Plate> plates{{-30.0f * post, 30.0f * post, 5.0f, 0.0f}};
+        for (int i = -10; i < 10; ++i)
+            plates.push_back({40.0f * static_cast<float>(i) * pixel(), 40.0f * static_cast<float>(i + 1) * pixel(), distance, i % 2 == 0 ? 0.3f : 0.8f});
+        wall = makePlates(plates);
+        const auto sharp = render(0.0f);
+        const auto blurred = render(5.0f, 20.0f);
+        for (int k = -120; k < 120; ++k) {
+            const float x = static_cast<float>(k) + 0.5f;
+            if (std::abs(x) < 30.0f)
+                EXPECT_EQ(brightness(blurred, x), brightness(sharp, x)) << "pixel " << k;
+            else
+                EXPECT_GE(brightness(blurred, x), brightness(sharp, 100.0f) - 1) << "pixel " << k; // The darker stripe.
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, KeepsTheLightOfAOnePixelEmitter) {
+        distance = 5.0f;
+        const auto total = [](const VulkanContext::WindowCapture& image) {
+            double sum = 0.0;
+            for (std::size_t i = 0; i < image.rgba.size(); i += 4)
+                sum += light(image.rgba[i]);
+            return sum;
+        };
+        for (const auto [focus_distance, background] : {std::pair(10.0f, 10.0f), std::pair(4.0f, 5.001f)}) {
+            SCOPED_TRACE(testing::Message() << "focus at " << focus_distance);
+            wall = makePlates({{-100.0f, 100.0f, background, 0.0f}, {0.0f, pixel(), distance, 1.0f, 0.0f, pixel()}});
+            const double emitted = total(render(0.0f));
+            ASSERT_GT(emitted, 0.4);
+            EXPECT_NEAR(total(render(focus_distance, 4.0f)) / emitted, 1.0, 0.05);
+        }
     }
 } // namespace

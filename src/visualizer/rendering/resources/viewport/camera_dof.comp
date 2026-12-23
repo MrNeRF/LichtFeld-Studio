@@ -141,7 +141,8 @@ float tile_reach(float radius) {
 
 void dilate(ivec2 p) {
     ivec2 axis = pc.pass_arg == 0 ? ivec2(1, 0) : ivec2(0, 1);
-    int range = 1 + int(tile_reach(pc.radius_limit) / 16.0);
+    // Add the 1 before int(). NVIDIA drivers run a loop from -(1 + n) to 1 + n only twice.
+    int range = int(tile_reach(pc.radius_limit) / 16.0 + 1.0);
     vec2 tile = NO_NEAR;
     for (int k = -range; k <= range; ++k) {
         ivec2 q = p + k * axis;
