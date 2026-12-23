@@ -5,8 +5,15 @@
 #include "rendering/camera_optics.hpp"
 #include "rendering/frame_contract.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <fstream>
 #include <glm/gtc/matrix_transform.hpp>
 #include <gtest/gtest.h>
+#include <iterator>
+#include <sstream>
+#include <string>
+#include <vector>
 
 namespace {
     using lfs::rendering::FrameView;
@@ -85,5 +92,77 @@ namespace {
         optics.intrinsics.focal_x = 998.0f;
         EXPECT_FALSE(optics.hasSquarePixels());
         EXPECT_FALSE(CameraOptics{}.hasSquarePixels());
+    }
+
+    TEST(DofSchedule, LevelsAndMemoryFollowTheOutputHeight) {
+        using lfs::vis::DofSchedule;
+        constexpr double mib = 1024.0 * 1024.0;
+        const DofSchedule hd(1080);
+        EXPECT_EQ(hd.passes(), 15u);
+        EXPECT_EQ(hd.near_levels, 4u);
+        EXPECT_EQ(hd.layer_levels, 4u);
+        EXPECT_EQ(hd.background_levels, 5u); // 4 to 64 output pixels.
+        EXPECT_EQ(hd.paddedSize(1080), 1152u);
+        EXPECT_NEAR(hd.scratchBytes(1920, 1080) / mib, 28.2, 0.1);
+
+        const DofSchedule uhd(2160);
+        EXPECT_EQ(uhd.passes(), 17u);
+        EXPECT_EQ(uhd.near_levels, 5u);
+        EXPECT_EQ(uhd.layer_levels, 5u);
+        EXPECT_EQ(uhd.background_levels, 6u); // 4 to 128 output pixels.
+        EXPECT_EQ(uhd.paddedSize(2160), 2176u);
+        EXPECT_NEAR(uhd.scratchBytes(3840, 2160) / mib, 106.6, 0.1);
+    }
+
+    TEST(DofSchedule, EveryHeightCoversItsLargestRadiusWithWholeTexels) {
+        for (std::uint32_t height = 1; height <= 16384; ++height) {
+            SCOPED_TRACE(height);
+            const lfs::vis::DofSchedule schedule(height);
+            // The last level of each pyramid, as camera_dof.comp and camera_dof_resolve.frag test it.
+            ASSERT_GE(7.5f * static_cast<float>(1u << schedule.near_levels), schedule.radius_limit);
+            ASSERT_GE(5.5f * static_cast<float>(1u << schedule.layer_levels), schedule.radius_limit);
+            ASSERT_GE(3.0f * static_cast<float>(1u << schedule.background_levels), 1.2f * schedule.radius_limit * 0.999999f);
+            // down() reads the near level that it writes to, and the background has the most levels.
+            ASSERT_GE(schedule.layer_levels, schedule.near_levels);
+            ASSERT_GE(schedule.background_levels, schedule.layer_levels);
+            for (const auto& layer : schedule.layers())
+                ASSERT_EQ(schedule.paddedSize(height) % (layer.divisor << (layer.levels - 1)), 0u) << layer.name;
+        }
+    }
+
+    // The shader divides by these sums, so a wrong entry changes the exposure of every blur.
+    TEST(DofShader, DiskMassTableMatchesItsKernels) {
+        std::ifstream file(PROJECT_ROOT_PATH "/src/visualizer/rendering/resources/viewport/camera_optics.glsl");
+        ASSERT_TRUE(file);
+        const std::string source{std::istreambuf_iterator<char>(file), {}};
+        const auto start = source.find("DISK_MASS[139] = float[](");
+        ASSERT_NE(start, std::string::npos);
+        std::istringstream lines(source.substr(source.find('(', start) + 1, source.find(';', start) - source.find('(', start) - 1));
+        std::vector<double> table;
+        for (std::string line; std::getline(lines, line);) {
+            line.resize(std::min(line.size(), line.find("//")));
+            std::ranges::replace_if(line, [](const char c) { return c == ',' || c == ')'; }, ' ');
+            std::istringstream values(line);
+            for (double value; values >> value;)
+                table.push_back(value);
+        }
+        ASSERT_EQ(table.size(), 139u);
+
+        struct Kernel {
+            double shrink, lift;
+            int first, count, reach;
+        };
+        for (const Kernel& kernel : {Kernel{0.0, 0.0, 0, 25, 4}, Kernel{2.0, 6.0, 25, 57, 8}, Kernel{3.0, 6.0, 82, 57, 8}}) {
+            for (int i = 0; i < kernel.count; ++i) {
+                const double q = (i + 4) / 8.0; // Entry 0 is half a texel.
+                const double size = std::max(q * q + kernel.shrink, 1.0);
+                double mass = 0.0;
+                for (int y = -kernel.reach; y <= kernel.reach; ++y)
+                    for (int x = -kernel.reach; x <= kernel.reach; ++x)
+                        if (const double d2 = x * x + y * y; d2 < kernel.reach * kernel.reach)
+                            mass += std::clamp(q - std::sqrt(d2) + 0.5, 0.0, 1.0) * (1.0 + kernel.lift * d2 / (size * size));
+                EXPECT_NEAR(table[kernel.first + i] / mass, 1.0, 1e-6) << "kernel at " << kernel.first << ", entry " << i;
+            }
+        }
     }
 } // namespace

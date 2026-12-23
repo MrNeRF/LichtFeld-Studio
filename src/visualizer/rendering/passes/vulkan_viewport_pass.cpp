@@ -459,10 +459,10 @@ namespace lfs::vis {
                     const bool recorded = camera_effects_pass.record(
                         *context, *p.camera_effects_frame, {{c.rect_x, c.rect_y}, {c.rect_w, c.rect_h}},
                         optics, p.depth_blit, p.depth_blit.external_image_view,
-                        [this](auto shader, auto descriptors, const auto& push, auto& layout, auto& pipeline) {
+                        [this](auto shader, auto descriptors, auto extra_descriptors, const auto& push, auto& layout, auto& pipeline) {
                             return createPipeline(viewport_shaders::kScreenQuadVertSpv, shader, "camera_effects", descriptors, &push,
                                                   false, PipelineVertexLayout::ScreenQuad, layout, pipeline,
-                                                  VK_NULL_HANDLE, false, false);
+                                                  extra_descriptors, false, false);
                         });
                     if (p.camera_effects_recorded)
                         *p.camera_effects_recorded = recorded;
@@ -3427,7 +3427,7 @@ namespace lfs::vis {
             impl_->depth_blit_pass.clearFrameBinding(frame_slot);
             impl_->split_depth_blit_pass.clearFrameBinding(frame_slot);
             impl_->offscreen_scene_image_uploader.shutdown();
-            impl_->camera_effects_pass.releaseFrameColor(frame_slot);
+            impl_->camera_effects_pass.releaseFrame(frame_slot);
         }
     }
 

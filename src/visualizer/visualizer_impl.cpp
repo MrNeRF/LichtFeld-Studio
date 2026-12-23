@@ -47,6 +47,7 @@
 #include "project/project_switch_error.hpp"
 #include "python/python_runtime.hpp"
 #include "python/runner.hpp"
+#include "rendering/camera_optics.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/model_renderability.hpp"
 #include "rendering/scene_upscaler_registry.hpp"
@@ -3249,8 +3250,13 @@ namespace lfs::vis {
             static_cast<std::uint32_t>(size.y) > properties.limits.maxFramebufferHeight / scale)
             throw std::invalid_argument("Offscreen viewport dimensions exceed the Vulkan limits");
         const glm::ivec2 render_size = size * supersampling;
+        const std::uint64_t dof_scratch_bytes =
+            settings.depth_of_field ? DofSchedule(static_cast<std::uint32_t>(size.y))
+                                          .scratchBytes(static_cast<std::uint32_t>(size.x), static_cast<std::uint32_t>(size.y))
+                                    : 0;
         if (!context->fitsOffscreenCaptureAttachments({static_cast<std::uint32_t>(render_size.x),
-                                                       static_cast<std::uint32_t>(render_size.y)})) {
+                                                       static_cast<std::uint32_t>(render_size.y)},
+                                                      dof_scratch_bytes)) {
             throw std::invalid_argument(std::format("Offscreen viewport {} x {} exceeds the available Vulkan memory budget",
                                                     render_size.x, render_size.y));
         }

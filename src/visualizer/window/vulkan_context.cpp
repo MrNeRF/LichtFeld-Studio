@@ -1509,7 +1509,8 @@ namespace lfs::vis {
         return true;
     }
 
-    bool VulkanContext::fitsOffscreenCaptureAttachments(const VkExtent2D extent) const {
+    bool VulkanContext::fitsOffscreenCaptureAttachments(const VkExtent2D extent,
+                                                        const std::uint64_t effect_scratch_bytes) const {
         if (physical_device_ == VK_NULL_HANDLE || allocator_ == VK_NULL_HANDLE)
             return false;
         VkPhysicalDeviceMemoryProperties memory{};
@@ -1518,12 +1519,14 @@ namespace lfs::vis {
         vmaGetHeapBudgets(allocator_, budgets.data());
 
         // Minimum device-local storage for the composed color and its post-process
-        // copy, depth/stencil, and splat color and depth. This is a lower bound:
+        // copy, depth/stencil, splat color and depth, plus the images that the
+        // caller counts for its camera effects. This is a lower bound:
         // VkSplat pixel state adds 16 bytes per raster pixel and readback needs
         // another 4 bytes per capture pixel in host-visible staging. Scratch
         // depends on the scene and backend; allocation failures are handled there.
         const std::uint64_t depth_bytes = depth_stencil_format_ == VK_FORMAT_D32_SFLOAT_S8_UINT ? 8 : 4;
-        const std::uint64_t required = static_cast<std::uint64_t>(extent.width) * extent.height * (16 + depth_bytes);
+        const std::uint64_t required = static_cast<std::uint64_t>(extent.width) * extent.height * (16 + depth_bytes) +
+                                       effect_scratch_bytes;
         bool has_budget = false;
         for (std::uint32_t i = 0; i < memory.memoryHeapCount; ++i) {
             if (!(memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) || budgets[i].budget == 0)
@@ -3952,8 +3955,8 @@ namespace lfs::vis {
         // exporter's handle. A stale handle must assert instead of being hidden
         // by the VUID-01742 suppression below.
         {
-            struct stat st_src {};
-            struct stat st_dup {};
+            struct stat st_src{};
+            struct stat st_dup{};
             const int st_src_rc = ::fstat(handle, &st_src);
             const int st_dup_rc = ::fstat(dup_fd, &st_dup);
             int kcmp_rc = 0;

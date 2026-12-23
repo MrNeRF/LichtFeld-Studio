@@ -6,9 +6,11 @@
 
 #include "rendering/render_constants.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <glm/glm.hpp>
 
 namespace lfs::vis {
@@ -89,5 +91,80 @@ namespace lfs::vis {
             sample.weight = static_cast<float>(sample.weight / total);
         return samples;
     }
+
+    // Scratch images of depth of field, in the order of DofSchedule::layers().
+    enum class DofImage : std::uint8_t { Near,
+                                         Far,
+                                         Radii,
+                                         Background,
+                                         NearResult,
+                                         FarResult,
+                                         Tiles,
+                                         TilesSwap,
+                                         Count };
+
+    // Level counts and image sizes of depth of field. They follow the output
+    // height, so supersampling changes neither. The tests match camera_dof.comp.
+    struct DofSchedule {
+        struct Layer {
+            const char* name;
+            std::uint32_t divisor; // Output pixels per texel of level 0.
+            std::uint32_t levels;
+        };
+
+        float radius_limit = 0.0f; // Largest blur radius, output pixels.
+        std::uint32_t near_levels = 1;
+        std::uint32_t layer_levels = 1;
+        std::uint32_t background_levels = 1;
+
+        explicit DofSchedule(const std::uint32_t output_height)
+            : radius_limit(0.06f * static_cast<float>(output_height)) {
+            const auto count = [this](const float reach) {
+                std::uint32_t levels = 1;
+                while (reach * static_cast<float>(1u << (levels - 1)) < radius_limit)
+                    ++levels;
+                return levels;
+            };
+            near_levels = count(15.0f);
+            layer_levels = count(11.0f);
+            background_levels = count(5.0f);
+        }
+
+        [[nodiscard]] bool sameLevels(const DofSchedule& other) const {
+            return near_levels == other.near_levels && layer_levels == other.layer_levels &&
+                   background_levels == other.background_levels;
+        }
+
+        // setup, down, tiles and two dilates, near, far, resolve.
+        [[nodiscard]] std::uint32_t passes() const { return background_levels + near_levels + 6; }
+
+        [[nodiscard]] std::array<Layer, static_cast<std::size_t>(DofImage::Count)> layers() const {
+            return {{{"near", 2, layer_levels},
+                     {"far", 2, layer_levels},
+                     {"radii", 2, layer_levels},
+                     {"background", 4, background_levels},
+                     {"near_result", 2, near_levels},
+                     {"far_result", 2, 1},
+                     {"tiles", 16, 1},
+                     {"tiles_swap", 16, 1}}};
+        }
+
+        // The coarsest background texel is a whole texel, so all levels align.
+        [[nodiscard]] std::uint32_t paddedSize(const std::uint32_t output_size) const {
+            const std::uint32_t bucket = std::max(128u, 2u << background_levels);
+            return (output_size + bucket - 1) / bucket * bucket;
+        }
+
+        [[nodiscard]] std::uint64_t scratchBytes(const std::uint32_t output_width, const std::uint32_t output_height) const {
+            std::uint64_t texels = 0;
+            for (const auto& layer : layers()) {
+                const std::uint64_t base = static_cast<std::uint64_t>(paddedSize(output_width) / layer.divisor) *
+                                           (paddedSize(output_height) / layer.divisor);
+                for (std::uint32_t level = 0; level < layer.levels; ++level)
+                    texels += base >> (2 * level);
+            }
+            return texels * 8; // RGBA16F
+        }
+    };
 
 } // namespace lfs::vis

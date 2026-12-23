@@ -7,11 +7,13 @@
 #include "rendering/camera_optics.hpp"
 #include "window/vulkan_context.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <glm/glm.hpp>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace lfs::vis {
@@ -27,15 +29,18 @@ namespace lfs::vis {
         glm::vec4 atmosphere{0.0f};
         glm::vec4 camera_rotation{0.0f};
         glm::vec4 atmosphere_origin{0.0f};
+        glm::vec2 half_extent{0.0f}; // Aperture cell of this render, in pupil radii. 0 = the whole pupil.
 
         [[nodiscard]] bool needsDepth() const { return lens.pupil_radius > 0.0f || air.w > 0.0f; }
     };
 
     // Optional post-process over the composed scene. It owns only its copied
-    // colour and descriptors. VulkanContext owns swapchain attachment layouts.
+    // colour, the depth of field scratch and their descriptors. VulkanContext
+    // owns swapchain attachment layouts.
     class VulkanCameraEffectsPass {
     public:
-        using CreatePipeline = std::function<bool(std::span<const std::uint32_t>,
+        // The second descriptor set layout is optional.
+        using CreatePipeline = std::function<bool(std::span<const std::uint32_t>, VkDescriptorSetLayout,
                                                   VkDescriptorSetLayout, const VkPushConstantRange&,
                                                   VkPipelineLayout&, VkPipeline&)>;
 
@@ -43,7 +48,7 @@ namespace lfs::vis {
                                   const VulkanDepthBlitParams&, VkImageView splat_depth,
                                   const CreatePipeline&);
         // The acquired frame slot has finished its previous GPU submission.
-        void releaseFrameColor(std::size_t frame_slot);
+        void releaseFrame(std::size_t frame_slot);
         // Frees what the live frame no longer needs, in every slot whose last
         // submission has finished. Never waits; a busy slot is freed on a later frame.
         void releaseUnused(const VulkanContext&, std::size_t current_slot, bool effects_active, bool dof_active);
@@ -51,6 +56,27 @@ namespace lfs::vis {
         void shutdown();
 
     private:
+        struct ScratchImage {
+            VkImage image = VK_NULL_HANDLE;
+            VmaAllocation allocation = VK_NULL_HANDLE;
+            std::vector<VkImageView> views; // One per level, then one of all levels.
+        };
+        struct DofPass {
+            std::string label;
+            std::size_t pipeline = 0;
+            std::int32_t argument = 0;
+            std::uint32_t level = 0; // Writes texels of 2^level output pixels.
+            VkDescriptorSet descriptors = VK_NULL_HANDLE;
+        };
+        // Lives from the first frame with depth of field until releaseUnused().
+        struct DofScratch {
+            VkExtent2D padded{};
+            DofSchedule schedule{0};
+            std::array<ScratchImage, static_cast<std::size_t>(DofImage::Count)> images{};
+            VkDescriptorPool pool = VK_NULL_HANDLE;
+            std::vector<DofPass> passes; // The resolve is last.
+            bool cleared = false;
+        };
         struct Slot {
             VkImage color = VK_NULL_HANDLE;
             VkImageView view = VK_NULL_HANDLE;
@@ -60,11 +86,19 @@ namespace lfs::vis {
             VkDescriptorSet descriptors = VK_NULL_HANDLE;
             bool initialized = false;
             std::uint64_t last_use_serial = 0;
+            DofScratch dof;
         };
 
         bool init(const CreatePipeline&);
         bool prepareColor(Slot&, VkExtent2D);
         void destroyColor(Slot&);
+        bool initDof(const CreatePipeline&);
+        bool prepareDof(Slot&, VkExtent2D output, const CreatePipeline&);
+        bool createDofScratch(Slot&);
+        bool createDofPasses(Slot&);
+        void recordDof(VkCommandBuffer, Slot&, VkExtent2D output,
+                       const std::function<void(VkPipeline)>& draw) const;
+        void destroyDof(Slot&);
 
         VulkanContext* context_ = nullptr;
         bool attempted_init_ = false;
@@ -74,5 +108,17 @@ namespace lfs::vis {
         VkPipelineLayout layout_ = VK_NULL_HANDLE;
         VkPipeline pipeline_ = VK_NULL_HANDLE;
         std::vector<Slot> slots_;
+
+        // Created on the first use of depth of field.
+        bool attempted_dof_init_ = false;
+        bool dof_ready_ = false;
+        VkExtent2D failed_dof_output_{}; // Not tried again until depth of field was off.
+        VkSampler dof_sampler_ = VK_NULL_HANDLE;
+        VkDescriptorSetLayout dof_descriptors_ = VK_NULL_HANDLE;
+        VkPipelineLayout dof_layout_ = VK_NULL_HANDLE;
+        std::array<VkPipeline, 6> dof_pipelines_{}; // By PASS in camera_dof.comp.
+        VkPipeline dof_resolve_pipeline_ = VK_NULL_HANDLE;
+        PFN_vkCmdBeginDebugUtilsLabelEXT begin_label_ = nullptr;
+        PFN_vkCmdEndDebugUtilsLabelEXT end_label_ = nullptr;
     };
 } // namespace lfs::vis

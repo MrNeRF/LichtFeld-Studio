@@ -56,6 +56,7 @@ target_include_directories(lichtfeld_camera_optics_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src/rendering/include
     ${CMAKE_SOURCE_DIR}/src/visualizer
 )
+target_compile_definitions(lichtfeld_camera_optics_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
 target_link_libraries(lichtfeld_camera_optics_tests PRIVATE GTest::gtest_main glm::glm)
 add_test(NAME lichtfeld.camera_optics COMMAND lichtfeld_camera_optics_tests)
 set_tests_properties(lichtfeld.camera_optics PROPERTIES LABELS "cpu;camera" TIMEOUT 30)
@@ -1087,6 +1088,7 @@ set(TEST_FILES
     test_point_cloud_selection_overlay.cpp
     test_point_cloud_render_cache_oracle.cpp
     test_viewport_grid.cpp
+    test_camera_effects_pass.cpp
     test_theme_registry.cpp
     test_viewport.cpp
     test_navigation_up_axis.cpp
