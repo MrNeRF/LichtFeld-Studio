@@ -67,7 +67,7 @@ float bank_noise(vec3 p) {
 }
 
 vec3 camera_atmosphere(ivec2 pixel, vec3 color) {
-    vec2 offset = (vec2(pixel) + 0.5 - 0.5 * vec2(pc.extent)) / pc.optics.y;
+    vec2 offset = (vec2(pixel) + 0.5 - 0.5 * vec2(pc.extent) - pc.chromatic) / pc.optics.y;
     vec3 eye_ray = normalize(vec3(offset.x, -offset.y, -1.0));
     float q = reciprocal_depth(pixel);
     // A background ray spans the whole bank and reaches full opacity.

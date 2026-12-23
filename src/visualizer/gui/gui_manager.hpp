@@ -68,6 +68,7 @@ namespace lfs::vis {
     class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
     class WindowManager;
     class VulkanImportErrorScope;
+    struct CameraOptics;
     class VisualizerImplResetTest_RecoveryDeclineKeepsSidecarSuppressesRepeatAndExplicitSaveDeletesIt_Test;
     class VisualizerImplResetTest_NewProjectClearsRecoveryPromptPendingSoNextOpenProceeds_Test;
     class VisualizerImplResetTest_RecoveredPublishUsesRecoveredCommitKind_Test;
@@ -119,7 +120,7 @@ namespace lfs::vis {
             bool recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame,
                                          ViewportInteropService& interop, RenderingManager::VulkanMeshFrame mesh,
                                          const RenderSettings& settings, const glm::mat4& view,
-                                         std::uint32_t render_scale);
+                                         const CameraOptics& lens, glm::vec2 aperture_half_extent);
             void releaseOffscreenViewportScratch(std::size_t frame_slot);
             void beginImportRenderCheck();
             void endImportRenderCheck();

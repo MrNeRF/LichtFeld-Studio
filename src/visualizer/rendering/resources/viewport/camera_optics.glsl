@@ -21,7 +21,7 @@ layout(push_constant) uniform Optics {
     vec4 optics; // inverse focus, pupil radius times focal length in target pixels, near, far
     uint flags; // bit 0: linear splat depth available, bit 1: flip depth Y, bit 2: sRGB attachment, bit 3: chromatic pass, bit 4: atmosphere pass
     float render_scale; // Target pixels per output pixel. A whole number for depth of field.
-    vec2 chromatic;
+    vec2 chromatic; // Haze reads the principal point here, in target pixels from the center.
 #ifdef LFS_CAMERA_ATMOSPHERE
     vec4 air; // Display color and strength.
     vec4 atmosphere; // Clear distance, signed reciprocal range, bank scale, turbulence.

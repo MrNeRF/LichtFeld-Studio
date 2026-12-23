@@ -8,6 +8,7 @@
 #include "internal/viewport.hpp"
 #include "rendering_types.hpp"
 #include "scene/scene_render_state.hpp"
+#include <cassert>
 #include <chrono>
 #include <optional>
 #include <rendering/frame_contract.hpp>
@@ -99,6 +100,7 @@ namespace lfs::vis {
         // resolution. Zero when the settings already hold the scale of the raster target
         // (previews and exports resolve it themselves).
         int ortho_reference_height = 0;
+        std::optional<lfs::rendering::CameraIntrinsics> intrinsics_override = std::nullopt; // Off-axis camera, in pixels of render_size.
         DirtyMask frame_dirty = 0;
         bool training_active = false;
         bool has_learned_skybox = false;
@@ -132,11 +134,12 @@ namespace lfs::vis {
 
         [[nodiscard]] lfs::rendering::FrameView makeFrameView(const Viewport& source,
                                                               const glm::ivec2 size) const {
+            assert(!intrinsics_override || size == render_size);
             return {.rotation = source.getRotationMatrix(),
                     .translation = source.getTranslation(),
                     .size = size,
                     .focal_length_mm = settings.focal_length_mm,
-                    .intrinsics_override = std::nullopt,
+                    .intrinsics_override = intrinsics_override,
                     .near_plane = lfs::rendering::defaultNearPlane(settings.orthographic),
                     .far_plane = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
                                                                    settings.depth_clip_far),

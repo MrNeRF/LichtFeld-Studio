@@ -520,10 +520,13 @@ namespace lfs::vis {
             (!(dof.focal_length_mm > 0.0f) || !std::isfinite(dof.focal_length_mm) ||
              !(dof.lens.output_scale > 0.0f) || !std::isfinite(dof.lens.output_scale)))
             return false;
-        rendering::FrameView target;
-        target.size = glm::ivec2(rect.extent.width, rect.extent.height);
-        target.focal_length_mm = dof.focal_length_mm;
-        dof.lens.intrinsics = target.getCameraIntrinsics();
+        const glm::vec2 target_size(rect.extent.width, rect.extent.height);
+        if (dof.lens.intrinsics.focal_y == 0.0f) {
+            rendering::FrameView target;
+            target.size = glm::ivec2(target_size);
+            target.focal_length_mm = dof.focal_length_mm;
+            dof.lens.intrinsics = target.getCameraIntrinsics();
+        }
         if (dof.lens.pupil_radius > 0.0f && (!(dof.lens.focus_distance > 0.0f) || !std::isfinite(dof.lens.focus_distance) ||
                                              !dof.lens.hasSquarePixels() || dof.lens.output_scale < 1.0f))
             return false;
@@ -645,6 +648,7 @@ namespace lfs::vis {
             auto atmosphere = push;
             atmosphere.lens.flags |= 16u;
             atmosphere.lens.optics.y = dof.lens.intrinsics.focal_y;
+            atmosphere.lens.chromatic = glm::vec2(dof.lens.intrinsics.center_x, dof.lens.intrinsics.center_y) - 0.5f * target_size;
             draw(atmosphere);
         }
         if (dof.lens.pupil_radius > 0.0f) {

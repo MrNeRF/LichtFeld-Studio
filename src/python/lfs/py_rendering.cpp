@@ -51,6 +51,7 @@
 #include <variant>
 
 #include <glm/glm.hpp>
+#include <nanobind/eval.h>
 
 namespace nb = nanobind;
 
@@ -658,7 +659,7 @@ namespace lfs::python {
         group.id = "render_settings";
         group.name = "Render Settings";
 
-        auto add_color3 = [&](std::array<float, 3> Proxy::*member, const std::string& id, const std::string& name,
+        auto add_color3 = [&](std::array<float, 3> Proxy::* member, const std::string& id, const std::string& name,
                               const std::string& desc, std::array<double, 3> default_val) {
             PropertyMeta meta;
             meta.id = id;
@@ -678,7 +679,7 @@ namespace lfs::python {
             group.properties.push_back(std::move(meta));
         };
 
-        auto add_bool = [&](bool Proxy::*member, const std::string& id, const std::string& name, const std::string& desc,
+        auto add_bool = [&](bool Proxy::* member, const std::string& id, const std::string& name, const std::string& desc,
                             bool default_val) {
             PropertyMeta meta;
             meta.id = id;
@@ -695,7 +696,7 @@ namespace lfs::python {
             group.properties.push_back(std::move(meta));
         };
 
-        auto add_float = [&](float Proxy::*member, const std::string& id, const std::string& name,
+        auto add_float = [&](float Proxy::* member, const std::string& id, const std::string& name,
                              const std::string& desc, double default_val, double min_val, double max_val) {
             PropertyMeta meta;
             meta.id = id;
@@ -714,7 +715,7 @@ namespace lfs::python {
             group.properties.push_back(std::move(meta));
         };
 
-        auto add_int = [&](int Proxy::*member, const std::string& id, const std::string& name,
+        auto add_int = [&](int Proxy::* member, const std::string& id, const std::string& name,
                            const std::string& desc, int default_value, int min_value, int max_value) {
             PropertyMeta meta;
             meta.id = id;
@@ -734,7 +735,7 @@ namespace lfs::python {
             group.properties.push_back(std::move(meta));
         };
 
-        auto add_int_enum = [&](int Proxy::*member, const std::string& id, const std::string& name,
+        auto add_int_enum = [&](int Proxy::* member, const std::string& id, const std::string& name,
                                 const std::string& desc, std::vector<EnumItem> items, int default_value) {
             PropertyMeta meta;
             meta.id = id;
@@ -769,7 +770,7 @@ namespace lfs::python {
             group.properties.push_back(std::move(meta));
         };
 
-        auto add_string = [&](std::string Proxy::*member, const std::string& id, const std::string& name,
+        auto add_string = [&](std::string Proxy::* member, const std::string& id, const std::string& name,
                               const std::string& desc, const std::string& default_val) {
             PropertyMeta meta;
             meta.id = id;
@@ -958,7 +959,7 @@ namespace lfs::python {
                      {{"Manual", "MANUAL", 0}, {"Auto", "AUTO", 1}}, 1);
 
         using PPISP = vis::PPISPOverrides;
-        const auto add_ppisp_float = [&](float PPISP::*member, const char* id, const char* name,
+        const auto add_ppisp_float = [&](float PPISP::* member, const char* id, const char* name,
                                          const char* desc, double def, double min_v, double max_v) {
             PropertyMeta meta;
             meta.id = id;
@@ -977,7 +978,7 @@ namespace lfs::python {
             group.properties.push_back(std::move(meta));
         };
 
-        const auto add_ppisp_bool = [&](bool PPISP::*member, const char* id, const char* name,
+        const auto add_ppisp_bool = [&](bool PPISP::* member, const char* id, const char* name,
                                         const char* desc, bool def) {
             PropertyMeta meta;
             meta.id = id;
@@ -1310,12 +1311,109 @@ namespace lfs::python {
             return image;
         }
 
+        bool requireActiveDepthOfField(vis::Visualizer& viewer) {
+            const auto* const rendering = viewer.getRenderingManager();
+            const auto* const scene = viewer.getSceneManager();
+            if (rendering && vis::RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene))
+                return true;
+            if (vis::RenderingManager::viewportDepthOfFieldTrainingBlocked(scene))
+                throw std::invalid_argument("dof_supersampling and dof_samples require training to finish");
+            throw std::invalid_argument("dof_supersampling and dof_samples require active depth of field in a supported viewport");
+        }
+
+        // Return draw failures through the shader lease so it can
+        // resolve any render host first discovered by the draw.
+        // Invalid dimensions are rejected before shader discovery.
+        [[nodiscard]] Error exportDrawError(const std::runtime_error& error) {
+            return make_error(ErrorInit{
+                .code = ErrorCode::FailedPrecondition,
+                .domain = ErrorDomain::Rendering,
+                .user_message = error.what(),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            });
+        }
+
+        [[nodiscard]] Error exportCancelled() {
+            return make_error(ErrorInit{
+                .code = ErrorCode::Cancelled,
+                .domain = ErrorDomain::Rendering,
+                .user_message = "viewport export was cancelled",
+                .detection = LFS_SOURCE_SITE_CURRENT()});
+        }
+
+        // Runs one viewer task per aperture sample, so the window stays usable and
+        // the script can be stopped between samples. All of them draw with the same shaders.
+        [[nodiscard]] core::Tensor renderApertureExport(const vis::ExportImageRequest& request,
+                                                        const int dof_supersampling,
+                                                        const std::optional<nb::callable>& progress) {
+            vis::RenderingManager::ExportLease lease;
+            std::unique_ptr<vis::ApertureExport> aperture;
+            const bool started = withFocusViewport(false, [&](vis::VisualizerImpl& viewer) {
+                requireActiveDepthOfField(viewer);
+                auto& rendering = *viewer.getRenderingManager();
+                aperture = viewer.beginApertureExport(request, dof_supersampling, true);
+                lease = rendering.prepareShaderExport(rendering.exportImageFrame(viewer.getSceneManager(), request));
+                return true;
+            });
+            if (!started)
+                throw Exception(exportCancelled());
+            constexpr const char* unsupported = "dof_samples=64 is not supported for this scene or view";
+            if (!aperture)
+                throw std::invalid_argument(unsupported);
+
+            struct Release {
+                const vis::ApertureExport& aperture;
+                ~Release() {
+                    withFocusViewport(false, [this](vis::VisualizerImpl& viewer) {
+                        viewer.releaseApertureExport(aperture);
+                        return true;
+                    });
+                }
+            } release{*aperture};
+
+            auto& viewer = dynamic_cast<vis::VisualizerImpl&>(*get_visualizer());
+            const auto post = [&viewer](auto run) {
+                return vis::post_work_and_wait(
+                    [&viewer](vis::Visualizer::WorkItem work) { return viewer.postWork(std::move(work)); },
+                    std::move(run), [] { return Result<bool>(exportCancelled()); });
+            };
+            const auto count = aperture->samples.size();
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto draw = [&]() -> Result<bool> {
+                    try {
+                        return viewer.renderApertureSample(*aperture, i);
+                    } catch (const std::runtime_error& error) {
+                        return exportDrawError(error);
+                    }
+                };
+                {
+                    nb::gil_scoped_release unlocked;
+                    if (!unwrap(viewer.getRenderingManager()->drawWithShaders(&lease, post, draw)))
+                        throw std::invalid_argument(unsupported);
+                }
+                if (progress)
+                    (*progress)(i + 1, count);
+                // Stop sets an asynchronous exception, which only running bytecode raises.
+                nb::exec("pass", nb::dict());
+            }
+
+            core::Tensor image;
+            if (!withFocusViewport(false, [&](vis::VisualizerImpl& owner) {
+                    image = owner.encodeApertureExport(*aperture);
+                    return true;
+                }))
+                throw Exception(exportCancelled());
+            return image;
+        }
+
         // Throws when the shaders the viewport binds cannot draw it.
         [[nodiscard]] Result<core::Tensor> renderCurrentViewExport(const vis::ViewInfo& view_info,
                                                                    const int width,
                                                                    const int height,
                                                                    const vis::ExportPostProcessMode mode,
-                                                                   const int dof_supersampling) {
+                                                                   const int dof_supersampling,
+                                                                   const bool sample_aperture,
+                                                                   const std::optional<nb::callable>& progress) {
             const vis::RenderingManager::ExportImageRequest request{
                 .rotation = viewInfoRotationMatrix(view_info),
                 .translation = {view_info.translation[0],
@@ -1329,19 +1427,12 @@ namespace lfs::python {
                 .ortho_scale_override = viewInfoOrthoScale(view_info),
                 .mode = mode,
             };
-            const auto validate_supersampling = [](vis::Visualizer& viewer) {
-                const auto* const rendering = viewer.getRenderingManager();
-                const auto* const scene = viewer.getSceneManager();
-                if (rendering && vis::RenderingManager::viewportDepthOfFieldActive(rendering->getSettings(), scene))
-                    return true;
-                if (vis::RenderingManager::viewportDepthOfFieldTrainingBlocked(scene))
-                    throw std::invalid_argument("Depth of field supersampling requires training to finish");
-                throw std::invalid_argument("DoF supersampling requires active depth of field in a supported viewport");
-            };
+            if (sample_aperture)
+                return renderApertureExport(request, dof_supersampling, progress);
             if (dof_supersampling != 1)
-                withFocusViewport(false, validate_supersampling);
+                withFocusViewport(false, requireActiveDepthOfField);
 
-            const auto render = [&request, mode, dof_supersampling, &validate_supersampling]() -> Result<core::Tensor> {
+            const auto render = [&request, mode, dof_supersampling]() -> Result<core::Tensor> {
                 auto* const viewer = get_visualizer();
                 auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
                 auto* const scene_manager = viewer ? viewer->getSceneManager() : nullptr;
@@ -1354,26 +1445,18 @@ namespace lfs::python {
                     });
                 }
                 if (dof_supersampling != 1)
-                    validate_supersampling(*viewer);
+                    requireActiveDepthOfField(*viewer);
                 if (mode != vis::ExportPostProcessMode::Transparent &&
                     vis::RenderingManager::viewportCameraEffectsActive(rendering_manager->getSettings(), scene_manager)) {
                     try {
                         if (auto composited = viewer->captureOffscreenViewport(request, dof_supersampling))
                             return std::move(*composited);
                     } catch (const std::runtime_error& error) {
-                        // Return draw failures through the shader lease so it can
-                        // resolve any render host first discovered by the draw.
-                        // Invalid dimensions are rejected before shader discovery.
-                        return make_error(ErrorInit{
-                            .code = ErrorCode::FailedPrecondition,
-                            .domain = ErrorDomain::Rendering,
-                            .user_message = error.what(),
-                            .detection = LFS_SOURCE_SITE_CURRENT(),
-                        });
+                        return exportDrawError(error);
                     }
                 }
                 if (dof_supersampling != 1)
-                    throw std::invalid_argument("DoF supersampling requires active depth of field in a supported viewport");
+                    throw std::invalid_argument("dof_supersampling and dof_samples require active depth of field in a supported viewport");
                 auto direct = rendering_manager->renderExportImage(scene_manager, request);
                 if (!direct && mode == vis::ExportPostProcessMode::Transparent) {
                     LOG_DEBUG("transparent viewport export direct RGBA render failed, falling back to BW2A: {}", direct.error());
@@ -1390,12 +1473,7 @@ namespace lfs::python {
                 auto* const viewer = get_visualizer();
                 return viewer->getRenderingManager()->exportImageFrame(viewer->getSceneManager(), request);
             };
-            return drawWithViewportShaders(make_error(ErrorInit{
-                                               .code = ErrorCode::Cancelled,
-                                               .domain = ErrorDomain::Rendering,
-                                               .user_message = "viewport export was cancelled",
-                                               .detection = LFS_SOURCE_SITE_CURRENT()}),
-                                           frame, render, true);
+            return drawWithViewportShaders(exportCancelled(), frame, render, true);
         }
     } // namespace
 
@@ -1680,11 +1758,20 @@ namespace lfs::python {
                                    const bool transparent,
                                    const int jpeg_quality,
                                    const bool include_provenance,
-                                   const int dof_supersampling) {
+                                   const int dof_supersampling,
+                                   const int dof_samples,
+                                   const std::optional<nb::callable>& progress) {
         if (dof_supersampling < 1 || dof_supersampling > 4)
             throw std::invalid_argument("dof_supersampling must be between 1 and 4");
-        if (dof_supersampling != 1 && transparent)
-            throw std::invalid_argument("DoF supersampling requires an opaque export");
+        if (dof_samples != 1 && dof_samples != 64)
+            throw std::invalid_argument("dof_samples must be 1 or 64");
+        const bool sample_aperture = dof_samples != 1;
+        const bool needs_depth_of_field = sample_aperture || dof_supersampling != 1;
+        if (needs_depth_of_field && transparent)
+            throw std::invalid_argument("dof_supersampling and dof_samples require an opaque export");
+        auto* const viewer = get_visualizer();
+        if (sample_aperture && viewer && viewer->isOnViewerThread())
+            throw std::invalid_argument("dof_samples=64 must run in a script, not in a panel or operator callback");
         auto output_path = core::utf8_to_path(path);
         const auto normalized_format = normalizeExportImageFormat(format, output_path);
         if (transparent && normalized_format != "png") {
@@ -1706,8 +1793,8 @@ namespace lfs::python {
         const bool split_view =
             render_settings && render_settings->split_view_mode != static_cast<int>(vis::SplitViewMode::Disabled);
 
-        if (dof_supersampling != 1 && split_view)
-            throw std::invalid_argument("DoF supersampling requires a single viewport");
+        if (needs_depth_of_field && split_view)
+            throw std::invalid_argument("dof_supersampling and dof_samples require a single viewport");
 
         core::Tensor image;
         // Only the live viewport composes split-view panels; every other export renders the scene.
@@ -1736,7 +1823,6 @@ namespace lfs::python {
             target_width = std::max(1, target_width);
             target_height = std::max(1, target_height);
 
-            auto* const viewer = get_visualizer();
             const auto* const rendering_manager = viewer ? viewer->getRenderingManager() : nullptr;
             const bool export_hdr_environment =
                 render_settings &&
@@ -1754,8 +1840,10 @@ namespace lfs::python {
                 transparent          ? vis::ExportPostProcessMode::Transparent
                 : export_environment ? vis::ExportPostProcessMode::EnvironmentComposite
                                      : vis::ExportPostProcessMode::Opaque,
-                dof_supersampling));
+                dof_supersampling, sample_aperture, progress));
         }
+        if (progress && !sample_aperture)
+            (*progress)(1, 1);
 
         const auto comment = core::provenance_to_json(
             include_provenance ? core::make_provenance_stamp()
@@ -1867,6 +1955,8 @@ namespace lfs::python {
               nb::arg("jpeg_quality") = 95,
               nb::arg("include_provenance") = true,
               nb::arg("dof_supersampling") = 1,
+              nb::arg("dof_samples") = 1,
+              nb::arg("progress") = nb::none(),
               R"doc(
 Export the active viewport image to PNG or JPEG.
 
@@ -1881,6 +1971,13 @@ Args:
     dof_supersampling: Integer render scale from 1 to 4. Values above 1 preserve the
         requested output size and require an opaque export with active depth of field
         in a single supported perspective viewport, with no training in progress or paused.
+    dof_samples: 1 blurs a single render, like the viewport. 64 averages 60 renders from
+        an 8x8 grid over the lens aperture, which also shows what is hidden behind blurred
+        edges. It needs the same conditions as dof_supersampling and a script thread, not
+        a panel callback. Blur circles below 8 output pixels can keep a faint pattern.
+        Editing the scene, playing a timeline or resizing the viewport meanwhile fails the export.
+    progress: Optional callable, called as progress(finished, total) after every render.
+        An exception from it cancels the export.
 
 Returns:
     Dict with path, width, height, channels, format, and transparent.

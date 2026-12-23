@@ -1583,7 +1583,7 @@ def capture_viewport() -> ViewportRender | None:
     Capture viewport render explicitly (may read back from GPU; clones data, safe to use from background threads)
     """
 
-def export_viewport_image(path: str, format: str = '', width: int = 0, height: int = 0, transparent: bool = False, jpeg_quality: int = 95, include_provenance: bool = True, dof_supersampling: int = 1) -> dict:
+def export_viewport_image(path: str, format: str = '', width: int = 0, height: int = 0, transparent: bool = False, jpeg_quality: int = 95, include_provenance: bool = True, dof_supersampling: int = 1, dof_samples: int = 1, progress: Callable | None = None) -> dict:
     """
     Export the active viewport image to PNG or JPEG.
 
@@ -1598,6 +1598,13 @@ def export_viewport_image(path: str, format: str = '', width: int = 0, height: i
         dof_supersampling: Integer render scale from 1 to 4. Values above 1 preserve the
             requested output size and require an opaque export with active depth of field
             in a single supported perspective viewport, with no training in progress or paused.
+        dof_samples: 1 blurs a single render, like the viewport. 64 averages 60 renders from
+            an 8x8 grid over the lens aperture, which also shows what is hidden behind blurred
+            edges. It needs the same conditions as dof_supersampling and a script thread, not
+            a panel callback. Blur circles below 8 output pixels can keep a faint pattern.
+            Editing the scene, playing a timeline or resizing the viewport meanwhile fails the export.
+        progress: Optional callable, called as progress(finished, total) after every render.
+            An exception from it cancels the export.
 
     Returns:
         Dict with path, width, height, channels, format, and transparent.

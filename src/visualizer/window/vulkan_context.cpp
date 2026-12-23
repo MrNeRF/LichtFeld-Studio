@@ -2035,7 +2035,7 @@ namespace lfs::vis {
     }
 
     std::expected<VulkanContext::WindowCapture, std::string> VulkanContext::captureAndEndActiveFrameRgba(
-        const bool scene_before_overlays) {
+        const bool scene_before_overlays, const bool keep_offscreen_targets) {
         auto fail_capture = [this](std::string message) -> std::expected<WindowCapture, std::string> {
             fail(std::move(message));
             return std::unexpected(last_error_);
@@ -2244,7 +2244,7 @@ namespace lfs::vis {
 
         vmaUnmapMemory(allocator_, staging_allocation);
         destroy_staging();
-        if (offscreen_last_submit_ == lastSuccessfulFrameSubmitSerial())
+        if (!keep_offscreen_targets && offscreen_last_submit_ == lastSuccessfulFrameSubmitSerial())
             destroyOffscreenTargets();
         last_error_.clear();
         return capture;

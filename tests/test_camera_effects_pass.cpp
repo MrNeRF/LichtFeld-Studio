@@ -14,12 +14,17 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <gtest/gtest.h>
 #include <memory>
+#include <numbers>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace {
+    using lfs::rendering::FrameView;
+    using lfs::vis::CameraDepthOfField;
     using lfs::vis::VulkanContext;
 
     // A wall that is bright on the left and dark on the right, seen face-on.
@@ -87,18 +92,19 @@ namespace {
             SDL_QuitSubSystem(SDL_INIT_VIDEO);
         }
 
-        // Records one live frame of the wall. A focus distance of 0 turns depth of field off.
+        // Records one frame of the wall. A focus distance of 0 turns depth of field off.
         VulkanContext::WindowCapture render(const float focus_distance, const float blur_radius = radius, const float haze = 0.0f,
-                                            const float output_scale = 1.0f) {
+                                            const float output_scale = 1.0f,
+                                            const std::function<void(FrameView&, CameraDepthOfField&)>& adjust = {}) {
             VulkanContext::Frame frame{};
-            EXPECT_TRUE(context->beginFrame({}, frame)) << context->lastError();
-            lfs::rendering::FrameView view;
+            EXPECT_TRUE(offscreen ? context->beginOffscreenFrame({640, 480}, {}, frame) : context->beginFrame({}, frame))
+                << context->lastError();
+            FrameView view;
             view.size = {static_cast<int>(frame.extent.width), static_cast<int>(frame.extent.height)};
 
             lfs::vis::VulkanViewportPassParams params;
             params.frame_slot = frame.frame_slot;
             params.viewport_size = glm::vec2(view.size);
-            params.mesh_view_projection = view.getProjectionMatrix() * view.getViewMatrix();
             params.mesh_items.push_back({.mesh = &wall, .light_intensity = 0.0f, .ambient = 1.0f, .backface_culling = false});
             params.camera_effects_frame = &frame;
             params.camera_dof_depth_ready = true;
@@ -116,10 +122,14 @@ namespace {
                 params.camera_dof.atmosphere = {0.0f, 0.01f, 1.0f, 0.0f};
                 params.camera_dof.camera_rotation = {0.0f, 0.0f, 0.0f, 1.0f};
             }
+            if (adjust)
+                adjust(view, params.camera_dof);
+            params.mesh_view_projection = view.getProjectionMatrix() * view.getViewMatrix();
             params.camera_effects_enabled = params.camera_dof.needsDepth();
+            params.camera_effects_recorded = &recorded;
             pass->prepare(*context, params);
             pass->record(frame.command_buffer, frame.extent, params);
-            auto capture = context->captureAndEndActiveFrameRgba();
+            auto capture = context->captureAndEndActiveFrameRgba(false, offscreen);
             EXPECT_TRUE(capture.has_value()) << (capture ? "" : capture.error());
             return capture ? std::move(*capture) : VulkanContext::WindowCapture{};
         }
@@ -130,6 +140,8 @@ namespace {
         }
 
         float distance = 0.0f;
+        bool offscreen = false;
+        bool recorded = false;
     };
 
     // Brightness of a pixel in the middle row, right of the edge between the two halves.
@@ -137,6 +149,8 @@ namespace {
         const auto x = static_cast<std::size_t>(static_cast<float>(image.width) * 0.5f + offset);
         return image.rgba.at((static_cast<std::size_t>(image.height / 2) * image.width + x) * 4);
     }
+
+    float light(const int value) { return std::pow((static_cast<float>(value) / 255.0f + 0.055f) / 1.055f, 2.4f); }
 
     TEST_F(CameraEffectsPassTest, BlursBothSidesOfTheFocusPlaneByTheLensRadius) {
         for (const auto [wall_distance, focus_distance] : {std::pair(10.0f, 5.0f), std::pair(5.0f, 10.0f)}) {
@@ -156,7 +170,6 @@ namespace {
                 EXPECT_LT(brightness(blurred, -0.6f * radius), bright - 4);
                 EXPECT_GT(brightness(blurred, 0.6f * radius), dark + 8);
                 // An even mix of light at the edge, encoded for display.
-                const auto light = [](const int value) { return std::pow((value / 255.0f + 0.055f) / 1.055f, 2.4f); };
                 const float middle = 0.5f * (light(brightness(blurred, -0.5f)) + light(brightness(blurred, 0.5f)));
                 EXPECT_NEAR(middle, 0.5f * (light(bright) + light(dark)), 0.02f);
                 // Away from the edge nothing changes, up to the frame border and its unused padding.
@@ -200,6 +213,98 @@ namespace {
             render_all_slots(0.0f, 0.0f);
             EXPECT_EQ(liveBytes(scene_copy), 0u);
         }
+        profiler.setEnabled(profiled);
+    }
+
+    TEST_F(CameraEffectsPassTest, ApertureSamplesAverageToTheLensDisk) {
+        // The cells shift the edge by whole pixels. Ties at pixel centers would bias every sample the same way.
+        constexpr float disk = 16.0f;
+        for (const auto [wall_distance, focus_distance] : {std::pair(10.0f, 5.0f), std::pair(5.0f, 10.0f), std::pair(5.0f, 5.0f)}) {
+            SCOPED_TRACE(testing::Message() << "wall at " << wall_distance << ", focus at " << focus_distance);
+            placeWall(wall_distance);
+            const auto sharp = render(0.0f);
+            const bool focused = wall_distance == focus_distance;
+            const auto row = static_cast<std::size_t>(sharp.height / 2) * static_cast<std::size_t>(sharp.width);
+            std::vector<double> sum(static_cast<std::size_t>(sharp.width));
+            for (const auto& sample : lfs::vis::apertureLattice()) {
+                const auto image = render(focus_distance, disk, 0.0f, 1.0f, [&](FrameView& view, CameraDepthOfField& dof) {
+                    if (focused)
+                        dof.lens.pupil_radius = 0.5f;
+                    dof.lens.intrinsics = view.getCameraIntrinsics();
+                    const auto camera = dof.lens.apertureCamera(view.rotation, view.translation, sample.position);
+                    view.translation = camera.translation;
+                    view.intrinsics_override = camera.intrinsics;
+                    dof.lens.intrinsics = camera.intrinsics;
+                    dof.half_extent = sample.half_extent;
+                });
+                ASSERT_TRUE(recorded);
+                for (std::size_t x = 0; x < sum.size(); ++x)
+                    sum[x] += sample.weight * light(image.rgba[(row + x) * 4]);
+            }
+            const float bright = light(brightness(sharp, -40.0f));
+            const float dark = light(brightness(sharp, 40.0f));
+            for (int k = -30; k < 30; ++k) {
+                const double t = std::clamp((k + 0.5) / disk, -1.0, 1.0);
+                const double share = focused ? (k < 0 ? 1.0 : 0.0)
+                                             : (std::acos(t) - t * std::sqrt(1.0 - t * t)) / std::numbers::pi;
+                const double coverage = (sum[static_cast<std::size_t>(sharp.width / 2 + k)] - dark) / (bright - dark);
+                EXPECT_NEAR(coverage, share, focused ? 0.005 : 0.02) << "pixel " << k;
+            }
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, HazeFollowsThePrincipalPoint) {
+        placeWall(10.0f);
+        const auto haze = [&](const glm::vec2 offset) {
+            return render(0.0f, radius, 1.0f, 1.0f, [&](FrameView& view, CameraDepthOfField& dof) {
+                const glm::vec2 center = 0.5f * glm::vec2(view.size) + offset;
+                dof.lens.intrinsics = {50.0f, 50.0f, center.x, center.y}; // Wide, so the haze varies.
+            });
+        };
+        const auto centered = haze({0.0f, 0.0f});
+        const auto shifted = haze({60.0f, 40.0f});
+        int largest_error = 0;
+        int largest_change = 0;
+        for (int y = 40; y < centered.height; ++y) {
+            for (int x = centered.width / 2 + 60; x < centered.width; ++x) { // The dark half of the wall.
+                const auto at = [&](const int px, const int py) { return static_cast<std::size_t>(py * centered.width + px) * 4; };
+                largest_error = std::max(largest_error, std::abs(shifted.rgba[at(x, y)] - centered.rgba[at(x - 60, y - 40)]));
+                largest_change = std::max(largest_change, std::abs(shifted.rgba[at(x, y)] - centered.rgba[at(x, y)]));
+            }
+        }
+        EXPECT_LE(largest_error, 1);
+        EXPECT_GT(largest_change, 8);
+    }
+
+    TEST_F(CameraEffectsPassTest, RejectsNonSquarePixels) {
+        placeWall(10.0f);
+        const auto stretch = [](const float ratio) {
+            return [ratio](FrameView& view, CameraDepthOfField& dof) {
+                dof.lens.intrinsics = view.getCameraIntrinsics();
+                dof.lens.intrinsics.focal_x *= ratio;
+            };
+        };
+        render(5.0f, radius, 0.0f, 1.0f, stretch(1.0f));
+        EXPECT_TRUE(recorded);
+        render(5.0f, radius, 0.0f, 1.0f, stretch(1.01f));
+        EXPECT_FALSE(recorded);
+    }
+
+    TEST_F(CameraEffectsPassTest, OffscreenFramesFreeEverySlotTheyUsed) {
+        auto& profiler = lfs::diagnostics::VramProfiler::instance();
+        const bool profiled = profiler.enabled();
+        profiler.setEnabled(true);
+        placeWall(10.0f);
+        offscreen = true;
+        const auto first = render(5.0f);
+        for (std::size_t i = 0; i < context->framesInFlight(); ++i)
+            EXPECT_EQ(render(5.0f).rgba, first.rgba);
+        EXPECT_GE(liveBytes("vulkan.camera.dof_scratch"), context->framesInFlight() * lfs::vis::DofSchedule(480).scratchBytes(640, 480));
+        for (std::size_t slot = 0; slot < context->framesInFlight(); ++slot)
+            pass->releaseOffscreenResources(slot);
+        EXPECT_EQ(liveBytes("vulkan.camera.dof_scratch"), 0u);
+        EXPECT_EQ(liveBytes("vulkan.camera.scene_copy"), 0u);
+        context->discardOffscreenFrame();
         profiler.setEnabled(profiled);
     }
 } // namespace

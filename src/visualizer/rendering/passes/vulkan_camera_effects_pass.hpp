@@ -20,7 +20,7 @@ namespace lfs::vis {
     struct VulkanDepthBlitParams;
 
     struct CameraDepthOfField {
-        CameraOptics lens; // The pass derives the intrinsics from its target size.
+        CameraOptics lens; // Without intrinsics, the pass derives them from its target size.
         float focal_length_mm = 0.0f;
         float near_plane = 0.0f;
         float far_plane = 0.0f;
