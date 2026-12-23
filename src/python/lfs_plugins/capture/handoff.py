@@ -1446,7 +1446,7 @@ class SlamHandoffMixin:
 
     def _finish_camera_loading(self, names: list[str]) -> None:
         # SLAM and dataset selection already determine which cameras are exported.
-        # The rig filename pair index is a SLAM identifier, not a source-frame index.
+        # The rig filename pair index identifies an emitted SLAM pair, not a source frame.
         self.handoff_counts["cameras"] = len(names)
         self.handoff_counts["disabled"] = 0
         self.handoff_phase = "settling"

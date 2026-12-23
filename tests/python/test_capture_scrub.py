@@ -1518,12 +1518,12 @@ def test_capture_frame_density_presets_per_clip_and_source_filtering(capture_tim
 
 
 @pytest.mark.parametrize("prefix", ["rig_", "clip01_rig_"])
-def test_capture_handoff_keeps_native_selected_cameras_after_trim(capture_timeline, prefix):
+def test_capture_handoff_keeps_native_selected_cameras_after_trim(capture_timeline, monkeypatch, prefix):
     module = capture_timeline.controller_mod
     batch = Mock()
     single = Mock()
-    module.lf.set_camera_training_flags = batch
-    module.lf.set_camera_training_enabled = single
+    monkeypatch.setattr(module.lf, "set_camera_training_flags", batch, raising=False)
+    monkeypatch.setattr(module.lf, "set_camera_training_enabled", single, raising=False)
 
     studio = module.CaptureController.__new__(module.CaptureController)
     # The source runs at 25 fps, with a trim starting at 10 seconds.
