@@ -25,7 +25,7 @@ namespace lfs::io {
         if (!fs::is_directory(p, ec))
             return std::nullopt;
         std::optional<std::filesystem::path> manifest;
-        for (std::filesystem::directory_iterator it(fs::native_path(p), ec), end; !ec && it != end; it.increment(ec)) {
+        for (auto it = fs::directory_iterator(p, ec); !ec && it != std::filesystem::directory_iterator{}; it.increment(ec)) {
             const auto entry = p / it->path().filename();
             if (!core::has_extension(entry, ".lcc2") || !fs::is_regular_file(entry, ec))
                 continue;
