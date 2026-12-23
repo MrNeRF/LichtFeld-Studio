@@ -3808,7 +3808,7 @@ namespace lfs::vis {
             if (ext == ".resume") {
                 cmd::ShowResumeCheckpointPopup{.checkpoint_path = filepath}.emit();
                 continue;
-            } else if (lfs::io::is_ssog_path(filepath)) {
+            } else if (lfs::io::is_ssog_path(filepath) || lfs::io::is_lcc2_path(filepath)) {
                 splat_files.push_back(filepath);
             } else if (ext == ".opf") {
                 if (lfs::io::Loader::isDatasetPath(filepath)) {
@@ -3837,7 +3837,7 @@ namespace lfs::vis {
                 } else {
                     LOG_DEBUG("Ignoring additional dropped environment map: {}", lfs::core::path_to_utf8(filepath));
                 }
-            } else if (ext == ".ply" || ext == ".sog" || ext == ".ssog" || ext == ".spz" || ext == ".rad" || ext == ".trigsbin" || ext == ".asog" ||
+            } else if (ext == ".ply" || ext == ".sog" || ext == ".ssog" || ext == ".lcc2" || ext == ".spz" || ext == ".rad" || ext == ".trigsbin" || ext == ".asog" ||
                        ext == ".usd" || ext == ".usda" || ext == ".usdc" || ext == ".usdz") {
                 splat_files.push_back(filepath);
             } else if (ext == ".obj" || ext == ".fbx" || ext == ".gltf" || ext == ".glb" ||

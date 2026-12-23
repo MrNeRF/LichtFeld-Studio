@@ -633,7 +633,7 @@ namespace lfs::vis::gui {
         }
 
         [[nodiscard]] std::vector<DialogFilter> pointCloudFilters() {
-            return {makeFilter("Point Cloud Files", {".ply", ".sog", ".ssog", ".spz", ".glb", ".rad", ".usd", ".usda", ".usdc", ".usdz", ".trigsbin", ".asog"})};
+            return {makeFilter("Point Cloud Files", {".ply", ".sog", ".ssog", ".lcc2", ".spz", ".glb", ".rad", ".usd", ".usda", ".usdc", ".usdz", ".trigsbin", ".asog"})};
         }
 
         [[nodiscard]] std::vector<DialogFilter> meshFilters() {
@@ -711,7 +711,7 @@ namespace lfs::vis::gui {
 
         [[nodiscard]] std::vector<DialogFilter> newProjectSourceFilters() {
             std::vector<std::string> all_extensions{
-                ".ply", ".sog", ".ssog", ".spz", ".glb", ".rad",
+                ".ply", ".sog", ".ssog", ".lcc2", ".spz", ".glb", ".rad",
                 ".usd", ".usda", ".usdc", ".usdz"};
             for (const std::string_view ext : lfs::io::video::kSupportedVideoExtensions)
                 all_extensions.emplace_back(ext);

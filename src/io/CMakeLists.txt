@@ -301,6 +301,8 @@ add_library(lfs_io STATIC
         formats/sogs.cpp
         formats/ssog.hpp
         formats/ssog.cpp
+        formats/lcc2.hpp
+        formats/lcc2.cpp
         formats/html.hpp
         formats/html.cpp
         formats/rad.hpp
@@ -344,6 +346,8 @@ add_library(lfs_io STATIC
         loaders/sogs_loader.cpp
         loaders/ssog_loader.hpp
         loaders/ssog_loader.cpp
+        loaders/lcc2_loader.hpp
+        loaders/lcc2_loader.cpp
         loaders/spz_loader.hpp
         loaders/spz_loader.cpp
         loaders/usd_loader.hpp

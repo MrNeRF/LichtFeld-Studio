@@ -5453,11 +5453,21 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
         Camera cam(R, T, 64.f, 64.f, 32.5f, 32.5f,
                    Tensor(), Tensor(), lfs::core::CameraModelType::PINHOLE, "nan_safety", "", {}, W, H, 0);
         auto means = Tensor::from_vector({
-                                             0.f, 0.f, 2.f, // normal visible splat
-                                             0.f, 0.f, 2.f, // uniform log_scale = -45
-                                             0.f, 0.f, 2.f, // uniform log_scale = -100 (s underflows to 0)
-                                             0.f, 0.f, 2.f, // anisotropic (-45, log(0.2), log(0.2)) hitting principal ray
-                                             0.f, 0.f, 2.f, // zero quaternion
+                                             0.f,
+                                             0.f,
+                                             2.f, // normal visible splat
+                                             0.f,
+                                             0.f,
+                                             2.f, // uniform log_scale = -45
+                                             0.f,
+                                             0.f,
+                                             2.f, // uniform log_scale = -100 (s underflows to 0)
+                                             0.f,
+                                             0.f,
+                                             2.f, // anisotropic (-45, log(0.2), log(0.2)) hitting principal ray
+                                             0.f,
+                                             0.f,
+                                             2.f, // zero quaternion
                                          },
                                          {5, 3}, Device::CUDA);
         auto scales = Tensor::from_vector({std::log(0.2f), std::log(0.2f), std::log(0.2f),

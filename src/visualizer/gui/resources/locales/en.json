@@ -1951,7 +1951,7 @@
     "open_videos": "Open {} videos",
     "and_more_videos": "... and {} more",
     "drop_video_project_separately": "Drop videos and projects separately. The listed items were not opened.",
-    "supported_formats_detail": "Supported formats: .licht, .ply, .sog, .ssog, lod-meta.json, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap, or dataset/capture directories",
+    "supported_formats_detail": "Supported formats: .licht, .ply, .sog, .ssog, lod-meta.json, .lcc2, .spz, .rad, .usd, .usda, .usdc, .usdz, .obj, .fbx, .gltf, .glb, .stl, .dae, .hdr, .exr, .json, .resume, {}, .insv, .osv, .mcap, or dataset/capture directories",
     "blocked_during_training": "Stop training before loading a new scene.",
     "cancelled_by_new_project": "The New Project action canceled this file drop. Drop the file again to load it.",
     "cancelled_by_project_switch": "The dropped file was not loaded because a project operation was started. Drop it again to load it."

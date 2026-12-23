@@ -146,6 +146,8 @@ namespace lfs::io {
 
     struct LoadResult {
         std::variant<std::shared_ptr<SplatData>, LoadedScene, std::shared_ptr<MeshData>> data;
+        // A distant skybox that came with the splats; the viewer adds it as its own hidden node.
+        std::shared_ptr<SplatData> environment;
         Tensor scene_center;
         bool images_have_alpha = false;
         std::string loader_used;

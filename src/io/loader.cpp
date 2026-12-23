@@ -42,7 +42,7 @@ namespace lfs::io {
                     return false;
                 }
 
-                if (is_ssog_path(path))
+                if (is_ssog_path(path) || is_lcc2_path(path))
                     return true;
 
                 // Check for SOG files
@@ -155,7 +155,7 @@ namespace lfs::io {
     }
 
     bool Loader::isDatasetPath(const std::filesystem::path& path) {
-        if (is_ssog_path(path))
+        if (is_ssog_path(path) || is_lcc2_path(path))
             return false;
         if (!safe_exists(path)) {
             LOG_TRACE("Path does not exist for dataset check: {}", lfs::core::path_to_utf8(path));
@@ -260,7 +260,7 @@ namespace lfs::io {
 
     // Static method to determine dataset type
     DatasetType Loader::getDatasetType(const std::filesystem::path& path) {
-        if (is_ssog_path(path))
+        if (is_ssog_path(path) || is_lcc2_path(path))
             return DatasetType::Unknown;
         if (!safe_exists(path)) {
             return DatasetType::Unknown;

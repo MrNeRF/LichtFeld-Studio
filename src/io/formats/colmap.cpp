@@ -1794,7 +1794,7 @@ namespace lfs::io {
                 fd = open(filepath.c_str(), O_RDONLY);
                 if (fd < 0)
                     return false;
-                struct stat st {};
+                struct stat st{};
                 if (fstat(fd, &st) < 0 || st.st_size <= 0)
                     return false;
                 size = static_cast<size_t>(st.st_size);

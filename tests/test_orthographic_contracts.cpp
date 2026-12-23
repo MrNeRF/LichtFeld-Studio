@@ -2139,9 +2139,15 @@ namespace lfs::vis {
         // while keeping behind-eye orthographic splats inside the signed clip interval.
         const auto means = core::Tensor::from_vector(
             std::vector<float>{
-                0.0f, 0.0f, 5.0f,   // view_depth = -5 (behind eye, valid in ortho)
-                0.0f, 0.0f, -10.0f, // view_depth = +10 (inside far=20)
-                0.0f, 0.0f, -30.0f, // view_depth = +30 (beyond far=20, clipped)
+                0.0f,
+                0.0f,
+                5.0f, // view_depth = -5 (behind eye, valid in ortho)
+                0.0f,
+                0.0f,
+                -10.0f, // view_depth = +10 (inside far=20)
+                0.0f,
+                0.0f,
+                -30.0f, // view_depth = +30 (beyond far=20, clipped)
             },
             {size_t{3}, size_t{3}}, core::Device::CUDA);
         const std::array<float, 9> identity_rot{1, 0, 0, 0, 1, 0, 0, 0, 1};

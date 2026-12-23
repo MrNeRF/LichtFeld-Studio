@@ -123,7 +123,8 @@ namespace lfs::vis {
             const bool existing_splat_folder = folder &&
                                                (lfs::core::native_fs::exists(paths.front() / "lod-meta.json") ||
                                                 (lfs::core::native_fs::exists(paths.front() / "meta.json") &&
-                                                 lfs::core::native_fs::exists(paths.front() / "means_l.webp")));
+                                                 lfs::core::native_fs::exists(paths.front() / "means_l.webp")) ||
+                                                lfs::io::is_lcc2_path(paths.front()));
             if (!existing_splat_folder && (folder || gui::SequencerUIManager::couldBeNumberedPlyDrop(paths))) {
                 sequence_probe_ = std::async(std::launch::async, [paths = std::move(paths)] {
                     return gui::SequencerUIManager::detectDroppedPlySequences(paths);

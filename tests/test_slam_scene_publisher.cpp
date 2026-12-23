@@ -205,14 +205,30 @@ TEST(SlamScenePublisherTest, SparseGapFillKeepsUncoveredRegionsVisibleAndHidesCo
     s1->map_points = 8;
     s1->points = lfs::core::Tensor::from_vector(
         std::vector<float>{
-            1.0f, 1.0f, 0.0f,  // covered by region A
-            2.0f, 2.0f, 0.0f,  // covered by region A
-            5.0f, 2.0f, 0.0f,  // covered by region A
-            8.0f, 3.0f, 0.0f,  // covered by region A
-            50.0f, 0.0f, 0.0f, // uncovered region B
-            51.0f, 0.0f, 0.0f, // uncovered region B
-            52.0f, 0.0f, 0.0f, // uncovered region B
-            53.0f, 0.0f, 0.0f, // uncovered region B
+            1.0f,
+            1.0f,
+            0.0f, // covered by region A
+            2.0f,
+            2.0f,
+            0.0f, // covered by region A
+            5.0f,
+            2.0f,
+            0.0f, // covered by region A
+            8.0f,
+            3.0f,
+            0.0f, // covered by region A
+            50.0f,
+            0.0f,
+            0.0f, // uncovered region B
+            51.0f,
+            0.0f,
+            0.0f, // uncovered region B
+            52.0f,
+            0.0f,
+            0.0f, // uncovered region B
+            53.0f,
+            0.0f,
+            0.0f, // uncovered region B
         },
         {8, 3}, lfs::core::Device::CPU);
     s1->colors = lfs::core::Tensor::ones({8, 3}, lfs::core::Device::CPU);
@@ -537,9 +553,15 @@ TEST(SlamScenePublisherTest, DualFisheyeRigPublishesPerLensModelsAndWideAngleVis
     // (angle ~94.6 deg from +Z, visible to a 200-deg fisheye), and directly behind the rig (-Z, seen by lens 1).
     s->points = lfs::core::Tensor::from_vector(
         std::vector<float>{
-            0.0f, 0.0f, 2.5f,  // in front of lens 0
-            2.5f, 0.0f, -0.2f, // ~94.6 deg off lens 0 axis (super-hemispherical)
-            0.0f, 0.0f, -2.5f, // directly in front of rear lens 1
+            0.0f,
+            0.0f,
+            2.5f, // in front of lens 0
+            2.5f,
+            0.0f,
+            -0.2f, // ~94.6 deg off lens 0 axis (super-hemispherical)
+            0.0f,
+            0.0f,
+            -2.5f, // directly in front of rear lens 1
         },
         {3, 3}, lfs::core::Device::CPU);
     s->colors = lfs::core::Tensor::from_vector(

@@ -1776,6 +1776,29 @@ namespace lfs::python {
                   (lfs::io::project::ProjectLicense{"LicenseRef-Previewterms", notice}));
     }
 
+    TEST_F(SceneValidityTest, ImportedEnvironmentIsAHiddenNodeBesideItsScan) {
+        lfs::vis::SceneManager manager;
+        lfs::io::LoadResult loaded;
+        loaded.data = std::shared_ptr<lfs::core::SplatData>(lfs::test::licht::make_splat(3).release());
+        lfs::core::Uuid scan;
+        ASSERT_FALSE(manager.attachLoadedSplatFile("scan.lcc2", "scan", true, std::move(loaded), true, false, &scan).empty());
+        manager.addEnvironmentNode(scan, std::shared_ptr<lfs::core::SplatData>(lfs::test::licht::make_splat(2).release()));
+
+        const auto& scene = manager.getScene();
+        const auto* const environment = scene.getNode("scan_env");
+        ASSERT_NE(environment, nullptr);
+        EXPECT_FALSE(environment->visible.get());
+        EXPECT_EQ(environment->parent_id, scene.getNode("scan")->parent_id);
+        EXPECT_EQ(scene.getVisibleGaussianCount(), 3u); // the skybox stays out until it is shown
+        EXPECT_EQ(manager.getSelectedNodeNames(), std::vector<std::string>{"scan"});
+        EXPECT_EQ(manager.getSceneInfo().source_path, "scan.lcc2");
+
+        // No skybox, or a scan that is gone, adds nothing.
+        manager.addEnvironmentNode(scan, nullptr);
+        manager.addEnvironmentNode(lfs::core::generate_uuid_v4(), std::shared_ptr<lfs::core::SplatData>(lfs::test::licht::make_splat(1).release()));
+        EXPECT_EQ(scene.getNodeCount(), 2u);
+    }
+
     TEST_F(SceneValidityTest, ColmapSparsePathTracksSuccessfulLoadAndClearsOnReset) {
         const ScopedTestDirectory sparse_dir("lfs_scene_manager_colmap_path");
         {

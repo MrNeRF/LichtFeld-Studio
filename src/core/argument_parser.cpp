@@ -582,13 +582,13 @@ namespace {
                 std::format("Path does not exist: {}", lfs::core::path_to_utf8(view_path)));
         }
 
-        if (lfs::io::is_ssog_path(view_path)) {
+        if (lfs::io::is_ssog_path(view_path) || lfs::io::is_lcc2_path(view_path)) {
             params.view_paths.push_back(view_path);
             return {};
         }
 
-        constexpr std::array<std::string_view, 20> SUPPORTED_EXTENSIONS = {
-            ".ply", ".sog", ".ssog", ".spz", ".rad", ".resume", ".trigsbin", ".asog",
+        constexpr std::array<std::string_view, 21> SUPPORTED_EXTENSIONS = {
+            ".ply", ".sog", ".ssog", ".lcc2", ".spz", ".rad", ".resume", ".trigsbin", ".asog",
             ".usd", ".usda", ".usdc", ".usdz",
             ".obj", ".fbx", ".gltf", ".glb", ".stl", ".dae", ".3ds", ".blend"};
         const auto is_supported = [&](const std::filesystem::path& p) {

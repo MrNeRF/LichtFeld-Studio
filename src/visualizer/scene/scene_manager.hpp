@@ -166,6 +166,9 @@ namespace lfs::vis {
             import_license_callback_ = std::move(callback);
         }
         std::string addSplatFile(const std::filesystem::path& path, const std::string& name = "", bool is_visible = true);
+        // Adds the skybox an import brought along as a hidden "<scan>_env" node beside its scan.
+        // The scan is already in the scene, so a failure is only logged.
+        void addEnvironmentNode(const core::Uuid& scan, std::shared_ptr<core::SplatData> environment);
         std::string addGeneratedSplatNode(std::unique_ptr<core::SplatData> model,
                                           const std::string& source_name,
                                           const std::string& desired_name,
