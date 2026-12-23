@@ -619,7 +619,10 @@ def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modul
 
 
 @pytest.mark.parametrize("format_name, undistort", [("txt", False), ("bin", True), ("txt", True)])
-def test_prepare_training_honors_colmap_output_options(capture_modules, monkeypatch, tmp_path, format_name, undistort):
+@pytest.mark.parametrize("cli_destination", [False, True])
+def test_prepare_training_honors_colmap_output_options(
+    capture_modules, monkeypatch, tmp_path, format_name, undistort, cli_destination
+):
     lf = capture_modules.lf
     ctrl = capture_modules.controller.CaptureController()
     ctrl.capture_path = str(tmp_path / "source.mp4")
@@ -628,8 +631,14 @@ def test_prepare_training_honors_colmap_output_options(capture_modules, monkeypa
     ctrl.dataset_export_format = format_name
     ctrl.dataset_export_undistort = undistort
     target = tmp_path / "dataset"
-    monkeypatch.setattr(ctrl, "_choose_dataset_destination", lambda: target)
-    monkeypatch.setattr(ctrl, "_configure_training_params_for_handoff", Mock())
+    picker = Mock(return_value=target)
+    monkeypatch.setattr(ctrl, "_choose_dataset_destination", picker)
+    if cli_destination:
+        ctrl._cli_output_path = str(target)
+    params = SimpleNamespace(has_params=lambda: True, undistort=True, gut=True, pose_opt=False)
+    monkeypatch.setattr(lf, "optimization_params", lambda: params, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", lambda: None, raising=False)
+    monkeypatch.setattr(lf, "MaskMode", SimpleNamespace(NONE="none", IGNORE="ignore"), raising=False)
     monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
     monkeypatch.setattr(lf, "load_file", Mock(), raising=False)
     placement = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
@@ -650,6 +659,7 @@ def test_prepare_training_honors_colmap_output_options(capture_modules, monkeypa
                                    _validate_dataset_destination=Mock())
     try:
         ctrl.train(choose_destination=True)
+        assert picker.call_count == (0 if cli_destination else 1)
         assert ctrl.handoff_phase == "exporting"
         assert ctrl._export_has_undistort is undistort
         ctrl.export_future.result(timeout=5)
@@ -657,6 +667,8 @@ def test_prepare_training_honors_colmap_output_options(capture_modules, monkeypa
         assert ctrl.handoff_phase == "loading"
         assert ctrl.dataset_dir == str(target)
         assert not ctrl.handoff_counts["in_memory"]
+        assert params.undistort is False
+        assert params.pose_opt is True
     finally:
         ctrl.pool.shutdown(wait=True)
     prepare.assert_not_called()
@@ -1578,7 +1590,8 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
     publisher = Mock(return_value=placement)
     studio.publisher = SimpleNamespace(dataset_output_transform=publisher)
 
-    def write_dataset(path, _budget, frame_selection, *, output_transform, **_kwargs):
+    def write_dataset(path, _budget, frame_selection, *, output_transform, binary, undistort, **_kwargs):
+        assert binary is True and undistort is False
         assert frame_selection == selection
         assert output_transform == placement
         (Path(path) / "sparse").mkdir()
@@ -1593,6 +1606,8 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
         assert studio.handoff_future.exception(timeout=5) is not None
         monkeypatch.setattr(studio, "frame_selection_dict", lambda: {"sharp_only": False})
         publisher.return_value = None
+        studio.dataset_export_format = "txt"
+        studio.dataset_export_undistort = True
         studio._poll_handoff()
         studio.export_future.result(timeout=5)
         studio._poll_handoff()
@@ -4291,7 +4306,10 @@ def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp
     assert empty.status[1] == "error" and not empty.loading
 
 
-def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(capture_modules, tmp_path):
+@pytest.mark.parametrize("format_name", ["bin", "txt"])
+def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(
+    capture_modules, tmp_path, format_name
+):
     ctrl_mod = capture_modules.controller
     fake_lf = capture_modules.lf
 
@@ -4338,7 +4356,8 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     ctrl.handoff_phase = "ready"
     ctrl.session = FakeSession()
 
-    # 1. Default train() uses zero-copy in-memory handoff (no disk COLMAP export or load_file!).
+    # A transient handoff should stay in memory regardless of the COLMAP format.
+    ctrl.dataset_export_format = format_name
     ctrl.train()
     ctrl.handoff_future.result(timeout=5)
     assert not handoff_calls

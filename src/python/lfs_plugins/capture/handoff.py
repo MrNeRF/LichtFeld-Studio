@@ -1109,9 +1109,11 @@ class SlamHandoffMixin:
         requested = Path(output_dir or self._cli_output_path) if output_dir or self._cli_output_path else None
         binary = self.dataset_export_format == "bin"
         undistort = self.dataset_export_undistort
-        # The in-memory handoff writes the native binary dataset. Other output
-        # choices use the existing COLMAP exporter and load the resulting dataset.
-        use_memory = binary and not undistort and (picked_destination or (requested is None and callable(prepare)))
+        # A transient handoff has no COLMAP format to choose. Persistent text
+        # output and undistortion require the existing COLMAP exporter.
+        use_memory = not undistort and (
+            (picked_destination and binary) or (requested is None and callable(prepare))
+        )
         frame_sel = self.frame_selection_dict() if hasattr(self, "frame_selection_dict") else None
 
         def launch(destination=requested, *, do_overwrite=overwrite) -> None:
@@ -1182,7 +1184,7 @@ class SlamHandoffMixin:
 
     def _export_for_training(
         self, output_dir, frame_sel, *, exact_path: bool | None = None, overwrite: bool = False,
-        output_transform, binary: bool = True, undistort: bool = False,
+        output_transform, binary: bool, undistort: bool,
     ) -> None:
         explicit_export = bool(output_dir or self._cli_output_path)
         override = os.environ.get("LFS_CAPTURE_EXPORT_DIR", "").strip()
@@ -1345,7 +1347,8 @@ class SlamHandoffMixin:
                     log.info(f"Capture: in-memory SLAM handoff unavailable ({exc}); falling back to disk COLMAP export")
                 # A failed scene apply may have cleared the old scene itself.
                 self._handoff_scene_generation = lf.slam._scene_epoch()
-                self._export_for_training(None, frame_sel, output_transform=output_transform)
+                self._export_for_training(None, frame_sel, output_transform=output_transform,
+                                          binary=True, undistort=False)
                 return
             if result is None:
                 self._discard_stale_handoff()
