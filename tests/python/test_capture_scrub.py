@@ -1548,6 +1548,35 @@ def test_capture_handoff_keeps_native_selected_cameras_after_trim(capture_timeli
     assert studio.handoff_phase == "settling"
 
 
+def test_capture_handoff_keeps_camera_frustums_enabled_on_settle(capture_timeline, monkeypatch):
+    module = capture_timeline.controller_mod
+    settings = SimpleNamespace(
+        show_camera_frustums=False,
+        point_cloud_mode=True,
+        show_grid=True,
+        background_color=(0.0, 0.0, 0.0),
+    )
+    monkeypatch.setattr(module.lf, "get_render_settings", lambda: settings, raising=False)
+
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.settle = {"t0": 0.0, "framed_at": None, "rechecked": False}
+    studio.final_bounds = None
+    studio.status = {5: "running"}
+    studio.handoff_phase = "settling"
+    studio._configure_lens_params_for_handoff = Mock()
+    studio._set_iteration_budget = Mock()
+    studio.loaded_bounds = Mock(return_value=None)
+    studio.open_training_tab = Mock()
+    studio.touch = Mock()
+
+    studio._settle_view()
+
+    assert settings.show_camera_frustums is True
+    assert settings.point_cloud_mode is False
+    assert studio.handoff_phase == "handed_off"
+    assert studio.status[5] == "done"
+
+
 def test_capture_expanded_preview_compacts_and_restores_bottom_dock_height(capture_timeline):
     dock_h = [480.0]
     calls = []

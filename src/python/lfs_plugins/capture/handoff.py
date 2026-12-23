@@ -1432,7 +1432,8 @@ class SlamHandoffMixin:
 
     @staticmethod
     def _scene_camera_names() -> list[str]:
-        scene = lf.get_scene()
+        getter = getattr(lf, "get_scene", None)
+        scene = getter() if callable(getter) else None
         if scene is None:
             return []
         names = []
@@ -1487,7 +1488,7 @@ class SlamHandoffMixin:
             settings = lf.get_render_settings()
             if settings is not None:
                 if hasattr(settings, "show_camera_frustums"):
-                    settings.show_camera_frustums = False
+                    settings.show_camera_frustums = True
                 settings.point_cloud_mode = False
                 settings.show_grid = False
                 settings.background_color = (0.038, 0.056, 0.088)
