@@ -2411,8 +2411,8 @@ TEST(BackgroundShTest, SfmGeometryCapAndLandscapeHorizonProtection) {
     const auto ro = run_h(ocam, opts);
     expect_land(ro, [](int, int) { return false; });
     for (int sx = 0; sx < ro.scols; ++sx) {
-        const uint32_t near = sx >= 10 && sx < 14 ? 2u : 0u;
-        EXPECT_TRUE(ro.edge_hits(true, sx) == near && ro.edge_hits(false, sx) == 0u && ro.support_count(sx, -3) == near);
+        const uint32_t expected_near_hits = sx >= 10 && sx < 14 ? 2u : 0u;
+        EXPECT_TRUE(ro.edge_hits(true, sx) == expected_near_hits && ro.edge_hits(false, sx) == 0u && ro.support_count(sx, -3) == expected_near_hits);
     }
 }
 
