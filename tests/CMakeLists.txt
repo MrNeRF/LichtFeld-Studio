@@ -2574,7 +2574,10 @@ endif()
 
 if(TARGET lfs_slam)
     add_executable(slam_gravity_tests test_slam_gravity.cpp)
-    target_include_directories(slam_gravity_tests PRIVATE ${PROJECT_SOURCE_DIR}/src/slam/include ${PROJECT_SOURCE_DIR}/src/slam)
+    target_include_directories(slam_gravity_tests PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/src/slam/include
+        ${PROJECT_SOURCE_DIR}/src/slam)
     target_link_libraries(slam_gravity_tests PRIVATE glm::glm GTest::gtest_main)
     target_compile_features(slam_gravity_tests PRIVATE cxx_std_23)
     add_test(NAME slam_gravity_tests COMMAND $<TARGET_FILE:slam_gravity_tests> --gtest_color=no)
