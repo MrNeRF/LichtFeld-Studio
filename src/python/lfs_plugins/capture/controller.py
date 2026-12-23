@@ -320,7 +320,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._mask_range_color_revision: dict[tuple[int, int], int] = {}
         self.exported_dataset_dir = ""
         self.samples: list[dict[str, Any]] = []
-        self.disabled_cameras: list[str] = []
         self.handoff_counts: dict[str, Any] = {}
         self.handoff_t = 0.0
         self.settle: dict[str, Any] | None = None
