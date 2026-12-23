@@ -273,7 +273,7 @@ namespace lfs::vis {
         // Null when the composited path is ineligible.
         [[nodiscard]] std::unique_ptr<ApertureExport> beginApertureExport(const ExportImageRequest& export_request,
                                                                           int supersampling, bool sample_aperture);
-        // False when the composited path cannot draw the scene. A failed render is already released.
+        // False when the composited path cannot draw the scene. The caller releases the export, also after an error.
         [[nodiscard]] bool renderApertureSample(ApertureExport& aperture, std::size_t index);
         [[nodiscard]] core::Tensor encodeApertureExport(ApertureExport& aperture) const;
         void releaseApertureExport(const ApertureExport& aperture);

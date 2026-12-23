@@ -61,7 +61,7 @@ namespace {
     }
 
     TEST(CameraOptics, ApertureLatticeKeepsDiskMoments) {
-        const auto samples = lfs::vis::apertureLattice();
+        const auto& samples = lfs::vis::apertureLattice();
         ASSERT_EQ(samples.size(), 60u);
         double weight = 0.0;
         double second_moment = 0.0;

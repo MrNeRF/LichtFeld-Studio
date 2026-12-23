@@ -599,7 +599,8 @@ lf.set_camera((0, 0, 2), (0, 0, 0))
 s = lf.get_render_settings()
 original = {name: getattr(s, name) for name in (
     "depth_of_field", "focus_distance", "aperture_fstop", "lens_scene_units_per_meter",
-    "render_scale", "haze_enabled")}
+    "render_scale", "haze_enabled", "haze_mode", "haze_color", "haze_visibility",
+    "haze_strength", "haze_start", "haze_variation")}
 s.depth_of_field = True
 s.focus_distance = 0.6
 s.aperture_fstop = 1.4

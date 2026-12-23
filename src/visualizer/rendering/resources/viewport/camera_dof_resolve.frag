@@ -26,16 +26,15 @@ vec4 far_light(vec2 position, float radius) {
             continue;
         vec2 bilinear = 1.0 - abs(position - 0.5 - vec2(q));
         float ratio = max(light.a, 0.1) / max(radius, 0.1);
-        float weight = bilinear.x * bilinear.y * texelFetch(far_layer, q, 0).a / far_weight(light.a) *
+        float weight = bilinear.x * bilinear.y * texelFetch(far_layer, q, 0).a *
                        (0.01 + square(square(min(ratio, 1.0 / ratio))));
         sum += weight * vec4(light.rgb, 1.0);
     }
     return sum;
 }
 
-// Visible background around a near surface. Coarser levels only fill what finer ones lack.
-vec4 hole_fill(vec2 position, float reach) {
-    vec4 fill = vec4(0.0);
+// Extends the background behind a near surface. Coarser levels only fill what finer ones lack.
+vec3 hole_fill(vec4 fill, vec2 position, float reach) {
     for (int level = 0;; ++level) {
         float texel = float(4 << level);
         bool last = 1.5 * texel >= reach || level == textureQueryLevels(background) - 1;
@@ -44,9 +43,9 @@ vec4 hole_fill(vec2 position, float reach) {
         for (int y = -ring; y <= ring; ++y)
             for (int x = -ring; x <= ring; ++x)
                 found += read_level(background, position / texel + vec2(x, y), level, level_size(level + 2));
-        fill += (1.0 - fill.a) * found / (last ? 9.0 : 1.0);
+        fill += (1.0 - fill.a) * found / (BACKGROUND_FULL * (last ? 9.0 : 1.0));
         if (last)
-            return fill;
+            return fill.rgb / max(fill.a, 1e-12);
     }
 }
 
@@ -71,45 +70,42 @@ void main() {
     // use the share that the pyramids left, so nothing counts twice.
     bool slight_near = tile.x > 0.0 && -tile.y < 3.5;
     bool slight_far = radius >= 0.0 && (share < 1.0 || !far_found);
+    vec4 near = tile.x > 0.0 ? read_level(near_result, 0.5 * position, 0, level_size(1)) : vec4(0.0);
+    bool hole = radius < 0.0 && near.a < 0.999;
     vec4 near_sum = vec4(0.0);
-    vec4 far_sum = vec4(0.0);
+    vec4 far_sum = vec4(0.0); // For a hole, the background next to it.
     float near_radius = 0.0;
-    int reach = uses_rectangle() ? 4 : 3;
-    for (int y = -reach; y <= reach && (slight_near || slight_far); ++y) {
+    int reach = uses_rectangle() || hole ? 4 : 3;
+    for (int y = -reach; y <= reach && (slight_near || slight_far || hole); ++y) {
         for (int x = -reach; x <= reach; ++x) {
             ivec2 q = p + scale * ivec2(x, y);
-            if (!inside(q, pc.extent) || (!uses_rectangle() && x * x + y * y >= 16))
+            if (!inside(q, pc.extent))
                 continue;
             float r = signed_radius(q);
-            if (r < 0.0 ? !slight_near : !slight_far)
+            float near_weight = r < 0.0 && slight_near ? (1.0 - pyramid_share(-r)) * footprint(-r, ivec2(x, y), DISK_SLIGHT) : 0.0;
+            float far_weight = 0.0;
+            if (hole) // The closest pixels continue a texture best. They must be clearly farther than this one.
+                far_weight = exp(-0.5 * float(x * x + y * y)) * (1.0 - smoothstep(0.25, 0.75, r / radius));
+            else if (r >= 0.0 && slight_far)
+                far_weight = footprint(min(min(r, radius), 3.5), ivec2(x, y), DISK_SLIGHT);
+            if (near_weight + far_weight <= 0.0)
                 continue;
-            float weight = r < 0.0 ? (1.0 - pyramid_share(-r)) * footprint(-r, ivec2(x, y), DISK_SLIGHT)
-                                   : footprint(min(min(r, radius), 3.5), ivec2(x, y), DISK_SLIGHT);
-            if (weight <= 0.0)
-                continue;
-            vec4 light = weight * vec4(srgb_to_linear(texelFetch(scene_color, q, 0).rgb), 1.0);
-            if (r < 0.0) {
-                near_sum += light;
-                near_radius -= weight * r;
-            } else {
-                far_sum += light;
-            }
+            vec4 light = vec4(srgb_to_linear(texelFetch(scene_color, q, 0).rgb), 1.0);
+            near_sum += near_weight * light;
+            near_radius -= near_weight * r;
+            far_sum += far_weight * light;
         }
     }
-
-    vec4 near = vec4(0.0);
-    if (tile.x > 0.0) {
-        if (near_sum.a > 0.0)
-            near_sum /= retained_mass(near_radius / near_sum.a, p, pc.extent, scale, reach, DISK_SLIGHT);
-        near = under(read_level(near_result, 0.5 * position, 0, level_size(1)), near_sum);
+    if (near_sum.a > 0.0) {
+        near_sum /= retained_mass(near_radius / near_sum.a, p, pc.extent, scale, reach, DISK_SLIGHT);
+        near = under(near, near_sum);
     }
 
-    vec3 back;
-    if (radius < 0.0) {
-        vec4 fill = hole_fill(position, 1.2 * tile.x);
-        // Without any visible background in reach, the foreground is opaque.
-        back = fill.a >= TINY ? fill.rgb / fill.a : near.rgb / max(near.a, 1e-12);
-    } else {
+    vec3 back = vec3(0.0);
+    if (hole) {
+        // The limit fades the pixels out before they leave the loop.
+        back = hole_fill(far_sum / max(far_sum.a, 1e-3), position, 1.2 * tile.x);
+    } else if (radius >= 0.0) {
         vec3 slight = far_sum.rgb / max(far_sum.a, 1e-12);
         back = far_found ? mix(slight, far.rgb / far.a, share) : slight;
     }

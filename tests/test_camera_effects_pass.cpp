@@ -153,6 +153,11 @@ namespace {
             wall = makeWall(at);
         }
 
+        // Distance of a surface with this signed blur radius, when the wall has blur_radius.
+        float distanceAt(const float signed_radius, const float focus_distance, const float blur_radius) const {
+            return 1.0f / (1.0f / focus_distance - signed_radius / blur_radius * std::abs(1.0f / focus_distance - 1.0f / distance));
+        }
+
         // Size of one pixel at the distance of the wall.
         float pixel() const {
             FrameView view;
@@ -174,6 +179,13 @@ namespace {
     float light(const int value) {
         const float encoded = static_cast<float>(value) / 255.0f;
         return encoded <= 0.04045f ? encoded / 12.92f : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
+    }
+
+    double totalLight(const VulkanContext::WindowCapture& image) {
+        double sum = 0.0;
+        for (std::size_t i = 0; i < image.rgba.size(); i += 4)
+            sum += light(image.rgba[i]);
+        return sum;
     }
 
     // Share of a uniform disk of radius 1 beyond a line at distance t from its center.
@@ -374,18 +386,127 @@ namespace {
 
     TEST_F(CameraEffectsPassTest, KeepsTheLightOfAOnePixelEmitter) {
         distance = 5.0f;
-        const auto total = [](const VulkanContext::WindowCapture& image) {
-            double sum = 0.0;
-            for (std::size_t i = 0; i < image.rgba.size(); i += 4)
-                sum += light(image.rgba[i]);
-            return sum;
-        };
         for (const auto [focus_distance, background] : {std::pair(10.0f, 10.0f), std::pair(4.0f, 5.001f)}) {
             SCOPED_TRACE(testing::Message() << "focus at " << focus_distance);
             wall = makePlates({{-100.0f, 100.0f, background, 0.0f}, {0.0f, pixel(), distance, 1.0f, 0.0f, pixel()}});
-            const double emitted = total(render(0.0f));
+            const double emitted = totalLight(render(0.0f));
             ASSERT_GT(emitted, 0.4);
-            EXPECT_NEAR(total(render(focus_distance, 4.0f)) / emitted, 1.0, 0.05);
+            EXPECT_NEAR(totalLight(render(focus_distance, 4.0f)) / emitted, 1.0, 0.05);
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, FarBlurKeepsItsLightBeforeAFartherBackground) {
+        distance = 5.0f;
+        constexpr float focus = 4.0f;
+        constexpr float blur = 8.0f;
+        const float edge = 4.0f * pixel();
+        for (const float background_blur : {16.0f, 24.0f}) {
+            SCOPED_TRACE(testing::Message() << "background blur " << background_blur);
+            const float background = distanceAt(background_blur, focus, blur);
+            wall = makePlates({{-100.0f, 100.0f, background, 0.0f}, {-edge, edge, distance, 1.0f, -edge, edge}});
+            const double emitted = totalLight(render(0.0f));
+            EXPECT_NEAR(totalLight(render(focus, blur)) / emitted, 1.0, 0.08);
+
+            // A dark bar must stay as dark as the lens leaves it.
+            wall = makePlates({{-100.0f, 100.0f, background, 0.8f}, {-edge, edge, distance, 0.0f}});
+            const auto image = render(focus, blur);
+            const float bright = light(brightness(image, 100.0f));
+            double darkness = 0.0;
+            for (int k = -40; k < 40; ++k)
+                darkness += 1.0 - light(brightness(image, static_cast<float>(k) + 0.5f)) / bright;
+            EXPECT_NEAR(darkness / 8.0, 1.0, 0.08);
+            EXPECT_NEAR(light(brightness(image, 0.5f)) / bright, 1.0 - diskShare(-4.0 / blur) + diskShare(4.0 / blur), 0.05);
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, BackgroundCrossesTheFocusPlaneWithoutAJump) {
+        distance = 5.0f;
+        constexpr float focus = 10.0f;
+        const float edge = 4.0f * pixel();
+        for (const float blur : {8.0f, 12.0f, 24.0f}) {
+            SCOPED_TRACE(testing::Message() << "bar blur " << blur);
+            const double expected = 1.0 - diskShare(-4.0 / blur) + diskShare(4.0 / blur);
+            float previous = 0.0f;
+            for (int step = -10; step <= 10; ++step) {
+                const float background_blur = 0.05f * static_cast<float>(step);
+                wall = makePlates({{-100.0f, 100.0f, distanceAt(background_blur, focus, blur), 0.8f}, {-edge, edge, distance, 0.0f}});
+                const auto image = render(focus, blur);
+                const float through = light(brightness(image, 0.5f)) / light(brightness(image, 100.0f));
+                EXPECT_NEAR(through, expected, 0.05) << "background blur " << background_blur;
+                if (step > -10)
+                    EXPECT_NEAR(through, previous, 0.01) << "background blur " << background_blur;
+                previous = through;
+            }
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, StripesContinueBehindANearWire) {
+        distance = 5.0f;
+        constexpr float focus = 10.0f;
+        const float pixel_behind = focus / distance * pixel();
+        std::vector<Plate> plates{{-2.0f * pixel(), 2.0f * pixel(), distance, 0.0f}};
+        for (int i = -20; i < 20; ++i) // The wire covers the middle of a dark stripe.
+            plates.push_back({(8.0f * static_cast<float>(i) - 4.0f) * pixel_behind, (8.0f * static_cast<float>(i) + 4.0f) * pixel_behind,
+                              focus, i % 2 == 0 ? 0.05f : 0.8f});
+        wall = makePlates(plates);
+        const int dark = brightness(render(0.0f), 16.5f);
+        for (const float half_extent : {0.0f, 0.125f}) { // The whole disk and one aperture sample.
+            SCOPED_TRACE(testing::Message() << "half extent " << half_extent);
+            const auto image = render(focus, 12.0f, 0.0f, 1.0f, [&](FrameView&, CameraDepthOfField& dof) {
+                dof.half_extent = glm::vec2(half_extent);
+            });
+            for (int k = -4; k < 4; ++k)
+                EXPECT_LE(brightness(image, static_cast<float>(k) + 0.5f), dark + 2) << "pixel " << k;
+        }
+    }
+
+    TEST_F(CameraEffectsPassTest, ApertureSamplesFillTheDiskAtAQuarterPixel) {
+        // The ripple between the samples is strongest near this radius and phase.
+        constexpr float blur = 10.0f;
+        constexpr float phase = 0.25f;
+        distance = 5.0f;
+        for (const auto [focus_distance, background] : {std::pair(10.0f, 10.0f), std::pair(4.0f, 5.001f)}) {
+            SCOPED_TRACE(testing::Message() << "focus at " << focus_distance);
+            const float signed_blur = focus_distance < distance ? blur : -blur;
+            std::vector<double> sum;
+            VulkanContext::WindowCapture image;
+            for (const auto& sample : lfs::vis::apertureLattice()) {
+                // The raster would snap a point to a pixel. Four pixels share its light instead.
+                // The mesh shader shows a brightness b as b / (1 + b).
+                const glm::vec2 point = phase + signed_blur * sample.position;
+                std::vector<Plate> plates{{-100.0f, 100.0f, background, 0.0f}};
+                for (int i = 0; i < 4; ++i) {
+                    const glm::vec2 cell = glm::floor(point - 0.5f) + glm::vec2(i % 2, i / 2);
+                    const glm::vec2 overlap = 1.0f - glm::abs(cell + 0.5f - point);
+                    const float share = 0.9f * overlap.x * overlap.y;
+                    plates.push_back({cell.x * pixel(), (cell.x + 1.0f) * pixel(), distance, share / (1.0f - share),
+                                      cell.y * pixel(), (cell.y + 1.0f) * pixel()});
+                }
+                wall = makePlates(plates);
+                image = render(focus_distance, blur, 0.0f, 1.0f, [&](FrameView&, CameraDepthOfField& dof) {
+                    dof.half_extent = sample.half_extent;
+                });
+                sum.resize(image.rgba.size() / 4);
+                for (std::size_t i = 0; i < sum.size(); ++i)
+                    sum[i] += sample.weight * light(image.rgba[4 * i]);
+            }
+            double count = 0.0;
+            double mean = 0.0;
+            double squares = 0.0;
+            for (int y = 0; y < image.height; ++y) {
+                for (int x = 0; x < image.width; ++x) {
+                    const glm::vec2 offset(static_cast<float>(x - image.width / 2) + 0.5f, static_cast<float>(image.height / 2 - y) - 0.5f);
+                    if (glm::length(offset - phase) > 0.75f * blur)
+                        continue;
+                    const double value = sum[static_cast<std::size_t>(y * image.width + x)];
+                    count += 1.0;
+                    mean += value;
+                    squares += value * value;
+                }
+            }
+            mean /= count;
+            ASSERT_GT(mean, 0.0);
+            EXPECT_LE(std::sqrt(squares / count - mean * mean) / mean, 0.05);
         }
     }
 } // namespace

@@ -60,36 +60,39 @@ namespace lfs::vis {
 
     // An 8x8 grid over the pupil's bounding square. The four corner cells miss
     // the pupil. The order is fixed, so repeated exports are identical.
-    [[nodiscard]] inline std::array<ApertureSample, 60> apertureLattice() {
-        constexpr int grid = 8;
-        constexpr int points = 400; // Per axis and cell.
-        std::array<ApertureSample, 60> samples{};
-        std::size_t count = 0;
-        double total = 0.0;
-        for (int cell = 0; cell < grid * grid; ++cell) {
-            const glm::dvec2 corner(cell % grid, cell / grid);
-            double inside = 0.0;
-            glm::dvec2 sum{0.0};
-            glm::dvec2 squares{0.0};
-            for (int point = 0; point < points * points; ++point) {
-                const glm::dvec2 local = (glm::dvec2(point % points, point / points) + 0.5) / double(points);
-                const glm::dvec2 p = (corner + local) * (2.0 / grid) - 1.0;
-                if (glm::dot(p, p) < 1.0) {
-                    inside += 1.0;
-                    sum += p;
-                    squares += p * p;
+    [[nodiscard]] inline const std::array<ApertureSample, 60>& apertureLattice() {
+        static const auto lattice = [] {
+            constexpr int grid = 8;
+            constexpr int points = 400; // Per axis and cell.
+            std::array<ApertureSample, 60> samples{};
+            std::size_t count = 0;
+            double total = 0.0;
+            for (int cell = 0; cell < grid * grid; ++cell) {
+                const glm::dvec2 corner(cell % grid, cell / grid);
+                double inside = 0.0;
+                glm::dvec2 sum{0.0};
+                glm::dvec2 squares{0.0};
+                for (int point = 0; point < points * points; ++point) {
+                    const glm::dvec2 local = (glm::dvec2(point % points, point / points) + 0.5) / double(points);
+                    const glm::dvec2 p = (corner + local) * (2.0 / grid) - 1.0;
+                    if (glm::dot(p, p) < 1.0) {
+                        inside += 1.0;
+                        sum += p;
+                        squares += p * p;
+                    }
                 }
+                if (inside == 0.0)
+                    continue;
+                const glm::dvec2 centroid = sum / inside;
+                samples[count++] = {centroid, glm::sqrt(3.0 * (squares / inside - centroid * centroid)),
+                                    static_cast<float>(inside)};
+                total += inside;
             }
-            if (inside == 0.0)
-                continue;
-            const glm::dvec2 centroid = sum / inside;
-            samples[count++] = {centroid, glm::sqrt(3.0 * (squares / inside - centroid * centroid)),
-                                static_cast<float>(inside)};
-            total += inside;
-        }
-        for (auto& sample : samples)
-            sample.weight = static_cast<float>(sample.weight / total);
-        return samples;
+            for (auto& sample : samples)
+                sample.weight = static_cast<float>(sample.weight / total);
+            return samples;
+        }();
+        return lattice;
     }
 
     // Scratch images of depth of field, in the order of DofSchedule::layers().

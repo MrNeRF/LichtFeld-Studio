@@ -103,10 +103,16 @@ float pyramid_share(float radius) {
     return share < 1.0 / 1024.0 ? 0.0 : share;
 }
 
-// The far layer stores share * (64 r / limit)^2 and that weight times 8 r / limit.
-// Any filter then follows the farthest surface, and both fit in half floats.
-float far_weight(float radius) {
-    return square(64.0 * radius / pc.radius_limit);
+// The far layer filters radii as inverse squares. A thin object then keeps its own blur before a farther surface.
+float far_moment(float radius) {
+    return square(pc.radius_limit / radius);
+}
+
+// Weight in the background layer. A near surface counts less the nearer it is, without a step at the
+// focus plane, so it only shows where nothing farther is in reach. The scale suits half floats.
+const float BACKGROUND_FULL = 32768.0;
+float background_weight(float signed_r) {
+    return BACKGROUND_FULL / square(square(1.0 + max(-signed_r, 0.0)));
 }
 
 struct DiskKernel {
@@ -159,12 +165,6 @@ float disk(float radius, float d, DiskKernel kernel) {
     int i = disk_entry(x, kernel);
     return mix(disk_node(float(i) / 8.0, d, kernel) / DISK_MASS[kernel.first + i - 4],
                disk_node(float(i + 1) / 8.0, d, kernel) / DISK_MASS[kernel.first + i - 3], x - float(i));
-}
-
-float disk_mass(float radius, DiskKernel kernel) {
-    float x = disk_position(radius, kernel);
-    int i = disk_entry(x, kernel);
-    return mix(DISK_MASS[kernel.first + i - 4], DISK_MASS[kernel.first + i - 3], x - float(i));
 }
 
 bool uses_rectangle() {

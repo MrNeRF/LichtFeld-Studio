@@ -3221,8 +3221,15 @@ namespace lfs::vis {
 
     std::shared_ptr<core::Tensor> VisualizerImpl::captureOffscreenViewport(const ExportImageRequest& export_request, const int supersampling) {
         const auto aperture = beginApertureExport(export_request, supersampling, false);
-        if (!aperture || !renderApertureSample(*aperture, 0))
+        if (!aperture)
             return {};
+        try {
+            if (!renderApertureSample(*aperture, 0))
+                return {};
+        } catch (...) {
+            releaseApertureExport(*aperture);
+            throw;
+        }
         releaseApertureExport(*aperture);
         return std::make_shared<core::Tensor>(encodeApertureExport(*aperture));
     }
@@ -3250,6 +3257,8 @@ namespace lfs::vis {
             throw std::runtime_error(context->lastError().empty() ? "Vulkan renderer is unavailable" : context->lastError());
         if (!context->validateOffscreenCapture(cameraEffectsNeedDepth(settings)))
             throw std::runtime_error(LOC("ui.viewport_export_camera_effects_unsupported"));
+        if (context->hasActiveFrame())
+            throw std::runtime_error("Cannot export camera effects during an active Vulkan frame");
         VkPhysicalDeviceProperties properties{};
         vkGetPhysicalDeviceProperties(context->physicalDevice(), &properties);
         const auto scale = static_cast<std::uint32_t>(supersampling);
@@ -3293,7 +3302,7 @@ namespace lfs::vis {
                           .intrinsics = view.getCameraIntrinsics(),
                           .output_scale = static_cast<float>(scale)};
         if (sample_aperture) {
-            const auto samples = apertureLattice();
+            const auto& samples = apertureLattice();
             aperture->samples.assign(samples.begin(), samples.end());
             constexpr float largest_cell = 0.125f; // Half extent of a full lattice cell, in pupil radii.
             const float background_radius = aperture->lens.circleOfConfusion(std::numeric_limits<float>::infinity()) / aperture->lens.output_scale;
@@ -3315,8 +3324,6 @@ namespace lfs::vis {
     bool VisualizerImpl::renderApertureSample(ApertureExport& aperture, const std::size_t index) {
         requireUnchangedView(aperture);
         auto* const context = window_manager_->getVulkanContext();
-        if (context->hasActiveFrame())
-            throw std::runtime_error("Cannot export camera effects during an active Vulkan frame");
         if (!context->waitForSubmittedFrames())
             throw std::runtime_error("Unable to retire Vulkan frames before the offscreen export");
         offscreen_interop_.reset();
@@ -3345,67 +3352,62 @@ namespace lfs::vis {
         VkClearValue clear{};
         clear.color.float32[3] = 1.f;
         VulkanContext::Frame frame{};
-        try {
-            const auto output = rendering_manager_->renderVulkanFrame(request);
-            if (output.offscreen_unsupported)
-                return false;
-            if (!output.rendered || output.size != render_size)
-                throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
-            offscreen_interop_ = std::make_unique<ViewportInteropService>();
-            bindViewportFrameOutput(*offscreen_interop_, output, mesh, false);
-            offscreen_interop_->prepareFrame(*context, false);
-            if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(render_size.x),
-                                               static_cast<std::uint32_t>(render_size.y)},
-                                              clear, frame)) {
-                throw std::runtime_error(context->lastError());
-            }
-            aperture.frame_slots.insert(frame.frame_slot);
-            if (!gui_manager_->recordOffscreenViewport(*context, frame, *offscreen_interop_, std::move(mesh),
-                                                       aperture.settings, viewport.getViewMatrix(), lens, sample.half_extent))
-                throw std::runtime_error("Unable to compose the offscreen viewport with camera effects");
-            const auto capture = context->captureAndEndActiveFrameRgba(false, several);
-            if (!capture)
-                throw std::runtime_error(capture.error());
-            if (capture->width != render_size.x || capture->height != render_size.y)
-                throw std::runtime_error("Unexpected offscreen viewport dimensions");
-            const auto width = static_cast<std::size_t>(aperture.size.x);
-            const auto height = static_cast<std::size_t>(aperture.size.y);
-            if (!several && render_size == aperture.size) {
-                aperture.image = core::Tensor::empty({height, width, 3}, core::Device::CPU, core::DataType::UInt8);
-                auto* dst = aperture.image.ptr<std::uint8_t>();
-                for (std::size_t i = 0; i < capture->rgba.size(); i += 4, dst += 3)
-                    std::memcpy(dst, capture->rgba.data() + i, 3);
-                return true;
-            }
-            // Capture bytes are display encoded. Average light, then encode once for PNG/JPEG.
-            static const auto linear = [] {
-                std::array<float, 256> values{};
-                for (std::size_t i = 0; i < values.size(); ++i)
-                    values[i] = core::srgb_encoding_to_linear(static_cast<float>(i) / 255.0f);
-                return values;
-            }();
-            aperture.light.resize(width * height, glm::vec3(0.0f));
-            const auto stride = static_cast<std::size_t>(capture->width) * 4;
-            const auto factor = static_cast<std::size_t>(render_size.x) / width;
-            const float weight = sample.weight / static_cast<float>(factor * factor);
-            tbb::parallel_for(std::size_t{0}, height, [&](const std::size_t y) {
-                for (std::size_t x = 0; x < width; ++x) {
-                    const auto* source = capture->rgba.data() + (y * stride + x * 4) * factor;
-                    glm::vec3 sum(0.0f);
-                    for (std::size_t row = 0; row < factor; ++row) {
-                        for (std::size_t column = 0; column < factor; ++column) {
-                            const auto* pixel = source + row * stride + column * 4;
-                            sum += glm::vec3(linear[pixel[0]], linear[pixel[1]], linear[pixel[2]]);
-                        }
-                    }
-                    aperture.light[y * width + x] += weight * sum;
-                }
-            });
-            return true;
-        } catch (...) {
-            releaseApertureExport(aperture);
-            throw;
+        const auto output = rendering_manager_->renderVulkanFrame(request);
+        if (output.offscreen_unsupported)
+            return false;
+        if (!output.rendered || output.size != render_size)
+            throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
+        offscreen_interop_ = std::make_unique<ViewportInteropService>();
+        bindViewportFrameOutput(*offscreen_interop_, output, mesh, false);
+        offscreen_interop_->prepareFrame(*context, false);
+        if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(render_size.x),
+                                           static_cast<std::uint32_t>(render_size.y)},
+                                          clear, frame)) {
+            throw std::runtime_error(context->lastError());
         }
+        aperture.frame_slots.insert(frame.frame_slot);
+        if (!gui_manager_->recordOffscreenViewport(*context, frame, *offscreen_interop_, std::move(mesh),
+                                                   aperture.settings, viewport.getViewMatrix(), lens, sample.half_extent))
+            throw std::runtime_error("Unable to compose the offscreen viewport with camera effects");
+        const auto capture = context->captureAndEndActiveFrameRgba(false, several);
+        if (!capture)
+            throw std::runtime_error(capture.error());
+        if (capture->width != render_size.x || capture->height != render_size.y)
+            throw std::runtime_error("Unexpected offscreen viewport dimensions");
+        const auto width = static_cast<std::size_t>(aperture.size.x);
+        const auto height = static_cast<std::size_t>(aperture.size.y);
+        if (!several && render_size == aperture.size) {
+            aperture.image = core::Tensor::empty({height, width, 3}, core::Device::CPU, core::DataType::UInt8);
+            auto* dst = aperture.image.ptr<std::uint8_t>();
+            for (std::size_t i = 0; i < capture->rgba.size(); i += 4, dst += 3)
+                std::memcpy(dst, capture->rgba.data() + i, 3);
+            return true;
+        }
+        // Capture bytes are display encoded. Average light, then encode once for PNG/JPEG.
+        static const auto linear = [] {
+            std::array<float, 256> values{};
+            for (std::size_t i = 0; i < values.size(); ++i)
+                values[i] = core::srgb_encoding_to_linear(static_cast<float>(i) / 255.0f);
+            return values;
+        }();
+        aperture.light.resize(width * height, glm::vec3(0.0f));
+        const auto stride = static_cast<std::size_t>(capture->width) * 4;
+        const auto factor = static_cast<std::size_t>(render_size.x) / width;
+        const float weight = sample.weight / static_cast<float>(factor * factor);
+        tbb::parallel_for(std::size_t{0}, height, [&](const std::size_t y) {
+            for (std::size_t x = 0; x < width; ++x) {
+                const auto* source = capture->rgba.data() + (y * stride + x * 4) * factor;
+                glm::vec3 sum(0.0f);
+                for (std::size_t row = 0; row < factor; ++row) {
+                    for (std::size_t column = 0; column < factor; ++column) {
+                        const auto* pixel = source + row * stride + column * 4;
+                        sum += glm::vec3(linear[pixel[0]], linear[pixel[1]], linear[pixel[2]]);
+                    }
+                }
+                aperture.light[y * width + x] += weight * sum;
+            }
+        });
+        return true;
     }
 
     core::Tensor VisualizerImpl::encodeApertureExport(ApertureExport& aperture) const {
