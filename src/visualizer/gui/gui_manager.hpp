@@ -120,7 +120,8 @@ namespace lfs::vis {
             bool recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame,
                                          ViewportInteropService& interop, RenderingManager::VulkanMeshFrame mesh,
                                          const RenderSettings& settings, const glm::mat4& view,
-                                         const CameraOptics& lens, glm::vec2 aperture_half_extent);
+                                         const CameraOptics& lens, glm::vec2 aperture_half_extent,
+                                         glm::vec2 ortho_shear = {0.0f, 0.0f});
             void releaseOffscreenViewportScratch(std::size_t frame_slot);
             void beginImportRenderCheck();
             void endImportRenderCheck();

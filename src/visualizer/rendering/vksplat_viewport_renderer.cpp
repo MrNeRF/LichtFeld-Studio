@@ -1914,6 +1914,13 @@ namespace lfs::vis {
             uniforms.fy = intrinsics.focal_y;
             uniforms.cx = intrinsics.center_x;
             uniforms.cy = intrinsics.center_y;
+            if (frame_view.orthographic && (frame_view.ortho_shear.x != 0.0f || frame_view.ortho_shear.y != 0.0f)) {
+                // Data camera space is +X right, +Y down, +Z forward (shifted by eye_setback).
+                uniforms.dist_coeffs[0] = frame_view.ortho_shear.x;
+                uniforms.dist_coeffs[1] = -frame_view.ortho_shear.y;
+                uniforms.dist_coeffs[2] = frame_view.ortho_focus_distance + eye_setback;
+                uniforms.dist_coeffs[3] = 0.0f;
+            }
 
             const glm::mat3 camera_to_world =
                 lfs::rendering::dataCameraToWorldFromVisualizerRotation(frame_view.rotation);
@@ -10893,8 +10900,11 @@ namespace lfs::vis {
         put(LFS_VK_CUSTOM_CENTER_SLOT, glm::vec4(center, 0.0f));
         put(LFS_VK_CUSTOM_CAMERA_POSITION_SLOT, glm::vec4(request.frame_view.translation, 0.0f));
         put(LFS_VK_CUSTOM_INTRINSICS_SLOT, glm::vec4(camera.fx, camera.fy, camera.cx, camera.cy));
-        put(LFS_VK_CUSTOM_DISTORTION_SLOT, glm::vec4(camera.dist_coeffs[0], camera.dist_coeffs[1],
-                                                     camera.dist_coeffs[2], camera.dist_coeffs[3]));
+        put(LFS_VK_CUSTOM_DISTORTION_SLOT,
+            request.frame_view.orthographic
+                ? glm::vec4(0.0f)
+                : glm::vec4(camera.dist_coeffs[0], camera.dist_coeffs[1],
+                            camera.dist_coeffs[2], camera.dist_coeffs[3]));
         // The camera model without the renderer's 3DGUT projection bit.
         put_bits(LFS_VK_CUSTOM_IMAGE_SLOT, camera.camera_width, camera.camera_height,
                  camera.camera_model & ((1u << kVkSplatProjectionModeShift) - 1u), 0u);

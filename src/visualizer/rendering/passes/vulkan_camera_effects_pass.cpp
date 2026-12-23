@@ -517,18 +517,28 @@ namespace lfs::vis {
                 return false;
         }
         if (dof.needsDepth() &&
-            (!(dof.focal_length_mm > 0.0f) || !std::isfinite(dof.focal_length_mm) ||
+            ((!dof.lens.orthographic && (!(dof.focal_length_mm > 0.0f) || !std::isfinite(dof.focal_length_mm))) ||
              !(dof.lens.output_scale > 0.0f) || !std::isfinite(dof.lens.output_scale)))
+            return false;
+        if (dof.lens.orthographic && (!std::isfinite(dof.ortho_shear.x) || !std::isfinite(dof.ortho_shear.y)))
             return false;
         const glm::vec2 target_size(rect.extent.width, rect.extent.height);
         if (dof.lens.intrinsics.focal_y == 0.0f) {
             rendering::FrameView target;
             target.size = glm::ivec2(target_size);
             target.focal_length_mm = dof.focal_length_mm;
+            target.orthographic = dof.lens.orthographic;
+            if (dof.lens.orthographic) {
+                if (!(dof.ortho_extent_world > 0.0f) || !std::isfinite(dof.ortho_extent_world))
+                    return false;
+                target.ortho_scale = target_size.y / dof.ortho_extent_world;
+            }
             dof.lens.intrinsics = target.getCameraIntrinsics();
         }
-        if (dof.lens.pupil_radius > 0.0f && (!(dof.lens.focus_distance > 0.0f) || !std::isfinite(dof.lens.focus_distance) ||
-                                             !dof.lens.hasSquarePixels() || dof.lens.output_scale < 1.0f))
+        if (dof.lens.pupil_radius > 0.0f &&
+            ((!dof.lens.orthographic && !(dof.lens.focus_distance > 0.0f)) ||
+             !std::isfinite(dof.lens.focus_distance) ||
+             !dof.lens.hasSquarePixels() || dof.lens.output_scale < 1.0f))
             return false;
         const bool use_depth = dof.needsDepth();
         const VkImageView hardware_depth = use_depth ? context.sceneDepthSampleView(frame) : VK_NULL_HANDLE;
@@ -610,16 +620,22 @@ namespace lfs::vis {
         rendering_info.colorAttachmentCount = 1;
         rendering_info.pColorAttachments = &color;
         const float near_plane =
-            std::isfinite(dof.near_plane) && dof.near_plane > 0.0f ? dof.near_plane : rendering::DEFAULT_NEAR_PLANE;
+            std::isfinite(dof.near_plane) && (dof.lens.orthographic || dof.near_plane > 0.0f)
+                ? dof.near_plane
+                : rendering::defaultNearPlane(dof.lens.orthographic);
         const float far_plane =
             std::isfinite(dof.far_plane) && dof.far_plane > near_plane ? dof.far_plane : rendering::DEFAULT_FAR_PLANE;
+        const float focus_param =
+            dof.lens.orthographic
+                ? (std::isfinite(dof.lens.focus_distance) ? dof.lens.focus_distance : 0.0f)
+                : (dof.lens.pupil_radius > 0.0f ? 1.0f / dof.lens.focus_distance : 0.0f);
         const OpticsPush push{
             {{rect.offset.x, rect.offset.y},
              {rect.extent.width, rect.extent.height},
              {depth.uv_scale, depth.uv_clamp_max},
-             {dof.lens.pupil_radius > 0.0f ? 1.0f / dof.lens.focus_distance : 0.0f,
-              dof.lens.pupil_radius * dof.lens.intrinsics.focal_y, near_plane, far_plane},
-             (has_splat_depth ? 1u : 0u) | (depth.flip_y ? 2u : 0u) | (srgb ? 4u : 0u),
+             {focus_param, dof.lens.pupil_radius * dof.lens.intrinsics.focal_y, near_plane, far_plane},
+             (has_splat_depth ? 1u : 0u) | (depth.flip_y ? 2u : 0u) | (srgb ? 4u : 0u) |
+                 (dof.lens.orthographic ? 32u : 0u),
              dof.lens.output_scale,
              dof.chromatic},
             dof.air,
@@ -648,7 +664,10 @@ namespace lfs::vis {
             auto atmosphere = push;
             atmosphere.lens.flags |= 16u;
             atmosphere.lens.optics.y = dof.lens.intrinsics.focal_y;
-            atmosphere.lens.chromatic = glm::vec2(dof.lens.intrinsics.center_x, dof.lens.intrinsics.center_y) - 0.5f * target_size;
+            atmosphere.lens.chromatic =
+                dof.lens.orthographic
+                    ? dof.ortho_shear
+                    : glm::vec2(dof.lens.intrinsics.center_x, dof.lens.intrinsics.center_y) - 0.5f * target_size;
             draw(atmosphere);
         }
         if (dof.lens.pupil_radius > 0.0f) {

@@ -101,6 +101,8 @@ namespace lfs::vis {
         // (previews and exports resolve it themselves).
         int ortho_reference_height = 0;
         std::optional<lfs::rendering::CameraIntrinsics> intrinsics_override = std::nullopt; // Off-axis camera, in pixels of render_size.
+        glm::vec2 ortho_shear{0.0f};
+        float ortho_focus_distance = 0.0f;
         DirtyMask frame_dirty = 0;
         bool training_active = false;
         bool has_learned_skybox = false;
@@ -145,6 +147,8 @@ namespace lfs::vis {
                                                                    settings.depth_clip_far),
                     .orthographic = settings.orthographic,
                     .ortho_scale = rasterOrthoScale(source, size.y),
+                    .ortho_shear = settings.orthographic && size == render_size ? ortho_shear : glm::vec2(0.0f),
+                    .ortho_focus_distance = ortho_focus_distance,
                     .background_color = settings.background_color};
         }
 

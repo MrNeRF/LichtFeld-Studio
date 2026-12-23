@@ -67,13 +67,24 @@ float bank_noise(vec3 p) {
 }
 
 vec3 camera_atmosphere(ivec2 pixel, vec3 color) {
-    vec2 offset = (vec2(pixel) + 0.5 - 0.5 * vec2(pc.extent) - pc.chromatic) / pc.optics.y;
-    vec3 eye_ray = normalize(vec3(offset.x, -offset.y, -1.0));
-    float q = reciprocal_depth(pixel);
+    bool ortho = is_orthographic();
+    vec2 offset = (vec2(pixel) + 0.5 - 0.5 * vec2(pc.extent) - (ortho ? vec2(0.0) : pc.chromatic)) / pc.optics.y;
+    vec3 eye_ray = ortho
+                       ? normalize(vec3(-pc.chromatic.x, -pc.chromatic.y, -1.0))
+                       : normalize(vec3(offset.x, -offset.y, -1.0));
+    bool background;
+    float view_z;
+    if (ortho) {
+        view_z = ortho_depth(pixel);
+        background = view_z >= 1e9;
+    } else {
+        float q = reciprocal_depth(pixel);
+        background = q <= 0.0;
+        view_z = background ? 0.0 : 1.0 / q;
+    }
     // A background ray spans the whole bank and reaches full opacity.
-    bool background = q <= 0.0;
     float path = background ? 1.0
-                            : max(1.0 / (q * abs(eye_ray.z)) - pc.atmosphere.x, 0.0) * abs(pc.atmosphere.y);
+                            : max(view_z / abs(eye_ray.z) - pc.atmosphere.x, 0.0) * abs(pc.atmosphere.y);
     if (path <= 0.0)
         return color;
 
@@ -84,7 +95,14 @@ vec3 camera_atmosphere(ivec2 pixel, vec3 color) {
         vec3 ray = eye_ray + 2.0 * cross(axis, cross(axis, eye_ray) + pc.camera_rotation.w * eye_ray);
         float frequency = 3.2 / pc.atmosphere.z;
         float start = pc.atmosphere.x * abs(pc.atmosphere.y);
-        vec3 origin = (pc.atmosphere_origin.xyz + ray * start) * frequency;
+        vec3 base_origin = pc.atmosphere_origin.xyz;
+        if (ortho) {
+            vec3 local_origin = vec3(offset.x + pc.chromatic.x * pc.optics.x,
+                                     -offset.y + pc.chromatic.y * pc.optics.x, 0.0);
+            vec3 world_offset = local_origin + 2.0 * cross(axis, cross(axis, local_origin) + pc.camera_rotation.w * local_origin);
+            base_origin += world_offset * abs(pc.atmosphere.y);
+        }
+        vec3 origin = (base_origin + ray * start) * frequency;
         float span = min(path, 1.0);
         vec4 density;
         // A fixed density profile belongs to the camera ray, not to the hit.
@@ -92,7 +110,7 @@ vec3 camera_atmosphere(ivec2 pixel, vec3 color) {
         for (int i = 0; i < 4; ++i) {
             float t = (float(i) + 0.5) * 0.25;
             vec3 p = origin + ray * (t * frequency);
-            float footprint = (start + t) * frequency * pc.render_scale / pc.optics.y;
+            float footprint = (ortho ? abs(pc.atmosphere.y) : (start + t)) * frequency * pc.render_scale / pc.optics.y;
             float detail = pc.atmosphere.w * (1.0 - smoothstep(0.12, 0.45, footprint));
             float bank = bank_noise(p) + detail * 0.45 * (bank_noise(p * 2.07) - 0.5);
             bank = mix(smoothstep(0.22, 0.82, bank), 0.5, smoothstep(0.12, 0.65, footprint));

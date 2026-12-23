@@ -1019,6 +1019,7 @@ namespace lfs::vis {
             environment.rotation_radians = glm::radians(settings.environment_rotation_degrees);
             environment.equirectangular_view = settings.equirectangular;
             environment.orthographic = frame_view.orthographic;
+            environment.ortho_shear = frame_view.ortho_shear;
             return environment;
         }
 
@@ -3156,6 +3157,8 @@ namespace lfs::vis {
             .viewport_pos = {0, 0},
             .ortho_reference_height = ortho_reference_height,
             .intrinsics_override = context.intrinsics_override,
+            .ortho_shear = context.ortho_shear,
+            .ortho_focus_distance = context.ortho_focus_distance,
             .frame_dirty = frame_dirty,
             .training_active = is_training,
             .has_learned_skybox = has_learned_skybox,

@@ -4982,7 +4982,7 @@ namespace lfs::vis::gui {
                 }
                 if (scene_manager && settings.focus_point_locked && settings.show_focus_point &&
                     RenderingManager::viewportDepthOfFieldActive(settings, scene_manager) &&
-                    (panel.viewport->getViewMatrix() * glm::vec4(settings.focus_point, 1.0f)).z < 0.0f) {
+                    (settings.orthographic || (panel.viewport->getViewMatrix() * glm::vec4(settings.focus_point, 1.0f)).z < 0.0f)) {
                     appendPivotShaderOverlay(params, panel, settings, settings.focus_point, 1.0f);
                 }
                 if (settings.show_pivot || pivot_animation_active) {
@@ -6874,13 +6874,21 @@ namespace lfs::vis::gui {
                   PanelSpace::ViewportOverlay, 950);
     }
 
-    static CameraDepthOfField viewportOptics(const RenderSettings& settings, const glm::mat4& view) {
+    static CameraDepthOfField viewportOptics(const RenderSettings& settings, const glm::mat4& view,
+                                             const float ortho_extent_world = 0.0f,
+                                             const glm::vec2 ortho_shear = {0.0f, 0.0f}) {
+        const bool orthographic = settings.orthographic;
         CameraDepthOfField effects{.lens = {.focus_distance = settings.focusDistanceForView(view),
-                                            .pupil_radius = settings.depthOfFieldPupilRadius()},
+                                            .pupil_radius = orthographic
+                                                                ? settings.depthOfFieldOrthoSlope(ortho_extent_world)
+                                                                : settings.depthOfFieldPupilRadius(),
+                                            .orthographic = orthographic},
                                    .focal_length_mm = settings.focal_length_mm,
-                                   .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
-                                   .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
-                                                                            : lfs::rendering::DEFAULT_FAR_PLANE,
+                                   .ortho_extent_world = ortho_extent_world,
+                                   .ortho_shear = ortho_shear,
+                                   .near_plane = lfs::rendering::defaultNearPlane(orthographic),
+                                   .far_plane = lfs::rendering::effectiveFarPlane(settings.depth_clip_enabled,
+                                                                                  settings.depth_clip_far),
                                    .chromatic = hasChromaticAberration(settings)
                                                     ? glm::vec2(settings.chromatic_shift * (settings.chromatic_reverse ? -0.01f : 0.01f),
                                                                 settings.chromatic_edge_bias * 0.01f)
@@ -6967,7 +6975,13 @@ namespace lfs::vis::gui {
             const auto* const scene = viewer_->getSceneManager();
             params.camera_effects_enabled = RenderingManager::viewportCameraEffectsActive(settings, scene);
             if (!export_locked && params.camera_effects_enabled) {
-                params.camera_dof = viewportOptics(settings, viewer_->getViewport().getViewMatrix());
+                const auto& vp = viewer_->getViewport();
+                const float ref_height = vp.windowSize.y > 0 ? static_cast<float>(vp.windowSize.y) : params.viewport_size.y;
+                const float ortho_extent =
+                    settings.orthographic && ref_height > 0.0f
+                        ? ref_height / vp.effectiveOrthoScale(settings.ortho_scale)
+                        : 0.0f;
+                params.camera_dof = viewportOptics(settings, vp.getViewMatrix(), ortho_extent);
             }
             params.background_color = settings.background_color;
             params.grid_enabled =
@@ -7202,7 +7216,8 @@ namespace lfs::vis::gui {
     bool GuiManager::recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame,
                                              ViewportInteropService& interop, RenderingManager::VulkanMeshFrame mesh,
                                              const RenderSettings& settings, const glm::mat4& view,
-                                             const CameraOptics& lens, const glm::vec2 aperture_half_extent) {
+                                             const CameraOptics& lens, const glm::vec2 aperture_half_extent,
+                                             const glm::vec2 ortho_shear) {
         if (!bindViewportFrameInterop(context, frame, interop))
             return false;
         VulkanViewportPassParams params{};
@@ -7212,7 +7227,11 @@ namespace lfs::vis::gui {
         params.background_color = settings.background_color;
         params.camera_effects_frame = &frame;
         params.camera_effects_enabled = cameraEffectsNeedDepth(settings) || hasChromaticAberration(settings);
-        params.camera_dof = viewportOptics(settings, view);
+        const float ortho_extent =
+            lens.orthographic && lens.intrinsics.focal_y > 0.0f
+                ? static_cast<float>(frame.extent.height) / lens.intrinsics.focal_y
+                : 0.0f;
+        params.camera_dof = viewportOptics(settings, view, ortho_extent, ortho_shear);
         params.camera_dof.lens = lens;
         params.camera_dof.half_extent = aperture_half_extent;
         bindViewportSceneLayers(params, mesh);

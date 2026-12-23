@@ -237,7 +237,7 @@ namespace lfs::vis {
 
     bool RenderingManager::viewportDepthOfFieldEligible(const RenderSettings& s, const SceneManager* scene) {
         if (!scene || viewportDepthOfFieldTrainingBlocked(scene) ||
-            s.orthographic || s.equirectangular || s.depth_view || s.normal_view ||
+            s.equirectangular || s.depth_view || s.normal_view ||
             s.point_cloud_mode || s.show_rings || s.show_center_markers ||
             s.split_view_mode != SplitViewMode::Disabled ||
             sceneUpscalerBackendFromId(s.scene_upscaler).value_or(SceneUpscalerBackend::Native) != SceneUpscalerBackend::Native ||
