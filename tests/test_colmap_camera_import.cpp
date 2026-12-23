@@ -145,6 +145,12 @@ TEST_F(ColmapCameraImportTest, ResetReloadsInMemorySlamHandoffWithoutColmapFiles
         const auto reloaded = sm.loadDataset(staging, params);
         ASSERT_TRUE(reloaded.has_value()) << "Reset pass " << reset_pass << " failed: " << reloaded.error();
         EXPECT_EQ(sm.getScene().getAllCameras().size(), 2u);
+        for (const auto& camera : sm.getScene().getAllCameras()) {
+            EXPECT_TRUE(camera->is_undistort_precomputed());
+            EXPECT_FALSE(camera->is_undistort_prepared());
+            EXPECT_EQ(camera->camera_width(), 64);
+            EXPECT_EQ(camera->camera_height(), 48);
+        }
         ASSERT_NE(sm.getScene().getInitialPointCloud(), nullptr);
         EXPECT_EQ(sm.getScene().getInitialPointCloud()->size(), 4);
     }
@@ -205,6 +211,10 @@ TEST_F(ColmapCameraImportTest, ResetReloadsInMemorySlamHandoffWithoutColmapFiles
     EXPECT_EQ(cameras.at(1)->radial_distortion().to_vector(), (std::vector{0.1f, 0.02f}));
     EXPECT_EQ(cameras.at(1)->tangential_distortion().to_vector(), (std::vector{0.003f, 0.004f}));
     EXPECT_EQ(cameras.at(0)->camera_id(), cameras.at(1)->camera_id());
+    for (const auto& camera : cameras) {
+        EXPECT_TRUE(camera->is_undistort_precomputed());
+        EXPECT_FALSE(camera->is_undistort_prepared());
+    }
 
     // Clearing the scene drops the in-memory backup so unrelated loads still validate disk paths.
     ASSERT_TRUE(sm.clear());

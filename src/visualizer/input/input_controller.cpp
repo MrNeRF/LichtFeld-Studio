@@ -4032,15 +4032,25 @@ namespace lfs::vis {
         const float focal_y = std::get<1>(cam_data->get_intrinsics());
         const float height = static_cast<float>(cam_data->image_height());
 
-        // Calculate vertical FOV using the actual focal length
-        const float fov_y_rad = 2.0f * std::atan(height / (2.0f * focal_y));
-        const float fov_y_deg = glm::degrees(fov_y_rad);
-
         const bool is_equirectangular =
             cam_data->camera_model_type() == lfs::core::CameraModelType::EQUIRECTANGULAR;
         // An orthographic camera has no field of view: its focal length is a pixel density.
         const bool is_orthographic_camera =
             cam_data->camera_model_type() == lfs::core::CameraModelType::ORTHO;
+
+        // Calculate vertical FOV using the actual focal length
+        float fov_focal_y = focal_y;
+        float fov_height = height;
+        if (!is_equirectangular && !is_orthographic_camera && cam_data->is_undistort_precomputed()) {
+            // GT comparison shows the undistorted photograph, so the viewport takes the same pinhole.
+            const auto& undistort = cam_data->undistort_params();
+            if (std::isfinite(undistort.dst_fy) && undistort.dst_fy > 0.0f && undistort.dst_height > 0) {
+                fov_focal_y = undistort.dst_fy;
+                fov_height = static_cast<float>(undistort.dst_height);
+            }
+        }
+        const float fov_y_rad = 2.0f * std::atan(fov_height / (2.0f * fov_focal_y));
+        const float fov_y_deg = glm::degrees(fov_y_rad);
 
         const auto focal_mm = lfs::rendering::vFovToFocalLength(fov_y_deg);
         auto render_settings_event = ui::RenderSettingsChanged{};

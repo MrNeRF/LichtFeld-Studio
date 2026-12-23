@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/cuda/undistort/undistort.hpp"
 #include "core/export.hpp"
 #include "core/scene.hpp"
 #include "core/tensor.hpp"
@@ -512,6 +513,9 @@ namespace lfs::vis::op {
         int image_height = 0;
         int uid = -1;
         int camera_id = 0;
+        bool undistort_precomputed = false;
+        bool undistort_prepared = false;
+        lfs::core::UndistortParams undistort_params{};
     };
 
     struct LFS_VIS_API SceneGraphNodeSnapshot {

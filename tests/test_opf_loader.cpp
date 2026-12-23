@@ -472,6 +472,14 @@ TEST_F(OpfLoaderTest, UsesCalibratedIntrinsicsAndAcceptsOpf10WithoutDistortionTy
     EXPECT_NEAR(rad.ptr<float>()[2], 0.08f, 1e-6f);
     EXPECT_NEAR(tan.ptr<float>()[0], -0.0012f, 1e-6f);
     EXPECT_NEAR(tan.ptr<float>()[1], 0.0008f, 1e-6f);
+
+    for (const auto& camera : std::get<lfs::io::LoadedScene>(result->data).cameras) {
+        EXPECT_TRUE(camera->is_undistort_precomputed());
+        EXPECT_FALSE(camera->is_undistort_prepared());
+        EXPECT_FLOAT_EQ(camera->undistort_params().src_fx, 985.5f);
+        EXPECT_GT(camera->undistort_params().dst_width, 0);
+        EXPECT_GT(camera->undistort_params().dst_height, 0);
+    }
 }
 
 TEST_F(OpfLoaderTest, PoseAndPointCloudProjectionMatchesOpfSpecExactly) {
@@ -1332,6 +1340,8 @@ TEST_F(OpfLoaderTest, CrossOsFileUrisWindowsTraversalNoneDistortionAndDeepGltfSt
         ASSERT_TRUE(res.has_value()) << (res ? "" : res.error().format());
         const auto& cam = std::get<lfs::io::LoadedScene>(res->data).cameras[0];
         EXPECT_FALSE(cam->has_distortion());
+        EXPECT_FALSE(cam->is_undistort_precomputed());
+        EXPECT_FALSE(cam->is_undistort_prepared());
     }
 
     // 4. Deep glTF linear chain (1500 nodes) walks iteratively without stack overflow,

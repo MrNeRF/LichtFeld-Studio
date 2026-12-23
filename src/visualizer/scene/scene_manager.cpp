@@ -27,6 +27,7 @@
 #include "io/camera_mask_resolver.hpp"
 #include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
+#include "io/loaders/loader_utils.hpp"
 #include "io/splat_path.hpp"
 #include "io/temporal_export.hpp"
 #include "operation/undo_entry.hpp"
@@ -4601,6 +4602,10 @@ namespace lfs::vis {
                     snap.has_alpha = cam->has_alpha();
                     snap.has_image = cam->has_image();
                     snap.capture_seconds = cam->capture_seconds();
+                    snap.undistort_precomputed = cam->is_undistort_precomputed();
+                    snap.undistort_prepared = cam->is_undistort_prepared();
+                    if (snap.undistort_precomputed)
+                        snap.undistort_params = cam->undistort_params();
                     backup.cameras.push_back(std::move(snap));
                 }
                 if (loaded_scene.point_cloud) {
@@ -4748,26 +4753,40 @@ namespace lfs::vis {
                     };
                     std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
                     cameras.reserve(backup_to_replay->cameras.size());
+                    lfs::io::UndistortionCache undistortions;
                     for (const auto& snap : backup_to_replay->cameras) {
+                        const auto& undistort = snap.undistort_params;
+                        const bool prepared = snap.undistort_precomputed && snap.undistort_prepared;
+                        // A prepared camera reports its undistorted grid; preparing it again starts from the source lens.
+                        const bool from_source = prepared && undistort.src_width > 0 && undistort.src_height > 0;
                         auto cam = std::make_shared<lfs::core::Camera>(
                             cloneCpuTensor(snap.R),
                             cloneCpuTensor(snap.T),
-                            snap.focal_x,
-                            snap.focal_y,
-                            snap.center_x,
-                            snap.center_y,
+                            from_source ? undistort.src_fx : snap.focal_x,
+                            from_source ? undistort.src_fy : snap.focal_y,
+                            from_source ? undistort.src_cx : snap.center_x,
+                            from_source ? undistort.src_cy : snap.center_y,
                             cloneCpuTensor(snap.radial_distortion),
                             cloneCpuTensor(snap.tangential_distortion),
                             snap.camera_model_type,
                             snap.image_name,
                             snap.image_path,
                             snap.mask_path,
-                            snap.camera_width,
-                            snap.camera_height,
+                            from_source ? undistort.src_width : snap.camera_width,
+                            from_source ? undistort.src_height : snap.camera_height,
                             snap.uid,
                             snap.camera_id,
                             snap.depth_path,
                             snap.normal_path);
+                        if (prepared) {
+                            cam->adopt_undistortion(undistort, lfs::core::Camera::UndistortDestination::Explicit);
+                            cam->prepare_undistortion();
+                            cam->restore_image_dimensions(cam->camera_width(), cam->camera_height(), false);
+                        } else if (snap.undistort_precomputed) {
+                            cam->adopt_undistortion(undistort);
+                        } else {
+                            undistortions.adopt(*cam);
+                        }
                         cam->set_has_alpha(snap.has_alpha);
                         cam->set_has_image(snap.has_image);
                         cam->set_capture_seconds(snap.capture_seconds);

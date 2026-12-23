@@ -10,6 +10,7 @@
 #include "core/scene.hpp"
 #include "core/splat_data.hpp"
 #include "gui/gui_manager.hpp"
+#include "io/loaders/loader_utils.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "rendering/vulkan_external_tensor.hpp"
@@ -803,30 +804,47 @@ namespace lfs::vis::op {
             snapshot.image_height = camera.image_height();
             snapshot.uid = camera.uid();
             snapshot.camera_id = camera.camera_id();
+            snapshot.undistort_precomputed = camera.is_undistort_precomputed();
+            snapshot.undistort_prepared = camera.is_undistort_prepared();
+            if (snapshot.undistort_precomputed)
+                snapshot.undistort_params = camera.undistort_params();
             return snapshot;
         }
 
         std::shared_ptr<lfs::core::Camera> restoreCamera(const SceneGraphCameraSnapshot& snapshot) {
             if (snapshot.mask_asset)
                 snapshot.mask_asset->restore();
+            const auto& undistort = snapshot.undistort_params;
+            const bool prepared = snapshot.undistort_precomputed && snapshot.undistort_prepared;
+            // A prepared camera reports its undistorted grid; preparing it again starts from the source lens.
+            const bool from_source = prepared && undistort.src_width > 0 && undistort.src_height > 0;
             auto camera = std::make_shared<lfs::core::Camera>(
                 snapshot.R.clone(),
                 snapshot.T.clone(),
-                snapshot.focal_x,
-                snapshot.focal_y,
-                snapshot.center_x,
-                snapshot.center_y,
+                from_source ? undistort.src_fx : snapshot.focal_x,
+                from_source ? undistort.src_fy : snapshot.focal_y,
+                from_source ? undistort.src_cx : snapshot.center_x,
+                from_source ? undistort.src_cy : snapshot.center_y,
                 snapshot.radial_distortion.is_valid() ? snapshot.radial_distortion.clone() : lfs::core::Tensor{},
                 snapshot.tangential_distortion.is_valid() ? snapshot.tangential_distortion.clone() : lfs::core::Tensor{},
                 snapshot.camera_model_type,
                 snapshot.image_name,
                 snapshot.image_path,
                 snapshot.mask_path,
-                snapshot.camera_width,
-                snapshot.camera_height,
+                from_source ? undistort.src_width : snapshot.camera_width,
+                from_source ? undistort.src_height : snapshot.camera_height,
                 snapshot.uid,
                 snapshot.camera_id,
                 snapshot.depth_path);
+            if (prepared) {
+                // The snapshot already holds the final grid, so the image file must not rescale it again.
+                camera->adopt_undistortion(undistort, lfs::core::Camera::UndistortDestination::Explicit);
+                camera->prepare_undistortion();
+            } else if (snapshot.undistort_precomputed) {
+                camera->adopt_undistortion(undistort);
+            } else if (lfs::io::undistortion_key(*camera)) {
+                camera->precompute_undistortion(0.0f);
+            }
             camera->set_split(snapshot.split);
             camera->set_mask_path(snapshot.mask_path, snapshot.mask_asset_uuid, snapshot.mask_asset_owner);
             camera->set_image_dimensions(snapshot.image_width, snapshot.image_height);

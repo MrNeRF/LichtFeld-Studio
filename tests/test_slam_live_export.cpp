@@ -3948,6 +3948,51 @@ TEST_F(PersistentSlamHandoffTest, WritesTheIntrinsicsUsedByTheInMemoryCamera) {
     }
 }
 
+TEST_F(PersistentSlamHandoffTest, DistortedCamerasCarryUndistortionWithoutBeingPrepared) {
+    using lfs::core::CameraModelType;
+    struct Lens {
+        const char* name;
+        bool fisheye;
+        std::array<double, 4> radial;
+        std::array<double, 2> tangential;
+        CameraModelType model;
+        bool distorted;
+    };
+    const std::array lenses{
+        Lens{"opencv", false, {0.08, -0.02, 0.0, 0.0}, {0.001, -0.002}, CameraModelType::PINHOLE, true},
+        Lens{"opencv_fisheye", true, {0.02, -0.005, 0.001, 0.0}, {}, CameraModelType::FISHEYE, true},
+        Lens{"pinhole", false, {}, {}, CameraModelType::PINHOLE, false},
+    };
+    for (const auto& lens : lenses) {
+        SCOPED_TRACE(lens.name);
+        state.fisheye = lens.fisheye;
+        state.radial_distortion = lens.radial;
+        state.tangential_distortion = lens.tangential;
+
+        const auto built = lfs::slam::buildLoadedSceneFromSnapshot(state, root / lens.name);
+        const auto& cameras = std::get<lfs::io::LoadedScene>(built.load_result.data).cameras;
+        ASSERT_EQ(cameras.size(), 2u);
+        for (const auto& camera : cameras) {
+            EXPECT_EQ(camera->camera_model_type(), lens.model);
+            EXPECT_EQ(camera->is_undistort_precomputed(), lens.distorted);
+            EXPECT_FALSE(camera->is_undistort_prepared());
+            EXPECT_EQ(camera->camera_width(), 32);
+            EXPECT_EQ(camera->camera_height(), 24);
+            EXPECT_FLOAT_EQ(camera->focal_x(), 24.0f);
+            if (!lens.distorted)
+                continue;
+            const auto& params = camera->undistort_params();
+            EXPECT_EQ(params.model_type, lens.model);
+            EXPECT_EQ(params.src_width, 32);
+            EXPECT_EQ(params.src_height, 24);
+            EXPECT_GT(params.dst_width, 0);
+            EXPECT_GT(params.dst_height, 0);
+            EXPECT_TRUE(std::isfinite(params.dst_fx) && params.dst_fx > 0.0f);
+            EXPECT_TRUE(std::isfinite(params.dst_fy) && params.dst_fy > 0.0f);
+        }
+    }
+}
+
 TEST_F(PersistentSlamHandoffTest, MaterializesRelativeSourceSymlink) {
     namespace fs = std::filesystem;
     const auto link = root / "relative.png";

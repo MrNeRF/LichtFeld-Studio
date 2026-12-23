@@ -5,6 +5,7 @@
 #pragma once
 #include "core/temporal_export_options.hpp"
 
+#include "core/cuda/undistort/undistort.hpp"
 #include "core/error.hpp"
 #include "core/event_bridge/scoped_handler.hpp"
 #include "core/events.hpp"
@@ -600,6 +601,9 @@ namespace lfs::vis {
             bool has_alpha = false;
             bool has_image = true;
             std::optional<double> capture_seconds;
+            bool undistort_precomputed = false;
+            bool undistort_prepared = false;
+            lfs::core::UndistortParams undistort_params{};
         };
         struct InMemoryDatasetBackup {
             std::filesystem::path staging_root;

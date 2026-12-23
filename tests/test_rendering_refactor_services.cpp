@@ -1415,6 +1415,138 @@ namespace lfs::vis {
         EXPECT_FALSE(render_camera->equirectangular);
     }
 
+    namespace {
+        std::shared_ptr<lfs::core::Camera> makeDistortedCamera(const int uid) {
+            using lfs::core::Device;
+            using lfs::core::Tensor;
+            return std::make_shared<lfs::core::Camera>(
+                Tensor::eye(3, Device::CPU), Tensor::zeros({3}, Device::CPU),
+                500.0f, 510.0f, 320.0f, 240.0f,
+                Tensor::from_vector({0.1f, 0.02f}, {2}, Device::CPU),
+                Tensor::from_vector({0.003f, 0.004f}, {2}, Device::CPU),
+                lfs::core::CameraModelType::PINHOLE,
+                "distorted_" + std::to_string(uid) + ".png",
+                std::filesystem::path{}, std::filesystem::path{}, 640, 480, uid);
+        }
+    } // namespace
+
+    TEST(SplitViewServiceTest, GtComparisonUsesPrecomputedUndistortedPinhole) {
+        const auto camera = makeDistortedCamera(7);
+        lfs::core::UndistortParams params{};
+        params.src_fx = 500.0f;
+        params.src_fy = 510.0f;
+        params.src_cx = 320.0f;
+        params.src_cy = 240.0f;
+        params.src_width = 640;
+        params.src_height = 480;
+        params.dst_fx = 450.0f;
+        params.dst_fy = 460.0f;
+        params.dst_cx = 300.0f;
+        params.dst_cy = 200.0f;
+        params.dst_width = 600;
+        params.dst_height = 400;
+        params.model_type = lfs::core::CameraModelType::PINHOLE;
+        camera->adopt_undistortion(params);
+        ASSERT_TRUE(camera->is_undistort_precomputed());
+        ASSERT_FALSE(camera->is_undistort_prepared());
+
+        EXPECT_EQ(detail::gtComparisonPreviewSize(*camera, {1200, 1200}), glm::ivec2(600, 400));
+        EXPECT_EQ(detail::gtComparisonPreviewSize(*camera, {300, 300}), glm::ivec2(300, 200));
+
+        const auto render_camera = detail::buildGTRenderCamera(*camera, {300, 200}, glm::mat4(1.0f));
+        ASSERT_TRUE(render_camera.has_value());
+        ASSERT_TRUE(render_camera->intrinsics.has_value());
+        EXPECT_FLOAT_EQ(render_camera->intrinsics->focal_x, 225.0f);
+        EXPECT_FLOAT_EQ(render_camera->intrinsics->focal_y, 230.0f);
+        EXPECT_FLOAT_EQ(render_camera->intrinsics->center_x, 150.0f);
+        EXPECT_FLOAT_EQ(render_camera->intrinsics->center_y, 100.0f);
+    }
+
+    TEST_F(SceneManagerRenderStateTest, CameraUndistortionSurvivesUndoAndRedo) {
+        SceneManager manager;
+        manager.changeContentType(SceneManager::ContentType::Dataset);
+        auto& scene = manager.getScene();
+        const auto group = scene.addCameraGroup("Cameras", lfs::core::NULL_NODE, 3);
+
+        const auto precomputed = makeDistortedCamera(0);
+        precomputed->precompute_undistortion();
+        const auto prepared = makeDistortedCamera(1);
+        prepared->prepare_undistortion();
+        ASSERT_TRUE(prepared->is_undistort_prepared());
+        const auto untouched = makeDistortedCamera(2);
+        ASSERT_FALSE(untouched->is_undistort_precomputed());
+
+        // Also verify undo restore on a radial-only camera with no tangential distortion tensor.
+        const auto radial_only = std::make_shared<lfs::core::Camera>(
+            lfs::core::Tensor::eye(3, lfs::core::Device::CPU),
+            lfs::core::Tensor::zeros({3}, lfs::core::Device::CPU),
+            500.0f, 510.0f, 320.0f, 240.0f,
+            lfs::core::Tensor::from_vector({0.1f, 0.02f}, {2}, lfs::core::Device::CPU),
+            lfs::core::Tensor{},
+            lfs::core::CameraModelType::PINHOLE,
+            "radial_only.png",
+            std::filesystem::path{}, std::filesystem::path{}, 640, 480, 3);
+        ASSERT_FALSE(radial_only->is_undistort_precomputed());
+        {
+            const auto id = scene.addCamera(radial_only->image_name(), group, radial_only);
+            ASSERT_NE(id, lfs::core::NULL_NODE);
+            const auto uuid = scene.getNodeById(id)->uuid;
+            ASSERT_TRUE(manager.removeNodeWithResult(id));
+            ASSERT_TRUE(op::undoHistory().undo().success);
+            const auto* node = scene.getNodeByUuid(uuid);
+            ASSERT_NE(node, nullptr);
+            ASSERT_NE(node->camera, nullptr);
+            EXPECT_TRUE(node->camera->is_undistort_precomputed());
+            EXPECT_FALSE(node->camera->is_undistort_prepared());
+            ASSERT_TRUE(op::undoHistory().redo().success);
+        }
+
+        const auto& solved = precomputed->undistort_params();
+        for (const auto& original : {precomputed, prepared, untouched}) {
+            SCOPED_TRACE(original->uid());
+            const auto id = scene.addCamera(original->image_name(), group, original);
+            ASSERT_NE(id, lfs::core::NULL_NODE);
+            const auto uuid = scene.getNodeById(id)->uuid;
+            const auto removed = manager.removeNodeWithResult(id);
+            ASSERT_TRUE(removed) << removed.error();
+
+            for (int pass = 0; pass < 2; ++pass) {
+                ASSERT_EQ(scene.getNodeByUuid(uuid), nullptr);
+                ASSERT_TRUE(op::undoHistory().undo().success);
+                const auto* node = scene.getNodeByUuid(uuid);
+                ASSERT_NE(node, nullptr);
+                ASSERT_NE(node->camera, nullptr);
+                const auto& restored = *node->camera;
+                EXPECT_NE(node->camera, original);
+                EXPECT_TRUE(restored.is_undistort_precomputed());
+                EXPECT_EQ(restored.is_undistort_prepared(), original->is_undistort_prepared());
+                EXPECT_EQ(restored.camera_width(), original->camera_width());
+                EXPECT_EQ(restored.camera_height(), original->camera_height());
+                EXPECT_EQ(restored.image_width(), original->image_width());
+                EXPECT_EQ(restored.image_height(), original->image_height());
+                EXPECT_FLOAT_EQ(restored.focal_x(), original->focal_x());
+                EXPECT_FLOAT_EQ(restored.focal_y(), original->focal_y());
+                EXPECT_FLOAT_EQ(restored.center_x(), original->center_x());
+                EXPECT_FLOAT_EQ(restored.center_y(), original->center_y());
+                EXPECT_FLOAT_EQ(restored.FoVx(), original->FoVx());
+                EXPECT_FLOAT_EQ(restored.FoVy(), original->FoVy());
+
+                const auto& params = restored.undistort_params();
+                EXPECT_EQ(params.src_width, solved.src_width);
+                EXPECT_EQ(params.src_height, solved.src_height);
+                EXPECT_FLOAT_EQ(params.src_fx, solved.src_fx);
+                EXPECT_FLOAT_EQ(params.src_fy, solved.src_fy);
+                EXPECT_EQ(params.dst_width, solved.dst_width);
+                EXPECT_EQ(params.dst_height, solved.dst_height);
+                EXPECT_FLOAT_EQ(params.dst_fx, solved.dst_fx);
+                EXPECT_FLOAT_EQ(params.dst_fy, solved.dst_fy);
+                EXPECT_FLOAT_EQ(params.dst_cx, solved.dst_cx);
+                EXPECT_FLOAT_EQ(params.dst_cy, solved.dst_cy);
+                ASSERT_TRUE(op::undoHistory().redo().success);
+            }
+        }
+    }
+
     TEST(CameraImageLoadTest, PreviewLoadsCanAvoidMutatingCameraImageDimensions) {
         using lfs::core::Camera;
         using lfs::core::CameraModelType;

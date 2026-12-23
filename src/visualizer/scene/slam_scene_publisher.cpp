@@ -11,6 +11,7 @@
 #include "core/point_cloud.hpp"
 #include "core/scene.hpp"
 #include "gui/status_bar_slam.hpp"
+#include "io/loaders/loader_utils.hpp"
 #include "ipc/view_context.hpp"
 #include "python/python_runtime.hpp"
 #include "rendering/camera_frustum_style.hpp"
@@ -29,6 +30,7 @@
 #include <format>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <slam/session.hpp>
 #include <stdexcept>
@@ -91,7 +93,42 @@ namespace lfs::vis {
             core::CameraLensSpec spec{};
             std::vector<float> radial;
             std::vector<float> tangential;
+            std::optional<std::array<float, 4>> colmap_intrinsics;
+            int colmap_width = 0;
+            int colmap_height = 0;
         };
+
+        [[nodiscard]] std::array<float, 4> resolveSlamCameraIntrinsics(
+            const ResolvedSlamLens& resolved,
+            const slam::CameraSample& pose,
+            const slam::Snapshot& snap,
+            const int width,
+            const int height,
+            const int base_w,
+            const int base_h) {
+            if (resolved.colmap_intrinsics) {
+                auto intrinsics = *resolved.colmap_intrinsics;
+                if (resolved.colmap_width > 0 && resolved.colmap_height > 0 &&
+                    (width != resolved.colmap_width || height != resolved.colmap_height)) {
+                    const double sx = static_cast<double>(width) / static_cast<double>(resolved.colmap_width);
+                    const double sy = static_cast<double>(height) / static_cast<double>(resolved.colmap_height);
+                    intrinsics[0] = static_cast<float>(static_cast<double>(intrinsics[0]) * sx);
+                    intrinsics[1] = static_cast<float>(static_cast<double>(intrinsics[1]) * sy);
+                    intrinsics[2] = static_cast<float>(static_cast<double>(intrinsics[2]) * sx);
+                    intrinsics[3] = static_cast<float>(static_cast<double>(intrinsics[3]) * sy);
+                }
+                return intrinsics;
+            }
+            const bool per_lens = pose.fx > 0 && pose.fy > 0;
+            const double sx = static_cast<double>(width) / static_cast<double>(std::max(base_w, 1));
+            const double sy = static_cast<double>(height) / static_cast<double>(std::max(base_h, 1));
+            return {
+                static_cast<float>(per_lens ? pose.fx : snap.fx * sx),
+                static_cast<float>(per_lens ? pose.fy : snap.fy * sy),
+                static_cast<float>(per_lens ? pose.cx : (snap.cx + 0.5) * sx - 0.5),
+                static_cast<float>(per_lens ? pose.cy : (snap.cy + 0.5) * sy - 0.5),
+            };
+        }
 
         [[nodiscard]] ResolvedSlamLens resolveSlamSampleLens(
             const slam::CameraSample* const sample,
@@ -100,7 +137,7 @@ namespace lfs::vis {
             const bool fallback_fisheye = latest && latest->fisheye;
             const int colmap_id = sample ? sample->colmap_model_id : 0;
             out.model_type = colmap_id > 0
-                                 ? core::cameraModelTypeFromColmapId(colmap_id, fallback_fisheye)
+                                 ? core::cameraModelTypeFromColmapId(colmap_id, false)
                                  : (fallback_fisheye ? core::CameraModelType::FISHEYE : core::CameraModelType::PINHOLE);
 
             int width = (sample && sample->image_width > 0)
@@ -125,47 +162,95 @@ namespace lfs::vis {
             std::array<float, 12> dist{};
             int num_dist = 0;
 
+            auto keep_if_nonzero = [](std::vector<float> values) -> std::vector<float> {
+                const bool nonzero = std::ranges::any_of(values, [](const float v) { return v != 0.0f; });
+                if (!nonzero)
+                    values.clear();
+                return values;
+            };
+
             if (sample && sample->colmap_model_id > 0 && !sample->colmap_params.empty()) {
                 if (sample->colmap_width > 0 && sample->colmap_height > 0) {
                     width = sample->colmap_width;
                     height = sample->colmap_height;
                 }
                 const auto& p = sample->colmap_params;
-                if ((sample->colmap_model_id == 5 || sample->colmap_model_id == 10) && p.size() >= 4) {
+                bool parsed_colmap_intrinsics = false;
+                if ((sample->colmap_model_id == 1 || sample->colmap_model_id == 4 ||
+                     sample->colmap_model_id == 5 || sample->colmap_model_id == 6 ||
+                     sample->colmap_model_id == 10) &&
+                    p.size() >= 4) {
                     fx = static_cast<float>(p[0]);
                     fy = static_cast<float>(p[1]);
                     cx = static_cast<float>(p[2]);
                     cy = static_cast<float>(p[3]);
-                } else if ((sample->colmap_model_id == 8 || sample->colmap_model_id == 9) && p.size() >= 3) {
+                    parsed_colmap_intrinsics = true;
+                } else if ((sample->colmap_model_id == 2 || sample->colmap_model_id == 3 ||
+                            sample->colmap_model_id == 8 || sample->colmap_model_id == 9) &&
+                           p.size() >= 3) {
                     fx = static_cast<float>(p[0]);
                     fy = static_cast<float>(p[0]);
                     cx = static_cast<float>(p[1]);
                     cy = static_cast<float>(p[2]);
+                    parsed_colmap_intrinsics = true;
+                }
+                if (parsed_colmap_intrinsics &&
+                    std::isfinite(fx) && fx > 0.0f &&
+                    std::isfinite(fy) && fy > 0.0f &&
+                    std::isfinite(cx) && std::isfinite(cy)) {
+                    out.colmap_intrinsics = {fx, fy, cx, cy};
+                    out.colmap_width = width;
+                    out.colmap_height = height;
                 }
                 num_dist = core::packColmapCameraDistortion(
                     sample->colmap_model_id,
                     std::span<const double>(p.data(), p.size()),
                     dist);
 
-                if (sample->colmap_model_id == 5 && p.size() >= 8) {
-                    out.radial = {
-                        static_cast<float>(p[4]), static_cast<float>(p[5]),
-                        static_cast<float>(p[6]), static_cast<float>(p[7])};
-                } else if (sample->colmap_model_id == 10 && p.size() >= 12) {
-                    out.radial = {
-                        static_cast<float>(p[4]), static_cast<float>(p[5]),
-                        static_cast<float>(p[8]), static_cast<float>(p[9])};
-                    out.tangential = {
-                        static_cast<float>(p[6]), static_cast<float>(p[7]),
-                        static_cast<float>(p[10]), static_cast<float>(p[11])};
-                } else if (sample->colmap_model_id == 8 && p.size() >= 4) {
-                    out.radial = {static_cast<float>(p[3])};
-                } else if (sample->colmap_model_id == 9 && p.size() >= 5) {
-                    out.radial = {static_cast<float>(p[3]), static_cast<float>(p[4])};
+                if (out.colmap_intrinsics) {
+                    if (sample->colmap_model_id == 2 && p.size() >= 4) {
+                        out.radial = keep_if_nonzero({static_cast<float>(p[3])});
+                    } else if (sample->colmap_model_id == 3 && p.size() >= 5) {
+                        out.radial = keep_if_nonzero({static_cast<float>(p[3]), static_cast<float>(p[4])});
+                    } else if (sample->colmap_model_id == 4 && p.size() >= 8) {
+                        out.radial = keep_if_nonzero({static_cast<float>(p[4]), static_cast<float>(p[5])});
+                        out.tangential = keep_if_nonzero({static_cast<float>(p[6]), static_cast<float>(p[7])});
+                    } else if (sample->colmap_model_id == 6 && p.size() >= 12) {
+                        out.radial = keep_if_nonzero({static_cast<float>(p[4]), static_cast<float>(p[5]),
+                                                      static_cast<float>(p[8]), static_cast<float>(p[9]),
+                                                      static_cast<float>(p[10]), static_cast<float>(p[11])});
+                        out.tangential = keep_if_nonzero({static_cast<float>(p[6]), static_cast<float>(p[7])});
+                    } else if (sample->colmap_model_id == 5 && p.size() >= 8) {
+                        out.radial = {
+                            static_cast<float>(p[4]), static_cast<float>(p[5]),
+                            static_cast<float>(p[6]), static_cast<float>(p[7])};
+                    } else if (sample->colmap_model_id == 10 && p.size() >= 12) {
+                        out.radial = {
+                            static_cast<float>(p[4]), static_cast<float>(p[5]),
+                            static_cast<float>(p[8]), static_cast<float>(p[9])};
+                        out.tangential = {
+                            static_cast<float>(p[6]), static_cast<float>(p[7]),
+                            static_cast<float>(p[10]), static_cast<float>(p[11])};
+                    } else if (sample->colmap_model_id == 8 && p.size() >= 4) {
+                        out.radial = {static_cast<float>(p[3])};
+                    } else if (sample->colmap_model_id == 9 && p.size() >= 5) {
+                        out.radial = {static_cast<float>(p[3]), static_cast<float>(p[4])};
+                    }
                 }
             } else if (latest) {
-                out.radial.assign(latest->radial_distortion.begin(), latest->radial_distortion.end());
+                const std::size_t max_radial =
+                    out.model_type == core::CameraModelType::PINHOLE
+                        ? std::min<std::size_t>(latest->radial_distortion.size(), 3)
+                        : latest->radial_distortion.size();
+                out.radial.assign(latest->radial_distortion.begin(),
+                                  latest->radial_distortion.begin() + static_cast<std::ptrdiff_t>(max_radial));
                 out.tangential.assign(latest->tangential_distortion.begin(), latest->tangential_distortion.end());
+                if (out.model_type == core::CameraModelType::PINHOLE) {
+                    out.radial = keep_if_nonzero(std::move(out.radial));
+                    out.tangential = keep_if_nonzero(std::move(out.tangential));
+                } else if (out.model_type == core::CameraModelType::FISHEYE) {
+                    out.tangential = keep_if_nonzero(std::move(out.tangential));
+                }
                 num_dist = core::packCameraDistortion(
                     out.model_type,
                     std::span<const float>(out.radial),
@@ -189,6 +274,17 @@ namespace lfs::vis {
                 0.0f,
                 explicit_theta_max);
             return out;
+        }
+
+        // Self-calibration can refine the lens with every snapshot, so the solved calibrations stay bounded.
+        void adoptSlamUndistortion(core::Camera& camera) {
+            constexpr std::size_t kMaxCalibrations = 64;
+            static std::mutex mutex;
+            static lfs::io::UndistortionCache undistortions;
+            const std::lock_guard lock(mutex);
+            if (undistortions.size() >= kMaxCalibrations)
+                undistortions.clear();
+            undistortions.adopt(camera);
         }
 
         bool exactPoseEqual(const slam::CameraSample& a, const slam::CameraSample& b) {
@@ -2180,12 +2276,11 @@ namespace lfs::vis {
                     const int uid = next_camera_uid_++;
                     const int width = pose.image_width ? pose.image_width : s->image_width;
                     const int height = pose.image_height ? pose.image_height : s->image_height;
-                    const double sx = static_cast<double>(width) / static_cast<double>(s->image_width);
-                    const double sy = static_cast<double>(height) / static_cast<double>(s->image_height);
                     const std::string image_name =
                         "zz_live_lens" + std::to_string(pose.lens_index + 1) + ".jpg";
-                    const bool per_lens = pose.fx > 0 && pose.fy > 0;
                     const auto resolved = resolveSlamSampleLens(&pose, s.get());
+                    const auto [cam_fx, cam_fy, cam_cx, cam_cy] = resolveSlamCameraIntrinsics(
+                        resolved, pose, *s, width, height, s->image_width, s->image_height);
                     core::Tensor radial_tensor =
                         resolved.radial.empty()
                             ? core::Tensor::empty({0}, core::Device::CPU, core::DataType::Float32)
@@ -2197,15 +2292,13 @@ namespace lfs::vis {
                                   resolved.tangential, {resolved.tangential.size()}, core::Device::CPU);
                     auto camera = std::make_shared<core::Camera>(
                         std::move(r), std::move(t),
-                        static_cast<float>(per_lens ? pose.fx : s->fx * sx),
-                        static_cast<float>(per_lens ? pose.fy : s->fy * sy),
-                        static_cast<float>(per_lens ? pose.cx : (s->cx + 0.5) * sx - 0.5),
-                        static_cast<float>(per_lens ? pose.cy : (s->cy + 0.5) * sy - 0.5),
+                        cam_fx, cam_fy, cam_cx, cam_cy,
                         std::move(radial_tensor),
                         std::move(tangential_tensor),
                         resolved.model_type,
                         image_name, pose.image_path, std::filesystem::path{}, width, height, uid);
                     camera->set_has_image(!pose.image_path.empty());
+                    adoptSlamUndistortion(*camera);
                     const auto id = scene->addCamera(
                         camera_name, group->id, std::move(camera), false);
                     camera_node = scene->getNodeById(id);
@@ -2423,10 +2516,9 @@ namespace lfs::vis {
                         const int uid = next_camera_uid_++;
                         const int width = pose.image_width > 0 ? pose.image_width : base_w;
                         const int height = pose.image_height > 0 ? pose.image_height : base_h;
-                        const double sx = static_cast<double>(width) / static_cast<double>(base_w);
-                        const double sy = static_cast<double>(height) / static_cast<double>(base_h);
-                        const bool per_lens = pose.fx > 0 && pose.fy > 0;
                         const auto resolved = resolveSlamSampleLens(&pose, latest.get());
+                        const auto [cam_fx, cam_fy, cam_cx, cam_cy] = resolveSlamCameraIntrinsics(
+                            resolved, pose, *latest, width, height, base_w, base_h);
                         core::Tensor radial_tensor =
                             resolved.radial.empty()
                                 ? core::Tensor::empty({0}, core::Device::CPU, core::DataType::Float32)
@@ -2442,15 +2534,13 @@ namespace lfs::vis {
                                              : core::path_to_utf8(img_path.filename());
                         auto camera = std::make_shared<core::Camera>(
                             std::move(r), std::move(t),
-                            static_cast<float>(per_lens ? pose.fx : latest->fx * sx),
-                            static_cast<float>(per_lens ? pose.fy : latest->fy * sy),
-                            static_cast<float>(per_lens ? pose.cx : (latest->cx + 0.5) * sx - 0.5),
-                            static_cast<float>(per_lens ? pose.cy : (latest->cy + 0.5) * sy - 0.5),
+                            cam_fx, cam_fy, cam_cx, cam_cy,
                             std::move(radial_tensor),
                             std::move(tangential_tensor),
                             resolved.model_type,
                             image_name, img_path, std::filesystem::path{}, width, height, uid);
                         camera->set_has_image(!img_path.empty());
+                        adoptSlamUndistortion(*camera);
                         // Re-fetch group because addCamera can reallocate node storage.
                         group = scene->getNodeByUuid(cameras_);
                         if (!group)

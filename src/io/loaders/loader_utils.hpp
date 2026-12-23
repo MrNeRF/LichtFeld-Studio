@@ -5,6 +5,8 @@
 #pragma once
 
 #include "core/camera.hpp"
+#include "core/camera_distortion_layout.hpp"
+#include "core/cuda/undistort/undistort.hpp"
 #include "core/image_io.hpp"
 #include "core/logger.hpp"
 #include "core/path_utils.hpp"
@@ -286,6 +288,74 @@ namespace lfs::io {
         };
     }
 
+    // Model, grid, intrinsics and lens coefficients: everything the undistortion of a camera depends on.
+    using UndistortionKey = std::tuple<lfs::core::CameraModelType, int, int, float, float, float, float,
+                                       std::vector<float>, std::vector<float>>;
+
+    // Empty when the camera has no lens to correct, already carries an undistortion, or has a calibration the solver
+    // cannot take. A key holds only finite values, so keys are totally ordered.
+    inline std::optional<UndistortionKey> undistortion_key(const lfs::core::Camera& camera) {
+        if (camera.is_undistort_precomputed() || !camera.has_distortion() ||
+            camera.camera_model_type() == lfs::core::CameraModelType::ORTHO)
+            return std::nullopt;
+
+        const auto finite = [](const float value) { return std::isfinite(value); };
+        const auto read_coefficients = [](const lfs::core::Tensor& tensor,
+                                          std::vector<float>& out) -> bool {
+            out.clear();
+            if (!tensor.is_valid() || tensor.numel() == 0)
+                return true;
+            if (tensor.dtype() != lfs::core::DataType::Float32 || tensor.ndim() != 1)
+                return false;
+            out = tensor.to_vector();
+            return true;
+        };
+        std::vector<float> radial;
+        std::vector<float> tangential;
+        if (!read_coefficients(camera.radial_distortion(), radial) ||
+            !read_coefficients(camera.tangential_distortion(), tangential))
+            return std::nullopt;
+        if (camera.camera_width() <= 0 || camera.camera_height() <= 0 ||
+            !finite(camera.focal_x()) || !finite(camera.focal_y()) ||
+            camera.focal_x() <= 0.0f || camera.focal_y() <= 0.0f ||
+            !finite(camera.center_x()) || !finite(camera.center_y()) ||
+            !std::ranges::all_of(radial, finite) || !std::ranges::all_of(tangential, finite) ||
+            lfs::core::undistortion_layout_error(camera.camera_model_type(), radial, tangential) != nullptr)
+            return std::nullopt;
+
+        return UndistortionKey{camera.camera_model_type(), camera.camera_width(), camera.camera_height(),
+                               camera.focal_x(), camera.focal_y(), camera.center_x(), camera.center_y(),
+                               std::move(radial), std::move(tangential)};
+    }
+
+    // Solves each calibration once and shares the result between its cameras. The cameras are not prepared, so they
+    // keep their source lens for training while previews can undistort the photograph.
+    class UndistortionCache {
+    public:
+        void adopt(lfs::core::Camera& camera) {
+            const auto key = undistortion_key(camera);
+            if (!key)
+                return;
+            auto solved = solved_.find(*key);
+            if (solved == solved_.end()) {
+                solved = solved_.emplace(*key, lfs::core::compute_undistort_params(
+                                                   camera.focal_x(), camera.focal_y(),
+                                                   camera.center_x(), camera.center_y(),
+                                                   camera.camera_width(), camera.camera_height(),
+                                                   camera.radial_distortion(), camera.tangential_distortion(),
+                                                   camera.camera_model_type()))
+                             .first;
+            }
+            camera.adopt_undistortion(solved->second);
+        }
+
+        [[nodiscard]] std::size_t size() const noexcept { return solved_.size(); }
+        void clear() noexcept { solved_.clear(); }
+
+    private:
+        std::map<UndistortionKey, lfs::core::UndistortParams> solved_;
+    };
+
     // Build Camera objects from parsed CameraData, associating and validating optional
     // mask, depth, and normal sidecars relative to base_path.
     inline Result<std::vector<std::shared_ptr<lfs::core::Camera>>> build_cameras_with_sidecars(
@@ -316,6 +386,7 @@ namespace lfs::io {
         NormalDirCache normal_cache(base_path, options.cancel_requested);
 
         PriorResolutionSummary prior_resolutions;
+        UndistortionCache undistortions;
         std::vector<std::shared_ptr<lfs::core::Camera>> cameras;
         cameras.reserve(camera_infos.size());
 
@@ -522,6 +593,7 @@ namespace lfs::io {
                 normal_path);
             cam->set_prior_sizes(depth_size, normal_size);
             cam->set_has_image(info._has_image);
+            undistortions.adopt(*cam);
             cameras.push_back(std::move(cam));
         }
 

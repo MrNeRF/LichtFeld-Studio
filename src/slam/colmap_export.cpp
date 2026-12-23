@@ -33,6 +33,7 @@
 #include <io/cache_image_loader.hpp>
 #include <io/colmap_writer.hpp>
 #include <io/exporter.hpp>
+#include <io/loaders/loader_utils.hpp>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -4328,6 +4329,7 @@ namespace lfs::slam {
         std::vector<io::ColmapBinaryCameraRecord> persistent_cameras;
         std::vector<io::ColmapBinaryImageRecord> persistent_images;
         std::map<std::tuple<uint32_t, int, int>, uint32_t> persistent_camera_ids;
+        io::UndistortionCache undistortions;
         glm::dvec3 cam_centroid(0.0);
         glm::dvec3 cam_min(std::numeric_limits<double>::infinity());
         glm::dvec3 cam_max(-std::numeric_limits<double>::infinity());
@@ -4595,6 +4597,7 @@ namespace lfs::slam {
                 actual_h,
                 static_cast<int>(out_cameras.size()),
                 static_cast<int>(img.camera_id));
+            undistortions.adopt(*cam_obj);
             if (in_memory_mask.is_valid())
                 cam_obj->set_mask_tensor(std::move(in_memory_mask));
             if (deferred_frame_mask)

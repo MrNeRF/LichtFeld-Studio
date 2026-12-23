@@ -5356,6 +5356,7 @@ namespace lfs::io {
 
             std::vector<std::shared_ptr<Camera>> cameras;
             cameras.reserve(images.size());
+            UndistortionCache undistortions;
 
             std::vector<float> camera_positions;
             camera_positions.reserve(images.size() * 3);
@@ -5553,6 +5554,7 @@ namespace lfs::io {
                     cam_data.width,
                     cam_data.height,
                     first_uid + static_cast<int>(cameras.size()));
+                undistortions.adopt(*camera);
 
                 cameras.push_back(std::move(camera));
             }
