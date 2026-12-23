@@ -36,6 +36,64 @@ namespace gsplat_lfs {
                 rays[i * 3u + static_cast<size_t>(c)] = ray.valid_flag ? ray.ray_dir[c] * scale : nanf("");
         }
 
+        // The same rays from cached octahedral camera rays.
+        __global__ void rays_from_oct_kernel(const float2* camera_rays_oct, float* rays, size_t pixels,
+                                             CameraModelType model) {
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            if (i >= pixels)
+                return;
+            const CameraRay ray = decode_camera_ray_oct(camera_rays_oct[i]);
+            const float scale = model == CameraModelType::PINHOLE ? 1.f / ray.ray_dir.z : 1.f;
+            for (int c = 0; c < 3; ++c)
+                rays[i * 3u + static_cast<size_t>(c)] = ray.valid_flag ? ray.ray_dir[c] * scale : nanf("");
+        }
+
+        // Device scratch of launch_precompute_camera_rays_oct.
+        struct UnprojPrecompScratch {
+            CameraUnprojPrecomp pc;
+            int32_t needs_fallback; // nonzero once the fast kernel leaves a pixel unsolved
+        };
+
+        __global__ void init_unproj_precomp_kernel(UnprojPrecompScratch* scratch, const float* K,
+                                                   CameraModelType model, const float* radial,
+                                                   const float* tangential, const float* thin_prism,
+                                                   uint32_t w, uint32_t h) {
+            const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+            init_camera_unproj_precomp(scratch->pc, model, w, h, identity, K, radial, tangential, thin_prism);
+            scratch->needs_fallback = 0;
+        }
+
+        // Solves every pixel that needs no iterative model solver and marks the others.
+        __global__ void camera_rays_oct_fast_kernel(UnprojPrecompScratch* scratch, float2* oct_out,
+                                                    uint32_t w, uint32_t pixels) {
+            __shared__ CameraUnprojPrecomp pc;
+            if (threadIdx.x == 0)
+                pc = scratch->pc;
+            __syncthreads();
+            const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+            bool certified = true;
+            if (i < pixels) {
+                const CameraRay ray = camera_ray_precomp_fast(
+                    pc, float(i % w) + 0.5f, float(i / w) + 0.5f, certified);
+                oct_out[i] = certified ? encode_camera_ray_oct(ray)
+                                       : make_float2(__uint_as_float(kOctUncertifiedBits), 0.f);
+            }
+            if (__syncthreads_or(!certified) && threadIdx.x == 0)
+                scratch->needs_fallback = 1;
+        }
+
+        // Solves the marked pixels with the camera models' own solvers.
+        __global__ void camera_rays_oct_fallback_kernel(const UnprojPrecompScratch* scratch, float2* oct_out,
+                                                        uint32_t w, uint32_t pixels) {
+            if (scratch->needs_fallback == 0)
+                return;
+            const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+            if (i >= pixels || __float_as_uint(oct_out[i].x) != kOctUncertifiedBits)
+                return;
+            oct_out[i] = encode_camera_ray_oct(
+                camera_ray_precomp(scratch->pc, float(i % w) + 0.5f, float(i / w) + 0.5f));
+        }
+
         __device__ bool tile_selected(const uint32_t tile_id, const TileRange tiles, const bool* masks) {
             if (tiles.end != UINT32_MAX && (tile_id < tiles.begin || tile_id >= tiles.end))
                 return false;
@@ -218,13 +276,40 @@ namespace gsplat_lfs {
     }
     void geometry_camera_rays(float* rays, uint32_t w, uint32_t h, const float* K,
                               CameraModelType model, const float* radial, const float* tangential,
-                              const float* thin_prism, cudaStream_t stream) {
+                              const float* thin_prism, cudaStream_t stream,
+                              const float2* camera_rays_oct) {
         if (!w || !h)
             return;
         const uint64_t pixels = static_cast<uint64_t>(w) * h;
         const uint32_t blocks = static_cast<uint32_t>((pixels + 255u) / 256u);
+        if (camera_rays_oct != nullptr) {
+            rays_from_oct_kernel<<<blocks, 256, 0, stream>>>(camera_rays_oct, rays, pixels, model);
+            LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.rays_from_oct");
+            return;
+        }
         rays_kernel<<<blocks, 256, 0, stream>>>(rays, w, h, K, model, radial, tangential, thin_prism);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.rays");
+    }
+    void launch_precompute_camera_rays_oct(const float* K, CameraModelType model, const float* radial,
+                                           const float* tangential, const float* thin_prism,
+                                           uint32_t w, uint32_t h, float2* oct_out, cudaStream_t stream) {
+        if (!w || !h)
+            return;
+        LFS_ASSERT_MSG(static_cast<uint64_t>(w) * h <= static_cast<uint64_t>(INT32_MAX),
+                       "gsplat image pixel count exceeds INT32_MAX");
+        const uint32_t pixels = w * h;
+        const uint32_t blocks = (pixels + 255u) / 256u;
+        // Dedicated stream-ordered scratch avoids cross-stream hazards with the TLS ray workspace.
+        ExactAsyncDeviceBuffer scratch_buf(
+            sizeof(UnprojPrecompScratch), stream, "rasterizer.gsplat.ray_precomp_scratch");
+        auto* const scratch = scratch_buf.as<UnprojPrecompScratch>();
+        init_unproj_precomp_kernel<<<1, 1, 0, stream>>>(scratch, K, model, radial, tangential, thin_prism, w, h);
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.camera_rays_oct.init");
+        camera_rays_oct_fast_kernel<<<blocks, 256, 0, stream>>>(scratch, oct_out, w, pixels);
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.camera_rays_oct.fast");
+        // Always launched: reading needs_fallback on the host would cost a synchronization.
+        camera_rays_oct_fallback_kernel<<<blocks, 256, 0, stream>>>(scratch, oct_out, w, pixels);
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.camera_rays_oct.fallback");
     }
     void launch_precompute_world_rays_fwd(const float* viewmats, const float* Ks, CameraModelType model,
                                           const float* radial, const float* tangential, const float* thin_prism,

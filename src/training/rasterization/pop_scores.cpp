@@ -135,9 +135,14 @@ namespace lfs::training {
             ctx.tile_size,
             ctx.channels,
             ctx.camera_model,
-            {}};
+            {},
+            nullptr};
         const auto stream = core::prepare_inputs_for_stream({&scores, &ctx.means, &ctx.quats, &ctx.scales, &ctx.opacities}, ctx.stream ? ctx.stream : core::getCurrentCUDAStream());
         prepare_background(ctx.bg_color, ctx.bg_image, stream);
+        if (ctx.camera_rays_oct_ref) {
+            ctx.camera_rays_oct_ref->prepare_for_stream(stream);
+            inputs.camera_rays_oct = ctx.camera_rays_oct_ref->data();
+        }
         if (!batched) {
             gsplat_lfs::launch_pop_scores(inputs, reinterpret_cast<double*>(scores.data_ptr()), stream);
             gsplat_lfs::record_intersect_scratch_use(stream);

@@ -20,12 +20,14 @@
 #include "training/kernels/grad_alpha.hpp"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <climits>
 #include <cmath>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <format>
+#include <span>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 #include <string_view>
@@ -1119,8 +1121,20 @@ namespace lfs::training {
             const float* tangential_ptr = nullptr;
             const float* thin_prism_ptr = nullptr;
 
-            auto upload_fixed_dist = [&](const core::Tensor& src, const size_t fixed_size,
-                                         core::Tensor& dest) {
+            // Key of the cached camera-space rays. Coefficients that already live on the device
+            // would need a synchronizing read back, so such cameras are not cached.
+            gsplat_lfs::CameraRayCacheKey ray_key{
+                .model = camera_model,
+                .width = image_width,
+                .height = image_height,
+                .k_bits = {std::bit_cast<uint32_t>(k00), std::bit_cast<uint32_t>(k11),
+                           std::bit_cast<uint32_t>(k02), std::bit_cast<uint32_t>(k12)}};
+            bool can_cache_camera_rays = true;
+
+            // key_bits receives the uploaded coefficients, one per uploaded float.
+            auto upload_fixed_dist = [&](const core::Tensor& src, core::Tensor& dest,
+                                         const std::span<uint32_t> key_bits, uint8_t& key_present) {
+                const size_t fixed_size = key_bits.size();
                 if (!src.is_valid() || src.numel() == 0) {
                     dest = {};
                     return;
@@ -1130,6 +1144,10 @@ namespace lfs::training {
                     throw std::runtime_error("Invalid camera distortion coefficient tensor");
                 }
                 const size_t copy_n = src.numel();
+                key_present = 1;
+                if (src.device() != core::Device::CPU) {
+                    can_cache_camera_rays = false;
+                }
                 if (src.device() == core::Device::CUDA && src.is_contiguous() &&
                     copy_n == fixed_size) {
                     dest = src;
@@ -1147,6 +1165,7 @@ namespace lfs::training {
                 }
                 std::array<float, 6> padded{};
                 std::memcpy(padded.data(), host.ptr<float>(), copy_n * sizeof(float));
+                std::memcpy(key_bits.data(), padded.data(), key_bits.size_bytes());
                 gsplat_thread_caches.staging.copy_to(
                     dest, padded.data(), fixed_size, fwd_stream);
             };
@@ -1159,7 +1178,8 @@ namespace lfs::training {
                             throw std::runtime_error(
                                 "Thin-prism fisheye requires four radial coefficients");
                         }
-                        upload_fixed_dist(radial_dist, 4, gsplat_thread_caches.radial);
+                        upload_fixed_dist(radial_dist, gsplat_thread_caches.radial,
+                                          std::span(ray_key.radial_bits).first<4>(), ray_key.has_radial);
                         radial_cuda = gsplat_thread_caches.radial;
                     }
                     if (tangential_dist.is_valid() && tangential_dist.numel() > 0) {
@@ -1167,13 +1187,15 @@ namespace lfs::training {
                             throw std::runtime_error(
                                 "Thin-prism fisheye requires four tangential and prism coefficients");
                         }
-                        upload_fixed_dist(tangential_dist, 4, gsplat_thread_caches.thin_prism);
+                        upload_fixed_dist(tangential_dist, gsplat_thread_caches.thin_prism,
+                                          ray_key.thin_prism_bits, ray_key.has_thin_prism);
                         thin_prism_cuda = gsplat_thread_caches.thin_prism;
                     }
                     break;
                 case CameraModelType::FISHEYE:
                     if (radial_dist.is_valid() && radial_dist.numel() > 0) {
-                        upload_fixed_dist(radial_dist, 4, gsplat_thread_caches.radial);
+                        upload_fixed_dist(radial_dist, gsplat_thread_caches.radial,
+                                          std::span(ray_key.radial_bits).first<4>(), ray_key.has_radial);
                         radial_cuda = gsplat_thread_caches.radial;
                     }
                     break;
@@ -1184,7 +1206,8 @@ namespace lfs::training {
                             throw std::runtime_error(
                                 "Pinhole cameras require at most three polynomial radial coefficients or six rational radial coefficients");
                         }
-                        upload_fixed_dist(radial_dist, 6, gsplat_thread_caches.radial);
+                        upload_fixed_dist(radial_dist, gsplat_thread_caches.radial,
+                                          ray_key.radial_bits, ray_key.has_radial);
                         radial_cuda = gsplat_thread_caches.radial;
                     }
                     if (tangential_dist.is_valid() && tangential_dist.numel() > 0) {
@@ -1192,7 +1215,8 @@ namespace lfs::training {
                             throw std::runtime_error(
                                 "Pinhole cameras require two tangential coefficients");
                         }
-                        upload_fixed_dist(tangential_dist, 2, gsplat_thread_caches.tangential);
+                        upload_fixed_dist(tangential_dist, gsplat_thread_caches.tangential,
+                                          ray_key.tangential_bits, ray_key.has_tangential);
                         tangential_cuda = gsplat_thread_caches.tangential;
                     }
                     break;
@@ -1374,6 +1398,19 @@ namespace lfs::training {
                 .max_auto_tile_size = tuner_plan.max_auto_tile_size,
                 .exact_sort_capacity = tuner_plan.exact_sort_capacity};
 
+            // Camera-space rays depend on the intrinsics alone, so views of one camera share them.
+            // Perfect pinhole rays are cheaper to compute than to read.
+            std::shared_ptr<const gsplat_lfs::CameraRayOctEntry> camera_rays_oct_ref;
+            const bool perfect_pinhole = camera_model == CameraModelType::PINHOLE &&
+                                         !radial_ptr && !tangential_ptr && !thin_prism_ptr;
+            if (can_cache_camera_rays && !perfect_pinhole) {
+                LFS_CUDA_CHECK(cudaGetDevice(&ray_key.device));
+                camera_rays_oct_ref = gsplat_lfs::ensure_gsplat_camera_rays_oct(
+                    ray_key, K_ptr, radial_ptr, tangential_ptr, thin_prism_ptr, fwd_stream);
+            }
+            const float2* const camera_rays_oct_ptr =
+                camera_rays_oct_ref ? camera_rays_oct_ref->data() : nullptr;
+
             // Call raw pointer forward API
             gsplat_lfs::rasterize_from_world_with_sh_fwd(
                 means_ptr,
@@ -1410,7 +1447,7 @@ namespace lfs::training {
                 tangential_ptr,
                 thin_prism_ptr,
                 result,
-                fwd_stream, sh_value_bounds, surface_depth);
+                fwd_stream, sh_value_bounds, surface_depth, camera_rays_oct_ptr);
             // isect_ids / flatten_ids are borrowed from the TLS VMM cache —
             // never transfer ownership or free on error paths.
             const uint32_t active_tile_size =
@@ -1473,7 +1510,8 @@ namespace lfs::training {
                 ctx.camera_rays = rays;
                 ctx.camera_rays.set_stream(fwd_stream);
                 gsplat_lfs::geometry_camera_rays(ctx.camera_rays.ptr<float>(), W, H, K_ptr,
-                                                 camera_model, radial_ptr, tangential_ptr, thin_prism_ptr, fwd_stream);
+                                                 camera_model, radial_ptr, tangential_ptr, thin_prism_ptr, fwd_stream,
+                                                 camera_rays_oct_ptr);
             }
 
             // Store raw pointers directly (arena memory stays valid until end_frame)
@@ -1528,6 +1566,7 @@ namespace lfs::training {
             ctx.radial_cuda = radial_cuda;
             ctx.tangential_cuda = tangential_cuda;
             ctx.thin_prism_cuda = thin_prism_cuda;
+            ctx.camera_rays_oct_ref = std::move(camera_rays_oct_ref);
 
             // Save settings
             ctx.N = N;
@@ -1798,6 +1837,12 @@ namespace lfs::training {
                 }
             }
 
+            const float2* camera_rays_oct_ptr = nullptr;
+            if (ctx.camera_rays_oct_ref) {
+                ctx.camera_rays_oct_ref->prepare_for_stream(stream);
+                camera_rays_oct_ptr = ctx.camera_rays_oct_ref->data();
+            }
+
             // Call backward with raw pointers
             gsplat_lfs::rasterize_from_world_with_sh_bwd(
                 ctx.means.ptr<float>(),
@@ -1860,7 +1905,7 @@ namespace lfs::training {
                 edge_score_out_ptr,
                 stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads,
                 ctx.surface_depth, value_only_geometry_grad, ctx.conics_ptr,
-                ctx.tuner_exact_sort_capacity);
+                ctx.tuner_exact_sort_capacity, camera_rays_oct_ptr);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             if (!stage_temporal)
@@ -1964,7 +2009,6 @@ namespace lfs::training {
         const bool g_gsplat_tls_release_hook_registered = [] {
             lfs::core::register_gpu_pre_shutdown_hook([]() noexcept {
                 (void)release_gsplat_rasterizer_thread_local_caches();
-                (void)gsplat_lfs::release_gsplat_ray_workspace();
                 (void)gsplat_lfs::release_intersect_thread_local_cache();
             });
             return true;

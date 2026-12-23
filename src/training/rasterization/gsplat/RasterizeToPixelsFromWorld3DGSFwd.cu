@@ -20,9 +20,10 @@ namespace gsplat_lfs {
     // Forward Kernel
     ////////////////////////////////////////////////////////////////
 
-    // Rays come from one of three places: computed inline (kPerfectPinhole), left in the render
-    // targets by launch_precompute_world_rays_fwd (global shutter), or read from a row band
-    // (rolling shutter, ray_o_band != nullptr).
+    // Rays come from one of four places: computed inline (kPerfectPinhole), decoded from cached
+    // camera rays (global shutter, camera_rays_oct != nullptr), left in the render targets by
+    // launch_precompute_world_rays_fwd (global shutter), or read from a row band (rolling
+    // shutter, ray_o_band != nullptr).
     // kStagedOrigin: three channels and one origin per camera, so gro is staged once per gaussian.
     // kMipFilter is a template parameter so the unfiltered kernel carries none of the filter's code.
     template <uint32_t CDIM, typename scalar_t, bool kPerfectPinhole, bool kStagedOrigin, bool kBatched, bool kMipFilter>
@@ -54,6 +55,8 @@ namespace gsplat_lfs {
         const uint32_t block_y_offset,         // first block row of this launch
         const float4* __restrict__ ray_d_band, // [band rows, image_width] direction, validity
         const float4* __restrict__ ray_o_band, // [band rows, image_width] origin
+        // global-shutter camera rays, octahedral
+        const float2* __restrict__ camera_rays_oct, // [image_height, image_width] or nullptr
         // intersections
         const int32_t* __restrict__ tile_offsets, // [C, tile_height, tile_width]
         const int32_t* __restrict__ flatten_ids,  // [n_isects]
@@ -143,6 +146,10 @@ namespace gsplat_lfs {
             if constexpr (kPerfectPinhole) {
                 const CameraRay camera_ray =
                     perfect_pinhole_camera_ray(s_pose, (float)j + 0.5f, (float)i + 0.5f);
+                ray_d = s_pose.to_world(camera_ray.ray_dir);
+                ray_valid = camera_ray.valid_flag;
+            } else if (camera_rays_oct != nullptr) {
+                const CameraRay camera_ray = decode_camera_ray_oct(camera_rays_oct[pix_id]);
                 ray_d = s_pose.to_world(camera_ray.ray_dir);
                 ray_valid = camera_ray.valid_flag;
             } else if (shared_origin) {
@@ -458,7 +465,8 @@ namespace gsplat_lfs {
         float* renders,
         float* alphas,
         int32_t* last_ids,
-        cudaStream_t stream, TileRange tiles, bool surface_depth) {
+        cudaStream_t stream, TileRange tiles, bool surface_depth,
+        const float2* camera_rays_oct) {
         const bool packed = false; // Only support non-packed for now
         LFS_ASSERT_MSG(C == 1u, "gsplat from-world forward rasterization requires C == 1");
         LFS_ASSERT_MSG(tile_size > 0u && (tile_size <= 16u || (tile_size % 16u) == 0u),
@@ -509,12 +517,14 @@ namespace gsplat_lfs {
             return;
         }
 
-        // Pixel rows of one launch and, for rolling shutter, their rays.
+        // Pixel rows of one launch and, for rolling shutter, their rays. rays_oct holds the cached
+        // camera rays of the whole image for a global shutter.
         struct RowBand {
             uint32_t y_begin;
             uint32_t y_end;
             const float4* ray_d;
             const float4* ray_o;
+            const float2* rays_oct = nullptr;
         };
 
         // Each CTA covers a block_tile_size x block_tile_size pixel sub-block
@@ -553,6 +563,7 @@ namespace gsplat_lfs {
                 band.y_begin / block_tile_size,
                 band.ray_d,
                 band.ray_o,
+                band.rays_oct,
                 tile_offsets,
                 flatten_ids,
                 renders,
@@ -588,13 +599,13 @@ namespace gsplat_lfs {
         };
 
         if (global_shutter) {
-            if (CDIM != 3 || !perfect_pinhole) {
+            if ((CDIM != 3 || !perfect_pinhole) && camera_rays_oct == nullptr) {
                 launch_precompute_world_rays_fwd(
                     viewmats0, Ks, camera_model, radial_coeffs, tangential_coeffs, thin_prism_coeffs,
                     C, image_width, image_height, tile_size, CDIM, masks, renders, alphas, last_ids,
                     stream, tiles);
             }
-            render_rows({0u, image_height, nullptr, nullptr});
+            render_rows({0u, image_height, nullptr, nullptr, camera_rays_oct});
             return;
         }
 
@@ -650,7 +661,8 @@ namespace gsplat_lfs {
         float* renders,                                                        \
         float* alphas,                                                         \
         int32_t* last_ids,                                                     \
-        cudaStream_t stream, TileRange tiles, bool surface_depth);
+        cudaStream_t stream, TileRange tiles, bool surface_depth,              \
+        const float2* camera_rays_oct);
 
     __INS__(1)
     __INS__(3)

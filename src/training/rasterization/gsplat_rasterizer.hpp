@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -86,6 +87,9 @@ namespace lfs::training {
         lfs::core::Tensor radial_cuda;
         lfs::core::Tensor tangential_cuda;
         lfs::core::Tensor thin_prism_cuda;
+        // Cached camera-space rays the forward used; null when it computed its own. Keeps them
+        // alive for the backward and PopScores even if the cache evicts them meanwhile.
+        std::shared_ptr<const gsplat_lfs::CameraRayOctEntry> camera_rays_oct_ref;
 
         // Dimensions
         uint32_t N = 0;

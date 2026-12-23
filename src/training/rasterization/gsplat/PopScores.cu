@@ -33,7 +33,8 @@ namespace gsplat_lfs {
     }
 
     // Scores pixels [pix_begin, pix_end). Perfect pinhole rays are computed here; every other
-    // camera reads them from ray_d_band, whose first entry is pix_begin.
+    // camera decodes the cached camera rays or, without them, reads ray_d_band, whose first entry
+    // is pix_begin.
     template <bool Perfect>
     __global__ void pop_scores_kernel(PopScoreInputs p, double* scores, const float4* ray_d_band,
                                       size_t pix_begin, size_t pix_end) {
@@ -55,6 +56,11 @@ namespace gsplat_lfs {
         vec3 ray_d;
         if constexpr (Perfect) {
             const CameraRay camera_ray = perfect_pinhole_camera_ray(s_pose, float(x) + 0.5f, float(y) + 0.5f);
+            if (!camera_ray.valid_flag)
+                return;
+            ray_d = s_pose.to_world(camera_ray.ray_dir);
+        } else if (p.camera_rays_oct != nullptr) {
+            const CameraRay camera_ray = decode_camera_ray_oct(p.camera_rays_oct[pix]);
             if (!camera_ray.valid_flag)
                 return;
             ray_d = s_pose.to_world(camera_ray.ray_dir);
@@ -105,9 +111,12 @@ namespace gsplat_lfs {
         const uint64_t pixels = static_cast<uint64_t>(p.width) * p.height;
         if (pixels == 0)
             return;
-        if (is_perfect_pinhole_launch(p.camera_model, p.radial, p.tangential, p.thin_prism)) {
+        const bool perfect_pinhole =
+            is_perfect_pinhole_launch(p.camera_model, p.radial, p.tangential, p.thin_prism);
+        if (perfect_pinhole || p.camera_rays_oct != nullptr) {
             const uint32_t blocks = static_cast<uint32_t>((pixels + 255u) / 256u);
-            pop_scores_kernel<true><<<blocks, 256, 0, stream>>>(p, scores, nullptr, 0, pixels);
+            const auto kernel = perfect_pinhole ? pop_scores_kernel<true> : pop_scores_kernel<false>;
+            kernel<<<blocks, 256, 0, stream>>>(p, scores, nullptr, 0, pixels);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.pop_scores");
             return;
         }

@@ -91,14 +91,30 @@ namespace gsplat_lfs {
         bool has_prism;
     };
 
-    // Lower bound of 1 + c1*t + c2*t^2 + c3*t^3 + c4*t^4 over 0 <= ta <= t <= tb.
+    // Lower bound of p(t) = 1 + c1*t + c2*t^2 + c3*t^3 + c4*t^4 over 0 <= ta <= t <= tb, from the
+    // exact expansion p(tm + u) = p0 + p1*u + q2*u^2 + q3*u^3 + c4*u^4 around the midpoint tm: the
+    // quadratic part is minimised exactly, the two highest terms are bounded by their magnitude.
     inline __device__ double fisheye_even_poly_lower_bound(
         const double c1, const double c2, const double c3, const double c4,
         const double ta, const double tb) {
-        const double ta2 = ta * ta;
-        const double tb2 = tb * tb;
-        return 1.0 + c1 * (c1 >= 0.0 ? ta : tb) + c2 * (c2 >= 0.0 ? ta2 : tb2) +
-               c3 * (c3 >= 0.0 ? ta2 * ta : tb2 * tb) + c4 * (c4 >= 0.0 ? ta2 * ta2 : tb2 * tb2);
+        const double tm = 0.5 * (ta + tb);
+        const double ht = 0.5 * (tb - ta);
+        const double p0 = 1.0 + tm * (c1 + tm * (c2 + tm * (c3 + tm * c4)));
+        const double p1 = c1 + tm * (2.0 * c2 + tm * (3.0 * c3 + tm * (4.0 * c4)));
+        const double q2 = c2 + tm * (3.0 * c3 + tm * (6.0 * c4));
+        const double q3 = c3 + tm * (4.0 * c4);
+        const double ht2 = ht * ht;
+
+        double quad_min = -fabs(p1) * ht + q2 * ht2;
+        if (q2 > 0.0) {
+            const double u = fmin(fmax(-p1 / (2.0 * q2), -ht), ht);
+            quad_min = p1 * u + q2 * u * u;
+        }
+        const double tail_min = -fabs(q3) * ht2 * ht + (c4 < 0.0 ? c4 * ht2 * ht2 : 0.0);
+        // Rounding scales with the sum of the absolute terms, not with p0, which may cancel.
+        const double magnitude =
+            1.0 + tb * (fabs(c1) + tb * (fabs(c2) + tb * (fabs(c3) + tb * fabs(c4))));
+        return p0 + quad_min + tail_min - 1e-12 * magnitude;
     }
 
     // Largest radius R <= ma for which the thin-prism lens map is provably unfolded on |q| <= R.
@@ -211,6 +227,46 @@ namespace gsplat_lfs {
         return {vec3(0.f, 0.f, 1.f), false};
     }
 
+    // Camera rays are cached as octahedral unit vectors, whose coordinates stay within [-1, 1]. A
+    // first coordinate with every exponent bit set marks a pixel without a ray. All tests are on
+    // the bits: fast math may assume NaN and infinity away.
+    constexpr uint32_t kFloatExponentBits = 0x7f800000u;
+    constexpr uint32_t kOctInvalidBits = 0x7fc00000u;     // the pixel has no ray
+    constexpr uint32_t kOctUncertifiedBits = 0x7f800000u; // the fallback kernel still has to solve it
+
+    inline __device__ bool has_float_exponent_bits_set(const float v) {
+        return (__float_as_uint(v) & kFloatExponentBits) == kFloatExponentBits;
+    }
+
+    inline __device__ float2 encode_camera_ray_oct(const CameraRay& ray) {
+        const float invalid = __uint_as_float(kOctInvalidBits);
+        const float x = ray.ray_dir.x, y = ray.ray_dir.y, z = ray.ray_dir.z;
+        const float l1 = fabsf(x) + fabsf(y) + fabsf(z);
+        if (!ray.valid_flag || !(l1 > 0.f) || has_float_exponent_bits_set(l1))
+            return make_float2(invalid, invalid);
+        const float ox = x / l1;
+        const float oy = y / l1;
+        if (z < 0.f) {
+            return make_float2((1.f - fabsf(oy)) * (ox >= 0.f ? 1.f : -1.f),
+                               (1.f - fabsf(ox)) * (oy >= 0.f ? 1.f : -1.f));
+        }
+        return make_float2(ox, oy);
+    }
+
+    inline __device__ CameraRay decode_camera_ray_oct(const float2 oct) {
+        if (has_float_exponent_bits_set(oct.x))
+            return rejected_camera_ray();
+        float x = oct.x;
+        float y = oct.y;
+        const float z = 1.f - fabsf(x) - fabsf(y);
+        if (z < 0.f) {
+            x += x >= 0.f ? z : -z;
+            y += y >= 0.f ? z : -z;
+        }
+        const float inv_len = rsqrtf(x * x + y * y + z * z);
+        return {vec3(x * inv_len, y * inv_len, z * inv_len), true};
+    }
+
     // FP32 Newton estimate of the angle whose radial distance is y. A starting guess only.
     inline __device__ float fisheye_radial_inverse_guess(const CameraUnprojPrecomp& pc, const double y) {
         const float k1 = pc.radial[0], k2 = pc.radial[1], k3 = pc.radial[2], k4 = pc.radial[3];
@@ -228,13 +284,38 @@ namespace gsplat_lfs {
         return x;
     }
 
+    // sin and cos of a bounded angle. The library versions carry an argument reduction for huge
+    // angles that costs the calling kernel stack memory; sincospi has none.
+    inline __device__ void bounded_sincos(const double angle, double& sine, double& cosine) {
+        constexpr double kInvPi = 0.31830988618379067154;
+        sincospi(angle * kInvPi, &sine, &cosine);
+    }
+
+    // Unit ray at angle theta from the axis, towards (x, y) of length norm.
+    inline __device__ CameraRay fisheye_camera_ray(
+        const double x, const double y, const double norm, const double theta) {
+        if (!(norm >= static_cast<double>(kMin2dNorm)))
+            return {vec3(0.f, 0.f, 1.f), true};
+        double sine, cosine;
+        bounded_sincos(theta, sine, cosine);
+        const double scale_factor = sine / norm;
+        return {vec3(static_cast<float>(scale_factor * x),
+                     static_cast<float>(scale_factor * y),
+                     static_cast<float>(cosine)),
+                true};
+    }
+
+    // The unproject_*_fast functions solve a pixel with Newton steps and verify the result. They set
+    // certified to false, and return no usable ray, where only the model's own solver can decide.
+
     // OpenCVFisheyeCameraModel::image_point_to_camera_ray without its per-pixel setup. The radial
-    // map is monotonic on [0, ma], so any angle there that reproduces the distance is the root;
-    // unverified results go to the bracketed solver.
-    inline __device__ CameraRay unproject_opencv_fisheye_precomp(
+    // map is monotonic on [0, ma], so any angle there that reproduces the distance is the root.
+    inline __device__ CameraRay unproject_opencv_fisheye_fast(
         const CameraUnprojPrecomp& pc,
         const float px,
-        const float py) {
+        const float py,
+        bool& certified) {
+        certified = true;
         const double ud = (static_cast<double>(px) - pc.cx) / pc.fx;
         const double vd = (static_cast<double>(py) - pc.cy) / pc.fy;
         if (!isfinite(ud) || !isfinite(vd))
@@ -256,34 +337,41 @@ namespace gsplat_lfs {
             fabs(eval_fisheye_odd_d(pc.k1, pc.k2, pc.k3, pc.k4, theta_d) - delta_d);
         const double slope = eval_fisheye_even_deriv_d(pc.k1, pc.k2, pc.k3, pc.k4, theta_d);
         // The slope term bounds the angle error, which a small residual alone does not near the fold.
-        const bool verified = theta_d >= 0.0 && theta_d < pc.ma && isfinite(theta_d) &&
-                              residual <= 1e-13 * fmax(1.0, delta_d) &&
-                              residual <= 1e-12 * fmax(1.0, theta_d) * slope;
-        if (!verified) {
-            bool converged = false;
-            theta_d = eval_fisheye_radial_inverse_bracketed_d(
-                pc.k1, pc.k2, pc.k3, pc.k4, pc.ma, pc.init_slope_d, delta_d, converged);
-            if (!(theta_d >= 0.0) || !(theta_d < pc.ma) || !converged)
-                return rejected_camera_ray();
-        }
-        if (!(delta_d >= static_cast<double>(kMin2dNorm)))
-            return {vec3(0.f, 0.f, 1.f), true};
-        const double scale_factor = sin(theta_d) / delta_d;
-        return {vec3(static_cast<float>(scale_factor * ud),
-                     static_cast<float>(scale_factor * vd),
-                     static_cast<float>(cos(theta_d))),
-                true};
+        certified = theta_d >= 0.0 && theta_d < pc.ma && isfinite(theta_d) &&
+                    residual <= 1e-13 * fmax(1.0, delta_d) &&
+                    residual <= 1e-12 * fmax(1.0, theta_d) * slope;
+        if (!certified)
+            return rejected_camera_ray();
+        return fisheye_camera_ray(ud, vd, delta_d, theta_d);
     }
 
-    // ThinPrismFisheyeCameraModel::image_point_to_camera_ray with a direct Newton solve for roots
-    // inside the certified disk, where the root is unique and unfolded. Everything else, including
-    // every pixel near a fold, takes the model's own solver.
-    inline __device__ CameraRay unproject_thin_prism_fisheye_precomp(
+    inline __device__ CameraRay unproject_opencv_fisheye_precomp(
         const CameraUnprojPrecomp& pc,
         const float px,
         const float py) {
-        if (!pc.has_prism)
-            return unproject_opencv_fisheye_precomp(pc, px, py);
+        bool certified;
+        const CameraRay ray = unproject_opencv_fisheye_fast(pc, px, py, certified);
+        if (certified)
+            return ray;
+        const double ud = (static_cast<double>(px) - pc.cx) / pc.fx;
+        const double vd = (static_cast<double>(py) - pc.cy) / pc.fy;
+        const double delta_d = hypot(ud, vd);
+        bool converged = false;
+        const double theta_d = eval_fisheye_radial_inverse_bracketed_d(
+            pc.k1, pc.k2, pc.k3, pc.k4, pc.ma, pc.init_slope_d, delta_d, converged);
+        if (!(theta_d >= 0.0) || !(theta_d < pc.ma) || !converged)
+            return rejected_camera_ray();
+        return fisheye_camera_ray(ud, vd, delta_d, theta_d);
+    }
+
+    // Direct Newton solve for thin-prism roots inside the certified disk, where the root is unique
+    // and unfolded. The lens must have a prism term.
+    inline __device__ CameraRay unproject_thin_prism_fisheye_fast(
+        const CameraUnprojPrecomp& pc,
+        const float px,
+        const float py,
+        bool& certified) {
+        certified = true;
         const double ud = (static_cast<double>(px) - pc.cx) / pc.fx;
         const double vd = (static_cast<double>(py) - pc.cy) / pc.fy;
         if (!isfinite(ud) || !isfinite(vd) || !(pc.max_norm_d > 0.0) || !isfinite(pc.max_norm_d))
@@ -361,17 +449,24 @@ namespace gsplat_lfs {
                 if (isfinite(r) && r < pc.r_cert_disk && r + 1e-9 < pc.ma &&
                     hypot(ex, ey) <= 1e-13 * fmax(1.0, uv_norm) &&
                     hypot(dx, dy) <= 1e-12 * fmax(1.0, r)) {
-                    if (!(r >= static_cast<double>(kMin2dNorm)))
-                        return {vec3(0.f, 0.f, 1.f), true};
-                    const double scale_factor = sin(r) / r;
-                    return {vec3(static_cast<float>(scale_factor * x),
-                                 static_cast<float>(scale_factor * y),
-                                 static_cast<float>(cos(r))),
-                            true};
+                    return fisheye_camera_ray(x, y, r, r);
                 }
             }
         }
+        certified = false;
+        return rejected_camera_ray();
+    }
 
+    // ThinPrismFisheyeCameraModel::image_point_to_camera_ray. Pixels the fast solve cannot certify,
+    // including every pixel near a fold, take the model's own solver.
+    inline __device__ CameraRay unproject_thin_prism_fisheye_precomp(
+        const CameraUnprojPrecomp& pc,
+        const float px,
+        const float py) {
+        bool certified;
+        const CameraRay ray = unproject_thin_prism_fisheye_fast(pc, px, py, certified);
+        if (certified)
+            return ray;
         using Model = ThinPrismFisheyeCameraModel<>;
         Model::Parameters cm_params = {};
         cm_params.resolution = {pc.image_width, pc.image_height};
@@ -384,13 +479,61 @@ namespace gsplat_lfs {
             vec2(px, py), cm_params, pc.max_angle_d, kMin2dNorm);
     }
 
+    inline __device__ bool is_perfect_pinhole(const CameraUnprojPrecomp& pc) {
+        return pc.model == CameraModelType::PINHOLE &&
+               !pc.has_radial && !pc.has_tangential && !pc.has_thin_prism;
+    }
+
+    inline __device__ bool is_fisheye(const CameraUnprojPrecomp& pc) {
+        return pc.model == CameraModelType::FISHEYE || pc.model == CameraModelType::THIN_PRISM_FISHEYE;
+    }
+
+    // EquirectangularCameraModel::image_point_to_camera_ray with bounded_sincos.
+    inline __device__ CameraRay equirectangular_camera_ray(
+        const CameraUnprojPrecomp& pc,
+        const float px,
+        const float py) {
+        // K holds the full panorama size and the offset of the rendered region.
+        const float full_width = static_cast<float>(static_cast<uint32_t>(pc.pose.focal[0]));
+        const float full_height = static_cast<float>(static_cast<uint32_t>(pc.pose.focal[1]));
+        const double azimuth = 2.0 * PI * ((px + pc.pose.center[0]) / full_width - 0.5);
+        const double elevation = PI * ((py + pc.pose.center[1]) / full_height - 0.5);
+        double sin_az, cos_az, sin_el, cos_el;
+        bounded_sincos(azimuth, sin_az, cos_az);
+        bounded_sincos(elevation, sin_el, cos_el);
+        const vec3 ray(static_cast<float>(cos_el * sin_az),
+                       static_cast<float>(sin_el),
+                       static_cast<float>(cos_az * cos_el));
+        return {ray / length(ray), true};
+    }
+
+    // camera_ray_precomp for the pixels that need no iterative model solver; certified is false for
+    // the others. Must not instantiate those solvers: they cost a kernel its occupancy.
+    inline __device__ CameraRay camera_ray_precomp_fast(
+        const CameraUnprojPrecomp& pc,
+        const float px,
+        const float py,
+        bool& certified) {
+        certified = true;
+        if (is_perfect_pinhole(pc))
+            return perfect_pinhole_camera_ray(pc.pose, px, py);
+        if (is_fisheye(pc)) {
+            return pc.has_prism ? unproject_thin_prism_fisheye_fast(pc, px, py, certified)
+                                : unproject_opencv_fisheye_fast(pc, px, py, certified);
+        }
+        if (pc.model == CameraModelType::EQUIRECTANGULAR)
+            return equirectangular_camera_ray(pc, px, py);
+        certified = false;
+        return rejected_camera_ray();
+    }
+
     inline __device__ CameraRay camera_ray_precomp(
         const CameraUnprojPrecomp& pc,
         const float px,
         const float py) {
+        if (is_perfect_pinhole(pc))
+            return perfect_pinhole_camera_ray(pc.pose, px, py);
         if (pc.model == CameraModelType::PINHOLE) {
-            if (!pc.has_radial && !pc.has_tangential && !pc.has_thin_prism)
-                return perfect_pinhole_camera_ray(pc.pose, px, py);
             OpenCVPinholeCameraModel<>::Parameters cm_params = {};
             cm_params.resolution = {pc.image_width, pc.image_height};
             cm_params.shutter_type = ShutterType::GLOBAL;
@@ -401,19 +544,12 @@ namespace gsplat_lfs {
             cm_params.thin_prism_coeffs = make_array<float, 4>(pc.thin_prism);
             return OpenCVPinholeCameraModel<>(cm_params).image_point_to_camera_ray(vec2(px, py));
         }
-        if (pc.model == CameraModelType::FISHEYE)
-            return unproject_opencv_fisheye_precomp(pc, px, py);
-        if (pc.model == CameraModelType::THIN_PRISM_FISHEYE)
-            return unproject_thin_prism_fisheye_precomp(pc, px, py);
-        if (pc.model == CameraModelType::EQUIRECTANGULAR) {
-            // K holds the full panorama size and the offset of the rendered region.
-            EquirectangularCameraModel::Parameters cm_params = {};
-            cm_params.resolution = {static_cast<uint32_t>(pc.pose.focal[0]),
-                                    static_cast<uint32_t>(pc.pose.focal[1])};
-            cm_params.shutter_type = ShutterType::GLOBAL;
-            return EquirectangularCameraModel(cm_params).image_point_to_camera_ray(
-                vec2(px + pc.pose.center[0], py + pc.pose.center[1]));
+        if (is_fisheye(pc)) {
+            return pc.has_prism ? unproject_thin_prism_fisheye_precomp(pc, px, py)
+                                : unproject_opencv_fisheye_precomp(pc, px, py);
         }
+        if (pc.model == CameraModelType::EQUIRECTANGULAR)
+            return equirectangular_camera_ray(pc, px, py);
         assert(false);
         return rejected_camera_ray();
     }

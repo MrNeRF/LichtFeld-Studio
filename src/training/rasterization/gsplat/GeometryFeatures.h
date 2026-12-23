@@ -45,6 +45,14 @@ namespace gsplat_lfs {
         return first_row < y_end && last_row > y_begin;
     }
 
+    // Camera-space unit rays of one camera, octahedral-encoded, one per pixel in row order. They
+    // depend on the intrinsics alone, so every pose can share them. decode_camera_ray_oct in
+    // FromWorldRay.cuh reads them back.
+    void launch_precompute_camera_rays_oct(const float* K, CameraModelType model, const float* radial,
+                                           const float* tangential, const float* thin_prism,
+                                           uint32_t image_width, uint32_t image_height,
+                                           float2* oct_out, cudaStream_t stream);
+
     // World rays for a global-shutter forward pass, stored in the render targets that pass
     // overwrites, so they need no memory of their own. Three or more channels: direction in
     // colour planes 0..2, validity (1 or 0) in alpha. One channel: x in colour (NaN when the ray
@@ -84,9 +92,12 @@ namespace gsplat_lfs {
                                CameraModelType model, cudaStream_t stream);
     void flatten_scale_grad(const float* scales, float* grad_scales, uint32_t N,
                             float weight, cudaStream_t stream);
+    // camera_rays_oct, when given, holds the rays of launch_precompute_camera_rays_oct for the same
+    // camera and is decoded instead of unprojecting every pixel again.
     void geometry_camera_rays(float* rays, uint32_t width, uint32_t height,
                               const float* K, CameraModelType model, const float* radial,
-                              const float* tangential, const float* thin_prism, cudaStream_t stream);
+                              const float* tangential, const float* thin_prism, cudaStream_t stream,
+                              const float2* camera_rays_oct = nullptr);
     void expected_depth_bwd(const float* depth_accum, const float* alpha,
                             float* grad_depth, float* grad_alpha, uint32_t pixels, cudaStream_t stream);
 } // namespace gsplat_lfs

@@ -72,6 +72,7 @@ namespace gsplat_lfs {
         const GlobalShutterPose& pose,
         const float4* ray_d_band,
         const uint32_t band_y0,
+        const float2* camera_rays_oct,
         const float* render_alphas,
         const int32_t* last_ids,
         const float* v_render_colors,
@@ -86,19 +87,6 @@ namespace gsplat_lfs {
         pix.bin_final = -1;
         if (i >= image_height || j >= image_width)
             return;
-        if constexpr (kPerfectPinhole) {
-            const CameraRay camera_ray =
-                perfect_pinhole_camera_ray(pose, (float)j + 0.5f, (float)i + 0.5f);
-            if (!camera_ray.valid_flag)
-                return;
-            pix.ray_d = pose.to_world(camera_ray.ray_dir);
-        } else {
-            const float4 d = ray_d_band[static_cast<size_t>(i - band_y0) * image_width + j];
-            if (d.w == 0.f)
-                return;
-            pix.ray_d = vec3(d.x, d.y, d.z);
-        }
-
         const int64_t num_pix = static_cast<int64_t>(image_width) * image_height;
         const int64_t pix_id = static_cast<int64_t>(i) * image_width + j;
         pix.pix_id = pix_id;
@@ -117,6 +105,25 @@ namespace gsplat_lfs {
         const bool need_edge = kEdgeScoring && pix.edge_weight > 0.f;
         if (!pix.has_loss_grad && !need_dens && !need_edge)
             return;
+
+        // Only pixels that contribute something need their ray.
+        if constexpr (kPerfectPinhole) {
+            const CameraRay camera_ray =
+                perfect_pinhole_camera_ray(pose, (float)j + 0.5f, (float)i + 0.5f);
+            if (!camera_ray.valid_flag)
+                return;
+            pix.ray_d = pose.to_world(camera_ray.ray_dir);
+        } else if (camera_rays_oct != nullptr) {
+            const CameraRay camera_ray = decode_camera_ray_oct(camera_rays_oct[pix_id]);
+            if (!camera_ray.valid_flag)
+                return;
+            pix.ray_d = pose.to_world(camera_ray.ray_dir);
+        } else {
+            const float4 d = ray_d_band[static_cast<size_t>(i - band_y0) * image_width + j];
+            if (d.w == 0.f)
+                return;
+            pix.ray_d = vec3(d.x, d.y, d.z);
+        }
 
         if (bg_images != nullptr || backgrounds != nullptr) {
 #pragma unroll
@@ -293,7 +300,8 @@ namespace gsplat_lfs {
     }
 
     // kSharedOrigin: global shutter, one camera origin per launch; otherwise ray_o_band holds one
-    // per pixel. kPerfectPinhole computes directions inline; otherwise ray_d_band holds them.
+    // per pixel. kPerfectPinhole computes directions inline; otherwise they come from the cached
+    // camera rays (kSharedOrigin, camera_rays_oct != nullptr) or from ray_d_band.
     template <typename scalar_t, bool kSharedOrigin, bool kPerfectPinhole, bool kEdgeScoring, bool kBatched>
     __global__ void rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel(
         const uint32_t C,
@@ -321,6 +329,7 @@ namespace gsplat_lfs {
         const uint32_t block_y_offset,
         const float4* __restrict__ ray_d_band,
         const float4* __restrict__ ray_o_band,
+        const float2* __restrict__ camera_rays_oct,
         const int32_t* __restrict__ tile_offsets,
         const int32_t* __restrict__ flatten_ids,
         const scalar_t* __restrict__ render_alphas,
@@ -398,17 +407,21 @@ namespace gsplat_lfs {
         if constexpr (kSharedOrigin) {
             if (tr == 0u)
                 init_global_shutter_pose(s_pose, viewmats0 + cid * 16u, Ks + cid * 9u);
-            if constexpr (kPerfectPinhole)
-                block.sync(); // the pixel setup below already reads the pose
+            // The pixel setup below already reads the pose in these cases. The condition is the
+            // same for the whole block.
+            if (kPerfectPinhole || camera_rays_oct != nullptr)
+                block.sync();
         }
 
         PixelBwd pix0, pix1;
         init_pixel_bwd<kPerfectPinhole, kEdgeScoring>(
             pix0, i, j0, image_width, image_height, s_pose, ray_d_band, band_y0,
+            kSharedOrigin ? camera_rays_oct : nullptr,
             render_alphas, last_ids, v_render_colors, v_render_alphas, backgrounds, bg_images,
             do_dens, densification_weight != nullptr, densification_error_map, edge_weight_map);
         init_pixel_bwd<kPerfectPinhole, kEdgeScoring>(
             pix1, i, j1, image_width, image_height, s_pose, ray_d_band, band_y0,
+            kSharedOrigin ? camera_rays_oct : nullptr,
             render_alphas, last_ids, v_render_colors, v_render_alphas, backgrounds, bg_images,
             do_dens, densification_weight != nullptr, densification_error_map, edge_weight_map);
 
@@ -634,6 +647,8 @@ namespace gsplat_lfs {
         const uint32_t block_y_offset,         // first block row of this launch
         const float4* __restrict__ ray_d_band, // [band rows, image_width] direction, validity
         const float4* __restrict__ ray_o_band, // [band rows, image_width] origin
+        // global-shutter camera rays, octahedral
+        const float2* __restrict__ camera_rays_oct, // [image_height, image_width] or nullptr
         // intersections
         const int32_t* __restrict__ tile_offsets, // [C, tile_height, tile_width]
         const int32_t* __restrict__ flatten_ids,  // [n_isects]
@@ -733,6 +748,10 @@ namespace gsplat_lfs {
             if constexpr (kPerfectPinhole) {
                 const CameraRay camera_ray =
                     perfect_pinhole_camera_ray(s_pose, (float)j + 0.5f, (float)i + 0.5f);
+                ray_d = s_pose.to_world(camera_ray.ray_dir);
+                active = camera_ray.valid_flag;
+            } else if (camera_rays_oct != nullptr) {
+                const CameraRay camera_ray = decode_camera_ray_oct(camera_rays_oct[pix_id]);
                 ray_d = s_pose.to_world(camera_ray.ray_dir);
                 active = camera_ray.valid_flag;
             } else {
@@ -1160,7 +1179,8 @@ namespace gsplat_lfs {
         const float* densification_error_map,
         const float* edge_weight_map,
         float* edge_score_out,
-        cudaStream_t stream, TileRange tiles, bool surface_depth, bool value_only_geometry_grad) {
+        cudaStream_t stream, TileRange tiles, bool surface_depth, bool value_only_geometry_grad,
+        const float2* camera_rays_oct) {
         const bool packed = false; // Only support non-packed for now
         LFS_ASSERT_MSG(C == 1u, "gsplat from-world backward rasterization requires C == 1");
         LFS_ASSERT_MSG(tile_size > 0u && (tile_size <= 16u || (tile_size % 16u) == 0u),
@@ -1184,12 +1204,14 @@ namespace gsplat_lfs {
         const bool edge_scoring = edge_weight_map != nullptr && edge_score_out != nullptr;
 
         // Pixel rows of one launch and the rays for them. ray_d is null when the kernel computes
-        // its own, ray_o whenever the whole image shares one origin.
+        // its own or reads rays_oct, the cached camera rays of the whole image; ray_o is null
+        // whenever the whole image shares one origin.
         struct RowBand {
             uint32_t y_begin;
             uint32_t y_end;
             const float4* ray_d;
             const float4* ray_o;
+            const float2* rays_oct = nullptr;
         };
 
         auto launch_args = [&](auto kernel, const RowBand& band, const dim3 threads, const size_t shmem_size) {
@@ -1224,6 +1246,7 @@ namespace gsplat_lfs {
                 band.y_begin / block_tile_size,
                 band.ray_d,
                 band.ray_o,
+                band.rays_oct,
                 tile_offsets,
                 flatten_ids,
                 render_alphas,
@@ -1309,8 +1332,8 @@ namespace gsplat_lfs {
                 dispatch_batched.template operator()<false>(band);
         };
 
-        if (CDIM == 3 && global_shutter && perfect_pinhole) {
-            backward_rows({0u, image_height, nullptr, nullptr});
+        if (global_shutter && ((CDIM == 3 && perfect_pinhole) || camera_rays_oct != nullptr)) {
+            backward_rows({0u, image_height, nullptr, nullptr, camera_rays_oct});
             return;
         }
 
@@ -1334,50 +1357,51 @@ namespace gsplat_lfs {
     // Explicit Instantiations
     ////////////////////////////////////////////////////////////////
 
-#define __INS__(CDIM)                                                          \
-    template void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM>( \
-        const float* means,                                                    \
-        const float* quats,                                                    \
-        const float* scales,                                                   \
-        const float* colors,                                                   \
-        const float* opacities,                                                \
-        const float* backgrounds,                                              \
-        const float* bg_images,                                                \
-        const bool* masks,                                                     \
-        const float* compensations,                                            \
-        const float* dilations,                                                \
-        uint32_t C,                                                            \
-        uint32_t N,                                                            \
-        uint32_t n_isects,                                                     \
-        uint32_t image_width,                                                  \
-        uint32_t image_height,                                                 \
-        uint32_t tile_size,                                                    \
-        const float* viewmats0,                                                \
-        const float* viewmats1,                                                \
-        const float* Ks,                                                       \
-        CameraModelType camera_model,                                          \
-        const UnscentedTransformParameters& ut_params,                         \
-        ShutterType rs_type,                                                   \
-        const float* radial_coeffs,                                            \
-        const float* tangential_coeffs,                                        \
-        const float* thin_prism_coeffs,                                        \
-        const int32_t* tile_offsets,                                           \
-        const int32_t* flatten_ids,                                            \
-        const float* render_alphas,                                            \
-        const int32_t* last_ids,                                               \
-        const float* v_render_colors,                                          \
-        const float* v_render_alphas,                                          \
-        float* v_means,                                                        \
-        float* v_quats,                                                        \
-        float* v_scales,                                                       \
-        float* v_colors,                                                       \
-        float* v_opacities,                                                    \
-        float* densification_weight,                                           \
-        float* densification_error,                                            \
-        const float* densification_error_map,                                  \
-        const float* edge_weight_map,                                          \
-        float* edge_score_out,                                                 \
-        cudaStream_t stream, TileRange tiles, bool surface_depth, bool value_only_geometry_grad);
+#define __INS__(CDIM)                                                                            \
+    template void launch_rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM>(                   \
+        const float* means,                                                                      \
+        const float* quats,                                                                      \
+        const float* scales,                                                                     \
+        const float* colors,                                                                     \
+        const float* opacities,                                                                  \
+        const float* backgrounds,                                                                \
+        const float* bg_images,                                                                  \
+        const bool* masks,                                                                       \
+        const float* compensations,                                                              \
+        const float* dilations,                                                                  \
+        uint32_t C,                                                                              \
+        uint32_t N,                                                                              \
+        uint32_t n_isects,                                                                       \
+        uint32_t image_width,                                                                    \
+        uint32_t image_height,                                                                   \
+        uint32_t tile_size,                                                                      \
+        const float* viewmats0,                                                                  \
+        const float* viewmats1,                                                                  \
+        const float* Ks,                                                                         \
+        CameraModelType camera_model,                                                            \
+        const UnscentedTransformParameters& ut_params,                                           \
+        ShutterType rs_type,                                                                     \
+        const float* radial_coeffs,                                                              \
+        const float* tangential_coeffs,                                                          \
+        const float* thin_prism_coeffs,                                                          \
+        const int32_t* tile_offsets,                                                             \
+        const int32_t* flatten_ids,                                                              \
+        const float* render_alphas,                                                              \
+        const int32_t* last_ids,                                                                 \
+        const float* v_render_colors,                                                            \
+        const float* v_render_alphas,                                                            \
+        float* v_means,                                                                          \
+        float* v_quats,                                                                          \
+        float* v_scales,                                                                         \
+        float* v_colors,                                                                         \
+        float* v_opacities,                                                                      \
+        float* densification_weight,                                                             \
+        float* densification_error,                                                              \
+        const float* densification_error_map,                                                    \
+        const float* edge_weight_map,                                                            \
+        float* edge_score_out,                                                                   \
+        cudaStream_t stream, TileRange tiles, bool surface_depth, bool value_only_geometry_grad, \
+        const float2* camera_rays_oct);
 
     __INS__(1)
     __INS__(3)

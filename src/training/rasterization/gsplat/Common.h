@@ -12,9 +12,12 @@
 #include "core/cuda_error.hpp"
 #include "core/memory_pressure.hpp"
 
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -148,6 +151,14 @@ namespace gsplat_lfs {
             stream_ = stream;
         }
 
+        void record_stream(cudaStream_t stream) const noexcept {
+            if (ptr_) {
+                record_exact_async_stream(ptr_, stream);
+            }
+        }
+
+        void clear_stream_hint() noexcept { stream_ = nullptr; }
+
         void allocate_exact(const size_t bytes, const cudaStream_t stream) {
             LFS_ASSERT_MSG(ptr_ == nullptr && bytes_ == 0,
                            "gsplat exact workspace must be empty before allocation");
@@ -204,7 +215,57 @@ namespace gsplat_lfs {
 
     /// Grow-only per-pixel world rays for one row band (thread-local).
     [[nodiscard]] void* ensure_gsplat_ray_workspace(size_t bytes, cudaStream_t stream);
+    /// Releases the thread's ray workspace and every cached camera ray buffer.
     bool release_gsplat_ray_workspace() noexcept;
+
+    /// Everything camera-space rays depend on. Floats are compared by their bits.
+    struct CameraRayCacheKey {
+        int device = 0;
+        CameraModelType model = PINHOLE;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::array<uint32_t, 4> k_bits{}; // K[0][0], K[1][1], K[0][2], K[1][2]
+        uint8_t has_radial = 0;
+        uint8_t has_tangential = 0;
+        uint8_t has_thin_prism = 0;
+        std::array<uint32_t, 6> radial_bits{};
+        std::array<uint32_t, 2> tangential_bits{};
+        std::array<uint32_t, 4> thin_prism_bits{};
+
+        bool operator==(const CameraRayCacheKey&) const = default;
+    };
+
+    /// Octahedral camera-space rays of one camera, [height, width] float2. Whoever holds the
+    /// shared pointer keeps the buffer alive, also after the cache dropped it.
+    class CameraRayOctEntry {
+    public:
+        CameraRayOctEntry(size_t bytes, cudaStream_t stream);
+        ~CameraRayOctEntry();
+        CameraRayOctEntry(const CameraRayOctEntry&) = delete;
+        CameraRayOctEntry& operator=(const CameraRayOctEntry&) = delete;
+
+        [[nodiscard]] const float2* data() const noexcept { return buffer.as<const float2>(); }
+
+        /// Orders reads on @p stream after the rays were written and records the stream, so the
+        /// memory pool frees the buffer only after those reads. Call before every use.
+        void prepare_for_stream(cudaStream_t stream) const;
+
+        mutable ExactAsyncDeviceBuffer buffer;
+        cudaEvent_t ready_event = nullptr; // recorded on the populating stream once the rays are written
+        mutable std::atomic<bool> ready_completed{false};
+    };
+
+    /// Camera rays for @p key from a process-wide LRU cache, computed on a miss from the device
+    /// pointers. Null when the rays do not fit the memory budget; callers then compute rays per
+    /// pass. Registered with MemoryPressureCoordinator so OOM recovery reclaims idle entries.
+    [[nodiscard]] std::shared_ptr<const CameraRayOctEntry> ensure_gsplat_camera_rays_oct(
+        const CameraRayCacheKey& key,
+        const float* K,
+        const float* radial,
+        const float* tangential,
+        const float* thin_prism,
+        cudaStream_t stream);
+    [[nodiscard]] size_t gsplat_camera_ray_cache_entries() noexcept;
 
     /// Run a CUB query+execute pair against the pooled grow-only workspace.
     template <typename Operation>

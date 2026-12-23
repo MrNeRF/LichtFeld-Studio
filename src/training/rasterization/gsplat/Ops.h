@@ -244,7 +244,9 @@ namespace gsplat_lfs {
         float* renders,    // [C, image_height, image_width, channels]
         float* alphas,     // [C, image_height, image_width, 1]
         int32_t* last_ids, // [C, image_height, image_width]
-        cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false);
+        cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false,
+        // Global-shutter camera rays of launch_precompute_camera_rays_oct, or null to compute them
+        const float2* camera_rays_oct = nullptr);
 
     //=========================================================================
     // Rasterization - Backward
@@ -302,7 +304,9 @@ namespace gsplat_lfs {
         const float* edge_weight_map,         // [H, W] or nullptr
         float* edge_score_out,                // [N] or nullptr
         cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false,
-        bool value_only_geometry_grad = false);
+        bool value_only_geometry_grad = false,
+        // Global-shutter camera rays of launch_precompute_camera_rays_oct, or null to compute them
+        const float2* camera_rays_oct = nullptr);
 
     //=========================================================================
     // High-level API: Fully fused rasterization with SH evaluation
@@ -381,7 +385,9 @@ namespace gsplat_lfs {
         RasterizeWithSHResult& result,
         cudaStream_t stream = nullptr,
         const float* sh_value_bounds = nullptr,
-        bool surface_depth = false);
+        bool surface_depth = false,
+        // Global-shutter camera rays of launch_precompute_camera_rays_oct, or null to compute them
+        const float2* camera_rays_oct = nullptr);
 
     void rasterize_from_world_with_sh_bwd(
         // Gaussian parameters
@@ -455,6 +461,8 @@ namespace gsplat_lfs {
         bool surface_depth = false,
         bool value_only_geometry_grad = false,
         const float* slabs = nullptr,
-        bool exact_sort_capacity = false);
+        bool exact_sort_capacity = false,
+        // Global-shutter camera rays of launch_precompute_camera_rays_oct, or null to compute them
+        const float2* camera_rays_oct = nullptr);
 
 } // namespace gsplat_lfs
