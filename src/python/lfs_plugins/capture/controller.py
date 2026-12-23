@@ -47,6 +47,16 @@ MONO_FRAME_PREVIEW_MAX_DIM = 640
 _NATURAL_TOKEN_RE = re.compile(r"(\d+)")
 
 
+def _tr(key: str, default: str) -> str:
+    try:
+        val = lf.ui.tr(key)
+        if val and val != key:
+            return val
+    except Exception:
+        pass
+    return default
+
+
 def _natural_sort_key(path: str) -> list[tuple[int, Any]]:
     parts: list[tuple[int, Any]] = []
     for tok in _NATURAL_TOKEN_RE.split(path.lower()):
@@ -140,6 +150,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._stashed_video_masks: dict[str, tuple[list[str], list[str]]] = {}
         self._mask_video_owner: dict[tuple[int, str], str] = {}
         self._static_mask_preview_cache: dict[int, tuple[Any, lf.Tensor | None]] = {}
+        self._external_mask_error: str = ""
+        self._static_mask_undo_labels: set[str] = set()
         self._open_preserved_masks: tuple[Any, list[tuple[str | None, str | None, int, list[str], list[str]]]] | None = None
         self.video_paths: list[str] = []
         self.clips: list[dict[str, Any]] = []
@@ -876,8 +888,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 return
             if mask_paths and (
                 self.source_change_blocked()
-                or not self.can_edit_masks()
-                or self.mask_edit_locked()
+                or not self.can_edit_static_masks()
             ):
                 self.error = lf.ui.tr("capture.err_source_busy")
                 self.touch()
@@ -1355,6 +1366,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self._stashed_video_masks = {}
                 self._mask_video_owner = {}
                 self._static_mask_preview_cache = {}
+                self._external_mask_error = ""
                 self._cli_output_path = str(output_path or "")
                 self.source = src
                 self.source_kind = source_kind
@@ -2648,6 +2660,15 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def can_edit_masks(self) -> bool:
         return bool(not getattr(self, "loading", False) and getattr(self, "slam_phase", "ready") in ("ready", "stopped"))
 
+    def can_edit_static_masks(self) -> bool:
+        return bool(
+            self.source is not None
+            and self.can_edit_masks()
+            and self._people_range is None
+            and not self.operator_mask_running()
+            and not self.slam_in_progress()
+        )
+
     def operator_mask_supported(self) -> bool:
         return bool(
             getattr(self, "source", None) is not None
@@ -2888,8 +2909,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return True
 
     def continue_to_slam(self) -> None:
-        if self.loading or self.operator_mask_running() or self._people_range is not None:
+        if (self.loading or self.operator_mask_running()
+                or self._people_range is not None or self._active_range_job is not None):
             return
+        if self.people_proposal is not None:
+            self.cancel_people()
         if self.operator_mask_needs_run():
             self.start_operator_mask(continue_action="stage4", from_slam=True)
             return
@@ -3096,6 +3120,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         cache = getattr(owner, "_static_mask_preview_cache", None)
         if cache is not None:
             cache.clear()
+        if hasattr(owner, "_clear_external_mask_error_if_resolved"):
+            owner._clear_external_mask_error_if_resolved()
         owner.paint_rev = [r + 1 for r in owner.paint_rev]
 
     def _capture_preserved_external_masks(
@@ -3307,13 +3333,26 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return len(calib_cams)
         return max(1, int(getattr(self, "lens_count", 1) or 1))
 
+    _GENERIC_LENS_NAMES = frozenset({"lens", "cam", "camera"})
+
+    @staticmethod
+    def _fallback_lens_label(idx: int, multi: bool) -> str:
+        if multi:
+            return _tr("capture.mask_lens_label", "Lens {lens}").format(lens=idx + 1)
+        return _tr("capture.mask_camera_label", "Camera")
+
     def mask_target_label(self, index: int) -> str:
         idx = int(index)
         calib_cams = (getattr(self, "calibration_info", None) or {}).get("cameras") or ()
         if 0 <= idx < len(calib_cams):
             name = str(calib_cams[idx] or "").strip()
-            if name:
-                return name
+            folded = name.casefold()
+            if name and folded not in self._GENERIC_LENS_NAMES:
+                dup = sum(
+                    1 for cam in calib_cams if str(cam or "").strip().casefold() == folded
+                ) > 1
+                return f"{name} {idx + 1}" if (dup and len(calib_cams) > 1) else name
+            return self._fallback_lens_label(idx, len(calib_cams) > 1)
         return self.lens_label(idx)
 
     def _clip_index_for_frame(self, frame_idx: int) -> int:
@@ -3415,10 +3454,14 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 if not any(os.path.normcase(existing) == os.path.normcase(entry) for existing in bucket):
                     bucket.append(entry)
                 if len(bucket) > 1:
-                    self.error = lf.ui.tr("capture.err_mask_load_failed").format(path=p.name)
+                    self._set_external_mask_error(
+                        lf.ui.tr("capture.err_mask_load_failed").format(path=p.name)
+                    )
             else:
                 if not is_file:
-                    self.error = lf.ui.tr("capture.err_mask_load_failed").format(path=p.name)
+                    self._set_external_mask_error(
+                        lf.ui.tr("capture.err_mask_load_failed").format(path=p.name)
+                    )
                 bucket = self.lens_static_masks.setdefault(lens, [])
                 if not any(os.path.normcase(existing) == os.path.normcase(entry) for existing in bucket):
                     bucket.append(entry)
@@ -3426,7 +3469,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if record_undo and before is not None:
             after = self._snapshot_external_masks()
             if after != before:
-                self._record_mask_edit("capture.static_camera_masks_add", self._restore_external_masks, before, after)
+                self._record_mask_edit(
+                    "capture.static_camera_masks_add",
+                    self._restore_external_masks,
+                    before,
+                    after,
+                    allow_during_people_proposal=True,
+                )
         if any_file:
             self._static_mask_preview_cache.clear()
             self.paint_rev = [r + 1 for r in self.paint_rev]
@@ -3439,11 +3488,18 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         idx = int(lens)
         if 0 <= idx < len(self.lenses):
             name = str(self.lenses[idx].get("name") or "").strip()
-            if name:
-                return name
-        if self.lens_count > 1:
-            return lf.ui.tr("capture.mask_lens_label").format(lens=idx + 1)
-        return lf.ui.tr("capture.mask_camera_label")
+            folded = name.casefold()
+            if name and folded not in self._GENERIC_LENS_NAMES:
+                dup = sum(
+                    1
+                    for entry in self.lenses
+                    if str(entry.get("name") or "").strip().casefold() == folded
+                ) > 1
+                if not dup:
+                    return name
+                if self.lens_count > 1:
+                    return f"{name} {idx + 1}"
+        return self._fallback_lens_label(idx, self.lens_count > 1)
 
     def lens_static_mask_paths(self, lens: int) -> list[str]:
         return list(self.lens_static_masks.get(int(lens), ()))
@@ -3451,9 +3507,31 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def lens_mask_dir_paths(self, lens: int) -> list[str]:
         return list((getattr(self, "dropped_mask_dirs", None) or {}).get(int(lens), ()))
 
+    @staticmethod
+    def _norm_mask_key(path: str) -> str:
+        return os.path.normcase(os.path.normpath(str(path)))
+
+    def _set_external_mask_error(self, message: str) -> None:
+        self._external_mask_error = message
+        self.error = message
+
+    def _clear_external_mask_error_if_resolved(self) -> None:
+        tracked = getattr(self, "_external_mask_error", "")
+        if not tracked or self.error != tracked:
+            return
+        mask_dirs = getattr(self, "dropped_mask_dirs", None) or {}
+        if any(len(dirs) > 1 for dirs in mask_dirs.values()):
+            return
+        if any(not Path(p).is_dir() for dirs in mask_dirs.values() for p in dirs):
+            return
+        if any(not Path(p).is_file() for paths in self.lens_static_masks.values() for p in paths):
+            return
+        self.error = ""
+        self._external_mask_error = ""
+
     def remove_lens_mask_dir(self, lens: int, path: str) -> None:
         idx = int(lens)
-        if not self.can_edit_masks() or self.mask_edit_locked() or self.source is None:
+        if not self.can_edit_static_masks():
             return
         mask_dirs = getattr(self, "dropped_mask_dirs", None)
         if not mask_dirs:
@@ -3461,8 +3539,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         bucket = mask_dirs.get(idx)
         if not bucket:
             return
-        target_key = os.path.normcase(path)
-        updated = [p for p in bucket if os.path.normcase(p) != target_key]
+        target_key = self._norm_mask_key(path)
+        updated = [p for p in bucket if self._norm_mask_key(p) != target_key]
         if len(updated) == len(bucket):
             return
         before = self._snapshot_external_masks()
@@ -3471,18 +3549,24 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         else:
             mask_dirs.pop(idx, None)
         still_present = any(
-            os.path.normcase(p) == target_key
+            self._norm_mask_key(p) == target_key
             for bucket_vals in (*self.lens_static_masks.values(), *mask_dirs.values())
             for p in bucket_vals
         )
         if not still_present:
-            self.dropped_mask_paths = [p for p in self.dropped_mask_paths if os.path.normcase(p) != target_key]
+            self.dropped_mask_paths = [p for p in self.dropped_mask_paths if self._norm_mask_key(p) != target_key]
         if hasattr(self, "_mask_video_owner"):
             self._mask_video_owner.pop((idx, target_key), None)
-        if not any(len(dirs) > 1 for dirs in mask_dirs.values()):
-            self.error = ""
+            self._mask_video_owner.pop((idx, os.path.normcase(path)), None)
+        self._clear_external_mask_error_if_resolved()
         after = self._snapshot_external_masks()
-        self._record_mask_edit("capture.static_camera_masks_remove", self._restore_external_masks, before, after)
+        self._record_mask_edit(
+            "capture.static_camera_masks_remove",
+            self._restore_external_masks,
+            before,
+            after,
+            allow_during_people_proposal=True,
+        )
         self.wells_rev += 1
         self.lanes_rev += 1
         self.touch()
@@ -3500,25 +3584,33 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def add_lens_static_mask(self, lens: int, path: str) -> bool:
         idx = int(lens)
-        if (not self.can_edit_masks() or self.mask_edit_locked() or self.source is None
+        if (not self.can_edit_static_masks()
                 or idx < 0 or idx >= self.mask_target_count() or not str(path).strip()):
             return False
         norm = os.path.abspath(logical_path(str(path)))
         loader = getattr(getattr(lf, "capture", None), "load_static_mask_valid_u8", None)
         if callable(loader) and loader(norm) is None:
-            self.error = lf.ui.tr("capture.err_mask_load_failed").format(path=os.path.basename(norm))
+            self._set_external_mask_error(
+                lf.ui.tr("capture.err_mask_load_failed").format(path=os.path.basename(norm))
+            )
             self.touch()
             return False
         bucket = self.lens_static_masks.setdefault(idx, [])
-        if any(os.path.normcase(existing) == os.path.normcase(norm) for existing in bucket):
+        if any(self._norm_mask_key(existing) == self._norm_mask_key(norm) for existing in bucket):
             return True
         before = self._snapshot_external_masks()
         bucket.append(norm)
         after = self._snapshot_external_masks()
         self._static_mask_preview_cache.clear()
-        self.error = ""
+        self._clear_external_mask_error_if_resolved()
         self.paint_rev = [r + 1 for r in self.paint_rev]
-        self._record_mask_edit("capture.static_camera_masks_add", self._restore_external_masks, before, after)
+        self._record_mask_edit(
+            "capture.static_camera_masks_add",
+            self._restore_external_masks,
+            before,
+            after,
+            allow_during_people_proposal=True,
+        )
         self.wells_rev += 1
         self.lanes_rev += 1
         self._update_coverage()
@@ -3527,13 +3619,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
 
     def remove_lens_static_mask(self, lens: int, path: str) -> None:
         idx = int(lens)
-        if not self.can_edit_masks() or self.mask_edit_locked() or self.source is None:
+        if not self.can_edit_static_masks():
             return
         bucket = self.lens_static_masks.get(idx)
         if not bucket:
             return
-        target_key = os.path.normcase(path)
-        updated = [p for p in bucket if os.path.normcase(p) != target_key]
+        target_key = self._norm_mask_key(path)
+        updated = [p for p in bucket if self._norm_mask_key(p) != target_key]
         if len(updated) == len(bucket):
             return
         before = self._snapshot_external_masks()
@@ -3542,7 +3634,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         else:
             self.lens_static_masks.pop(idx, None)
         still_present = any(
-            os.path.normcase(p) == target_key
+            self._norm_mask_key(p) == target_key
             for bucket_vals in (
                 *self.lens_static_masks.values(),
                 *(getattr(self, "dropped_mask_dirs", None) or {}).values(),
@@ -3550,20 +3642,28 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             for p in bucket_vals
         )
         if not still_present:
-            self.dropped_mask_paths = [p for p in self.dropped_mask_paths if os.path.normcase(p) != target_key]
+            self.dropped_mask_paths = [p for p in self.dropped_mask_paths if self._norm_mask_key(p) != target_key]
         if hasattr(self, "_mask_video_owner"):
             self._mask_video_owner.pop((idx, target_key), None)
+            self._mask_video_owner.pop((idx, os.path.normcase(path)), None)
+        self._clear_external_mask_error_if_resolved()
         after = self._snapshot_external_masks()
         self._static_mask_preview_cache.clear()
         self.paint_rev = [r + 1 for r in self.paint_rev]
-        self._record_mask_edit("capture.static_camera_masks_remove", self._restore_external_masks, before, after)
+        self._record_mask_edit(
+            "capture.static_camera_masks_remove",
+            self._restore_external_masks,
+            before,
+            after,
+            allow_during_people_proposal=True,
+        )
         self.wells_rev += 1
         self.lanes_rev += 1
         self._update_coverage()
         self.touch()
 
     def choose_lens_static_mask(self, lens: int) -> None:
-        if not self.can_edit_masks() or self.mask_edit_locked() or self.source is None:
+        if not self.can_edit_static_masks():
             return
         existing = self.lens_static_mask_paths(lens)
         start_dir = os.path.dirname(existing[-1]) if existing else (
@@ -4313,7 +4413,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     self.frame_erase[key] = mk.paint_buffer_for_frame(self.frame_erase[key], h, w)
                     mk.stamp_segment(self.frame_erase[key], p0, p1, radius, False, clip)
 
-    def _record_mask_edit(self, label, apply, before, after, estimated_bytes=0) -> None:
+    def _record_mask_edit(self, label, apply, before, after, estimated_bytes=0, *,
+                          allow_during_people_proposal: bool = False) -> None:
         owner = weakref.ref(self)
         identity = self._mask_edit_identity
 
@@ -4321,7 +4422,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             controller = owner()
             if controller is None or controller._mask_edit_identity is not identity:
                 return
-            if controller.loading or controller.mask_edit_locked() or controller.slam_phase in ("starting", "running", "finishing"):
+            busy = (
+                controller._people_range is not None or controller.operator_mask_running()
+                if allow_during_people_proposal
+                else controller.mask_edit_locked()
+            )
+            if controller.loading or busy or controller.slam_phase in ("starting", "running", "finishing"):
                 raise RuntimeError(lf.ui.tr("projects.gallery.error.busy"))
             if not controller.can_edit_masks():
                 return
@@ -4331,7 +4437,14 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             controller.lanes_rev += 1
             controller.touch()
 
-        lf.undo.push(lf.ui.tr(label), lambda: restore(before), lambda: restore(after),
+        display_label = lf.ui.tr(label)
+        if allow_during_people_proposal:
+            labels = getattr(self, "_static_mask_undo_labels", None)
+            if labels is None:
+                labels = set()
+                self._static_mask_undo_labels = labels
+            labels.add(display_label)
+        lf.undo.push(display_label, lambda: restore(before), lambda: restore(after),
                      scope="capture_mask", estimated_bytes=estimated_bytes)
 
     def _brush_buffers(self, scope, lens, frame):
@@ -4953,6 +5066,24 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 parts.append("SAM 2")
         return " · ".join(parts) if parts else "None"
 
+    def _can_shortcut_mask_history(self, is_undo: bool) -> bool:
+        if not self.mask_edit_locked():
+            return True
+        if self._people_range is not None or self.operator_mask_running() or self.people_proposal is None:
+            return False
+        getter = getattr(lf.undo, "get_undo_name" if is_undo else "get_redo_name", None)
+        if not callable(getter):
+            return False
+        top_name = str(getter() or "")
+        if not top_name:
+            return False
+        allowed = {
+            lf.ui.tr("capture.static_camera_masks_add"),
+            lf.ui.tr("capture.static_camera_masks_remove"),
+            *(getattr(self, "_static_mask_undo_labels", None) or ()),
+        }
+        return top_name in allowed
+
     # ------------------------------------------------------------------ Keymap & Tick
     def _dispatch_capture_action(self, action) -> bool:
         A = lf.keymap.Action
@@ -4962,10 +5093,11 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if not self.can_edit_masks() or self.source is None:
             return False
         if self.stage == 3 and action in (A.UNDO, A.REDO):
-            if self.mask_edit_locked():
+            is_undo = action == A.UNDO
+            if not self._can_shortcut_mask_history(is_undo):
                 return True
             self.brush_end()
-            if action == A.UNDO:
+            if is_undo:
                 if not lf.undo.can_undo():
                     return False
                 lf.undo.undo()

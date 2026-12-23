@@ -53,7 +53,9 @@ class SlamHandoffMixin:
     def can_start_slam(self) -> bool:
         return (self.slam_stop_future is None and self.slam_phase in ("ready", "stopped")
                 and not self.loading and self.source is not None
-                and self._people_range is None and not self.operator_mask_running()
+                and self._people_range is None
+                and not (self._active_range_job is not None and self.operator_mask_needs_run())
+                and not self.operator_mask_running()
                 and self.handoff_phase != "exporting")
 
     def slam_work_directory(self) -> str:
@@ -134,13 +136,19 @@ class SlamHandoffMixin:
             self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
             self.touch()
             return
+        if self.people_proposal is not None:
+            self.cancel_people()
         if self.operator_mask_needs_run():
             self.start_operator_mask(continue_action=("start_slam", confirmed_rig_order), from_slam=True)
             return
         try:
             mask_spec = self.build_mask_spec()
         except Exception as error:
-            self.error = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
+            msg = lf.ui.tr("capture.err_slam_start_failed").format(error=error)
+            if hasattr(self, "_set_external_mask_error"):
+                self._set_external_mask_error(msg)
+            else:
+                self.error = msg
             self.touch()
             return
         session = lf.slam.Session()

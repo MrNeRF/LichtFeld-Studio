@@ -913,7 +913,8 @@ namespace {
         EXPECT_TRUE(c0->extra_mask_paths().empty());
         EXPECT_EQ(c0->mask_path(), primary_mask);
 
-        // 5. Flat COLMAP datasets group by numeric camera_id in numeric order (1, 2, 10).
+        // 5. Flat COLMAP datasets collapse to a single global group in UI metadata while
+        //    still supporting explicit CLI --camera-mask=<id>:file resolution.
         const auto flat_img = root / "images" / "flat.png";
         ASSERT_TRUE(save_png(flat_img, rgb.data(), w, h, 3, 8, 0));
         auto f10 = make_cam("img10.png", flat_img, {}, 10, 10);
@@ -921,11 +922,23 @@ namespace {
         auto f1 = make_cam("img1.png", flat_img, {}, 1, 1);
         std::vector<std::shared_ptr<Camera>> flat_cams{f10, f2, f1};
         const auto flat_groups = lfs::io::describe_dataset_camera_groups(flat_cams, root, root / "images");
-        ASSERT_EQ(flat_groups.size(), 3u);
+        ASSERT_EQ(flat_groups.size(), 1u);
         EXPECT_FALSE(flat_groups[0].is_folder);
-        EXPECT_EQ(flat_groups[0].key, "1");
-        EXPECT_EQ(flat_groups[1].key, "2");
-        EXPECT_EQ(flat_groups[2].key, "10");
+        EXPECT_TRUE(flat_groups[0].key.empty());
+        EXPECT_EQ(flat_groups[0].image_count, 3u);
+        EXPECT_EQ(flat_groups[0].total_image_count, 3u);
+
+        const std::vector<lfs::core::param::CameraMaskSpec> cli_id_spec{
+            {.camera = "2", .file = mask_a},
+        };
+        const auto flat_synced =
+            lfs::io::sync_camera_masks_on_cameras(flat_cams, cli_id_spec, root, root / "images", true);
+        ASSERT_TRUE(flat_synced) << flat_synced.error().format();
+        EXPECT_EQ(*flat_synced, 1u);
+        EXPECT_TRUE(f10->extra_mask_paths().empty());
+        ASSERT_EQ(f2->extra_mask_paths().size(), 1u);
+        EXPECT_EQ(f2->extra_mask_paths()[0], mask_a);
+        EXPECT_TRUE(f1->extra_mask_paths().empty());
 
         // 6. Source image dimensions override mismatched COLMAP calibration dimensions (P1.1).
         {

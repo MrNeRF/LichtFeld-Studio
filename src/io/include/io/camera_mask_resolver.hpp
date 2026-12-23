@@ -12,12 +12,10 @@
 #include "io/filesystem_utils.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <filesystem>
 #include <format>
 #include <map>
 #include <memory>
-#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -375,8 +373,10 @@ namespace lfs::io {
         bool is_folder = false;
     };
 
-    // Summarizes the camera mask target groups present in `cameras` using the same
-    // folder-vs-camera-ID selector resolution as apply_camera_masks_to_cameras().
+    // Summarizes folder-based camera mask target groups present in `cameras`.
+    // Subfolders under images/ each produce one folder group; flat datasets
+    // without camera subfolders collapse to a single global group (key == "")
+    // covering all cameras rather than one row per COLMAP camera_id.
     [[nodiscard]] inline std::vector<DatasetCameraGroup> describe_dataset_camera_groups(
         const std::span<const std::shared_ptr<lfs::core::Camera>> cameras,
         const std::filesystem::path& norm_dataset_root,
@@ -385,7 +385,23 @@ namespace lfs::io {
             return {};
 
         const auto keys = detail::resolve_camera_keys(cameras, norm_dataset_root, norm_images_dir);
-        const bool use_folders = keys.use_folders;
+        if (!keys.use_folders) {
+            size_t total_cameras = 0;
+            for (const auto& cam : cameras) {
+                if (cam)
+                    ++total_cameras;
+            }
+            if (total_cameras == 0)
+                return {};
+            return {DatasetCameraGroup{
+                .key = {},
+                .width = 0,
+                .height = 0,
+                .image_count = total_cameras,
+                .total_image_count = total_cameras,
+                .is_folder = false,
+            }};
+        }
 
         std::map<std::string, DatasetCameraGroup> by_key;
         size_t total_cameras = 0;
@@ -394,13 +410,13 @@ namespace lfs::io {
             if (!cam)
                 continue;
             ++total_cameras;
-            const std::string key = keys.key_for(i, *cam);
+            const std::string& key = keys.folders[i];
             if (key.empty())
                 continue;
             auto& group = by_key[key];
             if (group.image_count == 0) {
                 group.key = key;
-                group.is_folder = use_folders;
+                group.is_folder = true;
             }
             if (group.width <= 0 || group.height <= 0) {
                 if (const auto dims = detail::resolve_camera_image_dimensions(*cam, /*allow_disk_probe=*/true);
@@ -421,23 +437,6 @@ namespace lfs::io {
         for (auto& [_, group] : by_key) {
             group.total_image_count = total_cameras;
             groups.push_back(std::move(group));
-        }
-
-        if (!use_folders) {
-            const auto parse_id = [](const std::string_view s) -> std::optional<long long> {
-                long long val = 0;
-                const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
-                if (ec == std::errc{} && ptr == s.data() + s.size())
-                    return val;
-                return std::nullopt;
-            };
-            std::ranges::sort(groups, [&](const DatasetCameraGroup& a, const DatasetCameraGroup& b) {
-                const auto ai = parse_id(a.key);
-                const auto bi = parse_id(b.key);
-                if (ai && bi && *ai != *bi)
-                    return *ai < *bi;
-                return a.key < b.key;
-            });
         }
         return groups;
     }

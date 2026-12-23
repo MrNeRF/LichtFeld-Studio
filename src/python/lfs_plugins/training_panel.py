@@ -2060,33 +2060,47 @@ class TrainingPanel(Panel):
         add_label = html_lib.escape(tr("training_params.camera_masks_add"))
         rm_label = html_lib.escape(tr("training_params.camera_masks_remove"), quote=True)
         disabled = "" if editable else ' disabled="disabled"'
+        rm_title = f' title="{rm_label}"' if editable else ""
 
         has_global = any(str(m.get("camera", "")) == "" for m in masks)
-        grouped_images = sum(int(g.get("image_count", 0)) for g in groups)
-        total_images = max((int(g.get("total_image_count", 0)) for g in groups), default=0) or grouped_images
+        folder_groups = [
+            g for g in groups
+            if str(g.get("key", "")) != "" and bool(g.get("is_folder", False))
+        ]
+        grouped_images = sum(int(g.get("image_count", 0)) for g in folder_groups)
+        total_images = (
+            max((int(g.get("total_image_count", 0)) for g in groups), default=0)
+            or max((int(g.get("image_count", 0)) for g in groups if str(g.get("key", "")) == ""), default=0)
+            or grouped_images
+        )
+        has_any_cameras = bool(groups) and (total_images > 0 or bool(folder_groups))
         rows_spec = []
-        if len(groups) > 1 or has_global or total_images > grouped_images or (
-            len(groups) == 1 and bool(groups[0].get("is_folder", False))
-        ):
-            rows_spec.append(("", tr("training_params.camera_masks_all"),
-                              tr("training_params.camera_masks_images").format(count=f"{total_images:,}"),
-                              bool(groups)))
-        for g in groups:
+        if has_any_cameras or has_global:
+            all_meta = (
+                tr("training_params.camera_masks_images").format(count=f"{total_images:,}")
+                if total_images > 0
+                else ""
+            )
+            rows_spec.append(("", tr("training_params.camera_masks_all"), all_meta, has_any_cameras))
+        for g in folder_groups:
             key = str(g.get("key", ""))
-            is_folder = bool(g.get("is_folder", False))
-            label = key if is_folder else tr("training_params.camera_masks_camera_id").format(id=key)
             w_px = int(g.get("width", 0))
             h_px = int(g.get("height", 0))
             count = int(g.get("image_count", 0))
             count_txt = tr("training_params.camera_masks_images").format(count=f"{count:,}")
             meta = f"{w_px}×{h_px} · {count_txt}" if w_px > 0 and h_px > 0 else count_txt
-            rows_spec.append((key, label, meta, True))
+            rows_spec.append((key, key, meta, True))
         known_keys = {cam_key for cam_key, _, _, _ in rows_spec}
         for item in masks:
             cam_key = str(item.get("camera", ""))
             if cam_key not in known_keys:
                 known_keys.add(cam_key)
-                label = cam_key if cam_key else tr("training_params.camera_masks_all")
+                if not cam_key:
+                    label = tr("training_params.camera_masks_all")
+                elif cam_key.isdigit():
+                    label = tr("training_params.camera_masks_camera_id").format(id=cam_key)
+                else:
+                    label = cam_key
                 rows_spec.append((cam_key, label, "", False))
 
         html_parts = []
@@ -2114,7 +2128,7 @@ class TrainingPanel(Panel):
                     f'<div class="camera-mask-file-row" title="{full_title}">'
                     f'<span class="camera-mask-file-name">{file_name}</span>'
                     f'<button type="button" class="camera-mask-remove-btn" id="{rm_id}"'
-                    f' title="{rm_label}" aria-label="{rm_label}"{disabled}>&#215;</button>'
+                    f'{rm_title} aria-label="{rm_label}"{disabled}>&#215;</button>'
                     f'</div>'
                 )
             files_block = f'<div class="camera-mask-files">{"".join(files_html)}</div>' if files_html else ""
@@ -2136,11 +2150,17 @@ class TrainingPanel(Panel):
         for add_id, cam_key in add_bindings:
             btn = doc.get_element_by_id(add_id)
             if btn is not None:
-                btn.add_event_listener("click", lambda _ev, key=cam_key: self._on_add_camera_mask(key))
+                def _on_add(ev, key=cam_key):
+                    ev.stop_propagation()
+                    self._on_add_camera_mask(key)
+                btn.add_event_listener("click", _on_add)
         for rm_id, mask_idx in rm_bindings:
             btn = doc.get_element_by_id(rm_id)
             if btn is not None:
-                btn.add_event_listener("click", lambda _ev, idx=mask_idx: self._on_remove_camera_mask(idx))
+                def _on_rm(ev, idx=mask_idx):
+                    ev.stop_propagation()
+                    self._on_remove_camera_mask(idx)
+                btn.add_event_listener("click", _on_rm)
         if self._handle:
             self._handle.dirty("show_camera_masks")
             self._handle.dirty("camera_masks_summary")

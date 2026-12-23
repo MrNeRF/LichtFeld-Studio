@@ -65,19 +65,19 @@ def capture_env():
     undo_stack: list[tuple] = []
     redo_stack: list[tuple] = []
 
-    def push_undo(_label, undo_fn, redo_fn, **_kwargs):
-        undo_stack.append((undo_fn, redo_fn))
+    def push_undo(label, undo_fn, redo_fn, **_kwargs):
+        undo_stack.append((str(label), undo_fn, redo_fn))
         redo_stack.clear()
 
     def do_undo():
-        undo_fn, redo_fn = undo_stack.pop()
+        label, undo_fn, redo_fn = undo_stack.pop()
         undo_fn()
-        redo_stack.append((undo_fn, redo_fn))
+        redo_stack.append((label, undo_fn, redo_fn))
 
     def do_redo():
-        undo_fn, redo_fn = redo_stack.pop()
+        label, undo_fn, redo_fn = redo_stack.pop()
         redo_fn()
-        undo_stack.append((undo_fn, redo_fn))
+        undo_stack.append((label, undo_fn, redo_fn))
 
     fake_lf = SimpleNamespace(
         has_scene=lambda: True,
@@ -86,12 +86,25 @@ def capture_env():
         optimization_params=lambda: SimpleNamespace(has_params=lambda: False),
         load_file=Mock(),
         log=SimpleNamespace(info=Mock(), warn=Mock()),
+        keymap=SimpleNamespace(
+            Action=SimpleNamespace(
+                CAPTURE_TOGGLE_TIMELINE="CAPTURE_TOGGLE_TIMELINE",
+                UNDO="UNDO",
+                REDO="REDO",
+                CAPTURE_TOGGLE_MASK_OVERLAY="CAPTURE_TOGGLE_MASK_OVERLAY",
+                CAPTURE_MASK_BRUSH="CAPTURE_MASK_BRUSH",
+                CAPTURE_MASK_ERASE="CAPTURE_MASK_ERASE",
+                CAPTURE_EXCLUDE_SPAN="CAPTURE_EXCLUDE_SPAN",
+            )
+        ),
         undo=SimpleNamespace(
             push=push_undo,
             undo=do_undo,
             redo=do_redo,
             can_undo=lambda: bool(undo_stack),
             can_redo=lambda: bool(redo_stack),
+            get_undo_name=lambda: undo_stack[-1][0] if undo_stack else "",
+            get_redo_name=lambda: redo_stack[-1][0] if redo_stack else "",
         ),
         slam=SimpleNamespace(
             _scene_epoch=lambda: 1,
@@ -1072,3 +1085,316 @@ def test_training_panel_renders_orphaned_camera_masks_for_removed_groups(tmp_pat
         assert rm_btn is not None
         rm_btn.click()
         assert masks_state == []
+
+
+def test_capture_stage3_generic_lens_labels_and_remove_during_people_proposal(capture_env, tmp_path):
+    """Regressions for Capture Stage 3 duplicate 'lens' labels and remove/Next during a people proposal."""
+    people_mod = sys.modules[capture_env.controller.__name__.rsplit(".", 1)[0] + ".people"]
+    capture_env.lf.ui.tr = lambda key: {
+        "capture.mask_lens_label": "Lens {lens}",
+        "capture.mask_camera_label": "Camera",
+        "capture.mask_add_file": "Add mask...",
+        "capture.mask_remove_file": "Remove mask",
+    }.get(key, key)
+
+    st = capture_env.controller.CaptureController()
+    try:
+        op_job = SimpleNamespace(status=lambda: {"done": False, "phase": "loading", "progress": 0.0}, cancel=Mock())
+        st.source = SimpleNamespace(
+            kind="video",
+            find_operator_masks=Mock(return_value=op_job),
+            frame_count=lambda _l: 10,
+        )
+        st.source_kind = "video"
+        st.is_fisheye = True
+        st.capture_path = str(tmp_path / "dual.osv")
+        st.lens_count = 2
+        st.lenses = [
+            {"name": "lens", "width": 32, "height": 24},
+            {"name": "lens", "width": 32, "height": 24},
+        ]
+        st.stage = 3
+        st.status = {1: "done", 2: "done", 3: "ready", 4: "ready", 5: "locked"}
+
+        # 1. Generic "lens" fallback names render as distinct "Lens 1" / "Lens 2", never literal "lens".
+        assert st.mask_target_label(0) == "Lens 1"
+        assert st.mask_target_label(1) == "Lens 2"
+
+        # Single-lens video with generic "lens" renders as "Camera".
+        st.lens_count = 1
+        st.lenses = [{"name": "lens", "width": 32, "height": 24}]
+        assert st.mask_target_label(0) == "Camera"
+
+        # Duplicate non-generic names are disambiguated; distinct names are preserved.
+        st.lens_count = 2
+        st.lenses = [{"name": "fisheye"}, {"name": "fisheye"}]
+        assert st.mask_target_label(0) == "fisheye 1"
+        assert st.mask_target_label(1) == "fisheye 2"
+        st.lenses = [{"name": "cam0"}, {"name": "cam1"}]
+        assert st.mask_target_label(0) == "cam0"
+        assert st.mask_target_label(1) == "cam1"
+
+        # Restore dual-fisheye unnamed tracks for UI verification.
+        st.lenses = [
+            {"name": "lens", "width": 32, "height": 24},
+            {"name": "lens", "width": 32, "height": 24},
+        ]
+        mask_p = tmp_path / "rig_000000000009_lens1.png"
+        mask_p.write_bytes(b"PNG")
+        assert st.add_lens_static_mask(0, str(mask_p)) is True
+
+        # 2. A ready people_proposal must NOT lock static camera mask add/remove/undo or dead-click Next.
+        st.people_proposal = people_mod.PeopleProposal(st.source, 0, {}, ready=True)
+        st.people_status = "ready"
+        assert st.mask_edit_locked() is True
+        assert st.can_edit_static_masks() is True
+
+        panel = capture_env.rail.CaptureRailPanel()
+        doc = _FakeDoc("cs-camera-masks")
+        with patch.object(capture_env.controller, "get", return_value=st), \
+             patch.object(type(st), "_people_context_matches", lambda *_: True):
+            panel.on_update(doc)
+            assert ">Lens 1<" in doc.container.rml
+            assert ">Lens 2<" in doc.container.rml
+            assert ">lens<" not in doc.container.rml
+            assert 'disabled="disabled"' not in doc.container.rml
+            assert 'title="Remove mask"' in doc.container.rml
+            assert capture_env.rail.CaptureRailPanel._cov(0).startswith("Lens 1:")
+            assert capture_env.rail.CaptureRailPanel._cov(1).startswith("Lens 2:")
+
+            rm_btn = doc.get_element_by_id("cs-cam-mask-rm-0-0")
+            assert rm_btn is not None
+            rm_btn.click()
+            assert st.lens_static_mask_paths(0) == []
+
+            # Undo/redo via Ctrl+Z / Ctrl+Y (_dispatch_capture_action) works for static mask edits
+            # while people_proposal is open, while non-static mask history stays blocked.
+            A = capture_env.lf.keymap.Action
+            assert st._dispatch_capture_action(A.UNDO) is True
+            assert st.lens_static_mask_paths(0) == [str(mask_p)]
+            assert st._dispatch_capture_action(A.REDO) is True
+            assert st.lens_static_mask_paths(0) == []
+            assert st._dispatch_capture_action(A.UNDO) is True
+            assert st.lens_static_mask_paths(0) == [str(mask_p)]
+
+            non_static_undone = []
+            capture_env.lf.undo.push(
+                "Brush stroke",
+                lambda: non_static_undone.append(True),
+                lambda: None,
+            )
+            assert st._dispatch_capture_action(A.UNDO) is True
+            assert non_static_undone == []
+
+            # Clicking Next · SLAM cancels the open people proposal and starts operator masking.
+            st.continue_to_slam()
+            assert st.people_proposal is None
+            assert st.source.find_operator_masks.called
+            assert st.operator_mask_running() is True
+
+            # While operator masking runs with a mask present, buttons ARE disabled and omit actionable title.
+            panel.on_update(doc)
+            assert 'id="cs-cam-mask-rm-0-0"' in doc.container.rml
+            assert 'disabled="disabled"' in doc.container.rml
+            assert 'title="Remove mask"' not in doc.container.rml
+
+            # 3. Unrelated errors survive mask add/remove; external mask errors (including start_slam
+            #    build_mask_spec failures) clear once the offending mask/folder is removed.
+            st._operator_mask_job = None
+            st._operator_mask_terminal_handled = False
+            mask_dir = tmp_path / "m_dir"
+            mask_dir.mkdir()
+            st.dropped_mask_dirs = {0: [str(mask_dir)]}
+            st.error = "SLAM could not start: disk full"
+            st.remove_lens_static_mask(0, str(mask_p))
+            assert st.error == "SLAM could not start: disk full"
+            st.remove_lens_mask_dir(0, str(mask_dir))
+            assert st.error == "SLAM could not start: disk full"
+            assert st.add_lens_static_mask(0, str(mask_p)) is True
+            assert st.error == "SLAM could not start: disk full"
+
+            # An external mask error DOES clear once the offending missing mask is removed.
+            missing = tmp_path / "missing_static.png"
+            st.error = ""
+            st._ingest_dropped_mask_paths([str(missing)], record_undo=False)
+            assert st.error
+            st.remove_lens_static_mask(1, str(missing))
+            assert st.error == ""
+
+            # A build_mask_spec() failure in start_slam() also clears when the broken mask dir is removed.
+            empty_dir = tmp_path / "empty_masks"
+            empty_dir.mkdir()
+            st.dropped_mask_dirs = {0: [str(empty_dir)]}
+            st.auto_operator_mask = False
+            st._project_blocks_capture = lambda **_kw: False
+            bad_spec = SimpleNamespace(
+                add_static_lens_mask_file=Mock(return_value=True),
+                load_mask_directory=Mock(return_value=0),
+            )
+            with patch.object(capture_env.controller.mk, "build_capture_mask_spec", return_value=bad_spec):
+                st.start_slam()
+            assert st.error
+            st.remove_lens_mask_dir(0, str(empty_dir))
+            assert st.error == ""
+            st.auto_operator_mask = True
+
+            # 4. Active SAM range tracking gates continue_to_slam, can_start_slam, and capture_rail.rml.
+            st.stage = 3
+            st._active_range_job = (0, 0)
+            st.source.find_operator_masks.reset_mock()
+            assert st.can_start_slam() is False
+            st.continue_to_slam()
+            assert st.stage == 3
+            assert not st.source.find_operator_masks.called
+            st._active_range_job = None
+            rail_rml = (ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml").read_text(encoding="utf-8")
+            assert 'data-attrif-disabled="people_range_running || mask_range_running || operator_mask_running"' in rail_rml
+
+            # 5. Coverage label matches calibrated rig target name for the active clip.
+            st.lens_count = 1
+            st.lenses = [{"name": "lens", "width": 32, "height": 24}]
+            st.clips = [
+                {"path": str(tmp_path / "front.mp4"), "start_frame": 0, "frame_count": 5},
+                {"path": str(tmp_path / "rear.mp4"), "start_frame": 5, "frame_count": 5},
+            ]
+            st.calibration_info = {"cameras": ["front", "rear"], "positional": False}
+            st.frame = 0
+            assert capture_env.rail.CaptureRailPanel._cov(0).startswith("front:")
+            st.frame = 6
+            assert capture_env.rail.CaptureRailPanel._cov(0).startswith("rear:")
+    finally:
+        st.pool.shutdown(wait=True)
+        st._scrub_pool.shutdown(wait=True)
+
+
+def test_training_panel_flat_colmap_dataset_shows_only_all_cameras_and_orphan_removal(tmp_path):
+    """Flat COLMAP datasets with many camera_ids must show only 'All cameras' (strictly folder-based)."""
+    package = ModuleType("_training_flat_colmap_masks_test")
+    package.__path__ = [str(ROOT / "src" / "python" / "lfs_plugins")]
+
+    mask_all = str(tmp_path / "all_mask.png")
+    mask_cam3 = str(tmp_path / "cam3_mask.png")
+    masks_state: list[dict[str, str]] = [
+        {"camera": "3", "file": mask_cam3, "spec": f"3:{mask_cam3}"},
+    ]
+    # Include both the new single flat global group and verify defensive collapse of non-folder groups.
+    groups_ref = [[{"key": "", "width": 0, "height": 0, "image_count": 698, "total_image_count": 698, "is_folder": False}]]
+
+    class _FakeFlatDP:
+        data_path = str(tmp_path)
+
+        @property
+        def camera_groups(self):
+            return list(groups_ref[0])
+
+        def has_params(self):
+            return True
+
+        def can_edit(self):
+            return True
+
+        @property
+        def camera_masks(self):
+            return list(masks_state)
+
+        def add_camera_mask(self, camera: str, file: str):
+            masks_state.append({"camera": camera, "file": file, "spec": f"{camera}:{file}" if camera else file})
+
+        def remove_camera_mask(self, index: int):
+            del masks_state[index]
+
+    dp = _FakeFlatDP()
+    fake_lf = SimpleNamespace(
+        dataset_params=lambda: dp,
+        optimization_params=lambda: SimpleNamespace(has_params=lambda: False),
+        ui=SimpleNamespace(
+            PanelSpace=SimpleNamespace(MAIN_PANEL_TAB=0),
+            PanelHeightMode=SimpleNamespace(FILL=0),
+            tr=lambda key: {
+                "training_params.camera_masks_all": "All cameras",
+                "training_params.camera_masks_camera_id": "Camera {id}",
+                "training_params.camera_masks_count": "{count} active",
+                "training_params.camera_masks_add": "Add…",
+                "training_params.camera_masks_remove": "Remove mask",
+                "training_params.camera_masks_images": "{count} images",
+                "training.value.none": "None",
+            }.get(key, key),
+            open_image_dialog=Mock(return_value=mask_all),
+        ),
+    )
+    with patch.dict(
+        sys.modules,
+        {
+            package.__name__: package,
+            f"{package.__name__}.types": SimpleNamespace(Panel=object),
+            f"{package.__name__}.panels": SimpleNamespace(panel_class=lambda _: lambda cls: cls),
+            f"{package.__name__}.ui": SimpleNamespace(
+                RuntimeState=SimpleNamespace(
+                    language_generation=SimpleNamespace(value=1),
+                    scene_generation=SimpleNamespace(value=1),
+                ),
+                PanelStateBinding=object,
+            ),
+            f"{package.__name__}.rml_widgets": SimpleNamespace(EscapeRevertController=lambda: None),
+            f"{package.__name__}.default_reset": SimpleNamespace(LabelDefaultReset=lambda *_: None, values_match=lambda a, b: a == b),
+            f"{package.__name__}.property_view": SimpleNamespace(parse_number=float),
+            f"{package.__name__}.scrub_fields": SimpleNamespace(ScrubFieldController=lambda *_: None, ScrubFieldSpec=lambda *_: None),
+            f"{package.__name__}.training_confirm": SimpleNamespace(
+                _invoke_project_save_as=None,
+                _project_has_path=None,
+                _save_titled_project=None,
+                _schedule_once_project_bound=None,
+                confirm_discard_work_then=None,
+            ),
+            f"{package.__name__}.utils": SimpleNamespace(refresh_scene_sidecars=None),
+            "lichtfeld": fake_lf,
+        },
+    ):
+        tp_mod = importlib.import_module(f"{package.__name__}.training_panel")
+        panel = object.__new__(tp_mod.TrainingPanel)
+        panel._handle = SimpleNamespace(dirty=Mock(), dirty_all=Mock())
+        panel._pv_bindings = ()
+        panel._last_camera_masks_sig = None
+        panel._last_camera_masks_gate = None
+        panel._camera_masks_revision = 0
+        panel._cached_camera_groups_key = None
+        panel._cached_camera_groups = []
+        panel._camera_masks_error = ""
+        doc = _FakeDoc("training-camera-masks-list")
+        panel._doc = doc
+
+        assert panel._update_camera_masks(doc) is True
+        assert "All cameras" in doc.container.rml
+        assert "698 images" in doc.container.rml
+        # Orphaned CLI camera_id mask ("3") is still rendered as removable without an Add button.
+        assert "Camera 3" in doc.container.rml
+        assert "cam3_mask.png" in doc.container.rml
+        assert doc.get_element_by_id("training-cam-mask-add-0") is not None
+        assert doc.get_element_by_id("training-cam-mask-add-1") is None
+
+        # Remove the orphaned CLI camera_id mask -> only "All cameras" remains.
+        doc.get_element_by_id("training-cam-mask-rm-0").click()
+        assert masks_state == []
+        assert "Camera 3" not in doc.container.rml
+        assert doc.container.rml.count('class="camera-mask-group"') == 1
+
+        # Add and remove a global mask on the flat dataset.
+        doc.get_element_by_id("training-cam-mask-add-0").click()
+        assert masks_state == [{"camera": "", "file": mask_all, "spec": mask_all}]
+        assert "all_mask.png" in doc.container.rml
+        doc.get_element_by_id("training-cam-mask-rm-0").click()
+        assert masks_state == []
+
+        # Defensive check: even if non-folder per-camera-ID groups arrive, UI still shows only "All cameras".
+        groups_ref[0] = [
+            {"key": str(i), "width": 3840, "height": 2880, "image_count": 1, "total_image_count": 698, "is_folder": False}
+            for i in range(1, 6)
+        ]
+        panel._cached_camera_groups_key = None
+        panel._last_camera_masks_gate = None
+        panel._last_camera_masks_sig = None
+        assert panel._update_camera_masks(doc) is True
+        assert doc.container.rml.count('class="camera-mask-group"') == 1
+        assert "All cameras" in doc.container.rml
+        assert "698 images" in doc.container.rml
+        assert "Camera 1" not in doc.container.rml
