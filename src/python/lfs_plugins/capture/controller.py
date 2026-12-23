@@ -4223,6 +4223,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             f_add, f_erase, f_pts, f_box, f_single, seed, *rest = state
             singles_rev = rest[0] if rest else getattr(owner, "color_revision", 0)
             same_color = singles_rev == getattr(owner, "color_revision", 0)
+            pending = getattr(owner, "_pending_sam_preview", None)
+            if pending is not None and pending[1] == frame:
+                owner._pending_sam_preview = None
             for l in range(n_lenses):
                 key = (l, frame)
                 if l in f_add:
@@ -4811,6 +4814,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 # when no newer deferred request has already taken its place.
                 if self._pending_sam_preview is None:
                     self._pending_sam_preview = key
+                    self._resume_sam_preview()
                 return
             if self.sam.phase == "closing":
                 self._pending_sam_preview = key
@@ -4949,6 +4953,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.touch()
             return False
 
+        pending = getattr(self, "_pending_sam_preview", None)
+        if pending is not None and self._mask_clip(pending[1]) == clip:
+            self._pending_sam_preview = None
         self.sam.close()
         self.error = ""
         pts_arg = [[float(x), float(y), 1.0 if pos else 0.0] for (x, y, pos) in pts]

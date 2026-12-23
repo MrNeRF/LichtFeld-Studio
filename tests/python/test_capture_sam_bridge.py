@@ -506,6 +506,85 @@ def test_older_sam_callback_preserves_newer_deferred_frame(lf, tmp_path, monkeyp
     assert studio.sam.key == (0, 5)
 
 
+def test_queued_sam_resumes_immediately_after_color_change_when_input_ready(lf, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from lfs_plugins.capture import controller as capture, masks
+
+    fake_lf, _ = _install_fake_lf(["idle"])
+    fake_lf.io = lf.io
+    submit = Mock(return_value=7)
+    fake_lf.ui.sam_preview_submit = submit
+    monkeypatch.setattr(masks, "lf", fake_lf)
+
+    image = tmp_path / "preview.png"
+    image.touch()
+    studio = capture.CaptureController()
+    studio.source = types.SimpleNamespace(kind="image_folder", image_frame_path=lambda *_: str(image))
+    studio.stage, studio.frame, studio.slam_phase = 3, 4, "ready"
+    studio.mask_tool = "sam"
+    studio.touch = Mock()
+    studio._update_coverage = Mock()
+    studio.mask_frame_is_kept = lambda _: True
+    studio.sam = masks.SamBridge(str(tmp_path))
+
+    studio.mask_click(0, 0.3, 0.5)
+    assert len(studio._posted) == 1
+    studio._on_effective_color_changed(None)
+    assert studio.sam.phase == "idle"
+    # Pop the stale callback: image_folder needs no async decode, so it must immediately
+    # re-queue a fresh submit without stalling for another UI event.
+    studio._posted.pop(0)()
+    assert len(studio._posted) == 1
+    studio._posted.pop(0)()
+    assert studio._pending_sam_preview is None
+    submit.assert_called_once()
+    assert submit.call_args.kwargs["points"] == [[0.3, 0.5, 1.0]]
+
+
+def test_clear_frame_masks_and_apply_mask_range_discard_pending_sam_preview(lf, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from lfs_plugins.capture import controller as capture, masks
+
+    fake_lf, _ = _install_fake_lf(["idle", "idle"])
+    fake_lf.io = lf.io
+    monkeypatch.setattr(masks, "lf", fake_lf)
+
+    image = tmp_path / "preview.png"
+    image.touch()
+    studio = capture.CaptureController()
+    studio.source = types.SimpleNamespace(kind="image_folder", lens_count=1, image_frame_path=lambda *_: str(image))
+    studio.stage, studio.frame, studio.slam_phase = 3, 4, "ready"
+    studio.lens_count = 1
+    studio.mask_tool = "sam"
+    studio.touch = Mock()
+    studio._update_coverage = Mock()
+    studio._record_mask_edit = Mock()
+    studio.mask_frame_is_kept = lambda _: True
+    studio.sam = masks.SamBridge(str(tmp_path))
+
+    studio.sam_points[(0, 4)] = [(0.3, 0.5, True)]
+    studio.sam_single[(0, 4)] = lf.Tensor.full([8, 8], 255, device="cpu", dtype="uint8")
+    studio._pending_sam_preview = (0, 4)
+    studio.clear_frame_masks()
+    assert studio._pending_sam_preview is None
+
+    # Undo restoring sam_single must also keep _pending_sam_preview cleared.
+    _, apply_frame, before, _, _ = studio._record_mask_edit.call_args.args
+    studio._pending_sam_preview = (0, 4)
+    apply_frame(studio, before)
+    assert studio._pending_sam_preview is None
+
+    # Starting range tracking on the clip clears any deferred single-frame preview for that clip.
+    studio._pending_sam_preview = (0, 4)
+    studio.sam_seeds[0] = (0, 4)
+    fake_job = types.SimpleNamespace(status=lambda: {"done": False, "progress": 0.0})
+    studio._launch_mask_range = Mock(return_value=fake_job)
+    assert studio.apply_mask_range(0, 4)
+    assert studio._pending_sam_preview is None
+
+
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
 def test_people_range_publishes_both_lenses_together(lf, monkeypatch, outcome):
     from lfs_plugins.capture import controller as capture
