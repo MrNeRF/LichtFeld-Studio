@@ -202,6 +202,10 @@ namespace gsplat_lfs {
     [[nodiscard]] void* ensure_gsplat_color_grad_workspace(size_t bytes, cudaStream_t stream);
     bool release_gsplat_color_grad_workspace() noexcept;
 
+    /// Grow-only per-pixel world rays for one row band (thread-local).
+    [[nodiscard]] void* ensure_gsplat_ray_workspace(size_t bytes, cudaStream_t stream);
+    bool release_gsplat_ray_workspace() noexcept;
+
     /// Run a CUB query+execute pair against the pooled grow-only workspace.
     template <typename Operation>
     void run_cub_operation(const std::string_view name,

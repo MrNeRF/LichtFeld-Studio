@@ -22,15 +22,119 @@ namespace gsplat_lfs {
                                     const float* tangential, const float* thin_prism) {
             const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
             const size_t pixels = static_cast<size_t>(w) * h;
+            __shared__ CameraUnprojPrecomp pc;
+            if (threadIdx.x == 0) {
+                const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+                init_camera_unproj_precomp(pc, model, w, h, identity, K, radial, tangential, thin_prism);
+            }
+            __syncthreads();
             if (i >= pixels)
                 return;
-            const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-            const auto ray = from_world_pixel_ray_generic(model, ShutterType::GLOBAL, w, h,
-                                                          float(i % w) + 0.5f, float(i / w) + 0.5f, identity, nullptr, K, 0, radial, tangential, thin_prism);
+            const WorldRay ray = world_ray_precomp(pc, float(i % w) + 0.5f, float(i / w) + 0.5f);
             const float scale = model == CameraModelType::PINHOLE ? 1.f / ray.ray_dir.z : 1.f;
             for (int c = 0; c < 3; ++c)
                 rays[i * 3u + static_cast<size_t>(c)] = ray.valid_flag ? ray.ray_dir[c] * scale : nanf("");
         }
+
+        __device__ bool tile_selected(const uint32_t tile_id, const TileRange tiles, const bool* masks) {
+            if (tiles.end != UINT32_MAX && (tile_id < tiles.begin || tile_id >= tiles.end))
+                return false;
+            return masks == nullptr || masks[tile_id];
+        }
+
+        // Same grid as the forward kernel: one CTA per raster block, inside a single tile.
+        __global__ void world_rays_fwd_kernel(const float* viewmats, const float* Ks,
+                                              CameraModelType model, const float* radial,
+                                              const float* tangential, const float* thin_prism,
+                                              uint32_t w, uint32_t h, uint32_t tile_size,
+                                              uint32_t channels, const bool* masks,
+                                              float* render_colors, float* render_alphas,
+                                              int32_t* last_ids, TileRange tiles) {
+            const uint32_t cid = blockIdx.x;
+            const uint32_t y0 = blockIdx.y * blockDim.y;
+            const uint32_t x0 = blockIdx.z * blockDim.x;
+            const uint32_t tile_width = (w + tile_size - 1u) / tile_size;
+            const uint32_t tile_height = (h + tile_size - 1u) / tile_size;
+            const uint32_t tile_id = (y0 / tile_size) * tile_width + x0 / tile_size;
+            if (masks != nullptr)
+                masks += static_cast<size_t>(cid) * tile_height * tile_width;
+            if (!tile_selected(tile_id, tiles, masks))
+                return;
+
+            __shared__ CameraUnprojPrecomp pc;
+            if (threadIdx.x == 0 && threadIdx.y == 0) {
+                const uint32_t radial_stride = model == CameraModelType::PINHOLE ? 6u : 4u;
+                init_camera_unproj_precomp(
+                    pc, model, w, h, viewmats + cid * 16u, Ks + cid * 9u,
+                    radial != nullptr ? radial + cid * radial_stride : nullptr,
+                    tangential != nullptr ? tangential + cid * 2u : nullptr,
+                    thin_prism != nullptr ? thin_prism + cid * 4u : nullptr);
+            }
+            __syncthreads();
+
+            const uint32_t i = y0 + threadIdx.y;
+            const uint32_t j = x0 + threadIdx.x;
+            if (i >= h || j >= w)
+                return;
+            const size_t num_pix = static_cast<size_t>(w) * h;
+            const size_t pix_id = static_cast<size_t>(i) * w + j;
+            render_colors += static_cast<size_t>(cid) * num_pix * channels;
+            render_alphas += static_cast<size_t>(cid) * num_pix;
+            last_ids += static_cast<size_t>(cid) * num_pix;
+            const WorldRay ray = world_ray_precomp(pc, float(j) + 0.5f, float(i) + 0.5f);
+            if (channels >= 3u) {
+                render_colors[pix_id] = ray.ray_dir.x;
+                render_colors[num_pix + pix_id] = ray.ray_dir.y;
+                render_colors[2u * num_pix + pix_id] = ray.ray_dir.z;
+                render_alphas[pix_id] = ray.valid_flag ? 1.0f : 0.0f;
+            } else {
+                render_colors[pix_id] = ray.valid_flag ? ray.ray_dir.x : nanf("");
+                render_alphas[pix_id] = ray.ray_dir.y;
+                last_ids[pix_id] = __float_as_int(ray.ray_dir.z);
+            }
+        }
+
+        template <bool kGlobalShutter>
+        __global__ void world_rays_band_kernel(const float* viewmats0, const float* viewmats1,
+                                               const float* Ks, CameraModelType model,
+                                               ShutterType rs_type, const float* radial,
+                                               const float* tangential, const float* thin_prism,
+                                               uint32_t w, uint32_t h, uint32_t tile_size,
+                                               uint32_t y_begin, uint32_t y_end, const bool* masks,
+                                               float4* ray_d_out, float4* ray_o_out, TileRange tiles) {
+            const uint32_t x = blockIdx.x * blockDim.x + threadIdx.x;
+            const uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+            const uint32_t y = y_begin + row;
+            bool selected = x < w && y < y_end;
+            if (selected) {
+                const uint32_t tile_width = (w + tile_size - 1u) / tile_size;
+                selected = tile_selected((y / tile_size) * tile_width + x / tile_size, tiles, masks);
+            }
+
+            WorldRay ray;
+            if constexpr (kGlobalShutter) {
+                if (!__syncthreads_or(selected))
+                    return;
+                __shared__ CameraUnprojPrecomp pc;
+                if (threadIdx.x == 0 && threadIdx.y == 0)
+                    init_camera_unproj_precomp(pc, model, w, h, viewmats0, Ks, radial, tangential, thin_prism);
+                __syncthreads();
+                if (!selected)
+                    return;
+                ray = world_ray_precomp(pc, float(x) + 0.5f, float(y) + 0.5f);
+            } else {
+                if (!selected)
+                    return;
+                ray = from_world_pixel_ray_generic(model, rs_type, w, h, float(x) + 0.5f, float(y) + 0.5f,
+                                                   viewmats0, viewmats1, Ks, 0, radial, tangential, thin_prism);
+            }
+
+            const size_t out = static_cast<size_t>(row) * w + x;
+            ray_d_out[out] = make_float4(ray.ray_dir.x, ray.ray_dir.y, ray.ray_dir.z, ray.valid_flag ? 1.0f : 0.0f);
+            if (ray_o_out != nullptr)
+                ray_o_out[out] = make_float4(ray.ray_org.x, ray.ray_org.y, ray.ray_org.z, 0.0f);
+        }
+
         __device__ mat3 camera_rotation(const float* v) {
             return mat3(v[0], v[4], v[8], v[1], v[5], v[9], v[2], v[6], v[10]);
         }
@@ -121,6 +225,49 @@ namespace gsplat_lfs {
         const uint32_t blocks = static_cast<uint32_t>((pixels + 255u) / 256u);
         rays_kernel<<<blocks, 256, 0, stream>>>(rays, w, h, K, model, radial, tangential, thin_prism);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.rays");
+    }
+    void launch_precompute_world_rays_fwd(const float* viewmats, const float* Ks, CameraModelType model,
+                                          const float* radial, const float* tangential, const float* thin_prism,
+                                          uint32_t C, uint32_t w, uint32_t h, uint32_t tile_size,
+                                          uint32_t channels, const bool* masks, float* render_colors,
+                                          float* render_alphas, int32_t* last_ids, cudaStream_t stream,
+                                          TileRange tiles) {
+        if (!C || !w || !h)
+            return;
+        LFS_ASSERT_MSG(channels == 1u || channels >= 3u, "gsplat ray prepass needs one or at least three channels");
+        const uint32_t block_size = (tile_size >= 16u && (tile_size % 16u) == 0u) ? 16u : tile_size;
+        const dim3 threads(block_size, block_size);
+        const dim3 grid(C, (h + block_size - 1u) / block_size, (w + block_size - 1u) / block_size);
+        world_rays_fwd_kernel<<<grid, threads, 0, stream>>>(
+            viewmats, Ks, model, radial, tangential, thin_prism, w, h, tile_size, channels, masks,
+            render_colors, render_alphas, last_ids, tiles);
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.world_rays_fwd");
+    }
+    void launch_precompute_world_rays_band(const float* viewmats0, const float* viewmats1, const float* Ks,
+                                           CameraModelType model, ShutterType rs_type, const float* radial,
+                                           const float* tangential, const float* thin_prism, uint32_t w,
+                                           uint32_t h, uint32_t tile_size, uint32_t y_begin, uint32_t y_end,
+                                           const bool* masks, float4* ray_d_out, float4* ray_o_out,
+                                           cudaStream_t stream, TileRange tiles) {
+        if (y_end > h)
+            y_end = h;
+        if (!w || y_begin >= y_end)
+            return;
+        constexpr uint32_t kBlock = 16u;
+        const dim3 threads(kBlock, kBlock);
+        const dim3 grid((w + kBlock - 1u) / kBlock, (y_end - y_begin + kBlock - 1u) / kBlock);
+        const auto launch = [&](auto kernel) {
+            kernel<<<grid, threads, 0, stream>>>(
+                viewmats0, viewmats1, Ks, model, rs_type, radial, tangential, thin_prism, w, h, tile_size,
+                y_begin, y_end, masks, ray_d_out, ray_o_out, tiles);
+            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.world_rays_band");
+        };
+        if (is_global_shutter_launch(rs_type, viewmats1)) {
+            launch(world_rays_band_kernel<true>);
+        } else {
+            LFS_ASSERT_MSG(ray_o_out != nullptr, "gsplat rolling-shutter rays need per-pixel origins");
+            launch(world_rays_band_kernel<false>);
+        }
     }
     void expected_depth_bwd(const float* depth, const float* alpha, float* gd, float* ga, uint32_t pixels, cudaStream_t stream) {
         if (!pixels)

@@ -8,6 +8,7 @@
 #include "Cameras.cuh"
 #include "Common.h"
 #include "FromWorldRay.cuh"
+#include "GeometryFeatures.h"
 #include "Rasterization.h"
 #include "Utils.cuh"
 
@@ -19,8 +20,12 @@ namespace gsplat_lfs {
     // Forward Kernel
     ////////////////////////////////////////////////////////////////
 
-    // kMipFilter is a template parameter so the unfiltered kernel compiles exactly as before.
-    template <uint32_t CDIM, typename scalar_t, bool kPerfectPinhole, bool kBatched, bool kMipFilter>
+    // Rays come from one of three places: computed inline (kPerfectPinhole), left in the render
+    // targets by launch_precompute_world_rays_fwd (global shutter), or read from a row band
+    // (rolling shutter, ray_o_band != nullptr).
+    // kStagedOrigin: three channels and one origin per camera, so gro is staged once per gaussian.
+    // kMipFilter is a template parameter so the unfiltered kernel carries none of the filter's code.
+    template <uint32_t CDIM, typename scalar_t, bool kPerfectPinhole, bool kStagedOrigin, bool kBatched, bool kMipFilter>
     __global__ void rasterize_to_pixels_from_world_3dgs_fwd_kernel(
         const uint32_t C,
         const uint32_t N,
@@ -43,15 +48,12 @@ namespace gsplat_lfs {
         const uint32_t tile_height,
         // camera model
         const scalar_t* __restrict__ viewmats0, // [C, 4, 4]
-        const scalar_t* __restrict__ viewmats1, // [C, 4, 4] optional for rolling shutter
         const scalar_t* __restrict__ Ks,        // [C, 3, 3]
         const CameraModelType camera_model_type,
-        // uncented transform
-        const UnscentedTransformParameters ut_params,
-        const ShutterType rs_type,
-        const scalar_t* __restrict__ radial_coeffs,     // [C, 6] or [C, 4] optional
-        const scalar_t* __restrict__ tangential_coeffs, // [C, 2] optional
-        const scalar_t* __restrict__ thin_prism_coeffs, // [C, 2] optional
+        // rolling-shutter row band
+        const uint32_t block_y_offset,         // first block row of this launch
+        const float4* __restrict__ ray_d_band, // [band rows, image_width] direction, validity
+        const float4* __restrict__ ray_o_band, // [band rows, image_width] origin
         // intersections
         const int32_t* __restrict__ tile_offsets, // [C, tile_height, tile_width]
         const int32_t* __restrict__ flatten_ids,  // [n_isects]
@@ -60,13 +62,16 @@ namespace gsplat_lfs {
         int32_t* __restrict__ last_ids,           // [C, image_height, image_width]
         const TileRange tiles,
         const bool surface_depth) {
+        static_assert(!kStagedOrigin || CDIM == 3u);
+        static_assert(!kPerfectPinhole || kStagedOrigin);
         // each thread draws one pixel, but also timeshares caching gaussians in a
         // shared tile
 
         auto block = cg::this_thread_block();
         const uint32_t cid = block.group_index().x;
         const uint32_t block_tile_size = block.group_dim().x;
-        const uint32_t block_y0 = block.group_index().y * block_tile_size;
+        const uint32_t band_y0 = block_y_offset * block_tile_size;
+        const uint32_t block_y0 = band_y0 + block.group_index().y * block_tile_size;
         const uint32_t block_x0 = block.group_index().z * block_tile_size;
         const uint32_t tile_id =
             (block_y0 / tile_size) * tile_width + (block_x0 / tile_size);
@@ -87,35 +92,15 @@ namespace gsplat_lfs {
             backgrounds += static_cast<size_t>(cid) * CDIM;
         }
         if (bg_images != nullptr) {
-            bg_images += static_cast<size_t>(cid) * CDIM * num_pix;
+            bg_images += static_cast<size_t>(cid) * 3u * num_pix;
         }
         if (masks != nullptr) {
             masks += static_cast<size_t>(cid) * cam_tiles;
         }
 
-        float px = (float)j + 0.5f;
-        float py = (float)i + 0.5f;
         const int64_t pix_id = static_cast<int64_t>(i) * image_width + j;
-
-        const WorldRay ray = from_world_pixel_ray<kPerfectPinhole>(
-            camera_model_type, rs_type, image_width, image_height, px, py,
-            viewmats0, viewmats1, Ks, cid,
-            radial_coeffs, tangential_coeffs, thin_prism_coeffs);
-        const vec3 ray_d = ray.ray_dir;
-        const vec3 ray_o = ray.ray_org;
-        constexpr uint32_t kDepthCh = (CDIM == 1u) ? 0u : 3u;
-        float sigma_px = 1.0f;
-        if constexpr (CDIM != 3u) {
-            if (camera_model_type == CameraModelType::PINHOLE) {
-                const scalar_t* v = viewmats0 + cid * 16;
-                sigma_px = v[8] * ray_d.x + v[9] * ray_d.y + v[10] * ray_d.z;
-            }
-        }
-
-        // return if out of bounds
         // keep not rasterizing threads around for reading data
-        bool inside = (i < image_height && j < image_width);
-        bool done = (!inside) || (!ray.valid_flag);
+        const bool inside = (i < image_height && j < image_width);
 
         // when the mask is provided, render the background color and return
         // if this tile is labeled as False (CTA-uniform return avoids __syncthreads deadlock)
@@ -127,7 +112,7 @@ namespace gsplat_lfs {
                 for (uint32_t k = 0; k < CDIM; ++k) {
                     float bg_val = 0.0f;
                     if (bg_images != nullptr && k < 3u) {
-                        // bg_images is [CDIM, H, W] for this camera
+                        // bg_images is [3, H, W] for this camera
                         bg_val = bg_images[static_cast<size_t>(k) * num_pix + pix_id];
                     } else if (backgrounds != nullptr && k < 3u) {
                         bg_val = backgrounds[k];
@@ -136,6 +121,60 @@ namespace gsplat_lfs {
                 }
             }
             return;
+        }
+
+        const uint32_t tr = block.thread_rank();
+
+        // Every return above is CTA-uniform, so all threads reach this barrier.
+        __shared__ GlobalShutterPose s_pose;
+        const bool shared_origin = kStagedOrigin || ray_o_band == nullptr;
+        if (shared_origin) {
+            if (tr == 0u)
+                init_global_shutter_pose(s_pose, viewmats0 + cid * 16u, Ks + cid * 9u);
+            block.sync();
+        }
+
+        vec3 ray_d(0.0f);
+        vec3 ray_o(0.0f);
+        bool ray_valid = false;
+        if (shared_origin)
+            ray_o = s_pose.origin();
+        if (inside) {
+            if constexpr (kPerfectPinhole) {
+                const CameraRay camera_ray =
+                    perfect_pinhole_camera_ray(s_pose, (float)j + 0.5f, (float)i + 0.5f);
+                ray_d = s_pose.to_world(camera_ray.ray_dir);
+                ray_valid = camera_ray.valid_flag;
+            } else if (shared_origin) {
+                // Read before this pixel's results overwrite them below.
+                if constexpr (CDIM == 1u) {
+                    ray_d = vec3(render_colors[pix_id], render_alphas[pix_id], __int_as_float(last_ids[pix_id]));
+                    // Tested on the bits: fast math may assume NaN away.
+                    ray_valid = (__float_as_uint(ray_d.x) & 0x7fffffffu) <= 0x7f800000u;
+                } else {
+                    ray_d = vec3(render_colors[pix_id],
+                                 render_colors[num_pix + pix_id],
+                                 render_colors[2u * num_pix + pix_id]);
+                    ray_valid = render_alphas[pix_id] != 0.0f;
+                }
+            } else {
+                const size_t band_pix = static_cast<size_t>(i - band_y0) * image_width + j;
+                const float4 d = ray_d_band[band_pix];
+                const float4 o = ray_o_band[band_pix];
+                ray_d = vec3(d.x, d.y, d.z);
+                ray_o = vec3(o.x, o.y, o.z);
+                ray_valid = d.w != 0.0f;
+            }
+        }
+        bool done = !ray_valid;
+
+        constexpr uint32_t kDepthCh = (CDIM == 1u) ? 0u : 3u;
+        float sigma_px = 1.0f;
+        if constexpr (CDIM != 3u) {
+            if (camera_model_type == CameraModelType::PINHOLE) {
+                const scalar_t* v = viewmats0 + cid * 16;
+                sigma_px = v[8] * ray_d.x + v[9] * ray_d.y + v[10] * ray_d.z;
+            }
         }
 
         // have all threads in tile process the same gaussians in batches
@@ -149,12 +188,17 @@ namespace gsplat_lfs {
         uint32_t num_batches =
             (range_end - range_start + stage_n - 1) / stage_n;
 
-        extern __shared__ int s[];
-        vec4* xyz_opacity_batch = reinterpret_cast<vec4*>(s); // [stage_n]
-        mat3* iscl_rot_batch =
-            reinterpret_cast<mat3*>(&xyz_opacity_batch[stage_n]); // [stage_n]
-        float* rgbs_batch =
-            reinterpret_cast<float*>(&iscl_rot_batch[stage_n]); // [stage_n * CDIM]
+        // CDIM == 3: four float4 per gaussian, the columns of S^-1 R^T with gro (kStagedOrigin)
+        // or the center in w, then colour and opacity.
+        // Otherwise: center and opacity, colours, S^-1 R^T, each [stage_n].
+        extern __shared__ float4 s[];
+        float4* splat_batch = s;
+        float* rgbs_batch = nullptr;
+        mat3* iscl_rot_batch = nullptr;
+        if constexpr (CDIM != 3u) {
+            rgbs_batch = reinterpret_cast<float*>(&splat_batch[stage_n]);
+            iscl_rot_batch = reinterpret_cast<mat3*>(&rgbs_batch[stage_n * CDIM]);
+        }
 
         // current visibility left to render
         // transmittance is gonna be used in the backward pass which requires a high
@@ -167,8 +211,6 @@ namespace gsplat_lfs {
         // collect and process batches of gaussians
         // each thread loads one gaussian at a time before rasterizing its
         // designated pixel
-        uint32_t tr = block.thread_rank();
-
         float pix_out[CDIM] = {0.f};
         for (uint32_t b = 0; b < num_batches; ++b) {
             // resync all threads before beginning next batch
@@ -187,39 +229,35 @@ namespace gsplat_lfs {
                 float opac = activated_opacity(opacities[g]);
                 if constexpr (kMipFilter)
                     opac *= compensations[g];
-                xyz_opacity_batch[tr] = {xyz_f.x, xyz_f.y, xyz_f.z, opac};
 
-                const vec4 quat = quats[g];
                 vec3 scale = activated_scale(scales[g]);
-                mat3 R = quat_to_rotmat(quat);
-                mat3 S = mat3(
-                    1.0f / scale[0],
-                    0.f,
-                    0.f,
-                    0.f,
-                    1.0f / scale[1],
-                    0.f,
-                    0.f,
-                    0.f,
-                    1.0f / scale[2]);
-                iscl_rot_batch[tr] = S * glm::transpose(R);
                 if constexpr (kMipFilter)
-                    iscl_rot_batch[tr] = inverse_scale_matrix(dilated_scale(scale, dilations[g])) * glm::transpose(R);
+                    scale = dilated_scale(scale, dilations[g]);
+                const mat3 iscl_rot = inverse_scale_rotation(quat_to_rotmat(quats[g]), scale);
                 if constexpr (CDIM == 3) {
-                    const float3 c = load_float3(colors + g * 3);
-                    rgbs_batch[tr * 3u + 0] = c.x;
-                    rgbs_batch[tr * 3u + 1] = c.y;
-                    rgbs_batch[tr * 3u + 2] = c.z;
-                } else if constexpr (CDIM == 4) {
-                    const float4 c = load_float4(colors + g * 4);
-                    rgbs_batch[tr * 4u + 0] = c.x;
-                    rgbs_batch[tr * 4u + 1] = c.y;
-                    rgbs_batch[tr * 4u + 2] = c.z;
-                    rgbs_batch[tr * 4u + 3] = c.w;
+                    vec3 w = vec3(xyz_f.x, xyz_f.y, xyz_f.z);
+                    if constexpr (kStagedOrigin)
+                        w = iscl_rot * (ray_o - w);
+                    const float3 c = load_float3(colors + static_cast<size_t>(g) * 3u);
+                    float4* splat = &splat_batch[tr * 4u];
+                    splat[0] = make_float4(iscl_rot[0].x, iscl_rot[0].y, iscl_rot[0].z, w.x);
+                    splat[1] = make_float4(iscl_rot[1].x, iscl_rot[1].y, iscl_rot[1].z, w.y);
+                    splat[2] = make_float4(iscl_rot[2].x, iscl_rot[2].y, iscl_rot[2].z, w.z);
+                    splat[3] = make_float4(c.x, c.y, c.z, opac);
                 } else {
+                    splat_batch[tr] = make_float4(xyz_f.x, xyz_f.y, xyz_f.z, opac);
+                    iscl_rot_batch[tr] = iscl_rot;
+                    if constexpr (CDIM == 4) {
+                        const float4 c = load_float4(colors + static_cast<size_t>(g) * 4u);
+                        rgbs_batch[tr * 4u + 0] = c.x;
+                        rgbs_batch[tr * 4u + 1] = c.y;
+                        rgbs_batch[tr * 4u + 2] = c.z;
+                        rgbs_batch[tr * 4u + 3] = c.w;
+                    } else {
 #pragma unroll
-                    for (uint32_t k = 0; k < CDIM; ++k) {
-                        rgbs_batch[tr * CDIM + k] = colors[g * CDIM + k];
+                        for (uint32_t k = 0; k < CDIM; ++k) {
+                            rgbs_batch[tr * CDIM + k] = colors[static_cast<size_t>(g) * CDIM + k];
+                        }
                     }
                 }
             }
@@ -230,12 +268,31 @@ namespace gsplat_lfs {
             // process gaussians in the current batch for this pixel
             uint32_t batch_size = min(stage_n, range_end - batch_start);
             for (uint32_t t = 0; (t < batch_size) && !done; ++t) {
-                const float4 xyz_opac = load_float4(reinterpret_cast<const float*>(&xyz_opacity_batch[t]));
-                const float opac = xyz_opac.w;
-                const vec3 xyz = {xyz_opac.x, xyz_opac.y, xyz_opac.z};
-                const mat3 iscl_rot = iscl_rot_batch[t];
+                float opac;
+                float3 rgb = {0.f, 0.f, 0.f};
+                vec3 xyz;
+                vec3 gro;
+                mat3 iscl_rot;
+                if constexpr (CDIM == 3) {
+                    const float4 c0 = splat_batch[t * 4u + 0u];
+                    const float4 c1 = splat_batch[t * 4u + 1u];
+                    const float4 c2 = splat_batch[t * 4u + 2u];
+                    const float4 c3 = splat_batch[t * 4u + 3u];
+                    iscl_rot = mat3(c0.x, c0.y, c0.z, c1.x, c1.y, c1.z, c2.x, c2.y, c2.z);
+                    if constexpr (kStagedOrigin)
+                        gro = vec3(c0.w, c1.w, c2.w);
+                    else
+                        gro = iscl_rot * (ray_o - vec3(c0.w, c1.w, c2.w));
+                    rgb = make_float3(c3.x, c3.y, c3.z);
+                    opac = c3.w;
+                } else {
+                    const float4 xyz_opac = splat_batch[t];
+                    opac = xyz_opac.w;
+                    xyz = vec3(xyz_opac.x, xyz_opac.y, xyz_opac.z);
+                    iscl_rot = iscl_rot_batch[t];
+                    gro = iscl_rot * (ray_o - xyz);
+                }
 
-                const vec3 gro = iscl_rot * (ray_o - xyz);
                 const vec3 grd_raw = iscl_rot * ray_d;
                 const vec3 grd = safe_normalize(grd_raw);
                 if (!(glm::dot(grd, gro) < 0.0f)) {
@@ -262,10 +319,9 @@ namespace gsplat_lfs {
 
                 const float vis = alpha * T;
                 if constexpr (CDIM == 3) {
-                    const float3 c = load_float3(&rgbs_batch[t * 3u]);
-                    pix_out[0] += c.x * vis;
-                    pix_out[1] += c.y * vis;
-                    pix_out[2] += c.z * vis;
+                    pix_out[0] += rgb.x * vis;
+                    pix_out[1] += rgb.y * vis;
+                    pix_out[2] += rgb.z * vis;
                 } else {
                     float depth_val = rgbs_batch[t * CDIM + kDepthCh];
                     if (surface_depth) {
@@ -351,7 +407,7 @@ namespace gsplat_lfs {
             return;
         const size_t cid = blockIdx.y;
         const scalar_t* bg = backgrounds ? backgrounds + cid * CDIM : nullptr;
-        const scalar_t* bg_img = bg_images ? bg_images + cid * CDIM * num_pix : nullptr;
+        const scalar_t* bg_img = bg_images ? bg_images + cid * 3u * num_pix : nullptr;
         scalar_t* out = render_colors + cid * CDIM * num_pix;
 #pragma unroll
         for (uint32_t k = 0; k < CDIM; ++k) {
@@ -414,12 +470,6 @@ namespace gsplat_lfs {
         const uint32_t block_tile_size =
             (tile_size >= 16u && (tile_size % 16u) == 0u) ? 16u : tile_size;
         const uint32_t block_width = (image_width + block_tile_size - 1u) / block_tile_size;
-        const uint32_t block_height = (image_height + block_tile_size - 1u) / block_tile_size;
-
-        // Each CTA covers a block_tile_size x block_tile_size pixel sub-block
-        // contained entirely within one macro-bin tile_id.
-        dim3 threads = {block_tile_size, block_tile_size, 1};
-        dim3 grid = {C, block_height, block_width};
 
         const bool global_shutter = is_global_shutter_launch(rs_type, viewmats1);
         const bool perfect_pinhole = is_perfect_pinhole_launch(
@@ -427,9 +477,9 @@ namespace gsplat_lfs {
 
         const uint32_t n_stage =
             (CDIM == 3 && block_tile_size == 16u) ? 128u : (block_tile_size * block_tile_size);
-        int64_t shmem_size =
-            n_stage *
-            (sizeof(vec4) + sizeof(mat3) + sizeof(float) * CDIM);
+        const size_t splat_bytes =
+            CDIM == 3 ? 4u * sizeof(float4) : sizeof(float4) + sizeof(mat3) + sizeof(float) * CDIM;
+        const size_t shmem_size = n_stage * splat_bytes;
 
         if (n_isects == 0 && tiles.end == UINT32_MAX) {
             const size_t num_pix = static_cast<size_t>(image_height) * image_width;
@@ -459,9 +509,24 @@ namespace gsplat_lfs {
             return;
         }
 
-        auto launch = [&](auto kernel) {
+        // Pixel rows of one launch and, for rolling shutter, their rays.
+        struct RowBand {
+            uint32_t y_begin;
+            uint32_t y_end;
+            const float4* ray_d;
+            const float4* ray_o;
+        };
+
+        // Each CTA covers a block_tile_size x block_tile_size pixel sub-block
+        // contained entirely within one macro-bin tile_id.
+        const dim3 threads(block_tile_size, block_tile_size, 1);
+
+        auto launch = [&](auto kernel, const RowBand& band) {
             set_kernel_max_dynamic_smem(
                 kernel, static_cast<int>(shmem_size), "gsplat forward");
+            const uint32_t block_rows =
+                (band.y_end - band.y_begin + block_tile_size - 1u) / block_tile_size;
+            const dim3 grid(C, block_rows, block_width);
             kernel<<<grid, threads, shmem_size, stream>>>(
                 C,
                 N,
@@ -483,14 +548,11 @@ namespace gsplat_lfs {
                 tile_width,
                 tile_height,
                 viewmats0,
-                viewmats1,
                 Ks,
                 camera_model,
-                ut_params,
-                rs_type,
-                radial_coeffs,
-                tangential_coeffs,
-                thin_prism_coeffs,
+                band.y_begin / block_tile_size,
+                band.ray_d,
+                band.ray_o,
                 tile_offsets,
                 flatten_ids,
                 renders,
@@ -499,25 +561,57 @@ namespace gsplat_lfs {
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_fwd");
         };
 
-        auto dispatch = [&]<bool kBatched, bool kMipFilter>() {
+        auto dispatch = [&]<bool kBatched, bool kMipFilter>(const RowBand& band) {
             if constexpr (CDIM == 3) {
                 if (global_shutter && perfect_pinhole) {
-                    launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, true, kBatched, kMipFilter>);
+                    launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, true, true, kBatched, kMipFilter>, band);
+                    return;
+                }
+                if (global_shutter) {
+                    launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, false, true, kBatched, kMipFilter>, band);
                     return;
                 }
             }
-            launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, false, kBatched, kMipFilter>);
+            launch(rasterize_to_pixels_from_world_3dgs_fwd_kernel<CDIM, float, false, false, kBatched, kMipFilter>, band);
         };
-        auto dispatch_batched = [&]<bool kMipFilter>() {
+        auto dispatch_batched = [&]<bool kMipFilter>(const RowBand& band) {
             if (tiles.end == UINT32_MAX)
-                dispatch.template operator()<false, kMipFilter>();
+                dispatch.template operator()<false, kMipFilter>(band);
             else
-                dispatch.template operator()<true, kMipFilter>();
+                dispatch.template operator()<true, kMipFilter>(band);
         };
-        if (dilations != nullptr)
-            dispatch_batched.template operator()<true>();
-        else
-            dispatch_batched.template operator()<false>();
+        auto render_rows = [&](const RowBand& band) {
+            if (dilations != nullptr)
+                dispatch_batched.template operator()<true>(band);
+            else
+                dispatch_batched.template operator()<false>(band);
+        };
+
+        if (global_shutter) {
+            if (CDIM != 3 || !perfect_pinhole) {
+                launch_precompute_world_rays_fwd(
+                    viewmats0, Ks, camera_model, radial_coeffs, tangential_coeffs, thin_prism_coeffs,
+                    C, image_width, image_height, tile_size, CDIM, masks, renders, alphas, last_ids,
+                    stream, tiles);
+            }
+            render_rows({0u, image_height, nullptr, nullptr});
+            return;
+        }
+
+        // Rolling shutter: every pixel has its own origin, so rays need a buffer of their own.
+        const RayBandPlan plan = plan_ray_bands(image_width, image_height, block_tile_size, true);
+        auto* const ray_d = static_cast<float4*>(ensure_gsplat_ray_workspace(plan.bytes, stream));
+        float4* const ray_o = ray_d + plan.pixels;
+        for (uint32_t y_begin = 0; y_begin < image_height; y_begin += plan.rows) {
+            const uint32_t y_end = min(y_begin + plan.rows, image_height);
+            if (!tile_range_touches_rows(tiles, tile_width, tile_size, y_begin, y_end))
+                continue;
+            launch_precompute_world_rays_band(
+                viewmats0, viewmats1, Ks, camera_model, rs_type, radial_coeffs, tangential_coeffs,
+                thin_prism_coeffs, image_width, image_height, tile_size, y_begin, y_end, masks,
+                ray_d, ray_o, stream, tiles);
+            render_rows({y_begin, y_end, ray_d, ray_o});
+        }
     }
 
     ////////////////////////////////////////////////////////////////

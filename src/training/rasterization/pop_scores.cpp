@@ -46,15 +46,16 @@ namespace lfs::training {
             for (const auto* tensor : {&background, &image}) {
                 if (!tensor->is_valid() || tensor->is_empty())
                     continue;
+                const uint32_t expected_channels = tensor == &image ? 3u : bg_channels;
                 const size_t expected = tensor == &image
-                                            ? static_cast<size_t>(bg_channels) * pixels
-                                            : static_cast<size_t>(bg_channels);
+                                            ? static_cast<size_t>(expected_channels) * pixels
+                                            : static_cast<size_t>(expected_channels);
                 if (tensor->device() != core::Device::CUDA || tensor->dtype() != core::DataType::Float32 ||
                     !tensor->is_contiguous() || tensor->numel() != expected ||
-                    (tensor == &image && (tensor->ndim() != 3 || tensor->shape()[0] != bg_channels ||
+                    (tensor == &image && (tensor->ndim() != 3 || tensor->shape()[0] != expected_channels ||
                                           tensor->shape()[1] != height || tensor->shape()[2] != width)))
                     return invalid_pop(std::format("background must be contiguous CUDA Float32 with {} elements and image layout [{},{},{}] (numel={}, ndim={}, dtype={}, device={})",
-                                                   expected, bg_channels, height, width, tensor->numel(), tensor->ndim(), core::dtype_name(tensor->dtype()), int(tensor->device())));
+                                                   expected, expected_channels, height, width, tensor->numel(), tensor->ndim(), core::dtype_name(tensor->dtype()), int(tensor->device())));
             }
             return {};
         }

@@ -8,6 +8,7 @@
 #include "Cameras.cuh"
 #include "Common.h"
 #include "FromWorldRay.cuh"
+#include "GeometryFeatures.h"
 #include "Rasterization.h"
 #include "Utils.cuh"
 #include "core/cuda/sigmoid.cuh"
@@ -24,12 +25,13 @@ namespace gsplat_lfs {
     // 16x16 tile, 128 threads, two horizontally adjacent pixels per thread.
     constexpr uint32_t kBwdDualThreads = 128;
     constexpr uint32_t kBwdDualBatch = 256;
+    // A raster block has at most 256 threads.
+    constexpr uint32_t kMaxBlockWarps = 8;
 
     struct PixelBwd {
-        bool active;
         int64_t pix_id;
-        int32_t bin_final;
-        vec3 ray_o;
+        int32_t bin_final;  // index of the last contributing gaussian; -1 when the pixel is skipped
+        bool has_loss_grad; // any colour or alpha gradient; otherwise the pixel only feeds statistics
         vec3 ray_d;
         float T;
         float T_final;
@@ -38,117 +40,130 @@ namespace gsplat_lfs {
         float v_render_a;
         float bg_accum;
         float pixel_error;
+        float edge_weight;
     };
 
-    template <bool kPerfectPinhole>
+    // What one gaussian receives from the pixels of a thread, then of a warp.
+    struct SplatGrad {
+        float v_rgb[3] = {0.f, 0.f, 0.f};
+        vec3 v_gro = vec3(0.f);
+        // kSharedOrigin: outer(v_grd, ray_d) only; the origin term follows from v_gro on lane 0.
+        // Otherwise the complete gradient of S^-1 R^T.
+        mat3 v_Mt = mat3(0.f);
+        vec3 v_scale = vec3(0.f);
+        float v_opacity = 0.f;
+        float dens_w = 0.f;
+        float dens_e = 0.f;
+        float edge_score = 0.f;
+    };
+
+    // Result bits of contribute_pixel.
+    constexpr uint32_t kPixelHit = 1u;       // the gaussian contributes to the pixel
+    constexpr uint32_t kPixelGrad = 2u;      // ... and the pixel has a loss gradient
+    constexpr uint32_t kPixelUnclamped = 4u; // ... and alpha is not clamped, so geometry gets one
+
+    template <bool kPerfectPinhole, bool kEdgeScoring>
     __device__ __forceinline__ void init_pixel_bwd(
         PixelBwd& pix,
         const uint32_t i,
         const uint32_t j,
         const uint32_t image_width,
         const uint32_t image_height,
-        const CameraModelType camera_model_type,
-        const ShutterType rs_type,
-        const float* viewmats0,
-        const float* viewmats1,
-        const float* Ks,
-        const uint32_t cid,
-        const float* radial_coeffs,
-        const float* tangential_coeffs,
-        const float* thin_prism_coeffs,
+        const GlobalShutterPose& pose,
+        const float4* ray_d_band,
+        const uint32_t band_y0,
         const float* render_alphas,
         const int32_t* last_ids,
         const float* v_render_colors,
         const float* v_render_alphas,
         const float* backgrounds,
         const float* bg_images,
-        const bool have_bg,
         const bool do_dens,
-        const float* densification_error_map) {
-        const float px = (float)j + 0.5f;
-        const float py = (float)i + 0.5f;
+        const bool have_dens_weight,
+        const float* densification_error_map,
+        const float* edge_weight_map) {
+        pix = PixelBwd{};
+        pix.bin_final = -1;
+        if (i >= image_height || j >= image_width)
+            return;
+        if constexpr (kPerfectPinhole) {
+            const CameraRay camera_ray =
+                perfect_pinhole_camera_ray(pose, (float)j + 0.5f, (float)i + 0.5f);
+            if (!camera_ray.valid_flag)
+                return;
+            pix.ray_d = pose.to_world(camera_ray.ray_dir);
+        } else {
+            const float4 d = ray_d_band[static_cast<size_t>(i - band_y0) * image_width + j];
+            if (d.w == 0.f)
+                return;
+            pix.ray_d = vec3(d.x, d.y, d.z);
+        }
+
         const int64_t num_pix = static_cast<int64_t>(image_width) * image_height;
-        pix.pix_id = min(static_cast<int64_t>(i) * image_width + j, num_pix - 1);
-        const WorldRay ray = from_world_pixel_ray<kPerfectPinhole>(
-            camera_model_type, rs_type, image_width, image_height, px, py,
-            viewmats0, viewmats1, Ks, cid,
-            radial_coeffs, tangential_coeffs, thin_prism_coeffs);
-        pix.ray_d = ray.ray_dir;
-        pix.ray_o = ray.ray_org;
-        pix.active = (i < image_height && j < image_width) && ray.valid_flag;
-        pix.T_final = 1.0f - render_alphas[pix.pix_id];
-        pix.T = pix.T_final;
+        const int64_t pix_id = static_cast<int64_t>(i) * image_width + j;
+        pix.pix_id = pix_id;
 #pragma unroll
         for (uint32_t k = 0; k < 3; ++k) {
-            pix.buffer[k] = 0.f;
-            pix.v_render_c[k] = v_render_colors[chw_pix(k, pix.pix_id, image_height, image_width)];
+            pix.v_render_c[k] = v_render_colors[static_cast<int64_t>(k) * num_pix + pix_id];
         }
-        pix.bin_final = pix.active ? last_ids[pix.pix_id] : 0;
-        pix.v_render_a = v_render_alphas[pix.pix_id];
-        pix.bg_accum = 0.f;
-        if (have_bg) {
+        pix.v_render_a = v_render_alphas != nullptr ? v_render_alphas[pix_id] : 0.f;
+        pix.has_loss_grad = pix.v_render_c[0] != 0.f || pix.v_render_c[1] != 0.f ||
+                            pix.v_render_c[2] != 0.f || pix.v_render_a != 0.f;
+        if (do_dens)
+            pix.pixel_error = densification_error_map[pix_id];
+        if constexpr (kEdgeScoring)
+            pix.edge_weight = edge_weight_map[pix_id];
+        const bool need_dens = do_dens && (have_dens_weight || pix.pixel_error != 0.f);
+        const bool need_edge = kEdgeScoring && pix.edge_weight > 0.f;
+        if (!pix.has_loss_grad && !need_dens && !need_edge)
+            return;
+
+        if (bg_images != nullptr || backgrounds != nullptr) {
 #pragma unroll
             for (uint32_t k = 0; k < 3; ++k) {
-                float bg_val;
-                if (bg_images != nullptr) {
-                    bg_val = bg_images[static_cast<int64_t>(k) * num_pix + pix.pix_id];
-                } else {
-                    bg_val = backgrounds[k];
-                }
+                const float bg_val = bg_images != nullptr
+                                         ? bg_images[static_cast<int64_t>(k) * num_pix + pix_id]
+                                         : backgrounds[k];
                 pix.bg_accum += bg_val * pix.v_render_c[k];
             }
         }
-        pix.pixel_error = do_dens ? densification_error_map[pix.pix_id] : 0.f;
+        pix.T_final = 1.0f - render_alphas[pix_id];
+        pix.T = pix.T_final;
+        pix.bin_final = last_ids[pix_id];
     }
 
-    template <bool kEdgeScoring>
-    __device__ __forceinline__ bool contribute_pixel(
+    template <bool kSharedOrigin, bool kEdgeScoring>
+    __device__ __forceinline__ uint32_t contribute_pixel(
         PixelBwd& pix,
         const int32_t isect_idx,
         const float opac,
-        const mat3 Mt,
-        const vec3 gro,
-        const vec3 o_minus_mu,
-        const vec3 scale_act,
-        const vec4 quat,
+        const mat3& Mt,
+        const vec3& gro,
+        const vec3& o_minus_mu, // read only when !kSharedOrigin
         const float rgb0,
         const float rgb1,
         const float rgb2,
         const bool have_bg,
         const bool do_dens,
-        float v_rgb[3],
-        vec3& v_mean,
-        vec3& v_scale,
-        vec4& v_quat,
-        float& v_opacity,
-        float& dens_w,
-        float& dens_e,
-        const float* edge_weight_map,
-        float& edge_score,
-        mat3& R,
-        bool& have_R) {
-        bool valid = pix.active;
+        SplatGrad& grad) {
         if (isect_idx > pix.bin_final) {
-            valid = false;
-        }
-        if (!valid) {
-            return false;
+            return 0u;
         }
         const vec3 grd = Mt * pix.ray_d;
         const vec3 grd_n = safe_normalize(grd);
         if (!(glm::dot(grd_n, gro) < 0.0f)) {
-            return false;
+            return 0u;
         }
         const vec3 gcrod = glm::cross(grd_n, gro);
         const float grayDist = glm::dot(gcrod, gcrod);
         if (!(grayDist >= 0.0f) || !isfinite(grayDist)) {
-            return false;
+            return 0u;
         }
         const float power = -0.5f * grayDist;
         const float vis = __expf(power);
         const float raw_alpha = opac * vis;
         if (!(raw_alpha >= 1.f / 255.f) || !isfinite(raw_alpha)) {
-            return false;
+            return 0u;
         }
         const float alpha = fminf(0.999f, raw_alpha);
 
@@ -156,19 +171,23 @@ namespace gsplat_lfs {
         pix.T *= ra;
         const float fac = alpha * pix.T;
         if constexpr (kEdgeScoring) {
-            const float edge_weight = edge_weight_map[pix.pix_id];
-            const float edge_contribution = fac * edge_weight;
-            if (edge_weight > 0.0f && isfinite(edge_contribution)) {
-                edge_score += edge_contribution;
+            const float edge_contribution = fac * pix.edge_weight;
+            if (pix.edge_weight > 0.0f && isfinite(edge_contribution)) {
+                grad.edge_score += edge_contribution;
             }
         }
-        v_rgb[0] += fac * pix.v_render_c[0];
-        v_rgb[1] += fac * pix.v_render_c[1];
-        v_rgb[2] += fac * pix.v_render_c[2];
         if (do_dens) {
-            dens_w += fac;
-            dens_e += fac * pix.pixel_error;
+            grad.dens_w += fac;
+            grad.dens_e += fac * pix.pixel_error;
         }
+        // Every remaining term is a multiple of the pixel's gradient.
+        if (!pix.has_loss_grad) {
+            return kPixelHit;
+        }
+
+        grad.v_rgb[0] += fac * pix.v_render_c[0];
+        grad.v_rgb[1] += fac * pix.v_render_c[1];
+        grad.v_rgb[2] += fac * pix.v_render_c[2];
         float v_alpha = (rgb0 * pix.T - pix.buffer[0] * ra) * pix.v_render_c[0] +
                         (rgb1 * pix.T - pix.buffer[1] * ra) * pix.v_render_c[1] +
                         (rgb2 * pix.T - pix.buffer[2] * ra) * pix.v_render_c[2];
@@ -177,87 +196,43 @@ namespace gsplat_lfs {
             v_alpha += -pix.T_final * ra * pix.bg_accum;
         }
 
-        if (opac * vis <= 0.999f) {
+        uint32_t result = kPixelHit | kPixelGrad;
+        if (raw_alpha <= 0.999f) {
+            result |= kPixelUnclamped;
             const float v_vis = opac * v_alpha;
             const float v_gradDist = -0.5f * vis * v_vis;
             const vec3 v_gcrod = 2.0f * v_gradDist * gcrod;
             const vec3 v_grd_n = -glm::cross(v_gcrod, gro);
             const vec3 v_gro = glm::cross(v_gcrod, grd_n);
             const vec3 v_grd = safe_normalize_bw(grd, v_grd_n);
-            const mat3 v_Mt = glm::outerProduct(v_grd, pix.ray_d) +
-                              glm::outerProduct(v_gro, o_minus_mu);
-            const vec3 v_o_minus_mu = glm::transpose(Mt) * v_gro;
-            v_mean += -v_o_minus_mu;
-            if (!have_R) {
-                R = quat_to_rotmat(quat);
-                have_R = true;
+            // Guard v_gro and v_Mt independently so one overflowing pixel never poisons the warp sum.
+            const bool gro_finite = all_finite(v_gro);
+            if (gro_finite) {
+                grad.v_gro += v_gro;
             }
-            quat_log_scale_to_preci_half_vjp(
-                quat, scale_act, R, glm::transpose(v_Mt), v_gro, gro, v_grd, grd, v_quat, v_scale);
-            v_opacity += vis * v_alpha;
+            if (all_finite(v_grd) && (kSharedOrigin || gro_finite)) {
+                mat3 v_Mt = glm::outerProduct(v_grd, pix.ray_d);
+                if constexpr (!kSharedOrigin) {
+                    v_Mt += glm::outerProduct(v_gro, o_minus_mu);
+                }
+                if (all_finite(v_Mt[0]) && all_finite(v_Mt[1]) && all_finite(v_Mt[2])) {
+                    grad.v_Mt += v_Mt;
+                }
+            }
+            accumulate_log_scale_vjp(v_gro, gro, v_grd, grd, grad.v_scale);
+            grad.v_opacity += vis * v_alpha;
         }
 
         pix.buffer[0] += rgb0 * fac;
         pix.buffer[1] += rgb1 * fac;
         pix.buffer[2] += rgb2 * fac;
-        return true;
+        return result;
     }
 
-    template <bool kSharedOrigin, bool kEdgeScoring>
-    __device__ __forceinline__ void contribute_pixel_pair(
-        PixelBwd& pix0,
-        PixelBwd& pix1,
-        const int32_t isect_idx,
-        const vec4 xyz_opac,
-        const mat3 Mt,
-        const vec3 scale_act,
-        const vec4 quat,
-        const float rgb0,
-        const float rgb1,
-        const float rgb2,
-        const bool have_bg,
-        const bool do_dens,
-        float v_rgb[3],
-        vec3& v_mean,
-        vec3& v_scale,
-        vec4& v_quat,
-        float& v_opacity,
-        float& dens_w,
-        float& dens_e,
-        const float* edge_weight_map,
-        float& edge_score,
-        bool& hit0,
-        bool& hit1) {
-        const float opac = xyz_opac[3];
-        const vec3 xyz = {xyz_opac[0], xyz_opac[1], xyz_opac[2]};
-        vec3 o_minus_mu0, o_minus_mu1, gro0, gro1;
-        if constexpr (kSharedOrigin) {
-            const vec3 ray_o = pix0.active ? pix0.ray_o : pix1.ray_o;
-            o_minus_mu0 = ray_o - xyz;
-            gro0 = Mt * o_minus_mu0;
-            o_minus_mu1 = o_minus_mu0;
-            gro1 = gro0;
-        } else {
-            o_minus_mu0 = pix0.ray_o - xyz;
-            gro0 = Mt * o_minus_mu0;
-            o_minus_mu1 = pix1.ray_o - xyz;
-            gro1 = Mt * o_minus_mu1;
-        }
-        mat3 R;
-        bool have_R = false;
-        hit0 = contribute_pixel<kEdgeScoring>(
-            pix0, isect_idx, opac, Mt, gro0, o_minus_mu0, scale_act, quat,
-            rgb0, rgb1, rgb2, have_bg, do_dens, v_rgb, v_mean, v_scale, v_quat,
-            v_opacity, dens_w, dens_e, edge_weight_map, edge_score, R, have_R);
-        hit1 = contribute_pixel<kEdgeScoring>(
-            pix1, isect_idx, opac, Mt, gro1, o_minus_mu1, scale_act, quat,
-            rgb0, rgb1, rgb2, have_bg, do_dens, v_rgb, v_mean, v_scale, v_quat,
-            v_opacity, dens_w, dens_e, edge_weight_map, edge_score, R, have_R);
-    }
-
-    __device__ __forceinline__ float reduce_field(float v, const unsigned n_contrib, const int src_lane) {
-        if (n_contrib == 1u) {
-            return __shfl_sync(0xffffffffu, v, src_lane);
+    // Sum over the warp of a value that is zero on every lane outside mask (mask != 0).
+    __device__ __forceinline__ float reduce_field(float v, const unsigned mask) {
+        if ((mask & (mask - 1u)) == 0u) {
+            return __shfl_sync(0xffffffffu, v, __ffs(mask) - 1);
         }
 #pragma unroll
         for (int offset = 16; offset > 0; offset /= 2) {
@@ -266,61 +241,59 @@ namespace gsplat_lfs {
         return v;
     }
 
+    __device__ __forceinline__ void reduce_field(vec3& v, const unsigned mask) {
+        v.x = reduce_field(v.x, mask);
+        v.y = reduce_field(v.y, mask);
+        v.z = reduce_field(v.z, mask);
+    }
+
     // d(log s) / d(log s0) for the scale s the kernel used: 1 without mip, or (s0 / s)^2 for
     // s = sqrt(s0^2 + sigma2) under the mip filter (always in [0, 1], overflow-free).
-    __device__ __forceinline__ vec3 log_scale_chain(const vec3 scale_act, const vec3* scales, const float* dilations,
-                                                    const int32_t g) {
-        if (dilations == nullptr)
+    __device__ __forceinline__ vec3 log_scale_chain(const vec3 scale_act, const vec3 eff_scale, const bool mip_filter) {
+        if (!mip_filter)
             return vec3(1.0f, 1.0f, 1.0f);
-        const vec3 r = activated_scale(scales[g]) / scale_act;
+        const vec3 r = scale_act / eff_scale;
         return r * r;
     }
 
-    __device__ __forceinline__ void flush_splat_grads(
-        const int32_t g,
-        const uint32_t N,
-        const bool do_dens,
-        const float v_rgb[3],
-        const vec3 v_mean,
-        const vec3 v_scale,
-        const vec4 v_quat,
-        const float v_opacity,
-        const float dens_w,
-        const float dens_e,
-        const vec3 scale_act,
-        const float opacity_raw,
-        vec3* v_means,
-        vec4* v_quats,
-        vec3* v_scales,
-        float* v_colors,
-        float* v_opacities,
-        float* densification_weight,
-        float* densification_error) {
-        float* v_rgb_ptr = v_colors + 3 * g;
-        gpuAtomicAdd(v_rgb_ptr, v_rgb[0]);
-        gpuAtomicAdd(v_rgb_ptr + 1, v_rgb[1]);
-        gpuAtomicAdd(v_rgb_ptr + 2, v_rgb[2]);
-        float* v_mean_ptr = (float*)(v_means) + 3 * g;
-        gpuAtomicAdd(v_mean_ptr, v_mean.x);
-        gpuAtomicAdd(v_mean_ptr + 1, v_mean.y);
-        gpuAtomicAdd(v_mean_ptr + 2, v_mean.z);
-        float* v_scale_ptr = (float*)(v_scales) + 3 * g;
-        gpuAtomicAdd(v_scale_ptr, v_scale.x * scale_act.x);
-        gpuAtomicAdd(v_scale_ptr + 1, v_scale.y * scale_act.y);
-        gpuAtomicAdd(v_scale_ptr + 2, v_scale.z * scale_act.z);
-        float* v_quat_ptr = (float*)(v_quats) + 4 * g;
-        gpuAtomicAdd(v_quat_ptr, v_quat.x);
-        gpuAtomicAdd(v_quat_ptr + 1, v_quat.y);
-        gpuAtomicAdd(v_quat_ptr + 2, v_quat.z);
-        gpuAtomicAdd(v_quat_ptr + 3, v_quat.w);
-        gpuAtomicAdd(v_opacities + g, v_opacity * lfs::core::sigmoid_derivative_from_logit(opacity_raw));
-        if (do_dens) {
-            if (densification_weight != nullptr)
-                gpuAtomicAdd(densification_weight + g, dens_w);
-            gpuAtomicAdd(densification_error + g, dens_e);
-        }
+    __device__ __forceinline__ void atomic_add_vec3(vec3* dst, const vec3& v) {
+        float* p = reinterpret_cast<float*>(dst);
+        gpuAtomicAdd(p, v.x);
+        gpuAtomicAdd(p + 1, v.y);
+        gpuAtomicAdd(p + 2, v.z);
     }
 
+    __device__ __forceinline__ void atomic_add_vec4(vec4* dst, const vec4& v) {
+        float* p = reinterpret_cast<float*>(dst);
+        gpuAtomicAdd(p, v.x);
+        gpuAtomicAdd(p + 1, v.y);
+        gpuAtomicAdd(p + 2, v.z);
+        gpuAtomicAdd(p + 3, v.w);
+    }
+
+    // One past the last intersection any pixel of the block still needs. Every thread of the
+    // block takes part; s_warp_max is shared memory with one slot per warp.
+    template <class WarpT>
+    __device__ __forceinline__ int32_t block_effective_range_end(
+        cg::thread_block& block,
+        WarpT& warp,
+        int32_t* s_warp_max,
+        const int32_t warp_bin_final,
+        const int32_t range_end) {
+        if (warp.thread_rank() == 0) {
+            s_warp_max[block.thread_rank() / 32u] = warp_bin_final;
+        }
+        block.sync();
+        const uint32_t n_warps = (block.size() + 31u) / 32u;
+        int32_t block_bin_final = -1;
+        for (uint32_t w = 0; w < n_warps; ++w) {
+            block_bin_final = max(block_bin_final, s_warp_max[w]);
+        }
+        return min(range_end, block_bin_final + 1);
+    }
+
+    // kSharedOrigin: global shutter, one camera origin per launch; otherwise ray_o_band holds one
+    // per pixel. kPerfectPinhole computes directions inline; otherwise ray_d_band holds them.
     template <typename scalar_t, bool kSharedOrigin, bool kPerfectPinhole, bool kEdgeScoring, bool kBatched>
     __global__ void rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel(
         const uint32_t C,
@@ -343,14 +316,11 @@ namespace gsplat_lfs {
         const uint32_t tile_width,
         const uint32_t tile_height,
         const scalar_t* __restrict__ viewmats0,
-        const scalar_t* __restrict__ viewmats1,
         const scalar_t* __restrict__ Ks,
-        const CameraModelType camera_model_type,
-        const UnscentedTransformParameters ut_params,
-        const ShutterType rs_type,
-        const scalar_t* __restrict__ radial_coeffs,
-        const scalar_t* __restrict__ tangential_coeffs,
-        const scalar_t* __restrict__ thin_prism_coeffs,
+        const CameraModelType /*camera_model_type*/,
+        const uint32_t block_y_offset,
+        const float4* __restrict__ ray_d_band,
+        const float4* __restrict__ ray_o_band,
         const int32_t* __restrict__ tile_offsets,
         const int32_t* __restrict__ flatten_ids,
         const scalar_t* __restrict__ render_alphas,
@@ -368,9 +338,11 @@ namespace gsplat_lfs {
         const float* __restrict__ edge_weight_map,
         float* __restrict__ edge_score_out, const TileRange tiles, const bool /*surface_depth*/,
         const bool /*value_only_geometry_grad*/) {
+        static_assert(!kPerfectPinhole || kSharedOrigin);
         auto block = cg::this_thread_block();
         const uint32_t cid = block.group_index().x;
-        const uint32_t block_y0 = block.group_index().y * 16u;
+        const uint32_t band_y0 = block_y_offset * 16u;
+        const uint32_t block_y0 = band_y0 + block.group_index().y * 16u;
         const uint32_t block_x0 = block.group_index().z * 16u;
         const uint32_t tile_id =
             (block_y0 / tile_size) * tile_width + (block_x0 / tile_size);
@@ -390,7 +362,9 @@ namespace gsplat_lfs {
         render_alphas += static_cast<size_t>(cid) * num_pix;
         last_ids += static_cast<size_t>(cid) * num_pix;
         v_render_colors += static_cast<size_t>(cid) * num_pix * 3u;
-        v_render_alphas += static_cast<size_t>(cid) * num_pix;
+        if (v_render_alphas != nullptr) {
+            v_render_alphas += static_cast<size_t>(cid) * num_pix;
+        }
         if (backgrounds != nullptr) {
             backgrounds += static_cast<size_t>(cid) * 3u;
         }
@@ -407,84 +381,107 @@ namespace gsplat_lfs {
         if (masks != nullptr && !masks[tile_id]) {
             return;
         }
+        const int32_t range_start = tile_offsets[tile_id];
+        const int32_t range_end = tile_offsets[tile_id + 1];
+        if (range_end <= range_start) {
+            return;
+        }
 
         const bool have_bg = bg_images != nullptr || backgrounds != nullptr;
         const bool do_dens = densification_error != nullptr && densification_error_map != nullptr;
 
-        PixelBwd pix0, pix1;
-        init_pixel_bwd<kPerfectPinhole>(
-            pix0, i, j0, image_width, image_height,
-            camera_model_type, rs_type, viewmats0, viewmats1, Ks, cid,
-            radial_coeffs, tangential_coeffs, thin_prism_coeffs,
-            render_alphas, last_ids, v_render_colors, v_render_alphas,
-            backgrounds, bg_images, have_bg, do_dens, densification_error_map);
-        init_pixel_bwd<kPerfectPinhole>(
-            pix1, i, j1, image_width, image_height,
-            camera_model_type, rs_type, viewmats0, viewmats1, Ks, cid,
-            radial_coeffs, tangential_coeffs, thin_prism_coeffs,
-            render_alphas, last_ids, v_render_colors, v_render_alphas,
-            backgrounds, bg_images, have_bg, do_dens, densification_error_map);
-
-        const int32_t range_start = tile_offsets[tile_id];
-        const int32_t range_end = tile_offsets[tile_id + 1];
-        const uint32_t num_batches =
-            (range_end - range_start + kBwdDualBatch - 1) / kBwdDualBatch;
-
-        extern __shared__ int s[];
-        int32_t* id_batch = (int32_t*)s;
-        vec4* xyz_opacity_batch = reinterpret_cast<vec4*>(&id_batch[kBwdDualBatch]);
-        vec3* scale_batch = reinterpret_cast<vec3*>(&xyz_opacity_batch[kBwdDualBatch]);
-        vec4* quat_batch = reinterpret_cast<vec4*>(&scale_batch[kBwdDualBatch]);
-        mat3* mt_batch = reinterpret_cast<mat3*>(&quat_batch[kBwdDualBatch]);
-        float* rgbs_batch = reinterpret_cast<float*>(&mt_batch[kBwdDualBatch]);
-        float* edge_score_batch = nullptr;
-        if constexpr (kEdgeScoring) {
-            edge_score_batch = reinterpret_cast<float*>(&rgbs_batch[kBwdDualBatch * 3u]);
+        // Static shared memory stays a multiple of 16 bytes so s[] below is float4-aligned.
+        // Every return above is CTA-uniform, so all threads reach the barriers.
+        __shared__ GlobalShutterPose s_pose;
+        __shared__ int32_t s_warp_max[kMaxBlockWarps];
+        const uint32_t tr = block.thread_rank();
+        if constexpr (kSharedOrigin) {
+            if (tr == 0u)
+                init_global_shutter_pose(s_pose, viewmats0 + cid * 16u, Ks + cid * 9u);
+            if constexpr (kPerfectPinhole)
+                block.sync(); // the pixel setup below already reads the pose
         }
 
-        const uint32_t tr = block.thread_rank();
+        PixelBwd pix0, pix1;
+        init_pixel_bwd<kPerfectPinhole, kEdgeScoring>(
+            pix0, i, j0, image_width, image_height, s_pose, ray_d_band, band_y0,
+            render_alphas, last_ids, v_render_colors, v_render_alphas, backgrounds, bg_images,
+            do_dens, densification_weight != nullptr, densification_error_map, edge_weight_map);
+        init_pixel_bwd<kPerfectPinhole, kEdgeScoring>(
+            pix1, i, j1, image_width, image_height, s_pose, ray_d_band, band_y0,
+            render_alphas, last_ids, v_render_colors, v_render_alphas, backgrounds, bg_images,
+            do_dens, densification_weight != nullptr, densification_error_map, edge_weight_map);
+
         cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
         const int32_t warp_bin_final =
             cg::reduce(warp, max(pix0.bin_final, pix1.bin_final), cg::greater<int>());
+        const int32_t eff_range_end =
+            block_effective_range_end(block, warp, s_warp_max, warp_bin_final, range_end);
+        if (eff_range_end <= range_start) {
+            return;
+        }
+
+        // The barrier inside block_effective_range_end also published s_pose.
+        vec3 cam_o(0.f);
+        vec3 ray_o0(0.f);
+        vec3 ray_o1(0.f);
+        if constexpr (kSharedOrigin) {
+            cam_o = s_pose.origin();
+        } else {
+            const size_t band_row = static_cast<size_t>(i - band_y0) * image_width;
+            if (pix0.bin_final >= 0) {
+                const float4 o = ray_o_band[band_row + j0];
+                ray_o0 = vec3(o.x, o.y, o.z);
+            }
+            if (pix1.bin_final >= 0) {
+                const float4 o = ray_o_band[band_row + j1];
+                ray_o1 = vec3(o.x, o.y, o.z);
+            }
+        }
+
+        const uint32_t num_batches =
+            (eff_range_end - range_start + kBwdDualBatch - 1) / kBwdDualBatch;
+
+        extern __shared__ float4 s[];
+        // xyz: gro = S^-1 R^T (cam_o - center) for a shared origin, else the center; w: opacity.
+        float4* origin_opacity_batch = s;
+        mat3* mt_batch = reinterpret_cast<mat3*>(&origin_opacity_batch[kBwdDualBatch]);
+        float* rgbs_batch = reinterpret_cast<float*>(&mt_batch[kBwdDualBatch]);
+        int32_t* id_batch = reinterpret_cast<int32_t*>(&rgbs_batch[kBwdDualBatch * 3u]);
+        float* edge_score_batch = nullptr;
+        if constexpr (kEdgeScoring) {
+            edge_score_batch = reinterpret_cast<float*>(&id_batch[kBwdDualBatch]);
+        }
 
         auto stage_splat = [&](const int32_t idx, const uint32_t slot) {
+            if constexpr (kEdgeScoring) {
+                edge_score_batch[slot] = 0.f;
+            }
             if (idx >= range_start) {
                 const int32_t g = flatten_ids[idx];
                 id_batch[slot] = g;
-                const vec3 xyz = means[g];
                 float opac = activated_opacity(opacities[g]);
                 if (compensations != nullptr)
                     opac *= compensations[g];
-                xyz_opacity_batch[slot] = {xyz.x, xyz.y, xyz.z, opac};
-                const vec3 scale_act = activated_scale(scales[g]);
-                const vec4 quat = quats[g];
-                scale_batch[slot] = scale_act;
-                quat_batch[slot] = quat;
-                const mat3 R = quat_to_rotmat(quat);
-                const mat3 S = mat3(
-                    1.0f / scale_act[0], 0.f, 0.f,
-                    0.f, 1.0f / scale_act[1], 0.f,
-                    0.f, 0.f, 1.0f / scale_act[2]);
-                mt_batch[slot] = glm::transpose(R * S);
-                if (dilations != nullptr) { // mip filter; kept apart so the unfiltered path is computed as before
-                    scale_batch[slot] = dilated_scale(scale_act, dilations[g]);
-                    mt_batch[slot] = glm::transpose(R * inverse_scale_matrix(scale_batch[slot]));
-                }
-                rgbs_batch[slot * 3u + 0] = colors[g * 3u + 0];
-                rgbs_batch[slot * 3u + 1] = colors[g * 3u + 1];
-                rgbs_batch[slot * 3u + 2] = colors[g * 3u + 2];
+                vec3 scale = activated_scale(scales[g]);
+                if (dilations != nullptr)
+                    scale = dilated_scale(scale, dilations[g]);
+                const mat3 Mt = inverse_scale_rotation(quat_to_rotmat(quats[g]), scale);
+                mt_batch[slot] = Mt;
+                vec3 origin = means[g];
+                if constexpr (kSharedOrigin)
+                    origin = Mt * (cam_o - origin);
+                origin_opacity_batch[slot] = make_float4(origin.x, origin.y, origin.z, opac);
+                const size_t color = static_cast<size_t>(g) * 3u;
+                rgbs_batch[slot * 3u + 0] = colors[color + 0];
+                rgbs_batch[slot * 3u + 1] = colors[color + 1];
+                rgbs_batch[slot * 3u + 2] = colors[color + 2];
             }
         };
 
         for (uint32_t b = 0; b < num_batches; ++b) {
             block.sync();
-            if constexpr (kEdgeScoring) {
-                for (uint32_t slot = tr; slot < kBwdDualBatch; slot += block.size()) {
-                    edge_score_batch[slot] = 0.f;
-                }
-                block.sync();
-            }
-            const int32_t batch_end = range_end - 1 - static_cast<int32_t>(kBwdDualBatch * b);
+            const int32_t batch_end = eff_range_end - 1 - static_cast<int32_t>(kBwdDualBatch * b);
             const int32_t batch_size = min(static_cast<int32_t>(kBwdDualBatch), batch_end + 1 - range_start);
             stage_splat(batch_end - static_cast<int32_t>(tr), tr);
             stage_splat(batch_end - static_cast<int32_t>(tr + kBwdDualThreads), tr + kBwdDualThreads);
@@ -492,92 +489,121 @@ namespace gsplat_lfs {
 
             for (uint32_t t = max(0, batch_end - warp_bin_final); t < static_cast<uint32_t>(batch_size); ++t) {
                 const int32_t isect_idx = batch_end - static_cast<int32_t>(t);
-                const vec4 xyz_opac = xyz_opacity_batch[t];
+                const float4 origin_opac = origin_opacity_batch[t];
+                const vec3 origin(origin_opac.x, origin_opac.y, origin_opac.z);
+                const float opac = origin_opac.w;
                 const mat3 Mt = mt_batch[t];
-                const vec3 scale_act = scale_batch[t];
-                const vec4 quat = quat_batch[t];
                 const float rgb0 = rgbs_batch[t * 3u + 0];
                 const float rgb1 = rgbs_batch[t * 3u + 1];
                 const float rgb2 = rgbs_batch[t * 3u + 2];
 
-                float v_rgb_local[3] = {0.f, 0.f, 0.f};
-                vec3 v_mean_local = {0.f, 0.f, 0.f};
-                vec3 v_scale_local = {0.f, 0.f, 0.f};
-                vec4 v_quat_local = {0.f, 0.f, 0.f, 0.f};
-                float v_opacity_local = 0.f;
-                float densification_weight_local = 0.f;
-                float densification_error_weighted_local = 0.f;
-                float edge_score_local = 0.f;
-
-                bool hit0 = false;
-                bool hit1 = false;
-                contribute_pixel_pair<kSharedOrigin, kEdgeScoring>(
-                    pix0, pix1, isect_idx, xyz_opac, Mt, scale_act, quat, rgb0, rgb1, rgb2,
-                    have_bg, do_dens, v_rgb_local, v_mean_local, v_scale_local, v_quat_local,
-                    v_opacity_local, densification_weight_local, densification_error_weighted_local,
-                    edge_weight_map, edge_score_local, hit0, hit1);
-
-                const unsigned valid_mask = __ballot_sync(0xffffffffu, hit0 || hit1);
-                if (valid_mask == 0u) {
-                    if constexpr (!kEdgeScoring) {
-                        continue;
-                    }
+                SplatGrad grad;
+                uint32_t hit = 0u;
+                if constexpr (kSharedOrigin) {
+                    hit = contribute_pixel<true, kEdgeScoring>(
+                        pix0, isect_idx, opac, Mt, origin, origin, rgb0, rgb1, rgb2, have_bg, do_dens, grad);
+                    hit |= contribute_pixel<true, kEdgeScoring>(
+                        pix1, isect_idx, opac, Mt, origin, origin, rgb0, rgb1, rgb2, have_bg, do_dens, grad);
+                } else {
+                    const vec3 o_minus_mu0 = ray_o0 - origin;
+                    const vec3 o_minus_mu1 = ray_o1 - origin;
+                    hit = contribute_pixel<false, kEdgeScoring>(
+                        pix0, isect_idx, opac, Mt, Mt * o_minus_mu0, o_minus_mu0,
+                        rgb0, rgb1, rgb2, have_bg, do_dens, grad);
+                    hit |= contribute_pixel<false, kEdgeScoring>(
+                        pix1, isect_idx, opac, Mt, Mt * o_minus_mu1, o_minus_mu1,
+                        rgb0, rgb1, rgb2, have_bg, do_dens, grad);
                 }
-                if (valid_mask != 0u) {
-                    const unsigned n_contrib = __popc(valid_mask);
-                    const int src_lane = __ffs(valid_mask) - 1;
-                    v_rgb_local[0] = reduce_field(v_rgb_local[0], n_contrib, src_lane);
-                    v_rgb_local[1] = reduce_field(v_rgb_local[1], n_contrib, src_lane);
-                    v_rgb_local[2] = reduce_field(v_rgb_local[2], n_contrib, src_lane);
-                    v_mean_local.x = reduce_field(v_mean_local.x, n_contrib, src_lane);
-                    v_mean_local.y = reduce_field(v_mean_local.y, n_contrib, src_lane);
-                    v_mean_local.z = reduce_field(v_mean_local.z, n_contrib, src_lane);
-                    v_scale_local.x = reduce_field(v_scale_local.x, n_contrib, src_lane);
-                    v_scale_local.y = reduce_field(v_scale_local.y, n_contrib, src_lane);
-                    v_scale_local.z = reduce_field(v_scale_local.z, n_contrib, src_lane);
-                    v_quat_local.x = reduce_field(v_quat_local.x, n_contrib, src_lane);
-                    v_quat_local.y = reduce_field(v_quat_local.y, n_contrib, src_lane);
-                    v_quat_local.z = reduce_field(v_quat_local.z, n_contrib, src_lane);
-                    v_quat_local.w = reduce_field(v_quat_local.w, n_contrib, src_lane);
-                    v_opacity_local = reduce_field(v_opacity_local, n_contrib, src_lane);
-                    densification_weight_local = reduce_field(densification_weight_local, n_contrib, src_lane);
-                    densification_error_weighted_local =
-                        reduce_field(densification_error_weighted_local, n_contrib, src_lane);
-                    if constexpr (kEdgeScoring) {
-                        edge_score_local = reduce_field(edge_score_local, n_contrib, src_lane);
+
+                const unsigned valid_mask = __ballot_sync(0xffffffffu, hit != 0u);
+                if (valid_mask == 0u) {
+                    continue;
+                }
+                const unsigned grad_mask = __ballot_sync(0xffffffffu, (hit & kPixelGrad) != 0u);
+                const unsigned unclamped_mask = __ballot_sync(0xffffffffu, (hit & kPixelUnclamped) != 0u);
+                if (grad_mask != 0u) {
+                    grad.v_rgb[0] = reduce_field(grad.v_rgb[0], grad_mask);
+                    grad.v_rgb[1] = reduce_field(grad.v_rgb[1], grad_mask);
+                    grad.v_rgb[2] = reduce_field(grad.v_rgb[2], grad_mask);
+                }
+                if (unclamped_mask != 0u) {
+                    reduce_field(grad.v_gro, unclamped_mask);
+                    reduce_field(grad.v_Mt[0], unclamped_mask);
+                    reduce_field(grad.v_Mt[1], unclamped_mask);
+                    reduce_field(grad.v_Mt[2], unclamped_mask);
+                    reduce_field(grad.v_scale, unclamped_mask);
+                    grad.v_opacity = reduce_field(grad.v_opacity, unclamped_mask);
+                }
+                if (do_dens) {
+                    if (densification_weight != nullptr)
+                        grad.dens_w = reduce_field(grad.dens_w, valid_mask);
+                    grad.dens_e = reduce_field(grad.dens_e, valid_mask);
+                }
+                if constexpr (kEdgeScoring) {
+                    grad.edge_score = reduce_field(grad.edge_score, valid_mask);
+                }
+
+                if (warp.thread_rank() == 0) {
+                    const int32_t g = id_batch[t];
+                    if (grad_mask != 0u) {
+                        float* v_rgb_ptr = v_colors + static_cast<size_t>(g) * 3u;
+                        gpuAtomicAdd(v_rgb_ptr, grad.v_rgb[0]);
+                        gpuAtomicAdd(v_rgb_ptr + 1, grad.v_rgb[1]);
+                        gpuAtomicAdd(v_rgb_ptr + 2, grad.v_rgb[2]);
                     }
-                    if (warp.thread_rank() == 0) {
+                    if (unclamped_mask != 0u) {
+                        const vec3 v_mean = -(glm::transpose(Mt) * grad.v_gro);
+                        if (all_finite(v_mean)) {
+                            atomic_add_vec3(v_means + g, v_mean);
+                        }
+
+                        const vec3 scale_act = activated_scale(scales[g]);
+                        const vec3 eff_scale =
+                            dilations != nullptr ? dilated_scale(scale_act, dilations[g]) : scale_act;
+                        atomic_add_vec3(
+                            v_scales + g,
+                            grad.v_scale * log_scale_chain(scale_act, eff_scale, dilations != nullptr));
+
+                        // The quaternion VJP is linear in v_Mt, so it runs once on the warp's sum.
+                        mat3 v_Mt = grad.v_Mt;
+                        if constexpr (kSharedOrigin)
+                            v_Mt += glm::outerProduct(grad.v_gro, cam_o - means[g]);
+                        vec4 v_quat(0.f, 0.f, 0.f, 0.f);
+                        quat_log_scale_to_preci_half_vjp_quat_only(
+                            quats[g], eff_scale, glm::transpose(v_Mt), v_quat);
+                        atomic_add_vec4(v_quats + g, v_quat);
+
                         // The compensation scales the opacity gradient only and stays detached from the
                         // covariance: feeding this determinant ratio into the scale and rotation gradients
                         // creates long splats.
+                        float v_opacity = grad.v_opacity;
                         if (compensations != nullptr)
-                            v_opacity_local *= compensations[id_batch[t]];
-                        flush_splat_grads(
-                            id_batch[t], N, do_dens, v_rgb_local, v_mean_local, v_scale_local,
-                            v_quat_local, v_opacity_local, densification_weight_local,
-                            densification_error_weighted_local,
-                            log_scale_chain(scale_act, scales, dilations, id_batch[t]), opacities[id_batch[t]],
-                            v_means, v_quats, v_scales, v_colors, v_opacities, densification_weight,
-                            densification_error);
+                            v_opacity *= compensations[g];
+                        gpuAtomicAdd(v_opacities + g,
+                                     v_opacity * lfs::core::sigmoid_derivative_from_logit(opacities[g]));
                     }
-                }
-                if constexpr (kEdgeScoring) {
-                    warpSum(edge_score_local, warp);
-                    if (warp.thread_rank() == 0) {
-                        gpuAtomicAdd(&edge_score_batch[t], edge_score_local);
+                    if (do_dens) {
+                        if (densification_weight != nullptr)
+                            gpuAtomicAdd(densification_weight + g, grad.dens_w);
+                        gpuAtomicAdd(densification_error + g, grad.dens_e);
+                    }
+                    if constexpr (kEdgeScoring) {
+                        if (grad.edge_score != 0.f)
+                            gpuAtomicAdd(&edge_score_batch[t], grad.edge_score);
                     }
                 }
             }
             if constexpr (kEdgeScoring) {
                 block.sync();
                 for (uint32_t t = tr; t < static_cast<uint32_t>(batch_size); t += block.size()) {
-                    gpuAtomicAdd(&edge_score_out[id_batch[t]], edge_score_batch[t]);
+                    if (edge_score_batch[t] != 0.f)
+                        gpuAtomicAdd(&edge_score_out[id_batch[t]], edge_score_batch[t]);
                 }
-                block.sync();
             }
         }
     }
 
+    // Rays as in the dual kernel; ray_o_band is null for a global shutter.
     template <uint32_t CDIM, typename scalar_t, bool kPerfectPinhole, bool kEdgeScoring, bool kBatched>
     __global__ void rasterize_to_pixels_from_world_3dgs_bwd_kernel(
         const uint32_t C,
@@ -602,15 +628,12 @@ namespace gsplat_lfs {
         const uint32_t tile_height,
         // camera model
         const scalar_t* __restrict__ viewmats0, // [C, 4, 4]
-        const scalar_t* __restrict__ viewmats1, // [C, 4, 4] optional for rolling shutter
         const scalar_t* __restrict__ Ks,        // [C, 3, 3]
         const CameraModelType camera_model_type,
-        // uncented transform
-        const UnscentedTransformParameters ut_params,
-        const ShutterType rs_type,
-        const scalar_t* __restrict__ radial_coeffs,     // [C, 6] or [C, 4] optional
-        const scalar_t* __restrict__ tangential_coeffs, // [C, 2] optional
-        const scalar_t* __restrict__ thin_prism_coeffs, // [C, 2] optional
+        // row band
+        const uint32_t block_y_offset,         // first block row of this launch
+        const float4* __restrict__ ray_d_band, // [band rows, image_width] direction, validity
+        const float4* __restrict__ ray_o_band, // [band rows, image_width] origin
         // intersections
         const int32_t* __restrict__ tile_offsets, // [C, tile_height, tile_width]
         const int32_t* __restrict__ flatten_ids,  // [n_isects]
@@ -619,7 +642,7 @@ namespace gsplat_lfs {
         const int32_t* __restrict__ last_ids,       // [C, image_height, image_width]
         // grad outputs
         const scalar_t* __restrict__ v_render_colors, // [C, CDIM, image_height, image_width]
-        const scalar_t* __restrict__ v_render_alphas, // [C, image_height, image_width, 1]
+        const scalar_t* __restrict__ v_render_alphas, // [C, image_height, image_width, 1] or nullptr
         // grad inputs
         vec3* __restrict__ v_means,                           // [N, 3]
         vec4* __restrict__ v_quats,                           // [N, 4]
@@ -635,7 +658,8 @@ namespace gsplat_lfs {
         auto block = cg::this_thread_block();
         const uint32_t cid = block.group_index().x;
         const uint32_t block_tile_size = block.group_dim().x;
-        const uint32_t block_y0 = block.group_index().y * block_tile_size;
+        const uint32_t band_y0 = block_y_offset * block_tile_size;
+        const uint32_t block_y0 = band_y0 + block.group_index().y * block_tile_size;
         const uint32_t block_x0 = block.group_index().z * block_tile_size;
         const uint32_t tile_id =
             (block_y0 / tile_size) * tile_width + (block_x0 / tile_size);
@@ -652,12 +676,14 @@ namespace gsplat_lfs {
         render_alphas += static_cast<size_t>(cid) * num_pix;
         last_ids += static_cast<size_t>(cid) * num_pix;
         v_render_colors += static_cast<size_t>(cid) * num_pix * CDIM;
-        v_render_alphas += static_cast<size_t>(cid) * num_pix;
+        if (v_render_alphas != nullptr) {
+            v_render_alphas += static_cast<size_t>(cid) * num_pix;
+        }
         if (backgrounds != nullptr) {
             backgrounds += static_cast<size_t>(cid) * CDIM;
         }
         if (bg_images != nullptr) {
-            bg_images += static_cast<size_t>(cid) * CDIM * num_pix;
+            bg_images += static_cast<size_t>(cid) * 3u * num_pix;
         }
         if (masks != nullptr) {
             masks += static_cast<size_t>(cid) * cam_tiles;
@@ -673,18 +699,53 @@ namespace gsplat_lfs {
             return;
         }
 
-        const float px = (float)j + 0.5f;
-        const float py = (float)i + 0.5f;
+        // have all threads in tile process the same gaussians in batches
+        // first collect gaussians between range.x and range.y in batches
+        // which gaussians to look through in this tile
+        const int32_t range_start = tile_offsets[tile_id];
+        const int32_t range_end = tile_offsets[tile_id + 1];
+        if (range_end <= range_start) {
+            return;
+        }
+
+        // Static shared memory stays a multiple of 16 bytes so s[] below is float4-aligned.
+        // Every return above is CTA-uniform, so all threads reach the barriers.
+        __shared__ GlobalShutterPose s_pose;
+        __shared__ int32_t s_warp_max[kMaxBlockWarps];
+        const uint32_t tr = block.thread_rank();
+        const bool shared_origin = kPerfectPinhole || ray_o_band == nullptr;
+        if (shared_origin) {
+            if (tr == 0u)
+                init_global_shutter_pose(s_pose, viewmats0 + cid * 16u, Ks + cid * 9u);
+            block.sync();
+        }
+
         // clamp this value to the last pixel
         const int64_t pix_id =
             min(static_cast<int64_t>(i) * image_width + j, static_cast<int64_t>(num_pix) - 1);
-
-        const WorldRay ray = from_world_pixel_ray<kPerfectPinhole>(
-            camera_model_type, rs_type, image_width, image_height, px, py,
-            viewmats0, viewmats1, Ks, cid,
-            radial_coeffs, tangential_coeffs, thin_prism_coeffs);
-        const vec3 ray_d = ray.ray_dir;
-        const vec3 ray_o = ray.ray_org;
+        // keep not rasterizing threads around for reading data
+        bool active = i < image_height && j < image_width;
+        vec3 ray_d(0.f);
+        vec3 ray_o(0.f);
+        if (shared_origin)
+            ray_o = s_pose.origin();
+        if (active) {
+            if constexpr (kPerfectPinhole) {
+                const CameraRay camera_ray =
+                    perfect_pinhole_camera_ray(s_pose, (float)j + 0.5f, (float)i + 0.5f);
+                ray_d = s_pose.to_world(camera_ray.ray_dir);
+                active = camera_ray.valid_flag;
+            } else {
+                const size_t band_pix = static_cast<size_t>(i - band_y0) * image_width + j;
+                const float4 d = ray_d_band[band_pix];
+                ray_d = vec3(d.x, d.y, d.z);
+                active = d.w != 0.f;
+                if (!shared_origin) {
+                    const float4 o = ray_o_band[band_pix];
+                    ray_o = vec3(o.x, o.y, o.z);
+                }
+            }
+        }
         constexpr uint32_t kDepthCh = (CDIM == 1u) ? 0u : 3u;
         float sigma_px = 1.0f;
         if constexpr (CDIM != 3u) {
@@ -694,50 +755,65 @@ namespace gsplat_lfs {
             }
         }
 
-        // keep not rasterizing threads around for reading data
-        const bool active = (i < image_height && j < image_width) && ray.valid_flag;
-
-        // have all threads in tile process the same gaussians in batches
-        // first collect gaussians between range.x and range.y in batches
-        // which gaussians to look through in this tile
-        int32_t range_start = tile_offsets[tile_id];
-        int32_t range_end = tile_offsets[tile_id + 1];
-        const uint32_t block_size = block.size();
-        const uint32_t num_batches =
-            (range_end - range_start + block_size - 1) / block_size;
-
-        extern __shared__ int s[];
-        int32_t* id_batch = (int32_t*)s; // [block_size]
-        vec4* xyz_opacity_batch =
-            reinterpret_cast<vec4*>(&id_batch[block_size]); // [block_size]
-        vec3* scale_batch =
-            reinterpret_cast<vec3*>(&xyz_opacity_batch[block_size]); // [block_size]
-        vec4* quat_batch =
-            reinterpret_cast<vec4*>(&scale_batch[block_size]); // [block_size]
-        mat3* mt_batch =
-            reinterpret_cast<mat3*>(&quat_batch[block_size]); // [block_size]
-        float* rgbs_batch =
-            reinterpret_cast<float*>(&mt_batch[block_size]); // [block_size * CDIM]
-        float* edge_score_batch = nullptr;
-        if constexpr (kEdgeScoring) {
-            edge_score_batch = reinterpret_cast<float*>(&rgbs_batch[block_size * CDIM]);
-        }
-
-        // this is the T AFTER the last gaussian in this pixel
-        float T_final = 1.0f - render_alphas[pix_id];
-        float T = T_final;
-        // the contribution from gaussians behind the current one
-        float buffer[CDIM] = {0.f};
-        // index of last gaussian to contribute to this pixel
-        const int32_t bin_final = active ? last_ids[pix_id] : 0;
-
         // df/d_out for this pixel
         float v_render_c[CDIM];
+        bool has_loss_grad = false;
 #pragma unroll
         for (uint32_t k = 0; k < CDIM; ++k) {
             v_render_c[k] = v_render_colors[chw_pix(k, pix_id, image_height, image_width)];
+            has_loss_grad = has_loss_grad || v_render_c[k] != 0.f;
         }
-        const float v_render_a = v_render_alphas[pix_id];
+        const float v_render_a = v_render_alphas != nullptr ? v_render_alphas[pix_id] : 0.f;
+        has_loss_grad = has_loss_grad || v_render_a != 0.f;
+
+        const bool do_dens = densification_error != nullptr && densification_error_map != nullptr;
+        const float pixel_error = do_dens ? densification_error_map[pix_id] : 0.f;
+        float edge_weight = 0.f;
+        if constexpr (kEdgeScoring) {
+            edge_weight = edge_weight_map[pix_id];
+        }
+        // A pixel without a loss gradient only matters for the statistics.
+        const bool need_dens = do_dens && (densification_weight != nullptr || pixel_error != 0.f);
+        const bool need_edge = kEdgeScoring && edge_weight > 0.f;
+        active = active && (has_loss_grad || need_dens || need_edge);
+        // index of last gaussian to contribute to this pixel
+        const int32_t bin_final = active ? last_ids[pix_id] : -1;
+
+        cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
+        const int32_t warp_bin_final =
+            cg::reduce(warp, bin_final, cg::greater<int>());
+        const int32_t eff_range_end =
+            block_effective_range_end(block, warp, s_warp_max, warp_bin_final, range_end);
+        if (eff_range_end <= range_start) {
+            return;
+        }
+
+        const uint32_t block_size = block.size();
+        const uint32_t num_batches =
+            (eff_range_end - range_start + block_size - 1) / block_size;
+
+        extern __shared__ float4 s[];
+        float4* xyz_opacity_batch = s; // [block_size]
+        vec4* quat_batch =
+            reinterpret_cast<vec4*>(&xyz_opacity_batch[block_size]); // [block_size]
+        vec3* scale_batch =
+            reinterpret_cast<vec3*>(&quat_batch[block_size]); // [block_size]
+        mat3* mt_batch =
+            reinterpret_cast<mat3*>(&scale_batch[block_size]); // [block_size]
+        float* rgbs_batch =
+            reinterpret_cast<float*>(&mt_batch[block_size]); // [block_size * CDIM]
+        int32_t* id_batch =
+            reinterpret_cast<int32_t*>(&rgbs_batch[block_size * CDIM]); // [block_size]
+        float* edge_score_batch = nullptr;
+        if constexpr (kEdgeScoring) {
+            edge_score_batch = reinterpret_cast<float*>(&id_batch[block_size]);
+        }
+
+        // this is the T AFTER the last gaussian in this pixel
+        const float T_final = 1.0f - render_alphas[pix_id];
+        float T = T_final;
+        // the contribution from gaussians behind the current one
+        float buffer[CDIM] = {0.f};
 
         const bool have_bg = bg_images != nullptr || backgrounds != nullptr;
         float bg_accum = 0.f;
@@ -755,33 +831,24 @@ namespace gsplat_lfs {
                 bg_accum += bg_val * v_render_c[k];
             }
         }
-        const bool do_dens = densification_error != nullptr && densification_error_map != nullptr;
-        const float pixel_error = do_dens ? densification_error_map[pix_id] : 0.f;
 
         // collect and process batches of gaussians
         // each thread loads one gaussian at a time before rasterizing
-        const uint32_t tr = block.thread_rank();
-        cg::thread_block_tile<32> warp = cg::tiled_partition<32>(block);
-        const int32_t warp_bin_final =
-            cg::reduce(warp, bin_final, cg::greater<int>());
         for (uint32_t b = 0; b < num_batches; ++b) {
             // resync all threads before writing next batch of shared mem
             block.sync();
-            if constexpr (kEdgeScoring) {
-                for (uint32_t slot = tr; slot < block_size; slot += block.size()) {
-                    edge_score_batch[slot] = 0.f;
-                }
-                block.sync();
-            }
 
             // each thread fetch 1 gaussian from back to front
             // 0 index will be furthest back in batch
             // index of gaussian to load
             // batch end is the index of the last gaussian in the batch
             // These values can be negative so must be int32 instead of uint32
-            const int32_t batch_end = range_end - 1 - block_size * b;
-            const int32_t batch_size = min(block_size, batch_end + 1 - range_start);
-            const int32_t idx = batch_end - tr;
+            const int32_t batch_end = eff_range_end - 1 - static_cast<int32_t>(block_size * b);
+            const int32_t batch_size = min(static_cast<int32_t>(block_size), batch_end + 1 - range_start);
+            const int32_t idx = batch_end - static_cast<int32_t>(tr);
+            if constexpr (kEdgeScoring) {
+                edge_score_batch[tr] = 0.f;
+            }
             if (idx >= range_start) {
                 int32_t g = flatten_ids[idx]; // flatten index in [C * N] or [nnz]
                 id_batch[tr] = g;
@@ -789,45 +856,35 @@ namespace gsplat_lfs {
                 float opac = activated_opacity(opacities[g]);
                 if (compensations != nullptr)
                     opac *= compensations[g];
-                xyz_opacity_batch[tr] = {xyz.x, xyz.y, xyz.z, opac};
-                const vec3 scale_act = activated_scale(scales[g]);
+                xyz_opacity_batch[tr] = make_float4(xyz.x, xyz.y, xyz.z, opac);
+                vec3 scale = activated_scale(scales[g]);
+                if (dilations != nullptr)
+                    scale = dilated_scale(scale, dilations[g]);
                 const vec4 quat = quats[g];
-                scale_batch[tr] = scale_act;
+                scale_batch[tr] = scale;
                 quat_batch[tr] = quat;
-                const mat3 R = quat_to_rotmat(quat);
-                const mat3 S = mat3(
-                    1.0f / scale_act[0], 0.f, 0.f,
-                    0.f, 1.0f / scale_act[1], 0.f,
-                    0.f, 0.f, 1.0f / scale_act[2]);
-                mt_batch[tr] = glm::transpose(R * S);
-                if (dilations != nullptr) { // mip filter, as above
-                    scale_batch[tr] = dilated_scale(scale_act, dilations[g]);
-                    mt_batch[tr] = glm::transpose(R * inverse_scale_matrix(scale_batch[tr]));
-                }
+                mt_batch[tr] = inverse_scale_rotation(quat_to_rotmat(quat), scale);
 #pragma unroll
                 for (uint32_t k = 0; k < CDIM; ++k) {
-                    rgbs_batch[tr * CDIM + k] = colors[g * CDIM + k];
+                    rgbs_batch[tr * CDIM + k] = colors[static_cast<size_t>(g) * CDIM + k];
                 }
             }
             // wait for other threads to collect the gaussians in batch
             block.sync();
             // process gaussians in the current batch for this pixel
             // 0 index is the furthest back gaussian in the batch
-            for (uint32_t t = max(0, batch_end - warp_bin_final); t < batch_size;
+            for (uint32_t t = max(0, batch_end - warp_bin_final); t < static_cast<uint32_t>(batch_size);
                  ++t) {
-                bool valid = active;
-                if (batch_end - static_cast<int32_t>(t) > bin_final) {
-                    valid = false;
-                }
+                bool valid = batch_end - static_cast<int32_t>(t) <= bin_final;
                 float alpha = 0.f;
                 float opac = 0.f;
                 float vis = 0.f;
                 vec3 xyz, o_minus_mu, gro, grd, grd_n, gcrod;
                 mat3 Mt;
                 if (valid) {
-                    const vec4 xyz_opac = xyz_opacity_batch[t];
-                    opac = xyz_opac[3];
-                    xyz = {xyz_opac[0], xyz_opac[1], xyz_opac[2]};
+                    const float4 xyz_opac = xyz_opacity_batch[t];
+                    opac = xyz_opac.w;
+                    xyz = vec3(xyz_opac.x, xyz_opac.y, xyz_opac.z);
                     Mt = mt_batch[t];
                     o_minus_mu = ray_o - xyz;
                     gro = Mt * o_minus_mu;
@@ -855,10 +912,9 @@ namespace gsplat_lfs {
 
                 const unsigned valid_mask = __ballot_sync(0xffffffffu, valid);
                 if (valid_mask == 0u) {
-                    if constexpr (!kEdgeScoring) {
-                        continue;
-                    }
+                    continue;
                 }
+                const unsigned grad_mask = __ballot_sync(0xffffffffu, valid && has_loss_grad);
                 float v_rgb_local[CDIM] = {0.f};
                 vec3 v_mean_local = {0.f, 0.f, 0.f};
                 vec3 v_scale_local = {0.f, 0.f, 0.f};
@@ -867,11 +923,22 @@ namespace gsplat_lfs {
                 float densification_weight_local = 0.f;
                 float densification_error_weighted_local = 0.f;
                 float edge_score_local = 0.f;
-                if (valid_mask != 0u) {
+                if (valid) {
                     const float ra = 1.0f / (1.0f - alpha);
-                    if (valid) {
-                        T *= ra;
-                        const float fac = alpha * T;
+                    T *= ra;
+                    const float fac = alpha * T;
+                    if (do_dens) {
+                        densification_weight_local = fac;
+                        densification_error_weighted_local = fac * pixel_error;
+                    }
+                    if constexpr (kEdgeScoring) {
+                        const float edge_contribution = fac * edge_weight;
+                        if (edge_weight > 0.0f && isfinite(edge_contribution)) {
+                            edge_score_local = edge_contribution;
+                        }
+                    }
+                    // Every remaining term is a multiple of the pixel's gradient.
+                    if (has_loss_grad) {
                         bool use_surface_val = false;
                         bool use_surface_grad = false;
                         float clamp_tc_scale = 0.0f;
@@ -928,17 +995,6 @@ namespace gsplat_lfs {
                             }
                             v_rgb_local[k] = fac * v_render_c[k];
                         }
-                        if (do_dens) {
-                            densification_weight_local = fac;
-                            densification_error_weighted_local = fac * pixel_error;
-                        }
-                        if constexpr (kEdgeScoring) {
-                            const float edge_weight = edge_weight_map[pix_id];
-                            const float edge_contribution = fac * edge_weight;
-                            if (edge_weight > 0.0f && isfinite(edge_contribution)) {
-                                edge_score_local = edge_contribution;
-                            }
-                        }
                         float v_alpha = 0.f;
 #pragma unroll
                         for (uint32_t k = 0; k < CDIM; ++k) {
@@ -980,12 +1036,11 @@ namespace gsplat_lfs {
                             const mat3 v_Mt = glm::outerProduct(v_grd, ray_d) +
                                               glm::outerProduct(v_gro, o_minus_mu);
                             const vec3 v_o_minus_mu = glm::transpose(Mt) * v_gro;
-                            v_mean_local += -v_o_minus_mu;
-                            const vec3 scale_act = scale_batch[t];
-                            const vec4 quat = quat_batch[t];
-                            const mat3 R = quat_to_rotmat(quat);
+                            if (all_finite(v_o_minus_mu)) {
+                                v_mean_local += -v_o_minus_mu;
+                            }
                             quat_log_scale_to_preci_half_vjp(
-                                quat, scale_act, R, glm::transpose(v_Mt), v_gro, gro, v_grd, grd,
+                                quat_batch[t], scale_batch[t], glm::transpose(v_Mt), v_gro, gro, v_grd, grd,
                                 v_quat_local, v_scale_local);
                         }
 
@@ -1003,62 +1058,57 @@ namespace gsplat_lfs {
                             buffer[k] += ck * fac;
                         }
                     }
+                }
+                if (grad_mask != 0u) {
                     warpSum<CDIM>(v_rgb_local, warp);
                     warpSum(v_mean_local, warp);
                     warpSum(v_scale_local, warp);
                     warpSum(v_quat_local, warp);
                     warpSum(v_opacity_local, warp);
+                }
+                if (do_dens) {
                     warpSum(densification_weight_local, warp);
                     warpSum(densification_error_weighted_local, warp);
-                    if (warp.thread_rank() == 0) {
-                        const int32_t g = id_batch[t];
-                        float* v_rgb_ptr = (float*)(v_colors) + CDIM * g;
+                }
+                if constexpr (kEdgeScoring) {
+                    warpSum(edge_score_local, warp);
+                }
+                if (warp.thread_rank() == 0) {
+                    const int32_t g = id_batch[t];
+                    if (grad_mask != 0u) {
+                        float* v_rgb_ptr = v_colors + static_cast<size_t>(g) * CDIM;
 #pragma unroll
                         for (uint32_t k = 0; k < CDIM; ++k) {
                             gpuAtomicAdd(v_rgb_ptr + k, v_rgb_local[k]);
                         }
-                        float* v_mean_ptr = (float*)(v_means) + 3 * g;
-                        gpuAtomicAdd(v_mean_ptr, v_mean_local.x);
-                        gpuAtomicAdd(v_mean_ptr + 1, v_mean_local.y);
-                        gpuAtomicAdd(v_mean_ptr + 2, v_mean_local.z);
-
-                        float* v_scale_ptr = (float*)(v_scales) + 3 * g;
-                        const vec3 scale_act = log_scale_chain(scale_batch[t], scales, dilations, g);
-                        gpuAtomicAdd(v_scale_ptr, v_scale_local.x * scale_act.x);
-                        gpuAtomicAdd(v_scale_ptr + 1, v_scale_local.y * scale_act.y);
-                        gpuAtomicAdd(v_scale_ptr + 2, v_scale_local.z * scale_act.z);
-
-                        float* v_quat_ptr = (float*)(v_quats) + 4 * g;
-                        gpuAtomicAdd(v_quat_ptr, v_quat_local.x);
-                        gpuAtomicAdd(v_quat_ptr + 1, v_quat_local.y);
-                        gpuAtomicAdd(v_quat_ptr + 2, v_quat_local.z);
-                        gpuAtomicAdd(v_quat_ptr + 3, v_quat_local.w);
+                        atomic_add_vec3(v_means + g, v_mean_local);
+                        const vec3 scale_chain = log_scale_chain(
+                            activated_scale(scales[g]), scale_batch[t], dilations != nullptr);
+                        atomic_add_vec3(v_scales + g, v_scale_local * scale_chain);
+                        atomic_add_vec4(v_quats + g, v_quat_local);
 
                         // Detached from the covariance, as above.
                         if (compensations != nullptr)
                             v_opacity_local *= compensations[g];
                         const float derivative = lfs::core::sigmoid_derivative_from_logit(opacities[g]);
                         gpuAtomicAdd(v_opacities + g, v_opacity_local * derivative);
-                        if (do_dens) {
-                            if (densification_weight != nullptr)
-                                gpuAtomicAdd(densification_weight + g, densification_weight_local);
-                            gpuAtomicAdd(densification_error + g, densification_error_weighted_local);
-                        }
                     }
-                }
-                if constexpr (kEdgeScoring) {
-                    warpSum(edge_score_local, warp);
-                    if (warp.thread_rank() == 0) {
-                        gpuAtomicAdd(&edge_score_batch[t], edge_score_local);
+                    if (do_dens) {
+                        if (densification_weight != nullptr)
+                            gpuAtomicAdd(densification_weight + g, densification_weight_local);
+                        gpuAtomicAdd(densification_error + g, densification_error_weighted_local);
+                    }
+                    if constexpr (kEdgeScoring) {
+                        if (edge_score_local != 0.f)
+                            gpuAtomicAdd(&edge_score_batch[t], edge_score_local);
                     }
                 }
             }
             if constexpr (kEdgeScoring) {
                 block.sync();
-                for (uint32_t t = tr; t < static_cast<uint32_t>(batch_size); t += block.size()) {
-                    gpuAtomicAdd(edge_score_out + id_batch[t], edge_score_batch[t]);
+                if (tr < static_cast<uint32_t>(batch_size) && edge_score_batch[tr] != 0.f) {
+                    gpuAtomicAdd(edge_score_out + id_batch[tr], edge_score_batch[tr]);
                 }
-                block.sync();
             }
         }
     }
@@ -1122,7 +1172,6 @@ namespace gsplat_lfs {
         const uint32_t block_tile_size =
             (tile_size >= 16u && (tile_size % 16u) == 0u) ? 16u : tile_size;
         const uint32_t block_width = (image_width + block_tile_size - 1u) / block_tile_size;
-        const uint32_t block_height = (image_height + block_tile_size - 1u) / block_tile_size;
 
         if (n_isects == 0) {
             // Skip kernel launch if no intersections
@@ -1132,10 +1181,23 @@ namespace gsplat_lfs {
         const bool global_shutter = is_global_shutter_launch(rs_type, viewmats1);
         const bool perfect_pinhole = is_perfect_pinhole_launch(
             camera_model, radial_coeffs, tangential_coeffs, thin_prism_coeffs);
+        const bool edge_scoring = edge_weight_map != nullptr && edge_score_out != nullptr;
 
-        auto launch_args = [&](auto kernel, dim3 grid, dim3 threads, int64_t shmem_size) {
+        // Pixel rows of one launch and the rays for them. ray_d is null when the kernel computes
+        // its own, ray_o whenever the whole image shares one origin.
+        struct RowBand {
+            uint32_t y_begin;
+            uint32_t y_end;
+            const float4* ray_d;
+            const float4* ray_o;
+        };
+
+        auto launch_args = [&](auto kernel, const RowBand& band, const dim3 threads, const size_t shmem_size) {
             set_kernel_max_dynamic_smem(
                 kernel, static_cast<int>(shmem_size), "gsplat backward");
+            const uint32_t block_rows =
+                (band.y_end - band.y_begin + block_tile_size - 1u) / block_tile_size;
+            const dim3 grid(C, block_rows, block_width);
             kernel<<<grid, threads, shmem_size, stream>>>(
                 C,
                 N,
@@ -1157,14 +1219,11 @@ namespace gsplat_lfs {
                 tile_width,
                 tile_height,
                 viewmats0,
-                viewmats1,
                 Ks,
                 camera_model,
-                ut_params,
-                rs_type,
-                radial_coeffs,
-                tangential_coeffs,
-                thin_prism_coeffs,
+                band.y_begin / block_tile_size,
+                band.ray_d,
+                band.ray_o,
                 tile_offsets,
                 flatten_ids,
                 render_alphas,
@@ -1184,96 +1243,91 @@ namespace gsplat_lfs {
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.rasterize_to_pixels_bwd");
         };
 
-        auto dispatch = [&]<bool kBatched>() {
+        auto dispatch = [&]<bool kEdgeScoring, bool kBatched>(const RowBand& band) {
             if constexpr (CDIM == 3) {
                 if (block_tile_size == 16u) {
-                    dim3 threads = {8, 16, 1};
-                    dim3 grid = {C, block_height, block_width};
-                    int64_t shmem_size =
-                        int64_t(kBwdDualBatch) *
-                        (sizeof(int32_t) + sizeof(vec4) + sizeof(vec3) + sizeof(vec4) +
-                         sizeof(mat3) + sizeof(float) * CDIM);
-                    const int64_t edge_shmem_size =
-                        shmem_size + int64_t(kBwdDualBatch) * sizeof(float);
-                    if (global_shutter) {
-                        if (perfect_pinhole) {
-                            if (edge_weight_map != nullptr && edge_score_out != nullptr) {
-                                launch_args(
-                                    rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, true, true, kBatched>,
-                                    grid, threads, edge_shmem_size);
-                            } else {
-                                launch_args(
-                                    rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, true, false, kBatched>,
-                                    grid, threads, shmem_size);
-                            }
-                        } else {
-                            if (edge_weight_map != nullptr && edge_score_out != nullptr) {
-                                launch_args(
-                                    rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, false, true, kBatched>,
-                                    grid, threads, edge_shmem_size);
-                            } else {
-                                launch_args(
-                                    rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, false, false, kBatched>,
-                                    grid, threads, shmem_size);
-                            }
-                        }
-                        return;
-                    }
-                    if (edge_weight_map != nullptr && edge_score_out != nullptr) {
+                    const dim3 threads(8, 16, 1);
+                    // gro or center with opacity, S^-1 R^T, colour, id, edge score
+                    const size_t shmem_size =
+                        size_t{kBwdDualBatch} *
+                        (sizeof(float4) + sizeof(mat3) + sizeof(float) * 3u + sizeof(int32_t) +
+                         (kEdgeScoring ? sizeof(float) : 0u));
+                    if (global_shutter && perfect_pinhole) {
                         launch_args(
-                            rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, false, false, true, kBatched>,
-                            grid, threads, edge_shmem_size);
+                            rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, true, kEdgeScoring, kBatched>,
+                            band, threads, shmem_size);
+                    } else if (global_shutter) {
+                        launch_args(
+                            rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, true, false, kEdgeScoring, kBatched>,
+                            band, threads, shmem_size);
                     } else {
                         launch_args(
-                            rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, false, false, false, kBatched>,
-                            grid, threads, shmem_size);
+                            rasterize_to_pixels_from_world_3dgs_bwd_dual_kernel<float, false, false, kEdgeScoring, kBatched>,
+                            band, threads, shmem_size);
                     }
                     return;
                 }
             }
 
-            dim3 threads = {block_tile_size, block_tile_size, 1};
-            dim3 grid = {C, block_height, block_width};
-            const int64_t block_pixels = int64_t(block_tile_size) * block_tile_size;
-            int64_t shmem_size =
+            const dim3 threads(block_tile_size, block_tile_size, 1);
+            const size_t block_pixels = size_t{block_tile_size} * block_tile_size;
+            size_t shmem_size =
                 block_pixels *
-                (sizeof(int32_t) + sizeof(vec4) + sizeof(vec3) + sizeof(vec4) +
-                 sizeof(mat3) + sizeof(float) * CDIM);
+                (sizeof(float4) + sizeof(vec4) + sizeof(vec3) + sizeof(mat3) +
+                 sizeof(float) * CDIM + sizeof(int32_t));
             if constexpr (CDIM == 3) {
-                constexpr int64_t kOccCapBytes = 49152;
+                constexpr size_t kOccCapBytes = 49152;
                 if (shmem_size < kOccCapBytes) {
                     shmem_size = kOccCapBytes;
                 }
             }
-            const int64_t edge_shmem_size = shmem_size + block_pixels * sizeof(float);
+            if constexpr (kEdgeScoring) {
+                shmem_size += block_pixels * sizeof(float);
+            }
             if constexpr (CDIM == 3) {
                 if (global_shutter && perfect_pinhole) {
-                    if (edge_weight_map != nullptr && edge_score_out != nullptr) {
-                        launch_args(
-                            rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, true, true, kBatched>,
-                            grid, threads, edge_shmem_size);
-                    } else {
-                        launch_args(
-                            rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, true, false, kBatched>,
-                            grid, threads, shmem_size);
-                    }
+                    launch_args(
+                        rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, true, kEdgeScoring, kBatched>,
+                        band, threads, shmem_size);
                     return;
                 }
             }
-            if (edge_weight_map != nullptr && edge_score_out != nullptr) {
-                launch_args(
-                    rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, false, true, kBatched>,
-                    grid, threads, edge_shmem_size);
-            } else {
-                launch_args(
-                    rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, false, false, kBatched>,
-                    grid, threads, shmem_size);
-            }
+            launch_args(
+                rasterize_to_pixels_from_world_3dgs_bwd_kernel<CDIM, float, false, kEdgeScoring, kBatched>,
+                band, threads, shmem_size);
         };
-        if (tiles.end == UINT32_MAX)
-            dispatch.template operator()<false>();
-        else
-            dispatch.template operator()<true>();
+        auto dispatch_batched = [&]<bool kEdgeScoring>(const RowBand& band) {
+            if (tiles.end == UINT32_MAX)
+                dispatch.template operator()<kEdgeScoring, false>(band);
+            else
+                dispatch.template operator()<kEdgeScoring, true>(band);
+        };
+        auto backward_rows = [&](const RowBand& band) {
+            if (edge_scoring)
+                dispatch_batched.template operator()<true>(band);
+            else
+                dispatch_batched.template operator()<false>(band);
+        };
+
+        if (CDIM == 3 && global_shutter && perfect_pinhole) {
+            backward_rows({0u, image_height, nullptr, nullptr});
+            return;
+        }
+
+        const RayBandPlan plan =
+            plan_ray_bands(image_width, image_height, block_tile_size, !global_shutter);
+        auto* const ray_d = static_cast<float4*>(ensure_gsplat_ray_workspace(plan.bytes, stream));
+        float4* const ray_o = global_shutter ? nullptr : ray_d + plan.pixels;
+        for (uint32_t y_begin = 0; y_begin < image_height; y_begin += plan.rows) {
+            const uint32_t y_end = min(y_begin + plan.rows, image_height);
+            if (!tile_range_touches_rows(tiles, tile_width, tile_size, y_begin, y_end))
+                continue;
+            launch_precompute_world_rays_band(
+                viewmats0, viewmats1, Ks, camera_model, rs_type, radial_coeffs, tangential_coeffs,
+                thin_prism_coeffs, image_width, image_height, tile_size, y_begin, y_end, masks,
+                ray_d, ray_o, stream, tiles);
+            backward_rows({y_begin, y_end, ray_d, ray_o});
+        }
     }
 
     ////////////////////////////////////////////////////////////////

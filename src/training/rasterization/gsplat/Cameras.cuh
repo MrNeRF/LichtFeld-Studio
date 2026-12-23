@@ -1432,6 +1432,16 @@ struct ThinPrismFisheyeCameraModel
     }
 
     inline __device__ CameraRay image_point_to_camera_ray(glm::fvec2 image_point) const {
+        return image_point_to_camera_ray_precomp(image_point, parameters, max_angle_d, min_2d_norm);
+    }
+
+    // Full solver for callers that already hold max_angle_d, which skips the constructor's
+    // fold-angle search.
+    static inline __device__ CameraRay image_point_to_camera_ray_precomp(
+        const glm::fvec2 image_point,
+        Parameters const& parameters,
+        const double max_angle_d,
+        const float min_2d_norm) {
         const FisheyeDD ud_dd = fisheye_dd_div_d(
             fisheye_dd_two_sum(static_cast<double>(image_point.x), -static_cast<double>(parameters.principal_point[0])),
             static_cast<double>(parameters.focal_length[0]));

@@ -5,6 +5,8 @@
 
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
+#include <mutex>
+#include <unordered_map>
 
 namespace gsplat_lfs {
 
@@ -104,8 +106,19 @@ namespace gsplat_lfs {
             safe_hypot2(scale.z, sigma));
     }
 
-    inline __device__ mat3 inverse_scale_matrix(const vec3 scale) {
-        return mat3(1.0f / scale[0], 0.f, 0.f, 0.f, 1.0f / scale[1], 0.f, 0.f, 0.f, 1.0f / scale[2]);
+    // S^-1 * transpose(R) as nine row scalings: column c holds inv_s[r] * R[r][c].
+    inline __device__ mat3 inverse_scale_rotation(const mat3& R, const vec3 scale) {
+        const float ix = 1.0f / scale[0];
+        const float iy = 1.0f / scale[1];
+        const float iz = 1.0f / scale[2];
+        return mat3(
+            ix * R[0][0], iy * R[1][0], iz * R[2][0],
+            ix * R[0][1], iy * R[1][1], iz * R[2][1],
+            ix * R[0][2], iy * R[1][2], iz * R[2][2]);
+    }
+
+    inline __device__ bool all_finite(const vec3& v) {
+        return isfinite(v.x) && isfinite(v.y) && isfinite(v.z);
     }
 
     inline __device__ int64_t chw_pix(const uint32_t channel,
@@ -307,19 +320,14 @@ namespace gsplat_lfs {
             (R[2][0] * v_M[2][0] + R[2][1] * v_M[2][1] + R[2][2] * v_M[2][2]);
     }
 
-    // Direct log-scale VJP for M^T = S * R^T: avoids squaring 1/scale and handles both
-    // overflow (v_R > FLT_MAX while v_R / |quat| is finite) and FTZ under extreme scale ratios.
-    inline __device__ void quat_log_scale_to_preci_half_vjp(
+    // Quaternion half of the VJP for M^T = S * R^T. Linear in v_M, so it may run once on a sum
+    // over pixels. Handles both overflow (v_R > FLT_MAX while v_R / |quat| is finite) and FTZ
+    // under extreme scale ratios.
+    inline __device__ void quat_log_scale_to_preci_half_vjp_quat_only(
         const vec4 quat,
         const vec3 scale,
-        const mat3 R,
         const mat3 v_M,
-        const vec3 v_gro,
-        const vec3 gro,
-        const vec3 v_grd,
-        const vec3 grd,
-        vec4& v_quat,
-        vec3& v_log_scale) {
+        vec4& v_quat) {
         const float vm_max = fmaxf(
             fmaxf(fmaxf(fabsf(v_M[0][0]), fabsf(v_M[0][1])), fabsf(v_M[0][2])),
             fmaxf(
@@ -403,6 +411,15 @@ namespace gsplat_lfs {
                 }
             }
         }
+    }
+
+    // Direct log-scale VJP: avoids squaring 1/scale. Non-finite components are dropped.
+    inline __device__ void accumulate_log_scale_vjp(
+        const vec3 v_gro,
+        const vec3 gro,
+        const vec3 v_grd,
+        const vec3 grd,
+        vec3& v_log_scale) {
         const vec3 d_log = -(v_gro * gro + v_grd * grd);
         if (isfinite(d_log.x))
             v_log_scale.x += d_log.x;
@@ -410,6 +427,20 @@ namespace gsplat_lfs {
             v_log_scale.y += d_log.y;
         if (isfinite(d_log.z))
             v_log_scale.z += d_log.z;
+    }
+
+    inline __device__ void quat_log_scale_to_preci_half_vjp(
+        const vec4 quat,
+        const vec3 scale,
+        const mat3 v_M,
+        const vec3 v_gro,
+        const vec3 gro,
+        const vec3 v_grd,
+        const vec3 grd,
+        vec4& v_quat,
+        vec3& v_log_scale) {
+        quat_log_scale_to_preci_half_vjp_quat_only(quat, scale, v_M, v_quat);
+        accumulate_log_scale_vjp(v_gro, gro, v_grd, grd, v_log_scale);
     }
 
     ///////////////////////////////
@@ -470,10 +501,14 @@ namespace gsplat_lfs {
 
     // MaxDynamicSharedMemorySize is a ceiling: set it once per kernel
     // instantiation when a launch needs more than the last recorded size.
+    // Instantiations share a function type, so the record is keyed by address.
     // Failure throws so the caller cannot silently skip rendering.
     template <typename Kernel>
     inline void set_kernel_max_dynamic_smem(Kernel kernel, const int smem, const char* what) {
-        static int max_set = 0;
+        static std::mutex mutex;
+        static std::unordered_map<Kernel, int> max_set_by_kernel;
+        const std::lock_guard<std::mutex> lock(mutex);
+        int& max_set = max_set_by_kernel[kernel];
         if (smem <= max_set) {
             return;
         }

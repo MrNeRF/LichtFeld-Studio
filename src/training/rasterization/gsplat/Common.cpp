@@ -99,6 +99,40 @@ namespace gsplat_lfs {
             static thread_local GsplatColorGradWorkspaceCache cache;
             return cache;
         }
+
+        // World rays of the current row band for non-pinhole and rolling-shutter
+        // launches. Same grow-only pattern (stream-ordered, TLS).
+        struct GsplatRayWorkspaceCache {
+            StreamOrderedDeviceBuffer buffer;
+            size_t capacity_bytes = 0;
+
+            void* ensure(const size_t bytes, const cudaStream_t stream) {
+                if (bytes == 0) {
+                    return nullptr;
+                }
+                if (bytes <= capacity_bytes && buffer) {
+                    buffer.bind_stream(stream);
+                    return buffer.get();
+                }
+                const size_t new_cap = bytes;
+                StreamOrderedDeviceBuffer replacement(
+                    new_cap, stream, "rasterizer.gsplat.ray_workspace");
+                buffer = std::move(replacement);
+                capacity_bytes = new_cap;
+                return buffer.get();
+            }
+
+            bool release() noexcept {
+                buffer.reset();
+                capacity_bytes = 0;
+                return !buffer;
+            }
+        };
+
+        GsplatRayWorkspaceCache& ray_cache() {
+            static thread_local GsplatRayWorkspaceCache cache;
+            return cache;
+        }
     } // namespace
 
     void* ensure_gsplat_cub_workspace(const size_t bytes, const cudaStream_t stream) {
@@ -123,6 +157,14 @@ namespace gsplat_lfs {
 
     bool release_gsplat_color_grad_workspace() noexcept {
         return color_grad_cache().release();
+    }
+
+    void* ensure_gsplat_ray_workspace(const size_t bytes, const cudaStream_t stream) {
+        return ray_cache().ensure(bytes, stream);
+    }
+
+    bool release_gsplat_ray_workspace() noexcept {
+        return ray_cache().release();
     }
 
 #if LFS_CUDA_FAILURE_INJECTION_ENABLED

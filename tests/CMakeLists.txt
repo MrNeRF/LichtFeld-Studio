@@ -2529,8 +2529,15 @@ endif()
 add_test(NAME ColorVarianceContracts COMMAND color_variance_tests)
 set_tests_properties(ColorVarianceContracts PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
 
-add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp test_gsplat_macro_bins.cpp)
+add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp test_gsplat_macro_bins.cpp gut_camera_model_cuda.cu)
 target_compile_features(gsplat_tests PRIVATE cxx_std_23)
+set_target_properties(gsplat_tests PROPERTIES
+    CUDA_STANDARD 20
+    CUDA_STANDARD_REQUIRED ON
+    CUDA_ARCHITECTURES "${LichtFeld-Studio_CUDA_ARCH}"
+    CUDA_SEPARABLE_COMPILATION ON
+    CUDA_RESOLVE_DEVICE_SYMBOLS ON
+)
 target_include_directories(gsplat_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training ${CUDAToolkit_INCLUDE_DIRS})
 target_link_libraries(gsplat_tests PRIVATE lfs_training lfs_core GTest::gtest CUDA::cudart)

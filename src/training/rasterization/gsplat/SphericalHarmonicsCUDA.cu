@@ -22,13 +22,13 @@ namespace gsplat_lfs {
     constexpr uint32_t kShReorderSize = 32u;
     constexpr uint32_t kShMaxCoeffs = 16u;
 
-    __device__ __forceinline__ uint32_t shSlotsForDegree(const uint32_t degree) {
+    __host__ __device__ __forceinline__ uint32_t shSlotsForDegree(const uint32_t degree) {
         const uint32_t d = degree > 3u ? 3u : degree;
         const uint32_t rest_coeffs = d == 0u ? 0u : (d + 1u) * (d + 1u) - 1u;
         return (rest_coeffs * 3u + 3u) / 4u;
     }
 
-    __device__ __forceinline__ uint32_t shBasisCountForDegree(const uint32_t degree) {
+    __host__ __device__ __forceinline__ uint32_t shBasisCountForDegree(const uint32_t degree) {
         const uint32_t d = degree > 3u ? 3u : degree;
         return (d + 1u) * (d + 1u);
     }
@@ -569,12 +569,123 @@ namespace gsplat_lfs {
         if (masks != nullptr && !masks[elem_id]) {
             return;
         }
-        const float v_coeff = SH_C0 * v_colors[elem_id * color_stride + c];
+        const float v_color = v_colors[elem_id * color_stride + c];
+        const float v_coeff = SH_C0 * v_color;
         if (grad_sh0 != nullptr) {
+            // Culled and occluded Gaussians have a zero color gradient; adding it changes nothing.
+            if (v_color == 0.f) {
+                return;
+            }
             grad_sh0[elem_id * 3u + c] += v_coeff;
         } else {
             v_coeffs[elem_id * K * 3u + c] = v_coeff;
         }
+    }
+
+    // Adds (a, b, c, d) to one float4 slot. Callers form the products with __fmul_rn, which is never
+    // fused with the addition, so each product is rounded first, as in the general kernel.
+    __device__ __forceinline__ void add_to_slot(
+        float4* __restrict__ slot, const float a, const float b, const float c, const float d) {
+        float4 v = *slot;
+        v.x += a;
+        v.y += b;
+        v.z += c;
+        v.w += d;
+        *slot = v;
+    }
+
+    // Coefficient gradients of degrees 1..3 added straight into sh0 and the swizzled shN gradient, one
+    // thread per Gaussian. A warp covers one swizzle block, so each slot is one coalesced float4 access.
+    // Rest coefficient r, channel c lives at float r * 3 + c. The last slot of degrees 1 and 3 is only
+    // partly used: its other floats belong to higher degrees or padding and are never written.
+    __global__ void spherical_harmonics_swizzled_bwd_direct_kernel(
+        const uint32_t N,
+        const uint32_t degrees_to_use,
+        const uint32_t color_stride,
+        const vec3* __restrict__ dirs,
+        const bool* __restrict__ masks,
+        const float* __restrict__ v_colors,
+        float* __restrict__ grad_sh0,
+        float* __restrict__ grad_shN,
+        const uint32_t grad_shN_slots) {
+        const uint32_t elem_id = cg::this_grid().thread_rank();
+        if (elem_id >= N) {
+            return;
+        }
+        if (masks != nullptr && !masks[elem_id]) {
+            return;
+        }
+
+        const float* const v_color = v_colors + static_cast<size_t>(elem_id) * color_stride;
+        const float vr = v_color[0];
+        const float vg = v_color[1];
+        const float vb = v_color[2];
+        // Culled and occluded Gaussians have a zero color gradient; adding it changes nothing.
+        if (vr == 0.f && vg == 0.f && vb == 0.f) {
+            return;
+        }
+
+        float* const sh0 = grad_sh0 + static_cast<size_t>(elem_id) * 3u;
+        sh0[0] += __fmul_rn(SH_C0, vr);
+        sh0[1] += __fmul_rn(SH_C0, vg);
+        sh0[2] += __fmul_rn(SH_C0, vb);
+        if (grad_shN == nullptr || dirs == nullptr) {
+            return;
+        }
+
+        const vec3 dir = dirs[elem_id];
+        const float inorm = rsqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+        const float x = dir.x * inorm;
+        const float y = dir.y * inorm;
+        const float z = dir.z * inorm;
+
+        float4* const slots = reinterpret_cast<float4*>(grad_shN);
+        const auto slot = [&](const uint32_t i) { return slots + shAt(elem_id, i, grad_shN_slots); };
+
+        const float p1 = -SH_C1 * y;
+        const float p2 = SH_C1 * z;
+        const float p3 = -SH_C1 * x;
+        add_to_slot(slot(0), __fmul_rn(p1, vr), __fmul_rn(p1, vg), __fmul_rn(p1, vb), __fmul_rn(p2, vr));
+        add_to_slot(slot(1), __fmul_rn(p2, vg), __fmul_rn(p2, vb), __fmul_rn(p3, vr), __fmul_rn(p3, vg));
+        if (degrees_to_use < 2) {
+            slot(2)->x += __fmul_rn(p3, vb);
+            return;
+        }
+
+        const float z2 = z * z;
+        const float fTmp0B = -1.092548430592079f * z;
+        const float fC1 = x * x - y * y;
+        const float fS1 = 2.f * x * y;
+        const float p4 = 0.5462742152960395f * fS1;
+        const float p5 = fTmp0B * y;
+        const float p6 = 0.9461746957575601f * z2 - 0.3153915652525201f;
+        const float p7 = fTmp0B * x;
+        const float p8 = 0.5462742152960395f * fC1;
+        add_to_slot(slot(2), __fmul_rn(p3, vb), __fmul_rn(p4, vr), __fmul_rn(p4, vg), __fmul_rn(p4, vb));
+        add_to_slot(slot(3), __fmul_rn(p5, vr), __fmul_rn(p5, vg), __fmul_rn(p5, vb), __fmul_rn(p6, vr));
+        add_to_slot(slot(4), __fmul_rn(p6, vg), __fmul_rn(p6, vb), __fmul_rn(p7, vr), __fmul_rn(p7, vg));
+        add_to_slot(slot(5), __fmul_rn(p7, vb), __fmul_rn(p8, vr), __fmul_rn(p8, vg), __fmul_rn(p8, vb));
+        if (degrees_to_use < 3) {
+            return;
+        }
+
+        const float fTmp0C = -2.285228997322329f * z2 + 0.4570457994644658f;
+        const float fTmp1B = 1.445305721320277f * z;
+        const float fC2 = x * fC1 - y * fS1;
+        const float fS2 = x * fS1 + y * fC1;
+        const float p9 = -0.5900435899266435f * fS2;
+        const float p10 = fTmp1B * fS1;
+        const float p11 = fTmp0C * y;
+        const float p12 = z * (1.865881662950577f * z2 - 1.119528997770346f);
+        const float p13 = fTmp0C * x;
+        const float p14 = fTmp1B * fC1;
+        const float p15 = -0.5900435899266435f * fC2;
+        add_to_slot(slot(6), __fmul_rn(p9, vr), __fmul_rn(p9, vg), __fmul_rn(p9, vb), __fmul_rn(p10, vr));
+        add_to_slot(slot(7), __fmul_rn(p10, vg), __fmul_rn(p10, vb), __fmul_rn(p11, vr), __fmul_rn(p11, vg));
+        add_to_slot(slot(8), __fmul_rn(p11, vb), __fmul_rn(p12, vr), __fmul_rn(p12, vg), __fmul_rn(p12, vb));
+        add_to_slot(slot(9), __fmul_rn(p13, vr), __fmul_rn(p13, vg), __fmul_rn(p13, vb), __fmul_rn(p14, vr));
+        add_to_slot(slot(10), __fmul_rn(p14, vg), __fmul_rn(p14, vb), __fmul_rn(p15, vr), __fmul_rn(p15, vg));
+        slot(11)->x += __fmul_rn(p15, vb);
     }
 
     void launch_spherical_harmonics_swizzled_bwd_kernel(
@@ -608,6 +719,22 @@ namespace gsplat_lfs {
             spherical_harmonics_sh0_bwd_kernel<<<grid, threads, 0, stream>>>(
                 N, static_cast<uint32_t>(K), color_stride, masks, v_colors, v_coeffs, grad_sh0);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sh0_bwd");
+            return;
+        }
+
+        // Full bands into swizzled gradients without direction gradients take the direct kernel; anything
+        // else (canonical output, fewer stored coefficients, a layout too small) uses the general one.
+        const bool full_bands = K > 0 && static_cast<uint32_t>(K) >= shBasisCountForDegree(degrees_to_use);
+        const bool shN_target_fits =
+            grad_shN == nullptr ||
+            (grad_shN_slots >= shSlotsForDegree(degrees_to_use) &&
+             reinterpret_cast<uintptr_t>(grad_shN) % alignof(float4) == 0);
+        if (!compute_v_dirs && grad_sh0 != nullptr && degrees_to_use <= 3 && full_bands && shN_target_fits) {
+            const dim3 direct_grid((static_cast<int64_t>(N) + threads.x - 1) / threads.x);
+            spherical_harmonics_swizzled_bwd_direct_kernel<<<direct_grid, threads, 0, stream>>>(
+                N, degrees_to_use, color_stride, reinterpret_cast<const vec3*>(dirs), masks, v_colors,
+                grad_sh0, grad_shN, grad_shN_slots);
+            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sh_swizzled_bwd_direct");
             return;
         }
         const auto launch = [&](auto direction_grad) {

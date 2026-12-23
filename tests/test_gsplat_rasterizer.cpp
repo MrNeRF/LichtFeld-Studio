@@ -15,6 +15,7 @@
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
+#include "gut_camera_model_cuda.hpp"
 #include "lfs/training/sh_value_codec.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "optimizer/adam_optimizer.hpp"
@@ -5710,4 +5711,125 @@ TEST_F(GsplatRasterizerTest, GutExactFootprintEdgeCasesAndRegressions) {
             EXPECT_DOUBLE_EQ(score_val, 0.0);
         }
     }
+}
+
+TEST_F(GsplatRasterizerTest, FisheyePrecompUnprojectionMatchesFullSolver) {
+    constexpr uint32_t W = 96;
+    constexpr uint32_t H = 96;
+    std::vector<float> points;
+    points.reserve(static_cast<size_t>(W) * H * 2u);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            points.push_back(static_cast<float>(x) + 0.5f);
+            points.push_back(static_cast<float>(y) + 0.5f);
+        }
+    }
+
+    auto verify_rays = [&](const char* label,
+                           const std::vector<float>& ref_rays,
+                           const std::vector<float>& fast_rays) {
+        SCOPED_TRACE(label);
+        ASSERT_EQ(ref_rays.size(), static_cast<size_t>(W) * H * 4u);
+        ASSERT_EQ(fast_rays.size(), static_cast<size_t>(W) * H * 3u);
+        size_t valid_count = 0;
+        size_t invalid_count = 0;
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < static_cast<size_t>(W) * H; ++i) {
+            const bool ref_valid = ref_rays[4u * i + 3u] > 0.5f;
+            const float fx = fast_rays[3u * i + 0u];
+            const float fy = fast_rays[3u * i + 1u];
+            const float fz = fast_rays[3u * i + 2u];
+            const bool fast_valid = std::isfinite(fx) && std::isfinite(fy) && std::isfinite(fz);
+            ASSERT_EQ(fast_valid, ref_valid) << "validity mismatch at pixel " << i;
+            if (ref_valid) {
+                ++valid_count;
+                max_diff = std::max(max_diff, std::fabs(fx - ref_rays[4u * i + 0u]));
+                max_diff = std::max(max_diff, std::fabs(fy - ref_rays[4u * i + 1u]));
+                max_diff = std::max(max_diff, std::fabs(fz - ref_rays[4u * i + 2u]));
+            } else {
+                ++invalid_count;
+            }
+        }
+        EXPECT_GT(valid_count, 0u);
+        EXPECT_LE(max_diff, 1e-6f);
+        (void)invalid_count;
+    };
+
+    auto run_opencv_fisheye = [&](const char* label,
+                                  const float fx, const float fy, const float cx, const float cy,
+                                  const std::array<float, 4>& radial) {
+        gut_camera_model_test::OpenCvFisheyeCamera cam{
+            .focal = {fx, fy},
+            .principal = {cx, cy},
+            .resolution = {static_cast<int>(W), static_cast<int>(H)},
+            .radial = radial};
+        const auto ref = gut_camera_model_test::unproject(cam, points);
+        auto K_t = Tensor::from_vector({fx, 0.f, cx, 0.f, fy, cy, 0.f, 0.f, 1.f}, {3, 3}, Device::CUDA);
+        auto rad_t = Tensor::from_vector(
+            std::vector<float>(radial.begin(), radial.end()), {4}, Device::CUDA);
+        auto fast_t = Tensor::empty({H, W, 3}, Device::CUDA, DataType::Float32);
+        gsplat_lfs::geometry_camera_rays(
+            fast_t.ptr<float>(), W, H, K_t.ptr<float>(), ::FISHEYE,
+            rad_t.ptr<float>(), nullptr, nullptr, nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        verify_rays(label, ref, fast_t.cpu().to_vector());
+    };
+
+    auto run_thin_prism = [&](const char* label,
+                              const float fx, const float fy, const float cx, const float cy,
+                              const std::array<float, 4>& radial,
+                              const std::array<float, 4>& thin_prism) {
+        gut_camera_model_test::ThinPrismCamera cam{
+            .focal = {fx, fy},
+            .principal = {cx, cy},
+            .resolution = {static_cast<int>(W), static_cast<int>(H)},
+            .radial = radial,
+            .thin_prism = thin_prism};
+        const auto ref = gut_camera_model_test::unproject(cam, points);
+        auto K_t = Tensor::from_vector({fx, 0.f, cx, 0.f, fy, cy, 0.f, 0.f, 1.f}, {3, 3}, Device::CUDA);
+        auto rad_t = Tensor::from_vector(
+            std::vector<float>(radial.begin(), radial.end()), {4}, Device::CUDA);
+        auto tp_t = Tensor::from_vector(
+            std::vector<float>(thin_prism.begin(), thin_prism.end()), {4}, Device::CUDA);
+        auto fast_t = Tensor::empty({H, W, 3}, Device::CUDA, DataType::Float32);
+        gsplat_lfs::geometry_camera_rays(
+            fast_t.ptr<float>(), W, H, K_t.ptr<float>(), ::THIN_PRISM_FISHEYE,
+            rad_t.ptr<float>(), nullptr, tp_t.ptr<float>(), nullptr);
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+        verify_rays(label, ref, fast_t.cpu().to_vector());
+    };
+
+    // Certified smooth OpenCVFisheye and folding OpenCVFisheye (exercises out-of-FOV corners + fold).
+    run_opencv_fisheye("OpenCvSmooth", 26.f, 26.f, 48.f, 48.f, {0.044f, 0.027f, -0.0014f, 0.00086f});
+    run_opencv_fisheye("OpenCvFoldAndCorners", 24.f, 24.f, 48.f, 48.f, {-0.4f, 0.06f, 0.f, 0.0001f});
+
+    // ThinPrismFisheye: certified smooth lens, strong prism straddling r_cert_disk, and fold + corners.
+    run_thin_prism(
+        "ThinPrismCertifiedFullFov", 26.1f, 26.1f, 48.f, 48.f,
+        {0.044038f, 0.027440f, -0.001409f, 0.000862f},
+        {-0.018084f, 0.002008f, -5.0e-7f, 4.96e-7f});
+    run_thin_prism(
+        "ThinPrismStrongPrismStraddlesCertDisk", 24.f, 24.f, 48.f, 48.f,
+        {0.f, 0.f, 0.f, 0.f}, {0.f, 0.09f, 0.f, 0.f});
+    run_thin_prism(
+        "ThinPrismFoldAndOutOfReachCorners", 24.f, 24.f, 48.f, 48.f,
+        {-0.4f, 0.06f, 0.f, 0.0001f}, {-0.015f, 0.01f, 0.002f, -0.002f});
+}
+
+TEST_F(GsplatRasterizerTest, RgbdWithRgbBackgroundImageSupportsPopScores) {
+    constexpr int W = 32;
+    constexpr int H = 32;
+    auto cam = make_camera(W, H);
+    auto splat = make_visible_splat(16);
+    auto bg = Tensor::from_vector({0.1f, 0.2f, 0.3f}, {3}, Device::CUDA);
+    auto bg_img = Tensor::full({3, H, W}, 0.4f, Device::CUDA);
+    auto scores = Tensor::zeros({16, sizeof(double)}, Device::CUDA, DataType::UInt8);
+
+    auto fwd = gsplat_rasterize_forward(
+        cam, *splat, bg, 0, 0, 0, 0, 1.f, false, GsplatRenderMode::RGB_D, true, bg_img);
+    ASSERT_TRUE(fwd.has_value()) << fwd.error();
+    const auto status = gsplat_accumulate_pop_scores(fwd->second, scores);
+    GlobalArenaManager::instance().get_arena().end_frame(fwd->second.frame_id, fwd->second.stream);
+    ASSERT_TRUE(status.has_value()) << status.error().detail();
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }

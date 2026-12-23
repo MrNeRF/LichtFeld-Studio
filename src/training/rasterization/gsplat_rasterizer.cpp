@@ -936,7 +936,6 @@ namespace lfs::training {
             core::Tensor depth_chw;
             core::Tensor camera_rays;
             core::Tensor geometry_bg;
-            core::Tensor geometry_bg_image;
         };
 
         thread_local GsplatThreadLocalCaches gsplat_thread_caches;
@@ -1245,7 +1244,8 @@ namespace lfs::training {
             }
 
             // Geometry has zero background; only RGB contributes background color.
-            core::Tensor feature_bg, feature_bg_image;
+            // The kernels read three planes of a background image, so bg_image is used as it is.
+            core::Tensor feature_bg;
             if (channels != 3) {
                 auto& cached_bg = gsplat_thread_caches.geometry_bg;
                 if (!cached_bg.is_valid() || cached_bg.numel() != channels)
@@ -1257,19 +1257,6 @@ namespace lfs::training {
                     LFS_CUDA_CHECK(cudaMemcpyAsync(feature_bg.ptr<float>(), bg_color_ptr, 3 * sizeof(float), cudaMemcpyDeviceToDevice, fwd_stream));
                 }
                 bg_color_ptr = feature_bg.ptr<float>();
-                if (use_bg_image) {
-                    auto& cached_bg_image = gsplat_thread_caches.geometry_bg_image;
-                    const core::TensorShape shape{channels, H, W};
-                    if (!cached_bg_image.is_valid() || cached_bg_image.shape() != shape)
-                        cached_bg_image = core::Tensor::empty(shape, core::Device::CUDA);
-                    feature_bg_image = cached_bg_image;
-                    feature_bg_image.set_stream(fwd_stream);
-                    feature_bg_image.zero_();
-                    if (channels > 1) {
-                        LFS_CUDA_CHECK(cudaMemcpyAsync(feature_bg_image.ptr<float>(), bg_image_ptr, 3ULL * H * W * sizeof(float), cudaMemcpyDeviceToDevice, fwd_stream));
-                    }
-                    bg_image_ptr = feature_bg_image.ptr<float>();
-                }
             }
 
             // Calculate total memory needed (with alignment)
@@ -1532,7 +1519,7 @@ namespace lfs::training {
             ctx.K_ptr = K_ptr;
             ctx.K_tensor = K_tensor;
             ctx.bg_color = channels == 3 ? bg_color : feature_bg;
-            ctx.bg_image = channels == 3 ? bg_image : feature_bg_image; // Save bg_image for backward pass
+            ctx.bg_image = bg_image; // [3, H, W] in every render mode; kept for the backward pass
 
             // Distortion coefficients
             ctx.radial_ptr = radial_ptr;
@@ -1672,7 +1659,11 @@ namespace lfs::training {
             const size_t ch_sz = channels;
             const size_t n_sz = N;
             size_t v_render_colors_size = have_color_grad ? 0 : align(h_sz * w_sz * ch_sz * sizeof(float));
-            size_t v_render_alphas_size = have_alpha_grad ? 0 : align(h_sz * w_sz * sizeof(float));
+            // Expected depth adds its own alpha gradient to the caller's, so it needs a writable copy.
+            // Without either gradient the backward takes a null pointer.
+            const bool stage_alpha_grad =
+                expected_depth && (!value_only_geometry_grad || (grad_alpha.is_valid() && grad_alpha.numel() > 0));
+            size_t v_render_alphas_size = stage_alpha_grad ? align(h_sz * w_sz * sizeof(float)) : 0;
             // Gaussian gradients add straight into the optimizer's gradients.
             // Stage posed gradients for the temporal chain rule, or means alone for densification.
             const bool stage_densification = densification_rows.weight != nullptr && pixel_error_map_ptr == nullptr;
@@ -1708,10 +1699,10 @@ namespace lfs::training {
             } else {
                 v_render_colors_ptr = const_cast<float*>(grad_image.ptr<float>());
             }
-            if (!have_alpha_grad) {
+            if (stage_alpha_grad) {
                 v_render_alphas_ptr = reinterpret_cast<float*>(bwd_ptr);
                 bwd_ptr += v_render_alphas_size;
-            } else {
+            } else if (have_alpha_grad) {
                 v_render_alphas_ptr = const_cast<float*>(grad_alpha.ptr<float>());
             }
             auto& means_grad = optimizer.get_grad(ParamType::Means);
@@ -1948,8 +1939,9 @@ namespace lfs::training {
         gsplat_thread_caches.depth_chw = {};
         gsplat_thread_caches.camera_rays = {};
         gsplat_thread_caches.geometry_bg = {};
-        gsplat_thread_caches.geometry_bg_image = {};
-        return !gsplat_thread_caches.K.is_valid() &&
+        const bool rays_released = gsplat_lfs::release_gsplat_ray_workspace();
+        return rays_released &&
+               !gsplat_thread_caches.K.is_valid() &&
                !gsplat_thread_caches.image_chw.is_valid() &&
                !gsplat_thread_caches.alpha_chw.is_valid() &&
                !gsplat_thread_caches.depth_chw.is_valid();
@@ -1972,6 +1964,7 @@ namespace lfs::training {
         const bool g_gsplat_tls_release_hook_registered = [] {
             lfs::core::register_gpu_pre_shutdown_hook([]() noexcept {
                 (void)release_gsplat_rasterizer_thread_local_caches();
+                (void)gsplat_lfs::release_gsplat_ray_workspace();
                 (void)gsplat_lfs::release_intersect_thread_local_cache();
             });
             return true;

@@ -12,6 +12,7 @@
 
 #include <cooperative_groups.h>
 #include <cuda_runtime.h>
+#include <new>
 #include <type_traits>
 
 #include "Cameras.cuh"
@@ -261,7 +262,140 @@ namespace gsplat_lfs {
                    : 1.0f;
     }
 
-    template <UtCamera CAMERA, typename scalar_t>
+    struct UnsupportedCameraModel {};
+
+    template <UtCamera CAMERA>
+    struct UtCameraModel {
+        using type = UnsupportedCameraModel;
+    };
+    template <>
+    struct UtCameraModel<UtCamera::PerfectPinhole> {
+        using type = PerfectPinholeCameraModel;
+    };
+    template <>
+    struct UtCameraModel<UtCamera::OpenCVPinhole> {
+        using type = OpenCVPinholeCameraModel<>;
+    };
+    template <>
+    struct UtCameraModel<UtCamera::OpenCVFisheye> {
+        using type = OpenCVFisheyeCameraModel<>;
+    };
+    template <>
+    struct UtCameraModel<UtCamera::Equirectangular> {
+        using type = EquirectangularCameraModel;
+    };
+    template <>
+    struct UtCameraModel<UtCamera::ThinPrismFisheye> {
+        using type = ThinPrismFisheyeCameraModel<>;
+    };
+
+    // Camera model of camera cid. The fisheye constructors search for the first radial fold in double
+    // precision, so they are far too expensive to run once per Gaussian.
+    template <UtCamera CAMERA>
+    inline __device__ typename UtCameraModel<CAMERA>::type make_ut_camera_model(
+        const uint32_t cid,
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const ShutterType rs_type,
+        const vec2& focal_length,
+        const vec2& principal_point,
+        const float* radial_coeffs,
+        const float* tangential_coeffs,
+        const float* thin_prism_coeffs) {
+        using CameraModel = typename UtCameraModel<CAMERA>::type;
+        if constexpr (CAMERA == UtCamera::Unsupported) {
+            return CameraModel{};
+        } else if constexpr (CAMERA == UtCamera::Equirectangular) {
+            // For equirectangular cameras in tile mode, the K matrix encodes tile information:
+            //   K[0][0] (focal_length.x) = full_image_width
+            //   K[1][1] (focal_length.y) = full_image_height
+            //   K[0][2] (principal_point.x) = tile_x_offset
+            //   K[1][2] (principal_point.y) = tile_y_offset
+            // This avoids changing all function interfaces for a camera-specific fix.
+            // For non-tiled rendering, full_image_width/height == image_width/height and offsets are 0.
+            [[maybe_unused]] const uint32_t full_image_width = static_cast<uint32_t>(focal_length.x);
+            [[maybe_unused]] const uint32_t full_image_height = static_cast<uint32_t>(focal_length.y);
+            assert(full_image_width >= image_width && "full_image_width must be >= image_width");
+            assert(full_image_height >= image_height && "full_image_height must be >= image_height");
+            typename CameraModel::Parameters cm_params = {};
+            cm_params.resolution = {full_image_width, full_image_height};
+            cm_params.shutter_type = rs_type;
+            return CameraModel(cm_params);
+        } else {
+            typename CameraModel::Parameters cm_params = {};
+            cm_params.resolution = {image_width, image_height};
+            cm_params.shutter_type = rs_type;
+            cm_params.principal_point = {principal_point.x, principal_point.y};
+            cm_params.focal_length = {focal_length.x, focal_length.y};
+            if constexpr (CAMERA == UtCamera::OpenCVPinhole) {
+                if (radial_coeffs != nullptr) {
+                    cm_params.radial_coeffs = make_array<float, 6>(radial_coeffs + cid * 6);
+                }
+                if (tangential_coeffs != nullptr) {
+                    cm_params.tangential_coeffs = make_array<float, 2>(tangential_coeffs + cid * 2);
+                }
+                if (thin_prism_coeffs != nullptr) {
+                    cm_params.thin_prism_coeffs = make_array<float, 4>(thin_prism_coeffs + cid * 4);
+                }
+            } else if constexpr (CAMERA == UtCamera::OpenCVFisheye || CAMERA == UtCamera::ThinPrismFisheye) {
+                if (radial_coeffs != nullptr) {
+                    cm_params.radial_coeffs = make_array<float, 4>(radial_coeffs + cid * 4);
+                }
+                if constexpr (CAMERA == UtCamera::ThinPrismFisheye) {
+                    if (thin_prism_coeffs != nullptr) {
+                        cm_params.thin_prism_coeffs = make_array<float, 4>(thin_prism_coeffs + cid * 4);
+                    }
+                }
+            }
+            return CameraModel(cm_params);
+        }
+    }
+
+    // Everything the global-shutter projection needs from a camera, independent of the Gaussian.
+    template <class CameraModel>
+    struct GlobalShutterCamera {
+        glm::fmat3 R_inv;
+        glm::dmat3 R_w2c_d;
+        glm::fmat3 R_w2c;
+        glm::fvec3 cam_o;
+        vec2 focal_length;
+        vec2 principal_point;
+        CameraModel model;
+    };
+
+    template <UtCamera CAMERA>
+    inline __device__ GlobalShutterCamera<typename UtCameraModel<CAMERA>::type> make_global_shutter_camera(
+        const uint32_t cid,
+        const float* viewmats,
+        const float* Ks,
+        const uint32_t image_width,
+        const uint32_t image_height,
+        const ShutterType rs_type,
+        const float* radial_coeffs,
+        const float* tangential_coeffs,
+        const float* thin_prism_coeffs) {
+        const vec2 focal_length = {Ks[cid * 9 + 0], Ks[cid * 9 + 4]};
+        const vec2 principal_point = {Ks[cid * 9 + 2], Ks[cid * 9 + 5]};
+
+        // Use the exact pose evaluation and world-space ray origin (-R_inv * t) of the rasterizer so
+        // global-shutter poses and large world translations agree identically with (ray_o - xyz)
+        // before rotation.
+        const auto rs_params = RollingShutterParameters(viewmats + cid * 16, nullptr);
+        const auto shutter_pose = interpolate_shutter_pose(0.0f, rs_params);
+        const glm::fmat3 R_inv = glm::mat3_cast(glm::inverse(shutter_pose.q));
+        const glm::fvec3 cam_o = -R_inv * shutter_pose.t;
+        const glm::dmat3 R_inv_d(R_inv);
+        const double det_R = glm::determinant(R_inv_d);
+        const glm::dmat3 R_w2c_d = fabs(det_R) > 1e-6 ? glm::inverse(R_inv_d) : glm::transpose(R_inv_d);
+        const glm::fmat3 R_w2c(R_w2c_d);
+        return {
+            R_inv, R_w2c_d, R_w2c, cam_o, focal_length, principal_point,
+            make_ut_camera_model<CAMERA>(
+                cid, image_width, image_height, rs_type, focal_length, principal_point,
+                radial_coeffs, tangential_coeffs, thin_prism_coeffs)};
+    }
+
+    template <UtCamera CAMERA, bool kGlobalShutter, typename scalar_t>
     __global__ void projection_ut_3dgs_fused_kernel(
         const uint32_t C,
         const uint32_t N,
@@ -293,12 +427,34 @@ namespace gsplat_lfs {
         scalar_t* __restrict__ dilations      // [C, N] optional: mip filter on, world variance added to s^2
     ) {
         // parallelize over C * N.
-        uint32_t idx = cg::this_grid().thread_rank();
-        if (idx >= C * N) {
+        const uint32_t n_elements = C * N;
+        const uint32_t idx = cg::this_grid().thread_rank();
+
+        using GlobalCamera = GlobalShutterCamera<typename UtCameraModel<CAMERA>::type>;
+        static_assert(std::is_trivially_destructible_v<GlobalCamera> && alignof(GlobalCamera) <= 16);
+        [[maybe_unused]] alignas(16) unsigned char local_camera[kGlobalShutter ? sizeof(GlobalCamera) : 1];
+        [[maybe_unused]] GlobalCamera* global_camera = nullptr;
+        if constexpr (kGlobalShutter) {
+            // A single camera is built once per block in shared memory. With several cameras a block can
+            // span more than one, so every thread builds its own.
+            __shared__ __align__(16) unsigned char s_camera[sizeof(GlobalCamera)];
+            const bool single_camera = C == 1u;
+            global_camera = reinterpret_cast<GlobalCamera*>(single_camera ? &s_camera[0] : &local_camera[0]);
+            if (single_camera ? threadIdx.x == 0 : idx < n_elements) {
+                new (global_camera) GlobalCamera(make_global_shutter_camera<CAMERA>(
+                    single_camera ? 0u : idx / N, viewmats0, Ks, image_width, image_height, rs_type,
+                    radial_coeffs, tangential_coeffs, thin_prism_coeffs));
+            }
+            // Every thread of the block has to get here, so the range check comes after the barrier.
+            if (single_camera) {
+                __syncthreads();
+            }
+        }
+        if (idx >= n_elements) {
             return;
         }
-        const uint32_t cid = idx / N; // camera id
-        const uint32_t gid = idx % N; // gaussian id
+        const uint32_t cid = C == 1u ? 0u : idx / N; // camera id
+        const uint32_t gid = idx - cid * N;          // gaussian id
 
         // shift pointers to the current gaussian
         const glm::fvec3 mean = glm::make_vec3(means + gid * 3);
@@ -320,44 +476,26 @@ namespace gsplat_lfs {
         }
         const glm::fquat quat{quat_unit[0], quat_unit[1], quat_unit[2], quat_unit[3]};
 
-        // shift pointers to the current camera. note that glm is colume-major.
-        const vec2 focal_length = {Ks[cid * 9 + 0], Ks[cid * 9 + 4]};
-        const vec2 principal_point = {Ks[cid * 9 + 2], Ks[cid * 9 + 5]};
-
-        // Create rolling shutter parameter
-        auto rs_params = RollingShutterParameters(
-            viewmats0 + cid * 16,
-            viewmats1 == nullptr ? nullptr : viewmats1 + cid * 16);
-
-        // Transform Gaussian center to camera space using the exact pose evaluation and world-space
-        // ray origin (-R_inv * t) of the rasterizer so global-shutter poses and large world
-        // translations agree identically with (ray_o - xyz) before rotation.
-        const bool global_shutter = (rs_type == ShutterType::GLOBAL && viewmats1 == nullptr);
-        const auto shutter_pose = interpolate_shutter_pose(global_shutter ? 0.0f : 0.5f, rs_params);
-        const glm::fmat3 R_inv = glm::mat3_cast(glm::inverse(shutter_pose.q));
-        const glm::fvec3 cam_o = -R_inv * shutter_pose.t;
-        const glm::dmat3 R_inv_d(R_inv);
-        const double det_R = glm::determinant(R_inv_d);
-        const glm::dmat3 R_w2c_d = fabs(det_R) > 1e-6 ? glm::inverse(R_inv_d) : glm::transpose(R_inv_d);
-        const glm::fmat3 R_w2c(R_w2c_d);
-        const vec3 mean_c = glm::fvec3(R_w2c_d * glm::dvec3(mean - cam_o));
         constexpr bool pinhole = CAMERA == UtCamera::PerfectPinhole || CAMERA == UtCamera::OpenCVPinhole;
-        const float depth = pinhole ? mean_c.z : glm::length(mean_c);
-        if (!isfinite(mean_c.x) || !isfinite(mean_c.y) || !isfinite(mean_c.z) ||
-            !(depth >= near_plane && depth <= far_plane)) {
-            radii[idx * 2] = 0;
-            radii[idx * 2 + 1] = 0;
-            return;
-        }
-        if constexpr (CAMERA == UtCamera::Unsupported) {
-            // should never reach here
-            assert(false);
-            return;
-        }
 
         // projection: exact 3D tangent-cone footprint bounds for global shutter;
         // rolling shutter retains the unscented transform.
-        if (global_shutter) {
+        if constexpr (kGlobalShutter) {
+            const GlobalCamera& camera = *global_camera;
+            const vec3 mean_c = glm::fvec3(camera.R_w2c_d * glm::dvec3(mean - camera.cam_o));
+            const float depth = pinhole ? mean_c.z : glm::length(mean_c);
+            if (!isfinite(mean_c.x) || !isfinite(mean_c.y) || !isfinite(mean_c.z) ||
+                !(depth >= near_plane && depth <= far_plane)) {
+                radii[idx * 2] = 0;
+                radii[idx * 2 + 1] = 0;
+                return;
+            }
+            if constexpr (CAMERA == UtCamera::Unsupported) {
+                // should never reach here
+                assert(false);
+                return;
+            }
+
             float sigma2 = 0.f;
             float compensation = 1.f;
             auto compute_mip = [&](auto const& camera_model) {
@@ -372,7 +510,7 @@ namespace gsplat_lfs {
                         sigma2 = static_cast<float>(variance);
                     }
                 }
-                const vec3 view_dir = R_inv * glm::normalize(mean_c);
+                const vec3 view_dir = camera.R_inv * glm::normalize(mean_c);
                 compensation = mip_compensation(scale, vec4(quat.w, quat.x, quat.y, quat.z), view_dir, sigma2_d);
             };
 
@@ -400,7 +538,7 @@ namespace gsplat_lfs {
                     radii[idx * 2 + 1] = 0;
                     return;
                 }
-                const glm::fmat3 R_c = R_w2c * glm::mat3_cast(quat);
+                const glm::fmat3 R_c = camera.R_w2c * glm::mat3_cast(quat);
                 const FootprintDisc disc = compute_footprint_disc(mean_c, R_c, eff_scale, r2);
                 if (!disc.valid) {
                     radii[idx * 2] = 0;
@@ -451,264 +589,185 @@ namespace gsplat_lfs {
                 conics[idx * 3 + 2] = slab.z;
             };
 
+            const auto& camera_model = camera.model;
             if constexpr (CAMERA == UtCamera::PerfectPinhole) {
-                PerfectPinholeCameraModel::Parameters cm_params = {};
-                cm_params.resolution = {image_width, image_height};
-                cm_params.shutter_type = rs_type;
-                cm_params.principal_point = {principal_point.x, principal_point.y};
-                cm_params.focal_length = {focal_length.x, focal_length.y};
-                PerfectPinholeCameraModel camera_model(cm_params);
                 run_exact(camera_model, [&](const FootprintDisc& disc, glm::fvec4& aabb, glm::fvec3& slab) {
                     return footprint_bounds_perfect_pinhole(
-                        disc, focal_length, principal_point, image_width, image_height, aabb, slab);
+                        disc, camera.focal_length, camera.principal_point, image_width, image_height, aabb, slab);
                 });
             } else if constexpr (CAMERA == UtCamera::OpenCVPinhole) {
-                OpenCVPinholeCameraModel<>::Parameters cm_params = {};
-                cm_params.resolution = {image_width, image_height};
-                cm_params.shutter_type = rs_type;
-                cm_params.principal_point = {principal_point.x, principal_point.y};
-                cm_params.focal_length = {focal_length.x, focal_length.y};
-                if (radial_coeffs != nullptr) {
-                    cm_params.radial_coeffs = make_array<float, 6>(radial_coeffs + cid * 6);
-                }
-                if (tangential_coeffs != nullptr) {
-                    cm_params.tangential_coeffs = make_array<float, 2>(tangential_coeffs + cid * 2);
-                }
-                if (thin_prism_coeffs != nullptr) {
-                    cm_params.thin_prism_coeffs = make_array<float, 4>(thin_prism_coeffs + cid * 4);
-                }
-                OpenCVPinholeCameraModel camera_model(cm_params);
                 run_exact(camera_model, [&](const FootprintDisc& disc, glm::fvec4& aabb, glm::fvec3& slab) {
                     return footprint_bounds_opencv_pinhole(disc, camera_model, image_width, image_height, aabb, slab);
                 });
-            } else if constexpr (CAMERA == UtCamera::OpenCVFisheye) {
-                OpenCVFisheyeCameraModel<>::Parameters cm_params = {};
-                cm_params.resolution = {image_width, image_height};
-                cm_params.shutter_type = rs_type;
-                cm_params.principal_point = {principal_point.x, principal_point.y};
-                cm_params.focal_length = {focal_length.x, focal_length.y};
-                if (radial_coeffs != nullptr) {
-                    cm_params.radial_coeffs = make_array<float, 4>(radial_coeffs + cid * 4);
-                }
-                OpenCVFisheyeCameraModel camera_model(cm_params);
+            } else if constexpr (CAMERA == UtCamera::OpenCVFisheye || CAMERA == UtCamera::ThinPrismFisheye) {
                 run_exact(camera_model, [&](const FootprintDisc& disc, glm::fvec4& aabb, glm::fvec3& slab) {
                     return footprint_bounds_fisheye(disc, camera_model, image_width, image_height, aabb, slab);
                 });
             } else if constexpr (CAMERA == UtCamera::Equirectangular) {
-                const uint32_t full_image_width = static_cast<uint32_t>(focal_length.x);
-                const uint32_t full_image_height = static_cast<uint32_t>(focal_length.y);
-                const float tile_x_offset = principal_point.x;
-                const float tile_y_offset = principal_point.y;
-                assert(full_image_width >= image_width && "full_image_width must be >= image_width");
-                assert(full_image_height >= image_height && "full_image_height must be >= image_height");
-                EquirectangularCameraModel::Parameters cm_params = {};
-                cm_params.resolution = {full_image_width, full_image_height};
-                cm_params.shutter_type = rs_type;
-                EquirectangularCameraModel camera_model(cm_params);
+                const uint32_t full_image_width = static_cast<uint32_t>(camera.focal_length.x);
+                const uint32_t full_image_height = static_cast<uint32_t>(camera.focal_length.y);
                 run_exact(camera_model, [&](const FootprintDisc& disc, glm::fvec4& aabb, glm::fvec3& slab) {
                     return footprint_bounds_equirect(
-                        disc, full_image_width, full_image_height, tile_x_offset, tile_y_offset,
+                        disc, full_image_width, full_image_height, camera.principal_point.x, camera.principal_point.y,
                         image_width, image_height, aabb, slab);
                 });
-            } else if constexpr (CAMERA == UtCamera::ThinPrismFisheye) {
-                ThinPrismFisheyeCameraModel<>::Parameters cm_params = {};
-                cm_params.resolution = {image_width, image_height};
-                cm_params.shutter_type = rs_type;
-                cm_params.principal_point = {principal_point.x, principal_point.y};
-                cm_params.focal_length = {focal_length.x, focal_length.y};
-                if (radial_coeffs != nullptr) {
-                    cm_params.radial_coeffs = make_array<float, 4>(radial_coeffs + cid * 4);
-                }
-                if (thin_prism_coeffs != nullptr) {
-                    cm_params.thin_prism_coeffs = make_array<float, 4>(thin_prism_coeffs + cid * 4);
-                }
-                ThinPrismFisheyeCameraModel camera_model(cm_params);
-                run_exact(camera_model, [&](const FootprintDisc& disc, glm::fvec4& aabb, glm::fvec3& slab) {
-                    return footprint_bounds_fisheye(disc, camera_model, image_width, image_height, aabb, slab);
-                });
             }
-            return;
-        }
+        } else {
+            // shift pointers to the current camera. note that glm is colume-major.
+            const vec2 focal_length = {Ks[cid * 9 + 0], Ks[cid * 9 + 4]};
+            const vec2 principal_point = {Ks[cid * 9 + 2], Ks[cid * 9 + 5]};
 
-        // projection using uncented transform (rolling shutter)
-        ImageGaussianReturn image_gaussian_return{};
-        glm::fmat2 J(0.f); // mip filter: pixels per world unit at the splat
-        auto project = [&](auto const& camera_model) {
-            if (dilations != nullptr)
-                J = view_plane_jacobian(camera_model, rs_params, 1e6f, mean, mean_c, shutter_pose.q);
-            return world_gaussian_to_image_gaussian_unscented_transform_shutter_pose(
-                camera_model, rs_params, ut_params, mean, scale, quat);
-        };
-        if constexpr (CAMERA == UtCamera::PerfectPinhole) {
-            PerfectPinholeCameraModel::Parameters cm_params = {};
-            cm_params.resolution = {image_width, image_height};
-            cm_params.shutter_type = rs_type;
-            cm_params.principal_point = {principal_point.x, principal_point.y};
-            cm_params.focal_length = {focal_length.x, focal_length.y};
-            PerfectPinholeCameraModel camera_model(cm_params);
-            image_gaussian_return = project(camera_model);
-        } else if constexpr (CAMERA == UtCamera::OpenCVPinhole) {
-            OpenCVPinholeCameraModel<>::Parameters cm_params = {};
-            cm_params.resolution = {image_width, image_height};
-            cm_params.shutter_type = rs_type;
-            cm_params.principal_point = {principal_point.x, principal_point.y};
-            cm_params.focal_length = {focal_length.x, focal_length.y};
-            if (radial_coeffs != nullptr) {
-                cm_params.radial_coeffs = make_array<float, 6>(radial_coeffs + cid * 6);
-            }
-            if (tangential_coeffs != nullptr) {
-                cm_params.tangential_coeffs = make_array<float, 2>(tangential_coeffs + cid * 2);
-            }
-            if (thin_prism_coeffs != nullptr) {
-                cm_params.thin_prism_coeffs = make_array<float, 4>(thin_prism_coeffs + cid * 4);
-            }
-            OpenCVPinholeCameraModel camera_model(cm_params);
-            image_gaussian_return = project(camera_model);
-        } else if constexpr (CAMERA == UtCamera::OpenCVFisheye) {
-            OpenCVFisheyeCameraModel<>::Parameters cm_params = {};
-            cm_params.resolution = {image_width, image_height};
-            cm_params.shutter_type = rs_type;
-            cm_params.principal_point = {principal_point.x, principal_point.y};
-            cm_params.focal_length = {focal_length.x, focal_length.y};
-            if (radial_coeffs != nullptr) {
-                cm_params.radial_coeffs = make_array<float, 4>(radial_coeffs + cid * 4);
-            }
-            OpenCVFisheyeCameraModel camera_model(cm_params);
-            image_gaussian_return = project(camera_model);
-        } else if constexpr (CAMERA == UtCamera::Equirectangular) {
-            // For equirectangular cameras in tile mode, the K matrix encodes tile information:
-            //   K[0][0] (focal_length.x) = full_image_width
-            //   K[1][1] (focal_length.y) = full_image_height
-            //   K[0][2] (principal_point.x) = tile_x_offset
-            //   K[1][2] (principal_point.y) = tile_y_offset
-            // This avoids changing all function interfaces for a camera-specific fix.
-            // For non-tiled rendering, full_image_width/height == image_width/height and offsets are 0.
-            const uint32_t full_image_width = static_cast<uint32_t>(focal_length.x);
-            const uint32_t full_image_height = static_cast<uint32_t>(focal_length.y);
-            const float tile_x_offset = principal_point.x;
-            const float tile_y_offset = principal_point.y;
+            // Create rolling shutter parameter
+            auto rs_params = RollingShutterParameters(
+                viewmats0 + cid * 16,
+                viewmats1 == nullptr ? nullptr : viewmats1 + cid * 16);
 
-            assert(full_image_width >= image_width && "full_image_width must be >= image_width");
-            assert(full_image_height >= image_height && "full_image_height must be >= image_height");
-
-            EquirectangularCameraModel::Parameters cm_params = {};
-            cm_params.resolution = {full_image_width, full_image_height};
-            cm_params.shutter_type = rs_type;
-            EquirectangularCameraModel camera_model(cm_params);
-            image_gaussian_return = project(camera_model);
-
-            // Convert from full image coordinates to tile-local coordinates
-            image_gaussian_return.mean.x -= tile_x_offset;
-            image_gaussian_return.mean.y -= tile_y_offset;
-        } else if constexpr (CAMERA == UtCamera::ThinPrismFisheye) {
-            ThinPrismFisheyeCameraModel<>::Parameters cm_params = {};
-            cm_params.resolution = {image_width, image_height};
-            cm_params.shutter_type = rs_type;
-            cm_params.principal_point = {principal_point.x, principal_point.y};
-            cm_params.focal_length = {focal_length.x, focal_length.y};
-            if (radial_coeffs != nullptr) {
-                cm_params.radial_coeffs = make_array<float, 4>(radial_coeffs + cid * 4);
-            }
-            if (thin_prism_coeffs != nullptr) {
-                cm_params.thin_prism_coeffs = make_array<float, 4>(thin_prism_coeffs + cid * 4);
-            }
-            ThinPrismFisheyeCameraModel camera_model(cm_params);
-            image_gaussian_return = project(camera_model);
-        }
-
-        const glm::fvec2 mean2d = image_gaussian_return.mean;
-        glm::fmat2 covar2d = image_gaussian_return.covariance;
-        const bool valid_ut = image_gaussian_return.valid;
-        if (!valid_ut) {
-            radii[idx * 2] = 0;
-            radii[idx * 2 + 1] = 0;
-            return;
-        }
-
-        // Mip filter: eps2d px^2 in the image is the isotropic world variance sigma2 = eps2d / |det J| at the
-        // splat. The ray kernels add it to every squared scale; the bounds take its largest image eigenvalue.
-        float sigma2 = 0.f;
-        float blur = eps2d;
-        if (dilations != nullptr) {
-            const float det_J = J[0][0] * J[1][1] - J[1][0] * J[0][1];
-            const float variance = eps2d / fabsf(det_J);
-            if (isfinite(variance)) {
-                const glm::fmat2 JJt = J * glm::transpose(J);
-                const float half_trace = 0.5f * (JJt[0][0] + JJt[1][1]);
-                sigma2 = variance;
-                blur = max(eps2d, variance * (half_trace + sqrtf(max(0.f, half_trace * half_trace - det_J * det_J))));
-            }
-        }
-
-        float compensation;
-        float det = add_blur(blur, covar2d, compensation);
-        if (det <= 0.f) {
-            radii[idx * 2] = 0;
-            radii[idx * 2 + 1] = 0;
-            return;
-        }
-
-        // compute the inverse of the 2d covariance
-        mat2 covar2d_inv = glm::inverse(covar2d);
-
-        if (dilations != nullptr) {
-            const vec3 view_dir = glm::rotate(glm::inverse(shutter_pose.q), glm::normalize(mean_c));
-            compensation = mip_compensation(scale, vec4(quat.w, quat.x, quat.y, quat.z), view_dir, sigma2);
-        }
-
-        float extend = 3.33f;
-        if (opacities != nullptr) {
-            float opacity = activated_opacity(opacities[gid]);
-            if (dilations != nullptr)
-                opacity *= compensation;
-            if (opacity < ALPHA_THRESHOLD) {
+            // Transform Gaussian center to camera space with the pose at the middle of the exposure.
+            const auto shutter_pose = interpolate_shutter_pose(0.5f, rs_params);
+            const glm::fmat3 R_inv = glm::mat3_cast(glm::inverse(shutter_pose.q));
+            const glm::fvec3 cam_o = -R_inv * shutter_pose.t;
+            const glm::dmat3 R_inv_d(R_inv);
+            const double det_R = glm::determinant(R_inv_d);
+            const glm::dmat3 R_w2c_d = fabs(det_R) > 1e-6 ? glm::inverse(R_inv_d) : glm::transpose(R_inv_d);
+            const vec3 mean_c = glm::fvec3(R_w2c_d * glm::dvec3(mean - cam_o));
+            const float depth = pinhole ? mean_c.z : glm::length(mean_c);
+            if (!isfinite(mean_c.x) || !isfinite(mean_c.y) || !isfinite(mean_c.z) ||
+                !(depth >= near_plane && depth <= far_plane)) {
                 radii[idx * 2] = 0;
                 radii[idx * 2 + 1] = 0;
                 return;
             }
-            // Compute opacity-aware bounding box.
-            // https://arxiv.org/pdf/2402.00525 Section B.2
-            extend = min(extend, sqrt(2.0f * __logf(opacity / ALPHA_THRESHOLD)));
-        }
+            if constexpr (CAMERA == UtCamera::Unsupported) {
+                // should never reach here
+                assert(false);
+                return;
+            }
 
-        // compute tight rectangular bounding box (non differentiable)
-        // https://arxiv.org/pdf/2402.00525
-        float b = 0.5f * (covar2d[0][0] + covar2d[1][1]);
-        float tmp = sqrtf(max(0.01f, b * b - det));
-        float v1 = b + tmp; // larger eigenvalue
-        float r1 = extend * sqrtf(v1);
-        float radius_x = ceilf(min(extend * sqrtf(covar2d[0][0]), r1));
-        float radius_y = ceilf(min(extend * sqrtf(covar2d[1][1]), r1));
+            // projection using uncented transform (rolling shutter)
+            ImageGaussianReturn image_gaussian_return{};
+            glm::fmat2 J(0.f); // mip filter: pixels per world unit at the splat
+            auto project = [&](auto const& camera_model) {
+                if (dilations != nullptr)
+                    J = view_plane_jacobian(camera_model, rs_params, 1e6f, mean, mean_c, shutter_pose.q);
+                return world_gaussian_to_image_gaussian_unscented_transform_shutter_pose(
+                    camera_model, rs_params, ut_params, mean, scale, quat);
+            };
+            if constexpr (CAMERA != UtCamera::Unsupported) {
+                const auto camera_model = make_ut_camera_model<CAMERA>(
+                    cid, image_width, image_height, rs_type, focal_length, principal_point,
+                    radial_coeffs, tangential_coeffs, thin_prism_coeffs);
+                image_gaussian_return = project(camera_model);
+                if constexpr (CAMERA == UtCamera::Equirectangular) {
+                    // Convert from full image coordinates to tile-local coordinates
+                    image_gaussian_return.mean.x -= principal_point.x;
+                    image_gaussian_return.mean.y -= principal_point.y;
+                }
+            }
 
-        if (radius_x <= radius_clip && radius_y <= radius_clip) {
-            radii[idx * 2] = 0;
-            radii[idx * 2 + 1] = 0;
-            return;
-        }
+            const glm::fvec2 mean2d = image_gaussian_return.mean;
+            glm::fmat2 covar2d = image_gaussian_return.covariance;
+            const bool valid_ut = image_gaussian_return.valid;
+            if (!valid_ut) {
+                radii[idx * 2] = 0;
+                radii[idx * 2 + 1] = 0;
+                return;
+            }
 
-        // mask out gaussians outside the image region
-        if (mean2d.x + radius_x <= 0 || mean2d.x - radius_x >= image_width ||
-            mean2d.y + radius_y <= 0 || mean2d.y - radius_y >= image_height) {
-            radii[idx * 2] = 0;
-            radii[idx * 2 + 1] = 0;
-            return;
-        }
+            // Mip filter: eps2d px^2 in the image is the isotropic world variance sigma2 = eps2d / |det J| at the
+            // splat. The ray kernels add it to every squared scale; the bounds take its largest image eigenvalue.
+            float sigma2 = 0.f;
+            float blur = eps2d;
+            if (dilations != nullptr) {
+                const float det_J = J[0][0] * J[1][1] - J[1][0] * J[0][1];
+                const float variance = eps2d / fabsf(det_J);
+                if (isfinite(variance)) {
+                    const glm::fmat2 JJt = J * glm::transpose(J);
+                    const float half_trace = 0.5f * (JJt[0][0] + JJt[1][1]);
+                    sigma2 = variance;
+                    blur = max(eps2d, variance * (half_trace + sqrtf(max(0.f, half_trace * half_trace - det_J * det_J))));
+                }
+            }
 
-        // write to outputs
-        radii[idx * 2] = (int32_t)radius_x;
-        radii[idx * 2 + 1] = (int32_t)radius_y;
-        means2d[idx * 2] = mean2d.x;
-        means2d[idx * 2 + 1] = mean2d.y;
-        depths[idx] = depth;
-        conics[idx * 3] = covar2d_inv[0][0];
-        conics[idx * 3 + 1] = covar2d_inv[0][1];
-        conics[idx * 3 + 2] = covar2d_inv[1][1];
-        if (compensations != nullptr) {
-            compensations[idx] = compensation;
+            float compensation;
+            float det = add_blur(blur, covar2d, compensation);
+            if (det <= 0.f) {
+                radii[idx * 2] = 0;
+                radii[idx * 2 + 1] = 0;
+                return;
+            }
+
+            // compute the inverse of the 2d covariance
+            mat2 covar2d_inv = glm::inverse(covar2d);
+
+            if (dilations != nullptr) {
+                const vec3 view_dir = glm::rotate(glm::inverse(shutter_pose.q), glm::normalize(mean_c));
+                compensation = mip_compensation(scale, vec4(quat.w, quat.x, quat.y, quat.z), view_dir, sigma2);
+            }
+
+            float extend = 3.33f;
+            if (opacities != nullptr) {
+                float opacity = activated_opacity(opacities[gid]);
+                if (dilations != nullptr)
+                    opacity *= compensation;
+                if (opacity < ALPHA_THRESHOLD) {
+                    radii[idx * 2] = 0;
+                    radii[idx * 2 + 1] = 0;
+                    return;
+                }
+                // Compute opacity-aware bounding box.
+                // https://arxiv.org/pdf/2402.00525 Section B.2
+                extend = min(extend, sqrt(2.0f * __logf(opacity / ALPHA_THRESHOLD)));
+            }
+
+            // compute tight rectangular bounding box (non differentiable)
+            // https://arxiv.org/pdf/2402.00525
+            float b = 0.5f * (covar2d[0][0] + covar2d[1][1]);
+            float tmp = sqrtf(max(0.01f, b * b - det));
+            float v1 = b + tmp; // larger eigenvalue
+            float r1 = extend * sqrtf(v1);
+            float radius_x = ceilf(min(extend * sqrtf(covar2d[0][0]), r1));
+            float radius_y = ceilf(min(extend * sqrtf(covar2d[1][1]), r1));
+
+            if (radius_x <= radius_clip && radius_y <= radius_clip) {
+                radii[idx * 2] = 0;
+                radii[idx * 2 + 1] = 0;
+                return;
+            }
+
+            // mask out gaussians outside the image region
+            if (mean2d.x + radius_x <= 0 || mean2d.x - radius_x >= image_width ||
+                mean2d.y + radius_y <= 0 || mean2d.y - radius_y >= image_height) {
+                radii[idx * 2] = 0;
+                radii[idx * 2 + 1] = 0;
+                return;
+            }
+
+            // write to outputs
+            radii[idx * 2] = (int32_t)radius_x;
+            radii[idx * 2 + 1] = (int32_t)radius_y;
+            means2d[idx * 2] = mean2d.x;
+            means2d[idx * 2 + 1] = mean2d.y;
+            depths[idx] = depth;
+            conics[idx * 3] = covar2d_inv[0][0];
+            conics[idx * 3 + 1] = covar2d_inv[0][1];
+            conics[idx * 3 + 2] = covar2d_inv[1][1];
+            if (compensations != nullptr) {
+                compensations[idx] = compensation;
+            }
+            if (dilations != nullptr) {
+                dilations[idx] = sigma2;
+            }
         }
-        if (dilations != nullptr) {
-            dilations[idx] = sigma2;
-        }
+    }
+
+    template <UtCamera CAMERA, bool kGlobalShutter>
+    void launch_projection_ut_shutter(const ProjectionUTLaunch& a, const dim3 grid, const dim3 threads) {
+        projection_ut_3dgs_fused_kernel<CAMERA, kGlobalShutter, float><<<grid, threads, 0, a.stream>>>(
+            a.C, a.N, a.means, a.quats, a.scales, a.opacities, a.viewmats0, a.viewmats1, a.Ks, a.image_width,
+            a.image_height, a.eps2d, a.near_plane, a.far_plane, a.radius_clip, a.ut_params, a.rs_type,
+            a.radial_coeffs, a.tangential_coeffs, a.thin_prism_coeffs, a.radii, a.means2d, a.depths, a.conics,
+            a.compensations, a.dilations);
+        LFS_CUDA_LAUNCH_CHECK(a.stream, "gsplat.projection_ut_3dgs_fused");
     }
 
     template <UtCamera CAMERA>
@@ -720,12 +779,11 @@ namespace gsplat_lfs {
         }
         const dim3 threads(256);
         const dim3 grid((n_elements + threads.x - 1) / threads.x);
-        projection_ut_3dgs_fused_kernel<CAMERA, float><<<grid, threads, 0, a.stream>>>(
-            a.C, a.N, a.means, a.quats, a.scales, a.opacities, a.viewmats0, a.viewmats1, a.Ks, a.image_width,
-            a.image_height, a.eps2d, a.near_plane, a.far_plane, a.radius_clip, a.ut_params, a.rs_type,
-            a.radial_coeffs, a.tangential_coeffs, a.thin_prism_coeffs, a.radii, a.means2d, a.depths, a.conics,
-            a.compensations, a.dilations);
-        LFS_CUDA_LAUNCH_CHECK(a.stream, "gsplat.projection_ut_3dgs_fused");
+        const bool global_shutter = (a.rs_type == ShutterType::GLOBAL && a.viewmats1 == nullptr);
+        if (global_shutter)
+            launch_projection_ut_shutter<CAMERA, true>(a, grid, threads);
+        else
+            launch_projection_ut_shutter<CAMERA, false>(a, grid, threads);
     }
 
 #endif // GSPLAT_DEFINE_PROJECTION_UT_KERNEL
