@@ -651,7 +651,7 @@ namespace lfs::training::kernels {
     // coeff_grad(const GridGradPixel&, float (&dL)[C]) fills dL/dcoefficient for one pixel.
     template <int C, bool kCHW, bool Mapped, bool kGated, typename CoeffGrad>
     __device__ __forceinline__ void accumulate_slice_grid_grad(
-        const float* __restrict__ rgb,
+        FloatImageView rgb,
         const float* __restrict__ grad_output,
         float* __restrict__ grad_grid,
         const int L, const int H, const int W,
@@ -755,18 +755,20 @@ namespace lfs::training::kernels {
                     const int pixel_idx = hi * w + wi;
                     GridGradPixel s;
                     if constexpr (kCHW) {
-                        s.sr = rgb[0 * hw + pixel_idx];
-                        s.sg = rgb[1 * hw + pixel_idx];
-                        s.sb = rgb[2 * hw + pixel_idx];
-                        s.dr = grad_output[0 * hw + pixel_idx];
-                        s.dg = grad_output[1 * hw + pixel_idx];
-                        s.db = grad_output[2 * hw + pixel_idx];
+                        const size_t n = static_cast<size_t>(hw);
+                        const size_t p = static_cast<size_t>(pixel_idx);
+                        s.sr = rgb.load(p);
+                        s.sg = rgb.load(n + p);
+                        s.sb = rgb.load(2u * n + p);
+                        s.dr = grad_output[p];
+                        s.dg = grad_output[n + p];
+                        s.db = grad_output[2u * n + p];
                     } else {
-                        const RGB rgb_val = load_rgb_cs(&rgb[pixel_idx * 3]);
-                        s.sr = rgb_val.r;
-                        s.sg = rgb_val.g;
-                        s.sb = rgb_val.b;
-                        const RGB grad = load_rgb_cs(&grad_output[pixel_idx * 3]);
+                        const size_t base = static_cast<size_t>(pixel_idx) * 3u;
+                        s.sr = rgb.load(base + 0u);
+                        s.sg = rgb.load(base + 1u);
+                        s.sb = rgb.load(base + 2u);
+                        const RGB grad = load_rgb_cs(&grad_output[base]);
                         s.dr = grad.r;
                         s.dg = grad.g;
                         s.db = grad.b;
@@ -890,7 +892,7 @@ namespace lfs::training::kernels {
     template <bool kCHW, bool Mapped>
     __global__ void bilateral_grid_slice_backward_rgbgrad_kernel(
         const float* __restrict__ grid,
-        const float* __restrict__ rgb,
+        FloatImageView rgb,
         const float* grad_output,
         float* grad_rgb,
         const int L, const int H, const int W,
@@ -903,21 +905,22 @@ namespace lfs::training::kernels {
             return;
         const int hw = h * w;
         const int pixel_idx = hi * w + wi;
+        const size_t n = static_cast<size_t>(hw);
+        const size_t p = static_cast<size_t>(pixel_idx);
         float sr, sg, sb, dr, dg, db;
         if constexpr (kCHW) {
-            sr = rgb[0 * hw + pixel_idx];
-            sg = rgb[1 * hw + pixel_idx];
-            sb = rgb[2 * hw + pixel_idx];
-            dr = grad_output[0 * hw + pixel_idx];
-            dg = grad_output[1 * hw + pixel_idx];
-            db = grad_output[2 * hw + pixel_idx];
+            sr = rgb.load(p);
+            sg = rgb.load(n + p);
+            sb = rgb.load(2u * n + p);
+            dr = grad_output[p];
+            dg = grad_output[n + p];
+            db = grad_output[2u * n + p];
         } else {
-            const int rgb_offset = pixel_idx * 3;
-            const RGB rgb_val = load_rgb_cs(&rgb[rgb_offset]);
-            sr = rgb_val.r;
-            sg = rgb_val.g;
-            sb = rgb_val.b;
-            const RGB grad = load_rgb_cs(&grad_output[rgb_offset]);
+            const size_t base = p * 3u;
+            sr = rgb.load(base + 0u);
+            sg = rgb.load(base + 1u);
+            sb = rgb.load(base + 2u);
+            const RGB grad = load_rgb_cs(&grad_output[base]);
             dr = grad.r;
             dg = grad.g;
             db = grad.b;
@@ -981,20 +984,20 @@ namespace lfs::training::kernels {
 
         gz_grad *= static_cast<float>(z0 != z && z1 != z);
         if constexpr (kCHW) {
-            grad_rgb[0 * hw + pixel_idx] = vr + kC2G_r * gz_grad;
-            grad_rgb[1 * hw + pixel_idx] = vg + kC2G_g * gz_grad;
-            grad_rgb[2 * hw + pixel_idx] = vb + kC2G_b * gz_grad;
+            grad_rgb[p] = vr + kC2G_r * gz_grad;
+            grad_rgb[n + p] = vg + kC2G_g * gz_grad;
+            grad_rgb[2u * n + p] = vb + kC2G_b * gz_grad;
         } else {
-            const int rgb_offset = pixel_idx * 3;
-            grad_rgb[rgb_offset + 0] = vr + kC2G_r * gz_grad;
-            grad_rgb[rgb_offset + 1] = vg + kC2G_g * gz_grad;
-            grad_rgb[rgb_offset + 2] = vb + kC2G_b * gz_grad;
+            const size_t base = p * 3u;
+            grad_rgb[base + 0u] = vr + kC2G_r * gz_grad;
+            grad_rgb[base + 1u] = vg + kC2G_g * gz_grad;
+            grad_rgb[base + 2u] = vb + kC2G_b * gz_grad;
         }
     }
 
     template <bool kCHW, bool Mapped, bool kGated>
     __global__ void __launch_bounds__(kGradWarps * 32) bilateral_grid_slice_gridgrad_kernel(
-        const float* __restrict__ rgb,
+        FloatImageView rgb,
         const float* __restrict__ grad_output,
         float* __restrict__ grad_grid,
         const int L, const int H, const int W,
@@ -1021,7 +1024,7 @@ namespace lfs::training::kernels {
     template <bool kCHW, bool Mapped>
     __global__ void bilateral_grid_slice_backward_exposure_chroma_rgbgrad_kernel(
         const float* __restrict__ grid,
-        const float* __restrict__ rgb,
+        FloatImageView rgb,
         const float* grad_output,
         float* grad_rgb,
         const int L, const int H, const int W,
@@ -1034,21 +1037,22 @@ namespace lfs::training::kernels {
             return;
         const int hw = h * w;
         const int pixel_idx = hi * w + wi;
+        const size_t n = static_cast<size_t>(hw);
+        const size_t p = static_cast<size_t>(pixel_idx);
         float sr, sg, sb, dr, dg, db;
         if constexpr (kCHW) {
-            sr = rgb[0 * hw + pixel_idx];
-            sg = rgb[1 * hw + pixel_idx];
-            sb = rgb[2 * hw + pixel_idx];
-            dr = grad_output[0 * hw + pixel_idx];
-            dg = grad_output[1 * hw + pixel_idx];
-            db = grad_output[2 * hw + pixel_idx];
+            sr = rgb.load(p);
+            sg = rgb.load(n + p);
+            sb = rgb.load(2u * n + p);
+            dr = grad_output[p];
+            dg = grad_output[n + p];
+            db = grad_output[2u * n + p];
         } else {
-            const int rgb_offset = pixel_idx * 3;
-            const RGB rgb_val = load_rgb_cs(&rgb[rgb_offset]);
-            sr = rgb_val.r;
-            sg = rgb_val.g;
-            sb = rgb_val.b;
-            const RGB grad = load_rgb_cs(&grad_output[rgb_offset]);
+            const size_t base = p * 3u;
+            sr = rgb.load(base + 0u);
+            sg = rgb.load(base + 1u);
+            sb = rgb.load(base + 2u);
+            const RGB grad = load_rgb_cs(&grad_output[base]);
             dr = grad.r;
             dg = grad.g;
             db = grad.b;
@@ -1103,21 +1107,21 @@ namespace lfs::training::kernels {
 
         gz_grad *= static_cast<float>(z0 != z && z1 != z);
         if constexpr (kCHW) {
-            grad_rgb[0 * hw + pixel_idx] = grad_rgb_in.x + kC2G_r * gz_grad;
-            grad_rgb[1 * hw + pixel_idx] = grad_rgb_in.y + kC2G_g * gz_grad;
-            grad_rgb[2 * hw + pixel_idx] = grad_rgb_in.z + kC2G_b * gz_grad;
+            grad_rgb[p] = grad_rgb_in.x + kC2G_r * gz_grad;
+            grad_rgb[n + p] = grad_rgb_in.y + kC2G_g * gz_grad;
+            grad_rgb[2u * n + p] = grad_rgb_in.z + kC2G_b * gz_grad;
         } else {
-            const int rgb_offset = pixel_idx * 3;
-            grad_rgb[rgb_offset + 0] = grad_rgb_in.x + kC2G_r * gz_grad;
-            grad_rgb[rgb_offset + 1] = grad_rgb_in.y + kC2G_g * gz_grad;
-            grad_rgb[rgb_offset + 2] = grad_rgb_in.z + kC2G_b * gz_grad;
+            const size_t base = p * 3u;
+            grad_rgb[base + 0u] = grad_rgb_in.x + kC2G_r * gz_grad;
+            grad_rgb[base + 1u] = grad_rgb_in.y + kC2G_g * gz_grad;
+            grad_rgb[base + 2u] = grad_rgb_in.z + kC2G_b * gz_grad;
         }
     }
 
     template <bool kCHW, bool Mapped, bool kGated>
     __global__ void __launch_bounds__(kGradWarps * 32) bilateral_grid_slice_exposure_chroma_gridgrad_kernel(
         const float* __restrict__ grid,
-        const float* __restrict__ rgb,
+        FloatImageView rgb,
         const float* __restrict__ grad_output,
         float* __restrict__ grad_grid,
         const int L, const int H, const int W,
@@ -1173,7 +1177,7 @@ namespace lfs::training::kernels {
 
     template <bool kCHW>
     static void dispatch_affine_backward(
-        const float* grid, const float* rgb, const float* grad_output,
+        const float* grid, FloatImageView rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         const int L, const int H, const int W, const int h, const int w,
         const float* shared_offset, cudaStream_t stream, const GridCoordinates coords,
@@ -1216,7 +1220,7 @@ namespace lfs::training::kernels {
 
     template <bool kCHW>
     static void dispatch_exposure_chroma_backward(
-        const float* grid, const float* rgb, const float* grad_output,
+        const float* grid, FloatImageView rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         const int L, const int H, const int W, const int h, const int w,
         const float* shared_offset, cudaStream_t stream, const GridCoordinates coords,
@@ -1259,7 +1263,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_bilateral_grid_slice_backward(
-        const float* grid, const float* rgb, const float* grad_output,
+        const float* grid, FloatImageView rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
@@ -1269,7 +1273,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_bilateral_grid_slice_backward_chw(
-        const float* grid, const float* rgb, const float* grad_output,
+        const float* grid, FloatImageView rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
@@ -1279,7 +1283,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_bilateral_grid_slice_backward_exposure_chroma(
-        const float* grid, const float* rgb, const float* grad_output,
+        const float* grid, FloatImageView rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
@@ -1289,7 +1293,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_bilateral_grid_slice_backward_exposure_chroma_chw(
-        const float* grid, const float* rgb, const float* grad_output,
+        const float* grid, FloatImageView rgb, const float* grad_output,
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,

@@ -6,6 +6,7 @@
 
 #include "core/assert.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
+#include "lfs/kernels/ssim.cuh"
 #include "training/kernels/mask_preprocess.hpp"
 
 #include <cmath>
@@ -290,29 +291,52 @@ namespace lfs::training::losses {
         const lfs::core::Tensor& base_weight,
         lfs::core::Tensor& grad_corrected,
         const float weight) {
-        LFS_ASSERT_MSG(corrected.is_valid() && corrected.ndim() == 3 && corrected.shape()[0] == 3,
-                       "censored clipping hinge expects [3,H,W] corrected image");
-        LFS_ASSERT_MSG(gt_image.is_valid() && gt_image.shape() == corrected.shape(),
-                       "GT image shape must match corrected image");
-        LFS_ASSERT_MSG(grad_corrected.is_valid() && grad_corrected.shape() == corrected.shape() &&
-                           grad_corrected.is_contiguous() &&
+        LFS_ASSERT_MSG(corrected.is_valid() && corrected.device() == lfs::core::Device::CUDA &&
+                           corrected.ndim() == 3 && corrected.shape()[0] == 3 &&
+                           (corrected.dtype() == lfs::core::DataType::Float32 ||
+                            corrected.dtype() == lfs::core::DataType::Float16),
+                       "censored clipping hinge expects CUDA [3,H,W] Float32 or Float16 corrected image");
+        LFS_ASSERT_MSG(gt_image.is_valid() && gt_image.device() == lfs::core::Device::CUDA &&
+                           gt_image.shape() == corrected.shape(),
+                       "GT image must be a CUDA tensor matching corrected image shape");
+        LFS_ASSERT_MSG(grad_corrected.is_valid() && grad_corrected.device() == lfs::core::Device::CUDA &&
+                           grad_corrected.shape() == corrected.shape() &&
                            grad_corrected.dtype() == lfs::core::DataType::Float32,
-                       "grad_corrected must be contiguous [3,H,W] Float32");
+                       "grad_corrected must be CUDA [3,H,W] Float32");
+        (void)grad_corrected.data_ptr();
+        LFS_ASSERT_MSG(grad_corrected.is_contiguous(), "grad_corrected must be contiguous [3,H,W] Float32");
         LFS_ASSERT_MSG(std::isfinite(weight) && weight >= 0.0f, "hinge weight must be finite >= 0");
 
         const size_t H = corrected.shape()[1];
         const size_t W = corrected.shape()[2];
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         ensure_reduction(ws, ws.censored_loss_scalar);
 
-        const auto corr_contig = corrected.is_contiguous() ? corrected : corrected.contiguous();
-        const auto gt_contig = gt_image.is_contiguous() ? gt_image : gt_image.contiguous();
+        const auto corr_contig = corrected.contiguous();
+        const auto gt_contig = gt_image.contiguous();
+        const auto grad_producer_stream = grad_corrected.stream();
+        corr_contig.sync_to_stream(stream);
+        gt_contig.sync_to_stream(stream);
+        grad_corrected.sync_to_stream(stream);
+        if (grad_corrected.stream() != stream)
+            grad_corrected.set_stream(stream);
+        ws.reduce_temp.sync_to_stream(stream);
+        if (ws.reduce_temp.stream() != stream)
+            ws.reduce_temp.set_stream(stream);
+        ws.censored_loss_scalar.sync_to_stream(stream);
+        if (ws.censored_loss_scalar.stream() != stream)
+            ws.censored_loss_scalar.set_stream(stream);
+
         lfs::core::Tensor base_contig;
         const float* base_f32 = nullptr;
         const uint8_t* base_u8 = nullptr;
         if (base_weight.is_valid() && base_weight.numel() > 0) {
-            LFS_ASSERT_MSG(base_weight.ndim() == 2 && base_weight.shape()[0] == H && base_weight.shape()[1] == W,
-                           "base_weight shape must match image spatial dimensions");
-            base_contig = base_weight.is_contiguous() ? base_weight : base_weight.contiguous();
+            LFS_ASSERT_MSG(base_weight.device() == lfs::core::Device::CUDA &&
+                               base_weight.ndim() == 2 && base_weight.shape()[0] == H &&
+                               base_weight.shape()[1] == W,
+                           "base_weight must be a CUDA [H,W] tensor matching image spatial dimensions");
+            base_contig = base_weight.contiguous();
+            base_contig.sync_to_stream(stream);
             if (base_contig.dtype() == lfs::core::DataType::Float32) {
                 base_f32 = base_contig.ptr<float>();
             } else {
@@ -323,19 +347,21 @@ namespace lfs::training::losses {
             }
         }
 
+        const lfs::training::kernels::FloatImageView corr_view(corr_contig);
         if (gt_contig.dtype() == lfs::core::DataType::UInt8) {
             lfs::training::kernels::launch_add_censored_clipping_hinge_u8(
-                corr_contig.ptr<float>(), gt_contig.ptr<uint8_t>(), base_f32, base_u8,
+                corr_view, gt_contig.ptr<uint8_t>(), base_f32, base_u8,
                 grad_corrected.ptr<float>(), ws.reduce_temp.ptr<float>(), ws.censored_loss_scalar.ptr<float>(),
-                static_cast<int>(H), static_cast<int>(W), weight);
+                static_cast<int>(H), static_cast<int>(W), weight, stream);
         } else {
             LFS_ASSERT_MSG(gt_contig.dtype() == lfs::core::DataType::Float32,
                            "GT image dtype must be Float32 or UInt8");
             lfs::training::kernels::launch_add_censored_clipping_hinge_f32(
-                corr_contig.ptr<float>(), gt_contig.ptr<float>(), base_f32, base_u8,
+                corr_view, gt_contig.ptr<float>(), base_f32, base_u8,
                 grad_corrected.ptr<float>(), ws.reduce_temp.ptr<float>(), ws.censored_loss_scalar.ptr<float>(),
-                static_cast<int>(H), static_cast<int>(W), weight);
+                static_cast<int>(H), static_cast<int>(W), weight, stream);
         }
+        lfs::training::kernels::record_borrowed_loss_view_use(grad_corrected, stream, grad_producer_stream);
         return ws.censored_loss_scalar;
     }
 

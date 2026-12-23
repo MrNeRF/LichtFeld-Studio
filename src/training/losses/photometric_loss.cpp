@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "photometric_loss.hpp"
+#include "core/tensor/internal/cuda_stream_context.hpp"
 #include "diagnostics/vram_profiler.hpp"
 #include "lfs/kernels/l1_loss.cuh"
 #include "lfs/kernels/loss_tensor_contract.hpp"
@@ -60,18 +61,26 @@ namespace lfs::training::losses {
                 size_t num_blocks = std::min((N + 255) / 256, size_t(1024));
 
                 // Ensure buffers are sized correctly
+                const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
                 ensure_buffers(rendered_4d.shape().dims(), num_blocks);
+                for (auto* buf : {&grad_buffer_, &loss_scalar_, &l1_reduction_buffer_}) {
+                    if (buf->is_valid()) {
+                        buf->sync_to_stream(stream);
+                        if (buf->stream() != stream)
+                            buf->set_stream(stream);
+                    }
+                }
 
                 core::pin_operands({&rendered_4d, &gt_4d});
                 dispatch_target_ptr(gt_4d, [&](auto* gt_ptr) {
                     lfs::training::kernels::launch_fused_l1_loss(
-                        rendered_4d.ptr<float>(),
+                        lfs::training::kernels::FloatImageView(rendered_4d),
                         gt_ptr,
                         grad_buffer_.ptr<float>(),
                         loss_scalar_.ptr<float>(),
                         l1_reduction_buffer_.ptr<float>(),
                         N,
-                        nullptr);
+                        stream);
                 });
 
                 grad_combined = grad_buffer_;

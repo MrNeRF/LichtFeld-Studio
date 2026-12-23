@@ -6,6 +6,7 @@
 #include "core/tensor.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <cuda_runtime.h>
 #include <functional>
 #include <optional>
 #include <tuple>
@@ -378,9 +379,11 @@ namespace lfs::training::kernels {
         // Non-copyable: workspace arena pointers would dangle after a copy.
         LossWorkspaceArena(const LossWorkspaceArena&) = delete;
         LossWorkspaceArena& operator=(const LossWorkspaceArena&) = delete;
+        ~LossWorkspaceArena() noexcept { reset(); }
         LossWorkspaceArena(LossWorkspaceArena&& other) noexcept { *this = std::move(other); }
         LossWorkspaceArena& operator=(LossWorkspaceArena&& other) noexcept {
             if (this != &other) {
+                reset();
                 storage_ = std::move(other.storage_);
                 capacity_bytes_ = other.capacity_bytes_;
                 active_kind_ = other.active_kind_;
@@ -475,7 +478,7 @@ namespace lfs::training::kernels {
         // EXACT-3 boundary: resize the active variant to its current requirement,
         // or release the arena when no variant is active.
         void shrink_to_required();
-        void reset();
+        void reset() noexcept;
 
     private:
         friend struct SSIMWorkspace;
@@ -634,5 +637,12 @@ namespace lfs::training::kernels {
         const lfs::core::Tensor& ssim_map,
         lfs::core::Tensor& error_map,
         bool square = false);
+
+    // Registers a cross-stream read/write of a possibly borrowed loss-arena view so subsequent
+    // arena writes, rebindings, or destruction wait for `consumer_stream` to finish.
+    void record_borrowed_loss_view_use(
+        const lfs::core::Tensor& view,
+        cudaStream_t consumer_stream,
+        std::optional<cudaStream_t> original_producer_stream = std::nullopt);
 
 } // namespace lfs::training::kernels

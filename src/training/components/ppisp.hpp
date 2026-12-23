@@ -180,7 +180,13 @@ namespace lfs::training {
         /// @param camera_id Original COLMAP camera_id (translated internally)
         /// @param uid Original frame UID (translated internally)
         lfs::core::Tensor apply(const lfs::core::Tensor& rgb, int camera_id, int uid,
-                                const PPISPRegion& region = {});
+                                const PPISPRegion& region = {},
+                                lfs::core::DataType output_dtype = lfs::core::DataType::Float32,
+                                bool clamp_01 = false);
+
+        /// In-place forward pass on contiguous CHW Float32 or Float16 tensor.
+        void apply_in_place(lfs::core::Tensor& rgb, int camera_id, int uid,
+                            const PPISPRegion& region = {}, bool clamp_01 = false);
 
         lfs::core::Tensor apply_interpolated_frames(const lfs::core::Tensor& rgb, int camera_id,
                                                     int left_uid, int right_uid, float fraction);
@@ -205,10 +211,12 @@ namespace lfs::training {
         /// @param rgb input image [C,H,W]
         /// @param controller_params [1,9] = [exposure, color_params[0:8]]
         /// @param camera_idx camera index for vignetting/CRF (use 0 or averaged if unknown)
-        lfs::core::Tensor apply_with_controller_params(const lfs::core::Tensor& rgb,
-                                                       const lfs::core::Tensor& controller_params,
-                                                       int camera_idx = 0,
-                                                       const PPISPRegion& region = {});
+        lfs::core::Tensor apply_with_controller_params(
+            const lfs::core::Tensor& rgb,
+            const lfs::core::Tensor& controller_params,
+            int camera_idx = 0,
+            const PPISPRegion& region = {},
+            lfs::core::DataType output_dtype = lfs::core::DataType::Float32);
 
         /// Apply ISP with controller-predicted params + user overrides (for novel view with adjustments)
         lfs::core::Tensor apply_with_controller_params_and_overrides(const lfs::core::Tensor& rgb,
@@ -336,7 +344,9 @@ namespace lfs::training {
 
         lfs::core::Tensor apply_forward(const lfs::core::Tensor& rgb, int camera_idx, int frame_idx,
                                         const float* exposure, const float* color, int num_frames,
-                                        const PPISPRegion& region);
+                                        const PPISPRegion& region,
+                                        lfs::core::DataType output_dtype = lfs::core::DataType::Float32,
+                                        bool clamp_01 = false);
 
         void allocate_tensors();
         void init_runtime_tensors();

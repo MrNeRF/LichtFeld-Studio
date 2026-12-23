@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/cuda/undistort/undistort.hpp"
+#include "lfs/kernels/float_image_view.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -168,7 +169,7 @@ namespace lfs::training::kernels {
     /// Accumulate one-sided shadow-clipping hinge loss & gradient max(0, yhat_c - gt_c)
     /// directly into `grad_corrected` [3, H, W] and write scalar loss into `loss_out` [1].
     void launch_add_censored_clipping_hinge_f32(
-        const float* corrected,
+        FloatImageView corrected,
         const float* gt_rgb,
         const float* base_f32,  // nullable
         const uint8_t* base_u8, // nullable
@@ -181,7 +182,7 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr);
 
     void launch_add_censored_clipping_hinge_u8(
-        const float* corrected,
+        FloatImageView corrected,
         const uint8_t* gt_rgb,
         const float* base_f32,  // nullable
         const uint8_t* base_u8, // nullable

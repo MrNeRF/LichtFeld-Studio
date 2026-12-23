@@ -2687,7 +2687,7 @@ namespace lfs::training {
             return;
         }
         if (!grad_corrected.is_valid())
-            grad_corrected = core::Tensor::zeros_like(corrected);
+            grad_corrected = core::Tensor::zeros(corrected.shape(), core::Device::CUDA, core::DataType::Float32);
         const auto term = kernels::gradient_residual_loss_gradient(
             corrected, target, pixel_weight, grad_corrected, params.gradient_loss_weight,
             gradient_residual_workspace_, measure);
@@ -11482,20 +11482,25 @@ namespace lfs::training {
                         // viewport/export prediction cannot corrupt the pair.
                         std::lock_guard<std::mutex> controller_lock(ppisp_controller_pool_->predict_mutex());
 
-                        lfs::core::Tensor corrected_image = output.image;
-                        if (bilateral_grid_ && step_params.bilateral_grid_active()) {
+                        const bool ctrl_grid_on = bilateral_grid_ && step_params.bilateral_grid_active();
+                        lfs::core::Tensor ppisp_input = output.image;
+                        if (ctrl_grid_on) {
                             LFS_VRAM_SCOPE("train.bilateral_grid.forward");
                             LOG_VRAM_DIFF("train.bilateral_grid.forward");
-                            corrected_image = bilateral_grid_->apply(output.image, cam->photograph_uid(), coordinates);
+                            ppisp_input = bilateral_grid_->apply(output.image, cam->photograph_uid(), coordinates);
                         }
-                        auto ppisp_input = corrected_image;
 
                         lfs::core::Tensor pred;
+                        lfs::core::Tensor corrected_image;
                         {
                             LFS_VRAM_SCOPE("train.ppisp_controller.forward");
                             LOG_VRAM_DIFF("train.ppisp_controller.forward");
-                            pred = ppisp_controller_pool_->predict(ppisp_cam_idx, corrected_image.unsqueeze(0), 1.0f);
-                            corrected_image = ppisp_->apply_with_controller_params(corrected_image, pred, ppisp_cam_idx);
+                            pred = ppisp_controller_pool_->predict(ppisp_cam_idx, ppisp_input.unsqueeze(0), 1.0f);
+                            corrected_image = ppisp_->apply_with_controller_params(
+                                ppisp_input, pred, ppisp_cam_idx, {}, lfs::core::DataType::Float16);
+                        }
+                        if (ctrl_grid_on) {
+                            ppisp_input = {};
                         }
                         const lfs::core::Tensor raw_loss_input = output.image;
 
@@ -11610,11 +11615,15 @@ namespace lfs::training {
 
                         if (fit)
                             fit->clear_outside(tile_grad);
+                        corrected_image = {};
 
                         // ISP backward for controller params
                         {
                             LFS_VRAM_SCOPE("train.ppisp_controller.backward");
                             LOG_VRAM_DIFF("train.ppisp_controller.backward");
+                            if (ctrl_grid_on) {
+                                ppisp_input = bilateral_grid_->apply(output.image, cam->photograph_uid(), coordinates);
+                            }
                             auto ctrl_grad = ppisp_->backward_with_controller_params(ppisp_input, tile_grad, pred, ppisp_cam_idx);
                             ppisp_controller_pool_->backward(ppisp_cam_idx, ctrl_grad);
                         }
@@ -11911,12 +11920,13 @@ namespace lfs::training {
                                 static_cast<int>(output.image.shape()[2]), static_cast<int>(output.image.shape()[1]));
                         }
                         lfs::core::Tensor corrected_image = output.image;
-                        lfs::core::Tensor ppisp_input;
                         // Until a correction writes a new image, corrected_image is the raw render,
                         // which the color variance backward still reads: clamp a copy of it then.
                         const auto clamp_corrected = [&]() {
+                            if (corrected_image.dtype() != lfs::core::DataType::Float32)
+                                return;
                             if (color_variance.weight > 0.0f &&
-                                corrected_image.ptr<float>() == output.image.ptr<float>())
+                                corrected_image.data_ptr() == output.image.data_ptr())
                                 corrected_image = corrected_image.clamp(0.0f, 1.0f);
                             else
                                 corrected_image.clamp_(0.0f, 1.0f);
@@ -11933,28 +11943,36 @@ namespace lfs::training {
                                 LFS_VRAM_SCOPE("train.ppisp.forward");
                                 LOG_VRAM_DIFF("train.ppisp.forward");
                                 corrected_image = ppisp_->apply(
-                                    output.image, cam->camera_id(), ppisp_uid);
+                                    output.image, cam->camera_id(), ppisp_uid, {},
+                                    lfs::core::DataType::Float16, /*clamp_01=*/!grid_active_this_iter);
                                 nvtxRangePop();
                             }
                             if (grid_active_this_iter) {
                                 nvtxRangePush("bilateral_grid_forward");
                                 LFS_VRAM_SCOPE("train.bilateral_grid.forward");
                                 LOG_VRAM_DIFF("train.bilateral_grid.forward");
-                                // The grid backward recomputes the PPISP output instead of keeping it through the loss.
+                                // The grid backward recomputes the FP16 PPISP output instead of keeping it through the loss.
                                 if (ppisp_on) {
-                                    bilateral_grid_->apply_in_place(corrected_image, cam->photograph_uid(), coordinates);
+                                    bilateral_grid_->apply_in_place(
+                                        corrected_image, cam->photograph_uid(), coordinates, /*clamp_01=*/true);
                                 } else {
-                                    corrected_image = bilateral_grid_->apply(output.image, cam->photograph_uid(), coordinates);
+                                    corrected_image = bilateral_grid_->apply(
+                                        output.image, cam->photograph_uid(), coordinates,
+                                        lfs::core::DataType::Float16, /*clamp_01=*/true);
                                 }
                                 nvtxRangePop();
                             }
-                            clamp_corrected();
+                            if (!ppisp_on && !grid_active_this_iter) {
+                                clamp_corrected();
+                            }
                         } else {
                             if (grid_on) {
                                 nvtxRangePush("bilateral_grid_forward");
                                 LFS_VRAM_SCOPE("train.bilateral_grid.forward");
                                 LOG_VRAM_DIFF("train.bilateral_grid.forward");
-                                corrected_image = bilateral_grid_->apply(output.image, cam->photograph_uid(), coordinates);
+                                corrected_image = bilateral_grid_->apply(
+                                    output.image, cam->photograph_uid(), coordinates,
+                                    lfs::core::DataType::Float16, /*clamp_01=*/!ppisp_on);
                                 nvtxRangePop();
                             }
 
@@ -11962,14 +11980,20 @@ namespace lfs::training {
                                 nvtxRangePush("ppisp_forward");
                                 LFS_VRAM_SCOPE("train.ppisp.forward");
                                 LOG_VRAM_DIFF("train.ppisp.forward");
-                                ppisp_input = corrected_image;
-                                corrected_image = ppisp_->apply(
-                                    ppisp_input, cam->camera_id(), ppisp_uid);
+                                // Replay the FP16 bilateral-grid output in backward instead of keeping a second
+                                // full-resolution appearance image live through the photometric loss.
+                                if (grid_on) {
+                                    ppisp_->apply_in_place(corrected_image, cam->camera_id(), ppisp_uid);
+                                } else {
+                                    corrected_image = ppisp_->apply(
+                                        output.image, cam->camera_id(), ppisp_uid, {},
+                                        lfs::core::DataType::Float16);
+                                }
                                 nvtxRangePop();
                             }
                             // Final tonemapping: clamp to [0, 1] for loss computation.
-                            // skip when PPISP is active — CRF already clamps.
-                            if (!ppisp_on) {
+                            // skip when PPISP or bilateral grid already clamped.
+                            if (!ppisp_on && !grid_on) {
                                 clamp_corrected();
                             }
                         }
@@ -13503,10 +13527,14 @@ namespace lfs::training {
                                     densification_error_map_, use_cs);
                                 tile_error_map = densification_error_map_;
                             } else {
+                                const auto pred_for_error =
+                                    corrected_image.dtype() == lfs::core::DataType::Float16
+                                        ? corrected_image.to(lfs::core::DataType::Float32)
+                                        : corrected_image;
                                 const auto gt_for_error = gt_tile.dtype() == lfs::core::DataType::UInt8
                                                               ? gt_tile.to(lfs::core::DataType::Float32) / 255.0f
                                                               : gt_tile;
-                                const lfs::core::Tensor abs_diff = (corrected_image - gt_for_error).abs();
+                                const lfs::core::Tensor abs_diff = (pred_for_error - gt_for_error).abs();
                                 if (abs_diff.ndim() == 3 && abs_diff.shape()[0] == 3) {
                                     tile_error_map = abs_diff.mean({0}, false);
                                 } else if (abs_diff.ndim() == 3 && abs_diff.shape()[2] == 3) {
@@ -13674,7 +13702,8 @@ namespace lfs::training {
                                 LFS_VRAM_SCOPE("train.bilateral_grid.backward");
                                 LOG_VRAM_DIFF("train.bilateral_grid.backward");
                                 const lfs::core::Tensor grid_input =
-                                    ppisp_on ? ppisp_->apply(output.image, cam->camera_id(), ppisp_uid)
+                                    ppisp_on ? ppisp_->apply(output.image, cam->camera_id(), ppisp_uid, {},
+                                                             lfs::core::DataType::Float16)
                                              : output.image;
                                 bilateral_grid_->backward_in_place(
                                     grid_input, raster_grad, cam->photograph_uid(), coordinates, appearance_gate);
@@ -13696,9 +13725,12 @@ namespace lfs::training {
                                 nvtxRangePush("ppisp_backward");
                                 LFS_VRAM_SCOPE("train.ppisp.backward");
                                 LOG_VRAM_DIFF("train.ppisp.backward");
+                                const lfs::core::Tensor ppisp_in =
+                                    grid_on ? bilateral_grid_->apply(output.image, cam->photograph_uid(), coordinates,
+                                                                     lfs::core::DataType::Float16)
+                                            : output.image;
                                 ppisp_->backward_in_place(
-                                    ppisp_input, raster_grad, cam->camera_id(), ppisp_uid, appearance_gate);
-                                ppisp_input = {};
+                                    ppisp_in, raster_grad, cam->camera_id(), ppisp_uid, appearance_gate);
                                 if (ppisp_frozen) {
                                     ppisp_->zero_grad();
                                 }

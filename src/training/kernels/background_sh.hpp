@@ -5,6 +5,7 @@
 
 #include "background_sh_math.hpp"
 #include "camera_ray_cache.hpp"
+#include "lfs/kernels/float_image_view.hpp"
 #include "parent_projection.cuh"
 
 #include <cfloat>
@@ -1287,7 +1288,7 @@ namespace lfs::training::kernels {
         int degree,
         const SkyResidualGrid* residual,
         const float* raw_render_chw,
-        const float* corr_render_chw,
+        FloatImageView corr_render_chw,
         PhotoCHW photo_chw,
         const float* seal_depth,
         const uint8_t* fg_bwd_mask,

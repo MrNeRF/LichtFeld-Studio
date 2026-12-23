@@ -2741,7 +2741,7 @@ namespace lfs::training::kernels {
             const float* __restrict__ coeffs,
             const SkyResidualGrid residual,
             const float* __restrict__ raw_render_chw,
-            const float* __restrict__ corr_render_chw,
+            FloatImageView corr_render_chw,
             PhotoCHW photo_chw,
             const float* __restrict__ seal_depth,
             const uint8_t* __restrict__ fg_bwd_mask,
@@ -2879,9 +2879,9 @@ namespace lfs::training::kernels {
             // Outcome B: verified physical surface support (splat lies on the rendered opaque surface
             // AND the post-PPISP render photometrically matches the photo within 0.15 RMS).
             if (has_surface && fabsf(depth - rd) <= 0.25f * rd + 0.5f) {
-                const float cr = corr_render_chw[pidx];
-                const float cg = corr_render_chw[img_n + pidx];
-                const float cb = corr_render_chw[2u * img_n + pidx];
+                const float cr = corr_render_chw.load(pidx);
+                const float cg = corr_render_chw.load(img_n + pidx);
+                const float cb = corr_render_chw.load(2u * img_n + pidx);
                 const float e_corr = ((ir - cr) * (ir - cr) + (ig - cg) * (ig - cg) + (ib - cb) * (ib - cb)) / 3.0f;
                 constexpr float kSurfaceMatchMse = 0.0225f; // 0.15^2 RMS
                 if (e_corr <= kSurfaceMatchMse) {
@@ -2936,7 +2936,7 @@ namespace lfs::training::kernels {
         static_assert(sizeof(kSuppressSkyKernels) / sizeof(kSuppressSkyKernels[0]) == sky::kMaxDegree + 1);
 
         using SfmEvidenceKernel = void (*)(const float*, const float*, size_t, BackgroundShCamera, const float*,
-                                           SkyResidualGrid, const float*, const float*, PhotoCHW, const float*,
+                                           SkyResidualGrid, const float*, FloatImageView, PhotoCHW, const float*,
                                            const uint8_t*, const float*, const float*, const float*, const float*, float3,
                                            uint32_t*, uint32_t*, uint32_t*);
         constexpr SfmEvidenceKernel kSfmEvidenceKernels[] = {
@@ -3446,7 +3446,7 @@ namespace lfs::training::kernels {
         const int degree,
         const SkyResidualGrid* residual,
         const float* raw_render_chw,
-        const float* corr_render_chw,
+        FloatImageView corr_render_chw,
         PhotoCHW photo_chw,
         const float* seal_depth,
         const uint8_t* fg_bwd_mask,
@@ -3461,7 +3461,7 @@ namespace lfs::training::kernels {
         cudaStream_t stream) {
         if (num_splats == 0 || (camera.model != sky::kModelPinhole && !camera.calibrated) ||
             means == nullptr || raw_opacities == nullptr ||
-            coeffs == nullptr || raw_render_chw == nullptr || corr_render_chw == nullptr || !photo_chw ||
+            coeffs == nullptr || raw_render_chw == nullptr || !corr_render_chw || !photo_chw ||
             cam_center == nullptr || rendered_alpha == nullptr || rendered_depth == nullptr ||
             vis_cnt == nullptr || sky_cnt == nullptr || fg_cnt == nullptr)
             return;

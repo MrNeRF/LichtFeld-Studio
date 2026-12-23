@@ -745,7 +745,7 @@ namespace lfs::training {
                     LFS_ASSERT_MSG(m.device() == Device::CUDA, "sky mask must reside on CUDA");
                     LFS_ASSERT_MSG(m.dtype() == DataType::Float32 || m.dtype() == DataType::UInt8,
                                    "sky mask must have Float32 or UInt8 dtype");
-                    contiguous = m.is_contiguous() ? m : m.contiguous();
+                    contiguous = m.contiguous();
                     contiguous.sync_to_stream(stream);
                     if (contiguous.dtype() == DataType::Float32)
                         result.mask_f32 = contiguous.ptr<float>();
@@ -758,7 +758,7 @@ namespace lfs::training {
                 if (fg.device() == Device::CUDA && fg.dtype() == DataType::UInt8 &&
                     ((fg.ndim() == 2 && fg.shape() == lfs::core::TensorShape{height, width}) ||
                      (fg.ndim() == 3 && fg.shape() == lfs::core::TensorShape{1, height, width}))) {
-                    fg_bwd_contiguous = fg.is_contiguous() ? fg : fg.contiguous();
+                    fg_bwd_contiguous = fg.contiguous();
                     fg_bwd_contiguous.sync_to_stream(stream);
                     result.sky_fg_bwd_mask = fg_bwd_contiguous.ptr<uint8_t>();
                 }
@@ -767,7 +767,7 @@ namespace lfs::training {
         }
 
         [[nodiscard]] Tensor contiguous_on(const Tensor& tensor, const cudaStream_t stream) {
-            Tensor result = tensor.is_contiguous() ? tensor : tensor.contiguous();
+            Tensor result = tensor.contiguous();
             result.sync_to_stream(stream);
             return result;
         }
@@ -2791,7 +2791,7 @@ namespace lfs::training {
             return false;
         if (raw_render_chw.device() != Device::CUDA || corr_render_chw.device() != Device::CUDA ||
             photo_chw.device() != Device::CUDA || raw_render_chw.dtype() != DataType::Float32 ||
-            corr_render_chw.dtype() != DataType::Float32 ||
+            (corr_render_chw.dtype() != DataType::Float32 && corr_render_chw.dtype() != DataType::Float16) ||
             (photo_chw.dtype() != DataType::Float32 && photo_chw.dtype() != DataType::UInt8) ||
             raw_render_chw.ndim() != 3 || raw_render_chw.shape()[0] != 3 ||
             corr_render_chw.ndim() != 3 || corr_render_chw.shape()[0] != 3 ||
@@ -2895,7 +2895,7 @@ namespace lfs::training {
         kernels::launch_accumulate_sfm_sky_evidence(
             means_in.ptr<float>(), raw_opacities_in.ptr<float>(), n, view,
             values_.ptr<float>(), degree_, use_res ? &res : nullptr,
-            raw_in.ptr<float>(), corr_in.ptr<float>(), photo,
+            raw_in.ptr<float>(), kernels::FloatImageView(corr_in), photo,
             sd_ptr, fg_bwd_ptr, vm_ptr, ra_ptr, rd_ptr, camera.cam_position_ptr(), up_v,
             reinterpret_cast<uint32_t*>(vis_cnt.ptr<int32_t>()),
             reinterpret_cast<uint32_t*>(sky_cnt.ptr<int32_t>()),

@@ -350,7 +350,7 @@ namespace lfs::training::kernels {
 
         template <typename TargetT>
         __global__ void add_censored_clipping_hinge_kernel(
-            const float* __restrict__ corrected,
+            FloatImageView corrected,
             const TargetT* __restrict__ gt_rgb,
             const float* __restrict__ base_f32,
             const uint8_t* __restrict__ base_u8,
@@ -377,7 +377,7 @@ namespace lfs::training::kernels {
 #pragma unroll
                     for (int c = 0; c < 3; ++c) {
                         const int idx = c * n + p;
-                        const float yh = corrected[idx];
+                        const float yh = corrected.load(static_cast<size_t>(idx));
                         const float gt_c = gt_arr[c];
                         if (yh > gt_c) {
                             local_sum += w * (yh - gt_c);
@@ -391,7 +391,7 @@ namespace lfs::training::kernels {
 #pragma unroll
                     for (int c = 0; c < 3; ++c) {
                         const int idx = c * n + p;
-                        const float yh = corrected[idx];
+                        const float yh = corrected.load(static_cast<size_t>(idx));
                         const float gt_c = gt_arr[c];
                         if (yh < gt_c) {
                             local_sum += w * (gt_c - yh);
@@ -426,7 +426,7 @@ namespace lfs::training::kernels {
 
         template <typename TargetT>
         void launch_censored_hinge(
-            const float* corrected,
+            FloatImageView corrected,
             const TargetT* gt_rgb,
             const float* base_f32,
             const uint8_t* base_u8,
@@ -585,7 +585,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_add_censored_clipping_hinge_f32(
-        const float* corrected,
+        FloatImageView corrected,
         const float* gt_rgb,
         const float* base_f32,
         const uint8_t* base_u8,
@@ -601,7 +601,7 @@ namespace lfs::training::kernels {
     }
 
     void launch_add_censored_clipping_hinge_u8(
-        const float* corrected,
+        FloatImageView corrected,
         const uint8_t* gt_rgb,
         const float* base_f32,
         const uint8_t* base_u8,
