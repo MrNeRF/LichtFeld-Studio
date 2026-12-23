@@ -6875,11 +6875,8 @@ namespace lfs::vis::gui {
     }
 
     static CameraDepthOfField viewportOptics(const RenderSettings& settings, const glm::mat4& view) {
-        CameraDepthOfField effects{.focus_distance = settings.focusDistanceForView(view),
-                                   .pupil_radius = settings.depth_of_field
-                                                       ? settings.focal_length_mm * settings.lens_scene_units_per_meter /
-                                                             (2000.f * settings.aperture_fstop)
-                                                       : 0.0f,
+        CameraDepthOfField effects{.lens = {.focus_distance = settings.focusDistanceForView(view),
+                                            .pupil_radius = settings.depthOfFieldPupilRadius()},
                                    .focal_length_mm = settings.focal_length_mm,
                                    .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
                                    .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
@@ -6968,8 +6965,8 @@ namespace lfs::vis::gui {
             params.scene_upscaler = sceneUpscalerBackendFromId(settings.scene_upscaler)
                                         .value_or(SceneUpscalerBackend::Native);
             const auto* const scene = viewer_->getSceneManager();
-            params.camera_effects_enabled = cameraEffectsNeedDepth(settings) || hasChromaticAberration(settings);
-            if (!export_locked && RenderingManager::viewportCameraEffectsActive(settings, scene)) {
+            params.camera_effects_enabled = RenderingManager::viewportCameraEffectsActive(settings, scene);
+            if (!export_locked && params.camera_effects_enabled) {
                 params.camera_dof = viewportOptics(settings, viewer_->getViewport().getViewMatrix());
             }
             params.background_color = settings.background_color;
@@ -7196,7 +7193,8 @@ namespace lfs::vis::gui {
             LOG_TIMER_THRESHOLD("gui_render.vksplat_completion_wait_submit", 0.25);
             const bool synchronized = completion.semaphore == VK_NULL_HANDLE || completion.value == 0 ||
                                       context.addFrameTimelineWait(completion.semaphore, completion.value,
-                                                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                                                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             return restarted && synchronized;
         }
     } // namespace
@@ -7204,7 +7202,7 @@ namespace lfs::vis::gui {
     bool GuiManager::recordOffscreenViewport(VulkanContext& context, const VulkanContext::Frame& frame,
                                              ViewportInteropService& interop, RenderingManager::VulkanMeshFrame mesh,
                                              const RenderSettings& settings, const glm::mat4& view,
-                                             std::uint32_t render_scale) {
+                                             const CameraOptics& lens, const glm::vec2 aperture_half_extent) {
         if (!bindViewportFrameInterop(context, frame, interop))
             return false;
         VulkanViewportPassParams params{};
@@ -7215,7 +7213,8 @@ namespace lfs::vis::gui {
         params.camera_effects_frame = &frame;
         params.camera_effects_enabled = cameraEffectsNeedDepth(settings) || hasChromaticAberration(settings);
         params.camera_dof = viewportOptics(settings, view);
-        params.camera_dof.render_scale = static_cast<float>(render_scale);
+        params.camera_dof.lens = lens;
+        params.camera_dof.half_extent = aperture_half_extent;
         bindViewportSceneLayers(params, mesh);
         interop.bindViewportParams(params, frame.frame_slot, false, false);
         matchViewportOpticsDepth(params, mesh);

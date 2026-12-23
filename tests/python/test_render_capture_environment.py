@@ -30,12 +30,13 @@ lf.set_camera((0., 0., 4.), (0., 0., 0.))
 """)
 
         def assert_export_rejected(path):
-            _editor(endpoint, f"""try:
-    lf.export_viewport_image({str(path)!r}, width=320, height=240, dof_supersampling=2)
-except ValueError as error:
-    assert "training to finish" in str(error), error
-else:
-    raise AssertionError("Depth of field supersampling unexpectedly succeeded")
+            _editor(endpoint, f"""for options in (dict(dof_supersampling=2), dict(dof_samples=64)):
+    try:
+        lf.export_viewport_image({str(path)!r}, width=320, height=240, **options)
+    except ValueError as error:
+        assert "training to finish" in str(error), error
+    else:
+        raise AssertionError(f"Depth of field export with {{options}} unexpectedly succeeded")
 """)
             assert not path.exists()
 
@@ -587,6 +588,195 @@ except ValueError as exc:
 else:
     raise AssertionError("Orthographic supersampling export was accepted")
 """)
+    assert not rejected.exists()
+
+
+@pytest.fixture
+def aperture_scene(capture_endpoint):
+    _editor(capture_endpoint, """import lichtfeld as lf
+lf.set_orthographic(False)
+lf.set_camera((0, 0, 2), (0, 0, 0))
+s = lf.get_render_settings()
+original = {name: getattr(s, name) for name in (
+    "depth_of_field", "focus_distance", "aperture_fstop", "lens_scene_units_per_meter",
+    "render_scale", "haze_enabled", "haze_mode", "haze_color", "haze_visibility",
+    "haze_strength", "haze_start", "haze_variation")}
+s.depth_of_field = True
+s.focus_distance = 0.6
+s.aperture_fstop = 1.4
+s.lens_scene_units_per_meter = 5.0
+s.haze_enabled = False
+def export(path, **options):
+    lf.export_viewport_image(path, width=320, height=240, include_provenance=False, **options)
+""")
+    yield capture_endpoint
+    _editor(capture_endpoint, "for name, value in original.items(): setattr(s, name, value)")
+
+
+def _aperture_export(endpoint, path, options="dof_samples=64"):
+    from PIL import Image
+
+    result = _tool(endpoint, "editor_run", {
+        "code": f"export({str(path)!r}, {options})", "show_console": False, "timeout_ms": 30000})
+    assert result.get("completed") and result.get("success"), result
+    with Image.open(path) as image:
+        assert image.size == (320, 240)
+        return image.convert("RGB")
+
+
+def test_dof_samples_repeat_exactly_and_keep_the_default_export(aperture_scene, tmp_path):
+    default = _aperture_export(aperture_scene, tmp_path / "default.png", "")
+    _editor(aperture_scene, "calls = []")
+    record = "progress=lambda *step: calls.append(step)"
+    single = _aperture_export(aperture_scene, tmp_path / "single.png", f"dof_samples=1, {record}")
+    assert single.tobytes() == default.tobytes()
+    _editor(aperture_scene, "assert calls == [(1, 1)], calls; calls.clear()")
+
+    sampled = _aperture_export(aperture_scene, tmp_path / "sampled.png", f"dof_samples=64, {record}")
+    _editor(aperture_scene, "assert calls == [(i, 60) for i in range(1, 61)], calls")
+    repeated = _aperture_export(aperture_scene, tmp_path / "repeated.png")
+    assert repeated.tobytes() == sampled.tobytes()
+    assert 0 < _difference(sampled, default) < 10
+    assert _aperture_export(aperture_scene, tmp_path / "after.png", "").tobytes() == default.tobytes()
+
+
+def test_dof_samples_keep_haze_and_the_focus_plane_in_place(aperture_scene, tmp_path):
+    # Every sample moves the principal point. The grid stands in the focus plane, so neither
+    # its pixels nor the haze over them may move or change.
+    _editor(aperture_scene, """s.focus_distance = 2.0
+s.haze_enabled = True
+s.haze_mode = "fog"
+s.haze_color = (0.25, 0.55, 0.9)
+s.haze_visibility = 3
+s.haze_strength = 65
+s.haze_start = 0
+s.haze_variation = 0
+""")
+    single = _aperture_export(aperture_scene, tmp_path / "single.png", "")
+    sampled = _aperture_export(aperture_scene, tmp_path / "sampled.png")
+    assert _difference(sampled, single) < 1.0
+
+
+@pytest.mark.parametrize("finished", [1, 30, 60])
+@pytest.mark.parametrize("stop", ["error", "interrupt"])
+def test_canceled_dof_samples_leave_no_file_and_no_state(aperture_scene, tmp_path, stop, finished):
+    reference = _aperture_export(aperture_scene, tmp_path / "reference.png")
+    canceled = tmp_path / "canceled.png"
+    waiting = tmp_path / "waiting"
+    action = "raise LookupError('stop here')" if stop == "error" else f"open({str(waiting)!r}, 'w').close(); wait()"
+    _tool(aperture_scene, "editor_run", {"show_console": False, "timeout_ms": 0, "code": f"""import time
+def wait():
+    while True:
+        time.sleep(0.01)
+def progress(done, total):
+    if done == {finished}:
+        {action}
+outcome = None
+try:
+    export({str(canceled)!r}, dof_samples=64, progress=progress)
+except (LookupError, KeyboardInterrupt) as error:
+    outcome = type(error).__name__
+"""})
+    if stop == "interrupt":
+        deadline = time.monotonic() + 30
+        while not waiting.exists():
+            assert time.monotonic() < deadline, "The export did not reach the sample"
+            time.sleep(0.02)
+        _tool(aperture_scene, "editor_interrupt")
+    assert _tool(aperture_scene, "editor_wait", {"timeout_ms": 30000})["completed"]
+    expected = "LookupError" if stop == "error" else "KeyboardInterrupt"
+    _editor(aperture_scene, f"assert outcome == {expected!r}, outcome")
+    assert not canceled.exists()
+    assert _aperture_export(aperture_scene, tmp_path / "again.png").tobytes() == reference.tobytes()
+
+
+def test_interrupt_reaches_dof_samples_without_a_progress_callback(aperture_scene, tmp_path):
+    canceled = tmp_path / "canceled.png"
+    started = tmp_path / "started"
+    _tool(aperture_scene, "editor_run", {"show_console": False, "timeout_ms": 0, "code": f"""outcome = None
+try:
+    open({str(started)!r}, "w").close()
+    lf.export_viewport_image({str(canceled)!r}, width=1920, height=1080, dof_supersampling=2, dof_samples=64)
+except KeyboardInterrupt:
+    outcome = "interrupted"
+"""})
+    deadline = time.monotonic() + 30
+    while not started.exists():
+        assert time.monotonic() < deadline, "The script did not start"
+        time.sleep(0.01)
+    _tool(aperture_scene, "editor_interrupt")
+    assert _tool(aperture_scene, "editor_wait", {"timeout_ms": 30000})["completed"]
+    _editor(aperture_scene, "assert outcome == 'interrupted', outcome")
+    assert not canceled.exists()
+
+
+@pytest.mark.parametrize("change,restore", [
+    ("lf.set_node_transform('translucent', moved)", "lf.set_node_transform('translucent', unmoved)"),
+    ("s.render_scale = 0.5", "s.render_scale = original['render_scale']"),
+], ids=["scene", "raster-scale"])
+def test_dof_samples_fail_when_the_view_changes_meanwhile(aperture_scene, tmp_path, change, restore):
+    reference = _aperture_export(aperture_scene, tmp_path / "reference.png")
+    stale = tmp_path / "stale.png"
+    result = _tool(aperture_scene, "editor_run", {"show_console": False, "timeout_ms": 30000, "code": f"""
+unmoved = [1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0, 0, 0, 0, 0, 1.0]
+moved = unmoved[:12] + [0.1, 0, 0, 1.0]
+def progress(done, total):
+    if done == 30:
+        {change}
+try:
+    export({str(stale)!r}, dof_samples=64, progress=progress)
+except RuntimeError as error:
+    assert "changed during the export" in str(error), error
+else:
+    raise AssertionError("A stale export succeeded")
+finally:
+    {restore}
+"""})
+    assert result.get("completed") and result.get("success"), result
+    assert not stale.exists()
+    _image(aperture_scene) # Draws the restored view, whose height sets the raster scale.
+    assert _aperture_export(aperture_scene, tmp_path / "again.png").tobytes() == reference.tobytes()
+
+
+def test_dof_samples_reject_unsupported_requests(aperture_scene, tmp_path):
+    rejected = tmp_path / "rejected.png"
+    _editor(aperture_scene, f"""def rejects(kind, message, **options):
+    try:
+        export({str(rejected)!r}, **options)
+    except kind as error:
+        assert message in str(error), error
+    else:
+        raise AssertionError(f"{{options}} was accepted")
+for samples in (-1, 0, 2, 32, 60, 128):
+    rejects(ValueError, "1 or 64", dof_samples=samples)
+rejects(TypeError, "", dof_samples=64, progress=3)
+rejects(ValueError, "opaque export", dof_samples=64, transparent=True)
+s.depth_of_field = False
+rejects(ValueError, "active depth of field", dof_samples=64)
+s.depth_of_field = True
+lf.set_orthographic(True)
+rejects(ValueError, "active depth of field", dof_samples=64)
+lf.set_orthographic(False)
+
+import threading
+finished = threading.Event()
+failure = []
+def on_viewer_thread(delta):
+    lf.stop_animation()
+    try:
+        rejects(ValueError, "must run in a script", dof_samples=64)
+    except BaseException as error:
+        failure.append(error)
+    finished.set()
+lf.on_frame(on_viewer_thread)
+assert finished.wait(5)
+assert not failure, failure
+""")
+    _settings(aperture_scene, split_view_mode=3)
+    try:
+        _editor(aperture_scene, 'rejects(ValueError, "single viewport", dof_samples=64)')
+    finally:
+        _settings(aperture_scene, split_view_mode=0)
     assert not rejected.exists()
 
 

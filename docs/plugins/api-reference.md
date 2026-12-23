@@ -392,7 +392,7 @@ builds its bundled dependency from these canonical sources.
 | `get_current_view(panel="main")` | `ViewInfo or None`       | Current camera view        |
 | `get_viewport_render()` | `ViewportRender or None` | Latest cached CPU-visible capture (no forced readback)     |
 | `capture_viewport()` | `ViewportRender or None` | Explicit readback and clone for background use      |
-| `export_viewport_image(path, format='', width=0, height=0, transparent=False, jpeg_quality=95, include_provenance=True)` | `dict` | Export active viewport to PNG/JPEG (`include_provenance=False` still embeds a minimal build stamp) |
+| `export_viewport_image(path, format='', width=0, height=0, transparent=False, jpeg_quality=95, include_provenance=True, dof_supersampling=1, dof_samples=1, progress=None)` | `dict` | Export active viewport to PNG/JPEG (`include_provenance=False` still embeds a minimal build stamp) |
 | `look_at(eye, target, up=(0,1,0))`                    | `(Tensor, Tensor)` | Compute `(rotation, translation)` for rendering |
 | `render_view(rotation, translation, width, height, fov=60, bg_color=None, with_depth=False, depth_mode='median')` | `Tensor \| tuple \| None` | Render active scene from camera |
 | `render_view_u8(rotation, translation, width, height, fov=60, bg_color=None, orthographic=None, ortho_scale=None)` | `Tensor \| None` | Render active scene as CPU uint8 RGB |
@@ -409,6 +409,18 @@ builds its bundled dependency from these canonical sources.
 `(image, depth)` with CPU float depth `[H,W]`. `bg_color` is accepted for
 compatibility, but the Vulkan preview uses the current render settings.
 A missing visualizer/capture is represented by `None`.
+
+`export_viewport_image()` can refine depth of field. `dof_supersampling` (1 to 4)
+renders at a multiple of the output size. `dof_samples=64` averages 60 renders
+from an 8x8 grid over the lens aperture, so it also shows what is hidden behind
+blurred edges; `1` blurs a single render, like the viewport. Both need an opaque
+export with active depth of field in one supported viewport and no training in
+progress. Run `dof_samples=64` from a script, not from a panel callback. The
+viewport stays responsive, and Stop ends the export. Editing the scene, playing a
+timeline or resizing the viewport meanwhile raises an error, and no file is
+written. `progress(finished, total)` runs after every render, and an exception
+from it cancels the export. Blur circles below 8 output pixels in radius can keep
+a faint pattern.
 
 `render_lightfield_view_u8()` uses parallel perspective cameras with a horizontal
 principal-point offset (`shift_x`, in pixels). Its finite clipping distances must

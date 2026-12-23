@@ -927,6 +927,25 @@ namespace lfs::vis {
         return static_cast<float>(target_height) / source_height;
     }
 
+    RenderingManager::OffscreenRevision RenderingManager::offscreenRevision(const SceneManager& scene_manager,
+                                                                            const int target_height,
+                                                                            const int reference_height) const {
+        const auto& scene = scene_manager.getScene();
+        std::lock_guard lock(settings_mutex_);
+        return {.render_generation = scene.renderGeneration(),
+                .selection_generation = scene.selectionGeneration(),
+                .replacement_epoch = scene.replacementEpoch(),
+                .custom_effect_generation = custom_effect_generation_,
+                .scene_time = scene_time_,
+                .temporal_seconds = temporal_splat_seconds_,
+                .temporal_previews = temporal_preview_times_,
+                .reveal = sequencer_reveal_,
+                .custom_reveal = sequencer_custom_reveal_,
+                .environment_map = environment_map_path_,
+                .skybox = scene_manager.learnedSkyboxVisible() ? learned_skybox_ : nullptr,
+                .rasterization_scale = exportRasterizationScale(target_height, reference_height)};
+    }
+
     std::optional<float> RenderingManager::exportOrthoScale(const std::optional<float> scale,
                                                             const int target_height,
                                                             const int reference_height) const {

@@ -3155,6 +3155,7 @@ namespace lfs::vis {
             .render_size = render_size,
             .viewport_pos = {0, 0},
             .ortho_reference_height = ortho_reference_height,
+            .intrinsics_override = context.intrinsics_override,
             .frame_dirty = frame_dirty,
             .training_active = is_training,
             .has_learned_skybox = has_learned_skybox,

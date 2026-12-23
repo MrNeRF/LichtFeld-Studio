@@ -2,44 +2,11 @@
  *
  * SPDX-License-Identifier: GPL-3.0-or-later */
 #version 450
+#extension GL_GOOGLE_include_directive : require
+#define LFS_CAMERA_ATMOSPHERE
+#include "camera_optics.glsl"
 
 layout(location = 0) out vec4 FragColor;
-layout(set = 0, binding = 0) uniform sampler2D scene_color;
-layout(set = 0, binding = 1) uniform sampler2D framebuffer_depth;
-layout(set = 0, binding = 2) uniform sampler2D splat_depth;
-
-layout(push_constant) uniform Optics {
-    ivec2 origin;
-    ivec2 extent;
-    vec4 depth_uv;
-    vec4 optics; // inverse focus, pupil radius times focal length in pixels, near, far
-    uint flags; // bit 0: linear splat depth available, bit 1: flip depth Y, bit 2: sRGB attachment, bit 3: chromatic pass, bit 4: atmosphere pass
-    float render_scale;
-    vec2 chromatic;
-    vec4 air; // Display color and strength.
-    vec4 atmosphere; // Clear distance, signed reciprocal range, bank scale, turbulence.
-    vec4 camera_rotation;
-    vec4 atmosphere_origin; // Camera position relative to the wind, in range units; variation.
-} pc;
-
-ivec2 valid_pixel(ivec2 p) {
-    return clamp(p, ivec2(0), pc.extent - 1);
-}
-
-float reciprocal_depth(ivec2 p) {
-    p = valid_pixel(p);
-    float d = texelFetch(framebuffer_depth, pc.origin + p, 0).r;
-    float q = d < 1.0 ? mix(1.0 / pc.optics.z, 1.0 / pc.optics.w, d) : 0.0;
-    if ((pc.flags & 1u) != 0u) {
-        vec2 uv = (vec2(p) + 0.5) / vec2(pc.extent);
-        if ((pc.flags & 2u) != 0u)
-            uv.y = 1.0 - uv.y;
-        float z = texture(splat_depth, min(uv * pc.depth_uv.xy, pc.depth_uv.zw)).r;
-        if (z > 0.0 && z < 1e9)
-            q = max(q, 1.0 / z);
-    }
-    return q;
-}
 
 vec3 to_light(vec3 c) {
     return (pc.flags & 4u) != 0u ? c : pow(max(c, vec3(0)), vec3(2.2));
@@ -47,57 +14,6 @@ vec3 to_light(vec3 c) {
 
 vec3 to_display(vec3 c) {
     return (pc.flags & 4u) != 0u ? c : pow(max(c, vec3(0)), vec3(1.0 / 2.2));
-}
-
-float signed_circle(float q) {
-    return pc.optics.y * (pc.optics.x - q);
-}
-
-const int taps = 24;
-
-float separation_weight(float separation, float center_coc, float sample_coc) {
-    // When both surfaces are defocused toward the camera, their blur disks
-    // overlap. Relax the depth test relative to the smaller disk's radius.
-    // A sharp surface or a sample on the far side keeps the original test.
-    float shared_radius = max(0.0, min(-center_coc, -sample_coc));
-    float tolerance_scale = max(1.0, shared_radius);
-    return smoothstep(0.5, 2.5, separation / tolerance_scale);
-}
-
-float local_blur_circle(ivec2 p, float coc, float limit) {
-    if (coc >= -4.0)
-        return coc;
-
-    // The median depth can switch layers in one pixel. Smooth the local
-    // kernel width over a few pixels only where both layers are blurred.
-    // Keep the sample positions fixed during a focus pull.
-    int span = max(1, int(round(4.0 * pc.render_scale)));
-    const ivec2 axes[4] = ivec2[](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
-    float total = coc;
-    float weights = 1.0;
-    for (int i = 0; i < 4; ++i) {
-        float sample_coc = clamp(signed_circle(reciprocal_depth(p + span * axes[i])), -limit, limit);
-        float weight = smoothstep(4.0, 8.0, min(-coc, -sample_coc));
-        total += weight * sample_coc;
-        weights += weight;
-    }
-    return total / weights;
-}
-
-void accumulate_local(ivec2 p, float center_coc, float limit, float fraction,
-                      inout vec3 sum, inout float weights) {
-    // Compare the circles actually rendered, so surfaces with the same
-    // capped blur do not form a sharp depth boundary.
-    float sample_coc = clamp(signed_circle(reciprocal_depth(p)), -limit, limit);
-    float delta = sample_coc - center_coc;
-    // Far blur excludes nearer surfaces. Near blur also excludes farther
-    // surfaces, whose colour would otherwise leak into the foreground rim.
-    float separation = center_coc < 0.0 ? abs(delta) : -delta;
-    float weight = fraction * (1.0 - separation_weight(separation, center_coc, sample_coc));
-    if (weight > 0.0) {
-        sum += weight * to_light(texelFetch(scene_color, valid_pixel(p), 0).rgb);
-        weights += weight;
-    }
 }
 
 float scene_channel_light(ivec2 p, int channel) {
@@ -151,7 +67,7 @@ float bank_noise(vec3 p) {
 }
 
 vec3 camera_atmosphere(ivec2 pixel, vec3 color) {
-    vec2 offset = (vec2(pixel) + 0.5 - 0.5 * vec2(pc.extent)) / pc.optics.y;
+    vec2 offset = (vec2(pixel) + 0.5 - 0.5 * vec2(pc.extent) - pc.chromatic) / pc.optics.y;
     vec3 eye_ray = normalize(vec3(offset.x, -offset.y, -1.0));
     float q = reciprocal_depth(pixel);
     // A background ray spans the whole bank and reaches full opacity.
@@ -209,68 +125,4 @@ void main() {
         FragColor = vec4(lateral_chromatic_aberration(p, center.rgb), center.a);
         return;
     }
-    // Express the optics and transition thresholds in final output pixels.
-    float limit = clamp(float(pc.extent.y) / pc.render_scale * 0.035, 8.0, 64.0);
-    float q = reciprocal_depth(p);
-    float coc = clamp(signed_circle(q), -limit, limit);
-    float local_coc = local_blur_circle(p, coc, limit);
-    vec3 base = to_light(center.rgb);
-    vec3 far_sum = base;
-    float far_weight = 1.0;
-    vec3 near_sum = vec3(0.0);
-    float near_weight = 0.0;
-
-    // Fixed disk samples remain stable when neither camera nor focus changes.
-    // The local gather uses depth to keep sharp nearer colours out of far blur.
-    // The wider gather lets foreground blur extend over a sharp background.
-    const float golden_angle = 2.39996323;
-    const mat2 rotate = mat2(cos(golden_angle), sin(golden_angle),
-                             -sin(golden_angle), cos(golden_angle));
-    vec2 direction = vec2(cos(0.5 * golden_angle), sin(0.5 * golden_angle));
-    // Keep the tap positions fixed through a focus pull. Each tap represents
-    // an area of the search disk, so filter its edge over that footprint.
-    float near_limit = min(pc.optics.y / pc.optics.z, limit);
-    float footprint = max(0.75, near_limit / sqrt(float(taps)));
-    for (int i = 0; i < taps; ++i) {
-        vec2 disk = sqrt((float(i) + 0.5) / float(taps)) * direction;
-        direction = rotate * direction;
-        if (abs(coc) > 0.5) {
-            // Interpolate along the dominant axis of each ray. Weight and
-            // normalise each texel separately so interpolation cannot cross
-            // a silhouette rejected by the depth test.
-            vec2 offset = disk * (abs(local_coc) * pc.render_scale);
-            bool horizontal = abs(disk.x) >= abs(disk.y);
-            float axis = horizontal ? offset.x : offset.y;
-            ivec2 step_axis = horizontal ? ivec2(1, 0) : ivec2(0, 1);
-            ivec2 sample_p = p + (horizontal ? ivec2(int(floor(axis)), int(round(offset.y)))
-                                             : ivec2(int(round(offset.x)), int(floor(axis))));
-            float fraction = fract(axis);
-            accumulate_local(sample_p, local_coc, limit, 1.0 - fraction, far_sum, far_weight);
-            accumulate_local(sample_p + step_axis, local_coc, limit, fraction, far_sum, far_weight);
-        }
-
-        if (near_limit <= 0.5)
-            continue;
-        vec2 offset = disk * (near_limit * pc.render_scale);
-        ivec2 source = valid_pixel(p + ivec2(round(offset)));
-        float source_coc = clamp(signed_circle(reciprocal_depth(source)), -limit, limit);
-        float radius = max(-source_coc, 0.0);
-        float distance_px = length(vec2(source - p)) / pc.render_scale;
-        float coverage = smoothstep(distance_px - footprint, distance_px + footprint, radius) *
-                         smoothstep(0.5, 2.0, radius) *
-                         separation_weight(coc - source_coc, coc, source_coc);
-        if (coverage > 0.0) {
-            float weight = coverage * min(4.0, near_limit * near_limit / max(radius * radius, 1.0));
-            near_sum += weight * to_light(texelFetch(scene_color, source, 0).rgb);
-            near_weight += weight;
-        }
-    }
-
-    float amount = smoothstep(0.5, 2.0, abs(coc));
-    vec3 result = mix(base, far_sum / far_weight, amount);
-    if (near_weight > 0.0) {
-        float alpha = clamp(near_weight / float(taps), 0.0, 1.0);
-        result = mix(result, near_sum / near_weight, alpha);
-    }
-    FragColor = vec4(to_display(result), center.a);
 }

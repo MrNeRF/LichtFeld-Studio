@@ -125,6 +125,20 @@ TEST(ViewportTest, SplitViewPixelCentersDoNotStretchWithPanelWidth) {
     }
 }
 
+TEST(ViewportTest, OffAxisIntrinsicsReachTheSplatRequest) {
+    constexpr glm::ivec2 size{1000, 600};
+    Viewport viewport(size.x, size.y);
+    const lfs::rendering::CameraIntrinsics off_axis{900.0f, 900.0f, 512.0f, 291.0f};
+    lfs::vis::FrameContext ctx{.viewport = viewport, .settings = {}, .render_size = size};
+    EXPECT_FALSE(lfs::vis::buildViewportRenderRequest(ctx, size).frame_view.intrinsics_override);
+    ctx.intrinsics_override = off_axis;
+    const auto intrinsics = lfs::vis::buildViewportRenderRequest(ctx, size).frame_view.getCameraIntrinsics();
+    EXPECT_EQ(intrinsics.focal_x, off_axis.focal_x);
+    EXPECT_EQ(intrinsics.focal_y, off_axis.focal_y);
+    EXPECT_EQ(intrinsics.center_x, off_axis.center_x);
+    EXPECT_EQ(intrinsics.center_y, off_axis.center_y);
+}
+
 TEST(ViewportTest, NodeComparisonClippedRequestKeepsFullViewportCamera) {
     constexpr glm::ivec2 full_size{1000, 600};
     constexpr float split_position = 0.5f;

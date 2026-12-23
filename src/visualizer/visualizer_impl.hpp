@@ -17,6 +17,7 @@
 #include "internal/viewport.hpp"
 #include "project/project_lifecycle.hpp"
 #include "project/session_state.hpp"
+#include "rendering/camera_optics.hpp"
 #include "rendering/rendering.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
@@ -37,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -81,6 +83,21 @@ namespace lfs::vis {
         class ScaleDistanceTool;
         class SelectionTool;
     } // namespace tools
+
+    // A still export averaged over one or more aperture samples. It copies the view
+    // and settings and holds no Vulkan handles, so any thread may destroy it.
+    struct ApertureExport {
+        RenderSettings settings;
+        Viewport viewport; // Unshifted, in render pixels.
+        CameraOptics lens{};
+        std::vector<ApertureSample> samples{{.weight = 1.0f}}; // One sample at the center is the whole pupil.
+        glm::ivec2 size{0};
+        int reference_height = 0;
+        RenderingManager::OffscreenRevision revision{};
+        std::set<std::size_t> frame_slots{};
+        std::vector<glm::vec3> light{}; // Linear sum at the output size.
+        core::Tensor image{};           // The capture itself, when nothing is averaged.
+    };
 
     class LFS_VIS_API VisualizerImpl : public Visualizer {
         friend class SequencerFrameDemandTest_PropagatesPlaybackStreamAndPreviewDemand_Test;
@@ -251,6 +268,15 @@ namespace lfs::vis {
             return job_registry_;
         }
         [[nodiscard]] std::shared_ptr<core::Tensor> captureOffscreenViewport(const ExportImageRequest& export_request, int supersampling) override;
+        // The steps of that capture, on the viewer thread. Sampling the aperture takes one render
+        // per sample, which the caller posts one by one so that the viewer stays responsive.
+        // Null when the composited path is ineligible.
+        [[nodiscard]] std::unique_ptr<ApertureExport> beginApertureExport(const ExportImageRequest& export_request,
+                                                                          int supersampling, bool sample_aperture);
+        // False when the composited path cannot draw the scene. The caller releases the export, also after an error.
+        [[nodiscard]] bool renderApertureSample(ApertureExport& aperture, std::size_t index);
+        [[nodiscard]] core::Tensor encodeApertureExport(ApertureExport& aperture) const;
+        void releaseApertureExport(const ApertureExport& aperture);
         const Viewport& getViewport() const { return viewport_; }
         Viewport& getViewport() { return viewport_; }
         [[nodiscard]] lfs::Result<
@@ -780,6 +806,7 @@ namespace lfs::vis {
         std::unique_ptr<InputController> input_controller_;
         std::unique_ptr<RenderingManager> rendering_manager_;
         std::unique_ptr<ViewportInteropService> offscreen_interop_;
+        void requireUnchangedView(const ApertureExport& aperture) const;
         DemandToken gui_animation_demand_;
         DemandToken python_animation_demand_;
         DemandToken atmosphere_animation_demand_;

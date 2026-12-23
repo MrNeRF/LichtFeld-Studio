@@ -24,6 +24,9 @@ namespace {
         return reinterpret_cast<VkCommandBuffer>(id);
     }
 
+    constexpr VkPipelineStageFlags2 kSampledReadStages =
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
     thread_local std::vector<VkImageMemoryBarrier2> g_captured_barriers;
 
     VKAPI_ATTR void VKAPI_CALL capturePipelineBarrier2(VkCommandBuffer /*commandBuffer*/,
@@ -115,14 +118,14 @@ TEST(VulkanImageTracker, ReaderAccumulationSameLayoutThenWriteUnionsReaders) {
     g_captured_barriers.clear();
 
     // Second reader at the SAME layout via explicit-scope overload (early-return accumulates).
-    constexpr VulkanImageBarrierTracker::AccessScope compute_read{
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+    constexpr VulkanImageBarrierTracker::AccessScope vertex_read{
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
         VK_ACCESS_2_SHADER_READ_BIT,
     };
     tracker.transitionImage(cmd, image, /*generation=*/1, VK_IMAGE_ASPECT_COLOR_BIT,
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                             /*source=*/{},
-                            compute_read);
+                            vertex_read);
     EXPECT_TRUE(g_captured_barriers.empty()) << "same-layout second reader must not emit a barrier";
 
     // Write transition: src must be the UNION of both readers.
@@ -133,7 +136,7 @@ TEST(VulkanImageTracker, ReaderAccumulationSameLayoutThenWriteUnionsReaders) {
     ASSERT_EQ(g_captured_barriers.size(), 1u);
     const auto& barrier = g_captured_barriers[0];
     EXPECT_EQ(barrier.srcStageMask,
-              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+              kSampledReadStages | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
     EXPECT_EQ(barrier.srcAccessMask, VK_ACCESS_2_SHADER_READ_BIT);
 }
 
@@ -151,12 +154,12 @@ TEST(VulkanImageTracker, ExplicitScopeWriteAfterReadUsesCallerSrcVerbatim) {
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
     // Same-layout second reader accumulates under reader_*.
-    constexpr VulkanImageBarrierTracker::AccessScope compute_read{
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+    constexpr VulkanImageBarrierTracker::AccessScope vertex_read{
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
         VK_ACCESS_2_SHADER_READ_BIT,
     };
     tracker.transitionImage(cmd, image, /*generation=*/1, VK_IMAGE_ASPECT_COLOR_BIT,
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, {}, compute_read);
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, {}, vertex_read);
 
     g_captured_barriers.clear();
     constexpr VulkanImageBarrierTracker::AccessScope empty_external_src{};
@@ -208,12 +211,12 @@ TEST(VulkanImageTracker, ReadLayoutTransitionWaitsOnPriorReaders) {
     tracker.transitionImage(cmd, image, /*generation=*/1, VK_IMAGE_ASPECT_COLOR_BIT,
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-    constexpr VulkanImageBarrierTracker::AccessScope compute_read{
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+    constexpr VulkanImageBarrierTracker::AccessScope vertex_read{
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
         VK_ACCESS_2_SHADER_READ_BIT,
     };
     tracker.transitionImage(cmd, image, /*generation=*/1, VK_IMAGE_ASPECT_COLOR_BIT,
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, {}, compute_read);
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, {}, vertex_read);
 
     g_captured_barriers.clear();
     tracker.transitionImage(cmd, image, /*generation=*/1, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -221,7 +224,7 @@ TEST(VulkanImageTracker, ReadLayoutTransitionWaitsOnPriorReaders) {
 
     ASSERT_EQ(g_captured_barriers.size(), 1u);
     EXPECT_EQ(g_captured_barriers[0].srcStageMask,
-              VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
+              kSampledReadStages | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT);
     EXPECT_EQ(g_captured_barriers[0].srcAccessMask, VK_ACCESS_2_SHADER_READ_BIT);
 }
 
@@ -238,12 +241,12 @@ TEST(VulkanImageTracker, LayoutTransitionResetsReaderAccumulation) {
     tracker.transitionImage(cmd, image, /*generation=*/1, VK_IMAGE_ASPECT_COLOR_BIT,
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
-    constexpr VulkanImageBarrierTracker::AccessScope compute_read{
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+    constexpr VulkanImageBarrierTracker::AccessScope vertex_read{
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
         VK_ACCESS_2_SHADER_READ_BIT,
     };
     tracker.transitionImage(cmd, image, /*generation=*/1, VK_IMAGE_ASPECT_COLOR_BIT,
-                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, {}, compute_read);
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, {}, vertex_read);
 
     tracker.transitionImage(cmd, image, /*generation=*/1, VK_IMAGE_ASPECT_COLOR_BIT,
                             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -257,8 +260,36 @@ TEST(VulkanImageTracker, LayoutTransitionResetsReaderAccumulation) {
     EXPECT_EQ(barrier.srcStageMask, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
     EXPECT_EQ(barrier.srcAccessMask, VK_ACCESS_2_TRANSFER_READ_BIT);
     EXPECT_EQ(barrier.srcStageMask &
-                  (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT),
+                  (kSampledReadStages | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT),
               0u);
+}
+
+// Catches: compute reads of the scene depth missing from the barrier before or after sampling.
+TEST(VulkanImageTracker, SampledDepthSynchronizesComputeAndFragmentReads) {
+    VulkanImageBarrierTracker tracker;
+    installCapture(tracker);
+    const VkImage image = fakeImage(0x1008);
+    const VkCommandBuffer cmd = fakeCmd();
+
+    tracker.registerImage(image, /*generation=*/1, VK_IMAGE_ASPECT_DEPTH_BIT,
+                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    tracker.transitionImage(cmd, image, /*generation=*/1, VK_IMAGE_ASPECT_DEPTH_BIT,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    tracker.transitionImage(cmd, image, /*generation=*/1, VK_IMAGE_ASPECT_DEPTH_BIT,
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+
+    constexpr VkPipelineStageFlags2 depth_tests =
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    ASSERT_EQ(g_captured_barriers.size(), 2u);
+    const auto& to_sampled = g_captured_barriers[0];
+    EXPECT_EQ(to_sampled.srcStageMask, depth_tests);
+    EXPECT_EQ(to_sampled.srcAccessMask, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    EXPECT_EQ(to_sampled.dstStageMask, kSampledReadStages);
+    EXPECT_EQ(to_sampled.dstAccessMask, VK_ACCESS_2_SHADER_READ_BIT);
+    const auto& to_attachment = g_captured_barriers[1];
+    EXPECT_EQ(to_attachment.srcStageMask, kSampledReadStages);
+    EXPECT_EQ(to_attachment.srcAccessMask, VK_ACCESS_2_SHADER_READ_BIT);
+    EXPECT_EQ(to_attachment.dstStageMask, depth_tests);
 }
 
 // G9 note (spec §5.3): compose content-generation must not key tracker calls — production

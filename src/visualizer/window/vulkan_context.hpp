@@ -310,7 +310,7 @@ namespace lfs::vis {
         [[nodiscard]] LFS_VIS_API bool beginOffscreenFrame(VkExtent2D extent, const VkClearValue& clear_value, Frame& frame);
         void discardOffscreenFrame();
         [[nodiscard]] bool validateOffscreenCapture(bool require_depth) const;
-        [[nodiscard]] bool fitsOffscreenCaptureAttachments(VkExtent2D extent) const;
+        [[nodiscard]] bool fitsOffscreenCaptureAttachments(VkExtent2D extent, std::uint64_t effect_scratch_bytes) const;
         // Dynamic rendering must be closed while external-image layout barriers
         // are recorded. These helpers bracket that interop window.
         [[nodiscard]] LFS_VIS_API bool finishActiveRendering(VkCommandBuffer command_buffer);
@@ -334,7 +334,7 @@ namespace lfs::vis {
         [[nodiscard]] LFS_VIS_API bool recordSceneCapture(VkCommandBuffer command_buffer,
                                                           const Frame& frame);
         [[nodiscard]] LFS_VIS_API std::expected<WindowCapture, std::string> captureAndEndActiveFrameRgba(
-            bool scene_before_overlays = false);
+            bool scene_before_overlays = false, bool keep_offscreen_targets = false);
         [[nodiscard]] bool waitForNextFrameSlot();
         [[nodiscard]] bool waitForCurrentFrameSlot();
         [[nodiscard]] LFS_VIS_API bool waitForSubmittedFrames();

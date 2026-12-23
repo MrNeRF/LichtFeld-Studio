@@ -50,6 +50,16 @@ target_include_directories(lichtfeld_camera_pose_math_tests PRIVATE ${CMAKE_SOUR
 target_link_libraries(lichtfeld_camera_pose_math_tests PRIVATE GTest::gtest_main)
 add_test(NAME lichtfeld.camera_pose_math COMMAND lichtfeld_camera_pose_math_tests)
 set_tests_properties(lichtfeld.camera_pose_math PROPERTIES LABELS "cpu;camera" TIMEOUT 30)
+add_executable(lichtfeld_camera_optics_tests test_camera_optics.cpp)
+target_compile_features(lichtfeld_camera_optics_tests PRIVATE cxx_std_23)
+target_include_directories(lichtfeld_camera_optics_tests PRIVATE
+    ${CMAKE_SOURCE_DIR}/src/rendering/include
+    ${CMAKE_SOURCE_DIR}/src/visualizer
+)
+target_compile_definitions(lichtfeld_camera_optics_tests PRIVATE PROJECT_ROOT_PATH="${CMAKE_SOURCE_DIR}")
+target_link_libraries(lichtfeld_camera_optics_tests PRIVATE GTest::gtest_main glm::glm)
+add_test(NAME lichtfeld.camera_optics COMMAND lichtfeld_camera_optics_tests)
+set_tests_properties(lichtfeld.camera_optics PROPERTIES LABELS "cpu;camera" TIMEOUT 30)
 add_executable(lichtfeld_collision_preview_upload_tests test_collision_preview_upload.cpp)
 target_compile_features(lichtfeld_collision_preview_upload_tests PRIVATE cxx_std_23)
 target_include_directories(lichtfeld_collision_preview_upload_tests PRIVATE ${CMAKE_SOURCE_DIR}/src/visualizer)
@@ -1079,6 +1089,7 @@ set(TEST_FILES
     test_point_cloud_selection_overlay.cpp
     test_point_cloud_render_cache_oracle.cpp
     test_viewport_grid.cpp
+    test_camera_effects_pass.cpp
     test_theme_registry.cpp
     test_viewport.cpp
     test_navigation_up_axis.cpp

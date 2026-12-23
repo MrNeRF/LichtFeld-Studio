@@ -72,10 +72,12 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <tbb/parallel_for.h>
 #include <unordered_map>
 #include <utility>
 #ifdef _WIN32
@@ -3244,6 +3246,22 @@ namespace lfs::vis {
     }
 
     std::shared_ptr<core::Tensor> VisualizerImpl::captureOffscreenViewport(const ExportImageRequest& export_request, const int supersampling) {
+        const auto aperture = beginApertureExport(export_request, supersampling, false);
+        if (!aperture)
+            return {};
+        bool rendered = false;
+        try {
+            rendered = renderApertureSample(*aperture, 0);
+        } catch (...) {
+            releaseApertureExport(*aperture);
+            throw;
+        }
+        releaseApertureExport(*aperture);
+        return rendered ? std::make_shared<core::Tensor>(encodeApertureExport(*aperture)) : nullptr;
+    }
+
+    std::unique_ptr<ApertureExport> VisualizerImpl::beginApertureExport(const ExportImageRequest& export_request,
+                                                                        const int supersampling, const bool sample_aperture) {
         if (supersampling < 1 || supersampling > 4)
             throw std::invalid_argument("dof_supersampling must be between 1 and 4");
         const glm::ivec2 size{export_request.width, export_request.height};
@@ -3257,7 +3275,7 @@ namespace lfs::vis {
         auto* const context = window_manager_->getVulkanContext();
         auto settings = rendering_manager_->getSettings();
         if (!context ||
-            (supersampling != 1 && !settings.depth_of_field) ||
+            ((supersampling != 1 || sample_aperture) && !settings.depth_of_field) ||
             !RenderingManager::viewportCameraEffectsActive(settings, scene_manager_.get())) {
             return {};
         }
@@ -3274,113 +3292,178 @@ namespace lfs::vis {
             static_cast<std::uint32_t>(size.x) > properties.limits.maxFramebufferWidth / scale ||
             static_cast<std::uint32_t>(size.y) > properties.limits.maxFramebufferHeight / scale)
             throw std::invalid_argument("Offscreen viewport dimensions exceed the Vulkan limits");
-        const glm::ivec2 render_size = size * supersampling;
-        if (!context->fitsOffscreenCaptureAttachments({static_cast<std::uint32_t>(render_size.x),
-                                                       static_cast<std::uint32_t>(render_size.y)})) {
-            throw std::invalid_argument(std::format("Offscreen viewport {} x {} exceeds the available Vulkan memory budget",
-                                                    render_size.x, render_size.y));
+        const VkExtent2D render_extent{static_cast<std::uint32_t>(size.x) * scale, static_cast<std::uint32_t>(size.y) * scale};
+        const DofSchedule dof_schedule(static_cast<std::uint32_t>(size.y));
+        std::uint64_t dof_scratch_bytes =
+            settings.depth_of_field ? dof_schedule.scratchBytes(static_cast<std::uint32_t>(size.x), static_cast<std::uint32_t>(size.y))
+                                    : 0;
+        if (sample_aperture) {
+            // The samples rotate through every frame slot, each with its own scratch and scene copy.
+            const std::uint64_t scene_copy_bytes = std::uint64_t{4} * render_extent.width * render_extent.height;
+            dof_scratch_bytes += (context->framesInFlight() - 1) * (dof_scratch_bytes + scene_copy_bytes);
         }
-        if (!context->waitForSubmittedFrames())
-            throw std::runtime_error("Unable to retire Vulkan frames before the offscreen export");
-        offscreen_interop_.reset();
+        if (!context->fitsOffscreenCaptureAttachments(render_extent, dof_scratch_bytes)) {
+            throw std::invalid_argument(std::format("Offscreen viewport {} x {} exceeds the available Vulkan memory budget",
+                                                    render_extent.width, render_extent.height));
+        }
 
         if (std::isfinite(export_request.focal_length_mm) && export_request.focal_length_mm > 0.0f)
             settings.focal_length_mm = export_request.focal_length_mm;
         if (export_request.mode == ExportPostProcessMode::Opaque)
             settings.environment_mode = EnvironmentBackgroundMode::SolidColor;
-        auto viewport = viewport_;
-        viewport.setViewMatrix(export_request.rotation, export_request.translation);
-        viewport.windowSize = render_size;
-        viewport.frameBufferSize = render_size;
+        auto aperture = std::make_unique<ApertureExport>(ApertureExport{
+            .settings = settings,
+            .viewport = viewport_,
+            .size = size,
+            .reference_height = export_request.reference_height});
+        const glm::ivec2 render_size = size * supersampling;
+        aperture->viewport.setViewMatrix(export_request.rotation, export_request.translation);
+        aperture->viewport.windowSize = render_size;
+        aperture->viewport.frameBufferSize = render_size;
+        rendering::FrameView view;
+        view.size = render_size;
+        view.focal_length_mm = settings.focal_length_mm;
+        aperture->lens = {.focus_distance = settings.focusDistanceForView(aperture->viewport.getViewMatrix()),
+                          .pupil_radius = settings.depthOfFieldPupilRadius(),
+                          .intrinsics = view.getCameraIntrinsics(),
+                          .output_scale = static_cast<float>(scale)};
+        if (sample_aperture) {
+            const auto& samples = apertureLattice();
+            aperture->samples.assign(samples.begin(), samples.end());
+            constexpr float largest_cell = 0.125f; // Half extent of a full lattice cell, in pupil radii.
+            const float background_radius = aperture->lens.circleOfConfusion(std::numeric_limits<float>::infinity()) / aperture->lens.output_scale;
+            if (largest_cell * background_radius > dof_schedule.radius_limit)
+                LOG_WARN("Depth of field export: the background blur of {:.0f} pixels is too wide to fill evenly", background_radius);
+        }
+        aperture->revision = rendering_manager_->offscreenRevision(*scene_manager_, render_size.y, aperture->reference_height);
+        return aperture;
+    }
+
+    void VisualizerImpl::requireUnchangedView(const ApertureExport& aperture) const {
+        if (aperture.samples.size() == 1)
+            return; // A single render cannot disagree with another one.
+        if (vr_active_ || !RenderingManager::viewportCameraEffectsActive(aperture.settings, scene_manager_.get()) ||
+            rendering_manager_->offscreenRevision(*scene_manager_, aperture.viewport.windowSize.y, aperture.reference_height) != aperture.revision)
+            throw std::runtime_error("The scene, playback time or viewport size changed during the export");
+    }
+
+    bool VisualizerImpl::renderApertureSample(ApertureExport& aperture, const std::size_t index) {
+        requireUnchangedView(aperture);
+        auto* const context = window_manager_->getVulkanContext();
+        if (!context->waitForSubmittedFrames())
+            throw std::runtime_error("Unable to retire Vulkan frames before the offscreen export");
+        offscreen_interop_.reset();
+
+        const auto& sample = aperture.samples.at(index);
+        const bool several = aperture.samples.size() > 1;
+        const glm::ivec2 render_size = aperture.viewport.windowSize;
+        const auto camera = aperture.lens.apertureCamera(aperture.viewport.getRotationMatrix(), aperture.viewport.getTranslation(), sample.position);
+        auto viewport = aperture.viewport;
+        viewport.setViewMatrix(viewport.getRotationMatrix(), camera.translation);
+        auto lens = aperture.lens;
+        lens.intrinsics = camera.intrinsics;
         RenderingManager::VulkanMeshFrame mesh;
         const RenderingManager::RenderContext request{
             .viewport = viewport,
-            .settings = settings,
+            .settings = aperture.settings,
             .screen_size_px = render_size,
             .scene_manager = scene_manager_.get(),
             .vulkan_context = context,
             .deterministic_export = true,
             .offscreen_capture = true,
             .offscreen_mesh_frame = &mesh,
-            .offscreen_reference_height = export_request.reference_height,
-            .offscreen_render_scale = static_cast<float>(scale)};
+            .offscreen_reference_height = aperture.reference_height,
+            .offscreen_render_scale = lens.output_scale,
+            .intrinsics_override = several ? std::optional(camera.intrinsics) : std::nullopt};
         VkClearValue clear{};
         clear.color.float32[3] = 1.f;
         VulkanContext::Frame frame{};
-        const auto release_retired_resources = [&] {
-            if (frame.command_buffer != VK_NULL_HANDLE)
-                gui_manager_->releaseOffscreenViewportScratch(frame.frame_slot);
-            offscreen_interop_.reset();
-            rendering_manager_->releasePreviewImageResources();
-        };
-        try {
-            const auto output = rendering_manager_->renderVulkanFrame(request);
-            if (output.offscreen_unsupported)
-                return {};
-            if (!output.rendered || output.size != render_size)
-                throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
-            offscreen_interop_ = std::make_unique<ViewportInteropService>();
-            bindViewportFrameOutput(*offscreen_interop_, output, mesh, false);
-            offscreen_interop_->prepareFrame(*context, false);
-            if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(render_size.x),
-                                               static_cast<std::uint32_t>(render_size.y)},
-                                              clear, frame)) {
-                throw std::runtime_error(context->lastError());
-            }
-            if (!gui_manager_->recordOffscreenViewport(*context, frame, *offscreen_interop_, std::move(mesh),
-                                                       settings, viewport.getViewMatrix(), scale))
-                throw std::runtime_error("Unable to compose the offscreen viewport with camera effects");
-            auto capture = context->captureAndEndActiveFrameRgba();
-            if (!capture)
-                throw std::runtime_error(capture.error());
-            release_retired_resources();
-            if (capture->width != render_size.x || capture->height != render_size.y)
-                throw std::runtime_error("Unexpected offscreen viewport dimensions");
-            auto rgb = core::Tensor::empty({static_cast<std::size_t>(size.y), static_cast<std::size_t>(size.x), 3},
-                                           core::Device::CPU, core::DataType::UInt8);
-            auto* dst = rgb.ptr<std::uint8_t>();
-            if (supersampling == 1) {
-                for (std::size_t i = 0; i < capture->rgba.size(); i += 4, dst += 3)
-                    std::memcpy(dst, capture->rgba.data() + i, 3);
-            } else {
-                // Capture bytes are display encoded. Average light, then encode for PNG/JPEG.
-                static const auto linear = [] {
-                    std::array<float, 256> values{};
-                    for (std::size_t i = 0; i < values.size(); ++i)
-                        values[i] = core::srgb_encoding_to_linear(static_cast<float>(i) / 255.0f);
-                    return values;
-                }();
-                const auto stride = static_cast<std::size_t>(capture->width) * 4;
-                const auto factor = static_cast<std::size_t>(supersampling);
-                const auto inverse_samples = 1.0f / static_cast<float>(factor * factor);
-                for (std::size_t y = 0; y < static_cast<std::size_t>(size.y); ++y) {
-                    for (std::size_t x = 0; x < static_cast<std::size_t>(size.x); ++x) {
-                        const auto* source = capture->rgba.data() + (y * stride + x * 4) * factor;
-                        std::array<float, 3> sum{};
-                        for (std::size_t row = 0; row < factor; ++row) {
-                            for (std::size_t column = 0; column < factor; ++column) {
-                                const auto* sample = source + row * stride + column * 4;
-                                for (std::size_t channel = 0; channel < sum.size(); ++channel)
-                                    sum[channel] += linear[sample[channel]];
-                            }
-                        }
-                        for (const float channel : sum) {
-                            const float light = std::clamp(channel * inverse_samples, 0.0f, 1.0f);
-                            const float encoded = light <= 0.0031308f
-                                                      ? light * 12.92f
-                                                      : 1.055f * std::pow(light, 1.0f / 2.4f) - 0.055f;
-                            *dst++ = static_cast<std::uint8_t>(std::lround(255.0f * encoded));
-                        }
+        const auto output = rendering_manager_->renderVulkanFrame(request);
+        if (output.offscreen_unsupported)
+            return false;
+        if (!output.rendered || output.size != render_size)
+            throw std::runtime_error("Unable to render the offscreen viewport at the requested size");
+        offscreen_interop_ = std::make_unique<ViewportInteropService>();
+        bindViewportFrameOutput(*offscreen_interop_, output, mesh, false);
+        offscreen_interop_->prepareFrame(*context, false);
+        if (!context->beginOffscreenFrame({static_cast<std::uint32_t>(render_size.x),
+                                           static_cast<std::uint32_t>(render_size.y)},
+                                          clear, frame)) {
+            throw std::runtime_error(context->lastError());
+        }
+        aperture.frame_slots.insert(frame.frame_slot);
+        if (!gui_manager_->recordOffscreenViewport(*context, frame, *offscreen_interop_, std::move(mesh),
+                                                   aperture.settings, viewport.getViewMatrix(), lens, sample.half_extent))
+            throw std::runtime_error("Unable to compose the offscreen viewport with camera effects");
+        const auto capture = context->captureAndEndActiveFrameRgba(false, several);
+        if (!capture)
+            throw std::runtime_error(capture.error());
+        if (capture->width != render_size.x || capture->height != render_size.y)
+            throw std::runtime_error("Unexpected offscreen viewport dimensions");
+        const auto width = static_cast<std::size_t>(aperture.size.x);
+        const auto height = static_cast<std::size_t>(aperture.size.y);
+        if (!several && render_size == aperture.size) {
+            aperture.image = core::Tensor::empty({height, width, 3}, core::Device::CPU, core::DataType::UInt8);
+            auto* dst = aperture.image.ptr<std::uint8_t>();
+            for (std::size_t i = 0; i < capture->rgba.size(); i += 4, dst += 3)
+                std::memcpy(dst, capture->rgba.data() + i, 3);
+            return true;
+        }
+        // Capture bytes are display encoded. Average light, then encode once for PNG/JPEG.
+        static const auto linear = [] {
+            std::array<float, 256> values{};
+            for (std::size_t i = 0; i < values.size(); ++i)
+                values[i] = core::srgb_encoding_to_linear(static_cast<float>(i) / 255.0f);
+            return values;
+        }();
+        aperture.light.resize(width * height, glm::vec3(0.0f));
+        const auto stride = static_cast<std::size_t>(capture->width) * 4;
+        const auto factor = static_cast<std::size_t>(render_size.x) / width;
+        const float weight = sample.weight / static_cast<float>(factor * factor);
+        tbb::parallel_for(std::size_t{0}, height, [&](const std::size_t y) {
+            for (std::size_t x = 0; x < width; ++x) {
+                const auto* source = capture->rgba.data() + (y * stride + x * 4) * factor;
+                glm::vec3 sum(0.0f);
+                for (std::size_t row = 0; row < factor; ++row) {
+                    for (std::size_t column = 0; column < factor; ++column) {
+                        const auto* pixel = source + row * stride + column * 4;
+                        sum += glm::vec3(linear[pixel[0]], linear[pixel[1]], linear[pixel[2]]);
                     }
                 }
+                aperture.light[y * width + x] += weight * sum;
             }
-            return std::make_shared<core::Tensor>(std::move(rgb));
-        } catch (...) {
-            context->discardOffscreenFrame();
-            if (context->waitForSubmittedFrames())
-                release_retired_resources();
-            throw;
-        }
+        });
+        return true;
+    }
+
+    core::Tensor VisualizerImpl::encodeApertureExport(ApertureExport& aperture) const {
+        requireUnchangedView(aperture);
+        if (aperture.light.empty())
+            return std::move(aperture.image);
+        const auto width = static_cast<std::size_t>(aperture.size.x);
+        const auto height = static_cast<std::size_t>(aperture.size.y);
+        auto rgb = core::Tensor::empty({height, width, 3}, core::Device::CPU, core::DataType::UInt8);
+        tbb::parallel_for(std::size_t{0}, height, [&, dst = rgb.ptr<std::uint8_t>()](const std::size_t y) {
+            for (std::size_t i = y * width * 3; i < (y + 1) * width * 3; ++i) {
+                const float light = std::clamp(aperture.light[i / 3][static_cast<int>(i % 3)], 0.0f, 1.0f);
+                const float encoded = light <= 0.0031308f
+                                          ? light * 12.92f
+                                          : 1.055f * std::pow(light, 1.0f / 2.4f) - 0.055f;
+                dst[i] = static_cast<std::uint8_t>(std::lround(255.0f * encoded));
+            }
+        });
+        return rgb;
+    }
+
+    void VisualizerImpl::releaseApertureExport(const ApertureExport& aperture) {
+        auto* const context = window_manager_->getVulkanContext();
+        context->discardOffscreenFrame();
+        if (!context->waitForSubmittedFrames())
+            return;
+        for (const auto slot : aperture.frame_slots)
+            gui_manager_->releaseOffscreenViewportScratch(slot);
+        offscreen_interop_.reset();
+        rendering_manager_->releasePreviewImageResources();
     }
 
     bool VisualizerImpl::trainingPreviewDeferred() const {

@@ -129,6 +129,7 @@ namespace lfs::vis {
             VulkanMeshFrame* offscreen_mesh_frame = nullptr;
             int offscreen_reference_height = 0;
             float offscreen_render_scale = 1.0f;
+            std::optional<lfs::rendering::CameraIntrinsics> intrinsics_override = std::nullopt; // Off-axis camera, in offscreen pixels.
             bool preparing_import = false;
             core::Uuid provisional_import_node;
             bool on_screen = false; // the viewer shows the frame, so its custom effects count as displayed
@@ -385,6 +386,23 @@ namespace lfs::vis {
         [[nodiscard]] Result<bool> prepareShaderExport(const ExportLease& lease, const core::SplatData* model = nullptr, const RenderSettings* settings = nullptr);
         // The frame of renderExportImage: its size, and banded splat depth when meshes are on screen.
         [[nodiscard]] ExportFrame exportImageFrame(SceneManager* scene_manager, const ExportImageRequest& request);
+        // Live inputs of an offscreen frame that its copied settings do not freeze.
+        struct OffscreenRevision {
+            std::uint64_t render_generation = 0;
+            std::uint64_t selection_generation = 0;
+            std::uint64_t replacement_epoch = 0;
+            std::uint64_t custom_effect_generation = 0;
+            float scene_time = 0.0f;
+            std::optional<double> temporal_seconds;
+            TemporalSplatPreviewTimes temporal_previews;
+            std::optional<lfs::rendering::GaussianRevealState> reveal;
+            std::optional<shaders::CustomRevealContext> custom_reveal;
+            std::shared_ptr<const std::filesystem::path> environment_map;
+            std::shared_ptr<const lfs::core::SkyboxSHSnapshot> skybox;
+            float rasterization_scale = 1.0f; // Follows the height of the live view.
+            bool operator==(const OffscreenRevision&) const = default;
+        };
+        [[nodiscard]] OffscreenRevision offscreenRevision(const SceneManager& scene_manager, int target_height, int reference_height) const;
         Status selectExportPrograms(std::string_view host);
         template <class Post, class Draw>
         auto drawWithShaders(const ExportLease* lease, Post&& post, Draw&& draw, std::stop_token stop = {}, const std::function<Result<bool>()>& prepare = {}) -> std::invoke_result_t<Draw&>;
