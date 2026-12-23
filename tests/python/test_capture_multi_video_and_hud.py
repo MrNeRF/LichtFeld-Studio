@@ -618,6 +618,139 @@ def test_dataset_export_keeps_existing_folder_and_stays_in_capture(capture_modul
     assert not module.lf.load_file.called
 
 
+@pytest.mark.parametrize("format_name, undistort", [("txt", False), ("bin", True), ("txt", True)])
+@pytest.mark.parametrize("cli_destination", [False, True])
+def test_prepare_training_honors_colmap_output_options(
+    capture_modules, monkeypatch, tmp_path, format_name, undistort, cli_destination
+):
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.capture_path = str(tmp_path / "source.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.dataset_export_format = format_name
+    ctrl.dataset_export_undistort = undistort
+    target = tmp_path / "dataset"
+    picker = Mock(return_value=target)
+    monkeypatch.setattr(ctrl, "_choose_dataset_destination", picker)
+    if cli_destination:
+        ctrl._cli_output_path = str(target)
+    params = SimpleNamespace(has_params=lambda: True, undistort=True, gut=True, pose_opt=False)
+    monkeypatch.setattr(lf, "optimization_params", lambda: params, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", lambda: None, raising=False)
+    monkeypatch.setattr(lf, "MaskMode", SimpleNamespace(NONE="none", IGNORE="ignore"), raising=False)
+    monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
+    monkeypatch.setattr(lf, "load_file", Mock(), raising=False)
+    placement = (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                 0.0, 0.0, 1.0, 0.0, 3.0, 2.0, 4.0, 1.0)
+    ctrl.publisher = SimpleNamespace(dataset_output_transform=lambda: placement)
+
+    def write(staging, *_args, **kwargs):
+        assert kwargs["binary"] == (format_name == "bin")
+        assert kwargs["undistort"] is undistort
+        assert kwargs["output_transform"] == placement
+        sparse = Path(staging) / "sparse"
+        sparse.mkdir()
+        (sparse / f"cameras.{format_name}").write_text("dataset", encoding="utf-8")
+
+    prepare = Mock()
+    export = Mock(side_effect=write)
+    ctrl.session = SimpleNamespace(_prepare_handoff=prepare, export_colmap=export,
+                                   _validate_dataset_destination=Mock())
+    try:
+        ctrl.train(choose_destination=True)
+        assert picker.call_count == (0 if cli_destination else 1)
+        assert ctrl.handoff_phase == "exporting"
+        assert ctrl._export_has_undistort is undistort
+        ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "loading"
+        assert ctrl.dataset_dir == str(target)
+        assert ctrl.exported_dataset_dir == str(target)
+        assert not ctrl.handoff_counts["in_memory"]
+        assert params.undistort is False
+        assert params.pose_opt is True
+    finally:
+        ctrl.pool.shutdown(wait=True)
+    prepare.assert_not_called()
+    export.assert_called_once()
+    assert (target / "sparse" / f"cameras.{format_name}").is_file()
+    assert lf.load_file.call_args.args == (str(target),)
+
+
+def test_prepare_training_disk_reload_waits_for_scene_epoch_and_errors_on_timeout(
+    capture_modules, monkeypatch, tmp_path
+):
+    import os
+    import time
+    lf = capture_modules.lf
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.capture_path = str(tmp_path / "source.mp4")
+    ctrl.slam_phase = "done"
+    ctrl.handoff_phase = "ready"
+    ctrl.dataset_export_format = "txt"
+    ctrl.dataset_export_undistort = True
+    target = tmp_path / "undistorted_ds"
+    monkeypatch.setattr(ctrl, "_choose_dataset_destination", lambda: target)
+    params = SimpleNamespace(has_params=lambda: True, undistort=True, gut=True, pose_opt=False)
+    monkeypatch.setattr(lf, "optimization_params", lambda: params, raising=False)
+    monkeypatch.setattr(lf, "get_render_settings", lambda: None, raising=False)
+    monkeypatch.setattr(lf, "MaskMode", SimpleNamespace(NONE="none", IGNORE="ignore"), raising=False)
+    monkeypatch.setattr(ctrl, "_sync_timeline_dock", Mock())
+    monkeypatch.setattr(lf, "load_file", Mock(), raising=False)
+
+    epoch = [10]
+    monkeypatch.setattr(lf.slam, "_scene_epoch", lambda: epoch[0], raising=False)
+    stale_scene_cam = SimpleNamespace(type="CAMERA", name="old_slam_cam.jpg")
+    monkeypatch.setattr(lf, "get_scene", lambda: SimpleNamespace(get_nodes=lambda: [stale_scene_cam]), raising=False)
+    loaded_data_path = [""]
+    monkeypatch.setattr(
+        lf,
+        "dataset_params",
+        lambda: SimpleNamespace(has_params=lambda: bool(loaded_data_path[0]), data_path=loaded_data_path[0]),
+        raising=False,
+    )
+
+    def write(staging, *_args, **_kwargs):
+        (Path(staging) / "sparse").mkdir()
+
+    # Session without _prepare_handoff must still dispatch cleanly to disk export.
+    ctrl.session = SimpleNamespace(export_colmap=Mock(side_effect=write), _validate_dataset_destination=Mock())
+    try:
+        ctrl.train(choose_destination=True)
+        ctrl.export_future.result(timeout=5)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "loading"
+        # Old SLAM cameras are still in the scene at the same epoch: must keep waiting.
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "loading"
+
+        # If the disk load times out without advancing the scene, report an error instead of settling on old cameras.
+        ctrl.handoff_t -= 25.0
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "error"
+        assert ctrl.status[5] == "error"
+        assert ctrl.error
+
+        # Now verify normal completion once the scene epoch advances and dataset matches.
+        ctrl.handoff_phase = "loading"
+        ctrl.status[5] = "running"
+        ctrl.error = ""
+        ctrl._handoff_session = ctrl.session
+        ctrl._handoff_load_epoch = epoch[0]
+        ctrl._handoff_load_target = os.path.normcase(os.path.abspath(str(target)))
+        ctrl._handoff_had_scene_cameras = True
+        ctrl.handoff_t = time.monotonic()
+        epoch[0] = 11
+        loaded_data_path[0] = str(target)
+        ctrl._poll_handoff()
+        assert ctrl.handoff_phase == "settling"
+        assert ctrl._handoff_load_target is None
+        assert ctrl._handoff_session is None
+    finally:
+        ctrl.pool.shutdown(wait=True)
+
+
 def test_dataset_export_shows_current_phase_and_completed_count(capture_modules, monkeypatch):
     state = SimpleNamespace(
         handoff_phase="exporting",
@@ -1531,7 +1664,8 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
     publisher = Mock(return_value=placement)
     studio.publisher = SimpleNamespace(dataset_output_transform=publisher)
 
-    def write_dataset(path, _budget, frame_selection, *, output_transform, **_kwargs):
+    def write_dataset(path, _budget, frame_selection, *, output_transform, binary, undistort, **_kwargs):
+        assert binary is True and undistort is False
         assert frame_selection == selection
         assert output_transform == placement
         (Path(path) / "sparse").mkdir()
@@ -1546,6 +1680,8 @@ def test_training_disk_fallback_does_not_replace_an_export(capture_modules, monk
         assert studio.handoff_future.exception(timeout=5) is not None
         monkeypatch.setattr(studio, "frame_selection_dict", lambda: {"sharp_only": False})
         publisher.return_value = None
+        studio.dataset_export_format = "txt"
+        studio.dataset_export_undistort = True
         studio._poll_handoff()
         studio.export_future.result(timeout=5)
         studio._poll_handoff()
@@ -4244,7 +4380,10 @@ def test_capture_failed_replacement_preserves_active_source(capture_modules, tmp
     assert empty.status[1] == "error" and not empty.loading
 
 
-def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(capture_modules, tmp_path):
+@pytest.mark.parametrize("format_name, undistort", [("bin", False), ("txt", False), ("bin", True), ("txt", True)])
+def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_explicit_output(
+    capture_modules, tmp_path, format_name, undistort
+):
     ctrl_mod = capture_modules.controller
     fake_lf = capture_modules.lf
 
@@ -4263,7 +4402,9 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
 
         _validate_dataset_destination = Mock()
 
-        def export_colmap(self, out_dir, *_args, **_kwargs):
+        def export_colmap(self, out_dir, *_args, **kwargs):
+            assert kwargs["binary"] == (format_name == "bin")
+            assert kwargs["undistort"] is undistort
             export_calls.append(out_dir)
             (Path(out_dir) / "sparse").mkdir()
 
@@ -4291,7 +4432,9 @@ def test_capture_train_prefers_zero_copy_in_memory_handoff_and_falls_back_on_exp
     ctrl.handoff_phase = "ready"
     ctrl.session = FakeSession()
 
-    # 1. Default train() uses zero-copy in-memory handoff (no disk COLMAP export or load_file!).
+    # A transient handoff should stay in memory regardless of persistent export options.
+    ctrl.dataset_export_format = format_name
+    ctrl.dataset_export_undistort = undistort
     ctrl.train()
     ctrl.handoff_future.result(timeout=5)
     assert not handoff_calls
