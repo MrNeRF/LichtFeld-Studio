@@ -64,33 +64,38 @@ namespace gsplat_lfs {
         // shared tile
 
         auto block = cg::this_thread_block();
-        int32_t cid = block.group_index().x;
-        int32_t tile_id =
-            block.group_index().y * tile_width + block.group_index().z;
+        const uint32_t cid = block.group_index().x;
+        const uint32_t block_tile_size = block.group_dim().x;
+        const uint32_t block_y0 = block.group_index().y * block_tile_size;
+        const uint32_t block_x0 = block.group_index().z * block_tile_size;
+        const uint32_t tile_id =
+            (block_y0 / tile_size) * tile_width + (block_x0 / tile_size);
         if constexpr (kBatched) {
             if (tile_id < tiles.begin || tile_id >= tiles.end)
                 return;
         }
-        uint32_t i = block.group_index().y * tile_size + block.thread_index().y;
-        uint32_t j = block.group_index().z * tile_size + block.thread_index().x;
+        const uint32_t i = block_y0 + block.thread_index().y;
+        const uint32_t j = block_x0 + block.thread_index().x;
 
-        tile_offsets += cid * tile_height * tile_width;
-        render_colors += cid * image_height * image_width * CDIM;
-        render_alphas += cid * image_height * image_width;
-        last_ids += cid * image_height * image_width;
+        const size_t num_pix = static_cast<size_t>(image_height) * image_width;
+        const size_t cam_tiles = static_cast<size_t>(tile_height) * tile_width;
+        tile_offsets += static_cast<size_t>(cid) * cam_tiles;
+        render_colors += static_cast<size_t>(cid) * num_pix * CDIM;
+        render_alphas += static_cast<size_t>(cid) * num_pix;
+        last_ids += static_cast<size_t>(cid) * num_pix;
         if (backgrounds != nullptr) {
-            backgrounds += cid * CDIM;
+            backgrounds += static_cast<size_t>(cid) * CDIM;
         }
         if (bg_images != nullptr) {
-            bg_images += cid * CDIM * image_height * image_width;
+            bg_images += static_cast<size_t>(cid) * CDIM * num_pix;
         }
         if (masks != nullptr) {
-            masks += cid * tile_height * tile_width;
+            masks += static_cast<size_t>(cid) * cam_tiles;
         }
 
         float px = (float)j + 0.5f;
         float py = (float)i + 0.5f;
-        int32_t pix_id = i * image_width + j;
+        const int64_t pix_id = static_cast<int64_t>(i) * image_width + j;
 
         const WorldRay ray = from_world_pixel_ray<kPerfectPinhole>(
             camera_model_type, rs_type, image_width, image_height, px, py,
@@ -113,18 +118,22 @@ namespace gsplat_lfs {
         bool done = (!inside) || (!ray.valid_flag);
 
         // when the mask is provided, render the background color and return
-        // if this tile is labeled as False
-        if (masks != nullptr && inside && !masks[tile_id]) {
+        // if this tile is labeled as False (CTA-uniform return avoids __syncthreads deadlock)
+        if (masks != nullptr && !masks[tile_id]) {
+            if (inside) {
+                render_alphas[pix_id] = 0.0f;
+                last_ids[pix_id] = 0;
 #pragma unroll
-            for (uint32_t k = 0; k < CDIM; ++k) {
-                float bg_val = 0.0f;
-                if (bg_images != nullptr && k < 3u) {
-                    // bg_images is [CDIM, H, W] for this camera
-                    bg_val = bg_images[k * image_height * image_width + pix_id];
-                } else if (backgrounds != nullptr && k < 3u) {
-                    bg_val = backgrounds[k];
+                for (uint32_t k = 0; k < CDIM; ++k) {
+                    float bg_val = 0.0f;
+                    if (bg_images != nullptr && k < 3u) {
+                        // bg_images is [CDIM, H, W] for this camera
+                        bg_val = bg_images[static_cast<size_t>(k) * num_pix + pix_id];
+                    } else if (backgrounds != nullptr && k < 3u) {
+                        bg_val = backgrounds[k];
+                    }
+                    render_colors[chw_pix(k, pix_id, image_height, image_width)] = bg_val;
                 }
-                render_colors[chw_pix(k, pix_id, image_height, image_width)] = bg_val;
             }
             return;
         }
@@ -312,7 +321,7 @@ namespace gsplat_lfs {
                 float bg_val = 0.0f;
                 if (bg_images != nullptr && k < 3u) {
                     // bg_images is [CDIM, H, W] for this camera
-                    bg_val = bg_images[k * image_height * image_width + pix_id];
+                    bg_val = bg_images[static_cast<size_t>(k) * num_pix + pix_id];
                 } else if (backgrounds != nullptr && k < 3u) {
                     bg_val = backgrounds[k];
                 }
@@ -336,11 +345,11 @@ namespace gsplat_lfs {
         scalar_t* __restrict__ render_colors,
         scalar_t* __restrict__ render_alphas,
         int32_t* __restrict__ last_ids) {
-        const uint32_t num_pix = image_width * image_height;
-        const uint32_t pix_id = blockIdx.x * blockDim.x + threadIdx.x;
+        const size_t num_pix = static_cast<size_t>(image_width) * image_height;
+        const size_t pix_id = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (pix_id >= num_pix)
             return;
-        const uint32_t cid = blockIdx.y;
+        const size_t cid = blockIdx.y;
         const scalar_t* bg = backgrounds ? backgrounds + cid * CDIM : nullptr;
         const scalar_t* bg_img = bg_images ? bg_images + cid * CDIM * num_pix : nullptr;
         scalar_t* out = render_colors + cid * CDIM * num_pix;
@@ -348,10 +357,10 @@ namespace gsplat_lfs {
         for (uint32_t k = 0; k < CDIM; ++k) {
             float bg_val = 0.0f;
             if (bg_img != nullptr && k < 3u)
-                bg_val = bg_img[k * num_pix + pix_id];
+                bg_val = bg_img[static_cast<size_t>(k) * num_pix + pix_id];
             else if (bg != nullptr && k < 3u)
                 bg_val = bg[k];
-            out[k * num_pix + pix_id] = bg_val;
+            out[static_cast<size_t>(k) * num_pix + pix_id] = bg_val;
         }
         render_alphas[cid * num_pix + pix_id] = 0.0f;
         last_ids[cid * num_pix + pix_id] = 0;
@@ -395,44 +404,54 @@ namespace gsplat_lfs {
         int32_t* last_ids,
         cudaStream_t stream, TileRange tiles, bool surface_depth) {
         const bool packed = false; // Only support non-packed for now
-        const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
-        const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
+        LFS_ASSERT_MSG(C == 1u, "gsplat from-world forward rasterization requires C == 1");
+        LFS_ASSERT_MSG(tile_size > 0u && (tile_size <= 16u || (tile_size % 16u) == 0u),
+                       "gsplat tile_size must be in 1..16 or a positive multiple of 16");
+        LFS_ASSERT_MSG(static_cast<uint64_t>(image_width) * image_height <= static_cast<uint64_t>(INT32_MAX),
+                       "gsplat image pixel count exceeds INT32_MAX");
+        const uint32_t tile_width = (image_width + tile_size - 1u) / tile_size;
+        const uint32_t tile_height = (image_height + tile_size - 1u) / tile_size;
+        const uint32_t block_tile_size =
+            (tile_size >= 16u && (tile_size % 16u) == 0u) ? 16u : tile_size;
+        const uint32_t block_width = (image_width + block_tile_size - 1u) / block_tile_size;
+        const uint32_t block_height = (image_height + block_tile_size - 1u) / block_tile_size;
 
-        // Each block covers a tile on the image. In total there are
-        // C * tile_height * tile_width blocks.
-        dim3 threads = {tile_size, tile_size, 1};
-        dim3 grid = {C, tile_height, tile_width};
+        // Each CTA covers a block_tile_size x block_tile_size pixel sub-block
+        // contained entirely within one macro-bin tile_id.
+        dim3 threads = {block_tile_size, block_tile_size, 1};
+        dim3 grid = {C, block_height, block_width};
 
         const bool global_shutter = is_global_shutter_launch(rs_type, viewmats1);
         const bool perfect_pinhole = is_perfect_pinhole_launch(
             camera_model, radial_coeffs, tangential_coeffs, thin_prism_coeffs);
 
         const uint32_t n_stage =
-            (CDIM == 3 && tile_size == 16) ? 128u : (tile_size * tile_size);
+            (CDIM == 3 && block_tile_size == 16u) ? 128u : (block_tile_size * block_tile_size);
         int64_t shmem_size =
             n_stage *
             (sizeof(vec4) + sizeof(mat3) + sizeof(float) * CDIM);
 
         if (n_isects == 0 && tiles.end == UINT32_MAX) {
+            const size_t num_pix = static_cast<size_t>(image_height) * image_width;
             if (backgrounds == nullptr && bg_images == nullptr) {
                 LFS_CUDA_CHECK_MSG(
                     cudaMemsetAsync(renders, 0,
-                                    C * image_height * image_width * CDIM * sizeof(float), stream),
+                                    static_cast<size_t>(C) * num_pix * CDIM * sizeof(float), stream),
                     "gsplat empty-forward render clear");
                 LFS_CUDA_CHECK_MSG(
                     cudaMemsetAsync(alphas, 0,
-                                    C * image_height * image_width * sizeof(float), stream),
+                                    static_cast<size_t>(C) * num_pix * sizeof(float), stream),
                     "gsplat empty-forward alpha clear");
                 LFS_CUDA_CHECK_MSG(
                     cudaMemsetAsync(last_ids, 0,
-                                    C * image_height * image_width * sizeof(int32_t), stream),
+                                    static_cast<size_t>(C) * num_pix * sizeof(int32_t), stream),
                     "gsplat empty-forward last-id clear");
                 return;
             }
-            const uint32_t num_pix = image_width * image_height;
             if (C > 0 && num_pix > 0) {
                 constexpr uint32_t kThreads = 256u;
-                const dim3 fill_grid((num_pix + kThreads - 1u) / kThreads, C, 1u);
+                const uint32_t fill_blocks = static_cast<uint32_t>((num_pix + kThreads - 1u) / kThreads);
+                const dim3 fill_grid(fill_blocks, C, 1u);
                 fill_empty_render_kernel<CDIM, float><<<fill_grid, kThreads, 0, stream>>>(
                     image_width, image_height, backgrounds, bg_images, renders, alphas, last_ids);
                 LFS_CUDA_LAUNCH_CHECK(stream, "gsplat empty-forward background fill");

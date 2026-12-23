@@ -35,6 +35,7 @@ namespace gsplat_lfs {
         struct GsplatCubWorkspaceCache {
             StreamOrderedDeviceBuffer buffer;
             size_t capacity_bytes = 0;
+            uint64_t growth_generation = 0;
 
             void* ensure(const size_t bytes, const cudaStream_t stream) {
                 if (bytes == 0) {
@@ -49,6 +50,7 @@ namespace gsplat_lfs {
                     new_cap, stream, "rasterizer.gsplat.cub_workspace");
                 buffer = std::move(replacement);
                 capacity_bytes = new_cap;
+                ++growth_generation;
                 return buffer.get();
             }
 
@@ -101,6 +103,14 @@ namespace gsplat_lfs {
 
     void* ensure_gsplat_cub_workspace(const size_t bytes, const cudaStream_t stream) {
         return cub_cache().ensure(bytes, stream);
+    }
+
+    size_t gsplat_cub_workspace_capacity_bytes() noexcept {
+        return cub_cache().capacity_bytes;
+    }
+
+    uint64_t gsplat_cub_workspace_growth_generation() noexcept {
+        return cub_cache().growth_generation;
     }
 
     bool release_gsplat_cub_workspace() noexcept {

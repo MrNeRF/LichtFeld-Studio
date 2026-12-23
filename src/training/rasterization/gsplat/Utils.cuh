@@ -108,11 +108,14 @@ namespace gsplat_lfs {
         return mat3(1.0f / scale[0], 0.f, 0.f, 0.f, 1.0f / scale[1], 0.f, 0.f, 0.f, 1.0f / scale[2]);
     }
 
-    inline __device__ int32_t chw_pix(const uint32_t channel,
-                                      const int32_t pix_id,
+    inline __device__ int64_t chw_pix(const uint32_t channel,
+                                      const int64_t pix_id,
                                       const uint32_t image_height,
                                       const uint32_t image_width) {
-        return static_cast<int32_t>(channel * image_height * image_width) + pix_id;
+        return static_cast<int64_t>(channel) *
+                   static_cast<int64_t>(image_height) *
+                   static_cast<int64_t>(image_width) +
+               pix_id;
     }
 
     ///////////////////////////////

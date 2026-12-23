@@ -918,6 +918,7 @@ set(TEST_FILES
     test_ply_error_taxonomy.cpp
     test_ply_io_throughput.cpp
     test_gsplat_rasterizer.cpp
+    test_gsplat_macro_bins.cpp
     test_spz_format.cpp
     test_provenance.cpp
     test_converter_usd.cpp
@@ -2526,7 +2527,7 @@ endif()
 add_test(NAME ColorVarianceContracts COMMAND color_variance_tests)
 set_tests_properties(ColorVarianceContracts PROPERTIES LABELS "fast;gpu" TIMEOUT 120)
 
-add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp)
+add_executable(gsplat_tests test_main.cpp test_gsplat_rasterizer.cpp test_gsplat_macro_bins.cpp)
 target_compile_features(gsplat_tests PRIVATE cxx_std_23)
 target_include_directories(gsplat_tests PRIVATE
     ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/src/training ${CUDAToolkit_INCLUDE_DIRS})

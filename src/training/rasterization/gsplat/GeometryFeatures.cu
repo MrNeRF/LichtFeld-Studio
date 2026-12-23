@@ -20,15 +20,16 @@ namespace gsplat_lfs {
         __global__ void rays_kernel(float* rays, uint32_t w, uint32_t h, const float* K,
                                     CameraModelType model, const float* radial,
                                     const float* tangential, const float* thin_prism) {
-            const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-            if (i >= w * h)
+            const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+            const size_t pixels = static_cast<size_t>(w) * h;
+            if (i >= pixels)
                 return;
             const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
             const auto ray = from_world_pixel_ray_generic(model, ShutterType::GLOBAL, w, h,
                                                           float(i % w) + 0.5f, float(i / w) + 0.5f, identity, nullptr, K, 0, radial, tangential, thin_prism);
             const float scale = model == CameraModelType::PINHOLE ? 1.f / ray.ray_dir.z : 1.f;
             for (int c = 0; c < 3; ++c)
-                rays[3 * i + c] = ray.valid_flag ? ray.ray_dir[c] * scale : nanf("");
+                rays[i * 3u + static_cast<size_t>(c)] = ray.valid_flag ? ray.ray_dir[c] * scale : nanf("");
         }
         __device__ mat3 camera_rotation(const float* v) {
             return mat3(v[0], v[4], v[8], v[1], v[5], v[9], v[2], v[6], v[10]);
@@ -116,7 +117,9 @@ namespace gsplat_lfs {
                               const float* thin_prism, cudaStream_t stream) {
         if (!w || !h)
             return;
-        rays_kernel<<<(w * h + 255) / 256, 256, 0, stream>>>(rays, w, h, K, model, radial, tangential, thin_prism);
+        const uint64_t pixels = static_cast<uint64_t>(w) * h;
+        const uint32_t blocks = static_cast<uint32_t>((pixels + 255u) / 256u);
+        rays_kernel<<<blocks, 256, 0, stream>>>(rays, w, h, K, model, radial, tangential, thin_prism);
         LFS_CUDA_LAUNCH_CHECK(stream, "gut.geometry.rays");
     }
     void expected_depth_bwd(const float* depth, const float* alpha, float* gd, float* ga, uint32_t pixels, cudaStream_t stream) {

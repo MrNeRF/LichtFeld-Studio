@@ -27,7 +27,7 @@ namespace gsplat_lfs {
 
     struct PixelBwd {
         bool active;
-        int32_t pix_id;
+        int64_t pix_id;
         int32_t bin_final;
         vec3 ray_o;
         vec3 ray_d;
@@ -67,7 +67,8 @@ namespace gsplat_lfs {
         const float* densification_error_map) {
         const float px = (float)j + 0.5f;
         const float py = (float)i + 0.5f;
-        pix.pix_id = min(i * image_width + j, image_width * image_height - 1);
+        const int64_t num_pix = static_cast<int64_t>(image_width) * image_height;
+        pix.pix_id = min(static_cast<int64_t>(i) * image_width + j, num_pix - 1);
         const WorldRay ray = from_world_pixel_ray<kPerfectPinhole>(
             camera_model_type, rs_type, image_width, image_height, px, py,
             viewmats0, viewmats1, Ks, cid,
@@ -90,7 +91,7 @@ namespace gsplat_lfs {
             for (uint32_t k = 0; k < 3; ++k) {
                 float bg_val;
                 if (bg_images != nullptr) {
-                    bg_val = bg_images[k * image_height * image_width + pix.pix_id];
+                    bg_val = bg_images[static_cast<int64_t>(k) * num_pix + pix.pix_id];
                 } else {
                     bg_val = backgrounds[k];
                 }
@@ -369,35 +370,39 @@ namespace gsplat_lfs {
         const bool /*value_only_geometry_grad*/) {
         auto block = cg::this_thread_block();
         const uint32_t cid = block.group_index().x;
+        const uint32_t block_y0 = block.group_index().y * 16u;
+        const uint32_t block_x0 = block.group_index().z * 16u;
         const uint32_t tile_id =
-            block.group_index().y * tile_width + block.group_index().z;
+            (block_y0 / tile_size) * tile_width + (block_x0 / tile_size);
         if constexpr (kBatched) {
             if (tile_id < tiles.begin || tile_id >= tiles.end)
                 return;
         }
         const uint32_t tx = block.thread_index().x;
         const uint32_t ty = block.thread_index().y;
-        const uint32_t i = block.group_index().y * tile_size + ty;
-        const uint32_t j0 = block.group_index().z * tile_size + tx * 2u;
+        const uint32_t i = block_y0 + ty;
+        const uint32_t j0 = block_x0 + tx * 2u;
         const uint32_t j1 = j0 + 1u;
 
-        tile_offsets += cid * tile_height * tile_width;
-        render_alphas += cid * image_height * image_width;
-        last_ids += cid * image_height * image_width;
-        v_render_colors += cid * image_height * image_width * 3u;
-        v_render_alphas += cid * image_height * image_width;
+        const size_t num_pix = static_cast<size_t>(image_height) * image_width;
+        const size_t cam_tiles = static_cast<size_t>(tile_height) * tile_width;
+        tile_offsets += static_cast<size_t>(cid) * cam_tiles;
+        render_alphas += static_cast<size_t>(cid) * num_pix;
+        last_ids += static_cast<size_t>(cid) * num_pix;
+        v_render_colors += static_cast<size_t>(cid) * num_pix * 3u;
+        v_render_alphas += static_cast<size_t>(cid) * num_pix;
         if (backgrounds != nullptr) {
-            backgrounds += cid * 3u;
+            backgrounds += static_cast<size_t>(cid) * 3u;
         }
         if (bg_images != nullptr) {
-            bg_images += cid * 3u * image_height * image_width;
+            bg_images += static_cast<size_t>(cid) * 3u * num_pix;
         }
         if (masks != nullptr) {
-            masks += cid * tile_height * tile_width;
+            masks += static_cast<size_t>(cid) * cam_tiles;
         }
         if constexpr (kEdgeScoring) {
-            edge_weight_map += cid * image_height * image_width;
-            edge_score_out += cid * N;
+            edge_weight_map += static_cast<size_t>(cid) * num_pix;
+            edge_score_out += static_cast<size_t>(cid) * N;
         }
         if (masks != nullptr && !masks[tile_id]) {
             return;
@@ -628,33 +633,38 @@ namespace gsplat_lfs {
         float* __restrict__ edge_score_out, const TileRange tiles, const bool surface_depth,
         const bool value_only_geometry_grad) {
         auto block = cg::this_thread_block();
-        uint32_t cid = block.group_index().x;
-        uint32_t tile_id =
-            block.group_index().y * tile_width + block.group_index().z;
+        const uint32_t cid = block.group_index().x;
+        const uint32_t block_tile_size = block.group_dim().x;
+        const uint32_t block_y0 = block.group_index().y * block_tile_size;
+        const uint32_t block_x0 = block.group_index().z * block_tile_size;
+        const uint32_t tile_id =
+            (block_y0 / tile_size) * tile_width + (block_x0 / tile_size);
         if constexpr (kBatched) {
             if (tile_id < tiles.begin || tile_id >= tiles.end)
                 return;
         }
-        uint32_t i = block.group_index().y * tile_size + block.thread_index().y;
-        uint32_t j = block.group_index().z * tile_size + block.thread_index().x;
+        const uint32_t i = block_y0 + block.thread_index().y;
+        const uint32_t j = block_x0 + block.thread_index().x;
 
-        tile_offsets += cid * tile_height * tile_width;
-        render_alphas += cid * image_height * image_width;
-        last_ids += cid * image_height * image_width;
-        v_render_colors += cid * image_height * image_width * CDIM;
-        v_render_alphas += cid * image_height * image_width;
+        const size_t num_pix = static_cast<size_t>(image_height) * image_width;
+        const size_t cam_tiles = static_cast<size_t>(tile_height) * tile_width;
+        tile_offsets += static_cast<size_t>(cid) * cam_tiles;
+        render_alphas += static_cast<size_t>(cid) * num_pix;
+        last_ids += static_cast<size_t>(cid) * num_pix;
+        v_render_colors += static_cast<size_t>(cid) * num_pix * CDIM;
+        v_render_alphas += static_cast<size_t>(cid) * num_pix;
         if (backgrounds != nullptr) {
-            backgrounds += cid * CDIM;
+            backgrounds += static_cast<size_t>(cid) * CDIM;
         }
         if (bg_images != nullptr) {
-            bg_images += cid * CDIM * image_height * image_width;
+            bg_images += static_cast<size_t>(cid) * CDIM * num_pix;
         }
         if (masks != nullptr) {
-            masks += cid * tile_height * tile_width;
+            masks += static_cast<size_t>(cid) * cam_tiles;
         }
         if constexpr (kEdgeScoring) {
-            edge_weight_map += cid * image_height * image_width;
-            edge_score_out += cid * N;
+            edge_weight_map += static_cast<size_t>(cid) * num_pix;
+            edge_score_out += static_cast<size_t>(cid) * N;
         }
 
         // when the mask is provided, do nothing and return if
@@ -666,8 +676,8 @@ namespace gsplat_lfs {
         const float px = (float)j + 0.5f;
         const float py = (float)i + 0.5f;
         // clamp this value to the last pixel
-        const int32_t pix_id =
-            min(i * image_width + j, image_width * image_height - 1);
+        const int64_t pix_id =
+            min(static_cast<int64_t>(i) * image_width + j, static_cast<int64_t>(num_pix) - 1);
 
         const WorldRay ray = from_world_pixel_ray<kPerfectPinhole>(
             camera_model_type, rs_type, image_width, image_height, px, py,
@@ -736,7 +746,7 @@ namespace gsplat_lfs {
             for (uint32_t k = 0; k < CDIM; ++k) {
                 float bg_val;
                 if (bg_images != nullptr && k < 3u) {
-                    bg_val = bg_images[k * image_height * image_width + pix_id];
+                    bg_val = bg_images[static_cast<size_t>(k) * num_pix + pix_id];
                 } else if (backgrounds != nullptr && k < 3u) {
                     bg_val = backgrounds[k];
                 } else {
@@ -1102,8 +1112,17 @@ namespace gsplat_lfs {
         float* edge_score_out,
         cudaStream_t stream, TileRange tiles, bool surface_depth, bool value_only_geometry_grad) {
         const bool packed = false; // Only support non-packed for now
-        const uint32_t tile_width = (image_width + tile_size - 1) / tile_size;
-        const uint32_t tile_height = (image_height + tile_size - 1) / tile_size;
+        LFS_ASSERT_MSG(C == 1u, "gsplat from-world backward rasterization requires C == 1");
+        LFS_ASSERT_MSG(tile_size > 0u && (tile_size <= 16u || (tile_size % 16u) == 0u),
+                       "gsplat tile_size must be in 1..16 or a positive multiple of 16");
+        LFS_ASSERT_MSG(static_cast<uint64_t>(image_width) * image_height <= static_cast<uint64_t>(INT32_MAX),
+                       "gsplat image pixel count exceeds INT32_MAX");
+        const uint32_t tile_width = (image_width + tile_size - 1u) / tile_size;
+        const uint32_t tile_height = (image_height + tile_size - 1u) / tile_size;
+        const uint32_t block_tile_size =
+            (tile_size >= 16u && (tile_size % 16u) == 0u) ? 16u : tile_size;
+        const uint32_t block_width = (image_width + block_tile_size - 1u) / block_tile_size;
+        const uint32_t block_height = (image_height + block_tile_size - 1u) / block_tile_size;
 
         if (n_isects == 0) {
             // Skip kernel launch if no intersections
@@ -1167,9 +1186,9 @@ namespace gsplat_lfs {
 
         auto dispatch = [&]<bool kBatched>() {
             if constexpr (CDIM == 3) {
-                if (tile_size == 16) {
+                if (block_tile_size == 16u) {
                     dim3 threads = {8, 16, 1};
-                    dim3 grid = {C, tile_height, tile_width};
+                    dim3 grid = {C, block_height, block_width};
                     int64_t shmem_size =
                         int64_t(kBwdDualBatch) *
                         (sizeof(int32_t) + sizeof(vec4) + sizeof(vec3) + sizeof(vec4) +
@@ -1213,10 +1232,11 @@ namespace gsplat_lfs {
                 }
             }
 
-            dim3 threads = {tile_size, tile_size, 1};
-            dim3 grid = {C, tile_height, tile_width};
+            dim3 threads = {block_tile_size, block_tile_size, 1};
+            dim3 grid = {C, block_height, block_width};
+            const int64_t block_pixels = int64_t(block_tile_size) * block_tile_size;
             int64_t shmem_size =
-                tile_size * tile_size *
+                block_pixels *
                 (sizeof(int32_t) + sizeof(vec4) + sizeof(vec3) + sizeof(vec4) +
                  sizeof(mat3) + sizeof(float) * CDIM);
             if constexpr (CDIM == 3) {
@@ -1225,7 +1245,7 @@ namespace gsplat_lfs {
                     shmem_size = kOccCapBytes;
                 }
             }
-            const int64_t edge_shmem_size = shmem_size + tile_size * tile_size * sizeof(float);
+            const int64_t edge_shmem_size = shmem_size + block_pixels * sizeof(float);
             if constexpr (CDIM == 3) {
                 if (global_shutter && perfect_pinhole) {
                     if (edge_weight_map != nullptr && edge_score_out != nullptr) {

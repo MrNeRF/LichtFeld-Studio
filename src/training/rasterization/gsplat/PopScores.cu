@@ -34,17 +34,20 @@ namespace gsplat_lfs {
 
     template <bool Perfect>
     __global__ void pop_scores_kernel(PopScoreInputs p, double* scores) {
-        const uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
-        const uint32_t pixels = p.width * p.height;
+        const size_t pix = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+        const size_t pixels = static_cast<size_t>(p.width) * p.height;
         if (pix >= pixels)
             return;
-        const uint32_t x = pix % p.width, y = pix / p.width;
+        const uint32_t x = static_cast<uint32_t>(pix % p.width);
+        const uint32_t y = static_cast<uint32_t>(pix / p.width);
         const WorldRay ray = from_world_pixel_ray<Perfect>(p.camera_model, ShutterType::GLOBAL,
                                                            p.width, p.height, float(x) + 0.5f, float(y) + 0.5f, p.viewmat, nullptr, p.K, 0,
                                                            p.radial, p.tangential, p.thin_prism);
         if (!ray.valid_flag)
             return;
         const uint32_t tile = (y / p.tile_size) * ((p.width + p.tile_size - 1) / p.tile_size) + x / p.tile_size;
+        if (p.tiles.end != UINT32_MAX && (tile < p.tiles.begin || tile >= p.tiles.end))
+            return;
         const int begin = p.offsets[tile], end = p.offsets[tile + 1];
         // Replay the forward's exclusive cutoff; no bounded contributor buffer.
         float T = 1.f;
@@ -62,7 +65,7 @@ namespace gsplat_lfs {
         }
         double behind[3];
         for (int c = 0; c < 3; ++c)
-            behind[c] = p.background_image ? p.background_image[c * pixels + pix] : (p.background ? p.background[c] : 0.f);
+            behind[c] = p.background_image ? p.background_image[static_cast<size_t>(c) * pixels + pix] : (p.background ? p.background[c] : 0.f);
         double transmittance = T;
         for (int i = stop - 1; i >= begin; --i) {
             const int g = p.ids[i];
@@ -83,7 +86,10 @@ namespace gsplat_lfs {
 
     void launch_pop_scores(const PopScoreInputs& p, double* scores, cudaStream_t stream) {
         stream = lfs::resolve_stream(stream);
-        const uint32_t blocks = (p.width * p.height + 255) / 256;
+        const uint64_t pixels = static_cast<uint64_t>(p.width) * p.height;
+        if (pixels == 0)
+            return;
+        const uint32_t blocks = static_cast<uint32_t>((pixels + 255u) / 256u);
         if (p.channels == 3 && is_perfect_pinhole_launch(p.camera_model, p.radial, p.tangential, p.thin_prism))
             pop_scores_kernel<true><<<blocks, 256, 0, stream>>>(p, scores);
         else

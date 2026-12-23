@@ -1201,8 +1201,15 @@ TEST(GsplatRasterizerTestPositive, AggregateIntersectionsRenderOnColdAndWarmCach
         GTEST_SKIP() << "CUDA device unavailable";
     }
     struct CacheCleanup {
-        ~CacheCleanup() { (void)gsplat_lfs::release_intersect_thread_local_cache(); }
+        std::optional<std::string> prior_bin = lfs::core::environment::value("LFS_GSPLAT_BIN_SIZE");
+        ~CacheCleanup() {
+            (void)lfs::core::environment::set_value("LFS_GSPLAT_BIN_SIZE", prior_bin.value_or(""));
+            (void)gsplat_lfs::release_intersect_thread_local_cache();
+        }
     } cleanup;
+    // Pin 16px tiles so this fixture exercises the 256x256-tile #2185 partitioner
+    // rather than auto-coarsening to 64px macro-bins.
+    ASSERT_TRUE(lfs::core::environment::set_value("LFS_GSPLAT_BIN_SIZE", "16"));
 
     // Preserve #2185's 32769-splat / 256x256-tile fixture and exact pair count.
     // Project coincident splats across the full grid, then exercise the production
@@ -1558,6 +1565,13 @@ TEST_F(GsplatRasterizerTest, GutFromWorldThinPrismGradParity) {
 TEST_F(GsplatRasterizerTest, AggregateOverflowTrainingStep) {
     if (!std::getenv("GUT_LARGE_FRAME"))
         GTEST_SKIP();
+    struct RestoreBin {
+        std::optional<std::string> prior = lfs::core::environment::value("LFS_GSPLAT_BIN_SIZE");
+        ~RestoreBin() {
+            (void)lfs::core::environment::set_value("LFS_GSPLAT_BIN_SIZE", prior.value_or(""));
+        }
+    } restore_bin;
+    ASSERT_TRUE(lfs::core::environment::set_value("LFS_GSPLAT_BIN_SIZE", "16"));
     constexpr size_t n = 2600000;
     auto R = Tensor::from_vector({1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f}, {3, 3}, Device::CUDA);
     auto T = Tensor::zeros({3}, Device::CUDA);
