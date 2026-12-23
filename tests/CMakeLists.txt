@@ -1214,6 +1214,7 @@ set(TEST_FILES
     test_histogram_layout.cpp
     test_setting_row_layout.cpp
     test_rmlui_preview_decode.cpp
+    test_training_progress.cpp
     test_training_progress_publisher.cpp
     test_startup_overlay_geometry.cpp
     test_vram_hud_geometry.cpp

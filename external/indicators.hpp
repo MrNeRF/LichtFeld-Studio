@@ -785,9 +785,10 @@ namespace termcolor {
 namespace indicators {
 
     static inline std::pair<size_t, size_t> terminal_size() {
-        CONSOLE_SCREEN_BUFFER_INFO csbi;
+        CONSOLE_SCREEN_BUFFER_INFO csbi{};
         int cols, rows;
-        GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi);
+        if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi))
+            return {0, 0};
         cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
         rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
         return {static_cast<size_t>(rows), static_cast<size_t>(cols)};
@@ -1192,7 +1193,7 @@ namespace indicators {
 #ifndef INDICATORS_DISPLAY_WIDTH
 #define INDICATORS_DISPLAY_WIDTH
 
-#include <clocale>
+#include <cstdint>
 #include <cstdlib>
 #include <locale>
 #include <string>
@@ -1696,40 +1697,44 @@ namespace unicode {
             return width;
         }
 
-// convert UTF-8 string to wstring
-#ifdef _MSC_VER
+        // convert UTF-8 string to wstring, independent of the process locale. A byte that does not
+        // start a well-formed sequence becomes U+FFFD, and so does a character too large for wchar_t.
         static inline std::wstring utf8_decode(const std::string& s) {
-            auto r = setlocale(LC_ALL, "");
-            std::string curLocale;
-            if (r)
-                curLocale = r;
-            const char* _Source = s.c_str();
-            size_t _Dsize = std::strlen(_Source) + 1;
-            wchar_t* _Dest = new wchar_t[_Dsize];
-            size_t _Osize;
-            mbstowcs_s(&_Osize, _Dest, _Dsize, _Source, _Dsize);
-            std::wstring result = _Dest;
-            delete[] _Dest;
-            setlocale(LC_ALL, curLocale.c_str());
+            std::wstring result;
+            result.reserve(s.size());
+            for (size_t i = 0; i < s.size();) {
+                const std::uint32_t lead = static_cast<unsigned char>(s[i]);
+                std::uint32_t code = lead;
+                std::uint32_t smallest = 0;
+                size_t length = 1;
+                if (lead >= 0xF0) {
+                    code = lead & 0x07;
+                    smallest = 0x10000;
+                    length = 4;
+                } else if (lead >= 0xE0) {
+                    code = lead & 0x0F;
+                    smallest = 0x800;
+                    length = 3;
+                } else if (lead >= 0xC0) {
+                    code = lead & 0x1F;
+                    smallest = 0x80;
+                    length = 2;
+                }
+
+                bool valid = lead < 0x80 || (lead >= 0xC0 && lead < 0xF8 && length <= s.size() - i);
+                for (size_t k = 1; valid && k < length; ++k) {
+                    const std::uint32_t next = static_cast<unsigned char>(s[i + k]);
+                    valid = (next & 0xC0) == 0x80;
+                    code = (code << 6) | (next & 0x3F);
+                }
+                valid = valid && code >= smallest && code <= 0x10FFFF && (code < 0xD800 || code > 0xDFFF);
+
+                const bool fits = sizeof(wchar_t) > 2 || code <= 0xFFFF;
+                result += static_cast<wchar_t>(valid && fits ? code : 0xFFFD);
+                i += valid ? length : 1;
+            }
             return result;
         }
-#else
-        static inline std::wstring utf8_decode(const std::string& s) {
-            auto r = setlocale(LC_ALL, "");
-            std::string curLocale;
-            if (r)
-                curLocale = r;
-            const char* _Source = s.c_str();
-            size_t _Dsize = mbstowcs(NULL, _Source, 0) + 1;
-            wchar_t* _Dest = new wchar_t[_Dsize];
-            wmemset(_Dest, 0, _Dsize);
-            mbstowcs(_Dest, _Source, _Dsize);
-            std::wstring result = _Dest;
-            delete[] _Dest;
-            setlocale(LC_ALL, curLocale.c_str());
-            return result;
-        }
-#endif
 
     } // namespace details
 
