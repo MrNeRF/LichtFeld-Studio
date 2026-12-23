@@ -42,7 +42,7 @@ namespace lfs::training::kernels {
         const int pixel_idx = hi * w + wi;
         const int rgb_offset = pixel_idx * 3;
 
-        const RGB rgb_val = load_rgb_cs(&rgb[rgb_offset]);
+        const RgbTriplet rgb_val = load_rgb_cs(&rgb[rgb_offset]);
         const float sr = isfinite(rgb_val.r) ? rgb_val.r : 0.5f;
         const float sg = isfinite(rgb_val.g) ? rgb_val.g : 0.5f;
         const float sb = isfinite(rgb_val.b) ? rgb_val.b : 0.5f;
@@ -62,7 +62,7 @@ namespace lfs::training::kernels {
 
         const float fx = x - x0, fy = y - y0, fz = z - z0;
 
-        const RGB grad = load_rgb_cs(&grad_output[rgb_offset]);
+        const RgbTriplet grad = load_rgb_cs(&grad_output[rgb_offset]);
         const float dr = isfinite(grad.r) ? grad.r : 0.0f;
         const float dg = isfinite(grad.g) ? grad.g : 0.0f;
         const float db = isfinite(grad.b) ? grad.b : 0.0f;
@@ -350,7 +350,7 @@ namespace lfs::training::kernels {
         const int pixel_idx = hi * w + wi;
         const int rgb_offset = pixel_idx * 3;
 
-        const RGB rgb_val = load_rgb_cs(&rgb[rgb_offset]);
+        const RgbTriplet rgb_val = load_rgb_cs(&rgb[rgb_offset]);
         const float sr = isfinite(rgb_val.r) ? rgb_val.r : 0.5f;
         const float sg = isfinite(rgb_val.g) ? rgb_val.g : 0.5f;
         const float sb = isfinite(rgb_val.b) ? rgb_val.b : 0.5f;
@@ -370,7 +370,7 @@ namespace lfs::training::kernels {
 
         const float fx = x - x0, fy = y - y0, fz = z - z0;
 
-        const RGB grad = load_rgb_cs(&grad_output[rgb_offset]);
+        const RgbTriplet grad = load_rgb_cs(&grad_output[rgb_offset]);
         const float dr = isfinite(grad.r) ? grad.r : 0.0f;
         const float dg = isfinite(grad.g) ? grad.g : 0.0f;
         const float db = isfinite(grad.b) ? grad.b : 0.0f;
@@ -768,7 +768,7 @@ namespace lfs::training::kernels {
                         s.sr = rgb.load(base + 0u);
                         s.sg = rgb.load(base + 1u);
                         s.sb = rgb.load(base + 2u);
-                        const RGB grad = load_rgb_cs(&grad_output[base]);
+                        const RgbTriplet grad = load_rgb_cs(&grad_output[base]);
                         s.dr = grad.r;
                         s.dg = grad.g;
                         s.db = grad.b;
@@ -920,7 +920,7 @@ namespace lfs::training::kernels {
             sr = rgb.load(base + 0u);
             sg = rgb.load(base + 1u);
             sb = rgb.load(base + 2u);
-            const RGB grad = load_rgb_cs(&grad_output[base]);
+            const RgbTriplet grad = load_rgb_cs(&grad_output[base]);
             dr = grad.r;
             dg = grad.g;
             db = grad.b;
@@ -1052,7 +1052,7 @@ namespace lfs::training::kernels {
             sr = rgb.load(base + 0u);
             sg = rgb.load(base + 1u);
             sb = rgb.load(base + 2u);
-            const RGB grad = load_rgb_cs(&grad_output[base]);
+            const RgbTriplet grad = load_rgb_cs(&grad_output[base]);
             dr = grad.r;
             dg = grad.g;
             db = grad.b;
