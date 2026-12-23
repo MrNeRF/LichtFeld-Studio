@@ -11,12 +11,21 @@
 #include <expected>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace lfs::io {
+
+    using CancelCallback = std::function<bool()>;
+
+    class LoadCancelledError : public std::runtime_error {
+    public:
+        using std::runtime_error::runtime_error;
+    };
 
     /// Error codes for I/O operations (enables localized GUI messages)
     enum class ErrorCode {

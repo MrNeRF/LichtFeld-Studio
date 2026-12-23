@@ -45,7 +45,6 @@ namespace lfs::io {
 
     // Progress callback type
     using ProgressCallback = std::function<void(float percentage, const std::string& message)>;
-    using CancelCallback = std::function<bool()>;
 
     // Dataset type enum
     enum class DatasetType {
@@ -103,11 +102,6 @@ namespace lfs::io {
         bool load_seed_points = true;
         std::vector<ColmapTimedObservation> colmap_timed_observations = {};
         std::vector<lfs::core::param::CameraMaskSpec> camera_masks = {};
-    };
-
-    class LoadCancelledError : public std::runtime_error {
-    public:
-        using std::runtime_error::runtime_error;
     };
 
     // Re-home a splat's tensors into the Vulkan-external allocator the renderer requires (it
