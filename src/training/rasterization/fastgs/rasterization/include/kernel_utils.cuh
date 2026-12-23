@@ -2699,10 +2699,26 @@ namespace fast_lfs::rasterization::kernels {
     __device__ __forceinline__ uint supported_span_count(uint2 span, bool along_x, uint scan, NativeLensTiles tiles) {
         if constexpr (NATIVE) {
             if (tiles.bits) {
-                uint count = 0;
-                for (uint t = span.x; t < span.y; ++t)
-                    count += tiles.active(along_x, scan, t);
-                return count;
+                if (span.y <= span.x)
+                    return 0u;
+                if (!along_x) {
+                    uint count = 0;
+                    for (uint t = span.x; t < span.y; ++t)
+                        count += tiles.active(along_x, scan, t);
+                    return count;
+                }
+                // The tiles of one row are consecutive bits.
+                const uint first_bit = (tiles.y + scan) * tiles.stride + tiles.x + span.x;
+                const uint last_bit = first_bit + (span.y - span.x) - 1u;
+                const uint w0 = first_bit >> 5, w1 = last_bit >> 5;
+                const uint head = 0xffffffffu << (first_bit & 31u);
+                const uint tail = 0xffffffffu >> (31u - (last_bit & 31u));
+                if (w0 == w1)
+                    return __popc(tiles.bits[w0] & head & tail);
+                uint count = __popc(tiles.bits[w0] & head);
+                for (uint w = w0 + 1u; w < w1; ++w)
+                    count += __popc(tiles.bits[w]);
+                return count + __popc(tiles.bits[w1] & tail);
             }
         }
         return tile_span_count(span);
@@ -2745,6 +2761,77 @@ namespace fast_lfs::rasterization::kernels {
             n_touched_tiles += supported_span_count<NATIVE>(span, scan_along_x, scan_index, tiles);
         }
         return n_touched_tiles;
+    }
+
+    // Long-tail counterpart of compute_exact_n_touched_tiles: 32 lanes cooperate over the rows of
+    // one source lane at a time, for the active lanes that scan at least 32 rows. The other lanes
+    // get 0 and count their own rows. Every lane of the warp must call this. Isolated so the
+    // caller does not inherit its register footprint.
+    template <bool NATIVE>
+    __device__ __noinline__ uint compute_exact_n_touched_tiles_coop_warp(
+        const float2 mean2d,
+        const float3 conic,
+        const uint4 screen_bounds,
+        const float power_threshold,
+        const bool active, NativeLensTiles tiles = {}) {
+        const uint lane = threadIdx.x & 31u;
+        const float2 mean2d_shifted = mean2d - 0.5f;
+        const float radius_sq = 2.0f * power_threshold;
+
+        const uint screen_bounds_width = screen_bounds.y - screen_bounds.x;
+        const uint screen_bounds_height = screen_bounds.w - screen_bounds.z;
+        const bool scan_along_x = screen_bounds_height <= screen_bounds_width;
+        const uint scan0 = scan_along_x ? screen_bounds.z : screen_bounds.x;
+        const uint scan1 = scan_along_x ? screen_bounds.w : screen_bounds.y;
+        const uint cross0 = scan_along_x ? screen_bounds.x : screen_bounds.z;
+        const uint cross1 = scan_along_x ? screen_bounds.y : screen_bounds.w;
+        const uint n_scan = active && scan1 > scan0 ? scan1 - scan0 : 0u;
+
+        uint result = 0u;
+        unsigned long_mask = __ballot_sync(0xffffffffu, active && n_scan >= 32u);
+        while (long_mask != 0u) {
+            const int src = __ffs(long_mask) - 1;
+            long_mask &= long_mask - 1u;
+            const float src_radius_sq = __shfl_sync(0xffffffffu, radius_sq, src);
+            if (src_radius_sq < 0.0f)
+                continue;
+            const uint src_n_scan = __shfl_sync(0xffffffffu, n_scan, src);
+            const uint src_scan0 = __shfl_sync(0xffffffffu, scan0, src);
+            const uint src_cross0 = __shfl_sync(0xffffffffu, cross0, src);
+            const uint src_cross1 = __shfl_sync(0xffffffffu, cross1, src);
+            const bool src_along_x = __shfl_sync(0xffffffffu, static_cast<unsigned>(scan_along_x), src) != 0u;
+            const float2 src_mean = make_float2(
+                __shfl_sync(0xffffffffu, mean2d_shifted.x, src),
+                __shfl_sync(0xffffffffu, mean2d_shifted.y, src));
+            const float3 src_conic = make_float3(
+                __shfl_sync(0xffffffffu, conic.x, src),
+                __shfl_sync(0xffffffffu, conic.y, src),
+                __shfl_sync(0xffffffffu, conic.z, src));
+
+            uint total = 0u;
+            for (uint row0 = 0u; row0 < src_n_scan; row0 += 32u) {
+                const uint row = row0 + lane;
+                const uint scan_index = src_scan0 + row;
+                uint2 span = make_uint2(0u, 0u);
+                if (row < src_n_scan) {
+                    span = ellipse_touched_tile_span<NATIVE>(
+                        src_conic, src_radius_sq, src_mean, src_along_x, scan_index, src_cross0, src_cross1);
+                }
+                // One row out of range rejects the whole primitive, as in the scalar walk.
+                if constexpr (NATIVE) {
+                    if (__any_sync(0xffffffffu, span.x == kInvalidTile)) {
+                        total = 0u;
+                        break;
+                    }
+                }
+                const uint count =
+                    row < src_n_scan ? supported_span_count<NATIVE>(span, src_along_x, scan_index, tiles) : 0u;
+                total += lfs::core::warp_ops::warp_reduce_sum(count);
+            }
+            if (lane == static_cast<uint>(src))
+                result = total;
+        }
+        return result;
     }
 
 } // namespace fast_lfs::rasterization::kernels

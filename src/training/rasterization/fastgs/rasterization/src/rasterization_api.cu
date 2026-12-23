@@ -275,7 +275,7 @@ namespace fast_lfs::rasterization {
         try {
             auto fail = [&](std::string message, const bool resource_exhausted) {
                 if (frame_started && arena) {
-                    arena->end_frame(frame_id);
+                    arena->end_frame(frame_id, stream);
                     frame_started = false;
                 }
                 last_forward_error = std::move(message);
@@ -284,6 +284,7 @@ namespace fast_lfs::rasterization {
                 error_ctx.resource_exhausted = resource_exhausted;
                 error_ctx.error_message = last_forward_error.c_str();
                 error_ctx.frame_id = frame_id;
+                error_ctx.stream = stream;
                 return error_ctx;
             };
 
@@ -433,7 +434,7 @@ namespace fast_lfs::rasterization {
                 if (!forward_result.visible_capacity_overflow) {
                     if (native) {
                         const float target = 1.0625f * forward_result.n_visible / n_primitives;
-                        tl_native_ratio = std::clamp(std::max(target, tl_native_ratio * 0.998f), 0.55f, 1.0f);
+                        tl_native_ratio = std::clamp(std::max(target, tl_native_ratio * 0.998f), 0.25f, 1.0f);
                     } else if (n_primitives > kSmallPrimitiveExactCap) {
                         if (forward_result.n_visible * 4 < visible_cap * 3) {
                             if (++tl_visible_low_streak >= 32) {
@@ -450,7 +451,7 @@ namespace fast_lfs::rasterization {
                     break;
                 }
 
-                arena->end_frame(frame_id);
+                arena->end_frame(frame_id, stream);
                 frame_started = false;
                 const int prev_cap = visible_cap;
                 const int needed = forward_result.n_visible;
@@ -524,7 +525,7 @@ namespace fast_lfs::rasterization {
             // post-grow corruption, etc.). Soft-fail the frame; trainer skips
             // the step instead of killing the run.
             if (frame_started && arena) {
-                arena->end_frame(frame_id);
+                arena->end_frame(frame_id, stream);
                 frame_started = false;
             }
             last_forward_error = e.what();
@@ -533,11 +534,12 @@ namespace fast_lfs::rasterization {
             error_ctx.instance_count_overflow = true;
             error_ctx.error_message = last_forward_error.c_str();
             error_ctx.frame_id = frame_id;
+            error_ctx.stream = stream;
             return error_ctx;
         } catch (const std::exception& e) {
             // Clean up frame on error and return error context instead of throwing
             if (frame_started && arena) {
-                arena->end_frame(frame_id);
+                arena->end_frame(frame_id, stream);
                 frame_started = false;
             }
             last_forward_error = e.what();
@@ -547,6 +549,7 @@ namespace fast_lfs::rasterization {
                 last_forward_error.find("OUT_OF_MEMORY") != std::string::npos;
             error_ctx.error_message = last_forward_error.c_str();
             error_ctx.frame_id = frame_id;
+            error_ctx.stream = stream;
             return error_ctx;
         }
     }
@@ -1037,7 +1040,7 @@ namespace fast_lfs::rasterization {
                 DensificationType::None, &warmup_adam);
 
         } else {
-            lfs::core::GlobalArenaManager::instance().get_arena().end_frame(ctx.frame_id);
+            lfs::core::GlobalArenaManager::instance().get_arena().end_frame(ctx.frame_id, ctx.stream);
         }
     }
 

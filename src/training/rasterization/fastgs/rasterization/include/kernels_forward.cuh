@@ -215,10 +215,11 @@ namespace fast_lfs::rasterization::kernels::forward {
                     j22 * w2c_r2.x + j23 * w2c_r3.x,
                     j22 * w2c_r2.y + j23 * w2c_r3.y,
                     j22 * w2c_r2.z + j23 * w2c_r3.z);
-                [[maybe_unused]] native::Projection<float> projection;
+                [[maybe_unused]] native::Projection<float> projection{};
                 if constexpr (NATIVE) {
-                    projection = native::project<float>(
-                        lens..., fx, fy, cx, cy, cam_point.x, cam_point.y, cam_point.z);
+                    if (active)
+                        projection = native::project<float>(
+                            lens..., fx, fy, cx, cy, cam_point.x, cam_point.y, cam_point.z);
                     if (!projection.valid)
                         active = false;
                     mean2d = make_float2(projection.mean_x, projection.mean_y);
@@ -339,8 +340,20 @@ namespace fast_lfs::rasterization::kernels::forward {
                         }
 
                         if (__ballot_sync(0xffffffffu, active) != 0u) {
+                            // Lanes with at least 32 rows to scan share them across the warp.
+                            const uint n_scan = active ? min(screen_bounds.y - screen_bounds.x,
+                                                             screen_bounds.w - screen_bounds.z)
+                                                       : 0u;
+                            const bool long_scan = n_scan >= 32u;
+                            const uint max_scan = lfs::core::warp_ops::warp_reduce_max(n_scan);
                             n_touched_tiles = compute_exact_n_touched_tiles<NATIVE>(
-                                mean2d, conic, screen_bounds, power_threshold, active, lens.tiles...);
+                                mean2d, conic, screen_bounds, power_threshold, active && !long_scan, lens.tiles...);
+                            if (max_scan >= 32u) {
+                                const uint n_long_tiles = compute_exact_n_touched_tiles_coop_warp<NATIVE>(
+                                    mean2d, conic, screen_bounds, power_threshold, active && long_scan, lens.tiles...);
+                                if (long_scan)
+                                    n_touched_tiles = n_long_tiles;
+                            }
                             if (n_touched_tiles == 0u) {
                                 active = false;
                             }
@@ -350,10 +363,11 @@ namespace fast_lfs::rasterization::kernels::forward {
                                 if (primitive_depth_planes != nullptr) {
                                     depth_plane = make_float3(inv_depth, 0.0f, 0.0f);
                                     if constexpr (NATIVE) {
-                                        native::SurfacePlane plane;
-                                        if ((!std::is_base_of_v<CenterRadialNativeLens, NativeLensArg> && ...) &&
-                                            surface_depth && native::surface_plane(lens..., projection, mean3d - cam_position[0], rotation, variance, w2c_r1, w2c_r2, w2c_r3, cov2d, make_float4(conic, output_opacity), kernel_size, plane))
-                                            depth_plane = make_float3(inv_depth, plane.slope.x, plane.slope.y);
+                                        if constexpr ((NativeLensArg::kSurface && ...)) {
+                                            native::SurfacePlane plane;
+                                            if (surface_depth && native::surface_plane(lens..., projection, mean3d - cam_position[0], rotation, variance, w2c_r1, w2c_r2, w2c_r3, cov2d, make_float4(conic, output_opacity), kernel_size, plane))
+                                                depth_plane = make_float3(inv_depth, plane.slope.x, plane.slope.y);
+                                        }
                                     } else if (surface_depth) {
                                         const float3 d_world = mean3d - cam_position[0];
                                         const float3 d_local = make_float3(
@@ -609,11 +623,11 @@ namespace fast_lfs::rasterization::kernels::forward {
         uint* __restrict__ instance_primitive_indices,
         FastGSForwardStatus* __restrict__ status, NativeLensTiles tiles) {
         const uint lane = threadIdx.x & 31u;
-        for (int src = 0; src < 32; ++src) {
-            const bool src_active = __shfl_sync(0xffffffffu, static_cast<unsigned>(active), src) != 0u;
+        unsigned src_mask = __ballot_sync(0xffffffffu, active && n_scan != 0u);
+        while (src_mask != 0u) {
+            const int src = __ffs(src_mask) - 1;
+            src_mask &= src_mask - 1u;
             const uint src_n_scan = __shfl_sync(0xffffffffu, n_scan, src);
-            if (!src_active || src_n_scan == 0u)
-                continue;
             const uint src_scan0 = __shfl_sync(0xffffffffu, scan0, src);
             const uint src_cross0 = __shfl_sync(0xffffffffu, cross0, src);
             const uint src_cross1 = __shfl_sync(0xffffffffu, cross1, src);
@@ -748,12 +762,14 @@ namespace fast_lfs::rasterization::kernels::forward {
 
         // Fast path: when every active lane's ellipse covers its entire tile bounding box,
         // emit the box directly without loading projected[work_idx] or running logf/sqrtf.
+        // A full count also proves that every tile of the box is active, so the full-box
+        // emits skip the support bitset.
         if (__ballot_sync(0xffffffffu, active && !full_box) == 0u) {
             if (active) {
                 for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
-                    emit_ellipse_tile_span<NATIVE>(
+                    emit_ellipse_tile_span<false>(
                         make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
+                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, NativeLensTiles{});
                 }
                 if (current_write_offset != write_offset_end) {
                     if constexpr (NATIVE) {
@@ -789,9 +805,9 @@ namespace fast_lfs::rasterization::kernels::forward {
             if (active) {
                 if (full_box) {
                     for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
-                        emit_ellipse_tile_span<NATIVE>(
+                        emit_ellipse_tile_span<false>(
                             make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
+                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, NativeLensTiles{});
                     }
                 } else {
                     for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
@@ -823,9 +839,9 @@ namespace fast_lfs::rasterization::kernels::forward {
         } else {
             if (full_box) {
                 for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
-                    emit_ellipse_tile_span<NATIVE>(
+                    emit_ellipse_tile_span<false>(
                         make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
+                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, NativeLensTiles{});
                 }
                 if (current_write_offset != write_offset_end) {
                     if constexpr (NATIVE) {
@@ -1326,6 +1342,191 @@ namespace fast_lfs::rasterization::kernels::forward {
         image[pixel_idx + n_pixels] = color.y + final_transmittance * bg.y;
         image[pixel_idx + n_pixels * 2] = color.z + final_transmittance * bg.z;
         alpha_map[pixel_idx] = 1.0f - final_transmittance;
+        tile_n_contributions[pixel_idx] = contributions;
+    }
+
+    // blend_quadrant_cu with a depth channel: the same layout and coverage record, and the depth
+    // arithmetic of blend_cu<false, true>. A separate kernel leaves the RGB one as it is.
+    __global__ void __launch_bounds__(64, 16) blend_quadrant_depth_cu(
+        const uint2* __restrict__ tile_instance_ranges,
+        const uint* __restrict__ tile_order,
+        const uint* __restrict__ instance_primitive_indices,
+        unsigned char* __restrict__ contributor_masks,
+        const uint* __restrict__ primitive_work_indices,
+        const ProjectedRecord* __restrict__ projected,
+        const float3* __restrict__ primitive_depth_planes,
+        float* __restrict__ image,
+        float* __restrict__ alpha_map,
+        float* __restrict__ depth_map,
+        uint* __restrict__ tile_n_contributions,
+        float* __restrict__ tile_final_transmittance,
+        const float* __restrict__ bg_color,
+        const float* __restrict__ bg_image,
+        const uint width,
+        const uint height,
+        const uint grid_width) {
+        static_assert(config::tile_width == 16 && config::tile_height == 16, "quadrant layout assumes 16x16 tiles");
+        static_assert(config::warp_subtile_width == 8 && config::warp_subtile_height == 4,
+                      "coverage bits address 8x4 regions");
+        constexpr int kBatch = 64;
+
+        const uint thread_rank = threadIdx.x;
+        const uint lane = thread_rank & 31u;
+        const uint local_warp = thread_rank >> 5;
+        const uint tile_pos = blockIdx.x >> 2;
+        const uint band = blockIdx.x & 3u;
+        const uint sub_base = band << 1;
+        const uint warp = sub_base + local_warp;
+        const uint tile_x = (warp & 1u) * 8u + (lane & 7u);
+        const uint tile_y = (warp >> 1) * 4u + (lane >> 3);
+
+        const uint tile_idx = (tile_order != nullptr) ? tile_order[tile_pos] : tile_pos;
+        const uint origin_x = (tile_idx % grid_width) * static_cast<uint>(config::tile_width);
+        const uint origin_y = (tile_idx / grid_width) * static_cast<uint>(config::tile_height);
+        const uint pixel_x = origin_x + tile_x;
+        const uint pixel_y = origin_y + tile_y;
+        const float center_x = __uint2float_rn(pixel_x) + 0.5f;
+        // Match the dual-row (mean2d.y - center_y0) - row_off rounding to preserve exact pixel values.
+        const float center_y_pair = __uint2float_rn(pixel_y & ~1u) + 0.5f;
+        const float dy_row_off = (pixel_y & 1u) ? 1.0f : 0.0f;
+
+        const bool inside = pixel_x < width && pixel_y < height;
+        float transmittance = signed_transmittance(1.0f, !inside);
+        float3 color = make_float3(0.0f);
+        float depth = 0.0f;
+        uint contributions = 0u;
+
+        const uint2 tile_range = tile_instance_ranges[tile_idx];
+        const int n_points_total = static_cast<int>(tile_range.y - tile_range.x);
+        const uint band_y0 = origin_y + band * 4u;
+
+        __shared__ float2 collected_mean2d[kBatch];
+        __shared__ float4 collected_conic_opacity[kBatch];
+        __shared__ float3 collected_color[kBatch];
+        __shared__ float3 collected_depth_plane[kBatch];
+        __shared__ unsigned char collected_regions[kBatch];
+        __shared__ uint s_chunk_blended[2][2];
+
+        for (int batch_base = 0; batch_base < n_points_total; batch_base += kBatch) {
+            const int fetch_idx = static_cast<int>(tile_range.x) + batch_base + static_cast<int>(thread_rank);
+            {
+                unsigned regions = 0u;
+                if (fetch_idx < static_cast<int>(tile_range.y)) {
+                    const uint primitive_idx = instance_primitive_indices[fetch_idx];
+                    const uint work_idx = primitive_work_indices[primitive_idx];
+                    const ProjectedRecord record = projected[work_idx];
+                    const ushort4 bb = record.geometry.pixel_bbox;
+                    if (static_cast<uint>(bb.z) < band_y0 + 4u && static_cast<uint>(bb.w) > band_y0) {
+                        if (static_cast<uint>(bb.x) < origin_x + 8u && static_cast<uint>(bb.y) > origin_x)
+                            regions |= 1u;
+                        if (static_cast<uint>(bb.x) < origin_x + 16u && static_cast<uint>(bb.y) > origin_x + 8u)
+                            regions |= 2u;
+                    }
+                    collected_mean2d[thread_rank] = record.geometry.mean2d;
+                    collected_conic_opacity[thread_rank] =
+                        make_float4(base2_conic(make_float3(record.conic_opacity)), record.conic_opacity.w);
+                    collected_color[thread_rank] =
+                        fminf(fmaxf(make_float3(record.color), 0.0f), config::max_blend_color);
+                    collected_depth_plane[thread_rank] = primitive_depth_planes[work_idx];
+                }
+                collected_regions[thread_rank] = static_cast<unsigned char>(regions);
+            }
+            __syncthreads();
+
+            const int current_batch_size = min(kBatch, n_points_total - batch_base);
+#pragma unroll
+            for (int chunk = 0; chunk < 2; ++chunk) {
+                const int j_base = chunk * 32;
+                unsigned blended = 0u;
+                if (j_base < current_batch_size) {
+                    const int j_test = j_base + static_cast<int>(lane);
+                    const unsigned regions = j_test < current_batch_size ? collected_regions[j_test] : 0u;
+                    unsigned mine = __ballot_sync(0xffffffffu, (regions >> local_warp) & 1u);
+                    if (!__any_sync(0xffffffffu, !transmittance_complete(transmittance)))
+                        mine = 0u;
+                    while (mine) {
+                        const int k = __ffs(mine) - 1;
+                        mine &= mine - 1;
+                        const int j = j_base + k;
+                        const float4 conic_opacity = collected_conic_opacity[j];
+                        const float3 conic = make_float3(conic_opacity);
+                        const float2 mean2d = collected_mean2d[j];
+                        const float3 splat_color = collected_color[j];
+                        const float3 splat_plane = collected_depth_plane[j];
+
+                        const bool live = !transmittance_complete(transmittance);
+                        const AlphaColumn column = AlphaColumn::at(conic, conic_opacity.w, mean2d.x - center_x);
+                        const float dy = (mean2d.y - center_y_pair) - dy_row_off;
+                        const float unclamped = live ? column.alpha(conic.z, dy) : 0.0f;
+                        const bool accepted = live && alpha_accepted(unclamped);
+                        const float alpha = accepted ? clamped_alpha(unclamped) : 0.0f;
+                        const float magnitude = transmittance_magnitude(transmittance);
+                        const float weight = magnitude * alpha;
+                        color += weight * splat_color;
+                        const float inv_z = splat_plane.x +
+                                            splat_plane.y * (center_x - mean2d.x) +
+                                            splat_plane.z * (-dy);
+                        const float splat_depth = accepted ? (1.0f / fmaxf(inv_z, 0.25f * splat_plane.x)) : 0.0f;
+                        depth += weight * splat_depth;
+                        const float after = magnitude * (1.0f - alpha);
+                        const bool complete = transmittance_complete(transmittance) ||
+                                              (accepted && after < config::transmittance_threshold);
+                        transmittance = signed_transmittance(after, complete);
+                        contributions = accepted ? static_cast<uint>(batch_base + j + 1) : contributions;
+                        blended |= accepted ? (1u << k) : 0u;
+                    }
+                    __syncwarp();
+#if __CUDA_ARCH__ >= 800
+                    blended = __reduce_or_sync(0xffffffffu, blended);
+#else
+#pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1)
+                        blended |= __shfl_xor_sync(0xffffffffu, blended, offset);
+#endif
+                }
+                if (lane == 0u)
+                    s_chunk_blended[chunk][local_warp] = blended;
+            }
+
+            // One barrier publishes the chunk masks and checks whether the band is done.
+            const bool all_done = __syncthreads_count(transmittance_complete(transmittance)) == kBatch;
+            {
+                // Consecutive lanes own consecutive mask bytes; OR the up to four bytes
+                // of one 32-bit word inside the warp so its lowest lane issues one atomic.
+                const uint chunk = thread_rank >> 5;
+                const uint cov2 = static_cast<int>(thread_rank) < current_batch_size
+                                      ? ((s_chunk_blended[chunk][0] >> lane) & 1u) |
+                                            (((s_chunk_blended[chunk][1] >> lane) & 1u) << 1)
+                                      : 0u;
+                const uint idx = static_cast<uint>(fetch_idx);
+                const uint byte_in_word = idx & 3u;
+                uint word_bits = (cov2 << sub_base) << (byte_in_word * 8u);
+                const uint next1 = __shfl_down_sync(0xffffffffu, word_bits, 1);
+                if (byte_in_word != 3u && lane != 31u)
+                    word_bits |= next1;
+                const uint next2 = __shfl_down_sync(0xffffffffu, word_bits, 2);
+                if (byte_in_word < 2u && lane < 30u)
+                    word_bits |= next2;
+                if ((byte_in_word == 0u || lane == 0u) && word_bits != 0u)
+                    atomicOr(reinterpret_cast<unsigned int*>(contributor_masks) + (idx >> 2), word_bits);
+            }
+            if (all_done)
+                break;
+        }
+
+        const int n_pixels = width * height;
+        const float final_transmittance = transmittance_magnitude(transmittance);
+        const uint pixel_rank = tile_y * static_cast<uint>(config::tile_width) + tile_x;
+        tile_final_transmittance[tile_idx * config::block_size_blend + pixel_rank] = inside ? final_transmittance : 1.0f;
+        if (!inside)
+            return;
+        const int pixel_idx = width * pixel_y + pixel_x;
+        const float3 bg = load_pixel_background(bg_image, bg_color, pixel_idx, n_pixels);
+        image[pixel_idx] = color.x + final_transmittance * bg.x;
+        image[pixel_idx + n_pixels] = color.y + final_transmittance * bg.y;
+        image[pixel_idx + n_pixels * 2] = color.z + final_transmittance * bg.z;
+        alpha_map[pixel_idx] = 1.0f - final_transmittance;
+        depth_map[pixel_idx] = depth;
         tile_n_contributions[pixel_idx] = contributions;
     }
 

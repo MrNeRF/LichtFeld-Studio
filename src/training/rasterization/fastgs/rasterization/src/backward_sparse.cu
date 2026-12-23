@@ -8,6 +8,7 @@
 #include "kernels_backward.cuh"
 #include "utils.h"
 #include <algorithm>
+#include <type_traits>
 
 namespace fast_lfs::rasterization::detail {
 
@@ -216,8 +217,18 @@ namespace fast_lfs::rasterization::detail {
             };
             if (sparse_grid == 0u) {
             } else if (args.lens.kind != ProjectionKind::Pinhole) {
-                dispatch_native_lens(args.lens, args.surface_depth && args.grad_depth_plane_helper, [&]<class Lens>(const Lens& lens) {
-                    launch_sparse_geom_for_filter(native::SparseLens<Lens>{lens, args.fused_adam.value_only_geometry_grad});
+                const bool need_surface = args.surface_depth && args.grad_depth_plane_helper != nullptr;
+                dispatch_native_lens(args.lens, need_surface, [&]<class Lens>(const Lens& lens) {
+                    const bool value_only = args.fused_adam.value_only_geometry_grad;
+                    // The radial lens types already encode whether the surface plane is needed.
+                    if constexpr (std::is_same_v<Lens, NativeLens>) {
+                        if (need_surface)
+                            launch_sparse_geom_for_filter(native::SparseLens<Lens, true>{lens, value_only});
+                        else
+                            launch_sparse_geom_for_filter(native::SparseLens<Lens, false>{lens, value_only});
+                    } else {
+                        launch_sparse_geom_for_filter(native::SparseLens<Lens, true>{lens, value_only});
+                    }
                 });
             } else {
                 launch_sparse_geom_for_filter();

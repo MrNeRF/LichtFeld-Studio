@@ -18,6 +18,7 @@ namespace fast_lfs::rasterization::detail {
                 kernels::backward::blend_backward_cu<DENS_TYPE, DEPTH_CHANNEL, NORMAL_CHANNEL, BLEND_PEAK, EDGE_CHANNEL, WARP_CULL_MODE, COLOR_VARIANCE>
                     <<<args.n_tiles, config::block_size_blend_backward, 0, args.stream>>>(
                         args.per_tile_buffers.instance_ranges,
+                        args.n_tiles > 1 ? args.per_tile_buffers.tile_order : nullptr,
                         args.sorted_primitive_indices,
                         args.contributor_masks,
                         args.contributor_positions,

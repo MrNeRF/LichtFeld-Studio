@@ -20,6 +20,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace {
     namespace raster = fast_lfs::rasterization;
@@ -478,7 +479,15 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     };
     if (lens.kind != ProjectionKind::Pinhole)
         dispatch_native_lens(lens, compute_surface_depth, [&]<class Lens>(const Lens& calibration) {
-            launch_preprocess_for_sh(ForwardNativeLens<Lens>{calibration, tiles});
+            // The radial lens types already encode whether the surface plane is needed.
+            if constexpr (std::is_same_v<Lens, NativeLens>) {
+                if (compute_surface_depth)
+                    launch_preprocess_for_sh(ForwardNativeLens<Lens, true>{calibration, tiles});
+                else
+                    launch_preprocess_for_sh(ForwardNativeLens<Lens, false>{calibration, tiles});
+            } else {
+                launch_preprocess_for_sh(ForwardNativeLens<Lens, true>{calibration, tiles});
+            }
         });
     else
         launch_preprocess_for_sh();
@@ -765,10 +774,9 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     // Production: warp cull ON (mode 0), blend_batch_size from config (or test hook).
     const int warp_cull_mode = g_warp_cull_mode.load(std::memory_order_relaxed);
     const int blend_batch_override = g_blend_batch_size_override.load(std::memory_order_relaxed);
-    // Plain RGB renders take the quadrant blend: the instance lists stay uncompacted,
+    // Renders without normals take the quadrant blend: the instance lists stay uncompacted,
     // so no per-instance position array is needed.
-    const bool quadrant_blend =
-        normal == nullptr && depth == nullptr && warp_cull_mode == 0 && blend_batch_override == 0;
+    const bool quadrant_blend = normal == nullptr && warp_cull_mode == 0 && blend_batch_override == 0;
 
     unsigned char* contributor_masks = nullptr;
     uint* contributor_positions = nullptr;
@@ -873,7 +881,36 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
             blend_batch_override);
         LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.blend");
     };
-    if (quadrant_blend) {
+    if (quadrant_blend && depth != nullptr) {
+        static const bool quadrant_depth_carved = []() {
+            LFS_FASTGS_CUDA_CALL(
+                cudaFuncSetAttribute(
+                    kernels::forward::blend_quadrant_depth_cu,
+                    cudaFuncAttributePreferredSharedMemoryCarveout, 50),
+                "cudaFuncSetAttribute(blend_quadrant_depth_cu)");
+            return true;
+        }();
+        (void)quadrant_depth_carved;
+        kernels::forward::blend_quadrant_depth_cu<<<n_tiles_u32 * 4u, 64u, 0, stream>>>(
+            per_tile_buffers.instance_ranges,
+            use_tile_lpt ? per_tile_buffers.tile_order : nullptr,
+            sorted_primitive_indices,
+            contributor_masks,
+            primitive_work_indices,
+            per_primitive_buffers.projected,
+            per_primitive_buffers.depth_planes,
+            image,
+            alpha,
+            depth,
+            per_tile_buffers.n_contributions,
+            per_tile_buffers.final_transmittance,
+            bg_color,
+            bg_image,
+            width,
+            height,
+            grid.x);
+        LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.forward.blend_quadrant_depth");
+    } else if (quadrant_blend) {
         static const bool quadrant_carved = []() {
             LFS_FASTGS_CUDA_CALL(
                 cudaFuncSetAttribute(

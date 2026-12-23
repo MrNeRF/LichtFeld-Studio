@@ -66,8 +66,10 @@ namespace fast_lfs::rasterization {
         }
     };
 
-    template <class Lens>
+    // Surface = false compiles the surface plane out of the forward pass when no surface depth is rendered.
+    template <class Lens, bool Surface = true>
     struct ForwardNativeLens : Lens {
+        static constexpr bool kSurface = Surface && !std::is_same_v<Lens, CenterRadialNativeLens>;
         NativeLensTiles tiles;
     };
 
@@ -362,11 +364,17 @@ namespace fast_lfs::rasterization {
         }
 
 #if defined(__CUDACC__)
-        template <class Lens>
+        // Surface = false compiles the surface-plane adjoint out of the sparse backward pass.
+        template <class Lens, bool Surface = true>
         struct SparseLens {
+            static constexpr bool kSurface = Surface && !std::is_same_v<Lens, CenterRadialNativeLens>;
             Lens calibration;
             bool value_only;
         };
+        template <class T>
+        inline constexpr bool is_sparse_lens_v = false;
+        template <class Lens, bool Surface>
+        inline constexpr bool is_sparse_lens_v<SparseLens<Lens, Surface>> = true;
 
         // Columns of [d J; n^T]^-1. Normalize the pixel rows independently so the
         // conditioning test is relative to focal length, including at the horizon.

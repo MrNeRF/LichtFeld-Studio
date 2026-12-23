@@ -1994,7 +1994,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const SparseGeomAdamArgs geom_adam,
         const SparseReboundState rebound,
         const NativeLensArg... lens) {
-        static_assert(sizeof...(NativeLensArg) <= 1 && (std::is_same_v<NativeLensArg, native::SparseLens<decltype(NativeLensArg::calibration)>> && ...));
+        static_assert(sizeof...(NativeLensArg) <= 1 && (native::is_sparse_lens_v<NativeLensArg> && ...));
         constexpr bool NATIVE = native_lens_v<NativeLensArg...>;
         const uint bidx = (active_block_ids != nullptr) ? active_block_ids[blockIdx.x] : blockIdx.x;
         if (active_block_ids == nullptr && active_block_flag != nullptr && active_block_flag[bidx] == 0u)
@@ -2223,11 +2223,16 @@ namespace fast_lfs::rasterization::kernels::backward {
                     : DepthPlaneBackwardOut{};
             [[maybe_unused]] NativePlaneBackward native_plane{};
             if constexpr (NATIVE) {
-                if (grad_depth_plane)
-                    native_plane = native_plane_backward(
-                        lens.calibration..., projection, grad_depth_plane[work_idx], surface_depth, mean3d - cam_pos,
-                        w2c_r1, w2c_r2, w2c_r3, rotation, raw_scale, variance, make_float3(a, b, c),
-                        projected[work_idx].conic_opacity, kernel_size);
+                if constexpr ((NativeLensArg::kSurface && ...)) {
+                    if (grad_depth_plane)
+                        native_plane = native_plane_backward(
+                            lens.calibration..., projection, grad_depth_plane[work_idx], surface_depth, mean3d - cam_pos,
+                            w2c_r1, w2c_r2, w2c_r3, rotation, raw_scale, variance, make_float3(a, b, c),
+                            projected[work_idx].conic_opacity, kernel_size);
+                } else if (grad_depth_plane) {
+                    // Center depth has no plane slopes: only the depth itself carries a gradient.
+                    native_plane.dL_ddepth = grad_depth_plane[work_idx].x;
+                }
                 depth_plane_bwd = native_plane;
             }
             const float3 dL_dconic = grad_conic[work_idx] + depth_plane_bwd.dL_dconic;
@@ -2901,6 +2906,38 @@ namespace fast_lfs::rasterization::kernels::backward {
         return make_float3(0.0f);
     }
 
+    // Number of leading list entries that can still reach a pixel of the warp. Positions ascend
+    // within a tile; without a position array the entry index is the position.
+    __device__ __forceinline__ int contributor_traversal_count(
+        const uint* contributor_positions, const uint range_begin, const int n_entries, const uint warp_last) {
+        if (contributor_positions == nullptr)
+            return ::min(n_entries, static_cast<int>(warp_last));
+        int lo = 0;
+        int hi = warp_last > 0u ? n_entries : 0;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (contributor_positions[range_begin + static_cast<uint>(mid)] < warp_last)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+
+    // Raises one splat's blend peak to the largest fragment weight of the warp.
+    __device__ __forceinline__ void accumulate_warp_peak(
+        float* blend_peak_out, const uint primitive_idx, const uint lane, const float peak) {
+#if __CUDA_ARCH__ >= 800
+        const uint max_bits = __reduce_max_sync(0xffffffffu, __float_as_uint(peak));
+        if (lane == 0u && max_bits != 0u)
+            atomicMax(reinterpret_cast<int*>(blend_peak_out + primitive_idx), static_cast<int>(max_bits));
+#else
+        const float max_p = reduce_max<16>(peak);
+        if (lane == 0u && max_p > 0.0f)
+            atomicMax(reinterpret_cast<int*>(blend_peak_out + primitive_idx), __float_as_int(max_p));
+#endif
+    }
+
     // ---------------------------------------------------------------------------
     // blend_backward_cu: back-to-front gradient walk.
     //
@@ -2918,6 +2955,7 @@ namespace fast_lfs::rasterization::kernels::backward {
     template <DensificationType DENSIFICATION_TYPE, bool DEPTH_CHANNEL, bool NORMAL_CHANNEL, bool BLEND_PEAK, bool EDGE_CHANNEL, int WARP_CULL_MODE = 0, bool COLOR_VARIANCE = false>
     __global__ void __launch_bounds__(config::block_size_blend_backward, 4) blend_backward_cu(
         const uint2* __restrict__ tile_instance_ranges,
+        const uint* __restrict__ tile_order,
         const uint* __restrict__ instance_primitive_indices,
         const unsigned char* __restrict__ contributor_masks,
         const uint* __restrict__ contributor_positions,
@@ -2959,7 +2997,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         static_assert(config::warp_subtile_width == 8 && config::warp_subtile_height == 4,
                       "coverage bits address 8x4 regions");
 
-        const uint tile_idx = blockIdx.x;
+        const uint tile_idx = tile_order != nullptr ? tile_order[blockIdx.x] : blockIdx.x;
         const uint thread_rank = threadIdx.x;
         const uint2 tile_instance_range = tile_instance_ranges[tile_idx];
         if (tile_instance_range.x > tile_instance_range.y || tile_instance_range.y > n_instances) {
@@ -3074,7 +3112,8 @@ namespace fast_lfs::rasterization::kernels::backward {
 #pragma unroll
         for (int offset = 16; offset > 0; offset /= 2)
             warp_last = ::max(warp_last, __shfl_xor_sync(0xffffffffu, warp_last, offset));
-        const int traversal_count = ::min(tile_n_primitives, static_cast<int>(warp_last));
+        const int traversal_count = contributor_traversal_count(
+            contributor_positions, tile_instance_range.x, tile_n_primitives, warp_last);
         if (thread_rank == 0u && status)
             status->expected_count = static_cast<unsigned>(traversal_count);
 
@@ -3701,27 +3740,147 @@ namespace fast_lfs::rasterization::kernels::backward {
         for (int offset = 16; offset > 0; offset >>= 1)
             warp_last = ::max(warp_last, __shfl_xor_sync(0xffffffffu, warp_last, offset));
 #endif
-        int traversal_count = 0;
-        if (warp_last > 0u && tile_n_primitives > 0) {
-            if (contributor_positions != nullptr) {
-                int lo = 0;
-                int hi = tile_n_primitives;
-                while (lo < hi) {
-                    const int mid = (lo + hi) >> 1;
-                    if (contributor_positions[tile_instance_range.x + static_cast<uint>(mid)] < warp_last)
-                        lo = mid + 1;
-                    else
-                        hi = mid;
-                }
-                traversal_count = lo;
-            } else {
-                traversal_count = ::min(tile_n_primitives, static_cast<int>(warp_last));
-            }
-        }
+        const int traversal_count = contributor_traversal_count(
+            contributor_positions, tile_instance_range.x, tile_n_primitives, warp_last);
         if (sub_base == 0u && thread_rank == 0u && status)
             status->expected_count = static_cast<unsigned>(traversal_count);
         if (traversal_count <= 0)
             return;
+
+        // Compact 48 B/splat per-warp staging: 64 * 48 B = 3 KB per 2-warp block.
+        __shared__ uint4 s_meta[64];  // {primitive_idx, work_idx, pos|(factor<<29), float_as_uint(color.z)}
+        __shared__ float4 s_geom[64]; // {mean2d.x, mean2d.y, opacity, color.x}
+        __shared__ float4 s_cb2[64];  // {cb2.x, cb2.y, cb2.z, color.y}
+        const uint warp_base = local_warp * 32u;
+
+        // Hit entries gathered across consecutive coverage chunks, back to front.
+        __shared__ int s_hit_entry[64];
+        const unsigned lanes_below = (1u << lane) - 1u;
+
+        // Masked-out regions have no gradient, error or edge weight in the whole warp. All sums are
+        // then zero, except the MRNF fragment weight and the blend peak.
+        constexpr bool kSumsWithoutSignal = DENSIFICATION_TYPE == DensificationType::MRNF || BLEND_PEAK;
+        bool lane_signal = grad_c.x != 0.0f || grad_c.y != 0.0f || grad_c.z != 0.0f || grad_T != 0.0f;
+        if constexpr (DENSIFICATION_TYPE == DensificationType::MRNF || DENSIFICATION_TYPE == DensificationType::MCMC)
+            lane_signal = lane_signal || (inside && pixel_error != 0.0f);
+        if constexpr (EDGE_CHANNEL)
+            lane_signal = lane_signal || edge_weight != 0.0f;
+        const bool warp_signal = __any_sync(0xffffffffu, lane_signal);
+        if (!warp_signal) {
+            // The touched flags still have to be set: they select the Adam step of a covered splat.
+            if (!kSumsWithoutSignal && primitive_touched == nullptr)
+                return;
+
+            int remaining = traversal_count;
+            while (remaining > 0) {
+                // Same coverage scan as the gradient walk below.
+                unsigned char coverage[4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int e = remaining - 1 - c * 32 - static_cast<int>(lane);
+                    coverage[c] = e >= 0 ? contributor_masks[tile_instance_range.x + static_cast<uint>(e)] : 0u;
+                }
+                int n_hits = 0;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    if (remaining <= 0)
+                        break;
+                    const bool chunk_hit = (coverage[c] & subtile_bit) != 0u;
+                    const unsigned chunk_mask = __ballot_sync(0xffffffffu, chunk_hit);
+                    const int count = __popc(chunk_mask);
+                    if (n_hits + count > 32)
+                        break;
+                    if (chunk_hit)
+                        s_hit_entry[warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below)] =
+                            remaining - 1 - static_cast<int>(lane);
+                    n_hits += count;
+                    remaining -= 32;
+                }
+                if (n_hits == 0)
+                    continue;
+                __syncwarp();
+
+                [[maybe_unused]] bool staged = false;
+                if (static_cast<int>(lane) < n_hits) {
+                    const int entry = s_hit_entry[warp_base + lane];
+                    const uint instance_idx = tile_instance_range.x + static_cast<uint>(entry);
+                    const uint primitive_idx = instance_primitive_indices[instance_idx];
+                    uint work_idx = 0u;
+                    bool valid = primitive_idx < n_primitives;
+                    if (valid) {
+                        work_idx = primitive_work_indices[primitive_idx];
+                        valid = work_idx < n_visible;
+                    }
+                    if (!valid) {
+                        report_fastgs_status(
+                            status,
+                            kFastGSForwardStatusPrimitiveIndexOutOfRange,
+                            instance_idx,
+                            tile_idx,
+                            primitive_idx,
+                            make_uint4(tile_instance_range.x, tile_instance_range.y, static_cast<uint>(entry), n_instances),
+                            n_primitives,
+                            primitive_idx);
+                    } else {
+                        if (primitive_touched != nullptr && primitive_touched[work_idx] == 0u)
+                            primitive_touched[work_idx] = 1u;
+                        if constexpr (kSumsWithoutSignal) {
+                            staged = true;
+                            const uint slot = warp_base + lane;
+                            const float2 mean2d = projected[work_idx].geometry.mean2d;
+                            const float4 conic_opacity = projected[work_idx].conic_opacity;
+                            const float3 cb2 = base2_conic(make_float3(conic_opacity));
+                            const uint pos = (contributor_positions != nullptr) ? contributor_positions[instance_idx]
+                                                                                : static_cast<uint>(entry);
+                            s_meta[slot] = make_uint4(primitive_idx, work_idx, pos & 0x1fffffffu, 0u);
+                            s_geom[slot] = make_float4(mean2d.x, mean2d.y, conic_opacity.w, 0.0f);
+                            s_cb2[slot] = make_float4(cb2.x, cb2.y, cb2.z, 0.0f);
+                        }
+                    }
+                }
+
+                if constexpr (kSumsWithoutSignal) {
+                    unsigned mask = __ballot_sync(0xffffffffu, staged);
+                    __syncwarp();
+                    while (mask != 0u) {
+                        const uint slot = warp_base + static_cast<uint>(__ffs(mask) - 1);
+                        mask &= mask - 1u;
+
+                        float w = 0.0f;
+                        if (s_meta[slot].z < last) {
+                            const float dx = s_geom[slot].x - center_x;
+                            const float dy = (s_geom[slot].y - center_y0) - dy_row_off;
+                            const float unclamped =
+                                AlphaColumn::at(make_float3(s_cb2[slot].x, s_cb2[slot].y, s_cb2[slot].z),
+                                                s_geom[slot].z, dx)
+                                    .alpha(s_cb2[slot].z, dy);
+                            if (alpha_accepted(unclamped)) {
+                                const float alpha = clamped_alpha(unclamped);
+                                const float T_before = T * rcp_approx(1.0f - alpha);
+                                w = alpha * T_before;
+                                T = T_before;
+                            }
+                        }
+                        if (!__any_sync(0xffffffffu, w != 0.0f))
+                            continue;
+
+                        if constexpr (DENSIFICATION_TYPE == DensificationType::MRNF) {
+                            // Same summation tree as the halving steps of the gradient walk.
+                            float sum_w = w;
+#pragma unroll
+                            for (int offset = 16; offset > 0; offset >>= 1)
+                                sum_w += __shfl_xor_sync(0xffffffffu, sum_w, offset);
+                            if (lane == 0u && densification_weight != nullptr && sum_w != 0.0f)
+                                atomicAdd(densification_weight + s_meta[slot].x, sum_w);
+                        }
+                        if constexpr (BLEND_PEAK)
+                            accumulate_warp_peak(blend_peak_out, s_meta[slot].x, lane, w);
+                    }
+                }
+                __syncwarp();
+            }
+            return;
+        }
 
         constexpr int kUConicZ = 0;
         constexpr int kUColor = 1;
@@ -3788,18 +3947,9 @@ namespace fast_lfs::rasterization::kernels::backward {
             }
         }
 
-        // Compact 48 B/splat per-warp staging: 64 * 48 B = 3 KB per 2-warp block.
-        __shared__ uint4 s_meta[64];  // {primitive_idx, work_idx, pos|(factor<<29), float_as_uint(color.z)}
-        __shared__ float4 s_geom[64]; // {mean2d.x, mean2d.y, opacity, color.x}
-        __shared__ float4 s_cb2[64];  // {cb2.x, cb2.y, cb2.z, color.y}
-        const uint warp_base = local_warp * 32u;
-
         constexpr float kInvDiag = -1.3862943611198906f;  // -2 * ln(2)
         constexpr float kInvCross = -0.6931471805599453f; // -ln(2)
 
-        // Hit entries gathered across consecutive coverage chunks, back to front.
-        __shared__ int s_hit_entry[64];
-        const unsigned lanes_below = (1u << lane) - 1u;
         int end = traversal_count;
         while (end > 0) {
             // Scan up to four 32-entry coverage chunks in one load wave and compact their
@@ -4485,27 +4635,35 @@ namespace fast_lfs::rasterization::kernels::backward {
                                     live = false;
                             }
                         }
+                        const bool lane_conic = gcx != 0.0f || gcy != 0.0f || gcz != 0.0f;
+                        if (__any_sync(0xffffffffu, gz != 0.0f || go != 0.0f || lane_conic)) {
 #pragma unroll
-                        for (int off = 16; off > 0; off >>= 1) {
-                            gz += __shfl_down_sync(0xffffffffu, gz, off);
-                            go += __shfl_down_sync(0xffffffffu, go, off);
-                            gcx += __shfl_down_sync(0xffffffffu, gcx, off);
-                            gcy += __shfl_down_sync(0xffffffffu, gcy, off);
-                            gcz += __shfl_down_sync(0xffffffffu, gcz, off);
-                        }
-                        if (lane == 0u && (gz != 0.0f || go != 0.0f || gcx != 0.0f || gcy != 0.0f || gcz != 0.0f)) {
-                            const uint w_idx = s_work_idx[j];
-                            if (gz != 0.0f && grad_depth_helper != nullptr)
-                                atomicAdd(&grad_depth_helper[w_idx], gz);
-                            if (go != 0.0f && grad_opacity_helper != nullptr)
-                                atomicAdd(&grad_opacity_helper[w_idx], go);
-                            if ((gcx != 0.0f || gcy != 0.0f || gcz != 0.0f) && grad_conic_helper != nullptr) {
-                                atomicAdd(&grad_conic_helper[w_idx].x, clamp_grad(gcx));
-                                atomicAdd(&grad_conic_helper[w_idx].y, clamp_grad(gcy));
-                                atomicAdd(&grad_conic_helper[w_idx].z, clamp_grad(gcz));
+                            for (int off = 16; off > 0; off >>= 1) {
+                                gz += __shfl_down_sync(0xffffffffu, gz, off);
+                                go += __shfl_down_sync(0xffffffffu, go, off);
                             }
-                            if (primitive_touched != nullptr)
-                                primitive_touched[w_idx] = 1u;
+                            if (__any_sync(0xffffffffu, lane_conic)) {
+#pragma unroll
+                                for (int off = 16; off > 0; off >>= 1) {
+                                    gcx += __shfl_down_sync(0xffffffffu, gcx, off);
+                                    gcy += __shfl_down_sync(0xffffffffu, gcy, off);
+                                    gcz += __shfl_down_sync(0xffffffffu, gcz, off);
+                                }
+                            }
+                            if (lane == 0u && (gz != 0.0f || go != 0.0f || gcx != 0.0f || gcy != 0.0f || gcz != 0.0f)) {
+                                const uint w_idx = s_work_idx[j];
+                                if (gz != 0.0f && grad_depth_helper != nullptr)
+                                    atomicAdd(&grad_depth_helper[w_idx], gz);
+                                if (go != 0.0f && grad_opacity_helper != nullptr)
+                                    atomicAdd(&grad_opacity_helper[w_idx], go);
+                                if ((gcx != 0.0f || gcy != 0.0f || gcz != 0.0f) && grad_conic_helper != nullptr) {
+                                    atomicAdd(&grad_conic_helper[w_idx].x, clamp_grad(gcx));
+                                    atomicAdd(&grad_conic_helper[w_idx].y, clamp_grad(gcy));
+                                    atomicAdd(&grad_conic_helper[w_idx].z, clamp_grad(gcz));
+                                }
+                                if (primitive_touched != nullptr)
+                                    primitive_touched[w_idx] = 1u;
+                            }
                         }
                     }
                     if (!__any_sync(0xffffffffu, live))

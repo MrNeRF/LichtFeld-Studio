@@ -21,20 +21,24 @@
 #include "training/rasterization/fastgs/rasterization/include/forward.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <ctime>
+#include <cuda_runtime.h>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <limits>
-#include <map>
 #include <mutex>
-#include <span>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace lfs::training {
 
@@ -331,13 +335,49 @@ namespace lfs::training {
     }
 
     namespace {
+        // Process-wide results that depend only on a camera calibration. Keys hold bit patterns, so
+        // that a hit has exactly the inputs of the computation it replaces.
+        template <size_t KeyWords, class Value>
+        class CalibrationCache {
+        public:
+            using Key = std::array<std::uint32_t, KeyWords>;
+
+            [[nodiscard]] std::optional<Value> find(const Key& key) {
+                const std::lock_guard lock(mutex_);
+                const auto it = values_.find(key);
+                return it != values_.end() ? std::optional<Value>(it->second) : std::nullopt;
+            }
+
+            void store(const Key& key, const Value value) {
+                const std::lock_guard lock(mutex_);
+                if (values_.size() >= kMaxEntries && !values_.contains(key))
+                    values_.clear();
+                values_.insert_or_assign(key, value);
+            }
+
+        private:
+            static constexpr size_t kMaxEntries = 4096;
+
+            struct KeyHash {
+                size_t operator()(const Key& key) const noexcept {
+                    std::uint64_t hash = 0;
+                    for (const std::uint32_t word : key) {
+                        hash = (hash ^ word) * 0x9e3779b97f4a7c15ull;
+                        hash ^= hash >> 32;
+                    }
+                    return static_cast<size_t>(hash);
+                }
+            };
+
+            std::mutex mutex_;
+            std::unordered_map<Key, Value, KeyHash> values_;
+        };
+
         // Bound non-folding DistortedPerspective lenses (whose physical domain_limit can reach 100,
         // i.e. 89.4 deg off-axis) to a generous margin around the camera's unprojected sensor perimeter
         // so grazing splats straddling z = 0 far outside the frustum cannot stretch across the image
         // with O(1/z^3) gradients. Always uses full camera dimensions so tiled renders stay invariant.
-        NativeLens tighten_distorted_perspective_render_domain(const core::Camera& camera, NativeLens lens) {
-            if (lens.kind != ProjectionKind::DistortedPerspective || !(lens.domain_limit > 2.0f))
-                return lens;
+        NativeLens solve_distorted_perspective_render_domain(const core::Camera& camera, NativeLens lens) {
             const auto [fx_f, fy_f, cx_f, cy_f] = camera.get_intrinsics();
             const double fx = fx_f, fy = fy_f, cx = cx_f, cy = cy_f;
             const double w = static_cast<double>(camera.image_width());
@@ -406,6 +446,30 @@ namespace lfs::training {
             }
             return lens;
         }
+
+        // The render domain depends only on the calibration, so each one is solved once.
+        NativeLens tighten_distorted_perspective_render_domain(const core::Camera& camera, NativeLens lens) {
+            if (lens.kind != ProjectionKind::DistortedPerspective || !(lens.domain_limit > 2.0f))
+                return lens;
+            using Cache = CalibrationCache<15, float>;
+            static Cache cache;
+
+            const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+            Cache::Key key{std::bit_cast<std::uint32_t>(fx), std::bit_cast<std::uint32_t>(fy),
+                           std::bit_cast<std::uint32_t>(cx), std::bit_cast<std::uint32_t>(cy),
+                           static_cast<std::uint32_t>(camera.image_width()),
+                           static_cast<std::uint32_t>(camera.image_height()),
+                           std::bit_cast<std::uint32_t>(lens.domain_limit)};
+            for (size_t i = 0; i < 8; ++i)
+                key[7 + i] = std::bit_cast<std::uint32_t>(lens.distortion[i]);
+            if (const auto domain_limit = cache.find(key)) {
+                lens.domain_limit = *domain_limit;
+                return lens;
+            }
+            lens = solve_distorted_perspective_render_domain(camera, lens);
+            cache.store(key, lens.domain_limit);
+            return lens;
+        }
     } // namespace
 
     core::UndistortParams native_lens_params(const core::Camera& camera, const NativeLens& lens) {
@@ -439,6 +503,51 @@ namespace lfs::training {
                                          .native_lens_domain = true};
         std::copy_n(lens.distortion, 12, view.distortion);
         return kernels::cache_camera_support(view, stream);
+    }
+
+    // Whether every tile of the full frame sees the lens domain, so the rasterizer needs no per-tile test.
+    using FullSupportCache = CalibrationCache<21, bool>;
+
+    static FullSupportCache& full_support_cache() {
+        static FullSupportCache cache;
+        return cache;
+    }
+
+    // Every calibration input of native_support().
+    static FullSupportCache::Key native_support_key(const core::Camera& camera, const NativeLens& lens) {
+        const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+        FullSupportCache::Key key{std::bit_cast<std::uint32_t>(fx), std::bit_cast<std::uint32_t>(fy),
+                                  std::bit_cast<std::uint32_t>(cx), std::bit_cast<std::uint32_t>(cy),
+                                  static_cast<std::uint32_t>(camera.image_width()),
+                                  static_cast<std::uint32_t>(camera.image_height()),
+                                  static_cast<std::uint32_t>(camera.camera_model_type()),
+                                  static_cast<std::uint32_t>(lens.num_distortion),
+                                  std::bit_cast<std::uint32_t>(lens.domain_limit)};
+        for (size_t i = 0; i < 12; ++i)
+            key[9 + i] = std::bit_cast<std::uint32_t>(lens.distortion[i]);
+        return key;
+    }
+
+    // Reads the tile bitset back and waits for it. Empty when there is no bitset or the readback fails.
+    static std::optional<bool> read_all_tiles_active(const std::uint32_t* active_tiles, const size_t n_tiles,
+                                                     const cudaStream_t stream) {
+        if (!active_tiles || n_tiles == 0)
+            return std::nullopt;
+        std::vector<std::uint32_t> words((n_tiles + 31) / 32);
+        cudaError_t err = cudaMemcpyAsync(words.data(), active_tiles, words.size() * sizeof(std::uint32_t),
+                                          cudaMemcpyDeviceToHost, stream);
+        if (err == cudaSuccess)
+            err = cudaStreamSynchronize(stream);
+        if (err != cudaSuccess) {
+            LOG_WARN("FastGS could not read back the lens support tiles, keeping the per-tile test: {}",
+                     cudaGetErrorString(err));
+            // The forward pass checks the last error and must not report this one as its own.
+            (void)cudaGetLastError();
+            return std::nullopt;
+        }
+        if (const auto rem = static_cast<unsigned>(n_tiles % 32); rem != 0)
+            words.back() |= ~((1u << rem) - 1u);
+        return std::all_of(words.begin(), words.end(), [](const std::uint32_t word) { return word == 0xffffffffu; });
     }
 
     core::Tensor native_lens_validity(const core::Camera& camera, const NativeLens& lens, const cudaStream_t stream) {
@@ -781,10 +890,11 @@ namespace lfs::training {
             if (depth.stream() != raster_stream)
                 depth.set_stream(raster_stream);
         }
-        if (render_normal &&
-            (!normal.is_valid() ||
-             normal.shape() != core::TensorShape({3, static_cast<size_t>(height), static_cast<size_t>(width)}) ||
-             normal.stream() != raster_stream)) {
+        if (!render_normal) {
+            normal = core::Tensor();
+        } else if (!normal.is_valid() ||
+                   normal.shape() != core::TensorShape({3, static_cast<size_t>(height), static_cast<size_t>(width)}) ||
+                   normal.stream() != raster_stream) {
             normal = core::Tensor::empty_exact({3, static_cast<size_t>(height), static_cast<size_t>(width)});
             if (normal.stream() != raster_stream)
                 normal.set_stream(raster_stream);
@@ -827,9 +937,22 @@ namespace lfs::training {
             if (render_lens.kind != ProjectionKind::Pinhole && tile_x_offset % 16 == 0 && tile_y_offset % 16 == 0 &&
                 tile_x_offset >= 0 && tile_y_offset >= 0 && tile_x_offset <= full_width - width &&
                 tile_y_offset <= full_height - height) {
-                support = native_support(viewpoint_camera, render_lens, raster_stream);
-                tiles = {support.active_tiles, static_cast<unsigned>((full_width + 15) / 16),
-                         static_cast<unsigned>(tile_x_offset / 16), static_cast<unsigned>(tile_y_offset / 16)};
+                const auto key = native_support_key(viewpoint_camera, render_lens);
+                auto all_active = full_support_cache().find(key);
+                if (!all_active.value_or(false)) {
+                    support = native_support(viewpoint_camera, render_lens, raster_stream);
+                    const auto stride = static_cast<unsigned>((full_width + 15) / 16);
+                    if (!all_active.has_value()) {
+                        const size_t n_full_tiles = static_cast<size_t>(stride) * static_cast<size_t>((full_height + 15) / 16);
+                        all_active = read_all_tiles_active(support.active_tiles, n_full_tiles, raster_stream);
+                        if (all_active.has_value())
+                            full_support_cache().store(key, *all_active);
+                    }
+                    if (!all_active.value_or(false)) {
+                        tiles = {support.active_tiles, stride,
+                                 static_cast<unsigned>(tile_x_offset / 16), static_cast<unsigned>(tile_y_offset / 16)};
+                    }
+                }
             }
             forward_ctx = fast_lfs::rasterization::forward_raw(
                 means.ptr<float>(),
