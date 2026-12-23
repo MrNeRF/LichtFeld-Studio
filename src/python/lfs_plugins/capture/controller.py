@@ -334,6 +334,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.color_revision: int = 0
         self.displayed_color_revision: int = 0
         self._pending_sam_preview: tuple[int, int] | None = None
+        self._sam_preview_revision = 0
         self._hdr_runtime_available: bool | None = None
         self._sam_submit_color_revision: int = 0
         self._mask_range_color_revision: dict[tuple[int, int], int] = {}
@@ -1753,14 +1754,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.wells_rev += 1
         if self.stage == 3:
             self._update_coverage()
-        pending = getattr(self, "_pending_sam_preview", None)
-        if pending is not None and pending[1] == index:
-            self._pending_sam_preview = None
-            if (
-                pending not in getattr(self, "sam_single", {})
-                and (getattr(self, "sam_points", {}).get(pending) or getattr(self, "sam_boxes", {}).get(pending) is not None)
-            ):
-                self._submit_sam_preview(pending[0], pending[1])
+        self._resume_sam_preview()
         return True
 
     def seek(self, seconds: float, *, decode_preview: bool = True) -> None:
@@ -2180,7 +2174,6 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def _on_effective_color_changed(self, clip_index: int | None = None) -> None:
         self.color_revision = getattr(self, "color_revision", 0) + 1
         self.displayed_color_revision = -1
-        self._pending_sam_preview = None
         self._stop_timeline_transport()
         try:
             panel = lf.ui.get_panel_object("lfs.capture_timeline")
@@ -4023,6 +4016,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         has_auto_enabled = bool(self.auto_operator_mask and self.operator_mask_supported())
         if not self.has_any_mask() and not has_auto_enabled:
             return
+        self._pending_sam_preview = None
         self.sam.close()
         snap_color_rev = getattr(self, "color_revision", 0)
         op_before = (
@@ -4297,6 +4291,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self.mask_edit_locked() or self.loading:
             return
         clip = self._mask_clip(self.frame)
+        pending = getattr(self, "_pending_sam_preview", None)
+        if pending is not None and self._mask_clip(pending[1]) == clip:
+            self._pending_sam_preview = None
         points = {key: list(val) for key, val in self.sam_points.items() if self._mask_clip(key[1]) == clip}
         boxes = {key: val for key, val in self.sam_boxes.items() if self._mask_clip(key[1]) == clip}
         singles = {key: val for key, val in self.sam_single.items() if self._mask_clip(key[1]) == clip}
@@ -4616,6 +4613,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             clip = self._mask_clip(self.frame)
             changed = self._set_sam_enabled(clip, enabled)
             if not enabled:
+                pending = getattr(self, "_pending_sam_preview", None)
+                if pending is not None and self._mask_clip(pending[1]) == clip:
+                    self._pending_sam_preview = None
                 if ((self._people_range is not None and self._people_range.clip == clip)
                         or (self._active_range_job is not None and self._active_range_job[0] == clip)):
                     self.cancel_mask_range()
@@ -4733,6 +4733,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             seed = self.sam_seeds.get(clip)
         if mask_rev != getattr(self, "color_revision", 0):
             mask = None
+        has_prompt = box is not None or bool(self.sam_points.get(key))
+        if self._pending_sam_preview == key and (mask is not None or not has_prompt):
+            self._pending_sam_preview = None
         if self.sam.key == key or (frame == self.frame and self.sam.phase == "queued"):
             self.sam.close()
         if box is None:
@@ -4747,7 +4750,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             self.sam_seeds.pop(clip, None)
         else:
             self.sam_seeds[clip] = seed
-        if frame == self.frame and (box is not None or self.sam_points.get(key)):
+        if frame == self.frame and has_prompt:
             if box is not None:
                 self.set_mask_preset("operator", True)
             if mask is None:
@@ -4769,33 +4772,55 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         if self.mask_edit_locked():
             return
         self.cancel_people()
+        revision = self._sam_preview_revision = getattr(self, "_sam_preview_revision", 0) + 1
         key = (lens, frame_idx)
+        if self.sam.phase == "closing":
+            self._pending_sam_preview = key
+            return
+        self._pending_sam_preview = None
         pts = list(self.sam_points.get(key, []))
         box = self.sam_boxes.get(key)
         source = self.source
         color_rev = getattr(self, "color_revision", 0)
         image = self._sam_preview_input(lens, frame_idx)
         if image is None:
+            if self.sam.phase == "queued":
+                self.sam.phase = "running" if self.sam.request else "idle"
             if (
                 source is not None
                 and getattr(source, "kind", "") == "video"
-                and getattr(self, "displayed_color_revision", color_rev) != color_rev
+                and (getattr(self, "frame", None) == frame_idx
+                     or getattr(self, "displayed_color_revision", color_rev) != color_rev)
             ):
                 self._pending_sam_preview = key
             return
-        self._pending_sam_preview = None
         out_shape = self._lens_shape(lens)
         self.sam.phase = "queued"
         self.sam.error = ""
 
         def _submit():
-            if (self.source is not source or self.mask_edit_locked()
-                    or getattr(self, "color_revision", 0) != color_rev
-                    or self.sam_boxes.get(key) != box or self.sam_points.get(key, []) != pts):
+            if revision != self._sam_preview_revision:
                 return
+            if (self.source is not source or self.mask_edit_locked()
+                    or self.sam_boxes.get(key) != box or self.sam_points.get(key, []) != pts):
+                if self.sam.phase == "queued":
+                    self.sam.phase = "running" if self.sam.request else "idle"
+                return
+            if getattr(self, "color_revision", 0) != color_rev:
+                # Color changes close the old worker. Replay from the new display
+                # when no newer deferred request has already taken its place.
+                if self._pending_sam_preview is None:
+                    self._pending_sam_preview = key
+                return
+            if self.sam.phase == "closing":
+                self._pending_sam_preview = key
+                return
+            self._pending_sam_preview = None
             try:
                 self._sam_submit_color_revision = color_rev
                 self.sam.submit(lens, frame_idx, image, pts, box, out_shape)
+                if self.sam.phase == "closing":
+                    self._pending_sam_preview = key
             except Exception as error:
                 self.sam.phase = "error"
                 self.sam.error = str(error)
@@ -4805,6 +4830,26 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self.post(_submit)
         self.wells_rev += 1
         self.touch()
+
+    def _resume_sam_preview(self) -> None:
+        key = getattr(self, "_pending_sam_preview", None)
+        if key is None:
+            return
+        lens, frame = key
+        if self.source is None or not self.sam_enabled_for(frame) or not (
+            self.sam_points.get(key) or self.sam_boxes.get(key) is not None
+        ):
+            self._pending_sam_preview = None
+            return
+        # A deferred prompt belongs to its frame. Resolve its image again after
+        # the worker and the currently displayed color revision are ready.
+        if (self.stage != 3 or self.frame != frame
+                or not self.can_edit_masks() or self.mask_edit_locked()
+                or not self.mask_frame_is_kept(frame) or self.sam.busy):
+            return
+        if self.source.kind == "video" and self._sam_preview_input(lens, frame) is None:
+            return
+        self._submit_sam_preview(lens, frame)
 
     def _poll_sam(self) -> bool:
         worker_was_busy = self.sam.busy
@@ -4830,6 +4875,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.sam.key = None
             changed = True
         changed |= worker_was_busy != self.sam.busy
+        self._resume_sam_preview()
         if self._people_range is not None:
             changed |= self._poll_people_range()
         elif self._active_range_job is not None:

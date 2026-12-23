@@ -374,6 +374,138 @@ def test_people_request_is_discarded_when_sam_worker_retires(lf, monkeypatch):
     assert not studio.frame_add
 
 
+@pytest.mark.parametrize("scenario", ["retry", "seek", "color", "queued_color", "undo_box", "late_close", "disable"])
+def test_manual_sam_waits_for_cancelled_people_request(lf, tmp_path, monkeypatch, scenario):
+    from unittest.mock import Mock
+
+    from lfs_plugins.capture import controller as capture, masks
+    from lfs_plugins.capture.people import PeopleProposal
+
+    phases = ["idle", "closing", "idle"] if scenario == "late_close" else ["closing", "closing", "idle"]
+    fake_lf, state = _install_fake_lf(phases)
+    fake_lf.io = lf.io
+    submit = Mock(side_effect=[0, 7] if scenario == "late_close" else [7])
+    fake_lf.ui.sam_preview_submit = submit
+    monkeypatch.setattr(masks, "lf", fake_lf)
+
+    image = tmp_path / "preview.png"
+    image.touch()
+    studio = capture.CaptureController()
+    studio.source = types.SimpleNamespace(kind="image_folder", image_frame_path=lambda *_: str(image))
+    studio.stage, studio.frame, studio.slam_phase = 3, 4, "ready"
+    studio.mask_tool = "sam"
+    studio.touch = Mock()
+    studio._update_coverage = Mock()
+    studio.mask_frame_is_kept = lambda _: True
+    studio.sam = masks.SamBridge(str(tmp_path))
+    bridge_submit = Mock(wraps=studio.sam.submit)
+    studio.sam.submit = bridge_submit
+    if scenario in ("color", "queued_color"):
+        studio.source = types.SimpleNamespace(kind="video", lens_count=1)
+        old_image = lf.Tensor.full([16, 16, 3], 40, device="cpu", dtype="uint8")
+        fresh_image = lf.Tensor.full([16, 16, 3], 80, device="cpu", dtype="uint8")
+        studio.displayed = (4, old_image, None)
+    studio.sam.request = 2
+    studio.people_proposal = PeopleProposal(studio.source, studio.frame, {})
+
+    studio.cancel_people()
+    studio.mask_click(0, 0.3, 0.5)
+    studio.mask_click(0, 0.6, 0.5, positive=False)
+    if scenario == "undo_box":
+        studio._record_mask_edit = Mock()
+        studio.mask_box(0, 0.1, 0.1, 0.8, 0.8)
+    while studio._posted:
+        studio._posted.pop(0)()
+    assert studio.sam.phase == "closing"
+    assert state["closed"] == 1
+    initial_calls = int(scenario == "late_close")
+    assert submit.call_count == initial_calls
+    studio._poll_sam()
+    assert submit.call_count == initial_calls
+    if scenario in ("seek", "undo_box"):
+        studio.frame += 1
+        if scenario == "undo_box":
+            _, restore, before, _, _ = studio._record_mask_edit.call_args.args
+            restore(studio, before)
+            assert (0, 4) not in studio.sam_boxes
+    elif scenario == "color":
+        studio._on_effective_color_changed(None)
+    elif scenario == "disable":
+        studio.set_mask_preset("operator", False)
+    studio._poll_sam()
+    if scenario == "queued_color":
+        assert studio.sam.phase == "queued" and len(studio._posted) == 1
+        studio._on_effective_color_changed(None)
+        studio._posted.pop(0)()
+        assert studio.sam.phase == "idle"
+    if scenario in ("seek", "undo_box", "color", "queued_color"):
+        assert studio._pending_sam_preview == (0, 4)
+        submit.assert_not_called()
+        if scenario in ("seek", "undo_box"):
+            studio.frame = 4
+            studio._poll_sam()
+        else:
+            assert studio._accept_frame_preview(studio.source, 4, fresh_image, None)
+    while studio._posted:
+        studio._posted.pop(0)()
+    if scenario in ("color", "queued_color"):
+        assert bridge_submit.call_args.args[2] is fresh_image
+    assert studio._pending_sam_preview is None
+    if scenario == "disable":
+        submit.assert_not_called()
+    else:
+        assert submit.call_count == initial_calls + 1
+        assert submit.call_args.kwargs["points"] == [[0.3, 0.5, 1.0], [0.6, 0.5, 0.0]]
+        mask = object()
+        monkeypatch.setattr(masks, "overlay_to_masked", lambda *_: mask)
+        fake_lf.ui.sam_preview_poll = lambda: {"phase": "ready", "request": 7, "overlays": [object()]}
+        studio._poll_sam()
+        assert studio.sam_single[(0, 4)] is mask
+
+
+@pytest.mark.parametrize("closing", [False, True])
+def test_older_sam_callback_preserves_newer_deferred_frame(lf, tmp_path, monkeypatch, closing):
+    from unittest.mock import Mock
+
+    from lfs_plugins.capture import controller as capture, masks
+
+    fake_lf, _ = _install_fake_lf(["closing", "idle"] if closing else [])
+    fake_lf.io = lf.io
+    submit = Mock(return_value=7)
+    fake_lf.ui.sam_preview_submit = submit
+    monkeypatch.setattr(masks, "lf", fake_lf)
+
+    studio = capture.CaptureController()
+    studio.source = types.SimpleNamespace(kind="video", lens_count=1)
+    studio.stage, studio.frame = 3, 4
+    studio.mask_tool = "sam"
+    studio.touch = Mock()
+    studio._update_coverage = Mock()
+    studio.mask_frame_is_kept = lambda _: True
+    studio.sam = masks.SamBridge(str(tmp_path))
+    frame = lf.Tensor.full([16, 16, 3], 40, device="cpu", dtype="uint8")
+    studio.displayed = (4, frame, None)
+
+    studio.mask_click(0, 0.3, 0.5)
+    assert len(studio._posted) == 1
+    if closing:
+        studio.sam.close()
+    studio.frame = 5
+    studio.mask_click(0, 0.8, 0.5)
+    assert studio._pending_sam_preview == (0, 5)
+    studio._posted.pop(0)()
+    assert studio._pending_sam_preview == (0, 5)
+    submit.assert_not_called()
+    assert studio._accept_frame_preview(studio.source, 5, frame, None)
+    if closing:
+        assert not studio._posted
+        studio._poll_sam()
+    studio._posted.pop(0)()
+    submit.assert_called_once()
+    assert submit.call_args.kwargs["points"] == [[0.8, 0.5, 1.0]]
+    assert studio.sam.key == (0, 5)
+
+
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
 def test_people_range_publishes_both_lenses_together(lf, monkeypatch, outcome):
     from lfs_plugins.capture import controller as capture
