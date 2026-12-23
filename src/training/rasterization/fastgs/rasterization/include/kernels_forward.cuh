@@ -55,13 +55,13 @@ namespace fast_lfs::rasterization::kernels::forward {
         asm volatile("st.release.gpu.global.u64 [%0], %1;" ::"l"(ptr), "l"(val) : "memory");
     }
 
-    __global__ void iota_u32_cu(uint* __restrict__ out, const uint count) {
+    static __global__ void iota_u32_cu(uint* __restrict__ out, const uint count) {
         const uint index = blockIdx.x * blockDim.x + threadIdx.x;
         if (index < count)
             out[index] = index;
     }
 
-    __global__ void gather_depth_ordered_counts_cu(
+    static __global__ void gather_depth_ordered_counts_cu(
         const uint* __restrict__ depth_work_order,
         const uint* __restrict__ counts,
         uint* __restrict__ ordered_counts,
@@ -71,7 +71,7 @@ namespace fast_lfs::rasterization::kernels::forward {
             ordered_counts[index] = counts[depth_work_order[index]];
     }
 
-    __global__ void prepare_tile_lpt_keys_cu(
+    static __global__ void prepare_tile_lpt_keys_cu(
         const uint2* __restrict__ tile_instance_ranges,
         uint* __restrict__ tile_counts,
         uint* __restrict__ tile_ids,
@@ -1158,7 +1158,7 @@ namespace fast_lfs::rasterization::kernels::forward {
     // complete, and leaves the tile instance list uncompacted. Per-instance coverage
     // bits are OR-ed into contributor_masks (zeroed by the caller), so the entry index
     // is the instance's original position and no position array is needed.
-    __global__ void __launch_bounds__(64, 20) blend_quadrant_cu(
+    static __global__ void __launch_bounds__(64, 20) blend_quadrant_cu(
         const uint2* __restrict__ tile_instance_ranges,
         const uint* __restrict__ tile_order,
         const uint* __restrict__ instance_primitive_indices,
