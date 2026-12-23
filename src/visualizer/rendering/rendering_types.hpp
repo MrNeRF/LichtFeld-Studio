@@ -593,6 +593,9 @@ namespace lfs::vis {
             }
             return focus_distance;
         }
+        [[nodiscard]] float depthOfFieldPupilRadius() const { // Scene units, 0 = off.
+            return depth_of_field ? focal_length_mm * lens_scene_units_per_meter / (2000.0f * aperture_fstop) : 0.0f;
+        }
         float scaling_modifier = 1.0f;
         bool antialiasing = false;
         bool mip_filter = false;

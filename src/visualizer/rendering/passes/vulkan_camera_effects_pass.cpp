@@ -4,6 +4,7 @@
 
 #include "vulkan_camera_effects_pass.hpp"
 #include "diagnostics/vram_profiler.hpp"
+#include "rendering/frame_contract.hpp"
 #include "rendering/render_constants.hpp"
 #include "vulkan_depth_blit_pass.hpp"
 #include "window/vulkan_result.hpp"
@@ -167,7 +168,7 @@ namespace lfs::vis {
             static_cast<std::uint64_t>(rect.offset.y) + rect.extent.height > frame.extent.height ||
             (!dof.needsDepth() && dof.chromatic.x == 0.0f) ||
             !std::isfinite(dof.chromatic.x) || !std::isfinite(dof.chromatic.y) ||
-            !std::isfinite(dof.pupil_radius) || dof.pupil_radius < 0.0f ||
+            !std::isfinite(dof.lens.pupil_radius) || dof.lens.pupil_radius < 0.0f ||
             !std::isfinite(dof.air.w) || dof.air.w < 0.0f)
             return false;
         if (dof.air.w > 0.0f) {
@@ -180,9 +181,14 @@ namespace lfs::vis {
         }
         if (dof.needsDepth() &&
             (!(dof.focal_length_mm > 0.0f) || !std::isfinite(dof.focal_length_mm) ||
-             !(dof.render_scale > 0.0f) || !std::isfinite(dof.render_scale)))
+             !(dof.lens.output_scale > 0.0f) || !std::isfinite(dof.lens.output_scale)))
             return false;
-        if (dof.pupil_radius > 0.0f && (!(dof.focus_distance > 0.0f) || !std::isfinite(dof.focus_distance)))
+        rendering::FrameView target;
+        target.size = glm::ivec2(rect.extent.width, rect.extent.height);
+        target.focal_length_mm = dof.focal_length_mm;
+        dof.lens.intrinsics = target.getCameraIntrinsics();
+        if (dof.lens.pupil_radius > 0.0f && (!(dof.lens.focus_distance > 0.0f) || !std::isfinite(dof.lens.focus_distance) ||
+                                             !dof.lens.hasSquarePixels()))
             return false;
         const bool use_depth = dof.needsDepth();
         const VkImageView hardware_depth = use_depth ? context.sceneDepthSampleView(frame) : VK_NULL_HANDLE;
@@ -259,14 +265,13 @@ namespace lfs::vis {
             {rect.offset.x, rect.offset.y},
             {rect.extent.width, rect.extent.height},
             {depth.uv_scale, depth.uv_clamp_max},
-            {dof.pupil_radius > 0.0f ? 1.0f / dof.focus_distance : 0.0f,
-             dof.pupil_radius > 0.0f
-                 ? dof.pupil_radius * dof.focal_length_mm * (static_cast<float>(rect.extent.height) / dof.render_scale) /
-                       rendering::SENSOR_HEIGHT_35MM
+            {dof.lens.pupil_radius > 0.0f ? 1.0f / dof.lens.focus_distance : 0.0f,
+             dof.lens.pupil_radius > 0.0f
+                 ? dof.lens.pupil_radius * dof.lens.intrinsics.focal_y / dof.lens.output_scale
                  : 0.0f,
              near_plane, far_plane},
             (has_splat_depth ? 1u : 0u) | (depth.flip_y ? 2u : 0u) | (srgb ? 4u : 0u),
-            dof.render_scale,
+            dof.lens.output_scale,
             dof.chromatic,
             dof.air,
             dof.atmosphere,
@@ -290,11 +295,10 @@ namespace lfs::vis {
         if (dof.air.w > 0.0f) {
             auto atmosphere = push;
             atmosphere.flags |= 16u;
-            atmosphere.optics.y = dof.focal_length_mm * static_cast<float>(rect.extent.height) /
-                                  rendering::SENSOR_HEIGHT_35MM;
+            atmosphere.optics.y = dof.lens.intrinsics.focal_y;
             draw(atmosphere);
         }
-        if (dof.pupil_radius > 0.0f)
+        if (dof.lens.pupil_radius > 0.0f)
             draw(push);
         if (dof.chromatic.x != 0.0f) {
             auto chromatic = push;

@@ -49,6 +49,20 @@ vec3 to_display(vec3 c) {
     return (pc.flags & 4u) != 0u ? c : pow(max(c, vec3(0)), vec3(1.0 / 2.2));
 }
 
+// Depth of field averages light, so it uses the exact sRGB curve.
+// Haze keeps the 2.2 curve that defines its look.
+vec3 srgb_to_linear(vec3 c) {
+    if ((pc.flags & 4u) != 0u)
+        return c;
+    return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    if ((pc.flags & 4u) != 0u)
+        return c;
+    return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, greaterThan(c, vec3(0.0031308)));
+}
+
 float signed_circle(float q) {
     return pc.optics.y * (pc.optics.x - q);
 }
@@ -95,7 +109,7 @@ void accumulate_local(ivec2 p, float center_coc, float limit, float fraction,
     float separation = center_coc < 0.0 ? abs(delta) : -delta;
     float weight = fraction * (1.0 - separation_weight(separation, center_coc, sample_coc));
     if (weight > 0.0) {
-        sum += weight * to_light(texelFetch(scene_color, valid_pixel(p), 0).rgb);
+        sum += weight * srgb_to_linear(texelFetch(scene_color, valid_pixel(p), 0).rgb);
         weights += weight;
     }
 }
@@ -214,7 +228,7 @@ void main() {
     float q = reciprocal_depth(p);
     float coc = clamp(signed_circle(q), -limit, limit);
     float local_coc = local_blur_circle(p, coc, limit);
-    vec3 base = to_light(center.rgb);
+    vec3 base = srgb_to_linear(center.rgb);
     vec3 far_sum = base;
     float far_weight = 1.0;
     vec3 near_sum = vec3(0.0);
@@ -261,7 +275,7 @@ void main() {
                          separation_weight(coc - source_coc, coc, source_coc);
         if (coverage > 0.0) {
             float weight = coverage * min(4.0, near_limit * near_limit / max(radius * radius, 1.0));
-            near_sum += weight * to_light(texelFetch(scene_color, source, 0).rgb);
+            near_sum += weight * srgb_to_linear(texelFetch(scene_color, source, 0).rgb);
             near_weight += weight;
         }
     }
@@ -272,5 +286,5 @@ void main() {
         float alpha = clamp(near_weight / float(taps), 0.0, 1.0);
         result = mix(result, near_sum / near_weight, alpha);
     }
-    FragColor = vec4(to_display(result), center.a);
+    FragColor = vec4(linear_to_srgb(result), center.a);
 }

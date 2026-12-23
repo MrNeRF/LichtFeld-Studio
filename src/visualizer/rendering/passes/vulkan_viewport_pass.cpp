@@ -459,7 +459,7 @@ namespace lfs::vis {
                         // still export must include every requested camera effect.
                         if (p.camera_effects_recorded)
                             return;
-                        optics.pupil_radius = 0.0f;
+                        optics.lens.pupil_radius = 0.0f;
                         optics.air.w = 0.0f;
                     }
                     const bool recorded = camera_effects_pass.record(

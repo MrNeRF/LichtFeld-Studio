@@ -6875,11 +6875,8 @@ namespace lfs::vis::gui {
     }
 
     static CameraDepthOfField viewportOptics(const RenderSettings& settings, const glm::mat4& view) {
-        CameraDepthOfField effects{.focus_distance = settings.focusDistanceForView(view),
-                                   .pupil_radius = settings.depth_of_field
-                                                       ? settings.focal_length_mm * settings.lens_scene_units_per_meter /
-                                                             (2000.f * settings.aperture_fstop)
-                                                       : 0.0f,
+        CameraDepthOfField effects{.lens = {.focus_distance = settings.focusDistanceForView(view),
+                                            .pupil_radius = settings.depthOfFieldPupilRadius()},
                                    .focal_length_mm = settings.focal_length_mm,
                                    .near_plane = lfs::rendering::DEFAULT_NEAR_PLANE,
                                    .far_plane = settings.depth_clip_enabled ? settings.depth_clip_far
@@ -7215,7 +7212,7 @@ namespace lfs::vis::gui {
         params.camera_effects_frame = &frame;
         params.camera_effects_enabled = cameraEffectsNeedDepth(settings) || hasChromaticAberration(settings);
         params.camera_dof = viewportOptics(settings, view);
-        params.camera_dof.render_scale = static_cast<float>(render_scale);
+        params.camera_dof.lens.output_scale = static_cast<float>(render_scale);
         bindViewportSceneLayers(params, mesh);
         interop.bindViewportParams(params, frame.frame_slot, false, false);
         matchViewportOpticsDepth(params, mesh);

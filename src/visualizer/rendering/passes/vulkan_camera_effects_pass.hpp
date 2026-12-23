@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "rendering/camera_optics.hpp"
 #include "window/vulkan_context.hpp"
 
 #include <cstddef>
@@ -16,19 +17,17 @@ namespace lfs::vis {
     struct VulkanDepthBlitParams;
 
     struct CameraDepthOfField {
-        float focus_distance = 0.0f;
-        float pupil_radius = 0.0f;
+        CameraOptics lens; // The pass derives the intrinsics from its target size.
         float focal_length_mm = 0.0f;
         float near_plane = 0.0f;
         float far_plane = 0.0f;
-        float render_scale = 1.0f;
         glm::vec2 chromatic{0.0f};
         glm::vec4 air{0.0f};
         glm::vec4 atmosphere{0.0f};
         glm::vec4 camera_rotation{0.0f};
         glm::vec4 atmosphere_origin{0.0f};
 
-        [[nodiscard]] bool needsDepth() const { return pupil_radius > 0.0f || air.w > 0.0f; }
+        [[nodiscard]] bool needsDepth() const { return lens.pupil_radius > 0.0f || air.w > 0.0f; }
     };
 
     // Optional post-process over the composed scene. It owns only its copied
