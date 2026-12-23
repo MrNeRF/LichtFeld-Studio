@@ -8,6 +8,7 @@
 #include "window/vulkan_context.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <glm/glm.hpp>
 #include <span>
@@ -43,6 +44,9 @@ namespace lfs::vis {
                                   const CreatePipeline&);
         // The acquired frame slot has finished its previous GPU submission.
         void releaseFrameColor(std::size_t frame_slot);
+        // Frees what the live frame no longer needs, in every slot whose last
+        // submission has finished. Never waits; a busy slot is freed on a later frame.
+        void releaseUnused(const VulkanContext&, std::size_t current_slot, bool effects_active, bool dof_active);
         // The viewport owner retires its outstanding frame submissions first.
         void shutdown();
 
@@ -55,6 +59,7 @@ namespace lfs::vis {
             VkFormat format = VK_FORMAT_UNDEFINED;
             VkDescriptorSet descriptors = VK_NULL_HANDLE;
             bool initialized = false;
+            std::uint64_t last_use_serial = 0;
         };
 
         bool init(const CreatePipeline&);

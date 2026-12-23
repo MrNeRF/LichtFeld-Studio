@@ -37,6 +37,9 @@ namespace lfs::vis {
         static_assert(offsetof(OpticsPush, air) == 64);
         static_assert(sizeof(OpticsPush) == 128);
 
+        constexpr VkPipelineStageFlags kSceneReadStages =
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+
         void transitionColor(VkCommandBuffer cmd, VkImage image, VkImageLayout old_layout,
                              VkImageLayout new_layout, VkPipelineStageFlags src_stage,
                              VkPipelineStageFlags dst_stage, VkAccessFlags src_access,
@@ -71,7 +74,8 @@ namespace lfs::vis {
 
         std::array<VkDescriptorSetLayoutBinding, 3> bindings{};
         for (std::uint32_t i = 0; i < bindings.size(); ++i)
-            bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                           VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo descriptor_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         descriptor_info.bindingCount = static_cast<std::uint32_t>(bindings.size());
         descriptor_info.pBindings = bindings.data();
@@ -208,6 +212,7 @@ namespace lfs::vis {
         auto& slot = slots_.at(frame.frame_slot);
         if (!prepareColor(slot, rect.extent))
             return false;
+        slot.last_use_serial = context.lastFrameSubmitSerial() + 1;
 
         const VkCommandBuffer cmd = frame.command_buffer;
         if (!context.finishActiveRendering(cmd))
@@ -215,12 +220,12 @@ namespace lfs::vis {
         const auto copy_scene = [&] {
             transitionColor(cmd, slot.color, slot.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
                             VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                            slot.initialized ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            slot.initialized ? kSceneReadStages : VkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT),
                             VK_PIPELINE_STAGE_TRANSFER_BIT, slot.initialized ? VK_ACCESS_SHADER_READ_BIT : 0,
                             VK_ACCESS_TRANSFER_WRITE_BIT);
             context.copyComposedSceneColor(frame, rect, slot.color);
             transitionColor(cmd, slot.color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                            VK_PIPELINE_STAGE_TRANSFER_BIT, kSceneReadStages,
                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
             slot.initialized = true;
         };
@@ -319,6 +324,18 @@ namespace lfs::vis {
     void VulkanCameraEffectsPass::releaseFrameColor(const std::size_t frame_slot) {
         if (frame_slot < slots_.size() && slots_[frame_slot].color != VK_NULL_HANDLE)
             destroyColor(slots_[frame_slot]);
+    }
+
+    void VulkanCameraEffectsPass::releaseUnused(const VulkanContext& context, const std::size_t current_slot,
+                                                const bool effects_active, const bool /*dof_active*/) {
+        if (effects_active)
+            return;
+        for (std::size_t i = 0; i < slots_.size(); ++i) {
+            auto& slot = slots_[i];
+            if (slot.color != VK_NULL_HANDLE &&
+                (i == current_slot || context.retiredFrameSubmitSerial() >= slot.last_use_serial))
+                destroyColor(slot);
+        }
     }
 
     void VulkanCameraEffectsPass::destroyColor(Slot& slot) {

@@ -952,7 +952,8 @@ namespace lfs::vis {
             // GENERAL keeps CacheHit/bind from sampling a still-GENERAL GPU image.
             if (!context.addFrameTimelineWait(pending.unit->semaphore.semaphore,
                                               pending.cuda_signal_value,
-                                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)) {
+                                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)) {
                 LOG_ERROR(
                     "recordFrameBarriers: addFrameTimelineWait failed; leaving layout GENERAL: {}",
                     context.lastError());

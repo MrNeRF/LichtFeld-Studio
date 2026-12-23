@@ -6965,8 +6965,8 @@ namespace lfs::vis::gui {
             params.scene_upscaler = sceneUpscalerBackendFromId(settings.scene_upscaler)
                                         .value_or(SceneUpscalerBackend::Native);
             const auto* const scene = viewer_->getSceneManager();
-            params.camera_effects_enabled = cameraEffectsNeedDepth(settings) || hasChromaticAberration(settings);
-            if (!export_locked && RenderingManager::viewportCameraEffectsActive(settings, scene)) {
+            params.camera_effects_enabled = RenderingManager::viewportCameraEffectsActive(settings, scene);
+            if (!export_locked && params.camera_effects_enabled) {
                 params.camera_dof = viewportOptics(settings, viewer_->getViewport().getViewMatrix());
             }
             params.background_color = settings.background_color;
@@ -7193,7 +7193,8 @@ namespace lfs::vis::gui {
             LOG_TIMER_THRESHOLD("gui_render.vksplat_completion_wait_submit", 0.25);
             const bool synchronized = completion.semaphore == VK_NULL_HANDLE || completion.value == 0 ||
                                       context.addFrameTimelineWait(completion.semaphore, completion.value,
-                                                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                                                                   VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                                                       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             return restarted && synchronized;
         }
     } // namespace
