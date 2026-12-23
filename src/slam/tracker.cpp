@@ -697,12 +697,14 @@ namespace lfs::slam {
             std::vector<TrajSnap> traj;
             std::vector<MonoProvSnap> prov;
             uint64_t geom_ver = 0;
+            uint64_t warp_ep = 0;
             bool complete = false;
             size_t prev_traj_size = 0;
 
             {
                 std::lock_guard lock(map.mutex);
                 geom_ver = map.geometry_version;
+                warp_ep = map.warp_epoch;
                 prev_traj_size = mono_published_trajectory_size;
                 complete = force_bulk || !mono_published_initialized || map.publication_reset ||
                            map.warp_epoch != mono_published_warp_epoch ||
@@ -814,6 +816,7 @@ namespace lfs::slam {
 
             last_bulk_publish = now;
             state.map_version = geom_ver;
+            state.map_warp_epoch = warp_ep;
             if (geom_ver != last_published_geometry_version || force_bulk) {
                 last_published_geometry_version = geom_ver;
                 ++state.bulk_revision;
@@ -1905,6 +1908,7 @@ namespace lfs::slam {
         rig::MapSnapshot result;
         result.map_lock_wait_ms = std::chrono::duration<double, std::milli>(locked - wait_begin).count();
         result.geometry_version = map.geometry_version;
+        result.warp_epoch = map.warp_epoch;
         result.covisibility_changed = false;
         result.graph_complete = false;
 

@@ -1398,3 +1398,61 @@ def test_training_panel_flat_colmap_dataset_shows_only_all_cameras_and_orphan_re
         assert "All cameras" in doc.container.rml
         assert "698 images" in doc.container.rml
         assert "Camera 1" not in doc.container.rml
+
+
+def test_capture_stage5_export_options_stay_visible_and_handoff_wires_camera_masks(capture_env, tmp_path):
+    """Stage 5 format/undistort controls stay visible while busy; handoff preserves mask_mode and attaches exported camera masks."""
+    rail_rml = (ROOT / "src/visualizer/gui/rmlui/resources/capture_rail.rml").read_text(encoding="utf-8")
+    assert 'data-if="can_train || handoff_busy"' in rail_rml
+    assert 'id="cs-dataset-format" class="control cs-full" data-value="dataset_export_format" data-attrif-disabled="!can_train"' in rail_rml
+    assert 'data-checked="dataset_export_undistort" data-attrif-disabled="!can_train"' in rail_rml
+
+    st = capture_env.controller.CaptureController()
+    try:
+        # 1. _configure_training_params_for_handoff(has_masks=None) must NOT overwrite mask_mode
+        #    before apply_dataset(), preserving automatic dataset mask defaults on repeat runs.
+        mask_mode_writes: list = []
+
+        class _TrackingParams:
+            def __init__(self):
+                self._mask_mode = "IGNORE"
+                self.gut = True
+                self.undistort = True
+                self.pose_opt = False
+
+            def has_params(self):
+                return True
+
+            @property
+            def mask_mode(self):
+                return self._mask_mode
+
+            @mask_mode.setter
+            def mask_mode(self, value):
+                mask_mode_writes.append(value)
+                self._mask_mode = value
+
+        params = _TrackingParams()
+        capture_env.lf.MaskMode = SimpleNamespace(NONE="NONE", IGNORE="IGNORE")
+        capture_env.lf.optimization_params = lambda: params
+        st._configure_training_params_for_handoff(has_masks=None)
+        assert mask_mode_writes == []
+        assert params.mask_mode == "IGNORE"
+
+        # 2. Disk-export handoff attaches exported camera_masks via dataset_params().set_camera_masks().
+        attached: list = []
+        mask_file = tmp_path / "camera_masks" / "lens1.png"
+        mask_file.parent.mkdir(parents=True)
+        mask_file.write_bytes(b"PNG")
+        fake_dp = SimpleNamespace(
+            has_params=lambda: True,
+            set_camera_masks=lambda specs: attached.extend(specs),
+        )
+        capture_env.lf.dataset_params = lambda: fake_dp
+        st._handoff_exported_camera_masks = [{"camera": "1", "file": str(mask_file)}]
+        st._finish_camera_loading(["rig_000000000000_lens1.jpg"])
+        assert attached == [{"camera": "1", "file": str(mask_file)}]
+        assert st._handoff_exported_camera_masks == []
+    finally:
+        st.pool.shutdown(wait=True)
+        st._scrub_pool.shutdown(wait=True)

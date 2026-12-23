@@ -18,6 +18,7 @@
 #include <core/slam_capture_path.hpp>
 #include <core/user_paths.hpp>
 #include <core/uuid.hpp>
+#include <io/camera_mask_resolver.hpp>
 #include <io/capture_range.hpp>
 #include <io/video/video_color.hpp>
 #include <nanobind/stl/array.h>
@@ -79,6 +80,7 @@ namespace lfs::python {
             }
             train_params.dataset.data_path = built.staging_root;
             train_params.dataset.min_track_length = 0;
+            train_params.dataset.camera_masks = built.camera_masks;
             if (auto applied = sm->applyLoadedDataset(
                     built.staging_root, train_params, std::move(built.load_result), storage_adopted);
                 !applied) {
@@ -90,6 +92,14 @@ namespace lfs::python {
             out["masks"] = built.mask_count;
             out["staging_root"] = core::path_to_utf8(built.staging_root);
             out["in_memory"] = true;
+            nb::list camera_masks_out;
+            for (const auto& cm : built.camera_masks) {
+                nb::dict item;
+                item["camera"] = cm.camera;
+                item["file"] = core::path_to_utf8(cm.file);
+                camera_masks_out.append(std::move(item));
+            }
+            out["camera_masks"] = std::move(camera_masks_out);
             return out;
         }
 
@@ -587,6 +597,43 @@ namespace lfs::python {
                         session.exportColmap(path, max_points, sel, options);
                     }
                     return core::path_to_utf8(path); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false, nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{}, nb::arg("progress") = nb::none(), nb::arg("output_transform") = nb::none(), "Export a COLMAP dataset with optional image and mask undistortion, HDR video tone mapping to SDR, and progress(phase, completed, total). Phases: 0 preparation, 1 images, 2 masks, 3 undistortion, 4 sparse model. output_transform optionally places the gravity-aligned dataset using a column-major 4x4 similarity matrix.")
+            .def("_export_colmap_with_masks", [](const slam::Session& session, const std::string& output_dir, size_t max_points, const std::optional<nb::dict>& frame_selection, const bool binary, const bool undistort, const std::optional<bool> convert_hdr_to_sdr, const std::string& color_transform, const ClipColorTransforms& clip_color_transforms, const std::optional<nb::callable>& progress, const std::optional<std::array<double, 16>>& output_transform) {
+                    const auto path = core::utf8_to_path(output_dir);
+                    const auto sel = parseFrameSelection(frame_selection);
+                    slam::DatasetExportOptions options{.binary = binary, .undistort = undistort};
+                    options.color = resolveOptionalPythonVideoColorOptions(convert_hdr_to_sdr, color_transform, clip_color_transforms);
+                    options.output_transform = datasetOutputTransform(output_transform);
+                    if (progress) {
+                        auto cb_mutex = std::make_shared<std::mutex>();
+                        options.progress = [&, cb_mutex, last_phase = std::optional<slam::DatasetExportPhase>{},
+                                            last_update = std::chrono::steady_clock::time_point{}](
+                                               slam::DatasetExportPhase phase, size_t done, size_t total) mutable {
+                            {
+                                std::lock_guard lock(*cb_mutex);
+                                const auto now = std::chrono::steady_clock::now();
+                                if (phase == last_phase && done != total &&
+                                    now - last_update < std::chrono::milliseconds(100))
+                                    return;
+                                last_phase = phase;
+                                last_update = now;
+                            }
+                            nb::gil_scoped_acquire acquire;
+                            (*progress)(static_cast<int>(phase), done, total);
+                        };
+                    }
+                    std::vector<core::param::CameraMaskSpec> exported_camera_masks;
+                    {
+                        nb::gil_scoped_release release;
+                        session.exportColmap(path, max_points, sel, options, &exported_camera_masks);
+                    }
+                    nb::list masks_out;
+                    for (const auto& cm : exported_camera_masks) {
+                        nb::dict item;
+                        item["camera"] = cm.camera;
+                        item["file"] = core::path_to_utf8(cm.file);
+                        masks_out.append(std::move(item));
+                    }
+                    return nb::make_tuple(core::path_to_utf8(path), std::move(masks_out)); }, nb::arg("output_dir"), nb::arg("max_points") = size_t(4000000), nb::arg("frame_selection") = nb::none(), nb::kw_only(), nb::arg("binary") = true, nb::arg("undistort") = false, nb::arg("convert_hdr_to_sdr") = nb::none(), nb::arg("color_transform") = "", nb::arg("clip_color_transforms") = ClipColorTransforms{}, nb::arg("progress") = nb::none(), nb::arg("output_transform") = nb::none())
             .def("handoff_to_scene", [](const slam::Session& session, const std::string& image_cache_dir, const size_t max_points, const std::optional<nb::dict>& frame_selection, const std::optional<std::array<double, 16>>& output_transform) {
                     const auto cache_path = image_cache_dir.empty()
                                                 ? std::filesystem::path{}
@@ -660,6 +707,7 @@ namespace lfs::python {
                             auto& scene = std::get<io::LoadedScene>(built.load_result.data);
                             for (auto& camera : scene.cameras)
                                 camera->rebase_asset_paths(built.staging_root, final_path);
+                            io::rebase_camera_mask_specs(built.camera_masks, built.staging_root, final_path);
                             built.staging_root = final_path;
                         }
                         auto* storage_adopted = built.staging_root == prepared->owned_cache

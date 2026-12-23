@@ -305,13 +305,13 @@
           <progress class="cs-step-progress cs-export-progress" max="1" data-attr-value="handoff_progress"></progress>
         </div>
         <span class="cs-slam-msg" data-if="!handoff_busy &amp;&amp; handoff_text != ''">{{handoff_text}}</span>
-        <div class="cs-visuals" data-if="can_train">
+        <div class="cs-visuals" data-if="can_train || handoff_busy">
           <label for="cs-dataset-format" class="cs-section-label">@tr:capture.dataset_export_format</label>
-          <select id="cs-dataset-format" class="control cs-full" data-value="dataset_export_format">
+          <select id="cs-dataset-format" class="control cs-full" data-value="dataset_export_format" data-attrif-disabled="!can_train">
             <option value="bin">@tr:capture.dataset_export_binary</option>
             <option value="txt">@tr:capture.dataset_export_text</option>
           </select>
-          <label><input type="checkbox" data-checked="dataset_export_undistort"/> <span>@tr:capture.dataset_export_undistort</span></label>
+          <label><input type="checkbox" data-checked="dataset_export_undistort" data-attrif-disabled="!can_train"/> <span>@tr:capture.dataset_export_undistort</span></label>
         </div>
         <button class="btn btn--primary cs-primary" data-if="!handed_off" data-event-click="export_dataset" data-attrif-disabled="!can_train">@tr:capture.export_dataset</button>
         <button class="btn btn--secondary cs-primary" data-if="!handed_off &amp;&amp; !dataset_exporting" data-event-click="train" title="@tr:capture.prepare_training_hint" data-attrif-disabled="!can_train">{{train_label}}</button>

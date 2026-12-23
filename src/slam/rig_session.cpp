@@ -2276,6 +2276,7 @@ namespace lfs::slam {
                 last_bulk_pair = frame.pair_index;
                 ++state.bulk_revision;
                 state.map_version = map.geometry_version;
+                state.map_warp_epoch = map.warp_epoch;
                 if (map.covisibility_changed) {
                     const auto mark_nearby = [&](double timestamp) {
                         const auto right = covisibility_times.lower_bound(timestamp);

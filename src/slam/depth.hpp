@@ -460,4 +460,9 @@ namespace lfs::slam {
     void addDepthDetail(Snapshot& state, const std::filesystem::path& weights,
                         std::stop_token stop, const std::function<void()>& publish,
                         int depth_tokens = core::nn::models::kDa3ProductionTokens);
+
+    // Copies depth progress/telemetry onto `to` without overwriting tensor-identity metadata
+    // (`depth_map_version`, `depth_warp_epoch`, `depth_surface_stale`, compatibility version)
+    // owned by `to.depth_points` until `acceptDepth` actually swaps in the new tensors.
+    void copyDepthStatus(Snapshot& to, const Snapshot& from);
 } // namespace lfs::slam

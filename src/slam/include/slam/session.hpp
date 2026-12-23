@@ -532,6 +532,7 @@ namespace lfs::slam {
         size_t inertial_recovery_attempts = 0, inertial_recoveries = 0, relocalization_candidates = 0;
         uint64_t revision = 0, depth_revision = 0, pose_revision = 0;
         uint64_t map_version = 0, bulk_revision = 0, depth_map_version = 0;
+        uint64_t map_warp_epoch = 0, depth_warp_epoch = 0;
         uint64_t source_available_ns = 0, pose_published_ns = 0;
         uint64_t depth_completed_ns = 0;
         double depth_source_timestamp = 0, depth_work_source_timestamp = 0;
@@ -788,7 +789,8 @@ namespace lfs::slam {
         void exportColmap(const std::filesystem::path& output_dir,
                           size_t max_points = 4000000,
                           const DatasetFrameSelectionOptions& frame_selection = {},
-                          const DatasetExportOptions& options = {}) const;
+                          const DatasetExportOptions& options = {},
+                          std::vector<core::param::CameraMaskSpec>* out_camera_masks = nullptr) const;
 
         struct InMemoryDatasetResult {
             io::LoadResult load_result;
@@ -796,6 +798,7 @@ namespace lfs::slam {
             size_t point_count = 0;
             size_t mask_count = 0;
             std::filesystem::path staging_root;
+            std::vector<core::param::CameraMaskSpec> camera_masks;
         };
         // Zero-copy in-memory SLAM -> 3DGS handoff payload bypassing disk COLMAP .bin/.ply round-trip.
         // max_points == 0 uses geometry/confidence-aware pruning without an artificial flat point cap.

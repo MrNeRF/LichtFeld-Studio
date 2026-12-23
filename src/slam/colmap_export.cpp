@@ -228,6 +228,15 @@ namespace lfs::slam {
             return base;
         }
 
+        bool canExportDepthPointCloud(const Snapshot& state) {
+            if (state.depth_surface_stale)
+                return false;
+            if (state.map_warp_epoch != state.depth_warp_epoch)
+                return false;
+            return state.depth_points.is_valid() && state.depth_points.ndim() == 2 &&
+                   state.depth_points.shape()[1] == 3 && state.depth_points.shape()[0] >= 1000;
+        }
+
         // Mask at output size with the invalid boundary eroded, so JPEG ringing across it never leaks into
         // masked 3DGS training loss. Empty when every pixel is valid.
         std::vector<uint8_t> renderValidMask(const ColmapImage& img, const int width, const int height) {
@@ -245,6 +254,163 @@ namespace lfs::slam {
                 return erodeMaskBoundaryU8(pixels.data(), width, height, kErodeRadius);
             const auto resized = resizeMaskNearestU8(pixels.data(), mask_width, mask_height, width, height);
             return erodeMaskBoundaryU8(resized.data(), width, height, kErodeRadius);
+        }
+
+        struct ExportedCameraMaskEntry {
+            uint32_t camera_id = 0;
+            std::string selector;
+            std::filesystem::path file;
+        };
+
+        std::vector<uint8_t> renderStaticCameraMask(const ColmapImage& rep, const size_t src_lens,
+                                                    const int width, const int height) {
+            constexpr int kErodeRadius = 4;
+            core::Tensor base =
+                rep.capture_masks
+                    ? rep.capture_masks->composeStaticLensValidMask(
+                          src_lens, rep.source_width, rep.source_height, rep.valid_mask)
+                    : rep.valid_mask;
+            if (!base.is_valid())
+                return {};
+            if (rep.rotate_cw_turns)
+                base = rotateImageU8Clockwise(base, rep.rotate_cw_turns);
+            const auto mask = base.cpu().contiguous();
+            const std::span pixels(mask.ptr<uint8_t>(), mask.numel());
+            if (std::ranges::find(pixels, uint8_t{0}) == pixels.end())
+                return {};
+            const int mask_height = static_cast<int>(mask.shape()[0]);
+            const int mask_width = static_cast<int>(mask.shape()[1]);
+            if (width == mask_width && height == mask_height)
+                return erodeMaskBoundaryU8(pixels.data(), width, height, kErodeRadius);
+            const auto resized = resizeMaskNearestU8(pixels.data(), mask_width, mask_height, width, height);
+            return erodeMaskBoundaryU8(resized.data(), width, height, kErodeRadius);
+        }
+
+        bool imageHasOnlyStaticCameraMask(const ColmapImage& img, const bool camera_has_static_mask) {
+            if (!camera_has_static_mask)
+                return false;
+            if (!img.source_mask_path.empty() || img.secondary_valid_mask.is_valid())
+                return false;
+            if (!img.capture_masks)
+                return true;
+            const size_t src_lens = img.capture_masks->sourceLensFor(img.lens_index, img.source_frame_index);
+            return !img.capture_masks->hasDynamicMaskForFrame(img.lens_index, img.source_frame_index) &&
+                   !img.capture_masks->hasStaticOverrideForLens(src_lens);
+        }
+
+        struct ExportedStaticCameraMasks {
+            std::vector<ExportedCameraMaskEntry> entries;
+            std::unordered_map<uint32_t, ExportedCameraMaskEntry> by_camera_id;
+        };
+
+        template <typename MetaFn, typename DirFn>
+        ExportedStaticCameraMasks exportStaticCameraMasksForCameras(
+            const Snapshot& state,
+            const std::vector<ColmapImage>& images,
+            MetaFn&& camera_meta,
+            DirFn&& ensure_camera_masks_dir,
+            const bool strict_write) {
+            ExportedStaticCameraMasks out;
+            struct GroupInfo {
+                int width = 0;
+                int height = 0;
+                bool uniform = true;
+                std::vector<size_t> indices;
+            };
+            std::map<uint32_t, GroupInfo> groups;
+            for (size_t i = 0; i < images.size(); ++i) {
+                const auto [cam_id, w, h] = camera_meta(i);
+                if (cam_id == 0 || w <= 0 || h <= 0)
+                    continue;
+                auto& g = groups[cam_id];
+                if (g.indices.empty()) {
+                    g.width = w;
+                    g.height = h;
+                } else if (g.width != w || g.height != h) {
+                    g.uniform = false;
+                }
+                g.indices.push_back(i);
+            }
+            if (groups.empty())
+                return out;
+
+            std::unordered_map<unsigned, size_t> lens_group_counts;
+            std::unordered_map<uint32_t, std::optional<unsigned>> group_lens;
+            for (const auto& [cam_id, g] : groups) {
+                if (!g.uniform || g.indices.empty())
+                    continue;
+                const unsigned first_lens = images[g.indices[0]].lens_index;
+                const bool same_lens = std::all_of(g.indices.begin(), g.indices.end(), [&](const size_t idx) {
+                    return images[idx].lens_index == first_lens;
+                });
+                if (same_lens) {
+                    group_lens[cam_id] = first_lens;
+                    ++lens_group_counts[first_lens];
+                }
+            }
+
+            bool dir_created = false;
+            std::filesystem::path dir_path;
+            const bool single_camera = groups.size() == 1;
+            for (const auto& [cam_id, g] : groups) {
+                if (!g.uniform || g.indices.empty())
+                    continue;
+                const auto& rep = images[g.indices[0]];
+                const auto resolved_src_lens = [](const ColmapImage& img) -> size_t {
+                    return img.capture_masks
+                               ? img.capture_masks->sourceLensFor(img.lens_index, img.source_frame_index)
+                               : size_t(img.lens_index);
+                };
+                const size_t rep_src_lens = resolved_src_lens(rep);
+                const void* rep_valid_ptr = rep.valid_mask.is_valid() ? rep.valid_mask.data_ptr() : nullptr;
+                const CaptureMaskSpec* rep_spec = rep.capture_masks.get();
+                bool static_uniform = true;
+                for (size_t k = 1; k < g.indices.size(); ++k) {
+                    const auto& other = images[g.indices[k]];
+                    const void* other_valid_ptr = other.valid_mask.is_valid() ? other.valid_mask.data_ptr() : nullptr;
+                    if (other.rotate_cw_turns != rep.rotate_cw_turns ||
+                        other_valid_ptr != rep_valid_ptr ||
+                        other.capture_masks.get() != rep_spec ||
+                        resolved_src_lens(other) != rep_src_lens) {
+                        static_uniform = false;
+                        break;
+                    }
+                }
+                if (!static_uniform)
+                    continue;
+                const auto rendered = renderStaticCameraMask(rep, rep_src_lens, g.width, g.height);
+                if (rendered.empty())
+                    continue;
+
+                if (!dir_created) {
+                    dir_path = ensure_camera_masks_dir();
+                    lfs::core::native_fs::create_directories(dir_path);
+                    dir_created = true;
+                }
+                std::string filename;
+                if (state.lens_count >= 2 && group_lens.contains(cam_id) && group_lens[cam_id].has_value() &&
+                    lens_group_counts[*group_lens[cam_id]] == 1) {
+                    filename = std::format("lens{}.png", *group_lens[cam_id] + 1);
+                } else {
+                    filename = std::format("camera_{}.png", cam_id);
+                }
+                const auto dest = dir_path / core::utf8_to_path(filename);
+                if (!core::save_png(dest, rendered.data(), g.width, g.height, 1, 8, 1)) {
+                    if (strict_write)
+                        throw std::runtime_error(LOCF("capture.export_mask_write_failed", core::path_to_utf8(dest)));
+                    LOG_WARN("In-memory handoff could not write static camera mask '{}'; falling back to per-frame masks",
+                             core::path_to_utf8(dest));
+                    continue;
+                }
+                ExportedCameraMaskEntry entry{
+                    .camera_id = cam_id,
+                    .selector = single_camera ? std::string{} : std::to_string(cam_id),
+                    .file = dest,
+                };
+                out.entries.push_back(entry);
+                out.by_camera_id.emplace(cam_id, std::move(entry));
+            }
+            return out;
         }
 
         struct FrameMaskJob {
@@ -305,7 +471,8 @@ namespace lfs::slam {
             const std::vector<ColmapImage>& images,
             const ExportUndistortion& maps,
             std::vector<io::ColmapBinaryCameraRecord>& cameras,
-            const DatasetExportProgress& progress);
+            const DatasetExportProgress& progress,
+            const std::vector<ExportedCameraMaskEntry>& camera_masks = {});
 
         struct ColmapPoint3D {
             uint64_t id = 0;
@@ -2481,7 +2648,7 @@ namespace lfs::slam {
         };
         if (reject_root_redirect)
             reject_redirect(root);
-        const std::array targets{root / "images", root / "masks", root / "sparse"};
+        const std::array targets{root / "images", root / "masks", root / "camera_masks", root / "sparse"};
         std::array<std::filesystem::path, targets.size()> resolved_targets;
         for (size_t i = 0; i < targets.size(); ++i) {
             reject_redirect(targets[i]);
@@ -2627,7 +2794,8 @@ namespace lfs::slam {
                              const size_t max_points,
                              const DatasetFrameSelectionOptions& frame_selection,
                              std::unordered_map<uint32_t, float>* sharpness_cache,
-                             const DatasetExportOptions& options) {
+                             const DatasetExportOptions& options,
+                             std::vector<core::param::CameraMaskSpec>* out_camera_masks) {
         const DatasetPlacement placement(options.output_transform);
         const auto report = [&](DatasetExportPhase phase, size_t done = 0, size_t total = 0) {
             if (options.progress)
@@ -3026,16 +3194,19 @@ namespace lfs::slam {
         const auto undistortion = options.undistort ? planExportUndistortion(cameras) : ExportUndistortion{};
         const auto images_dir = output_dir / "images";
         const auto masks_dir = output_dir / "masks";
+        const auto camera_masks_dir = output_dir / "camera_masks";
         const auto sparse_dir = output_dir / "sparse" / "0";
         // Direct export historically accepts a root alias. Managed children may
         // still be cleared, so reject redirects there and check resolved overlaps.
         validateExportDestination(state, output_dir, false);
         clearDirectoryEntries(images_dir);
         clearDirectoryEntries(masks_dir);
+        clearDirectoryEntries(camera_masks_dir);
         clearDirectoryEntries(sparse_dir);
         {
             std::error_code ec;
             lfs::core::native_fs::remove(masks_dir, ec);
+            lfs::core::native_fs::remove(camera_masks_dir, ec);
         }
         lfs::core::native_fs::create_directories(images_dir);
         lfs::core::native_fs::create_directories(sparse_dir);
@@ -3129,6 +3300,19 @@ namespace lfs::slam {
                 "Cannot export COLMAP dataset: only {} native image(s) materialized on disk (need at least 2)",
                 images.size()));
 
+        // Export standalone static per-camera masks (e.g. lens circle/rim, static paint, Stage 3
+        // camera masks) into camera_masks/ so Training Parameters and CLI --camera-mask can use
+        // them directly without duplicating per-image static files.
+        const auto exported_static_masks = exportStaticCameraMasksForCameras(
+            state, images,
+            [&](const size_t idx) -> std::tuple<uint32_t, int, int> {
+                const auto& img = images[idx];
+                const auto& cam = cameras[img.camera_id - 1];
+                return {img.camera_id, static_cast<int>(cam.width), static_cast<int>(cam.height)};
+            },
+            [&] { return camera_masks_dir; },
+            /*strict_write=*/true);
+
         // Materialize native masks lazily (O(1) temporary RAM): prefer direct source_mask_path
         // (zero re-encode) when no secondary valid_mask is attached, else cache generated mask PNGs
         // by shared (primary, secondary, rotation) buffer identity.
@@ -3154,6 +3338,17 @@ namespace lfs::slam {
             const int target_w = static_cast<int>(cam.width);
             const int target_h = static_cast<int>(cam.height);
             const auto mask_name = core::utf8_to_path(img.name).stem().concat(".png");
+            if (const auto static_it = exported_static_masks.by_camera_id.find(img.camera_id);
+                static_it != exported_static_masks.by_camera_id.end() &&
+                imageHasOnlyStaticCameraMask(img, true)) {
+                if (!created_masks_dir) {
+                    lfs::core::native_fs::create_directories(masks_dir);
+                    created_masks_dir = true;
+                }
+                stageImageFile(static_it->second.file, masks_dir / mask_name);
+                advance_mask_progress();
+                continue;
+            }
             const bool has_tensor_mask = img.hasValidMask();
             bool source_handled = false;
             if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
@@ -3289,12 +3484,22 @@ namespace lfs::slam {
         }
 
         if (!undistortion.empty())
-            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress);
+            undistortExportedDataset(images_dir, masks_dir, images, undistortion, cameras, options.progress,
+                                     exported_static_masks.entries);
+        if (out_camera_masks) {
+            out_camera_masks->clear();
+            out_camera_masks->reserve(exported_static_masks.entries.size());
+            for (const auto& entry : exported_static_masks.entries) {
+                out_camera_masks->push_back(core::param::CameraMaskSpec{
+                    .camera = entry.selector,
+                    .file = entry.file,
+                });
+            }
+        }
 
         report(DatasetExportPhase::Writing);
         std::vector<ColmapPoint3D> exported_points;
-        const bool use_depth = state.depth_points.is_valid() && state.depth_points.ndim() == 2 &&
-                               state.depth_points.shape()[1] == 3 && state.depth_points.shape()[0] >= 1000;
+        const bool use_depth = canExportDepthPointCloud(state);
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
         const core::Tensor& raw_colors = use_depth ? state.depth_colors : state.colors;
         const core::Tensor& raw_normals = use_depth ? state.depth_normals : core::Tensor{};
@@ -3835,7 +4040,8 @@ namespace lfs::slam {
             const std::vector<ColmapImage>& images,
             const ExportUndistortion& maps,
             std::vector<io::ColmapBinaryCameraRecord>& cameras,
-            const DatasetExportProgress& progress) {
+            const DatasetExportProgress& progress,
+            const std::vector<ExportedCameraMaskEntry>& camera_masks) {
             for (size_t i = 0; i < cameras.size(); ++i) {
                 if (const auto& params = maps[i]) {
                     auto& camera = cameras[i];
@@ -3862,6 +4068,14 @@ namespace lfs::slam {
                         undistortExportedImage(mask_path, *params, true);
                     if (progress)
                         progress(DatasetExportPhase::Undistort, ++done, total);
+                }
+            }
+            for (const auto& entry : camera_masks) {
+                if (entry.camera_id >= 1 && entry.camera_id <= maps.size()) {
+                    if (const auto& params = maps[entry.camera_id - 1]) {
+                        if (lfs::core::native_fs::is_regular_file(entry.file))
+                            undistortExportedImage(entry.file, *params, true);
+                    }
                 }
             }
         }
@@ -4350,13 +4564,19 @@ namespace lfs::slam {
         if (report_masks)
             report(DatasetExportPhase::Masks, 0, images.size());
 
+        // Resolve final image dimensions and unified output camera IDs up front so in-memory
+        // cameras, persisted COLMAP cameras.bin/images.bin, and exported camera_masks/ selectors
+        // always share the exact same camera IDs even if an early frame fails to materialize or
+        // images under the same base camera_id differ in dimensions.
+        std::vector<uint8_t> image_ready(images.size(), 0);
+        std::vector<uint32_t> resolved_camera_ids(images.size(), 0);
+        std::map<std::tuple<uint32_t, int, int>, uint32_t> unified_camera_ids;
         for (size_t i = 0; i < images.size(); ++i) {
-            auto& img = images[i];
+            const auto& img = images[i];
             const auto& cam_rec = cam_records[img.camera_id - 1];
-            auto& resolved_image_path = resolved_image_paths[i];
+            const auto& resolved_image_path = resolved_image_paths[i];
             if (resolved_image_path.empty() || !file_exists(resolved_image_path))
                 continue;
-
             int actual_w = resolved_widths[i];
             int actual_h = resolved_heights[i];
             if (actual_w <= 0 || actual_h <= 0) {
@@ -4377,6 +4597,41 @@ namespace lfs::slam {
             }
             if (actual_w <= 0 || actual_h <= 0)
                 continue;
+            resolved_widths[i] = actual_w;
+            resolved_heights[i] = actual_h;
+            const auto [cam_it, _] = unified_camera_ids.try_emplace(
+                std::tuple{img.camera_id, actual_w, actual_h},
+                static_cast<uint32_t>(unified_camera_ids.size() + 1));
+            resolved_camera_ids[i] = cam_it->second;
+            image_ready[i] = 1;
+        }
+
+        const auto exported_static_masks = exportStaticCameraMasksForCameras(
+            state, images,
+            [&](const size_t idx) -> std::tuple<uint32_t, int, int> {
+                if (!image_ready[idx])
+                    return {0u, 0, 0};
+                return {resolved_camera_ids[idx], resolved_widths[idx], resolved_heights[idx]};
+            },
+            [&] { return ensure_cache_dir() / "camera_masks"; },
+            /*strict_write=*/persist_dataset);
+        result.camera_masks.reserve(exported_static_masks.entries.size());
+        for (const auto& entry : exported_static_masks.entries) {
+            result.camera_masks.push_back(core::param::CameraMaskSpec{
+                .camera = entry.selector,
+                .file = entry.file,
+            });
+        }
+
+        for (size_t i = 0; i < images.size(); ++i) {
+            if (!image_ready[i])
+                continue;
+            auto& img = images[i];
+            const uint32_t output_camera_id = resolved_camera_ids[i];
+            const auto& cam_rec = cam_records[img.camera_id - 1];
+            auto& resolved_image_path = resolved_image_paths[i];
+            const int actual_w = resolved_widths[i];
+            const int actual_h = resolved_heights[i];
 
             auto decoded = decodeColmapCameraParams(cam_rec, persist_dataset);
             if (actual_w != static_cast<int>(cam_rec.width) || actual_h != static_cast<int>(cam_rec.height)) {
@@ -4401,6 +4656,10 @@ namespace lfs::slam {
             // Materialize mask lazily (O(1) temporary RAM) guaranteeing exact mask_w == actual_w && mask_h == actual_h.
             std::filesystem::path resolved_mask_path;
             core::Tensor in_memory_mask;
+            const auto static_cam_it = exported_static_masks.by_camera_id.find(output_camera_id);
+            const bool has_exported_static_camera_mask = static_cam_it != exported_static_masks.by_camera_id.end();
+            const bool static_only_camera_mask =
+                has_exported_static_camera_mask && imageHasOnlyStaticCameraMask(img, true);
             const auto mask_path = [&] {
                 const auto directory = ensure_cache_dir() / "masks";
                 lfs::core::native_fs::create_directories(directory);
@@ -4410,7 +4669,17 @@ namespace lfs::slam {
             bool mask_written_now = false;
             bool source_handled = false;
             const bool has_tensor_mask = img.hasValidMask();
-            if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
+            if (static_only_camera_mask) {
+                if (persist_dataset) {
+                    const auto masks_dir = ensure_cache_dir() / "masks";
+                    lfs::core::native_fs::create_directories(masks_dir);
+                    const auto disk_mask = masks_dir / core::utf8_to_path(img.name).stem().concat(".png");
+                    stageImageFile(static_cam_it->second.file, disk_mask, /*allow_hardlink=*/false);
+                }
+                ++result.mask_count;
+                mask_written_now = true;
+                source_handled = true;
+            } else if (!img.source_mask_path.empty() && file_exists(img.source_mask_path)) {
                 std::string ext = core::path_to_utf8(img.source_mask_path.extension());
                 std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return char(std::tolower(c)); });
                 bool direct_ok = false;
@@ -4596,8 +4865,10 @@ namespace lfs::slam {
                 actual_w,
                 actual_h,
                 static_cast<int>(out_cameras.size()),
-                static_cast<int>(img.camera_id));
+                static_cast<int>(output_camera_id));
             undistortions.adopt(*cam_obj);
+            if (has_exported_static_camera_mask)
+                cam_obj->set_extra_mask_paths({static_cam_it->second.file});
             if (in_memory_mask.is_valid())
                 cam_obj->set_mask_tensor(std::move(in_memory_mask));
             if (deferred_frame_mask)
@@ -4605,10 +4876,10 @@ namespace lfs::slam {
             if (persist_dataset) {
                 const auto [camera_it, inserted] = persistent_camera_ids.try_emplace(
                     std::tuple{img.camera_id, actual_w, actual_h},
-                    static_cast<uint32_t>(persistent_cameras.size() + 1));
+                    output_camera_id);
                 if (inserted)
-                    persistent_cameras.push_back(io::make_colmap_binary_camera_record(*cam_obj, camera_it->second));
-                auto& record = persistent_images.emplace_back(sparseImageRecord(img, camera_it->second));
+                    persistent_cameras.push_back(io::make_colmap_binary_camera_record(*cam_obj, output_camera_id));
+                auto& record = persistent_images.emplace_back(sparseImageRecord(img, output_camera_id));
                 record.name = published_name;
             }
             out_cameras.push_back(std::move(cam_obj));
@@ -4653,8 +4924,7 @@ namespace lfs::slam {
 
         // Build geometry/confidence-pruned PointCloud directly in memory (zero PLY/BIN round-trip!),
         // matching exportColmapDataset()'s far-floater cutoff and sparse background landmark supplementation.
-        const bool use_depth = state.depth_points.is_valid() && state.depth_points.ndim() == 2 &&
-                               state.depth_points.shape()[1] == 3 && state.depth_points.shape()[0] >= 1000;
+        const bool use_depth = canExportDepthPointCloud(state);
         const core::Tensor& raw_points = use_depth ? state.depth_points : state.points;
         const core::Tensor& raw_colors = use_depth ? state.depth_colors : state.colors;
         const core::Tensor& raw_normals = use_depth ? state.depth_normals : state.point_normals;

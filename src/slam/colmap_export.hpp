@@ -77,7 +77,8 @@ namespace lfs::slam {
                              size_t max_points = kDefaultColmapExportMaxPoints,
                              const DatasetFrameSelectionOptions& frame_selection = {},
                              std::unordered_map<uint32_t, float>* sharpness_cache = nullptr,
-                             const DatasetExportOptions& options = {});
+                             const DatasetExportOptions& options = {},
+                             std::vector<core::param::CameraMaskSpec>* out_camera_masks = nullptr);
 
     // Zero-copy in-memory SLAM -> 3DGS handoff payload ready for SceneManager::applyLoadedDataset(),
     // skipping disk COLMAP cameras.bin/images.bin/points3D.bin/points3D.ply round-trip.
@@ -87,6 +88,7 @@ namespace lfs::slam {
         size_t point_count = 0;
         size_t mask_count = 0;
         std::filesystem::path staging_root;
+        std::vector<core::param::CameraMaskSpec> camera_masks;
     };
 
     [[nodiscard]] InMemoryHandoffResult buildLoadedSceneFromSnapshot(

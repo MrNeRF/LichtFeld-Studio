@@ -5958,3 +5958,351 @@ TEST(SlamVideoSeek, ExtractNativeVideoBatchesExtractsAllChunkedFramesWithoutLoss
         });
     EXPECT_EQ(seen.size(), expected_count);
 }
+
+TEST(SlamColmapExport, StaleOrPreWarpDepthFallsBackToRescaledSparsePoints) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_stale_depth_export_fallback";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(p, e);
+        }
+    } cleanup{root};
+
+    auto rgb = lfs::core::Tensor::full({32, 48, 3}, 128, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    const auto img0 = root / "f0.jpg";
+    const auto img1 = root / "f1.jpg";
+    lfs::core::save_image_u8(img0, rgb, 90);
+    lfs::core::save_image_u8(img1, rgb, 90);
+
+    Snapshot state;
+    state.image_width = 48;
+    state.image_height = 32;
+    state.fx = 40.0;
+    state.fy = 40.0;
+    state.cx = 24.0;
+    state.cy = 16.0;
+    CameraSample c0;
+    c0.id = 1;
+    c0.image_path = img0;
+    c0.source_image_path = img0;
+    c0.image_width = 48;
+    c0.image_height = 32;
+    c0.rotation = glm::dmat3(1.0);
+    c0.center = glm::dvec3(0.0, 0.0, 0.0);
+    CameraSample c1 = c0;
+    c1.id = 2;
+    c1.image_path = img1;
+    c1.source_image_path = img1;
+    c1.center = glm::dvec3(10.0, 0.0, 0.0);
+    state.cameras = {c0, c1};
+
+    // Rescaled sparse points at x in [50, 60] (60 points) vs tiny stale pre-rescale depth at x in [0, 1] (1200 points).
+    constexpr size_t kSparse = 60;
+    constexpr size_t kDepth = 1200;
+    state.points = lfs::core::Tensor::empty({kSparse, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    state.colors = lfs::core::Tensor::full({kSparse, 3}, 0.5f, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    for (size_t i = 0; i < kSparse; ++i) {
+        state.points.ptr<float>()[3 * i + 0] = 50.0f + float(i) * 0.1f;
+        state.points.ptr<float>()[3 * i + 1] = 0.0f;
+        state.points.ptr<float>()[3 * i + 2] = 5.0f;
+    }
+    state.depth_points = lfs::core::Tensor::empty({kDepth, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    state.depth_colors = lfs::core::Tensor::full({kDepth, 3}, 0.5f, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    for (size_t i = 0; i < kDepth; ++i) {
+        state.depth_points.ptr<float>()[3 * i + 0] = float(i % 20) * 0.05f;
+        state.depth_points.ptr<float>()[3 * i + 1] = float(i / 20) * 0.05f;
+        state.depth_points.ptr<float>()[3 * i + 2] = 0.5f;
+    }
+    state.map_warp_epoch = 2;
+    state.depth_warp_epoch = 1;
+    state.depth_surface_stale = true;
+
+    // 1. In-memory handoff must ignore stale pre-warp depth and export the 60 rescaled sparse points.
+    const auto handoff = buildLoadedSceneFromSnapshot(state, root / "handoff_stale");
+    ASSERT_EQ(handoff.point_count, kSparse);
+    const auto& loaded = std::get<lfs::io::LoadedScene>(handoff.load_result.data);
+    ASSERT_NE(loaded.point_cloud, nullptr);
+    EXPECT_GT(loaded.point_cloud->means.ptr<float>()[0], 40.0f);
+
+    // 2. Disk COLMAP export must likewise fall back to sparse points when warp epochs diverge.
+    state.depth_surface_stale = false; // Even if stale flag wasn't set, warp_epoch mismatch still guards export.
+    const auto out_dir = root / "colmap_warp_mismatch";
+    exportColmapDataset(state, out_dir, 4'000'000, {}, nullptr, {.binary = false});
+    std::ifstream pts_in(out_dir / "sparse" / "0" / "points3D.txt");
+    ASSERT_TRUE(pts_in.is_open());
+    size_t txt_points = 0;
+    std::string line;
+    while (std::getline(pts_in, line)) {
+        if (line.empty() || line[0] == '#')
+            continue;
+        std::istringstream iss(line);
+        uint64_t id = 0;
+        double x = 0.0, y = 0.0, z = 0.0;
+        ASSERT_TRUE(bool(iss >> id >> x >> y >> z));
+        EXPECT_GT(x, 40.0);
+        ++txt_points;
+    }
+    EXPECT_EQ(txt_points, kSparse);
+}
+
+TEST(SlamColmapExport, StaticPerCameraMasksExportedUndistortedAndWiredForHandoff) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_static_camera_masks_export";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(p, e);
+        }
+    } cleanup{root};
+
+    constexpr int kW = 96;
+    constexpr int kH = 96;
+    auto rgb = lfs::core::Tensor::full({kH, kW, 3}, 160, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    const auto raw_l1_0 = root / "l1_0.jpg";
+    const auto raw_l2_0 = root / "l2_0.jpg";
+    const auto raw_l1_1 = root / "l1_1.jpg";
+    const auto raw_l2_1 = root / "l2_1.jpg";
+    for (const auto& p : {raw_l1_0, raw_l2_0, raw_l1_1, raw_l2_1})
+        lfs::core::save_image_u8(p, rgb, 90);
+
+    // Circular fisheye lens masks: distinct radii for lens 1 vs lens 2.
+    auto mask_l1 = buildFisheyeCircleMask(kW, kH, 48.0, 48.0, 0.40);
+    auto mask_l2 = buildFisheyeCircleMask(kW, kH, 48.0, 48.0, 0.35);
+
+    Snapshot state;
+    state.lens_count = 2;
+    state.fisheye = true;
+    state.image_width = kW;
+    state.image_height = kH;
+    state.source_image_width = kW;
+    state.source_image_height = kH;
+
+    auto make_rig_sample = [&](uint32_t id, uint64_t pair, unsigned lens, const fs::path& img,
+                               const lfs::core::Tensor& valid_mask, double fx_val) {
+        CameraSample s;
+        s.id = id;
+        s.pair_index = pair;
+        s.lens_index = lens;
+        s.source_image_path = img;
+        s.image_width = kW;
+        s.image_height = kH;
+        s.source_image_width = kW;
+        s.source_image_height = kH;
+        s.colmap_model_id = 5; // OPENCV_FISHEYE
+        s.colmap_width = kW;
+        s.colmap_height = kH;
+        s.colmap_params = {fx_val, fx_val, 48.0, 48.0, 0.02, -0.01, 0.0, 0.0};
+        s.rotation = glm::dmat3(1.0);
+        s.center = glm::dvec3(double(pair), double(lens) * 0.05, 0.0);
+        s.native_valid_mask = valid_mask;
+        return s;
+    };
+
+    state.cameras = {
+        make_rig_sample(1, 0, 0, raw_l1_0, mask_l1, 32.0),
+        make_rig_sample(2, 0, 1, raw_l2_0, mask_l2, 33.0),
+        make_rig_sample(3, 1, 0, raw_l1_1, mask_l1, 32.0),
+        make_rig_sample(4, 1, 1, raw_l2_1, mask_l2, 33.0),
+    };
+
+    // 1. Persistent in-memory handoff exports camera_masks/lens1.png & lens2.png, binds them via
+    //    Camera::extra_mask_paths and result.camera_masks, leaves primary mask_path empty on
+    //    static-only cameras, and still writes masks/ on disk for external tool compatibility.
+    const auto persistent_staging = root / "persistent_staging";
+    fs::create_directories(persistent_staging);
+    const auto built = buildLoadedSceneFromSnapshot(state, persistent_staging, {}, {}, nullptr, {}, true);
+    ASSERT_EQ(built.camera_count, 4u);
+    EXPECT_EQ(built.mask_count, 4u);
+    ASSERT_EQ(built.camera_masks.size(), 2u);
+    EXPECT_EQ(built.camera_masks[0].camera, "1");
+    EXPECT_EQ(built.camera_masks[0].file.filename(), "lens1.png");
+    EXPECT_EQ(built.camera_masks[1].camera, "2");
+    EXPECT_EQ(built.camera_masks[1].file.filename(), "lens2.png");
+    EXPECT_TRUE(fs::is_regular_file(persistent_staging / "camera_masks" / "lens1.png"));
+    EXPECT_TRUE(fs::is_regular_file(persistent_staging / "camera_masks" / "lens2.png"));
+    EXPECT_TRUE(fs::is_regular_file(persistent_staging / "masks" / "rig_000000000000_lens1.png"));
+    EXPECT_TRUE(fs::is_regular_file(persistent_staging / "masks" / "rig_000000000000_lens2.png"));
+
+    const auto& loaded = std::get<lfs::io::LoadedScene>(built.load_result.data);
+    ASSERT_EQ(loaded.cameras.size(), 4u);
+    for (const auto& cam : loaded.cameras) {
+        EXPECT_TRUE(cam->mask_path().empty());
+        ASSERT_EQ(cam->extra_mask_paths().size(), 1u);
+        EXPECT_TRUE(cam->has_mask());
+        const auto expected_file = cam->camera_id() == 1 ? "lens1.png" : "lens2.png";
+        EXPECT_EQ(cam->extra_mask_paths()[0].filename(), expected_file);
+    }
+
+    // 2. Disk COLMAP export with undistort=true writes & undistorts camera_masks/lens{1,2}.png
+    //    to match the undistorted PINHOLE image dimensions.
+    const auto undistort_out = root / "colmap_undistort";
+    std::vector<lfs::core::param::CameraMaskSpec> exported_masks;
+    exportColmapDataset(state, undistort_out, 100, {}, nullptr, {.binary = false, .undistort = true}, &exported_masks);
+    ASSERT_EQ(exported_masks.size(), 2u);
+    for (const auto& spec : exported_masks) {
+        ASSERT_TRUE(fs::is_regular_file(spec.file));
+        const auto [mw, mh, mc] = lfs::core::get_image_info(spec.file);
+        (void)mc;
+        const auto img_name = spec.file.filename() == "lens1.png"
+                                  ? "rig_000000000000_lens1.jpg"
+                                  : "rig_000000000000_lens2.jpg";
+        const auto [iw, ih, ic] = lfs::core::get_image_info(undistort_out / "images" / img_name);
+        (void)ic;
+        EXPECT_EQ(mw, iw);
+        EXPECT_EQ(mh, ih);
+    }
+}
+
+TEST(SlamColmapExport, CopyDepthStatusPreservesExistingDepthTensorWarpAndStaleness) {
+    using namespace lfs::slam;
+    Snapshot latest;
+    latest.state = "Draining depth";
+    latest.map_version = 20;
+    latest.map_warp_epoch = 1;
+    latest.depth_points = lfs::core::Tensor::zeros({64, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    latest.depth_point_count = 64;
+    latest.depth_map_version = 10;
+    latest.depth_warp_epoch = 0;
+    latest.depth_surface_stale = true;
+    latest.depth_surface_map_version_compatible = false;
+    latest.depth_surface_compatible_map_version = 10;
+
+    // Simulate an in-flight depth job after store_surface() stamped post-warp metadata
+    // onto job.state while consolidation is still running and acceptDepth() has not swapped tensors yet.
+    Snapshot in_flight;
+    in_flight.depth_points = lfs::core::Tensor::zeros({256, 3}, lfs::core::Device::CPU, lfs::core::DataType::Float32);
+    in_flight.depth_point_count = 256;
+    in_flight.depth_map_version = 20;
+    in_flight.depth_warp_epoch = 1;
+    in_flight.depth_surface_stale = false;
+    in_flight.depth_surface_map_version_compatible = true;
+    in_flight.depth_surface_compatible_map_version = 20;
+    in_flight.depth_message = "Carving & consolidating surface...";
+    in_flight.depth_views = 12;
+
+    copyDepthStatus(latest, in_flight);
+
+    // Status/progress updates must land, while tensor-identity metadata stays bound to latest.depth_points.
+    EXPECT_EQ(latest.depth_message, "Carving & consolidating surface...");
+    EXPECT_EQ(latest.message, "Carving & consolidating surface...");
+    EXPECT_EQ(latest.depth_views, 12u);
+    EXPECT_EQ(latest.depth_point_count, 64u);
+    EXPECT_EQ(latest.depth_map_version, 10u);
+    EXPECT_EQ(latest.depth_warp_epoch, 0u);
+    EXPECT_TRUE(latest.depth_surface_stale);
+    EXPECT_FALSE(latest.depth_surface_map_version_compatible);
+    EXPECT_EQ(latest.depth_surface_compatible_map_version, 10u);
+}
+
+TEST(SlamColmapExport, StaticPerCameraMasksStayAlignedWhenFirstLensFrameMissing) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / "lfs_test_static_camera_masks_missing_first_lens";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() {
+            std::error_code e;
+            fs::remove_all(p, e);
+        }
+    } cleanup{root};
+
+    constexpr int kW = 96;
+    constexpr int kH = 96;
+    auto rgb = lfs::core::Tensor::full({kH, kW, 3}, 160, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    const auto missing_l1_0 = root / "missing_l1_0.jpg"; // Intentionally not created on disk.
+    const auto raw_l2_0 = root / "l2_0.jpg";
+    const auto raw_l1_1 = root / "l1_1.jpg";
+    const auto raw_l2_1 = root / "l2_1.jpg";
+    for (const auto& p : {raw_l2_0, raw_l1_1, raw_l2_1})
+        lfs::core::save_image_u8(p, rgb, 90);
+
+    auto mask_l1 = buildFisheyeCircleMask(kW, kH, 48.0, 48.0, 0.40);
+    auto mask_l2 = buildFisheyeCircleMask(kW, kH, 48.0, 48.0, 0.35);
+
+    Snapshot state;
+    state.lens_count = 2;
+    state.fisheye = true;
+    state.image_width = kW;
+    state.image_height = kH;
+    state.source_image_width = kW;
+    state.source_image_height = kH;
+
+    auto make_rig_sample = [&](uint32_t id, uint64_t pair, unsigned lens, const fs::path& img,
+                               const lfs::core::Tensor& valid_mask, double fx_val) {
+        CameraSample s;
+        s.id = id;
+        s.pair_index = pair;
+        s.lens_index = lens;
+        s.source_image_path = img;
+        s.image_width = kW;
+        s.image_height = kH;
+        s.source_image_width = kW;
+        s.source_image_height = kH;
+        s.colmap_model_id = 5; // OPENCV_FISHEYE
+        s.colmap_width = kW;
+        s.colmap_height = kH;
+        s.colmap_params = {fx_val, fx_val, 48.0, 48.0, 0.02, -0.01, 0.0, 0.0};
+        s.rotation = glm::dmat3(1.0);
+        s.center = glm::dvec3(double(pair), double(lens) * 0.05, 0.0);
+        s.native_valid_mask = valid_mask;
+        return s;
+    };
+
+    state.cameras = {
+        make_rig_sample(1, 0, 0, missing_l1_0, mask_l1, 32.0),
+        make_rig_sample(2, 0, 1, raw_l2_0, mask_l2, 33.0),
+        make_rig_sample(3, 1, 0, raw_l1_1, mask_l1, 32.0),
+        make_rig_sample(4, 1, 1, raw_l2_1, mask_l2, 33.0),
+    };
+
+    const auto persistent_staging = root / "persistent_staging";
+    fs::create_directories(persistent_staging);
+    const auto built = buildLoadedSceneFromSnapshot(state, persistent_staging, {}, {}, nullptr, {}, true);
+    ASSERT_EQ(built.camera_count, 3u);
+    ASSERT_EQ(built.camera_masks.size(), 2u);
+
+    std::unordered_map<int, std::string> mask_by_camera_id;
+    for (const auto& spec : built.camera_masks) {
+        ASSERT_TRUE(fs::is_regular_file(spec.file));
+        mask_by_camera_id[std::stoi(spec.camera)] = spec.file.filename().string();
+    }
+    // Lens 2 is materialized first -> camera_id 1; Lens 1 is materialized second -> camera_id 2.
+    EXPECT_EQ(mask_by_camera_id[1], "lens2.png");
+    EXPECT_EQ(mask_by_camera_id[2], "lens1.png");
+
+    const auto& loaded = std::get<lfs::io::LoadedScene>(built.load_result.data);
+    ASSERT_EQ(loaded.cameras.size(), 3u);
+    for (const auto& cam : loaded.cameras) {
+        const auto name = cam->image_name();
+        const int expected_cam_id = (name.find("_lens2.") != std::string::npos) ? 1 : 2;
+        EXPECT_EQ(cam->camera_id(), expected_cam_id) << name;
+        ASSERT_EQ(cam->extra_mask_paths().size(), 1u) << name;
+        EXPECT_EQ(cam->extra_mask_paths()[0].filename().string(), mask_by_camera_id[expected_cam_id]) << name;
+    }
+
+    // Persistent sparse/0/cameras.bin & images.bin must match the exact same camera_id numbering.
+    const auto sparse_res = lfs::io::read_colmap_cameras_and_images(persistent_staging);
+    ASSERT_TRUE(sparse_res.has_value()) << sparse_res.error().message;
+    const auto& [sparse_cams, sparse_center] = sparse_res->value;
+    (void)sparse_center;
+    ASSERT_EQ(sparse_cams.size(), 3u);
+    for (const auto& cam : sparse_cams) {
+        const auto name = cam->image_name();
+        const int expected_cam_id = (name.find("_lens2.") != std::string::npos) ? 1 : 2;
+        EXPECT_EQ(cam->camera_id(), expected_cam_id) << name;
+    }
+}

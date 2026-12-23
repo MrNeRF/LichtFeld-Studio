@@ -807,6 +807,7 @@ namespace lfs::vis {
         bool display_visuals_applied_ = false;
         bool lidar_bounds_valid_ = false;
         bool sparse_auto_hidden_ = false;
+        bool depth_auto_hidden_ = false;
         float lidar_h_lo_ = 0.0f;
         float lidar_h_hi_ = 1.0f;
         double last_lidar_bounds_sec_ = -10.0;
@@ -900,6 +901,7 @@ namespace lfs::vis {
         uint64_t displayed_map_version_ = 0;
         uint64_t displayed_surface_revision_ = 0;
         uint64_t displayed_surface_map_version_ = 0;
+        uint64_t displayed_surface_warp_epoch_ = 0;
         uint64_t displayed_surface_completed_ns_ = 0;
         bool record_presentations_ = false;
         Publication publication_;
@@ -1410,7 +1412,7 @@ namespace lfs::vis {
                 auto* depth_node = scene->getNodeByUuid(depth_);
                 const size_t n = depth_source_.shape()[0];
                 const double min_interval = 0.033;
-                if (depth_node && depth_node->point_cloud && n > 0 &&
+                if (depth_node && depth_node->visible && !depth_auto_hidden_ && depth_node->point_cloud && n > 0 &&
                     depth_display_points_storage_.is_valid() && depth_display_colors_storage_.is_valid() &&
                     depth_display_points_storage_.shape()[0] >= n &&
                     depth_display_colors_storage_.shape()[0] >= n &&
@@ -1993,18 +1995,40 @@ namespace lfs::vis {
                 scene->setPointCloudModified(true);
             };
             const bool have_displayed_surface = scene->getNodeByUuid(depth_) != nullptr;
+            const size_t snapshot_depth_count = s->depth_points.is_valid() ? s->depth_points.shape()[0] : size_t{0};
+            const bool snapshot_depth_mismatched =
+                (snapshot_depth_count > 0 && s->map_warp_epoch != s->depth_warp_epoch) ||
+                (s->depth_surface_stale && !s->running);
+            const bool displayed_depth_mismatched =
+                snapshot_depth_mismatched ||
+                (have_displayed_surface && snapshot_depth_count == 0 &&
+                 displayed_surface_warp_epoch_ != s->map_warp_epoch);
+            if (displayed_depth_mismatched) {
+                if (auto* depth_node = scene->getNodeByUuid(depth_); depth_node && depth_node->visible) {
+                    scene->setNodeVisibility(depth_node->name, false);
+                    depth_auto_hidden_ = true;
+                    visibility_changed = true;
+                }
+                if (!dense_cells_.empty() || dense_cell_inv_ > 0.0f) {
+                    dense_cells_.clear();
+                    dense_cell_inv_ = 0.0f;
+                    dense_grid_point_count_ = 0;
+                    ++dense_cells_revision_;
+                }
+            }
             upload_sparse(false);
             const auto sparse_finished_ns = steadyClockNs();
 
             const bool newer_depth_surface =
                 !have_displayed_surface || s->depth_revision != displayed_surface_revision_ ||
                 (s->depth_points.device() == core::Device::CUDA && s->depth_updates != depth_sequence_);
-            const size_t snapshot_depth_count = s->depth_points.is_valid() ? s->depth_points.shape()[0] : size_t{0};
-            if (publish_dense && s->depth_points.is_valid() && snapshot_depth_count > 0 &&
+            const bool need_restore_hidden_depth =
+                !snapshot_depth_mismatched && depth_auto_hidden_ && have_displayed_surface && snapshot_depth_count > 0;
+            if (publish_dense && !snapshot_depth_mismatched && s->depth_points.is_valid() && snapshot_depth_count > 0 &&
                 (!s->depth_surface_stale || newer_depth_surface) &&
                 (!sameBuffer(depth_source_, s->depth_points) ||
                  (s->depth_points.device() == core::Device::CUDA && s->depth_updates != depth_sequence_) ||
-                 alignment_changed || !display_visuals_applied_)) {
+                 alignment_changed || !display_visuals_applied_ || need_restore_hidden_depth)) {
                 const bool native = s->depth_points.external_storage_kind() == "slam.native_dense";
                 const size_t prev_count = depth_source_.is_valid() ? depth_source_.shape()[0] : 0;
                 const auto src_pts_gpu = s->depth_points.device() == core::Device::CUDA
@@ -2229,6 +2253,13 @@ namespace lfs::vis {
                     depth_node->payload_diverged = true;
                     if (auto* sparse_node = scene->getNodeByUuid(points_))
                         depth_node->centroid = sparse_node->centroid;
+                    if (depth_auto_hidden_) {
+                        depth_auto_hidden_ = false;
+                        if (!depth_node->visible) {
+                            scene->setNodeVisibility(depth_node->name, true);
+                            visibility_changed = true;
+                        }
+                    }
                 }
                 // The final exact snapshot replaces the live cloud's growable storage.
                 if (s->phase == slam::SlamPhase::Finished) {
@@ -2241,6 +2272,7 @@ namespace lfs::vis {
                 depth_normals_source_ = s->depth_normals;
                 displayed_surface_revision_ = s->depth_revision;
                 displayed_surface_map_version_ = s->depth_map_version;
+                displayed_surface_warp_epoch_ = s->depth_warp_epoch;
                 displayed_surface_completed_ns_ = s->depth_completed_ns;
                 display_visuals_applied_ = true;
                 // Always index occupancy against immutable un-culled depth_source_ so indoor ceiling cutaway

@@ -377,6 +377,7 @@ namespace lfs::slam::lidar {
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
                     .count());
             state.depth_map_version = state.map_version;
+            state.depth_warp_epoch = state.map_warp_epoch;
             state.depth_surface_stale = false;
             state.depth_surface_map_version_compatible = true;
             state.depth_surface_compatible_map_version = state.map_version;
@@ -853,6 +854,7 @@ namespace lfs::slam::lidar {
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
                 .count());
         state.depth_map_version = state.map_version;
+        state.depth_warp_epoch = state.map_warp_epoch;
         state.depth_surface_stale = false;
         state.depth_surface_map_version_compatible = true;
         state.depth_surface_compatible_map_version = state.map_version;

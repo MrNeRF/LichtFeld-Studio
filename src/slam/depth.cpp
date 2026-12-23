@@ -2845,6 +2845,7 @@ namespace lfs::slam {
         Tensor surface_points, surface_colors, surface_normals;
         float surface_voxel = 0;
         uint64_t surface_map_version = 0;
+        uint64_t surface_warp_epoch = 0;
         bool surface_consolidated = false;
         std::vector<DepthSurfaceView> surface_views;
         bool have_surface = false;
@@ -3018,10 +3019,11 @@ namespace lfs::slam {
         }
         bool depth_lease_held = false;
         void retain_surface(Snapshot& state, DepthStepDiagnostics& diag, bool stale, const std::function<void()>& publish, std::string message) {
+            const bool warp_mismatch = have_surface && surface_warp_epoch != state.map_warp_epoch;
             diag.previous_surface_retained = have_surface;
             diag.surface_views = surface_views;
-            diag.surface_stale_for_map_version = stale || diag.surface_stale_for_map_version;
-            diag.surface_map_version_compatible = have_surface && !diag.surface_stale_for_map_version &&
+            diag.surface_stale_for_map_version = stale || warp_mismatch || diag.surface_stale_for_map_version;
+            diag.surface_map_version_compatible = have_surface && !warp_mismatch && !diag.surface_stale_for_map_version &&
                                                   (surface_map_version == diag.map_version || diag.surface_dependency_version_match);
             diag.surface_compatible_map_version = diag.surface_map_version_compatible ? diag.map_version : 0;
             // A stale/stop path must never export the old certificate.  A
@@ -3039,6 +3041,7 @@ namespace lfs::slam {
             state.depth_normals = surface_normals;
             state.depth_point_count = surface_points.shape()[0];
             state.depth_map_version = surface_map_version;
+            state.depth_warp_epoch = surface_warp_epoch;
             state.depth_surface_map_version_compatible = diag.surface_map_version_compatible;
             state.depth_surface_compatible_map_version = diag.surface_compatible_map_version;
             state.depth_surface_stale = diag.surface_stale_for_map_version;
@@ -3047,6 +3050,7 @@ namespace lfs::slam {
                 publish();
         }
         void store_surface(Snapshot& state, DepthStepDiagnostics& diag, DepthFusionResult& result, uint64_t map_version,
+                           uint64_t warp_epoch,
                            bool rebuilt, bool incremental, std::vector<FusionDependency> dependencies,
                            const std::function<void()>& publish, const std::string& message) {
             if (!result.points.is_valid() || result.points.numel() == 0)
@@ -3057,6 +3061,7 @@ namespace lfs::slam {
             surface_consolidated = result.surface_consolidation.enabled;
             surface_voxel = result.voxel_size;
             surface_map_version = map_version;
+            surface_warp_epoch = warp_epoch;
             surface_dependencies = std::move(dependencies);
             surface_dependency_complete = !surface_dependencies.empty() && std::all_of(
                                                                                surface_dependencies.begin(), surface_dependencies.end(), [](const auto& dependency) {
@@ -3126,6 +3131,7 @@ namespace lfs::slam {
             state.depth_normals = surface_normals;
             state.depth_point_count = surface_points.shape()[0];
             state.depth_map_version = surface_map_version;
+            state.depth_warp_epoch = surface_warp_epoch;
             state.depth_surface_map_version_compatible = true;
             state.depth_surface_compatible_map_version = map_version;
             state.depth_surface_stale = false;
@@ -5915,9 +5921,10 @@ namespace lfs::slam {
         if (diag.graph_reason.empty())
             diag.graph_reason = p.applied_reason;
 
-        const bool map_mismatch = p.have_surface && p.surface_map_version != diag.map_version;
+        const bool warp_mismatch = p.have_surface && p.surface_warp_epoch != state.map_warp_epoch;
+        const bool map_mismatch = p.have_surface && (p.surface_map_version != diag.map_version || warp_mismatch);
         if (map_mismatch) {
-            if (!diag.map_version_is_pose_proxy && p.dependency_matches()) {
+            if (!warp_mismatch && !diag.map_version_is_pose_proxy && p.dependency_matches()) {
                 diag.surface_dependency_version_match = true;
                 diag.surface_map_version_compatible = true;
                 ++p.dependency_version_matches;
@@ -5990,7 +5997,8 @@ namespace lfs::slam {
         const bool mono_final_rebuild =
             finishing_drain && !rig_fusion && final_surface_consolidation && !p.surface_consolidated;
         const bool want_rebuild = !request.defer_fusion &&
-                                  ((need_volume_for_work && p.volume.empty()) ||
+                                  (warp_mismatch ||
+                                   (need_volume_for_work && p.volume.empty()) ||
                                    mono_final_rebuild ||
                                    (rebuild_inputs_changed && (finishing_drain || request.allow_full_refusion)) ||
                                    (dirty_refit && bounded_dirty_refit) ||
@@ -6113,7 +6121,7 @@ namespace lfs::slam {
                     diag.fusion_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - fuse_began).count();
                     if (!stop.stop_requested() && result.points.is_valid()) {
                         p.volume = std::move(candidate_volume);
-                        p.store_surface(state, diag, result, diag.map_version, true, false,
+                        p.store_surface(state, diag, result, diag.map_version, state.map_warp_epoch, true, false,
                                         p.make_dependencies(fusion_views, fusion), publish,
                                         std::format("{} depth points from {} checked views", result.points.shape()[0], accepted.size()));
                         fused_ok = true;
@@ -6181,7 +6189,7 @@ namespace lfs::slam {
                     diag.fusion_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - consolidation_began).count();
                     if (!stop.stop_requested() && result.points.is_valid()) {
                         const auto producing_map_version = p.surface_map_version;
-                        p.store_surface(state, diag, result, producing_map_version, false, false, p.surface_dependencies, publish,
+                        p.store_surface(state, diag, result, producing_map_version, p.surface_warp_epoch, false, false, p.surface_dependencies, publish,
                                         std::format("{} depth points consolidated from {} checked views", result.points.shape()[0], accepted.size()));
                         fused_ok = true;
                     }
@@ -6276,7 +6284,7 @@ namespace lfs::slam {
                                 if (it == dependencies.end())
                                     dependencies.push_back(std::move(dependency));
                             }
-                            p.store_surface(state, diag, result, diag.map_version, false, true, std::move(dependencies), publish,
+                            p.store_surface(state, diag, result, diag.map_version, state.map_warp_epoch, false, true, std::move(dependencies), publish,
                                             std::format("{} depth points from {} checked views", result.points.shape()[0], accepted.size()));
                             fused_ok = true;
                             p.views_since_rebuild += add_index.size();
@@ -6401,7 +6409,7 @@ namespace lfs::slam {
                         const auto drop_single = diag.fusion_pixels_dropped_single_support;
                         const auto drop_3pct = diag.fusion_pixels_dropped_three_percent;
                         const auto anchor_dep = diag.fusion_anchor_deposits;
-                        p.store_surface(state, diag, result, p.surface_map_version, false, false, p.surface_dependencies, publish,
+                        p.store_surface(state, diag, result, p.surface_map_version, p.surface_warp_epoch, false, false, p.surface_dependencies, publish,
                                         std::format("{} depth points consolidated from {} checked views", result.points.shape()[0], accepted.size()));
                         diag.fusion_rebuilt = fusion_rebuilt;
                         diag.fusion_rebuild_seconds = fusion_rebuild_seconds;

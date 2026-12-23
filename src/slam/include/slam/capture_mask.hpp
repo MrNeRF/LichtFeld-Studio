@@ -166,6 +166,17 @@ namespace lfs::slam {
         [[nodiscard]] bool hasExternalMasks() const noexcept;
         [[nodiscard]] bool hasAutomaticMasks() const noexcept;
         [[nodiscard]] bool hasFrameMask(size_t lens, uint64_t source_frame_index) const noexcept;
+        [[nodiscard]] bool hasDynamicMaskForFrame(size_t lens, uint64_t source_frame_index) const noexcept;
+        [[nodiscard]] bool hasStaticOverrideForLens(size_t src_lens) const noexcept;
+
+        // Composes only the frame-independent static layers for `src_lens` (optical base_native_mask,
+        // external static lens masks, and — unless overridden per-frame/per-clip — static brush paint/erase).
+        // Returns an invalid tensor when no static mask layer applies.
+        [[nodiscard]] core::Tensor composeStaticLensValidMask(
+            size_t src_lens,
+            int native_w,
+            int native_h,
+            const core::Tensor& base_native_mask) const;
 
         // Renders the clip-scoped, gap-bounded automatic operator mask for (lens, source_frame_index)
         // into a CPU uint8 [height, width] valid-pixel tensor (255 = keep, 0 = masked), or invalid if none.

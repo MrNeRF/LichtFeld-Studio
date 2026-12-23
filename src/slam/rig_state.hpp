@@ -100,6 +100,7 @@ namespace lfs::slam::rig {
         double covisibility_ms = 0, provenance_ms = 0;
         double map_lock_wait_ms = 0, map_export_ms = 0;
         uint64_t geometry_version = 0;
+        uint64_t warp_epoch = 0;
         std::vector<MapPoint> points;
         std::vector<uint64_t> removed_point_ids;
         std::unordered_map<unsigned int, unsigned int> landmark_replacements;

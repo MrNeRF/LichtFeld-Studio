@@ -5278,6 +5278,7 @@ namespace lfs::vis {
             reconcileAutoMaskModeAfterConfigImport();
             params->markDirty();
         }
+        scene_.notifyMutation(core::Scene::MutationType::CAMERA_TRAINING_CHANGED);
         return {};
     }
 

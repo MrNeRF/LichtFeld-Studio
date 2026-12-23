@@ -135,6 +135,7 @@ namespace lfs::slam {
                 to.message = from.depth_message;
             to.depth_error = from.depth_error;
             to.depth_map_version = from.depth_map_version;
+            to.depth_warp_epoch = from.depth_warp_epoch;
             to.depth_surface_stale = from.depth_surface_stale;
             to.depth_surface_map_version_compatible = from.depth_surface_map_version_compatible;
             to.depth_surface_compatible_map_version = from.depth_surface_compatible_map_version;
@@ -159,49 +160,46 @@ namespace lfs::slam {
                 to.gravity_alignment = from.gravity_alignment;
             }
         }
-        void copyDepthStatus(Snapshot& to, const Snapshot& from) {
-            to.depth_point_count = to.depth_points.is_valid() ? to.depth_points.shape()[0] : size_t(0);
-            to.fusion_rebuilt = from.fusion_rebuilt;
-            to.fusion_rebuild_seconds = from.fusion_rebuild_seconds;
-            to.surface_consolidation = from.surface_consolidation;
-            to.surface_consolidation_points_moved = from.surface_consolidation_points_moved;
-            to.surface_consolidation_coherent_points = from.surface_consolidation_coherent_points;
-            to.surface_consolidation_bimodal_points = from.surface_consolidation_bimodal_points;
-            to.surface_consolidation_clamped_radii = from.surface_consolidation_clamped_radii;
-            to.surface_consolidation_minor_mode_removed = from.surface_consolidation_minor_mode_removed;
-            to.surface_consolidation_free_space_removed = from.surface_consolidation_free_space_removed;
-            to.surface_carving_see_through_removed = from.surface_carving_see_through_removed;
-            to.surface_carving_tube_removed = from.surface_carving_tube_removed;
-            to.surface_carving_seconds = from.surface_carving_seconds;
-            to.surface_carving_peak_extra_bytes = from.surface_carving_peak_extra_bytes;
-            to.surface_carving_tube_radius = from.surface_carving_tube_radius;
-            to.surface_carving_height = from.surface_carving_height;
-            to.surface_carving_height_valid = from.surface_carving_height_valid;
-            to.surface_carving_clearance = from.surface_carving_clearance;
-            to.surface_carving_views = from.surface_carving_views;
-            to.surface_carving_up_source = from.surface_carving_up_source;
-            to.surface_carving_tube_radius_source = from.surface_carving_tube_radius_source;
-            to.surface_consolidation_peak_extra_bytes = from.surface_consolidation_peak_extra_bytes;
-            to.surface_consolidation_median_radius = from.surface_consolidation_median_radius;
-            to.surface_consolidation_radius_percentile = from.surface_consolidation_radius_percentile;
-            to.surface_consolidation_cell_side = from.surface_consolidation_cell_side;
-            to.surface_consolidation_seconds = from.surface_consolidation_seconds;
-            to.depth_views = from.depth_views;
-            to.depth_total = from.depth_total;
-            to.depth_accepted = from.depth_accepted;
-            to.depth_seconds = from.depth_seconds;
-            to.depth_message = from.depth_message;
-            if (to.state == "Draining depth" && !from.depth_message.empty())
-                to.message = from.depth_message;
-            to.depth_error = from.depth_error;
-            to.depth_map_version = from.depth_map_version;
-            to.depth_surface_stale = from.depth_surface_stale;
-            to.depth_surface_map_version_compatible = from.depth_surface_map_version_compatible;
-            to.depth_surface_compatible_map_version = from.depth_surface_compatible_map_version;
-            to.depth_dependency_version_matches = from.depth_dependency_version_matches;
-            to.depth_dependency_version_failures = from.depth_dependency_version_failures;
-        }
     } // namespace
+
+    void copyDepthStatus(Snapshot& to, const Snapshot& from) {
+        to.depth_point_count = to.depth_points.is_valid() ? to.depth_points.shape()[0] : size_t(0);
+        to.fusion_rebuilt = from.fusion_rebuilt;
+        to.fusion_rebuild_seconds = from.fusion_rebuild_seconds;
+        to.surface_consolidation = from.surface_consolidation;
+        to.surface_consolidation_points_moved = from.surface_consolidation_points_moved;
+        to.surface_consolidation_coherent_points = from.surface_consolidation_coherent_points;
+        to.surface_consolidation_bimodal_points = from.surface_consolidation_bimodal_points;
+        to.surface_consolidation_clamped_radii = from.surface_consolidation_clamped_radii;
+        to.surface_consolidation_minor_mode_removed = from.surface_consolidation_minor_mode_removed;
+        to.surface_consolidation_free_space_removed = from.surface_consolidation_free_space_removed;
+        to.surface_carving_see_through_removed = from.surface_carving_see_through_removed;
+        to.surface_carving_tube_removed = from.surface_carving_tube_removed;
+        to.surface_carving_seconds = from.surface_carving_seconds;
+        to.surface_carving_peak_extra_bytes = from.surface_carving_peak_extra_bytes;
+        to.surface_carving_tube_radius = from.surface_carving_tube_radius;
+        to.surface_carving_height = from.surface_carving_height;
+        to.surface_carving_height_valid = from.surface_carving_height_valid;
+        to.surface_carving_clearance = from.surface_carving_clearance;
+        to.surface_carving_views = from.surface_carving_views;
+        to.surface_carving_up_source = from.surface_carving_up_source;
+        to.surface_carving_tube_radius_source = from.surface_carving_tube_radius_source;
+        to.surface_consolidation_peak_extra_bytes = from.surface_consolidation_peak_extra_bytes;
+        to.surface_consolidation_median_radius = from.surface_consolidation_median_radius;
+        to.surface_consolidation_radius_percentile = from.surface_consolidation_radius_percentile;
+        to.surface_consolidation_cell_side = from.surface_consolidation_cell_side;
+        to.surface_consolidation_seconds = from.surface_consolidation_seconds;
+        to.depth_views = from.depth_views;
+        to.depth_total = from.depth_total;
+        to.depth_accepted = from.depth_accepted;
+        to.depth_seconds = from.depth_seconds;
+        to.depth_message = from.depth_message;
+        if (to.state == "Draining depth" && !from.depth_message.empty())
+            to.message = from.depth_message;
+        to.depth_error = from.depth_error;
+        to.depth_dependency_version_matches = from.depth_dependency_version_matches;
+        to.depth_dependency_version_failures = from.depth_dependency_version_failures;
+    }
     struct Session::Impl {
         mutable std::mutex mutex;
         std::condition_variable_any condition;
@@ -332,7 +330,13 @@ namespace lfs::slam {
         void mergeDepth(Snapshot& snapshot) {
             if (depth_result) {
                 copyDepth(snapshot, *depth_result);
-                snapshot.depth_surface_stale = snapshot.depth_surface_stale ||
+                const bool warp_mismatch =
+                    snapshot.depth_point_count && snapshot.map_warp_epoch != snapshot.depth_warp_epoch;
+                if (warp_mismatch) {
+                    snapshot.depth_surface_map_version_compatible = false;
+                    snapshot.depth_surface_compatible_map_version = 0;
+                }
+                snapshot.depth_surface_stale = snapshot.depth_surface_stale || warp_mismatch ||
                                                (snapshot.depth_point_count && snapshot.depth_map_version != snapshot.map_version &&
                                                 !(snapshot.depth_surface_map_version_compatible &&
                                                   snapshot.depth_surface_compatible_map_version == snapshot.map_version));
@@ -407,10 +411,12 @@ namespace lfs::slam {
                                                       bool(diag.surface_dependency_certificate);
             const bool publication_dependency_match = publication_dependency_check &&
                                                       depthSurfaceDependenciesMatch(result, *latest, *diag.surface_dependency_certificate);
-            compatible_with_latest = compatible_with_latest || publication_dependency_match;
+            const bool warp_mismatch =
+                result.depth_point_count && result.depth_warp_epoch != latest->map_warp_epoch;
+            compatible_with_latest = !warp_mismatch && (compatible_with_latest || publication_dependency_match);
             result.depth_surface_map_version_compatible = compatible_with_latest;
             result.depth_surface_compatible_map_version = compatible_with_latest ? latest->map_version : 0;
-            result.depth_surface_stale = diag.surface_stale_for_map_version ||
+            result.depth_surface_stale = diag.surface_stale_for_map_version || warp_mismatch ||
                                          (result.depth_point_count && surface_map_version != latest->map_version && !compatible_with_latest);
             const bool surface_stale = result.depth_surface_stale;
             const bool stale = diag.map_version != latest->map_version;
@@ -1664,6 +1670,7 @@ namespace lfs::slam {
                 auto& map = eng.map();
                 std::lock_guard lock(map.mutex);
                 state.map_version = map.geometry_version;
+                state.map_warp_epoch = map.warp_epoch;
                 ++state.bulk_revision;
 
                 std::vector<float> pts, cols, nrms, pars;
@@ -4173,7 +4180,8 @@ namespace lfs::slam {
     void Session::exportColmap(const std::filesystem::path& output_dir,
                                size_t max_points,
                                const DatasetFrameSelectionOptions& frame_selection,
-                               const DatasetExportOptions& options) const {
+                               const DatasetExportOptions& options,
+                               std::vector<core::param::CameraMaskSpec>* out_camera_masks) const {
         const auto state = snapshot();
         if (!state)
             throw std::runtime_error("No SLAM snapshot available to export");
@@ -4184,7 +4192,7 @@ namespace lfs::slam {
             cache_copy = impl_->runCachedProposal(*state, frame_selection, options.progress).second;
         }
         exportColmapDataset(*state, output_dir, max_points, frame_selection,
-                            frame_selection.enabled ? &cache_copy : nullptr, options);
+                            frame_selection.enabled ? &cache_copy : nullptr, options, out_camera_masks);
     }
     Session::InMemoryDatasetResult Session::buildInMemoryDataset(
         const std::filesystem::path& image_cache_dir,
@@ -4213,6 +4221,7 @@ namespace lfs::slam {
             .point_count = built.point_count,
             .mask_count = built.mask_count,
             .staging_root = std::move(built.staging_root),
+            .camera_masks = std::move(built.camera_masks),
         };
     }
 

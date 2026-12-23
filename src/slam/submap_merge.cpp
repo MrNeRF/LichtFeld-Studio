@@ -3048,6 +3048,7 @@ namespace lfs::slam {
         std::lock_guard lock(map.mutex);
 
         state.map_version = map.geometry_version;
+        state.map_warp_epoch = map.warp_epoch;
         ++state.bulk_revision;
         state.frames = result.total_frames_processed;
         state.decoded_source_frames = result.video_counters.decoded_frames;
