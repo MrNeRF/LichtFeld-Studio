@@ -789,6 +789,92 @@ TEST(ArgumentParserTest, ViewDirectoryIncludesUsdAndPreservesFiltering) {
     }
 }
 
+TEST(ArgumentParserTest, GuiViewAcceptsMultipleSpaceSeparatedRepeatedAndBarePaths) {
+    const auto directory = make_test_path("lfs_arg_parser_view_multi");
+    const auto first = std::filesystem::path(directory) / "z_classic.ply";
+    const auto second = std::filesystem::path(directory) / "a_fast.ply";
+    const auto third = std::filesystem::path(directory) / "m_third.sog";
+    const auto project = std::filesystem::path(directory) / "scene.licht";
+    for (const auto& path : {first, second, third, project}) {
+        std::ofstream(path).put('\n');
+    }
+
+    const auto first_text = first.string();
+    const auto second_text = second.string();
+    const auto third_text = third.string();
+    const auto project_text = project.string();
+
+    // Space-separated paths after -v preserve exact argument order and accept trailing flags.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "-v",
+            first_text.c_str(),
+            second_text.c_str(),
+            third_text.c_str(),
+            "--no-splash",
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->view_paths, (std::vector<std::filesystem::path>{first, second, third}));
+        EXPECT_FALSE((*parsed)->project_path);
+    }
+
+    // Repeated -v / --view and --view=<path> followed by another path work too.
+    {
+        const auto joined = "--view=" + first_text;
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            joined.c_str(),
+            second_text.c_str(),
+            "-v",
+            third_text.c_str(),
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->view_paths, (std::vector<std::filesystem::path>{first, second, third}));
+    }
+
+    // Multiple bare positional paths load as view paths.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            first_text.c_str(),
+            second_text.c_str(),
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        ASSERT_TRUE(parsed) << parsed.error();
+        EXPECT_EQ((*parsed)->view_paths, (std::vector<std::filesystem::path>{first, second}));
+    }
+
+    // Mixing a .licht project with another view file fails cleanly.
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "-v",
+            project_text.c_str(),
+            first_text.c_str(),
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        EXPECT_FALSE(parsed);
+    }
+    {
+        const char* argv[] = {
+            "LichtFeld-Studio",
+            "-v",
+            first_text.c_str(),
+            project_text.c_str(),
+        };
+        auto parsed = lfs::core::args::parse_args_and_params(
+            static_cast<int>(std::size(argv)), argv);
+        EXPECT_FALSE(parsed);
+    }
+}
+
 TEST(ArgumentParserTest, GuiViewProjectExtensionIsCaseInsensitive) {
     const auto directory = make_test_path("lfs_arg_parser_view_project");
     const auto project = std::filesystem::path(directory) / "session.LICHT";

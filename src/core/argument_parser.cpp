@@ -585,6 +585,10 @@ namespace {
         }
 
         if (lfs::io::is_ssog_path(view_path) || lfs::io::is_lcc2_path(view_path)) {
+            if (params.project_path) {
+                return std::unexpected(
+                    "ERROR: A .licht project cannot be combined with other --view files");
+            }
             params.view_paths.push_back(view_path);
             return {};
         }
@@ -600,18 +604,24 @@ namespace {
         };
 
         if (lfs::core::native_fs::is_directory(view_path)) {
+            if (params.project_path) {
+                return std::unexpected(
+                    "ERROR: A .licht project cannot be combined with other --view files");
+            }
+            std::vector<std::filesystem::path> dir_paths;
             for (const auto& entry : lfs::core::native_fs::directory_iterator(view_path)) {
                 if (lfs::core::native_fs::entry_is_regular_file(view_path, entry) && is_supported(entry.path())) {
-                    params.view_paths.push_back(lfs::core::native_fs::entry_path(view_path, entry.path()));
+                    dir_paths.push_back(lfs::core::native_fs::entry_path(view_path, entry.path()));
                 }
             }
-            std::ranges::sort(params.view_paths);
+            std::ranges::sort(dir_paths);
 
-            if (params.view_paths.empty()) {
+            if (dir_paths.empty()) {
                 return std::unexpected(std::format(
                     "No supported files found in: {}", lfs::core::path_to_utf8(view_path)));
             }
-            LOG_DEBUG("Found {} view files in directory", params.view_paths.size());
+            params.view_paths.insert(params.view_paths.end(), dir_paths.begin(), dir_paths.end());
+            LOG_DEBUG("Found {} view files in directory", dir_paths.size());
             return {};
         }
 
@@ -626,12 +636,20 @@ namespace {
                 return std::unexpected(
                     lfs::io::project::unpublishedLichtUserMessage(view_path));
             }
+            if (params.project_path || !params.view_paths.empty()) {
+                return std::unexpected(
+                    "ERROR: Only one .licht project can be opened with --view, and it cannot be combined with other view files");
+            }
             params.project_path = view_path;
             return {};
         }
         if (!is_supported(view_path)) {
             return std::unexpected(std::format(
                 "Unsupported file format: {}", lfs::core::path_to_utf8(view_path)));
+        }
+        if (params.project_path) {
+            return std::unexpected(
+                "ERROR: A .licht project cannot be combined with other --view files");
         }
         params.view_paths.push_back(view_path);
         return {};
@@ -809,7 +827,7 @@ namespace {
             ::args::Group mode_group(parser, "MODE SELECTION:");
             ::args::HelpFlag help(mode_group, "help", "Display help menu", {'h', "help"});
             ::args::Flag version(mode_group, "version", "Display version information", {'V', "version"});
-            ::args::ValueFlag<std::string> view_ply(mode_group, "path", "View file(s). Supports projects (.licht), splat (.ply, .sog, .ssog, .spz, .rad, .usd, .usda, .usdc, .usdz) and mesh (.obj, .fbx, .gltf, .glb, .stl) formats. If directory, loads all.", {'v', "view"});
+            ::args::ValueFlagList<std::string> view_ply(mode_group, "path", "View file(s). Pass one or more paths (e.g. -v a.ply b.ply) or repeat -v. Supports projects (.licht), splat (.ply, .sog, .ssog, .spz, .rad, .usd, .usda, .usdc, .usdz) and mesh (.obj, .fbx, .gltf, .glb, .stl) formats. If directory, loads all.", {'v', "view"});
             ::args::ValueFlag<std::string> resume_checkpoint(mode_group, "checkpoint", "Resume training from a .resume checkpoint or .licht project", {"resume"});
             ::args::ValueFlag<std::string> render_camera_path(mode_group, "path", "Render a JSON camera-keyframe path to video, headless (no GUI/window). Requires --render-load and --render-output; see RENDER PATH options.", {"render-camera-path"});
             ::args::Flag slam_only(mode_group, "slam", "Run headless SLAM pose estimation and export a COLMAP dataset to --output-path without 3DGS training", {"slam"});
@@ -1477,17 +1495,19 @@ namespace {
                     }));
             }
 
-            // Viewer mode: file or directory. Bare positional paths are rewritten to
-            // -v in parse_args_and_params so they share this branch.
+            // Viewer mode: one or more files or directories. Bare positional paths and
+            // space-separated paths after -v/--view are rewritten to repeated -v in
+            // parse_args_and_params so they share this branch.
             if (view_ply) {
                 if (slam_calibration) {
                     return std::unexpected(std::string(kSlamCalibrationCaptureError));
                 }
-                const auto& view_path_str = ::args::get(view_ply);
-                if (!view_path_str.empty()) {
-                    const auto applied = apply_view_path(params, view_path_str);
-                    if (!applied)
-                        return std::unexpected(applied.error());
+                for (const auto& view_path_str : ::args::get(view_ply)) {
+                    if (!view_path_str.empty()) {
+                        const auto applied = apply_view_path(params, view_path_str);
+                        if (!applied)
+                            return std::unexpected(applied.error());
+                    }
                 }
 
                 if (gut) {
@@ -2611,13 +2631,35 @@ lfs::core::args::parse_args_and_params(int argc, const char* const argv[], const
     auto args = convert_args(argc, argv);
 
     if (args.size() >= 2 && !args[1].starts_with('-') &&
-        args[1] != "convert" && args[1] != "mesh2splat" &&
+        args[1] != "convert" && args[1] != "voxelize" && args[1] != "eval" &&
+        args[1] != "batch-train" && args[1] != "mesh2splat" &&
         args[1] != "mesh-to-splat" && args[1] != "preprocess" && args[1] != "mask-video" &&
         args[1] != "compare" && args[1] != "plugin") {
         const std::filesystem::path p = lfs::core::utf8_to_path(args[1]);
         std::error_code ec;
         if (lfs::core::native_fs::exists(p, ec))
             args.insert(args.begin() + 1, "-v");
+    }
+
+    // Allow multiple space-separated paths after -v/--view (e.g. -v a.ply b.ply)
+    // by expanding consecutive non-flag tokens into repeated -v entries.
+    for (size_t i = 1; i < args.size(); ++i) {
+        const auto& arg = args[i];
+        const bool is_view_separate = (arg == "-v" || arg == "--view");
+        const bool is_view_joined =
+            arg.starts_with("--view=") ||
+            (arg.size() > 2 && arg[0] == '-' && arg[1] == 'v');
+        if (!is_view_separate && !is_view_joined)
+            continue;
+        if (is_view_separate) {
+            if (i + 1 >= args.size() || args[i + 1].starts_with('-'))
+                continue;
+            ++i;
+        }
+        while (i + 1 < args.size() && !args[i + 1].starts_with('-')) {
+            args.insert(args.begin() + static_cast<std::ptrdiff_t>(i + 1), "-v");
+            i += 2;
+        }
     }
 
     auto parse_result = parse_arguments(args, *params, create_output_directory, validate_only);
