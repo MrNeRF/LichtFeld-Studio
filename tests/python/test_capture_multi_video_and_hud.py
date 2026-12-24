@@ -602,9 +602,9 @@ def test_extraction_per_clip_settings_follow_paths_and_reject_shared_output(capt
     ctrl.duration = 2
     a, b = [ctrl.extraction.settings(ctrl, i) for i in range(2)]
     a.update(mode="interval", interval="3")
-    ctrl.source = SimpleNamespace(color_options=lambda: {
-        "color_transform": "original", "clip_color_transforms": {a["video"]: "builtin:sony-slog3"},
-    })
+    ctrl.source = object()
+    ctrl.input_color = "original"
+    ctrl.clip_input_colors = {a["video"]: "builtin:sony-slog3"}
     assert a["output"] != b["output"] and b["mode"] == "fps"
     ctrl.clips.reverse()
     assert ctrl.extraction.settings(ctrl, 1)["interval"] == "3"

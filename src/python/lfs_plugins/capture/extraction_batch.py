@@ -45,6 +45,8 @@ class ExtractionBatch:
     export_failure: str
     pending_queue_settings: dict
     queued_source_color_arguments: Callable[[object], dict]
+    input_color: str
+    clip_input_colors: dict[str, str]
 
     def run(self, progress):
         results = {}
@@ -104,13 +106,14 @@ class ExtractionBatch:
                     if owner is not None:
                         results[key] = ExtractionResult(0, "", None, "", None, included_in=owner)
                         continue
-                    set_color = getattr(job_source, "set_color_options", None)
-                    if callable(set_color):
-                        set_color(**self.queued_source_color_arguments(job_source))
                     job_selection = lf.capture.CaptureRange()
                     job_selection.normalize(job_source.duration)
                     info = queued_source_info(job_source)
                     ordinary = info[0]
+                    if not ordinary:
+                        set_color = getattr(job_source, "set_color_options", None)
+                        if callable(set_color):
+                            set_color(**self.queued_source_color_arguments(job_source))
                     pending = self.pending_queue_settings.get(key)
                     sampling = pending[1] if pending is not None and pending[0] == ordinary else {}
                     resolved_settings[key] = info, sampling
@@ -129,11 +132,10 @@ class ExtractionBatch:
                         opts = {**opts, "mask": False}
                     opts = validated(opts, validation_labels)
                     mask_args = (mask_spec if reviewed else None, *timeline) if timeline is not None else ()
-                    color_options = getattr(job_source, "color_options", None)
-                    if callable(color_options):
-                        color = color_options()
-                        opts["color_transform"] = color["color_transform"]
-                        opts["clip_color_transforms"] = color["clip_color_transforms"]
+                    # The native clip exporter resolves the requested policy from the
+                    # actual stream and can report when HDR conversion falls back.
+                    opts["color_transform"] = "auto" if job_source is not source else self.input_color
+                    opts["clip_color_transforms"] = {} if job_source is not source else self.clip_input_colors
                     extract = lf.capture._prepare_clip(
                         {**opts, "video": input_path, "sparse_reviewed_masks": reviewed}, export_segments, *mask_args)
                 else:

@@ -573,7 +573,7 @@ class Extraction:
             clip_timelines, reviewed_clips, mask_spec, range_revision, control,
             open_cancellation, keep_going, validation_labels, empty_selection,
             occupied, overlap, export_failure, self.pending_queue_settings.copy(),
-            s.queued_source_color_arguments,
+            s.queued_source_color_arguments, s.input_color, s.clip_input_colors.copy(),
         )
 
         s._stop_timeline_transport()
