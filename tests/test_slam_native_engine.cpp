@@ -13589,6 +13589,10 @@ TEST(MultiBodyDualFisheye, SplitInsvExportsCommonTailAndRejectsRemovedLens) {
     ASSERT_TRUE(lfs::core::native_fs::remove(secondary));
     EXPECT_THROW((void)source->exportFrames(tail, dir / "stale_export", "png", 90), std::runtime_error);
     EXPECT_FALSE(lfs::core::native_fs::exists(dir / "stale_export"));
+    const CaptureMaskSpec masks;
+    EXPECT_THROW((void)source->exportFrames(tail, dir / "stale_mask_export", "png", 90, {}, {}, std::nullopt, true, &masks),
+                 std::runtime_error);
+    EXPECT_FALSE(lfs::core::native_fs::exists(dir / "stale_mask_export"));
     Options options;
     options.video = primary;
     options.capture_source = source;

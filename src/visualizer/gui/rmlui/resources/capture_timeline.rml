@@ -80,9 +80,9 @@
         <span class="cs-time" data-if="scrub_mode">{{time_text}}</span>
         <span class="cs-tsep" data-if="show_kept"></span>
         <span class="cs-tv cs-kept" data-if="show_kept" title="@tr:capture.range_kept">{{kept_text}} <span>@tr:video_extractor.frames_unit</span></span>
-        <span class="cs-tsep" data-if="show_range"></span>
-        <label class="cs-tdim" for="cs-density" data-if="show_range" data-attr-title="density_tooltip">@tr:capture.range_density</label>
-        <select id="cs-density" class="control cs-density-select" data-if="show_range" data-value="range_density" data-attrif-disabled="!can_transport" data-attr-title="density_tooltip">
+        <span class="cs-tsep" data-if="show_density"></span>
+        <label class="cs-tdim" for="cs-density" data-if="show_density" data-attr-title="density_tooltip">@tr:capture.range_density</label>
+        <select id="cs-density" class="control cs-density-select" data-if="show_density" data-value="range_density" data-attrif-disabled="!can_transport" data-attr-title="density_tooltip">
           <option value="all">@tr:capture.density_all</option>
           <option value="every2">@tr:capture.density_every2</option>
           <option value="every3">@tr:capture.density_every3</option>

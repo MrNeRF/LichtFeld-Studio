@@ -51,7 +51,7 @@ class SlamHandoffMixin:
         return self.session is not None and self.slam_in_progress() and self.slam_stop_future is None
 
     def can_start_slam(self) -> bool:
-        return (self.slam_stop_future is None and self.slam_phase in ("ready", "stopped")
+        return (not self.extraction.enabled and self.slam_stop_future is None and self.slam_phase in ("ready", "stopped")
                 and not self.loading and self.source is not None
                 and self._people_range is None
                 and not (self._active_range_job is not None and self.operator_mask_needs_run())
@@ -678,7 +678,7 @@ class SlamHandoffMixin:
         is_enabled = getattr(lf.ui, "is_panel_enabled", None)
         if callable(is_enabled):
             try:
-                if not is_enabled("lfs.capture_timeline"):
+                if not is_enabled(self.timeline_panel_id):
                     return False
             except Exception:
                 pass
@@ -691,29 +691,33 @@ class SlamHandoffMixin:
                 pass
         return True
 
-    def _sync_timeline_dock(self, force: bool = False) -> None:
+    def _sync_timeline_dock(self, force: bool = False, *, activate: bool = True) -> None:
         if not force and self._applied_timeline == self.timeline_visible:
             return
         self._applied_timeline = self.timeline_visible
         try:
             if self.timeline_visible:
                 if hasattr(lf.ui, "set_panel_enabled"):
-                    lf.ui.set_panel_enabled("lfs.capture_timeline", True)
+                    lf.ui.set_panel_enabled(self.timeline_panel_id, True)
+                if not activate:
+                    return
                 if hasattr(lf.ui, "set_bottom_dock_collapsed"):
                     lf.ui.set_bottom_dock_collapsed(False)
                 if hasattr(lf.ui, "activate_bottom_dock_tab"):
-                    lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
+                    lf.ui.activate_bottom_dock_tab(self.timeline_panel_id)
             else:
                 if hasattr(lf.ui, "set_bottom_dock_collapsed"):
                     lf.ui.set_bottom_dock_collapsed(True)
         except Exception as error:
             self.error = lf.ui.tr("capture.err_timeline_dock").format(error=error)
 
-    def show_timeline(self) -> None:
+    def show_timeline(self, *, activate: bool = True) -> None:
+        if self.extraction.enabled and self.source is None:
+            return
         self.timeline_visible = True
         if self.timeline_mode == "match" and self.slam_phase == "done":
             self.set_timeline_mode("range")
-        self._sync_timeline_dock(force=True)
+        self._sync_timeline_dock(force=True, activate=activate)
         self.touch()
 
     def toggle_timeline(self) -> None:

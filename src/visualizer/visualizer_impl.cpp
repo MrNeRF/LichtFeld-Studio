@@ -1949,10 +1949,7 @@ namespace lfs::vis {
                         project_lifecycle_->publishSaveFailure(saved.error(), {.regenerate_preview = false});
                     return;
                 }
-                if (gui_manager_) {
-                    gui_manager_->dismissExitConfirmation();
-                }
-                requestApplicationClose();
+                requestApplicationCloseAfterSave();
             });
 
         cmd::SaveAsAndExit::when(
@@ -4091,6 +4088,16 @@ namespace lfs::vis {
             return false;
         }
 
+        const auto finish_clean_close = [this, &finish_close] {
+            const bool save_confirmed = std::exchange(close_after_save_confirmed_, false);
+            if (gui_manager_ && !save_confirmed && python::has_running_frame_extraction()) {
+                if (!gui_manager_->isExitConfirmationPending())
+                    gui_manager_->requestExitConfirmation(false, true);
+                window_manager_->cancelClose();
+                return false;
+            }
+            return finish_close();
+        };
         if (project_lifecycle_) {
             const auto close_save =
                 project_lifecycle_
@@ -4100,7 +4107,7 @@ namespace lfs::vis {
                 CloseSaveStatus::NotDirty:
             case project::ProjectLifecycle::
                 CloseSaveStatus::Succeeded:
-                return finish_close();
+                return finish_clean_close();
             case project::ProjectLifecycle::
                 CloseSaveStatus::Saving:
                 if (gui_manager_ &&
@@ -4145,9 +4152,10 @@ namespace lfs::vis {
                 break;
             }
         } else {
-            return finish_close();
+            return finish_clean_close();
         }
 
+        close_after_save_confirmed_ = false;
         if (!gui_manager_) {
             LOG_ERROR(
                 "A dirty project could not be saved and no GUI prompt is available; refusing to close");
@@ -5420,6 +5428,7 @@ namespace lfs::vis {
     }
 
     void VisualizerImpl::abandonSaveAndExitAttempt() {
+        close_after_save_confirmed_ = false;
         pending_close_save_path_.reset();
         if (project_lifecycle_) {
             project_lifecycle_->resetCloseSaveAttempt();
@@ -5480,9 +5489,13 @@ namespace lfs::vis {
                 project_lifecycle_->publishSaveFailure(saved.error(), {.destination = path, .save_as = true, .regenerate_preview = false, .replace_approved = true});
             return;
         }
-        if (gui_manager_) {
+        requestApplicationCloseAfterSave();
+    }
+
+    void VisualizerImpl::requestApplicationCloseAfterSave() {
+        close_after_save_confirmed_ = true;
+        if (gui_manager_)
             gui_manager_->dismissExitConfirmation();
-        }
         requestApplicationClose();
     }
 

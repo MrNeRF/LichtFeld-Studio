@@ -233,6 +233,12 @@ namespace lfs::vis::gui {
         virtual void applyChromeJson(std::string_view json) { (void)json; }
     };
 
+    struct PanelCompanions {
+        std::string dock;
+        std::string preview;
+        bool hide_on_close = false;
+    };
+
     struct PanelInfo {
         std::shared_ptr<IPanel> panel;
         std::string label;
@@ -247,6 +253,7 @@ namespace lfs::vis::gui {
         PollDependency poll_dependencies = PollDependency::ALL;
         bool is_native = true;
         bool tab_closeable = false;
+        PanelCompanions companions;
         // Session-only choice; retained when a desktop host is recreated.
         bool native_window_pinned = false;
         int consecutive_errors = 0;
@@ -346,6 +353,7 @@ namespace lfs::vis::gui {
         float initial_width;
         float initial_height;
         uint64_t float_stack_order;
+        PanelCompanions companions;
     };
 
     struct PanelProjectState {

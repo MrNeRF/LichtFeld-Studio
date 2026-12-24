@@ -356,20 +356,17 @@ namespace lfs::vis {
         EXPECT_EQ(choices.front().paths, (std::vector<std::filesystem::path>{first, second}));
     }
 
-    TEST_F(InputControllerDatasetLoadTest, MultipleInsvVideosOpenSlamCaptureDirectly) {
+    TEST_F(InputControllerDatasetLoadTest, MultipleInsvVideosOfferOneActionChoice) {
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
-        std::vector<core::events::cmd::OpenSlamCapture> opened;
-        bool choice_requested = false;
-        core::events::cmd::OpenSlamCapture::when([&](const auto& e) { opened.push_back(e); });
-        core::events::cmd::ChooseVideoDropAction::when([&](const auto&) { choice_requested = true; });
+        std::vector<core::events::cmd::ChooseVideoDropAction> choices;
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto& e) { choices.push_back(e); });
         const auto first = std::filesystem::temp_directory_path() / "rig_0.insv";
         const auto second = std::filesystem::temp_directory_path() / "rig_1.insv";
         controller.handleFileDrop({lfs::core::path_to_utf8(second), lfs::core::path_to_utf8(first)});
-        EXPECT_FALSE(choice_requested);
-        ASSERT_EQ(opened.size(), 1u);
-        EXPECT_EQ(opened.front().path, first);
-        EXPECT_EQ(opened.front().paths, (std::vector<std::filesystem::path>{first, second}));
+        ASSERT_EQ(choices.size(), 1u);
+        EXPECT_EQ(choices.front().path, first);
+        EXPECT_EQ(choices.front().paths, (std::vector<std::filesystem::path>{first, second}));
     }
 
     TEST_F(InputControllerDatasetLoadTest, MixedMultiCameraDropAndSingleCalibrationJsonOpenSlamCapture) {
@@ -510,20 +507,23 @@ namespace lfs::vis {
         EXPECT_NE(failure->error.find(".mp4"), std::string::npos);
     }
 
-    TEST_F(InputControllerDatasetLoadTest, SingleDroppedMcapInsvOsvOpensSlamCapture) {
+    TEST_F(InputControllerDatasetLoadTest, SingleDroppedMcapOpensCaptureAndRigVideosOfferChoice) {
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
 
-        for (const char* name : {"scan.mcap", "rig.insv", "osmo.osv"}) {
-            std::optional<std::filesystem::path> opened;
-            core::events::cmd::OpenSlamCapture::when([&](const auto& e) { opened = e.path; });
+        std::vector<std::filesystem::path> opened;
+        std::vector<std::filesystem::path> choices;
+        core::events::cmd::OpenSlamCapture::when([&](const auto& e) { opened.push_back(e.path); });
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto& e) { choices.push_back(e.path); });
 
-            const auto drop_path = std::filesystem::temp_directory_path() / name;
-            controller.handleFileDrop({lfs::core::path_to_utf8(drop_path)});
+        const auto mcap = std::filesystem::temp_directory_path() / "scan.mcap";
+        const auto insv = std::filesystem::temp_directory_path() / "rig.INSV";
+        const auto osv = std::filesystem::temp_directory_path() / "osmo.OSV";
+        for (const auto& path : {mcap, insv, osv})
+            controller.handleFileDrop({lfs::core::path_to_utf8(path)});
 
-            ASSERT_TRUE(opened.has_value()) << name;
-            EXPECT_EQ(*opened, drop_path) << name;
-        }
+        EXPECT_EQ(opened, (std::vector<std::filesystem::path>{mcap}));
+        EXPECT_EQ(choices, (std::vector<std::filesystem::path>{insv, osv}));
     }
 
     TEST_F(InputControllerDatasetLoadTest, DroppedSlamCaptureFoldersOpenSlamWithoutHijackingDatasets) {
@@ -624,7 +624,7 @@ namespace lfs::vis {
         EXPECT_EQ(choices.front().path, mp4_named_dir / "inner_a.mp4");
         EXPECT_EQ(choices.front().paths.size(), 2u);
 
-        // 5. Folder with rig .insv files or calibration JSON -> OpenSlamCapture directly.
+        // 5. A rig video folder offers a choice; a folder with calibration goes directly to Capture.
         const auto rig_dir = base / "rig_clips";
         std::filesystem::create_directories(rig_dir);
         std::ofstream(rig_dir / "VID_01.insv").put('\0');
@@ -633,9 +633,9 @@ namespace lfs::vis {
         choices.clear();
         opens.clear();
         controller.handleFileDrop({lfs::core::path_to_utf8(rig_dir)});
-        EXPECT_TRUE(choices.empty());
-        ASSERT_EQ(opens.size(), 1u);
-        EXPECT_EQ(opens.front().path, rig_dir / "VID_01.insv");
+        EXPECT_TRUE(opens.empty());
+        ASSERT_EQ(choices.size(), 1u);
+        EXPECT_EQ(choices.front().path, rig_dir / "VID_01.insv");
 
         const auto cal_dir = base / "cal_clips";
         std::filesystem::create_directories(cal_dir);

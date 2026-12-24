@@ -179,12 +179,24 @@ namespace lfs::vis::op {
                 return flags == 0 ? DirtyFlag::ALL : flags;
             }
 
+            [[nodiscard]] std::span<const UndoEntryPtr> entries() const { return entries_; }
+
         private:
             std::string name_;
             std::vector<UndoEntryPtr> entries_;
             size_t estimated_bytes_ = 0;
             std::string metadata_id_;
         };
+
+        template <typename Predicate>
+        bool hasMatchingScope(const UndoEntry& entry, const Predicate& matches) {
+            if (const auto* group = dynamic_cast<const CompoundUndoEntry*>(&entry)) {
+                return std::ranges::any_of(group->entries(), [&matches](const auto& child) {
+                    return hasMatchingScope(*child, matches);
+                });
+            }
+            return matches(entry.metadata().scope);
+        }
 
         void invalidateUndoRedoPollState() {
             operators().invalidatePollCache();
@@ -323,9 +335,34 @@ namespace lfs::vis::op {
         generation_.fetch_add(1, std::memory_order_release);
     }
 
+    bool UndoHistory::isPlayableLocked(const UndoEntryPtr& entry) const {
+        if (!active_workspace_)
+            return true;
+        constexpr std::string_view prefix = "workspace:";
+        return !hasMatchingScope(*entry, [this, prefix](const std::string_view scope) {
+            return scope.starts_with(prefix) && scope.substr(prefix.size()) != *active_workspace_;
+        });
+    }
+
     void UndoHistory::updateAvailabilityLocked() {
-        can_undo_.store(!undo_stack_.empty(), std::memory_order_release);
-        can_redo_.store(!redo_stack_.empty(), std::memory_order_release);
+        const auto has_playable = [this](const auto& stack) {
+            return std::ranges::any_of(stack, [this](const auto& entry) { return isPlayableLocked(entry); });
+        };
+        can_undo_.store(has_playable(undo_stack_), std::memory_order_release);
+        can_redo_.store(has_playable(redo_stack_), std::memory_order_release);
+    }
+
+    void UndoHistory::setActiveWorkspace(std::optional<std::string> panel_id) {
+        {
+            std::lock_guard lock(mutex_);
+            if (active_workspace_ == panel_id)
+                return;
+            active_workspace_ = std::move(panel_id);
+            updateAvailabilityLocked();
+            // The entries and scene payloads are unchanged. Only the available actions change.
+        }
+        invalidateUndoRedoPollState();
+        notifyObservers();
     }
 
     size_t UndoHistory::transactionBytesLocked() const {
@@ -442,8 +479,24 @@ namespace lfs::vis::op {
         updateAvailabilityLocked();
     }
 
-    void UndoHistory::resetRedoStack() {
-        clearStack(redo_stack_, redo_bytes_);
+    void UndoHistory::invalidateRedoFor(const UndoEntry& entry) {
+        constexpr std::string_view prefix = "workspace:";
+        if (!active_workspace_ || active_workspace_->empty() ||
+            hasMatchingScope(entry, [&](const std::string_view scope) {
+                return !scope.starts_with(prefix) || scope.substr(prefix.size()) != *active_workspace_;
+            })) {
+            clearStack(redo_stack_, redo_bytes_);
+        } else {
+            // A new edit invalidates scene redo and redo in its own workspace.
+            std::erase_if(redo_stack_, [&](const UndoEntryPtr& candidate) {
+                if (!hasMatchingScope(*candidate, [&](const std::string_view scope) {
+                        return !scope.starts_with(prefix) || scope.substr(prefix.size()) == *active_workspace_;
+                    }))
+                    return false;
+                redo_bytes_ -= entryBytes(candidate);
+                return true;
+            });
+        }
         updateAvailabilityLocked();
     }
 
@@ -486,7 +539,7 @@ namespace lfs::vis::op {
                           frame.entries.back()->name(),
                           frame.entries.size());
             } else {
-                resetRedoStack();
+                invalidateRedoFor(*entry);
                 invalidate_poll = true;
                 if (tryMergeBackEntry(undo_stack_, undo_bytes_, entry)) {
                     trimUndoStack();
@@ -609,20 +662,25 @@ namespace lfs::vis::op {
         for (size_t step = 0; step < count; ++step) {
             UndoEntryPtr entry;
             size_t bytes = 0;
+            size_t position = 0;
             DirtyMask entry_dirty_flags = DirtyFlag::ALL;
             {
                 std::lock_guard lock(mutex_);
                 auto& source_stack = undo_direction ? undo_stack_ : redo_stack_;
                 auto& source_bytes = undo_direction ? undo_bytes_ : redo_bytes_;
-                if (source_stack.empty()) {
+                const auto selected = std::find_if(source_stack.rbegin(), source_stack.rend(),
+                                                   [this](const auto& entry) { return isPlayableLocked(entry); });
+                if (selected == source_stack.rend()) {
                     if (step == 0) {
                         return makeEmptyPlaybackResult(undo_direction ? "undo" : "redo");
                     }
                     break;
                 }
 
-                entry = std::move(source_stack.back());
-                source_stack.pop_back();
+                const auto forward = std::prev(selected.base());
+                position = static_cast<size_t>(forward - source_stack.begin());
+                entry = std::move(*forward);
+                source_stack.erase(forward);
                 bytes = entryBytes(entry);
                 entry_dirty_flags = entry ? entry->dirtyFlags() : DirtyFlag::ALL;
                 source_bytes -= bytes;
@@ -672,7 +730,7 @@ namespace lfs::vis::op {
                     std::lock_guard lock(mutex_);
                     auto& source_stack = undo_direction ? undo_stack_ : redo_stack_;
                     auto& source_bytes = undo_direction ? undo_bytes_ : redo_bytes_;
-                    source_stack.push_back(std::move(entry));
+                    source_stack.insert(source_stack.begin() + std::min(position, source_stack.size()), std::move(entry));
                     source_bytes += bytes;
                     refreshResidencyLocked();
                     updateAvailabilityLocked();
@@ -691,7 +749,7 @@ namespace lfs::vis::op {
                     std::lock_guard lock(mutex_);
                     auto& source_stack = undo_direction ? undo_stack_ : redo_stack_;
                     auto& source_bytes = undo_direction ? undo_bytes_ : redo_bytes_;
-                    source_stack.push_back(std::move(entry));
+                    source_stack.insert(source_stack.begin() + std::min(position, source_stack.size()), std::move(entry));
                     source_bytes += bytes;
                     refreshResidencyLocked();
                     updateAvailabilityLocked();
@@ -770,6 +828,40 @@ namespace lfs::vis::op {
         }
     }
 
+    void UndoHistory::discardScope(const std::string_view scope) {
+        if (scope.empty())
+            return;
+        std::vector<UndoEntryPtr> retired;
+        std::unique_lock playback_lock(playback_mutex_);
+        {
+            std::lock_guard lock(mutex_);
+            if (playback_depth_ > 0)
+                return;
+            const auto discard = [&](auto& stack, size_t& bytes) {
+                for (auto it = stack.begin(); it != stack.end();) {
+                    if (!hasMatchingScope(**it, [scope](const std::string_view candidate) { return candidate == scope; })) {
+                        ++it;
+                        continue;
+                    }
+                    bytes -= entryBytes(*it);
+                    retired.push_back(std::move(*it));
+                    it = stack.erase(it);
+                }
+            };
+            discard(undo_stack_, undo_bytes_);
+            discard(redo_stack_, redo_bytes_);
+            if (retired.empty())
+                return;
+            refreshResidencyLocked();
+            updateAvailabilityLocked();
+            bumpGenerationLocked();
+        }
+        playback_lock.unlock();
+        retired.clear();
+        invalidateUndoRedoPollState();
+        notifyObservers();
+    }
+
     void UndoHistory::bindHydratedPayloadStorage(
         const std::span<const lfs::core::Uuid> node_uuids) {
         std::lock_guard lock(mutex_);
@@ -840,7 +932,7 @@ namespace lfs::vis::op {
                     bumpGenerationLocked();
                     changed = true;
                 } else {
-                    resetRedoStack();
+                    invalidateRedoFor(*committed_entry);
                     invalidate_poll = true;
                     undo_bytes_ += committed_bytes;
                     undo_stack_.push_back(std::move(committed_entry));
@@ -1031,18 +1123,20 @@ namespace lfs::vis::op {
 
     std::string UndoHistory::undoName() const {
         std::lock_guard lock(mutex_);
-        if (undo_stack_.empty()) {
-            return "";
+        for (auto it = undo_stack_.rbegin(); it != undo_stack_.rend(); ++it) {
+            if (isPlayableLocked(*it))
+                return (*it)->metadata().label;
         }
-        return undo_stack_.back()->metadata().label;
+        return {};
     }
 
     std::string UndoHistory::redoName() const {
         std::lock_guard lock(mutex_);
-        if (redo_stack_.empty()) {
-            return "";
+        for (auto it = redo_stack_.rbegin(); it != redo_stack_.rend(); ++it) {
+            if (isPlayableLocked(*it))
+                return (*it)->metadata().label;
         }
-        return redo_stack_.back()->metadata().label;
+        return {};
     }
 
     std::vector<std::string> UndoHistory::undoNames() const {
@@ -1050,7 +1144,8 @@ namespace lfs::vis::op {
         std::lock_guard lock(mutex_);
         result.reserve(undo_stack_.size());
         for (auto it = undo_stack_.rbegin(); it != undo_stack_.rend(); ++it) {
-            result.push_back((*it)->metadata().label);
+            if (isPlayableLocked(*it))
+                result.push_back((*it)->metadata().label);
         }
         return result;
     }
@@ -1060,19 +1155,20 @@ namespace lfs::vis::op {
         std::lock_guard lock(mutex_);
         result.reserve(redo_stack_.size());
         for (auto it = redo_stack_.rbegin(); it != redo_stack_.rend(); ++it) {
-            result.push_back((*it)->metadata().label);
+            if (isPlayableLocked(*it))
+                result.push_back((*it)->metadata().label);
         }
         return result;
     }
 
     size_t UndoHistory::undoCount() const {
         std::lock_guard lock(mutex_);
-        return undo_stack_.size();
+        return static_cast<size_t>(std::ranges::count_if(undo_stack_, [this](const auto& entry) { return isPlayableLocked(entry); }));
     }
 
     size_t UndoHistory::redoCount() const {
         std::lock_guard lock(mutex_);
-        return redo_stack_.size();
+        return static_cast<size_t>(std::ranges::count_if(redo_stack_, [this](const auto& entry) { return isPlayableLocked(entry); }));
     }
 
     size_t UndoHistory::undoBytes() const {
@@ -1153,7 +1249,8 @@ namespace lfs::vis::op {
         std::lock_guard lock(mutex_);
         result.reserve(undo_stack_.size());
         for (auto it = undo_stack_.rbegin(); it != undo_stack_.rend(); ++it) {
-            result.push_back(stackItem(*it));
+            if (isPlayableLocked(*it))
+                result.push_back(stackItem(*it));
         }
         return result;
     }
@@ -1163,7 +1260,8 @@ namespace lfs::vis::op {
         std::lock_guard lock(mutex_);
         result.reserve(redo_stack_.size());
         for (auto it = redo_stack_.rbegin(); it != redo_stack_.rend(); ++it) {
-            result.push_back(stackItem(*it));
+            if (isPlayableLocked(*it))
+                result.push_back(stackItem(*it));
         }
         return result;
     }

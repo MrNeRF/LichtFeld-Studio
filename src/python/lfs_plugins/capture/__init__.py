@@ -51,38 +51,43 @@ def open_capture(
     path: str | Sequence[str] = "",
     auto_start: bool = False,
     output_path: str = "",
-    initial_stage: int = 1,
+    initial_stage: int | None = None,
     calibration_path: str = "",
     mask_paths: Sequence[str] = (),
     *,
     append_videos: bool = False,
+    extraction: bool = False,
 ) -> bool:
     """Open Capture, optionally loading a capture folder, video(s), calibration JSON, masks, or MCAP."""
     import lichtfeld as lf
     from . import controller as controller_mod
 
-    st = controller_mod.get()
+    st = controller_mod.get_extractor() if extraction else controller_mod.get()
     st.ensure_hooks()
     try:
-        lf.ui.set_panel_enabled("lfs.capture_rail", True)
-        lf.ui.set_main_panel_active_tab("lfs.capture_rail")
+        lf.ui.set_panel_enabled(st.rail_panel_id, True)
+        lf.ui.set_main_panel_active_tab(st.rail_panel_id)
     except Exception:
         pass
+    if extraction and (path or calibration_path or mask_paths) and st.source_change_blocked():
+        st.error = lf.ui.tr("capture.err_source_busy")
+        st.touch()
+        return False
     if path or calibration_path or mask_paths:
         st.open(
             path,
-            initial_stage=initial_stage,
+            initial_stage=initial_stage if initial_stage is not None else (2 if extraction else 1),
             auto_start=auto_start,
             output_path=output_path,
             calibration_path=calibration_path,
             mask_paths=mask_paths,
             append_videos=append_videos,
         )
-    else:
+    elif not extraction or st.source is not None:
         try:
-            lf.ui.set_panel_enabled("lfs.capture_timeline", True)
+            lf.ui.set_panel_enabled(st.timeline_panel_id, True)
             lf.ui.set_bottom_dock_collapsed(False)
-            lf.ui.activate_bottom_dock_tab("lfs.capture_timeline")
+            lf.ui.activate_bottom_dock_tab(st.timeline_panel_id)
         except Exception:
             pass
     return True
@@ -103,11 +108,8 @@ def pick_capture_paths() -> list[str]:
 
 
 def open_for_extraction(path: str | Sequence[str] = "") -> bool:
-    """Entry point for Tools > Extract Video Frames: opens Capture at Stage 2 (Range)."""
-    if not path:
-        picked = pick_capture_paths()
-        path = picked if len(picked) > 1 else (picked[0] if picked else "")
-    return open_capture(path=path, initial_stage=2)
+    """Open the three-stage extraction flow, preserving the independent extraction session."""
+    return open_capture(path=path, extraction=True)
 
 
 def reset_for_new_project() -> None:

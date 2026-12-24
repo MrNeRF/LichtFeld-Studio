@@ -308,6 +308,10 @@ namespace lfs::python {
             "can_redo", []() { return vis::op::undoHistory().canRedo(); }, "Check if redo is available");
         undo.def(
             "clear", []() { vis::op::undoHistory().clear(); }, "Clear undo history");
+        undo.def("_discard_scope", [](const std::string& scope) {
+            nb::gil_scoped_release release;
+            vis::op::undoHistory().discardScope(scope);
+        });
         nb::module_::import_("atexit").attr("register")(undo.attr("clear"));
 
         undo.def(

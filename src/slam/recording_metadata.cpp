@@ -275,7 +275,7 @@ namespace lfs::slam {
                     result.stream_hdr_formats[io::video::VideoColorStreamKey::make(video, int(i))] = {
                         color_known ? color.hdr_format : io::HdrFormat::UNKNOWN, log_profile};
                 }
-                report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"hdr", color.is_hdr}, {"hdr_to_sdr_supported", io::isHdrTonemapSupported(color.hdr_format)}, {"hdr_type", io::hdrFormatLabel(color.hdr_format)}, {"color_known", color_known}, {"log_profile", camera_image ? log_profile : std::string{}}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
+                report[camera_image ? "video_tracks" : "auxiliary_video_tracks"].push_back({{"stream_index", i}, {"hdr", color.is_hdr}, {"hdr_to_sdr_supported", io::isHdrTonemapSupported(color.hdr_format)}, {"hdr_type", io::hdrFormatLabel(color.hdr_format)}, {"color_known", color_known}, {"log_profile", camera_image ? log_profile : std::string{}}, {"width", stream->codecpar->width}, {"height", stream->codecpar->height}, {"time_base", {stream->time_base.num, stream->time_base.den}}, {"average_frame_rate", {stream->avg_frame_rate.num, stream->avg_frame_rate.den}}, {"variable_frame_rate_hint", stream->nb_frames <= 0 || (stream->avg_frame_rate.num > 0 && stream->r_frame_rate.num > 0 && av_cmp_q(stream->avg_frame_rate, stream->r_frame_rate) != 0)}, {"duration_seconds", std::isfinite(duration) && duration > 0 ? duration : 0.0}});
                 if (camera_image && stream->start_time != AV_NOPTS_VALUE)
                     report["video_tracks"].back()["start_pts"] = stream->start_time;
                 if (const int rotation = io::video::streamDisplayRotation(*stream); rotation != 0)
@@ -839,6 +839,7 @@ namespace lfs::slam {
                                   {"frame_count", clip_frame_count},
                                   {"stream_indices", std::move(clip_streams)},
                                   {"track_count", track_count},
+                                  {"variable_frame_rate_hint", track_count == 1 && clip.report.at("video_tracks").front().value("variable_frame_rate_hint", false)},
                                   {"vendor", clip.report.value("vendor", std::string("unknown"))},
                                   {"product", clip.report.value("product", std::string())}});
             per_clip.push_back(std::move(clip));
@@ -896,11 +897,11 @@ namespace lfs::slam {
     }
 
     namespace {
-        std::vector<double> readPanoramaFrameTimes(const std::filesystem::path& path,
-                                                   const int video_stream,
-                                                   std::stop_token stop) {
-            const auto fail = [] {
-                return std::runtime_error(LOC("capture.err_panorama_timeline"));
+        std::vector<double> readPresentationFrameTimes(const std::filesystem::path& path,
+                                                       const int video_stream,
+                                                       std::stop_token stop, const bool panorama) {
+            const auto fail = [panorama] {
+                return std::runtime_error(panorama ? LOC("capture.err_panorama_timeline") : LOC("capture.err_video_timeline"));
             };
             auto* raw = avformat_alloc_context();
             if (!raw)
@@ -957,7 +958,9 @@ namespace lfs::slam {
         const std::vector<std::filesystem::path>& clip_paths,
         const double fallback_fps,
         const std::stop_token stop,
-        const std::span<const double> panorama_frame_times) {
+        const std::span<const double> panorama_frame_times,
+        const bool index_variable_rate,
+        const std::function<std::optional<std::vector<double>>(const std::filesystem::path&)>& cached_times) {
         std::vector<ClipTimelineEntry> entries;
         entries.reserve(clip_paths.size());
         const double safe_fallback_fps = (std::isfinite(fallback_fps) && fallback_fps > 0.0) ? fallback_fps : 30.0;
@@ -973,6 +976,7 @@ namespace lfs::slam {
             double clip_dur = 0.0;
             double clip_fps = safe_fallback_fps;
             size_t clip_frames = 0;
+            bool variable_rate = false;
             if (has_clips) {
                 const auto& cj = report.at("clips")[ci];
                 entry.width = cj.value("width", 0);
@@ -982,6 +986,7 @@ namespace lfs::slam {
                 if (std::isfinite(cfps) && cfps > 0.0)
                     clip_fps = cfps;
                 clip_frames = cj.value("frame_count", size_t(0));
+                variable_rate = cj.value("variable_frame_rate_hint", false);
                 if (cj.contains("stream_indices") && cj.at("stream_indices").is_array()) {
                     for (const auto& sidx : cj.at("stream_indices"))
                         entry.stream_indices.push_back(sidx.get<int>());
@@ -1000,18 +1005,33 @@ namespace lfs::slam {
                         clip_fps = num / den;
                 }
                 clip_frames = tr.value("frame_count", size_t(0));
+                variable_rate = tr.value("variable_frame_rate_hint", false);
                 for (const auto& t : report.at("video_tracks"))
                     entry.stream_indices.push_back(t.value("stream_index", -1));
             }
-            if (report.value("equirectangular_tracking", false)) {
+            const bool panorama = report.value("equirectangular_tracking", false);
+            if (panorama || (index_variable_rate && variable_rate && entry.stream_indices.size() == 1)) {
                 if (entry.stream_indices.size() != 1)
                     throw std::runtime_error(LOC("capture.err_panorama_timeline"));
-                if (panorama_frame_times.empty())
-                    entry.frame_times = readPanoramaFrameTimes(entry.path, entry.stream_indices.front(), stop);
-                else
-                    entry.frame_times.assign(panorama_frame_times.begin(), panorama_frame_times.end());
-                clip_frames = entry.frame_times.size();
-                clip_dur = std::max(clip_dur, entry.frame_times.back());
+                try {
+                    if (panorama && !panorama_frame_times.empty()) {
+                        entry.frame_times.assign(panorama_frame_times.begin(), panorama_frame_times.end());
+                    } else if (auto cached = !panorama && cached_times ? cached_times(entry.path) : std::nullopt) {
+                        entry.frame_times = std::move(*cached);
+                        entry.frame_times_unavailable = entry.frame_times.empty();
+                    } else {
+                        entry.frame_times = readPresentationFrameTimes(entry.path, entry.stream_indices.front(), stop, panorama);
+                    }
+                } catch (const std::runtime_error& error) {
+                    if (panorama || stop.stop_requested())
+                        throw;
+                    entry.frame_times_unavailable = true;
+                    LOG_WARN("Cannot index video presentation times for '{}': {}", core::path_to_utf8(entry.path), error.what());
+                }
+                if (!entry.frame_times.empty()) {
+                    clip_frames = entry.frame_times.size();
+                    clip_dur = std::max(clip_dur, entry.frame_times.back());
+                }
             }
             if (clip_frames == 0 && clip_dur > 0.0 && clip_fps > 0.0)
                 clip_frames = static_cast<size_t>(std::max<double>(1.0, std::round(clip_dur * clip_fps)));

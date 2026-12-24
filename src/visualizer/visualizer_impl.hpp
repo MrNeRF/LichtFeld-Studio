@@ -696,6 +696,7 @@ namespace lfs::vis {
         void schedulePendingTrainingAction();
         void performPendingTrainingAction();
         void requestApplicationClose();
+        void requestApplicationCloseAfterSave();
         void performReset();
         void resetProjectState(bool reset_panel_registry = true);
         void tryApplyProjectSessionRestore();
@@ -903,6 +904,7 @@ namespace lfs::vis {
         bool startup_plugin_preload_started_ = false;
         bool startup_project_open_attempted_ = false;
         bool close_save_notice_posted_ = false;
+        bool close_after_save_confirmed_ = false;
         std::atomic<bool> project_save_started_{false};
         TrainingProgressPublisher training_progress_publisher_;
         bool pending_project_dataset_embed_ = false;

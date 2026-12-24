@@ -212,7 +212,8 @@ namespace lfs::slam {
             uint64_t source_frame_index,
             int native_w,
             int native_h,
-            const core::Tensor& base_native_mask) const;
+            const core::Tensor& base_native_mask,
+            bool require_frame_mask = false) const;
 
     private:
         bool frozen_ = false;

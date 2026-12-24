@@ -4151,9 +4151,12 @@ namespace lfs::python {
                                     nb::gil_scoped_acquire
                                         guard;
                                     try {
-                                        g_request_exit_callback(
-                                            event
-                                                .training_in_progress);
+                                        if (event.extraction_only) {
+                                            nb::module_::import_("lfs_plugins.file_menu")
+                                                .attr("_show_exit_confirmation")(false, true);
+                                        } else {
+                                            g_request_exit_callback(event.training_in_progress);
+                                        }
                                     } catch (
                                         const std::
                                             exception&
@@ -7114,8 +7117,26 @@ namespace lfs::python {
                                        const int mods, const bool repeat) {
             return PyKeyHandlerRegistry::instance().dispatch(logical_key, physical_key, mods, repeat);
         };
+        bridge.has_running_frame_extraction = []() {
+            try {
+                auto controller = nb::module_::import_("sys").attr("modules").attr("get")("lfs_plugins.capture.controller");
+                return !controller.is_none() && nb::cast<bool>(controller.attr("extraction_running")());
+            } catch (const std::exception& e) {
+                LOG_ERROR("Unable to query frame extraction before exiting: {}", e.what());
+                return false;
+            }
+        };
         bridge.cleanup = []() {
-            auto observer = nb::module_::import_("sys").attr("modules").attr("get")("lfs_plugins.external_training");
+            auto modules = nb::module_::import_("sys").attr("modules");
+            auto capture = modules.attr("get")("lfs_plugins.capture.controller");
+            if (!capture.is_none()) {
+                try {
+                    capture.attr("shutdown_extractor")();
+                } catch (const std::exception& e) {
+                    LOG_ERROR("Frame Extractor shutdown failed: {}", e.what());
+                }
+            }
+            auto observer = modules.attr("get")("lfs_plugins.external_training");
             if (!observer.is_none())
                 observer.attr("shutdown")();
             PyPanelRegistry::instance().unregister_all();

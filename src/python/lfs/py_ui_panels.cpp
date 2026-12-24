@@ -522,9 +522,15 @@ namespace lfs::python {
         info.options = options;
         info.poll_dependencies = static_cast<gui::PollDependency>(poll_dependencies);
         info.is_native = false;
+        if (nb::hasattr(panel_class, "companion_dock"))
+            info.companions.dock = parse_string_value(panel_class.attr("companion_dock"), "companion_dock");
+        if (nb::hasattr(panel_class, "companion_preview"))
+            info.companions.preview = parse_string_value(panel_class.attr("companion_preview"), "companion_preview");
+        if (nb::hasattr(panel_class, "hide_on_tab_close"))
+            info.companions.hide_on_close = nb::cast<bool>(panel_class.attr("hide_on_tab_close"));
         info.tab_closeable = info.space == gui::PanelSpace::MainPanelTab &&
                              info.parent_id.empty() &&
-                             is_loaded_plugin_module(module_prefix);
+                             (info.companions.hide_on_close || is_loaded_plugin_module(module_prefix));
         info.initial_width = initial_width;
         info.initial_height = initial_height;
 
@@ -894,6 +900,18 @@ namespace lfs::python {
                 });
             },
             nb::arg("panel_id"), "Activate a bottom-dock panel and reopen the dock if it is collapsed.");
+
+        m.def(
+            "get_main_panel_active_tab", []() {
+                return invoke_on_viewer(
+                    [] {
+                        auto* const gui_manager = get_gui_manager();
+                        return gui_manager ? gui_manager->panelLayout().getActiveTab()
+                                           : std::string{};
+                    },
+                    std::string{});
+            },
+            "Get the active main panel tab id");
 
         m.def(
             "set_main_panel_active_tab", [](const std::string& panel_id) {

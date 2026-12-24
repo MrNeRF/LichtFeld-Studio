@@ -498,6 +498,9 @@ def set_bottom_dock_height(height: float, animate_ms: int = 0) -> None:
 def activate_bottom_dock_tab(panel_id: str) -> None:
     """Activate a bottom-dock panel and reopen the dock if it is collapsed."""
 
+def get_main_panel_active_tab() -> str:
+    """Get the active main panel tab id"""
+
 def set_main_panel_active_tab(panel_id: str) -> None:
     """Activate a main panel tab by panel id"""
 

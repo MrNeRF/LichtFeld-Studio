@@ -31,6 +31,7 @@
 #include <io/sharpness_score.hpp>
 #include <io/tersus_capture_io.hpp>
 #include <nlohmann/json.hpp>
+#include <preprocessing/video_mask_output_paths.hpp>
 #include <tbb/parallel_for.h>
 
 #include <algorithm>
@@ -257,7 +258,7 @@ namespace lfs::slam {
 
         std::optional<PackedFisheyeSource> packed_fisheye;
         bool assume_equirectangular = false;
-        bool exact_video_times = false;
+        bool index_variable_rate = false;
 
         void initVideos(const std::vector<std::filesystem::path>& video_paths,
                         const std::filesystem::path& source_path,
@@ -266,6 +267,8 @@ namespace lfs::slam {
             kind = CaptureSourceKind::Video;
             path = source_path;
             video_vendor = vendor;
+            if (previous)
+                index_variable_rate = previous->index_variable_rate;
 
             std::map<std::filesystem::path, std::shared_ptr<const VideoProbe>> probed_by_path;
             const auto read_clip = [&](const std::filesystem::path& input) {
@@ -360,7 +363,31 @@ namespace lfs::slam {
 
             uint64_t total_bytes = 0;
             double total_duration = 0.0;
-            auto timeline = resolveClipTimeline(report, active_video_paths, 30.0, stop);
+            const auto reused_times = [&](const std::filesystem::path& input) -> std::optional<std::vector<double>> {
+                if (!previous)
+                    return std::nullopt;
+                const auto old_probe = previous->video_probes.find(input);
+                const auto new_probe = video_probes.find(input);
+                if (old_probe == previous->video_probes.end() || new_probe == video_probes.end() ||
+                    old_probe->second != new_probe->second)
+                    return std::nullopt;
+
+                const auto clip = std::ranges::find(previous->clips, input, &CaptureClipInfo::path);
+                if (clip == previous->clips.end())
+                    return std::nullopt;
+                if (clip->frame_times_unavailable)
+                    return std::vector<double>{};
+                if (!clip->exact_video_times)
+                    return std::nullopt;
+
+                std::vector<double> times;
+                times.reserve(clip->frame_count);
+                const auto& previous_times = previous->frame_times.front();
+                for (size_t i = 0; i < clip->frame_count; ++i)
+                    times.push_back(previous_times[clip->start_frame + i] - clip->start_time);
+                return times;
+            };
+            auto timeline = resolveClipTimeline(report, active_video_paths, 30.0, stop, {}, index_variable_rate, reused_times);
 
             for (size_t ci = 0; ci < active_video_paths.size(); ++ci) {
                 auto& tl = timeline[ci];
@@ -403,10 +430,13 @@ namespace lfs::slam {
                 clip.fps = clip_fps;
                 clip.duration = clip_dur;
                 clip.frame_count = clip_frames;
+                clip.frame_times_unavailable = tl.frame_times_unavailable;
 
                 if (!tl.frame_times.empty()) {
-                    exact_video_times = true;
-                    frame_times.front() = std::move(tl.frame_times);
+                    clip.exact_video_times = true;
+                    auto& times = frame_times.front();
+                    for (const double time : tl.frame_times)
+                        times.push_back(tl.start_time + time);
                 } else if (active_video_paths.size() == 1 && report.contains("video_tracks") &&
                            report.at("video_tracks").is_array() && report.at("video_tracks").size() == frame_times.size()) {
                     double max_dur = clip_dur;
@@ -539,9 +569,11 @@ namespace lfs::slam {
     }
 
     std::shared_ptr<CaptureSource> CaptureSource::open(const std::filesystem::path& path,
-                                                       const CameraVendor vendor, const std::stop_token stop) {
+                                                       const CameraVendor vendor, const std::stop_token stop,
+                                                       const bool index_variable_rate) {
         auto impl = std::make_unique<Impl>();
         impl->path = path;
+        impl->index_variable_rate = index_variable_rate;
 
         if (isTersusMvpS1Capture(path)) {
             impl->kind = CaptureSourceKind::TersusMcap;
@@ -648,17 +680,19 @@ namespace lfs::slam {
     }
 
     std::shared_ptr<CaptureSource> CaptureSource::open(const std::vector<std::filesystem::path>& paths,
-                                                       const CameraVendor vendor, const std::stop_token stop) {
+                                                       const CameraVendor vendor, const std::stop_token stop,
+                                                       const bool index_variable_rate) {
         if (paths.empty())
             throw std::invalid_argument("CaptureSource::open requires at least one path");
         if (paths.size() == 1)
-            return CaptureSource::open(paths.front(), vendor, stop);
+            return CaptureSource::open(paths.front(), vendor, stop, index_variable_rate);
 
         const auto expanded = expandVideoPaths(paths, vendor, stop);
         if (expanded.size() == 1)
-            return CaptureSource::open(expanded.front(), vendor, stop);
+            return CaptureSource::open(expanded.front(), vendor, stop, index_variable_rate);
 
         auto impl = std::make_unique<Impl>();
+        impl->index_variable_rate = index_variable_rate;
         impl->initVideos(expanded, expanded.front(), vendor, nullptr, stop);
         return std::shared_ptr<CaptureSource>(new CaptureSource(std::move(impl)));
     }
@@ -731,7 +765,7 @@ namespace lfs::slam {
 
     std::span<const double> CaptureSource::panoramaFrameTimes(const std::filesystem::path& path,
                                                               const int stream_index) const {
-        if (!impl_->exact_video_times || impl_->clips.size() != 1)
+        if (impl_->clips.size() != 1 || !impl_->clips.front().exact_video_times)
             return {};
         const auto& clip = impl_->clips.front();
         if (clip.stream_indices.size() != 1 || clip.stream_indices.front() != stream_index)
@@ -853,8 +887,8 @@ namespace lfs::slam {
             const size_t clip_idx = clipIndexForFrame(frame_index);
             const auto& clip = impl_->clips[clip_idx];
             const size_t local_frame = frame_index >= clip.start_frame ? (frame_index - clip.start_frame) : 0;
-            const double target_t = impl_->exact_video_times ? frameTime(lens, frame_index) - clip.start_time
-                                                             : double(local_frame) / std::max(1e-3, clip.fps);
+            const double target_t = clip.exact_video_times ? frameTime(lens, frame_index) - clip.start_time
+                                                           : double(local_frame) / std::max(1e-3, clip.fps);
             std::lock_guard lock(impl_->video_mutex);
             const auto effective_color = color.value_or(impl_->color_options).forPath(clip.path);
             if (!impl_->playback || impl_->video_playback_width != dim || impl_->playback_clip_index != clip_idx ||
@@ -862,7 +896,7 @@ namespace lfs::slam {
                 impl_->playback = std::make_unique<RecordingPlayback>();
                 impl_->playback->open(clip.path, impl_->video_vendor, dim, false, impl_->packed_fisheye,
                                       impl_->assume_equirectangular, effective_color,
-                                      impl_->resolvedColorTable(effective_color));
+                                      impl_->resolvedColorTable(effective_color), clip.exact_video_times);
                 impl_->video_playback_width = dim;
                 impl_->playback_clip_index = clip_idx;
                 impl_->playback_color = effective_color;
@@ -1128,7 +1162,9 @@ namespace lfs::slam {
         const int jpeg_quality,
         const std::function<void(size_t, size_t)>& progress,
         const std::function<bool()>& cancel,
-        const std::optional<io::video::VideoColorOptions> color) const {
+        const std::optional<io::video::VideoColorOptions> color,
+        const bool require_complete,
+        const CaptureMaskSpec* masks) const {
         const io::video::VideoColorOptions resolved_color = color.value_or(colorOptions());
         io::video::validateVideoColorOptions(resolved_color);
         const auto selected = selectFrames(range);
@@ -1137,13 +1173,69 @@ namespace lfs::slam {
 
         const size_t nlenses = std::max<size_t>(1, lensCount());
         const auto& times = frameTimes(0);
+        if (require_complete && selected.empty())
+            return res;
         if (times.empty()) {
             core::native_fs::create_directories(output_dir);
             return res;
         }
 
+        if (require_complete && !selected.empty()) {
+            for (size_t l = 0; l < nlenses; ++l) {
+                if (selected.back() >= frameCount(l))
+                    throw std::runtime_error(std::format("{} ({}/{})", LOC("capture.err_export_read_frame"), selected.back(), l + 1));
+            }
+        }
         const size_t total = selected.size() * nlenses;
         size_t done = 0;
+        const auto images = preprocessing::video_frames_directory(output_dir, masks != nullptr);
+        const auto make_output_directories = [&] {
+            core::native_fs::create_directories(images);
+            if (masks)
+                core::native_fs::create_directories(preprocessing::video_mask_path(output_dir, {}).parent_path());
+        };
+        std::vector<core::Tensor> circles(masks ? nlenses : 0);
+        const auto write_mask = [&](const size_t lens, const uint64_t frame,
+                                    const std::filesystem::path& path, const int w, const int h) {
+            auto& base = circles.at(lens);
+            if (masks->enable_lens_circle && lens < lenses().size() && lenses()[lens].is_fisheye &&
+                (!base.is_valid() || base.shape()[0] != h || base.shape()[1] != w)) {
+                const auto& optics = lenses()[lens];
+                const double cx = optics.width > 0 ? optics.cx * w / optics.width : w * 0.5;
+                const double cy = optics.height > 0 ? optics.cy * h / optics.height : h * 0.5;
+                base = buildFisheyeCircleMask(w, h, cx, cy, masks->lens_circle_radius_fraction);
+            }
+            auto valid = masks->composeNativeValidMask(lens, frame, w, h, base);
+            if (!valid.is_valid())
+                valid = core::Tensor::full({static_cast<size_t>(h), static_cast<size_t>(w)},
+                                           255.0f, core::Device::CPU, core::DataType::UInt8);
+            if (!core::save_png(path, valid.ptr<uint8_t>(), w, h, 1, 8, 1))
+                throw std::runtime_error(std::format("{} {}", LOC("image_preview.sam_write_failed"), core::path_to_utf8(path)));
+        };
+
+        const auto write_pair = [&](const std::filesystem::path& image, const auto& write_image,
+                                    const auto& write_sidecar) {
+            if (!masks) {
+                write_image();
+                return;
+            }
+            const auto mask = preprocessing::video_mask_path(output_dir, image.filename());
+            if (core::native_fs::exists(image) || core::native_fs::exists(mask))
+                throw std::runtime_error(std::string(LOC("video_extractor.batch_existing_output")) + ": " + core::path_to_utf8(image));
+            try {
+                write_image();
+                write_sidecar(mask);
+            } catch (...) {
+                std::error_code cleanup_error;
+                core::native_fs::remove(mask, cleanup_error);
+                if (cleanup_error)
+                    LOG_WARN("Cannot remove partial mask '{}': {}", core::path_to_utf8(mask), cleanup_error.message());
+                core::native_fs::remove(image, cleanup_error);
+                if (cleanup_error)
+                    LOG_WARN("Cannot remove partial image '{}': {}", core::path_to_utf8(image), cleanup_error.message());
+                throw;
+            }
+        };
 
         if (impl_->kind == CaptureSourceKind::Video && !impl_->clips.empty()) {
             const bool multi_clip = impl_->clips.size() > 1;
@@ -1162,7 +1254,7 @@ namespace lfs::slam {
                 if (split != impl_->split_video_tracks.end())
                     Impl::validateSplitVideoSource(split->second);
             }
-            core::native_fs::create_directories(output_dir);
+            make_output_directories();
             const auto export_resolved_colors = impl_->resolvedColorTable(resolved_color);
 
             for (size_t ci = 0; ci < impl_->clips.size(); ++ci) {
@@ -1180,7 +1272,8 @@ namespace lfs::slam {
                                     ? std::format("frame_{:06}_lens{}{}", fid, lens + 1, ext)
                                     : std::format("frame_{:06}{}", fid, ext);
                     }
-                    core::save_image_u8(output_dir / fname, rgb, jpeg_quality);
+                    const auto image = images / fname;
+                    write_pair(image, [&] { core::save_image_u8(image, rgb, jpeg_quality); }, [&](const auto& mask) { write_mask(lens, fid, mask, static_cast<int>(rgb.shape()[1]), static_cast<int>(rgb.shape()[0])); });
                     ++res.written_frames;
                     ++done;
                     if (progress)
@@ -1214,19 +1307,23 @@ namespace lfs::slam {
                     }
                     continue;
                 }
+                const auto probe = impl_->video_probes.find(clip.path);
+                const bool panorama = impl_->assume_equirectangular ||
+                                      (probe != impl_->video_probes.end() &&
+                                       probe->second->metadata.report.value("equirectangular_tracking", false));
                 const size_t stream_count = impl_->packed_fisheye ? 1 : nlenses;
                 for (size_t l = 0; l < stream_count; ++l) {
                     if (cancel && cancel())
-                        break;
+                        return res;
                     std::vector<NativeFrameRequest> reqs;
                     reqs.reserve(by_clip[ci].size());
                     for (const size_t fi : by_clip[ci]) {
                         if (fi < frameCount(l)) {
                             const size_t local_frame = fi >= clip.start_frame ? (fi - clip.start_frame) : 0;
-                            const double local_t = impl_->exact_video_times ? frameTime(l, fi) - clip.start_time
-                                                                            : double(local_frame) / std::max(1e-3, clip.fps);
+                            const double local_t = clip.exact_video_times ? frameTime(l, fi) - clip.start_time
+                                                                          : double(local_frame) / std::max(1e-3, clip.fps);
                             reqs.push_back({uint64_t(fi), local_t, std::numeric_limits<int64_t>::min(),
-                                            impl_->exact_video_times});
+                                            clip.exact_video_times, panorama});
                         }
                     }
                     const int clip_stream =
@@ -1234,11 +1331,17 @@ namespace lfs::slam {
                                                        : (l < impl_->video_stream_indices.size() ? impl_->video_stream_indices[l] : -1);
                     const std::optional<int> stream_opt =
                         clip_stream >= 0 ? std::optional<int>(clip_stream) : std::nullopt;
+                    if (reqs.empty())
+                        continue;
+                    const size_t expected = done + reqs.size() * (impl_->packed_fisheye ? nlenses : 1);
+                    std::stop_source stop;
                     extractNativeVideoFrames(
                         clip.path, stream_opt, VideoColorMatrix::SoftwareDefault, std::move(reqs),
                         [&](uint64_t fid, const core::Tensor& rgb) {
-                            if ((cancel && cancel()) || !rgb.is_valid())
+                            if (cancel && cancel()) {
+                                stop.request_stop();
                                 return;
+                            }
                             if (!impl_->packed_fisheye) {
                                 write_frame(fid, l, rgb);
                                 return;
@@ -1248,13 +1351,15 @@ namespace lfs::slam {
                             for (size_t lens = 0; lens < nlenses; ++lens)
                                 write_frame(fid, lens, views[lens].contiguous());
                         },
-                        {}, false, false, resolved_color, export_resolved_colors);
+                        stop.get_token(), false, false, resolved_color, export_resolved_colors);
+                    if (require_complete && done != expected && !(cancel && cancel()))
+                        throw std::runtime_error(std::format("{} ({})", LOC("capture.err_export_incomplete"), l + 1));
                 }
             }
             return res;
         }
 
-        core::native_fs::create_directories(output_dir);
+        make_output_directories();
         const bool want_png = (format == "png" || format == "PNG");
         for (const size_t fi : selected) {
             if (cancel && cancel())
@@ -1263,18 +1368,25 @@ namespace lfs::slam {
                 if (fi >= frameCount(l))
                     continue;
                 const auto encoded = readEncoded(l, fi);
-                if (encoded.empty())
+                if (encoded.empty()) {
+                    if (require_complete)
+                        throw std::runtime_error(std::format("{} ({}/{})", LOC("capture.err_export_read_frame"), fi, l + 1));
                     continue;
+                }
                 const auto fname = nlenses > 1
                                        ? std::format("rig_{:06}_lens{}{}", fi, l + 1, want_png ? ".png" : ".jpg")
                                        : std::format("frame_{:06}{}", fi, want_png ? ".png" : ".jpg");
-                const auto out_path = output_dir / fname;
+                const auto out_path = images / fname;
                 if (!want_png && impl_->kind == CaptureSourceKind::TersusMcap) {
-                    std::ofstream out(lfs::core::native_fs::native_path(out_path), std::ios::binary);
-                    if (!out)
-                        throw std::runtime_error("Cannot write exported frame: " + core::path_to_utf8(out_path));
-                    out.write(reinterpret_cast<const char*>(encoded.data()),
-                              static_cast<std::streamsize>(encoded.size()));
+                    write_pair(out_path, [&] {
+                        std::ofstream out(lfs::core::native_fs::native_path(out_path), std::ios::binary);
+                        out.write(reinterpret_cast<const char*>(encoded.data()),
+                                  static_cast<std::streamsize>(encoded.size()));
+                        out.close();
+                        if (!out)
+                            throw std::runtime_error("Cannot write exported frame: " + core::path_to_utf8(out_path)); }, [&](const auto& mask) {
+                        const auto [w, h, channels] = core::probe_image_info(out_path);
+                        write_mask(l, fi, mask, w, h); });
                 } else {
                     auto [ptr, w, h, c] = core::load_image_from_memory(encoded.data(), encoded.size());
                     if (ptr && w > 0 && h > 0 && c >= 3) {
@@ -1290,9 +1402,13 @@ namespace lfs::slam {
                             }
                         }
                         core::free_image(ptr);
-                        core::save_image_u8(out_path, t, jpeg_quality);
-                    } else if (ptr) {
-                        core::free_image(ptr);
+                        write_pair(out_path, [&] { core::save_image_u8(out_path, t, jpeg_quality); }, [&](const auto& mask) { write_mask(l, fi, mask, w, h); });
+                    } else {
+                        if (ptr)
+                            core::free_image(ptr);
+                        if (require_complete)
+                            throw std::runtime_error(std::format("{} ({}/{})", LOC("capture.err_export_read_frame"), fi, l + 1));
+                        continue;
                     }
                 }
                 ++res.written_frames;
@@ -1594,7 +1710,7 @@ namespace lfs::slam {
                         vopts.resolved_colors = resolved_colors;
                         vopts.preview_max_width = decode_width;
                         vopts.read_motion_metadata = false;
-                        vopts.use_demux_timeline = impl.exact_video_times;
+                        vopts.use_demux_timeline = clip.exact_video_times;
                         const size_t stream_slot = impl.packed_fisheye ? 0 : req.lens;
                         const int clip_stream =
                             stream_slot < clip.stream_indices.size()
@@ -1623,7 +1739,7 @@ namespace lfs::slam {
                                 return;
                             }
                             const size_t local_frame = src_idx >= clip.start_frame ? (src_idx - clip.start_frame) : 0;
-                            const double target_t = impl.exact_video_times
+                            const double target_t = clip.exact_video_times
                                                         ? source->frameTime(req.lens, src_idx) - clip.start_time
                                                         : double(local_frame) / std::max(1e-3, clip.fps);
 
@@ -1638,7 +1754,7 @@ namespace lfs::slam {
                                               target_t, e.what());
                                 }
                                 const double min_ts =
-                                    impl.exact_video_times ? target_t : std::max(0.0, target_t - 0.002);
+                                    clip.exact_video_times ? target_t : std::max(0.0, target_t - 0.002);
                                 if (video.next(vframe, min_ts)) {
                                     current_ts = vframe.timestamp;
                                     auto rgb = vframe.preview_rgb.is_valid() ? vframe.preview_rgb : vframe.rgb;

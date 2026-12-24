@@ -25,6 +25,9 @@ class _PanelSpec:
     style: str = ""
     has_poll: bool = False
     has_draw: bool = False
+    companion_dock: str = ""
+    companion_preview: str = ""
+    hide_on_tab_close: bool = False
 
 
 # Keep the registration contract in one place. The implementation classes use
@@ -89,6 +92,7 @@ PANEL_SPECS = {
         "lfs_plugins.capture.rail_panel", "CaptureRailPanel", "lfs.capture_rail",
         "Capture", "MAIN_PANEL_TAB", 25, "rmlui/capture_rail.rml", "FILL",
         (360, 0), options=(),
+        companion_dock="lfs.capture_timeline", companion_preview="lfs.capture_preview",
     ),
     "capture_timeline": _PanelSpec(
         "lfs_plugins.capture.timeline_panel", "CaptureTimelinePanel", "lfs.capture_timeline",
@@ -97,6 +101,23 @@ PANEL_SPECS = {
     ),
     "capture_preview": _PanelSpec(
         "lfs_plugins.capture.expanded_preview", "CaptureExpandedPreview", "lfs.capture_preview",
+        "capture.expanded_preview", "FLOATING", 26, "rmlui/capture_expanded_preview.rml",
+        "FILL", (960, 540), options=("DEFAULT_CLOSED", "FILL_VIEWPORT"),
+    ),
+    "frame_extractor_rail": _PanelSpec(
+        "lfs_plugins.capture.rail_panel", "FrameExtractorRailPanel", "lfs.frame_extractor_rail",
+        "video_extractor.short_title", "MAIN_PANEL_TAB", 25, "rmlui/capture_rail.rml", "FILL",
+        (360, 0), options=("DEFAULT_CLOSED",),
+        companion_dock="lfs.frame_extractor_timeline", companion_preview="lfs.frame_extractor_preview",
+        hide_on_tab_close=True,
+    ),
+    "frame_extractor_timeline": _PanelSpec(
+        "lfs_plugins.capture.timeline_panel", "FrameExtractorTimelinePanel", "lfs.frame_extractor_timeline",
+        "video_extractor.short_title", "BOTTOM_DOCK", 25, "rmlui/capture_timeline.rml", "FILL",
+        (1100, 280),
+    ),
+    "frame_extractor_preview": _PanelSpec(
+        "lfs_plugins.capture.expanded_preview", "FrameExtractorExpandedPreview", "lfs.frame_extractor_preview",
         "capture.expanded_preview", "FLOATING", 26, "rmlui/capture_expanded_preview.rml",
         "FILL", (960, 540), options=("DEFAULT_CLOSED", "FILL_VIEWPORT"),
     ),
@@ -145,6 +166,7 @@ PANEL_SPECS = {
 _PANEL_METADATA_FIELDS = (
     "id", "label", "space", "order", "template", "height_mode", "size",
     "options", "update_policy", "update_interval_ms", "style",
+    "companion_dock", "companion_preview", "hide_on_tab_close",
 )
 
 
@@ -165,6 +187,9 @@ def panel_metadata(name, lf):
         "update_policy": spec.update_policy,
         "update_interval_ms": spec.update_interval_ms,
         "style": spec.style,
+        "companion_dock": spec.companion_dock,
+        "companion_preview": spec.companion_preview,
+        "hide_on_tab_close": spec.hide_on_tab_close,
     }
 
 
@@ -367,7 +392,10 @@ def _build_builtin_panel_steps(lf):
         lf.register_class(CaptureTimelinePanel)
         lf.register_class(CaptureHudOverlay)
         _register_lazy_panel(lf, "capture_preview")
+        for panel in ("rail", "timeline", "preview"):
+            _register_lazy_panel(lf, f"frame_extractor_{panel}")
         lf.ui.set_panel_enabled("lfs.capture_timeline", False)
+        lf.ui.set_panel_enabled("lfs.frame_extractor_timeline", False)
         get_controller().ensure_hooks()
 
     def scripts_panel():

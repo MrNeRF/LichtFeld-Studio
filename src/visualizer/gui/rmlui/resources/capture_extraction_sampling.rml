@@ -1,0 +1,28 @@
+<template name="capture-extraction-sampling" content="capture-extraction-sampling-content">
+<head></head>
+<body>
+  <div id="capture-extraction-sampling-content">
+    <div data-if="ex_sequence">
+      <label class="ex-field"><span>@tr:video_extractor.mode</span><select class="control cs-full" data-value="ex_sequence_mode">
+        <option value="all">@tr:capture.density_all</option>
+        <option value="fps">@tr:video_extractor.mode_fps</option>
+        <option value="interval">@tr:video_extractor.mode_interval</option>
+      </select></label>
+      <label class="ex-field" data-if="ex_sequence_mode == 'fps'"><span>@tr:video_extractor.fps_label</span><input type="text" class="control cs-full" data-value="ex_fps"/></label>
+      <label class="ex-field" data-if="ex_sequence_mode == 'interval'"><span>@tr:video_extractor.interval_tooltip</span><input type="text" class="control cs-full" data-value="ex_interval"/></label>
+    </div>
+    <div data-if="ex_video">
+          <label class="ex-field"><span>@tr:video_extractor.mode</span><select class="control cs-full" data-value="ex_mode"><option value="fps">@tr:video_extractor.mode_fps</option><option value="interval">@tr:video_extractor.mode_interval</option></select></label>
+          <label class="ex-field" data-if="ex_mode == 'fps'"><span>@tr:video_extractor.fps_label</span><input type="text" class="control cs-full" data-value="ex_fps"/></label>
+          <label class="ex-field" data-if="ex_mode == 'interval'"><span>@tr:video_extractor.interval_tooltip</span><input type="text" class="control cs-full" data-value="ex_interval"/></label>
+          <label class="ex-toggle"><input type="checkbox" data-checked="ex_sharp"/> <span>@tr:video_extractor.sharpness_filter</span></label>
+          <div data-if="ex_sharp">
+          <label class="ex-field"><span>@tr:video_extractor.sharpness_algorithm</span><select class="control cs-full" data-value="ex_algorithm"><option value="combined">@tr:video_extractor.sharpness_algo_combined</option><option value="tenengrad">@tr:video_extractor.sharpness_algo_tenengrad</option><option value="laplacian">@tr:video_extractor.sharpness_algo_laplacian</option></select></label>
+          <label class="ex-field"><span>@tr:video_extractor.sharpness_mode</span><select class="control cs-full" data-value="ex_strategy"><option value="threshold">@tr:video_extractor.sharpness_mode_threshold</option><option value="window">@tr:video_extractor.sharpness_mode_window</option></select></label>
+          <label class="ex-field" data-if="ex_strategy == 'threshold'"><span>@tr:video_extractor.sharpness_threshold_label</span><input type="text" class="control cs-full" data-value="ex_threshold"/></label>
+          <label class="ex-field" data-if="ex_strategy == 'window'"><span>@tr:video_extractor.sharpness_coverage_label</span><select class="control cs-full" data-value="ex_candidates"><option value="-1">@tr:video_extractor.candidates_auto</option><option value="3">@tr:video_extractor.candidates_fast</option><option value="5">@tr:video_extractor.candidates_balanced</option><option value="10">@tr:video_extractor.candidates_quality</option><option value="20">@tr:video_extractor.candidates_high_quality</option><option value="50">@tr:video_extractor.candidates_very_high</option><option value="0">@tr:video_extractor.candidates_all</option></select></label>
+          </div>
+    </div>
+  </div>
+</body>
+</template>

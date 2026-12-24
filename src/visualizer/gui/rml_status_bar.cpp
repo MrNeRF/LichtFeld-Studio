@@ -542,6 +542,7 @@ namespace lfs::vis::gui {
         bind(store.selection_generation);
         bind(store.mode_text);
         bind(store.slam_progress_state);
+        bind(store.frame_extraction_progress);
         subscriptions_.push_back(store.perf_hud.subscribe([this](const lfs::vis::AppStore::PerfHud& state) {
             setModelBool("gpu_panel_active", model_.gpu_panel_active, state.visible);
             markModelDirty();
@@ -1199,24 +1200,31 @@ namespace lfs::vis::gui {
         const bool training_active =
             content_type == SceneManager::ContentType::Dataset &&
             (training_state == TrainingState::Running || training_state == TrainingState::Paused);
-        const bool show_training =
-            training_active ||
-            (content_type == SceneManager::ContentType::Dataset && training_completed &&
-             !(slam_visible && slam_state.running));
+        const auto extraction_task = lfs::vis::app_store().frame_extraction_progress.get();
+        const float extraction = extraction_task.progress;
+        const bool extracting = extraction_task.active && !training_active && !training_preparation &&
+                                !slam_state.running && !slam_state.paused &&
+                                !(viewer && viewer->isTrainingStartPending());
+        const bool show_training = !extracting && (training_active ||
+                                                   (content_type == SceneManager::ContentType::Dataset && training_completed &&
+                                                    !(slam_visible && slam_state.running)));
         const bool show_slam_mode =
-            !show_training && slam_visible && !(viewer && viewer->isTrainingStartPending());
+            !extracting && !show_training && slam_visible && !(viewer && viewer->isTrainingStartPending());
         const auto slam_pres =
             show_slam_mode
                 ? slamPhasePresentation(slam_state.phase, slam_state.paused, slam_state.state_label, p)
                 : SlamPhasePresentation{};
         const bool show_slam_progress = show_slam_mode && slam_pres.show_progress_bar;
-        const bool show_progress = show_training || show_slam_progress;
+        const bool show_progress = show_training || show_slam_progress || extracting;
 
         std::string mode_rml;
         std::string mode_color;
 
         if (training_preparation || (viewer && viewer->isTrainingStartPending())) {
             mode_rml = LOC("training_panel.preparing_training");
+            mode_color = colorToRml(p.info);
+        } else if (extracting) {
+            mode_rml = LOC("video_extractor.batch_running");
             mode_color = colorToRml(p.info);
         } else if (show_slam_mode) {
             mode_rml = std::format("{} ({})", LOC("status_bar.slam"), LOC(slam_pres.label_key));
@@ -1302,7 +1310,7 @@ namespace lfs::vis::gui {
         }
         const bool training_progress_ready = show_training && tm != nullptr && !training_preparation;
         training_progress_active_ = training_progress_ready;
-        const bool progress_bar_visible = training_progress_ready || show_slam_progress;
+        const bool progress_bar_visible = training_progress_ready || show_slam_progress || extracting;
         setModelBool("show_progress", model_.show_progress, progress_bar_visible);
         setModelBool("progress_interactive", model_.progress_interactive, training_progress_ready);
 
@@ -1312,9 +1320,9 @@ namespace lfs::vis::gui {
             mining_scene_ = {};
         }
 
-        const bool progress_running =
-            (training_progress_ready && training_state == TrainingState::Running) ||
-            (show_slam_progress && slam_state.running && !slam_state.paused);
+        const bool progress_running = extracting ||
+                                      (training_progress_ready && training_state == TrainingState::Running) ||
+                                      (show_slam_progress && slam_state.running && !slam_state.paused);
         const bool progress_paused =
             (training_progress_ready && training_state == TrainingState::Paused) ||
             (show_slam_progress && slam_state.running && slam_state.paused);
@@ -1517,12 +1525,16 @@ namespace lfs::vis::gui {
                            show_eta ? fmtTime(slam_state.estimated_remaining_seconds) : "");
         } else {
             resetSaveStepInteraction();
-            setModelString("progress_width", model_.progress_width, "0%");
-            setModelString("progress_text_left", model_.progress_text_left, "0dp");
-            setProgressWallRml("");
-            setProgressDebrisRml("");
-            mining_scene_ = {};
-            setModelString("progress_text", model_.progress_text, "");
+            if (extracting) {
+                updateProgressVisuals(extraction, 0.0f, std::format("{:.0f}%", extraction * 100.0f));
+            } else {
+                setModelString("progress_width", model_.progress_width, "0%");
+                setModelString("progress_text_left", model_.progress_text_left, "0dp");
+                setProgressWallRml("");
+                setProgressDebrisRml("");
+                mining_scene_ = {};
+                setModelString("progress_text", model_.progress_text, "");
+            }
             setProgressMarkersRml("");
             setModelBool("show_step_metric", model_.show_step_metric, false);
             setModelString("step_value", model_.step_value, "");
