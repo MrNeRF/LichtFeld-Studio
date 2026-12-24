@@ -462,6 +462,79 @@ namespace lfs::training {
             return result;
         }
 
+        // Alpha statistics over `pixels` ([H,W], empty = the whole image). Empty without an alpha plane of that size.
+        std::optional<RenderCoverage> render_coverage(const lfs::core::Tensor& rendered_alpha,
+                                                      const lfs::core::Tensor& pixels,
+                                                      const int height, const int width) {
+            if (!rendered_alpha.is_valid())
+                return std::nullopt;
+            const auto alpha = squeeze_to_hw(rendered_alpha);
+            if (alpha.dtype() != lfs::core::DataType::Float32 ||
+                alpha.shape() != lfs::core::TensorShape({static_cast<size_t>(height), static_cast<size_t>(width)}))
+                return std::nullopt;
+            const auto weights = pixels.is_valid() ? mask_as_float01(pixels) : lfs::core::Tensor{};
+            const float count = weights.is_valid() ? weights.sum().item<float>()
+                                                   : static_cast<float>(alpha.numel());
+            const auto mean = [&](const lfs::core::Tensor& values) {
+                return (weights.is_valid() ? values * weights : values).sum().item<float>() / count;
+            };
+            const auto fraction_below = [&](const float threshold) {
+                return mean(alpha.lt(threshold).to(lfs::core::DataType::Float32));
+            };
+            const float mean_alpha = mean(alpha);
+            if (!std::isfinite(mean_alpha))
+                return std::nullopt;
+            return RenderCoverage{.mean_alpha = mean_alpha,
+                                  .mean_transmittance = std::max(1.0f - mean_alpha, 0.0f),
+                                  .frac_alpha_lt_99 = fraction_below(0.99f),
+                                  .frac_alpha_lt_90 = fraction_below(0.90f)};
+        }
+
+        // Opacity statistics of the live splats from row `first_row` on. Reads the rows in chunks, so the scratch
+        // stays at a few megabytes for any model size.
+        std::optional<SplatOpacityStats> splat_opacity_stats(const lfs::core::SplatData& model, const size_t first_row) {
+            constexpr size_t kChunkRows = size_t{1} << 20;
+            const size_t rows = model.size();
+            const bool has_deleted = model.deleted_mask_matches_size();
+            double live = 0.0, opacity_sum = 0.0, gt_90 = 0.0, gt_99 = 0.0, lt_30 = 0.0;
+            for (size_t begin = first_row; begin < rows; begin += kChunkRows) {
+                const size_t end = std::min(begin + kChunkRows, rows);
+                const auto opacity = model.opacity_raw().slice(0, begin, end).flatten().sigmoid();
+                const auto kept = has_deleted
+                                      ? model.deleted().slice(0, begin, end).logical_not().to(lfs::core::DataType::Float32)
+                                      : lfs::core::Tensor{};
+                const auto total = [&kept](const lfs::core::Tensor& values) {
+                    return static_cast<double>((kept.is_valid() ? values * kept : values).sum().item<float>());
+                };
+                live += kept.is_valid() ? static_cast<double>(kept.sum().item<float>()) : static_cast<double>(end - begin);
+                opacity_sum += total(opacity);
+                gt_90 += total(opacity.gt(0.90f).to(lfs::core::DataType::Float32));
+                gt_99 += total(opacity.gt(0.99f).to(lfs::core::DataType::Float32));
+                lt_30 += total(opacity.lt(0.30f).to(lfs::core::DataType::Float32));
+            }
+            if (!(live > 0.0) || !std::isfinite(opacity_sum))
+                return std::nullopt;
+            return SplatOpacityStats{.mean_opacity = static_cast<float>(opacity_sum / live),
+                                     .frac_gt_90 = static_cast<float>(gt_90 / live),
+                                     .frac_gt_99 = static_cast<float>(gt_99 / live),
+                                     .frac_lt_30 = static_cast<float>(lt_30 / live)};
+        }
+
+        std::optional<RenderCoverage> mean_coverage(const std::vector<RenderCoverage>& views) {
+            if (views.empty())
+                return std::nullopt;
+            const auto mean = [&views](float RenderCoverage::*const member) {
+                double sum = 0.0;
+                for (const auto& view : views)
+                    sum += static_cast<double>(view.*member);
+                return static_cast<float>(sum / static_cast<double>(views.size()));
+            };
+            return RenderCoverage{.mean_alpha = mean(&RenderCoverage::mean_alpha),
+                                  .mean_transmittance = mean(&RenderCoverage::mean_transmittance),
+                                  .frac_alpha_lt_99 = mean(&RenderCoverage::frac_alpha_lt_99),
+                                  .frac_alpha_lt_90 = mean(&RenderCoverage::frac_alpha_lt_90)};
+        }
+
         std::optional<float> mean_of_finite(const std::vector<float>& values) {
             double sum = 0.0;
             size_t count = 0;
@@ -1471,6 +1544,7 @@ namespace lfs::training {
                 csv_file.close();
             }
             aligned_columns_ = aligned_scores;
+            csv_has_rows_ = false;
         } else {
             // Rows appended to an existing file follow its header.
             std::ifstream csv_file;
@@ -1479,7 +1553,15 @@ namespace lfs::training {
                 std::getline(csv_file, header)) {
                 if (header.ends_with('\r'))
                     header.pop_back();
-                aligned_columns_ = header == EvalMetrics::to_csv_header(true);
+                for (const bool aligned : {false, true}) {
+                    for (const bool opacity : {false, true}) {
+                        if (header != EvalMetrics::to_csv_header(aligned, opacity))
+                            continue;
+                        aligned_columns_ = aligned;
+                        opacity_columns_ = opacity;
+                        csv_has_rows_ = csv_file.peek() != std::ifstream::traits_type::eof();
+                    }
+                }
             }
         }
     }
@@ -1515,6 +1597,11 @@ namespace lfs::training {
                 scores["psnr_aligned"] = json_metric(set.psnr_aligned);
                 scores["ssim_aligned"] = json_metric(set.ssim_aligned);
                 scores["lpips_aligned"] = json_metric(set.lpips_aligned);
+            }
+            if (set.coverage) {
+                scores["mean_alpha"] = set.coverage->mean_alpha;
+                scores["light_through"] = set.coverage->mean_transmittance;
+                scores["frac_alpha_lt_99"] = set.coverage->frac_alpha_lt_99;
             }
             if (!set.skipped_reason.empty())
                 scores["skipped_reason"] = set.skipped_reason;
@@ -1562,10 +1649,20 @@ namespace lfs::training {
     void MetricsReporter::add_metrics(const EvalMetrics& metrics) {
         all_metrics_.push_back(metrics);
 
+        // Only the first scored render tells whether there is alpha to report, so its row still sets the header.
+        if (!csv_has_rows_ && !opacity_columns_ && (metrics.coverage || metrics.splat_opacity)) {
+            std::ofstream csv_file;
+            if (lfs::core::open_file_for_write(csv_path_, csv_file)) {
+                csv_file << EvalMetrics::to_csv_header(aligned_columns_, true) << std::endl;
+                opacity_columns_ = true;
+            }
+        }
+        csv_has_rows_ = true;
+
         // Append to CSV immediately
         std::ofstream csv_file;
         if (lfs::core::open_file_for_write(csv_path_, std::ios::app, csv_file)) {
-            csv_file << metrics.to_csv_row(aligned_columns_) << std::endl;
+            csv_file << metrics.to_csv_row(aligned_columns_, opacity_columns_) << std::endl;
             csv_file.close();
         }
     }
@@ -1658,6 +1755,10 @@ namespace lfs::training {
             if (final.depth_absrel && std::isfinite(*final.depth_absrel)) {
                 report_file << "Depth AbsRel: " << *final.depth_absrel << "\n";
             }
+            if (final.coverage)
+                report_file << final.coverage->to_string() << "\n";
+            if (final.splat_opacity)
+                report_file << final.splat_opacity->to_string() << "\n";
             for (const auto& line : final.mask_set_summaries())
                 report_file << line << "\n";
         }
@@ -1687,6 +1788,10 @@ namespace lfs::training {
                         << std::setw(15) << m.num_gaussians << "\n";
             if (!m.alignment_summary.empty())
                 report_file << m.alignment_summary << "\n";
+            if (m.coverage)
+                report_file << "  " << m.coverage->to_string() << "\n";
+            if (m.splat_opacity)
+                report_file << "  " << m.splat_opacity->to_string() << "\n";
         }
 
         report_file.close();
@@ -1799,6 +1904,11 @@ namespace lfs::training {
         EvaluationViewSource source{
             .num_gaussians = static_cast<int>(splatData.size() - noise_rows),
             .depth_is_alpha_accumulated = true};
+        try {
+            source.splat_opacity = splat_opacity_stats(splatData, noise_rows);
+        } catch (const std::exception& e) {
+            LOG_WARN("Eval: splat opacity not summarized ({})", e.what());
+        }
         lfs::core::SplatData* rendered = &splatData_mutable;
         source.render = [&](lfs::core::Camera& reference, lfs::core::Camera& render_camera, const float dilation_scale)
             -> lfs::Result<EvaluationRenderResult> {
@@ -1910,7 +2020,9 @@ namespace lfs::training {
         EvalMetrics result;
         result.num_gaussians = source.num_gaussians;
         result.iteration = iteration;
+        result.splat_opacity = source.splat_opacity;
 
+        std::vector<RenderCoverage> coverage_values;
         std::vector<float> psnr_values, ssim_values, lpips_values, flip_values, normal_values, depth_values;
         std::vector<float> bias_r_values, bias_g_values, bias_b_values;
         std::vector<float> bias_corr_r_values, bias_corr_g_values, bias_corr_b_values;
@@ -2153,6 +2265,13 @@ namespace lfs::training {
                 diagnostic_pool.add(diagnostic_pixels, mse, ssim);
             view.masked = headline_pixels.is_valid();
             evaluated_images++;
+            try {
+                view.coverage = render_coverage(r_output.alpha, headline_pixels, view.height, view.width);
+                if (view.coverage)
+                    coverage_values.push_back(*view.coverage);
+            } catch (const std::exception& e) {
+                LOG_WARN("Eval: alpha coverage of camera '{}' not scored ({})", cam->image_name(), e.what());
+            }
 
             struct MaskSet {
                 std::string_view name;
@@ -2378,7 +2497,8 @@ namespace lfs::training {
                                                      .evaluated_pixel_fraction = view.evaluated_pixel_fraction,
                                                      .psnr_aligned = view.psnr_aligned,
                                                      .ssim_aligned = view.ssim_aligned,
-                                                     .lpips_aligned = view.lpips_aligned};
+                                                     .lpips_aligned = view.lpips_aligned,
+                                                     .coverage = view.coverage};
                 auto& headline_scores = set_scores[static_cast<size_t>(headline)];
                 headline_scores.psnr.push_back(psnr);
                 headline_scores.ssim.push_back(ssim);
@@ -2678,6 +2798,7 @@ namespace lfs::training {
         }
         result.normal_angle_deg = mean_of_finite(normal_values);
         result.depth_absrel = mean_of_finite(depth_values);
+        result.coverage = mean_coverage(coverage_values);
         const auto summarize = [](const MaskSetScores& scores) {
             MaskSetMetrics summary;
             if (!scores.psnr.empty()) {

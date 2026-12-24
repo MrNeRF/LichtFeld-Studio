@@ -944,6 +944,27 @@ namespace lfs::training {
             dataset, SamplerType(dataset_size, sampler_seed), config, aux_config);
     }
 
+    // For each drawn dataset index (every index when `drawn` is empty), how many of the drawn views
+    // show the same photograph: 1 unless the photograph is split into several views.
+    inline std::vector<size_t> photograph_view_counts(const CameraDataset& dataset, std::span<const size_t> drawn = {}) {
+        const size_t n = drawn.empty() ? dataset.size() : drawn.size();
+        const auto split_view = [&](const size_t k) -> const lfs::core::Camera* {
+            const auto* c = dataset.get_camera(drawn.empty() ? k : drawn[k]);
+            return c->is_undistort_prepared() && is_view(c->undistort_params()) ? c : nullptr;
+        };
+        std::unordered_map<int, size_t> per_photograph;
+        for (size_t k = 0; k < n; ++k) {
+            if (const auto* view = split_view(k))
+                ++per_photograph[view->photograph_uid()];
+        }
+        std::vector<size_t> counts(n, 1);
+        for (size_t k = 0; k < n; ++k) {
+            if (const auto* view = split_view(k))
+                counts[k] = per_photograph.at(view->photograph_uid());
+        }
+        return counts;
+    }
+
     // Preserve order when all photographs have equal view counts. In a mixed
     // epoch, give every photograph the same number of draws and each
     // chart of that photograph an equal share of its draws. A non-empty
@@ -958,29 +979,18 @@ namespace lfs::training {
             drawn = every;
         }
         const bool all = drawn.size() == dataset.size();
-        std::unordered_map<int, size_t> counts;
-        const auto count = [&](size_t i) {
-            const auto* c = dataset.get_camera(i);
-            return c->is_undistort_prepared() && is_view(c->undistort_params()) ? counts.at(c->photograph_uid()) : size_t{1};
-        };
-        for (const size_t i : drawn) {
-            const auto* c = dataset.get_camera(i);
-            if (c->is_undistort_prepared() && is_view(c->undistort_params()))
-                ++counts[c->photograph_uid()];
-        }
-        if (counts.empty() && all)
-            return InfiniteRandomSampler(dataset.size(), seed, offset);
+        const auto counts = photograph_view_counts(dataset, drawn);
         size_t draws = 1;
         bool mixed = false;
-        for (const size_t i : drawn) {
-            mixed |= count(i) != count(drawn[0]);
-            draws = std::lcm(draws, count(i));
+        for (const size_t count : counts) {
+            mixed |= count != counts.front();
+            draws = std::lcm(draws, count);
         }
         if (!mixed && all)
             return InfiniteRandomSampler(dataset.size(), seed, offset);
         std::vector<size_t> mapping;
-        for (const size_t i : drawn)
-            mapping.insert(mapping.end(), draws / count(i), i);
+        for (size_t k = 0; k < drawn.size(); ++k)
+            mapping.insert(mapping.end(), draws / counts[k], drawn[k]);
         return InfiniteRandomSampler(std::move(mapping), seed, offset);
     }
 

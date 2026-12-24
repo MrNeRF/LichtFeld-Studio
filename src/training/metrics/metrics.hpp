@@ -27,6 +27,8 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace lfs::io {
@@ -69,6 +71,42 @@ namespace lfs::training {
         bool apply_valid_padding_;
     };
 
+    // How solid a render is over its scored pixels. The transmittance is the light that passes through the whole model.
+    struct RenderCoverage {
+        float mean_alpha = 0.0f;
+        float mean_transmittance = 0.0f;
+        float frac_alpha_lt_99 = 0.0f;
+        float frac_alpha_lt_90 = 0.0f;
+
+        static constexpr std::string_view kCsvColumns = "mean_alpha,mean_transmittance,frac_alpha_lt_99,frac_alpha_lt_90";
+        [[nodiscard]] std::array<float, 4> csv_values() const {
+            return {mean_alpha, mean_transmittance, frac_alpha_lt_99, frac_alpha_lt_90};
+        }
+        [[nodiscard]] std::string to_string() const {
+            return std::format("alpha: mean {:.4f}, light through {:.3f}%, <0.99: {:.2f}%, <0.90: {:.2f}%",
+                               mean_alpha, 100.0f * mean_transmittance, 100.0f * frac_alpha_lt_99,
+                               100.0f * frac_alpha_lt_90);
+        }
+    };
+
+    // Opacity of the live splats of the evaluated model, without deleted rows and noise infill.
+    struct SplatOpacityStats {
+        float mean_opacity = 0.0f;
+        float frac_gt_90 = 0.0f;
+        float frac_gt_99 = 0.0f;
+        float frac_lt_30 = 0.0f;
+
+        static constexpr std::string_view kCsvColumns =
+            "splat_mean_opacity,splat_frac_gt_90,splat_frac_gt_99,splat_frac_lt_30";
+        [[nodiscard]] std::array<float, 4> csv_values() const {
+            return {mean_opacity, frac_gt_90, frac_gt_99, frac_lt_30};
+        }
+        [[nodiscard]] std::string to_string() const {
+            return std::format("splat opacity: mean {:.4f}, >0.90: {:.2f}%, >0.99: {:.2f}%, <0.30: {:.2f}%",
+                               mean_opacity, 100.0f * frac_gt_90, 100.0f * frac_gt_99, 100.0f * frac_lt_30);
+        }
+    };
+
     // Scores of one pixel set listed in eval_mask_report.
     struct MaskSetMetrics {
         std::optional<float> psnr;
@@ -81,6 +119,7 @@ namespace lfs::training {
         std::optional<float> psnr_aligned;
         std::optional<float> ssim_aligned;
         std::optional<float> lpips_aligned;
+        std::optional<RenderCoverage> coverage; // Headline set only
     };
 
     // The scores of every scored pixel set, the headline set's included.
@@ -134,6 +173,7 @@ namespace lfs::training {
         std::optional<float> psnr_aligned;
         std::optional<float> ssim_aligned;
         std::optional<float> lpips_aligned;
+        std::optional<RenderCoverage> coverage; // Of the headline pixels; empty for renders without alpha
     };
 
     struct EvalMetrics {
@@ -164,6 +204,8 @@ namespace lfs::training {
         std::optional<float> ssim_aligned;
         std::optional<float> lpips_aligned;
         std::string alignment_summary;
+        std::optional<RenderCoverage> coverage; // Mean over the views
+        std::optional<SplatOpacityStats> splat_opacity;
 
         [[nodiscard]] std::string to_string() const {
             if (cancelled) {
@@ -194,6 +236,10 @@ namespace lfs::training {
             if (depth_absrel && std::isfinite(*depth_absrel)) {
                 ss << ", depth_absrel: " << *depth_absrel;
             }
+            if (coverage)
+                ss << ", " << coverage->to_string();
+            if (splat_opacity)
+                ss << ", " << splat_opacity->to_string();
             return ss.str();
         }
 
@@ -224,13 +270,15 @@ namespace lfs::training {
             return lines;
         }
 
-        // The aligned scores are appended last, so the columns before them keep their positions.
-        static std::string to_csv_header(const bool aligned = false) {
+        // The aligned scores and then the opacity columns are appended last, so the columns before them keep their
+        // positions.
+        static std::string to_csv_header(const bool aligned = false, const bool opacity = false) {
             return std::string("iteration,psnr,ssim,lpips,time_per_image,num_gaussians,normal_angle_deg,depth_absrel,bias_r,bias_g,bias_b,bias_corr_r,bias_corr_g,bias_corr_b,flip") +
-                   (aligned ? ",psnr_aligned,ssim_aligned,lpips_aligned" : "");
+                   (aligned ? ",psnr_aligned,ssim_aligned,lpips_aligned" : "") +
+                   (opacity ? std::format(",{},{}", RenderCoverage::kCsvColumns, SplatOpacityStats::kCsvColumns) : "");
         }
 
-        [[nodiscard]] std::string to_csv_row(const bool aligned = false) const {
+        [[nodiscard]] std::string to_csv_row(const bool aligned = false, const bool opacity = false) const {
             std::stringstream ss;
             ss << iteration << ","
                << std::fixed << std::setprecision(6)
@@ -260,6 +308,19 @@ namespace lfs::training {
                     if (score && std::isfinite(*score))
                         ss << *score;
                 }
+            }
+            if (opacity) {
+                const auto append = [&ss](const auto& stats) {
+                    using Stats = typename std::remove_cvref_t<decltype(stats)>::value_type;
+                    const auto values = stats.value_or(Stats{}).csv_values();
+                    for (const float value : values) {
+                        ss << ",";
+                        if (stats)
+                            ss << value;
+                    }
+                };
+                append(coverage);
+                append(splat_opacity);
             }
             return ss.str();
         }
@@ -371,6 +432,7 @@ namespace lfs::training {
         std::filesystem::path image_dir;                                   // Where images are saved; empty = <output>/eval_step_<iteration>
         std::array<std::string, 2> image_labels{"Ground Truth", "Render"}; // Captions in saved images, left first
         bool report_scores = true;                                         // False: only the caller sees the scores, not the report or the GUI
+        std::optional<SplatOpacityStats> splat_opacity;                    // Of the rendered model, for the report
     };
 
     [[nodiscard]] lfs::Error evaluation_error(std::string detail, lfs::core::SourceSite site);
@@ -435,7 +497,7 @@ namespace lfs::training {
     // Metrics reporter class
     class MetricsReporter {
     public:
-        // `aligned_scores` adds the aligned score columns to a new metrics.csv; an existing file keeps its columns.
+        // `aligned_scores` adds the aligned score columns to a new metrics.csv; a file with rows keeps its columns.
         explicit MetricsReporter(const std::filesystem::path& output_dir, bool aligned_scores = false);
 
         void add_metrics(const EvalMetrics& metrics);
@@ -456,6 +518,8 @@ namespace lfs::training {
         const std::filesystem::path txt_path_;
         const std::filesystem::path per_image_path_;
         bool aligned_columns_ = false;
+        bool opacity_columns_ = false;
+        bool csv_has_rows_ = true;
     };
 
     // Main evaluator class that handles all metrics computation and visualization

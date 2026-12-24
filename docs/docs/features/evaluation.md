@@ -54,6 +54,8 @@ A caption band above each row names its two images, for example `Ground Truth, M
 
 `metrics.csv` has the columns `iteration, psnr, ssim, lpips, time_per_image, num_gaussians, normal_angle_deg, depth_absrel, bias_r, bias_g, bias_b, bias_corr_r, bias_corr_g, bias_corr_b, flip`. Columns without a value are left empty. With calibration correction on (the default; see [Refine camera poses](../cli.md#refine-camera-poses)), the columns `psnr_aligned, ssim_aligned, lpips_aligned` follow: the headline scores after aligning each render onto its photograph. The scores before them stay the plain ones. Each image's evaluation in `per_image_metrics.json` then has the same three fields, inside the headline set's object with `--eval-mask-report`.
 
+The last eight columns tell how solid the model is: `mean_alpha, mean_transmittance, frac_alpha_lt_99, frac_alpha_lt_90` for the renders and `splat_mean_opacity, splat_frac_gt_90, splat_frac_gt_99, splat_frac_lt_30` for the splats (see [Metrics](#metrics)). All are fractions in [0, 1]. The log and `metrics_report.txt` print the same numbers, everything except the two means as a percentage. Each image's evaluation in `per_image_metrics.json` has `mean_alpha`, `light_through` (its transmittance) and `frac_alpha_lt_99`, inside the headline set's object with `--eval-mask-report`. A `metrics.csv` that already has rows keeps its columns, so a run resumed into an older output folder shows these numbers only in the other files and the log.
+
 `per_image_metrics.json` maps each image name to its size and a list of evaluations:
 
 ```json
@@ -69,6 +71,9 @@ A caption band above each row names its two images, for example `Ground Truth, M
         "ssim": 0.812,
         "lpips": 0.184,
         "flip": 0.093,
+        "mean_alpha": 0.997,
+        "light_through": 0.003,
+        "frac_alpha_lt_99": 0.041,
         "masked": true,
         "bit_depth": 8,
         "evaluated_pixel_fraction": 0.62,
@@ -88,6 +93,8 @@ With `--eval-mask-report`, every listed pixel set has its own object in the eval
 - **PSNR** and **SSIM** measure pixel and structural agreement. Higher is better.
 - **LPIPS** compares deep features and follows perceived similarity more closely. Lower is better. The weights are downloaded on first use; `--no-download` disables that.
 - **FLIP** estimates how different the two images look when flipped between on a display, per pixel, in [0, 1]. Lower is better. It uses the published LDR-FLIP model for a 0.7 m wide 3840 pixel display viewed from 0.7 m (67 pixels per degree) and treats pixel values as sRGB. The error map uses the magma colour scale: black is no visible difference.
+- **Alpha** is the opacity of the rendered pixels, averaged over the pixels PSNR is measured on and then over the images. `mean_transmittance` is 1 − alpha, the light that passes through the whole model. `frac_alpha_lt_99` and `frac_alpha_lt_90` are the shares of pixels with an alpha below 0.99 and 0.90. Surfaces that should be solid have an alpha near 1; open sky or a removed background lowers it, so compare runs on the same pixels.
+- **Splat opacity** describes the splats themselves, whatever the views show: `splat_mean_opacity` is their mean opacity, `splat_frac_gt_90` and `splat_frac_gt_99` are the shares above 0.90 and 0.99, and `splat_frac_lt_30` is the share below 0.30. Deleted splats and noise infill are not counted.
 
 ## Evaluation masks
 
