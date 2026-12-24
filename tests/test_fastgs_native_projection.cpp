@@ -618,6 +618,116 @@ namespace {
         }
     }
 
+    // A scaled render covers the whole view with fewer pixels. Taking the camera-sized mask's top-left corner for it has
+    // the right shape and the wrong pixels.
+    TEST(FastGSNativeLens, ValidityOfScaledRendersCoversTheWholeLensCircle) {
+        constexpr int n = 512;
+        for (const auto m : {CameraModelType::FISHEYE, CameraModelType::PINHOLE}) {
+            auto cam = make_camera(m, {-.08f}, {}, 180, 180, 256, 256, n, n, Device::CUDA);
+            auto model = single_gaussian({0, 0, 1}, 1.f, 1.f);
+            auto bg = Tensor::zeros({3}, Device::CUDA);
+            // One render at a time may hold the rasterizer arena, so each context ends here.
+            const auto render_validity = [&](std::array<int, 4> tile, int full_w, int full_h, DataType dtype = DataType::UInt8) {
+                auto result = fast_rasterize_forward(cam, model, bg, tile[0], tile[1], tile[2], tile[3], false, {}, false, true,
+                                                     1.f, false, nullptr, false, full_w, full_h);
+                if (!result)
+                    throw std::runtime_error(lfs::format_for_developer(result.error()));
+                const auto& ctx = result->second;
+                EXPECT_EQ(ctx.full_width, full_w > 0 ? full_w : n);
+                EXPECT_EQ(ctx.full_height, full_h > 0 ? full_h : n);
+                return std::pair{native_render_validity(cam, ctx, nullptr, dtype), ctx.forward_ctx.lens};
+            };
+
+            const auto [unscaled, lens] = render_validity({}, 0, 0);
+            const auto full_mask = native_lens_validity(cam, lens, nullptr);
+            EXPECT_EQ(unscaled.data_ptr(), full_mask.data_ptr());
+            const auto full = full_mask.cpu().to_vector_uint8();
+            const double limit = lens.domain_limit, circle = 180.0 * limit * (1.0 - 0.08 * limit * limit);
+
+            for (const int factor : {2, 4}) {
+                SCOPED_TRACE(factor);
+                const int size = n / factor;
+                std::vector<uint8_t> expected(static_cast<size_t>(size) * size, 1);
+                int cropped_differently = 0;
+                for (int y = 0; y < size; ++y)
+                    for (int x = 0; x < size; ++x) {
+                        auto& valid = expected[static_cast<size_t>(y) * size + x];
+                        for (int i = 0; i < factor * factor; ++i)
+                            valid &= full[static_cast<size_t>(y * factor + i / factor) * n + x * factor + i % factor];
+                        cropped_differently += valid != full[static_cast<size_t>(y) * n + x];
+                    }
+                ASSERT_GT(cropped_differently, size * size / 10);
+
+                const auto gate = render_validity({}, size, size).first;
+                ASSERT_TRUE(gate.dtype() == DataType::UInt8 && gate.is_contiguous() &&
+                            gate.shape() == TensorShape({size_t(size), size_t(size)}));
+                const auto values = gate.cpu().to_vector_uint8();
+                EXPECT_EQ(values, expected);
+                // Later renders of this size reuse the mask instead of filtering the camera's again.
+                EXPECT_EQ(render_validity({}, size, size).first.data_ptr(), gate.data_ptr());
+                // The lens circle keeps its centre and shrinks with the render.
+                int off_circle = 0;
+                for (int i = 0; i < size * size; ++i) {
+                    const double r = std::hypot(i % size + 0.5 - size / 2.0, i / size + 0.5 - size / 2.0);
+                    if (std::abs(r - circle / factor) > 1.5)
+                        off_circle += (r < circle / factor) != (values[i] != 0);
+                }
+                EXPECT_EQ(off_circle, 0);
+                const auto weights = render_validity({}, size, size, DataType::Float32).first.cpu().to_vector();
+                EXPECT_TRUE(std::ranges::equal(weights, expected, {}, {}, [](uint8_t v) { return static_cast<float>(v); }));
+
+                // A tile of the scaled render takes its part of the scaled mask.
+                const int x0 = size / 2 + 16, y0 = 16, tile_w = size / 4, tile_h = size / 2;
+                const auto tile = render_validity({x0, y0, tile_w, tile_h}, size, size).first.cpu().to_vector_uint8();
+                ASSERT_EQ(tile.size(), static_cast<size_t>(tile_w) * tile_h);
+                int tile_diff = 0;
+                for (int i = 0; i < tile_w * tile_h; ++i)
+                    tile_diff += tile[i] != expected[static_cast<size_t>(y0 + i / tile_w) * size + x0 + i % tile_w];
+                EXPECT_EQ(tile_diff, 0);
+            }
+
+            // Sizes that do not divide the camera's: a pixel counts only if everything under it is valid.
+            const auto odd = render_validity({}, 171, 127).first.cpu().to_vector_uint8();
+            ASSERT_EQ(odd.size(), size_t{171} * 127);
+            int wrongly_valid = 0;
+            for (int y = 0; y < 127; ++y)
+                for (int x = 0; x < 171; ++x)
+                    for (int v = y * n / 127; odd[static_cast<size_t>(y) * 171 + x] && v < ((y + 1) * n + 126) / 127; ++v)
+                        for (int u = x * n / 171; u < ((x + 1) * n + 170) / 171; ++u)
+                            wrongly_valid += full[static_cast<size_t>(v) * n + u] == 0;
+            EXPECT_EQ(wrongly_valid, 0);
+            EXPECT_EQ(odd[static_cast<size_t>(63) * 171 + 85], 1);
+        }
+    }
+
+    // The forward reserves the backward's optional helpers on request only: a frame that cannot hold them must fail
+    // there, where training retries, and frames without them must not grow.
+    TEST(FastGSNativeRender, ForwardReservesOptionalBackwardHelpersOnRequest) {
+        const auto aligned = [](size_t bytes) { return (bytes + 255) / 256 * 256; };
+        auto bg = Tensor::zeros({3}, Device::CUDA);
+        for (const int sh_degree : {0, 3}) {
+            SCOPED_TRACE(sh_degree);
+            auto cam = gpu_camera(kFisheye);
+            auto model = make_ring_splats(4096, sh_degree);
+            const auto reserved = [&](bool color_mean, bool edge) {
+                auto result = fast_rasterize_forward(cam, model, bg, 0, 0, 0, 0, false, {}, false, true, 1.f, false, nullptr,
+                                                     false, 0, 0, color_mean, edge);
+                if (!result)
+                    throw std::runtime_error(lfs::format_for_developer(result.error()));
+                const auto& ctx = result->second.forward_ctx;
+                return std::pair{fast_lfs::rasterization::phase_memory(ctx).backward_scratch_bytes,
+                                 static_cast<size_t>(ctx.n_visible)};
+            };
+            const auto [base, n_visible] = reserved(false, false);
+            ASSERT_GT(n_visible, 0u);
+            const size_t color_mean = sh_degree > 0 ? aligned(n_visible * 3 * sizeof(float)) : 0;
+            const size_t edge = aligned(n_visible * sizeof(float));
+            EXPECT_EQ(reserved(true, false).first, base + color_mean);
+            EXPECT_EQ(reserved(false, true).first, base + edge);
+            EXPECT_EQ(reserved(true, true).first, base + color_mean + edge);
+        }
+    }
+
     TEST(FastGSNativeRender, FilteringModesAndGutParity) {
         const auto sum_a = [](const Render& r) { return std::accumulate(r.alpha.begin(), r.alpha.end(), 0.0); };
         for (const auto lt : kNativeLenses) {

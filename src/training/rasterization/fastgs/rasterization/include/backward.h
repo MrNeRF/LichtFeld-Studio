@@ -13,6 +13,9 @@
 
 namespace fast_lfs::rasterization {
 
+    struct GradGeom;
+    struct GradColor;
+
     // Compare the runtime-generic and settings-specialized preprocess kernels in tests.
     void set_force_generic_preprocess_for_testing(bool force) noexcept;
     [[nodiscard]] bool force_generic_preprocess_for_testing() noexcept;
@@ -37,6 +40,7 @@ namespace fast_lfs::rasterization {
         char* per_primitive_buffers_blob,
         char* per_tile_buffers_blob,
         const uint* sorted_primitive_indices,
+        bool sorted_indices_are_work_indices,
         const unsigned char* contributor_masks,
         const uint* contributor_positions,
         std::uint8_t* primitive_touched,
@@ -46,14 +50,14 @@ namespace fast_lfs::rasterization {
         const uint* active_block_ids,
         const int n_active_blocks,
         char* sparse_rebound_blob,
-        float* grad_opacity_helper,
-        float3* grad_color_helper,
-        float3* grad_color_mean_helper,
-        float2* grad_mean2d_helper,
-        float3* grad_conic_helper,
+        bool rebound_already_cleared,
+        GradGeom* grad_geom_helper,
+        GradColor* grad_color_helper,
         float* grad_depth_helper,
+        float* grad_edge_helper,
+        float3* grad_color_mean_helper,
         float3* grad_depth_plane_helper,
-        float3* grad_normal_helper,  // [N] or nullptr, required when grad_normal != nullptr
+        float3* grad_normal_helper,  // [N_vis] or nullptr, required when grad_normal != nullptr
         float4* grad_w2c,            // [4] rows or nullptr; dL/d(w2c) rows 0-2 are added
         float3* grad_cam_position,   // [1] or nullptr, required with grad_w2c; dL/d(cam_position) is added
         float* densification_weight, // [N] or nullptr

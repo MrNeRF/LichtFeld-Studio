@@ -8,9 +8,50 @@
 #include "kernels_backward.cuh"
 #include "utils.h"
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <mutex>
 #include <type_traits>
 
 namespace fast_lfs::rasterization::detail {
+
+    namespace {
+        struct LazyGeomModeEntry {
+            const uint16_t* ptr = nullptr;
+            bool lazy_means = false;
+        };
+
+        std::mutex g_sparse_state_mutex;
+        std::array<LazyGeomModeEntry, 8> g_lazy_geom_modes{};
+        size_t g_lazy_geom_next = 0;
+
+        [[nodiscard]] bool lookup_and_set_lazy_geom_mode(const uint16_t* ptr, const bool new_mode) {
+            if (!ptr)
+                return false;
+            const std::lock_guard<std::mutex> lock(g_sparse_state_mutex);
+            for (auto& entry : g_lazy_geom_modes) {
+                if (entry.ptr == ptr) {
+                    const bool prev = entry.lazy_means;
+                    entry.lazy_means = new_mode;
+                    return prev;
+                }
+            }
+            g_lazy_geom_modes[g_lazy_geom_next] = LazyGeomModeEntry{ptr, new_mode};
+            g_lazy_geom_next = (g_lazy_geom_next + 1u) % g_lazy_geom_modes.size();
+            return false;
+        }
+
+        [[nodiscard]] bool query_lazy_geom_mode(const uint16_t* ptr) {
+            if (!ptr)
+                return false;
+            const std::lock_guard<std::mutex> lock(g_sparse_state_mutex);
+            for (const auto& entry : g_lazy_geom_modes) {
+                if (entry.ptr == ptr)
+                    return entry.lazy_means;
+            }
+            return false;
+        }
+    } // namespace
 
     void launch_sparse_backward(const SparseBackwardArgs& args) {
         const uint n_blocks = args.rebound.n_blocks;
@@ -38,6 +79,34 @@ namespace fast_lfs::rasterization::detail {
                                      ? static_cast<uint>(std::max(args.n_active_blocks, 0))
                                      : full_grid;
 
+        const bool has_geom_last_step =
+            args.fused_adam.geom_last_step != nullptr &&
+            args.fused_adam.geom_last_step_n >= args.n_primitives &&
+            args.fused_adam.step_seed > 1u;
+        const bool lazy_means =
+            has_geom_last_step && args.fused_adam.mrnf_fold.hold_invisible_means;
+        const bool was_lazy_means =
+            lookup_and_set_lazy_geom_mode(args.fused_adam.geom_last_step, lazy_means);
+        if (was_lazy_means && !lazy_means &&
+            args.fused_adam.geom_last_step != nullptr && args.fused_adam.step_seed > 1u) {
+            kernels::backward::SparseInvisGeomArgs flush_geom{};
+            flush_geom.means = args.fused_adam.means;
+            flush_geom.means.hold_invisible = true;
+            flush_geom.sh0 = args.fused_adam.sh0;
+            flush_geom.rotation = args.fused_adam.rotation;
+            flush_geom.geom_last_step = args.fused_adam.geom_last_step;
+            flush_geom.geom_last_step_n = args.fused_adam.geom_last_step_n;
+            flush_geom.step_seed = args.fused_adam.step_seed - 1u;
+            flush_geom.beta1 = args.fused_adam.beta1;
+            flush_geom.beta2 = args.fused_adam.beta2;
+            flush_geom.eps = args.fused_adam.eps;
+            flush_geom.dc_reg_weight = args.fused_adam.dc_reg_weight;
+            flush_geom.lazy_means = true;
+            kernels::backward::flush_lazy_geom_cu<<<full_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
+                static_cast<uint>(args.n_primitives), flush_geom);
+            LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.flush_lazy_geom_transition");
+        }
+
         // Step 1: sparse SH-rest view-dir backward + lazy 8-bit joint Adam (warp-coalesced).
         if (args.active_sh_bases > 1 && sparse_grid > 0u) {
             kernels::backward::SparseShAdamArgs sh_adam{};
@@ -64,7 +133,7 @@ namespace fast_lfs::rasterization::detail {
                         <<<sparse_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
                             args.means, args.sh_coefficients_rest, args.cam_position, args.active_block_flag,
                             args.active_block_ids, args.primitive_work_indices, args.primitive_touched,
-                            args.projected, args.grad_color_helper, args.grad_color_mean_helper,
+                            args.projected_attrs, args.grad_color_helper, args.grad_color_mean_helper,
                             static_cast<uint>(args.n_primitives),
                             args.sh_layout_slots, sh_adam, args.rebound,
                             args.shN_value_bounds, args.shN_value_n_cells, args.shN_value_bits);
@@ -74,7 +143,7 @@ namespace fast_lfs::rasterization::detail {
                         <<<sparse_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
                             args.means, args.sh_coefficients_rest, args.cam_position, args.active_block_flag,
                             args.active_block_ids, args.primitive_work_indices, args.primitive_touched,
-                            args.projected, args.grad_color_helper, args.grad_color_mean_helper,
+                            args.projected_attrs, args.grad_color_helper, args.grad_color_mean_helper,
                             static_cast<uint>(args.n_primitives),
                             args.sh_layout_slots, sh_adam, args.rebound,
                             args.shN_value_bounds, args.shN_value_n_cells, args.shN_value_bits);
@@ -102,10 +171,14 @@ namespace fast_lfs::rasterization::detail {
             args.fused_adam.scale_reg_loss_out != nullptr ||
             args.fused_adam.erank_reg_loss_out != nullptr;
 
+        const kernels::backward::SparseElongationArgs sparse_elongation =
+            kernels::backward::make_sparse_elongation_args(args.fused_adam.elongation);
+
         // Step 2: visible geometry + sh0 backward & lazy 16-bit joint Adam (warp-coalesced).
         {
             kernels::backward::SparseGeomAdamArgs geom_adam{};
             geom_adam.means = args.fused_adam.means;
+            geom_adam.means.hold_invisible = args.fused_adam.mrnf_fold.hold_invisible_means;
             geom_adam.sh0 = args.fused_adam.sh0;
             geom_adam.scaling = args.fused_adam.scaling;
             geom_adam.rotation = args.fused_adam.rotation;
@@ -122,7 +195,7 @@ namespace fast_lfs::rasterization::detail {
             geom_adam.scale_reg_normalizer = args.fused_adam.scale_reg_normalizer;
             geom_adam.erank_reg_weight = args.fused_adam.erank_reg_weight;
             geom_adam.flatten_reg_weight = args.fused_adam.flatten_reg_weight;
-            geom_adam.vis_weight = args.mrnf_vis_weight;
+            geom_adam.vis_weight = (args.densification_type == DensificationType::MRNF) ? args.densification_weight : nullptr;
             geom_adam.inv_hw = args.inv_hw;
             geom_adam.vis_opacity_entropy_reg_weight = args.fused_adam.vis_opacity_entropy_reg_weight;
             geom_adam.sky_nullspace_reg_weight = args.fused_adam.sky_nullspace_reg_weight;
@@ -161,21 +234,32 @@ namespace fast_lfs::rasterization::detail {
             geom_adam.ray_depth_lr = args.fused_adam.ray_depth_lr;
             geom_adam.ray_depth_mean_lr = args.fused_adam.ray_depth_mean_lr;
             geom_adam.ray_depth_far_limit = args.fused_adam.ray_depth_far_limit;
+            geom_adam.edge_score_out = args.edge_score_out;
+            geom_adam.blend_peak_out = args.blend_peak_out;
+            geom_adam.blend_dens_weight_out =
+                (args.effective_blend_dens_type == DensificationType::MRNF) ? args.densification_weight : nullptr;
+            geom_adam.blend_dens_error_out =
+                (args.effective_blend_dens_type != DensificationType::None) ? args.densification_error : nullptr;
+            geom_adam.use_gs_vis_weight = (args.effective_blend_dens_type == DensificationType::MRNF);
+            geom_adam.lazy_means = lazy_means;
             geom_adam.mrnf_fold = args.fused_adam.mrnf_fold;
             geom_adam.mrnf_noise = args.fused_adam.mrnf_noise;
+            geom_adam.elongation = sparse_elongation;
 
-            auto launch_sparse_geom = [&]<bool MIP_FILTER, bool HAS_COLOR_MEAN_GRAD, typename... NativeLensArg>(
+            auto launch_sparse_geom = [&]<bool MIP_FILTER, bool HAS_COLOR_MEAN_GRAD, bool HAS_DEPTH_PLANE, typename... NativeLensArg>(
                                           const NativeLensArg&... native_lens) {
                 if (report_geom_loss) {
-                    kernels::backward::preprocess_backward_sparse_geom_cu<MIP_FILTER, HAS_COLOR_MEAN_GRAD, true, NativeLensArg...>
+                    kernels::backward::preprocess_backward_sparse_geom_cu<MIP_FILTER, HAS_COLOR_MEAN_GRAD, true, HAS_DEPTH_PLANE, NativeLensArg...>
                         <<<sparse_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
                             args.means, args.scales_raw, args.rotations_raw, args.w2c, args.cam_position,
                             args.raw_opacities, args.active_block_flag, args.active_block_ids,
-                            args.primitive_work_indices, args.primitive_touched, args.projected,
-                            args.grad_mean2d_helper, args.grad_conic_helper, args.grad_depth_helper,
+                            args.primitive_work_indices, args.primitive_touched,
+                            args.projected_geometry, args.projected_attrs,
+                            args.grad_geom_helper, args.grad_color_helper,
+                            args.grad_depth_helper, args.grad_edge_helper,
                             args.grad_depth_plane_helper,
                             (args.grad_normal != nullptr) ? args.grad_normal_helper : nullptr,
-                            args.grad_opacity_helper, args.grad_color_helper, args.grad_color_mean_helper,
+                            args.grad_color_mean_helper,
                             (args.densification_error_map == nullptr && args.densification_type == DensificationType::None) ? args.densification_weight : nullptr,
                             (args.densification_error_map == nullptr && args.densification_type == DensificationType::None) ? args.densification_error : nullptr,
                             static_cast<uint>(args.n_primitives),
@@ -184,15 +268,17 @@ namespace fast_lfs::rasterization::detail {
                             native_lens...);
                     LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.preprocess_backward_sparse_geom");
                 } else {
-                    kernels::backward::preprocess_backward_sparse_geom_cu<MIP_FILTER, HAS_COLOR_MEAN_GRAD, false, NativeLensArg...>
+                    kernels::backward::preprocess_backward_sparse_geom_cu<MIP_FILTER, HAS_COLOR_MEAN_GRAD, false, HAS_DEPTH_PLANE, NativeLensArg...>
                         <<<sparse_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
                             args.means, args.scales_raw, args.rotations_raw, args.w2c, args.cam_position,
                             args.raw_opacities, args.active_block_flag, args.active_block_ids,
-                            args.primitive_work_indices, args.primitive_touched, args.projected,
-                            args.grad_mean2d_helper, args.grad_conic_helper, args.grad_depth_helper,
+                            args.primitive_work_indices, args.primitive_touched,
+                            args.projected_geometry, args.projected_attrs,
+                            args.grad_geom_helper, args.grad_color_helper,
+                            args.grad_depth_helper, args.grad_edge_helper,
                             args.grad_depth_plane_helper,
                             (args.grad_normal != nullptr) ? args.grad_normal_helper : nullptr,
-                            args.grad_opacity_helper, args.grad_color_helper, args.grad_color_mean_helper,
+                            args.grad_color_mean_helper,
                             (args.densification_error_map == nullptr && args.densification_type == DensificationType::None) ? args.densification_weight : nullptr,
                             (args.densification_error_map == nullptr && args.densification_type == DensificationType::None) ? args.densification_error : nullptr,
                             static_cast<uint>(args.n_primitives),
@@ -202,17 +288,17 @@ namespace fast_lfs::rasterization::detail {
                     LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.preprocess_backward_sparse_geom");
                 }
             };
-            auto launch_sparse_geom_for_filter = [&](const auto&... native_lens) {
+            auto launch_sparse_geom_for_filter = [&]<bool HAS_DEPTH_PLANE>(const auto&... native_lens) {
                 if (args.mip_filter) {
                     if (args.active_sh_bases > 1)
-                        launch_sparse_geom.template operator()<true, true>(native_lens...);
+                        launch_sparse_geom.template operator()<true, true, HAS_DEPTH_PLANE>(native_lens...);
                     else
-                        launch_sparse_geom.template operator()<true, false>(native_lens...);
+                        launch_sparse_geom.template operator()<true, false, HAS_DEPTH_PLANE>(native_lens...);
                 } else {
                     if (args.active_sh_bases > 1)
-                        launch_sparse_geom.template operator()<false, true>(native_lens...);
+                        launch_sparse_geom.template operator()<false, true, HAS_DEPTH_PLANE>(native_lens...);
                     else
-                        launch_sparse_geom.template operator()<false, false>(native_lens...);
+                        launch_sparse_geom.template operator()<false, false, HAS_DEPTH_PLANE>(native_lens...);
                 }
             };
             if (sparse_grid == 0u) {
@@ -223,19 +309,23 @@ namespace fast_lfs::rasterization::detail {
                     // The radial lens types already encode whether the surface plane is needed.
                     if constexpr (std::is_same_v<Lens, NativeLens>) {
                         if (need_surface)
-                            launch_sparse_geom_for_filter(native::SparseLens<Lens, true>{lens, value_only});
+                            launch_sparse_geom_for_filter.template operator()<false>(native::SparseLens<Lens, true>{lens, value_only});
                         else
-                            launch_sparse_geom_for_filter(native::SparseLens<Lens, false>{lens, value_only});
+                            launch_sparse_geom_for_filter.template operator()<false>(native::SparseLens<Lens, false>{lens, value_only});
                     } else {
-                        launch_sparse_geom_for_filter(native::SparseLens<Lens, true>{lens, value_only});
+                        launch_sparse_geom_for_filter.template operator()<false>(native::SparseLens<Lens, true>{lens, value_only});
                     }
                 });
+            } else if (args.grad_depth_plane_helper != nullptr) {
+                launch_sparse_geom_for_filter.template operator()<true>();
             } else {
-                launch_sparse_geom_for_filter();
+                launch_sparse_geom_for_filter.template operator()<false>();
             }
         }
 
-        // Step 3: exact invisible geometry + sh0 momentum decay.
+        // Step 3: invisible geometry + sh0 momentum decay. Scaling and opacity always decay
+        // eagerly; under lazy_means (hold_invisible_means), means join rotation and sh0 in
+        // closed-form lazy coasting under geom_last_step.
         {
             kernels::backward::SparseInvisGeomArgs invis_adam{};
             invis_adam.means = args.fused_adam.means;
@@ -264,27 +354,31 @@ namespace fast_lfs::rasterization::detail {
             invis_adam.mean_step_far_mask_n = args.fused_adam.mean_step_far_mask_n;
             invis_adam.splat_zone_flags = args.fused_adam.splat_zone_flags;
             invis_adam.splat_zone_flags_n = args.fused_adam.splat_zone_flags_n;
+            invis_adam.lazy_means = lazy_means;
             invis_adam.mrnf_noise = args.fused_adam.mrnf_noise;
+            invis_adam.elongation = sparse_elongation;
 
+            auto launch_invis_typed = [&]<int ACTIVE_SH_BASES, bool REPORT_LOSS, bool LAZY_MEANS>() {
+                kernels::backward::adam_decay_invisible_geom_cu<ACTIVE_SH_BASES, REPORT_LOSS, LAZY_MEANS>
+                    <<<full_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
+                        args.means, args.sh_coefficients_rest, args.cam_position, args.active_block_flag,
+                        args.primitive_work_indices, args.primitive_touched, args.projected_attrs,
+                        static_cast<uint>(args.n_primitives), args.sh_layout_slots,
+                        invis_adam, args.rebound,
+                        args.shN_value_bounds, args.shN_value_n_cells, args.shN_value_bits);
+                LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.adam_decay_invisible_geom");
+            };
             auto launch_invis = [&]<int ACTIVE_SH_BASES>() {
-                if (report_geom_loss) {
-                    kernels::backward::adam_decay_invisible_geom_cu<ACTIVE_SH_BASES, true>
-                        <<<full_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
-                            args.means, args.sh_coefficients_rest, args.cam_position, args.active_block_flag,
-                            args.primitive_work_indices, args.primitive_touched, args.projected,
-                            static_cast<uint>(args.n_primitives), args.sh_layout_slots,
-                            invis_adam, args.rebound,
-                            args.shN_value_bounds, args.shN_value_n_cells, args.shN_value_bits);
-                    LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.adam_decay_invisible_geom");
+                if (lazy_means) {
+                    if (report_geom_loss)
+                        launch_invis_typed.template operator()<ACTIVE_SH_BASES, true, true>();
+                    else
+                        launch_invis_typed.template operator()<ACTIVE_SH_BASES, false, true>();
                 } else {
-                    kernels::backward::adam_decay_invisible_geom_cu<ACTIVE_SH_BASES, false>
-                        <<<full_grid, config::block_size_preprocess_backward, 0, args.stream>>>(
-                            args.means, args.sh_coefficients_rest, args.cam_position, args.active_block_flag,
-                            args.primitive_work_indices, args.primitive_touched, args.projected,
-                            static_cast<uint>(args.n_primitives), args.sh_layout_slots,
-                            invis_adam, args.rebound,
-                            args.shN_value_bounds, args.shN_value_n_cells, args.shN_value_bits);
-                    LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.adam_decay_invisible_geom");
+                    if (report_geom_loss)
+                        launch_invis_typed.template operator()<ACTIVE_SH_BASES, true, false>();
+                    else
+                        launch_invis_typed.template operator()<ACTIVE_SH_BASES, false, false>();
                 }
             };
             if (args.active_sh_bases <= 1)
@@ -312,7 +406,10 @@ namespace fast_lfs::rasterization::detail {
         if (fused_adam.geom_last_step != nullptr && fused_adam.geom_last_step_n >= n_primitives &&
             fused_adam.rotation.enabled && fused_adam.rotation.joint_bits == 16 &&
             fused_adam.sh0.enabled && fused_adam.sh0.joint_bits == 16) {
+            const bool flush_lazy_means = query_lazy_geom_mode(fused_adam.geom_last_step);
             kernels::backward::SparseInvisGeomArgs geom{};
+            geom.means = fused_adam.means;
+            geom.means.hold_invisible = true;
             geom.sh0 = fused_adam.sh0;
             geom.rotation = fused_adam.rotation;
             geom.geom_last_step = fused_adam.geom_last_step;
@@ -322,6 +419,7 @@ namespace fast_lfs::rasterization::detail {
             geom.beta2 = fused_adam.beta2;
             geom.eps = fused_adam.eps;
             geom.dc_reg_weight = fused_adam.dc_reg_weight;
+            geom.lazy_means = flush_lazy_means;
             kernels::backward::flush_lazy_geom_cu<<<full_grid, config::block_size_preprocess_backward, 0, stream>>>(
                 static_cast<uint>(n_primitives), geom);
             LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.backward.flush_lazy_geom");

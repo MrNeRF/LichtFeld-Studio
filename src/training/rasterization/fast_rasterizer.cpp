@@ -16,6 +16,7 @@
 #include "core/tensor/internal/tensor_serialization.hpp"
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/kernels/background_sh.hpp"
+#include "training/kernels/coarse_downsample.cuh"
 #include "training/kernels/grad_alpha.hpp"
 #include "training/kernels/multiview.hpp"
 #include "training/rasterization/fastgs/rasterization/include/forward.h"
@@ -83,6 +84,7 @@ namespace lfs::training {
         fused_adam.blend_peak = fused_extra_gradients.blend_peak;
         fused_adam.mrnf_fold = fused_extra_gradients.mrnf_fold;
         fused_adam.mrnf_noise = fused_extra_gradients.mrnf_noise;
+        fused_adam.elongation = fused_extra_gradients.elongation;
         fused_adam.reg_rendered_only = fused_extra_gradients.reg_rendered_only;
         fused_adam.value_only_geometry_grad = fused_extra_gradients.value_only_geometry_grad;
         fused_adam.beta1 = optimizer_fused.beta1;
@@ -337,7 +339,7 @@ namespace lfs::training {
     namespace {
         // Process-wide results that depend only on a camera calibration. Keys hold bit patterns, so
         // that a hit has exactly the inputs of the computation it replaces.
-        template <size_t KeyWords, class Value>
+        template <size_t KeyWords, class Value, size_t MaxEntries = 4096>
         class CalibrationCache {
         public:
             using Key = std::array<std::uint32_t, KeyWords>;
@@ -350,14 +352,18 @@ namespace lfs::training {
 
             void store(const Key& key, const Value value) {
                 const std::lock_guard lock(mutex_);
-                if (values_.size() >= kMaxEntries && !values_.contains(key))
+                if (values_.size() >= MaxEntries && !values_.contains(key))
                     values_.clear();
                 values_.insert_or_assign(key, value);
             }
 
-        private:
-            static constexpr size_t kMaxEntries = 4096;
+            void clear() noexcept {
+                decltype(values_) dropped; // Destroyed only after unlocking.
+                const std::lock_guard lock(mutex_);
+                dropped.swap(values_);
+            }
 
+        private:
             struct KeyHash {
                 size_t operator()(const Key& key) const noexcept {
                     std::uint64_t hash = 0;
@@ -602,18 +608,70 @@ namespace lfs::training {
             core::Device::CUDA, core::DataType::UInt8, support.pixel_validity, 0, stream, "camera.support");
     }
 
+    // Lens validity resampled to a scaled render (UInt8). The key holds every input of the mask, so a refined
+    // calibration misses instead of reading a stale mask, and all cameras of one calibration share an entry.
+    using CoarseValidityCache = CalibrationCache<std::tuple_size_v<FullSupportCache::Key> + 2, core::Tensor, 64>;
+
+    static CoarseValidityCache& coarse_validity_cache() {
+        // Released with the rasterizer caches. Never free GPU memory from static destruction.
+        static auto* const cache = new CoarseValidityCache{};
+        return *cache;
+    }
+
+    static core::Tensor coarse_lens_validity(const core::Camera& camera, const NativeLens& lens, const int height,
+                                             const int width, const cudaStream_t stream) {
+        const auto support_key = native_support_key(camera, lens);
+        CoarseValidityCache::Key key{};
+        std::ranges::copy(support_key, key.begin());
+        key[support_key.size()] = static_cast<std::uint32_t>(width);
+        key[support_key.size() + 1] = static_cast<std::uint32_t>(height);
+
+        auto& cache = coarse_validity_cache();
+        if (const auto cached = cache.find(key)) {
+            cached->sync_to_stream(stream);
+            return *cached;
+        }
+        const core::Tensor validity = native_lens_validity(camera, lens, stream);
+        if (!validity.is_valid())
+            return {};
+        // The reference is box-averaged over the same footprints, so one invalid camera pixel taints the average.
+        // The margin below 1 only absorbs rounding.
+        constexpr float kWholeFootprint = 0.9999f;
+        const core::Tensor whole = kernels::coarse_downsample_mask(validity.to(core::DataType::Float32), height, width, stream)
+                                       .gt(kWholeFootprint);
+        const core::Tensor coarse = whole.to(core::DataType::UInt8);
+        cache.store(key, coarse);
+        return coarse;
+    }
+
     core::Tensor native_render_validity(const core::Camera& camera, const FastRasterizeContext& ctx,
                                         const cudaStream_t stream, const core::DataType dtype) {
         if (ctx.forward_ctx.lens.kind == ProjectionKind::Pinhole)
             return {};
+        const bool scaled_render = ctx.full_width > 0 && ctx.full_height > 0 &&
+                                   (ctx.full_width != camera.image_width() || ctx.full_height != camera.image_height());
+        const int full_width = scaled_render ? ctx.full_width : camera.image_width();
+        const int full_height = scaled_render ? ctx.full_height : camera.image_height();
         assert(ctx.width > 0 && ctx.height > 0 && ctx.tile_x_offset >= 0 && ctx.tile_y_offset >= 0);
-        assert(ctx.tile_x_offset + ctx.width <= camera.image_width() &&
-               ctx.tile_y_offset + ctx.height <= camera.image_height());
-        auto validity = native_lens_validity(camera, ctx.forward_ctx.lens, stream);
+        assert(ctx.tile_x_offset + ctx.width <= full_width && ctx.tile_y_offset + ctx.height <= full_height);
+        core::Tensor validity;
+        if (scaled_render) {
+            validity = coarse_lens_validity(camera, ctx.forward_ctx.lens, full_height, full_width, stream);
+        } else {
+            // Training does not return to a coarse stage once it renders at full size.
+            coarse_validity_cache().clear();
+            if (ctx.camera_support.pixel_validity) {
+                validity = core::Tensor::from_external_owner(
+                    ctx.camera_support.pixel_validity.get(),
+                    {static_cast<size_t>(camera.image_height()), static_cast<size_t>(camera.image_width())},
+                    core::Device::CUDA, core::DataType::UInt8, ctx.camera_support.pixel_validity, 0, stream, "camera.support");
+            } else {
+                validity = native_lens_validity(camera, ctx.forward_ctx.lens, stream);
+            }
+        }
         if (!validity.is_valid())
             return {};
-        if (ctx.tile_x_offset != 0 || ctx.tile_y_offset != 0 ||
-            ctx.width != camera.image_width() || ctx.height != camera.image_height()) {
+        if (ctx.tile_x_offset != 0 || ctx.tile_y_offset != 0 || ctx.width != full_width || ctx.height != full_height) {
             validity = validity
                            .slice(0, ctx.tile_y_offset, ctx.tile_y_offset + ctx.height)
                            .slice(1, ctx.tile_x_offset, ctx.tile_x_offset + ctx.width);
@@ -820,16 +878,42 @@ namespace lfs::training {
         float dilation_scale,
         bool update_screen_share,
         const GsplatTemporalSample* temporal,
-        bool surface_depth) {
+        bool surface_depth,
+        int render_width,
+        int render_height,
+        const bool reserve_color_mean,
+        const bool reserve_edge) {
+        if (render_width < 0 || render_height < 0 || ((render_width > 0) != (render_height > 0))) {
+            return std::unexpected(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::Rendering,
+                .user_message = "FastGS render_width and render_height must both be zero or both be positive.",
+                .detail = std::format("render_width={}, render_height={}", render_width, render_height),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
+
         // Get camera parameters
-        const int full_width = viewpoint_camera.image_width();
-        const int full_height = viewpoint_camera.image_height();
+        const int cam_width = viewpoint_camera.image_width();
+        const int cam_height = viewpoint_camera.image_height();
+        const bool scaled_render =
+            render_width > 0 && render_height > 0 && (render_width != cam_width || render_height != cam_height);
+        const int full_width = scaled_render ? render_width : cam_width;
+        const int full_height = scaled_render ? render_height : cam_height;
 
         // Determine tile dimensions (tile_width/height=0 means render full image)
         const int width = (tile_width > 0) ? tile_width : full_width;
         const int height = (tile_height > 0) ? tile_height : full_height;
 
         auto [fx, fy, cx, cy] = viewpoint_camera.get_intrinsics();
+        if (scaled_render) {
+            const float sx = static_cast<float>(render_width) / static_cast<float>(cam_width);
+            const float sy = static_cast<float>(render_height) / static_cast<float>(cam_height);
+            fx *= sx;
+            cx *= sx;
+            fy *= sy;
+            cy *= sy;
+        }
 
         // Adjust camera center point for tile rendering
         // When rendering a tile at offset, the principal point shifts
@@ -946,6 +1030,7 @@ namespace lfs::training {
         // Call forward_raw with raw pointers (no PyTorch wrappers)
         // Use adjusted cx/cy for tile rendering
         fast_lfs::rasterization::ForwardContext forward_ctx;
+        kernels::CameraSupport support;
         try {
             const float* bg_image_ptr =
                 has_background_image(bg_image) ? bg_image.ptr<float>() : nullptr;
@@ -974,10 +1059,9 @@ namespace lfs::training {
                 shN_ptr = gaussian_model.shN().ptr<float>();
             }
             const unsigned shN_bits = (shN_q16 || shN_f16) ? 16u : 0u;
-            kernels::CameraSupport support;
             fast_lfs::rasterization::NativeLensTiles tiles;
-            // A misaligned crop can straddle four support tiles. Keep all its instances conservatively.
-            if (render_lens.kind != ProjectionKind::Pinhole && tile_x_offset % 16 == 0 && tile_y_offset % 16 == 0 &&
+            // A misaligned crop or scaled render can straddle full-res support tiles; keep all instances conservatively.
+            if (!scaled_render && render_lens.kind != ProjectionKind::Pinhole && tile_x_offset % 16 == 0 && tile_y_offset % 16 == 0 &&
                 tile_x_offset >= 0 && tile_y_offset >= 0 && tile_x_offset <= full_width - width &&
                 tile_y_offset <= full_height - height) {
                 const auto key = native_support_key(viewpoint_camera, render_lens);
@@ -1036,7 +1120,9 @@ namespace lfs::training {
                 dilation_scale * fastgs_dilation_ablation(),
                 surface_depth,
                 radial_sort,
-                render_lens, tiles);
+                render_lens, tiles,
+                reserve_color_mean,
+                reserve_edge);
         } catch (const std::exception& e) {
             // Dump all input data for debugging
             dump_crash_data(
@@ -1164,6 +1250,8 @@ namespace lfs::training {
         ctx.active_sh_bases = active_sh_bases;
         ctx.width = width;
         ctx.height = height;
+        ctx.full_width = full_width;
+        ctx.full_height = full_height;
         ctx.focal_x = fx;
         ctx.focal_y = fy;
         ctx.center_x = cx_adjusted; // Store adjusted cx for backward
@@ -1177,6 +1265,7 @@ namespace lfs::training {
         ctx.tile_y_offset = tile_y_offset;
         ctx.tile_width = tile_width;
         ctx.tile_height = tile_height;
+        ctx.camera_support = std::move(support);
 
         return std::pair{std::move(render_output), std::move(ctx)};
     }
@@ -1616,6 +1705,10 @@ namespace lfs::training {
         const bool has_geom = geom_step.is_valid() && geom_step.numel() > 0;
         if (!has_shn && !has_geom)
             return;
+        if (optimizer.has_standalone_lazy_adam()) {
+            optimizer.flush_lazy_adam(stream);
+            return;
+        }
 
         const cudaStream_t s = stream ? stream : lfs::core::getCurrentCUDAStream();
         const auto optimizer_fused = optimizer.prepare_fastgs_fused_adam(iteration, s);
@@ -1652,6 +1745,7 @@ namespace lfs::training {
         fast_rasterizer_thread_caches.normal = {};
         fast_rasterizer_thread_caches.width = -1;
         fast_rasterizer_thread_caches.height = -1;
+        coarse_validity_cache().clear();
         return !fast_rasterizer_thread_caches.image.is_valid() &&
                !fast_rasterizer_thread_caches.alpha.is_valid() &&
                !fast_rasterizer_thread_caches.depth.is_valid() &&

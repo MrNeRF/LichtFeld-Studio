@@ -9,6 +9,7 @@
 #include "core/cuda/memory_arena.hpp"
 #include "core/error.hpp"
 #include "core/splat_data.hpp"
+#include "kernels/camera_ray_cache.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "optimizer/render_output.hpp"
 #include <array>
@@ -67,6 +68,9 @@ namespace lfs::training {
         int active_sh_bases = 0;
         int width = 0;
         int height = 0;
+        // Size of the whole render this context is a tile of; differs from the camera's for scaled renders.
+        int full_width = 0;
+        int full_height = 0;
         float focal_x = 0.0f;
         float focal_y = 0.0f;
         float center_x = 0.0f;
@@ -84,6 +88,10 @@ namespace lfs::training {
         // Background image for per-pixel blending (optional, empty = use bg_color)
         lfs::core::Tensor bg_image;
 
+        // Cached native-lens support stashed by fast_rasterize_forward so
+        // native_render_validity avoids re-locking the calibration cache.
+        kernels::CameraSupport camera_support{};
+
         void set_forward_context(fast_lfs::rasterization::ForwardContext ctx) noexcept {
             release_forward_context();
             forward_ctx = ctx;
@@ -92,16 +100,19 @@ namespace lfs::training {
 
         void release_forward_context() noexcept {
             if (!owns_forward_context_) {
+                camera_support = {};
                 return;
             }
             owns_forward_context_ = false;
             fast_lfs::rasterization::release_forward_context(forward_ctx);
             forward_ctx = {};
+            camera_support = {};
         }
 
         void mark_forward_context_released() noexcept {
             owns_forward_context_ = false;
             forward_ctx = {};
+            camera_support = {};
         }
 
     private:
@@ -126,6 +137,8 @@ namespace lfs::training {
             active_sh_bases = std::exchange(other.active_sh_bases, 0);
             width = std::exchange(other.width, 0);
             height = std::exchange(other.height, 0);
+            full_width = std::exchange(other.full_width, 0);
+            full_height = std::exchange(other.full_height, 0);
             focal_x = std::exchange(other.focal_x, 0.0f);
             focal_y = std::exchange(other.focal_y, 0.0f);
             center_x = std::exchange(other.center_x, 0.0f);
@@ -138,6 +151,8 @@ namespace lfs::training {
             tile_width = std::exchange(other.tile_width, 0);
             tile_height = std::exchange(other.tile_height, 0);
             bg_image = std::move(other.bg_image);
+            camera_support = std::move(other.camera_support);
+            other.camera_support = {};
             owns_forward_context_ = std::exchange(other.owns_forward_context_, false);
         }
     };
@@ -227,6 +242,8 @@ namespace lfs::training {
         // Optional MRNF step-stat fold and mean noise fused into the sparse backward.
         fast_lfs::rasterization::MrnfFoldArgs mrnf_fold{};
         fast_lfs::rasterization::MrnfNoiseArgs mrnf_noise{};
+        // Optional post-Adam elongation/thickness/scale clamp fused after scaling updates.
+        fast_lfs::rasterization::ElongationClampParams elongation{};
     };
 
     // MRNF per-step work the strategy hands to the sparse FastGS backward. Prepared
@@ -280,12 +297,18 @@ namespace lfs::training {
                                                          const fast_lfs::rasterization::NativeLens& lens,
                                                          cudaStream_t stream);
 
+    // The same validity over the pixels of a render: resampled to the size of a scaled render, where a pixel is valid
+    // only if every camera pixel under it is, then cropped to the tile. Empty for pinhole renders. Read-only: the
+    // result can share its storage with later calls.
     [[nodiscard]] core::Tensor native_render_validity(const core::Camera& camera, const FastRasterizeContext& ctx,
                                                       cudaStream_t stream, core::DataType dtype = core::DataType::Float32);
 
     // Explicit forward pass - returns render output and context for backward
     // Optional tile parameters for memory-efficient training (tile_width/height=0 means full image)
+    // Optional render_width/render_height (> 0) renders at a scaled resolution with proportional intrinsics
     // bg_image is optional - if provided, uses per-pixel background blending instead of solid color
+    // reserve_color_mean / reserve_edge: the backward of this render will run sky-nullspace regularization / edge
+    // scoring, so its helpers are reserved here, where running out of memory can still be retried
     std::expected<std::pair<RenderOutput, FastRasterizeContext>, lfs::Error> fast_rasterize_forward(
         lfs::core::Camera& viewpoint_camera,
         lfs::core::SplatData& gaussian_model,
@@ -301,7 +324,11 @@ namespace lfs::training {
         float dilation_scale = 1.0f,
         bool update_screen_share = true,
         const GsplatTemporalSample* temporal = nullptr,
-        bool surface_depth = false);
+        bool surface_depth = false,
+        int render_width = 0,
+        int render_height = 0,
+        bool reserve_color_mean = false,
+        bool reserve_edge = false);
 
     // Backward pass with optional extra alpha gradient for masked training
     void fast_rasterize_backward(
@@ -340,7 +367,8 @@ namespace lfs::training {
         float* grad_w2c,
         float* grad_cam_position);
 
-    // Release per-thread renderer caches before the owning CUDA stream is torn down.
+    // Release per-thread renderer caches, and the shared validity masks of scaled renders, before the owning CUDA
+    // stream is torn down.
     bool release_fast_rasterizer_thread_local_caches() noexcept;
 
     // Release only the per-thread cached normal output buffer once normal supervision ends.

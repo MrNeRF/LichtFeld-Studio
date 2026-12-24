@@ -36,6 +36,7 @@ namespace fast_lfs::rasterization {
         size_t per_instance_sort_total_size = 0;
         size_t visible_sort_scratch_size = 0;
         unsigned tile_sort_key_bytes = 0;
+        bool sorted_indices_are_work_indices = false;
         bool visible_capacity_overflow = false;
     };
 

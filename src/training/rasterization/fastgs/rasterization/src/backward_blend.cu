@@ -12,18 +12,24 @@
 
 namespace fast_lfs::rasterization::detail {
 
-    void launch_blend_backward(const BlendBackwardArgs& args) {
+    bool launch_blend_backward(const BlendBackwardArgs& args) {
+        const uint* const work_indices =
+            args.sorted_indices_are_work_indices ? nullptr : args.primitive_work_indices;
+
         auto launch_blend_backward_typed =
             [&]<DensificationType DENS_TYPE, bool DEPTH_CHANNEL, bool NORMAL_CHANNEL, bool BLEND_PEAK, bool EDGE_CHANNEL, int WARP_CULL_MODE, bool COLOR_VARIANCE>() {
                 kernels::backward::blend_backward_cu<DENS_TYPE, DEPTH_CHANNEL, NORMAL_CHANNEL, BLEND_PEAK, EDGE_CHANNEL, WARP_CULL_MODE, COLOR_VARIANCE>
                     <<<args.n_tiles, config::block_size_blend_backward, 0, args.stream>>>(
                         args.per_tile_buffers.instance_ranges,
-                        args.n_tiles > 1 ? args.per_tile_buffers.tile_order : nullptr,
+                        (args.n_instances > 0 && args.n_tiles >= kMinTileLptTiles)
+                            ? args.per_tile_buffers.tile_order
+                            : nullptr,
                         args.sorted_primitive_indices,
                         args.contributor_masks,
                         args.contributor_positions,
-                        args.primitive_work_indices,
-                        args.per_primitive_buffers.projected,
+                        work_indices,
+                        args.per_primitive_buffers.projected_geometry,
+                        args.per_primitive_buffers.projected_attrs,
                         args.per_primitive_buffers.depth_planes,
                         args.primitive_normals,
                         args.grad_image,
@@ -33,18 +39,13 @@ namespace fast_lfs::rasterization::detail {
                         args.image,
                         args.per_tile_buffers.n_contributions,
                         args.per_tile_buffers.final_transmittance,
-                        args.grad_mean2d_helper,
-                        args.grad_conic_helper,
+                        args.grad_geom_helper,
+                        args.grad_color_helper,
+                        args.grad_edge_helper,
                         args.grad_depth_plane_helper,
                         args.grad_normal_helper,
-                        args.grad_opacity_helper,
-                        args.grad_color_helper,
-                        args.densification_weight,
-                        args.densification_error,
                         args.densification_error_map,
                         args.edge_weight_map,
-                        args.edge_score_out,
-                        args.blend_peak,
                         args.primitive_touched,
                         args.fastgs_status,
                         static_cast<uint>(args.n_instances),
@@ -59,65 +60,55 @@ namespace fast_lfs::rasterization::detail {
             };
 
         auto launch_blend_backward_subtile =
-            [&]<DensificationType DENS_TYPE, bool BLEND_PEAK, bool EDGE_CHANNEL>() {
-                const bool use_tile_lpt = (args.n_tiles > 1);
+            [&]<DensificationType DENS_TYPE, bool BLEND_PEAK, bool EDGE_CHANNEL, bool DEPTH_CHANNEL, bool ZCONC_CHANNEL>() {
+                const bool use_tile_lpt = (args.n_instances > 0 && args.n_tiles >= kMinTileLptTiles);
                 // Uncompacted forward lists keep the forward's LPT tile order valid.
                 const bool reuse_forward_order = args.contributor_positions == nullptr && args.n_instances > 0;
                 if (use_tile_lpt && !reuse_forward_order) {
-                    const uint n_tiles_u32 = static_cast<uint>(args.n_tiles);
-                    kernels::backward::prepare_tile_lpt_keys_bwd_cu<<<div_round_up(n_tiles_u32, 256u), 256u, 0, args.stream>>>(
+                    launch_tile_lpt_sort(
                         args.per_tile_buffers.instance_ranges,
-                        args.per_tile_buffers.tile_counts_in,
-                        args.per_tile_buffers.tile_ids_in,
-                        n_tiles_u32);
-                    LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.prepare_tile_lpt_keys");
-                    const int count_bits = std::max(1, extract_end_bit(static_cast<uint>(args.n_instances)));
-                    sort_tile_lpt_pairs_descending(
-                        args.per_tile_buffers.tile_sort_cub,
-                        args.per_tile_buffers.tile_sort_cub_bytes,
-                        args.per_tile_buffers.tile_counts_in,
-                        args.per_tile_buffers.tile_counts_out,
-                        args.per_tile_buffers.tile_ids_in,
                         args.per_tile_buffers.tile_order,
+                        args.per_tile_buffers.tile_lpt_scratch,
                         args.n_tiles,
-                        count_bits,
-                        args.stream,
-                        "FastGS backward tile LPT sort");
+                        args.stream);
                 }
                 static std::once_flag carveout_once;
                 std::call_once(carveout_once, [] {
-                    // 50% carveout gives 64 KB SMEM (fits 21 x 3 KB blocks = 42 warps/SM)
-                    // while retaining 64 KB L1 cache for projected-splat reuse.
+                    // 50% carveout gives 64 KB SMEM while retaining 64 KB L1 cache for projected-splat reuse.
                     LFS_FASTGS_CUDA_CALL(
                         cudaFuncSetAttribute(
-                            kernels::backward::blend_backward_subtile_cu<DENS_TYPE, BLEND_PEAK, EDGE_CHANNEL>,
+                            kernels::backward::blend_backward_subtile_cu<DENS_TYPE, BLEND_PEAK, EDGE_CHANNEL, DEPTH_CHANNEL, ZCONC_CHANNEL>,
                             cudaFuncAttributePreferredSharedMemoryCarveout,
                             50),
                         "cudaFuncSetAttribute(blend_backward_subtile_cu)");
                 });
-                kernels::backward::blend_backward_subtile_cu<DENS_TYPE, BLEND_PEAK, EDGE_CHANNEL>
+                const float zconc_weight_inv_hw =
+                    (ZCONC_CHANNEL && args.width > 0 && args.height > 0)
+                        ? (args.depth_coherence.weight /
+                           (static_cast<float>(args.width) * static_cast<float>(args.height)))
+                        : 0.0f;
+                kernels::backward::blend_backward_subtile_cu<DENS_TYPE, BLEND_PEAK, EDGE_CHANNEL, DEPTH_CHANNEL, ZCONC_CHANNEL>
                     <<<static_cast<uint>(args.n_tiles) * 4u, 64u, 0, args.stream>>>(
                         args.per_tile_buffers.instance_ranges,
                         use_tile_lpt ? args.per_tile_buffers.tile_order : nullptr,
                         args.sorted_primitive_indices,
                         args.contributor_masks,
                         args.contributor_positions,
-                        args.primitive_work_indices,
-                        args.per_primitive_buffers.projected,
+                        work_indices,
+                        args.per_primitive_buffers.projected_geometry,
+                        args.per_primitive_buffers.projected_attrs,
+                        DEPTH_CHANNEL ? args.per_primitive_buffers.depth_planes : nullptr,
                         args.grad_image,
                         args.background_grad,
+                        DEPTH_CHANNEL ? args.grad_depth : nullptr,
                         args.per_tile_buffers.n_contributions,
                         args.per_tile_buffers.final_transmittance,
-                        args.grad_mean2d_helper,
-                        args.grad_conic_helper,
-                        args.grad_opacity_helper,
+                        args.grad_geom_helper,
                         args.grad_color_helper,
-                        args.densification_weight,
-                        args.densification_error,
+                        EDGE_CHANNEL ? args.grad_edge_helper : nullptr,
+                        DEPTH_CHANNEL ? args.grad_depth_plane_helper : nullptr,
                         args.densification_error_map,
                         args.edge_weight_map,
-                        args.edge_score_out,
-                        args.blend_peak,
                         args.primitive_touched,
                         args.fastgs_status,
                         static_cast<uint>(args.n_instances),
@@ -125,28 +116,58 @@ namespace fast_lfs::rasterization::detail {
                         static_cast<uint>(args.n_visible),
                         args.width,
                         args.height,
-                        args.grid_x);
+                        args.grid_x,
+                        args.value_only_geometry_grad,
+                        ZCONC_CHANNEL ? args.depth_coherence.depth_map : nullptr,
+                        ZCONC_CHANNEL ? args.alpha : nullptr,
+                        ZCONC_CHANNEL ? args.depth_coherence.valid_pixel_mask : nullptr,
+                        ZCONC_CHANNEL ? args.grad_depth_helper : nullptr,
+                        zconc_weight_inv_hw);
                 LFS_CUDA_LAUNCH_CHECK(args.stream, "fastgs.backward.blend_backward_subtile");
             };
 
         const bool depth_active = args.grad_depth != nullptr && args.grad_depth_plane_helper != nullptr;
-        const bool edge_active = args.edge_weight_map != nullptr && args.edge_score_out != nullptr;
+        const bool edge_active = args.record_edge_score;
+        const bool pure_zconc =
+            args.depth_coherence.weight > 0.0f &&
+            args.depth_coherence.depth_map != nullptr &&
+            args.depth_coherence.lidar_depth_map == nullptr &&
+            args.depth_coherence.lidar_los_weight <= 0.0f &&
+            args.depth_coherence.lidar_solid_weight <= 0.0f &&
+            args.depth_coherence.lidar_band_weight <= 0.0f &&
+            args.grad_depth_helper != nullptr &&
+            args.alpha != nullptr &&
+            args.n_tiles >= kMinTileLptTiles;
+
+        bool zconc_fused = false;
         auto launch_blend = [&]<DensificationType DENS_TYPE, bool NORMAL_CHANNEL, int WARP_CULL_MODE>() {
-            const bool blend_peak = args.blend_peak != nullptr;
+            const bool blend_peak = args.record_blend_peak;
             const bool color_var = args.color_variance.weight > 0.0f;
             if constexpr (!NORMAL_CHANNEL && WARP_CULL_MODE == 0) {
-                if (!depth_active && !color_var) {
-                    if (args.contributor_masks != nullptr) {
+                if (!color_var && args.contributor_masks != nullptr &&
+                    (!depth_active ||
+                     (args.per_primitive_buffers.depth_planes != nullptr && args.n_tiles >= kMinTileLptTiles))) {
+                    auto dispatch_subtile = [&]<bool DEPTH_CHANNEL, bool ZCONC_CHANNEL>() {
                         if (blend_peak && edge_active)
-                            launch_blend_backward_subtile.template operator()<DENS_TYPE, true, true>();
+                            launch_blend_backward_subtile.template operator()<DENS_TYPE, true, true, DEPTH_CHANNEL, ZCONC_CHANNEL>();
                         else if (blend_peak)
-                            launch_blend_backward_subtile.template operator()<DENS_TYPE, true, false>();
+                            launch_blend_backward_subtile.template operator()<DENS_TYPE, true, false, DEPTH_CHANNEL, ZCONC_CHANNEL>();
                         else if (edge_active)
-                            launch_blend_backward_subtile.template operator()<DENS_TYPE, false, true>();
+                            launch_blend_backward_subtile.template operator()<DENS_TYPE, false, true, DEPTH_CHANNEL, ZCONC_CHANNEL>();
                         else
-                            launch_blend_backward_subtile.template operator()<DENS_TYPE, false, false>();
-                        return;
+                            launch_blend_backward_subtile.template operator()<DENS_TYPE, false, false, DEPTH_CHANNEL, ZCONC_CHANNEL>();
+                    };
+                    if (depth_active) {
+                        dispatch_subtile.template operator()<true, false>();
+                    } else if (pure_zconc) {
+                        dispatch_subtile.template operator()<false, true>();
+                        zconc_fused = true;
+                    } else {
+                        dispatch_subtile.template operator()<false, false>();
                     }
+                    return;
+                }
+                if (!depth_active && !color_var) {
                     if (blend_peak && edge_active)
                         launch_blend_backward_typed.template operator()<DENS_TYPE, false, false, true, true, 0, false>();
                     else if (blend_peak)
@@ -174,24 +195,23 @@ namespace fast_lfs::rasterization::detail {
                 launch_blend.template operator()<DENS_TYPE, false, 0>();
         };
         if (args.warp_cull_mode == 1) {
-            if (args.densification_weight != nullptr && args.densification_error != nullptr &&
-                (args.densification_type == DensificationType::MRNF || args.densification_error_map != nullptr)) {
+            if (args.effective_densification_type == DensificationType::MRNF) {
                 launch_blend.template operator()<DensificationType::MRNF, false, 1>();
-            } else if (args.densification_error != nullptr && args.densification_error_map != nullptr) {
+            } else if (args.effective_densification_type == DensificationType::MCMC) {
                 launch_blend.template operator()<DensificationType::MCMC, false, 1>();
             } else {
                 launch_blend.template operator()<DensificationType::None, false, 1>();
             }
         } else if (args.warp_cull_mode == 2) {
             launch_blend.template operator()<DensificationType::None, false, 2>();
-        } else if (args.densification_weight != nullptr && args.densification_error != nullptr &&
-                   (args.densification_type == DensificationType::MRNF || args.densification_error_map != nullptr)) {
+        } else if (args.effective_densification_type == DensificationType::MRNF) {
             launch_production.template operator()<DensificationType::MRNF>();
-        } else if (args.densification_error != nullptr && args.densification_error_map != nullptr) {
+        } else if (args.effective_densification_type == DensificationType::MCMC) {
             launch_production.template operator()<DensificationType::MCMC>();
         } else {
             launch_production.template operator()<DensificationType::None>();
         }
+        return zconc_fused;
     }
 
 } // namespace fast_lfs::rasterization::detail

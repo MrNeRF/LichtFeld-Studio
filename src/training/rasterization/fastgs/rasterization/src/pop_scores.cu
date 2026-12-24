@@ -31,7 +31,9 @@ namespace fast_lfs::rasterization {
             const unsigned char* __restrict__ contributor_masks,
             const uint* __restrict__ contributor_positions,
             const uint* __restrict__ primitive_work_indices,
-            const ProjectedRecord* __restrict__ projected,
+            const uint* __restrict__ visible_indices,
+            const PackedMeanBBox* __restrict__ projected_geometry,
+            const ProjectedAttrs* __restrict__ projected_attrs,
             const uint* __restrict__ tile_n_contributions,
             const float* __restrict__ tile_final_transmittance,
             const float* __restrict__ background,
@@ -134,20 +136,29 @@ namespace fast_lfs::rasterization {
                 if (static_cast<int>(thread_rank) < n_batch) {
                     const int tile_primitive_idx = count - 1 - (batch_base + static_cast<int>(thread_rank));
                     const uint instance_idx = range.x + static_cast<uint>(tile_primitive_idx);
-                    const uint primitive_idx = instance_primitive_indices[instance_idx];
+                    const uint raw_id = instance_primitive_indices[instance_idx];
                     s_original_position[thread_rank] = contributor_positions ? contributor_positions[instance_idx] : tile_primitive_idx;
                     s_coverage[thread_rank] = contributor_masks ? contributor_masks[instance_idx] : 0;
-                    const uint work_idx = primitive_idx < n_primitives ? primitive_work_indices[primitive_idx] : n_visible;
+                    uint work_idx = n_visible;
+                    uint primitive_idx = 0u;
+                    if (primitive_work_indices != nullptr) {
+                        primitive_idx = raw_id;
+                        work_idx = primitive_idx < n_primitives ? primitive_work_indices[primitive_idx] : n_visible;
+                    } else if (raw_id < n_visible) {
+                        work_idx = raw_id;
+                        primitive_idx = visible_indices[work_idx];
+                    }
                     const bool valid = work_idx < n_visible;
                     s_valid[thread_rank] = valid ? 1u : 0u;
                     s_prim_idx[thread_rank] = valid ? primitive_idx : 0u;
                     if (valid) {
-                        const PackedMeanBBox geom = projected[work_idx].geometry;
+                        const PackedMeanBBox geom = projected_geometry[work_idx];
+                        const ProjectedAttrs attrs = projected_attrs[work_idx];
                         s_mean2d[thread_rank] = geom.mean2d;
                         s_bbox[thread_rank] = geom.pixel_bbox;
-                        s_conic_opacity[thread_rank] = projected[work_idx].conic_opacity;
-                        s_conic_base2[thread_rank] = kernels::base2_conic(make_float3(projected[work_idx].conic_opacity));
-                        s_color[thread_rank] = fminf(fmaxf(make_float3(projected[work_idx].color), 0.0f), config::max_blend_color);
+                        s_conic_opacity[thread_rank] = attrs.conic_opacity;
+                        s_conic_base2[thread_rank] = kernels::base2_conic(make_float3(attrs.conic_opacity));
+                        s_color[thread_rank] = fminf(fmaxf(make_float3(attrs.color_depth), 0.0f), config::max_blend_color);
                     }
                 }
                 block.sync();
@@ -228,8 +239,11 @@ namespace fast_lfs::rasterization {
         const uint grid_height = (height + config::tile_height - 1) / config::tile_height;
         const auto tile = PerTileBuffers::from_blob(tile_blob, static_cast<int>(grid_width * grid_height));
         pop_scores_cu<<<grid_width * grid_height, kPopBlock, 0, stream>>>(
-            tile.instance_ranges, static_cast<const uint*>(ctx.sorted_primitive_indices), ctx.contributor_masks, ctx.contributor_positions, ctx.primitive_work_indices,
-            primitive.projected, tile.n_contributions, tile.final_transmittance,
+            tile.instance_ranges, static_cast<const uint*>(ctx.sorted_primitive_indices), ctx.contributor_masks, ctx.contributor_positions,
+            ctx.sorted_indices_are_work_indices ? nullptr : ctx.primitive_work_indices,
+            ctx.visible_indices,
+            primitive.projected_geometry, primitive.projected_attrs,
+            tile.n_contributions, tile.final_transmittance,
             background, background_image, scores, static_cast<uint>(ctx.n_instances), static_cast<uint>(n_primitives),
             static_cast<uint>(ctx.n_visible), static_cast<uint>(width), static_cast<uint>(height), grid_width);
         LFS_CUDA_LAUNCH_CHECK(stream, "fastgs.pop_scores");

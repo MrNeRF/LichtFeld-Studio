@@ -127,6 +127,22 @@ namespace fast_lfs::rasterization {
         bool enabled = false;
     };
 
+    // Optional post-Adam elongation, thickness, and absolute log-scale clamp fused
+    // in-register after scaling updates (default disabled until caller enables it).
+    struct ElongationClampParams {
+        bool enabled = false;
+        float max_ratio = 0.0f;           // > 1.0f: clamp s_max <= s_mid + log(max_ratio)
+        float min_thickness_ratio = 0.0f; // in (0, 1): clamp s_min >= s_mid + log(min_thickness_ratio)
+        float min_scale = 0.0f;           // optional lower log-scale bound (active when min_scale < max_scale)
+        float max_scale = 0.0f;           // optional upper log-scale bound (active when min_scale < max_scale)
+        const bool* deleted_mask = nullptr;
+        std::size_t deleted_mask_size = 0;
+        const bool* skip_mask = nullptr;
+        std::size_t skip_mask_size = 0;
+        const bool* flat_skip_mask = nullptr;
+        std::size_t flat_skip_mask_size = 0;
+    };
+
     struct FusedAdamSettings {
         bool enabled = false;
         std::uint32_t step_seed = 0u;
@@ -208,6 +224,7 @@ namespace fast_lfs::rasterization {
         FusedAdamParam shN;
         MrnfFoldArgs mrnf_fold{};
         MrnfNoiseArgs mrnf_noise{};
+        ElongationClampParams elongation{};
     };
 
 } // namespace fast_lfs::rasterization

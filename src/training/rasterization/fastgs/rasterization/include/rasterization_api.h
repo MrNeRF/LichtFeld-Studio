@@ -50,6 +50,7 @@ namespace fast_lfs::rasterization {
         size_t per_instance_sort_total_size = 0;
         size_t visible_sort_scratch_size = 0;
         unsigned tile_sort_key_bytes = 0;
+        bool sorted_indices_are_work_indices = false;
         int n_instances = 0;
         int n_visible = 0;
         int visible_capacity = 0;
@@ -118,7 +119,11 @@ namespace fast_lfs::rasterization {
         float dilation_scale = 1.0f,
         bool surface_depth = false,
         bool radial_sort = false, // Order by squared distance to the camera centre (split views).
-        const NativeLens& lens = {}, const NativeLensTiles& tiles = {});
+        const NativeLens& lens = {}, const NativeLensTiles& tiles = {},
+        // Backward helpers to reserve beyond the usual ones, so that a shortage fails this forward, which callers
+        // can retry, and not the backward: the SH color mean of sky-nullspace regularization and the edge scores.
+        bool reserve_color_mean = false,
+        bool reserve_edge = false);
 
     void release_forward_context(const ForwardContext& forward_ctx);
 

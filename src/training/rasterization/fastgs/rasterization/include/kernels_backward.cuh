@@ -17,6 +17,7 @@
 #include "rasterization_config.h"
 #include "utils.h"
 #include "warp_gradient_reduce.cuh"
+#include <cmath>
 #include <cooperative_groups.h>
 #include <cstdint>
 namespace cg = cooperative_groups;
@@ -37,6 +38,46 @@ namespace fast_lfs::rasterization::kernels::backward {
     __device__ inline float4 clamp_grad4(const float4 g) {
         return make_float4(clamp_grad(g.x), clamp_grad(g.y), clamp_grad(g.z), clamp_grad(g.w));
     }
+
+    static __device__ __noinline__ void apply_elongation_clamp_core_noinline(
+        const float log_max_ratio,
+        const float log_min_thickness,
+        const float min_scale,
+        const float max_scale,
+        const bool* __restrict__ deleted_mask,
+        const std::size_t deleted_mask_size,
+        const bool* __restrict__ skip_mask,
+        const std::size_t skip_mask_size,
+        const bool* __restrict__ flat_skip_mask,
+        const std::size_t flat_skip_mask_size,
+        float* __restrict__ scaling_param,
+        const int scaling_n_elements,
+        const bool* __restrict__ frozen_mask,
+        const int frozen_mask_size,
+        std::uint8_t* __restrict__ joint_packed,
+        const float* __restrict__ joint_bounds,
+        const int joint_bits,
+        const uint prim,
+        const uint bidx);
+
+    struct DepthPlaneBackwardOut;
+
+    static __device__ __noinline__ DepthPlaneBackwardOut accumulate_depth_plane_backward_noinline(
+        const float3 grad_plane,
+        const bool surface_depth,
+        const float depth_safe,
+        const float3 mean3d,
+        const float3 cam_pos,
+        const float4 w2c_r1,
+        const float4 w2c_r2,
+        const float fx,
+        const float fy,
+        const mat3x3 rotation,
+        const float3 raw_scale,
+        const float3 variance,
+        const float3 cov2d,
+        const float4 conic_opacity,
+        const float kernel_size);
 
     __device__ __forceinline__ void load_sky_coeffs_smem(
         float* const s_sky_coeffs,
@@ -479,52 +520,58 @@ namespace fast_lfs::rasterization::kernels::backward {
     // CAMERA_GRAD: adds the camera gradient to grad_w2c and grad_cam_position (FastGSFusedExtraGradients).
     template <bool MIP_FILTER, int ACTIVE_SH_BASES, bool DISABLED_FEATURES = false, bool CAMERA_GRAD = false,
               typename... NativeLensArg>
-    __global__ void __launch_bounds__(config::block_size_preprocess_backward, 3) preprocess_backward_cu(
-        // These four alias fused_adam.{means,scaling,rotation,opacity}.param (Adam writes).
-        const float3* means,
-        const float3* raw_scales,
-        const float4* raw_rotations,
-        const float4* __restrict__ sh_coefficients_rest, // compact float4-packed swizzled layout
-        const float4* __restrict__ w2c,
-        const float3* __restrict__ cam_position,
-        const float* raw_opacities,
-        const std::uint8_t* __restrict__ active_block_flag,
-        const uint* __restrict__ primitive_work_indices,
-        const std::uint8_t* __restrict__ primitive_touched,
-        const ProjectedRecord* __restrict__ projected,
-        const float2* __restrict__ grad_mean2d,
-        const float3* __restrict__ grad_conic,
-        const float* __restrict__ grad_depth,
-        const float3* __restrict__ grad_depth_plane,
-        const float3* __restrict__ grad_normal,
-        float* __restrict__ grad_opacity_helper,
-        float3* __restrict__ grad_color_helper,
-        float4* __restrict__ grad_w2c,
-        float3* __restrict__ grad_cam_position,
-        float* __restrict__ densification_weight,
-        float* __restrict__ densification_error,
-        const uint n_primitives,
-        const float w,
-        const float h,
-        const float fx,
-        const float fy,
-        const float cx,
-        const float cy,
-        const float clip_left,
-        const float clip_right,
-        const float clip_top,
-        const float clip_bottom,
-        const float dilation_scale,
-        const bool surface_depth,
-        const uint sh_layout_slots,
-        FusedAdamSettings fused_adam,
-        // model-truth shN-rest decode binds. fused_adam.shN.sh_value_*
-        // is enablement-gated (null during SH warmup) and gates only the UPDATE
-        // path; reading sh_coefficients_rest must always use these.
-        const float2* __restrict__ shN_value_bounds,
-        const uint shN_value_n_cells,
-        const uint shN_value_bits,
-        const NativeLensArg... lens) {
+    __global__ void __launch_bounds__(config::block_size_preprocess_backward,
+                                      (DISABLED_FEATURES && !CAMERA_GRAD && !native_lens_v<NativeLensArg...>) ? 2 : 3)
+        preprocess_backward_cu(
+            // These four alias fused_adam.{means,scaling,rotation,opacity}.param (Adam writes).
+            const float3* means,
+            const float3* raw_scales,
+            const float4* raw_rotations,
+            const float4* __restrict__ sh_coefficients_rest, // compact float4-packed swizzled layout
+            const float4* __restrict__ w2c,
+            const float3* __restrict__ cam_position,
+            const float* raw_opacities,
+            const std::uint8_t* __restrict__ active_block_flag,
+            const uint* __restrict__ primitive_work_indices,
+            const std::uint8_t* __restrict__ primitive_touched,
+            const PackedMeanBBox* __restrict__ projected_geometry,
+            const ProjectedAttrs* __restrict__ projected_attrs,
+            const GradGeom* __restrict__ grad_geom,
+            const GradColor* __restrict__ grad_color,
+            const float* __restrict__ grad_depth,
+            const float* __restrict__ grad_edge,
+            const float3* __restrict__ grad_depth_plane,
+            const float3* __restrict__ grad_normal,
+            float4* __restrict__ grad_w2c,
+            float3* __restrict__ grad_cam_position,
+            float* __restrict__ densification_weight,
+            float* __restrict__ densification_error,
+            float* __restrict__ blend_dens_weight_out,
+            float* __restrict__ blend_dens_error_out,
+            float* __restrict__ edge_score_out,
+            float* __restrict__ blend_peak_out,
+            const uint n_primitives,
+            const float w,
+            const float h,
+            const float fx,
+            const float fy,
+            const float cx,
+            const float cy,
+            const float clip_left,
+            const float clip_right,
+            const float clip_top,
+            const float clip_bottom,
+            const float dilation_scale,
+            const bool surface_depth,
+            const uint sh_layout_slots,
+            FusedAdamSettings fused_adam,
+            // model-truth shN-rest decode binds. fused_adam.shN.sh_value_*
+            // is enablement-gated (null during SH warmup) and gates only the UPDATE
+            // path; reading sh_coefficients_rest must always use these.
+            const float2* __restrict__ shN_value_bounds,
+            const uint shN_value_n_cells,
+            const uint shN_value_bits,
+            const NativeLensArg... lens) {
         static_assert(native_lens_pack_v<NativeLensArg...>);
         constexpr bool NATIVE = native_lens_v<NativeLensArg...>;
         (void)cx;
@@ -646,17 +693,34 @@ namespace fast_lfs::rasterization::kernels::backward {
         // Gate the accumulated image derivative. Negative colour may recover
         // only when its image derivative points brighter under gradient descent.
         uint colour_reg_mask = 7u;
+        float3 image_grad = make_float3(0.0f, 0.0f, 0.0f);
         if (visible) {
-            const float3 colour = make_float3(projected[work_idx].color);
-            float3 image_grad = grad_color_helper[work_idx];
+            const GradColor gc = grad_color[work_idx];
+            if (blend_dens_weight_out != nullptr) {
+                const float dw = grad_geom[work_idx].dens_weight;
+                if (dw != 0.0f)
+                    blend_dens_weight_out[primitive_idx] += dw;
+            }
+            if (blend_dens_error_out != nullptr && gc.dens_error != 0.0f)
+                blend_dens_error_out[primitive_idx] += gc.dens_error;
+            if (edge_score_out != nullptr && grad_edge != nullptr) {
+                const float es = grad_edge[work_idx];
+                if (es != 0.0f)
+                    edge_score_out[primitive_idx] += es;
+            }
+            if (blend_peak_out != nullptr) {
+                const float bp = grad_geom[work_idx].blend_peak;
+                if (bp > 0.0f && bp > blend_peak_out[primitive_idx])
+                    blend_peak_out[primitive_idx] = bp;
+            }
+            const float3 colour = make_float3(projected_attrs[work_idx].color_depth);
+            image_grad = make_float3(gc.color_r, gc.color_g, gc.color_b);
             if (colour.x < 0.0f && image_grad.x >= 0.0f)
                 image_grad.x = 0.0f;
             if (colour.y < 0.0f && image_grad.y >= 0.0f)
                 image_grad.y = 0.0f;
             if (colour.z < 0.0f && image_grad.z >= 0.0f)
                 image_grad.z = 0.0f;
-            if (visible)
-                grad_color_helper[work_idx] = image_grad;
             // A regularizer alone cannot take the below-black recovery exception.
             if constexpr (!DISABLED_FEATURES)
                 if (fused_adam.sh0.param != nullptr)
@@ -708,11 +772,10 @@ namespace fast_lfs::rasterization::kernels::backward {
             opacity_grads[0] = opacity_extra_grad(fused_adam, fused_adam.opacity, static_cast<uint>(primitive_idx));
         } else if (contributed) {
             const float3 mean3d = means[primitive_idx];
-            dL_dmean3d_from_color = convert_sh_to_color_backward_grads<ACTIVE_SH_BASES>(
-                sh_coefficients_rest, grad_color_helper,
+            dL_dmean3d_from_color = convert_sh_to_color_backward_grads_from_color<ACTIVE_SH_BASES>(
+                sh_coefficients_rest, image_grad,
                 mean3d, cam_position[0],
                 primitive_idx,
-                work_idx,
                 sh_layout_slots,
                 sh0_grads,
                 // q16: bits==16 + bounds. IEEE f16: bits==16 + null bounds.
@@ -752,11 +815,11 @@ namespace fast_lfs::rasterization::kernels::backward {
 
         // Apply SH Adam for all threads so joint block-bounds reduction remains valid.
         // Also the single re-encode site for SH value quant.
-        adam_step_row(sh0_grads, fused_adam.sh0, primitive_idx, 3, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
+        adam_step_row<3, false>(sh0_grads, fused_adam.sh0, primitive_idx, 3, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
         if constexpr (ACTIVE_SH_BASES > 1) {
             const float3 sh_mean = contributed ? means[primitive_idx] : make_float3(0.0f, 0.0f, 0.0f);
             const float3 sh_cam = contributed ? cam_position[0] : make_float3(0.0f, 0.0f, 0.0f);
-            const float3 sh_gc = contributed ? grad_color_helper[work_idx] : make_float3(0.0f, 0.0f, 0.0f);
+            const float3 sh_gc = contributed ? image_grad : make_float3(0.0f, 0.0f, 0.0f);
             apply_shN_grads_packed<ACTIVE_SH_BASES, !DISABLED_FEATURES>(
                 fused_adam, primitive_idx, sh_layout_slots,
                 sh_mean, sh_cam, sh_gc, contributed, colour_reg_mask);
@@ -861,24 +924,37 @@ namespace fast_lfs::rasterization::kernels::backward {
             const float determinant_safe = fmaxf(determinant, config::min_cov2d_determinant);
             const float determinant_rcp = 1.0f / determinant_safe;
             const float determinant_rcp_sq = determinant_rcp * determinant_rcp;
-            DepthPlaneBackwardOut depth_plane_bwd =
-                (!NATIVE && grad_depth_plane != nullptr)
-                    ? accumulate_depth_plane_backward(
-                          grad_depth_plane[work_idx], surface_depth, depth_safe,
-                          mean3d, cam_position[0],
-                          w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
-                          projected[work_idx].conic_opacity, kernel_size)
-                    : DepthPlaneBackwardOut{};
+            const GradGeom gg = grad_geom[work_idx];
+            const ProjectedAttrs pattrs = projected_attrs[work_idx];
+            DepthPlaneBackwardOut depth_plane_bwd{};
+            if constexpr (!NATIVE) {
+                if (grad_depth_plane != nullptr) {
+                    if constexpr (CAMERA_GRAD) {
+                        depth_plane_bwd = accumulate_depth_plane_backward(
+                            grad_depth_plane[work_idx], surface_depth, depth_safe,
+                            mean3d, cam_position[0],
+                            w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
+                            pattrs.conic_opacity, kernel_size);
+                    } else {
+                        depth_plane_bwd = accumulate_depth_plane_backward_noinline(
+                            grad_depth_plane[work_idx], surface_depth, depth_safe,
+                            mean3d, cam_position[0],
+                            w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
+                            pattrs.conic_opacity, kernel_size);
+                    }
+                }
+            }
             [[maybe_unused]] NativePlaneBackward native_plane{};
             if constexpr (NATIVE) {
                 if (grad_depth_plane)
                     native_plane = native_plane_backward(
                         lens..., projection, grad_depth_plane[work_idx], surface_depth, mean3d - cam_position[0],
                         w2c_r1, w2c_r2, w2c_r3, rotation, raw_scale, variance, make_float3(a, b, c),
-                        projected[work_idx].conic_opacity, kernel_size);
+                        pattrs.conic_opacity, kernel_size);
                 depth_plane_bwd = native_plane;
             }
-            const float3 dL_dconic = grad_conic[work_idx] + depth_plane_bwd.dL_dconic;
+            const float3 raw_grad_conic = make_float3(gg.conic_x, gg.conic_y, gg.conic_z);
+            const float3 dL_dconic = raw_grad_conic + depth_plane_bwd.dL_dconic;
             float3 dL_dcov2d;
             if constexpr (NATIVE)
                 dL_dcov2d = native::inverse_covariance_grad(a, b, c, determinant_safe, dL_dconic);
@@ -888,7 +964,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                                                      bc * dL_dconic.x - (ac + bb) * dL_dconic.y + ab * dL_dconic.z,
                                                      2.0f * ab * dL_dconic.y - bb * dL_dconic.x - aa * dL_dconic.z);
 
-            float grad_compensated_opacity = grad_opacity_helper[work_idx];
+            float grad_compensated_opacity = gg.opacity;
             if constexpr (NATIVE) {
                 dL_dcov2d += native_plane.cov;
                 if (!fused_adam.value_only_geometry_grad)
@@ -932,11 +1008,11 @@ namespace fast_lfs::rasterization::kernels::backward {
                                 fused_adam.sky_fg_render_mask, fused_adam.sky_fg_bwd_mask,
                                 fused_adam.sky_mask_w, fused_adam.sky_mask_h,
                                 fused_adam.sky_mask_x_offset, fused_adam.sky_mask_y_offset,
-                                projected[work_idx].geometry.mean2d,
+                                projected_geometry[work_idx].mean2d,
                                 s_sky_coeffs, fused_adam.sky_sh_degree,
                                 mean3d, cam_position[0],
                                 make_float3(fused_adam.sky_up_x, fused_adam.sky_up_y, fused_adam.sky_up_z),
-                                make_float3(projected[work_idx].color),
+                                make_float3(pattrs.color_depth),
                                 op,
                                 make_float3(fused_adam.sky_cap_center_x, fused_adam.sky_cap_center_y, fused_adam.sky_cap_center_z),
                                 fused_adam.sky_cap_radius,
@@ -981,8 +1057,9 @@ namespace fast_lfs::rasterization::kernels::backward {
             const float dL_dj23 = w2c_r3.x * dL_djw_r2.x + w2c_r3.y * dL_djw_r2.y + w2c_r3.z * dL_djw_r2.z;
 
             // mean3d camera space gradient from J and mean2d (accounts for tx/ty clipping)
-            const float2 dL_dmean2d = grad_mean2d[work_idx] + depth_plane_bwd.dL_dmean2d;
-            const float dL_ddepth = (grad_depth ? grad_depth[work_idx] : 0.0f) + depth_plane_bwd.dL_ddepth;
+            const float2 raw_grad_mean2d = make_float2(gg.mean2d_x, gg.mean2d_y);
+            const float2 dL_dmean2d = raw_grad_mean2d + depth_plane_bwd.dL_dmean2d;
+            const float dL_ddepth = (grad_depth != nullptr ? grad_depth[work_idx] : 0.0f) + depth_plane_bwd.dL_ddepth;
             float3 dL_dmean3d_cam = make_float3(
                 j11 * dL_dmean2d.x,
                 j22 * dL_dmean2d.y,
@@ -1091,7 +1168,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 float3 dL_dW1_plane = depth_plane_bwd.dL_dW1;
                 float3 dL_dcam_plane = depth_plane_bwd.dL_dmean3d;
                 if (fused_adam.value_only_geometry_grad) {
-                    const float3 conic_pose = grad_conic[work_idx];
+                    const float3 conic_pose = raw_grad_conic;
                     float3 cov2d_pose;
                     if constexpr (NATIVE)
                         cov2d_pose = native::inverse_covariance_grad(a, b, c, determinant_safe, conic_pose);
@@ -1109,14 +1186,14 @@ namespace fast_lfs::rasterization::kernels::backward {
                                                 jwc_r1.y * cov2d_pose.y + jwc_r2.y * cov2d_pose.z,
                                                 jwc_r1.z * cov2d_pose.y + jwc_r2.z * cov2d_pose.z);
                     if constexpr (NATIVE) {
-                        dL_dmean3d_cam_pose = native::mean3d_cam_grad(lens..., projection, fx, fy, grad_mean2d[work_idx],
+                        dL_dmean3d_cam_pose = native::mean3d_cam_grad(lens..., projection, fx, fy, raw_grad_mean2d,
                                                                       0.f, dL_djw_r1_pose, dL_djw_r2_pose, w2c_r1, w2c_r2, w2c_r3);
                     } else {
                         const float dj11_p = w2c_r1.x * dL_djw_r1_pose.x + w2c_r1.y * dL_djw_r1_pose.y + w2c_r1.z * dL_djw_r1_pose.z;
                         const float dj22_p = w2c_r2.x * dL_djw_r2_pose.x + w2c_r2.y * dL_djw_r2_pose.y + w2c_r2.z * dL_djw_r2_pose.z;
                         const float dj13_p = w2c_r3.x * dL_djw_r1_pose.x + w2c_r3.y * dL_djw_r1_pose.y + w2c_r3.z * dL_djw_r1_pose.z;
                         const float dj23_p = w2c_r3.x * dL_djw_r2_pose.x + w2c_r3.y * dL_djw_r2_pose.y + w2c_r3.z * dL_djw_r2_pose.z;
-                        const float2 mean2d_pose = grad_mean2d[work_idx];
+                        const float2 mean2d_pose = raw_grad_mean2d;
                         dL_dmean3d_cam_pose = make_float3(
                             j11 * mean2d_pose.x - (valid_x ? j11 * dj13_p * inv_depth : 0.0f),
                             j22 * mean2d_pose.y - (valid_y ? j22 * dj23_p * inv_depth : 0.0f),
@@ -1197,7 +1274,9 @@ namespace fast_lfs::rasterization::kernels::backward {
         if (visible && densification_error != nullptr) {
             if (densification_weight != nullptr)
                 densification_weight[primitive_idx] += 1.0f;
-            densification_error[primitive_idx] += length(grad_mean2d[work_idx] * make_float2(0.5f * w, 0.5f * h));
+            const GradGeom gg_dens = grad_geom[work_idx];
+            densification_error[primitive_idx] +=
+                length(make_float2(gg_dens.mean2d_x, gg_dens.mean2d_y) * make_float2(0.5f * w, 0.5f * h));
         }
 
         // Ray-depth proposal from the rendered parameters; applied after the geometry rows' steps.
@@ -1210,8 +1289,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                                                     fused_adam.rotation.param != nullptr &&
                                                     primitive_idx < static_cast<uint>(fused_adam.ray_depth_n);
         if constexpr (DISABLED_FEATURES) {
-            adam_step_row(mean_grads, fused_adam.means, primitive_idx, 3,
-                          fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
+            adam_step_row<3, false>(mean_grads, fused_adam.means, primitive_idx, 3,
+                                    fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
         } else {
             // Scale the applied mean step, not the raw gradient.
             const bool far_mean_step = fused_adam.per_splat_mean_step &&
@@ -1250,12 +1329,38 @@ namespace fast_lfs::rasterization::kernels::backward {
                     lfs::training::ray_depth::kSidewaysSteps * fused_adam.ray_depth_mean_lr * lr_scale *
                         mean_step_ratio);
             }
-            adam_step_row(mean_grads, means_p, primitive_idx, 3,
-                          fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
+            adam_step_row<3, false>(mean_grads, means_p, primitive_idx, 3,
+                                    fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
         }
-        adam_step_row(rotation_grads, fused_adam.rotation, primitive_idx, 4, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
-        adam_step_row(scale_grads, fused_adam.scaling, primitive_idx, 3, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
-        adam_step_row(opacity_grads, fused_adam.opacity, primitive_idx, 1, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
+        adam_step_row<4, false>(rotation_grads, fused_adam.rotation, primitive_idx, 4, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
+        adam_step_row<3, true>(scale_grads, fused_adam.scaling, primitive_idx, 3, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
+        if constexpr (!DISABLED_FEATURES) {
+            if (__builtin_expect(fused_adam.elongation.enabled && fused_adam.scaling.gradient_out == nullptr && in_range, 0)) {
+                const bool do_elong = isfinite(fused_adam.elongation.max_ratio) && fused_adam.elongation.max_ratio > 1.0f;
+                const bool do_thick = isfinite(fused_adam.elongation.min_thickness_ratio) &&
+                                      fused_adam.elongation.min_thickness_ratio > 0.0f &&
+                                      fused_adam.elongation.min_thickness_ratio < 1.0f;
+                const bool do_abs = isfinite(fused_adam.elongation.min_scale) &&
+                                    isfinite(fused_adam.elongation.max_scale) &&
+                                    fused_adam.elongation.min_scale < fused_adam.elongation.max_scale;
+                if (do_elong || do_thick || do_abs) {
+                    apply_elongation_clamp_core_noinline(
+                        do_elong ? logf(fused_adam.elongation.max_ratio) : 0.0f,
+                        do_thick ? logf(fused_adam.elongation.min_thickness_ratio) : 0.0f,
+                        do_abs ? fused_adam.elongation.min_scale : 0.0f,
+                        do_abs ? fused_adam.elongation.max_scale : 0.0f,
+                        fused_adam.elongation.deleted_mask, fused_adam.elongation.deleted_mask_size,
+                        fused_adam.elongation.skip_mask, fused_adam.elongation.skip_mask_size,
+                        fused_adam.elongation.flat_skip_mask, fused_adam.elongation.flat_skip_mask_size,
+                        fused_adam.scaling.param, fused_adam.scaling.n_elements,
+                        fused_adam.scaling.frozen_mask, fused_adam.scaling.frozen_mask_size,
+                        fused_adam.scaling.joint_packed, fused_adam.scaling.joint_bounds,
+                        fused_adam.scaling.joint_bits,
+                        primitive_idx, blockIdx.x);
+                }
+            }
+        }
+        adam_step_row<1, false>(opacity_grads, fused_adam.opacity, primitive_idx, 1, fused_adam.beta1, fused_adam.beta2, fused_adam.eps);
         if constexpr (!DISABLED_FEATURES) {
             if (ray_depth_row) {
                 const float3 camera = cam_position[0];
@@ -1408,15 +1513,31 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float inv_u = 1.0f / fmaxf(new_mm.y - new_mm.x, lfs::training::joint_adam::kEpsDevice);
         const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
         if (prim < n_prims_param) {
+            const float u_span = old_mm.y - old_mm.x;
+            const float s_span = old_mm.w - old_mm.z;
+            const uint slot0 = shAt(prim, 0u, sh_layout_slots);
+            uint2* const packed_base = reinterpret_cast<uint2*>(p.joint_packed) + slot0;
             for (uint k = 0; k < sh_layout_slots; ++k) {
-                const uint sh_slot = shAt(prim, k, sh_layout_slots);
+                const uint2 words = packed_base[k * config::sh_reorder_size];
+                uint2 out_words = make_uint2(0u, 0u);
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
-                    const int64_t cell = static_cast<int64_t>(sh_slot) * 4 + c;
-                    const float2 us = C8::decode_us(p.joint_packed, cell, old_mm);
-                    C8::encode_us(p.joint_packed, cell, us.x, us.y,
-                                  new_mm.x, new_mm.z, inv_u, inv_s);
+                    const uint32_t word = (c < 2) ? words.x : words.y;
+                    const uint32_t shift = (c & 1) ? 16u : 0u;
+                    const uint32_t pair = (word >> shift) & 0xffffu;
+                    const float u_val = old_mm.x + u_span * (static_cast<float>(pair & 0xffu) * C8::kInvQMax);
+                    const float s_val = old_mm.z + s_span * (static_cast<float>(pair >> 8u) * C8::kInvQMax);
+                    const uint32_t u_q = static_cast<uint32_t>(
+                        fminf(fmaxf(roundf(C8::kQMax * (u_val - new_mm.x) * inv_u), 0.0f), C8::kQMax));
+                    const uint32_t s_q = static_cast<uint32_t>(
+                        fminf(fmaxf(roundf(C8::kQMax * (s_val - new_mm.z) * inv_s), 0.0f), C8::kQMax));
+                    const uint32_t out_pair = u_q | (s_q << 8u);
+                    if (c < 2)
+                        out_words.x |= (out_pair << shift);
+                    else
+                        out_words.y |= (out_pair << shift);
                 }
+                packed_base[k * config::sh_reorder_size] = out_words;
             }
         }
         __syncthreads();
@@ -1519,15 +1640,31 @@ namespace fast_lfs::rasterization::kernels::backward {
                 const float inv_s = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
                 const uint prim = bidx * 256u + threadIdx.x;
                 if (prim < n_prims_param) {
+                    const float u_span = old_mm.y - old_mm.x;
+                    const float s_span = old_mm.w - old_mm.z;
+                    const uint slot0 = shAt(prim, 0u, sh_layout_slots);
+                    uint2* const packed_base = reinterpret_cast<uint2*>(p.joint_packed) + slot0;
                     for (uint k = 0; k < sh_layout_slots; ++k) {
-                        const uint sh_slot = shAt(prim, k, sh_layout_slots);
+                        const uint2 words = packed_base[k * config::sh_reorder_size];
+                        uint2 out_words = make_uint2(0u, 0u);
 #pragma unroll
                         for (int c = 0; c < 4; ++c) {
-                            const int64_t cell = static_cast<int64_t>(sh_slot) * 4 + c;
-                            const float2 us = C8::decode_us(p.joint_packed, cell, old_mm);
-                            C8::encode_us(p.joint_packed, cell, us.x, us.y,
-                                          new_mm.x, new_mm.z, inv_u, inv_s);
+                            const uint32_t word = (c < 2) ? words.x : words.y;
+                            const uint32_t shift = (c & 1) ? 16u : 0u;
+                            const uint32_t pair = (word >> shift) & 0xffffu;
+                            const float u_val = old_mm.x + u_span * (static_cast<float>(pair & 0xffu) * C8::kInvQMax);
+                            const float s_val = old_mm.z + s_span * (static_cast<float>(pair >> 8u) * C8::kInvQMax);
+                            const uint32_t u_q = static_cast<uint32_t>(
+                                fminf(fmaxf(roundf(C8::kQMax * (u_val - new_mm.x) * inv_u), 0.0f), C8::kQMax));
+                            const uint32_t s_q = static_cast<uint32_t>(
+                                fminf(fmaxf(roundf(C8::kQMax * (s_val - new_mm.z) * inv_s), 0.0f), C8::kQMax));
+                            const uint32_t out_pair = u_q | (s_q << 8u);
+                            if (c < 2)
+                                out_words.x |= (out_pair << shift);
+                            else
+                                out_words.y |= (out_pair << shift);
                         }
+                        packed_base[k * config::sh_reorder_size] = out_words;
                     }
                 }
                 __syncthreads();
@@ -1590,25 +1727,22 @@ namespace fast_lfs::rasterization::kernels::backward {
         bool has_sh0 = false;
     };
 
-    // One visible row of the MRNF per-step stat fold: identical to the standalone
-    // sparse fold kernel, run in the thread that just finished the row's backward.
-    // Returns the row's pre-clear per-step coverage sum W_i = densification_info[0, prim].
-    __device__ __forceinline__ float fold_mrnf_step_stats_row(const MrnfFoldArgs& fold, const uint prim) {
+    // One visible row of the MRNF per-step stat fold: consumes the per-step coverage,
+    // error, and peak directly in registers from GradGeom/GradColor[work_idx], avoiding
+    // full-N densification_info[0..1] and step_peak scratch reads/zero-writes.
+    __device__ __forceinline__ float fold_mrnf_step_stats_row(
+        const MrnfFoldArgs& fold,
+        const uint prim,
+        const float coverage,
+        const float error,
+        const float step_peak) {
         const size_t N = fold.n_primitives;
         if (static_cast<size_t>(prim) >= N)
             return 0.0f;
         const bool frozen = (fold.frozen_mask != nullptr && prim < fold.frozen_n && fold.frozen_mask[prim]);
-        float coverage_out = 0.0f;
         if (fold.densification_info != nullptr && fold.refine_weight != nullptr) {
             constexpr float kRefineErrorCompressViewPower = 0.2f;
             float* const info = fold.densification_info;
-            const float coverage = info[prim];
-            coverage_out = coverage;
-            const float error = info[N + prim];
-            if (coverage != 0.0f)
-                info[prim] = 0.0f;
-            if (error != 0.0f)
-                info[N + prim] = 0.0f;
             if (fold.coverage_views != nullptr && coverage > 0.0f)
                 fold.coverage_views[prim] += 1.0f;
             if (error > 0.0f) {
@@ -1626,27 +1760,226 @@ namespace fast_lfs::rasterization::kernels::backward {
             }
         }
         if (fold.step_peak != nullptr && fold.peak != nullptr && fold.renders != nullptr) {
-            const float step = fold.step_peak[prim];
-            if (step != 0.0f) {
-                fold.step_peak[prim] = 0.0f;
-                if (step > 0.0f) {
-                    fold.renders[prim] += 1.0f;
-                    const float scaled_step = step * fold.inv_peak_scale;
-                    if (scaled_step > fold.peak[prim])
-                        fold.peak[prim] = scaled_step;
+            if (step_peak > 0.0f) {
+                fold.renders[prim] += 1.0f;
+                const float scaled_step = step_peak * fold.inv_peak_scale;
+                if (scaled_step > fold.peak[prim])
+                    fold.peak[prim] = scaled_step;
+            }
+        }
+        return coverage;
+    }
+
+    struct SparseElongationArgs {
+        bool enabled = false;
+        float log_max_ratio = 0.0f;
+        float log_min_thickness = 0.0f;
+        float min_scale = 0.0f;
+        float max_scale = 0.0f;
+        const bool* deleted_mask = nullptr;
+        std::size_t deleted_mask_size = 0;
+        const bool* skip_mask = nullptr;
+        std::size_t skip_mask_size = 0;
+        const bool* flat_skip_mask = nullptr;
+        std::size_t flat_skip_mask_size = 0;
+    };
+
+    inline SparseElongationArgs make_sparse_elongation_args(const ElongationClampParams& p) noexcept {
+        SparseElongationArgs out{};
+        if (!p.enabled)
+            return out;
+        const bool do_elong = std::isfinite(p.max_ratio) && p.max_ratio > 1.0f;
+        const bool do_thick =
+            std::isfinite(p.min_thickness_ratio) && p.min_thickness_ratio > 0.0f && p.min_thickness_ratio < 1.0f;
+        const bool do_abs = std::isfinite(p.min_scale) && std::isfinite(p.max_scale) && p.min_scale < p.max_scale;
+        if (!do_elong && !do_thick && !do_abs)
+            return out;
+        out.enabled = true;
+        out.log_max_ratio = do_elong ? std::log(p.max_ratio) : 0.0f;
+        out.log_min_thickness = do_thick ? std::log(p.min_thickness_ratio) : 0.0f;
+        out.min_scale = do_abs ? p.min_scale : 0.0f;
+        out.max_scale = do_abs ? p.max_scale : 0.0f;
+        out.deleted_mask = p.deleted_mask;
+        out.deleted_mask_size = p.deleted_mask_size;
+        out.skip_mask = p.skip_mask;
+        out.skip_mask_size = p.skip_mask_size;
+        out.flat_skip_mask = p.flat_skip_mask;
+        out.flat_skip_mask_size = p.flat_skip_mask_size;
+        return out;
+    }
+
+    // Cold helper: bit-exact in-register scale elongation/thickness/abs clamp + joint-16
+    // outward first-moment zeroing, matching enforce_elongation_scales_kernel.
+    // Takes only the narrow scaling fields by value so callers never spill FusedAdamParam.
+    static __device__ __noinline__ void apply_elongation_clamp_core_noinline(
+        const float log_max_ratio,
+        const float log_min_thickness,
+        const float min_scale,
+        const float max_scale,
+        const bool* __restrict__ deleted_mask,
+        const std::size_t deleted_mask_size,
+        const bool* __restrict__ skip_mask,
+        const std::size_t skip_mask_size,
+        const bool* __restrict__ flat_skip_mask,
+        const std::size_t flat_skip_mask_size,
+        float* __restrict__ scaling_param,
+        const int scaling_n_elements,
+        const bool* __restrict__ frozen_mask,
+        const int frozen_mask_size,
+        std::uint8_t* __restrict__ joint_packed,
+        const float* __restrict__ joint_bounds,
+        const int joint_bits,
+        const uint prim,
+        const uint bidx) {
+        if (scaling_param == nullptr || static_cast<std::size_t>(prim) * 3u + 2u >= static_cast<std::size_t>(scaling_n_elements))
+            return;
+        if (frozen_mask != nullptr && prim < static_cast<uint>(frozen_mask_size) && frozen_mask[prim])
+            return;
+        if (deleted_mask != nullptr && static_cast<std::size_t>(prim) < deleted_mask_size && deleted_mask[prim])
+            return;
+        if (skip_mask != nullptr && static_cast<std::size_t>(prim) < skip_mask_size && skip_mask[prim])
+            return;
+
+        float* const s = scaling_param + static_cast<std::size_t>(prim) * 3u;
+        float vals[3] = {s[0], s[1], s[2]};
+        if (!isfinite(vals[0]) || !isfinite(vals[1]) || !isfinite(vals[2]))
+            return;
+
+        uint32_t upper_clamped_mask = 0u;
+        uint32_t lower_clamped_mask = 0u;
+
+        if (log_max_ratio > 0.0f || log_min_thickness < 0.0f) {
+            int max_ax = 0;
+            float s_max = vals[0];
+            if (vals[1] > s_max) {
+                max_ax = 1;
+                s_max = vals[1];
+            }
+            if (vals[2] > s_max) {
+                max_ax = 2;
+                s_max = vals[2];
+            }
+            int min_ax = 0;
+            float s_min = vals[0];
+            if (vals[1] < s_min) {
+                min_ax = 1;
+                s_min = vals[1];
+            }
+            if (vals[2] < s_min) {
+                min_ax = 2;
+                s_min = vals[2];
+            }
+            float s_mid = s_max;
+            if (max_ax != min_ax) {
+                const int mid_ax = 3 - max_ax - min_ax;
+                s_mid = vals[mid_ax];
+            }
+            if (log_max_ratio > 0.0f) {
+                const float cap = s_mid + log_max_ratio;
+                if (s_max > cap) {
+                    vals[max_ax] = cap;
+                    upper_clamped_mask |= (1u << max_ax);
+                }
+            }
+            if (log_min_thickness < 0.0f &&
+                !(flat_skip_mask != nullptr && static_cast<std::size_t>(prim) < flat_skip_mask_size && flat_skip_mask[prim])) {
+                const float floor_val = s_mid + log_min_thickness;
+                if (s_min < floor_val) {
+                    vals[min_ax] = floor_val;
+                    lower_clamped_mask |= (1u << min_ax);
                 }
             }
         }
-        return coverage_out;
+        if (min_scale < max_scale) {
+#pragma unroll
+            for (int a = 0; a < 3; ++a) {
+                if (vals[a] > max_scale) {
+                    vals[a] = max_scale;
+                    upper_clamped_mask |= (1u << a);
+                } else if (vals[a] < min_scale) {
+                    vals[a] = min_scale;
+                    lower_clamped_mask |= (1u << a);
+                }
+            }
+        }
+
+        const uint32_t clamped_mask = upper_clamped_mask | lower_clamped_mask;
+        if (clamped_mask == 0u)
+            return;
+
+#pragma unroll
+        for (int a = 0; a < 3; ++a) {
+            if (clamped_mask & (1u << a))
+                s[a] = vals[a];
+        }
+
+        if (joint_bits == 16 && joint_packed != nullptr && joint_bounds != nullptr) {
+            using C16 = lfs::training::joint_adam::DeviceCodec<16>;
+            const float4 old_mm = *reinterpret_cast<const float4*>(joint_bounds + 4u * bidx);
+            const float u_span = old_mm.y - old_mm.x;
+            if (u_span >= lfs::training::joint_adam::kEpsDevice && old_mm.x <= 0.0f && 0.0f <= old_mm.y) {
+                const float inv_u = 1.0f / u_span;
+                const uint16_t u0_q_base = static_cast<uint16_t>(
+                    fminf(fmaxf(roundf(C16::kQMax * (-old_mm.x) * inv_u), 0.0f), C16::kQMax));
+                const float u_dec_base = old_mm.x + u_span * (static_cast<float>(u0_q_base) * C16::kInvQMax);
+                uint16_t u0_q_ge0 = u0_q_base;
+                if (u_dec_base < 0.0f && u0_q_ge0 < 65535u)
+                    ++u0_q_ge0;
+                uint16_t u0_q_le0 = u0_q_base;
+                if (u_dec_base > 0.0f && u0_q_le0 > 0u)
+                    --u0_q_le0;
+                auto* const p16 = reinterpret_cast<uint16_t*>(joint_packed);
+#pragma unroll
+                for (int a = 0; a < 3; ++a) {
+                    const uint32_t bit = 1u << a;
+                    if (clamped_mask & bit) {
+                        const int64_t cell = static_cast<int64_t>(prim) * 3 + a;
+                        const float2 raw_us = C16::decode_us(joint_packed, cell, old_mm);
+                        const float sqrt_g2 = C16::inverse_sqrt_g2(raw_us.y);
+                        if (sqrt_g2 * sqrt_g2 > 0.0f) {
+                            if ((upper_clamped_mask & bit) && raw_us.x < 0.0f) {
+                                p16[cell * 2 + 0] = u0_q_ge0;
+                            } else if ((lower_clamped_mask & bit) && raw_us.x > 0.0f) {
+                                p16[cell * 2 + 0] = u0_q_le0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    // MRNF low-opacity mean noise for one row after its Adam step. The variates are
-    // bit-identical to curand_init(seed, idx, 0) + curand_normal4 (Philox4x32-10 +
-    // Box-Muller), computed statelessly in registers.
-    __device__ __forceinline__ void apply_mrnf_noise_fused(
-        const MrnfNoiseArgs& noise, float* const means_param, const float* const opacity_param, const uint idx) {
-        if (!noise.enabled || means_param == nullptr || opacity_param == nullptr || noise.vis_count == nullptr)
-            return;
+    __device__ __forceinline__ void apply_elongation_clamp_fused(
+        const SparseElongationArgs& e,
+        const FusedAdamParam& scaling,
+        const uint prim,
+        const uint bidx) {
+        if (__builtin_expect(e.enabled, 0)) {
+            apply_elongation_clamp_core_noinline(
+                e.log_max_ratio, e.log_min_thickness, e.min_scale, e.max_scale,
+                e.deleted_mask, e.deleted_mask_size,
+                e.skip_mask, e.skip_mask_size,
+                e.flat_skip_mask, e.flat_skip_mask_size,
+                scaling.param, scaling.n_elements,
+                scaling.frozen_mask, scaling.frozen_mask_size,
+                scaling.joint_packed, scaling.joint_bounds, scaling.joint_bits,
+                prim, bidx);
+        }
+    }
+
+    // Adds `delta` to `param`, storing only when the bits change: a step below half an ulp leaves the row's
+    // cache line clean. Memory ends up exactly as after `param += delta`.
+    __device__ __forceinline__ void add_if_changed(float& param, const float delta) {
+        const float before = param;
+        const float after = before + delta;
+        if (__float_as_uint(after) != __float_as_uint(before))
+            param = after;
+    }
+
+    // MRNF low-opacity mean noise for one row after its Adam step. Out-of-line so Philox4x32-10
+    // + Box-Muller temporaries do not bloat register usage on the hot sparse backward path.
+    static __device__ __noinline__ void apply_mrnf_noise_noinline(
+        const MrnfNoiseArgs noise, float* const means_param, const float* const opacity_param, const uint idx) {
         const float raw_opac = opacity_param[idx];
         if (raw_opac > noise.max_logit)
             return;
@@ -1695,9 +2028,19 @@ namespace fast_lfs::rasterization::kernels::backward {
         static_cast<void>(cs1);
         const float m = noise.median_scale;
         float* const mp = means_param + static_cast<size_t>(idx) * 3u;
-        mp[0] += fminf(fmaxf((s0 * r0) * weight, -m), m);
-        mp[1] += fminf(fmaxf((cs0 * r0) * weight, -m), m);
-        mp[2] += fminf(fmaxf((s1 * r1) * weight, -m), m);
+        // The weight falls off as (1 - opacity)^150, so on most rows past the cutoff above it cannot move the mean.
+        add_if_changed(mp[0], fminf(fmaxf((s0 * r0) * weight, -m), m));
+        add_if_changed(mp[1], fminf(fmaxf((cs0 * r0) * weight, -m), m));
+        add_if_changed(mp[2], fminf(fmaxf((s1 * r1) * weight, -m), m));
+    }
+
+    __device__ __forceinline__ void apply_mrnf_noise_fused(
+        const MrnfNoiseArgs& noise, float* const means_param, const float* const opacity_param, const uint idx) {
+        if (!noise.enabled || means_param == nullptr || opacity_param == nullptr || noise.vis_count == nullptr)
+            return;
+        if (opacity_param[idx] > noise.max_logit)
+            return;
+        apply_mrnf_noise_noinline(noise, means_param, opacity_param, idx);
     }
 
     struct SparseGeomAdamArgs {
@@ -1759,8 +2102,15 @@ namespace fast_lfs::rasterization::kernels::backward {
         float ray_depth_lr = 0.0f;
         float ray_depth_mean_lr = 0.0f;
         float ray_depth_far_limit = 0.0f;
+        float* edge_score_out = nullptr;
+        float* blend_peak_out = nullptr;
+        float* blend_dens_weight_out = nullptr;
+        float* blend_dens_error_out = nullptr;
+        bool use_gs_vis_weight = false;
+        bool lazy_means = false;
         MrnfFoldArgs mrnf_fold{};
         MrnfNoiseArgs mrnf_noise{};
+        SparseElongationArgs elongation{};
     };
 
     struct SparseInvisGeomArgs {
@@ -1789,15 +2139,18 @@ namespace fast_lfs::rasterization::kernels::backward {
         int mean_step_far_mask_n = 0;
         const uint8_t* splat_zone_flags = nullptr;
         int splat_zone_flags_n = 0;
+        bool lazy_means = false;
         MrnfNoiseArgs mrnf_noise{};
+        SparseElongationArgs elongation{};
     };
 
+#if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_SPARSE_GEOM_KERNELS)
     // Split SH-rest half of sparse backward preprocessing: launched per 256-splat block
     // so every 32-splat SH tile is 100% warp-coalesced and block bounds live in CTA
     // shared memory. Inactive blocks exit on a single L1-cached byte read; active blocks
     // precompute a 256-entry SMEM LUT for inverse_sqrt_g2 (1 expf/thread vs 45/splat).
     template <int ACTIVE_SH_BASES, bool UPDATE_SHN, bool VALUE_Q16, bool REPORT_REG_LOSS = false>
-    __global__ void __launch_bounds__(config::block_size_preprocess_backward, 3) preprocess_backward_sparse_sh_cu(
+    __global__ void __launch_bounds__(config::block_size_preprocess_backward, 4) preprocess_backward_sparse_sh_cu(
         const float3* __restrict__ means,
         const float4* sh_coefficients_rest,
         const float3* __restrict__ cam_position,
@@ -1805,8 +2158,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint* __restrict__ active_block_ids,
         const uint* __restrict__ primitive_work_indices,
         const std::uint8_t* __restrict__ primitive_touched,
-        const ProjectedRecord* __restrict__ projected,
-        const float3* __restrict__ grad_color_helper,
+        const ProjectedAttrs* __restrict__ projected_attrs,
+        const GradColor* __restrict__ grad_color,
         float3* __restrict__ grad_color_mean_out,
         const uint n_primitives,
         const uint sh_layout_slots,
@@ -1881,8 +2234,9 @@ namespace fast_lfs::rasterization::kernels::backward {
         float sh_rest_loss_local = 0.0f;
 
         if (active_mask != 0u && contributed) {
-            const float3 colour = make_float3(projected[work_idx].color);
-            float3 image_grad = grad_color_helper[work_idx];
+            const float3 colour = make_float3(projected_attrs[work_idx].color_depth);
+            const GradColor gc = grad_color[work_idx];
+            float3 image_grad = make_float3(gc.color_r, gc.color_g, gc.color_b);
             if (colour.x < 0.0f && image_grad.x >= 0.0f)
                 image_grad.x = 0.0f;
             if (colour.y < 0.0f && image_grad.y >= 0.0f)
@@ -1952,13 +2306,266 @@ namespace fast_lfs::rasterization::kernels::backward {
             }
         }
     }
+#endif // !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_SPARSE_GEOM_KERNELS)
 
+    // Cold out-of-line helpers for preprocess_backward_sparse_geom_cu.
+    // All parameters are passed by value (never const& to kernel cmem params or register
+    // structs) so NVCC never allocates a local-memory shadow copy of SparseGeomAdamArgs or mat3x3.
+    static __device__ __noinline__ float eval_sky_nullspace_match_noinline(
+        const bool* __restrict__ exclude_mask,
+        const int exclude_mask_n,
+        const uint8_t* __restrict__ zone_flags,
+        const int zone_flags_n,
+        const uint8_t* __restrict__ fg_render_mask,
+        const uint8_t* __restrict__ fg_bwd_mask,
+        const int mask_w,
+        const int mask_h,
+        const int mask_x_off,
+        const int mask_y_off,
+        const float2 mean2d,
+        const float* __restrict__ s_sky_coeffs,
+        const int sky_sh_degree,
+        const float3 mean3d,
+        const float3 cam_pos,
+        const float3 sky_up,
+        const float3 colour,
+        const float raw_op,
+        const float3 cap_center,
+        const float cap_radius,
+        const float* __restrict__ sky_render_alpha,
+        const int sky_render_alpha_w,
+        const int sky_render_alpha_h,
+        const uint primitive_idx) {
+        bool high_canopy = false;
+        const float op_for_sky = 1.0f / (1.0f + expf(-raw_op));
+        const float eff_w = compute_sky_nullspace_effective_weight(
+            exclude_mask, exclude_mask_n,
+            zone_flags, zone_flags_n,
+            fg_render_mask, fg_bwd_mask,
+            mask_w, mask_h,
+            mask_x_off, mask_y_off,
+            mean2d,
+            s_sky_coeffs, sky_sh_degree,
+            mean3d, cam_pos,
+            sky_up,
+            colour,
+            op_for_sky,
+            cap_center,
+            cap_radius,
+            sky_render_alpha,
+            sky_render_alpha_w,
+            sky_render_alpha_h,
+            primitive_idx, high_canopy);
+        return high_canopy ? -eff_w : eff_w;
+    }
+
+    static __device__ __noinline__ float eval_vis_opacity_reg_noinline(
+        const float vis_opacity_entropy_reg_weight,
+        const float sky_nullspace_reg_weight,
+        const float inv_hw,
+        const uint8_t* __restrict__ splat_zone_flags,
+        const int splat_zone_flags_n,
+        const float raw_vis_w,
+        const float raw_op,
+        const float opacity_compensation,
+        const float sm,
+        const bool sky_null_active,
+        const uint primitive_idx) {
+        if (raw_vis_w <= 0.0f)
+            return 0.0f;
+        const float op = 1.0f / (1.0f + expf(-raw_op));
+        const float vis_w = raw_vis_w * inv_hw;
+        const float one_minus_op = 1.0f - op;
+        float delta = 0.0f;
+        if (vis_opacity_entropy_reg_weight > 0.0f) {
+            float ent_mult = 1.0f;
+            float ent_boost = 6000.0f;
+            decode_splat_zone_entropy(
+                splat_zone_flags, splat_zone_flags_n,
+                primitive_idx, ent_mult, ent_boost);
+            delta += vis_opacity_entropy_grad(
+                vis_opacity_entropy_reg_weight * ent_mult, vis_w, op,
+                opacity_compensation, ent_boost);
+        }
+        if (sky_null_active && sm != 0.0f) {
+            const bool high_canopy = (sm < 0.0f);
+            const float op_fac = high_canopy ? fmaxf(one_minus_op, 0.15f) : one_minus_op;
+            delta += sky_nullspace_reg_weight * vis_w * fabsf(sm) * op_fac;
+        }
+        return delta;
+    }
+
+    struct ScaleRegsResult {
+        float3 grad_delta;
+        float scale_loss;
+        float erank_loss;
+    };
+
+    template <bool REPORT_REG_LOSS>
+    static __device__ __noinline__ ScaleRegsResult eval_scale_regs_noinline(
+        const float scale_reg_weight,
+        const bool scale_reg_log,
+        const float scale_reg_normalizer,
+        const float erank_reg_weight,
+        const float flatten_reg_weight,
+        const int scaling_n_elements,
+        const int scaling_n_primitives,
+        const float3 raw_scale) {
+        ScaleRegsResult out{make_float3(0.0f, 0.0f, 0.0f), 0.0f, 0.0f};
+        if (scale_reg_weight > 0.0f && scaling_n_elements > 0) {
+            const float inv_n = 1.0f / static_cast<float>(scaling_n_elements);
+            if (scale_reg_log) {
+                const float g = scale_reg_weight * 0.01f * inv_n / scale_reg_normalizer;
+                if (raw_scale.x > -40.0f)
+                    out.grad_delta.x += g;
+                if (raw_scale.y > -40.0f)
+                    out.grad_delta.y += g;
+                if (raw_scale.z > -40.0f)
+                    out.grad_delta.z += g;
+                if constexpr (REPORT_REG_LOSS) {
+                    out.scale_loss = g * (fmaxf(raw_scale.x, -40.0f) + fmaxf(raw_scale.y, -40.0f) +
+                                          fmaxf(raw_scale.z, -40.0f));
+                }
+            } else {
+                const float ex = expf(raw_scale.x);
+                const float ey = expf(raw_scale.y);
+                const float ez = expf(raw_scale.z);
+                const float coef = scale_reg_weight * inv_n;
+                out.grad_delta.x += coef * ex;
+                out.grad_delta.y += coef * ey;
+                out.grad_delta.z += coef * ez;
+                if constexpr (REPORT_REG_LOSS)
+                    out.scale_loss = coef * (ex + ey + ez);
+            }
+        }
+        if (erank_reg_weight > 0.0f && scaling_n_primitives > 0) {
+            const auto penalty =
+                lfs::training::effective_rank_penalty(raw_scale.x, raw_scale.y, raw_scale.z);
+            const float coef =
+                erank_reg_weight / static_cast<float>(scaling_n_primitives);
+            if constexpr (REPORT_REG_LOSS)
+                out.erank_loss = coef * penalty.value;
+            out.grad_delta.x += coef * penalty.gradient[0];
+            out.grad_delta.y += coef * penalty.gradient[1];
+            out.grad_delta.z += coef * penalty.gradient[2];
+        }
+        if (flatten_reg_weight > 0.0f && scaling_n_elements > 0) {
+            const uint min_axis = (raw_scale.x <= raw_scale.y && raw_scale.x <= raw_scale.z) ? 0u
+                                  : (raw_scale.y <= raw_scale.z)                             ? 1u
+                                                                                             : 2u;
+            const float s_min = min_axis == 0u ? raw_scale.x : (min_axis == 1u ? raw_scale.y : raw_scale.z);
+            const float fg = 3.0f * flatten_reg_weight * expf(s_min) /
+                             static_cast<float>(scaling_n_elements);
+            if (min_axis == 0u)
+                out.grad_delta.x += fg;
+            else if (min_axis == 1u)
+                out.grad_delta.y += fg;
+            else
+                out.grad_delta.z += fg;
+        }
+        return out;
+    }
+
+    static __device__ __noinline__ float3 compute_normal_axis_grad_noinline(
+        const float3 dL_dnormal_cam,
+        const float4* __restrict__ w2c,
+        const float3 axis_dir,
+        const float3 mean3d,
+        const float3 cam_pos) {
+        const float4 w2c_r1 = w2c[0];
+        const float4 w2c_r2 = w2c[1];
+        const float4 w2c_r3 = w2c[2];
+        const float3 g_world = make_float3(
+            w2c_r1.x * dL_dnormal_cam.x + w2c_r2.x * dL_dnormal_cam.y + w2c_r3.x * dL_dnormal_cam.z,
+            w2c_r1.y * dL_dnormal_cam.x + w2c_r2.y * dL_dnormal_cam.y + w2c_r3.y * dL_dnormal_cam.z,
+            w2c_r1.z * dL_dnormal_cam.x + w2c_r2.z * dL_dnormal_cam.y + w2c_r3.z * dL_dnormal_cam.z);
+        const float sign = dot(axis_dir, mean3d - cam_pos) > 0.0f ? -1.0f : 1.0f;
+        return sign * g_world;
+    }
+
+    struct RayDepthProposeOut {
+        float3 mean_grads;
+        lfs::training::ray_depth::Proposal prop;
+    };
+
+    static __device__ __noinline__ RayDepthProposeOut ray_depth_propose_noinline(
+        float* __restrict__ ray_depth_state,
+        const float* __restrict__ means_param,
+        const float* __restrict__ scaling_param,
+        const float* __restrict__ rotation_param,
+        const bool* __restrict__ frozen_mask,
+        const int frozen_mask_size,
+        const float frozen_lr_scale,
+        const bool* __restrict__ crop_damping_mask,
+        const int crop_damping_mask_size,
+        const float cropbox_lr_scale,
+        const float ray_depth_lr,
+        const float ray_depth_mean_lr,
+        const float3 cam_pos,
+        const float3 mean_grads_in,
+        const float mean_step_ratio,
+        const uint primitive_idx) {
+        const uint b3 = primitive_idx * 3u;
+        const float lr_scale = lfs::training::ray_depth::row_lr_scale(
+            primitive_idx, frozen_mask, frozen_mask_size, frozen_lr_scale,
+            crop_damping_mask, crop_damping_mask_size, cropbox_lr_scale);
+        const float camera_xyz[3] = {cam_pos.x, cam_pos.y, cam_pos.z};
+        float mg[3] = {mean_grads_in.x, mean_grads_in.y, mean_grads_in.z};
+        const auto prop = lfs::training::ray_depth::propose(
+            ray_depth_state + primitive_idx * lfs::training::ray_depth::kStateStride,
+            means_param + b3, scaling_param + b3,
+            rotation_param + primitive_idx * 4u, camera_xyz, mg,
+            ray_depth_lr * lr_scale,
+            lfs::training::ray_depth::kSidewaysSteps * ray_depth_mean_lr * lr_scale *
+                mean_step_ratio);
+        return RayDepthProposeOut{make_float3(mg[0], mg[1], mg[2]), prop};
+    }
+
+    static __device__ __noinline__ void ray_depth_commit_noinline(
+        float* __restrict__ ray_depth_state,
+        float* __restrict__ means_param,
+        float* __restrict__ scaling_param,
+        const float ray_depth_far_limit,
+        const float3 cam_pos,
+        const float dt,
+        const bool valid_bperp,
+        const uint primitive_idx) {
+        const float camera_xyz[3] = {cam_pos.x, cam_pos.y, cam_pos.z};
+        lfs::training::ray_depth::commit(
+            ray_depth_state + primitive_idx * lfs::training::ray_depth::kStateStride,
+            means_param + primitive_idx * 3u, scaling_param + primitive_idx * 3u,
+            camera_xyz, dt, valid_bperp, ray_depth_far_limit);
+    }
+
+    static __device__ __noinline__ DepthPlaneBackwardOut accumulate_depth_plane_backward_noinline(
+        const float3 grad_plane,
+        const bool surface_depth,
+        const float depth_safe,
+        const float3 mean3d,
+        const float3 cam_pos,
+        const float4 w2c_r1,
+        const float4 w2c_r2,
+        const float fx,
+        const float fy,
+        const mat3x3 rotation,
+        const float3 raw_scale,
+        const float3 variance,
+        const float3 cov2d,
+        const float4 conic_opacity,
+        const float kernel_size) {
+        return accumulate_depth_plane_backward(
+            grad_plane, surface_depth, depth_safe, mean3d, cam_pos,
+            w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, cov2d, conic_opacity, kernel_size);
+    }
+
+#if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_SPARSE_GEOM_KERNELS)
     // Visible geometry + sh0 half of sparse backward preprocessing: launched per 256-splat
     // block so all geometry + 16-bit moment accesses are 100% coalesced and bounds are CTA-uniform.
     // Inactive blocks exit immediately via active_block_flag; contributing rows perform
     // closed-form lazy catch-up over missed steps before applying the current step gradient.
-    template <bool MIP_FILTER, bool HAS_COLOR_MEAN_GRAD, bool REPORT_REG_LOSS = false, typename... NativeLensArg>
-    __global__ void __launch_bounds__(config::block_size_preprocess_backward, 3) preprocess_backward_sparse_geom_cu(
+    template <bool MIP_FILTER, bool HAS_COLOR_MEAN_GRAD, bool REPORT_REG_LOSS = false,
+              bool HAS_DEPTH_PLANE = false, typename... NativeLensArg>
+    __global__ void __launch_bounds__(config::block_size_preprocess_backward, 4) preprocess_backward_sparse_geom_cu(
         const float3* means,
         const float3* raw_scales,
         const float4* raw_rotations,
@@ -1969,14 +2576,14 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint* __restrict__ active_block_ids,
         const uint* __restrict__ primitive_work_indices,
         const std::uint8_t* __restrict__ primitive_touched,
-        const ProjectedRecord* __restrict__ projected,
-        const float2* __restrict__ grad_mean2d,
-        const float3* __restrict__ grad_conic,
+        const PackedMeanBBox* __restrict__ projected_geometry,
+        const ProjectedAttrs* __restrict__ projected_attrs,
+        const GradGeom* __restrict__ grad_geom,
+        const GradColor* __restrict__ grad_color,
         const float* __restrict__ grad_depth,
+        const float* __restrict__ grad_edge,
         const float3* __restrict__ grad_depth_plane,
         const float3* __restrict__ grad_normal,
-        const float* __restrict__ grad_opacity_helper,
-        const float3* __restrict__ grad_color_helper,
         const float3* __restrict__ grad_mean3d_from_color_in,
         float* __restrict__ densification_weight,
         float* __restrict__ densification_error,
@@ -2019,20 +2626,54 @@ namespace fast_lfs::rasterization::kernels::backward {
         }
 
         __shared__ float s_vis_weight[config::block_size_preprocess_backward];
+        float3 image_grad_loaded = make_float3(0.0f, 0.0f, 0.0f);
         if (visible) {
+            const GradColor gc = grad_color[work_idx];
+            const float dens_weight_val = grad_geom[work_idx].dens_weight;
+            const float blend_peak_val = grad_geom[work_idx].blend_peak;
+            image_grad_loaded = make_float3(gc.color_r, gc.color_g, gc.color_b);
             if (geom_adam.rendered_count != nullptr)
                 geom_adam.rendered_count[primitive_idx] += 1.0f;
+            if (geom_adam.edge_score_out != nullptr && grad_edge != nullptr) {
+                const float es = grad_edge[work_idx];
+                if (es != 0.0f)
+                    geom_adam.edge_score_out[primitive_idx] += es;
+            }
             if (densification_error != nullptr) {
                 if (densification_weight != nullptr)
                     densification_weight[primitive_idx] += 1.0f;
+                const GradGeom gg_dens = grad_geom[work_idx];
                 densification_error[primitive_idx] +=
-                    length(grad_mean2d[work_idx] * make_float2(0.5f * w, 0.5f * h));
+                    length(make_float2(gg_dens.mean2d_x, gg_dens.mean2d_y) * make_float2(0.5f * w, 0.5f * h));
             }
+            const bool folded_dens =
+                geom_adam.mrnf_fold.n_primitives != 0u &&
+                geom_adam.mrnf_fold.densification_info != nullptr &&
+                geom_adam.mrnf_fold.refine_weight != nullptr;
+            const bool folded_peak =
+                geom_adam.mrnf_fold.n_primitives != 0u &&
+                geom_adam.mrnf_fold.step_peak != nullptr &&
+                geom_adam.mrnf_fold.peak != nullptr &&
+                geom_adam.mrnf_fold.renders != nullptr;
             float vis_w = 0.0f;
             if (geom_adam.mrnf_fold.n_primitives != 0u) {
-                vis_w = fold_mrnf_step_stats_row(geom_adam.mrnf_fold, primitive_idx);
-            } else if (geom_adam.vis_weight != nullptr) {
-                vis_w = geom_adam.vis_weight[primitive_idx];
+                vis_w = fold_mrnf_step_stats_row(
+                    geom_adam.mrnf_fold, primitive_idx, dens_weight_val, gc.dens_error, blend_peak_val);
+            }
+            if (!folded_dens) {
+                if (geom_adam.blend_dens_weight_out != nullptr && dens_weight_val != 0.0f)
+                    geom_adam.blend_dens_weight_out[primitive_idx] += dens_weight_val;
+                if (geom_adam.blend_dens_error_out != nullptr && gc.dens_error != 0.0f)
+                    geom_adam.blend_dens_error_out[primitive_idx] += gc.dens_error;
+                if (geom_adam.use_gs_vis_weight) {
+                    vis_w = dens_weight_val;
+                } else if (geom_adam.vis_weight != nullptr) {
+                    vis_w = geom_adam.vis_weight[primitive_idx];
+                }
+            }
+            if (!folded_peak && geom_adam.blend_peak_out != nullptr && blend_peak_val > 0.0f) {
+                if (blend_peak_val > geom_adam.blend_peak_out[primitive_idx])
+                    geom_adam.blend_peak_out[primitive_idx] = blend_peak_val;
             }
             if (geom_adam.vis_opacity_entropy_reg_weight > 0.0f || sky_null_active) {
                 s_vis_weight[threadIdx.x] = vis_w;
@@ -2052,43 +2693,34 @@ namespace fast_lfs::rasterization::kernels::backward {
         float erank_loss_local = 0.0f;
 
         if (contrib_mask != 0u && contributed) {
-            // Rotation and sh0 rows skipped while non-contributing are caught up in
-            // closed form inside their Adam step.
             const uint32_t geom_missed = lazy_missed_steps(
                 geom_adam.geom_last_step, geom_adam.geom_last_step_n, primitive_idx, geom_adam.current_step);
             const LazyAdamFactors geom_lazy =
                 compute_lazy_adam_factors(geom_missed, geom_adam.beta1, geom_adam.beta2);
             // Update sh0 first so its temporaries die before EWA/covariance live range.
             {
-                const float3 colour = make_float3(projected[work_idx].color);
+                const float3 colour = make_float3(projected_attrs[work_idx].color_depth);
                 if (sky_null_active) {
-                    if (s_vis_weight[threadIdx.x] > 0.0f) {
-                        bool high_canopy = false;
-                        const float op_for_sky = 1.0f / (1.0f + expf(-raw_opacities[primitive_idx]));
-                        const float eff_w = compute_sky_nullspace_effective_weight(
-                            geom_adam.sky_nullspace_exclude_mask, geom_adam.sky_nullspace_exclude_mask_n,
-                            geom_adam.splat_zone_flags, geom_adam.splat_zone_flags_n,
-                            geom_adam.sky_fg_render_mask, geom_adam.sky_fg_bwd_mask,
-                            geom_adam.sky_mask_w, geom_adam.sky_mask_h,
-                            geom_adam.sky_mask_x_offset, geom_adam.sky_mask_y_offset,
-                            projected[work_idx].geometry.mean2d,
-                            s_sky_coeffs, geom_adam.sky_sh_degree,
-                            means[primitive_idx], cam_position[0],
-                            make_float3(geom_adam.sky_up_x, geom_adam.sky_up_y, geom_adam.sky_up_z),
-                            colour,
-                            op_for_sky,
-                            make_float3(geom_adam.sky_cap_center_x, geom_adam.sky_cap_center_y, geom_adam.sky_cap_center_z),
-                            geom_adam.sky_cap_radius,
-                            geom_adam.sky_render_alpha,
-                            geom_adam.sky_render_alpha_w,
-                            geom_adam.sky_render_alpha_h,
-                            primitive_idx, high_canopy);
-                        s_sky_match[threadIdx.x] = high_canopy ? -eff_w : eff_w;
-                    } else {
-                        s_sky_match[threadIdx.x] = 0.0f;
-                    }
+                    s_sky_match[threadIdx.x] =
+                        (s_vis_weight[threadIdx.x] > 0.0f)
+                            ? eval_sky_nullspace_match_noinline(
+                                  geom_adam.sky_nullspace_exclude_mask, geom_adam.sky_nullspace_exclude_mask_n,
+                                  geom_adam.splat_zone_flags, geom_adam.splat_zone_flags_n,
+                                  geom_adam.sky_fg_render_mask, geom_adam.sky_fg_bwd_mask,
+                                  geom_adam.sky_mask_w, geom_adam.sky_mask_h,
+                                  geom_adam.sky_mask_x_offset, geom_adam.sky_mask_y_offset,
+                                  projected_geometry[work_idx].mean2d,
+                                  s_sky_coeffs, geom_adam.sky_sh_degree,
+                                  means[primitive_idx], cam_position[0],
+                                  make_float3(geom_adam.sky_up_x, geom_adam.sky_up_y, geom_adam.sky_up_z),
+                                  colour, raw_opacities[primitive_idx],
+                                  make_float3(geom_adam.sky_cap_center_x, geom_adam.sky_cap_center_y, geom_adam.sky_cap_center_z),
+                                  geom_adam.sky_cap_radius,
+                                  geom_adam.sky_render_alpha, geom_adam.sky_render_alpha_w, geom_adam.sky_render_alpha_h,
+                                  primitive_idx)
+                            : 0.0f;
                 }
-                float3 image_grad = grad_color_helper[work_idx];
+                float3 image_grad = image_grad_loaded;
                 if (colour.x < 0.0f && image_grad.x >= 0.0f)
                     image_grad.x = 0.0f;
                 if (colour.y < 0.0f && image_grad.y >= 0.0f)
@@ -2105,7 +2737,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 }
 
                 const float3 dL_dsh0 = 0.28209479177387814f * image_grad;
-                float sh0_grads[3] = {dL_dsh0.x, dL_dsh0.y, dL_dsh0.z};
+                const float sh0_grads[3] = {dL_dsh0.x, dL_dsh0.y, dL_dsh0.z};
                 constexpr float kSh0 = 0.28209479177387814f;
                 constexpr float kDcLimit = 0.5f / kSh0;
                 const float dc_grad_scale = (geom_adam.dc_reg_weight > 0.0f && geom_adam.sh0.param != nullptr)
@@ -2115,22 +2747,12 @@ namespace fast_lfs::rasterization::kernels::backward {
                     (geom_adam.dc_reg_weight > 0.0f && n_primitives > 0u)
                         ? (geom_adam.dc_reg_weight / (3.0f * static_cast<float>(n_primitives)))
                         : 0.0f;
-                adam_step_row_sparse<3, true, REPORT_REG_LOSS>(
+                adam_step_row_sparse<3, true, REPORT_REG_LOSS, false>(
                     sh0_grads, geom_adam.sh0, primitive_idx, bidx,
                     geom_adam.beta1, geom_adam.beta2, geom_adam.eps, rebound, 1,
                     1.0f, geom_lazy, geom_missed, kDcLimit, dc_grad_scale, dc_loss_weight,
                     colour_reg_mask, &dc_loss_local);
             }
-
-            const float3 mean3d = means[primitive_idx];
-            const float4 w2c_r3 = w2c[2];
-            const float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
-            const float depth_safe = fmaxf(depth, 1e-4f);
-            const float inv_depth = 1.0f / depth_safe;
-            const float4 w2c_r1 = w2c[0];
-            const float x = (w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w) * inv_depth;
-            const float4 w2c_r2 = w2c[1];
-            const float y = (w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w) * inv_depth;
 
             const float3 raw_scale = raw_scales[primitive_idx];
             const float3 clamped_scale = make_float3(
@@ -2139,346 +2761,232 @@ namespace fast_lfs::rasterization::kernels::backward {
                 fminf(raw_scale.z, config::max_raw_scale));
             const float3 variance = make_float3(
                 expf(2.0f * clamped_scale.x), expf(2.0f * clamped_scale.y), expf(2.0f * clamped_scale.z));
-            const float4 raw_rotation = raw_rotations[primitive_idx];
-            const float qr = raw_rotation.x;
-            const float qx = raw_rotation.y;
-            const float qy = raw_rotation.z;
-            const float qz = raw_rotation.w;
-            const float qrr_raw = qr * qr, qxx_raw = qx * qx, qyy_raw = qy * qy, qzz_raw = qz * qz;
-            const float q_norm_sq = qrr_raw + qxx_raw + qyy_raw + qzz_raw;
-            const float q_norm_sq_safe = fmaxf(q_norm_sq, 1e-8f);
-            const float inv_q_norm_sq = 2.0f / q_norm_sq_safe;
-            const float qxx = qxx_raw * inv_q_norm_sq, qyy = qyy_raw * inv_q_norm_sq, qzz = qzz_raw * inv_q_norm_sq;
-            const float qxy = qx * qy * inv_q_norm_sq, qxz = qx * qz * inv_q_norm_sq, qyz = qy * qz * inv_q_norm_sq;
-            const float qrx = qr * qx * inv_q_norm_sq, qry = qr * qy * inv_q_norm_sq, qrz = qr * qz * inv_q_norm_sq;
-            const mat3x3 rotation = {
-                1.0f - (qyy + qzz), qxy - qrz, qry + qxz,
-                qrz + qxy, 1.0f - (qxx + qzz), qyz - qrx,
-                qxz - qry, qrx + qyz, 1.0f - (qxx + qyy)};
-            const mat3x3 rotation_scaled = {
-                rotation.m11 * variance.x, rotation.m12 * variance.y, rotation.m13 * variance.z,
-                rotation.m21 * variance.x, rotation.m22 * variance.y, rotation.m23 * variance.z,
-                rotation.m31 * variance.x, rotation.m32 * variance.y, rotation.m33 * variance.z};
-            const mat3x3_triu cov3d{
-                rotation_scaled.m11 * rotation.m11 + rotation_scaled.m12 * rotation.m12 + rotation_scaled.m13 * rotation.m13,
-                rotation_scaled.m11 * rotation.m21 + rotation_scaled.m12 * rotation.m22 + rotation_scaled.m13 * rotation.m23,
-                rotation_scaled.m11 * rotation.m31 + rotation_scaled.m12 * rotation.m32 + rotation_scaled.m13 * rotation.m33,
-                rotation_scaled.m21 * rotation.m21 + rotation_scaled.m22 * rotation.m22 + rotation_scaled.m23 * rotation.m23,
-                rotation_scaled.m21 * rotation.m31 + rotation_scaled.m22 * rotation.m32 + rotation_scaled.m23 * rotation.m33,
-                rotation_scaled.m31 * rotation.m31 + rotation_scaled.m32 * rotation.m32 + rotation_scaled.m33 * rotation.m33,
-            };
 
-            const float tx = clamp(x, clip_left, clip_right);
-            const float ty = clamp(y, clip_top, clip_bottom);
-            const float j11 = fx * inv_depth;
-            const float j13 = -j11 * tx;
-            const float j22 = fy * inv_depth;
-            const float j23 = -j22 * ty;
-            float3 jw_r1 = make_float3(
-                j11 * w2c_r1.x + j13 * w2c_r3.x,
-                j11 * w2c_r1.y + j13 * w2c_r3.y,
-                j11 * w2c_r1.z + j13 * w2c_r3.z);
-            float3 jw_r2 = make_float3(
-                j22 * w2c_r2.x + j23 * w2c_r3.x,
-                j22 * w2c_r2.y + j23 * w2c_r3.y,
-                j22 * w2c_r2.z + j23 * w2c_r3.z);
-            [[maybe_unused]] native::Projection<float> projection;
-            if constexpr (NATIVE) {
-                projection = native::project<float>(
-                    lens.calibration..., fx, fy, 0.0f, 0.0f,
-                    w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
-                    w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w,
-                    depth);
-                jw_r1 = native::jw_row(projection.j[0], projection.j[1], projection.j[2], w2c_r1, w2c_r2, w2c_r3);
-                jw_r2 = native::jw_row(projection.j[3], projection.j[4], projection.j[5], w2c_r1, w2c_r2, w2c_r3);
+            // Build rotation matrix in a nested scope so raw_rotation & quaternion products die immediately;
+            // raw_rotations[primitive_idx] is reloaded from L1 right before dL_draw_rotation.
+            mat3x3 rotation;
+            {
+                const float4 raw_rotation = raw_rotations[primitive_idx];
+                const float qr = raw_rotation.x, qx = raw_rotation.y, qy = raw_rotation.z, qz = raw_rotation.w;
+                const float q_norm_sq_safe = fmaxf(qr * qr + qx * qx + qy * qy + qz * qz, 1e-8f);
+                const float inv_q_norm_sq = 2.0f / q_norm_sq_safe;
+                const float qxx = qx * qx * inv_q_norm_sq, qyy = qy * qy * inv_q_norm_sq, qzz = qz * qz * inv_q_norm_sq;
+                const float qxy = qx * qy * inv_q_norm_sq, qxz = qx * qz * inv_q_norm_sq, qyz = qy * qz * inv_q_norm_sq;
+                const float qrx = qr * qx * inv_q_norm_sq, qry = qr * qy * inv_q_norm_sq, qrz = qr * qz * inv_q_norm_sq;
+                rotation = {
+                    1.0f - (qyy + qzz), qxy - qrz, qry + qxz,
+                    qrz + qxy, 1.0f - (qxx + qzz), qyz - qrx,
+                    qxz - qry, qrx + qyz, 1.0f - (qxx + qyy)};
             }
-            const float3 jwc_r1 = make_float3(
-                jw_r1.x * cov3d.m11 + jw_r1.y * cov3d.m12 + jw_r1.z * cov3d.m13,
-                jw_r1.x * cov3d.m12 + jw_r1.y * cov3d.m22 + jw_r1.z * cov3d.m23,
-                jw_r1.x * cov3d.m13 + jw_r1.y * cov3d.m23 + jw_r1.z * cov3d.m33);
-            const float3 jwc_r2 = make_float3(
-                jw_r2.x * cov3d.m11 + jw_r2.y * cov3d.m12 + jw_r2.z * cov3d.m13,
-                jw_r2.x * cov3d.m12 + jw_r2.y * cov3d.m22 + jw_r2.z * cov3d.m23,
-                jw_r2.x * cov3d.m13 + jw_r2.y * cov3d.m23 + jw_r2.z * cov3d.m33);
 
-            const float kernel_size = (MIP_FILTER ? config::dilation_mip_filter : config::dilation) * dilation_scale;
-            const float raw_a = dot(jwc_r1, jw_r1);
-            const float raw_b = dot(jwc_r1, jw_r2);
-            const float raw_c = dot(jwc_r2, jw_r2);
-            const float a = raw_a + kernel_size, b = raw_b, c = raw_c + kernel_size;
-            const float aa = a * a, bb = b * b, cc = c * c;
-            const float ac = a * c, ab = a * b, bc = b * c;
-            const float determinant = ac - bb;
-            const float determinant_safe = fmaxf(determinant, config::min_cov2d_determinant);
-            const float determinant_rcp = 1.0f / determinant_safe;
-            const float determinant_rcp_sq = determinant_rcp * determinant_rcp;
-            const float3 cam_pos = cam_position[0];
-            DepthPlaneBackwardOut depth_plane_bwd =
-                (!NATIVE && grad_depth_plane != nullptr)
-                    ? accumulate_depth_plane_backward(
-                          grad_depth_plane[work_idx], surface_depth, depth_safe,
-                          mean3d, cam_pos,
-                          w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
-                          projected[work_idx].conic_opacity, kernel_size)
-                    : DepthPlaneBackwardOut{};
-            [[maybe_unused]] NativePlaneBackward native_plane{};
-            if constexpr (NATIVE) {
-                if constexpr ((NativeLensArg::kSurface && ...)) {
-                    if (grad_depth_plane)
-                        native_plane = native_plane_backward(
-                            lens.calibration..., projection, grad_depth_plane[work_idx], surface_depth, mean3d - cam_pos,
-                            w2c_r1, w2c_r2, w2c_r3, rotation, raw_scale, variance, make_float3(a, b, c),
-                            projected[work_idx].conic_opacity, kernel_size);
-                } else if (grad_depth_plane) {
-                    // Center depth has no plane slopes: only the depth itself carries a gradient.
-                    native_plane.dL_ddepth = grad_depth_plane[work_idx].x;
+            mat3x3_triu dL_dcov3d;
+            float mean_grads[3];
+            float op_grad = 0.0f;
+            [[maybe_unused]] DepthPlaneBackwardOut depth_plane_bwd{};
+            {
+                const float3 mean3d = means[primitive_idx];
+                const float4 w2c_r3 = w2c[2];
+                const float depth = w2c_r3.x * mean3d.x + w2c_r3.y * mean3d.y + w2c_r3.z * mean3d.z + w2c_r3.w;
+                const float depth_safe = fmaxf(depth, 1e-4f);
+                const float inv_depth = 1.0f / depth_safe;
+                const float4 w2c_r1 = w2c[0];
+                const float x = (w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w) * inv_depth;
+                const float4 w2c_r2 = w2c[1];
+                const float y = (w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w) * inv_depth;
+
+                const float tx = clamp(x, clip_left, clip_right);
+                const float ty = clamp(y, clip_top, clip_bottom);
+                const float j11 = fx * inv_depth;
+                const float j13 = -j11 * tx;
+                const float j22 = fy * inv_depth;
+                const float j23 = -j22 * ty;
+                float3 jw_r1 = make_float3(
+                    j11 * w2c_r1.x + j13 * w2c_r3.x,
+                    j11 * w2c_r1.y + j13 * w2c_r3.y,
+                    j11 * w2c_r1.z + j13 * w2c_r3.z);
+                float3 jw_r2 = make_float3(
+                    j22 * w2c_r2.x + j23 * w2c_r3.x,
+                    j22 * w2c_r2.y + j23 * w2c_r3.y,
+                    j22 * w2c_r2.z + j23 * w2c_r3.z);
+                [[maybe_unused]] native::Projection<float> projection;
+                if constexpr (NATIVE) {
+                    projection = native::project<float>(
+                        lens.calibration..., fx, fy, 0.0f, 0.0f,
+                        w2c_r1.x * mean3d.x + w2c_r1.y * mean3d.y + w2c_r1.z * mean3d.z + w2c_r1.w,
+                        w2c_r2.x * mean3d.x + w2c_r2.y * mean3d.y + w2c_r2.z * mean3d.z + w2c_r2.w,
+                        depth);
+                    jw_r1 = native::jw_row(projection.j[0], projection.j[1], projection.j[2], w2c_r1, w2c_r2, w2c_r3);
+                    jw_r2 = native::jw_row(projection.j[3], projection.j[4], projection.j[5], w2c_r1, w2c_r2, w2c_r3);
                 }
-                depth_plane_bwd = native_plane;
-            }
-            const float3 dL_dconic = grad_conic[work_idx] + depth_plane_bwd.dL_dconic;
-            float3 dL_dcov2d;
-            if constexpr (NATIVE)
-                dL_dcov2d = native::inverse_covariance_grad(a, b, c, determinant_safe, dL_dconic);
-            else
-                dL_dcov2d = determinant_rcp_sq * make_float3(
-                                                     2.0f * bc * dL_dconic.y - cc * dL_dconic.x - bb * dL_dconic.z,
-                                                     bc * dL_dconic.x - (ac + bb) * dL_dconic.y + ab * dL_dconic.z,
-                                                     2.0f * ab * dL_dconic.y - bb * dL_dconic.x - aa * dL_dconic.z);
 
-            float grad_compensated_opacity = grad_opacity_helper[work_idx];
-            if constexpr (NATIVE) {
-                dL_dcov2d += native_plane.cov;
-                if (!(lens.value_only && ...))
-                    grad_compensated_opacity += native_plane.opacity;
-            }
-            float opacity_compensation = 1.0f;
-            if constexpr (MIP_FILTER) {
-                opacity_compensation = sqrtf(fmaxf(raw_a * raw_c - raw_b * raw_b, 0.0f) * determinant_rcp);
-            }
-            const float raw_op = raw_opacities[primitive_idx];
-            const float sigmoid_derivative = lfs::core::sigmoid_derivative_from_logit(raw_op);
-            float op_grad = grad_compensated_opacity * opacity_compensation * sigmoid_derivative;
-            if (geom_adam.vis_opacity_entropy_reg_weight > 0.0f || sky_null_active) {
-                const float raw_vis_w = s_vis_weight[threadIdx.x];
-                if (raw_vis_w > 0.0f) {
-                    const float op = 1.0f / (1.0f + expf(-raw_op));
-                    const float vis_w = raw_vis_w * geom_adam.inv_hw;
-                    const float one_minus_op = 1.0f - op;
-                    if (geom_adam.vis_opacity_entropy_reg_weight > 0.0f) {
-                        float ent_mult = 1.0f;
-                        float ent_boost = 6000.0f;
-                        decode_splat_zone_entropy(
-                            geom_adam.splat_zone_flags, geom_adam.splat_zone_flags_n,
-                            primitive_idx, ent_mult, ent_boost);
-                        op_grad += vis_opacity_entropy_grad(
-                            geom_adam.vis_opacity_entropy_reg_weight * ent_mult, vis_w, op,
-                            opacity_compensation, ent_boost);
+                float3 jwc_r1;
+                float3 jwc_r2;
+                {
+                    const float rs11 = rotation.m11 * variance.x, rs12 = rotation.m12 * variance.y, rs13 = rotation.m13 * variance.z;
+                    const float c11 = rs11 * rotation.m11 + rs12 * rotation.m12 + rs13 * rotation.m13;
+                    const float c12 = rs11 * rotation.m21 + rs12 * rotation.m22 + rs13 * rotation.m23;
+                    const float c13 = rs11 * rotation.m31 + rs12 * rotation.m32 + rs13 * rotation.m33;
+                    const float rs21 = rotation.m21 * variance.x, rs22 = rotation.m22 * variance.y, rs23 = rotation.m23 * variance.z;
+                    const float c22 = rs21 * rotation.m21 + rs22 * rotation.m22 + rs23 * rotation.m23;
+                    const float c23 = rs21 * rotation.m31 + rs22 * rotation.m32 + rs23 * rotation.m33;
+                    const float rs31 = rotation.m31 * variance.x, rs32 = rotation.m32 * variance.y, rs33 = rotation.m33 * variance.z;
+                    const float c33 = rs31 * rotation.m31 + rs32 * rotation.m32 + rs33 * rotation.m33;
+                    jwc_r1 = make_float3(
+                        jw_r1.x * c11 + jw_r1.y * c12 + jw_r1.z * c13,
+                        jw_r1.x * c12 + jw_r1.y * c22 + jw_r1.z * c23,
+                        jw_r1.x * c13 + jw_r1.y * c23 + jw_r1.z * c33);
+                    jwc_r2 = make_float3(
+                        jw_r2.x * c11 + jw_r2.y * c12 + jw_r2.z * c13,
+                        jw_r2.x * c12 + jw_r2.y * c22 + jw_r2.z * c23,
+                        jw_r2.x * c13 + jw_r2.y * c23 + jw_r2.z * c33);
+                }
+
+                const float kernel_size = (MIP_FILTER ? config::dilation_mip_filter : config::dilation) * dilation_scale;
+                const float raw_a = dot(jwc_r1, jw_r1);
+                const float raw_b = dot(jwc_r1, jw_r2);
+                const float raw_c = dot(jwc_r2, jw_r2);
+                const float a = raw_a + kernel_size, b = raw_b, c = raw_c + kernel_size;
+                const float aa = a * a, bb = b * b, cc = c * c;
+                const float ac = a * c, ab = a * b, bc = b * c;
+                const float determinant = ac - bb;
+                const float determinant_safe = fmaxf(determinant, config::min_cov2d_determinant);
+                const float determinant_rcp = 1.0f / determinant_safe;
+                const float determinant_rcp_sq = determinant_rcp * determinant_rcp;
+                const GradGeom gg = grad_geom[work_idx];
+
+                [[maybe_unused]] NativePlaneBackward native_plane{};
+                if constexpr (NATIVE) {
+                    if constexpr ((NativeLensArg::kSurface && ...)) {
+                        if (grad_depth_plane)
+                            native_plane = native_plane_backward(
+                                lens.calibration..., projection, grad_depth_plane[work_idx], surface_depth,
+                                mean3d - cam_position[0], w2c_r1, w2c_r2, w2c_r3, rotation, raw_scale, variance,
+                                make_float3(a, b, c), projected_attrs[work_idx].conic_opacity, kernel_size);
+                    } else if (grad_depth_plane) {
+                        native_plane.dL_ddepth = grad_depth_plane[work_idx].x;
                     }
-                    if (sky_null_active) {
-                        const float sm = s_sky_match[threadIdx.x];
-                        if (sm != 0.0f) {
-                            const bool high_canopy = (sm < 0.0f);
-                            const float op_fac = high_canopy ? fmaxf(one_minus_op, 0.15f) : one_minus_op;
-                            op_grad += geom_adam.sky_nullspace_reg_weight * vis_w * fabsf(sm) * op_fac;
-                        }
+                    depth_plane_bwd = native_plane;
+                } else if constexpr (HAS_DEPTH_PLANE) {
+                    if (grad_depth_plane != nullptr) {
+                        depth_plane_bwd = accumulate_depth_plane_backward_noinline(
+                            grad_depth_plane[work_idx], surface_depth, depth_safe,
+                            mean3d, cam_position[0],
+                            w2c_r1, w2c_r2, fx, fy, rotation, raw_scale, variance, make_float3(a, b, c),
+                            projected_attrs[work_idx].conic_opacity, kernel_size);
                     }
                 }
-            }
-            const float opacity_grads[1] = {op_grad};
-            adam_step_row_sparse<1>(
-                opacity_grads, geom_adam.opacity, primitive_idx, bidx,
-                geom_adam.beta1, geom_adam.beta2, geom_adam.eps, rebound, 4);
 
-            const mat3x3_triu dL_dcov3d = {
-                (jw_r1.x * jw_r1.x) * dL_dcov2d.x + 2.0f * (jw_r1.x * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.x) * dL_dcov2d.z,
-                (jw_r1.x * jw_r1.y) * dL_dcov2d.x + (jw_r1.x * jw_r2.y + jw_r1.y * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.y) * dL_dcov2d.z,
-                (jw_r1.x * jw_r1.z) * dL_dcov2d.x + (jw_r1.x * jw_r2.z + jw_r1.z * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.z) * dL_dcov2d.z,
-                (jw_r1.y * jw_r1.y) * dL_dcov2d.x + 2.0f * (jw_r1.y * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.y) * dL_dcov2d.z,
-                (jw_r1.y * jw_r1.z) * dL_dcov2d.x + (jw_r1.y * jw_r2.z + jw_r1.z * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.z) * dL_dcov2d.z,
-                (jw_r1.z * jw_r1.z) * dL_dcov2d.x + 2.0f * (jw_r1.z * jw_r2.z) * dL_dcov2d.y + (jw_r2.z * jw_r2.z) * dL_dcov2d.z,
-            };
-
-            const float3 dL_djw_r1 = 2.0f * make_float3(
-                                                jwc_r1.x * dL_dcov2d.x + jwc_r2.x * dL_dcov2d.y,
-                                                jwc_r1.y * dL_dcov2d.x + jwc_r2.y * dL_dcov2d.y,
-                                                jwc_r1.z * dL_dcov2d.x + jwc_r2.z * dL_dcov2d.y);
-            const float3 dL_djw_r2 = 2.0f * make_float3(
-                                                jwc_r1.x * dL_dcov2d.y + jwc_r2.x * dL_dcov2d.z,
-                                                jwc_r1.y * dL_dcov2d.y + jwc_r2.y * dL_dcov2d.z,
-                                                jwc_r1.z * dL_dcov2d.y + jwc_r2.z * dL_dcov2d.z);
-
-            const float dL_dj11 = w2c_r1.x * dL_djw_r1.x + w2c_r1.y * dL_djw_r1.y + w2c_r1.z * dL_djw_r1.z;
-            const float dL_dj22 = w2c_r2.x * dL_djw_r2.x + w2c_r2.y * dL_djw_r2.y + w2c_r2.z * dL_djw_r2.z;
-            const float dL_dj13 = w2c_r3.x * dL_djw_r1.x + w2c_r3.y * dL_djw_r1.y + w2c_r3.z * dL_djw_r1.z;
-            const float dL_dj23 = w2c_r3.x * dL_djw_r2.x + w2c_r3.y * dL_djw_r2.y + w2c_r3.z * dL_djw_r2.z;
-
-            const float2 dL_dmean2d = grad_mean2d[work_idx] + depth_plane_bwd.dL_dmean2d;
-            const float dL_ddepth = (grad_depth ? grad_depth[work_idx] : 0.0f) + depth_plane_bwd.dL_ddepth;
-            float3 dL_dmean3d_cam = make_float3(
-                j11 * dL_dmean2d.x,
-                j22 * dL_dmean2d.y,
-                -j11 * x * dL_dmean2d.x - j22 * y * dL_dmean2d.y + dL_ddepth);
-            const bool valid_x = x >= clip_left && x <= clip_right;
-            const bool valid_y = y >= clip_top && y <= clip_bottom;
-            if (valid_x)
-                dL_dmean3d_cam.x -= j11 * dL_dj13 * inv_depth;
-            if (valid_y)
-                dL_dmean3d_cam.y -= j22 * dL_dj23 * inv_depth;
-            const float factor_x = 1.0f + static_cast<float>(valid_x);
-            const float factor_y = 1.0f + static_cast<float>(valid_y);
-            dL_dmean3d_cam.z +=
-                (j11 * (factor_x * tx * dL_dj13 - dL_dj11) + j22 * (factor_y * ty * dL_dj23 - dL_dj22)) * inv_depth;
-            if constexpr (NATIVE)
-                dL_dmean3d_cam = native::mean3d_cam_grad(lens.calibration..., projection, fx, fy, dL_dmean2d, dL_ddepth,
-                                                         dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3,
-                                                         native_plane.jac0, native_plane.jac1) +
-                                 native_plane.ray_grad;
-
-            const float3 dL_dmean3d_from_splatting = make_float3(
-                w2c_r1.x * dL_dmean3d_cam.x + w2c_r2.x * dL_dmean3d_cam.y + w2c_r3.x * dL_dmean3d_cam.z,
-                w2c_r1.y * dL_dmean3d_cam.x + w2c_r2.y * dL_dmean3d_cam.y + w2c_r3.y * dL_dmean3d_cam.z,
-                w2c_r1.z * dL_dmean3d_cam.x + w2c_r2.z * dL_dmean3d_cam.y + w2c_r3.z * dL_dmean3d_cam.z);
-            const float3 dL_dmean3d_from_color =
-                HAS_COLOR_MEAN_GRAD ? grad_mean3d_from_color_in[work_idx] : make_float3(0.0f, 0.0f, 0.0f);
-            const float3 clamped_mean = clamp_grad3(dL_dmean3d_from_splatting + dL_dmean3d_from_color + depth_plane_bwd.dL_dmean3d);
-            float mean_grads[3] = {clamped_mean.x, clamped_mean.y, clamped_mean.z};
-
-            const float dL_dvariance_x =
-                rotation.m11 * rotation.m11 * dL_dcov3d.m11 + rotation.m21 * rotation.m21 * dL_dcov3d.m22 +
-                rotation.m31 * rotation.m31 * dL_dcov3d.m33 +
-                2.0f * (rotation.m11 * rotation.m21 * dL_dcov3d.m12 + rotation.m11 * rotation.m31 * dL_dcov3d.m13 +
-                        rotation.m21 * rotation.m31 * dL_dcov3d.m23);
-            const float dL_dvariance_y =
-                rotation.m12 * rotation.m12 * dL_dcov3d.m11 + rotation.m22 * rotation.m22 * dL_dcov3d.m22 +
-                rotation.m32 * rotation.m32 * dL_dcov3d.m33 +
-                2.0f * (rotation.m12 * rotation.m22 * dL_dcov3d.m12 + rotation.m12 * rotation.m32 * dL_dcov3d.m13 +
-                        rotation.m22 * rotation.m32 * dL_dcov3d.m23);
-            const float dL_dvariance_z =
-                rotation.m13 * rotation.m13 * dL_dcov3d.m11 + rotation.m23 * rotation.m23 * dL_dcov3d.m22 +
-                rotation.m33 * rotation.m33 * dL_dcov3d.m33 +
-                2.0f * (rotation.m13 * rotation.m23 * dL_dcov3d.m12 + rotation.m13 * rotation.m33 * dL_dcov3d.m13 +
-                        rotation.m23 * rotation.m33 * dL_dcov3d.m23);
-            const float3 dL_draw_scale = make_float3(
-                                             (raw_scale.x < config::max_raw_scale) ? 2.0f * variance.x * dL_dvariance_x : 0.0f,
-                                             (raw_scale.y < config::max_raw_scale) ? 2.0f * variance.y * dL_dvariance_y : 0.0f,
-                                             (raw_scale.z < config::max_raw_scale) ? 2.0f * variance.z * dL_dvariance_z : 0.0f) +
-                                         depth_plane_bwd.dL_draw_scale;
-            const float3 clamped_scale_grad = clamp_grad3(dL_draw_scale);
-            float scale_grads[3] = {clamped_scale_grad.x, clamped_scale_grad.y, clamped_scale_grad.z};
-
-            if (geom_adam.scale_reg_weight > 0.0f && geom_adam.scaling.n_elements > 0) {
-                const float inv_n = 1.0f / static_cast<float>(geom_adam.scaling.n_elements);
-                if (geom_adam.scale_reg_log) {
-                    const float g = geom_adam.scale_reg_weight * 0.01f * inv_n / geom_adam.scale_reg_normalizer;
-                    if (raw_scale.x > -40.0f)
-                        scale_grads[0] += g;
-                    if (raw_scale.y > -40.0f)
-                        scale_grads[1] += g;
-                    if (raw_scale.z > -40.0f)
-                        scale_grads[2] += g;
-                    if constexpr (REPORT_REG_LOSS) {
-                        scale_loss_local = g * (fmaxf(raw_scale.x, -40.0f) + fmaxf(raw_scale.y, -40.0f) +
-                                                fmaxf(raw_scale.z, -40.0f));
-                    }
-                } else {
-                    const float ex = expf(raw_scale.x);
-                    const float ey = expf(raw_scale.y);
-                    const float ez = expf(raw_scale.z);
-                    const float coef = geom_adam.scale_reg_weight * inv_n;
-                    scale_grads[0] += coef * ex;
-                    scale_grads[1] += coef * ey;
-                    scale_grads[2] += coef * ez;
-                    if constexpr (REPORT_REG_LOSS)
-                        scale_loss_local = coef * (ex + ey + ez);
-                }
-            }
-            if (geom_adam.erank_reg_weight > 0.0f && geom_adam.scaling.n_primitives > 0) {
-                const auto penalty =
-                    lfs::training::effective_rank_penalty(raw_scale.x, raw_scale.y, raw_scale.z);
-                const float coef =
-                    geom_adam.erank_reg_weight / static_cast<float>(geom_adam.scaling.n_primitives);
-                if constexpr (REPORT_REG_LOSS)
-                    erank_loss_local = coef * penalty.value;
-                scale_grads[0] += coef * penalty.gradient[0];
-                scale_grads[1] += coef * penalty.gradient[1];
-                scale_grads[2] += coef * penalty.gradient[2];
-            }
-            if (geom_adam.flatten_reg_weight > 0.0f && geom_adam.scaling.n_elements > 0) {
-                const uint min_axis = (raw_scale.x <= raw_scale.y && raw_scale.x <= raw_scale.z) ? 0u
-                                      : (raw_scale.y <= raw_scale.z)                             ? 1u
-                                                                                                 : 2u;
-                const float s_min = min_axis == 0u ? raw_scale.x : (min_axis == 1u ? raw_scale.y : raw_scale.z);
-                const float fg = 3.0f * geom_adam.flatten_reg_weight * expf(s_min) /
-                                 static_cast<float>(geom_adam.scaling.n_elements);
-                if (min_axis == 0u)
-                    scale_grads[0] += fg;
-                else if (min_axis == 1u)
-                    scale_grads[1] += fg;
+                float3 dL_dconic = make_float3(gg.conic_x, gg.conic_y, gg.conic_z);
+                if constexpr (NATIVE || HAS_DEPTH_PLANE)
+                    dL_dconic += depth_plane_bwd.dL_dconic;
+                float3 dL_dcov2d;
+                if constexpr (NATIVE)
+                    dL_dcov2d = native::inverse_covariance_grad(a, b, c, determinant_safe, dL_dconic);
                 else
-                    scale_grads[2] += fg;
-            }
+                    dL_dcov2d = determinant_rcp_sq * make_float3(
+                                                         2.0f * bc * dL_dconic.y - cc * dL_dconic.x - bb * dL_dconic.z,
+                                                         bc * dL_dconic.x - (ac + bb) * dL_dconic.y + ab * dL_dconic.z,
+                                                         2.0f * ab * dL_dconic.y - bb * dL_dconic.x - aa * dL_dconic.z);
 
-            mat3x3 dL_drotation = {
-                2.0f * (rotation_scaled.m11 * dL_dcov3d.m11 + rotation_scaled.m21 * dL_dcov3d.m12 + rotation_scaled.m31 * dL_dcov3d.m13) + depth_plane_bwd.dL_drotation.m11,
-                2.0f * (rotation_scaled.m12 * dL_dcov3d.m11 + rotation_scaled.m22 * dL_dcov3d.m12 + rotation_scaled.m32 * dL_dcov3d.m13) + depth_plane_bwd.dL_drotation.m12,
-                2.0f * (rotation_scaled.m13 * dL_dcov3d.m11 + rotation_scaled.m23 * dL_dcov3d.m12 + rotation_scaled.m33 * dL_dcov3d.m13) + depth_plane_bwd.dL_drotation.m13,
-                2.0f * (rotation_scaled.m11 * dL_dcov3d.m12 + rotation_scaled.m21 * dL_dcov3d.m22 + rotation_scaled.m31 * dL_dcov3d.m23) + depth_plane_bwd.dL_drotation.m21,
-                2.0f * (rotation_scaled.m12 * dL_dcov3d.m12 + rotation_scaled.m22 * dL_dcov3d.m22 + rotation_scaled.m32 * dL_dcov3d.m23) + depth_plane_bwd.dL_drotation.m22,
-                2.0f * (rotation_scaled.m13 * dL_dcov3d.m12 + rotation_scaled.m23 * dL_dcov3d.m22 + rotation_scaled.m33 * dL_dcov3d.m23) + depth_plane_bwd.dL_drotation.m23,
-                2.0f * (rotation_scaled.m11 * dL_dcov3d.m13 + rotation_scaled.m21 * dL_dcov3d.m23 + rotation_scaled.m31 * dL_dcov3d.m33) + depth_plane_bwd.dL_drotation.m31,
-                2.0f * (rotation_scaled.m12 * dL_dcov3d.m13 + rotation_scaled.m22 * dL_dcov3d.m23 + rotation_scaled.m32 * dL_dcov3d.m33) + depth_plane_bwd.dL_drotation.m32,
-                2.0f * (rotation_scaled.m13 * dL_dcov3d.m13 + rotation_scaled.m23 * dL_dcov3d.m23 + rotation_scaled.m33 * dL_dcov3d.m33) + depth_plane_bwd.dL_drotation.m33};
-
-            if (grad_normal != nullptr) {
-                const float3 dL_dnormal_cam = grad_normal[work_idx];
-                const float3 g_world = make_float3(
-                    w2c_r1.x * dL_dnormal_cam.x + w2c_r2.x * dL_dnormal_cam.y + w2c_r3.x * dL_dnormal_cam.z,
-                    w2c_r1.y * dL_dnormal_cam.x + w2c_r2.y * dL_dnormal_cam.y + w2c_r3.y * dL_dnormal_cam.z,
-                    w2c_r1.z * dL_dnormal_cam.x + w2c_r2.z * dL_dnormal_cam.y + w2c_r3.z * dL_dnormal_cam.z);
-                const int axis = (variance.x <= variance.y && variance.x <= variance.z) ? 0
-                                 : (variance.y <= variance.z)                           ? 1
-                                                                                        : 2;
-                const float3 axis_dir = axis == 0   ? make_float3(rotation.m11, rotation.m21, rotation.m31)
-                                        : axis == 1 ? make_float3(rotation.m12, rotation.m22, rotation.m32)
-                                                    : make_float3(rotation.m13, rotation.m23, rotation.m33);
-                const float sign = dot(axis_dir, mean3d - cam_pos) > 0.0f ? -1.0f : 1.0f;
-                const float3 dL_daxis = sign * g_world;
-                if (axis == 0) {
-                    dL_drotation.m11 += dL_daxis.x;
-                    dL_drotation.m21 += dL_daxis.y;
-                    dL_drotation.m31 += dL_daxis.z;
-                } else if (axis == 1) {
-                    dL_drotation.m12 += dL_daxis.x;
-                    dL_drotation.m22 += dL_daxis.y;
-                    dL_drotation.m32 += dL_daxis.z;
-                } else {
-                    dL_drotation.m13 += dL_daxis.x;
-                    dL_drotation.m23 += dL_daxis.y;
-                    dL_drotation.m33 += dL_daxis.z;
+                float grad_compensated_opacity = gg.opacity;
+                if constexpr (NATIVE) {
+                    dL_dcov2d += native_plane.cov;
+                    if (!(lens.value_only && ...))
+                        grad_compensated_opacity += native_plane.opacity;
                 }
+                {
+                    float opacity_compensation = 1.0f;
+                    if constexpr (MIP_FILTER) {
+                        opacity_compensation = sqrtf(fmaxf(raw_a * raw_c - raw_b * raw_b, 0.0f) * determinant_rcp);
+                    }
+                    const float raw_op = raw_opacities[primitive_idx];
+                    const float sigmoid_derivative = lfs::core::sigmoid_derivative_from_logit(raw_op);
+                    op_grad = grad_compensated_opacity * opacity_compensation * sigmoid_derivative;
+                    if (geom_adam.vis_opacity_entropy_reg_weight > 0.0f || sky_null_active) {
+                        op_grad += eval_vis_opacity_reg_noinline(
+                            geom_adam.vis_opacity_entropy_reg_weight,
+                            geom_adam.sky_nullspace_reg_weight,
+                            geom_adam.inv_hw,
+                            geom_adam.splat_zone_flags,
+                            geom_adam.splat_zone_flags_n,
+                            s_vis_weight[threadIdx.x], raw_op, opacity_compensation,
+                            sky_null_active ? s_sky_match[threadIdx.x] : 0.0f,
+                            sky_null_active, primitive_idx);
+                    }
+                }
+
+                dL_dcov3d = {
+                    (jw_r1.x * jw_r1.x) * dL_dcov2d.x + 2.0f * (jw_r1.x * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.x) * dL_dcov2d.z,
+                    (jw_r1.x * jw_r1.y) * dL_dcov2d.x + (jw_r1.x * jw_r2.y + jw_r1.y * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.y) * dL_dcov2d.z,
+                    (jw_r1.x * jw_r1.z) * dL_dcov2d.x + (jw_r1.x * jw_r2.z + jw_r1.z * jw_r2.x) * dL_dcov2d.y + (jw_r2.x * jw_r2.z) * dL_dcov2d.z,
+                    (jw_r1.y * jw_r1.y) * dL_dcov2d.x + 2.0f * (jw_r1.y * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.y) * dL_dcov2d.z,
+                    (jw_r1.y * jw_r1.z) * dL_dcov2d.x + (jw_r1.y * jw_r2.z + jw_r1.z * jw_r2.y) * dL_dcov2d.y + (jw_r2.y * jw_r2.z) * dL_dcov2d.z,
+                    (jw_r1.z * jw_r1.z) * dL_dcov2d.x + 2.0f * (jw_r1.z * jw_r2.z) * dL_dcov2d.y + (jw_r2.z * jw_r2.z) * dL_dcov2d.z,
+                };
+
+                const float3 dL_djw_r1 = 2.0f * make_float3(
+                                                    jwc_r1.x * dL_dcov2d.x + jwc_r2.x * dL_dcov2d.y,
+                                                    jwc_r1.y * dL_dcov2d.x + jwc_r2.y * dL_dcov2d.y,
+                                                    jwc_r1.z * dL_dcov2d.x + jwc_r2.z * dL_dcov2d.y);
+                const float3 dL_djw_r2 = 2.0f * make_float3(
+                                                    jwc_r1.x * dL_dcov2d.y + jwc_r2.x * dL_dcov2d.z,
+                                                    jwc_r1.y * dL_dcov2d.y + jwc_r2.y * dL_dcov2d.z,
+                                                    jwc_r1.z * dL_dcov2d.y + jwc_r2.z * dL_dcov2d.z);
+
+                const float dL_dj11 = w2c_r1.x * dL_djw_r1.x + w2c_r1.y * dL_djw_r1.y + w2c_r1.z * dL_djw_r1.z;
+                const float dL_dj22 = w2c_r2.x * dL_djw_r2.x + w2c_r2.y * dL_djw_r2.y + w2c_r2.z * dL_djw_r2.z;
+                const float dL_dj13 = w2c_r3.x * dL_djw_r1.x + w2c_r3.y * dL_djw_r1.y + w2c_r3.z * dL_djw_r1.z;
+                const float dL_dj23 = w2c_r3.x * dL_djw_r2.x + w2c_r3.y * dL_djw_r2.y + w2c_r3.z * dL_djw_r2.z;
+
+                float2 dL_dmean2d = make_float2(gg.mean2d_x, gg.mean2d_y);
+                float dL_ddepth = (grad_depth != nullptr ? grad_depth[work_idx] : 0.0f);
+                if constexpr (NATIVE || HAS_DEPTH_PLANE) {
+                    dL_dmean2d += depth_plane_bwd.dL_dmean2d;
+                    dL_ddepth += depth_plane_bwd.dL_ddepth;
+                }
+                float3 dL_dmean3d_cam = make_float3(
+                    j11 * dL_dmean2d.x,
+                    j22 * dL_dmean2d.y,
+                    -j11 * x * dL_dmean2d.x - j22 * y * dL_dmean2d.y + dL_ddepth);
+                const bool valid_x = x >= clip_left && x <= clip_right;
+                const bool valid_y = y >= clip_top && y <= clip_bottom;
+                if (valid_x)
+                    dL_dmean3d_cam.x -= j11 * dL_dj13 * inv_depth;
+                if (valid_y)
+                    dL_dmean3d_cam.y -= j22 * dL_dj23 * inv_depth;
+                const float factor_x = 1.0f + static_cast<float>(valid_x);
+                const float factor_y = 1.0f + static_cast<float>(valid_y);
+                dL_dmean3d_cam.z +=
+                    (j11 * (factor_x * tx * dL_dj13 - dL_dj11) + j22 * (factor_y * ty * dL_dj23 - dL_dj22)) * inv_depth;
+                if constexpr (NATIVE)
+                    dL_dmean3d_cam = native::mean3d_cam_grad(lens.calibration..., projection, fx, fy, dL_dmean2d, dL_ddepth,
+                                                             dL_djw_r1, dL_djw_r2, w2c_r1, w2c_r2, w2c_r3,
+                                                             native_plane.jac0, native_plane.jac1) +
+                                     native_plane.ray_grad;
+
+                const float3 dL_dmean3d_from_splatting = make_float3(
+                    w2c_r1.x * dL_dmean3d_cam.x + w2c_r2.x * dL_dmean3d_cam.y + w2c_r3.x * dL_dmean3d_cam.z,
+                    w2c_r1.y * dL_dmean3d_cam.x + w2c_r2.y * dL_dmean3d_cam.y + w2c_r3.y * dL_dmean3d_cam.z,
+                    w2c_r1.z * dL_dmean3d_cam.x + w2c_r2.z * dL_dmean3d_cam.y + w2c_r3.z * dL_dmean3d_cam.z);
+                const float3 dL_dmean3d_from_color =
+                    HAS_COLOR_MEAN_GRAD ? grad_mean3d_from_color_in[work_idx] : make_float3(0.0f, 0.0f, 0.0f);
+                float3 mean_sum = dL_dmean3d_from_splatting + dL_dmean3d_from_color;
+                if constexpr (NATIVE || HAS_DEPTH_PLANE)
+                    mean_sum += depth_plane_bwd.dL_dmean3d;
+                const float3 clamped_mean = clamp_grad3(mean_sum);
+                mean_grads[0] = clamped_mean.x;
+                mean_grads[1] = clamped_mean.y;
+                mean_grads[2] = clamped_mean.z;
             }
 
-            const float dL_dqxx = -dL_drotation.m22 - dL_drotation.m33;
-            const float dL_dqyy = -dL_drotation.m11 - dL_drotation.m33;
-            const float dL_dqzz = -dL_drotation.m11 - dL_drotation.m22;
-            const float dL_dqxy = dL_drotation.m12 + dL_drotation.m21;
-            const float dL_dqxz = dL_drotation.m13 + dL_drotation.m31;
-            const float dL_dqyz = dL_drotation.m23 + dL_drotation.m32;
-            const float dL_dqrx = dL_drotation.m32 - dL_drotation.m23;
-            const float dL_dqry = dL_drotation.m13 - dL_drotation.m31;
-            const float dL_dqrz = dL_drotation.m21 - dL_drotation.m12;
-            const float dL_dq_norm_helper =
-                qxx * dL_dqxx + qyy * dL_dqyy + qzz * dL_dqzz + qxy * dL_dqxy + qxz * dL_dqxz +
-                qyz * dL_dqyz + qrx * dL_dqrx + qry * dL_dqry + qrz * dL_dqrz;
-            const float4 dL_draw_rotation =
-                make_float4(qx * dL_dqrx + qy * dL_dqry + qz * dL_dqrz - qr * dL_dq_norm_helper,
-                            2.0f * qx * dL_dqxx + qy * dL_dqxy + qz * dL_dqxz + qr * dL_dqrx - qx * dL_dq_norm_helper,
-                            2.0f * qy * dL_dqyy + qx * dL_dqxy + qz * dL_dqyz + qr * dL_dqry - qy * dL_dq_norm_helper,
-                            2.0f * qz * dL_dqzz + qx * dL_dqxz + qy * dL_dqyz + qr * dL_dqrz - qz * dL_dq_norm_helper) *
-                inv_q_norm_sq;
-            const float4 clamped_rotation = clamp_grad4(dL_draw_rotation);
-            float rotation_grads[4] = {
-                clamped_rotation.x, clamped_rotation.y, clamped_rotation.z, clamped_rotation.w};
+            // Step opacity immediately after EWA temporaries die so op_grad never crosses
+            // ray_depth/scaling/rotation calls.
+            {
+                const float opacity_grads[1] = {op_grad};
+                adam_step_row_sparse<1, false, false, false>(
+                    opacity_grads, geom_adam.opacity, primitive_idx, bidx,
+                    geom_adam.beta1, geom_adam.beta2, geom_adam.eps, rebound, 4);
+            }
 
             float mean_step_ratio = 1.0f;
             if (geom_adam.per_splat_mean_step &&
@@ -2492,51 +3000,176 @@ namespace fast_lfs::rasterization::kernels::backward {
             mean_step_ratio = fmaxf(
                 mean_step_ratio,
                 decode_splat_zone_step_mult(geom_adam.splat_zone_flags, geom_adam.splat_zone_flags_n, primitive_idx));
-            lfs::training::ray_depth::Proposal ray_depth;
+
+            lfs::training::ray_depth::Proposal ray_depth{};
             const bool ray_depth_row =
                 geom_adam.ray_depth_state != nullptr &&
                 geom_adam.means.param != nullptr &&
                 geom_adam.scaling.param != nullptr &&
                 geom_adam.rotation.param != nullptr &&
                 primitive_idx < static_cast<uint>(geom_adam.ray_depth_n);
-            if (ray_depth_row) {
-                const uint b3 = primitive_idx * 3u;
-                const float lr_scale = lfs::training::ray_depth::row_lr_scale(
-                    primitive_idx, geom_adam.means.frozen_mask, geom_adam.means.frozen_mask_size,
-                    geom_adam.means.frozen_lr_scale, geom_adam.means.crop_damping_mask,
-                    geom_adam.means.crop_damping_mask_size, geom_adam.means.cropbox_lr_scale);
-                const float camera_xyz[3] = {cam_pos.x, cam_pos.y, cam_pos.z};
-                ray_depth = lfs::training::ray_depth::propose(
-                    geom_adam.ray_depth_state + primitive_idx * lfs::training::ray_depth::kStateStride,
-                    geom_adam.means.param + b3, geom_adam.scaling.param + b3,
-                    geom_adam.rotation.param + primitive_idx * 4u, camera_xyz, mean_grads,
-                    geom_adam.ray_depth_lr * lr_scale,
-                    lfs::training::ray_depth::kSidewaysSteps * geom_adam.ray_depth_mean_lr * lr_scale *
-                        mean_step_ratio);
+            if (__builtin_expect(ray_depth_row, 0)) {
+                const auto rd_out = ray_depth_propose_noinline(
+                    geom_adam.ray_depth_state,
+                    geom_adam.means.param, geom_adam.scaling.param, geom_adam.rotation.param,
+                    geom_adam.means.frozen_mask, geom_adam.means.frozen_mask_size, geom_adam.means.frozen_lr_scale,
+                    geom_adam.means.crop_damping_mask, geom_adam.means.crop_damping_mask_size, geom_adam.means.cropbox_lr_scale,
+                    geom_adam.ray_depth_lr, geom_adam.ray_depth_mean_lr,
+                    cam_position[0], make_float3(mean_grads[0], mean_grads[1], mean_grads[2]),
+                    mean_step_ratio, primitive_idx);
+                mean_grads[0] = rd_out.mean_grads.x;
+                mean_grads[1] = rd_out.mean_grads.y;
+                mean_grads[2] = rd_out.mean_grads.z;
+                ray_depth = rd_out.prop;
             }
 
-            adam_step_row_sparse<3>(
+            // Step scaling (and optional in-register elongation clamp) before rotation so
+            // raw_scale & scale_grads die before rotation backward runs.
+            {
+                const float dL_dvariance_x =
+                    rotation.m11 * rotation.m11 * dL_dcov3d.m11 + rotation.m21 * rotation.m21 * dL_dcov3d.m22 +
+                    rotation.m31 * rotation.m31 * dL_dcov3d.m33 +
+                    2.0f * (rotation.m11 * rotation.m21 * dL_dcov3d.m12 + rotation.m11 * rotation.m31 * dL_dcov3d.m13 +
+                            rotation.m21 * rotation.m31 * dL_dcov3d.m23);
+                const float dL_dvariance_y =
+                    rotation.m12 * rotation.m12 * dL_dcov3d.m11 + rotation.m22 * rotation.m22 * dL_dcov3d.m22 +
+                    rotation.m32 * rotation.m32 * dL_dcov3d.m33 +
+                    2.0f * (rotation.m12 * rotation.m22 * dL_dcov3d.m12 + rotation.m12 * rotation.m32 * dL_dcov3d.m13 +
+                            rotation.m22 * rotation.m32 * dL_dcov3d.m23);
+                const float dL_dvariance_z =
+                    rotation.m13 * rotation.m13 * dL_dcov3d.m11 + rotation.m23 * rotation.m23 * dL_dcov3d.m22 +
+                    rotation.m33 * rotation.m33 * dL_dcov3d.m33 +
+                    2.0f * (rotation.m13 * rotation.m23 * dL_dcov3d.m12 + rotation.m13 * rotation.m33 * dL_dcov3d.m13 +
+                            rotation.m23 * rotation.m33 * dL_dcov3d.m23);
+                float3 dL_draw_scale = make_float3(
+                    (raw_scale.x < config::max_raw_scale) ? 2.0f * variance.x * dL_dvariance_x : 0.0f,
+                    (raw_scale.y < config::max_raw_scale) ? 2.0f * variance.y * dL_dvariance_y : 0.0f,
+                    (raw_scale.z < config::max_raw_scale) ? 2.0f * variance.z * dL_dvariance_z : 0.0f);
+                if constexpr (NATIVE || HAS_DEPTH_PLANE)
+                    dL_draw_scale += depth_plane_bwd.dL_draw_scale;
+                const float3 clamped_scale_grad = clamp_grad3(dL_draw_scale);
+                float scale_grads[3] = {clamped_scale_grad.x, clamped_scale_grad.y, clamped_scale_grad.z};
+
+                if (geom_adam.scale_reg_weight > 0.0f || geom_adam.erank_reg_weight > 0.0f ||
+                    geom_adam.flatten_reg_weight > 0.0f) {
+                    const ScaleRegsResult sreg = eval_scale_regs_noinline<REPORT_REG_LOSS>(
+                        geom_adam.scale_reg_weight, geom_adam.scale_reg_log, geom_adam.scale_reg_normalizer,
+                        geom_adam.erank_reg_weight, geom_adam.flatten_reg_weight,
+                        geom_adam.scaling.n_elements, geom_adam.scaling.n_primitives, raw_scale);
+                    scale_grads[0] += sreg.grad_delta.x;
+                    scale_grads[1] += sreg.grad_delta.y;
+                    scale_grads[2] += sreg.grad_delta.z;
+                    if constexpr (REPORT_REG_LOSS) {
+                        scale_loss_local = sreg.scale_loss;
+                        erank_loss_local = sreg.erank_loss;
+                    }
+                }
+                adam_step_row_sparse<3, false, false, true>(
+                    scale_grads, geom_adam.scaling, primitive_idx, bidx,
+                    geom_adam.beta1, geom_adam.beta2, geom_adam.eps, rebound, 2);
+                apply_elongation_clamp_fused(geom_adam.elongation, geom_adam.scaling, primitive_idx, bidx);
+            }
+
+            // Step rotation while means[primitive_idx] still holds pre-step coordinates for grad_normal.
+            {
+                mat3x3 dL_drotation = {
+                    2.0f * ((rotation.m11 * variance.x) * dL_dcov3d.m11 + (rotation.m21 * variance.x) * dL_dcov3d.m12 + (rotation.m31 * variance.x) * dL_dcov3d.m13),
+                    2.0f * ((rotation.m12 * variance.y) * dL_dcov3d.m11 + (rotation.m22 * variance.y) * dL_dcov3d.m12 + (rotation.m32 * variance.y) * dL_dcov3d.m13),
+                    2.0f * ((rotation.m13 * variance.z) * dL_dcov3d.m11 + (rotation.m23 * variance.z) * dL_dcov3d.m12 + (rotation.m33 * variance.z) * dL_dcov3d.m13),
+                    2.0f * ((rotation.m11 * variance.x) * dL_dcov3d.m12 + (rotation.m21 * variance.x) * dL_dcov3d.m22 + (rotation.m31 * variance.x) * dL_dcov3d.m23),
+                    2.0f * ((rotation.m12 * variance.y) * dL_dcov3d.m12 + (rotation.m22 * variance.y) * dL_dcov3d.m22 + (rotation.m32 * variance.y) * dL_dcov3d.m23),
+                    2.0f * ((rotation.m13 * variance.z) * dL_dcov3d.m12 + (rotation.m23 * variance.z) * dL_dcov3d.m22 + (rotation.m33 * variance.z) * dL_dcov3d.m23),
+                    2.0f * ((rotation.m11 * variance.x) * dL_dcov3d.m13 + (rotation.m21 * variance.x) * dL_dcov3d.m23 + (rotation.m31 * variance.x) * dL_dcov3d.m33),
+                    2.0f * ((rotation.m12 * variance.y) * dL_dcov3d.m13 + (rotation.m22 * variance.y) * dL_dcov3d.m23 + (rotation.m32 * variance.y) * dL_dcov3d.m33),
+                    2.0f * ((rotation.m13 * variance.z) * dL_dcov3d.m13 + (rotation.m23 * variance.z) * dL_dcov3d.m23 + (rotation.m33 * variance.z) * dL_dcov3d.m33)};
+                if constexpr (NATIVE || HAS_DEPTH_PLANE) {
+                    dL_drotation.m11 += depth_plane_bwd.dL_drotation.m11;
+                    dL_drotation.m12 += depth_plane_bwd.dL_drotation.m12;
+                    dL_drotation.m13 += depth_plane_bwd.dL_drotation.m13;
+                    dL_drotation.m21 += depth_plane_bwd.dL_drotation.m21;
+                    dL_drotation.m22 += depth_plane_bwd.dL_drotation.m22;
+                    dL_drotation.m23 += depth_plane_bwd.dL_drotation.m23;
+                    dL_drotation.m31 += depth_plane_bwd.dL_drotation.m31;
+                    dL_drotation.m32 += depth_plane_bwd.dL_drotation.m32;
+                    dL_drotation.m33 += depth_plane_bwd.dL_drotation.m33;
+                }
+                if (grad_normal != nullptr) {
+                    const int axis = (variance.x <= variance.y && variance.x <= variance.z) ? 0
+                                     : (variance.y <= variance.z)                           ? 1
+                                                                                            : 2;
+                    const float3 axis_dir = axis == 0   ? make_float3(rotation.m11, rotation.m21, rotation.m31)
+                                            : axis == 1 ? make_float3(rotation.m12, rotation.m22, rotation.m32)
+                                                        : make_float3(rotation.m13, rotation.m23, rotation.m33);
+                    const float3 dL_daxis = compute_normal_axis_grad_noinline(
+                        grad_normal[work_idx], w2c, axis_dir, means[primitive_idx], cam_position[0]);
+                    if (axis == 0) {
+                        dL_drotation.m11 += dL_daxis.x;
+                        dL_drotation.m21 += dL_daxis.y;
+                        dL_drotation.m31 += dL_daxis.z;
+                    } else if (axis == 1) {
+                        dL_drotation.m12 += dL_daxis.x;
+                        dL_drotation.m22 += dL_daxis.y;
+                        dL_drotation.m32 += dL_daxis.z;
+                    } else {
+                        dL_drotation.m13 += dL_daxis.x;
+                        dL_drotation.m23 += dL_daxis.y;
+                        dL_drotation.m33 += dL_daxis.z;
+                    }
+                }
+
+                const float4 raw_rotation = raw_rotations[primitive_idx];
+                const float qr = raw_rotation.x, qx = raw_rotation.y, qy = raw_rotation.z, qz = raw_rotation.w;
+                const float inv_q_norm_sq = 2.0f / fmaxf(qr * qr + qx * qx + qy * qy + qz * qz, 1e-8f);
+                const float qxx = qx * qx * inv_q_norm_sq, qyy = qy * qy * inv_q_norm_sq, qzz = qz * qz * inv_q_norm_sq;
+                const float qxy = qx * qy * inv_q_norm_sq, qxz = qx * qz * inv_q_norm_sq, qyz = qy * qz * inv_q_norm_sq;
+                const float qrx = qr * qx * inv_q_norm_sq, qry = qr * qy * inv_q_norm_sq, qrz = qr * qz * inv_q_norm_sq;
+
+                const float dL_dqxx = -dL_drotation.m22 - dL_drotation.m33;
+                const float dL_dqyy = -dL_drotation.m11 - dL_drotation.m33;
+                const float dL_dqzz = -dL_drotation.m11 - dL_drotation.m22;
+                const float dL_dqxy = dL_drotation.m12 + dL_drotation.m21;
+                const float dL_dqxz = dL_drotation.m13 + dL_drotation.m31;
+                const float dL_dqyz = dL_drotation.m23 + dL_drotation.m32;
+                const float dL_dqrx = dL_drotation.m32 - dL_drotation.m23;
+                const float dL_dqry = dL_drotation.m13 - dL_drotation.m31;
+                const float dL_dqrz = dL_drotation.m21 - dL_drotation.m12;
+                const float dL_dq_norm_helper =
+                    qxx * dL_dqxx + qyy * dL_dqyy + qzz * dL_dqzz + qxy * dL_dqxy + qxz * dL_dqxz +
+                    qyz * dL_dqyz + qrx * dL_dqrx + qry * dL_dqry + qrz * dL_dqrz;
+                const float4 dL_draw_rotation =
+                    make_float4(qx * dL_dqrx + qy * dL_dqry + qz * dL_dqrz - qr * dL_dq_norm_helper,
+                                2.0f * qx * dL_dqxx + qy * dL_dqxy + qz * dL_dqxz + qr * dL_dqrx - qx * dL_dq_norm_helper,
+                                2.0f * qy * dL_dqyy + qx * dL_dqxy + qz * dL_dqyz + qr * dL_dqry - qy * dL_dq_norm_helper,
+                                2.0f * qz * dL_dqzz + qx * dL_dqxz + qy * dL_dqyz + qr * dL_dqrz - qz * dL_dq_norm_helper) *
+                    inv_q_norm_sq;
+                const float4 clamped_rotation = clamp_grad4(dL_draw_rotation);
+                const float rotation_grads[4] = {
+                    clamped_rotation.x, clamped_rotation.y, clamped_rotation.z, clamped_rotation.w};
+                adam_step_row_sparse<4, false, false, false>(
+                    rotation_grads, geom_adam.rotation, primitive_idx, bidx,
+                    geom_adam.beta1, geom_adam.beta2, geom_adam.eps, rebound, 3,
+                    1.0f, geom_lazy, geom_missed);
+            }
+
+            // Step means last once rotation/variance/dL_dcov3d are all dead.
+            const LazyAdamFactors geom_lazy_means =
+                geom_adam.lazy_means ? geom_lazy : LazyAdamFactors{1.0f, 1.0f, 0.0f, 0.0f};
+            const uint32_t geom_missed_means = geom_adam.lazy_means ? geom_missed : 0u;
+            adam_step_row_sparse<3, false, false, false>(
                 mean_grads, geom_adam.means, primitive_idx, bidx,
                 geom_adam.beta1, geom_adam.beta2, geom_adam.eps, rebound, 0,
-                mean_step_ratio);
-            adam_step_row_sparse<4>(
-                rotation_grads, geom_adam.rotation, primitive_idx, bidx,
-                geom_adam.beta1, geom_adam.beta2, geom_adam.eps, rebound, 3,
-                1.0f, geom_lazy, geom_missed);
-            adam_step_row_sparse<3>(
-                scale_grads, geom_adam.scaling, primitive_idx, bidx,
-                geom_adam.beta1, geom_adam.beta2, geom_adam.eps, rebound, 2);
+                mean_step_ratio, geom_lazy_means, geom_missed_means);
+
             if (geom_adam.geom_last_step != nullptr && geom_adam.current_step > 0u &&
                 primitive_idx < static_cast<uint>(geom_adam.geom_last_step_n)) {
                 geom_adam.geom_last_step[primitive_idx] = encode_lazy_step(geom_adam.current_step);
             }
 
-            if (ray_depth_row) {
-                const float camera_xyz[3] = {cam_pos.x, cam_pos.y, cam_pos.z};
-                lfs::training::ray_depth::commit(
-                    geom_adam.ray_depth_state + primitive_idx * lfs::training::ray_depth::kStateStride,
-                    geom_adam.means.param + primitive_idx * 3u, geom_adam.scaling.param + primitive_idx * 3u,
-                    camera_xyz, ray_depth.dt, ray_depth.bperp2 >= 0.0f, geom_adam.ray_depth_far_limit);
+            if (__builtin_expect(ray_depth_row, 0)) {
+                ray_depth_commit_noinline(
+                    geom_adam.ray_depth_state, geom_adam.means.param, geom_adam.scaling.param,
+                    geom_adam.ray_depth_far_limit, cam_position[0],
+                    ray_depth.dt, ray_depth.bperp2 >= 0.0f, primitive_idx);
             }
             apply_mrnf_noise_fused(geom_adam.mrnf_noise, geom_adam.means.param, geom_adam.opacity.param, primitive_idx);
         }
@@ -2559,6 +3192,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             }
         }
     }
+#endif // !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_SPARSE_GEOM_KERNELS)
 
     // Cold helper kept out-of-line so SH3 basis evaluation does not inflate register
     // count in adam_decay_invisible_geom_cu (only invoked when |sh0| > 0.5/kSh0).
@@ -2585,10 +3219,10 @@ namespace fast_lfs::rasterization::kernels::backward {
     }
 
     // Exact 16-bit joint Adam momentum decay for non-contributing geometry + sh0 rows.
-    // Skips reading primitive_work_indices on inactive blocks via active_block_flag,
-    // skips s_q==0 cells, skips param load/store when m==0, and uses exact log-space
-    // sqrt(g2) cancellation for normal cells.
-    template <int ACTIVE_SH_BASES, bool REPORT_REG_LOSS = false>
+    // Scaling and opacity always decay eagerly (they affect forward rendering, MRNF noise,
+    // and pruning); when LAZY_MEANS is true (hold_invisible_means), means join rotation
+    // and sh0 in closed-form lazy coasting under geom_last_step.
+    template <int ACTIVE_SH_BASES, bool REPORT_REG_LOSS = false, bool LAZY_MEANS = false>
     __global__ void __launch_bounds__(config::block_size_preprocess_backward, 6) adam_decay_invisible_geom_cu(
         const float3* __restrict__ means,
         const float4* __restrict__ sh_coefficients_rest,
@@ -2596,7 +3230,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const std::uint8_t* __restrict__ active_block_flag,
         const uint* __restrict__ primitive_work_indices,
         const std::uint8_t* __restrict__ primitive_touched,
-        const ProjectedRecord* __restrict__ projected,
+        const ProjectedAttrs* __restrict__ projected_attrs,
         const uint n_primitives,
         const uint sh_layout_slots,
         const SparseInvisGeomArgs invis_adam,
@@ -2642,7 +3276,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 if (__builtin_expect(fabsf(c0) > limit || fabsf(c1) > limit || fabsf(c2) > limit, 0)) {
                     uint colour_reg_mask = 7u;
                     if (visible) {
-                        const float3 colour = make_float3(projected[work_idx].color);
+                        const float3 colour = make_float3(projected_attrs[work_idx].color_depth);
                         colour_reg_mask = (colour.x >= 0.0f ? 1u : 0u) |
                                           (colour.y >= 0.0f ? 2u : 0u) |
                                           (colour.z >= 0.0f ? 4u : 0u);
@@ -2672,8 +3306,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                         dc_loss_local += reported_loss_weight * (d0 * d0 + d1 * d1 + d2 * d2);
                 }
             }
-            // Lazy rows skip the zero-gradient rotation/sh0 coast; rows whose sh0 is under
-            // dc_reg pressure are first caught up and then decayed exactly this step.
+            // Lazy rows skip the zero-gradient rotation/sh0 (and held means) coast; rows whose sh0
+            // is under dc_reg pressure are first caught up and then decayed exactly this step.
             bool dense_rot_sh0 = true;
             if (invis_adam.geom_last_step != nullptr && invis_adam.step_seed > 0u &&
                 primitive_idx < static_cast<uint>(invis_adam.geom_last_step_n)) {
@@ -2689,11 +3323,16 @@ namespace fast_lfs::rasterization::kernels::backward {
                         constexpr float kSh0Lazy = 0.28209479177387814f;
                         const float dc_scale =
                             (invis_adam.dc_reg_weight > 0.0f) ? (2.0f * invis_adam.dc_reg_weight / 3.0f) : 0.0f;
+                        if constexpr (LAZY_MEANS) {
+                            adam_catchup_row_16_lazy<3, false>(
+                                invis_adam.means, primitive_idx, blockIdx.x, invis_adam.beta1, invis_adam.beta2,
+                                invis_adam.eps, lazy, missed, invis_adam.step_seed, 0);
+                        }
                         adam_catchup_row_16_lazy<4, false>(
-                            invis_adam.rotation, primitive_idx, blockIdx.x, invis_adam.beta2,
+                            invis_adam.rotation, primitive_idx, blockIdx.x, invis_adam.beta1, invis_adam.beta2,
                             invis_adam.eps, lazy, missed, invis_adam.step_seed, 3);
                         adam_catchup_row_16_lazy<3, true>(
-                            invis_adam.sh0, primitive_idx, blockIdx.x, invis_adam.beta2,
+                            invis_adam.sh0, primitive_idx, blockIdx.x, invis_adam.beta1, invis_adam.beta2,
                             invis_adam.eps, lazy, missed, invis_adam.step_seed, 1, 0.5f / kSh0Lazy, dc_scale);
                     }
                     invis_adam.geom_last_step[primitive_idx] = encode_lazy_step(invis_adam.step_seed);
@@ -2712,25 +3351,29 @@ namespace fast_lfs::rasterization::kernels::backward {
             }
 
             // 2. means (reads scaling.param before scaling updates, matching dense order).
-            float mean_step_ratio = 1.0f;
-            if (invis_adam.per_splat_mean_step &&
-                invis_adam.mean_step_far_mask != nullptr &&
-                primitive_idx < static_cast<uint>(invis_adam.mean_step_far_mask_n) &&
-                invis_adam.mean_step_far_mask[primitive_idx] &&
-                invis_adam.scaling.param != nullptr) {
-                const uint sb = primitive_idx * 3u;
-                if (sb + 2u < static_cast<uint>(invis_adam.scaling.n_elements)) {
-                    const float* const s = invis_adam.scaling.param + sb;
-                    mean_step_ratio = lfs::training::per_splat_mean_step_ratio(
-                        s[0], s[1], s[2], invis_adam.mean_step_median_extent);
+            if (!LAZY_MEANS || dense_rot_sh0) {
+                float mean_step_ratio = 1.0f;
+                if (!LAZY_MEANS) {
+                    if (invis_adam.per_splat_mean_step &&
+                        invis_adam.mean_step_far_mask != nullptr &&
+                        primitive_idx < static_cast<uint>(invis_adam.mean_step_far_mask_n) &&
+                        invis_adam.mean_step_far_mask[primitive_idx] &&
+                        invis_adam.scaling.param != nullptr) {
+                        const uint sb = primitive_idx * 3u;
+                        if (sb + 2u < static_cast<uint>(invis_adam.scaling.n_elements)) {
+                            const float* const s = invis_adam.scaling.param + sb;
+                            mean_step_ratio = lfs::training::per_splat_mean_step_ratio(
+                                s[0], s[1], s[2], invis_adam.mean_step_median_extent);
+                        }
+                    }
+                    mean_step_ratio = fmaxf(
+                        mean_step_ratio,
+                        decode_splat_zone_step_mult(invis_adam.splat_zone_flags, invis_adam.splat_zone_flags_n, primitive_idx));
                 }
+                adam_decay_row_16_invisible<3, false>(
+                    invis_adam.means, primitive_idx, invis_adam.beta1, invis_adam.beta2, invis_adam.eps,
+                    rebound, 0, invis_adam.step_seed, mean_step_ratio);
             }
-            mean_step_ratio = fmaxf(
-                mean_step_ratio,
-                decode_splat_zone_step_mult(invis_adam.splat_zone_flags, invis_adam.splat_zone_flags_n, primitive_idx));
-            adam_decay_row_16_invisible<3, false>(
-                invis_adam.means, primitive_idx, invis_adam.beta1, invis_adam.beta2, invis_adam.eps,
-                rebound, 0, invis_adam.step_seed, mean_step_ratio);
 
             // 3. rotation.
             if (dense_rot_sh0) {
@@ -2769,6 +3412,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             adam_decay_row_16_invisible<3, true>(
                 invis_adam.scaling, primitive_idx, invis_adam.beta1, invis_adam.beta2, invis_adam.eps,
                 rebound, 2, invis_adam.step_seed);
+            apply_elongation_clamp_fused(invis_adam.elongation, invis_adam.scaling, primitive_idx, blockIdx.x);
 
             // 5. opacity.
             adam_decay_row_16_invisible<1, false>(
@@ -2799,7 +3443,7 @@ namespace fast_lfs::rasterization::kernels::backward {
     }
 
 #if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_SPARSE_GEOM_KERNELS)
-    // Flush pending lazy rotation/sh0 coast steps before full-model consumers
+    // Flush pending lazy geometry coast steps before full-model consumers
     // (refine, Morton reorder, evaluation, save).
     __global__ void __launch_bounds__(config::block_size_preprocess_backward, 4) flush_lazy_geom_cu(
         const uint n_primitives,
@@ -2814,11 +3458,16 @@ namespace fast_lfs::rasterization::kernels::backward {
         const LazyAdamFactors lazy = compute_lazy_adam_factors(dt, geom.beta1, geom.beta2);
         constexpr float kSh0 = 0.28209479177387814f;
         const float dc_scale = (geom.dc_reg_weight > 0.0f) ? (2.0f * geom.dc_reg_weight / 3.0f) : 0.0f;
+        if (geom.lazy_means) {
+            adam_catchup_row_16_lazy<3, false>(
+                geom.means, primitive_idx, blockIdx.x, geom.beta1, geom.beta2, geom.eps,
+                lazy, dt, geom.step_seed, 0);
+        }
         adam_catchup_row_16_lazy<4, false>(
-            geom.rotation, primitive_idx, blockIdx.x, geom.beta2, geom.eps,
+            geom.rotation, primitive_idx, blockIdx.x, geom.beta1, geom.beta2, geom.eps,
             lazy, dt, geom.step_seed, 3);
         adam_catchup_row_16_lazy<3, true>(
-            geom.sh0, primitive_idx, blockIdx.x, geom.beta2, geom.eps,
+            geom.sh0, primitive_idx, blockIdx.x, geom.beta1, geom.beta2, geom.eps,
             lazy, dt, geom.step_seed, 1, 0.5f / kSh0, dc_scale);
         geom.geom_last_step[primitive_idx] = encode_lazy_step(geom.step_seed);
     }
@@ -2924,17 +3573,25 @@ namespace fast_lfs::rasterization::kernels::backward {
         return lo;
     }
 
-    // Raises one splat's blend peak to the largest fragment weight of the warp.
+    // Raises one splat's blend peak to the largest fragment weight of the warp,
+    // guarded by L2-coherent __ldcg so monotonic no-op updates avoid L2 atomic contention.
     __device__ __forceinline__ void accumulate_warp_peak(
-        float* blend_peak_out, const uint primitive_idx, const uint lane, const float peak) {
+        GradGeom* __restrict__ grad_geom, const uint work_idx, const uint lane, const float peak) {
 #if __CUDA_ARCH__ >= 800
         const uint max_bits = __reduce_max_sync(0xffffffffu, __float_as_uint(peak));
-        if (lane == 0u && max_bits != 0u)
-            atomicMax(reinterpret_cast<int*>(blend_peak_out + primitive_idx), static_cast<int>(max_bits));
+        if (lane == 0u && max_bits != 0u) {
+            int* const dst = reinterpret_cast<int*>(&grad_geom[work_idx].blend_peak);
+            if (static_cast<int>(max_bits) > __ldcg(dst))
+                atomicMax(dst, static_cast<int>(max_bits));
+        }
 #else
         const float max_p = reduce_max<16>(peak);
-        if (lane == 0u && max_p > 0.0f)
-            atomicMax(reinterpret_cast<int*>(blend_peak_out + primitive_idx), __float_as_int(max_p));
+        if (lane == 0u && max_p > 0.0f) {
+            int* const dst = reinterpret_cast<int*>(&grad_geom[work_idx].blend_peak);
+            const int max_bits = __float_as_int(max_p);
+            if (max_bits > __ldcg(dst))
+                atomicMax(dst, max_bits);
+        }
 #endif
     }
 
@@ -2960,7 +3617,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         const unsigned char* __restrict__ contributor_masks,
         const uint* __restrict__ contributor_positions,
         const uint* __restrict__ primitive_work_indices,
-        const ProjectedRecord* __restrict__ projected,
+        const PackedMeanBBox* __restrict__ projected_geometry,
+        const ProjectedAttrs* __restrict__ projected_attrs,
         const float3* __restrict__ primitive_depth_planes,
         const float3* __restrict__ primitive_normals,
         const float* __restrict__ grad_image,
@@ -2970,18 +3628,13 @@ namespace fast_lfs::rasterization::kernels::backward {
         const float* __restrict__ image,
         const uint* __restrict__ tile_n_contributions,
         const float* __restrict__ tile_final_transmittance,
-        float2* __restrict__ grad_mean2d,
-        float3* __restrict__ grad_conic,
+        GradGeom* __restrict__ grad_geom,
+        GradColor* __restrict__ grad_color,
+        float* __restrict__ grad_edge,
         float3* __restrict__ grad_depth_plane,
         float3* __restrict__ grad_normal,
-        float* __restrict__ grad_compensated_opacity,
-        float3* __restrict__ grad_color,
-        float* __restrict__ densification_weight,
-        float* __restrict__ densification_error,
         const float* __restrict__ densification_error_map,
         const float* __restrict__ edge_weight_map,
-        float* __restrict__ edge_score_out,
-        float* __restrict__ blend_peak_out,
         std::uint8_t* __restrict__ primitive_touched,
         FastGSForwardStatus* __restrict__ status,
         const uint n_instances,
@@ -3114,8 +3767,6 @@ namespace fast_lfs::rasterization::kernels::backward {
             warp_last = ::max(warp_last, __shfl_xor_sync(0xffffffffu, warp_last, offset));
         const int traversal_count = contributor_traversal_count(
             contributor_positions, tile_instance_range.x, tile_n_primitives, warp_last);
-        if (thread_rank == 0u && status)
-            status->expected_count = static_cast<unsigned>(traversal_count);
 
         // Dx-free sums, reduced over the column first. Field order is also the
         // order of the `kU*` indices below.
@@ -3148,41 +3799,39 @@ namespace fast_lfs::rasterization::kernels::backward {
                 return kFieldDensification + u - kUDensification;
             return kFieldEdge;
         };
-        auto store_field = [&](const int field, const float value, const uint primitive, const uint work) {
+        auto store_field = [&](const int field, const float value, const uint work) {
             if (field < 0 || value == 0.0f)
                 return;
             const size_t row = static_cast<size_t>(work);
             float* target_ptr = nullptr;
             if (field < kFieldConicX)
-                target_ptr = reinterpret_cast<float*>(grad_mean2d) + 2 * row + field;
+                target_ptr = reinterpret_cast<float*>(grad_geom + row) + field;
             else if (field < kFieldDepthS0)
-                target_ptr = reinterpret_cast<float*>(grad_conic) + 3 * row + field - kFieldConicX;
+                target_ptr = reinterpret_cast<float*>(grad_geom + row) + 2 + (field - kFieldConicX);
             else if (field < kFieldOpacity) {
                 if constexpr (DEPTH_CHANNEL)
                     target_ptr = grad_depth_plane != nullptr
                                      ? reinterpret_cast<float*>(grad_depth_plane) + 3 * row + field - kFieldDepthS0
                                      : nullptr;
             } else if (field == kFieldOpacity)
-                target_ptr = grad_compensated_opacity + work;
+                target_ptr = &grad_geom[row].opacity;
             else if (field < kFieldNormal)
-                target_ptr = reinterpret_cast<float*>(grad_color) + 3 * row + field - kFieldColor;
+                target_ptr = reinterpret_cast<float*>(grad_color + row) + (field - kFieldColor);
             else if (field < kFieldDensification) {
                 if constexpr (NORMAL_CHANNEL)
                     target_ptr = reinterpret_cast<float*>(grad_normal) + 3 * row + field - kFieldNormal;
             } else if (field < kFieldEdge)
-                target_ptr = (DENSIFICATION_TYPE == DensificationType::MRNF && field == kFieldDensification
-                                  ? densification_weight
-                                  : densification_error) +
-                             primitive;
+                target_ptr = (DENSIFICATION_TYPE == DensificationType::MRNF && field == kFieldDensification)
+                                 ? &grad_geom[row].dens_weight
+                                 : &grad_color[row].dens_error;
             else if constexpr (EDGE_CHANNEL)
-                target_ptr = edge_score_out != nullptr ? edge_score_out + primitive : nullptr;
+                target_ptr = grad_edge != nullptr ? grad_edge + row : nullptr;
             const bool should_clamp = (field < kFieldDensification) && (field < kFieldDepthS0 || field >= kFieldOpacity);
             if (target_ptr != nullptr)
                 atomicAdd(target_ptr, should_clamp ? clamp_grad(value) : value);
         };
 
         __shared__ uint s_position[config::block_size_blend_backward];
-        __shared__ uint s_primitive[config::block_size_blend_backward];
         __shared__ uint s_work[config::block_size_blend_backward];
         __shared__ float2 s_mean2d[config::block_size_blend_backward];
         __shared__ float3 s_conic[config::block_size_blend_backward];
@@ -3405,11 +4054,15 @@ namespace fast_lfs::rasterization::kernels::backward {
                 const uint instance_idx = tile_instance_range.x + static_cast<uint>(entry);
                 const unsigned coverage = contributor_masks != nullptr ? contributor_masks[instance_idx] : 0xffu;
                 if (WARP_CULL_MODE == 1 || (coverage & warp_regions) != 0u) {
-                    const uint primitive_idx = instance_primitive_indices[instance_idx];
-                    uint work_idx = 0u;
-                    bool valid = primitive_idx < n_primitives;
-                    if (valid) {
-                        work_idx = primitive_work_indices[primitive_idx];
+                    const uint raw_id = instance_primitive_indices[instance_idx];
+                    uint work_idx = raw_id;
+                    bool valid = false;
+                    if (primitive_work_indices != nullptr) {
+                        if (raw_id < n_primitives) {
+                            work_idx = primitive_work_indices[raw_id];
+                            valid = work_idx < n_visible;
+                        }
+                    } else {
                         valid = work_idx < n_visible;
                     }
                     if (!valid) {
@@ -3418,26 +4071,26 @@ namespace fast_lfs::rasterization::kernels::backward {
                             kFastGSForwardStatusPrimitiveIndexOutOfRange,
                             instance_idx,
                             tile_idx,
-                            primitive_idx,
+                            raw_id,
                             make_uint4(tile_instance_range.x, tile_instance_range.y, static_cast<uint>(entry), n_instances),
-                            n_primitives,
-                            primitive_idx);
+                            primitive_work_indices != nullptr ? n_primitives : n_visible,
+                            raw_id);
                     } else {
                         hit_top = (WARP_CULL_MODE == 1) || ((coverage & top_bit) != 0u);
                         hit_bot = (WARP_CULL_MODE == 1) || ((coverage & bot_bit) != 0u);
-                        if (primitive_touched != nullptr)
+                        if (primitive_touched != nullptr && primitive_touched[work_idx] == 0u)
                             primitive_touched[work_idx] = 1u;
                         s_position[slot] = contributor_positions != nullptr ? contributor_positions[instance_idx] : static_cast<uint>(entry);
-                        s_primitive[slot] = primitive_idx;
                         s_work[slot] = work_idx;
-                        const ProjectedRecord record = projected[work_idx];
-                        s_mean2d[slot] = record.geometry.mean2d;
-                        const float3 conic = make_float3(record.conic_opacity);
+                        const PackedMeanBBox geom = projected_geometry[work_idx];
+                        const ProjectedAttrs attrs = projected_attrs[work_idx];
+                        s_mean2d[slot] = geom.mean2d;
+                        const float3 conic = make_float3(attrs.conic_opacity);
                         s_conic[slot] = conic;
                         s_conic_base2[slot] = base2_conic(conic);
-                        const float opacity = record.conic_opacity.w;
+                        const float opacity = attrs.conic_opacity.w;
                         s_opacity[slot] = make_float2(opacity, opacity > 0.0f ? 1.0f / opacity : 0.0f);
-                        const float3 color_unclamped = make_float3(record.color);
+                        const float3 color_unclamped = make_float3(attrs.color_depth);
                         const float3 color_clamped = fminf(fmaxf(color_unclamped, 0.0f), config::max_blend_color);
                         const unsigned factor_bits = (color_unclamped.x <= config::max_blend_color ? 1u : 0u) |
                                                      (color_unclamped.y <= config::max_blend_color ? 2u : 0u) |
@@ -3518,11 +4171,9 @@ namespace fast_lfs::rasterization::kernels::backward {
                         halving_step<((kSingle + 1) / 2 + 1) / 2, 1>(values, lane);
 #pragma unroll
                         for (int f = 0; f < kSingleOut; ++f)
-                            store_field(single_fields[f], values[f], s_primitive[slot], s_work[slot]);
+                            store_field(single_fields[f], values[f], s_work[slot]);
                         if constexpr (BLEND_PEAK) {
-                            const float peak = reduce_max<16>(sums.peak);
-                            if (lane == 0u && peak > 0.0f)
-                                atomicMax(reinterpret_cast<int*>(blend_peak_out + s_primitive[slot]), __float_as_int(peak));
+                            accumulate_warp_peak(grad_geom, s_work[slot], lane, sums.peak);
                         }
                     }
                 } else {
@@ -3585,12 +4236,16 @@ namespace fast_lfs::rasterization::kernels::backward {
                         if (my_half_contrib) {
 #pragma unroll
                             for (int f = 0; f < kPairOut; ++f)
-                                store_field(pair_fields[f], values[f], s_primitive[my_slot], s_work[my_slot]);
+                                store_field(pair_fields[f], values[f], s_work[my_slot]);
                         }
                         if constexpr (BLEND_PEAK) {
                             const float peak = reduce_max<8>(half_active ? sums.peak : 0.0f);
-                            if (my_half_contrib && (lane & 15u) == 0u && peak > 0.0f)
-                                atomicMax(reinterpret_cast<int*>(blend_peak_out + s_primitive[my_slot]), __float_as_int(peak));
+                            if (my_half_contrib && (lane & 15u) == 0u && peak > 0.0f) {
+                                int* const dst = reinterpret_cast<int*>(&grad_geom[s_work[my_slot]].blend_peak);
+                                const int max_bits = __float_as_int(peak);
+                                if (max_bits > __ldcg(dst))
+                                    atomicMax(dst, max_bits);
+                            }
                         }
                     }
                 }
@@ -3607,31 +4262,22 @@ namespace fast_lfs::rasterization::kernels::backward {
         }
     }
 
-#if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_BLEND_RGB_KERNELS)
-    __global__ void prepare_tile_lpt_keys_bwd_cu(
-        const uint2* __restrict__ tile_instance_ranges,
-        uint* __restrict__ tile_counts,
-        uint* __restrict__ tile_ids,
-        const uint n_tiles) {
-        const uint idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx < n_tiles) {
-            const uint2 r = tile_instance_ranges[idx];
-            tile_counts[idx] = (r.y > r.x) ? (r.y - r.x) : 0u;
-            tile_ids[idx] = idx;
-        }
+    // Factor of the opacity gradient: d(alpha)/d(opacity) = alpha / opacity with the sign of the walk's h.
+    __device__ __forceinline__ float neg_opacity_rcp(const float opacity) {
+        return opacity > 0.0f ? -__frcp_rn(opacity) : 0.0f;
     }
-#endif
 
     // ---------------------------------------------------------------------------
     // blend_backward_subtile_cu: 64-thread (2-warp) sub-tile, 1-pixel-per-thread walk.
     //
     // Four 64-thread blocks cover each 16x16 tile (two adjacent 8x4 sub-tiles
     // per block matching the 8 bits of contributor_masks), eliminating block
-    // barriers and cutting intra-block straggler idle time 4x. Compact 48 B/splat
-    // per-warp staging (3 KB/block) fits 20 blocks/SM inside a 64 KB SMEM /
-    // 64 KB L1 split (40 warps/SM = 83% occupancy, 48 regs/thread, 0 spills).
+    // barriers and cutting intra-block straggler idle time 4x. When DEPTH_CHANNEL
+    // is enabled, DepthS0/S1/S2 pack into the unused local_y==1..3 slots of
+    // out_index==1 with zero additional horizontal shuffles.
     // ---------------------------------------------------------------------------
-    template <DensificationType DENSIFICATION_TYPE, bool BLEND_PEAK, bool EDGE_CHANNEL>
+    // 20 blocks/SM caps every variant at 48 registers; shared memory allows 21 (RGB) or 17 (depth).
+    template <DensificationType DENSIFICATION_TYPE, bool BLEND_PEAK, bool EDGE_CHANNEL, bool DEPTH_CHANNEL = false, bool ZCONC_CHANNEL = false>
     __global__ void __launch_bounds__(64, 20) blend_backward_subtile_cu(
         const uint2* __restrict__ tile_instance_ranges,
         const uint* __restrict__ tile_order,
@@ -3639,21 +4285,20 @@ namespace fast_lfs::rasterization::kernels::backward {
         const unsigned char* __restrict__ contributor_masks,
         const uint* __restrict__ contributor_positions,
         const uint* __restrict__ primitive_work_indices,
-        const ProjectedRecord* __restrict__ projected,
+        const PackedMeanBBox* __restrict__ projected_geometry,
+        const ProjectedAttrs* __restrict__ projected_attrs,
+        const float3* __restrict__ primitive_depth_planes,
         const float* __restrict__ grad_image,
         const BackgroundAlphaGradient background_grad,
+        const float* __restrict__ grad_depth_map,
         const uint* __restrict__ tile_n_contributions,
         const float* __restrict__ tile_final_transmittance,
-        float2* __restrict__ grad_mean2d,
-        float3* __restrict__ grad_conic,
-        float* __restrict__ grad_compensated_opacity,
-        float3* __restrict__ grad_color,
-        float* __restrict__ densification_weight,
-        float* __restrict__ densification_error,
+        GradGeom* __restrict__ grad_geom,
+        GradColor* __restrict__ grad_color,
+        float* __restrict__ grad_edge,
+        float3* __restrict__ grad_depth_plane,
         const float* __restrict__ densification_error_map,
         const float* __restrict__ edge_weight_map,
-        float* __restrict__ edge_score_out,
-        float* __restrict__ blend_peak_out,
         std::uint8_t* __restrict__ primitive_touched,
         FastGSForwardStatus* __restrict__ status,
         const uint n_instances,
@@ -3661,7 +4306,13 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint n_visible,
         const uint width,
         const uint height,
-        const uint grid_width) {
+        const uint grid_width,
+        const bool value_only_geometry_grad = false,
+        const float* __restrict__ zconc_depth_map = nullptr,
+        const float* __restrict__ zconc_alpha_map = nullptr,
+        const float* __restrict__ zconc_valid_pixel_mask = nullptr,
+        float* __restrict__ grad_depth_helper = nullptr,
+        const float zconc_weight_inv_hw = 0.0f) {
         static_assert(config::tile_width == 16 && config::tile_height == 16, "subtile layout assumes 16x16 tiles");
         static_assert(config::warp_subtile_width == 8 && config::warp_subtile_height == 4,
                       "coverage bits address 8x4 regions");
@@ -3719,6 +4370,11 @@ namespace fast_lfs::rasterization::kernels::backward {
                                                    grad_image[2u * n_pixels + pixel_idx])
                                      : make_float3(0.0f);
         float grad_T = inside ? background_transmittance_grad(background_grad, grad_c, pixel_idx, n_pixels) : 0.0f;
+        float grad_d = 0.0f;
+        if constexpr (DEPTH_CHANNEL) {
+            if (inside && grad_depth_map != nullptr)
+                grad_d = grad_depth_map[pixel_idx];
+        }
         float pixel_error = 1.0f;
         if constexpr (DENSIFICATION_TYPE == DensificationType::MCMC) {
             pixel_error = inside ? densification_error_map[pixel_idx] : 1.0f;
@@ -3731,6 +4387,33 @@ namespace fast_lfs::rasterization::kernels::backward {
             if (edge_weight_map != nullptr && inside)
                 edge_weight = edge_weight_map[pixel_idx];
         }
+        float zconc_expected_depth = 0.0f;
+        float zconc_inv_tau = 0.0f;
+        if constexpr (ZCONC_CHANNEL) {
+            const bool interior =
+                pixel_x >= 1u && pixel_x + 1u < width && pixel_y >= 1u && pixel_y + 1u < height;
+            const bool pixel_active =
+                inside && interior &&
+                (zconc_valid_pixel_mask == nullptr || zconc_valid_pixel_mask[pixel_idx] >= 0.5f);
+            if (pixel_active && zconc_depth_map != nullptr && zconc_alpha_map != nullptr && zconc_weight_inv_hw > 0.0f) {
+                const float a_c = zconc_alpha_map[pixel_idx];
+                if (a_c >= 0.5f) {
+                    const float e_c = zconc_depth_map[pixel_idx] / a_c;
+                    if (e_c > 1e-3f && isfinite(e_c)) {
+                        const float max_diff = 0.05f * e_c;
+                        const auto nb_ok = [&](const uint q) {
+                            const float a_q = zconc_alpha_map[q];
+                            return (a_q >= 0.5f) && (fabsf(zconc_depth_map[q] / a_q - e_c) <= max_diff);
+                        };
+                        if (nb_ok(pixel_idx - 1u) && nb_ok(pixel_idx + 1u) &&
+                            nb_ok(pixel_idx - width) && nb_ok(pixel_idx + width)) {
+                            zconc_expected_depth = e_c;
+                            zconc_inv_tau = 1.0f / (0.035f * e_c);
+                        }
+                    }
+                }
+            }
+        }
 
 #if __CUDA_ARCH__ >= 800
         const uint warp_last = __reduce_max_sync(0xffffffffu, last);
@@ -3742,29 +4425,34 @@ namespace fast_lfs::rasterization::kernels::backward {
 #endif
         const int traversal_count = contributor_traversal_count(
             contributor_positions, tile_instance_range.x, tile_n_primitives, warp_last);
-        if (sub_base == 0u && thread_rank == 0u && status)
-            status->expected_count = static_cast<unsigned>(traversal_count);
         if (traversal_count <= 0)
             return;
 
-        // Compact 48 B/splat per-warp staging: 64 * 48 B = 3 KB per 2-warp block.
-        __shared__ uint4 s_meta[64];  // {primitive_idx, work_idx, pos|(factor<<29), float_as_uint(color.z)}
+        // Compact per-warp staging: 48 B/splat RGB (3072 B/block), +12 B/splat when DEPTH_CHANNEL.
+        // s_meta[slot].x stages hit_entry during coverage compaction, then holds float_as_uint(depth)
+        // when ZCONC_CHANNEL is enabled and float_as_uint(-1/opacity) otherwise (saving 256 B SMEM
+        // vs a separate array). z keeps the position above the color factor bits, so one compare
+        // against last_key decides eligibility.
+        __shared__ uint4 s_meta[64];  // {hit_entry -> depth_bits or -1/opacity, work_idx, (pos<<3)|factor, float_as_uint(color.z)}
         __shared__ float4 s_geom[64]; // {mean2d.x, mean2d.y, opacity, color.x}
         __shared__ float4 s_cb2[64];  // {cb2.x, cb2.y, cb2.z, color.y}
+        __shared__ float3 s_depth_plane[DEPTH_CHANNEL ? 64 : 1];
         const uint warp_base = local_warp * 32u;
-
-        // Hit entries gathered across consecutive coverage chunks, back to front.
-        __shared__ int s_hit_entry[64];
         const unsigned lanes_below = (1u << lane) - 1u;
+        const uint last_key = ::min(last, 0x1fffffffu) << 3;
 
         // Masked-out regions have no gradient, error or edge weight in the whole warp. All sums are
         // then zero, except the MRNF fragment weight and the blend peak.
         constexpr bool kSumsWithoutSignal = DENSIFICATION_TYPE == DensificationType::MRNF || BLEND_PEAK;
         bool lane_signal = grad_c.x != 0.0f || grad_c.y != 0.0f || grad_c.z != 0.0f || grad_T != 0.0f;
+        if constexpr (DEPTH_CHANNEL)
+            lane_signal = lane_signal || (grad_d != 0.0f);
         if constexpr (DENSIFICATION_TYPE == DensificationType::MRNF || DENSIFICATION_TYPE == DensificationType::MCMC)
             lane_signal = lane_signal || (inside && pixel_error != 0.0f);
         if constexpr (EDGE_CHANNEL)
             lane_signal = lane_signal || edge_weight != 0.0f;
+        if constexpr (ZCONC_CHANNEL)
+            lane_signal = lane_signal || (zconc_inv_tau > 0.0f);
         const bool warp_signal = __any_sync(0xffffffffu, lane_signal);
         if (!warp_signal) {
             // The touched flags still have to be set: they select the Adam step of a covered splat.
@@ -3791,8 +4479,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                     if (n_hits + count > 32)
                         break;
                     if (chunk_hit)
-                        s_hit_entry[warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below)] =
-                            remaining - 1 - static_cast<int>(lane);
+                        s_meta[warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below)].x =
+                            static_cast<uint>(remaining - 1 - static_cast<int>(lane));
                     n_hits += count;
                     remaining -= 32;
                 }
@@ -3802,13 +4490,17 @@ namespace fast_lfs::rasterization::kernels::backward {
 
                 [[maybe_unused]] bool staged = false;
                 if (static_cast<int>(lane) < n_hits) {
-                    const int entry = s_hit_entry[warp_base + lane];
+                    const int entry = static_cast<int>(s_meta[warp_base + lane].x);
                     const uint instance_idx = tile_instance_range.x + static_cast<uint>(entry);
-                    const uint primitive_idx = instance_primitive_indices[instance_idx];
-                    uint work_idx = 0u;
-                    bool valid = primitive_idx < n_primitives;
-                    if (valid) {
-                        work_idx = primitive_work_indices[primitive_idx];
+                    const uint raw_id = instance_primitive_indices[instance_idx];
+                    uint work_idx = raw_id;
+                    bool valid = false;
+                    if (primitive_work_indices != nullptr) {
+                        if (raw_id < n_primitives) {
+                            work_idx = primitive_work_indices[raw_id];
+                            valid = work_idx < n_visible;
+                        }
+                    } else {
                         valid = work_idx < n_visible;
                     }
                     if (!valid) {
@@ -3817,22 +4509,22 @@ namespace fast_lfs::rasterization::kernels::backward {
                             kFastGSForwardStatusPrimitiveIndexOutOfRange,
                             instance_idx,
                             tile_idx,
-                            primitive_idx,
+                            raw_id,
                             make_uint4(tile_instance_range.x, tile_instance_range.y, static_cast<uint>(entry), n_instances),
-                            n_primitives,
-                            primitive_idx);
+                            primitive_work_indices != nullptr ? n_primitives : n_visible,
+                            raw_id);
                     } else {
                         if (primitive_touched != nullptr && primitive_touched[work_idx] == 0u)
                             primitive_touched[work_idx] = 1u;
                         if constexpr (kSumsWithoutSignal) {
                             staged = true;
                             const uint slot = warp_base + lane;
-                            const float2 mean2d = projected[work_idx].geometry.mean2d;
-                            const float4 conic_opacity = projected[work_idx].conic_opacity;
+                            const float2 mean2d = projected_geometry[work_idx].mean2d;
+                            const float4 conic_opacity = projected_attrs[work_idx].conic_opacity;
                             const float3 cb2 = base2_conic(make_float3(conic_opacity));
                             const uint pos = (contributor_positions != nullptr) ? contributor_positions[instance_idx]
                                                                                 : static_cast<uint>(entry);
-                            s_meta[slot] = make_uint4(primitive_idx, work_idx, pos & 0x1fffffffu, 0u);
+                            s_meta[slot] = make_uint4(0u, work_idx, pos << 3, 0u);
                             s_geom[slot] = make_float4(mean2d.x, mean2d.y, conic_opacity.w, 0.0f);
                             s_cb2[slot] = make_float4(cb2.x, cb2.y, cb2.z, 0.0f);
                         }
@@ -3847,7 +4539,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                         mask &= mask - 1u;
 
                         float w = 0.0f;
-                        if (s_meta[slot].z < last) {
+                        if (s_meta[slot].z < last_key) {
                             const float dx = s_geom[slot].x - center_x;
                             const float dy = (s_geom[slot].y - center_y0) - dy_row_off;
                             const float unclamped =
@@ -3870,11 +4562,11 @@ namespace fast_lfs::rasterization::kernels::backward {
 #pragma unroll
                             for (int offset = 16; offset > 0; offset >>= 1)
                                 sum_w += __shfl_xor_sync(0xffffffffu, sum_w, offset);
-                            if (lane == 0u && densification_weight != nullptr && sum_w != 0.0f)
-                                atomicAdd(densification_weight + s_meta[slot].x, sum_w);
+                            if (lane == 0u && sum_w != 0.0f)
+                                atomicAdd(&grad_geom[s_meta[slot].y].dens_weight, sum_w);
                         }
                         if constexpr (BLEND_PEAK)
-                            accumulate_warp_peak(blend_peak_out, s_meta[slot].x, lane, w);
+                            accumulate_warp_peak(grad_geom, s_meta[slot].y, lane, w);
                     }
                 }
                 __syncwarp();
@@ -3889,12 +4581,15 @@ namespace fast_lfs::rasterization::kernels::backward {
                                                                                     : 0;
         constexpr int kUDens = 4;
         constexpr int kUEdge = kUDens + kDensFields;
-        constexpr int kU = kUEdge + (EDGE_CHANNEL ? 1 : 0);
+        constexpr int kUZconc = kUEdge + (EDGE_CHANNEL ? 1 : 0);
+        constexpr int kU = kUZconc + (ZCONC_CHANNEL ? 1 : 0);
 
         constexpr int kFieldMeanX = 0, kFieldMeanY = 1, kFieldConicX = 2, kFieldConicY = 3, kFieldConicZ = 4;
-        constexpr int kFieldOpacity = 5, kFieldColor = 6;
-        constexpr int kFieldDens = 9;
+        constexpr int kFieldDepthS0 = 5, kFieldDepthS1 = 6, kFieldDepthS2 = 7;
+        constexpr int kFieldOpacity = 8, kFieldColor = 9;
+        constexpr int kFieldDens = 12;
         constexpr int kFieldEdge = kFieldDens + kDensFields;
+        constexpr int kFieldZconc = kFieldEdge + (EDGE_CHANNEL ? 1 : 0);
 
         constexpr int kUVertical = (kU + 3) / 4;
         constexpr int kSingle = 2 + kUVertical;
@@ -3907,7 +4602,13 @@ namespace fast_lfs::rasterization::kernels::backward {
                                                   : local_y == 2u   ? kFieldConicX
                                                                     : kFieldConicY;
         } else if (out_index == 1) {
-            out_field = local_y == 0u ? kFieldOpacity : -1;
+            if constexpr (DEPTH_CHANNEL) {
+                out_field = local_y == 0u ? kFieldOpacity : local_y == 1u ? kFieldDepthS0
+                                                        : local_y == 2u   ? kFieldDepthS1
+                                                                          : kFieldDepthS2;
+            } else {
+                out_field = local_y == 0u ? kFieldOpacity : -1;
+            }
         } else if (out_index > 1) {
             const int u = halving_index<kU, 16u, 2>(lane, out_index - 2);
             if (u == kUConicZ)
@@ -3916,34 +4617,47 @@ namespace fast_lfs::rasterization::kernels::backward {
                 out_field = kFieldColor + (u - kUColor);
             else if (u >= kUDens && u < kUEdge)
                 out_field = kFieldDens + (u - kUDens);
-            else if (u >= kUEdge)
+            else if (EDGE_CHANNEL && u == kUEdge)
                 out_field = kFieldEdge;
+            else if (ZCONC_CHANNEL && u == kUZconc)
+                out_field = kFieldZconc;
         }
 
         float* out_base = nullptr;
-        uint out_meta = 0u; // bits 0..1: stride (1..3), bit 2: uses_prim, bits 3..5: color_bit
+        uint out_meta = 0u; // bits 0..3: float stride (1, 3, 4 or 8), bit 4: should_clamp, bits 5..7: color_bit
         if (out_field >= 0) {
-            if (out_field < kFieldConicX) {
-                out_base = reinterpret_cast<float*>(grad_mean2d) + out_field;
-                out_meta = 2u;
+            if (out_field < kFieldDepthS0) {
+                // MeanX(0), MeanY(1), ConicX(2), ConicY(3), ConicZ(4) in GradGeom (stride 8 floats)
+                out_base = reinterpret_cast<float*>(grad_geom) + out_field;
+                out_meta = 8u | 16u;
             } else if (out_field < kFieldOpacity) {
-                out_base = reinterpret_cast<float*>(grad_conic) + (out_field - kFieldConicX);
-                out_meta = 3u;
+                if constexpr (DEPTH_CHANNEL) {
+                    out_base = grad_depth_plane != nullptr
+                                   ? reinterpret_cast<float*>(grad_depth_plane) + (out_field - kFieldDepthS0)
+                                   : nullptr;
+                    out_meta = 3u;
+                }
             } else if (out_field == kFieldOpacity) {
-                out_base = grad_compensated_opacity;
-                out_meta = 1u;
+                out_base = &grad_geom[0].opacity;
+                out_meta = 8u | 16u;
             } else if (out_field < kFieldDens) {
                 const uint ch = static_cast<uint>(out_field - kFieldColor);
                 out_base = reinterpret_cast<float*>(grad_color) + ch;
-                out_meta = 3u | ((1u << ch) << 3);
+                out_meta = 4u | 16u | ((1u << ch) << 5);
             } else if (out_field < kFieldEdge) {
-                out_base = (DENSIFICATION_TYPE == DensificationType::MRNF && out_field == kFieldDens)
-                               ? densification_weight
-                               : densification_error;
-                out_meta = 1u | 4u;
-            } else if constexpr (EDGE_CHANNEL) {
-                out_base = edge_score_out;
-                out_meta = 1u | 4u;
+                if (DENSIFICATION_TYPE == DensificationType::MRNF && out_field == kFieldDens) {
+                    out_base = &grad_geom[0].dens_weight;
+                    out_meta = 8u;
+                } else {
+                    out_base = &grad_color[0].dens_error;
+                    out_meta = 4u;
+                }
+            } else if (EDGE_CHANNEL && out_field == kFieldEdge) {
+                out_base = grad_edge;
+                out_meta = 1u;
+            } else if (ZCONC_CHANNEL && out_field == kFieldZconc) {
+                out_base = grad_depth_helper;
+                out_meta = 1u;
             }
         }
 
@@ -3971,8 +4685,8 @@ namespace fast_lfs::rasterization::kernels::backward {
                 if (n_hits + count > 32)
                     break;
                 if (chunk_hit)
-                    s_hit_entry[warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below)] =
-                        end - 1 - static_cast<int>(lane);
+                    s_meta[warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below)].x =
+                        static_cast<uint>(end - 1 - static_cast<int>(lane));
                 n_hits += count;
                 end -= 32;
             }
@@ -3981,17 +4695,21 @@ namespace fast_lfs::rasterization::kernels::backward {
             __syncwarp();
 
             const bool hit = static_cast<int>(lane) < n_hits;
-            const int entry = hit ? s_hit_entry[warp_base + lane] : 0;
+            const int entry = hit ? static_cast<int>(s_meta[warp_base + lane].x) : 0;
             const uint instance_idx = tile_instance_range.x + static_cast<uint>(entry);
             unsigned mask = 0u;
 
             bool valid_hit = false;
             if (hit) {
-                const uint primitive_idx = instance_primitive_indices[instance_idx];
-                uint work_idx = 0u;
-                bool valid = primitive_idx < n_primitives;
-                if (valid) {
-                    work_idx = primitive_work_indices[primitive_idx];
+                const uint raw_id = instance_primitive_indices[instance_idx];
+                uint work_idx = raw_id;
+                bool valid = false;
+                if (primitive_work_indices != nullptr) {
+                    if (raw_id < n_primitives) {
+                        work_idx = primitive_work_indices[raw_id];
+                        valid = work_idx < n_visible;
+                    }
+                } else {
                     valid = work_idx < n_visible;
                 }
                 if (!valid) {
@@ -4000,10 +4718,10 @@ namespace fast_lfs::rasterization::kernels::backward {
                         kFastGSForwardStatusPrimitiveIndexOutOfRange,
                         instance_idx,
                         tile_idx,
-                        primitive_idx,
+                        raw_id,
                         make_uint4(tile_instance_range.x, tile_instance_range.y, static_cast<uint>(entry), n_instances),
-                        n_primitives,
-                        primitive_idx);
+                        primitive_work_indices != nullptr ? n_primitives : n_visible,
+                        raw_id);
                 } else {
                     valid_hit = true;
                     // Most hits revisit an already-marked splat; skip the redundant
@@ -4011,21 +4729,25 @@ namespace fast_lfs::rasterization::kernels::backward {
                     if (primitive_touched != nullptr && primitive_touched[work_idx] == 0u)
                         primitive_touched[work_idx] = 1u;
                     const uint slot = warp_base + lane;
-                    const ProjectedRecord record = projected[work_idx];
-                    const float3 conic = make_float3(record.conic_opacity);
+                    const PackedMeanBBox geom = projected_geometry[work_idx];
+                    const ProjectedAttrs attrs = projected_attrs[work_idx];
+                    const float3 conic = make_float3(attrs.conic_opacity);
                     const float3 cb2 = base2_conic(conic);
-                    const float opacity = record.conic_opacity.w;
-                    const float3 color_unclamped = make_float3(record.color);
+                    const float opacity = attrs.conic_opacity.w;
+                    const float3 color_unclamped = make_float3(attrs.color_depth);
                     const float3 color_clamped = fminf(fmaxf(color_unclamped, 0.0f), config::max_blend_color);
                     const uint factor_bits = (color_unclamped.x <= config::max_blend_color ? 1u : 0u) |
                                              (color_unclamped.y <= config::max_blend_color ? 2u : 0u) |
                                              (color_unclamped.z <= config::max_blend_color ? 4u : 0u);
                     const uint pos = (contributor_positions != nullptr) ? contributor_positions[instance_idx]
                                                                         : static_cast<uint>(entry);
-                    const uint pos_factor = (pos & 0x1fffffffu) | (factor_bits << 29);
-                    s_meta[slot] = make_uint4(primitive_idx, work_idx, pos_factor, __float_as_uint(color_clamped.z));
-                    s_geom[slot] = make_float4(record.geometry.mean2d.x, record.geometry.mean2d.y, opacity, color_clamped.x);
+                    const uint pos_factor = (pos << 3) | factor_bits;
+                    const float meta_x = ZCONC_CHANNEL ? attrs.color_depth.w : neg_opacity_rcp(opacity);
+                    s_meta[slot] = make_uint4(__float_as_uint(meta_x), work_idx, pos_factor, __float_as_uint(color_clamped.z));
+                    s_geom[slot] = make_float4(geom.mean2d.x, geom.mean2d.y, opacity, color_clamped.x);
                     s_cb2[slot] = make_float4(cb2.x, cb2.y, cb2.z, color_clamped.y);
+                    if constexpr (DEPTH_CHANNEL)
+                        s_depth_plane[slot] = primitive_depth_planes[work_idx];
                 }
             }
             mask = __ballot_sync(0xffffffffu, valid_hit);
@@ -4036,22 +4758,24 @@ namespace fast_lfs::rasterization::kernels::backward {
                 mask &= mask - 1u;
                 const uint slot = warp_base + bit;
 
-                const uint position = s_meta[slot].z & 0x1fffffffu;
-                const bool eligible = position < last;
+                const bool eligible = s_meta[slot].z < last_key;
                 const float dx = s_geom[slot].x - center_x;
                 const float dy = (s_geom[slot].y - center_y0) - dy_row_off;
-                const float unclamped =
-                    eligible
-                        ? AlphaColumn::at(make_float3(s_cb2[slot].x, s_cb2[slot].y, s_cb2[slot].z),
-                                          s_geom[slot].z, dx)
-                              .alpha(s_cb2[slot].z, dy)
-                        : 0.0f;
-                const bool accepted = eligible && alpha_accepted(unclamped);
+                const float3 cb2 = make_float3(s_cb2[slot].x, s_cb2[slot].y, s_cb2[slot].z);
+                const float opacity_s = s_geom[slot].z;
+                const AlphaColumn col = AlphaColumn::at(cb2, opacity_s, dx);
+                const float power = __fmaf_rn(__fmaf_rn(cb2.z, dy, col.slope), dy, col.constant);
+                const bool maybe = eligible && (power >= -8.0f || opacity_s > 1.0f);
+                if (!__any_sync(0xffffffffu, maybe))
+                    continue;
+                const float unclamped = maybe ? __fmul_rn(col.opacity, exp2_approx(power)) : 0.0f;
+                const bool accepted = maybe && alpha_accepted(unclamped);
                 if (!__any_sync(0xffffffffu, accepted))
                     continue;
 
                 float h = 0.0f;
                 float h_dy = 0.0f;
+                float e = 0.0f;
                 float u[kU];
 #pragma unroll
                 for (int k = 0; k < kU; ++k)
@@ -4067,7 +4791,16 @@ namespace fast_lfs::rasterization::kernels::backward {
                     if constexpr (BLEND_PEAK)
                         peak = w;
 
-                    const float contrib_dot = dot(color, grad_c);
+                    float contrib_dot = dot(color, grad_c);
+                    if constexpr (DEPTH_CHANNEL) {
+                        const float3 depth_plane = s_depth_plane[slot];
+                        const float inv_z_k = depth_plane.x + depth_plane.y * (-dx) + depth_plane.z * (-dy);
+                        const float depth_k = 1.0f / fmaxf(inv_z_k, 0.25f * depth_plane.x);
+                        const float r_k = depth_k * depth_plane.x;
+                        e = w * grad_d * (r_k * r_k);
+                        if (!value_only_geometry_grad)
+                            contrib_dot += depth_k * grad_d;
+                    }
                     const float dL_dalpha = T_before * (contrib_dot - grad_T);
                     h = saturated ? 0.0f : (-alpha * dL_dalpha);
                     h_dy = h * dy;
@@ -4084,6 +4817,15 @@ namespace fast_lfs::rasterization::kernels::backward {
                     if constexpr (EDGE_CHANNEL) {
                         u[kUEdge] = w * edge_weight;
                     }
+                    if constexpr (ZCONC_CHANNEL) {
+                        if (zconc_inv_tau > 0.0f) {
+                            const float dz = __uint_as_float(s_meta[slot].x) - zconc_expected_depth;
+                            const float uz = dz * zconc_inv_tau;
+                            const float inv_d = 1.0f / (1.0f + uz * uz);
+                            const float inv_tau_sq_scaled = zconc_weight_inv_hw * (zconc_inv_tau * zconc_inv_tau);
+                            u[kUZconc] = w * dz * inv_tau_sq_scaled * (inv_d * inv_d);
+                        }
+                    }
                     grad_T = __fmaf_rn(alpha, contrib_dot, grad_T * (1.0f - alpha));
                     T = T_before;
                 }
@@ -4094,18 +4836,40 @@ namespace fast_lfs::rasterization::kernels::backward {
                 h += __shfl_xor_sync(0xffffffffu, h, 8);
                 h_dy += __shfl_xor_sync(0xffffffffu, h_dy, 16);
                 h_dy += __shfl_xor_sync(0xffffffffu, h_dy, 8);
+                float e_col = e;
+                float e_dv_col = (-dy) * e;
+                if constexpr (DEPTH_CHANNEL) {
+                    e_col += __shfl_xor_sync(0xffffffffu, e_col, 16);
+                    e_col += __shfl_xor_sync(0xffffffffu, e_col, 8);
+                    e_dv_col += __shfl_xor_sync(0xffffffffu, e_dv_col, 16);
+                    e_dv_col += __shfl_xor_sync(0xffffffffu, e_dv_col, 8);
+                }
 
+                // Rows 0..3 hold {mean.x, mean.y, conic.x, conic.y}: each lane evaluates only its own
+                // row, as factor * (h_dx or h_dy) plus the cross term of the two mean rows. The conic
+                // is reloaded from shared memory so it does not stay in registers across the shuffles.
                 const float h_dx = dx * h;
-                const float cx = s_cb2[slot].x * kInvDiag;
-                const float cy = s_cb2[slot].y * kInvCross;
-                const float cz = s_cb2[slot].z * kInvDiag;
+                const bool mean_row = local_y < 2u;
+                const bool odd_row = (local_y & 1u) != 0u;
+                const float row_factor =
+                    mean_row ? reinterpret_cast<const float*>(&s_cb2[slot])[local_y << 1] * kInvDiag : 0.5f * dx;
                 float values[kSingle];
-                values[0] = local_y == 0u   ? (cx * h_dx + cy * h_dy)
-                            : local_y == 1u ? (cy * h_dx + cz * h_dy)
-                            : local_y == 2u ? (0.5f * dx * h_dx)
-                                            : (0.5f * dx * h_dy);
-                const float opacity_s = s_geom[slot].z;
-                values[1] = (local_y == 0u && opacity_s > 0.0f) ? (-h * __frcp_rn(opacity_s)) : 0.0f;
+                values[0] = __fmul_rn(row_factor, odd_row ? h_dy : h_dx);
+                if (mean_row)
+                    values[0] = __fmaf_rn(s_cb2[slot].y * kInvCross, odd_row ? h_dx : h_dy, values[0]);
+                float neg_inv_opacity;
+                if constexpr (ZCONC_CHANNEL)
+                    neg_inv_opacity = local_y == 0u ? neg_opacity_rcp(opacity_s) : 0.0f;
+                else
+                    neg_inv_opacity = __uint_as_float(s_meta[slot].x);
+                if constexpr (DEPTH_CHANNEL) {
+                    values[1] = local_y == 0u   ? h * neg_inv_opacity
+                                : local_y == 1u ? e_col
+                                : local_y == 2u ? ((-dx) * e_col)
+                                                : e_dv_col;
+                } else {
+                    values[1] = local_y == 0u ? h * neg_inv_opacity : 0.0f;
+                }
 #pragma unroll
                 for (int k = 0; k < kUVertical; ++k)
                     values[2 + k] = u[k];
@@ -4115,27 +4879,17 @@ namespace fast_lfs::rasterization::kernels::backward {
                 halving_step<((kSingle + 1) / 2 + 1) / 2, 1>(values, lane);
 
                 if (out_base != nullptr && values[0] != 0.0f) {
-                    const uint color_bit = out_meta >> 3;
-                    const uint factor_bits = s_meta[slot].z >> 29;
-                    if (color_bit == 0u || (factor_bits & color_bit) != 0u) {
-                        const bool uses_prim = (out_meta & 4u) != 0u;
-                        const size_t offset =
-                            static_cast<size_t>(uses_prim ? s_meta[slot].x : s_meta[slot].y) * (out_meta & 3u);
-                        atomicAdd(out_base + offset, uses_prim ? values[0] : clamp_grad(values[0]));
+                    const uint color_bit = out_meta >> 5;
+                    if (color_bit == 0u || (s_meta[slot].z & color_bit) != 0u) {
+                        const size_t stride = static_cast<size_t>(out_meta & 15u);
+                        const bool should_clamp = (out_meta & 16u) != 0u;
+                        atomicAdd(out_base + static_cast<size_t>(s_meta[slot].y) * stride,
+                                  should_clamp ? clamp_grad(values[0]) : values[0]);
                     }
                 }
 
                 if constexpr (BLEND_PEAK) {
-#if __CUDA_ARCH__ >= 800
-                    const uint max_bits = __reduce_max_sync(0xffffffffu, __float_as_uint(peak));
-                    if (lane == 0u && max_bits != 0u)
-                        atomicMax(reinterpret_cast<int*>(blend_peak_out + s_meta[slot].x),
-                                  static_cast<int>(max_bits));
-#else
-                    const float max_p = reduce_max<16>(peak);
-                    if (lane == 0u && max_p > 0.0f)
-                        atomicMax(reinterpret_cast<int*>(blend_peak_out + s_meta[slot].x), __float_as_int(max_p));
-#endif
+                    accumulate_warp_peak(grad_geom, s_meta[slot].y, lane, peak);
                 }
             }
             __syncwarp();
@@ -4144,17 +4898,8 @@ namespace fast_lfs::rasterization::kernels::backward {
 
     // Standalone local truncated per-ray depth concentration + optional LiDAR line-of-sight
     // free-space opacity penalty + band-restricted opacity-only solid-surface completeness
-    // backward kernel.
-    // - Without valid LiDAR depth at pixel p: operates on smooth solid interior pixels (alpha >= 0.5
-    //   and 4-neighbor depth jump <= 5% of E) pulling depths toward rendered expected depth E_p.
-    // - With valid LiDAR depth D_p: sets E_p = 5-tap min LiDAR depth D_near, and on 5-tap consistent
-    //   pixels adds a direct line-of-sight opacity penalty dL/do_i = +(lidar_los_weight/(H*W))*T_i*G_i*h_i
-    //   for non-solid-band splats strictly in front of D_near - margin (carving front-of-wall smoke
-    //   without X-raying sparse rosettes, dark murals, or thin poles).
-    // - With valid eroded LiDAR solid depth D_s: adds an opacity-only completeness gradient
-    //   dL_solid/do_i = -(lidar_solid_weight/(H*W)) * psi'(0.99 - A_p) * (T_p/(1-a_i)) * G_i
-    //   strictly for unsaturated splats inside [D_s - front_margin, D_s + back_margin], driving
-    //   watertight solid opacity with zero mean, scale, rotation, or conic gradient.
+    // backward kernel. Compacts per-warp contributor_masks hits BEFORE fetching projected
+    // records or sky/means attributes (zero block barriers inside Pass 1 and Pass 2).
 #if !defined(FASTLFS_BACKWARD_SPLIT_TU) || defined(FASTLFS_DEFINE_ZCONC_KERNEL)
     __global__ void __launch_bounds__(64, 20) zconc_backward_cu(
         const uint2* __restrict__ tile_instance_ranges,
@@ -4162,8 +4907,9 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint* __restrict__ sorted_primitive_indices,
         const unsigned char* __restrict__ contributor_masks,
         const uint* __restrict__ primitive_work_indices,
-        const ProjectedRecord* __restrict__ projected,
-        const float* __restrict__ primitive_depths,
+        const uint* __restrict__ visible_indices,
+        const PackedMeanBBox* __restrict__ projected_geometry,
+        const ProjectedAttrs* __restrict__ projected_attrs,
         const float* __restrict__ depth_map,
         const float* __restrict__ alpha_map,
         const float* __restrict__ lidar_depth_map,
@@ -4179,9 +4925,8 @@ namespace fast_lfs::rasterization::kernels::backward {
         const int* __restrict__ sfm_sky_vote_fg,
         const int* __restrict__ sfm_sky_vote_sky,
         const int sfm_sky_vote_n,
+        GradGeom* __restrict__ grad_geom_helper,
         float* __restrict__ grad_depth_helper,
-        float* __restrict__ grad_opacity_helper,
-        float3* __restrict__ grad_conic_helper,
         std::uint8_t* __restrict__ primitive_touched,
         const float weight,
         const float lidar_los_weight,
@@ -4199,7 +4944,6 @@ namespace fast_lfs::rasterization::kernels::backward {
         static_assert(config::tile_width == 16 && config::tile_height == 16, "zconc layout assumes 16x16 tiles");
         static_assert(config::warp_subtile_width == 8 && config::warp_subtile_height == 4,
                       "zconc masks address 8x4 regions");
-        constexpr int kBatch = 64;
 
         const uint tile_pos = blockIdx.x >> 2;
         const uint tile_idx = (tile_order != nullptr) ? tile_order[tile_pos] : tile_pos;
@@ -4211,6 +4955,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint local_warp = threadIdx.x >> 5;
         const uint band = blockIdx.x & 3u;
         const uint warp = (band << 1) + local_warp;
+        const unsigned subtile_bit = 1u << warp;
         const uint tile_x = (warp & 1u) * 8u + (lane & 7u);
         const uint tile_y = (warp >> 1) * 4u + (lane >> 3);
 
@@ -4300,7 +5045,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                              lidar_los_block_mask[p + 1u] != 0u ||
                              lidar_los_block_mask[p - width] != 0u ||
                              lidar_los_block_mask[p + width] != 0u);
-                        if (!los_blocked && lidar_los_weight > 0.0f && grad_opacity_helper != nullptr) {
+                        if (!los_blocked && lidar_los_weight > 0.0f && grad_geom_helper != nullptr) {
                             if (all5_valid && (d_max - d_near <= fmaxf(0.15f, 0.08f * d_near))) {
                                 los_depth = d_near;
                                 los_margin = fmaxf(0.09f, 0.035f * d_near);
@@ -4347,7 +5092,7 @@ namespace fast_lfs::rasterization::kernels::backward {
             constexpr float kLogTargetT = -5.298317366548036f;   // ln(0.005)
             constexpr float kBandTargetTau = 3.912023005428146f; // -ln(0.02)
             if (lidar_solid_weight > 0.0f && lidar_solid_depth_map != nullptr &&
-                grad_opacity_helper != nullptr && radial_ok) {
+                grad_geom_helper != nullptr && radial_ok) {
                 const float raw_sd = lidar_solid_depth_map[p];
                 const float a_p = alpha_map[p];
                 if (isfinite(raw_sd) && isfinite(a_p)) {
@@ -4357,17 +5102,12 @@ namespace fast_lfs::rasterization::kernels::backward {
                             solid_depth = z_s;
                             solid_front_margin = fmaxf(0.08f, 0.025f * z_s);
                             solid_back_margin = fmaxf(0.10f, 0.030f * z_s);
-                            // Evaluate front-surface band optical depth (T_band = exp(-band_tau) <= 0.02)
-                            // even when an opaque rear wall saturates total pixel alpha a_p -> 1.0,
-                            // while stopping cleanly at 98% so rough grass & single walls avoid 0.9999 pancakes.
                             want_band_scan = true;
                             band_target_tau = kBandTargetTau;
                             band_base_coef = 0.15f * lidar_solid_weight * inv_hw;
                             final_T = fmaxf(1.0f - a_p, 0.0f);
                         }
                     } else if (raw_sd < -0.5f && raw_sd > -1.5f) {
-                        // Sentinel -1.0f: eroded sealed foreground pixel without measured solid depth
-                        // (grazing ground, LiDAR shadows, water, dark alcoves, far buildings, SfM FG).
                         if (a_p < 1.0f - kTargetTransmittance) {
                             const float log_excess = logf(fmaxf(1.0f - a_p, 1e-5f)) - kLogTargetT;
                             const float psi_prime = fminf(fmaxf(log_excess, 0.0f) * 4.0f, 1.0f);
@@ -4376,7 +5116,6 @@ namespace fast_lfs::rasterization::kernels::backward {
                             final_T = fmaxf(1.0f - a_p, 0.0f);
                         }
                     } else if (raw_sd < -1.5f) {
-                        // Sentinel -2.0f: eroded verified clear OPEN_SKY pixel -> dual carve A_p -> 0.
                         if (a_p > 0.005f) {
                             sky_carve_coef = (1.0f * lidar_solid_weight * inv_hw) * a_p;
                             final_T = fmaxf(1.0f - a_p, 0.0f);
@@ -4385,7 +5124,7 @@ namespace fast_lfs::rasterization::kernels::backward {
                 }
             }
             if (!want_band_scan && lidar_band_weight > 0.0f && lidar_band_depth_map != nullptr &&
-                grad_opacity_helper != nullptr && radial_ok) {
+                grad_geom_helper != nullptr && radial_ok) {
                 const float raw_bd = lidar_band_depth_map[p];
                 const float a_p = alpha_map[p];
                 if (isfinite(raw_bd) && raw_bd > 0.25f && isfinite(a_p)) {
@@ -4407,95 +5146,115 @@ namespace fast_lfs::rasterization::kernels::backward {
 
             live = (inv_tau_sq_scaled > 0.0f) || (los_scale > 0.0f) || (solid_coef > 0.0f) || (sky_carve_coef > 0.0f);
         }
-        if (__syncthreads_count(live || want_band_scan) == 0)
+        const bool warp_want_band = __any_sync(0xffffffffu, want_band_scan);
+        if (!__any_sync(0xffffffffu, live) && !warp_want_band)
             return;
 
         const float center_x = __uint2float_rn(pixel_x) + 0.5f;
         const float center_y_pair = __uint2float_rn(pixel_y & ~1u) + 0.5f;
         const float dy_row_off = (pixel_y & 1u) ? 1.0f : 0.0f;
 
-        __shared__ uint s_work_idx[kBatch];
-        __shared__ float2 s_mean2d[kBatch];
-        __shared__ float4 s_conic_op[kBatch];
-        __shared__ float s_depth[kBatch];
-        __shared__ float s_conic_area_norm[kBatch];
-        __shared__ unsigned char s_mask[kBatch];
-        __shared__ unsigned char s_no_los[kBatch];
-        __shared__ float s_sky_carve_w[kBatch];
+        // Per-warp 32-entry staging slices (no block barriers inside Pass 1 or Pass 2).
+        __shared__ int s_hit_entry[64];
+        __shared__ uint s_work_idx[64];
+        __shared__ float2 s_mean2d[64];
+        __shared__ float4 s_conic_op[64];
+        __shared__ float s_depth[64];
+        __shared__ float s_conic_area_norm[64];
+        __shared__ unsigned char s_no_los[64];
+        __shared__ float s_sky_carve_w[64];
 
+        const uint warp_base = local_warp * 32u;
+        const unsigned lanes_below = (1u << lane) - 1u;
         const int n_points_total = static_cast<int>(tile_range.y - tile_range.x);
 
-        // Pass 1 (only on tiles with band-scanned solid pixels): accumulate front-surface band
-        // optical depth band_tau = sum_{z in [z_s - front_m, z_s + back_m]} -log(1 - a_i) and
-        // transmittance front_T strictly in front of the band, exiting early once z > z_s + back_m
-        // or band_tau reaches band_target_tau.
-        if ((lidar_solid_depth_map != nullptr || lidar_band_depth_map != nullptr) &&
-            __syncthreads_count(want_band_scan) > 0) {
+        // Pass 1 (only on warps with band-scanned solid pixels): compact hits on
+        // contributor_masks before loading projected records, exiting early once z > z_s + back_m.
+        if ((lidar_solid_depth_map != nullptr || lidar_band_depth_map != nullptr) && warp_want_band) {
             bool scan_live = want_band_scan;
             float scan_T = 1.0f;
             float front_T = 1.0f;
             float band_tau = 0.0f;
 
-            for (int batch_base = 0; batch_base < n_points_total; batch_base += kBatch) {
-                const int current_batch = min(kBatch, n_points_total - batch_base);
-                if (static_cast<int>(threadIdx.x) < current_batch) {
-                    const uint fetch_idx = tile_range.x + static_cast<uint>(batch_base) + threadIdx.x;
-                    const uint prim_idx = sorted_primitive_indices[fetch_idx];
-                    const uint w_idx = primitive_work_indices[prim_idx];
-                    const ProjectedRecord rec = projected[w_idx];
-                    s_mean2d[threadIdx.x] = rec.geometry.mean2d;
-                    s_conic_op[threadIdx.x] =
-                        make_float4(base2_conic(make_float3(rec.conic_opacity)), rec.conic_opacity.w);
-                    s_depth[threadIdx.x] = primitive_depths[w_idx];
-                    s_mask[threadIdx.x] =
-                        (contributor_masks != nullptr) ? contributor_masks[fetch_idx] : static_cast<unsigned char>(0xffu);
-                } else {
-                    s_mask[threadIdx.x] = 0u;
+            int pos = 0;
+            while (pos < n_points_total && __any_sync(0xffffffffu, scan_live)) {
+                unsigned char coverage[4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int e = pos + c * 32 + static_cast<int>(lane);
+                    coverage[c] = (e < n_points_total)
+                                      ? (contributor_masks != nullptr
+                                             ? contributor_masks[tile_range.x + static_cast<uint>(e)]
+                                             : static_cast<unsigned char>(0xffu))
+                                      : 0u;
                 }
-                __syncthreads();
+                int n_hits = 0;
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    if (pos >= n_points_total)
+                        break;
+                    const bool chunk_hit = (coverage[c] & subtile_bit) != 0u;
+                    const unsigned chunk_mask = __ballot_sync(0xffffffffu, chunk_hit);
+                    const int count = __popc(chunk_mask);
+                    if (n_hits + count > 32)
+                        break;
+                    if (chunk_hit) {
+                        s_hit_entry[warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below)] =
+                            pos + static_cast<int>(lane);
+                    }
+                    n_hits += count;
+                    pos += 32;
+                }
+                if (n_hits == 0)
+                    continue;
+                __syncwarp();
 
-                if (__any_sync(0xffffffffu, scan_live)) {
-                    for (int j_base = 0; j_base < current_batch; j_base += 32) {
-                        const int j_test = j_base + static_cast<int>(lane);
-                        const unsigned m = (j_test < current_batch) ? static_cast<unsigned>(s_mask[j_test]) : 0u;
-                        unsigned mine = __ballot_sync(0xffffffffu, (m >> warp) & 1u);
-                        while (mine) {
-                            const int k = __ffs(mine) - 1;
-                            mine &= mine - 1u;
-                            const int j = j_base + k;
-                            if (scan_live) {
-                                const float dz_s = s_depth[j] - solid_depth;
-                                if (dz_s > solid_back_margin) {
-                                    scan_live = false;
+                if (static_cast<int>(lane) < n_hits) {
+                    const uint fetch_idx = tile_range.x + static_cast<uint>(s_hit_entry[warp_base + lane]);
+                    const uint raw_id = sorted_primitive_indices[fetch_idx];
+                    const uint w_idx = (primitive_work_indices != nullptr) ? primitive_work_indices[raw_id] : raw_id;
+                    const uint slot = warp_base + lane;
+                    const PackedMeanBBox geom = projected_geometry[w_idx];
+                    const ProjectedAttrs attrs = projected_attrs[w_idx];
+                    s_mean2d[slot] = geom.mean2d;
+                    s_conic_op[slot] =
+                        make_float4(base2_conic(make_float3(attrs.conic_opacity)), attrs.conic_opacity.w);
+                    s_depth[slot] = attrs.color_depth.w;
+                }
+                __syncwarp();
+
+                for (int j = 0; j < n_hits; ++j) {
+                    const uint slot = warp_base + static_cast<uint>(j);
+                    if (scan_live) {
+                        const float dz_s = s_depth[slot] - solid_depth;
+                        if (dz_s > solid_back_margin) {
+                            scan_live = false;
+                        } else {
+                            const float4 co = s_conic_op[slot];
+                            const float3 conic = make_float3(co);
+                            const float2 m2 = s_mean2d[slot];
+                            const AlphaColumn col = AlphaColumn::at(conic, co.w, m2.x - center_x);
+                            const float dy = (m2.y - center_y_pair) - dy_row_off;
+                            const float unclamped = col.alpha(conic.z, dy);
+                            if (alpha_accepted(unclamped)) {
+                                const float a = clamped_alpha(unclamped);
+                                if (dz_s < -solid_front_margin) {
+                                    front_T *= (1.0f - a);
                                 } else {
-                                    const float4 co = s_conic_op[j];
-                                    const float3 conic = make_float3(co);
-                                    const float2 m2 = s_mean2d[j];
-                                    const AlphaColumn col = AlphaColumn::at(conic, co.w, m2.x - center_x);
-                                    const float dy = (m2.y - center_y_pair) - dy_row_off;
-                                    const float unclamped = col.alpha(conic.z, dy);
-                                    if (alpha_accepted(unclamped)) {
-                                        const float a = clamped_alpha(unclamped);
-                                        if (dz_s < -solid_front_margin) {
-                                            front_T *= (1.0f - a);
-                                        } else {
-                                            band_tau -= log1pf(-a);
-                                        }
-                                        scan_T *= (1.0f - a);
-                                        if (front_T < 0.05f || scan_T < config::transmittance_threshold ||
-                                            band_tau >= band_target_tau) {
-                                            scan_live = false;
-                                        }
-                                    }
+                                    band_tau -= log1pf(-a);
+                                }
+                                scan_T *= (1.0f - a);
+                                if (front_T < 0.05f || scan_T < config::transmittance_threshold ||
+                                    band_tau >= band_target_tau) {
+                                    scan_live = false;
                                 }
                             }
                         }
-                        if (!__any_sync(0xffffffffu, scan_live))
-                            break;
                     }
+                    if (!__any_sync(0xffffffffu, scan_live))
+                        break;
                 }
-                if (__syncthreads_count(scan_live) == 0)
-                    break;
+                __syncwarp();
             }
 
             if (want_band_scan) {
@@ -4506,172 +5265,206 @@ namespace fast_lfs::rasterization::kernels::backward {
                 }
                 live = live || (solid_coef > 0.0f);
             }
-            if (__syncthreads_count(live) == 0)
+            if (!__any_sync(0xffffffffu, live))
                 return;
         }
 
-        float transmittance = 1.0f;
-        for (int batch_base = 0; batch_base < n_points_total; batch_base += kBatch) {
-            const int current_batch = min(kBatch, n_points_total - batch_base);
-            if (static_cast<int>(threadIdx.x) < current_batch) {
-                const uint fetch_idx = tile_range.x + static_cast<uint>(batch_base) + threadIdx.x;
-                const uint prim_idx = sorted_primitive_indices[fetch_idx];
-                const uint w_idx = primitive_work_indices[prim_idx];
-                const ProjectedRecord rec = projected[w_idx];
-                s_work_idx[threadIdx.x] = w_idx;
-                s_mean2d[threadIdx.x] = rec.geometry.mean2d;
-                const float3 raw_conic = make_float3(rec.conic_opacity);
-                const float det_nat = fmaxf(raw_conic.x * raw_conic.z - raw_conic.y * raw_conic.y, 0.0f);
-                // Screen-space 1-sigma ellipse area is 1 / sqrt(det_nat) = sigma_1 * sigma_2 (px^2).
-                // Dividing conic expansion by max(1, area_px2 / kRefAreaPx2) cancels the O(area_px2)
-                // pixel-count summation factor so tiny <= 2x2 px pinhole chips close at full strength
-                // while larger splats cannot enter sigma^2 positive-feedback pancake runaway on lawns.
-                constexpr float kBandConicRefAreaPx2 = 4.0f;
-                s_conic_area_norm[threadIdx.x] = fminf(1.0f, kBandConicRefAreaPx2 * sqrtf(det_nat));
-                s_conic_op[threadIdx.x] = make_float4(base2_conic(raw_conic), rec.conic_opacity.w);
-                s_depth[threadIdx.x] = primitive_depths[w_idx];
-                s_mask[threadIdx.x] =
-                    (contributor_masks != nullptr) ? contributor_masks[fetch_idx] : static_cast<unsigned char>(0xffu);
-                const bool no_los =
-                    (lidar_solid_band_mask != nullptr && prim_idx < static_cast<uint>(lidar_solid_band_mask_n) &&
-                     lidar_solid_band_mask[prim_idx]);
-                s_no_los[threadIdx.x] = no_los ? 1u : 0u;
-                float carve_w = no_los ? 0.0f : 1.0f;
-                if (carve_w > 0.0f && sky_carve_cap_radius > 0.0f && means != nullptr) {
-                    const bool confirmed_sky_floater =
-                        (sfm_sky_vote_fg != nullptr && sfm_sky_vote_sky != nullptr &&
-                         prim_idx < static_cast<uint>(sfm_sky_vote_n) &&
-                         sfm_sky_vote_sky[prim_idx] >= 2 &&
-                         sfm_sky_vote_sky[prim_idx] > 2 * sfm_sky_vote_fg[prim_idx]);
-                    if (!confirmed_sky_floater) {
-                        const float3 m = means[prim_idx];
-                        const float cx = m.x - sky_carve_cap_center.x;
-                        const float cy = m.y - sky_carve_cap_center.y;
-                        const float cz = m.z - sky_carve_cap_center.z;
-                        const float cap_dist = sqrtf(cx * cx + cy * cy + cz * cz);
-                        const float t = fminf(fmaxf((cap_dist - sky_carve_cap_radius) / sky_carve_cap_radius, 0.0f), 1.0f);
-                        carve_w = t * t * (3.0f - 2.0f * t);
-                    }
-                }
-                s_sky_carve_w[threadIdx.x] = carve_w;
-            } else {
-                s_mask[threadIdx.x] = 0u;
-                s_no_los[threadIdx.x] = 0u;
-                s_sky_carve_w[threadIdx.x] = 0.0f;
-            }
-            __syncthreads();
+        const bool warp_need_los = __any_sync(0xffffffffu, live && los_scale > 0.0f) && (lidar_solid_band_mask != nullptr);
+        const bool warp_need_sky = __any_sync(0xffffffffu, live && sky_carve_coef > 0.0f);
+        const bool warp_need_band_conic =
+            __any_sync(0xffffffffu, live && want_band_scan && !solid_unrestricted && solid_coef > 0.0f) &&
+            (lidar_band_conic_scale > 0.0f);
+        const bool warp_need_prim =
+            warp_need_los ||
+            (warp_need_sky && (lidar_solid_band_mask != nullptr || (sky_carve_cap_radius > 0.0f && means != nullptr)));
 
-            if (__any_sync(0xffffffffu, live)) {
-                for (int j_base = 0; j_base < current_batch; j_base += 32) {
-                    const int j_test = j_base + static_cast<int>(lane);
-                    const unsigned m = (j_test < current_batch) ? static_cast<unsigned>(s_mask[j_test]) : 0u;
-                    unsigned mine = __ballot_sync(0xffffffffu, (m >> warp) & 1u);
-                    while (mine) {
-                        const int k = __ffs(mine) - 1;
-                        mine &= mine - 1u;
-                        const int j = j_base + k;
-                        float gz = 0.0f;
-                        float go = 0.0f;
-                        float gcx = 0.0f;
-                        float gcy = 0.0f;
-                        float gcz = 0.0f;
-                        if (live) {
-                            const float4 co = s_conic_op[j];
-                            const float3 conic = make_float3(co);
-                            const float2 m2 = s_mean2d[j];
-                            const float dx = m2.x - center_x;
-                            const AlphaColumn col = AlphaColumn::at(conic, co.w, dx);
-                            const float dy = (m2.y - center_y_pair) - dy_row_off;
-                            const float unclamped = col.alpha(conic.z, dy);
-                            if (alpha_accepted(unclamped)) {
-                                const float a = clamped_alpha(unclamped);
-                                const float w = transmittance * a;
-                                const float dz = s_depth[j] - expected_depth;
-                                if (inv_tau_sq_scaled > 0.0f) {
-                                    const float u = dz * inv_tau;
-                                    const float inv_d = 1.0f / (1.0f + u * u);
-                                    gz = w * dz * inv_tau_sq_scaled * (inv_d * inv_d);
-                                }
-                                const float o_comp = fmaxf(co.w, 1e-4f);
-                                if (los_scale > 0.0f && s_no_los[j] == 0u) {
-                                    const float dz_los = s_depth[j] - los_depth;
-                                    const bool on_fg_bar =
-                                        (los_bar_depth > 0.0f && fabsf(s_depth[j] - los_bar_depth) <= los_bar_band);
-                                    if (dz_los < -los_margin && !on_fg_bar) {
-                                        const float h = fminf((-dz_los - los_margin) * inv_los_sigma, 1.0f);
-                                        go += los_scale * (w / o_comp) * h;
-                                    }
-                                }
-                                if (solid_coef > 0.0f && unclamped < config::max_fragment_alpha) {
-                                    bool in_band = solid_unrestricted;
-                                    if (!in_band) {
-                                        const float dz_s = s_depth[j] - solid_depth;
-                                        in_band = (dz_s >= -solid_front_margin && dz_s <= solid_back_margin);
-                                    }
-                                    if (in_band) {
-                                        const float inv_one_minus_a = 1.0f / fmaxf(1.0f - a, 0.05f);
-                                        go -= solid_coef * inv_one_minus_a * (a / o_comp);
-                                        if (want_band_scan && !solid_unrestricted &&
-                                            grad_conic_helper != nullptr && lidar_band_conic_scale > 0.0f) {
-                                            // Area-normalized analytical dL_band/d(conic) (exact when area_norm == 1,
-                                            // damped by 4*sqrt(det_nat) on large >2x2 px splats to prevent lawn
-                                            // pancakes; grad_conic.y halved to match blend_backward_subtile_cu &
-                                            // preprocess_backward_cu).
-                                            const float h_band = lidar_band_conic_scale * s_conic_area_norm[j] *
-                                                                 solid_coef * inv_one_minus_a * a;
-                                            gcx = 0.5f * h_band * dx * dx;
-                                            gcy = 0.5f * h_band * dx * dy;
-                                            gcz = 0.5f * h_band * dy * dy;
-                                        }
-                                    }
-                                }
-                                if (sky_carve_coef > 0.0f && s_sky_carve_w[j] > 0.0f) {
-                                    const float t_excl = fminf(final_T / fmaxf(1.0f - a, 1e-4f), 1.0f);
-                                    const float sky_vis = fmaxf(t_excl, transmittance);
-                                    go += (sky_carve_coef * s_sky_carve_w[j]) * sky_vis * (a / o_comp);
-                                }
-                                transmittance *= (1.0f - a);
-                                if (transmittance < config::transmittance_threshold)
-                                    live = false;
-                            }
-                        }
-                        const bool lane_conic = gcx != 0.0f || gcy != 0.0f || gcz != 0.0f;
-                        if (__any_sync(0xffffffffu, gz != 0.0f || go != 0.0f || lane_conic)) {
+        float transmittance = 1.0f;
+        int pos = 0;
+        while (pos < n_points_total && __any_sync(0xffffffffu, live)) {
+            unsigned char coverage[4];
 #pragma unroll
-                            for (int off = 16; off > 0; off >>= 1) {
-                                gz += __shfl_down_sync(0xffffffffu, gz, off);
-                                go += __shfl_down_sync(0xffffffffu, go, off);
-                            }
-                            if (__any_sync(0xffffffffu, lane_conic)) {
+            for (int c = 0; c < 4; ++c) {
+                const int e = pos + c * 32 + static_cast<int>(lane);
+                coverage[c] = (e < n_points_total)
+                                  ? (contributor_masks != nullptr
+                                         ? contributor_masks[tile_range.x + static_cast<uint>(e)]
+                                         : static_cast<unsigned char>(0xffu))
+                                  : 0u;
+            }
+            int n_hits = 0;
 #pragma unroll
-                                for (int off = 16; off > 0; off >>= 1) {
-                                    gcx += __shfl_down_sync(0xffffffffu, gcx, off);
-                                    gcy += __shfl_down_sync(0xffffffffu, gcy, off);
-                                    gcz += __shfl_down_sync(0xffffffffu, gcz, off);
-                                }
-                            }
-                            if (lane == 0u && (gz != 0.0f || go != 0.0f || gcx != 0.0f || gcy != 0.0f || gcz != 0.0f)) {
-                                const uint w_idx = s_work_idx[j];
-                                if (gz != 0.0f && grad_depth_helper != nullptr)
-                                    atomicAdd(&grad_depth_helper[w_idx], gz);
-                                if (go != 0.0f && grad_opacity_helper != nullptr)
-                                    atomicAdd(&grad_opacity_helper[w_idx], go);
-                                if ((gcx != 0.0f || gcy != 0.0f || gcz != 0.0f) && grad_conic_helper != nullptr) {
-                                    atomicAdd(&grad_conic_helper[w_idx].x, clamp_grad(gcx));
-                                    atomicAdd(&grad_conic_helper[w_idx].y, clamp_grad(gcy));
-                                    atomicAdd(&grad_conic_helper[w_idx].z, clamp_grad(gcz));
-                                }
-                                if (primitive_touched != nullptr)
-                                    primitive_touched[w_idx] = 1u;
-                            }
+            for (int c = 0; c < 4; ++c) {
+                if (pos >= n_points_total)
+                    break;
+                const bool chunk_hit = (coverage[c] & subtile_bit) != 0u;
+                const unsigned chunk_mask = __ballot_sync(0xffffffffu, chunk_hit);
+                const int count = __popc(chunk_mask);
+                if (n_hits + count > 32)
+                    break;
+                if (chunk_hit) {
+                    s_hit_entry[warp_base + static_cast<uint>(n_hits) + __popc(chunk_mask & lanes_below)] =
+                        pos + static_cast<int>(lane);
+                }
+                n_hits += count;
+                pos += 32;
+            }
+            if (n_hits == 0)
+                continue;
+            __syncwarp();
+
+            if (static_cast<int>(lane) < n_hits) {
+                const uint fetch_idx = tile_range.x + static_cast<uint>(s_hit_entry[warp_base + lane]);
+                const uint raw_id = sorted_primitive_indices[fetch_idx];
+                const uint w_idx = (primitive_work_indices != nullptr) ? primitive_work_indices[raw_id] : raw_id;
+                const uint slot = warp_base + lane;
+                const PackedMeanBBox geom = projected_geometry[w_idx];
+                const ProjectedAttrs attrs = projected_attrs[w_idx];
+                s_work_idx[slot] = w_idx;
+                s_mean2d[slot] = geom.mean2d;
+                const float3 raw_conic = make_float3(attrs.conic_opacity);
+                if (warp_need_band_conic) {
+                    const float det_nat = fmaxf(raw_conic.x * raw_conic.z - raw_conic.y * raw_conic.y, 0.0f);
+                    constexpr float kBandConicRefAreaPx2 = 4.0f;
+                    s_conic_area_norm[slot] = fminf(1.0f, kBandConicRefAreaPx2 * sqrtf(det_nat));
+                } else {
+                    s_conic_area_norm[slot] = 1.0f;
+                }
+                s_conic_op[slot] = make_float4(base2_conic(raw_conic), attrs.conic_opacity.w);
+                s_depth[slot] = attrs.color_depth.w;
+
+                uint prim_idx = 0u;
+                if (warp_need_prim) {
+                    prim_idx = (primitive_work_indices != nullptr) ? raw_id : visible_indices[w_idx];
+                }
+                const bool no_los =
+                    (warp_need_los || (warp_need_sky && lidar_solid_band_mask != nullptr)) &&
+                    lidar_solid_band_mask != nullptr &&
+                    prim_idx < static_cast<uint>(lidar_solid_band_mask_n) &&
+                    lidar_solid_band_mask[prim_idx];
+                s_no_los[slot] = no_los ? 1u : 0u;
+                float carve_w = 0.0f;
+                if (warp_need_sky) {
+                    carve_w = no_los ? 0.0f : 1.0f;
+                    if (carve_w > 0.0f && sky_carve_cap_radius > 0.0f && means != nullptr) {
+                        const bool confirmed_sky_floater =
+                            (sfm_sky_vote_fg != nullptr && sfm_sky_vote_sky != nullptr &&
+                             prim_idx < static_cast<uint>(sfm_sky_vote_n) &&
+                             sfm_sky_vote_sky[prim_idx] >= 2 &&
+                             sfm_sky_vote_sky[prim_idx] > 2 * sfm_sky_vote_fg[prim_idx]);
+                        if (!confirmed_sky_floater) {
+                            const float3 m = means[prim_idx];
+                            const float cx = m.x - sky_carve_cap_center.x;
+                            const float cy = m.y - sky_carve_cap_center.y;
+                            const float cz = m.z - sky_carve_cap_center.z;
+                            const float cap_dist = sqrtf(cx * cx + cy * cy + cz * cz);
+                            const float t = fminf(fmaxf((cap_dist - sky_carve_cap_radius) / sky_carve_cap_radius, 0.0f), 1.0f);
+                            carve_w = t * t * (3.0f - 2.0f * t);
                         }
                     }
-                    if (!__any_sync(0xffffffffu, live))
-                        break;
                 }
+                s_sky_carve_w[slot] = carve_w;
             }
-            if (__syncthreads_count(live) == 0)
-                break;
+            __syncwarp();
+
+            for (int j = 0; j < n_hits; ++j) {
+                const uint slot = warp_base + static_cast<uint>(j);
+                float gz = 0.0f;
+                float go = 0.0f;
+                float gcx = 0.0f;
+                float gcy = 0.0f;
+                float gcz = 0.0f;
+                if (live) {
+                    const float4 co = s_conic_op[slot];
+                    const float3 conic = make_float3(co);
+                    const float2 m2 = s_mean2d[slot];
+                    const float dx = m2.x - center_x;
+                    const AlphaColumn col = AlphaColumn::at(conic, co.w, dx);
+                    const float dy = (m2.y - center_y_pair) - dy_row_off;
+                    const float unclamped = col.alpha(conic.z, dy);
+                    if (alpha_accepted(unclamped)) {
+                        const float a = clamped_alpha(unclamped);
+                        const float w = transmittance * a;
+                        const float dz = s_depth[slot] - expected_depth;
+                        if (inv_tau_sq_scaled > 0.0f) {
+                            const float u = dz * inv_tau;
+                            const float inv_d = 1.0f / (1.0f + u * u);
+                            gz = w * dz * inv_tau_sq_scaled * (inv_d * inv_d);
+                        }
+                        const float o_comp = fmaxf(co.w, 1e-4f);
+                        if (los_scale > 0.0f && s_no_los[slot] == 0u) {
+                            const float dz_los = s_depth[slot] - los_depth;
+                            const bool on_fg_bar =
+                                (los_bar_depth > 0.0f && fabsf(s_depth[slot] - los_bar_depth) <= los_bar_band);
+                            if (dz_los < -los_margin && !on_fg_bar) {
+                                const float h = fminf((-dz_los - los_margin) * inv_los_sigma, 1.0f);
+                                go += los_scale * (w / o_comp) * h;
+                            }
+                        }
+                        if (solid_coef > 0.0f && unclamped < config::max_fragment_alpha) {
+                            bool in_band = solid_unrestricted;
+                            if (!in_band) {
+                                const float dz_s = s_depth[slot] - solid_depth;
+                                in_band = (dz_s >= -solid_front_margin && dz_s <= solid_back_margin);
+                            }
+                            if (in_band) {
+                                const float inv_one_minus_a = 1.0f / fmaxf(1.0f - a, 0.05f);
+                                go -= solid_coef * inv_one_minus_a * (a / o_comp);
+                                if (want_band_scan && !solid_unrestricted &&
+                                    grad_geom_helper != nullptr && lidar_band_conic_scale > 0.0f) {
+                                    const float h_band = lidar_band_conic_scale * s_conic_area_norm[slot] *
+                                                         solid_coef * inv_one_minus_a * a;
+                                    gcx = 0.5f * h_band * dx * dx;
+                                    gcy = 0.5f * h_band * dx * dy;
+                                    gcz = 0.5f * h_band * dy * dy;
+                                }
+                            }
+                        }
+                        if (sky_carve_coef > 0.0f && s_sky_carve_w[slot] > 0.0f) {
+                            const float t_excl = fminf(final_T / fmaxf(1.0f - a, 1e-4f), 1.0f);
+                            const float sky_vis = fmaxf(t_excl, transmittance);
+                            go += (sky_carve_coef * s_sky_carve_w[slot]) * sky_vis * (a / o_comp);
+                        }
+                        transmittance *= (1.0f - a);
+                        if (transmittance < config::transmittance_threshold)
+                            live = false;
+                    }
+                }
+                const bool lane_conic = gcx != 0.0f || gcy != 0.0f || gcz != 0.0f;
+                if (__any_sync(0xffffffffu, gz != 0.0f || go != 0.0f || lane_conic)) {
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        gz += __shfl_down_sync(0xffffffffu, gz, off);
+                        go += __shfl_down_sync(0xffffffffu, go, off);
+                    }
+                    if (__any_sync(0xffffffffu, lane_conic)) {
+#pragma unroll
+                        for (int off = 16; off > 0; off >>= 1) {
+                            gcx += __shfl_down_sync(0xffffffffu, gcx, off);
+                            gcy += __shfl_down_sync(0xffffffffu, gcy, off);
+                            gcz += __shfl_down_sync(0xffffffffu, gcz, off);
+                        }
+                    }
+                    if (lane == 0u && (gz != 0.0f || go != 0.0f || gcx != 0.0f || gcy != 0.0f || gcz != 0.0f)) {
+                        const uint w_idx = s_work_idx[slot];
+                        if (gz != 0.0f && grad_depth_helper != nullptr)
+                            atomicAdd(&grad_depth_helper[w_idx], gz);
+                        if (grad_geom_helper != nullptr) {
+                            if (go != 0.0f)
+                                atomicAdd(&grad_geom_helper[w_idx].opacity, go);
+                            if (gcx != 0.0f || gcy != 0.0f || gcz != 0.0f) {
+                                atomicAdd(&grad_geom_helper[w_idx].conic_x, clamp_grad(gcx));
+                                atomicAdd(&grad_geom_helper[w_idx].conic_y, clamp_grad(gcy));
+                                atomicAdd(&grad_geom_helper[w_idx].conic_z, clamp_grad(gcz));
+                            }
+                        }
+                        if (primitive_touched != nullptr && primitive_touched[w_idx] == 0u)
+                            primitive_touched[w_idx] = 1u;
+                    }
+                }
+                if (!__any_sync(0xffffffffu, live))
+                    break;
+            }
+            __syncwarp();
         }
     }
 #endif

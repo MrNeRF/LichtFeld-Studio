@@ -19,6 +19,32 @@
 
 namespace fast_lfs::rasterization::kernels {
 
+    __device__ __forceinline__ void prefetch_l2(const void* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(ptr));
+#else
+        (void)ptr;
+#endif
+    }
+
+    __device__ __forceinline__ float4 load_shN_f16x4(const void* param_base, const uint slot) {
+        const uint2 raw = reinterpret_cast<const uint2*>(param_base)[slot];
+        const __half2 h01 = *reinterpret_cast<const __half2*>(&raw.x);
+        const __half2 h23 = *reinterpret_cast<const __half2*>(&raw.y);
+        const float2 f01 = __half22float2(h01);
+        const float2 f23 = __half22float2(h23);
+        return make_float4(f01.x, f01.y, f23.x, f23.y);
+    }
+
+    __device__ __forceinline__ void store_shN_f16x4(void* param_base, const uint slot, const float4 val) {
+        const __half2 h01 = __float22half2_rn(make_float2(val.x, val.y));
+        const __half2 h23 = __float22half2_rn(make_float2(val.z, val.w));
+        uint2 raw;
+        raw.x = *reinterpret_cast<const uint32_t*>(&h01);
+        raw.y = *reinterpret_cast<const uint32_t*>(&h23);
+        reinterpret_cast<uint2*>(param_base)[slot] = raw;
+    }
+
     // SH swizzle index: swizzled layout is [ceil(N/R), K_F4, R] of float4 where
     // R = config::sh_reorder_size and K_F4 = config::sh_rest_float4_per_primitive,
     // matching vksplat/vksplat/slang/spherical_harmonics.slang. Adjacent primitives in a warp hit
@@ -411,7 +437,7 @@ namespace fast_lfs::rasterization::kernels {
     //
     // Frozen / crop-damped rows with zero lr skip the moment+param update but still
     // re-encode their current (u,log_s) under the new block bounds so codes stay valid.
-    template <int BITS>
+    template <int BITS, uint ROW_DIM = MAX_FUSED_ADAM_ATTRIBUTES, bool CHECK_SCREEN_SHARE = true>
     __device__ inline void adam_step_row_joint(
         const float* grads,
         const FusedAdamParam& param,
@@ -448,7 +474,7 @@ namespace fast_lfs::rasterization::kernels {
         const uint base = primitive_idx * n_attr;
         if (touch && base >= static_cast<uint>(param.n_elements))
             touch = false;
-        const uint row = touch ? min(n_attr, static_cast<uint>(param.n_elements) - base) : 0u;
+        const uint row = touch ? min(min(n_attr, ROW_DIM), static_cast<uint>(param.n_elements) - base) : 0u;
         const uint active = min(row_elements, row);
 
         const int bidx = static_cast<int>(blockIdx.x);
@@ -458,43 +484,48 @@ namespace fast_lfs::rasterization::kernels {
 
         float local_u_min = kInf, local_u_max = -kInf;
         float local_s_min = kInf, local_s_max = -kInf;
-        float us_u[MAX_FUSED_ADAM_ATTRIBUTES];
-        float us_s[MAX_FUSED_ADAM_ATTRIBUTES];
+        float us_u[ROW_DIM];
+        float us_s[ROW_DIM];
 
         if (touch) {
-            for (uint i = 0; i < row; ++i) {
-                // Packed layout: [N, n_attr * bytes_per_cell] — cell = base+i
-                const int64_t cell = static_cast<int64_t>(base + i);
-                const float2 mv = C::decode_g1g2(param.joint_packed, cell, old_mm);
-                float m = mv.x;
-                float v = mv.y;
-                if (apply_step) {
-                    float grad = (i < active) ? grads[i] : 0.0f;
-                    float hinge = 0.0f;
-                    if (i < active && param.screen_share_max != nullptr &&
-                        primitive_idx < static_cast<uint>(param.screen_share_n)) {
-                        hinge = lfs::training::screen_share_hinge_extra_grad(
-                            param.screen_share_max[primitive_idx],
-                            param.screen_share_limit,
-                            param.screen_share_penalty,
-                            mv.y,
-                            param.bias_correction2_sqrt_rcp,
-                            eps);
+#pragma unroll
+            for (uint i = 0; i < ROW_DIM; ++i) {
+                if (i < row) {
+                    // Packed layout: [N, n_attr * bytes_per_cell] — cell = base+i
+                    const int64_t cell = static_cast<int64_t>(base + i);
+                    const float2 mv = C::decode_g1g2(param.joint_packed, cell, old_mm);
+                    float m = mv.x;
+                    float v = mv.y;
+                    if (apply_step) {
+                        float grad = (i < active) ? grads[i] : 0.0f;
+                        float hinge = 0.0f;
+                        if constexpr (CHECK_SCREEN_SHARE) {
+                            if (i < active && param.screen_share_max != nullptr &&
+                                primitive_idx < static_cast<uint>(param.screen_share_n)) {
+                                hinge = lfs::training::screen_share_hinge_extra_grad(
+                                    param.screen_share_max[primitive_idx],
+                                    param.screen_share_limit,
+                                    param.screen_share_penalty,
+                                    mv.y,
+                                    param.bias_correction2_sqrt_rcp,
+                                    eps);
+                            }
+                        }
+                        m = beta1 * mv.x + (1.0f - beta1) * (grad + hinge);
+                        v = beta2 * mv.y + (1.0f - beta2) * grad * grad;
+                        if (i < active) {
+                            const float denom = sqrtf(v) * param.bias_correction2_sqrt_rcp + eps;
+                            param.param[base + i] -= row_step_size * m / denom;
+                        }
                     }
-                    m = beta1 * mv.x + (1.0f - beta1) * (grad + hinge);
-                    v = beta2 * mv.y + (1.0f - beta2) * grad * grad;
-                    if (i < active) {
-                        const float denom = sqrtf(v) * param.bias_correction2_sqrt_rcp + eps;
-                        param.param[base + i] -= row_step_size * m / denom;
-                    }
+                    const float2 prim = C::g1g2_to_us(m, v);
+                    us_u[i] = prim.x;
+                    us_s[i] = prim.y;
+                    local_u_min = fminf(local_u_min, prim.x);
+                    local_u_max = fmaxf(local_u_max, prim.x);
+                    local_s_min = fminf(local_s_min, prim.y);
+                    local_s_max = fmaxf(local_s_max, prim.y);
                 }
-                const float2 prim = C::g1g2_to_us(m, v);
-                us_u[i] = prim.x;
-                us_s[i] = prim.y;
-                local_u_min = fminf(local_u_min, prim.x);
-                local_u_max = fmaxf(local_u_max, prim.x);
-                local_s_min = fminf(local_s_min, prim.y);
-                local_s_max = fmaxf(local_s_max, prim.y);
             }
         }
 
@@ -528,9 +559,12 @@ namespace fast_lfs::rasterization::kernels {
         const float inv_s_range = 1.0f / fmaxf(new_mm.w - new_mm.z, lfs::training::joint_adam::kEpsDevice);
 
         if (touch) {
-            for (uint i = 0; i < row; ++i) {
-                C::encode_us(param.joint_packed, static_cast<int64_t>(base + i),
-                             us_u[i], us_s[i], new_mm.x, new_mm.z, inv_u_range, inv_s_range);
+#pragma unroll
+            for (uint i = 0; i < ROW_DIM; ++i) {
+                if (i < row) {
+                    C::encode_us(param.joint_packed, static_cast<int64_t>(base + i),
+                                 us_u[i], us_s[i], new_mm.x, new_mm.z, inv_u_range, inv_s_range);
+                }
             }
         }
     }
@@ -538,6 +572,7 @@ namespace fast_lfs::rasterization::kernels {
     // Joint (u, log_s) Adam step over a contiguous [n_attributes] row of one primitive
     // (means / sh0 / scaling / rotation / opacity). Block-bounded; all threads must call
     // when joint_bits != 0.
+    template <uint ROW_DIM = MAX_FUSED_ADAM_ATTRIBUTES, bool CHECK_SCREEN_SHARE = true>
     __device__ inline void adam_step_row(
         const float* grads,
         const FusedAdamParam& param,
@@ -548,17 +583,20 @@ namespace fast_lfs::rasterization::kernels {
         const float eps) {
         if (param.gradient_out != nullptr) {
             if (primitive_idx < static_cast<uint>(param.n_primitives)) {
-                for (uint i = 0; i < row_elements; ++i)
-                    param.gradient_out[primitive_idx * row_elements + i] += grads[i];
+#pragma unroll
+                for (uint i = 0; i < ROW_DIM; ++i) {
+                    if (i < row_elements)
+                        param.gradient_out[primitive_idx * row_elements + i] += grads[i];
+                }
             }
             return;
         }
         if (param.joint_bits == 16) {
-            adam_step_row_joint<16>(grads, param, primitive_idx, row_elements, beta1, beta2, eps);
+            adam_step_row_joint<16, ROW_DIM, CHECK_SCREEN_SHARE>(grads, param, primitive_idx, row_elements, beta1, beta2, eps);
             return;
         }
         if (param.joint_bits == 8) {
-            adam_step_row_joint<8>(grads, param, primitive_idx, row_elements, beta1, beta2, eps);
+            adam_step_row_joint<8, ROW_DIM, CHECK_SCREEN_SHARE>(grads, param, primitive_idx, row_elements, beta1, beta2, eps);
             return;
         }
         // Non-joint state is unsupported (joint is the only codec).
@@ -766,6 +804,39 @@ namespace fast_lfs::rasterization::kernels {
         default:
             return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
+    }
+
+    template <typename C>
+    __device__ __forceinline__ float2 shN_adam_moment_us_from_pair(
+        const float grad,
+        const uint32_t pair,
+        const float4 old_mm,
+        const bool apply_step,
+        const bool update_param,
+        const float beta1,
+        const float beta2,
+        const float row_step_size,
+        const float eps,
+        const float bias_correction2_sqrt_rcp,
+        float& pc) {
+        const float u_q = static_cast<float>(pair & 0xffu);
+        const float s_q = static_cast<float>((pair >> 8u) & 0xffu);
+        const float u_old = old_mm.x + (old_mm.y - old_mm.x) * (u_q * C::kInvQMax);
+        const float log_s_old = old_mm.z + (old_mm.w - old_mm.z) * (s_q * C::kInvQMax);
+        const float sqrt_g2 = C::inverse_sqrt_g2(log_s_old);
+        const float g2 = sqrt_g2 * sqrt_g2;
+        const float g1 = (g2 == 0.0f) ? 0.0f : u_old * (sqrt_g2 + lfs::training::joint_adam::kEpsDevice);
+        float m = g1;
+        float v = g2;
+        if (apply_step) {
+            m = beta1 * g1 + (1.0f - beta1) * grad;
+            v = beta2 * g2 + (1.0f - beta2) * grad * grad;
+            if (update_param) {
+                const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
+                pc -= row_step_size * m / denom;
+            }
+        }
+        return C::g1g2_to_us(m, v);
     }
 
     template <typename C>
@@ -1002,6 +1073,8 @@ namespace fast_lfs::rasterization::kernels {
         constexpr uint N_SLOTS = (ACTIVE_SH_BASES > 9) ? 12u : (ACTIVE_SH_BASES > 4) ? 6u
                                                                                      : 3u;
 
+        uint2* const packed_u2 = touch ? reinterpret_cast<uint2*>(p.joint_packed) : nullptr;
+
         if (touch) {
 #pragma unroll
             for (uint k = 0; k < 12u; ++k) {
@@ -1012,6 +1085,7 @@ namespace fast_lfs::rasterization::kernels {
                 const float4 gk = grad_source(primitive_idx, k, slot, active_slot);
                 float4 pc = load_shN_param_slot(value_q16, value_f16, param_u16, param_h, param4,
                                                 primitive_idx, k, slot, n_value_cells, old_vmm);
+                const uint2 m_words = packed_u2[slot];
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
                     float pci = (c == 0) ? pc.x : (c == 1) ? pc.y
@@ -1020,12 +1094,13 @@ namespace fast_lfs::rasterization::kernels {
                     float gci = (c == 0) ? gk.x : (c == 1) ? gk.y
                                               : (c == 2)   ? gk.z
                                                            : gk.w;
-                    const int64_t cell = static_cast<int64_t>(slot) * 4 + c;
                     if constexpr (SEPT_REGULARIZERS && ACTIVE_SH_BASES > 1)
                         local_sh_rest_loss += add_sh_rest_regularization<ACTIVE_SH_BASES>(
                             fused_adam, p.n_primitives, k * 4u + static_cast<uint>(c), colour_reg_mask, pci, gci);
-                    const float2 prim = shN_adam_moment_us<C>(
-                        gci, cell, p.joint_packed, old_mm, apply_step, active_slot,
+                    const uint32_t word = (c < 2) ? m_words.x : m_words.y;
+                    const uint32_t pair = (word >> ((c & 1) ? 16u : 0u)) & 0xffffu;
+                    const float2 prim = shN_adam_moment_us_from_pair<C>(
+                        gci, pair, old_mm, apply_step, active_slot,
                         beta1, beta2, row_step_size, eps, p.bias_correction2_sqrt_rcp, pci);
                     if (c == 0)
                         pc.x = pci;
@@ -1114,6 +1189,8 @@ namespace fast_lfs::rasterization::kernels {
                     pc = load_shN_param_slot(true, false, param_u16, param_h, param4,
                                              primitive_idx, k, slot, n_value_cells, old_vmm);
                 }
+                const uint2 m_words = packed_u2[slot];
+                uint2 out_words = make_uint2(0u, 0u);
 #pragma unroll
                 for (int c = 0; c < 4; ++c) {
                     float pci = (c == 0) ? pc.x : (c == 1) ? pc.y
@@ -1122,16 +1199,25 @@ namespace fast_lfs::rasterization::kernels {
                     float gci = (c == 0) ? gk.x : (c == 1) ? gk.y
                                               : (c == 2)   ? gk.z
                                                            : gk.w;
-                    const int64_t cell = static_cast<int64_t>(slot) * 4 + c;
                     // The first pass accumulated the loss; this pass re-encodes the regularized moments.
                     if constexpr (SEPT_REGULARIZERS && ACTIVE_SH_BASES > 1)
                         add_sh_rest_regularization<ACTIVE_SH_BASES>(
                             fused_adam, p.n_primitives, k * 4u + static_cast<uint>(c), colour_reg_mask, pci, gci);
-                    const float2 prim = shN_adam_moment_us<C>(
-                        gci, cell, p.joint_packed, old_mm, apply_step, active_slot,
+                    const uint32_t word = (c < 2) ? m_words.x : m_words.y;
+                    const uint32_t shift = (c & 1) ? 16u : 0u;
+                    const uint32_t pair = (word >> shift) & 0xffffu;
+                    const float2 prim = shN_adam_moment_us_from_pair<C>(
+                        gci, pair, old_mm, apply_step, active_slot,
                         beta1, beta2, row_step_size, eps, p.bias_correction2_sqrt_rcp, pci);
-                    C::encode_us(p.joint_packed, cell, prim.x, prim.y,
-                                 new_mm.x, new_mm.z, inv_u_range, inv_s_range);
+                    const uint32_t u_q = static_cast<uint32_t>(
+                        fminf(fmaxf(roundf(C::kQMax * (prim.x - new_mm.x) * inv_u_range), 0.0f), C::kQMax));
+                    const uint32_t s_q = static_cast<uint32_t>(
+                        fminf(fmaxf(roundf(C::kQMax * (prim.y - new_mm.z) * inv_s_range), 0.0f), C::kQMax));
+                    const uint32_t out_pair = u_q | (s_q << 8u);
+                    if (c < 2)
+                        out_words.x |= (out_pair << shift);
+                    else
+                        out_words.y |= (out_pair << shift);
                     // Always re-encode under new block bounds (frozen/crop-damped too),
                     // matching joint-moment encode. apply_step only gates the Adam update.
                     if (value_q16) {
@@ -1143,6 +1229,7 @@ namespace fast_lfs::rasterization::kernels {
                         }
                     }
                 }
+                packed_u2[slot] = out_words;
             }
         }
 
@@ -1327,7 +1414,7 @@ namespace fast_lfs::rasterization::kernels {
     // Single-pass 16-bit joint Adam step for one contributing primitive under
     // read-only expand-only block bounds, with optional closed-form lazy catch-up
     // over missed steps (incl. dc_reg on sh0 and screen_share hinge on scaling).
-    template <uint ROW_DIM, bool HAS_DC_REG = false, bool REPORT_DC_LOSS = false>
+    template <uint ROW_DIM, bool HAS_DC_REG = false, bool REPORT_DC_LOSS = false, bool CHECK_SCREEN_SHARE = false>
     __device__ __forceinline__ void adam_step_row_sparse(
         const float (&grads)[ROW_DIM],
         const FusedAdamParam& param,
@@ -1369,14 +1456,18 @@ namespace fast_lfs::rasterization::kernels {
         const float u_enc = C::kQMax / fmaxf(u_span, lfs::training::joint_adam::kEpsDevice);
         const float s_enc = C::kQMax / fmaxf(s_span, lfs::training::joint_adam::kEpsDevice);
         uint32_t* const packed_u32 = reinterpret_cast<uint32_t*>(param.joint_packed);
-        const bool has_screen_share =
-            param.screen_share_max != nullptr && primitive_idx < static_cast<uint>(param.screen_share_n);
-        const float screen_share_val = has_screen_share ? param.screen_share_max[primitive_idx] : 0.0f;
-        const bool has_hinge = has_screen_share &&
-                               param.screen_share_limit > 0.0f &&
-                               param.screen_share_limit < 1.0f &&
-                               screen_share_val > param.screen_share_limit &&
-                               param.screen_share_penalty > 0.0f;
+        float screen_share_val = 0.0f;
+        bool has_hinge = false;
+        if constexpr (CHECK_SCREEN_SHARE) {
+            if (param.screen_share_max != nullptr &&
+                primitive_idx < static_cast<uint>(param.screen_share_n)) {
+                screen_share_val = param.screen_share_max[primitive_idx];
+                has_hinge = (param.screen_share_limit > 0.0f &&
+                             param.screen_share_limit < 1.0f &&
+                             screen_share_val > param.screen_share_limit &&
+                             param.screen_share_penalty > 0.0f);
+            }
+        }
 
 #pragma unroll
         for (uint i = 0; i < ROW_DIM; ++i) {
@@ -1422,22 +1513,34 @@ namespace fast_lfs::rasterization::kernels {
                             const float d2 = lazy.decay2_half * lazy.decay2_half;
                             g2 = g2 * d2 + g_reg_miss * g_reg_miss * (1.0f - d2);
                         }
-                    } else if (__builtin_expect(has_hinge, 0)) {
-                        const uint steps = min(missed_steps, 32u);
-                        for (uint s = 0u; s < steps; ++s) {
-                            const float h = lfs::training::screen_share_hinge_extra_grad(
-                                screen_share_val, param.screen_share_limit, param.screen_share_penalty,
-                                g2, param.bias_correction2_sqrt_rcp, eps);
-                            g1 = beta1 * g1 + (1.0f - beta1) * h;
-                            g2 = beta2 * g2;
-                            if (g1 != 0.0f) {
-                                const float d = sqrtf(g2) * param.bias_correction2_sqrt_rcp + eps;
-                                p_val -= row_step_size * g1 / d;
+                    } else if constexpr (CHECK_SCREEN_SHARE) {
+                        if (__builtin_expect(has_hinge, 0)) {
+                            const uint steps = min(missed_steps, 32u);
+                            for (uint s = 0u; s < steps; ++s) {
+                                const float h = lfs::training::screen_share_hinge_extra_grad(
+                                    screen_share_val, param.screen_share_limit, param.screen_share_penalty,
+                                    g2, param.bias_correction2_sqrt_rcp, eps);
+                                g1 = beta1 * g1 + (1.0f - beta1) * h;
+                                g2 = beta2 * g2;
+                                if (g1 != 0.0f) {
+                                    const float d = sqrtf(g2) * param.bias_correction2_sqrt_rcp + eps;
+                                    p_val -= row_step_size * g1 / d;
+                                }
                             }
+                        } else if (g2 > 0.0f) {
+                            if (!param.hold_invisible) {
+                                const float denom_old = sqrt_g2 * param.bias_correction2_sqrt_rcp + eps;
+                                p_val -= row_step_size * (g1 / denom_old) * lazy.coast_sum;
+                            }
+                            g1 *= lazy.decay1;
+                            const float d2 = lazy.decay2_half * lazy.decay2_half;
+                            g2 *= d2;
                         }
                     } else if (g2 > 0.0f) {
-                        const float denom_old = sqrt_g2 * param.bias_correction2_sqrt_rcp + eps;
-                        p_val -= row_step_size * (g1 / denom_old) * lazy.coast_sum;
+                        if (!param.hold_invisible) {
+                            const float denom_old = sqrt_g2 * param.bias_correction2_sqrt_rcp + eps;
+                            p_val -= row_step_size * (g1 / denom_old) * lazy.coast_sum;
+                        }
                         g1 *= lazy.decay1;
                         const float d2 = lazy.decay2_half * lazy.decay2_half;
                         g2 *= d2;
@@ -1458,15 +1561,18 @@ namespace fast_lfs::rasterization::kernels {
                         }
                     }
                 }
-                const float hinge = has_hinge
-                                        ? lfs::training::screen_share_hinge_extra_grad(
-                                              screen_share_val,
-                                              param.screen_share_limit,
-                                              param.screen_share_penalty,
-                                              g2,
-                                              param.bias_correction2_sqrt_rcp,
-                                              eps)
-                                        : 0.0f;
+                float hinge = 0.0f;
+                if constexpr (CHECK_SCREEN_SHARE) {
+                    if (has_hinge) {
+                        hinge = lfs::training::screen_share_hinge_extra_grad(
+                            screen_share_val,
+                            param.screen_share_limit,
+                            param.screen_share_penalty,
+                            g2,
+                            param.bias_correction2_sqrt_rcp,
+                            eps);
+                    }
+                }
                 const float m = beta1 * g1 + (1.0f - beta1) * (grad + hinge);
                 const float v = beta2 * g2 + (1.0f - beta2) * grad * grad;
                 const float sqrt_v = sqrtf(fmaxf(v, 0.0f));
@@ -1483,7 +1589,9 @@ namespace fast_lfs::rasterization::kernels {
                 }
                 const uint32_t u_q = static_cast<uint32_t>(fminf(fmaxf(roundf(u_norm), 0.0f), C::kQMax));
                 const uint32_t s_q = static_cast<uint32_t>(fminf(fmaxf(roundf(s_norm), 0.0f), C::kQMax));
-                packed_u32[cell] = u_q | (s_q << 16u);
+                const uint32_t out_word = u_q | (s_q << 16u);
+                if (out_word != word)
+                    packed_u32[cell] = out_word;
             }
         }
     }
@@ -1642,11 +1750,12 @@ namespace fast_lfs::rasterization::kernels {
     // Closed-form multi-step catch-up for one 16-bit joint Adam row under read-only
     // block bounds. Applies the coast of lazily skipped zero-gradient steps when a
     // splat contributes again, and in flush_lazy_geom_cu before full-model consumers.
-    template <uint ROW_DIM, bool HAS_DC_REG = false>
+    template <uint ROW_DIM, bool HAS_DC_REG = false, bool CHECK_SCREEN_SHARE = false>
     __device__ __forceinline__ void adam_catchup_row_16_lazy(
         const FusedAdamParam& param,
         const uint primitive_idx,
         const uint bidx,
+        const float beta1,
         const float beta2,
         const float eps,
         const LazyAdamFactors& lazy,
@@ -1689,6 +1798,19 @@ namespace fast_lfs::rasterization::kernels {
         const bool eps_negligible = (eps <= 1e-14f);
         const float u_zero_tol = 1e-3f * u_dec;
 
+        float screen_share_val = 0.0f;
+        bool has_hinge = false;
+        if constexpr (CHECK_SCREEN_SHARE) {
+            if (param.screen_share_max != nullptr &&
+                primitive_idx < static_cast<uint>(param.screen_share_n)) {
+                screen_share_val = param.screen_share_max[primitive_idx];
+                has_hinge = (param.screen_share_limit > 0.0f &&
+                             param.screen_share_limit < 1.0f &&
+                             screen_share_val > param.screen_share_limit &&
+                             param.screen_share_penalty > 0.0f);
+            }
+        }
+
 #pragma unroll
         for (uint i = 0; i < ROW_DIM; ++i) {
             if (i < row) {
@@ -1710,7 +1832,7 @@ namespace fast_lfs::rasterization::kernels {
                         g_reg_miss = dc_grad_scale * delta_miss;
                     }
                 }
-                if (s_q_in == 0u && g_reg_miss == 0.0f)
+                if (s_q_in == 0u && g_reg_miss == 0.0f && !has_hinge)
                     continue;
 
                 const float u_raw = mm.x + static_cast<float>(word & 0xffffu) * u_dec;
@@ -1718,15 +1840,15 @@ namespace fast_lfs::rasterization::kernels {
                 const float log_s_val = mm.z + static_cast<float>(s_q_in) * s_dec;
 
                 float2 prim;
-                if (__builtin_expect(g_reg_miss == 0.0f && eps_negligible && log_s_val > 16.0f, 1)) {
-                    if (u_val != 0.0f) {
+                if (__builtin_expect(g_reg_miss == 0.0f && !has_hinge && eps_negligible && log_s_val > 16.0f, 1)) {
+                    if (!param.hold_invisible && u_val != 0.0f) {
                         if (!p_loaded)
                             p_val = param.param[base + i];
                         param.param[base + i] = p_val - u_step_dt * u_val;
                     }
                     prim = make_float2(u_val * u_decay_dt, fmaxf(log_s_val + d_log_s, 0.0f));
                 } else {
-                    if (!p_loaded)
+                    if (!p_loaded && !param.hold_invisible)
                         p_val = param.param[base + i];
                     const float sqrt_g2 = C::inverse_sqrt_g2(log_s_val);
                     float g2 = sqrt_g2 * sqrt_g2;
@@ -1750,7 +1872,7 @@ namespace fast_lfs::rasterization::kernels {
                             }
                             step_miss += reg_step;
                         }
-                        if (step_miss != 0.0f) {
+                        if (!param.hold_invisible && step_miss != 0.0f) {
                             p_val -= step_miss;
                             param.param[base + i] = p_val;
                         }
@@ -1758,11 +1880,40 @@ namespace fast_lfs::rasterization::kernels {
                         const float d2 = lazy.decay2_half * lazy.decay2_half;
                         g2 = g2 * d2 + g_reg_miss * g_reg_miss * (1.0f - d2);
                         prim = C::g1g2_to_us(g1, g2);
+                    } else if constexpr (CHECK_SCREEN_SHARE) {
+                        if (__builtin_expect(has_hinge, 0)) {
+                            const uint steps = min(missed_steps, 32u);
+                            for (uint s = 0u; s < steps; ++s) {
+                                const float h = lfs::training::screen_share_hinge_extra_grad(
+                                    screen_share_val, param.screen_share_limit, param.screen_share_penalty,
+                                    g2, param.bias_correction2_sqrt_rcp, eps);
+                                g1 = beta1 * g1 + (1.0f - beta1) * h;
+                                g2 = beta2 * g2;
+                                if (!param.hold_invisible && g1 != 0.0f) {
+                                    const float d = sqrtf(g2) * param.bias_correction2_sqrt_rcp + eps;
+                                    p_val -= row_step_size * g1 / d;
+                                }
+                            }
+                            if (!param.hold_invisible)
+                                param.param[base + i] = p_val;
+                        } else if (g2 > 0.0f) {
+                            if (!param.hold_invisible) {
+                                const float denom_old = sqrt_g2 * param.bias_correction2_sqrt_rcp + eps;
+                                p_val -= row_step_size * (g1 / denom_old) * lazy.coast_sum;
+                                param.param[base + i] = p_val;
+                            }
+                            g1 *= lazy.decay1;
+                            const float d2 = lazy.decay2_half * lazy.decay2_half;
+                            g2 *= d2;
+                        }
+                        prim = C::g1g2_to_us(g1, g2);
                     } else {
                         if (g2 > 0.0f) {
-                            const float denom_old = sqrt_g2 * param.bias_correction2_sqrt_rcp + eps;
-                            p_val -= row_step_size * (g1 / denom_old) * lazy.coast_sum;
-                            param.param[base + i] = p_val;
+                            if (!param.hold_invisible) {
+                                const float denom_old = sqrt_g2 * param.bias_correction2_sqrt_rcp + eps;
+                                p_val -= row_step_size * (g1 / denom_old) * lazy.coast_sum;
+                                param.param[base + i] = p_val;
+                            }
                             g1 *= lazy.decay1;
                             const float d2 = lazy.decay2_half * lazy.decay2_half;
                             g2 *= d2;
@@ -1777,7 +1928,7 @@ namespace fast_lfs::rasterization::kernels {
                                                   (static_cast<uint32_t>(slot_tag) << 3u) | i);
                 const float r_u = static_cast<float>(h & 0xffffu) * (1.0f / 65536.0f);
                 const float r_s = static_cast<float>(h >> 16u) * (1.0f / 65536.0f);
-                const bool use_sr_s = (g_reg_miss == 0.0f && log_s_val > 16.0f && s_norm >= 2.0f);
+                const bool use_sr_s = (g_reg_miss == 0.0f && !has_hinge && log_s_val > 16.0f && s_norm >= 2.0f);
                 const bool use_sr_u = (use_sr_s && prim.x != 0.0f && fabsf(u_val) < 16.0f * u_dec);
                 const float u_qf = use_sr_u ? floorf(u_norm + r_u) : roundf(u_norm);
                 const float s_qf = (use_sr_s && prim.y != 0.0f) ? floorf(s_norm + r_s) : roundf(s_norm);
@@ -1924,7 +2075,7 @@ namespace fast_lfs::rasterization::kernels {
         using C = lfs::training::joint_adam::DeviceCodec<8>;
 
         float row_step_size = p.step_size;
-        uint flags = colour_reg_mask | 32u; // bit 5: apply_step
+        uint flags = colour_reg_mask | 32u; // bit 5: apply_step, bit 6: value_f16
         if (p.frozen_mask != nullptr &&
             primitive_idx < static_cast<uint>(p.frozen_mask_size) &&
             p.frozen_mask[primitive_idx]) {
@@ -1941,8 +2092,10 @@ namespace fast_lfs::rasterization::kernels {
             else
                 row_step_size *= p.cropbox_lr_scale;
         }
-
-        const bool value_f16 = (!VALUE_Q16) && (p.sh_value_bits == 16);
+        if constexpr (!VALUE_Q16) {
+            if (p.sh_value_bits == 16)
+                flags |= 64u;
+        }
 
         const float3 raw_direction = mean3d - cam_pos;
         const float norm_sq = raw_direction.x * raw_direction.x + raw_direction.y * raw_direction.y +
@@ -1976,13 +2129,27 @@ namespace fast_lfs::rasterization::kernels {
         uint coeff_idx = 0u;
         uint rgb = 0u;
         float4 bd = shN_basis_val_and_deriv(0u, bx, by, bz);
+        const uint slot_limit = min(N_SLOTS, sh_layout_slots);
 
 #pragma unroll 1
-        for (uint k = 0; k < N_SLOTS; ++k) {
-            if (k >= sh_layout_slots)
-                break;
+        for (uint k = 0; k < slot_limit; ++k) {
             const bool apply_step = (flags & 32u) != 0u;
+            if (k + 1u < slot_limit) {
+                if (apply_step)
+                    prefetch_l2(packed_ptr + config::sh_reorder_size);
+                if constexpr (VALUE_Q16) {
+                    prefetch_l2(u16_ptr + 128u);
+                    prefetch_l2(u16_ptr + 192u);
+                } else {
+                    const uint next_slot = slot0 + (k + 1u) * config::sh_reorder_size;
+                    if ((flags & 64u) != 0u)
+                        prefetch_l2(reinterpret_cast<const uint2*>(p.param) + next_slot);
+                    else
+                        prefetch_l2(reinterpret_cast<const float4*>(p.param) + next_slot);
+                }
+            }
             uint2 m_words = apply_step ? *packed_ptr : make_uint2(0u, 0u);
+            flags &= ~(128u | 256u); // bit 7: m_dirty, bit 8: val_dirty
             uint32_t q_pack0 = 0u;
             uint32_t q_pack1 = 0u;
             float4 pc_nonq16 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1997,13 +2164,10 @@ namespace fast_lfs::rasterization::kernels {
                 q_pack1 = q2 | (q3 << 16u);
             } else {
                 const uint slot = slot0 + k * config::sh_reorder_size;
-                if (value_f16) {
-                    const __half* const ph = reinterpret_cast<const __half*>(p.param) + slot * 4u;
-                    pc_nonq16 = make_float4(__half2float(ph[0]), __half2float(ph[1]),
-                                            __half2float(ph[2]), __half2float(ph[3]));
-                } else {
+                if ((flags & 64u) != 0u)
+                    pc_nonq16 = load_shN_f16x4(p.param, slot);
+                else
                     pc_nonq16 = reinterpret_cast<const float4*>(p.param)[slot];
-                }
             }
 
 #pragma unroll 1
@@ -2106,10 +2270,13 @@ namespace fast_lfs::rasterization::kernels {
                     const uint32_t u_q = static_cast<uint32_t>(fminf(fmaxf(roundf(u_norm), 0.0f), C::kQMax));
                     const uint32_t s_q = static_cast<uint32_t>(fminf(fmaxf(roundf(s_norm), 0.0f), C::kQMax));
                     const uint32_t out_pair = u_q | (s_q << 8u);
-                    if (c < 2u) {
-                        m_words.x = (m_words.x & ~(0xffffu << shift)) | (out_pair << shift);
-                    } else {
-                        m_words.y = (m_words.y & ~(0xffffu << shift)) | (out_pair << shift);
+                    if (out_pair != pair) {
+                        flags |= 128u;
+                        if (c < 2u) {
+                            m_words.x = (m_words.x & ~(0xffffu << shift)) | (out_pair << shift);
+                        } else {
+                            m_words.y = (m_words.y & ~(0xffffu << shift)) | (out_pair << shift);
+                        }
                     }
 
                     if constexpr (VALUE_Q16) {
@@ -2129,14 +2296,20 @@ namespace fast_lfs::rasterization::kernels {
                                 u16_ptr[c * 32u] = static_cast<uint16_t>(q_out);
                         }
                     } else {
-                        if (c == 0u)
-                            pc_nonq16.x = pci;
-                        else if (c == 1u)
-                            pc_nonq16.y = pci;
-                        else if (c == 2u)
-                            pc_nonq16.z = pci;
-                        else
-                            pc_nonq16.w = pci;
+                        const float pci_old = (c == 0u) ? pc_nonq16.x : (c == 1u) ? pc_nonq16.y
+                                                                    : (c == 2u)   ? pc_nonq16.z
+                                                                                  : pc_nonq16.w;
+                        if (pci != pci_old) {
+                            flags |= 256u;
+                            if (c == 0u)
+                                pc_nonq16.x = pci;
+                            else if (c == 1u)
+                                pc_nonq16.y = pci;
+                            else if (c == 2u)
+                                pc_nonq16.z = pci;
+                            else
+                                pc_nonq16.w = pci;
+                        }
                     }
                 }
 
@@ -2147,19 +2320,16 @@ namespace fast_lfs::rasterization::kernels {
                         bd = shN_basis_val_and_deriv(coeff_idx, bx, by, bz);
                 }
             }
-            if (apply_step) {
+            if ((flags & 128u) != 0u) {
                 *packed_ptr = m_words;
-                if constexpr (!VALUE_Q16) {
+            }
+            if constexpr (!VALUE_Q16) {
+                if ((flags & 256u) != 0u) {
                     const uint slot = slot0 + k * config::sh_reorder_size;
-                    if (value_f16) {
-                        __half* const ph = reinterpret_cast<__half*>(p.param) + slot * 4u;
-                        ph[0] = __float2half(pc_nonq16.x);
-                        ph[1] = __float2half(pc_nonq16.y);
-                        ph[2] = __float2half(pc_nonq16.z);
-                        ph[3] = __float2half(pc_nonq16.w);
-                    } else {
+                    if ((flags & 64u) != 0u)
+                        store_shN_f16x4(p.param, slot, pc_nonq16);
+                    else
                         reinterpret_cast<float4*>(p.param)[slot] = pc_nonq16;
-                    }
                 }
             }
             packed_ptr += config::sh_reorder_size;

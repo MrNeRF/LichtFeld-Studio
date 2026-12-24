@@ -61,34 +61,138 @@ namespace fast_lfs::rasterization::kernels::forward {
             out[index] = index;
     }
 
-    static __global__ void gather_depth_ordered_counts_cu(
-        const uint* __restrict__ depth_work_order,
-        const uint* __restrict__ counts,
-        uint* __restrict__ ordered_counts,
-        const uint count) {
-        const uint index = blockIdx.x * blockDim.x + threadIdx.x;
-        if (index < count)
-            ordered_counts[index] = counts[depth_work_order[index]];
+    static __global__ void forward_prologue_clear_cu(
+        uint2* __restrict__ tile_instance_ranges,
+        const uint n_tiles,
+        FastGSForwardStatus* __restrict__ forward_status,
+        std::uint64_t* __restrict__ scan_words,
+        const uint n_scan_words,
+        std::uint8_t* __restrict__ active_block_flag,
+        const uint n_blocks,
+        uint* __restrict__ tile_lpt_scratch,
+        const uint n_lpt_scratch) {
+        const uint tid = blockIdx.x * blockDim.x + threadIdx.x;
+        const uint stride = gridDim.x * blockDim.x;
+        if (tid == 0u && forward_status != nullptr) {
+            *forward_status = FastGSForwardStatus{};
+        }
+        for (uint i = tid; i < n_tiles; i += stride) {
+            tile_instance_ranges[i] = make_uint2(0u, 0u);
+        }
+        for (uint i = tid; i < n_scan_words; i += stride) {
+            scan_words[i] = 0ull;
+        }
+        for (uint i = tid; i < n_blocks; i += stride) {
+            active_block_flag[i] = 0u;
+        }
+        for (uint i = tid; i < n_lpt_scratch; i += stride) {
+            tile_lpt_scratch[i] = 0u;
+        }
     }
 
-    static __global__ void prepare_tile_lpt_keys_cu(
+    // Monotonic 8-bit log-bucket mapping for tile instance counts:
+    // exact for 0..31, 4-bit mantissa (16 bins/octave) up to 524,287, clamped at 255.
+    __device__ __forceinline__ uint tile_lpt_bin(const uint count) {
+        if (count < 16u)
+            return count;
+        const uint msb = 31u - static_cast<uint>(__clz(static_cast<int>(count)));
+        const uint mantissa = (count >> (msb - 4u)) & 0xfu;
+        return min((msb - 3u) * 16u + mantissa, 255u);
+    }
+
+    // Kernel 1 of 2-kernel 8-bit log-bucket LPT sort: accumulates per-bin histogram
+    // into scratch[0..255]; the last retiring block computes descending exclusive
+    // scatter offsets into scratch[256..511] and resets scratch[0..255] and scratch[512].
+    static __global__ void __launch_bounds__(256) tile_lpt_histogram_cu(
         const uint2* __restrict__ tile_instance_ranges,
-        uint* __restrict__ tile_counts,
-        uint* __restrict__ tile_ids,
+        uint* __restrict__ scratch,
         const uint n_tiles) {
-        const uint idx = blockIdx.x * blockDim.x + threadIdx.x;
+        const uint tid = threadIdx.x;
+        __shared__ uint s_hist[kTileLptBins];
+        s_hist[tid] = 0u;
+        __syncthreads();
+
+        const uint idx = blockIdx.x * 256u + tid;
         if (idx < n_tiles) {
             const uint2 r = tile_instance_ranges[idx];
-            tile_counts[idx] = (r.y > r.x) ? (r.y - r.x) : 0u;
-            tile_ids[idx] = idx;
+            const uint cnt = (r.y > r.x) ? (r.y - r.x) : 0u;
+            atomicAdd(&s_hist[tile_lpt_bin(cnt)], 1u);
+        }
+        __syncthreads();
+
+        const uint local_cnt = s_hist[tid];
+        if (local_cnt != 0u) {
+            atomicAdd(&scratch[tid], local_cnt);
+        }
+        __threadfence();
+        __syncthreads();
+
+        __shared__ bool s_is_last;
+        if (tid == 0u) {
+            s_is_last = (atomicAdd(&scratch[kTileLptBins * 2], 1u) + 1u == gridDim.x);
+            if (s_is_last) {
+                __threadfence();
+            }
+        }
+        __syncthreads();
+
+        if (s_is_last) {
+            const uint rev_bin = static_cast<uint>(kTileLptBins - 1) - tid;
+            const uint h = __ldcg(&scratch[rev_bin]);
+            using BlockScan = cub::BlockScan<uint, 256>;
+            __shared__ typename BlockScan::TempStorage scan_temp;
+            uint excl = 0u;
+            BlockScan(scan_temp).ExclusiveSum(h, excl);
+            scratch[static_cast<uint>(kTileLptBins) + rev_bin] = excl;
+            scratch[rev_bin] = 0u;
+            if (tid == 0u) {
+                scratch[kTileLptBins * 2] = 0u;
+            }
+        }
+    }
+
+    // Kernel 2 of 2-kernel 8-bit log-bucket LPT sort: per-CTA shared-memory binning
+    // claims one contiguous global slot range per non-empty bin and scatters tile IDs.
+    static __global__ void __launch_bounds__(256) tile_lpt_scatter_cu(
+        const uint2* __restrict__ tile_instance_ranges,
+        uint* __restrict__ scratch,
+        uint* __restrict__ tile_order,
+        const uint n_tiles) {
+        const uint tid = threadIdx.x;
+        __shared__ uint s_count[kTileLptBins];
+        __shared__ uint s_base[kTileLptBins];
+        s_count[tid] = 0u;
+        __syncthreads();
+
+        const uint idx = blockIdx.x * 256u + tid;
+        uint bin = 0u;
+        uint local_pos = 0u;
+        if (idx < n_tiles) {
+            const uint2 r = tile_instance_ranges[idx];
+            const uint cnt = (r.y > r.x) ? (r.y - r.x) : 0u;
+            bin = tile_lpt_bin(cnt);
+            local_pos = atomicAdd(&s_count[bin], 1u);
+        }
+        __syncthreads();
+
+        const uint c = s_count[tid];
+        if (c > 0u) {
+            s_base[tid] = atomicAdd(&scratch[static_cast<uint>(kTileLptBins) + tid], c);
+        }
+        __syncthreads();
+
+        if (idx < n_tiles) {
+            tile_order[s_base[bin] + local_pos] = idx;
         }
     }
 
     // Single-pass forward preprocess + conservative frustum cull + compact 64-bit
     // decoupled-lookback visibility compaction. Assigns deterministic ascending work_idx
     // with 8-byte lookback tiles (no per-instance prefix scan or dead offset store).
-    template <int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>
-    __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_cu(
+    // HAS_AUX=false specializes the hot RGB/center-depth path (no surface_depth plane or
+    // camera normals) so rotation/variance/cov3d die before tile counting -> 0 local spills.
+    template <int ACTIVE_SH_BASES, bool SH_Q16, bool SPLIT_PROJECTED, bool HAS_AUX = true, typename... NativeLensArg>
+    __device__ __forceinline__ void preprocess_single_pass_impl(
         const float3* __restrict__ means,
         const float3* __restrict__ raw_scales,
         const float4* __restrict__ raw_rotations,
@@ -112,6 +216,8 @@ namespace fast_lfs::rasterization::kernels::forward {
         uint* __restrict__ primitive_n_touched_tiles,
         ushort4* __restrict__ primitive_screen_bounds,
         ProjectedRecord* __restrict__ projected,
+        PackedMeanBBox* __restrict__ projected_geometry,
+        ProjectedAttrs* __restrict__ projected_attrs,
         float3* __restrict__ primitive_normals,
         const uint n_primitives,
         const uint visible_cap,
@@ -185,9 +291,22 @@ namespace fast_lfs::rasterization::kernels::forward {
 
         if (__ballot_sync(0xffffffffu, active) != 0u) {
             const float raw_opacity = active ? raw_opacities[primitive_idx] : -100.0f;
-            const float opacity = 1.0f / (1.0f + expf(-raw_opacity));
-            if (!isfinite(raw_opacity) || opacity < config::min_alpha_threshold) {
-                active = false;
+            float opacity = 0.0f;
+            if constexpr (HAS_AUX) {
+                opacity = 1.0f / (1.0f + expf(-raw_opacity));
+                if (!isfinite(raw_opacity) || opacity < config::min_alpha_threshold) {
+                    active = false;
+                }
+            } else {
+                // For raw_opacity < -5.545, sigmoid(raw_opacity) < 0.003892 < 1/255 strictly.
+                if (!isfinite(raw_opacity) || raw_opacity < -5.545f) {
+                    active = false;
+                } else {
+                    opacity = 1.0f / (1.0f + expf(-raw_opacity));
+                    if (opacity < config::min_alpha_threshold) {
+                        active = false;
+                    }
+                }
             }
 
             if (__ballot_sync(0xffffffffu, active) != 0u) {
@@ -362,73 +481,87 @@ namespace fast_lfs::rasterization::kernels::forward {
                                 extent_y_full = power_threshold_factor * sqrtf(cov2d.z);
                                 if (primitive_depth_planes != nullptr) {
                                     depth_plane = make_float3(inv_depth, 0.0f, 0.0f);
-                                    if constexpr (NATIVE) {
-                                        if constexpr ((NativeLensArg::kSurface && ...)) {
-                                            native::SurfacePlane plane;
-                                            if (surface_depth && native::surface_plane(lens..., projection, mean3d - cam_position[0], rotation, variance, w2c_r1, w2c_r2, w2c_r3, cov2d, make_float4(conic, output_opacity), kernel_size, plane))
-                                                depth_plane = make_float3(inv_depth, plane.slope.x, plane.slope.y);
-                                        }
-                                    } else if (surface_depth) {
-                                        const float3 d_world = mean3d - cam_position[0];
-                                        const float3 d_local = make_float3(
-                                            rotation.m11 * d_world.x + rotation.m21 * d_world.y + rotation.m31 * d_world.z,
-                                            rotation.m12 * d_world.x + rotation.m22 * d_world.y + rotation.m32 * d_world.z,
-                                            rotation.m13 * d_world.x + rotation.m23 * d_world.y + rotation.m33 * d_world.z);
-                                        const float3 inv_var = make_float3(
-                                            1.0f / fmaxf(variance.x, 1e-12f),
-                                            1.0f / fmaxf(variance.y, 1e-12f),
-                                            1.0f / fmaxf(variance.z, 1e-12f));
-                                        const float3 m_local = make_float3(
-                                            inv_var.x * d_local.x,
-                                            inv_var.y * d_local.y,
-                                            inv_var.z * d_local.z);
-                                        const float kappa = dot(d_local, m_local);
-                                        if (isfinite(kappa) && kappa > 1e-20f) {
-                                            const float inv_kappa = 1.0f / kappa;
-                                            const float3 q = make_float3(
-                                                (rotation.m11 * m_local.x + rotation.m12 * m_local.y + rotation.m13 * m_local.z) * inv_kappa,
-                                                (rotation.m21 * m_local.x + rotation.m22 * m_local.y + rotation.m23 * m_local.z) * inv_kappa,
-                                                (rotation.m31 * m_local.x + rotation.m32 * m_local.y + rotation.m33 * m_local.z) * inv_kappa);
-                                            const float2 a_raw = make_float2(
-                                                (w2c_r1.x * q.x + w2c_r1.y * q.y + w2c_r1.z * q.z) / fx,
-                                                (w2c_r2.x * q.x + w2c_r2.y * q.y + w2c_r2.z * q.z) / fy);
-                                            const float2 a_sh = make_float2(
-                                                a_raw.x - kernel_size * (conic.x * a_raw.x + conic.y * a_raw.y),
-                                                a_raw.y - kernel_size * (conic.y * a_raw.x + conic.z * a_raw.y));
-                                            const float quad = cov2d.x * a_sh.x * a_sh.x +
-                                                               2.0f * cov2d.y * a_sh.x * a_sh.y +
-                                                               cov2d.z * a_sh.y * a_sh.y;
-                                            const float rho = power_threshold_factor * depth * sqrtf(fmaxf(quad, 0.0f));
-                                            const float lim = (isfinite(rho) && rho > 0.5f) ? (0.5f / rho) : 1.0f;
-                                            const float2 a_lim = make_float2(lim * a_sh.x, lim * a_sh.y);
-                                            if (isfinite(a_lim.x) && isfinite(a_lim.y)) {
-                                                depth_plane = make_float3(inv_depth, a_lim.x, a_lim.y);
+                                    if constexpr (HAS_AUX) {
+                                        if constexpr (NATIVE) {
+                                            if constexpr ((NativeLensArg::kSurface && ...)) {
+                                                native::SurfacePlane plane;
+                                                if (surface_depth && native::surface_plane(lens..., projection, mean3d - cam_position[0], rotation, variance, w2c_r1, w2c_r2, w2c_r3, cov2d, make_float4(conic, output_opacity), kernel_size, plane))
+                                                    depth_plane = make_float3(inv_depth, plane.slope.x, plane.slope.y);
+                                            }
+                                        } else if (surface_depth) {
+                                            const float3 d_world = mean3d - cam_position[0];
+                                            const float3 d_local = make_float3(
+                                                rotation.m11 * d_world.x + rotation.m21 * d_world.y + rotation.m31 * d_world.z,
+                                                rotation.m12 * d_world.x + rotation.m22 * d_world.y + rotation.m32 * d_world.z,
+                                                rotation.m13 * d_world.x + rotation.m23 * d_world.y + rotation.m33 * d_world.z);
+                                            const float3 inv_var = make_float3(
+                                                1.0f / fmaxf(variance.x, 1e-12f),
+                                                1.0f / fmaxf(variance.y, 1e-12f),
+                                                1.0f / fmaxf(variance.z, 1e-12f));
+                                            const float3 m_local = make_float3(
+                                                inv_var.x * d_local.x,
+                                                inv_var.y * d_local.y,
+                                                inv_var.z * d_local.z);
+                                            const float kappa = dot(d_local, m_local);
+                                            if (isfinite(kappa) && kappa > 1e-20f) {
+                                                const float inv_kappa = 1.0f / kappa;
+                                                const float3 q = make_float3(
+                                                    (rotation.m11 * m_local.x + rotation.m12 * m_local.y + rotation.m13 * m_local.z) * inv_kappa,
+                                                    (rotation.m21 * m_local.x + rotation.m22 * m_local.y + rotation.m23 * m_local.z) * inv_kappa,
+                                                    (rotation.m31 * m_local.x + rotation.m32 * m_local.y + rotation.m33 * m_local.z) * inv_kappa);
+                                                const float2 a_raw = make_float2(
+                                                    (w2c_r1.x * q.x + w2c_r1.y * q.y + w2c_r1.z * q.z) / fx,
+                                                    (w2c_r2.x * q.x + w2c_r2.y * q.y + w2c_r2.z * q.z) / fy);
+                                                const float2 a_sh = make_float2(
+                                                    a_raw.x - kernel_size * (conic.x * a_raw.x + conic.y * a_raw.y),
+                                                    a_raw.y - kernel_size * (conic.y * a_raw.x + conic.z * a_raw.y));
+                                                const float quad = cov2d.x * a_sh.x * a_sh.x +
+                                                                   2.0f * cov2d.y * a_sh.x * a_sh.y +
+                                                                   cov2d.z * a_sh.y * a_sh.y;
+                                                const float rho = power_threshold_factor * depth * sqrtf(fmaxf(quad, 0.0f));
+                                                const float lim = (isfinite(rho) && rho > 0.5f) ? (0.5f / rho) : 1.0f;
+                                                const float2 a_lim = make_float2(lim * a_sh.x, lim * a_sh.y);
+                                                if (isfinite(a_lim.x) && isfinite(a_lim.y)) {
+                                                    depth_plane = make_float3(inv_depth, a_lim.x, a_lim.y);
+                                                }
                                             }
                                         }
                                     }
                                 }
                                 if (max_screen_share != nullptr) {
                                     const float3 campos = cam_position[0];
-                                    screen_share_val = lfs::training::gaussian_screen_share(
-                                        mean3d.x, mean3d.y, mean3d.z,
-                                        campos.x, campos.y, campos.z,
-                                        raw_scale.x, raw_scale.y, raw_scale.z,
-                                        raw_opacity);
+                                    if constexpr (HAS_AUX) {
+                                        screen_share_val = lfs::training::gaussian_screen_share(
+                                            mean3d.x, mean3d.y, mean3d.z,
+                                            campos.x, campos.y, campos.z,
+                                            raw_scale.x, raw_scale.y, raw_scale.z,
+                                            raw_opacity);
+                                    } else {
+                                        const float3 rs_share = raw_scales[primitive_idx];
+                                        const float ro_share = raw_opacities[primitive_idx];
+                                        screen_share_val = lfs::training::gaussian_screen_share(
+                                            mean3d.x, mean3d.y, mean3d.z,
+                                            campos.x, campos.y, campos.z,
+                                            rs_share.x, rs_share.y, rs_share.z,
+                                            ro_share);
+                                    }
                                 }
-                                if (primitive_normals != nullptr) {
-                                    const float3 axis = (variance.x <= variance.y && variance.x <= variance.z)
-                                                            ? make_float3(rotation.m11, rotation.m21, rotation.m31)
-                                                        : (variance.y <= variance.z)
-                                                            ? make_float3(rotation.m12, rotation.m22, rotation.m32)
-                                                            : make_float3(rotation.m13, rotation.m23, rotation.m33);
-                                    const float3 view_dir = mean3d - cam_position[0];
-                                    const float3 normal_world = dot(axis, view_dir) > 0.0f
-                                                                    ? make_float3(-axis.x, -axis.y, -axis.z)
-                                                                    : axis;
-                                    cam_normal = make_float3(
-                                        w2c_r1.x * normal_world.x + w2c_r1.y * normal_world.y + w2c_r1.z * normal_world.z,
-                                        w2c_r2.x * normal_world.x + w2c_r2.y * normal_world.y + w2c_r2.z * normal_world.z,
-                                        w2c_r3.x * normal_world.x + w2c_r3.y * normal_world.y + w2c_r3.z * normal_world.z);
+                                if constexpr (HAS_AUX) {
+                                    if (primitive_normals != nullptr) {
+                                        const float3 axis = (variance.x <= variance.y && variance.x <= variance.z)
+                                                                ? make_float3(rotation.m11, rotation.m21, rotation.m31)
+                                                            : (variance.y <= variance.z)
+                                                                ? make_float3(rotation.m12, rotation.m22, rotation.m32)
+                                                                : make_float3(rotation.m13, rotation.m23, rotation.m33);
+                                        const float3 view_dir = mean3d - cam_position[0];
+                                        const float3 normal_world = dot(axis, view_dir) > 0.0f
+                                                                        ? make_float3(-axis.x, -axis.y, -axis.z)
+                                                                        : axis;
+                                        cam_normal = make_float3(
+                                            w2c_r1.x * normal_world.x + w2c_r1.y * normal_world.y + w2c_r1.z * normal_world.z,
+                                            w2c_r2.x * normal_world.x + w2c_r2.y * normal_world.y + w2c_r2.z * normal_world.z,
+                                            w2c_r3.x * normal_world.x + w2c_r3.y * normal_world.y + w2c_r3.z * normal_world.z);
+                                    }
                                 }
                             }
                         }
@@ -553,26 +686,245 @@ namespace fast_lfs::rasterization::kernels::forward {
             static_cast<ushort>(min(px_max, 65535)),
             static_cast<ushort>(min(py_min, 65535)),
             static_cast<ushort>(min(py_max, 65535)));
-        projected[work_idx].geometry = packed;
-        projected[work_idx].conic_opacity = make_float4(conic, output_opacity);
-        const float3 sh_color = convert_sh_to_color_fast<ACTIVE_SH_BASES, SH_Q16>(
-            sh_coefficients_0, sh_coefficients_rest,
-            mean3d, cam_position[0],
-            primitive_idx, sh_layout_slots,
-            sh_value_bounds, sh_value_n_cells, sh_value_bits);
-        projected[work_idx].color = make_float4(sh_color, 0.0f);
-        // Split views of one photograph share its centre, so squared distance to it orders their common
-        // Gaussians identically under every face rotation, as it orders rays through a fisheye that reach
-        // behind the image plane. depth stays camera Z for perspective projection, the ray distance for a fisheye.
-        const float3 sort_delta = mean3d - cam_position[0];
-        primitive_depth_keys[work_idx] = depth_sort_key(radial_sort ? dot(sort_delta, sort_delta) : depth);
-        primitive_depths[work_idx] = depth;
-        if (primitive_depth_planes != nullptr) {
-            primitive_depth_planes[work_idx] = depth_plane;
+        if constexpr (HAS_AUX) {
+            const float3 sh_color = convert_sh_to_color_fast<ACTIVE_SH_BASES, SH_Q16>(
+                sh_coefficients_0, sh_coefficients_rest,
+                mean3d, cam_position[0],
+                primitive_idx, sh_layout_slots,
+                sh_value_bounds, sh_value_n_cells, sh_value_bits);
+            if constexpr (SPLIT_PROJECTED) {
+                projected_geometry[work_idx] = packed;
+                projected_attrs[work_idx] = ProjectedAttrs{
+                    make_float4(conic, output_opacity),
+                    make_float4(sh_color, depth)};
+            } else {
+                projected[work_idx].geometry = packed;
+                projected[work_idx].conic_opacity = make_float4(conic, output_opacity);
+                projected[work_idx].color = make_float4(sh_color, 0.0f);
+                primitive_depths[work_idx] = depth;
+            }
+            // Split views of one photograph share its centre, so squared distance to it orders their common
+            // Gaussians identically under every face rotation, as it orders rays through a fisheye that reach
+            // behind the image plane. depth stays camera Z for perspective projection, the ray distance for a fisheye.
+            const float3 sort_delta = mean3d - cam_position[0];
+            primitive_depth_keys[work_idx] = depth_sort_key(radial_sort ? dot(sort_delta, sort_delta) : depth);
+            if (primitive_depth_planes != nullptr) {
+                primitive_depth_planes[work_idx] = depth_plane;
+            }
+            if (primitive_normals != nullptr) {
+                primitive_normals[work_idx] = cam_normal;
+            }
+        } else {
+            // Flush geometry/bounds/plane/key stores before SH evaluation so their live ranges
+            // end before convert_sh_to_color_fast consumes registers.
+            if (primitive_depth_planes != nullptr) {
+                primitive_depth_planes[work_idx] = depth_plane;
+            }
+            const float3 sort_delta = mean3d - cam_position[0];
+            primitive_depth_keys[work_idx] = depth_sort_key(radial_sort ? dot(sort_delta, sort_delta) : depth);
+            if constexpr (SPLIT_PROJECTED) {
+                projected_geometry[work_idx] = packed;
+                const float3 sh_color = convert_sh_to_color_fast<ACTIVE_SH_BASES, SH_Q16>(
+                    sh_coefficients_0, sh_coefficients_rest,
+                    mean3d, cam_position[0],
+                    primitive_idx, sh_layout_slots,
+                    sh_value_bounds, sh_value_n_cells, sh_value_bits);
+                projected_attrs[work_idx] = ProjectedAttrs{
+                    make_float4(conic, output_opacity),
+                    make_float4(sh_color, depth)};
+            } else {
+                projected[work_idx].geometry = packed;
+                primitive_depths[work_idx] = depth;
+                const float3 sh_color = convert_sh_to_color_fast<ACTIVE_SH_BASES, SH_Q16>(
+                    sh_coefficients_0, sh_coefficients_rest,
+                    mean3d, cam_position[0],
+                    primitive_idx, sh_layout_slots,
+                    sh_value_bounds, sh_value_n_cells, sh_value_bits);
+                projected[work_idx].conic_opacity = make_float4(conic, output_opacity);
+                projected[work_idx].color = make_float4(sh_color, 0.0f);
+            }
         }
-        if (primitive_normals != nullptr) {
-            primitive_normals[work_idx] = cam_normal;
-        }
+    }
+
+    template <int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>
+    __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_cu(
+        const float3* __restrict__ means,
+        const float3* __restrict__ raw_scales,
+        const float4* __restrict__ raw_rotations,
+        const float* __restrict__ raw_opacities,
+        const float3* __restrict__ sh_coefficients_0,
+        const float4* __restrict__ sh_coefficients_rest,
+        const float2* __restrict__ sh_value_bounds,
+        const uint sh_value_n_cells,
+        const uint sh_value_bits,
+        const float4* __restrict__ w2c,
+        const float3* __restrict__ cam_position,
+        ScanHeader* __restrict__ scan_header,
+        std::uint64_t* __restrict__ scan_tiles,
+        std::uint8_t* __restrict__ active_block_flag,
+        uint* __restrict__ active_block_ids,
+        uint* __restrict__ primitive_work_indices,
+        uint* __restrict__ visible_indices,
+        uint* __restrict__ primitive_depth_keys,
+        float* __restrict__ primitive_depths,
+        float3* __restrict__ primitive_depth_planes,
+        uint* __restrict__ primitive_n_touched_tiles,
+        ushort4* __restrict__ primitive_screen_bounds,
+        ProjectedRecord* __restrict__ projected,
+        float3* __restrict__ primitive_normals,
+        const uint n_primitives,
+        const uint visible_cap,
+        const uint n_blocks,
+        const uint grid_width,
+        const uint grid_height,
+        const uint sh_layout_slots,
+        const float fx,
+        const float fy,
+        const float cx,
+        const float cy,
+        const float clip_left,
+        const float clip_right,
+        const float clip_top,
+        const float clip_bottom,
+        const float near_,
+        const float far_,
+        const bool mip_filter,
+        const float dilation_scale,
+        const bool surface_depth,
+        const bool radial_sort,
+        float* __restrict__ max_screen_share,
+        const NativeLensArg... lens) {
+        preprocess_single_pass_impl<ACTIVE_SH_BASES, SH_Q16, false, true, NativeLensArg...>(
+            means, raw_scales, raw_rotations, raw_opacities, sh_coefficients_0, sh_coefficients_rest,
+            sh_value_bounds, sh_value_n_cells, sh_value_bits, w2c, cam_position,
+            scan_header, scan_tiles, active_block_flag, active_block_ids,
+            primitive_work_indices, visible_indices, primitive_depth_keys, primitive_depths,
+            primitive_depth_planes, primitive_n_touched_tiles, primitive_screen_bounds,
+            projected, nullptr, nullptr, primitive_normals,
+            n_primitives, visible_cap, n_blocks, grid_width, grid_height, sh_layout_slots,
+            fx, fy, cx, cy, clip_left, clip_right, clip_top, clip_bottom,
+            near_, far_, mip_filter, dilation_scale, surface_depth, radial_sort, max_screen_share,
+            lens...);
+    }
+
+    template <int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>
+    __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_split_cu(
+        const float3* __restrict__ means,
+        const float3* __restrict__ raw_scales,
+        const float4* __restrict__ raw_rotations,
+        const float* __restrict__ raw_opacities,
+        const float3* __restrict__ sh_coefficients_0,
+        const float4* __restrict__ sh_coefficients_rest,
+        const float2* __restrict__ sh_value_bounds,
+        const uint sh_value_n_cells,
+        const uint sh_value_bits,
+        const float4* __restrict__ w2c,
+        const float3* __restrict__ cam_position,
+        ScanHeader* __restrict__ scan_header,
+        std::uint64_t* __restrict__ scan_tiles,
+        std::uint8_t* __restrict__ active_block_flag,
+        uint* __restrict__ active_block_ids,
+        uint* __restrict__ primitive_work_indices,
+        uint* __restrict__ visible_indices,
+        uint* __restrict__ primitive_depth_keys,
+        float3* __restrict__ primitive_depth_planes,
+        uint* __restrict__ primitive_n_touched_tiles,
+        ushort4* __restrict__ primitive_screen_bounds,
+        PackedMeanBBox* __restrict__ projected_geometry,
+        ProjectedAttrs* __restrict__ projected_attrs,
+        float3* __restrict__ primitive_normals,
+        const uint n_primitives,
+        const uint visible_cap,
+        const uint n_blocks,
+        const uint grid_width,
+        const uint grid_height,
+        const uint sh_layout_slots,
+        const float fx,
+        const float fy,
+        const float cx,
+        const float cy,
+        const float clip_left,
+        const float clip_right,
+        const float clip_top,
+        const float clip_bottom,
+        const float near_,
+        const float far_,
+        const bool mip_filter,
+        const float dilation_scale,
+        const bool surface_depth,
+        const bool radial_sort,
+        float* __restrict__ max_screen_share,
+        const NativeLensArg... lens) {
+        preprocess_single_pass_impl<ACTIVE_SH_BASES, SH_Q16, true, true, NativeLensArg...>(
+            means, raw_scales, raw_rotations, raw_opacities, sh_coefficients_0, sh_coefficients_rest,
+            sh_value_bounds, sh_value_n_cells, sh_value_bits, w2c, cam_position,
+            scan_header, scan_tiles, active_block_flag, active_block_ids,
+            primitive_work_indices, visible_indices, primitive_depth_keys, nullptr,
+            primitive_depth_planes, primitive_n_touched_tiles, primitive_screen_bounds,
+            nullptr, projected_geometry, projected_attrs, primitive_normals,
+            n_primitives, visible_cap, n_blocks, grid_width, grid_height, sh_layout_slots,
+            fx, fy, cx, cy, clip_left, clip_right, clip_top, clip_bottom,
+            near_, far_, mip_filter, dilation_scale, surface_depth, radial_sort, max_screen_share,
+            lens...);
+    }
+
+    // Specialized hot Pinhole RGB/center-depth entry point (no surface-depth plane or camera normals):
+    // compiles to 64 regs with 0 B stack and 0/0 local-memory spills at 4 blocks/SM.
+    template <int ACTIVE_SH_BASES, bool SH_Q16>
+    __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_split_fast_cu(
+        const float3* __restrict__ means,
+        const float3* __restrict__ raw_scales,
+        const float4* __restrict__ raw_rotations,
+        const float* __restrict__ raw_opacities,
+        const float3* __restrict__ sh_coefficients_0,
+        const float4* __restrict__ sh_coefficients_rest,
+        const float2* __restrict__ sh_value_bounds,
+        const uint sh_value_n_cells,
+        const uint sh_value_bits,
+        const float4* __restrict__ w2c,
+        const float3* __restrict__ cam_position,
+        ScanHeader* __restrict__ scan_header,
+        std::uint64_t* __restrict__ scan_tiles,
+        std::uint8_t* __restrict__ active_block_flag,
+        uint* __restrict__ active_block_ids,
+        uint* __restrict__ primitive_work_indices,
+        uint* __restrict__ visible_indices,
+        uint* __restrict__ primitive_depth_keys,
+        float3* __restrict__ primitive_depth_planes,
+        uint* __restrict__ primitive_n_touched_tiles,
+        ushort4* __restrict__ primitive_screen_bounds,
+        PackedMeanBBox* __restrict__ projected_geometry,
+        ProjectedAttrs* __restrict__ projected_attrs,
+        const uint n_primitives,
+        const uint visible_cap,
+        const uint n_blocks,
+        const uint grid_width,
+        const uint grid_height,
+        const uint sh_layout_slots,
+        const float fx,
+        const float fy,
+        const float cx,
+        const float cy,
+        const float clip_left,
+        const float clip_right,
+        const float clip_top,
+        const float clip_bottom,
+        const float near_,
+        const float far_,
+        const bool mip_filter,
+        const float dilation_scale,
+        const bool radial_sort,
+        float* __restrict__ max_screen_share) {
+        preprocess_single_pass_impl<ACTIVE_SH_BASES, SH_Q16, true, false>(
+            means, raw_scales, raw_rotations, raw_opacities, sh_coefficients_0, sh_coefficients_rest,
+            sh_value_bounds, sh_value_n_cells, sh_value_bits, w2c, cam_position,
+            scan_header, scan_tiles, active_block_flag, active_block_ids,
+            primitive_work_indices, visible_indices, primitive_depth_keys, nullptr,
+            primitive_depth_planes, primitive_n_touched_tiles, primitive_screen_bounds,
+            nullptr, projected_geometry, projected_attrs, nullptr,
+            n_primitives, visible_cap, n_blocks, grid_width, grid_height, sh_layout_slots,
+            fx, fy, cx, cy, clip_left, clip_right, clip_top, clip_bottom,
+            near_, far_, mip_filter, dilation_scale, false, radial_sort, max_screen_share);
     }
 
     template <bool NATIVE, typename Key>
@@ -601,9 +953,13 @@ namespace fast_lfs::rasterization::kernels::forward {
 
     // Long-tail primitives: 32 lanes cooperate over rows of one source lane
     // at a time. Isolated so the serial emit path does not inherit its
-    // register footprint.
+    // register footprint; force-inlined under -rdc=true for launch-bound portability.
     template <bool NATIVE, typename Key>
+#if defined(__CUDACC_RDC__)
+    __device__ __forceinline__ void create_instances_coop_warp(
+#else
     __device__ __noinline__ void create_instances_coop_warp(
+#endif
         const bool active,
         const uint n_scan,
         const uint scan0,
@@ -692,13 +1048,15 @@ namespace fast_lfs::rasterization::kernels::forward {
     }
 
     // based on https://github.com/r4dl/StopThePop-Rasterization/blob/d8cad09919ff49b11be3d693d1e71fa792f559bb/cuda_rasterizer/stopthepop/stopthepop_common.cuh#L325
-    template <typename Key, bool DepthOrdered, bool NATIVE>
+    template <typename Key, bool DepthOrdered, bool NATIVE, bool SPLIT_PROJECTED = false, bool EMIT_WORK_IDX = false>
     __device__ __forceinline__ void create_instances(
         const uint* __restrict__ primitive_n_touched_tiles,
         const uint* __restrict__ primitive_offsets,
         const uint* __restrict__ primitive_depth_keys,
         const ushort4* __restrict__ primitive_screen_bounds,
         const ProjectedRecord* __restrict__ projected,
+        const PackedMeanBBox* __restrict__ projected_geometry,
+        const ProjectedAttrs* __restrict__ projected_attrs,
         const uint* __restrict__ visible_primitive_indices,
         const uint* __restrict__ depth_work_order,
         Key* __restrict__ instance_keys,
@@ -716,7 +1074,7 @@ namespace fast_lfs::rasterization::kernels::forward {
         }
 
         const uint work_idx = DepthOrdered ? depth_work_order[idx] : idx;
-        const uint primitive_idx = active ? visible_primitive_indices[work_idx] : 0u;
+        const uint emitted_idx = EMIT_WORK_IDX ? work_idx : (active ? visible_primitive_indices[work_idx] : 0u);
         const uint n_touched_tiles = active ? primitive_n_touched_tiles[work_idx] : 0u;
         active = active && n_touched_tiles > 0u;
 
@@ -734,7 +1092,7 @@ namespace fast_lfs::rasterization::kernels::forward {
             report_forward_status(
                 status,
                 kFastGSForwardStatusSortCapacityOverflow,
-                primitive_idx,
+                emitted_idx,
                 0,
                 write_offset_end_raw,
                 diagnostic_bounds,
@@ -761,27 +1119,27 @@ namespace fast_lfs::rasterization::kernels::forward {
         const bool full_box = active && (n_touched_tiles == box_area) && (n_scan < 32u);
 
         // Fast path: when every active lane's ellipse covers its entire tile bounding box,
-        // emit the box directly without loading projected[work_idx] or running logf/sqrtf.
+        // emit the box directly without loading projected attributes or running logf/sqrtf.
         // A full count also proves that every tile of the box is active, so the full-box
         // emits skip the support bitset.
         if (__ballot_sync(0xffffffffu, active && !full_box) == 0u) {
             if (active) {
                 for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
                     emit_ellipse_tile_span<false>(
-                        make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
+                        make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, emitted_idx,
                         current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, NativeLensTiles{});
                 }
                 if (current_write_offset != write_offset_end) {
                     if constexpr (NATIVE) {
                         for (uint slot = current_write_offset; slot < write_offset_end; ++slot) {
                             instance_keys[slot] = make_instance_key<Key>(~0u, depth_key);
-                            instance_primitive_indices[slot] = primitive_idx;
+                            instance_primitive_indices[slot] = emitted_idx;
                         }
                     }
                     report_forward_status(
                         status,
                         kFastGSForwardStatusInstanceWriteMismatch,
-                        primitive_idx,
+                        emitted_idx,
                         0,
                         current_write_offset,
                         diagnostic_bounds,
@@ -793,77 +1151,62 @@ namespace fast_lfs::rasterization::kernels::forward {
         }
 
         const bool load_ellipse = active && !full_box;
-        const float2 mean2d_shifted = load_ellipse ? projected[work_idx].geometry.mean2d - 0.5f : make_float2(0.0f, 0.0f);
-        const float4 conic_opacity_loaded = load_ellipse ? projected[work_idx].conic_opacity : make_float4(0.0f, 0.0f, 0.0f, config::min_alpha_threshold);
+        float2 mean2d_shifted = make_float2(0.0f, 0.0f);
+        float4 conic_opacity_loaded = make_float4(0.0f, 0.0f, 0.0f, config::min_alpha_threshold);
+        if (load_ellipse) {
+            if constexpr (SPLIT_PROJECTED) {
+                mean2d_shifted = projected_geometry[work_idx].mean2d - 0.5f;
+                conic_opacity_loaded = projected_attrs[work_idx].conic_opacity;
+            } else {
+                mean2d_shifted = projected[work_idx].geometry.mean2d - 0.5f;
+                conic_opacity_loaded = projected[work_idx].conic_opacity;
+            }
+        }
         const float3 conic = make_float3(conic_opacity_loaded);
         const float power_threshold_precomputed = load_ellipse ? logf(conic_opacity_loaded.w * config::min_alpha_threshold_rcp) : 0.0f;
         const float radius_sq = 2.0f * power_threshold_precomputed;
 
+        const bool long_scan = load_ellipse && (n_scan >= 32u);
         const uint max_scan = lfs::core::warp_ops::warp_reduce_max(n_scan);
 
-        if (max_scan < 32u) {
-            if (active) {
-                if (full_box) {
-                    for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
-                        emit_ellipse_tile_span<false>(
-                            make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, NativeLensTiles{});
-                    }
-                } else {
-                    for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
-                        const uint2 span = ellipse_touched_tile_span(
-                            conic, radius_sq, mean2d_shifted, scan_along_x, scan_index, cross0, cross1);
-                        emit_ellipse_tile_span<NATIVE>(
-                            span, scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
-                            current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
-                    }
-                }
-                if (current_write_offset != write_offset_end) {
-                    if constexpr (NATIVE) {
-                        for (uint slot = current_write_offset; slot < write_offset_end; ++slot) {
-                            instance_keys[slot] = make_instance_key<Key>(~0u, depth_key);
-                            instance_primitive_indices[slot] = primitive_idx;
-                        }
-                    }
-                    report_forward_status(
-                        status,
-                        kFastGSForwardStatusInstanceWriteMismatch,
-                        primitive_idx,
-                        0,
-                        current_write_offset,
-                        diagnostic_bounds,
-                        write_offset_end,
-                        current_write_offset);
-                }
-            }
-        } else {
+        if (active && !long_scan) {
             if (full_box) {
                 for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
                     emit_ellipse_tile_span<false>(
-                        make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, primitive_idx,
+                        make_uint2(cross0, cross1), scan_index, scan_along_x, grid_width, depth_key, emitted_idx,
                         current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, NativeLensTiles{});
                 }
-                if (current_write_offset != write_offset_end) {
-                    if constexpr (NATIVE) {
-                        for (uint slot = current_write_offset; slot < write_offset_end; ++slot) {
-                            instance_keys[slot] = make_instance_key<Key>(~0u, depth_key);
-                            instance_primitive_indices[slot] = primitive_idx;
-                        }
-                    }
-                    report_forward_status(
-                        status,
-                        kFastGSForwardStatusInstanceWriteMismatch,
-                        primitive_idx,
-                        0,
-                        current_write_offset,
-                        diagnostic_bounds,
-                        write_offset_end,
-                        current_write_offset);
+            } else {
+                for (uint scan_index = scan0; scan_index < scan1 && current_write_offset < write_offset_end; scan_index++) {
+                    const uint2 span = ellipse_touched_tile_span(
+                        conic, radius_sq, mean2d_shifted, scan_along_x, scan_index, cross0, cross1);
+                    emit_ellipse_tile_span<NATIVE>(
+                        span, scan_index, scan_along_x, grid_width, depth_key, emitted_idx,
+                        current_write_offset, write_offset_end, instance_keys, instance_primitive_indices, tiles);
                 }
             }
+            if (current_write_offset != write_offset_end) {
+                if constexpr (NATIVE) {
+                    for (uint slot = current_write_offset; slot < write_offset_end; ++slot) {
+                        instance_keys[slot] = make_instance_key<Key>(~0u, depth_key);
+                        instance_primitive_indices[slot] = emitted_idx;
+                    }
+                }
+                report_forward_status(
+                    status,
+                    kFastGSForwardStatusInstanceWriteMismatch,
+                    emitted_idx,
+                    0,
+                    current_write_offset,
+                    diagnostic_bounds,
+                    write_offset_end,
+                    current_write_offset);
+            }
+        }
+        if (max_scan >= 32u) {
             create_instances_coop_warp<NATIVE>(
-                load_ellipse, load_ellipse ? n_scan : 0u, scan0, cross0, cross1, write_offset_end, current_write_offset,
-                primitive_idx, depth_key, scan_along_x, mean2d_shifted, conic, radius_sq,
+                long_scan, long_scan ? n_scan : 0u, scan0, cross0, cross1, write_offset_end, current_write_offset,
+                emitted_idx, depth_key, scan_along_x, mean2d_shifted, conic, radius_sq,
                 grid_width, diagnostic_bounds, instance_keys, instance_primitive_indices, status, tiles);
         }
     }
@@ -883,8 +1226,9 @@ namespace fast_lfs::rasterization::kernels::forward {
         const uint grid_width,
         const uint n_visible,
         const uint max_instances) {
-        create_instances<Key, DepthOrdered, false>(
-            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds, projected,
+        create_instances<Key, DepthOrdered, false, false, false>(
+            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds,
+            projected, nullptr, nullptr,
             visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
             n_visible, max_instances, {});
     }
@@ -904,8 +1248,55 @@ namespace fast_lfs::rasterization::kernels::forward {
         const uint grid_width,
         const uint n_visible,
         const uint max_instances, NativeLensTiles tiles) {
-        create_instances<Key, DepthOrdered, true>(
-            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds, projected,
+        create_instances<Key, DepthOrdered, true, false, false>(
+            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds,
+            projected, nullptr, nullptr,
+            visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
+            n_visible, max_instances, tiles);
+    }
+
+    template <typename Key, bool DepthOrdered, bool EmitWorkIdx>
+    __global__ void create_instances_split_cu(
+        const uint* __restrict__ primitive_n_touched_tiles,
+        const uint* __restrict__ primitive_offsets,
+        const uint* __restrict__ primitive_depth_keys,
+        const ushort4* __restrict__ primitive_screen_bounds,
+        const PackedMeanBBox* __restrict__ projected_geometry,
+        const ProjectedAttrs* __restrict__ projected_attrs,
+        const uint* __restrict__ visible_primitive_indices,
+        const uint* __restrict__ depth_work_order,
+        Key* __restrict__ instance_keys,
+        uint* __restrict__ instance_primitive_indices,
+        FastGSForwardStatus* __restrict__ status,
+        const uint grid_width,
+        const uint n_visible,
+        const uint max_instances) {
+        create_instances<Key, DepthOrdered, false, true, EmitWorkIdx>(
+            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds,
+            nullptr, projected_geometry, projected_attrs,
+            visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
+            n_visible, max_instances, {});
+    }
+
+    template <typename Key, bool DepthOrdered, bool EmitWorkIdx>
+    __global__ void create_instances_split_cu(
+        const uint* __restrict__ primitive_n_touched_tiles,
+        const uint* __restrict__ primitive_offsets,
+        const uint* __restrict__ primitive_depth_keys,
+        const ushort4* __restrict__ primitive_screen_bounds,
+        const PackedMeanBBox* __restrict__ projected_geometry,
+        const ProjectedAttrs* __restrict__ projected_attrs,
+        const uint* __restrict__ visible_primitive_indices,
+        const uint* __restrict__ depth_work_order,
+        Key* __restrict__ instance_keys,
+        uint* __restrict__ instance_primitive_indices,
+        FastGSForwardStatus* __restrict__ status,
+        const uint grid_width,
+        const uint n_visible,
+        const uint max_instances, NativeLensTiles tiles) {
+        create_instances<Key, DepthOrdered, true, true, EmitWorkIdx>(
+            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds,
+            nullptr, projected_geometry, projected_attrs,
             visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
             n_visible, max_instances, tiles);
     }
@@ -938,7 +1329,8 @@ namespace fast_lfs::rasterization::kernels::forward {
         unsigned char* __restrict__ contributor_masks,
         uint* __restrict__ contributor_positions,
         const uint* __restrict__ primitive_work_indices,
-        const ProjectedRecord* __restrict__ projected,
+        const PackedMeanBBox* __restrict__ projected_geometry,
+        const ProjectedAttrs* __restrict__ projected_attrs,
         const float3* __restrict__ primitive_depth_planes,
         const float3* __restrict__ primitive_normals,
         float* __restrict__ image,
@@ -1010,8 +1402,8 @@ namespace fast_lfs::rasterization::kernels::forward {
                     const uint primitive_idx = instance_primitive_indices[fetch_idx];
                     collected_ids[thread_rank] = primitive_idx;
                     const uint work_idx = primitive_work_indices[primitive_idx];
-                    const ProjectedRecord record = projected[work_idx];
-                    const ushort4 bb = record.geometry.pixel_bbox;
+                    const PackedMeanBBox geom = projected_geometry[work_idx];
+                    const ushort4 bb = geom.pixel_bbox;
 #pragma unroll
                     for (uint band = 0u; band < 4u; ++band) {
                         const uint y0 = origin_y + band * 4u;
@@ -1022,15 +1414,18 @@ namespace fast_lfs::rasterization::kernels::forward {
                                 regions |= 2u << (2u * band);
                         }
                     }
-                    collected_mean2d[thread_rank] = record.geometry.mean2d;
-                    collected_conic_opacity[thread_rank] =
-                        make_float4(base2_conic(make_float3(record.conic_opacity)), record.conic_opacity.w);
-                    collected_color[thread_rank] =
-                        fminf(fmaxf(make_float3(record.color), 0.0f), config::max_blend_color);
-                    if constexpr (kRenderDepth)
-                        collected_depth_plane[thread_rank] = primitive_depth_planes[work_idx];
-                    if constexpr (kRenderNormal)
-                        collected_normal[thread_rank] = primitive_normals[work_idx];
+                    if (regions != 0u || warp_cull_mode == 1) {
+                        const ProjectedAttrs attrs = projected_attrs[work_idx];
+                        collected_mean2d[thread_rank] = geom.mean2d;
+                        collected_conic_opacity[thread_rank] =
+                            make_float4(base2_conic(make_float3(attrs.conic_opacity)), attrs.conic_opacity.w);
+                        collected_color[thread_rank] =
+                            fminf(fmaxf(make_float3(attrs.color_depth), 0.0f), config::max_blend_color);
+                        if constexpr (kRenderDepth)
+                            collected_depth_plane[thread_rank] = primitive_depth_planes[work_idx];
+                        if constexpr (kRenderNormal)
+                            collected_normal[thread_rank] = primitive_normals[work_idx];
+                    }
                 }
                 collected_regions[thread_rank] = static_cast<unsigned char>(regions);
             }
@@ -1054,41 +1449,35 @@ namespace fast_lfs::rasterization::kernels::forward {
                     const int k = __ffs(mine) - 1;
                     mine &= mine - 1;
                     const int j = j_base + k;
-                    const float4 conic_opacity = collected_conic_opacity[j];
-                    const float3 conic = make_float3(conic_opacity);
-                    const float2 mean2d = collected_mean2d[j];
-                    const float3 splat_color = collected_color[j];
-                    float3 splat_plane = make_float3(0.0f, 0.0f, 0.0f);
-                    if constexpr (kRenderDepth)
-                        splat_plane = collected_depth_plane[j];
-                    float3 splat_normal = make_float3(0.0f);
-                    if constexpr (kRenderNormal)
-                        splat_normal = collected_normal[j];
-
-                    const bool live = !transmittance_complete(transmittance);
-                    const AlphaColumn column = AlphaColumn::at(conic, conic_opacity.w, mean2d.x - center_x);
-                    const float dy = (mean2d.y - center_y_pair) - dy_row_off;
-                    const float unclamped = live ? column.alpha(conic.z, dy) : 0.0f;
-                    const bool accepted = live && alpha_accepted(unclamped);
-                    const float alpha = accepted ? clamped_alpha(unclamped) : 0.0f;
-                    const float magnitude = transmittance_magnitude(transmittance);
-                    const float weight = magnitude * alpha;
-                    color += weight * splat_color;
-                    if constexpr (kRenderDepth) {
-                        const float inv_z = splat_plane.x +
-                                            splat_plane.y * (center_x - mean2d.x) +
-                                            splat_plane.z * (-dy);
-                        const float splat_depth = accepted ? (1.0f / fmaxf(inv_z, 0.25f * splat_plane.x)) : 0.0f;
-                        depth += weight * splat_depth;
+                    if (!transmittance_complete(transmittance)) {
+                        const float4 conic_opacity = collected_conic_opacity[j];
+                        const float3 conic = make_float3(conic_opacity);
+                        const float2 mean2d = collected_mean2d[j];
+                        const AlphaColumn column = AlphaColumn::at(conic, conic_opacity.w, mean2d.x - center_x);
+                        const float dy = (mean2d.y - center_y_pair) - dy_row_off;
+                        const float unclamped = column.alpha(conic.z, dy);
+                        if (alpha_accepted(unclamped)) {
+                            const float alpha = clamped_alpha(unclamped);
+                            const float magnitude = transmittance_magnitude(transmittance);
+                            const float weight = magnitude * alpha;
+                            color += weight * collected_color[j];
+                            if constexpr (kRenderDepth) {
+                                const float3 splat_plane = collected_depth_plane[j];
+                                const float inv_z = splat_plane.x +
+                                                    splat_plane.y * (center_x - mean2d.x) +
+                                                    splat_plane.z * (-dy);
+                                const float splat_depth = 1.0f / fmaxf(inv_z, 0.25f * splat_plane.x);
+                                depth += weight * splat_depth;
+                            }
+                            if constexpr (kRenderNormal)
+                                normal += weight * collected_normal[j];
+                            const float after = magnitude * (1.0f - alpha);
+                            const bool complete = after < config::transmittance_threshold;
+                            transmittance = signed_transmittance(after, complete);
+                            contributions = static_cast<uint>(batch_base + j + 1);
+                            blended |= (1u << k);
+                        }
                     }
-                    if constexpr (kRenderNormal)
-                        normal += weight * splat_normal;
-                    const float after = magnitude * (1.0f - alpha);
-                    const bool complete = transmittance_complete(transmittance) ||
-                                          (accepted && after < config::transmittance_threshold);
-                    transmittance = signed_transmittance(after, complete);
-                    contributions = accepted ? static_cast<uint>(batch_base + j + 1) : contributions;
-                    blended |= accepted ? (1u << k) : 0u;
                 }
                 __syncwarp();
 #pragma unroll
@@ -1171,16 +1560,16 @@ namespace fast_lfs::rasterization::kernels::forward {
 
     // Front-to-back RGB blend split into four 64-thread quadrants per 16x16 tile: each
     // CTA owns one 16x4 band (two 8x4 warps), exits as soon as its own 64 pixels are
-    // complete, and leaves the tile instance list uncompacted. Per-instance coverage
-    // bits are OR-ed into contributor_masks (zeroed by the caller), so the entry index
-    // is the instance's original position and no position array is needed.
+    // complete, and leaves the tile instance list uncompacted. Consumes work_idx
+    // directly, checks 16x4 band overlap on PackedMeanBBox (16B) before loading
+    // ProjectedAttrs (32B), and defers color loads into accepted fragments.
     static __global__ void __launch_bounds__(64, 20) blend_quadrant_cu(
         const uint2* __restrict__ tile_instance_ranges,
         const uint* __restrict__ tile_order,
-        const uint* __restrict__ instance_primitive_indices,
+        const uint* __restrict__ instance_work_indices,
         unsigned char* __restrict__ contributor_masks,
-        const uint* __restrict__ primitive_work_indices,
-        const ProjectedRecord* __restrict__ projected,
+        const PackedMeanBBox* __restrict__ projected_geometry,
+        const ProjectedAttrs* __restrict__ projected_attrs,
         float* __restrict__ image,
         float* __restrict__ alpha_map,
         uint* __restrict__ tile_n_contributions,
@@ -1235,21 +1624,23 @@ namespace fast_lfs::rasterization::kernels::forward {
             {
                 unsigned regions = 0u;
                 if (fetch_idx < static_cast<int>(tile_range.y)) {
-                    const uint primitive_idx = instance_primitive_indices[fetch_idx];
-                    const uint work_idx = primitive_work_indices[primitive_idx];
-                    const ProjectedRecord record = projected[work_idx];
-                    const ushort4 bb = record.geometry.pixel_bbox;
+                    const uint work_idx = instance_work_indices[fetch_idx];
+                    const PackedMeanBBox geom = projected_geometry[work_idx];
+                    const ushort4 bb = geom.pixel_bbox;
                     if (static_cast<uint>(bb.z) < band_y0 + 4u && static_cast<uint>(bb.w) > band_y0) {
                         if (static_cast<uint>(bb.x) < origin_x + 8u && static_cast<uint>(bb.y) > origin_x)
                             regions |= 1u;
                         if (static_cast<uint>(bb.x) < origin_x + 16u && static_cast<uint>(bb.y) > origin_x + 8u)
                             regions |= 2u;
                     }
-                    collected_mean2d[thread_rank] = record.geometry.mean2d;
-                    collected_conic_opacity[thread_rank] =
-                        make_float4(base2_conic(make_float3(record.conic_opacity)), record.conic_opacity.w);
-                    collected_color[thread_rank] =
-                        fminf(fmaxf(make_float3(record.color), 0.0f), config::max_blend_color);
+                    if (regions != 0u) {
+                        const ProjectedAttrs attrs = projected_attrs[work_idx];
+                        collected_mean2d[thread_rank] = geom.mean2d;
+                        collected_conic_opacity[thread_rank] =
+                            make_float4(base2_conic(make_float3(attrs.conic_opacity)), attrs.conic_opacity.w);
+                        collected_color[thread_rank] =
+                            fminf(fmaxf(make_float3(attrs.color_depth), 0.0f), config::max_blend_color);
+                    }
                 }
                 collected_regions[thread_rank] = static_cast<unsigned char>(regions);
             }
@@ -1271,25 +1662,30 @@ namespace fast_lfs::rasterization::kernels::forward {
                         mine &= mine - 1;
                         const int j = j_base + k;
                         const float4 conic_opacity = collected_conic_opacity[j];
-                        const float3 conic = make_float3(conic_opacity);
                         const float2 mean2d = collected_mean2d[j];
-                        const float3 splat_color = collected_color[j];
-
-                        const bool live = !transmittance_complete(transmittance);
+                        const bool active_lane = !transmittance_complete(transmittance);
+                        const float3 conic = make_float3(conic_opacity);
                         const AlphaColumn column = AlphaColumn::at(conic, conic_opacity.w, mean2d.x - center_x);
                         const float dy = (mean2d.y - center_y_pair) - dy_row_off;
-                        const float unclamped = live ? column.alpha(conic.z, dy) : 0.0f;
-                        const bool accepted = live && alpha_accepted(unclamped);
-                        const float alpha = accepted ? clamped_alpha(unclamped) : 0.0f;
-                        const float magnitude = transmittance_magnitude(transmittance);
-                        const float weight = magnitude * alpha;
-                        color += weight * splat_color;
-                        const float after = magnitude * (1.0f - alpha);
-                        const bool complete = transmittance_complete(transmittance) ||
-                                              (accepted && after < config::transmittance_threshold);
-                        transmittance = signed_transmittance(after, complete);
-                        contributions = accepted ? static_cast<uint>(batch_base + j + 1) : contributions;
-                        blended |= accepted ? (1u << k) : 0u;
+                        const float power = __fmaf_rn(__fmaf_rn(conic.z, dy, column.slope), dy, column.constant);
+                        // For opacity <= 1, power < -8 guarantees opacity * exp2(power) < 1/256 < 1/255.
+                        const bool maybe = active_lane && (power >= -8.0f || conic_opacity.w > 1.0f);
+                        if (__any_sync(0xffffffffu, maybe)) {
+                            if (maybe) {
+                                const float unclamped = __fmul_rn(column.opacity, exp2_approx(power));
+                                if (alpha_accepted(unclamped)) {
+                                    const float alpha = clamped_alpha(unclamped);
+                                    const float magnitude = transmittance_magnitude(transmittance);
+                                    const float weight = magnitude * alpha;
+                                    color += weight * collected_color[j];
+                                    const float after = magnitude * (1.0f - alpha);
+                                    const bool complete = after < config::transmittance_threshold;
+                                    transmittance = signed_transmittance(after, complete);
+                                    contributions = static_cast<uint>(batch_base + j + 1);
+                                    blended |= (1u << k);
+                                }
+                            }
+                        }
                     }
                     __syncwarp();
 #if __CUDA_ARCH__ >= 800
@@ -1350,10 +1746,10 @@ namespace fast_lfs::rasterization::kernels::forward {
     static __global__ void __launch_bounds__(64, 16) blend_quadrant_depth_cu(
         const uint2* __restrict__ tile_instance_ranges,
         const uint* __restrict__ tile_order,
-        const uint* __restrict__ instance_primitive_indices,
+        const uint* __restrict__ instance_work_indices,
         unsigned char* __restrict__ contributor_masks,
-        const uint* __restrict__ primitive_work_indices,
-        const ProjectedRecord* __restrict__ projected,
+        const PackedMeanBBox* __restrict__ projected_geometry,
+        const ProjectedAttrs* __restrict__ projected_attrs,
         const float3* __restrict__ primitive_depth_planes,
         float* __restrict__ image,
         float* __restrict__ alpha_map,
@@ -1412,22 +1808,24 @@ namespace fast_lfs::rasterization::kernels::forward {
             {
                 unsigned regions = 0u;
                 if (fetch_idx < static_cast<int>(tile_range.y)) {
-                    const uint primitive_idx = instance_primitive_indices[fetch_idx];
-                    const uint work_idx = primitive_work_indices[primitive_idx];
-                    const ProjectedRecord record = projected[work_idx];
-                    const ushort4 bb = record.geometry.pixel_bbox;
+                    const uint work_idx = instance_work_indices[fetch_idx];
+                    const PackedMeanBBox geom = projected_geometry[work_idx];
+                    const ushort4 bb = geom.pixel_bbox;
                     if (static_cast<uint>(bb.z) < band_y0 + 4u && static_cast<uint>(bb.w) > band_y0) {
                         if (static_cast<uint>(bb.x) < origin_x + 8u && static_cast<uint>(bb.y) > origin_x)
                             regions |= 1u;
                         if (static_cast<uint>(bb.x) < origin_x + 16u && static_cast<uint>(bb.y) > origin_x + 8u)
                             regions |= 2u;
                     }
-                    collected_mean2d[thread_rank] = record.geometry.mean2d;
-                    collected_conic_opacity[thread_rank] =
-                        make_float4(base2_conic(make_float3(record.conic_opacity)), record.conic_opacity.w);
-                    collected_color[thread_rank] =
-                        fminf(fmaxf(make_float3(record.color), 0.0f), config::max_blend_color);
-                    collected_depth_plane[thread_rank] = primitive_depth_planes[work_idx];
+                    if (regions != 0u) {
+                        const ProjectedAttrs attrs = projected_attrs[work_idx];
+                        collected_mean2d[thread_rank] = geom.mean2d;
+                        collected_conic_opacity[thread_rank] =
+                            make_float4(base2_conic(make_float3(attrs.conic_opacity)), attrs.conic_opacity.w);
+                        collected_color[thread_rank] =
+                            fminf(fmaxf(make_float3(attrs.color_depth), 0.0f), config::max_blend_color);
+                        collected_depth_plane[thread_rank] = primitive_depth_planes[work_idx];
+                    }
                 }
                 collected_regions[thread_rank] = static_cast<unsigned char>(regions);
             }
@@ -1449,31 +1847,35 @@ namespace fast_lfs::rasterization::kernels::forward {
                         mine &= mine - 1;
                         const int j = j_base + k;
                         const float4 conic_opacity = collected_conic_opacity[j];
-                        const float3 conic = make_float3(conic_opacity);
                         const float2 mean2d = collected_mean2d[j];
-                        const float3 splat_color = collected_color[j];
-                        const float3 splat_plane = collected_depth_plane[j];
-
-                        const bool live = !transmittance_complete(transmittance);
+                        const bool active_lane = !transmittance_complete(transmittance);
+                        const float3 conic = make_float3(conic_opacity);
                         const AlphaColumn column = AlphaColumn::at(conic, conic_opacity.w, mean2d.x - center_x);
                         const float dy = (mean2d.y - center_y_pair) - dy_row_off;
-                        const float unclamped = live ? column.alpha(conic.z, dy) : 0.0f;
-                        const bool accepted = live && alpha_accepted(unclamped);
-                        const float alpha = accepted ? clamped_alpha(unclamped) : 0.0f;
-                        const float magnitude = transmittance_magnitude(transmittance);
-                        const float weight = magnitude * alpha;
-                        color += weight * splat_color;
-                        const float inv_z = splat_plane.x +
-                                            splat_plane.y * (center_x - mean2d.x) +
-                                            splat_plane.z * (-dy);
-                        const float splat_depth = accepted ? (1.0f / fmaxf(inv_z, 0.25f * splat_plane.x)) : 0.0f;
-                        depth += weight * splat_depth;
-                        const float after = magnitude * (1.0f - alpha);
-                        const bool complete = transmittance_complete(transmittance) ||
-                                              (accepted && after < config::transmittance_threshold);
-                        transmittance = signed_transmittance(after, complete);
-                        contributions = accepted ? static_cast<uint>(batch_base + j + 1) : contributions;
-                        blended |= accepted ? (1u << k) : 0u;
+                        const float power = __fmaf_rn(__fmaf_rn(conic.z, dy, column.slope), dy, column.constant);
+                        const bool maybe = active_lane && (power >= -8.0f || conic_opacity.w > 1.0f);
+                        if (__any_sync(0xffffffffu, maybe)) {
+                            if (maybe) {
+                                const float unclamped = __fmul_rn(column.opacity, exp2_approx(power));
+                                if (alpha_accepted(unclamped)) {
+                                    const float alpha = clamped_alpha(unclamped);
+                                    const float magnitude = transmittance_magnitude(transmittance);
+                                    const float weight = magnitude * alpha;
+                                    color += weight * collected_color[j];
+                                    const float3 splat_plane = collected_depth_plane[j];
+                                    const float inv_z = splat_plane.x +
+                                                        splat_plane.y * (center_x - mean2d.x) +
+                                                        splat_plane.z * (-dy);
+                                    const float splat_depth = 1.0f / fmaxf(inv_z, 0.25f * splat_plane.x);
+                                    depth += weight * splat_depth;
+                                    const float after = magnitude * (1.0f - alpha);
+                                    const bool complete = after < config::transmittance_threshold;
+                                    transmittance = signed_transmittance(after, complete);
+                                    contributions = static_cast<uint>(batch_base + j + 1);
+                                    blended |= (1u << k);
+                                }
+                            }
+                        }
                     }
                     __syncwarp();
 #if __CUDA_ARCH__ >= 800

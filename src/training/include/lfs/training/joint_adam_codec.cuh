@@ -53,12 +53,13 @@ namespace lfs::training::joint_adam {
                                                   const float4 mm) {
             float u_q, s_q;
             if constexpr (BITS == 16) {
-                const auto* p = reinterpret_cast<const uint16_t*>(packed);
-                u_q = static_cast<float>(p[idx * 2 + 0]);
-                s_q = static_cast<float>(p[idx * 2 + 1]);
+                const uint32_t word = reinterpret_cast<const uint32_t*>(packed)[idx];
+                u_q = static_cast<float>(word & 0xffffu);
+                s_q = static_cast<float>(word >> 16u);
             } else {
-                u_q = static_cast<float>(packed[idx * 2 + 0]);
-                s_q = static_cast<float>(packed[idx * 2 + 1]);
+                const uint16_t word = reinterpret_cast<const uint16_t*>(packed)[idx];
+                u_q = static_cast<float>(word & 0xffu);
+                s_q = static_cast<float>(word >> 8u);
             }
             return make_float2(mm.x + (mm.y - mm.x) * (u_q * kInvQMax),
                                mm.z + (mm.w - mm.z) * (s_q * kInvQMax));
@@ -89,12 +90,13 @@ namespace lfs::training::joint_adam {
             const float u_qf = fminf(fmaxf(roundf(kQMax * (u_val - umin) * inv_u_range), 0.0f), kQMax);
             const float s_qf = fminf(fmaxf(roundf(kQMax * (log_s_val - smin) * inv_s_range), 0.0f), kQMax);
             if constexpr (BITS == 16) {
-                auto* p = reinterpret_cast<uint16_t*>(packed);
-                p[idx * 2 + 0] = static_cast<uint16_t>(u_qf);
-                p[idx * 2 + 1] = static_cast<uint16_t>(s_qf);
+                const uint32_t u_q = static_cast<uint32_t>(static_cast<uint16_t>(u_qf));
+                const uint32_t s_q = static_cast<uint32_t>(static_cast<uint16_t>(s_qf));
+                reinterpret_cast<uint32_t*>(packed)[idx] = u_q | (s_q << 16u);
             } else {
-                packed[idx * 2 + 0] = static_cast<uint8_t>(u_qf);
-                packed[idx * 2 + 1] = static_cast<uint8_t>(s_qf);
+                const uint16_t u_q = static_cast<uint16_t>(static_cast<uint8_t>(u_qf));
+                const uint16_t s_q = static_cast<uint16_t>(static_cast<uint8_t>(s_qf));
+                reinterpret_cast<uint16_t*>(packed)[idx] = static_cast<uint16_t>(u_q | (s_q << 8u));
             }
         }
 

@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cuda_runtime_api.h>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -30,6 +31,10 @@
  * Uses capacity-based growth (like std::vector) to minimize GPU allocations.
  * Set initial_capacity to max Gaussians to avoid reallocations during MCMC.
  */
+
+namespace fast_lfs::optimizer {
+    struct ShNColorGradSource;
+}
 
 namespace lfs::training {
 
@@ -154,6 +159,13 @@ namespace lfs::training {
         void step(int iteration, bool apply_sh_warmup = true);
         FastGSFusedAdamState prepare_fastgs_fused_adam(int iteration, cudaStream_t execution_stream = nullptr);
         void commit_fastgs_fused_adam(int iteration);
+        // Catch up any pending standalone lazy Adam moments/params (shN and sh0+rotation)
+        // before full-model reads or topology mutations. Leaves FastGS-owned lazy state untouched.
+        void flush_lazy_adam(cudaStream_t stream = nullptr);
+        [[nodiscard]] bool has_standalone_lazy_adam() const noexcept {
+            return lazy_shn_standalone_ || lazy_geom_standalone_;
+        }
+        [[nodiscard]] cudaStream_t last_execution_stream() const noexcept { return last_execution_stream_; }
         void set_frozen_mask(lfs::core::Tensor mask);
         [[nodiscard]] const lfs::core::Tensor& frozen_mask() const { return frozen_mask_; }
         void set_frozen_lr_scale(float scale);
@@ -204,16 +216,35 @@ namespace lfs::training {
         void zero_grad(int iteration);
         lfs::core::Tensor& get_grad(ParamType type);
 
+        // SH-rest step fused into the 3DGUT backward. Normally the backward writes the SH-rest gradient (192 bytes
+        // per splat at degree 3) and step() reads it back. When the caller knows that one backward supplies this
+        // iteration's whole gradient and that step(iteration) follows, it can arm the optimizer: the backward then
+        // steps SH-rest straight from its color gradients, no gradient buffer is allocated, and step() leaves
+        // SH-rest alone. The backward writes the model, so the caller must hold the lock step() needs.
+        // Without arming, or if the optimizer cannot serve the request, the gradient path runs as usual.
+        void arm_fused_shN_step(int iteration) noexcept { armed_shN_iteration_ = iteration; }
+        // For the backward: consumes the arming. True means it must not write an SH-rest gradient and must call
+        // step_shN_from_color_grad once its color gradients are complete.
+        [[nodiscard]] bool begin_fused_shN_step(const lfs::core::SplatData& model, std::uint32_t sh_degree);
+        // color_grad is [N, color_stride] dL/dcolor with RGB first, means the positions the colors were evaluated
+        // at, viewmat the row-major world-to-camera matrix; all on the device and current on stream.
+        void step_shN_from_color_grad(const float* color_grad, std::uint32_t color_stride,
+                                      const float* means, const float* viewmat, cudaStream_t stream);
+
         // Learning rate
         void set_lr(float lr) { config_.lr = lr; }
         float get_lr() const { return config_.lr; }
-        void set_param_lr(ParamType type, double lr) { config_.param_lrs[param_name(type)] = lr; }
-        bool has_param_lr(ParamType type) const { return config_.param_lrs.contains(param_name(type)); }
+        void set_param_lr(ParamType type, double lr) {
+            const size_t idx = param_index(type);
+            param_lr_values_[idx] = lr;
+            param_lr_set_[idx] = true;
+            config_.param_lrs[param_name(type)] = lr;
+        }
+        bool has_param_lr(ParamType type) const noexcept { return param_lr_set_[param_index(type)]; }
 
-        double get_param_lr(ParamType type) const {
-            const auto name = param_name(type);
-            const auto it = config_.param_lrs.find(name);
-            return (it != config_.param_lrs.end()) ? it->second : static_cast<double>(config_.lr);
+        double get_param_lr(ParamType type) const noexcept {
+            const size_t idx = param_index(type);
+            return param_lr_set_[idx] ? param_lr_values_[idx] : static_cast<double>(config_.lr);
         }
 
         static constexpr std::array<ParamType, 6> all_param_types() {
@@ -230,6 +261,9 @@ namespace lfs::training {
         /// capacity-ensure fails so callers can abort with zero torn state.
         [[nodiscard]] bool preflight_grow_capacity(size_t n_new);
         void relocate_params_at_indices_gpu(ParamType type, const int64_t* indices_device, size_t n_indices);
+        // Batched reset across all parameter groups sharing one device index scan/flags buffer.
+        void relocate_rows_all_groups_gpu(const int64_t* indices_device, size_t n_indices);
+        void reset_rows_all_groups(const lfs::core::Tensor& indices);
 
         // Low-level state manipulation
         void reset_state_at_indices(ParamType type, const std::vector<int64_t>& indices);
@@ -268,14 +302,23 @@ namespace lfs::training {
         static void reset_slow_path_grow_count() noexcept;
 
     private:
+        static constexpr size_t kNumParamTypes = 6;
+        static constexpr size_t param_index(const ParamType type) noexcept {
+            return static_cast<size_t>(type);
+        }
         [[nodiscard]] bool is_fixed(ParamType type) const noexcept {
             return config_.fixed_geometry && type != ParamType::Sh0 && type != ParamType::ShN;
         }
+        void sync_param_lr_cache() noexcept;
+        void flush_lazy_geom_internal(cudaStream_t stream, std::uint32_t target_step);
+        void flush_lazy_shn_internal(cudaStream_t stream, std::uint32_t target_step);
         static void note_slow_path_grow(const char* site, const std::string& name);
         std::atomic<size_t> vram_growth_reserve_{0};
         AdamConfig config_;
+        std::array<double, kNumParamTypes> param_lr_values_{};
+        std::array<bool, kNumParamTypes> param_lr_set_{};
         lfs::core::SplatData& splat_data_;
-        std::unordered_map<std::string, AdamParamState> states_;
+        std::array<std::unique_ptr<AdamParamState>, kNumParamTypes> states_{};
         lfs::core::Tensor frozen_mask_;
         float frozen_lr_scale_ = 0.0f;
         lfs::core::Tensor crop_damping_mask_;
@@ -293,15 +336,18 @@ namespace lfs::training {
         const float* ray_depth_camera_ = nullptr;
         float ray_depth_far_limit_ = 0.0f;
         bool ray_depth_skip_ = false;
-        // [N] between the halves of an unfused step: the proposed dt.
-        lfs::core::Tensor ray_depth_scratch_;
         const float* screen_share_max_ = nullptr;
         int screen_share_n_ = 0;
         float screen_share_limit_ = 0.0f;
         float screen_share_penalty_ = 0.0f;
         bool collect_projected_screen_share_ = false;
         int64_t fused_step_iteration_ = -1;
-        bool last_step_zeroed_gradients_ = false;
+        int armed_shN_iteration_ = -1;   // arm_fused_shN_step, until a backward or step() consumes it
+        int pending_shN_iteration_ = -1; // between begin_fused_shN_step and step_shN_from_color_grad
+        int fused_shN_iteration_ = -1;   // last iteration whose SH-rest step the backward took
+        bool shN_grad_dirty_ = false;    // the SH-rest gradient was handed out since it was last zeroed
+        std::uint8_t zeroed_grad_mask_ = 0u;
+        cudaStream_t last_execution_stream_ = nullptr;
         // Per-primitive [N, 2] uint8 storage holding uint16_t last-update step
         // for exact closed-form lazy Adam catch-up on sparse updates.
         lfs::core::Tensor lazy_last_step_;
@@ -309,6 +355,8 @@ namespace lfs::training {
         size_t lazy_reserved_capacity_ = 0;
         std::uint32_t last_shn_committed_step_ = 0u;
         std::uint32_t last_geom_committed_step_ = 0u;
+        bool lazy_shn_standalone_ = false;
+        bool lazy_geom_standalone_ = false;
 
         static constexpr std::uint16_t encode_lazy_step_host(const std::uint32_t step) noexcept {
             return step == 0u ? 0u : static_cast<std::uint16_t>(1u + ((step - 1u) % 65535u));
@@ -323,7 +371,10 @@ namespace lfs::training {
         std::string param_name(ParamType type) const;
         void init_state(ParamType type, bool allocate_grad = false);
         void ensure_grad(ParamType type);
-        void step_param(ParamType type, int iteration, bool apply_sh_warmup);
+        // A color source replaces the SH-rest gradient buffer; execution_stream is then required.
+        void step_param(ParamType type, int iteration, bool apply_sh_warmup,
+                        const fast_lfs::optimizer::ShNColorGradSource* shN_color = nullptr,
+                        cudaStream_t execution_stream = nullptr);
         void validate_mean_step_far_mask();
         [[nodiscard]] bool ray_depth_bound();
         size_t compute_new_capacity(size_t current_capacity, size_t required_size) const;

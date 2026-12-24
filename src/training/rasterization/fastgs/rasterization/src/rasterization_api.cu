@@ -40,24 +40,76 @@ namespace fast_lfs::rasterization {
         // count cudaPointerGetAttributes preflight calls (test/telemetry).
         std::atomic<std::uint64_t> g_preflight_pointer_attr_calls{0};
 
-        // Backward helpers are compact: blend only ever contributes for visible
-        // primitives, while the full-N backward preprocess uses the
-        // original->workset map to apply Adam/momentum to invisible rows.
-        // Phase allocations start on 256-byte boundaries.
-        size_t backward_helper_bytes(const int n_visible, const int n_primitives,
-                                     const bool has_depth_plane, const bool has_normal) {
+        // Backward helpers are compact [V] AoS arrays (GradGeom + GradColor)
+        // plus optional depth-plane/normal helpers and sparse rebound scratch,
+        // laid out contiguously so one cudaMemsetAsync clears the entire prefix.
+        struct BackwardSlabLayout {
+            size_t geom_offset = 0;
+            size_t color_offset = 0;
+            size_t depth_offset = 0;
+            size_t edge_offset = 0;
+            size_t depth_plane_offset = 0;
+            size_t normal_offset = 0;
+            size_t rebound_offset = 0;
+            size_t cleared_bytes = 0;
+            size_t total_slab_bytes = 0;
+            size_t color_mean_bytes = 0;
+        };
+
+        BackwardSlabLayout compute_backward_slab_layout(
+            const int n_visible,
+            const int n_primitives,
+            const bool has_depth_coherence,
+            const bool has_edge,
+            const bool has_depth_plane,
+            const bool has_normal,
+            const bool has_color_mean) {
+            BackwardSlabLayout layout{};
             const size_t n = static_cast<size_t>(std::max(n_visible, 0));
-            const auto aligned = [n](const size_t element_bytes) { return (n * element_bytes + 255) & ~size_t{255}; };
-            size_t bytes = aligned(sizeof(float2)) + aligned(sizeof(float3)) + 2 * aligned(sizeof(float)) +
-                           aligned(3 * sizeof(float)) + aligned(sizeof(float3));
-            if (has_depth_plane)
-                bytes += aligned(sizeof(float3));
-            if (has_normal)
-                bytes += aligned(sizeof(float3));
-            if (n > 0 && n_primitives > 0) {
-                bytes += SparseReboundState::required_bytes(n_primitives);
+            if (n == 0)
+                return layout;
+            const auto align256 = [](const size_t b) { return (b + 255u) & ~size_t{255u}; };
+            size_t cursor = 0;
+            layout.geom_offset = cursor;
+            cursor += align256(n * sizeof(GradGeom));
+            layout.color_offset = cursor;
+            cursor += align256(n * sizeof(GradColor));
+            if (has_depth_coherence) {
+                layout.depth_offset = cursor;
+                cursor += align256(n * sizeof(float));
             }
-            return bytes;
+            if (has_edge) {
+                layout.edge_offset = cursor;
+                cursor += align256(n * sizeof(float));
+            }
+            if (has_depth_plane) {
+                layout.depth_plane_offset = cursor;
+                cursor += align256(n * sizeof(float3));
+            }
+            if (has_normal) {
+                layout.normal_offset = cursor;
+                cursor += align256(n * sizeof(float3));
+            }
+            size_t rebound_bytes = 0;
+            size_t rebound_clear_bytes = 0;
+            if (n_primitives > 0) {
+                rebound_bytes = SparseReboundState::required_bytes(n_primitives);
+                // SparseReboundState::from_blob(nullptr, ...) computes clear_bytes only from n_primitives.
+                const size_t nb = (static_cast<size_t>(n_primitives) + 255u) / 256u;
+                const size_t words = (nb + 31u) / 32u;
+                rebound_clear_bytes =
+                    align256(2u * kSparseReboundSlots * sizeof(std::uint32_t)) +
+                    align256(kSparseReboundSlots * words * sizeof(std::uint32_t)) +
+                    align256(kSparseReboundSlots * nb * sizeof(std::uint32_t)) +
+                    align256((kSparseReboundSlots - 1) * nb * sizeof(std::uint32_t));
+            }
+            layout.rebound_offset = cursor;
+            layout.cleared_bytes = cursor + rebound_clear_bytes;
+            layout.total_slab_bytes = cursor + rebound_bytes;
+            if (has_color_mean) {
+                layout.color_mean_bytes = align256(n * sizeof(float3));
+            }
+            return layout;
         }
 
         void free_sorted_primitive_indices(void* ptr, cudaStream_t stream) noexcept {
@@ -263,7 +315,9 @@ namespace fast_lfs::rasterization {
         float dilation_scale,
         bool surface_depth,
         bool radial_sort,
-        const NativeLens& lens, const NativeLensTiles& tiles) {
+        const NativeLens& lens, const NativeLensTiles& tiles,
+        const bool reserve_color_mean,
+        const bool reserve_edge) {
 
         if (stream == nullptr) {
             stream = lfs::core::getCurrentCUDAStream();
@@ -478,9 +532,16 @@ namespace fast_lfs::rasterization {
             // Reserve the backward helpers' room now, where a shortage is still a
             // retryable forward failure. backward_raw allocates them inside it, so
             // the loss phase in between can use the whole slice above the prefix.
-            phase_arena->begin_phase(FastGSPhaseArena::Phase::Backward,
-                                     backward_helper_bytes(forward_result.n_visible, n_primitives,
-                                                           depth_ptr != nullptr, normal_ptr != nullptr));
+            // On standard views, sparse SH->mean3d reuses dead projected_geometry (0 extra bytes);
+            // sky-nullspace regularization needs a separate color mean.
+            const auto reserve_layout = compute_backward_slab_layout(
+                forward_result.n_visible, n_primitives,
+                /*has_depth_coherence=*/true, /*has_edge=*/reserve_edge,
+                depth_ptr != nullptr, normal_ptr != nullptr,
+                /*has_color_mean=*/reserve_color_mean && active_sh_bases > 1);
+            phase_arena->begin_phase_for_allocations(
+                FastGSPhaseArena::Phase::Backward,
+                {reserve_layout.total_slab_bytes, reserve_layout.color_mean_bytes});
             // Create and return context
             ForwardContext ctx;
             ctx.per_primitive_buffers = forward_result.per_primitive_buffers;
@@ -497,6 +558,7 @@ namespace fast_lfs::rasterization {
             ctx.per_instance_sort_total_size = forward_result.per_instance_sort_total_size;
             ctx.visible_sort_scratch_size = forward_result.visible_sort_scratch_size;
             ctx.tile_sort_key_bytes = forward_result.tile_sort_key_bytes;
+            ctx.sorted_indices_are_work_indices = forward_result.sorted_indices_are_work_indices;
             ctx.n_instances = forward_result.n_instances;
             ctx.n_visible = forward_result.n_visible;
             ctx.visible_capacity = forward_result.visible_capacity;
@@ -677,7 +739,10 @@ namespace fast_lfs::rasterization {
         }
 
         try {
-            // Validate required inputs using pure CUDA validation
+            if ((grad_w2c_ptr == nullptr) != (grad_cam_position_ptr == nullptr))
+                throw std::runtime_error("grad_w2c_ptr and grad_cam_position_ptr must be given together");
+#ifndef NDEBUG
+            // Debug-only device-pointer validation (skipped in Release to avoid ~25 cudaPointerGetAttributes calls/iter).
             LFS_VALIDATE_CUDA_DEVICE_POINTER(grad_image_ptr, "grad_image_ptr");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(background_grad.grad_alpha_map, "grad_alpha_map");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(background_grad.bg_color, "bg_color");
@@ -703,8 +768,6 @@ namespace fast_lfs::rasterization {
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(densification_error_map_ptr, "densification_error_map_ptr");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(grad_w2c_ptr, "grad_w2c_ptr");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(grad_cam_position_ptr, "grad_cam_position_ptr");
-            if ((grad_w2c_ptr == nullptr) != (grad_cam_position_ptr == nullptr))
-                throw std::runtime_error("grad_w2c_ptr and grad_cam_position_ptr must be given together");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(edge_weight_map, "edge_weight_map");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(edge_score_out, "edge_score_out");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.depth_map, "depth_coherence.depth_map");
@@ -713,6 +776,7 @@ namespace fast_lfs::rasterization {
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.lidar_band_depth_map, "depth_coherence.lidar_band_depth_map");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.valid_pixel_mask, "depth_coherence.valid_pixel_mask");
             LFS_VALIDATE_CUDA_DEVICE_POINTER_OPTIONAL(depth_coherence.lidar_solid_band_mask, "depth_coherence.lidar_solid_band_mask");
+#endif
         } catch (const std::exception& e) {
             release_forward_context(forward_ctx);
             last_backward_error = e.what();
@@ -738,93 +802,82 @@ namespace fast_lfs::rasterization {
             outputs.error_message = "Missing backward phase state in forward context";
             return outputs;
         }
-        float* grad_mean2d_helper = nullptr;
-        float3* grad_conic_helper = nullptr;
+        GradGeom* grad_geom_helper = nullptr;
+        GradColor* grad_color_helper = nullptr;
         float* grad_depth_helper = nullptr;
+        float* grad_edge_helper = nullptr;
         float3* grad_depth_plane_helper = nullptr;
-        float* grad_opacity_helper = nullptr;
-        float* grad_color_helper = nullptr;
         float3* grad_color_mean_helper = nullptr;
         float3* grad_normal_helper = nullptr;
         char* sparse_rebound_blob = nullptr;
+        bool rebound_already_cleared = false;
         const float3* primitive_normals = nullptr;
         const size_t visible_count = static_cast<size_t>(forward_ctx.n_visible);
+        const bool depth_coherence_active =
+            ((depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr) ||
+             (depth_coherence.lidar_los_weight > 0.0f && depth_coherence.lidar_depth_map != nullptr) ||
+             (depth_coherence.lidar_solid_weight > 0.0f && depth_coherence.lidar_solid_depth_map != nullptr) ||
+             (depth_coherence.lidar_band_weight > 0.0f && depth_coherence.lidar_band_depth_map != nullptr));
+        const bool edge_active = (edge_weight_map != nullptr && edge_score_out != nullptr);
+        const bool need_separate_color_mean =
+            active_sh_bases > 1 &&
+            fused_adam->sky_nullspace_reg_weight > 0.0f &&
+            fused_adam->sky_sh_coeffs != nullptr;
         try {
             if (grad_depth_ptr != nullptr && visible_count > 0 && !forward_ctx.depth_planes) {
                 throw std::runtime_error("Missing depth plane buffer in forward context");
-            }
-            // The forward reserved this room; the loss scratch above the prefix is dead now.
-            if (visible_count > 0) {
-                forward_ctx.phase_arena->begin_phase(
-                    FastGSPhaseArena::Phase::Backward,
-                    backward_helper_bytes(forward_ctx.n_visible, n_primitives,
-                                          grad_depth_ptr != nullptr, grad_normal_ptr != nullptr));
-                const auto take = [&](const size_t element_bytes) {
-                    char* const helper = forward_ctx.phase_allocator(visible_count * element_bytes);
-                    if (!helper)
-                        throw std::runtime_error("OUT_OF_MEMORY: Failed to allocate compact backward helpers from arena");
-                    return helper;
-                };
-                grad_mean2d_helper = reinterpret_cast<float*>(take(sizeof(float2)));
-                grad_conic_helper = reinterpret_cast<float3*>(take(sizeof(float3)));
-                if ((depth_coherence.weight > 0.0f && depth_coherence.depth_map != nullptr) ||
-                    (depth_coherence.lidar_los_weight > 0.0f && depth_coherence.lidar_depth_map != nullptr) ||
-                    (depth_coherence.lidar_solid_weight > 0.0f && depth_coherence.lidar_solid_depth_map != nullptr) ||
-                    (depth_coherence.lidar_band_weight > 0.0f && depth_coherence.lidar_band_depth_map != nullptr))
-                    grad_depth_helper = reinterpret_cast<float*>(take(sizeof(float)));
-                if (grad_depth_ptr != nullptr)
-                    grad_depth_plane_helper = reinterpret_cast<float3*>(take(sizeof(float3)));
-                grad_opacity_helper = reinterpret_cast<float*>(take(sizeof(float)));
-                grad_color_helper = reinterpret_cast<float*>(take(3 * sizeof(float)));
-                grad_color_mean_helper = reinterpret_cast<float3*>(take(sizeof(float3)));
-                const size_t rebound_bytes = SparseReboundState::required_bytes(n_primitives);
-                if (rebound_bytes > 0) {
-                    sparse_rebound_blob = forward_ctx.phase_allocator(rebound_bytes);
-                    if (!sparse_rebound_blob)
-                        throw std::runtime_error("OUT_OF_MEMORY: Failed to allocate sparse rebound workspace from arena");
-                }
             }
             if (grad_normal_ptr != nullptr) {
                 primitive_normals = static_cast<const float3*>(forward_ctx.primitive_normals);
                 if (visible_count > 0 && !primitive_normals) {
                     throw std::runtime_error("Missing primitive normal buffer in forward context");
                 }
-                if (!forward_ctx.phase_allocator) {
+                if (visible_count > 0 && !forward_ctx.phase_allocator) {
                     throw std::runtime_error("Missing backward phase allocator in forward context");
                 }
-                grad_normal_helper = reinterpret_cast<float3*>(
-                    visible_count > 0 ? forward_ctx.phase_allocator(visible_count * sizeof(float3)) : nullptr);
-                if (visible_count > 0 && !grad_normal_helper) {
-                    throw std::runtime_error("OUT_OF_MEMORY: Failed to allocate normal gradient helper buffer from arena");
-                }
-                if (visible_count > 0) {
-                    LFS_CUDA_CHECK_MSG(
-                        cudaMemsetAsync(grad_normal_helper, 0, visible_count * sizeof(float3), stream),
-                        "cudaMemsetAsync(grad_normal_helper)");
-                }
             }
-
-            // Zero out helper buffers
+            // The forward reserved this room; the loss scratch outside the retained interval is dead now.
             if (visible_count > 0) {
-                const size_t grad_mean2d_size = visible_count * sizeof(float2);
-                const size_t grad_conic_size = visible_count * sizeof(float3);
-                const size_t grad_depth_size = visible_count * sizeof(float);
-                LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_mean2d_helper, 0, grad_mean2d_size, stream),
-                                     "cudaMemsetAsync(grad_mean2d_helper)");
-                LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_conic_helper, 0, grad_conic_size, stream),
-                                     "cudaMemsetAsync(grad_conic_helper)");
-                if (grad_depth_helper != nullptr) {
-                    LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_depth_helper, 0, grad_depth_size, stream),
-                                         "cudaMemsetAsync(grad_depth_helper)");
+                const auto slab_layout = compute_backward_slab_layout(
+                    forward_ctx.n_visible, n_primitives,
+                    depth_coherence_active, edge_active,
+                    grad_depth_ptr != nullptr, grad_normal_ptr != nullptr, need_separate_color_mean);
+                forward_ctx.phase_arena->begin_phase_for_allocations(
+                    FastGSPhaseArena::Phase::Backward,
+                    {slab_layout.total_slab_bytes, slab_layout.color_mean_bytes});
+                char* const cleared_slab = forward_ctx.phase_allocator(slab_layout.total_slab_bytes);
+                if (!cleared_slab) {
+                    throw std::runtime_error("OUT_OF_MEMORY: Failed to allocate compact backward helpers from arena");
                 }
-                if (grad_depth_plane_helper != nullptr) {
-                    LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_depth_plane_helper, 0, visible_count * sizeof(float3), stream),
-                                         "cudaMemsetAsync(grad_depth_plane_helper)");
+                grad_geom_helper = reinterpret_cast<GradGeom*>(cleared_slab + slab_layout.geom_offset);
+                grad_color_helper = reinterpret_cast<GradColor*>(cleared_slab + slab_layout.color_offset);
+                if (depth_coherence_active) {
+                    grad_depth_helper = reinterpret_cast<float*>(cleared_slab + slab_layout.depth_offset);
                 }
-                LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_opacity_helper, 0, visible_count * sizeof(float), stream),
-                                     "cudaMemsetAsync(grad_opacity_helper)");
-                LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(grad_color_helper, 0, visible_count * 3 * sizeof(float), stream),
-                                     "cudaMemsetAsync(grad_color_helper)");
+                if (edge_active) {
+                    grad_edge_helper = reinterpret_cast<float*>(cleared_slab + slab_layout.edge_offset);
+                }
+                if (grad_depth_ptr != nullptr) {
+                    grad_depth_plane_helper = reinterpret_cast<float3*>(cleared_slab + slab_layout.depth_plane_offset);
+                }
+                if (grad_normal_ptr != nullptr) {
+                    grad_normal_helper = reinterpret_cast<float3*>(cleared_slab + slab_layout.normal_offset);
+                }
+                if (n_primitives > 0) {
+                    sparse_rebound_blob = cleared_slab + slab_layout.rebound_offset;
+                }
+                if (slab_layout.color_mean_bytes > 0) {
+                    grad_color_mean_helper =
+                        reinterpret_cast<float3*>(forward_ctx.phase_allocator(slab_layout.color_mean_bytes));
+                    if (!grad_color_mean_helper) {
+                        throw std::runtime_error("OUT_OF_MEMORY: Failed to allocate SH color-mean helper from arena");
+                    }
+                }
+                // One contiguous memset clears GradGeom, GradColor, optional depth/edge/plane/normal,
+                // and the SparseReboundState header/dirty/needed prefix.
+                LFS_FASTGS_CUDA_CALL(cudaMemsetAsync(cleared_slab, 0, slab_layout.cleared_bytes, stream),
+                                     "cudaMemsetAsync(backward_helpers_slab)");
+                rebound_already_cleared = (sparse_rebound_blob != nullptr);
             }
 
             if (grad_w2c_ptr) {
@@ -855,6 +908,7 @@ namespace fast_lfs::rasterization {
                 static_cast<char*>(forward_ctx.per_primitive_buffers),
                 static_cast<char*>(forward_ctx.per_tile_buffers),
                 static_cast<const uint*>(forward_ctx.sorted_primitive_indices),
+                forward_ctx.sorted_indices_are_work_indices,
                 forward_ctx.contributor_masks,
                 forward_ctx.contributor_positions,
                 forward_ctx.primitive_touched,
@@ -864,12 +918,12 @@ namespace fast_lfs::rasterization {
                 forward_ctx.active_block_ids,
                 forward_ctx.n_active_blocks,
                 sparse_rebound_blob,
-                grad_opacity_helper,
-                reinterpret_cast<float3*>(grad_color_helper),
-                grad_color_mean_helper,
-                reinterpret_cast<float2*>(grad_mean2d_helper),
-                grad_conic_helper,
+                rebound_already_cleared,
+                grad_geom_helper,
+                grad_color_helper,
                 grad_depth_helper,
+                grad_edge_helper,
+                grad_color_mean_helper,
                 grad_depth_plane_helper,
                 grad_normal_helper,
                 reinterpret_cast<float4*>(grad_w2c_ptr),
