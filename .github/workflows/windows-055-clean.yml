@@ -32,6 +32,7 @@ jobs:
       - name: Checkout exact official v0.5.5 source
         uses: actions/checkout@v7
         with:
+          repository: MrNeRF/LichtFeld-Studio
           fetch-depth: 0
           ref: v0.5.5
           submodules: recursive
