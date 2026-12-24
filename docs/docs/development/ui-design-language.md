@@ -488,11 +488,10 @@ Use these files when implementing or reviewing a surface:
   structure and themed menu surface.
 - `src/visualizer/gui/rmlui/resources/asset_manager.{rml,rcss,theme.rcss}`:
   dense catalog information architecture and selection/details states.
-- `src/visualizer/gui/rmlui/resources/{rendering,training,preferences,
-  video_extractor}.{rml,rcss,theme.rcss}`: settings, stateful controls,
-  preferences navigation, and specialized media workflow patterns. (The
-  frame-extraction resource currently has no sibling theme file; its next
-  modernization should move palette literals into themed styles.)
+- `src/visualizer/gui/rmlui/resources/{rendering,training,preferences}.{rml,rcss,theme.rcss}`:
+  settings, stateful controls and preferences navigation.
+- `src/visualizer/gui/rmlui/resources/capture_timeline.{rml,rcss,theme.rcss}`:
+  shared Capture and Frame Extractor timeline controls and theme roles.
 - `docs/docs/development/rmlui-styling.md`: stylesheet ownership, load order,
   and the boundary between static styling and runtime geometry.
 - `docs/plugins/getting-started.md`: panel metadata, retained shells, panel

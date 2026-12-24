@@ -35,7 +35,6 @@
 #include "rendering/passes/vulkan_viewport_pass.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "visualizer/app_store.hpp"
-#include "visualizer/gui/video_widget_interface.hpp"
 #include <bitset>
 
 #include <atomic>
@@ -446,7 +445,6 @@ namespace lfs::vis {
             // Owned components
             std::unique_ptr<RmlModalOverlay> rml_modal_overlay_;
             std::unique_ptr<RmlToastOverlay> rml_toast_overlay_;
-            std::unique_ptr<lfs::gui::IVideoExtractorWidget> video_widget_;
 
             // UI state only
             std::unordered_map<std::string, bool> window_states_;

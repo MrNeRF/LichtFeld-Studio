@@ -1589,23 +1589,6 @@
         </div>
     </div>
 
-    <div id="slam-status-overlay"
-         class="viewport-status-overlay viewport-status-overlay--passive hidden"
-         data-class-hidden="!show_slam_overlay">
-        <div class="viewport-status-panel">
-            <span class="viewport-status-title">{{ slam_title }}</span>
-            <div class="viewport-status-progress">
-                <progress max="1" data-attr-value="slam_progress_value"></progress>
-                <span class="progress__text">{{ slam_progress_pct }}</span>
-            </div>
-            <span class="viewport-status-stage" data-if="show_slam_stage">{{ slam_stage }}</span>
-            <span class="viewport-status-stage text-disabled">{{ slam_elapsed_text }}</span>
-            <div class="viewport-status-actions">
-                <button class="btn btn--secondary"
-                        data-event-click="overlay_action('cancel_slam')">{{ slam_cancel_label }}</button>
-            </div>
-        </div>
-    </div>
     </div>
 </body>
 </rml>

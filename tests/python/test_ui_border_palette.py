@@ -16,15 +16,6 @@ BORDER = re.compile(
 
 
 class BorderPaletteTest(unittest.TestCase):
-    def test_video_extractor_uses_theme_rules_for_presentation(self):
-        source = (RESOURCES / "video_extractor.rcss").read_text()
-        source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
-        self.assertNotRegex(
-            source, r"\b(?:color|background-color|font-size|font-family|opacity)\s*:")
-        document = (RESOURCES / "video_extractor.rml").read_text()
-        self.assertRegex(document, r'id="rotation-value" class="text-body"')
-        self.assertRegex(document, r'id="time-label" class="text-body"')
-
     def test_training_preparation_status_uses_theme_colors(self):
         source = (RESOURCES / "training.rcss").read_text()
         source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
@@ -235,15 +226,6 @@ class BorderPaletteTest(unittest.TestCase):
         self.assertIn("border-top-width: 4dp;", rule_body(css, ".section-header:focus-visible"))
         for selector in (".section-gap", ".section-content"):
             self.assertIn("border-color: @{menu.background};", rule_body(css, selector))
-
-    def test_video_extractor_keeps_timeline_and_trim_colors(self):
-        css = (RESOURCES / "video_extractor.theme.rcss").read_text()
-        self.assertIn("background-color: #11131a;", rule_body(css, "#preview-shell"))
-        self.assertIn("background-color: #435966;", rule_body(css, "#timeline"))
-        self.assertIn("background-color: rgba(166, 227, 161, 36);",
-                      rule_body(css, "input.time-input--start"))
-        self.assertIn("background-color: rgba(243, 139, 168, 34);",
-                      rule_body(css, "input.time-input--end"))
 
     def test_plugin_examples_use_theme_presentation(self):
         examples = ROOT / "docs/plugins/examples"

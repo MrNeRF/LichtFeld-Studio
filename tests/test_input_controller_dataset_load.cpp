@@ -39,9 +39,6 @@ namespace lfs::vis {
             }
 
             void expectNoImmediateVideoAction() {
-                core::events::cmd::ShowVideoExtractor::when([](const auto&) {
-                    ADD_FAILURE() << "Unexpected direct video extraction";
-                });
                 core::events::cmd::OpenSlamCapture::when([](const auto&) {
                     ADD_FAILURE() << "Unexpected direct camera tracking";
                 });
@@ -559,7 +556,7 @@ namespace lfs::vis {
         std::filesystem::remove_all(base, ec);
     }
 
-    TEST_F(InputControllerDatasetLoadTest, DroppedPlainVideoFoldersOfferChoiceAndRespectSlamPanel) {
+    TEST_F(InputControllerDatasetLoadTest, DroppedVideoFoldersOfferChoiceUnlessCaptureHasAuxiliaryInputs) {
         Viewport viewport(200, 200);
         InputController controller(nullptr, viewport);
 

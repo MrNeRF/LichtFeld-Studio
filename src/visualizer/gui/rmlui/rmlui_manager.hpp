@@ -124,7 +124,7 @@ namespace lfs::vis::gui {
         void setDpRatio(float ratio);
         bool externalWindowsAllowed() const { return native_windows_enabled_; }
         static bool validatedExternalPanel(std::string_view name) {
-            return name == "lfs.preferences" || name == "lfs.plugin_marketplace" || name == "video_extractor" ||
+            return name == "lfs.preferences" || name == "lfs.plugin_marketplace" ||
                    name == "native.mesh2splat" || name == "lfs.collision" || name == "lfs.splat_simplify" ||
                    name == "lfs.camera_selection" || name == "lfs.logging" || name == "lfs.about" ||
                    name == "lfs.scripts" || name == "lfs.bug_report" || name == "lfs.getting_started" ||

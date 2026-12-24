@@ -3730,17 +3730,10 @@ namespace lfs::vis {
             }
             const bool rig_video = lfs::core::is_rig_video_file_extension(extension);
             if (!dropped_is_dir && (rig_video || lfs::io::video::is_supported_video_extension(extension))) {
-                if (!rig_video && gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
-                    cmd::OpenSlamCapture{.path = dropped_path}.emit();
-                    LOG_INFO("Opening video in Camera Tracking via drag-and-drop: {}",
-                             lfs::core::path_to_utf8(dropped_path.filename()));
-                    return;
-                }
                 cmd::ChooseVideoDropAction{.path = dropped_path}.emit();
                 return;
             }
-            if (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail") ||
-                gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+            if (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail")) {
                 auto aux_bundle = lfs::core::classify_slam_capture_drop({dropped_path});
                 if (aux_bundle.unhandled.empty() && !aux_bundle.has_capture_sources() &&
                     aux_bundle.has_auxiliary_slam_inputs()) {
@@ -3760,8 +3753,7 @@ namespace lfs::vis {
             auto bundle = lfs::core::classify_slam_capture_drop(dropped_paths);
             if (bundle.unhandled.empty() && !bundle.has_capture_sources() &&
                 bundle.has_auxiliary_slam_inputs() &&
-                (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail") ||
-                 gui::PanelRegistry::instance().is_panel_enabled("lfs.slam"))) {
+                gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail")) {
                 cmd::OpenSlamCapture{
                     .calibration_path = std::move(bundle.calibration_json),
                     .mask_paths = std::move(bundle.mask_paths)}
@@ -3769,8 +3761,7 @@ namespace lfs::vis {
                 return;
             }
             if (bundle.is_clean_slam_drop()) {
-                if (bundle.is_video_only() && (!bundle.is_plain_video_only() ||
-                                               !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam"))) {
+                if (bundle.is_video_only()) {
                     const auto primary = bundle.videos.front();
                     cmd::ChooseVideoDropAction{
                         .path = primary,
@@ -3904,8 +3895,7 @@ namespace lfs::vis {
                             continue;
                         }
                         auto bundle = lfs::core::classify_slam_capture_drop({filepath});
-                        if (bundle.is_video_only() && (!bundle.is_plain_video_only() ||
-                                                       !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam"))) {
+                        if (bundle.is_video_only()) {
                             const auto primary = bundle.videos.front();
                             const size_t video_count = bundle.videos.size();
                             cmd::ChooseVideoDropAction{

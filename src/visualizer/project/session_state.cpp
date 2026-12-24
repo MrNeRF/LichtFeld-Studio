@@ -2230,6 +2230,9 @@ namespace lfs::vis::project {
                     }
                 }
             }
+            const auto retired_capture_panel = [](const std::string_view id) {
+                return id == "lfs.slam" || id == "native.video_extractor" || id == "video_extractor";
+            };
             const auto panel_known_for_space = [](const std::string& id,
                                                   const gui::PanelSpace expected_space) {
                 const auto details = gui::PanelRegistry::instance().get_panel(id);
@@ -2241,8 +2244,8 @@ namespace lfs::vis::project {
                 if (const auto entries = find_required_array(*panels, "panels"); entries != panels->end()) {
                     for (std::size_t index = 0; index < entries->size(); ++index) {
                         const auto space = scalar<std::string>((*entries)[index], "space");
-                        if (space && !panel_space_from_name(*space)) {
-                            const auto id = scalar<std::string>((*entries)[index], "id");
+                        const auto id = scalar<std::string>((*entries)[index], "id");
+                        if (space && !panel_space_from_name(*space) && !(id && retired_capture_panel(*id))) {
                             const auto fallback = id
                                                       ? gui::PanelRegistry::instance()
                                                             .default_space_for_panel(*id)
@@ -2257,7 +2260,7 @@ namespace lfs::vis::project {
                 }
                 if (const auto tabs = find_required_object(*panels, "active_tabs"); tabs != panels->end()) {
                     const auto active = scalar<std::string>(*tabs, "main_panel");
-                    if (active && !active->empty()) {
+                    if (active && !active->empty() && !retired_capture_panel(*active)) {
                         const auto available = gui::PanelRegistry::instance()
                                                    .get_panels_for_space(
                                                        gui::PanelSpace::MainPanelTab);
@@ -2277,7 +2280,7 @@ namespace lfs::vis::project {
             }
             if (const auto* fixed = find_space_payload(gui, "fixed_arrangement")) {
                 const auto bottom_tab = scalar<std::string>(*fixed, "bottom_dock_active_tab");
-                if (bottom_tab && !bottom_tab->empty()) {
+                if (bottom_tab && !bottom_tab->empty() && !retired_capture_panel(*bottom_tab)) {
                     const auto available = gui::PanelRegistry::instance()
                                                .get_panels_for_space(
                                                    gui::PanelSpace::BottomDock);

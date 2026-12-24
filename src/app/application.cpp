@@ -63,8 +63,7 @@
 #include "training/rasterization/fast_rasterizer.hpp"
 #include "visualizer/gui/layout_state.hpp"
 #include "visualizer/gui/panels/python_scripts_panel.hpp"
-#include "visualizer/gui/video_widget_interface.hpp"
-#include "visualizer/gui/windows/video_extractor_dialog.hpp"
+#include "visualizer/gui/video_encoder_factory.hpp"
 #include "visualizer/input/input_bindings.hpp"
 #include "visualizer/preferences.hpp"
 #include "visualizer/window/window_manager.hpp"
@@ -2290,9 +2289,6 @@ namespace lfs::app {
 
             lfs::event::CommandCenterBridge::instance().set(&lfs::training::CommandCenter::instance());
 
-            lfs::gui::setVideoWidgetFactory([] {
-                return std::make_unique<lfs::gui::VideoExtractorDialog>();
-            });
             lfs::gui::setVideoEncoderFactory([] {
                 return std::make_unique<lfs::io::video::VideoEncoder>();
             });

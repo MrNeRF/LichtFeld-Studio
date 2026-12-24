@@ -47,7 +47,6 @@ def read_preferences() -> dict[str, Any]:
     directory = data.get("slam_work_directory")
     result = {
         "slam_work_directory": directory if isinstance(directory, str) else "",
-        "use_legacy_windows": bool(data.get("use_legacy_windows", False)),
         "recent_captures": recent[:MAX_RECENT_CAPTURES],
     }
     if migrated:
@@ -62,16 +61,6 @@ def _save_preferences(values: dict[str, Any]) -> None:
     path = _settings_path()
     _, damaged = load_object(path)
     write_object(path, values, damaged=damaged, backup_category="capture")
-
-
-def use_legacy_windows() -> bool:
-    return bool(read_preferences().get("use_legacy_windows", False))
-
-
-def set_use_legacy_windows(enabled: bool) -> None:
-    prefs = read_preferences()
-    prefs["use_legacy_windows"] = bool(enabled)
-    _save_preferences(prefs)
 
 
 def recent_captures() -> list[str]:

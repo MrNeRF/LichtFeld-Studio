@@ -11882,6 +11882,36 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
         }
     }
 
+    TEST_F(VisualizerImplResetTest, RetiredSlamDockTabFallsBackWithoutNewerSettingsWarning) {
+        VisualizerImpl viewer(projectOptions());
+        lfs::io::project::ProjectSessionChapters session;
+        auto root = lfs::test::licht::json_root(session.gui_layout.dom());
+        lfs::io::project::for_each_fixed_arrangement_payload(root, [](auto& payload) {
+            payload["bottom_dock_active_tab"] = "lfs.slam";
+            payload["left_dock_width"] = 271.0f;
+        });
+        for (auto& layout : root.at("layouts")) {
+            for (auto& area : layout.at("areas")) {
+                for (auto& space : area.at("spaces")) {
+                    if (space.at("type") == "panel_registry") {
+                        auto& payload = space.at("opaque_payload");
+                        payload["active_tabs"]["main_panel"] = "native.video_extractor";
+                        payload["panels"].push_back({{"id", "native.video_extractor"}, {"space", "floating"}, {"enabled", true}});
+                    }
+                }
+            }
+        }
+        lfs::test::licht::require_status(session.gui_layout.dom().set_json("layouts", root.at("layouts")));
+        auto restored = lfs::test::licht::require_result(project::prepareGuiSessionRestore(session));
+        EXPECT_TRUE(restored.unsupported_settings.empty());
+        std::vector<project::CameraBookmarkProjectState> bookmarks;
+        project::applyGuiSession(viewer, restored, bookmarks);
+        const auto layout = viewer.getGuiManager()->panelLayout().captureProjectState();
+        EXPECT_NE(layout.bottom_dock_active_tab_id, "lfs.slam");
+        EXPECT_NE(layout.active_tab_id, "native.video_extractor");
+        EXPECT_FLOAT_EQ(layout.left_dock_width, 271.0f);
+    }
+
     TEST_F(VisualizerImplResetTest,
            AssetManagerProjectRestorePreservesLeftDockWidth) {
         auto options = projectOptions();

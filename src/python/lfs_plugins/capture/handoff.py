@@ -19,7 +19,7 @@ from typing import Any
 import lichtfeld as lf
 
 from . import preferences as capture_prefs
-from .camera_director import _capture_dataset_location, _work_root
+from .camera_director import _capture_dataset_location, _chase_34_view, _work_root, auto_slam_voxel_size
 
 SLAM_STEPS = (
     ("Tracking", ("initializing", "tracking")),
@@ -378,7 +378,6 @@ class SlamHandoffMixin:
             self._last_auto_voxel_size = float(settings.voxel_size)
             self.render_mode_set = True
         if unit is not None:
-            from .. import slam_panel as sp
             unit_f = max(0.08, float(unit))
             if self.voxel_unit is None or abs(unit_f - self.voxel_unit) > 0.15 * self.voxel_unit:
                 # Respect manual user adjustments to the Point Size slider during capture.
@@ -388,7 +387,7 @@ class SlamHandoffMixin:
                     and abs(cur_voxel - self._last_auto_voxel_size) > 1e-5
                 )
                 if not user_overrode:
-                    auto_voxel = sp.auto_slam_voxel_size(unit_f)
+                    auto_voxel = auto_slam_voxel_size(unit_f)
                     settings.voxel_size = auto_voxel
                     self._last_auto_voxel_size = auto_voxel
                 self.voxel_unit = unit_f
@@ -602,14 +601,13 @@ class SlamHandoffMixin:
         if self.camera.commanded is not None and self.camera.user_moved():
             self.camera.mode = "idle"
             return
-        from .. import slam_panel as sp
         now = time.monotonic()
         if self.chase is None:
             self.chase = dict(eye=None, target=None, center=None, fwd=None, last=None, t0=now)
         c = self.chase
         dt = 0.016 if c["last"] is None else max(0.001, min(0.25, now - c["last"]))
         c["last"] = now
-        eye, target, _up, c["center"], c["fwd"] = sp._chase_34_view(
+        eye, target, _up, c["center"], c["fwd"] = _chase_34_view(
             c["eye"], c["target"], c["center"], c["fwd"], pose, dt, now - c["t0"]
         )
         c["eye"], c["target"] = eye, target
