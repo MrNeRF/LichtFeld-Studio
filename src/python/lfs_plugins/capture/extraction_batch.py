@@ -125,6 +125,12 @@ class ExtractionBatch:
                         opts = {**opts, "mask": False}
                     opts = validated(opts, validation_labels)
                     mask_args = (mask_spec if reviewed else None, *timeline) if timeline is not None else ()
+                    color_options = getattr(job_source, "color_options", None)
+                    if callable(color_options):
+                        color = color_options()
+                        transform = color.get("clip_color_transforms", {}).get(input_path, color["color_transform"])
+                        if transform not in ("auto", "hdr_to_sdr") or opts["tonemap"]:
+                            opts["color_transform"] = transform
                     extract = lf.capture._prepare_clip(
                         {**opts, "video": input_path, "sparse_reviewed_masks": reviewed}, export_segments, *mask_args)
                 else:

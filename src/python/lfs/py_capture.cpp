@@ -206,6 +206,10 @@ namespace lfs::python {
             p.custom_height = number("height");
             p.rotation = number("rotation");
             p.convert_hdr_to_sdr = flag("tonemap");
+            if (settings.contains("color_transform")) {
+                p.color = resolvePythonVideoColorOptions(
+                    std::nullopt, str("color_transform"), io::video::VideoColorMode::HdrToSdr, {});
+            }
             for (const auto& [start, end, sample_time] : segments)
                 p.segments.push_back({start, end, sample_time});
 
