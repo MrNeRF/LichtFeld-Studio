@@ -308,11 +308,24 @@ namespace lfs::vis {
         // Summarizes the per-camera mask target groups in the currently loaded dataset.
         [[nodiscard]] std::vector<lfs::io::DatasetCameraGroup> getDatasetCameraGroups() const;
 
+        // Names the physical camera of each image: its folder when the images lie in several
+        // folders, else its camera id.
+        [[nodiscard]] std::vector<std::string> cameraGroupKeys(
+            std::span<const std::shared_ptr<core::Camera>> cameras) const;
+
         // Atomically validates and reconciles dataset-level static per-camera masks (--camera-mask)
         // on the live scene cameras, ParameterManager, and automatic MaskMode state.
         lfs::Status setDatasetCameraMasks(
             std::vector<lfs::core::param::CameraMaskSpec> specs,
             bool tolerate_invalid_specs = false);
+
+        [[nodiscard]] std::vector<lfs::core::param::CameraMaskSpec> getDatasetCameraMasks() const;
+
+        // Undo and redo repeat what the recorded edit did to the mask list, so masks added or
+        // removed since then stay as they are.
+        void replayDatasetCameraMaskEdit(
+            const std::vector<lfs::core::param::CameraMaskSpec>& from,
+            const std::vector<lfs::core::param::CameraMaskSpec>& to);
 
         // Atomically validates and reconciles live scene camera masks for an incoming config file
         // import before ParameterManager commits the imported training configuration.
@@ -482,6 +495,10 @@ namespace lfs::vis {
         void drainGpuForTensorRelease();
 
     private:
+        [[nodiscard]] std::pair<std::filesystem::path, std::filesystem::path> cameraMaskLookupRoots() const;
+        void commitDatasetCameraMasks(std::vector<lfs::core::param::CameraMaskSpec> specs);
+        void setDatasetCameraMasksAfterCameraEdit(std::vector<lfs::core::param::CameraMaskSpec> specs);
+        void pruneMasksOfRemovedCameras();
         [[nodiscard]] std::pair<std::string, float> closestNodeRayHit(
             const glm::vec3& ray_origin, const glm::vec3& ray_dir, bool mesh_only,
             bool allow_uncached_download = true,

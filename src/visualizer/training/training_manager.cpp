@@ -1679,7 +1679,8 @@ namespace lfs::vis {
 
     void TrainerManager::PreparedTrainer::bindParameters() const {
         if (auto* const manager = services().paramsOrNull())
-            manager->bindTrainingDataset(dataset, trainer->getParams().temporal_training, false, default_mask);
+            manager->bindTrainingDataset(dataset, trainer->getParams().temporal_training, false, default_mask,
+                                         default_mask_from_camera_masks);
     }
 
     void TrainerManager::installTrainer(PreparedTrainer prepared) {

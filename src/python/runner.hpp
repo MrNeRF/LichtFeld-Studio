@@ -256,8 +256,14 @@ namespace lfs::python {
     LFS_PYTHON_RUNTIME_API void reset_slam_project();
 
     /**
+     * @brief Whether captures open in the separate Camera Tracking window instead of Capture.
+     * @return The saved preference, or false while Python is not running.
+     */
+    [[nodiscard]] LFS_PYTHON_RUNTIME_API bool uses_legacy_capture_windows();
+
+    /**
      * @brief Open the Camera Tracking panel with a local capture loaded.
-     * @param path Capture file or directory (.mp4, .insv, .osv, .mcap, or folder).
+     * @param path Capture file or directory (.mp4, .mov, .insv, .osv, .mcap, or folder).
      * @param auto_start If true, start tracking once metadata inspection completes.
      * @param output_path Optional COLMAP export destination passed via -o.
      * @return true if the panel hook was invoked successfully.

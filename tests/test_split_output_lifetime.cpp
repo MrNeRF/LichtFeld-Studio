@@ -1,7 +1,10 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "rendering/passes/vulkan_viewport_pass.hpp"
+#include "rendering/point_cloud_vulkan_renderer.hpp"
 #include "rendering/rendering_manager.hpp"
+#include "rendering/viewport_interop_service.hpp"
 #include "rendering/vksplat_viewport_renderer.hpp"
 
 #include <gtest/gtest.h>
@@ -95,6 +98,65 @@ namespace lfs::vis {
             renderer.ring_.reset();
         }
 
+        static void checkReleasedModelLeavesNoViewportImage() {
+            RenderingManager manager;
+            const auto image = reinterpret_cast<VkImage>(std::uintptr_t{1});
+            const auto view = reinterpret_cast<VkImageView>(std::uintptr_t{2});
+            const glm::ivec2 size{64, 48};
+            const auto tensor = std::make_shared<lfs::core::Tensor>(
+                lfs::core::Tensor::zeros({3, 48, 64}, lfs::core::Device::CPU));
+
+            // The state a presented model frame leaves behind.
+            manager.vksplat_viewport_renderer_ = std::make_unique<VksplatViewportRenderer>();
+            manager.point_cloud_vulkan_renderer_ = std::make_unique<PointCloudVulkanRenderer>();
+            manager.vulkan_viewport_image_ = tensor;
+            manager.vulkan_viewport_image_generation_ = 7;
+            manager.split_view_image_generation_ = 5;
+            manager.vulkan_external_viewport_image_ = image;
+            manager.vulkan_external_viewport_image_view_ = view;
+            manager.vulkan_external_viewport_image_layout_ = VK_IMAGE_LAYOUT_GENERAL;
+            manager.vulkan_external_viewport_image_generation_ = 9;
+            manager.vulkan_viewport_image_size_ = size;
+            manager.vulkan_viewport_image_alloc_size_ = size;
+            manager.vulkan_viewport_coordinate_size_ = size;
+            manager.display_record_ = std::make_shared<const shaders::DisplayRecord>();
+            manager.viewport_artifact_service_.setLazyCapture([tensor] { return tensor; }, {}, size);
+            manager.viewportInterop().setExternalSceneImage(image, view, VK_IMAGE_LAYOUT_GENERAL, size, false, 9);
+            RenderingManager::VulkanMeshFrame frame;
+            frame.split_view.enabled = true;
+            frame.split_view.left.external_image_view = view;
+            frame.split_view.left.external_image_generation = 9;
+            manager.setVulkanMeshFrame(frame);
+            manager.dirty_mask_.store(0);
+
+            manager.releaseSceneModelResources();
+
+            // A cached frame returns these.
+            EXPECT_EQ(manager.vulkan_viewport_image_, nullptr);
+            EXPECT_EQ(manager.vulkan_external_viewport_image_, VK_NULL_HANDLE);
+            EXPECT_EQ(manager.vulkan_external_viewport_image_view_, VK_NULL_HANDLE);
+            EXPECT_EQ(manager.vulkan_external_viewport_image_layout_, VK_IMAGE_LAYOUT_UNDEFINED);
+            EXPECT_EQ(manager.vulkan_external_viewport_image_generation_, 0u);
+            EXPECT_EQ(manager.vulkan_viewport_image_size_, glm::ivec2(0));
+            EXPECT_EQ(manager.vulkan_viewport_coordinate_size_, glm::ivec2(0));
+            EXPECT_EQ(manager.display_record_, nullptr);
+            EXPECT_FALSE(manager.viewport_artifact_service_.hasLazyCapture());
+            EXPECT_FALSE(manager.viewport_artifact_service_.hasGpuFrame());
+            EXPECT_EQ(manager.getVulkanMeshFrame().split_view.left.external_image_view, VK_NULL_HANDLE);
+
+            // A frame that only redraws the panels presents this.
+            VulkanViewportPassParams params;
+            manager.viewportInterop().bindViewportParams(params, 0, false, false);
+            EXPECT_EQ(params.external_scene_image, VK_NULL_HANDLE);
+            EXPECT_EQ(params.external_scene_image_view, VK_NULL_HANDLE);
+            EXPECT_EQ(params.scene_image, nullptr);
+
+            // An interop slot that saw generation 7 must see a higher one next.
+            EXPECT_EQ(manager.vulkan_viewport_image_generation_, 7u);
+            EXPECT_EQ(manager.split_view_image_generation_, 5u);
+            EXPECT_EQ(manager.pendingDirtyMask(), DirtyFlag::ALL);
+        }
+
         // Catches GT compare showing another camera's ground truth beside the selected camera's render
         // while its own image loads, which reads as a misaligned frame.
         static void checkGTStandInIsSameCamera() {
@@ -123,6 +185,10 @@ TEST(SplitOutputLifetimeTest, RetainsLeftImageWhenRightPanelDefers) {
 
 TEST(SplitOutputLifetimeTest, RetainsRightImageWhenLeftPanelDefers) {
     lfs::vis::SplitOutputLifetimeTestAccess::checkRetainedPair(false);
+}
+
+TEST(SplitOutputLifetimeTest, ReleasingTheModelDropsEveryReferenceToItsViewportImage) {
+    lfs::vis::SplitOutputLifetimeTestAccess::checkReleasedModelLeavesNoViewportImage();
 }
 
 TEST(SplitOutputLifetimeTest, GTStandInWhileLoadingIsTheSameCamera) {

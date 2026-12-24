@@ -674,7 +674,7 @@ namespace lfs::vis {
     }
 
     void RenderingManager::releaseSceneModelResources() {
-        clearVulkanMeshFrame();
+        retireViewportOutput();
 
         point_cloud_colors_cache_ = {};
         point_cloud_colors_cache_key_ = nullptr;
@@ -689,6 +689,28 @@ namespace lfs::vis {
             point_cloud_vulkan_renderer_->reset();
         }
         frame_lifecycle_service_.resetModelTracking();
+        // The viewport is empty now; draw whatever the scene still holds.
+        markDirty(DirtyFlag::ALL, FrameReason::SceneChange);
+    }
+
+    void RenderingManager::unbindViewportSceneImage() {
+        if (viewport_interop_)
+            viewport_interop_->setSceneImage({}, {}, false, 0);
+    }
+
+    // Call before a renderer destroys its output images. A cached frame returns the
+    // handles kept here, and a GUI-only frame presents the ones the interop holds.
+    // Image generations keep counting: an interop slot skips the upload of an image
+    // whose generation it has already seen.
+    void RenderingManager::retireViewportOutput() {
+        if (shader_service_)
+            shader_service_->observeDisplay({});
+        display_record_.reset();
+        viewport_artifact_service_.clearViewportOutput();
+        clearVulkanViewportImageState();
+        vulkan_viewport_coordinate_size_ = {0, 0};
+        clearVulkanMeshFrame();
+        unbindViewportSceneImage();
     }
 
     void RenderingManager::clearVulkanViewportImageState(const glm::ivec2 size,
@@ -706,20 +728,11 @@ namespace lfs::vis {
 
     void RenderingManager::releaseSceneRenderResources() {
         clearSelectionIsolationView();
-        if (shader_service_)
-            shader_service_->observeDisplay({});
-        display_record_.reset();
+        retireViewportOutput();
         live_programs_.reset();
         vksplat_stale_frame_guard_.onSuccess();
-        viewport_artifact_service_.clearViewportOutput();
         invalidateGTComparisonImageCache();
-        clearVulkanViewportImageState();
-        vulkan_viewport_coordinate_size_ = {0, 0};
         last_logged_vksplat_render_error_.clear();
-        vulkan_viewport_image_generation_ = 0;
-        split_view_image_generation_ = 0;
-
-        clearVulkanMeshFrame();
 
         point_cloud_colors_cache_ = {};
         point_cloud_colors_cache_key_ = nullptr;

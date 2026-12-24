@@ -329,6 +329,7 @@ namespace lfs::vis {
             core::param::OptimizationParameters optimization;
             core::param::DatasetConfig dataset;
             bool default_mask = false;
+            bool default_mask_from_camera_masks = false;
             PreparedTrainingReset* reset = nullptr;
             void bindParameters() const;
         };

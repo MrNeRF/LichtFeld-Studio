@@ -948,6 +948,20 @@ namespace lfs::io {
         return caches;
     }
 
+    static CameraMaskLayoutEntry camera_mask_layout_entry(
+        const ImageData& image,
+        const FileLookupResult& image_file,
+        const fs::path& norm_base,
+        const fs::path& norm_images) {
+        return {
+            .lookup_name = image_file.found()
+                               ? dataset_mask_lookup_name(image_file.path, image.name, norm_base, norm_images)
+                               : image.name,
+            .camera_id = static_cast<int>(image.camera_id),
+            .image_path = image_file.found() ? image_file.path : fs::path{},
+        };
+    }
+
     static Result<ColmapDatasetCaches> validate_colmap_dataset_layout_impl(
         const fs::path& base,
         const std::string& images_folder,
@@ -1018,15 +1032,12 @@ namespace lfs::io {
                 }
             }
 
-            if (auto image_lookup = caches.images->lookup(image_rel_path); image_lookup.found()) {
-                if (!options.camera_masks.empty()) {
-                    camera_mask_layout_entries.push_back(CameraMaskLayoutEntry{
-                        .lookup_name = dataset_mask_lookup_name(
-                            image_lookup.path, image.name, norm_base, norm_images),
-                        .camera_id = static_cast<int>(image.camera_id),
-                        .image_path = image_lookup.path,
-                    });
-                }
+            const auto image_lookup = caches.images->lookup(image_rel_path);
+            if (!options.camera_masks.empty()) {
+                camera_mask_layout_entries.push_back(
+                    camera_mask_layout_entry(image, image_lookup, norm_base, norm_images));
+            }
+            if (image_lookup.found()) {
                 if (options.load_masks && caches.masks->lookup(image.name).ambiguous()) {
                     return make_ambiguous_mask_reference_error(base, image.name);
                 }
@@ -1042,13 +1053,6 @@ namespace lfs::io {
                 return make_ambiguous_image_reference_error(images_path, image.name);
             } else {
                 missing_images.push_back(image.name);
-                if (!options.camera_masks.empty()) {
-                    camera_mask_layout_entries.push_back(CameraMaskLayoutEntry{
-                        .lookup_name = image.name,
-                        .camera_id = static_cast<int>(image.camera_id),
-                        .image_path = {},
-                    });
-                }
             }
         }
 
@@ -5041,10 +5045,15 @@ namespace lfs::io {
         }
     }
 
-    Result<void> validate_colmap_dataset_layout(const std::filesystem::path& base,
-                                                const std::string& images_folder,
-                                                const LoadOptions& options) {
-        try {
+    namespace {
+        struct ColmapLayoutMetadata {
+            std::vector<ImageData> images;
+            std::unordered_map<uint32_t, CameraDataIntermediate> cameras;
+        };
+
+        Result<ColmapLayoutMetadata> read_colmap_layout_metadata(const fs::path& base,
+                                                                 const std::string& images_folder,
+                                                                 const LoadOptions& options) {
             const auto search_paths = get_colmap_search_paths(base);
             const fs::path cameras_bin = find_file_in_paths(search_paths, "cameras.bin");
             const fs::path images_bin = find_file_in_paths(search_paths, "images.bin");
@@ -5060,18 +5069,109 @@ namespace lfs::io {
                                   base);
             }
 
-            std::vector<ImageData> images;
-            std::unordered_map<uint32_t, CameraDataIntermediate> cameras;
+            ColmapLayoutMetadata metadata;
             const float scale_factor = extract_scale_from_folder(images_folder);
             if (has_binary_pair) {
-                cameras = read_cameras_binary(cameras_bin, scale_factor, options);
-                images = read_images_binary(images_bin, options);
+                metadata.cameras = read_cameras_binary(cameras_bin, scale_factor, options);
+                metadata.images = read_images_binary(images_bin, options);
             } else {
-                cameras = read_cameras_text(cameras_txt, scale_factor, options);
-                images = read_images_text_camera_metadata_only(images_txt, options);
+                metadata.cameras = read_cameras_text(cameras_txt, scale_factor, options);
+                metadata.images = read_images_text_camera_metadata_only(images_txt, options);
+            }
+            return metadata;
+        }
+    } // namespace
+
+    Result<std::string> resolve_colmap_images_folder(const std::filesystem::path& base,
+                                                     const std::string& images_folder) {
+        const auto requested = lfs::core::utf8_to_path(images_folder);
+        if (lfs::core::native_fs::exists(base / requested)) {
+            return images_folder;
+        }
+
+        // A relative images folder that is not inside the dataset may sit next to it,
+        // resolved from the working directory like the dataset path itself.
+        if (requested.is_relative()) {
+            std::error_code ec;
+            if (lfs::core::native_fs::is_directory(requested, ec)) {
+                auto outside = lfs::core::path_to_utf8(std::filesystem::absolute(requested, ec).lexically_normal());
+                LOG_INFO("Images folder '{}' is outside the dataset; using {}", images_folder, outside);
+                return outside;
+            }
+        }
+
+        // If the specified folder doesn't exist, check for flat structure
+        LOG_TIMER_DEBUG("COLMAP resolve image directory");
+        const auto search_paths = get_colmap_search_paths(base);
+        const auto metadata_in_root = [&](const char* const name) {
+            const auto file = find_file_in_paths(search_paths, name);
+            return !file.empty() && paths_equivalent_or_lexically_equal(file.parent_path(), base);
+        };
+        if (!metadata_in_root("cameras.txt") && !metadata_in_root("cameras.bin")) {
+            return make_error(ErrorCode::MISSING_REQUIRED_FILES,
+                              std::format("Images directory '{}' not found in the dataset or the working directory",
+                                          images_folder),
+                              base);
+        }
+        for (const auto& entry : lfs::core::native_fs::directory_iterator(base)) {
+            if (lfs::core::native_fs::entry_is_regular_file(base, entry) && is_image_file(entry.path())) {
+                LOG_INFO("Detected flat structure - using root directory for images");
+                return std::string(".");
+            }
+        }
+        return make_error(ErrorCode::MISSING_REQUIRED_FILES,
+                          std::format("Images directory '{}' not found and no images in root", images_folder),
+                          base);
+    }
+
+    std::vector<lfs::core::param::CameraMaskSpec> discover_colmap_camera_masks(
+        const std::filesystem::path& base,
+        const std::string& images_folder,
+        const LoadOptions& options) {
+        if (!safe_is_directory(base / CAMERA_MASKS_FOLDER)) {
+            return {};
+        }
+        try {
+            const auto folder = resolve_colmap_images_folder(base, images_folder);
+            if (!folder) {
+                return {};
+            }
+            const auto metadata = read_colmap_layout_metadata(base, *folder, options);
+            if (!metadata) {
+                return {};
+            }
+            const fs::path images_path = base / lfs::core::utf8_to_path(*folder);
+            const RecursiveFileCache image_files(images_path, options.cancel_requested);
+            const auto norm_base = normalize_absolute_dir_path(base);
+            const auto norm_images = normalize_absolute_dir_path(images_path);
+            const auto invalid_camera_ids = invalid_focal_camera_ids(metadata->cameras);
+            std::vector<CameraMaskLayoutEntry> entries;
+            entries.reserve(metadata->images.size());
+            for (const auto& image : metadata->images) {
+                if (invalid_camera_ids.contains(image.camera_id)) {
+                    continue;
+                }
+                const auto file = image_files.lookup(lfs::core::utf8_to_path(image.name).lexically_normal());
+                entries.push_back(camera_mask_layout_entry(image, file, norm_base, norm_images));
+            }
+            return discover_dataset_camera_masks(base, entries);
+        } catch (const std::exception& e) {
+            LOG_WARN("Could not look for camera masks in '{}': {}", lfs::core::path_to_utf8(base), e.what());
+            return {};
+        }
+    }
+
+    Result<void> validate_colmap_dataset_layout(const std::filesystem::path& base,
+                                                const std::string& images_folder,
+                                                const LoadOptions& options) {
+        try {
+            const auto metadata = read_colmap_layout_metadata(base, images_folder, options);
+            if (!metadata) {
+                return std::unexpected(metadata.error());
             }
 
-            auto validation = validate_colmap_dataset_layout_impl(base, images_folder, images, cameras, options);
+            auto validation = validate_colmap_dataset_layout_impl(
+                base, images_folder, metadata->images, metadata->cameras, options);
             if (!validation) {
                 return std::unexpected(validation.error());
             }

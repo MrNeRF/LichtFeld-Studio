@@ -31,6 +31,7 @@
 #include "io/cache_image_loader.hpp"
 #include "io/exporter.hpp"
 #include "io/filesystem_utils.hpp"
+#include "io/formats/colmap.hpp"
 #include "io/loader.hpp"
 #include "io/project_document.hpp"
 #include "io/temporal_ply.hpp"
@@ -2151,6 +2152,22 @@ namespace lfs::training {
             return std::unexpected(std::string(applied.error().user_message()));
         }
         return {};
+    }
+
+    std::vector<lfs::core::param::CameraMaskSpec> discoverCameraMasks(
+        const lfs::core::param::TrainingParameters& params,
+        const lfs::core::param::ExplicitTrainingOverrides& overrides,
+        const std::stop_token stop) {
+        const bool masking_off = overrides.has_optimization_key("mask_mode") &&
+                                 params.optimization.mask_mode == lfs::core::param::MaskMode::None;
+        if (params.temporal_training || params.dataset_project || !params.dataset.camera_masks.empty() ||
+            overrides.has_dataset_key("camera_masks") || masking_off ||
+            lfs::io::Loader::getDatasetType(params.dataset.data_path) != lfs::io::DatasetType::COLMAP)
+            return {};
+        lfs::io::LoadOptions options;
+        if (stop.stop_possible())
+            options.cancel_requested = [stop] { return stop.stop_requested(); };
+        return lfs::io::discover_colmap_camera_masks(params.dataset.data_path, params.dataset.images, options);
     }
 
     std::expected<void, std::string> validateDatasetPath(

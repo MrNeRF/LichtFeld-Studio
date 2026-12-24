@@ -37,6 +37,7 @@
 #include "gui/ui_context.hpp"
 #include "gui/video_export_utils.hpp"
 #include "io/cache_image_loader.hpp"
+#include "io/camera_mask_resolver.hpp"
 #include "training/components/temporal_motion_state.hpp"
 #include "visualizer_cuda_test_utils.hpp"
 // Python's Windows headers define PLATFORM, also used as a localization key.
@@ -9841,6 +9842,57 @@ assert lf.ui.ops.invoke("crop_polygon.set", node="{}", enabled=False).finished
             EXPECT_EQ(viewer.getDataLoader()->getParameters().dataset.images,
                       folder.empty() ? "images" : folder);
             EXPECT_EQ(viewer.getScene().getAllCameras().size(), 1u);
+        }
+    }
+
+    // Catches a dataset exported by Capture coming back without its camera masks.
+    TEST_F(VisualizerImplResetTest, DatasetImportFindsExportedCameraMasksUnlessTurnedOff) {
+        const auto dataset = temporary_.path / "capture-export";
+        const auto masks = dataset / "camera_masks";
+        const auto sparse = dataset / "sparse" / "0";
+        for (const auto& folder : {dataset / "images", masks, sparse})
+            std::filesystem::create_directories(folder);
+        const std::vector<std::uint8_t> white(64 * 48 * 3, 255);
+        for (const int lens : {1, 2}) {
+            ASSERT_TRUE(core::save_png(dataset / "images" / std::format("rig_0_lens{}.png", lens), white.data(), 64, 48, 3, 8, 0));
+            ASSERT_TRUE(core::save_png(masks / std::format("lens{}.png", lens), white.data(), 64, 48, 1, 8, 0));
+        }
+        std::ofstream(sparse / "cameras.txt") << "1 PINHOLE 64 48 50 50 32 24\n2 PINHOLE 64 48 50 50 32 24\n";
+        std::ofstream(sparse / "images.txt") << "1 1 0 0 0 0 0 0 1 rig_0_lens1.png\n\n"
+                                                "2 1 0 0 0 0 0 0 2 rig_0_lens2.png\n\n";
+        std::ofstream(sparse / "points3D.txt") << "1 0 0 1 255 255 255 0.1\n2 1 0 2 255 255 255 0.1\n";
+        const std::vector<core::param::CameraMaskSpec> exported{
+            {.camera = "1", .file = masks / "lens1.png"},
+            {.camera = "2", .file = masks / "lens2.png"}};
+        ASSERT_TRUE(io::write_camera_masks_manifest(masks, exported));
+
+        for (const bool turned_off : {false, true}) {
+            SCOPED_TRACE(turned_off ? "--camera-mask=none" : "default");
+            VisualizerImpl viewer(projectOptions());
+            ASSERT_TRUE(viewer.getParameterManager()->ensureLoaded());
+            if (turned_off) {
+                auto params = viewer.getDataLoader()->getParameters();
+                params.overrides.dataset_json = R"({"camera_masks":[]})";
+                viewer.getDataLoader()->setParameters(params);
+            }
+            auto& tasks = viewer.getGuiManager()->asyncTasks();
+            core::events::cmd::LoadFile{.path = dataset, .is_dataset = true, .discard_changes = true}.emit();
+            ASSERT_TRUE(waitUntil([&] { tasks.pollImportCompletion(); return !tasks.isImporting(); }));
+            ASSERT_TRUE(tasks.getImportSuccess()) << tasks.getImportError();
+
+            const auto cameras = viewer.getScene().getAllCameras();
+            ASSERT_EQ(cameras.size(), 2u);
+            const auto expected = turned_off ? std::vector<core::param::CameraMaskSpec>{} : exported;
+            EXPECT_EQ(viewer.getParameterManager()->copyDatasetConfig().camera_masks, expected);
+            EXPECT_EQ(viewer.getParameterManager()->copyActiveParams().mask_mode,
+                      turned_off ? core::param::MaskMode::None : core::param::MaskMode::Ignore);
+            ASSERT_NE(viewer.getTrainer(), nullptr);
+            EXPECT_EQ(viewer.getTrainer()->getParams().dataset.camera_masks, expected);
+            for (const auto& camera : cameras) {
+                using Paths = std::vector<std::filesystem::path>;
+                EXPECT_EQ(camera->extra_mask_paths(),
+                          turned_off ? Paths{} : Paths{masks / std::format("lens{}.png", camera->camera_id())});
+            }
         }
     }
 

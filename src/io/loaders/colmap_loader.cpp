@@ -104,74 +104,11 @@ namespace lfs::io {
                               path);
         }
 
-        // Determine images folder
-        std::string actual_images_folder = options.images_folder;
-        std::filesystem::path image_dir = path / lfs::core::utf8_to_path(actual_images_folder);
-
-        // A relative images folder that is not inside the dataset may sit next to it,
-        // resolved from the working directory like the dataset path itself.
-        if (const auto requested = lfs::core::utf8_to_path(options.images_folder);
-            requested.is_relative() && !lfs::core::native_fs::exists(image_dir)) {
-            std::error_code ec;
-            if (lfs::core::native_fs::is_directory(requested, ec)) {
-                image_dir = std::filesystem::absolute(requested, ec).lexically_normal();
-                actual_images_folder = lfs::core::path_to_utf8(image_dir);
-                LOG_INFO("Images folder '{}' is outside the dataset; using {}",
-                         options.images_folder, actual_images_folder);
-            }
+        const auto images_folder = resolve_colmap_images_folder(path, options.images_folder);
+        if (!images_folder) {
+            return std::unexpected(images_folder.error());
         }
-
-        auto is_dataset_root = [&](const std::filesystem::path& candidate) {
-            if (candidate.empty()) {
-                return false;
-            }
-
-            std::error_code ec;
-            bool equivalent = lfs::core::native_fs::equivalent(candidate, path, ec);
-            if (!ec) {
-                return equivalent;
-            }
-
-            return candidate.lexically_normal() == path.lexically_normal();
-        };
-
-        // If specified folder doesn't exist, check for flat structure
-        if (!lfs::core::native_fs::exists(image_dir)) {
-            LOG_TIMER_DEBUG("COLMAP resolve image directory");
-            const auto cameras_txt_parent =
-                cameras_txt.empty() ? std::filesystem::path{} : cameras_txt.parent_path();
-            const auto cameras_bin_parent =
-                cameras_bin.empty() ? std::filesystem::path{} : cameras_bin.parent_path();
-
-            bool is_flat_structure = is_dataset_root(cameras_txt_parent) ||
-                                     is_dataset_root(cameras_bin_parent);
-
-            if (is_flat_structure) {
-                bool has_images_in_root = false;
-                for (const auto& entry : lfs::core::native_fs::directory_iterator(path)) {
-                    if (lfs::core::native_fs::entry_is_regular_file(path, entry) && is_image_file(entry.path())) {
-                        has_images_in_root = true;
-                        break;
-                    }
-                }
-
-                if (has_images_in_root) {
-                    actual_images_folder = ".";
-                    image_dir = path;
-                    LOG_INFO("Detected flat structure - using root directory for images");
-                } else {
-                    return make_error(ErrorCode::MISSING_REQUIRED_FILES,
-                                      std::format("Images directory '{}' not found and no images in root",
-                                                  options.images_folder),
-                                      path);
-                }
-            } else {
-                return make_error(ErrorCode::MISSING_REQUIRED_FILES,
-                                  std::format("Images directory '{}' not found in the dataset or the working directory",
-                                              options.images_folder),
-                                  path);
-            }
-        }
+        const std::string& actual_images_folder = *images_folder;
 
         try {
             if (options.progress) {

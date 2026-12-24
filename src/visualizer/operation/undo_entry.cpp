@@ -792,7 +792,14 @@ namespace lfs::vis::op {
             snapshot.mask_path = camera.mask_path();
             snapshot.mask_asset_uuid = camera.mask_asset_uuid();
             snapshot.mask_asset_owner = camera.mask_asset_owner();
+            snapshot.extra_mask_paths = camera.extra_mask_paths();
             snapshot.depth_path = camera.depth_path();
+            snapshot.normal_path = camera.normal_path();
+            snapshot.depth_prior_size = camera.depth_prior_size();
+            snapshot.normal_prior_size = camera.normal_prior_size();
+            snapshot.has_image = camera.has_image();
+            snapshot.has_alpha = camera.has_alpha();
+            snapshot.capture_seconds = camera.capture_seconds();
             snapshot.split = camera.split();
             snapshot.focal_x = camera.focal_x();
             snapshot.focal_y = camera.focal_y();
@@ -835,7 +842,12 @@ namespace lfs::vis::op {
                 from_source ? undistort.src_height : snapshot.camera_height,
                 snapshot.uid,
                 snapshot.camera_id,
-                snapshot.depth_path);
+                snapshot.depth_path,
+                snapshot.normal_path);
+            camera->set_has_image(snapshot.has_image);
+            camera->set_has_alpha(snapshot.has_alpha);
+            camera->set_prior_sizes(snapshot.depth_prior_size, snapshot.normal_prior_size);
+            camera->set_capture_seconds(snapshot.capture_seconds);
             if (prepared) {
                 // The snapshot already holds the final grid, so the image file must not rescale it again.
                 camera->adopt_undistortion(undistort, lfs::core::Camera::UndistortDestination::Explicit);
@@ -847,6 +859,7 @@ namespace lfs::vis::op {
             }
             camera->set_split(snapshot.split);
             camera->set_mask_path(snapshot.mask_path, snapshot.mask_asset_uuid, snapshot.mask_asset_owner);
+            camera->set_extra_mask_paths(snapshot.extra_mask_paths);
             camera->set_image_dimensions(snapshot.image_width, snapshot.image_height);
             return camera;
         }
@@ -3950,6 +3963,7 @@ namespace lfs::vis::op {
                 .colmap_from_scene = colmap_source && colmap_source->from_scene,
                 .training_model_uuid = training_model_uuid,
                 .training_model_node_name = training_model_node_name,
+                .camera_masks = scene_manager.getDatasetCameraMasks(),
             };
         }
 
@@ -4213,6 +4227,8 @@ namespace lfs::vis::op {
 
         if (stateHasCamera(desired) || stateHasCamera(current)) {
             scene_.publishLiveCameraCount();
+            if (desired.context && current.context)
+                scene_.replayDatasetCameraMaskEdit(current.context->camera_masks, desired.context->camera_masks);
         }
         expected_topology_ =
             captureTopologyProof(scene, &desired);
@@ -4290,11 +4306,15 @@ namespace lfs::vis::op {
             total.cpu_bytes += before_.context->dataset_path.native().size() +
                                before_.context->training_model_node_name.size() +
                                sizeof(before_.context->training_model_uuid) + sizeof(int);
+            for (const auto& mask : before_.context->camera_masks)
+                total.cpu_bytes += sizeof(mask) + mask.camera.size() + mask.file.native().size();
         }
         if (after_.context) {
             total.cpu_bytes += after_.context->dataset_path.native().size() +
                                after_.context->training_model_node_name.size() +
                                sizeof(after_.context->training_model_uuid) + sizeof(int);
+            for (const auto& mask : after_.context->camera_masks)
+                total.cpu_bytes += sizeof(mask) + mask.camera.size() + mask.file.native().size();
         }
         return total;
     }

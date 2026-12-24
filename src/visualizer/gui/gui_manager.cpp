@@ -61,6 +61,7 @@
 #include "gui/ui_widgets.hpp"
 #include "gui/utils/file_association.hpp"
 #include "gui/utils/native_file_dialog.hpp"
+#include "gui/video_drop_choice.hpp"
 #include "gui/vulkan_ui_texture.hpp"
 #include "tools/unified_tool_registry.hpp"
 
@@ -10170,8 +10171,7 @@ namespace lfs::vis::gui {
                 !e.paths.empty() ? e.paths : std::vector<std::filesystem::path>{e.path};
             if (video_paths.empty() || video_paths.front().empty())
                 return;
-            const std::string extract = LOC("video_extractor.title");
-            const std::string track = LOC("slam.panel_title");
+            VideoDropChoice choice = makeVideoDropChoice(lfs::python::uses_legacy_capture_windows());
             core::ModalRequest request;
             request.title = video_paths.size() > 1
                                 ? LOCF("file_drop.open_videos", video_paths.size())
@@ -10192,15 +10192,17 @@ namespace lfs::vis::gui {
                 }
                 request.body_rml = std::move(body);
             }
-            request.buttons = {{extract, "primary"}, {track, "secondary"}, {LOC("common.cancel"), "secondary"}};
-            request.on_result = [video_paths, extract, track](const core::ModalResult& result) {
+            request.buttons = std::move(choice.buttons);
+            request.on_result = [video_paths,
+                                 extract = std::move(choice.extract_label),
+                                 capture = std::move(choice.capture_label)](const core::ModalResult& result) {
                 const auto primary = video_paths.front();
                 if (result.button_label == extract) {
                     cmd::ShowVideoExtractor{
                         .video_path = primary,
                         .video_paths = video_paths.size() > 1 ? video_paths : std::vector<std::filesystem::path>{}}
                         .emit();
-                } else if (result.button_label == track) {
+                } else if (result.button_label == capture) {
                     cmd::OpenSlamCapture{
                         .path = primary,
                         .paths = video_paths.size() > 1 ? video_paths : std::vector<std::filesystem::path>{}}

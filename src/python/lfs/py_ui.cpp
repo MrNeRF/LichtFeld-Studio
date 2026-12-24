@@ -3866,7 +3866,7 @@ namespace lfs::python {
                 return result.empty() ? "" : lfs::core::path_to_utf8(result);
             },
             nb::arg("start_dir") = "",
-            "Open a file dialog to select a splat file, video (.mp4, .insv, .osv), or .mcap capture.");
+            "Open a file dialog to select a splat file, video (.mp4, .mov, .insv, .osv), or .mcap capture.");
 
         m.def(
             "open_url",

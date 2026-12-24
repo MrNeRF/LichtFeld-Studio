@@ -501,7 +501,14 @@ namespace lfs::vis::op {
         std::optional<lfs::core::Uuid> mask_asset_uuid;
         std::shared_ptr<const void> mask_asset_owner;
         std::shared_ptr<CameraMaskAssetSnapshot> mask_asset;
+        std::vector<std::filesystem::path> extra_mask_paths;
         std::filesystem::path depth_path;
+        std::filesystem::path normal_path;
+        lfs::core::Camera::PriorSize depth_prior_size;
+        lfs::core::Camera::PriorSize normal_prior_size;
+        bool has_image = true;
+        bool has_alpha = false;
+        std::optional<double> capture_seconds;
         lfs::core::CameraSplit split = lfs::core::CameraSplit::Train;
         float focal_x = 0.0f;
         float focal_y = 0.0f;
@@ -570,6 +577,7 @@ namespace lfs::vis::op {
         bool colmap_from_scene = false;
         lfs::core::Uuid training_model_uuid;
         std::string training_model_node_name;
+        std::vector<lfs::core::param::CameraMaskSpec> camera_masks;
     };
 
     struct LFS_VIS_API SceneGraphStateSnapshot {

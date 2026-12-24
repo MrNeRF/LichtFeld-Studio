@@ -344,7 +344,7 @@ class ImportDatasetOperator(Operator):
 
 class ImportSlamCaptureOperator(Operator):
     label = "menu.file.video_or_mcap"
-    description = "Import video(s) (.mp4, .insv, .osv) or an .mcap capture into Capture"
+    description = "Import video(s) (.mp4, .mov, .insv, .osv) or an .mcap capture into Capture"
 
     def execute(self, context) -> set:
         from .capture import open_capture, pick_capture_paths, use_legacy_windows

@@ -178,6 +178,28 @@ namespace lfs::io {
         const LoadOptions& options = {});
 
     /**
+     * @brief Find the images folder of a COLMAP dataset
+     * @param base Base directory containing COLMAP data
+     * @param images_folder Requested folder, inside the dataset or relative to the working directory
+     * @return The folder to load: `images_folder`, its absolute path outside the dataset, or "."
+     *         when the images sit next to the metadata.
+     */
+    Result<std::string> resolve_colmap_images_folder(
+        const std::filesystem::path& base,
+        const std::string& images_folder);
+
+    /**
+     * @brief Find the masks in <base>/camera_masks that fit the dataset's cameras
+     *
+     * Empty without that folder or when the dataset cannot be read; loading it
+     * reports the error. See discover_dataset_camera_masks().
+     */
+    std::vector<lfs::core::param::CameraMaskSpec> discover_colmap_camera_masks(
+        const std::filesystem::path& base,
+        const std::string& images_folder = "images",
+        const LoadOptions& options = {});
+
+    /**
      * @brief Read COLMAP point cloud from text file
      * @param filepath Base directory containing points3D.txt
      * @return PointCloud

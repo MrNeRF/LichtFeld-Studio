@@ -367,7 +367,8 @@ namespace lfs::vis {
             void startGallerySceneExport(const std::filesystem::path& path, core::ExportFormat format);
             bool startAsyncImport(const std::filesystem::path& path,
                                   const lfs::core::param::TrainingParameters& params,
-                                  bool replace_on_commit = false, bool preserve_view = false);
+                                  bool replace_on_commit = false, bool preserve_view = false,
+                                  const lfs::core::param::ExplicitTrainingOverrides& command_line = {});
             struct SplatLoadRequest {
                 std::filesystem::path path;
                 std::string name_hint;
@@ -591,6 +592,8 @@ namespace lfs::vis {
                     std::vector<CameraRecord> records;
                     std::vector<std::filesystem::path> image_paths;
                     std::vector<CameraGeometry> geometries;
+                    // EveryN only: the camera each record belongs to.
+                    std::vector<std::string> camera_keys;
                 };
                 struct SharpnessStamp {
                     std::uintmax_t size;

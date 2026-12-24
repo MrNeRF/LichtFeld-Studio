@@ -675,7 +675,8 @@ namespace lfs::vis {
         return true;
     }
 
-    void ParameterManager::bindTrainingDataset(core::param::DatasetConfig dataset, const bool temporal, const bool restoring_project, const bool default_mask) {
+    void ParameterManager::bindTrainingDataset(core::param::DatasetConfig dataset, const bool temporal, const bool restoring_project,
+                                               const bool default_mask, const bool default_mask_from_camera_masks) {
         auto temporal_path = temporal ? dataset.data_path : std::filesystem::path{};
         std::lock_guard lock(params_mutex_);
         // Project hydration binds its restored presets to the relocated dataset on first use.
@@ -700,7 +701,7 @@ namespace lfs::vis {
         }
         if (default_mask) {
             getActiveParams().mask_mode = core::param::MaskMode::Ignore;
-            mask_mode_auto_from_camera_masks_[temporalRoleIndex(active_strategy_)] = false;
+            mask_mode_auto_from_camera_masks_[temporalRoleIndex(active_strategy_)] = default_mask_from_camera_masks;
             markDirty();
         }
         temporal_auto_dataset_ = std::move(temporal_path);

@@ -28,7 +28,7 @@ def discover_video_files(path: str) -> list[str]:
 
 def resolve_capture_path(path: str) -> str:
     """
-    Resolve a SLAM capture file or folder (.mp4, .insv, .osv, .mcap, Tersus folder, multi-video folder, or image sequence) without matching training datasets.
+    Resolve a SLAM capture file or folder (.mp4, .mov, .insv, .osv, .mcap, Tersus folder, multi-video folder, or image sequence) without matching training datasets.
     """
 
 def classify_capture_drop(paths: Sequence[str]) -> dict:

@@ -1979,4 +1979,23 @@ namespace {
                   lfs::core::param::MaskMode::Ignore);
     }
 
+    TEST(ParameterManagerTest, MaskModeOfALoadedDatasetGoesOffWithItsLastCameraMask) {
+        using lfs::core::param::MaskMode;
+        lfs::core::param::DatasetConfig dataset;
+        dataset.data_path = "/tmp/capture-export";
+        dataset.camera_masks = {{.camera = "1", .file = "/tmp/lens1.png"}};
+        for (const bool from_camera_masks : {true, false}) {
+            SCOPED_TRACE(from_camera_masks ? "masked by camera masks only" : "images have masks too");
+            lfs::vis::ParameterManager manager;
+            ASSERT_TRUE(manager.ensureLoaded());
+            manager.bindTrainingDataset(dataset, /*temporal=*/false, /*restoring_project=*/false,
+                                        /*default_mask=*/true, from_camera_masks);
+            ASSERT_EQ(manager.copyActiveParams().mask_mode, MaskMode::Ignore);
+            manager.setDatasetCameraMasks({});
+            manager.syncCameraMaskAutoMode(/*has_camera_masks=*/false, /*any_dataset_file_mask=*/!from_camera_masks,
+                                           /*any_camera_has_alpha=*/false);
+            EXPECT_EQ(manager.copyActiveParams().mask_mode, from_camera_masks ? MaskMode::None : MaskMode::Ignore);
+        }
+    }
+
 } // namespace

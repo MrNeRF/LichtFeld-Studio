@@ -9,12 +9,16 @@
 #include "core/point_cloud.hpp"
 #include "core/tensor.hpp"
 #include "gui/gui_focus_state.hpp"
+#include "gui/gui_manager.hpp"
+#include "gui/video_drop_choice.hpp"
 #include "input/input_controller.hpp"
 #include "internal/viewport.hpp"
+#include "licht_test_support.hpp"
 #include "rendering/coordinate_conventions.hpp"
 #include "rendering/rendering_manager.hpp"
 #include "scene/scene_manager.hpp"
 #include "tools/tool_base.hpp"
+#include "visualizer_impl.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -282,6 +286,118 @@ namespace lfs::vis {
 
         ASSERT_TRUE(requested_video_path.has_value());
         EXPECT_EQ(*requested_video_path, drop_path);
+    }
+
+    TEST_F(InputControllerDatasetLoadTest, DroppedMovRequestsActionChoiceLikeMp4) {
+        expectNoImmediateVideoAction();
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        std::vector<core::events::cmd::ChooseVideoDropAction> choices;
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto& e) { choices.push_back(e); });
+        core::events::state::FileDropFailed::when([](const auto& e) { ADD_FAILURE() << e.error; });
+
+        for (const char* const name : {"drag_drop_iphone.mov", "IMG_0001.MOV"}) {
+            SCOPED_TRACE(name);
+            choices.clear();
+            const auto drop_path = std::filesystem::temp_directory_path() / name;
+            controller.handleFileDrop({lfs::core::path_to_utf8(drop_path)});
+            ASSERT_EQ(choices.size(), 1u);
+            EXPECT_EQ(choices.front().path, drop_path);
+            EXPECT_TRUE(choices.front().paths.empty());
+        }
+    }
+
+    TEST_F(InputControllerDatasetLoadTest, DroppedFolderOfMovRequestsActionChoice) {
+        expectNoImmediateVideoAction();
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        const lfs::test::licht::TemporaryDirectory temporary{"drop-mov-folder"};
+        std::ofstream(temporary.path / "clip_10.mov").put('\0');
+        std::ofstream(temporary.path / "clip_2.MOV").put('\0');
+        std::vector<core::events::cmd::ChooseVideoDropAction> choices;
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto& e) { choices.push_back(e); });
+
+        controller.handleFileDrop({lfs::core::path_to_utf8(temporary.path)});
+
+        ASSERT_EQ(choices.size(), 1u);
+        EXPECT_EQ(choices.front().path, temporary.path / "clip_2.MOV");
+        EXPECT_EQ(choices.front().paths,
+                  (std::vector<std::filesystem::path>{temporary.path / "clip_2.MOV", temporary.path / "clip_10.mov"}));
+    }
+
+    TEST_F(InputControllerDatasetLoadTest, VideoDropGoesToCaptureOnlyWhileItsTabIsSelected) {
+        const lfs::test::licht::TemporaryDirectory temporary{"drop-capture-active"};
+        ViewerOptions options;
+        options.show_startup_overlay = false;
+        options.project_lifecycle_settings_path = temporary.path / "lifecycle.json";
+        VisualizerImpl viewer(options);
+        // Only the drop itself is under test; the real handlers would start Python.
+        lfs::event::EventBridge::instance().clear_all();
+        auto* const gui = services().guiOrNull();
+        ASSERT_NE(gui, nullptr);
+
+        Viewport viewport(200, 200);
+        InputController controller(nullptr, viewport);
+        std::vector<core::events::cmd::ChooseVideoDropAction> choices;
+        std::vector<core::events::cmd::OpenSlamCapture> opens;
+        core::events::cmd::ChooseVideoDropAction::when([&](const auto& e) { choices.push_back(e); });
+        core::events::cmd::OpenSlamCapture::when([&](const auto& e) { opens.push_back(e); });
+
+        const auto clips = temporary.path / "clips";
+        std::filesystem::create_directories(clips);
+        const auto first = clips / "clip_1.mov";
+        const auto second = clips / "clip_2.MOV";
+        std::ofstream(first).put('\0');
+        std::ofstream(second).put('\0');
+        const std::vector<std::filesystem::path> both{first, second};
+        const std::vector<std::vector<std::string>> drops{
+            {lfs::core::path_to_utf8(first)},
+            {lfs::core::path_to_utf8(second)},
+            {lfs::core::path_to_utf8(first), lfs::core::path_to_utf8(second)},
+            {lfs::core::path_to_utf8(clips)},
+        };
+
+        gui->panelLayout().setActiveTab("lfs.capture_rail");
+        for (const auto& drop : drops)
+            controller.handleFileDrop(drop);
+        EXPECT_TRUE(choices.empty());
+        ASSERT_EQ(opens.size(), 4u);
+        EXPECT_EQ(opens[0].path, first);
+        EXPECT_EQ(opens[1].path, second);
+        EXPECT_EQ(opens[2].paths, both);
+        EXPECT_EQ(opens[3].paths, both);
+
+        opens.clear();
+        for (const char* const tab : {"lfs.rendering", "lfs.training", ""}) {
+            SCOPED_TRACE(tab);
+            choices.clear();
+            gui->panelLayout().setActiveTab(tab);
+            for (const auto& drop : drops)
+                controller.handleFileDrop(drop);
+            EXPECT_TRUE(opens.empty());
+            EXPECT_EQ(choices.size(), 4u);
+        }
+    }
+
+    TEST_F(InputControllerDatasetLoadTest, VideoDropChoiceLeadsWithCaptureUnlessLegacyWindowsAreUsed) {
+        const auto labels = [](const gui::VideoDropChoice& choice) {
+            std::vector<std::string> result;
+            for (const auto& button : choice.buttons)
+                result.push_back(button.label);
+            return result;
+        };
+
+        const auto capture = gui::makeVideoDropChoice(false);
+        EXPECT_EQ(labels(capture), (std::vector<std::string>{"Capture", "Extract Frames from Video", "Cancel"}));
+        EXPECT_EQ(capture.capture_label, "Capture");
+        const auto legacy = gui::makeVideoDropChoice(true);
+        EXPECT_EQ(labels(legacy), (std::vector<std::string>{"Extract Frames from Video", "Camera Tracking", "Cancel"}));
+        EXPECT_EQ(legacy.capture_label, "Camera Tracking");
+        for (const auto& choice : {capture, legacy}) {
+            EXPECT_EQ(choice.buttons[0].style, "primary");
+            EXPECT_EQ(choice.buttons[1].style, "secondary");
+            EXPECT_EQ(choice.buttons[2].style, "secondary");
+        }
     }
 
     TEST_F(InputControllerDatasetLoadTest, VideoMixedWithOtherDropDoesNotRequestActionChoice) {

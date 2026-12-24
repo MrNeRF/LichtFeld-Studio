@@ -36,6 +36,42 @@ TEST(CameraSelectionAlgorithms, EveryNIncludesFirstAndClampsStep) {
     EXPECT_TRUE(selection::every_n(0, 2, active).empty());
 }
 
+TEST(CameraSelectionAlgorithms, EveryNGroupedThinsEachLensOfARig) {
+    const auto active = [] { return false; };
+    const std::vector<int> two_lenses{1, 2, 1, 2, 1, 2, 1, 2};
+    EXPECT_EQ(selection::every_n_grouped(two_lenses, 2, active), (std::vector<size_t>{0, 1, 4, 5}));
+
+    const std::vector<std::string> three_cameras{
+        "a", "b", "c", "a", "b", "c", "a", "b", "c", "a", "b", "c"};
+    EXPECT_EQ(selection::every_n_grouped(three_cameras, 3, active),
+              (std::vector<size_t>{0, 1, 2, 9, 10, 11}));
+
+    // One lens after the other, with an uneven number of images.
+    const std::vector<int> blocks{7, 7, 7, 3, 3};
+    EXPECT_EQ(selection::every_n_grouped(blocks, 2, active), (std::vector<size_t>{0, 2, 3}));
+    EXPECT_EQ(selection::every_n_grouped(two_lenses, 0, active),
+              (std::vector<size_t>{0, 1, 2, 3, 4, 5, 6, 7}));
+}
+
+TEST(CameraSelectionAlgorithms, EveryNGroupedCountsAllImagesWithoutSeparateCameras) {
+    const auto active = [] { return false; };
+    const std::vector<int> one_camera(8, 1);
+    EXPECT_EQ(selection::every_n_grouped(one_camera, 3, active), selection::every_n(8, 3, active));
+
+    std::vector<int> camera_per_image(8);
+    std::iota(camera_per_image.begin(), camera_per_image.end(), 1);
+    EXPECT_EQ(selection::every_n_grouped(camera_per_image, 3, active), selection::every_n(8, 3, active));
+
+    EXPECT_TRUE(selection::every_n_grouped(std::vector<int>{}, 2, active).empty());
+}
+
+TEST(CameraSelectionAlgorithms, EveryNGroupedStopsWhenCancelled) {
+    int checks = 0;
+    const std::vector<int> two_lenses{1, 2, 1, 2, 1, 2};
+    EXPECT_EQ(selection::every_n_grouped(two_lenses, 1, [&] { return ++checks > 3; }),
+              (std::vector<size_t>{0, 1, 2}));
+}
+
 TEST(CameraSelectionAlgorithms, RandomRoundsAndSelectsUniqueIndices) {
     std::mt19937 rng(42);
     auto indices = selection::random(10, 35.0F, rng);

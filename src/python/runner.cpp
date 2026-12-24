@@ -2507,6 +2507,41 @@ def _lfs_format_code(code, comment_preamble):
         Py_XDECREF(result);
     }
 
+    namespace {
+        // The GIL must be held.
+        bool query_legacy_capture_windows(PyObject* const capture_module) {
+            PyObject* const preference = PyObject_GetAttrString(capture_module, "use_legacy_windows");
+            if (!preference) {
+                PyErr_Clear();
+                return false;
+            }
+            bool legacy = false;
+            if (PyCallable_Check(preference)) {
+                if (PyObject* const result = PyObject_CallNoArgs(preference)) {
+                    legacy = PyObject_IsTrue(result) == 1;
+                    Py_DECREF(result);
+                }
+                PyErr_Clear();
+            }
+            Py_DECREF(preference);
+            return legacy;
+        }
+    } // namespace
+
+    bool uses_legacy_capture_windows() {
+        if (!can_acquire_gil())
+            return false;
+        const GilAcquire gil;
+        PyObject* const capture_module = PyImport_ImportModule("lfs_plugins.capture");
+        if (!capture_module) {
+            PyErr_Clear();
+            return false;
+        }
+        const bool legacy = query_legacy_capture_windows(capture_module);
+        Py_DECREF(capture_module);
+        return legacy;
+    }
+
     bool open_slam_capture(const std::filesystem::path& path,
                            const bool auto_start,
                            const std::filesystem::path& output_path) {
@@ -2549,24 +2584,8 @@ def _lfs_format_code(code, comment_preamble):
         const std::string calib_utf8 =
             calibration_path.empty() ? std::string{} : lfs::core::path_to_utf8(calibration_path);
 
-        bool use_legacy = false;
         if (PyObject* cap_mod = PyImport_ImportModule("lfs_plugins.capture")) {
-            if (PyObject* pref_fn = PyObject_GetAttrString(cap_mod, "use_legacy_windows")) {
-                if (PyCallable_Check(pref_fn)) {
-                    PyObject* pref_res = PyObject_CallNoArgs(pref_fn);
-                    if (pref_res) {
-                        use_legacy = PyObject_IsTrue(pref_res) == 1;
-                        Py_DECREF(pref_res);
-                    } else {
-                        PyErr_Clear();
-                    }
-                }
-                Py_DECREF(pref_fn);
-            } else {
-                PyErr_Clear();
-            }
-
-            if (!use_legacy) {
+            if (!query_legacy_capture_windows(cap_mod)) {
                 PyObject* open_fn = PyObject_GetAttrString(cap_mod, "open_capture");
                 Py_DECREF(cap_mod);
                 if (open_fn && PyCallable_Check(open_fn)) {

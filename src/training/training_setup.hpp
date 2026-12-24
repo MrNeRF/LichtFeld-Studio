@@ -267,6 +267,19 @@ namespace lfs::training {
         bool force_reallocation = false);
 
     /**
+     * @brief Find static camera masks that belong to a newly opened dataset
+     *
+     * A COLMAP dataset exported by Capture keeps them in camera_masks/. Assign the result to
+     * params.dataset.camera_masks before loading; it then loads like --camera-mask. Empty when
+     * `params` already has masks, comes from a project, or `overrides` chose camera masks or
+     * --mask-mode none. A resumed or reset run must not call this: its mask list is final.
+     */
+    std::vector<lfs::core::param::CameraMaskSpec> discoverCameraMasks(
+        const lfs::core::param::TrainingParameters& params,
+        const lfs::core::param::ExplicitTrainingOverrides& overrides,
+        std::stop_token stop = {});
+
+    /**
      * @brief Validate dataset path without loading data
      *
      * Checks that the dataset path exists and has the required structure.

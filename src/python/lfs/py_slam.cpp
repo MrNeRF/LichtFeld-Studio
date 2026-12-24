@@ -257,7 +257,7 @@ namespace lfs::python {
                 return resolved ? core::path_to_utf8(*resolved) : std::string{};
             },
             nb::arg("path"),
-            "Resolve a SLAM capture file or folder (.mp4, .insv, .osv, .mcap, Tersus folder, multi-video folder, or image sequence) without matching training datasets.");
+            "Resolve a SLAM capture file or folder (.mp4, .mov, .insv, .osv, .mcap, Tersus folder, multi-video folder, or image sequence) without matching training datasets.");
 
         module.def(
             "classify_capture_drop",

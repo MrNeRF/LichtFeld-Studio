@@ -135,7 +135,9 @@ namespace lfs::vis {
             const StepScheduleState& expected_current,
             const StepScheduleState& target);
 
-        void bindTrainingDataset(core::param::DatasetConfig dataset, bool temporal, bool restoring_project = false, bool default_mask = false);
+        // `default_mask_from_camera_masks`: removing the last camera mask turns masking off again.
+        void bindTrainingDataset(core::param::DatasetConfig dataset, bool temporal, bool restoring_project = false,
+                                 bool default_mask = false, bool default_mask_from_camera_masks = false);
         [[nodiscard]] bool temporalAutoManual() const;
         [[nodiscard]] PreparedAutoScale prepareAutoScaleSteps(
             size_t image_count, std::optional<size_t> temporal_distinct_times = std::nullopt,

@@ -282,6 +282,8 @@ add_library(lfs_io STATIC
         loader_service.cpp
         include/io/sidecar_discovery.hpp
         sidecar_discovery.cpp
+        include/io/camera_mask_resolver.hpp
+        camera_mask_discovery.cpp
 
         # Format implementations (load + save)
         capture_range.cpp

@@ -36,6 +36,29 @@ namespace lfs::core::camera_selection {
         return selected;
     }
 
+    // Every n-th image of each camera, given the camera key of every image. The images of a
+    // rig alternate between its lenses, so counting them together can drop a whole lens.
+    // With one camera, or one image per camera, this is every_n() over all images.
+    template <class Key, class Cancelled>
+    std::vector<size_t> every_n_grouped(const std::vector<Key>& group_keys, const int n, Cancelled cancelled) {
+        std::unordered_map<Key, size_t> seen;
+        for (const auto& key : group_keys)
+            ++seen[key];
+        if (seen.size() <= 1 || seen.size() == group_keys.size())
+            return every_n(group_keys.size(), n, cancelled);
+
+        seen.clear();
+        std::vector<size_t> selected;
+        const auto step = static_cast<size_t>(std::max(1, n));
+        for (size_t i = 0; i < group_keys.size(); ++i) {
+            if (cancelled())
+                break;
+            if (seen[group_keys[i]]++ % step == 0)
+                selected.push_back(i);
+        }
+        return selected;
+    }
+
     template <class Generator>
     std::vector<size_t> random(const size_t count, const float percentage, Generator& generator) {
         std::vector<size_t> selected(count);

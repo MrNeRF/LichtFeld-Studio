@@ -2738,6 +2738,8 @@ namespace lfs::vis {
                         // stream first so the rest of the frame doesn't enqueue work on a
                         // stale handle. Re-installed after the handshake re-init below.
                         frame_stream_guard.reset();
+                        // A deferred frame may present the GUI without binding a new image.
+                        unbindViewportSceneImage();
                         vksplat_viewport_renderer_->reset();
                         // Clear GT async ticket host state after ring teardown.
                         gt_async_depth_ticket_ = 0;
@@ -4775,8 +4777,12 @@ namespace lfs::vis {
         }
 
         const bool render_point_cloud = frame_settings.point_cloud_mode || !has_visible_gaussian_model;
-        const auto release_inactive_point_cloud = [this]() {
+        const auto release_inactive_point_cloud = [this, &context]() {
             if (!point_cloud_vulkan_renderer_ && !point_cloud_colors_cache_.is_valid()) {
+                return;
+            }
+            // An import check may still have to restore the point-cloud image on display.
+            if (context.preparing_import) {
                 return;
             }
             if (last_vulkan_context_ &&
@@ -4898,6 +4904,8 @@ namespace lfs::vis {
                     *context.vulkan_context, vk_req);
                 if (!render_result) {
                     LOG_ERROR("Point cloud Vulkan render failed: {}", render_result.error());
+                    // A failed resize has already destroyed the previous output images.
+                    retireViewportOutput();
                     return std::nullopt;
                 }
 
@@ -5940,6 +5948,8 @@ namespace lfs::vis {
                       render_error.empty() ? "missing image payload" : render_error);
             clearVulkanViewportImageState();
             if (!has_point_cloud) {
+                // The last mesh frame may still depth-test against the point-cloud image.
+                clearVulkanMeshFrame();
                 release_inactive_point_cloud();
             }
             return {};

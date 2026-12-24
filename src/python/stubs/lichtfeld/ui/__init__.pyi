@@ -2182,7 +2182,7 @@ def open_slam_capture_files_dialog() -> list[str]:
 
 def open_new_project_file_dialog(start_dir: str = '') -> str:
     """
-    Open a file dialog to select a splat file, video (.mp4, .insv, .osv), or .mcap capture.
+    Open a file dialog to select a splat file, video (.mp4, .mov, .insv, .osv), or .mcap capture.
     """
 
 def open_url(url: str) -> None:

@@ -377,6 +377,20 @@ namespace lfs::app {
             return {};
         }
 
+        // A new run on a dataset exported by Capture trains with the camera masks stored beside it.
+        void adoptDatasetCameraMasks(core::param::TrainingParameters& params) {
+            auto masks = training::discoverCameraMasks(params, params.overrides);
+            if (masks.empty())
+                return;
+            auto masked = params;
+            masked.dataset.camera_masks = std::move(masks);
+            (void)core::param::resolve_camera_mask_mode(masked, false);
+            if (const auto error = masked.validate(); error.empty())
+                params = std::move(masked);
+            else
+                LOG_WARN("Training without the dataset's camera masks: {}", error);
+        }
+
         std::expected<core::param::TrainingParameters, std::string> loadCheckpointParams(const core::param::TrainingParameters& params, core::Scene& scene) {
             LOG_INFO("Resuming from checkpoint: {}", core::path_to_utf8(*params.resume_checkpoint));
 
@@ -1085,6 +1099,7 @@ namespace lfs::app {
                 } else {
                     LOG_INFO("Starting headless with TCP training...");
 
+                    adoptDatasetCameraMasks(*params);
                     if (const auto result = training::loadTrainingDataIntoScene(*params, scene); !result) {
                         LOG_ERROR("Failed to load training data: {}", result.error());
                         return 1;
@@ -1708,6 +1723,7 @@ namespace lfs::app {
                     if (!export_and_shutdown(trainer, with_export_folder(*params, ckpt_params_result->dataset.output_path), scene))
                         return 1;
                 } else {
+                    adoptDatasetCameraMasks(*params);
                     if (const auto result = training::loadTrainingDataIntoScene(*params, scene); !result) {
                         LOG_ERROR("Failed to load training data: {}", result.error());
                         return 1;
@@ -1807,6 +1823,7 @@ namespace lfs::app {
                     return 1;
                 }
             } else {
+                adoptDatasetCameraMasks(*params);
                 if (const auto result = training::loadTrainingDataIntoScene(*params, scene); !result) {
                     LOG_ERROR("Failed to load the dataset: {}", result.error());
                     return 1;

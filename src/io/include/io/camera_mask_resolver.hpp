@@ -134,6 +134,10 @@ namespace lfs::io {
             [[nodiscard]] std::string key_for(const size_t i, const lfs::core::Camera& cam) const {
                 return use_folders ? folders[i] : std::to_string(cam.camera_id());
             }
+            // The selectors a mask may name in this dataset.
+            [[nodiscard]] const std::set<std::string>& valid_keys() const {
+                return use_folders ? present_folders : present_camera_ids;
+            }
         };
 
         [[nodiscard]] inline ResolvedCameraKeys resolve_camera_keys(
@@ -252,6 +256,22 @@ namespace lfs::io {
         }
         return {};
     }
+
+    // A dataset keeps static per-camera masks in camera_masks/. The JSON array camera_masks.json
+    // lists them as {"camera": "<selector>", "file": "<name>"}.
+    inline constexpr std::string_view CAMERA_MASKS_FOLDER = "camera_masks";
+    inline constexpr std::string_view CAMERA_MASKS_MANIFEST = "camera_masks.json";
+
+    [[nodiscard]] Result<void> write_camera_masks_manifest(
+        const std::filesystem::path& camera_masks_dir,
+        std::span<const lfs::core::param::CameraMaskSpec> camera_masks);
+
+    // Finds the masks in `dataset_root`/camera_masks: those the manifest lists or, without
+    // one, those named lens<N>.png or camera_<id>.png. A mask that is unreadable, names no
+    // camera in `entries` or differs in size from that camera's images is left out.
+    [[nodiscard]] std::vector<lfs::core::param::CameraMaskSpec> discover_dataset_camera_masks(
+        const std::filesystem::path& dataset_root,
+        std::span<const CameraMaskLayoutEntry> entries);
 
     // Validates and attaches static per-camera masks additively onto loaded cameras.
     // Returns the number of cameras that received at least one camera mask.
@@ -491,7 +511,7 @@ namespace lfs::io {
                 if (!use_folders_res)
                     return std::unexpected(use_folders_res.error());
             } else {
-                const auto& valid_keys = keys.use_folders ? keys.present_folders : keys.present_camera_ids;
+                const auto& valid_keys = keys.valid_keys();
                 for (size_t m = 0; m < camera_masks.size(); ++m) {
                     if (!spec_active[m])
                         continue;
@@ -614,6 +634,23 @@ namespace lfs::io {
             }
         }
         return masked_cameras;
+    }
+
+    // Drops the masks whose camera is no longer in `cameras`; the rest pass
+    // validate_camera_mask_selectors(). A mask for all cameras (empty selector)
+    // stays while any camera is left. Returns how many masks were dropped.
+    inline size_t prune_orphaned_camera_masks(
+        std::vector<lfs::core::param::CameraMaskSpec>& camera_masks,
+        const std::span<const std::shared_ptr<lfs::core::Camera>> cameras,
+        const std::filesystem::path& norm_dataset_root,
+        const std::filesystem::path& norm_images_dir = {}) {
+        if (camera_masks.empty())
+            return 0;
+        const bool any_camera = std::ranges::any_of(cameras, [](const auto& cam) { return cam != nullptr; });
+        const auto keys = detail::resolve_camera_keys(cameras, norm_dataset_root, norm_images_dir);
+        return std::erase_if(camera_masks, [&](const auto& mask) {
+            return mask.camera.empty() ? !any_camera : !keys.valid_keys().contains(mask.camera);
+        });
     }
 
 } // namespace lfs::io

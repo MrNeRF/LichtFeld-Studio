@@ -31,6 +31,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <io/atomic_output.hpp>
 #include <io/cache_image_loader.hpp>
+#include <io/camera_mask_resolver.hpp>
 #include <io/colmap_writer.hpp>
 #include <io/exporter.hpp>
 #include <io/loaders/loader_utils.hpp>
@@ -409,6 +410,20 @@ namespace lfs::slam {
                 };
                 out.entries.push_back(entry);
                 out.by_camera_id.emplace(cam_id, std::move(entry));
+            }
+            if (out.entries.empty())
+                return out;
+
+            // Reopening the folder finds the masks and their cameras through this list.
+            std::vector<core::param::CameraMaskSpec> manifest;
+            manifest.reserve(out.entries.size());
+            for (const auto& entry : out.entries)
+                manifest.push_back({.camera = entry.selector, .file = entry.file});
+            if (const auto written = lfs::io::write_camera_masks_manifest(dir_path, manifest); !written) {
+                if (strict_write)
+                    throw std::runtime_error(LOCF("capture.export_mask_write_failed",
+                                                  core::path_to_utf8(dir_path / lfs::io::CAMERA_MASKS_MANIFEST)));
+                LOG_WARN("In-memory handoff could not write the static camera mask list: {}", written.error().message);
             }
             return out;
         }

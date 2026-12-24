@@ -3674,6 +3674,17 @@ namespace lfs::vis {
         updateLockedFocusDisplay();
     }
 
+    namespace {
+        // Capture's timeline stays enabled after Capture was opened once, so only
+        // the selected main tab tells whether the user is working in Capture now.
+        bool isCaptureWorkflowActive() {
+            if (gui::PanelRegistry::instance().is_panel_enabled("lfs.slam"))
+                return true;
+            const auto* const gui = services().guiOrNull();
+            return gui && gui->panelLayout().getActiveTab() == "lfs.capture_rail";
+        }
+    } // namespace
+
     void InputController::handleFileDrop(const std::vector<std::string>& paths) {
         if (const auto* gui = services().guiOrNull(); gui && gui->isStartupLoadPending())
             return;
@@ -3729,9 +3740,9 @@ namespace lfs::vis {
                 return;
             }
             if (!dropped_is_dir && lfs::io::video::is_supported_video_extension(extension)) {
-                if (gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                if (isCaptureWorkflowActive()) {
                     cmd::OpenSlamCapture{.path = dropped_path}.emit();
-                    LOG_INFO("Opening video in Camera Tracking via drag-and-drop: {}",
+                    LOG_INFO("Opening video in Capture via drag-and-drop: {}",
                              lfs::core::path_to_utf8(dropped_path.filename()));
                     return;
                 }
@@ -3768,8 +3779,7 @@ namespace lfs::vis {
                 return;
             }
             if (bundle.is_clean_slam_drop()) {
-                if (bundle.is_plain_video_only() &&
-                    !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                if (bundle.is_plain_video_only() && !isCaptureWorkflowActive()) {
                     const auto primary = bundle.videos.front();
                     cmd::ChooseVideoDropAction{
                         .path = primary,
@@ -3903,8 +3913,7 @@ namespace lfs::vis {
                             continue;
                         }
                         auto bundle = lfs::core::classify_slam_capture_drop({filepath});
-                        if (bundle.is_plain_video_only() &&
-                            !gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+                        if (bundle.is_plain_video_only() && !isCaptureWorkflowActive()) {
                             const auto primary = bundle.videos.front();
                             const size_t video_count = bundle.videos.size();
                             cmd::ChooseVideoDropAction{

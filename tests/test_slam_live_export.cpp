@@ -6306,3 +6306,65 @@ TEST(SlamColmapExport, StaticPerCameraMasksStayAlignedWhenFirstLensFrameMissing)
         EXPECT_EQ(cam->camera_id(), expected_cam_id) << name;
     }
 }
+
+TEST(SlamColmapExport, ReopenedExportFindsItsCameraMasks) {
+    using namespace lfs::slam;
+    namespace fs = std::filesystem;
+    const lfs::test::licht::TemporaryDirectory temporary("camera-masks-reopened");
+    constexpr int SIZE = 96;
+    const auto rgb = lfs::core::Tensor::full({SIZE, SIZE, 3}, 160, lfs::core::Device::CPU, lfs::core::DataType::UInt8);
+    const std::array lens_masks{buildFisheyeCircleMask(SIZE, SIZE, 48.0, 48.0, 0.40),
+                                buildFisheyeCircleMask(SIZE, SIZE, 48.0, 48.0, 0.35)};
+
+    // Without the first frame of lens 1, COLMAP camera 1 is lens 2.
+    for (const bool first_lens_missing : {false, true}) {
+        SCOPED_TRACE(first_lens_missing ? "first frame of lens 1 missing" : "all frames");
+        const auto root = temporary.path / (first_lens_missing ? "missing" : "complete");
+        fs::create_directories(root);
+        Snapshot state;
+        state.lens_count = 2;
+        state.fisheye = true;
+        state.image_width = state.source_image_width = SIZE;
+        state.image_height = state.source_image_height = SIZE;
+        for (unsigned index = 0; index < 4; ++index) {
+            const unsigned lens = index % 2;
+            CameraSample sample;
+            sample.id = index + 1;
+            sample.pair_index = index / 2;
+            sample.lens_index = lens;
+            sample.source_image_path = root / std::format("raw_{}.jpg", index);
+            sample.image_width = sample.source_image_width = SIZE;
+            sample.image_height = sample.source_image_height = SIZE;
+            sample.colmap_model_id = 5; // OPENCV_FISHEYE
+            sample.colmap_width = sample.colmap_height = SIZE;
+            sample.colmap_params = {32.0 + lens, 32.0 + lens, 48.0, 48.0, 0.02, -0.01, 0.0, 0.0};
+            sample.rotation = glm::dmat3(1.0);
+            sample.center = glm::dvec3(index / 2, lens * 0.05, 0.0);
+            sample.native_valid_mask = lens_masks[lens];
+            if (index > 0 || !first_lens_missing)
+                lfs::core::save_image_u8(sample.source_image_path, rgb, 90);
+            state.cameras.push_back(std::move(sample));
+        }
+
+        const auto out = root / "colmap";
+        std::vector<lfs::core::param::CameraMaskSpec> exported;
+        exportColmapDataset(state, out, 100, {}, nullptr, {.binary = false}, &exported);
+        ASSERT_EQ(exported.size(), 2u);
+        EXPECT_EQ(exported[0].camera, "1");
+        EXPECT_EQ(exported[0].file.filename(), first_lens_missing ? "lens2.png" : "lens1.png");
+
+        const auto manifest = out / "camera_masks" / "camera_masks.json";
+        ASSERT_TRUE(fs::is_regular_file(manifest));
+        EXPECT_EQ(lfs::io::discover_colmap_camera_masks(out), exported);
+        // Exports of older versions have no list.
+        fs::remove(manifest);
+        EXPECT_EQ(lfs::io::discover_colmap_camera_masks(out), exported);
+
+        // Exporting again without masks leaves none of the old ones to be found.
+        for (auto& sample : state.cameras)
+            sample.native_valid_mask = {};
+        exportColmapDataset(state, out, 100, {}, nullptr, {.binary = false}, &exported);
+        EXPECT_TRUE(exported.empty());
+        EXPECT_TRUE(lfs::io::discover_colmap_camera_masks(out).empty());
+    }
+}

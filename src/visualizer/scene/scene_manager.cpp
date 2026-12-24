@@ -732,6 +732,14 @@ namespace lfs::vis {
             }
         }
 
+        [[nodiscard]] bool subtreeHasCamera(const core::Scene& scene, const core::NodeId root_id) {
+            const auto* node = scene.getNodeById(root_id);
+            return node && (node->type == core::NodeType::CAMERA ||
+                            std::ranges::any_of(node->children, [&](const core::NodeId child_id) {
+                                return subtreeHasCamera(scene, child_id);
+                            }));
+        }
+
         class SplatCropHistory {
         public:
             SplatCropHistory(SceneManager& manager, const char* label, std::vector<core::NodeId> targets)
@@ -886,6 +894,22 @@ namespace lfs::vis {
                 return false;
             params.optimization.mask_mode = core::param::MaskMode::Ignore;
             return true;
+        }
+
+        // Masks that came with the images, unlike the static ones in dataset.camera_masks.
+        struct ImageMasks {
+            bool file = false;
+            bool alpha = false;
+        };
+        ImageMasks findImageMasks(const core::Scene& scene) {
+            ImageMasks found;
+            for (const auto& camera : scene.getAllCameras()) {
+                if (!camera)
+                    continue;
+                found.file |= !camera->mask_path().empty() || camera->has_in_memory_mask();
+                found.alpha |= camera->has_alpha();
+            }
+            return found;
         }
 
         [[nodiscard]] std::shared_ptr<core::PointCloud> buildMergedVisiblePointCloud(
@@ -2389,6 +2413,9 @@ namespace lfs::vis {
 
         if (removes_camera_nodes) {
             publishLiveCameraCount();
+            // A batch prunes once, after its last removal.
+            if (record_history)
+                pruneMasksOfRemovedCameras();
         }
 
         if (scene_.getNodeCount() == 0) {
@@ -2573,6 +2600,11 @@ namespace lfs::vis {
         auto history_before = op::SceneGraphPatchEntry::captureStateByIds(
             *this, scene_.getRootNodes(), history_options);
 
+        const bool removes_cameras = std::ranges::any_of(planned_removals, [&](const auto& planned) {
+            return keep_children ? scene_.getNodeById(planned.first)->type == core::NodeType::CAMERA
+                                 : subtreeHasCamera(scene_, planned.first);
+        });
+        BatchNodeRemovalResult removal;
         op::TransactionGuard transaction("Delete Nodes");
         {
             struct ScopedUndoableClear {
@@ -2585,11 +2617,15 @@ namespace lfs::vis {
                 ~ScopedUndoableClear() { flag = previous; }
             } undoable_clear_guard(undoable_scene_clear_in_progress_, true);
             for (const auto& [id, impact] : planned_removals) {
-                if (const auto result = removeNodeImpl(id, keep_children, HistoryMode::Skip, impact); !result) {
-                    return result;
-                }
+                removal = removeNodeImpl(id, keep_children, HistoryMode::Skip, impact);
+                if (!removal)
+                    break;
             }
         }
+        if (removes_cameras)
+            pruneMasksOfRemovedCameras();
+        if (!removal)
+            return removal;
         transaction.commit();
         pushSceneGraphHistoryEntryByIds(
             *this, "Delete Nodes", std::move(history_before), scene_.getRootNodes(), history_options);
@@ -4651,6 +4687,12 @@ namespace lfs::vis {
                     return std::unexpected("Invalid training parameters");
                 stage.trainer.emplace(std::move(trainer));
                 stage.trainer->default_mask = default_mask;
+                if (default_mask && !dataset_params.dataset.camera_masks.empty()) {
+                    const auto image_masks = findImageMasks(*stage.scene);
+                    stage.trainer->default_mask_from_camera_masks =
+                        !image_masks.file &&
+                        !(image_masks.alpha && dataset_params.optimization.use_alpha_as_mask);
+                }
                 stage.trainer->reset = reset;
             }
             stage.root = dataset_params.temporal_training ? path.parent_path() : path;
@@ -4699,8 +4741,10 @@ namespace lfs::vis {
 
             const auto install = [&](io::LoadResult&& data) {
                 auto result = applyLoadedDataset(path, dataset_params, std::move(data), nullptr, split, reset);
-                if (result)
+                if (result) {
                     params.optimization.mask_mode = dataset_params.optimization.mask_mode;
+                    params.dataset.camera_masks = dataset_params.dataset.camera_masks;
+                }
                 try {
                     const auto gaussians = result ? scene_.getTrainingModelGaussianCount() : 0;
                     state::DatasetLoadCompleted{
@@ -4839,6 +4883,13 @@ namespace lfs::vis {
                     };
                     return install(std::move(rebuilt));
                 }
+            }
+
+            // A reset keeps the masks of the run it repeats.
+            if (!reset) {
+                if (auto masks = lfs::training::discoverCameraMasks(dataset_params, dataset_params.overrides);
+                    !masks.empty())
+                    dataset_params.dataset.camera_masks = std::move(masks);
             }
 
             // Validate dataset BEFORE clearing scene
@@ -5099,14 +5150,7 @@ namespace lfs::vis {
         }
     } // namespace
 
-    std::vector<lfs::io::DatasetCameraGroup> SceneManager::getDatasetCameraGroups() const {
-        if (!hasDataset() && !scene_.hasTrainingData())
-            return {};
-        const auto cameras_ptr = scene_.getAllCamerasCached();
-        if (!cameras_ptr || cameras_ptr->empty())
-            return {};
-        const std::uint64_t camera_list_generation = scene_.cameraListGeneration();
-
+    std::pair<std::filesystem::path, std::filesystem::path> SceneManager::cameraMaskLookupRoots() const {
         const auto* trainer_mgr = services().trainerOrNull();
         const bool is_temporal =
             hasTemporalCapture() ||
@@ -5125,8 +5169,29 @@ namespace lfs::vis {
             config_data_path = ds.data_path;
             images_folder = ds.images;
         }
-        const auto [norm_root, norm_images] = resolveCameraMaskLookupRoots(
-            dataset_path, config_data_path, images_folder, is_temporal);
+        return resolveCameraMaskLookupRoots(dataset_path, config_data_path, images_folder, is_temporal);
+    }
+
+    std::vector<std::string> SceneManager::cameraGroupKeys(
+        const std::span<const std::shared_ptr<core::Camera>> cameras) const {
+        const auto [norm_root, norm_images] = cameraMaskLookupRoots();
+        auto keys = lfs::io::detail::resolve_camera_keys(cameras, norm_root, norm_images);
+        keys.use_folders = std::set(keys.folders.begin(), keys.folders.end()).size() > 1;
+        std::vector<std::string> names;
+        names.reserve(cameras.size());
+        for (size_t i = 0; i < cameras.size(); ++i)
+            names.push_back(cameras[i] ? keys.key_for(i, *cameras[i]) : std::string{});
+        return names;
+    }
+
+    std::vector<lfs::io::DatasetCameraGroup> SceneManager::getDatasetCameraGroups() const {
+        if (!hasDataset() && !scene_.hasTrainingData())
+            return {};
+        const auto cameras_ptr = scene_.getAllCamerasCached();
+        if (!cameras_ptr || cameras_ptr->empty())
+            return {};
+        const std::uint64_t camera_list_generation = scene_.cameraListGeneration();
+        const auto [norm_root, norm_images] = cameraMaskLookupRoots();
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (cached_camera_groups_.valid &&
@@ -5252,14 +5317,8 @@ namespace lfs::vis {
         if (!params)
             return;
         const bool has_camera_masks = !params->copyDatasetConfig().camera_masks.empty();
-        const auto cameras = scene_.getAllCameras();
-        const bool any_dataset_file_mask = std::ranges::any_of(cameras, [](const auto& cam) {
-            return cam && (!cam->mask_path().empty() || cam->has_in_memory_mask());
-        });
-        const bool any_camera_has_alpha = std::ranges::any_of(cameras, [](const auto& cam) {
-            return cam && cam->has_alpha();
-        });
-        params->syncCameraMaskAutoMode(has_camera_masks, any_dataset_file_mask, any_camera_has_alpha);
+        const auto image_masks = findImageMasks(scene_);
+        params->syncCameraMaskAutoMode(has_camera_masks, image_masks.file, image_masks.alpha);
     }
 
     lfs::Status SceneManager::setDatasetCameraMasks(
@@ -5273,13 +5332,68 @@ namespace lfs::vis {
             return status;
         }
 
-        if (params) {
+        commitDatasetCameraMasks(std::move(specs));
+        return {};
+    }
+
+    void SceneManager::commitDatasetCameraMasks(std::vector<lfs::core::param::CameraMaskSpec> specs) {
+        if (auto* params = services().paramsOrNull()) {
             params->setDatasetCameraMasks(std::move(specs));
             reconcileAutoMaskModeAfterConfigImport();
             params->markDirty();
         }
         scene_.notifyMutation(core::Scene::MutationType::CAMERA_TRAINING_CHANGED);
-        return {};
+    }
+
+    std::vector<lfs::core::param::CameraMaskSpec> SceneManager::getDatasetCameraMasks() const {
+        const auto* params = services().paramsOrNull();
+        return params ? params->copyDatasetConfig().camera_masks
+                      : std::vector<lfs::core::param::CameraMaskSpec>{};
+    }
+
+    void SceneManager::setDatasetCameraMasksAfterCameraEdit(
+        std::vector<lfs::core::param::CameraMaskSpec> specs) {
+        const auto* trainer_mgr = services().trainerOrNull();
+        if (trainer_mgr && !trainer_mgr->isDatasetEditable()) {
+            // The cameras of a started run keep their masks; the next run reads the new list.
+            commitDatasetCameraMasks(std::move(specs));
+            return;
+        }
+        if (const auto status = setDatasetCameraMasks(std::move(specs), /*tolerate_invalid_specs=*/true); !status)
+            LOG_ERROR("Could not update the camera masks: {}", lfs::format_for_developer(status.error()));
+    }
+
+    void SceneManager::pruneMasksOfRemovedCameras() {
+        auto specs = getDatasetCameraMasks();
+        if (specs.empty())
+            return;
+        const auto [norm_root, norm_images] = cameraMaskLookupRoots();
+        const size_t dropped = lfs::io::prune_orphaned_camera_masks(
+            specs, scene_.getAllCameras(), norm_root, norm_images);
+        if (dropped == 0)
+            return;
+        LOG_INFO("Dropped {} camera mask(s) of deleted cameras", dropped);
+        setDatasetCameraMasksAfterCameraEdit(std::move(specs));
+    }
+
+    void SceneManager::replayDatasetCameraMaskEdit(
+        const std::vector<lfs::core::param::CameraMaskSpec>& from,
+        const std::vector<lfs::core::param::CameraMaskSpec>& to) {
+        auto specs = getDatasetCameraMasks();
+        if (specs == to)
+            return;
+        if (specs == from) {
+            specs = to;
+        } else {
+            std::erase_if(specs, [&](const auto& mask) {
+                return std::ranges::contains(from, mask) && !std::ranges::contains(to, mask);
+            });
+            for (const auto& mask : to) {
+                if (!std::ranges::contains(from, mask) && !std::ranges::contains(specs, mask))
+                    specs.push_back(mask);
+            }
+        }
+        setDatasetCameraMasksAfterCameraEdit(std::move(specs));
     }
 
     SceneManager::PreparedTrainingCheckpoint SceneManager::prepareTrainingCheckpoint(
@@ -9452,11 +9566,20 @@ namespace lfs::vis {
                     scene_.markPayloadDiverged(node->id);
                 }
 
+                const bool removes_cameras = std::ranges::any_of(removed_node_impacts, [&](const auto& removed) {
+                    return subtreeHasCamera(scene_, removed.first);
+                });
+                BatchNodeRemovalResult removal;
                 for (const auto& [id, impact] : removed_node_impacts) {
-                    if (const auto result = removeNodeImpl(id, false, HistoryMode::Skip, impact); !result) {
-                        rollback_partial_deletions();
-                        return result;
-                    }
+                    removal = removeNodeImpl(id, false, HistoryMode::Skip, impact);
+                    if (!removal)
+                        break;
+                }
+                if (removes_cameras)
+                    pruneMasksOfRemovedCameras();
+                if (!removal) {
+                    rollback_partial_deletions();
+                    return removal;
                 }
             }
         } catch (const std::exception& error) {
