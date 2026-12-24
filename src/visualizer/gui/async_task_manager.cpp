@@ -80,6 +80,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <glm/gtc/constants.hpp>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <numeric>
@@ -5094,11 +5095,22 @@ namespace lfs::vis::gui {
         geometry.center = glm::vec3(camera_to_world[3]);
         geometry.forward = glm::normalize(
             glm::vec3(camera_to_world * glm::vec4{0.0F, 0.0F, 1.0F, 0.0F}));
-        geometry.fov = std::max({
-            std::atan(geometry.width / (2.0F * geometry.focal_x)),
-            std::atan(geometry.height / (2.0F * geometry.focal_y)),
-            glm::radians(1.0F),
-        });
+        if (geometry.model == core::CameraModelType::EQUIRECTANGULAR) {
+            geometry.fov = glm::pi<float>();
+        } else if (geometry.model == core::CameraModelType::FISHEYE ||
+                   geometry.model == core::CameraModelType::THIN_PRISM_FISHEYE) {
+            geometry.fov = std::clamp(
+                std::max(geometry.width / (2.0F * geometry.focal_x),
+                         geometry.height / (2.0F * geometry.focal_y)),
+                glm::radians(1.0F),
+                glm::half_pi<float>());
+        } else {
+            geometry.fov = std::max({
+                std::atan(geometry.width / (2.0F * geometry.focal_x)),
+                std::atan(geometry.height / (2.0F * geometry.focal_y)),
+                glm::radians(1.0F),
+            });
+        }
         geometry.pose_valid =
             std::isfinite(geometry.center.x) && std::isfinite(geometry.center.y) &&
             std::isfinite(geometry.center.z) && std::isfinite(geometry.forward.x) &&

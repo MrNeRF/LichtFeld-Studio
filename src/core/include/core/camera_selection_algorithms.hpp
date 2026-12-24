@@ -107,17 +107,60 @@ namespace lfs::core::camera_selection {
         CameraSelectionPointCloud cloud{positions.data(), pose_indices.size()};
         CameraSelectionKDTree tree(3, cloud, nanoflann::KDTreeSingleIndexAdaptorParams(10));
         tree.buildIndex();
+
+        // Estimate inter-frame spacing from the nearest non-co-located neighbor facing a
+        // similar direction. Dual-lens 360 cameras and multi-camera rigs place opposite- or
+        // side-facing lenses only centimeters apart at the same timestamp; raw 1-NN distance
+        // collapses spacing to that tiny rig baseline and suppresses pruning along the path.
+        constexpr float kSimilarDirectionCos = 0.70710678F; // cos(45 deg)
+        constexpr float kSameHemisphereCos = 0.0F;
+        constexpr size_t kInitialNeighbors = 16;
+        constexpr size_t kMaxNeighbors = 256;
+
         std::vector<float> distances;
+        distances.reserve(pose_indices.size());
+        std::vector<size_t> nn_indices;
+        std::vector<float> nn_squared;
         for (size_t point = 0; point < pose_indices.size(); ++point) {
             if (cancelled())
                 break;
-            std::array<size_t, 2> indices{};
-            std::array<float, 2> squared{};
-            nanoflann::KNNResultSet<float> result(2);
-            result.init(indices.data(), squared.data());
-            tree.findNeighbors(result, positions.data() + point * 3, nanoflann::SearchParameters(0));
-            if (result.size() == 2 && squared[1] > 1.e-18F)
-                distances.push_back(std::sqrt(squared[1]));
+            const glm::vec3& forward = cameras[pose_indices[point]].forward;
+            float same_dir_sq = -1.0F;
+            float hemisphere_sq = -1.0F;
+            float any_sq = -1.0F;
+
+            const size_t max_k = std::min(pose_indices.size(), kMaxNeighbors);
+            for (size_t k = std::min(pose_indices.size(), kInitialNeighbors);;) {
+                nn_indices.resize(k);
+                nn_squared.resize(k);
+                nanoflann::KNNResultSet<float> result(k);
+                result.init(nn_indices.data(), nn_squared.data());
+                tree.findNeighbors(result, positions.data() + point * 3, nanoflann::SearchParameters(0));
+
+                const size_t found = result.size();
+                for (size_t n = 0; n < found; ++n) {
+                    if (nn_indices[n] == point || nn_squared[n] <= 1.e-18F)
+                        continue;
+                    if (any_sq < 0.0F)
+                        any_sq = nn_squared[n];
+                    const float dot = glm::dot(forward, cameras[pose_indices[nn_indices[n]]].forward);
+                    if (dot >= kSimilarDirectionCos) {
+                        same_dir_sq = nn_squared[n];
+                        break;
+                    }
+                    if (hemisphere_sq < 0.0F && dot > kSameHemisphereCos)
+                        hemisphere_sq = nn_squared[n];
+                }
+                if (same_dir_sq >= 0.0F || k >= max_k)
+                    break;
+                k = std::min(max_k, k * 4);
+            }
+
+            const float chosen_sq = same_dir_sq >= 0.0F
+                                        ? same_dir_sq
+                                        : (hemisphere_sq >= 0.0F ? hemisphere_sq : any_sq);
+            if (chosen_sq > 0.0F)
+                distances.push_back(std::sqrt(chosen_sq));
             if ((point & 63U) == 0U)
                 report(0.4F * static_cast<float>(point) / std::max<size_t>(pose_indices.size(), 1));
         }

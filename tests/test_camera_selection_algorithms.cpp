@@ -55,6 +55,101 @@ TEST(CameraSelectionAlgorithms, DistinctSuppressesDuplicateViewsAndInvalidPoses)
     EXPECT_EQ(selection::distinct(cameras, 0.0F, active, report), (std::vector<size_t>{0}));
 }
 
+TEST(CameraSelectionAlgorithms, DistinctPrunesAlternatingDualLens360Trajectory) {
+    // 20 frames along +X with 0.20 m step; each frame has a front (+Z) and back (-Z)
+    // fisheye lens separated by 0.03 m (camera body thickness).
+    std::vector<Camera> cameras;
+    for (int i = 0; i < 20; ++i) {
+        const float x = 0.20F * static_cast<float>(i);
+        Camera front;
+        front.center = {x, 0.0F, 0.015F};
+        front.forward = {0.0F, 0.0F, 1.0F};
+        front.fov = 1.5707963F; // 90 deg half-FOV (180 deg fisheye)
+        Camera back;
+        back.center = {x, 0.0F, -0.015F};
+        back.forward = {0.0F, 0.0F, -1.0F};
+        back.fov = 1.5707963F;
+        cameras.push_back(front);
+        cameras.push_back(back);
+    }
+
+    const auto active = [] { return false; };
+    const auto report = [](float) {};
+    const auto selected_65 = selection::distinct(cameras, 65.0F, active, report);
+    // Previously, 1-NN spacing collapsed to 0.03 m and all 40 cameras were kept.
+    EXPECT_LT(selected_65.size(), cameras.size());
+    EXPECT_EQ(selected_65.size(), 20u); // Keeps front+back pair every 2nd timestamp.
+    EXPECT_EQ(selected_65[0], 0u);
+    EXPECT_EQ(selected_65[1], 1u);
+    EXPECT_EQ(selected_65[2], 4u);
+    EXPECT_EQ(selected_65[3], 5u);
+
+    const auto selected_30 = selection::distinct(cameras, 30.0F, active, report);
+    EXPECT_LT(selected_30.size(), selected_65.size());
+    EXPECT_GE(selected_30.size(), 4u);
+}
+
+TEST(CameraSelectionAlgorithms, DistinctHandlesColocatedDualLens360AtAnyScale) {
+    // Co-located front/back lenses (0 offset) with a large 5.0-unit trajectory step.
+    // Previously, squared[1] == 0 made distances empty and fell back to spacing = 1.0.
+    std::vector<Camera> cameras;
+    for (int i = 0; i < 12; ++i) {
+        const float x = 5.0F * static_cast<float>(i);
+        Camera front;
+        front.center = {x, 0.0F, 0.0F};
+        front.forward = {0.0F, 0.0F, 1.0F};
+        front.fov = 1.5707963F;
+        Camera back = front;
+        back.forward = {0.0F, 0.0F, -1.0F};
+        cameras.push_back(front);
+        cameras.push_back(back);
+    }
+
+    const auto active = [] { return false; };
+    const auto report = [](float) {};
+    const auto selected = selection::distinct(cameras, 65.0F, active, report);
+    EXPECT_EQ(selected.size(), 12u); // Keeps front+back pair every 2nd timestamp.
+}
+
+TEST(CameraSelectionAlgorithms, DistinctHandlesFourCameraRingRigAndSparseTurntable) {
+    const auto active = [] { return false; };
+    const auto report = [](float) {};
+
+    // 4-camera rig (90 deg apart, 0.03 m radius) moving along +Y in 0.25 m steps.
+    std::vector<Camera> rig;
+    const std::array<glm::vec3, 4> dirs{
+        glm::vec3{1.0F, 0.0F, 0.0F},
+        glm::vec3{0.0F, 0.0F, 1.0F},
+        glm::vec3{-1.0F, 0.0F, 0.0F},
+        glm::vec3{0.0F, 0.0F, -1.0F},
+    };
+    for (int i = 0; i < 10; ++i) {
+        const float y = 0.25F * static_cast<float>(i);
+        for (const auto& dir : dirs) {
+            Camera cam;
+            cam.center = glm::vec3{0.0F, y, 0.0F} + 0.03F * dir;
+            cam.forward = dir;
+            cam.fov = 0.8F;
+            rig.push_back(cam);
+        }
+    }
+    const auto rig_selected = selection::distinct(rig, 65.0F, active, report);
+    EXPECT_EQ(rig_selected.size(), 20u); // Keeps all 4 rig lenses every 2nd timestamp.
+
+    // Sparse 6-camera turntable (60 deg apart, no neighbor within 45 deg): fallback keeps all 6 at 65%.
+    std::vector<Camera> turntable;
+    for (int i = 0; i < 6; ++i) {
+        const float angle = static_cast<float>(i) * 1.04719755F; // 60 deg
+        Camera cam;
+        cam.center = {2.0F * std::cos(angle), 0.0F, 2.0F * std::sin(angle)};
+        cam.forward = glm::normalize(-cam.center);
+        cam.fov = 0.6F;
+        turntable.push_back(cam);
+    }
+    const auto turntable_selected = selection::distinct(turntable, 65.0F, active, report);
+    EXPECT_EQ(turntable_selected.size(), 6u);
+}
+
 TEST(CameraSelectionAlgorithms, CropCoverageHandlesContainingAndClippedBoxes) {
     const Camera camera;
     const glm::mat4 identity(1.0F);
