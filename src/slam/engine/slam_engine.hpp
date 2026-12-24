@@ -19,6 +19,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <thread>
 #include <vector>
@@ -94,6 +95,68 @@ namespace lfs::slam::engine {
         size_t local_landmarks_considered = 0;
         double map_lock_wait_ms = 0.0;
     };
+
+    namespace detail {
+        // Absolute pose of a keyframe measured by P3P against landmarks mapped on an earlier pass.
+        struct LoopPoseVote {
+            uint32_t kf_id = 0;
+            uint32_t ref_kf_id = 0;
+            SE3 pose_cw;
+            uint32_t inliers = 0;
+            bool scale_lost = false;                          // Own landmarks share no common scale with the reference.
+            std::vector<std::pair<uint32_t, uint32_t>> links; // Observation index -> reference landmark id.
+        };
+
+        struct ReanchorKeyframe {
+            uint32_t id = 0;
+            uint32_t clip_id = 0;
+            double timestamp = 0.0;
+            SE3 pose_cw;
+        };
+
+        struct ReanchorPlan {
+            struct Anchor {
+                uint32_t kf_id = 0;
+                SE3 pose_cw;
+                std::vector<size_t> votes; // Indices of the agreeing votes.
+            };
+            std::vector<Anchor> anchors;
+            std::vector<uint32_t> stranded; // Inside a lost run but without a usable vote.
+        };
+
+        // Finds runs of keyframes that lost their map scale and that earlier passes re-localize
+        // consistently. Smooth scale drift keeps a common scale and is left to the pose graph.
+        [[nodiscard]] ReanchorPlan planLoopReanchors(const std::vector<ReanchorKeyframe>& keyframes,
+                                                     const std::vector<LoopPoseVote>& votes);
+
+        enum class OdometryGate : uint8_t { Pass,
+                                            NeedsCorroboration,
+                                            Reject };
+
+        // Compares a proposed loop warp with what an unbroken tracked chain can have drifted. A warp that
+        // exceeds only the scale allowance on a free-scale monocular map needs repeated agreement.
+        [[nodiscard]] OdometryGate judgeLoopAgainstOdometry(bool rig, bool free_scale, size_t hops, double arc_len,
+                                                            double median_span, double warp_rot_deg,
+                                                            double warp_abs_log_s, double center_shift);
+        inline constexpr int kCorroboratedLoopStreak = 4;
+
+        // Fastest monocular scale drift per keyframe seen on tracked forward motion.
+        inline constexpr double kMaxLogScaleDriftPerHop = 0.020;
+
+        // Scale that one loop measures for its later keyframe, relative to the earlier one.
+        struct LoopScaleClaim {
+            int curr = 0; // Positions in keyframe order.
+            int cand = 0;
+            int chain = 0; // Later keyframes tracked without a seam between them share a chain.
+            double log_s = 0.0;
+        };
+        // Marks loops that no loop nearby supports while loops before and after them agree with one
+        // another on another scale. Tracked scale drifts or breaks, but does not dip and return.
+        [[nodiscard]] std::vector<uint8_t> isolatedScaleDips(std::span<const LoopScaleClaim> claims);
+
+        // Largest frozen tracking cost a High-Res refinement may leave behind.
+        [[nodiscard]] double frozenCostLimit(double pre_cost, size_t edge_count);
+    } // namespace detail
 
     class SlamEngine {
     public:
@@ -275,6 +338,9 @@ namespace lfs::slam::engine {
             uint32_t opt_inliers = 0;
         };
 
+        // Friend hook for CPU unit tests of the private recovery steps.
+        friend struct SlamEngineTestAccess;
+
         void loopLoop();
         void checkLoopClosure(uint32_t kf_id);
         void checkRelocBridge(const RelocBridgeJob& job);
@@ -293,7 +359,20 @@ namespace lfs::slam::engine {
         size_t enrichSpatialCovisibility(bool allow_pnp_bridge = true,
                                          std::vector<DeferredLoopSeed>* loop_seeds = nullptr,
                                          double reproj_gate_px = 3.5,
-                                         bool wide_baseline = false);
+                                         bool wide_baseline = false,
+                                         std::vector<detail::LoopPoseVote>* pose_votes = nullptr);
+        struct LensObservation {
+            uint32_t kf_id = 0;
+            uint32_t lm_id = 0;
+            Eigen::Vector2d pixel = Eigen::Vector2d::Zero();
+            double inv_var = 1.0;
+        };
+        // Observations as tracked, before a bundle adjustment under one lens model drops the others.
+        [[nodiscard]] std::vector<LensObservation> snapshotLensObservations();
+        // Replaces an automatic radial lens by a fisheye when that clearly explains the observations better.
+        bool selectMonoLensModel(const std::vector<LensObservation>& observations, double budget_seconds);
+        // Puts keyframes whose local map collapsed back where earlier passes over the same place see them.
+        size_t reanchorLostKeyframes(const std::vector<detail::LoopPoseVote>& votes);
         size_t repairOutlierKeyframes(bool post_ba_chord_repair = false);
         size_t retriangulateAndFilterMap(double reproj_gate_px = 2.0);
         BaStats refineSoftRigPerSensorPoses(double budget_seconds, bool refine_intrinsics = true,

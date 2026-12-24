@@ -1744,6 +1744,91 @@ namespace lfs::slam {
             }
             return static_cast<float>(total);
         }
+
+        // Length of the trajectory that covers new ground. A step is skipped when an earlier pass
+        // already came within `radius` of it looking the same way, so repeated laps count once while a
+        // path that never returns keeps its full length.
+        float computeCoveredPathLength(const std::vector<SpatialCameraSnapshot>& cameras,
+                                       const std::vector<bool>& starts_segment,
+                                       const float path_length,
+                                       const float radius) {
+            if (!(radius > 0.0f) || !std::isfinite(radius) || !(path_length > 0.0f))
+                return path_length;
+            constexpr float kSimilarDirectionCos = 0.70710678f; // 45 deg
+            // Frames this close along the path are the same pass, not a revisit.
+            const double min_arc_separation = 3.0 * double(radius);
+            std::vector<float> steps(cameras.size(), 0.0f);
+            std::vector<float> sorted_steps;
+            sorted_steps.reserve(cameras.size());
+            for (size_t i = 1; i < cameras.size(); ++i) {
+                if (!cameras[i].pose_valid || !cameras[i - 1].pose_valid || starts_segment[i])
+                    continue;
+                const float d = glm::distance(cameras[i].center, cameras[i - 1].center);
+                if (std::isfinite(d) && d > 1e-6f) {
+                    steps[i] = d;
+                    sorted_steps.push_back(d);
+                }
+            }
+            if (sorted_steps.empty())
+                return path_length;
+            const auto mid = sorted_steps.begin() + static_cast<std::ptrdiff_t>(sorted_steps.size() / 2);
+            std::nth_element(sorted_steps.begin(), mid, sorted_steps.end());
+            const float jump_cap = 5.0f * std::max(*mid, 1e-5f);
+
+            struct Visit {
+                glm::vec3 center;
+                glm::vec3 forward;
+                double arc;
+            };
+            using GridCell = core::camera_selection::CameraSelectionGridCell;
+            using GridHash = core::camera_selection::CameraSelectionGridCellHash;
+            std::unordered_map<GridCell, std::vector<Visit>, GridHash> grid;
+            const auto cell_for = [radius](const glm::vec3& pt) {
+                return GridCell{static_cast<int>(std::floor(pt.x / radius)),
+                                static_cast<int>(std::floor(pt.y / radius)),
+                                static_cast<int>(std::floor(pt.z / radius))};
+            };
+            const auto visited_before = [&](const SpatialCameraSnapshot& camera, const double arc) {
+                const auto cell = cell_for(camera.center);
+                for (int dx = -1; dx <= 1; ++dx)
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dz = -1; dz <= 1; ++dz) {
+                            const auto it = grid.find({cell.x + dx, cell.y + dy, cell.z + dz});
+                            if (it == grid.end())
+                                continue;
+                            for (const auto& visit : it->second) {
+                                if (arc - visit.arc >= min_arc_separation &&
+                                    glm::distance(visit.center, camera.center) < radius &&
+                                    glm::dot(visit.forward, camera.forward) >= kSimilarDirectionCos)
+                                    return true;
+                            }
+                        }
+                return false;
+            };
+
+            double arc = 0.0;
+            double covered = 0.0;
+            double last_visit_arc = -std::numeric_limits<double>::infinity();
+            glm::vec3 last_visit_forward(0.0f);
+            for (size_t i = 0; i < cameras.size(); ++i) {
+                if (!cameras[i].pose_valid)
+                    continue;
+                const float step = steps[i] <= jump_cap ? steps[i] : 0.0f;
+                if (starts_segment[i])
+                    arc += min_arc_separation;
+                arc += double(step);
+                if (step > 0.0f && !visited_before(cameras[i], arc))
+                    covered += double(step);
+                // Thin the record so long pauses do not pile up in one cell.
+                if (arc - last_visit_arc >= 0.25 * double(radius) ||
+                    glm::dot(last_visit_forward, cameras[i].forward) < 0.97f) {
+                    grid[cell_for(cameras[i].center)].push_back({cameras[i].center, cameras[i].forward, arc});
+                    last_visit_arc = arc;
+                    last_visit_forward = cameras[i].forward;
+                }
+            }
+            return covered > 0.0 ? std::min(path_length, static_cast<float>(covered)) : path_length;
+        }
     } // namespace
 
     float computeOpticalSharpness(const uint8_t* rgb, const int w, const int h) {
@@ -2358,13 +2443,16 @@ namespace lfs::slam {
                 }
                 float scene_radius = 1.0f;
                 const float path_len = computeTrajectoryPathLength(all_spatial, all_starts, scene_radius);
-                // Cap effective path length generously so multi-ring orbits around a subject retain
-                // their full ~240-view Auto budget; scale ref_spacing by 0.55 so target spacing lands
-                // comfortably below the 70% Auto overlap cutoff (~40%) while stationary pauses (~100%)
-                // still terminate immediately.
-                const float min_spacing_ratio = std::min(0.004f, 0.5f / std::max<float>(float(desired_budget), 1.0f));
+                // Scale ref_spacing by 0.55 so target spacing lands comfortably below the 70% Auto overlap
+                // cutoff (~40%) while stationary pauses (~100%) still terminate immediately. Space the
+                // budget over ground covered, not distance travelled: spreading it over N laps of the same
+                // route would make every lap after the first look redundant and leave the budget unfilled.
+                const float budget = std::max<float>(float(desired_budget), 1.0f);
+                const float covered_len = computeCoveredPathLength(
+                    all_spatial, all_starts, path_len, 1.5f * 0.55f * path_len / budget);
+                const float min_spacing_ratio = std::min(0.004f, 0.5f / budget);
                 const float ref_spacing = std::max({
-                    0.55f * path_len / std::max<float>(float(desired_budget), 1.0f),
+                    0.55f * covered_len / budget,
                     scene_radius * min_spacing_ratio,
                     1e-5f,
                 });

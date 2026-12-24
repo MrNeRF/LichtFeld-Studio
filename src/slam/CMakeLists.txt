@@ -38,6 +38,8 @@ add_library(lfs_slam STATIC
     engine/map.cpp
     engine/optimizer.cpp
     engine/initializer.cpp
+    engine/lens_selection.cpp
+    engine/loop_reanchor.cpp
     engine/slam_engine.cpp
     tracker.cpp
     capture_mask.cpp
@@ -49,6 +51,7 @@ add_library(lfs_slam STATIC
     session.cpp
     preview.cpp
     depth.cpp
+    depth_sparse_check.cpp
     gpu_service.cpp
     submap_merge.cpp
     tensor_sift.cpp)

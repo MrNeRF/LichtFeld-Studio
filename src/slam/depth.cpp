@@ -4,6 +4,7 @@
 #include "cuda/depth_fusion.cuh"
 #include "cuda/learned_depth_refine.cuh"
 #include "depth_orientation.hpp"
+#include "depth_sparse_check.hpp"
 #include "gpu_service.hpp"
 #include "rig_depth_schedule.hpp"
 #include <algorithm>
@@ -6026,6 +6027,89 @@ namespace lfs::slam {
             }
         };
 
+        std::optional<SparseDepthCheck> sparse_check;
+        // Drops the depth that the landmarks contradict before it can form a second surface.
+        const auto mask_contradicted_depth = [&](std::vector<DepthFusionInput>& fusion,
+                                                 const std::vector<const CachedView*>& sources) {
+            std::unordered_map<uint32_t, glm::dvec3> landmarks;
+            std::vector<SparseCheckView> views;
+            views.reserve(fusion.size());
+            for (size_t i = 0; i < fusion.size(); ++i) {
+                const auto& input = fusion[i];
+                const auto& camera = sources[i]->camera;
+                views.push_back({.width = input.width,
+                                 .height = input.height,
+                                 .fx = input.fx,
+                                 .fy = input.fy,
+                                 .cx = input.cx,
+                                 .cy = input.cy,
+                                 .rotation = camera.rotation,
+                                 .center = camera.center,
+                                 .depth = input.materialize_depth ? input.materialize_depth
+                                                                  : [depth = input.depth] { return depth; }});
+                if (camera.projected_depth_anchors)
+                    for (const auto& anchor : *camera.projected_depth_anchors)
+                        landmarks.try_emplace(anchor.landmark_id, anchor.world);
+                const auto& ids = camera.depthObservations().landmark_ids;
+                if (!camera.depth_anchors.is_valid() || camera.depth_anchors.device() != Device::CPU)
+                    continue;
+                const auto* xyz = camera.depth_anchors.ptr<float>();
+                for (size_t k = 0; k < std::min(ids.size(), camera.depth_anchors.shape()[0]); ++k)
+                    landmarks.insert_or_assign(
+                        ids[k], camera.rotation * glm::dvec3(xyz[3 * k], xyz[3 * k + 1], xyz[3 * k + 2]) + camera.center);
+            }
+            std::vector<glm::dvec3> positions;
+            positions.reserve(landmarks.size());
+            for (const auto& [id, world] : landmarks)
+                positions.push_back(world);
+
+            sparse_check.emplace(std::move(views), positions, stop);
+            for (size_t i = 0; i < fusion.size(); ++i) {
+                if (!sparse_check->contradicted(i))
+                    continue;
+                auto& input = fusion[i];
+                const auto mask = [check = &*sparse_check, i](const Tensor& depth) { return check->maskDepth(i, depth); };
+                input.contribution_identity.reset();
+                if (input.materialize_depth_normal)
+                    input.materialize_depth_normal = [mask, base = input.materialize_depth_normal] {
+                        auto planes = base();
+                        planes.first = mask(planes.first);
+                        return planes;
+                    };
+                if (input.materialize_depth)
+                    input.materialize_depth = [mask, base = input.materialize_depth] { return mask(base()); };
+                if (input.depth.is_valid())
+                    input.depth = mask(input.depth);
+            }
+            LOG_INFO("Learned depth disagrees with the landmarks in parts of {} of {} views",
+                     sparse_check->contradictedViews(), fusion.size());
+        };
+        const auto remove_contradicted_points = [&](DepthFusionResult& result) {
+            if (!sparse_check || !sparse_check->contradictedViews() || stop.stop_requested() || !result.points.is_valid())
+                return;
+            const auto points = result.points.cpu().contiguous();
+            const size_t count = points.shape()[0];
+            const auto flags = sparse_check->contradictedPoints({points.ptr<float>(), 3 * count}, stop);
+            std::vector<int> keep;
+            keep.reserve(count);
+            for (size_t i = 0; i < count; ++i)
+                if (!flags[i])
+                    keep.push_back(int(i));
+            if (keep.size() == count)
+                return;
+            if (keep.size() * 4 < count) {
+                LOG_WARN("Kept the dense surface although the landmarks contradict {} of its {} points",
+                         count - keep.size(), count);
+                return;
+            }
+            const auto indices = Tensor::from_vector(keep, {keep.size()}, Device::CPU).to(result.points.device());
+            result.points = result.points.index_select(0, indices);
+            result.colors = result.colors.index_select(0, indices);
+            result.normals = result.normals.index_select(0, indices);
+            result.output_count = int(keep.size());
+            LOG_INFO("Removed {} of {} dense points that the landmarks contradict", count - keep.size(), count);
+        };
+
         const auto calibrate_learned_fusion_inputs = [&](std::vector<DepthFusionInput>& fusion,
                                                          const std::vector<const CachedView*>& sources) {
             if (p.surface_consolidation != SurfaceConsolidationMode::On ||
@@ -6042,6 +6126,8 @@ namespace lfs::slam {
                 });
             });
             LOG_INFO("Validated depth-aware corrections on {} of {} views", corrected.load(), sources.size());
+            if (!stop.stop_requested())
+                mask_contradicted_depth(fusion, sources);
         };
 
         const auto configure_consolidation_parameters = [&](SurfaceConsolidationParameters& parameters) {
@@ -6184,6 +6270,7 @@ namespace lfs::slam {
                     state.depth_message = "Carving & consolidating surface...";
                     ping();
                     consolidateDepthSurface(result, camera_centers, float(span), stop, consolidation_parameters, fusion);
+                    remove_contradicted_points(result);
                     if (!stop.stop_requested())
                         update_visual_gravity(result);
                     diag.fusion_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - consolidation_began).count();
@@ -6366,6 +6453,7 @@ namespace lfs::slam {
                     state.depth_message = "Carving & consolidating surface...";
                     ping();
                     consolidateDepthSurface(result, camera_centers, float(span), stop, consolidation_parameters, fusion);
+                    remove_contradicted_points(result);
                     if (!stop.stop_requested())
                         update_visual_gravity(result);
                     diag.fusion_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - consolidation_began).count();
