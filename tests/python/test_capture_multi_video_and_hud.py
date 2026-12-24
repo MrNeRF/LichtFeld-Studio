@@ -4162,6 +4162,26 @@ def test_queued_export_uses_capture_color_plan(capture_modules, monkeypatch, tmp
     assert ctrl.queued_source_color_arguments(queued) == {"color_transform": expected}
 
 
+def test_extraction_color_change_invalidates_only_affected_clip_and_aliases(capture_modules):
+    ctrl = capture_modules.controller.CaptureController(extracting=True)
+    ctrl.source = object()
+    ctrl.source_kind, ctrl.lens_count = "video", 1
+    ctrl.clips = [{"path": "a.mov"}, {"path": "b.mov"}]
+    extraction = ctrl.extraction
+    result = importlib.import_module(extraction.__module__).ExtractionResult
+    extraction.results = {
+        "a.mov": result(4, "", None, "", None),
+        "b.mov": result(5, "", None, "", None),
+        "alias.mov": result(0, "", None, "", None, included_in="a.mov"),
+        "queued.mov": result(2, "", None, "", None),
+    }
+
+    extraction.color_changed(ctrl, 0)
+    assert set(extraction.results) == {"b.mov", "queued.mov"}
+    extraction.color_changed(ctrl, None)
+    assert set(extraction.results) == {"queued.mov"}
+
+
 def test_clip_input_colors_override_the_capture_and_follow_their_files(capture_modules, monkeypatch, tmp_path):
     ctrl, _ = _input_color_controller(
         capture_modules, monkeypatch, tmp_path,
@@ -6183,7 +6203,8 @@ def test_apply_all_preserves_sampling_when_queued_probe_is_delayed_or_retried(ca
     if scenario == "selected_export":
         target = SimpleNamespace(
             kind="video", lens_count=1, duration=1, video_paths=[queued],
-            clips=lambda: [{"assume_equirectangular": True, "log_profile": "sony-slog3"}])
+            clips=lambda: [{"log_profile": "sony-slog3"}],
+            metadata=lambda: {"equirectangular_tracking": True})
 
         def open_video(*_args, **kwargs):
             if not kwargs.get("index_variable_rate"):
