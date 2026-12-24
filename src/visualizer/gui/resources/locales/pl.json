@@ -2687,7 +2687,6 @@
     "reviewed_masks_inactive": "Sprawdzone maski wyłączone lub niedostępne",
     "reviewed_masks_hint": "Eksportuje sprawdzone maski dla wybranych klatek, które mają maskę. Pozostałe klatki są zapisywane bez maski.",
     "export_camera_masks": "Eksportuj dostępne maski kamer",
-    "draft_range_legend": "I / O ustawiają tymczasowe znaczniki. Zastosuj za pomocą {keep} lub {cut}.",
     "short_title": "Wyodrębnij klatki",
     "empty_destination": "Wybierz pusty folder docelowy",
     "extract_included": "Wyodrębnij klatki z uwzględnionych filmów",

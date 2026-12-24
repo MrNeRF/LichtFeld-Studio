@@ -2700,7 +2700,6 @@
     "reviewed_masks_inactive": "Maschere revisionate disattivate o assenti",
     "reviewed_masks_hint": "Esporta le maschere revisionate dei fotogrammi selezionati che ne hanno una. Gli altri fotogrammi vengono salvati senza maschera.",
     "export_camera_masks": "Esporta le maschere disponibili",
-    "draft_range_legend": "I / O impostano i marcatori provvisori. Applica con {keep} o {cut}.",
     "short_title": "Estrai fotogrammi",
     "empty_destination": "Scegli una cartella di destinazione vuota",
     "extract_included": "Estrai i video inclusi",

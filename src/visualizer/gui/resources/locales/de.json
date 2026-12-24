@@ -2687,7 +2687,6 @@
     "reviewed_masks_inactive": "Geprüfte Masken deaktiviert oder nicht verfügbar",
     "reviewed_masks_hint": "Exportiert geprüfte Masken für ausgewählte Bilder, für die eine Maske vorliegt. Andere Bilder werden ohne Maske gespeichert.",
     "export_camera_masks": "Verfügbare Kameramasken exportieren",
-    "draft_range_legend": "I / O setzen vorläufige Marken. Mit {keep} oder {cut} anwenden.",
     "short_title": "Frames extrahieren",
     "empty_destination": "Leeren Ausgabeordner wählen",
     "extract_included": "Enthaltene Videos extrahieren",

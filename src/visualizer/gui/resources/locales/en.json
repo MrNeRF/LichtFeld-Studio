@@ -2698,7 +2698,6 @@
     "reviewed_masks_inactive": "Reviewed masks off or unavailable",
     "reviewed_masks_hint": "Exports reviewed masks for selected frames that have one. Other frames are saved without a mask.",
     "export_camera_masks": "Export available camera masks",
-    "draft_range_legend": "I / O set draft markers. Apply with {keep} or {cut}.",
     "short_title": "Extract frames",
     "empty_destination": "Choose an empty output folder",
     "extract_included": "Extract included videos",

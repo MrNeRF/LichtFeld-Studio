@@ -2687,7 +2687,6 @@
     "reviewed_masks_inactive": "검토한 마스크가 꺼져 있거나 없음",
     "reviewed_masks_hint": "선택한 프레임에 검토한 마스크가 있으면 함께 내보냅니다. 나머지 프레임은 마스크 없이 저장합니다.",
     "export_camera_masks": "사용 가능한 카메라 마스크 내보내기",
-    "draft_range_legend": "I / O로 임시 마커를 설정합니다. {keep} 또는 {cut}으로 적용하세요.",
     "short_title": "프레임 추출",
     "empty_destination": "빈 출력 폴더를 선택하세요",
     "extract_included": "포함된 동영상에서 추출",

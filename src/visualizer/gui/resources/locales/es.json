@@ -2687,7 +2687,6 @@
     "reviewed_masks_inactive": "Máscaras revisadas desactivadas o no disponibles",
     "reviewed_masks_hint": "Exporta las máscaras revisadas de los fotogramas seleccionados que tienen una. Los demás se guardan sin máscara.",
     "export_camera_masks": "Exportar las máscaras de cámara disponibles",
-    "draft_range_legend": "I / O fijan marcas provisionales. Aplica con {keep} o {cut}.",
     "short_title": "Extraer fotogramas",
     "empty_destination": "Selecciona una carpeta de salida vacía",
     "extract_included": "Extraer vídeos incluidos",

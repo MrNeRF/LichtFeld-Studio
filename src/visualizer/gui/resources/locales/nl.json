@@ -2687,7 +2687,6 @@
     "reviewed_masks_inactive": "Gecontroleerde maskers uitgeschakeld of afwezig",
     "reviewed_masks_hint": "Exporteert gecontroleerde maskers voor geselecteerde frames die een masker hebben. Andere frames worden zonder masker opgeslagen.",
     "export_camera_masks": "Beschikbare cameramaskers exporteren",
-    "draft_range_legend": "I / O plaatsen voorlopige markeringen. Pas toe met {keep} of {cut}.",
     "short_title": "Frames extraheren",
     "empty_destination": "Kies een lege uitvoermap",
     "extract_included": "Opgenomen video's extraheren",

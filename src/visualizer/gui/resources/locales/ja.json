@@ -2687,7 +2687,6 @@
     "reviewed_masks_inactive": "確認済みマスクが無効、または存在しません",
     "reviewed_masks_hint": "選択したフレームに確認済みマスクがある場合はマスクもエクスポートします。他のフレームはマスクなしで保存されます。",
     "export_camera_masks": "利用可能なカメラマスクをエクスポート",
-    "draft_range_legend": "I / O で仮のマーカーを設定します。{keep} または {cut} で適用します。",
     "short_title": "フレーム抽出",
     "empty_destination": "空の出力フォルダーを選択してください",
     "extract_included": "対象の動画から抽出",

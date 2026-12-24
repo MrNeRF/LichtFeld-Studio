@@ -2759,15 +2759,10 @@ class CaptureTimelinePanel(Panel):
                 if trigger:
                     parts.append(f"{trigger} = {cls._tr(key, fallback)}")
             return " · ".join(parts)
-        if cls._controller().extraction.enabled:
-            parts = [lf.ui.tr("video_extractor.scrub_legend")]
-            if s.stage != 2:
-                return parts[0]
-            parts.append(lf.ui.tr("video_extractor.draft_range_legend").format(
-                keep=lf.ui.tr("common.apply" if s.selected_range_interval() else "common.add"),
-                cut=lf.ui.tr("video_extractor.cut_span")))
-        else:
-            parts = ["Drag timeline to scrub", "I / O = In / Out"]
+        parts = [lf.ui.tr("video_extractor.scrub_legend")]
+        if s.stage != 2:
+            return parts[0]
+        parts.append(f"I / O = {lf.ui.tr('capture.range_in')} / {lf.ui.tr('capture.range_out')}")
         x_key = mk._capture_shortcut("CAPTURE_EXCLUDE_SPAN")
         if x_key:
             parts.append(f"{x_key} = {cls._tr('input_settings.action.capture_exclude_span', 'Exclude')}")

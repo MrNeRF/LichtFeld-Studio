@@ -2687,7 +2687,6 @@
     "reviewed_masks_inactive": "Masques vérifiés désactivés ou indisponibles",
     "reviewed_masks_hint": "Exporte les masques vérifiés des images sélectionnées qui en possèdent un. Les autres images sont enregistrées sans masque.",
     "export_camera_masks": "Exporter les masques de caméra disponibles",
-    "draft_range_legend": "I / O placent des repères provisoires. Appliquez avec {keep} ou {cut}.",
     "short_title": "Extraire les images",
     "empty_destination": "Choisissez un dossier de sortie vide",
     "extract_included": "Extraire les vidéos incluses",

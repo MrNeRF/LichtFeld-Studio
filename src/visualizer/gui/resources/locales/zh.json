@@ -2687,7 +2687,6 @@
     "reviewed_masks_inactive": "经审核的遮罩已关闭或不可用",
     "reviewed_masks_hint": "导出所选帧中已有的经审核遮罩。其余帧将不带遮罩保存。",
     "export_camera_masks": "导出可用的相机遮罩",
-    "draft_range_legend": "I / O 设置临时标记。使用「{keep}」或「{cut}」应用。",
     "short_title": "提取帧",
     "empty_destination": "请选择空的输出文件夹",
     "extract_included": "提取已包含视频的帧",
