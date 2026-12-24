@@ -9,7 +9,7 @@ import importlib
 import json
 import sys
 from concurrent.futures import CancelledError
-from enum import Enum, IntEnum
+from enum import IntEnum
 from pathlib import Path
 from threading import Event, get_ident
 from types import ModuleType, SimpleNamespace
@@ -592,7 +592,6 @@ def test_extraction_snaps_exclusions_and_last_frame_to_local_timestamps(capture_
 ])
 def test_extraction_per_clip_settings_follow_paths_and_reject_shared_output(capture_modules, monkeypatch, tmp_path, case_only):
     ctrl = capture_modules.controller.CaptureController()
-    ctrl.source = object()
     ctrl.source_kind = "video"
     ctrl.lens_count = 1
     ctrl.stage = capture_modules.controller.OUTPUT
@@ -603,6 +602,9 @@ def test_extraction_per_clip_settings_follow_paths_and_reject_shared_output(capt
     ctrl.duration = 2
     a, b = [ctrl.extraction.settings(ctrl, i) for i in range(2)]
     a.update(mode="interval", interval="3")
+    ctrl.source = SimpleNamespace(color_options=lambda: {
+        "color_transform": "original", "clip_color_transforms": {a["video"]: "builtin:sony-slog3"},
+    })
     assert a["output"] != b["output"] and b["mode"] == "fps"
     ctrl.clips.reverse()
     assert ctrl.extraction.settings(ctrl, 1)["interval"] == "3"
@@ -612,7 +614,8 @@ def test_extraction_per_clip_settings_follow_paths_and_reject_shared_output(capt
         kept_segments=lambda _: [SimpleNamespace(start=0, end=2)], is_time_kept=lambda _: True)
     api = capture_modules.lf.capture
     writer = Mock()
-    monkeypatch.setattr(api, "_prepare_clip", lambda *_: writer, raising=False)
+    prepare = Mock(return_value=writer)
+    monkeypatch.setattr(api, "_prepare_clip", prepare, raising=False)
     monkeypatch.setattr(api, "FrameExtractionControl", lambda: SimpleNamespace(cancelled=False), raising=False)
     monkeypatch.setattr(api, "_extraction_progress", Mock(), raising=False)
     ctrl.extraction.start(ctrl, batch=True)
@@ -620,6 +623,9 @@ def test_extraction_per_clip_settings_follow_paths_and_reject_shared_output(capt
     assert ctrl.extraction.poll(ctrl)
     assert "destination_overlap" in ctrl.error
     writer.assert_not_called()
+    assert {call.args[0]["video"]: call.args[0]["color_transform"] for call in prepare.call_args_list} == {
+        a["video"]: "builtin:sony-slog3", b["video"]: "original",
+    }
     assert not list(tmp_path.iterdir())
 
     ctrl.extraction.select_clip(ctrl, 0)
