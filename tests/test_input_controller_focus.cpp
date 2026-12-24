@@ -3361,4 +3361,50 @@ namespace lfs::vis {
         services().clear();
     }
 
+    TEST_F(InputControllerFocusTest, ApplyNavigationSpeedPreferencesEmitsOnlyChangedSpeedEvents) {
+        Viewport primary(200, 200);
+        primary.camera.setZoomSpeed(10.0f);
+        primary.camera.setWasdSpeed(12.0f);
+        InputController controller(nullptr, primary);
+
+        int wasd_events = 0;
+        int zoom_events = 0;
+        float last_wasd = 0.0f;
+        float last_zoom = 0.0f;
+
+        event::ScopedHandler handlers;
+        handlers.subscribe<core::events::ui::SpeedChanged>([&](const auto& e) {
+            ++wasd_events;
+            last_wasd = e.current_speed;
+        });
+        handlers.subscribe<core::events::ui::ZoomSpeedChanged>([&](const auto& e) {
+            ++zoom_events;
+            last_zoom = e.zoom_speed;
+        });
+
+        // Unchanged values must emit neither event.
+        controller.applyNavigationSpeedPreferences(10.0f, 12.0f);
+        EXPECT_EQ(wasd_events, 0);
+        EXPECT_EQ(zoom_events, 0);
+
+        // Changing only navigation (WASD) speed emits only SpeedChanged.
+        controller.applyNavigationSpeedPreferences(10.0f, 25.0f);
+        EXPECT_EQ(wasd_events, 1);
+        EXPECT_FLOAT_EQ(last_wasd, 25.0f);
+        EXPECT_EQ(zoom_events, 0);
+
+        // Changing only zoom speed emits only ZoomSpeedChanged.
+        controller.applyNavigationSpeedPreferences(40.0f, 25.0f);
+        EXPECT_EQ(wasd_events, 1);
+        EXPECT_EQ(zoom_events, 1);
+        EXPECT_FLOAT_EQ(last_zoom, 40.0f);
+
+        // Changing both emits both.
+        controller.applyNavigationSpeedPreferences(55.0f, 30.0f);
+        EXPECT_EQ(wasd_events, 2);
+        EXPECT_FLOAT_EQ(last_wasd, 30.0f);
+        EXPECT_EQ(zoom_events, 2);
+        EXPECT_FLOAT_EQ(last_zoom, 55.0f);
+    }
+
 } // namespace lfs::vis
