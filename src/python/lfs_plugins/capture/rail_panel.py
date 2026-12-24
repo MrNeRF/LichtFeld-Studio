@@ -1066,21 +1066,21 @@ class CaptureRailPanel(Panel):
             if add_btn is not None:
                 def _on_add(ev, l=lens):
                     ev.stop_propagation()
-                    self._controller().choose_lens_static_mask(l)
+                    s.choose_lens_static_mask(l)
                 add_btn.add_event_listener("click", _on_add)
         for rm_id, lens, mpath in rm_bindings:
             rm_btn = doc.get_element_by_id(rm_id)
             if rm_btn is not None:
                 def _on_rm_file(ev, l=lens, p=mpath):
                     ev.stop_propagation()
-                    self._controller().remove_lens_static_mask(l, p)
+                    s.remove_lens_static_mask(l, p)
                 rm_btn.add_event_listener("click", _on_rm_file)
         for rm_id, lens, dpath in dir_rm_bindings:
             rm_btn = doc.get_element_by_id(rm_id)
             if rm_btn is not None:
                 def _on_rm_dir(ev, l=lens, p=dpath):
                     ev.stop_propagation()
-                    self._controller().remove_lens_mask_dir(l, p)
+                    s.remove_lens_mask_dir(l, p)
                 rm_btn.add_event_listener("click", _on_rm_dir)
 
     @staticmethod
