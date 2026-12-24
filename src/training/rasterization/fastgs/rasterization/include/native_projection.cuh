@@ -190,6 +190,10 @@ namespace fast_lfs::rasterization {
                     !lfs::core::detail::opencv_lens(k, p.a, p.b, dx, dy, p.jd_xx, p.jd_xy, p.jd_yy) ||
                     !finite(p.jd_xx * p.jd_yy - p.jd_xy * p.jd_xy))
                     return p;
+                if (lens.render_max_dx > lens.render_min_dx &&
+                    (dx < static_cast<S>(lens.render_min_dx) || dx > static_cast<S>(lens.render_max_dx) ||
+                     dy < static_cast<S>(lens.render_min_dy) || dy > static_cast<S>(lens.render_max_dy)))
+                    return p;
                 p.jd_yx = p.jd_xy;
             } else {
                 const S d2 = x * x + y * y + z * z;

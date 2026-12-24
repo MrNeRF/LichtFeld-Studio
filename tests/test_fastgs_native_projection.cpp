@@ -783,6 +783,29 @@ namespace {
         EXPECT_GT(std::accumulate(on.alpha.begin(), on.alpha.end(), 0.0), 1.0);
     }
 
+    TEST(FastGSNativeRender, DistortedPerspectiveCullsWideAnglePolynomialBlowupAndShortAxisStreaks) {
+        // Wide-angle 16:9 OPENCV calibration (k1 < 0, k2 > 0) whose radial polynomial never folds
+        // (physical domain_limit == 100) and grows rapidly past the sensor corners (max_r ~ 1.62).
+        auto cam = make_camera(CameraModelType::PINHOLE, {-0.207f, 0.039f}, {0.f, 0.f},
+                               94.65f, 94.65f, 97.09f, 53.57f, 192, 108, Device::CUDA);
+        // 1. Splat in the extrapolated polynomial blowup zone (r = 2.72, far below bottom-right):
+        // previously 1.5*max_r+0.5=2.93 admitted it with a ~7x inflated Jacobian, streaking across center.
+        auto blowup = single_gaussian({1.4f, 2.95f, 1.2f}, {-0.7f, -0.7f, -0.7f});
+        const auto blowup_out = fastgs_render(cam, blowup);
+        EXPECT_EQ(std::accumulate(blowup_out.alpha.begin(), blowup_out.alpha.end(), 0.0), 0.0);
+
+        // 2. Splat well below the 16:9 bottom edge (b = 1.60 < diagonal corner r = 1.62, yet > 2x past
+        // vertical half-FOV): must be culled by the rectangular distorted-space clip box.
+        auto below_short_axis = single_gaussian({0.f, 1.60f, 1.0f}, {-0.7f, -0.7f, -0.7f});
+        const auto short_out = fastgs_render(cam, below_short_axis);
+        EXPECT_EQ(std::accumulate(short_out.alpha.begin(), short_out.alpha.end(), 0.0), 0.0);
+
+        // 3. On-sensor near-corner splat still renders cleanly with full alpha contribution.
+        auto near_corner = single_gaussian({1.25f, 0.68f, 1.0f}, {-1.5f, -1.5f, -1.5f});
+        const auto corner_out = fastgs_render(cam, near_corner);
+        EXPECT_GT(std::accumulate(corner_out.alpha.begin(), corner_out.alpha.end(), 0.0), 1.0);
+    }
+
     TEST(FastGSNativeRender, MultistepMrnfSparseBackwardMatchesDense) {
         struct ScopedModes {
             bool prev = fast_lfs::rasterization::force_generic_preprocess_for_testing();

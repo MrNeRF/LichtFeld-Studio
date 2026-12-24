@@ -33,6 +33,12 @@ namespace lfs::core {
         float distortion[12] = {};
         float domain_limit = 0.0f;
         bool has_prism_or_tangential = false;
+        // Optional normalized distorted-coordinate clip box for DistortedPerspective renders.
+        // Active when render_max_dx > render_min_dx; zero-initialized (disabled) for raw lens queries.
+        float render_min_dx = 0.0f;
+        float render_max_dx = 0.0f;
+        float render_min_dy = 0.0f;
+        float render_max_dy = 0.0f;
     };
 
 } // namespace lfs::core

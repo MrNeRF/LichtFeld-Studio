@@ -373,10 +373,11 @@ namespace lfs::training {
             std::unordered_map<Key, Value, KeyHash> values_;
         };
 
-        // Bound non-folding DistortedPerspective lenses (whose physical domain_limit can reach 100,
-        // i.e. 89.4 deg off-axis) to a generous margin around the camera's unprojected sensor perimeter
-        // so grazing splats straddling z = 0 far outside the frustum cannot stretch across the image
-        // with O(1/z^3) gradients. Always uses full camera dimensions so tiled renders stay invariant.
+        // Bound DistortedPerspective lenses to the camera's unprojected sensor perimeter plus a tight
+        // margin so off-screen splats cannot enter the extrapolated OpenCV polynomial blowup zone (where
+        // +k2*r^4 / +k3*r^6 inflates the EWA Jacobian 5-10x and stretches off-screen splats across the
+        // image) or leak across the shorter axis of non-square sensors (e.g. 16:9). Always uses full
+        // camera dimensions so tiled and scaled renders stay invariant.
         NativeLens solve_distorted_perspective_render_domain(const core::Camera& camera, NativeLens lens) {
             const auto [fx_f, fy_f, cx_f, cy_f] = camera.get_intrinsics();
             const double fx = fx_f, fy = fy_f, cx = cx_f, cy = cy_f;
@@ -388,11 +389,18 @@ namespace lfs::training {
             for (int i = 0; i < 8; ++i)
                 k[i] = static_cast<double>(lens.distortion[i]);
 
+            auto jacobian_spectral_norm = [](const double xx, const double xy, const double yy) {
+                return 0.5 * (std::abs(xx + yy) + std::hypot(xx - yy, 2.0 * xy));
+            };
+
             constexpr int kEdgeSteps = 16;
             double max_r = 0.0;
+            double max_rd = 0.0;
+            double max_jd = 0.0;
             auto sample = [&](const double px, const double py) -> bool {
                 const double a = (px - cx) / fx;
                 const double b = (py - cy) / fy;
+                max_rd = std::max(max_rd, std::hypot(a, b));
                 const double scale = std::min(1.0, 0.9 * limit / std::max(std::hypot(a, b), 1e-8));
                 double u = a * scale, v = b * scale;
                 double f = 0.0, g = 0.0, xx = 0.0, xy = 0.0, yy = 0.0;
@@ -410,6 +418,7 @@ namespace lfs::training {
                         if (!(r2 < limit2))
                             return false;
                         max_r = std::max(max_r, std::sqrt(r2));
+                        max_jd = std::max(max_jd, jacobian_spectral_norm(xx, xy, yy));
                         return true;
                     }
                     const double det = xx * yy - xy * xy;
@@ -440,7 +449,31 @@ namespace lfs::training {
                     return lens;
             }
             if (std::isfinite(max_r) && max_r > 0.0) {
-                const float render_limit = static_cast<float>(std::max(1.5, 1.5 * max_r + 0.5));
+                const double min_r = std::min(limit, max_r * 1.02 + 1e-3);
+                const double upper_r = std::min(limit, 1.15 * max_r + 0.05);
+                const double rd_cap = 1.30 * max_rd;
+                const double jd_cap = std::max(2.0, 2.0 * max_jd);
+                double safe_r = min_r;
+                constexpr int kRadialSteps = 64;
+                constexpr int kAzimuths = 16;
+                constexpr double kTwoPi = 6.28318530717958647692;
+                for (int s = 1; s <= kRadialSteps && upper_r > min_r; ++s) {
+                    const double r = min_r + (upper_r - min_r) * static_cast<double>(s) / static_cast<double>(kRadialSteps);
+                    bool ok = true;
+                    for (int a = 0; a < kAzimuths; ++a) {
+                        const double ang = kTwoPi * static_cast<double>(a) / static_cast<double>(kAzimuths);
+                        double f = 0.0, g = 0.0, xx = 0.0, xy = 0.0, yy = 0.0;
+                        if (!core::detail::opencv_lens(k, r * std::cos(ang), r * std::sin(ang), f, g, xx, xy, yy) ||
+                            std::hypot(f, g) > rd_cap || jacobian_spectral_norm(xx, xy, yy) > jd_cap) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok)
+                        break;
+                    safe_r = r;
+                }
+                const float render_limit = static_cast<float>(safe_r);
                 if (render_limit < lens.domain_limit)
                     lens.domain_limit = render_limit;
             }
@@ -449,12 +482,22 @@ namespace lfs::training {
 
         // The render domain depends only on the calibration, so each one is solved once.
         NativeLens tighten_distorted_perspective_render_domain(const core::Camera& camera, NativeLens lens) {
-            if (lens.kind != ProjectionKind::DistortedPerspective || !(lens.domain_limit > 2.0f))
+            if (lens.kind != ProjectionKind::DistortedPerspective)
                 return lens;
             using Cache = CalibrationCache<15, float>;
             static Cache cache;
 
             const auto [fx, fy, cx, cy] = camera.get_intrinsics();
+            const float w = static_cast<float>(camera.image_width());
+            const float h = static_cast<float>(camera.image_height());
+            // Keep a tight margin around the full sensor (20% of width/height) so border splats render smoothly
+            // without admitting far off-screen splats from the extrapolated OpenCV polynomial or non-square short axis.
+            constexpr float kRenderMargin = 0.20f;
+            lens.render_min_dx = (-kRenderMargin * w - cx) / fx;
+            lens.render_max_dx = ((1.0f + kRenderMargin) * w - cx) / fx;
+            lens.render_min_dy = (-kRenderMargin * h - cy) / fy;
+            lens.render_max_dy = ((1.0f + kRenderMargin) * h - cy) / fy;
+
             Cache::Key key{std::bit_cast<std::uint32_t>(fx), std::bit_cast<std::uint32_t>(fy),
                            std::bit_cast<std::uint32_t>(cx), std::bit_cast<std::uint32_t>(cy),
                            static_cast<std::uint32_t>(camera.image_width()),
