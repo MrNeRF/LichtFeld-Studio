@@ -3626,6 +3626,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         return bool(
             self.source is not None
             and self.can_edit_masks()
+            and not self.extraction.people_masks_only(self)
             and self._people_range is None
             and not self.operator_mask_running()
             and not self.slam_in_progress()
