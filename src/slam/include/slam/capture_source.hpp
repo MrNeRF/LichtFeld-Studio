@@ -287,8 +287,8 @@ namespace lfs::slam {
             const std::function<void(size_t, size_t)>& progress = {},
             const std::function<bool()>& cancel = {},
             std::optional<io::video::VideoColorOptions> color = std::nullopt,
-                                         bool require_complete = false,
-                                         const CaptureMaskSpec* masks = nullptr) const;
+            bool require_complete = false,
+            const CaptureMaskSpec* masks = nullptr) const;
 
         // Starts bidirectional SAM 2 video-sequence masking across the kept frames of CaptureRange.
         [[nodiscard]] std::shared_ptr<CaptureMaskRangeJob> maskRange(

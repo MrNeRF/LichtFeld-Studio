@@ -825,6 +825,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return
         if index in self._excluded_clips:
             return
+        self._begin_clip_edits()
         first, stop = span
         begin, end = self._clip_trims.get(index, span)
         frame = min(stop - 1, max(first, int(self.source.nearest_frame(0, seconds))))
@@ -832,24 +833,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             begin = min(frame, end - 1)
         else:
             end = max(frame + 1, begin + 1)
-        self.set_clip_trim(index, begin, end)
-
-    def set_clip_trim(self, index, begin, end):
-        """Apply a half-open frame interval in the shared timeline."""
-        if self.loading or self.stage != 2 or self.clip_is_excluded(index):
-            return
-        span = self.review_clip_span(index)
-        first, stop = span or (0, len(self.frame_times))
-        if not first <= begin < end <= stop:
-            return
-        if span is None:
-            self.capture_range.in_time = self.frame_times[begin]
-            self.capture_range.out_time = self.frame_times[end - 1] if end < stop else self.duration
-            self.capture_range.normalize(self.duration)
-        else:
-            self._begin_clip_edits()
-            self._clip_trims[index] = (begin, end)
-            self._apply_clip_edits()
+        self._clip_trims[index] = (begin, end)
+        self._apply_clip_edits()
         self._sync_range_fields()
         self.touch()
 
@@ -2368,7 +2353,8 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     and not (self.metadata or {}).get("equirectangular_tracking"))
 
     def input_color_locked(self) -> bool:
-        return self.slam_phase not in ("ready", "stopped", "error") or self.operator_mask_running()
+        return (self.slam_phase not in ("ready", "stopped", "error") or self.operator_mask_running()
+                or self.extraction.future is not None)
 
     def input_color_status(self) -> str:
         """Describe what the current selections do to the included clips."""

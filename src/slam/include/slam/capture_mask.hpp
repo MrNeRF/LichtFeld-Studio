@@ -215,7 +215,6 @@ namespace lfs::slam {
             const core::Tensor& base_native_mask,
             bool require_frame_mask = false) const;
 
-
     private:
         bool frozen_ = false;
     };
