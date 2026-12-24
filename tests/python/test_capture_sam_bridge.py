@@ -425,6 +425,32 @@ def test_mono_reviewed_masks_reject_incomplete_coverage_before_video_open(lf):
     assert str(error.value) == lf.ui.tr("capture.mask_apply_range_hint")
 
 
+def test_mono_export_resolves_color_override_for_noncanonical_video_path(lf, tmp_path):
+    from collections import defaultdict
+    from pathlib import Path
+    from shutil import copyfile
+    from lfs_plugins.capture.extraction import DEFAULTS, validated
+
+    fixture = Path(__file__).resolve().parents[1] / "fixtures" / "panorama-vfr.mp4"
+    video = tmp_path / "clip.mp4"
+    copyfile(fixture, video)
+    (tmp_path / "nested").mkdir()
+    alias = tmp_path / "nested" / ".." / video.name
+    opts = validated({**DEFAULTS, "video": str(alias), "mode": "interval"}, defaultdict(lambda: "setting"))
+    profile = "builtin:sony-slog3"
+
+    def extract(name, color, overrides):
+        target = tmp_path / name
+        run = lf.capture._prepare_clip(
+            {**opts, "color_transform": color, "clip_color_transforms": overrides}, [(0.0, 0.1, 0.0)])
+        assert run(str(target), lf.capture.FrameExtractionControl())[0] == 1
+        return next(target.glob("*.png")).read_bytes()
+
+    expected = extract("builtin", profile, {})
+    assert extract("override", "original", {str(video): profile}) == expected
+    assert extract("original", "original", {}) != expected
+
+
 def test_mono_sparse_reviewed_export_writes_only_matching_masks(lf, tmp_path):
     from collections import defaultdict
     from pathlib import Path

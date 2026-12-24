@@ -87,9 +87,16 @@ namespace lfs::slam {
         p.rotation = ((metadata.rotation % 360 + p.rotation % 360) % 360 + 360) % 360;
         if (p.resolution_mode == io::ResolutionMode::Custom && (p.rotation == 90 || p.rotation == 270))
             std::swap(p.custom_width, p.custom_height);
-        const bool tonemap_unavailable = p.convert_hdr_to_sdr && metadata.is_hdr &&
-                                         !io::isHdrTonemapSupported(metadata.hdr_format);
-        p.convert_hdr_to_sdr &= metadata.is_hdr && !tonemap_unavailable;
+        using io::video::VideoColorMode;
+        const bool requests_tonemap = p.convert_hdr_to_sdr &&
+                                      (!p.color || p.color->mode == VideoColorMode::Auto ||
+                                       p.color->mode == VideoColorMode::HdrToSdr);
+        const bool tonemap_unavailable = requests_tonemap && metadata.is_hdr &&
+                                         !io::video::isHdrToSdrAvailable(metadata.hdr_format);
+        p.convert_hdr_to_sdr = requests_tonemap && metadata.is_hdr && !tonemap_unavailable;
+        if (p.color && (p.color->mode == VideoColorMode::Auto || p.color->mode == VideoColorMode::HdrToSdr) &&
+            metadata.is_hdr && !p.convert_hdr_to_sdr)
+            p.color = io::video::VideoColorOptions::original();
         if (metadata.fps > 0)
             p.fps = std::min(p.fps, metadata.fps);
 

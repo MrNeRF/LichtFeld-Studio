@@ -317,6 +317,18 @@ class Extraction:
         self.results.pop(options["video"], None)
         options[key] = value
 
+    def color_changed(self, s, clip_index):
+        if not self.enabled:
+            return
+        paths = self.clip_paths(s)
+        if self.ordinary(s) and clip_index is not None:
+            paths = [s.clips[clip_index]["path"]]
+        for path in paths:
+            self.results.pop(path, None)
+        for key, result in tuple(self.results.items()):
+            if result.included_in in paths:
+                del self.results[key]
+
     def segments(self, s, index, spans=None, selection=None):
         if s.clip_is_excluded(index):
             return []
@@ -561,6 +573,7 @@ class Extraction:
             clip_timelines, reviewed_clips, mask_spec, range_revision, control,
             open_cancellation, keep_going, validation_labels, empty_selection,
             occupied, overlap, export_failure, self.pending_queue_settings.copy(),
+            s.queued_source_color_arguments,
         )
 
         s._stop_timeline_transport()
