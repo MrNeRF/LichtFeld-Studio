@@ -207,7 +207,7 @@
       <div class="cs-card-body" data-if="open3" data-class-source-loading="loading">
         <span class="cs-readout cs-mask-readout">{{cov0}}</span>
         <span class="cs-readout cs-mask-readout" data-if="has_second_lens">{{cov1}}</span>
-        <div class="cs-visuals" data-if="has_capture">
+        <div class="cs-visuals" data-if="has_capture &amp;&amp; !ex_people_masks_only">
           <span class="cs-section-label" title="@tr:capture.static_camera_masks_hint">@tr:capture.static_camera_masks</span>
           <div id="cs-camera-masks" class="cs-camera-masks"></div>
         </div>

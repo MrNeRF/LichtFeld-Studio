@@ -145,6 +145,7 @@ class CaptureRailPanel(Panel):
         b("extracting_mode", lambda: extraction.enabled)
         b("output_open", lambda: st().stage == OUTPUT)
         b("ex_supports_pre_mask", lambda: extraction.supports_pre_mask(st()))
+        b("ex_people_masks_only", lambda: extraction.people_masks_only(st()))
         b("ex_has_reviewed_mask", lambda: not editing_queue() and extraction.clip_has_people_mask(st(), extraction.target_index(st())))
         b("ex_can_export_masks", lambda: extraction.supports_pre_mask(st()) and (
             not extraction.people_masks_only(st())
