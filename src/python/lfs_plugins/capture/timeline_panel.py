@@ -13,6 +13,7 @@ from _lfs_path_io import Path
 import lichtfeld as lf
 
 from ..panels import panel_class
+from ..rml_keys import KI_ESCAPE
 from ..types import Panel
 from . import controller as controller_mod
 from . import lanes as lanes_mod
@@ -50,6 +51,9 @@ class CaptureTimelinePanel(Panel):
         self._layout_key = None
         self._drag = None
         self._drag_clip = None
+        self._range_tool = None
+        self._range_hit_key = None
+        self._range_feedback_key = None
         self._scrub_is_dragging = False
         self._hit_cursor = None
         self._playing = False
@@ -153,6 +157,14 @@ class CaptureTimelinePanel(Panel):
         b("legend_right", self._legend_right)
         b("scrub_mode", lambda: st().timeline_mode in ("range", "mask"))
         b("show_range", lambda: st().timeline_mode == "range" and st().stage == 2)
+        b("show_interval_tools", lambda: self._can_edit_intervals(st()))
+        b("range_add_active", lambda: self._interval_tool(st()) == "add")
+        b("range_cut_active", lambda: self._interval_tool(st()) == "cut")
+        b("range_tool_active", lambda: bool(self._interval_tool(st())))
+        b("range_add_label", lambda: lf.ui.tr("video_extractor.add_interval"))
+        b("range_cut_label", lambda: lf.ui.tr("video_extractor.exclude_interval"))
+        b("range_add_hint", lambda: self._interval_hint("video_extractor.add_interval"))
+        b("range_cut_hint", lambda: self._interval_hint("video_extractor.exclude_interval"))
         model.bind("range_density", lambda: st().active_density, lambda value: st().set_density(str(value)))
         b("show_distance_density", lambda: not st().clips and bool(st().odometry and st().odometry.get("times_s")))
         b("density_tooltip", self._density_tooltip)
@@ -213,6 +225,8 @@ class CaptureTimelinePanel(Panel):
             "clip_back": lambda: self._switch_clip(st(), -1),
             "clip_fwd": lambda: self._switch_clip(st(), 1),
             "accept_suggestion": lambda: st().accept_suggestion(),
+            "range_tool_add": lambda: self._toggle_interval_tool("add"),
+            "range_tool_cut": lambda: self._toggle_interval_tool("cut"),
             "mask_prev_gap": lambda: self._jump_mask_gap(-1),
             "mask_next_gap": lambda: self._jump_mask_gap(1),
         }
@@ -228,9 +242,11 @@ class CaptureTimelinePanel(Panel):
         s.ensure_hooks()
         s.timeline_doc = doc
         s.timeline_handle = self._handle
-        doc.add_event_listener("keydown", lambda ev: controller_mod.get().on_rml_key(ev))
+        doc.add_event_listener("keydown", self._on_timeline_key)
         doc.add_event_listener("keyup", lambda ev: controller_mod.get().on_rml_keyup(ev))
         self._layout_key = None
+        self._range_hit_key = None
+        self._range_feedback_key = None
         self._lane_keys = {}
         self._lane_last_ts_paint = {}
         self._fit_thresh_top = None
@@ -319,6 +335,7 @@ class CaptureTimelinePanel(Panel):
         self._panorama_active = False
         self._panorama_key = None
         self._finish_drag(s, commit=False)
+        self._set_interval_tool(None)
         self._sync_controller_timeline_closed(s)
         self._reset_film()
         if s.timeline_doc is doc:
@@ -370,6 +387,10 @@ class CaptureTimelinePanel(Panel):
             if self._handle is not None:
                 self._handle.dirty("preview_pending")
         self._cancel_stale_mask_drag(s)
+        if self._range_tool is not None and not self._interval_tool(s):
+            self._set_interval_tool(None)
+        if self._drag is not None and self._drag[0] == "interval" and not self._interval_drag_valid(s):
+            self._finish_drag(s, commit=False)
         if self._panorama_active and not self._can_panorama(s):
             self._panorama_active = False
             self._panorama_key = None
@@ -390,6 +411,7 @@ class CaptureTimelinePanel(Panel):
         if self.expanded_preview is not None:
             self.expanded_preview.sync()
         if s.source is None:
+            self._refresh_range_targets(s)
             self._reset_film()
             return self._clear_timeline(doc)
         if s.timeline_mode == "mask" and s.mask_review_span() is None:
@@ -575,6 +597,7 @@ class CaptureTimelinePanel(Panel):
             else:
                 preferred = min(available * 0.26, max(150.0 * scale, H * 0.92))
                 width = min(available * 0.36, max(120.0 * scale, preferred))
+        dock.set_class("cs-dock--wide-intervals", (W if self.expanded_preview is not None else W - width) >= 1250 * scale)
         width_px = f"{width:.0f}px"
         if first:
             media.set_property("width", width_px)
@@ -1271,6 +1294,7 @@ class CaptureTimelinePanel(Panel):
         return changed
 
     def _update_lanes(self, doc, s):
+        self._refresh_range_targets(s)
         if s.frame_count <= 0 or s.duration <= 0.0:
             return False
         if self._renderer is None:
@@ -1535,8 +1559,133 @@ class CaptureTimelinePanel(Panel):
             start = float(s.clips[index]["start_time"])
         self._scrub_to(s, start)
 
+    @staticmethod
+    def _interval_hint(label):
+        return f"{lf.ui.tr(label)}\n{lf.ui.tr('video_extractor.draw_interval_hint')}"
+
+    def _can_edit_intervals(self, s):
+        return s.timeline_mode == "range" and self._can_transport(s) and s.can_edit_range_intervals()
+
+    def _interval_context(self, s):
+        return s.source, s.active_clip_index(), s.range_rev
+
+    def _interval_tool(self, s):
+        if self._range_tool is None or not self._can_edit_intervals(s):
+            return ""
+        mode, source, index = self._range_tool
+        return mode if source is s.source and index == s.active_clip_index() else ""
+
+    def _set_interval_tool(self, tool):
+        if tool == self._range_tool:
+            return
+        self._range_tool = tool
+        if self._handle is not None:
+            self._handle.dirty("range_add_active")
+            self._handle.dirty("range_cut_active")
+            self._handle.dirty("range_tool_active")
+        self._request_update()
+
+    def _toggle_interval_tool(self, mode):
+        s = controller_mod.get()
+        if not self._can_edit_intervals(s):
+            return
+        self.stop_transport(restore_frame=True)
+        self._finish_drag(s, commit=False)
+        tool = None if self._interval_tool(s) == mode else (mode, s.source, s.active_clip_index())
+        self._set_interval_tool(tool)
+
+    def _on_timeline_key(self, event):
+        s = controller_mod.get()
+        if int(event.get_parameter("key_identifier", "0")) == KI_ESCAPE:
+            if self._drag is not None and self._drag[0] == "interval":
+                self._finish_drag(s, commit=False)
+                event.stop_propagation()
+                return
+            if self._interval_tool(s):
+                self._set_interval_tool(None)
+                event.stop_propagation()
+                return
+        s.on_rml_key(event)
+
+    def _interval_frame(self, s, timestamp):
+        first, stop = s.review_clip_span() or (0, len(s.frame_times))
+        return min(stop - 1, max(first, int(s.source.nearest_frame(0, timestamp))))
+
+    def _interval_drag_valid(self, s):
+        return self._can_edit_intervals(s) and self._drag[-1] == self._interval_context(s)
+
+    def _interval_preview(self, s):
+        if self._drag is None or self._drag[0] != "interval" or not self._interval_drag_valid(s):
+            return None
+        first, stop = self._drag[4]
+        return s.frame_times[first], s.frame_times[stop - 1], self._drag[2] == "cut"
+
+    def _selected_interval_times(self, s):
+        if not self._can_edit_intervals(s):
+            return None
+        interval = s.selected_range_interval()
+        return (s.frame_times[interval[0]], s.frame_times[interval[1] - 1]) if interval else None
+
+    def _interval_candidate(self, frame):
+        _, old, edge, anchor, _, _ = self._drag
+        if edge in ("in", "out") and frame == anchor:
+            return old
+        if edge == "in":
+            return min(frame, old[1] - 1), old[1]
+        if edge == "out":
+            return old[0], max(old[0] + 1, frame + 1)
+        return min(frame, anchor), max(frame, anchor) + 1
+
+    def _refresh_range_targets(self, s):
+        """Keep the draft's real drag targets and immediate RML selection feedback."""
+        if self._doc is None:
+            return
+        hit = self._doc.get_element_by_id("cs-hit")
+        row = self._doc.get_element_by_id("cs-tex-range")
+        targets = self._doc.get_element_by_id("cs-range-targets")
+        feedback = self._doc.get_element_by_id("cs-interval-feedback")
+        if hit is None or targets is None or feedback is None:
+            return
+        editable = row is not None and self._can_edit_intervals(s) and row.absolute_height > 0
+        start, end = self._view(s) if editable else (0.0, 0.0)
+        handles = lanes_mod.visible_range_handles(s, (start, end)) if editable and not self._interval_tool(s) else ()
+        top = row.absolute_top - hit.absolute_top if editable else 0.0
+        height = row.absolute_height if editable else 0.0
+        key = (handles, top, height, start, end)
+
+        def percentage(value):
+            return 100 * min(1.0, max(0.0, (value - start) / max(end - start, 1e-6)))
+
+        # Do not replace the pressed grip while dragging. The committed range
+        # and its targets change only after release.
+        if key != self._range_hit_key:
+            self._range_hit_key = key
+            elements = []
+            for index, (_, timestamp) in enumerate(handles):
+                position = percentage(timestamp)
+                side = " is-end" if position >= 99.9 else " is-start" if position <= 0.1 else ""
+                elements.append(
+                    f'<div class="cs-range-grip{side}" data-resize="timeline-range" data-range-grip="{index}" '
+                    f'style="top:{top}px;height:{height}px;left:{position}%"></div>')
+            targets.set_inner_rml("".join(elements))
+
+        preview = self._interval_preview(s) if editable else None
+        selected = self._selected_interval_times(s) if editable else None
+        active = preview[:2] if preview else selected
+        cutting = bool(preview and preview[2])
+        feedback_key = (active, cutting, top, height, start, end)
+        if feedback_key != self._range_feedback_key:
+            self._range_feedback_key = feedback_key
+            feedback.set_property("display", "block" if active else "none")
+            feedback.set_class("is-cut", cutting)
+            if active:
+                left, right = percentage(active[0]), percentage(active[1])
+                for name, value in (("top", f"{top}px"), ("height", f"{height}px"),
+                                    ("left", f"{left}%"), ("width", f"{right - left}%")):
+                    feedback.set_property(name, value)
+
     def _range_handle_at(self, s, t, y, width):
-        if s.timeline_mode != "range" or s.stage != 2 or self._doc is None:
+        if not self._can_edit_intervals(s) or self._doc is None:
             return None
         row = self._doc.get_element_by_id("cs-tex-range")
         if row is None or not row.absolute_top <= y < row.absolute_top + row.absolute_height:
@@ -1545,11 +1694,10 @@ class CaptureTimelinePanel(Panel):
         handles = lanes_mod.visible_range_handles(s, (start, end))
         if not handles:
             return None
-        if len(handles) == 2 and abs(handles[0][1] - handles[1][1]) <= 1e-6:
-            timestamp = handles[0][1]
-            name = "in" if t < timestamp else "out"
-        else:
-            name, timestamp = min(handles, key=lambda handle: abs(t - handle[1]))
+        name, timestamp = min(handles, key=lambda handle: abs(t - handle[1]))
+        if t >= timestamp:
+            name = next((edge for edge, time in reversed(handles)
+                         if abs(time - timestamp) <= 1e-6), name)
         tolerance = (end - start) * 10.0 / max(1.0, width)
         return name if abs(t - timestamp) <= tolerance else None
 
@@ -1574,9 +1722,12 @@ class CaptureTimelinePanel(Panel):
                 self._hide_match_hover()
             return
         self._hide_match_hover()
-        dragging_range = self._drag is not None and self._drag[0] in ("in", "out")
-        handle = not s.loading and self._range_handle_at(s, *self._lane_time(event))
-        cursor = "ew-resize" if dragging_range or handle else "pointer"
+        dragging_range = self._drag is not None and self._drag[0] in ("in", "out", "interval")
+        timestamp, y, width = self._lane_time(event)
+        handle = not s.loading and self._range_handle_at(s, timestamp, y, width)
+        row = self._doc.get_element_by_id("cs-tex-range")
+        drawing = self._interval_tool(s) and row is not None and row.absolute_top <= y < row.absolute_top + row.absolute_height
+        cursor = "crosshair" if drawing else ("ew-resize" if dragging_range or handle else "pointer")
         if cursor != self._hit_cursor:
             hit.set_property("cursor", cursor)
             self._hit_cursor = cursor
@@ -1815,7 +1966,33 @@ class CaptureTimelinePanel(Panel):
             return
         t, y, width = self._lane_time(event)
         handle = self._range_handle_at(s, t, y, width)
-        if handle:
+        target = event.target() if hasattr(event, "target") else None
+        if handle is None and target is not None and target.has_attribute("data-range-grip"):
+            grip = int(target.get_attribute("data-range-grip"))
+            handles = lanes_mod.visible_range_handles(s, self._view(s)) if self._can_edit_intervals(s) else ()
+            if 0 <= grip < len(handles):
+                handle = handles[grip][0]
+        row = self._doc.get_element_by_id("cs-tex-range") if self._doc else None
+        if (row is not None and row.absolute_top <= y < row.absolute_top + row.absolute_height
+                and self._can_edit_intervals(s)):
+            tool = self._interval_tool(s)
+            if tool or isinstance(handle, tuple):
+                if int(event.get_parameter("button", "0")) != 0:
+                    return
+                self.stop_transport(restore_frame=True)
+                frame = self._interval_frame(s, t)
+                old, edge = (None, tool) if tool else handle
+                if old is not None:
+                    s.select_range_interval(old, seek=False)
+                self._drag = ("interval", old, edge, frame, old or (frame, frame + 1), self._interval_context(s))
+                self._refresh_range_targets(s)
+                self._request_update()
+                return
+            frame = self._interval_frame(s, t)
+            selected = next((span for span in s.range_intervals() if span[0] <= frame < span[1]), None)
+            if selected is not None:
+                s.select_range_interval(selected, seek=False, keep_draft=True)
+        if handle in ("in", "out"):
             self._drag = (handle,)
             self._drag_clip = s.active_clip_index()
             return
@@ -1969,6 +2146,15 @@ class CaptureTimelinePanel(Panel):
                 s.set_clip_edge(kind, t, clip_index=self._drag_clip)
             else:
                 s.set_clip_edge(kind, t)
+        elif kind == "interval":
+            if not self._interval_drag_valid(s):
+                self._finish_drag(s, commit=False)
+                return
+            t, _, _ = self._lane_time(event)
+            candidate = self._interval_candidate(self._interval_frame(s, t))
+            self._drag = (*self._drag[:4], candidate, self._drag[5])
+            self._refresh_range_targets(s)
+            self._request_update()
         elif kind == "brush":
             lens = self._drag[1]
             uv = self._well_norm(lens, event, self._drag_image)
@@ -1990,6 +2176,8 @@ class CaptureTimelinePanel(Panel):
                 if t != s.playhead:
                     self._scrub_is_dragging = False
                     self._scrub_to(s, t)
+            if self._drag and self._drag[0] == "interval" and _event is not None:
+                self._on_move(_event)
             self._finish_drag(s, commit=True)
             if _event is not None and hasattr(s, "_sync_brush_modifier"):
                 s._sync_brush_modifier(_event)
@@ -2017,6 +2205,17 @@ class CaptureTimelinePanel(Panel):
             if commit and self._uses_transport(s) and self._settled_proxy_preview(s) is None:
                 self._seek_transport(s, s.playhead)
             self._finish_transport_preview(s)
+        elif drag[0] == "interval":
+            old, edge, candidate, context = drag[1], drag[2], drag[4], drag[5]
+            if commit and self._can_edit_intervals(s) and context == self._interval_context(s):
+                if edge == "cut":
+                    s.set_range_interval(context[1], candidate, None)
+                else:
+                    s.set_range_interval(context[1], old, candidate)
+            if edge in ("add", "cut"):
+                self._set_interval_tool(None)
+            self._refresh_range_targets(s)
+            self._request_update()
         elif drag[0] == "brush":
             if drag[-1][0] is s.source:
                 s.brush_end()
@@ -2123,12 +2322,21 @@ class CaptureTimelinePanel(Panel):
                 if excluded and idx in excluded:
                     return None
                 first, stop = span
-                trims = getattr(s, "_clip_trims", None)
-                begin, end = trims.get(idx, span) if trims else span
+                kept = s.clip_kept_frames(span)
+                if kept is None:
+                    return None
+                begin, end = kept
                 clip_in = max(float(s.range_in), float(frame_times[begin]))
                 clip_out = min(float(s.range_out), float(frame_times[end - 1]))
                 trimmed_out = end < stop
                 return clip_in, clip_out, trimmed_out
+        if frame_times and getattr(s, "excluded", None):
+            kept = s.clip_kept_frames((0, len(frame_times)))
+            if kept is None:
+                return None
+            begin, end = kept
+            if begin > 0 or end < len(frame_times):
+                return float(frame_times[begin]), float(frame_times[end - 1]), end < len(frame_times)
         return float(s.range_in), float(s.range_out), False
 
     @classmethod
@@ -2460,6 +2668,11 @@ class CaptureTimelinePanel(Panel):
     def _range_detail(s) -> str:
         if not s.frame_count:
             return ""
+        intervals = s.range_intervals()
+        if not intervals:
+            return lf.ui.tr("capture.clip_excluded")
+        if len(intervals) > 1:
+            return f"{len(intervals)} · {lf.ui.tr('video_extractor.kept_ranges')}"
         span = s.review_clip_span()
         if span is not None:
             kept = s.clip_kept_frames(span)
@@ -2467,6 +2680,9 @@ class CaptureTimelinePanel(Panel):
                 return lf.ui.tr("capture.clip_excluded")
             origin = s.frame_times[span[0]]
             start, end = s.frame_times[kept[0]] - origin, s.frame_times[kept[1] - 1] - origin
+        elif s.excluded:
+            first, stop = intervals[0]
+            start, end = s.frame_times[first], s.frame_times[stop - 1]
         else:
             start, end = s.range_in, s.range_out
         return f"{controller_mod.fmt_clock(start)}–{controller_mod.fmt_clock(end)}"

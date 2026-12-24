@@ -2668,6 +2668,13 @@
     "select_output_location": "Seleziona Posizione di Output"
   },
   "video_extractor": {
+    "playhead_outside_clip": "Sposta il cursore dentro la clip selezionata per impostare questo limite.",
+    "cut_span": "Taglia",
+    "kept_ranges": "Intervalli mantenuti",
+    "add_interval": "Aggiungi intervallo",
+    "exclude_interval": "Escludi intervallo",
+    "interval_timeline_hint": "Scegli Aggiungi intervallo o Escludi intervallo sopra la timeline, poi trascina sulla corsia Range. Seleziona una riga per modificarla.",
+    "draw_interval_hint": "Trascina sulla corsia Range per segnare il tratto.",
     "title": "Estrai fotogrammi da video",
     "select_preview": "Seleziona un video per l'anteprima",
     "panorama_preview": "Vista a 360°",
@@ -4453,6 +4460,10 @@
     "vis_mask_overlay_hint": "Colora le aree mascherate nelle anteprime fotocamera SLAM in tempo reale per verificare le zone escluse."
   },
   "capture": {
+    "range_reset_all_intervals": "Ripristina tutti gli intervalli e la densità dei fotogrammi",
+    "range_reset_clip_intervals": "Ripristina gli intervalli di questa clip",
+    "range_keep_one_frame": "Mantieni almeno un fotogramma in questa clip oppure escludila dall’elenco.",
+    "range_editor_invalid": "Inserisci numeri di fotogramma tra 1 e {count}, con In precedente o uguale a Out.",
     "assumed_sdr": "Metadati colore assenti. Visualizzato come SDR.",
     "expanded_preview": "Ingrandisci anteprima",
     "approximate_panorama": "Vista a 360° approssimata",

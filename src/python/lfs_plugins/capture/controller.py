@@ -158,6 +158,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._clip_trims: dict[int, tuple[int, int]] = {}
         self._excluded_clips: set[int] = set()
         self._manual_exclusions: list[lf.capture.CaptureSpan] | None = None
+        self._range_selection = None
+        self._range_draft = {}
+        self._range_draft_context = None
+        self._range_editor_error = ""
         self.stage = 1
         self.status = {1: "empty", 2: "locked", 3: "locked", 4: "locked", 5: "locked"}
         self.source = None
@@ -656,6 +660,25 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return None
         return self._clip_trims.get(index, span)
 
+    def range_intervals(self, index=None):
+        """Return the canonical kept spans as half-open source frame intervals."""
+        index = self.active_clip_index() if index is None else index
+        if self.clip_is_excluded(index) or not self.frame_times:
+            return ()
+        first, stop = self.review_clip_span(index) or (0, len(self.frame_times))
+        result = []
+        for span in self.capture_range.kept_segments(self.duration):
+            begin = bisect_left(self.frame_times, span.start - 1e-6, first, stop)
+            end = bisect_right(self.frame_times, span.end + 1e-6, begin, stop)
+            # Exclusions own their endpoints; the outer trim includes them.
+            if begin < end and not self.capture_range.is_time_kept(self.frame_times[begin]):
+                begin += 1
+            if begin < end and not self.capture_range.is_time_kept(self.frame_times[end - 1]):
+                end -= 1
+            if begin < end:
+                result.append((begin, end))
+        return tuple(result)
+
     def clip_kept_frames(self, span):
         first, stop = span
         while first < stop and not self.capture_range.is_time_kept(self.frame_times[first]):
@@ -716,11 +739,12 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def _use_clip_exclusions(self):
         # Keep the canonical range shared by masks, SLAM and export. Convert
         # any older global trim to frame-safe exclusions before editing a clip.
-        if self.range_in == 0.0 and self.range_out == self.duration:
-            return
-        first = bisect_left(self.frame_times, self.range_in - 1e-6)
-        stop = bisect_right(self.frame_times, self.range_out + 1e-6)
         rng = self.capture_range
+        out_time = rng.out_time if rng.out_time >= 0.0 else self.duration
+        if rng.in_time == 0.0 and out_time == self.duration:
+            return
+        first = bisect_left(self.frame_times, rng.in_time - 1e-6)
+        stop = bisect_right(self.frame_times, out_time + 1e-6)
         rng.in_time, rng.out_time = 0.0, self.duration
         if first > 0:
             rng.exclude_span(0.0, self._frame_boundary(first), self.duration)
@@ -807,6 +831,179 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._apply_clip_edits()
         self._sync_range_fields()
         self.touch()
+
+    def can_edit_range_intervals(self):
+        return (self.stage == 2 and not self.loading and self.source is not None
+                and bool(self.frame_times) and not self.clip_is_excluded(self.active_clip_index()))
+
+    def selected_range_interval(self):
+        intervals = self.range_intervals()
+        selected = self._range_selection
+        if selected and selected[:2] == (self.source, self.active_clip_index()) and selected[2] in intervals:
+            return selected[2]
+        return intervals[0] if len(intervals) == 1 else None
+
+    def select_range_interval(self, interval, *, seek=True, keep_draft=False):
+        if not self.can_edit_range_intervals() or interval not in self.range_intervals():
+            return
+        self._range_selection = (self.source, self.active_clip_index(), interval)
+        if not keep_draft:
+            self._range_draft.clear()
+            self._clear_range_editor_error()
+        if seek:
+            self.seek(self.frame_times[interval[0]])
+        self.touch()
+
+    def range_draft(self):
+        context = (self.source, self.active_clip_index(), self.range_rev, self.stage)
+        if context != self._range_draft_context:
+            self._range_draft.clear()
+            self._clear_range_editor_error()
+            self._range_draft_context = context
+        return self._range_draft
+
+    def range_draft_edge(self, end):
+        if not self.can_edit_range_intervals():
+            return ""
+        draft = self.range_draft()
+        if end in draft:
+            return draft[end]
+        first, stop = self.review_clip_span() or (0, len(self.frame_times))
+        begin, until = self.selected_range_interval() or (first, stop)
+        return str((until if end else begin + 1) - first)
+
+    def _clear_range_editor_error(self):
+        if self._range_editor_error and self.error == self._range_editor_error:
+            self.error = ""
+        self._range_editor_error = ""
+
+    def _set_range_editor_error(self, message):
+        self._range_editor_error = self.error = message
+        self.touch()
+
+    def can_add_range_draft(self):
+        draft = self.range_draft()
+        return bool(draft) and (len(draft) == 2 or self.selected_range_interval() is not None)
+
+    def can_reset_range_intervals(self):
+        first, stop = self.review_clip_span() or (0, len(self.frame_times))
+        return self.range_intervals() != ((first, stop),) or bool(self.range_draft())
+
+    def set_range_draft_edge(self, end, value=None):
+        if not self.can_edit_range_intervals():
+            return
+        draft = self.range_draft()
+        first, stop = self.review_clip_span() or (0, len(self.frame_times))
+        if value is None:
+            frame = int(self.source.nearest_frame(0, self.playhead))
+            if not first <= frame < stop:
+                self._set_range_editor_error(lf.ui.tr("video_extractor.playhead_outside_clip"))
+                return
+            value = str(frame - first + 1)
+        draft[end] = str(value)
+        self._clear_range_editor_error()
+        self.touch()
+
+    def apply_range_draft(self, operation):
+        if not self.can_edit_range_intervals():
+            return
+        first, stop = self.review_clip_span() or (0, len(self.frame_times))
+        if operation == "reset":
+            if self.range_intervals() != ((first, stop),):
+                self.set_range_interval(self.active_clip_index(), None, (first, stop))
+            self._range_draft.clear()
+            self._clear_range_editor_error()
+            self.touch()
+            return
+        selected = self.selected_range_interval()
+        draft = self.range_draft()
+        if (not draft or (operation == "cut" and len(draft) != 2)
+                or (operation == "add" and not self.can_add_range_draft())
+                or (operation == "apply" and selected is None)):
+            return
+        try:
+            begin = first + int(self.range_draft_edge(False)) - 1
+            until = first + int(self.range_draft_edge(True))
+            if not first <= begin < until <= stop:
+                raise ValueError
+        except ValueError:
+            self._set_range_editor_error(lf.ui.tr("capture.range_editor_invalid").format(count=stop - first))
+            return
+        self._clear_range_editor_error()
+        interval = (begin, until)
+        if operation == "cut":
+            self.set_range_interval(self.active_clip_index(), interval, None)
+        elif operation in ("add", "apply"):
+            self.set_range_interval(self.active_clip_index(), selected if operation == "apply" else None, interval)
+        else:
+            return
+        self._range_draft.clear()
+        self.touch()
+
+    def set_range_edge_at_playhead(self, edge):
+        """Set the edge of the interval containing (or adjacent to) the playhead."""
+        index = self.active_clip_index()
+        span = self.review_clip_span(index)
+        intervals = self.range_intervals(index)
+        if not self.excluded or (span is not None and intervals == (self.clip_trim_frames(span),)):
+            self.set_clip_edge(edge, self.playhead)
+            return
+        if not intervals or self.source is None:
+            return
+        first, stop = span or (0, len(self.frame_times))
+        frame = min(stop - 1, max(first, int(self.source.nearest_frame(0, self.playhead))))
+        if edge == "in":
+            old = next((interval for interval in intervals if frame < interval[1]), intervals[-1])
+            new = min(frame, old[1] - 1), old[1]
+        else:
+            old = next((interval for interval in reversed(intervals) if frame >= interval[0]), intervals[0])
+            new = old[0], max(old[0] + 1, frame + 1)
+        self.set_range_interval(index, old, new)
+
+    def set_range_interval(self, index, old, new):
+        """Edit one frame-aligned interval without changing the other clips."""
+        if self.loading or self.stage != 2 or self.source is None or self.clip_is_excluded(index):
+            return False
+        if self.clips and not 0 <= index < len(self.clips):
+            return False
+        first, stop = self.review_clip_span(index) or (0, len(self.frame_times))
+        for interval in (old, new):
+            if interval is not None and not first <= interval[0] < interval[1] <= stop:
+                return False
+        if old == new:
+            return False
+        if old is not None and new is None:
+            intervals = self.range_intervals(index)
+            if intervals and all(old[0] <= begin and end <= old[1] for begin, end in intervals):
+                self._set_range_editor_error(lf.ui.tr("capture.range_keep_one_frame"))
+                return False
+        self._begin_clip_edits()
+        trim = self._clip_trims.get(index)
+
+        def replace():
+            self._use_clip_exclusions()
+            # Fold the old outer trim into the canonical exclusions before
+            # restoring or shortening a disjoint interval.
+            if trim is not None:
+                for a, b in ((first, trim[0]), (trim[1], stop)):
+                    if a < b:
+                        self.capture_range.exclude_span(self._frame_boundary(a), self._frame_boundary(b), self.duration)
+            if old:
+                self.capture_range.exclude_span(self._frame_boundary(old[0]), self._frame_boundary(old[1]), self.duration)
+            if new:
+                self.capture_range.restore_span(self._frame_boundary(new[0]), self._frame_boundary(new[1]))
+            self._clip_trims.pop(index, None)
+
+        self._edit_manual_range(replace)
+        self._sync_range_fields()
+        self._range_selection = None
+        self._range_draft.clear()
+        if new and index == self.active_clip_index():
+            selected = next((span for span in self.range_intervals(index) if span[0] <= new[0] < span[1]), None)
+            if selected:
+                self._range_selection = (self.source, index, selected)
+        self.touch()
+        return True
 
     def review_frame_counts(self) -> tuple[int, int]:
         span = self.review_clip_span()
@@ -1589,6 +1786,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         prev = self.stage
         if n != prev:
             self.cancel_people()
+            if prev == 2:
+                self._range_draft.clear()
+                self._range_selection = None
+                self._clear_range_editor_error()
         if self.source is not None and n > prev:
             for step in range(max(2, prev), min(4, n)):
                 if self.status.get(step) == "ready":
@@ -1760,6 +1961,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def seek(self, seconds: float, *, decode_preview: bool = True) -> None:
         if self.loading or self.source is None or self.frame_count <= 0:
             return
+        previous_clip = self.active_clip_index() if self.stage == 2 and len(self.clips) > 1 else None
         playhead = float(max(0.0, min(self.duration, seconds)))
         idx = int(self.source.nearest_frame(0, playhead))
         if self.timeline_mode == "mask" and not self.mask_frame_is_kept(idx):
@@ -1778,7 +1980,7 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 self.wells_rev += 1
         elif self.frame_preview_failed and decode_preview:
             self.request_frame_decode(idx)
-        self.touch(rail=False)
+        self.touch(rail=previous_clip is not None and previous_clip != self.active_clip_index())
 
     def step(self, delta: int) -> None:
         if self.source is None or self.frame_count <= 0:
@@ -1836,6 +2038,9 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
         self._clip_trims.clear()
         self._excluded_clips.clear()
         self._manual_exclusions = None
+        self._range_selection = None
+        self._range_draft.clear()
+        self._clear_range_editor_error()
         self.suggestion_accepted = False
         self.density = "all"
         self.capture_range.density = lf.capture.CaptureDensityMode.ALL
@@ -5195,10 +5400,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 return True
             if self.slam_phase == "ready" and self.source is not None and mods == 0:
                 if logical_key == int(lf.ui.Key.I) and self.stage == 2:
-                    self.set_clip_edge("in", self.playhead)
+                    self.set_range_edge_at_playhead("in")
                     return True
                 if logical_key == int(lf.ui.Key.O) and self.stage == 2:
-                    self.set_clip_edge("out", self.playhead)
+                    self.set_range_edge_at_playhead("out")
                     return True
         except Exception:
             pass
@@ -5242,10 +5447,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                 return
             if self.slam_phase == "ready" and mods == 0 and self.stage == 2:
                 if code == ord("I"):
-                    self.set_clip_edge("in", self.playhead)
+                    self.set_range_edge_at_playhead("in")
                     event.stop_propagation()
                 elif code == ord("O"):
-                    self.set_clip_edge("out", self.playhead)
+                    self.set_range_edge_at_playhead("out")
                     event.stop_propagation()
         except Exception:
             pass

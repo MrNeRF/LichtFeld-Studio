@@ -145,7 +145,7 @@
         <div class="cs-kv-row">
           <div class="cs-kv"><span class="cs-k">@tr:status_bar.slam_frames</span><span class="cs-v">{{range_total}}</span></div>
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{range_selected}}</span></div>
-          <button class="btn btn--secondary cs-range-reset" data-event-click="reset_range" title="@tr:capture.btn_reset"><img src="../icon/reset.png"/></button>
+          <button class="btn btn--secondary cs-range-reset" data-event-click="reset_range" data-attr-title="range_reset_all_label" data-attr-aria-label="range_reset_all_label"><img src="../icon/reset.png" aria-hidden="true"/></button>
         </div>
         <div class="cs-suggest" data-if="suggestion_accepted">
           <span class="cs-suggest-icon">&#x25CB;</span>
@@ -158,6 +158,25 @@
           <span class="cs-suggest-text">{{suggestion_hint}}</span>
           <span class="cs-spacer"></span>
           <button class="btn btn--primary cs-chip-btn" data-event-click="accept_suggestion">@tr:capture.suggestion_accept</button>
+        </div>
+        <div data-if="range_editor_ready">
+          <span class="cs-card-subline" data-attr-title="range_clip_name">{{range_clip_name}}</span>
+          <div class="cs-range-edges">
+            <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_mark_in" data-attr-title="range_in_label">@tr:capture.range_in</button>
+            <input id="cs-range-from" data-attr-aria-label="range_from_label" class="control" type="text" data-value="range_from" data-attr-title="range_from_label"/>
+            <span>–</span>
+            <input id="cs-range-to" data-attr-aria-label="range_to_label" class="control" type="text" data-value="range_to" data-attr-title="range_to_label"/>
+            <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_mark_out" data-attr-title="range_out_label">@tr:capture.range_out</button>
+          </div>
+          <div class="cs-chips" data-if="range_has_draft">
+            <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_add_interval" data-attrif-disabled="!range_can_add">@tr:common.add</button>
+            <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_apply_interval" data-attrif-disabled="!range_has_draft || !range_interval_selected">@tr:common.apply</button>
+            <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_cut_interval" data-attrif-disabled="!range_has_cut_bounds">@tr:video_extractor.cut_span</button>
+          </div>
+          <span class="cs-section-label" title="@tr:video_extractor.interval_timeline_hint">@tr:video_extractor.kept_ranges</span>
+          <div id="cs-range-intervals" class="cs-clips cs-range-intervals"></div>
+          <span class="cs-note">@tr:video_extractor.interval_timeline_hint</span>
+          <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_reset_intervals" data-attrif-disabled="!range_can_reset" data-attr-title="range_reset_label" data-attr-aria-label="range_reset_label">@tr:capture.btn_reset</button>
         </div>
         <button type="button" class="btn btn--secondary cs-full" data-if="!timeline_visible" data-event-click="open_timeline" data-attr-title="timeline_tooltip">@tr:capture.timeline_label</button>
         <button class="btn btn--primary cs-full" data-event-click="continue2">@tr:capture.next_mask</button>

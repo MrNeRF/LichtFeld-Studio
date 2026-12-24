@@ -2655,6 +2655,13 @@
     "select_output_location": "选择输出位置"
   },
   "video_extractor": {
+    "playhead_outside_clip": "请将播放头移到所选片段内以标记此边界。",
+    "cut_span": "剪切",
+    "kept_ranges": "保留的区间",
+    "add_interval": "添加区间",
+    "exclude_interval": "排除区间",
+    "interval_timeline_hint": "在时间线上方选择添加区间或排除区间，然后在范围轨道上拖动。选择一行即可编辑。",
+    "draw_interval_hint": "在范围轨道上拖动以标记区间。",
     "title": "从视频提取帧",
     "select_preview": "选择视频文件以预览",
     "panorama_preview": "360° 视图",
@@ -4453,6 +4460,10 @@
     "vis_mask_overlay_hint": "在实时 SLAM 相机预览上着色显示蒙版区域，便于确认排除范围。"
   },
   "capture": {
+    "range_reset_all_intervals": "重置所有区间和帧密度",
+    "range_reset_clip_intervals": "重置此片段的区间",
+    "range_keep_one_frame": "请在此片段中至少保留一帧，或从列表中排除该片段。",
+    "range_editor_invalid": "请输入 1 到 {count} 之间的帧编号，且起始帧不得晚于结束帧。",
     "assumed_sdr": "缺少色彩元数据，按 SDR 显示。",
     "expanded_preview": "放大预览",
     "approximate_panorama": "近似 360° 视图",

@@ -414,8 +414,13 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     studio.capture_range = lf.capture.CaptureRange()
     studio.capture_range.reset(6.0)
     studio._clip_trims = {}
+    studio.excluded = []
     studio._excluded_clips = set()
     studio._manual_exclusions = None
+    studio._range_selection = None
+    studio._range_draft = {}
+    studio._range_draft_context = None
+    studio._range_editor_error = ""
     module.lf.capture = lf.capture
     studio.touch = Mock()
     module.get = lambda: studio
@@ -458,6 +463,298 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     assert indices() == [0, 1]
     studio.toggle_clip_exclusion(1)
     assert indices() == [0, 1, 3]
+
+
+def test_capture_multiple_intervals_cut_restore_resize_and_cancel(capture_timeline, monkeypatch):
+    lf = pytest.importorskip("lichtfeld")
+    module = capture_timeline.controller_mod
+    module.lf.capture = lf.capture
+    monkeypatch.setattr(module.lf.ui, "tr", lambda key: key, raising=False)
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.source_kind, studio.input_color, studio.metadata = "video", "auto", {}
+    studio.clip_input_colors = {}
+    studio.frame_count, studio.duration = 20, 20.0
+    studio.frame_times = [float(i) for i in range(20)]
+    studio.clips = [{"start_frame": i * 10, "frame_count": 10} for i in range(2)]
+    studio.active_clip_index = lambda: 0
+    studio.source = SimpleNamespace(nearest_frame=lambda lens, time: round(time))
+    studio.range_in, studio.range_out, studio.range_rev = 0.0, 20.0, 0
+    studio.lanes_rev = 0
+    studio.capture_range = lf.capture.CaptureRange()
+    studio.capture_range.reset(20.0)
+    studio._clip_trims = {}
+    studio._excluded_clips = set()
+    studio._manual_exclusions = None
+    studio._range_selection = None
+    studio._range_draft = {}
+    studio._range_draft_context = None
+    studio._range_editor_error = ""
+    studio.excluded = []
+    studio.touch = Mock()
+    module.get = lambda: studio
+    panel = capture_timeline.CaptureTimelinePanel()
+    timeline = SimpleNamespace(absolute_left=100, absolute_width=360)
+    range_row = SimpleNamespace(absolute_top=25, absolute_height=10)
+    panel._doc = SimpleNamespace(get_element_by_id={"cs-hit": timeline, "cs-tex-range": range_row}.get)
+
+    def event(frame):
+        x = 100 + (frame % 10) * 40
+        return SimpleNamespace(get_parameter=lambda name, default: str({"mouse_x": x, "mouse_y": 30, "button": 0}.get(name, default)))
+
+    def draw(mode, first, last, commit=True):
+        panel._toggle_interval_tool(mode)
+        panel._on_lane_down(event(first))
+        panel._on_move(event(last))
+        assert panel._interval_preview(studio) is not None
+        if commit:
+            panel._on_up(event(last))
+        else:
+            panel._finish_drag(studio, commit=False)
+
+    # Existing outer trim, two disjoint cuts, and the other clip remain independent.
+    studio.set_clip_edge("in", 1.0)
+    draw("cut", 3, 4)
+    draw("cut", 6, 7)
+    assert studio.range_intervals() == ((1, 3), (5, 6), (8, 10))
+    assert studio.capture_range.select_frame_indices(studio.frame_times) == [1, 2, 5, 8, 9, *range(10, 20)]
+    # RML resize targets follow the canonical intervals and disappear outside Range.
+    targets, feedback = Mock(), Mock()
+    timeline.absolute_top = 0
+    original_doc = panel._doc
+    elements = {"cs-hit": timeline, "cs-tex-range": range_row,
+                "cs-range-targets": targets, "cs-interval-feedback": feedback}
+    panel._doc = SimpleNamespace(get_element_by_id=elements.get)
+    panel._refresh_range_targets(studio)
+    assert targets.set_inner_rml.call_args.args[0].count('data-range-grip=') == 6
+    studio.stage, studio.timeline_mode = 3, "mask"
+    elements.pop("cs-tex-range")
+    panel._refresh_range_targets(studio)
+    targets.set_inner_rml.assert_called_with("")
+    feedback.set_property.assert_called_with("display", "none")
+    studio.stage, studio.timeline_mode = 2, "range"
+    panel._doc = original_doc
+    # Drag the end of the first segment to restore one cut frame.
+    panel._on_lane_down(event(2))
+    assert panel._drag[:3] == ("interval", (1, 3), "out")
+    panel._on_up(event(3))
+    assert studio.range_intervals() == ((1, 4), (5, 6), (8, 10))
+    # A cancelled drag does not change the selection, and Add restores exact frames.
+    draw("add", 6, 7, commit=False)
+    assert studio.range_intervals() == ((1, 4), (5, 6), (8, 10))
+    draw("add", 6, 7)
+    assert studio.range_intervals() == ((1, 4), (5, 10))
+    studio.active_clip_index = lambda: 1
+    draw("cut", 12, 14)
+    assert studio.range_intervals() == ((10, 12), (15, 20))
+    assert studio.range_intervals(0) == ((1, 4), (5, 10))
+    studio.toggle_clip_exclusion(1)
+    assert studio.range_intervals(1) == ()
+    studio.toggle_clip_exclusion(1)
+    assert studio.range_intervals(1) == ((10, 12), (15, 20))
+    # Stale edits cannot commit after switching clips.
+    panel._toggle_interval_tool("cut")
+    panel._on_lane_down(event(16))
+    studio.active_clip_index = lambda: 0
+    panel._on_up(event(2))
+    assert studio.range_intervals(0) == ((1, 4), (5, 10))
+    assert studio.range_intervals(1) == ((10, 12), (15, 20))
+    # Cutting every kept frame is rejected; clip exclusion stays explicit.
+    studio.error = ""
+    rev = studio.range_rev
+    assert not studio.set_range_interval(0, (0, 10), None)
+    assert studio.range_rev == rev and not studio.clip_is_excluded(0)
+    assert studio.error == "capture.range_keep_one_frame"
+    studio.set_range_draft_edge(False, "2")
+    assert not studio.error and not studio.can_add_range_draft()
+    studio.range_draft().clear()
+
+    # The rail edits clip-local 1-based inclusive frame numbers. A draft can
+    # cut, add, or update the selected interval without touching another clip.
+    studio.error = ""
+    studio.select_range_interval((1, 4), seek=False)
+    assert (studio.range_draft_edge(False), studio.range_draft_edge(True)) == ("2", "4")
+    studio.set_range_draft_edge(False, "3")
+    studio.set_range_draft_edge(True, "4")
+    studio.apply_range_draft("cut")
+    assert studio.range_intervals(0) == ((1, 2), (5, 10))
+    studio.select_range_interval((5, 10), seek=False)
+    studio.set_range_draft_edge(False, "7")
+    studio.apply_range_draft("apply")
+    assert studio.range_intervals(0) == ((1, 2), (6, 10))
+    studio.set_range_draft_edge(False, "3")
+    studio.set_range_draft_edge(True, "5")
+    studio.apply_range_draft("add")
+    assert studio.range_intervals(0) == ((1, 5), (6, 10))
+    studio.set_range_draft_edge(False, "bad")
+    studio.set_range_draft_edge(True, "9")
+    studio.apply_range_draft("cut")
+    assert studio.error and studio.range_intervals(0) == ((1, 5), (6, 10))
+    studio.active_clip_index = lambda: 1
+    assert studio.range_draft() == {}
+    assert not studio.error
+    assert studio.range_intervals(1) == ((10, 12), (15, 20))
+    studio.apply_range_draft("reset")
+    assert studio.range_intervals(1) == ((10, 20),)
+    assert studio.range_intervals(0) == ((1, 5), (6, 10))
+    rev = studio.range_rev
+    studio.apply_range_draft("reset")
+    assert studio.range_rev == rev
+    # Legacy clip trim preserves manual cuts on the other clip.
+    studio.set_clip_edge("in", 11.0)
+    assert studio.range_intervals(1) == ((11, 20),)
+    assert studio.range_intervals(0) == ((1, 5), (6, 10))
+    # Marking outside the active clip produces feedback and no draft.
+    studio.playhead = 2.0
+    studio.set_range_draft_edge(False)
+    assert studio.error and not studio.range_draft()
+    studio.capture_path = "clip.mp4"
+    key = SimpleNamespace(target=lambda: SimpleNamespace(tag_name="input"), get_parameter=Mock())
+    studio.on_rml_key(key)
+    key.get_parameter.assert_not_called()
+
+
+def test_capture_interval_grip_click_without_move_and_lane_scrub_keep_draft(capture_timeline, monkeypatch):
+    lf = pytest.importorskip("lichtfeld")
+    module = capture_timeline.controller_mod
+    module.lf.capture = lf.capture
+    monkeypatch.setattr(module.lf.ui, "tr", lambda key: key, raising=False)
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.source_kind, studio.input_color, studio.metadata = "video", "auto", {}
+    studio.clip_input_colors = {}
+    studio.frame_count, studio.duration = 100, 100.0
+    studio.frame_times = [float(i) for i in range(100)]
+    studio.clips = []
+    studio.active_clip_index = lambda: 0
+    studio.source = SimpleNamespace(nearest_frame=lambda _lens, t: max(0, min(99, round(t))))
+    studio.playhead, studio.frame = 0.0, 0
+    studio.range_in, studio.range_out, studio.range_rev = 0.0, 100.0, 0
+    studio.lanes_rev = 0
+    studio.capture_range = lf.capture.CaptureRange()
+    studio.capture_range.reset(100.0)
+    studio._clip_trims = {}
+    studio._excluded_clips = set()
+    studio._manual_exclusions = None
+    studio._range_selection = None
+    studio._range_draft = {}
+    studio._range_draft_context = None
+    studio._range_editor_error = ""
+    studio.excluded = []
+    studio.touch = Mock()
+    studio.seek = Mock(side_effect=lambda t, **_kw: (
+        setattr(studio, "playhead", t),
+        setattr(studio, "frame", studio.source.nearest_frame(0, t)),
+    ))
+    module.get = lambda: studio
+
+    assert studio.set_range_interval(0, (40, 60), None)
+    assert studio.range_intervals() == ((0, 40), (60, 100))
+
+    panel = capture_timeline.CaptureTimelinePanel()
+    timeline = SimpleNamespace(absolute_left=100, absolute_width=400)
+    range_row = SimpleNamespace(absolute_top=25, absolute_height=10)
+    panel._doc = SimpleNamespace(get_element_by_id={"cs-hit": timeline, "cs-tex-range": range_row}.get)
+
+    def mouse_event(x):
+        return SimpleNamespace(
+            get_parameter=lambda name, default: str({"mouse_x": x, "mouse_y": 30, "button": 0}.get(name, default))
+        )
+
+    # Clicking inside the 10px grab zone of the first interval's end edge without dragging must not shift it.
+    edge_x = 100 + 39 * (400 / 100)
+    rev_before = studio.range_rev
+    panel._on_lane_down(mouse_event(edge_x + 8))
+    assert panel._drag[:3] == ("interval", (0, 40), "out")
+    panel._on_up(mouse_event(edge_x + 8))
+    assert studio.range_intervals() == ((0, 40), (60, 100))
+    assert studio.range_rev == rev_before
+
+    # Actually dragging the same grip still resizes the interval.
+    panel._on_lane_down(mouse_event(edge_x + 8))
+    panel._on_up(mouse_event(100 + 45 * (400 / 100)))
+    assert studio.range_intervals() == ((0, 46), (60, 100))
+
+    # Clicking the Range lane to scrub between In and Out marks preserves the numeric draft.
+    panel._on_lane_down(mouse_event(100 + 10 * (400 / 100)))
+    panel._on_up(mouse_event(100 + 10 * (400 / 100)))
+    studio.set_range_draft_edge(False)
+    panel._on_lane_down(mouse_event(100 + 25 * (400 / 100)))
+    panel._on_up(mouse_event(100 + 25 * (400 / 100)))
+    studio.set_range_draft_edge(True)
+    assert studio.range_draft() == {False: "11", True: "26"}
+    studio.apply_range_draft("cut")
+    assert studio.range_intervals() == ((0, 10), (26, 46), (60, 100))
+
+
+def test_capture_single_vfr_interval_restoration_after_legacy_trim(capture_timeline):
+    lf = pytest.importorskip("lichtfeld")
+    module = capture_timeline.controller_mod
+    module.lf.capture = lf.capture
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.frame_times = [0.0, 0.04, 0.09, 0.17, 0.21, 0.50, 0.54, 0.90]
+    studio.source = SimpleNamespace(nearest_frame=lambda lens, time: min(range(len(studio.frame_times)), key=lambda i: abs(studio.frame_times[i] - time)))
+    studio.frame_count, studio.duration = len(studio.frame_times), 1.0
+    studio.clips = []
+    studio.active_clip_index = lambda: 0
+    studio.capture_range = lf.capture.CaptureRange()
+    studio.capture_range.reset(studio.duration)
+    studio.range_in, studio.range_out, studio.range_rev = 0.0, studio.duration, 0
+    studio.lanes_rev = 0
+    studio._clip_trims = {}
+    studio._excluded_clips = set()
+    studio._manual_exclusions = None
+    studio._range_selection = None
+    studio._range_draft = {}
+    studio._range_draft_context = None
+    studio._range_editor_error = ""
+    studio.excluded = []
+    studio.touch = Mock()
+
+    studio.set_in(0.09)
+    studio.set_out(0.54)
+    assert studio.set_range_interval(0, (3, 4), None)
+    assert studio.set_range_interval(0, (5, 6), None)
+    assert studio.range_intervals() == ((2, 3), (4, 5), (6, 7))
+    assert studio.capture_range.select_frame_indices(studio.frame_times) == [2, 4, 6]
+    assert studio.set_range_interval(0, None, (0, 8))
+    assert studio.range_intervals() == ((0, 8),)
+    # A subsequent legacy trim must also be converted before restoring frames.
+    studio.set_in(0.17)
+    assert studio.set_range_interval(0, (5, 6), None)
+    assert studio.range_intervals() == ((3, 5), (6, 8))
+    assert studio.set_range_interval(0, (3, 5), (1, 5))
+    assert studio.range_intervals() == ((1, 5), (6, 8))
+    assert studio.capture_range.select_frame_indices(studio.frame_times) == [1, 2, 3, 4, 6, 7]
+    # The I/O shortcut path restores an interval edge without erasing the other gap.
+    studio.playhead = 0.0
+    studio.set_range_edge_at_playhead("in")
+    assert studio.range_intervals() == ((0, 5), (6, 8))
+    studio.playhead = 0.50
+    studio.set_range_edge_at_playhead("out")
+    assert studio.range_intervals() == ((0, 8),)
+
+
+def test_capture_range_seek_notifies_rail_only_when_active_clip_changes(capture_timeline):
+    controller = capture_timeline.controller_mod.CaptureController
+    studio = controller.__new__(controller)
+    studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.frame_count, studio.duration = 20, 20.0
+    studio.frame, studio.playhead = 0, 0.0
+    studio.clips = [{"start_frame": 0, "frame_count": 10}, {"start_frame": 10, "frame_count": 10}]
+    studio.source = SimpleNamespace(nearest_frame=lambda lens, time: int(time))
+    studio.frame_preview_failed = False
+    studio.cancel_people = Mock()
+    studio.request_frame_decode = Mock()
+    studio.touch = Mock()
+    studio.seek(3.0, decode_preview=False)
+    studio.touch.assert_called_with(rail=False)
+    studio.seek(12.0, decode_preview=False)
+    assert studio.active_clip_index() == 1
+    studio.touch.assert_called_with(rail=True)
+    studio.seek(16.0, decode_preview=False)
+    studio.touch.assert_called_with(rail=False)
 
 
 def test_capture_range_draws_ticks_for_kept_frames(capture_timeline):
@@ -645,8 +942,13 @@ def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture
     studio.capture_range = lf.capture.CaptureRange()
     studio.capture_range.reset(9.0)
     studio._clip_trims = {}
+    studio.excluded = []
     studio._excluded_clips = set()
     studio._manual_exclusions = None
+    studio._range_selection = None
+    studio._range_draft = {}
+    studio._range_draft_context = None
+    studio._range_editor_error = ""
     studio.request_frame_decode = Mock()
     studio.touch = Mock()
     studio.seek = Mock(side_effect=lambda t, **_kw: (

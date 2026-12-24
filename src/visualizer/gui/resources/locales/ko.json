@@ -2655,6 +2655,13 @@
     "select_output_location": "출력 위치 선택"
   },
   "video_extractor": {
+    "playhead_outside_clip": "이 경계를 표시하려면 재생 헤드를 선택한 클립 안으로 옮기세요.",
+    "cut_span": "잘라내기",
+    "kept_ranges": "유지된 구간",
+    "add_interval": "구간 추가",
+    "exclude_interval": "구간 제외",
+    "interval_timeline_hint": "타임라인 위에서 구간 추가 또는 구간 제외를 선택한 뒤 범위 트랙에서 드래그합니다. 편집할 행을 선택합니다.",
+    "draw_interval_hint": "범위 트랙에서 드래그하여 구간을 지정합니다.",
     "title": "동영상에서 프레임 추출",
     "select_preview": "미리보기할 동영상 파일 선택",
     "panorama_preview": "360° 보기",
@@ -4453,6 +4460,10 @@
     "vis_mask_overlay_hint": "실시간 SLAM 카메라 미리보기에 마스크 영역을 표시하여 제외된 부분을 확인합니다."
   },
   "capture": {
+    "range_reset_all_intervals": "모든 구간 및 프레임 밀도 초기화",
+    "range_reset_clip_intervals": "이 클립의 구간 초기화",
+    "range_keep_one_frame": "이 클립에 프레임을 하나 이상 남기거나 목록에서 클립을 제외하세요.",
+    "range_editor_invalid": "1부터 {count}까지의 프레임 번호를 입력하고 시작 번호를 끝 번호 이하로 설정하세요.",
     "assumed_sdr": "색상 메타데이터가 없어 SDR로 표시합니다.",
     "expanded_preview": "미리 보기 확대",
     "approximate_panorama": "근사 360° 보기",

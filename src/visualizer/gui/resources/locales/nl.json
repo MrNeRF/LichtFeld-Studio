@@ -2655,6 +2655,13 @@
     "select_output_location": "Selecteer Uitvoerlocatie"
   },
   "video_extractor": {
+    "playhead_outside_clip": "Verplaats de afspeelkop naar de geselecteerde clip om deze grens te markeren.",
+    "cut_span": "Knippen",
+    "kept_ranges": "Behouden intervallen",
+    "add_interval": "Interval toevoegen",
+    "exclude_interval": "Interval uitsluiten",
+    "interval_timeline_hint": "Kies Interval toevoegen of Interval uitsluiten boven de tijdlijn en sleep op het bereikspoor. Selecteer een rij om deze te bewerken.",
+    "draw_interval_hint": "Sleep op het bereikspoor om het interval te markeren.",
     "title": "Frames uit video extraheren",
     "select_preview": "Selecteer een videobestand voor voorbeeld",
     "panorama_preview": "360°-weergave",
@@ -4453,6 +4460,10 @@
     "vis_mask_overlay_hint": "Kleur gemaskeerde gebieden in de live SLAM-cameravoorbeelden om uitgesloten zones te controleren."
   },
   "capture": {
+    "range_reset_all_intervals": "Alle bereiken en de framedichtheid herstellen",
+    "range_reset_clip_intervals": "Intervallen van deze clip herstellen",
+    "range_keep_one_frame": "Behoud minstens één frame in deze clip of sluit de clip uit via de lijst.",
+    "range_editor_invalid": "Voer framenummers van 1 tot {count} in, waarbij het begin niet na het einde ligt.",
     "assumed_sdr": "Kleurmetadata ontbreken. Weergave als SDR.",
     "expanded_preview": "Voorbeeld vergroten",
     "approximate_panorama": "Geschatte 360°-weergave",

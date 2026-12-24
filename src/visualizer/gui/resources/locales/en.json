@@ -2666,6 +2666,13 @@
     "select_output_location": "Select Output Location"
   },
   "video_extractor": {
+    "playhead_outside_clip": "Move the playhead inside the selected clip to mark this edge.",
+    "cut_span": "Cut",
+    "kept_ranges": "Kept intervals",
+    "add_interval": "Add interval",
+    "exclude_interval": "Exclude interval",
+    "interval_timeline_hint": "Choose Add interval or Exclude interval above the timeline, then drag on the Range lane. Select a row to edit it.",
+    "draw_interval_hint": "Drag on the Range lane to mark the interval.",
     "title": "Extract Frames from Video",
     "select_preview": "Select a video file to preview",
     "panorama_preview": "360° view",
@@ -4453,6 +4460,10 @@
     "vis_mask_overlay_hint": "Tint masked regions on the live SLAM camera previews to verify excluded areas."
   },
   "capture": {
+    "range_reset_all_intervals": "Reset all ranges and frame density",
+    "range_reset_clip_intervals": "Reset intervals in this clip",
+    "range_keep_one_frame": "Keep at least one frame in this clip, or exclude the clip from the list.",
+    "range_editor_invalid": "Enter frame numbers between 1 and {count}, with In at or before Out.",
     "assumed_sdr": "Color metadata unavailable. Displayed as SDR.",
     "expanded_preview": "Enlarge preview",
     "approximate_panorama": "Approximate 360° view",

@@ -66,6 +66,8 @@ class CaptureRailPanel(Panel):
         self._shelf_built = False
         self._clips_sig = None
         self._camera_masks_sig = None
+        self._interval_sig = None
+        self._interval_focus = None
         self._thumb_path = ""
         self._layout_options_source = None
         self._layout_options_override = None
@@ -234,6 +236,22 @@ class CaptureRailPanel(Panel):
         # Stage 2: Range
         b("range_total", lambda: str(st().frame_count))
         b("range_selected", lambda: str(st().kept_count()))
+        b("range_editor_ready", lambda: st().can_edit_range_intervals())
+        b("range_clip_name", lambda: self._range_clip_name(st()))
+        for end, name in enumerate(("range_from", "range_to")):
+            model.bind(name, lambda end=end: st().range_draft_edge(end),
+                       lambda value, end=end: st().set_range_draft_edge(end, value))
+        b("range_has_draft", lambda: st().can_edit_range_intervals() and bool(st().range_draft()))
+        b("range_can_add", lambda: st().can_edit_range_intervals() and st().can_add_range_draft())
+        b("range_can_reset", lambda: st().can_edit_range_intervals() and st().can_reset_range_intervals())
+        b("range_reset_label", lambda: lf.ui.tr("capture.range_reset_clip_intervals"))
+        b("range_reset_all_label", lambda: lf.ui.tr("capture.range_reset_all_intervals"))
+        b("range_has_cut_bounds", lambda: st().can_edit_range_intervals() and len(st().range_draft()) == 2)
+        b("range_interval_selected", lambda: st().can_edit_range_intervals() and st().selected_range_interval() is not None)
+        b("range_in_label", lambda: lf.ui.tr("video_extractor.set_start"))
+        b("range_out_label", lambda: lf.ui.tr("video_extractor.set_end"))
+        b("range_from_label", lambda: f"{lf.ui.tr('status_bar.slam_frames')} · {lf.ui.tr('capture.range_in')}")
+        b("range_to_label", lambda: f"{lf.ui.tr('status_bar.slam_frames')} · {lf.ui.tr('capture.range_out')}")
         b("suggestion_accepted", lambda: st().suggestion_accepted)
         b("suggestion_pending", lambda: st().suggestion is not None and not st().suggestion_accepted)
         b("suggestion_text", self._suggestion_text)
@@ -388,6 +406,12 @@ class CaptureRailPanel(Panel):
             "continue3": lambda: st().continue_to_slam(),
             "cancel_operator_mask": lambda: st().cancel_operator_mask(),
             "reset_range": lambda: st().reset_range(),
+            "range_mark_in": lambda: st().set_range_draft_edge(False),
+            "range_mark_out": lambda: st().set_range_draft_edge(True),
+            "range_add_interval": lambda: st().apply_range_draft("add"),
+            "range_apply_interval": lambda: st().apply_range_draft("apply"),
+            "range_cut_interval": lambda: st().apply_range_draft("cut"),
+            "range_reset_intervals": lambda: st().apply_range_draft("reset"),
             "accept_suggestion": lambda: st().accept_suggestion(),
             "restore_span": lambda: st().restore_excluded(),
             "browse_slam_work_directory": lambda: st().choose_slam_work_directory(),
@@ -433,6 +457,8 @@ class CaptureRailPanel(Panel):
         self._shelf_built = False
         self._clips_sig = None
         self._camera_masks_sig = None
+        self._interval_sig = None
+        self._interval_focus = None
         self._thumb_path = ""
         s = controller_mod.get()
         s.ensure_hooks()
@@ -501,6 +527,7 @@ class CaptureRailPanel(Panel):
             if msig != self._camera_masks_sig:
                 self._build_camera_masks(doc, cam_masks_el, s, locked)
                 self._camera_masks_sig = msig
+        self._update_range_intervals(doc, s)
         thumb = str(s.metadata.get("preview_image_path", "")) if s.metadata else ""
         if thumb != self._thumb_path:
             el = doc.get_element_by_id("cs-device-thumb")
@@ -512,6 +539,78 @@ class CaptureRailPanel(Panel):
                 else:
                     el.remove_property("decorator")
         return False
+
+    @staticmethod
+    def _range_clip_name(s):
+        index = s.active_clip_index()
+        if 0 <= index < len(s.clips):
+            clip = s.clips[index]
+            return str(clip.get("display_name") or PurePath(clip.get("path", "")).name)
+        return PurePath(s.capture_path).name
+
+    def _update_range_intervals(self, doc, s):
+        element = doc.get_element_by_id("cs-range-intervals")
+        if element is None or not s.can_edit_range_intervals():
+            if element is not None and self._interval_sig is not None:
+                element.set_inner_rml("")
+            self._interval_sig = None
+            self._interval_focus = None
+            return
+        index = s.active_clip_index()
+        intervals = s.range_intervals(index)
+        selected = s.selected_range_interval()
+        signature = (s.source, index, s.range_rev, intervals, selected)
+        if signature == self._interval_sig:
+            return
+        self._interval_sig = signature
+        first, _ = s.review_clip_span(index) or (0, len(s.frame_times))
+        origin = s.frame_times[first]
+        remove = html_lib.escape(lf.ui.tr("common.remove"), quote=True)
+        rows = []
+        for i, interval in enumerate(intervals):
+            a, b = interval
+            frame_label = " – ".join((str(a - first + 1), str(b - first)))
+            start = controller_mod.fmt_clock(s.frame_times[a] - origin)
+            end = controller_mod.fmt_clock(s.frame_times[b - 1] - origin)
+            label = " – ".join((start, end))
+            remove_label = " ".join((remove, label))
+            active = interval == selected
+            rows.append(
+                f'<div class="cs-clip-row{" is-active" if active else ""}">'
+                f'<button type="button" class="cs-clip-text cs-range-interval-row" id="cs-interval-{i}" '
+                f'aria-pressed="{str(active).lower()}" title="{frame_label}"><span class="cs-clip-name">{label}</span></button>'
+                f'<button type="button" class="cs-clip-rm" id="cs-interval-remove-{i}" '
+                f'title="{remove}" aria-label="{remove_label}"'
+                f'{" disabled" if len(intervals) == 1 else ""}>×</button></div>')
+        restore_focus = self._interval_focus
+        element.set_inner_rml("".join(rows))
+        context = (s.source, index, s.range_rev)
+
+        def edit_interval(span, remove=False):
+            if context != (s.source, s.active_clip_index(), s.range_rev) or not s.can_edit_range_intervals():
+                return
+            if remove:
+                row = intervals.index(span)
+                next_row = row + 1 if row + 1 < len(intervals) else row - 1
+                self._interval_focus = (s.source, index, intervals[next_row]) if len(intervals) > 1 else None
+                s.set_range_interval(index, span, None)
+            else:
+                s.select_range_interval(span)
+
+        for i, interval in enumerate(intervals):
+            select = element.get_element_by_id(f"cs-interval-{i}")
+            remove_button = element.get_element_by_id(f"cs-interval-remove-{i}")
+            select.add_event_listener("click", lambda _, span=interval: edit_interval(span))
+            remove_button.add_event_listener("click", lambda _, span=interval: edit_interval(span, remove=True))
+            key = (s.source, index, interval)
+            select.add_event_listener("focus", lambda _, key=key: setattr(self, "_interval_focus", key))
+            select.add_event_listener("blur", lambda _, key=key: self._clear_interval_focus(key))
+            if key == restore_focus:
+                select.focus()
+
+    def _clear_interval_focus(self, key):
+        if self._interval_focus == key:
+            self._interval_focus = None
 
     def _build_clips(self, doc, clips, can_edit: bool, *, list_id="cs-clips", reviewing=False):
         el = doc.get_element_by_id(list_id)
@@ -538,8 +637,11 @@ class CaptureRailPanel(Panel):
             if reviewing:
                 span = s.review_clip_span(i)
                 kept = s.clip_kept_frames(span) if span is not None else None
+                intervals = s.range_intervals(i) if kept is not None else ()
                 if kept is None:
                     meta = lf.ui.tr("capture.clip_excluded")
+                elif len(intervals) > 1:
+                    meta = f"{len(intervals)} · {lf.ui.tr('video_extractor.kept_ranges')}"
                 else:
                     origin = s.frame_times[span[0]]
                     a = controller_mod.fmt_clock(s.frame_times[kept[0]] - origin)

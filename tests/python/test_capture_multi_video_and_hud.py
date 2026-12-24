@@ -3698,6 +3698,66 @@ def _clip_rows(capture_modules, monkeypatch, ctrl):
     return panel, doc, elements
 
 
+def test_capture_interval_rows_rebuild_on_remount_and_reject_stale_clicks(capture_modules, monkeypatch):
+    panel = capture_modules.rail.CaptureRailPanel()
+    ctrl = capture_modules.controller.CaptureController()
+    ctrl.source = object()
+    ctrl.stage = 2
+    ctrl.frame_times = [0.0, 0.1, 0.35, 0.5]
+    ctrl.can_edit_range_intervals = lambda: True
+    ctrl.active_clip_index = lambda: 0
+    ctrl.review_clip_span = lambda _index: (0, 4)
+    ctrl.range_intervals = lambda _index: ((0, 1), (2, 4))
+    ctrl.selected_range_interval = lambda: (2, 4)
+    ctrl.select_range_interval = Mock()
+    ctrl.set_range_interval = Mock()
+    ctrl.ensure_hooks = Mock()
+    monkeypatch.setattr(capture_modules.rail.controller_mod, "get", lambda: ctrl)
+
+    class Element:
+        def __init__(self):
+            self.rml = ""
+            self.children = {}
+            self.listeners = {}
+            self.focus = Mock()
+
+        def set_inner_rml(self, rml):
+            self.rml = rml
+            self.children.clear()
+
+        def get_element_by_id(self, name):
+            return self.children.setdefault(name, Element())
+
+        def add_event_listener(self, name, callback):
+            self.listeners[name] = callback
+
+    row = Element()
+    doc = SimpleNamespace(get_element_by_id=lambda _: row, add_event_listener=Mock())
+    panel.on_mount(doc)
+    panel._update_range_intervals(doc, ctrl)
+    assert "1 – 1" in row.rml and "3 – 4" in row.rml
+    first = row.get_element_by_id("cs-interval-0")
+    first.listeners["focus"](None)
+    stale = row.get_element_by_id("cs-interval-remove-0").listeners["click"]
+    ctrl.range_rev += 1
+    stale(None)
+    ctrl.set_range_interval.assert_not_called()
+    panel._update_range_intervals(doc, ctrl)
+    row.get_element_by_id("cs-interval-0").focus.assert_called_once()
+    row.get_element_by_id("cs-interval-remove-0").listeners["click"](None)
+    ctrl.set_range_interval.assert_called_once_with(0, (0, 1), None)
+    # A new document must rebuild even if source, selection and range are identical.
+    replacement = Element()
+    replacement_doc = SimpleNamespace(get_element_by_id=lambda _: replacement, add_event_listener=Mock())
+    panel.on_mount(replacement_doc)
+    panel._update_range_intervals(replacement_doc, ctrl)
+    assert "3 – 4" in replacement.rml
+    # Closing or leaving interval editing clears hidden row markup so old listeners drop the source.
+    ctrl.can_edit_range_intervals = lambda: False
+    panel._update_range_intervals(replacement_doc, ctrl)
+    assert replacement.rml == ""
+
+
 def test_clip_rows_show_and_change_their_input_color(capture_modules, monkeypatch, tmp_path):
     ctrl, _ = _input_color_controller(
         capture_modules, monkeypatch, tmp_path, {"log_profile": "dji-dlog-m"}, {},

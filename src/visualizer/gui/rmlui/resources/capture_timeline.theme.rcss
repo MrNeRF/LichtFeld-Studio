@@ -90,3 +90,11 @@
 .cs-mask-gap-count { color: @{error}; }
 .cs-mask-ok { color: @{success}; }
 .cs-mask-lens-tag { color: @{text_dim}; }
+
+.cs-interval-action--add.is-active, .cs-interval-action--add.is-active:hover { border-color: @{primary}; background-color: @{blend(surface,primary,button.tint_active)}; }
+.cs-interval-action--cut.is-active, .cs-interval-action--cut.is-active:hover { border-color: @{warning}; background-color: @{alpha(warning,0.28)}; }
+
+.cs-interval-selection { border-color: @{primary}; background-color: @{alpha(text,0.09)}; }
+.cs-interval-selection.is-cut { background-color: @{alpha(warning,0.30)}; border-color: @{warning}; }
+.cs-lane-range.is-adding .cs-gut { background-color: @{blend(surface,primary,button.tint_active)}; }
+.cs-lane-range.is-excluding .cs-gut { background-color: @{alpha(warning,0.28)}; }

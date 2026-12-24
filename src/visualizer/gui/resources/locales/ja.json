@@ -2655,6 +2655,13 @@
     "select_output_location": "出力場所を選択"
   },
   "video_extractor": {
+    "playhead_outside_clip": "選択したクリップ内に再生位置を移動して境界を設定してください。",
+    "cut_span": "カット",
+    "kept_ranges": "保持する区間",
+    "add_interval": "区間を追加",
+    "exclude_interval": "区間を除外",
+    "interval_timeline_hint": "タイムラインの上で区間を追加または区間を除外を選び、範囲トラック上をドラッグします。編集するには行を選択します。",
+    "draw_interval_hint": "範囲トラック上をドラッグして区間を指定します。",
     "title": "動画からフレームを抽出",
     "select_preview": "プレビューする動画ファイルを選択",
     "panorama_preview": "360° ビュー",
@@ -4453,6 +4460,10 @@
     "vis_mask_overlay_hint": "ライブSLAMカメラプレビュー上のマスク領域を着色して除外範囲を確認します。"
   },
   "capture": {
+    "range_reset_all_intervals": "すべての区間とフレーム密度をリセット",
+    "range_reset_clip_intervals": "このクリップの区間をリセット",
+    "range_keep_one_frame": "このクリップには少なくとも1フレームを残すか、リストからクリップを除外してください。",
+    "range_editor_invalid": "1 から {count} までのフレーム番号を入力し、開始を終了以下にしてください。",
     "assumed_sdr": "色のメタデータがないため、SDR として表示します。",
     "expanded_preview": "プレビューを拡大",
     "approximate_panorama": "近似 360° ビュー",
