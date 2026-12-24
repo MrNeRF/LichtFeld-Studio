@@ -7,7 +7,9 @@
 #include <cmath>
 #include <cstddef>
 #include <glm/glm.hpp>
+#include <limits>
 #include <nanoflann.hpp>
+#include <numbers>
 #include <numeric>
 #include <unordered_map>
 #include <vector>
@@ -71,11 +73,68 @@ namespace lfs::core::camera_selection {
     using CameraSelectionKDTree = nanoflann::KDTreeSingleIndexAdaptor<
         nanoflann::L2_Simple_Adaptor<float, CameraSelectionPointCloud>, CameraSelectionPointCloud, 3>;
 
+    // Cosine of the angle between two viewing directions. Two full-sphere cameras (fov is a half angle, so pi) both
+    // see every direction, whichever way they are headed.
+    template <class Snapshot>
+    float camera_selection_direction_cos(const Snapshot& first, const Snapshot& second) {
+        if (std::min(first.fov, second.fov) >= std::numbers::pi_v<float>)
+            return 1.0F;
+        return std::clamp(glm::dot(first.forward, second.forward), -1.0F, 1.0F);
+    }
+
+    // Finds the nearest camera standing elsewhere, preferring one that faces a similar direction. Dual-lens 360 cameras
+    // and multi-camera rigs place opposite- or side-facing lenses only centimeters apart at the same timestamp, so the
+    // plain nearest distance is the rig baseline and not the step along the path. Only a similar direction bounds the
+    // search, so any number of co-located or differently facing cameras can lie in between.
+    template <class Cameras>
+    class CameraSelectionSpacingResult {
+    public:
+        using DistanceType = float;
+        using IndexType = CameraSelectionKDTree::IndexType;
+
+        CameraSelectionSpacingResult(const Cameras& cameras, const std::vector<size_t>& pose_indices, const size_t point)
+            : cameras_(cameras),
+              pose_indices_(pose_indices),
+              camera_(cameras[pose_indices[point]]) {}
+
+        bool addPoint(const DistanceType squared, const IndexType index) {
+            constexpr float co_located_squared = 1.e-18F;
+            constexpr float similar_direction_cos = 0.70710678F; // cos(45 deg)
+            if (squared <= co_located_squared)
+                return true;
+            const float direction_cos = camera_selection_direction_cos(camera_, cameras_[pose_indices_[index]]);
+            any_ = std::min(any_, squared);
+            if (direction_cos > 0.0F)
+                same_hemisphere_ = std::min(same_hemisphere_, squared);
+            if (direction_cos >= similar_direction_cos)
+                similar_ = std::min(similar_, squared);
+            return true;
+        }
+        [[nodiscard]] DistanceType worstDist() const { return similar_; }
+        [[nodiscard]] bool full() const { return true; }
+        void sort() {}
+
+        // Infinite when every other camera is co-located with this one.
+        [[nodiscard]] float squared_distance() const {
+            if (std::isfinite(similar_))
+                return similar_;
+            return std::isfinite(same_hemisphere_) ? same_hemisphere_ : any_;
+        }
+
+    private:
+        const Cameras& cameras_;
+        const std::vector<size_t>& pose_indices_;
+        const typename Cameras::value_type& camera_;
+        float similar_ = std::numeric_limits<float>::infinity();
+        float same_hemisphere_ = std::numeric_limits<float>::infinity();
+        float any_ = std::numeric_limits<float>::infinity();
+    };
+
     template <class Snapshot>
     float camera_selection_overlap(const Snapshot& first,
                                    const Snapshot& second,
                                    const float spacing) {
-        const float dot = std::clamp(glm::dot(first.forward, second.forward), -1.0F, 1.0F);
+        const float dot = camera_selection_direction_cos(first, second);
         const float angular = std::max(0.0F, 1.0F - std::acos(dot) / std::max(first.fov + second.fov, 1.e-6F));
         const float distance = glm::distance(first.center, second.center);
         const float normalized = distance / std::max(1.5F * spacing, 1.e-6F);
@@ -107,17 +166,16 @@ namespace lfs::core::camera_selection {
         CameraSelectionPointCloud cloud{positions.data(), pose_indices.size()};
         CameraSelectionKDTree tree(3, cloud, nanoflann::KDTreeSingleIndexAdaptorParams(10));
         tree.buildIndex();
+
         std::vector<float> distances;
+        distances.reserve(pose_indices.size());
         for (size_t point = 0; point < pose_indices.size(); ++point) {
             if (cancelled())
                 break;
-            std::array<size_t, 2> indices{};
-            std::array<float, 2> squared{};
-            nanoflann::KNNResultSet<float> result(2);
-            result.init(indices.data(), squared.data());
+            CameraSelectionSpacingResult result(cameras, pose_indices, point);
             tree.findNeighbors(result, positions.data() + point * 3, nanoflann::SearchParameters(0));
-            if (result.size() == 2 && squared[1] > 1.e-18F)
-                distances.push_back(std::sqrt(squared[1]));
+            if (const float squared = result.squared_distance(); std::isfinite(squared))
+                distances.push_back(std::sqrt(squared));
             if ((point & 63U) == 0U)
                 report(0.4F * static_cast<float>(point) / std::max<size_t>(pose_indices.size(), 1));
         }
@@ -133,7 +191,8 @@ namespace lfs::core::camera_selection {
             }
         } else {
             const float radius = 1.5F * spacing * std::sqrt(std::max(0.0F, 100.0F / threshold - 1.0F));
-            const float cell_size = std::max(radius, 1.e-6F);
+            // Cells no smaller than the spacing keep their integer coordinates in range far from the origin.
+            const float cell_size = std::max(radius, spacing);
             std::unordered_map<CameraSelectionGridCell, std::vector<size_t>, CameraSelectionGridCellHash> grid;
             const auto cell_for = [cell_size](const glm::vec3 point) {
                 return CameraSelectionGridCell{
@@ -141,7 +200,6 @@ namespace lfs::core::camera_selection {
                     static_cast<int>(std::floor(point.y / cell_size)),
                     static_cast<int>(std::floor(point.z / cell_size))};
             };
-            const int cell_radius = radius > 0.0F ? 1 : 0;
             for (size_t step = 0; step < candidate_order.size(); ++step) {
                 if (cancelled())
                     break;
@@ -153,9 +211,9 @@ namespace lfs::core::camera_selection {
                     continue;
                 const auto cell = cell_for(candidate.center);
                 bool keep = true;
-                for (int x = -cell_radius; keep && x <= cell_radius; ++x)
-                    for (int y = -cell_radius; keep && y <= cell_radius; ++y)
-                        for (int z = -cell_radius; keep && z <= cell_radius; ++z)
+                for (int x = -1; keep && x <= 1; ++x)
+                    for (int y = -1; keep && y <= 1; ++y)
+                        for (int z = -1; keep && z <= 1; ++z)
                             if (const auto found = grid.find({cell.x + x, cell.y + y, cell.z + z}); found != grid.end())
                                 for (const auto prior : found->second)
                                     if (camera_selection_overlap(candidate, cameras[prior], spacing) >= threshold) {

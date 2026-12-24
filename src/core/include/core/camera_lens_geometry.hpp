@@ -17,6 +17,8 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <numbers>
 #include <span>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace lfs::core {
@@ -47,6 +49,8 @@ namespace lfs::core {
     inline constexpr float kFisheyeMinHalfAngleRad = 0.15f;
     inline constexpr float kFisheyeMaxHalfAngleRad = 2.18166156f; // 125 deg half-FOV (250 deg full FOV).
 
+    inline constexpr float kMinCameraHalfFovRad = std::numbers::pi_v<float> / 180.0f;
+
     struct CameraLensSpec {
         CameraLensShape shape = CameraLensShape::Pinhole;
         float half_width = 0.5f;
@@ -69,6 +73,14 @@ namespace lfs::core {
         default:
             return CameraLensShape::Pinhole;
         }
+    }
+
+    // The model a camera's current intrinsics follow. Camera::prepare_undistortion() replaces them with a pinhole
+    // calibration, while camera_model_type() keeps naming the lens of the source image.
+    [[nodiscard]] inline CameraModelType calibratedCameraModel(
+        const CameraModelType model,
+        const bool undistort_prepared) noexcept {
+        return undistort_prepared ? CameraModelType::PINHOLE : model;
     }
 
     [[nodiscard]] inline CameraModelType cameraModelTypeFromColmapId(
@@ -364,6 +376,58 @@ namespace lfs::core {
             num_dist,
             camera.FoVx(),
             camera.FoVy());
+    }
+
+    // Half field of view in radians along the wider image axis, for comparing what cameras see. CameraLensSpec
+    // describes a drawn shape instead: it has no angle for a panorama and clamps a pinhole's extent for display.
+    // Intrinsics no camera can have give the minimum. An orthographic camera has a pixel density in place of a focal
+    // length and is measured as a pinhole.
+    [[nodiscard]] inline float computeCameraHalfFov(
+        const CameraModelType model,
+        const int width,
+        const int height,
+        const float fx,
+        const float fy,
+        const float cx,
+        const float cy,
+        const float* const dist,
+        const int num_dist) {
+        if (model == CameraModelType::EQUIRECTANGULAR)
+            return std::numbers::pi_v<float>;
+        if (width <= 0 || height <= 0 || !std::isfinite(fx) || !std::isfinite(fy) || fx <= 0.0f || fy <= 0.0f)
+            return kMinCameraHalfFovRad;
+
+        float half_x = 0.0f;
+        float half_y = 0.0f;
+        if (cameraLensShapeForModel(model) == CameraLensShape::Fisheye) {
+            std::tie(half_x, half_y) =
+                computeFisheyeHalfAngles(model, width, height, fx, fy, cx, cy, dist, num_dist);
+        } else {
+            half_x = std::atan(0.5f * static_cast<float>(width) / fx);
+            half_y = std::atan(0.5f * static_cast<float>(height) / fy);
+        }
+        return std::clamp(std::max(half_x, half_y), kMinCameraHalfFovRad, 0.5f * std::numbers::pi_v<float>);
+    }
+
+    [[nodiscard]] inline float computeCameraHalfFov(const Camera& camera) {
+        const CameraModelType model =
+            calibratedCameraModel(camera.camera_model_type(), camera.is_undistort_prepared());
+        std::array<float, 12> dist{};
+        int num_dist = 0;
+        if (cameraLensShapeForModel(model) == CameraLensShape::Fisheye) {
+            num_dist = packCameraDistortionFromTensors(
+                model, camera.radial_distortion(), camera.tangential_distortion(), dist);
+        }
+        return computeCameraHalfFov(
+            model,
+            camera.camera_width(),
+            camera.camera_height(),
+            camera.focal_x(),
+            camera.focal_y(),
+            camera.center_x(),
+            camera.center_y(),
+            dist.data(),
+            num_dist);
     }
 
     [[nodiscard]] inline glm::mat4 cameraLensModelMatrix(
