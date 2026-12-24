@@ -67,6 +67,7 @@ def test_capture_scrub_handles_result_after_navigation(switch_source, stage):
         module = importlib.import_module(f"{package.__name__}.capture.controller")
 
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio.extraction = SimpleNamespace(future=None)
     studio._frame_lock = threading.Lock()
     studio._scrub_pool = Mock()
     studio._frame_worker_busy = False
@@ -401,6 +402,7 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     panel._doc = SimpleNamespace(get_element_by_id={"cs-hit": timeline, "cs-tex-range": range_row}.get)
     module = capture_timeline.controller_mod
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio.extraction = SimpleNamespace(future=None)
     studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
     studio.source_kind, studio.input_color, studio.metadata = "video", "auto", {}
     studio.clip_input_colors = {}
@@ -465,12 +467,14 @@ def test_capture_range_out_can_be_dragged_from_each_clip_edge(capture_timeline):
     assert indices() == [0, 1, 3]
 
 
-def test_capture_multiple_intervals_cut_restore_resize_and_cancel(capture_timeline, monkeypatch):
+@pytest.mark.parametrize("extracting", [False, True])
+def test_capture_multiple_intervals_cut_restore_resize_and_cancel(capture_timeline, monkeypatch, extracting):
     lf = pytest.importorskip("lichtfeld")
     module = capture_timeline.controller_mod
     module.lf.capture = lf.capture
     monkeypatch.setattr(module.lf.ui, "tr", lambda key: key, raising=False)
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio.extraction = SimpleNamespace(future=None)
     studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
     studio.source_kind, studio.input_color, studio.metadata = "video", "auto", {}
     studio.clip_input_colors = {}
@@ -492,8 +496,12 @@ def test_capture_multiple_intervals_cut_restore_resize_and_cancel(capture_timeli
     studio._range_editor_error = ""
     studio.excluded = []
     studio.touch = Mock()
-    module.get = lambda: studio
-    panel = capture_timeline.CaptureTimelinePanel()
+    if extracting:
+        monkeypatch.setattr(module, "get_extractor", lambda: studio)
+        panel = capture_timeline.FrameExtractorTimelinePanel()
+    else:
+        monkeypatch.setattr(module, "get", lambda: studio)
+        panel = capture_timeline.CaptureTimelinePanel()
     timeline = SimpleNamespace(absolute_left=100, absolute_width=360)
     range_row = SimpleNamespace(absolute_top=25, absolute_height=10)
     panel._doc = SimpleNamespace(get_element_by_id={"cs-hit": timeline, "cs-tex-range": range_row}.get)
@@ -620,6 +628,7 @@ def test_capture_interval_grip_click_without_move_and_lane_scrub_keep_draft(capt
     module.lf.capture = lf.capture
     monkeypatch.setattr(module.lf.ui, "tr", lambda key: key, raising=False)
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio.extraction = SimpleNamespace(future=None)
     studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
     studio.source_kind, studio.input_color, studio.metadata = "video", "auto", {}
     studio.clip_input_colors = {}
@@ -692,6 +701,7 @@ def test_capture_single_vfr_interval_restoration_after_legacy_trim(capture_timel
     module = capture_timeline.controller_mod
     module.lf.capture = lf.capture
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio.extraction = SimpleNamespace(future=None)
     studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
     studio.frame_times = [0.0, 0.04, 0.09, 0.17, 0.21, 0.50, 0.54, 0.90]
     studio.source = SimpleNamespace(nearest_frame=lambda lens, time: min(range(len(studio.frame_times)), key=lambda i: abs(studio.frame_times[i] - time)))
@@ -922,6 +932,7 @@ def test_capture_clip_playback_respects_trims_exclusions_and_clip_bounds(capture
     capture_timeline.lf.slam = SimpleNamespace(RecordingPlayback=lambda: transport)
     module = capture_timeline.controller_mod
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio.extraction = SimpleNamespace(future=None)
     studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
     studio.input_color, studio.metadata = "auto", {}
     studio.clip_input_colors = {}
@@ -1098,6 +1109,7 @@ def test_capture_clear_paint_handles_more_than_two_lenses_and_clear_sam_is_undoa
         module = importlib.import_module(f"{package.__name__}.capture.controller")
 
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio.extraction = SimpleNamespace(future=None)
     studio._mask_undo_scope = "capture_mask"
     studio._reset_people_masking()
     studio.loading = False
@@ -1153,6 +1165,7 @@ def test_late_preview_cloud_ignored_while_slam_session_active():
         module = importlib.import_module(f"{package.__name__}.capture.controller")
 
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio.extraction = SimpleNamespace(future=None)
     done_job = Mock()
     done_job.done.return_value = True
     done_job.result.return_value = ("pts", "cols", (0.0, 1.0))
@@ -1834,6 +1847,7 @@ def test_capture_handoff_keeps_native_selected_cameras_after_trim(capture_timeli
     monkeypatch.setattr(module.lf, "set_camera_training_enabled", single, raising=False)
 
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio.extraction = SimpleNamespace(future=None)
     # The source runs at 25 fps, with a trim starting at 10 seconds.
     # SLAM assigns its emitted pairs independent indices starting at zero.
     studio.frame_times = [i / 25.0 for i in range(500)]
@@ -1867,6 +1881,7 @@ def test_capture_handoff_keeps_camera_frustums_enabled_on_settle(capture_timelin
     monkeypatch.setattr(module.lf, "get_render_settings", lambda: settings, raising=False)
 
     studio = module.CaptureController.__new__(module.CaptureController)
+    studio.extraction = SimpleNamespace(future=None)
     studio.settle = {"t0": 0.0, "framed_at": None, "rechecked": False}
     studio.final_bounds = None
     studio.status = {5: "running"}

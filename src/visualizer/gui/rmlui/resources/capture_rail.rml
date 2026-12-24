@@ -148,7 +148,7 @@
         <div class="cs-kv-row">
           <div class="cs-kv"><span class="cs-k">@tr:status_bar.slam_frames</span><span class="cs-v">{{range_total}}</span></div>
           <div class="cs-kv"><span class="cs-k">@tr:capture.range_kept</span><span class="cs-v cs-v-accent">{{range_selected}}</span></div>
-          <button class="btn btn--secondary cs-range-reset" data-event-click="reset_range" data-attr-title="range_reset_all_label" data-attr-aria-label="range_reset_all_label"><img src="../icon/reset.png" aria-hidden="true"/></button>
+          <button class="btn btn--secondary cs-range-reset" data-if="!extracting_mode" data-event-click="reset_range" data-attr-title="range_reset_all_label" data-attr-aria-label="range_reset_all_label"><img src="../icon/reset.png" aria-hidden="true"/></button>
         </div>
         <div class="cs-suggest" data-if="suggestion_accepted">
           <span class="cs-suggest-icon">&#x25CB;</span>
@@ -181,7 +181,16 @@
           <span class="cs-note">@tr:video_extractor.interval_timeline_hint</span>
           <button type="button" class="btn btn--secondary cs-chip-btn" data-event-click="range_reset_intervals" data-attrif-disabled="!range_can_reset" data-attr-title="range_reset_label" data-attr-aria-label="range_reset_label">@tr:capture.btn_reset</button>
         </div>
-        <button class="btn btn--primary cs-full" data-event-click="continue2">@tr:capture.next_mask</button>
+        <div data-if="extracting_mode &amp;&amp; (ex_video || ex_sequence) &amp;&amp; !ex_skipped">
+          <template src="capture-extraction-sampling"></template>
+          <button type="button" class="btn btn--secondary cs-full" data-if="ex_batch_available" data-event-click="ex_apply_all"
+                  title="@tr:video_extractor.apply_compatible_settings_hint">@tr:video_extractor.apply_settings_to_all</button>
+          <span class="cs-note">{{ex_estimate}}</span>
+        </div>
+        <button type="button" class="btn btn--secondary cs-full" data-if="!timeline_visible" data-event-click="open_timeline" data-attr-title="timeline_tooltip">{{timeline_label}}</button>
+        <button class="btn btn--primary cs-full ex-continue" data-event-click="continue2" data-if="extracting_mode &amp;&amp; !ex_supports_pre_mask">@tr:video_extractor.continue_to_export</button>
+        <button class="btn btn--primary cs-full ex-continue" data-event-click="continue2" data-if="extracting_mode &amp;&amp; ex_supports_pre_mask">@tr:capture.next_mask</button>
+        <button class="btn btn--primary cs-full" data-event-click="continue2" data-if="!extracting_mode">@tr:capture.next_mask</button>
       </div>
     </div>
 

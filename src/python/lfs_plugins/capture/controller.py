@@ -1574,7 +1574,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
                     suggestion = (float(a), float(b))
                 opening_clip_colors = self.clip_input_colors
                 if previous_source is not None:
-                    self.close_capture(keep_options=True)
+                    if self.extraction.enabled:
+                        self.close_capture(keep_options=True)
+                    else:
+                        self.close_capture()
             except Exception as error:
                 self.loading = False
                 self.error = lf.ui.tr("capture.err_open_failed").format(error=error)

@@ -186,8 +186,6 @@ class CaptureRailPanel(Panel):
         b("ex_can_retry", lambda: extraction.can_retry(st()))
         b("ex_batch_reading", lambda: bool(extraction.queue_probes))
         b("ex_advanced", lambda: extraction.advanced)
-        b("ex_in_label", lambda: lf.ui.tr("video_extractor.set_start"))
-        b("ex_out_label", lambda: lf.ui.tr("video_extractor.set_end"))
         b("ex_scale_label", lambda: lf.ui.tr("video_extractor.resolution"))
         b("ex_seed_x_label", lambda: lf.ui.tr("video_extractor.masking_seed_position") + " X")
         b("ex_seed_y_label", lambda: lf.ui.tr("video_extractor.masking_seed_position") + " Y")

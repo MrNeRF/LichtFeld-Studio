@@ -9,7 +9,7 @@ import importlib
 import json
 import sys
 from concurrent.futures import CancelledError
-from enum import Enum
+from enum import Enum, IntEnum
 from pathlib import Path
 from threading import Event, get_ident
 from types import ModuleType, SimpleNamespace
@@ -823,7 +823,7 @@ def test_extraction_shortcuts_follow_active_rail_when_timeline_is_hidden(capture
     extractor = capture_modules.controller.CaptureController(extracting=True)
     lf.ui.get_main_panel_active_tab = lambda: extractor.rail_panel_id
     lf.ui.get_bottom_dock_active_tab = lambda: ""
-    lf.ui.Key = Enum("Key", {"I": 73, "O": 79})
+    lf.ui.Key = IntEnum("Key", {"I": 73, "O": 79})
     lf.keymap = SimpleNamespace(is_capturing=lambda: False, ToolMode=SimpleNamespace(CAPTURE=1),
                                 get_action_for_key=lambda *_: 0, Action=SimpleNamespace(NONE=0))
     for controller in (capture, extractor):
