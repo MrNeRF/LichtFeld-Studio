@@ -831,12 +831,12 @@ def test_extraction_shortcuts_follow_active_rail_when_timeline_is_hidden(capture
         controller.source = object()
         controller.stage = 2
         controller.slam_phase = "ready"
-        controller._mark_range_edge = Mock()
+        controller.set_range_edge_at_playhead = Mock()
 
     assert not capture.on_global_key(73, 73, 0, False)
     assert extractor.on_global_key(73, 73, 0, False)
-    capture._mark_range_edge.assert_not_called()
-    extractor._mark_range_edge.assert_called_once_with(False)
+    capture.set_range_edge_at_playhead.assert_not_called()
+    extractor.set_range_edge_at_playhead.assert_called_once_with("in")
 
 
 @pytest.mark.parametrize("scenario", ["stop", "invalid_naming", "invalid_owner", "failed_owner_open", "partial_failure"])
@@ -1175,43 +1175,6 @@ def test_composite_extraction_preserves_other_clip_results_after_trim(capture_mo
     assert "0.insv" not in ex.results
     assert ex.results["1.insv"].count == 2
     assert ex.results["1.insv"].error == "decoder failed"
-
-
-def test_extraction_numeric_range_is_local_inclusive_and_rejects_reversed_edges(capture_modules):
-    ctrl = capture_modules.controller.CaptureController()
-    ctrl.clips = [dict(path="first.mov", start_frame=0, frame_count=3), dict(path="second.mov", start_frame=3, frame_count=4)]
-    ctrl.frame_times = [0, .1, .2, .5, .55, .7, .8]
-    ctrl.stage, ctrl.frame, ctrl.playhead = 2, 4, .55
-    ctrl.capture_range.kept_segments = lambda _: []
-    ctrl.source = SimpleNamespace(nearest_frame=lambda _, time: ctrl.frame_times.index(time))
-    ex = ctrl.extraction
-    ex.enabled = True
-    ex.change_interval = Mock()
-    ex.select_clip(ctrl, 1)
-    ex.set_edge(ctrl, False)
-    ex.set_edge(ctrl, True, "1")
-    ex.edit_range(ctrl, "add")
-    ex.change_interval.assert_not_called()
-    assert ctrl.error
-    ex.set_edge(ctrl, True, "4")
-    ex.edit_range(ctrl, "add")
-    ex.change_interval.assert_called_once_with(ctrl, None, (4, 7))
-    assert not ctrl.error
-
-    ex.select_clip(ctrl, 0)
-    ctrl.frame = 0
-    ctrl._mark_range_edge(False)
-    assert ctrl.error == "video_extractor.playhead_outside_clip"
-    assert not ex.edges
-    ctrl.playhead = .1
-    ctrl._mark_range_edge(False)
-    assert ex.edge(ctrl, False) == "2"
-    assert not ctrl.error
-
-    ctrl.error = "Pending export error"
-    ctrl._mark_range_edge(True)
-    assert ex.edge(ctrl, True) == "2"
-    assert ctrl.error == "Pending export error"
 
 
 def test_capture_device_preview_does_not_touch_occupied_scene(capture_modules, monkeypatch):

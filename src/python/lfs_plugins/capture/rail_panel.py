@@ -222,9 +222,9 @@ class CaptureRailPanel(Panel):
             "ex_review": lambda: result() and result().review and st().post(result().review),
         }
 
-    @staticmethod
-    def _input_color():
-        selected = self._controller().input_color
+    @classmethod
+    def _input_color(cls):
+        selected = cls._controller().input_color
         fixed = selected in ("auto", "original", "hdr_to_sdr") or selected.startswith("builtin:")
         return selected if fixed else "cube"
 
@@ -234,14 +234,14 @@ class CaptureRailPanel(Panel):
         if value == cls._input_color():
             return
         if value == "cube":
-            self._controller().choose_cube_lut()
+            cls._controller().choose_cube_lut()
         else:
-            self._controller().set_input_color(value)
+            cls._controller().set_input_color(value)
 
-    @staticmethod
-    def _capture_color_badge(position):
+    @classmethod
+    def _capture_color_badge(cls, position):
         """Style and label of a lone video's badge: 0 is the detected format, 1 the selection replacing it."""
-        s = self._controller()
+        s = cls._controller()
         if len(s.clips) != 1 or not s.input_color_available():
             return "", ""
         return s.clip_color_badges(0)[position] or ("", "")

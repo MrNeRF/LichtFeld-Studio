@@ -367,9 +367,6 @@ class CaptureTimelinePanel(Panel):
 
     def on_update(self, doc):
         s = self._controller()
-        if self._range_tool is not None and not self._interval_tool(s):
-            self._finish_drag(s, commit=False)
-            self._set_interval_tool(None)
         if not self._can_transport(s):
             self._playing = False
         if s.loading and self._film_job is not None:
@@ -2158,16 +2155,6 @@ class CaptureTimelinePanel(Panel):
             if t != s.playhead:
                 self._scrub_is_dragging = True
                 self._scrub_to(s, t)
-        elif kind == "interval":
-            if not self._interval_drag_valid(s):
-                self._finish_drag(s, commit=False)
-                return
-            t, _, _ = self._lane_time(event)
-            frame = self._interval_frame(s, t)
-            candidate = self._interval_candidate(frame)
-            if candidate != self._drag[4]:
-                self._drag = (*self._drag[:4], candidate, self._drag[5])
-                self._refresh_range_targets(s)
         elif kind in ("in", "out") and s.stage == 2:
             t, _, _ = self._lane_time(event)
             if self._drag_clip is not None:
