@@ -140,15 +140,8 @@ namespace lfs::training::kernels {
     struct FusedL1SSIMWorkspace {
         lfs::core::Tensor ssim_map; // [N, 1, H, W] per-pixel channel-mean SSIM values
         lfs::core::Tensor cs_map;   // [N, 1, H, W] channel-mean contrast×structure
-        // SSIM partial derivatives, written by forward, read by backward only. Stored
-        // fp16: C1/C2 floor A and B so these stay bounded (no overflow), and the ~0.1%
-        // quantization is negligible at the typical 0.2 D-SSIM weight. Halves the bulk
-        // of the loss workspace at high resolution.
-        lfs::core::Tensor dm_dmu1;       // [N, C, H, W] fp16
-        lfs::core::Tensor dm_dsigma1_sq; // [N, C, H, W] fp16
-        lfs::core::Tensor dm_dsigma12;   // [N, C, H, W] fp16
 
-        // Backward pass buffer (final gradient stays fp32)
+        // Written by the single forward pass, which needs no SSIM partial buffers.
         lfs::core::Tensor grad_img; // [N, C, H, W] combined gradient
 
         // Tiny reduction buffers for valid-padding mean computation
@@ -166,9 +159,6 @@ namespace lfs::training::kernels {
     struct FusedL1SSIMContext {
         lfs::core::Tensor img1;
         lfs::core::Tensor img2;
-        lfs::core::Tensor dm_dmu1;
-        lfs::core::Tensor dm_dsigma1_sq;
-        lfs::core::Tensor dm_dsigma12;
         float ssim_weight;
         int H, W;
         bool apply_valid_padding;

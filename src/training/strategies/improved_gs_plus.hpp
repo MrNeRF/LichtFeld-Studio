@@ -94,9 +94,6 @@ namespace lfs::training {
         // Get count of free slots available for reuse
         size_t free_count() const;
 
-        // Get indices of active (non-free) Gaussians for export
-        lfs::core::Tensor get_active_indices() const;
-
         // Test hook for densification with quantization.
         void densify_for_test(const lfs::core::Tensor& scores, const int64_t allocation_budget) {
             LAS_densify(scores, allocation_budget, free_count());

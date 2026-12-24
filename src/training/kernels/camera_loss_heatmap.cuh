@@ -37,17 +37,13 @@ namespace lfs::training::kernels {
         std::size_t slot_count,
         cudaStream_t stream);
 
-    // Single <<<1, 1>>> update of optional legacy UI heatmap arrays and packed 2-timescale
-    // telemetry from a pure-photometric scalar on device.
+    // Updates one camera's packed 2-timescale telemetry from a pure-photometric scalar on device.
     void launch_update_camera_loss_telemetry(
         const float* loss_scalar,
         int camera_slot,
         std::uint32_t iteration,
-        float ema_ui_alpha,
         float ema_fast_alpha,
         float ema_slow_alpha,
-        float* latest_losses,
-        float* ema_ui_losses,
         CameraLossTelemetry* telemetry,
         std::size_t slot_count,
         cudaStream_t stream);

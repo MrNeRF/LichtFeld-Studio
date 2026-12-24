@@ -34,8 +34,7 @@ namespace {
     }
 
     size_t fused_bytes(const FusedL1SSIMWorkspace& w) {
-        return tensor_bytes(w.ssim_map) + tensor_bytes(w.dm_dmu1) + tensor_bytes(w.dm_dsigma1_sq) +
-               tensor_bytes(w.dm_dsigma12) + tensor_bytes(w.grad_img) + tensor_bytes(w.reduction_temp) +
+        return tensor_bytes(w.ssim_map) + tensor_bytes(w.grad_img) + tensor_bytes(w.reduction_temp) +
                tensor_bytes(w.reduction_result);
     }
 

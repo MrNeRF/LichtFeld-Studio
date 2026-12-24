@@ -40,28 +40,6 @@ namespace fast_lfs::rasterization {
         bool visible_capacity_overflow = false;
     };
 
-    /// Sorted indices live in the owning rasterizer arena frame. The frame
-    /// release returns the whole allocation after backward has finished.
-    void release_sorted_primitive_indices(void* ptr, cudaStream_t stream) noexcept;
-
-    /// Source-compatible no-op retained for callers of the removed TLS cache.
-    /// Sort storage is released with its rasterizer arena frame.
-    void release_sort_workspace_buffers() noexcept;
-
-    /// Legacy compatibility counter; exact arena sizing has no fallback path.
-    [[nodiscard]] std::uint64_t n_instances_fallback_sync_count() noexcept;
-    void reset_n_instances_fallback_sync_count() noexcept;
-    /// Compatibility hook; exact sizing always resolves n_instances first.
-    void set_force_n_instances_sync_for_testing(bool force) noexcept;
-    /// Compatibility hook; there is no retained sort capacity to drop.
-    void reset_sort_capacity_for_testing() noexcept;
-
-    /// Legacy TLS telemetry accessors. Sort storage is now reported through
-    /// the rasterizer arena and these return zero.
-    [[nodiscard]] std::size_t sort_workspace_required_bytes() noexcept;
-    [[nodiscard]] std::size_t sort_workspace_allocated_bytes() noexcept;
-    [[nodiscard]] int sort_workspace_capacity_n_instances() noexcept;
-
     // Disables the touched flags that let backward preprocessing skip occluded rows.
     void set_touched_gating_for_testing(bool enabled) noexcept;
     [[nodiscard]] bool touched_gating_for_testing() noexcept;
@@ -77,7 +55,6 @@ namespace fast_lfs::rasterization {
     [[nodiscard]] int warp_cull_mode_for_testing() noexcept;
     /// Override forward blend fetch batch size (multiple of 32, 32..256). 0 = config default.
     void set_blend_batch_size_for_testing(int batch_size) noexcept;
-    [[nodiscard]] int blend_batch_size_for_testing() noexcept;
 
     ForwardResult forward(
         std::function<char*(size_t)> per_primitive_buffers_func,

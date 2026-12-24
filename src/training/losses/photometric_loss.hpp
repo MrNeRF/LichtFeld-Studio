@@ -49,7 +49,6 @@ namespace lfs::training::losses {
         [[nodiscard]] const kernels::LossWorkspaceArena& arena() const { return arena_; }
 
         const kernels::FusedL1SSIMWorkspace& fused_workspace() const { return arena_.fused(); }
-        const kernels::SSIMWorkspace& ssim_workspace() const { return arena_.pure_ssim(); }
 
     private:
         // Shared grow-only storage for mutually-exclusive L1+SSIM workspaces.

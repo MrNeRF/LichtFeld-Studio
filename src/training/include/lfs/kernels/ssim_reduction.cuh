@@ -15,32 +15,6 @@ namespace lfs::training::kernels {
     void launch_ssim_mask_sum(const MaskT* mask, float* temp, float* result,
                               int N, int C, int H, int W, cudaStream_t stream);
 
-    // L1+SSIM reduced band by band, so the SSIM map need only cover one band. Partial sums belong to fixed parts of
-    // each 16-row tile row, never to a band: the loss is the same bit for bit for any split into bands.
-    inline constexpr int L1_SSIM_TILE_ROWS = 16;
-
-    __host__ __device__ constexpr int l1_ssim_tile_rows(const int H) {
-        return (H + L1_SSIM_TILE_ROWS - 1) / L1_SSIM_TILE_ROWS;
-    }
-    // Blocks of 256 threads per tile row, 16 pixels or fewer per thread.
-    __host__ __device__ constexpr int l1_ssim_tile_row_splits(const int W) { return (W + 255) / 256; }
-    __host__ __device__ constexpr size_t l1_ssim_band_sum_count(const int N, const int H, const int W) {
-        return static_cast<size_t>(N) * l1_ssim_tile_rows(H) * l1_ssim_tile_row_splits(W);
-    }
-
-    struct L1SSIMBand {
-        int N, C, H, W;                // the whole images
-        int map_first_row, map_rows;   // rows of ssim_map, [N, 1, map_rows, W]
-        int first_tile_row, tile_rows; // tile rows to sum; ssim_map must cover them
-    };
-
-    // Writes the band's partials into sums[l1_ssim_band_sum_count(N, H, W)]. A null mask means valid padding.
-    template <typename TargetT, typename MaskT>
-    void launch_l1_ssim_band_sums(FloatImageView img1, const TargetT* img2, const float* ssim_map, const MaskT* mask,
-                                  float ssim_weight, float* sums, const L1SSIMBand& band, cudaStream_t stream);
-    // result = the sum of all partials / denominator, once every tile row has been summed.
-    void launch_l1_ssim_band_mean(const float* sums, float* result, int N, int H, int W, float denominator,
-                                  cudaStream_t stream, const float* denominator_dev = nullptr);
     // Reduce `count` FP64 partial sums and divide by `denominator` (or `*denominator_dev` when non-null).
     void launch_l1_ssim_band_mean_f64(const double* sums, float* result, int count, float denominator,
                                       const float* denominator_dev, cudaStream_t stream);

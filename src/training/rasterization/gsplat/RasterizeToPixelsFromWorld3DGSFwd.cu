@@ -146,7 +146,6 @@ namespace gsplat_lfs {
             const uint32_t C,
             const uint32_t N,
             const uint32_t n_isects,
-            const bool packed,
             const vec3* __restrict__ means,
             const vec4* __restrict__ quats,
             const vec3* __restrict__ scales,
@@ -432,7 +431,6 @@ namespace gsplat_lfs {
         const uint32_t C,
         const uint32_t N,
         const uint32_t n_isects,
-        const bool packed,
         const vec3* __restrict__ means,           // [N, 3]
         const vec4* __restrict__ quats,           // [N, 4]
         const vec3* __restrict__ scales,          // [N, 3]
@@ -897,7 +895,6 @@ namespace gsplat_lfs {
         const float2* camera_rays_oct,
         const float* means2d,
         const int32_t* radii) {
-        const bool packed = false; // Only support non-packed for now
         LFS_ASSERT_MSG(C == 1u, "gsplat from-world forward rasterization requires C == 1");
         LFS_ASSERT_MSG(tile_size > 0u && (tile_size <= 16u || (tile_size % 16u) == 0u),
                        "gsplat tile_size must be in 1..16 or a positive multiple of 16");
@@ -961,7 +958,6 @@ namespace gsplat_lfs {
                 C,
                 N,
                 n_isects,
-                packed,
                 reinterpret_cast<const vec3*>(means),
                 reinterpret_cast<const vec4*>(quats),
                 reinterpret_cast<const vec3*>(scales),

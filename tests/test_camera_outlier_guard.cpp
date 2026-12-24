@@ -337,7 +337,7 @@ namespace {
         // The trainer's call: the loss of the heatmap stays untouched.
         const auto update = [&](const float loss, const std::uint32_t iter) {
             const Tensor scalar = Tensor::full({1}, loss, Device::CUDA);
-            launch_update_camera_loss_telemetry(scalar.ptr<float>(), 3, iter, 0.0f, kFast, kSlow, nullptr, nullptr,
+            launch_update_camera_loss_telemetry(scalar.ptr<float>(), 3, iter, kFast, kSlow,
                                                 telemetry, kSlots, nullptr);
             ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
         };

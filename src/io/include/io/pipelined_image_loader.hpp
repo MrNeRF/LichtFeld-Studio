@@ -642,8 +642,7 @@ namespace lfs::io {
         void release_pinned_staging_slot(PinnedStagingSlot& slot);
         lfs::core::Tensor upload_decoded_u8_frame(const DecodedU8Frame& frame,
                                                   cudaStream_t stream,
-                                                  PinnedStagingSlot* staging_slot,
-                                                  lfs::core::Tensor* reusable_output);
+                                                  PinnedStagingSlot* staging_slot);
         std::shared_ptr<std::vector<uint8_t>> get_from_jpeg_cache(const std::string& cache_key);
         void put_in_jpeg_cache(const std::string& cache_key, std::shared_ptr<std::vector<uint8_t>> data);
         void put_in_jpeg_cache(const std::string& cache_key, std::vector<uint8_t>&& data);

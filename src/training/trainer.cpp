@@ -917,8 +917,6 @@ namespace lfs::training {
             out.params.enabled = true;
             out.params.max_ratio = do_elongation ? max_elongation_ratio : 0.0f;
             out.params.min_thickness_ratio = active_min_thickness;
-            out.params.min_scale = 0.0f;
-            out.params.max_scale = 0.0f;
             out.params.deleted_mask = deleted_ptr;
             out.params.deleted_mask_size = deleted_size;
             out.params.skip_mask = crop_frozen_ptr;
@@ -1852,7 +1850,6 @@ namespace lfs::training {
             std::lock_guard<std::mutex> lock(params_mutex_);
             is_running_ = false;
         }
-        training_complete_ = false;
         ready_to_start_ = false;
         current_iteration_ = 0;
         current_loss_ = 0.0f;
@@ -2580,55 +2577,6 @@ namespace lfs::training {
         } catch (const std::exception& e) {
             return std::unexpected(std::format("Failed to init PPISP: {}", e.what()));
         }
-    }
-
-    std::expected<PPISPFileMetadata, std::string> Trainer::build_ppisp_sidecar_metadata() const {
-        if (!ppisp_ || !ppisp_->isFinalized()) {
-            return std::unexpected("Cannot build PPISP sidecar metadata before PPISP is initialized");
-        }
-        if (!train_dataset_) {
-            return std::unexpected("Cannot build PPISP sidecar metadata without an active training dataset");
-        }
-
-        PPISPFileMetadata metadata;
-        metadata.dataset_path_utf8 = lfs::core::path_to_utf8(params_.dataset.data_path);
-        metadata.images_folder = params_.dataset.images;
-        metadata.camera_ids = ppisp_->ordered_camera_ids();
-
-        std::unordered_set<int> seen_frame_uids;
-        seen_frame_uids.reserve(static_cast<size_t>(ppisp_->num_frames()));
-        for (const auto& cam : train_dataset_->get_cameras()) {
-            if (!cam) {
-                continue;
-            }
-            const int fuid = ppisp_frame_uid(*cam);
-            if (!seen_frame_uids.insert(fuid).second) {
-                continue;
-            }
-            const bool shared_photo = (fuid != cam->uid()) &&
-                                      cam->is_undistort_prepared() &&
-                                      lfs::core::is_view(cam->undistort_params());
-            metadata.frame_image_names.push_back(
-                shared_photo ? lfs::core::photograph_image_name(cam->image_name()) : cam->image_name());
-            metadata.frame_camera_ids.push_back(cam->camera_id());
-        }
-
-        if (static_cast<int>(metadata.frame_image_names.size()) != ppisp_->num_frames() ||
-            static_cast<int>(metadata.frame_camera_ids.size()) != ppisp_->num_frames()) {
-            return std::unexpected(std::format(
-                "PPISP metadata frame mismatch: metadata has {} names / {} camera ids but PPISP has {} frames",
-                metadata.frame_image_names.size(),
-                metadata.frame_camera_ids.size(),
-                ppisp_->num_frames()));
-        }
-        if (static_cast<int>(metadata.camera_ids.size()) != ppisp_->num_cameras()) {
-            return std::unexpected(std::format(
-                "PPISP metadata camera mismatch: metadata has {} camera ids but PPISP has {} cameras",
-                metadata.camera_ids.size(),
-                ppisp_->num_cameras()));
-        }
-
-        return metadata;
     }
 
     std::expected<Trainer::PPISPSidecarMappings, std::string> Trainer::build_ppisp_sidecar_mappings(
@@ -5282,11 +5230,8 @@ namespace lfs::training {
             photo_loss.ptr<float>(),
             static_cast<int>(slot->second),
             static_cast<std::uint32_t>(std::max(0, iter)),
-            CAMERA_LOSS_EMA_ALPHA,
             /*ema_fast_alpha=*/0.35f,
             /*ema_slow_alpha=*/0.08f,
-            /*latest_losses=*/nullptr,
-            /*ema_ui_losses=*/nullptr,
             reinterpret_cast<kernels::CameraLossTelemetry*>(heatmap->telemetry_gpu.data_ptr()),
             heatmap->camera_uids.size(),
             stream);
@@ -6976,7 +6921,6 @@ namespace lfs::training {
             std::lock_guard<std::mutex> lock(params_mutex_);
             is_running_ = false;
         }
-        training_complete_ = false;
     }
 
     void Trainer::preserve_active_mask_preprocessing(
@@ -15900,7 +15844,6 @@ namespace lfs::training {
                 }
             }
         }
-        training_complete_ = false;
         empty_ignore_mask_warned_ = false;
         pending_snapshot_finish_reason_ =
             lfs::io::project::TrainingFinishReason::None;
@@ -17054,7 +16997,6 @@ namespace lfs::training {
             std::lock_guard<std::mutex> lock(params_mutex_);
             is_running_ = false;
         }
-        training_complete_ = true;
         clearActiveImageLoader();
         cache_loader.clear_cpu_cache();
         lfs::core::image_io::wait_for_pending_saves();

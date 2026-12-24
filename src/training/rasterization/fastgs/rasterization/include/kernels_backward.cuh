@@ -42,8 +42,6 @@ namespace fast_lfs::rasterization::kernels::backward {
     static __device__ __noinline__ void apply_elongation_clamp_core_noinline(
         const float log_max_ratio,
         const float log_min_thickness,
-        const float min_scale,
-        const float max_scale,
         const bool* __restrict__ deleted_mask,
         const std::size_t deleted_mask_size,
         const bool* __restrict__ skip_mask,
@@ -1340,15 +1338,10 @@ namespace fast_lfs::rasterization::kernels::backward {
                 const bool do_thick = isfinite(fused_adam.elongation.min_thickness_ratio) &&
                                       fused_adam.elongation.min_thickness_ratio > 0.0f &&
                                       fused_adam.elongation.min_thickness_ratio < 1.0f;
-                const bool do_abs = isfinite(fused_adam.elongation.min_scale) &&
-                                    isfinite(fused_adam.elongation.max_scale) &&
-                                    fused_adam.elongation.min_scale < fused_adam.elongation.max_scale;
-                if (do_elong || do_thick || do_abs) {
+                if (do_elong || do_thick) {
                     apply_elongation_clamp_core_noinline(
                         do_elong ? logf(fused_adam.elongation.max_ratio) : 0.0f,
                         do_thick ? logf(fused_adam.elongation.min_thickness_ratio) : 0.0f,
-                        do_abs ? fused_adam.elongation.min_scale : 0.0f,
-                        do_abs ? fused_adam.elongation.max_scale : 0.0f,
                         fused_adam.elongation.deleted_mask, fused_adam.elongation.deleted_mask_size,
                         fused_adam.elongation.skip_mask, fused_adam.elongation.skip_mask_size,
                         fused_adam.elongation.flat_skip_mask, fused_adam.elongation.flat_skip_mask_size,
@@ -1774,8 +1767,6 @@ namespace fast_lfs::rasterization::kernels::backward {
         bool enabled = false;
         float log_max_ratio = 0.0f;
         float log_min_thickness = 0.0f;
-        float min_scale = 0.0f;
-        float max_scale = 0.0f;
         const bool* deleted_mask = nullptr;
         std::size_t deleted_mask_size = 0;
         const bool* skip_mask = nullptr;
@@ -1791,14 +1782,11 @@ namespace fast_lfs::rasterization::kernels::backward {
         const bool do_elong = std::isfinite(p.max_ratio) && p.max_ratio > 1.0f;
         const bool do_thick =
             std::isfinite(p.min_thickness_ratio) && p.min_thickness_ratio > 0.0f && p.min_thickness_ratio < 1.0f;
-        const bool do_abs = std::isfinite(p.min_scale) && std::isfinite(p.max_scale) && p.min_scale < p.max_scale;
-        if (!do_elong && !do_thick && !do_abs)
+        if (!do_elong && !do_thick)
             return out;
         out.enabled = true;
         out.log_max_ratio = do_elong ? std::log(p.max_ratio) : 0.0f;
         out.log_min_thickness = do_thick ? std::log(p.min_thickness_ratio) : 0.0f;
-        out.min_scale = do_abs ? p.min_scale : 0.0f;
-        out.max_scale = do_abs ? p.max_scale : 0.0f;
         out.deleted_mask = p.deleted_mask;
         out.deleted_mask_size = p.deleted_mask_size;
         out.skip_mask = p.skip_mask;
@@ -1808,14 +1796,12 @@ namespace fast_lfs::rasterization::kernels::backward {
         return out;
     }
 
-    // Cold helper: bit-exact in-register scale elongation/thickness/abs clamp + joint-16
+    // Cold helper: bit-exact in-register scale elongation/thickness clamp + joint-16
     // outward first-moment zeroing, matching enforce_elongation_scales_kernel.
     // Takes only the narrow scaling fields by value so callers never spill FusedAdamParam.
     static __device__ __noinline__ void apply_elongation_clamp_core_noinline(
         const float log_max_ratio,
         const float log_min_thickness,
-        const float min_scale,
-        const float max_scale,
         const bool* __restrict__ deleted_mask,
         const std::size_t deleted_mask_size,
         const bool* __restrict__ skip_mask,
@@ -1890,18 +1876,6 @@ namespace fast_lfs::rasterization::kernels::backward {
                 }
             }
         }
-        if (min_scale < max_scale) {
-#pragma unroll
-            for (int a = 0; a < 3; ++a) {
-                if (vals[a] > max_scale) {
-                    vals[a] = max_scale;
-                    upper_clamped_mask |= (1u << a);
-                } else if (vals[a] < min_scale) {
-                    vals[a] = min_scale;
-                    lower_clamped_mask |= (1u << a);
-                }
-            }
-        }
 
         const uint32_t clamped_mask = upper_clamped_mask | lower_clamped_mask;
         if (clamped_mask == 0u)
@@ -1956,7 +1930,7 @@ namespace fast_lfs::rasterization::kernels::backward {
         const uint bidx) {
         if (__builtin_expect(e.enabled, 0)) {
             apply_elongation_clamp_core_noinline(
-                e.log_max_ratio, e.log_min_thickness, e.min_scale, e.max_scale,
+                e.log_max_ratio, e.log_min_thickness,
                 e.deleted_mask, e.deleted_mask_size,
                 e.skip_mask, e.skip_mask_size,
                 e.flat_skip_mask, e.flat_skip_mask_size,

@@ -314,26 +314,6 @@ namespace lfs::training {
         launch_bias_grad_accumulate(grad_fc1, fc1_b_grad_.ptr<float>(), FC_HIDDEN_DIM, stream);
     }
 
-    void PPISPController::adam_update(lfs::core::Tensor& param, lfs::core::Tensor& exp_avg,
-                                      lfs::core::Tensor& exp_avg_sq, lfs::core::Tensor& grad) {
-        float bc1_rcp, bc2_sqrt_rcp;
-        compute_bias_corrections(bc1_rcp, bc2_sqrt_rcp);
-
-        const float lr = static_cast<float>(current_lr_);
-        const float beta1 = static_cast<float>(config_.beta1);
-        const float beta2 = static_cast<float>(config_.beta2);
-        const float eps = static_cast<float>(config_.eps);
-
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        for (auto* state : {&param, &exp_avg, &exp_avg_sq, &grad}) {
-            if (state->stream() != stream)
-                state->set_stream(stream);
-        }
-        kernels::launch_ppisp_adam_update(param.ptr<float>(), exp_avg.ptr<float>(), exp_avg_sq.ptr<float>(),
-                                          grad.ptr<float>(), static_cast<int>(param.numel()), lr, beta1, beta2, bc1_rcp,
-                                          bc2_sqrt_rcp, eps, stream);
-    }
-
     void PPISPController::optimizer_step() {
         float bc1_rcp, bc2_sqrt_rcp;
         compute_bias_corrections(bc1_rcp, bc2_sqrt_rcp);

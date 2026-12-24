@@ -101,7 +101,6 @@ protected:
     void TearDown() override {
         splat_.reset();
         camera_.reset();
-        release_fastgs_sort_workspace_buffers();
         cleanup_arena();
     }
 
@@ -185,17 +184,12 @@ TEST_F(FastGSSortBufferTest, StableTileSortMatchesFullDepthKeysAndOriginalIds) {
 }
 
 TEST_F(FastGSSortBufferTest, SortWorkspaceIsExactAndArenaOwned) {
-    using fast_lfs::rasterization::sort_workspace_allocated_bytes;
-    using fast_lfs::rasterization::sort_workspace_required_bytes;
-
     auto warm = fast_rasterize_forward(*camera_, *splat_, bg_, 0, 0, 0, 0, false);
     ASSERT_TRUE(warm.has_value()) << lfs::format_for_developer(warm.error());
     ASSERT_GT(warm->second.forward_ctx.n_instances, 0)
         << "fixture must produce visible instances so the sort path runs";
     const auto sort_bytes = warm->second.forward_ctx.per_instance_sort_total_size;
     ASSERT_GT(sort_bytes, 0u);
-    EXPECT_EQ(sort_workspace_required_bytes(), 0u);
-    EXPECT_EQ(sort_workspace_allocated_bytes(), 0u);
 
     const auto frame_buffers = GlobalArenaManager::instance().get_arena().get_frame_buffers(
         warm->second.forward_ctx.frame_id);
@@ -402,7 +396,6 @@ TEST(FastGSThreadLocalCacheTest, SpawnRenderJoinReturnsVram) {
         ASSERT_TRUE(r.has_value()) << lfs::format_for_developer(r.error());
         r->second.release_forward_context();
         release_fast_rasterizer_thread_local_caches();
-        release_fastgs_sort_workspace_buffers();
         cleanup_arena();
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     }
@@ -441,7 +434,6 @@ TEST(FastGSThreadLocalCacheTest, SpawnRenderJoinReturnsVram) {
             // Explicit TLS release (mirrors training-thread shutdown). Without
             // this, join relies solely on TLS destructors — which must also free.
             release_fast_rasterizer_thread_local_caches();
-            release_fastgs_sort_workspace_buffers();
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 failures.fetch_add(1);
             }

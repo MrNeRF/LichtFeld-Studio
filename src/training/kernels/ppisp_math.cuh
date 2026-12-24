@@ -24,15 +24,6 @@ struct float3x3 {
     __device__ __forceinline__ const float& operator()(int row, int col) const { return m[row * 3 + col]; }
 };
 
-__device__ __forceinline__ float2x2 make_float2x2(float m00, float m01, float m10, float m11) {
-    float2x2 mat;
-    mat.m[0] = m00;
-    mat.m[1] = m01;
-    mat.m[2] = m10;
-    mat.m[3] = m11;
-    return mat;
-}
-
 __device__ __forceinline__ float3x3 make_float3x3(float m00, float m01, float m02, float m10, float m11, float m12,
                                                   float m20, float m21, float m22) {
     float3x3 mat;
@@ -88,11 +79,6 @@ __device__ __forceinline__ float ppisp_dot(const float3& a, const float3& b) {
 
 __device__ __forceinline__ float3 ppisp_cross(const float3& a, const float3& b) {
     return make_float3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
-}
-
-__device__ __forceinline__ float3 ppisp_clamp(const float3& v, float min_val, float max_val) {
-    return make_float3(fminf(fmaxf(v.x, min_val), max_val), fminf(fmaxf(v.y, min_val), max_val),
-                       fminf(fmaxf(v.z, min_val), max_val));
 }
 
 // Matrix-vector multiplication
@@ -409,38 +395,6 @@ __device__ __forceinline__ void ppisp_apply_exposure(const float3& rgb_in, float
     rgb_out = rgb_in * exposure_factor;
 }
 
-__device__ __forceinline__ void ppisp_apply_vignetting(const float3& rgb_in,
-                                                       const VignettingChannelParams* vignetting_params,
-                                                       const float2& pixel_coords, float resolution_x,
-                                                       float resolution_y, float3& rgb_out) {
-    float max_res = fmaxf(resolution_x, resolution_y);
-    float2 uv = make_float2(__fdividef(pixel_coords.x - resolution_x * 0.5f, max_res),
-                            __fdividef(pixel_coords.y - resolution_y * 0.5f, max_res));
-
-    float rgb_arr[3] = {rgb_in.x, rgb_in.y, rgb_in.z};
-
-#pragma unroll
-    for (int i = 0; i < 3; i++) {
-        const VignettingChannelParams& params = vignetting_params[i];
-
-        float dx = uv.x - ppisp_finite_or_zero(params.cx);
-        float dy = uv.y - ppisp_finite_or_zero(params.cy);
-        float r2 = __fmaf_rn(dx, dx, dy * dy);
-        float r4 = r2 * r2;
-        float r6 = r4 * r2;
-
-        float falloff = __fmaf_rn(
-            ppisp_finite_or_zero(params.alpha2), r6,
-            __fmaf_rn(ppisp_finite_or_zero(params.alpha1), r4,
-                      __fmaf_rn(ppisp_finite_or_zero(params.alpha0), r2, 1.0f)));
-        falloff = fmaxf(0.0f, fminf(1.0f, falloff));
-
-        rgb_arr[i] *= falloff;
-    }
-
-    rgb_out = make_float3(rgb_arr[0], rgb_arr[1], rgb_arr[2]);
-}
-
 __device__ __forceinline__ void ppisp_apply_color_correction(const float3& rgb_in,
                                                              const ColorPPISPParams* color_params, float3& rgb_out) {
     float3x3 H = ppisp_compute_homography(color_params);
@@ -458,39 +412,4 @@ __device__ __forceinline__ void ppisp_apply_color_correction(const float3& rgb_i
     rgi_out = rgi_out * norm_factor;
 
     rgb_out = make_float3(rgi_out.x, rgi_out.y, rgi_out.z - rgi_out.x - rgi_out.y);
-}
-
-__device__ __forceinline__ void ppisp_apply_crf(const float3& rgb_in, const CRFPPISPChannelParams* crf_params,
-                                                float3& rgb_out) {
-    float3 rgb_clamped = ppisp_clamp(rgb_in, 0.0f, 1.0f);
-    float out_arr[3];
-
-#pragma unroll
-    for (int i = 0; i < 3; i++) {
-        float x = (i == 0) ? rgb_clamped.x : (i == 1) ? rgb_clamped.y
-                                                      : rgb_clamped.z;
-
-        const CRFPPISPChannelParams& params = crf_params[i];
-
-        float toe = ppisp_bounded_positive_forward(params.toe, 0.3f);
-        float shoulder = ppisp_bounded_positive_forward(params.shoulder, 0.3f);
-        float gamma = ppisp_bounded_positive_forward(params.gamma, 0.1f);
-        float center = ppisp_clamped_forward(params.center);
-
-        float lerp_val = __fmaf_rn(shoulder - toe, center, toe);
-        float a = __fdividef(shoulder * center, lerp_val);
-        float b = 1.0f - a;
-
-        float y;
-
-        if (x <= center) {
-            y = a * __powf(__fdividef(x, center), toe);
-        } else {
-            y = 1.0f - b * __powf(__fdividef(1.0f - x, 1.0f - center), shoulder);
-        }
-
-        out_arr[i] = __powf(fmaxf(0.0f, y), gamma);
-    }
-
-    rgb_out = make_float3(out_arr[0], out_arr[1], out_arr[2]);
 }

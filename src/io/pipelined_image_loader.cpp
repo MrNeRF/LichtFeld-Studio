@@ -1787,7 +1787,7 @@ namespace lfs::io {
                 const cudaStream_t stream = params.cuda_stream
                                                 ? static_cast<cudaStream_t>(params.cuda_stream)
                                                 : lfs::core::getCurrentCUDAStream();
-                return upload_decoded_u8_frame(*decoded_frame, stream, nullptr, nullptr);
+                return upload_decoded_u8_frame(*decoded_frame, stream, nullptr);
             }
         }
 
@@ -2822,8 +2822,7 @@ namespace lfs::io {
     lfs::core::Tensor PipelinedImageLoader::upload_decoded_u8_frame(
         const DecodedU8Frame& frame,
         const cudaStream_t stream,
-        PinnedStagingSlot* const staging_slot,
-        lfs::core::Tensor* const reusable_output) {
+        PinnedStagingSlot* const staging_slot) {
         using lfs::core::DataType;
         using lfs::core::Device;
         using lfs::core::Tensor;
@@ -2839,17 +2838,7 @@ namespace lfs::io {
 
         const lfs::core::CUDAStreamGuard stream_guard(stream);
         const TensorShape dst_shape({frame.channels, frame.height, frame.width});
-        Tensor output;
-        if (reusable_output && reusable_output->is_valid() &&
-            reusable_output->shape() == dst_shape &&
-            reusable_output->device() == Device::CUDA &&
-            reusable_output->dtype() == DataType::UInt8) {
-            output = *reusable_output;
-        } else {
-            output = Tensor::empty_exact(dst_shape, DataType::UInt8);
-            if (reusable_output)
-                *reusable_output = output;
-        }
+        Tensor output = Tensor::empty_exact(dst_shape, DataType::UInt8);
         if (stream) {
             output.set_stream(stream);
         }
@@ -4718,7 +4707,7 @@ namespace lfs::io {
                         } else {
                             if (batch[i].decoded_u8) {
                                 auto tensor = upload_decoded_u8_frame(
-                                    *batch[i].decoded_u8, decode_stream_, &decode_pinned_staging_[0], nullptr);
+                                    *batch[i].decoded_u8, decode_stream_, &decode_pinned_staging_[0]);
                                 try_complete_pair(batch[i].sequence_id, batch[i].loader_generation,
                                                   std::move(tensor), std::nullopt, nullptr);
                                 decoded_as_pair[i] = true;
@@ -5493,7 +5482,7 @@ namespace lfs::io {
                                 std::lock_guard<std::mutex> lock(stats_mutex_);
                                 ++stats_.decoded_u8_cache_hits;
                             }
-                            auto decoded = upload_decoded_u8_frame(*cached_decoded, rgb_stream, cold_staging, nullptr);
+                            auto decoded = upload_decoded_u8_frame(*cached_decoded, rgb_stream, cold_staging);
                             try_complete_pair(item.sequence_id, item.loader_generation,
                                               std::move(decoded), std::nullopt, rgb_stream);
                             continue;

@@ -99,8 +99,6 @@ namespace lfs::training {
     private:
         static void parse_checkpoint(std::istream& is, PPISPControllerPool* destination);
 
-        void adam_update(lfs::core::Tensor& param, lfs::core::Tensor& exp_avg,
-                         lfs::core::Tensor& exp_avg_sq, const lfs::core::Tensor& grad);
         void compute_bias_corrections(float& bc1_rcp, float& bc2_sqrt_rcp) const;
 
         int num_cameras_;

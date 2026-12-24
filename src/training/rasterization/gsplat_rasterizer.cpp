@@ -1081,6 +1081,8 @@ namespace lfs::training {
         bool surface_depth,
         int render_width,
         int render_height) {
+        if (scaling_modifier != 1.0f)
+            return std::unexpected(std::format("gsplat rasterization supports only scaling_modifier == 1, got {}", scaling_modifier));
 
         // Begin arena frame for memory allocation
         auto& arena = core::GlobalArenaManager::instance().get_arena();

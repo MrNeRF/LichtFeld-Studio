@@ -63,15 +63,6 @@ namespace lfs::core {
             return "distorted";
         }
 
-        [[nodiscard]] inline constexpr std::optional<EvalSpace> eval_space_from_string(
-            const std::string_view value) noexcept {
-            if (value == "distorted")
-                return EvalSpace::Distorted;
-            if (value == "undistorted")
-                return EvalSpace::Undistorted;
-            return std::nullopt;
-        }
-
         // Grid the render is quantized to before metrics; Auto follows each reference image's encoding.
         enum class EvalBitDepth {
             Auto,
@@ -118,43 +109,10 @@ namespace lfs::core {
             return "auto";
         }
 
-        [[nodiscard]] inline constexpr std::optional<EvalBitDepth> eval_bit_depth_from_string(
-            const std::string_view value) noexcept {
-            if (value == "auto")
-                return EvalBitDepth::Auto;
-            if (value == "8")
-                return EvalBitDepth::Eight;
-            if (value == "16")
-                return EvalBitDepth::Sixteen;
-            if (value == "float")
-                return EvalBitDepth::Float;
-            return std::nullopt;
-        }
-
         enum class DensifyErrorMap {
             Ssim,   // full SSIM (luminance × contrast × structure)
             SsimCs, // contrast × structure only (luminance excluded)
         };
-
-        [[nodiscard]] inline constexpr std::string_view densify_error_map_name(
-            const DensifyErrorMap mode) noexcept {
-            switch (mode) {
-            case DensifyErrorMap::Ssim:
-                return "ssim";
-            case DensifyErrorMap::SsimCs:
-                return "ssim_cs";
-            }
-            return "ssim_cs";
-        }
-
-        [[nodiscard]] inline constexpr std::optional<DensifyErrorMap> densify_error_map_from_string(
-            const std::string_view value) noexcept {
-            if (value == "ssim")
-                return DensifyErrorMap::Ssim;
-            if (value == "ssim_cs")
-                return DensifyErrorMap::SsimCs;
-            return std::nullopt;
-        }
 
         enum class NormalLossSpace {
             Auto,
@@ -227,7 +185,6 @@ namespace lfs::core {
 
         inline constexpr std::string_view kTrainingScheduleFast = "fast";
         inline constexpr std::string_view kTrainingScheduleLinear = "linear";
-        inline constexpr std::string_view kTrainingScheduleDefault = kTrainingScheduleFast;
 
         [[nodiscard]] inline constexpr std::string_view canonical_training_schedule_name(
             const std::string_view schedule) noexcept {

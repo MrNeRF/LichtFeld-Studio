@@ -59,9 +59,6 @@ namespace lfs::training {
             bc2_sqrt_rcp = static_cast<float>(1.0 / std::sqrt(bc2));
         }
 
-        void adam_update(lfs::core::Tensor& param, lfs::core::Tensor& exp_avg,
-                         lfs::core::Tensor& exp_avg_sq, lfs::core::Tensor& grad);
-
         // Conv layers (fixed random features, not trained)
         lfs::core::Tensor conv1_w_, conv1_b_;
         lfs::core::Tensor conv2_w_, conv2_b_;

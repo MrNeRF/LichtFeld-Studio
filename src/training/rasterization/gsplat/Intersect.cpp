@@ -1127,14 +1127,13 @@ namespace gsplat_lfs {
             state.n_elements, k0, v0, stream);
 
         // Stage 1b: 32-bit stable radix sort of n_vis visible primitives by uint32 depth bits.
-        uint32_t* depth_keys_cur = k0;
         int32_t* sorted_vis_ids = v0;
         if (n_vis > 1u) {
             try {
                 radix_sort_pairs_u32_double_buffer(
                     static_cast<int64_t>(n_vis), 32u,
                     k0, v0, k1, v1,
-                    &depth_keys_cur, &sorted_vis_ids,
+                    /*keys_out=*/nullptr, &sorted_vis_ids,
                     cache.cub_depth_ws_bytes, cache.cub_depth_n, cache.cub_depth_end_bit,
                     stream);
             } catch (...) {
@@ -1142,7 +1141,6 @@ namespace gsplat_lfs {
                 throw;
             }
         }
-        (void)depth_keys_cur;
 
         // Emit flatten_ids into the value buffer disjoint from sorted_vis_ids so
         // sorted_vis_ids remains untouched while emitting, then acts as alternate in Stage 2b.
@@ -1273,31 +1271,6 @@ namespace gsplat_lfs {
             count_state, means2d, radii, depths, sort,
             tiles_per_gauss_out, stream, isect_offsets,
             exact_sort_capacity, /*materialize_64bit_keys=*/!g_omit_packed_keys64);
-    }
-
-    void intersect_offset(
-        const int64_t* isect_ids,
-        const int32_t n_isects,
-        const uint32_t C,
-        const uint32_t tile_width,
-        const uint32_t tile_height,
-        int32_t* isect_offsets,
-        cudaStream_t stream) {
-        const uint32_t n_keys = n_isects < 0 ? 0u : static_cast<uint32_t>(n_isects);
-        if (n_keys == 0) {
-            LFS_CUDA_CHECK_MSG(
-                cudaMemsetAsync(isect_offsets, 0,
-                                (static_cast<size_t>(C) * tile_height * tile_width + 1u) *
-                                    sizeof(int32_t),
-                                stream),
-                "gsplat empty intersection-offset output");
-            return;
-        }
-
-        launch_intersect_offset_kernel(
-            isect_ids, n_keys,
-            C, tile_width, tile_height,
-            isect_offsets, stream);
     }
 
 } // namespace gsplat_lfs

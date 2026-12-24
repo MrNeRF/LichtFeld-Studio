@@ -50,11 +50,8 @@ namespace lfs::training::kernels {
             const float* __restrict__ loss_scalar,
             const int camera_slot,
             const std::uint32_t iteration,
-            const float ema_ui_alpha,
             const float ema_fast_alpha,
             const float ema_slow_alpha,
-            float* __restrict__ latest_losses,
-            float* __restrict__ ema_ui_losses,
             CameraLossTelemetry* __restrict__ telemetry,
             const std::size_t slot_count) {
 
@@ -67,15 +64,6 @@ namespace lfs::training::kernels {
                 return;
             }
 
-            if (latest_losses != nullptr) {
-                latest_losses[camera_slot] = loss;
-            }
-            if (ema_ui_losses != nullptr) {
-                const float prev_ui = ema_ui_losses[camera_slot];
-                ema_ui_losses[camera_slot] = prev_ui >= 0.0f
-                                                 ? prev_ui + ema_ui_alpha * (loss - prev_ui)
-                                                 : loss;
-            }
             if (telemetry != nullptr) {
                 CameraLossTelemetry entry = telemetry[camera_slot];
                 entry.latest_loss = loss;
@@ -143,11 +131,8 @@ namespace lfs::training::kernels {
         const float* loss_scalar,
         const int camera_slot,
         const std::uint32_t iteration,
-        const float ema_ui_alpha,
         const float ema_fast_alpha,
         const float ema_slow_alpha,
-        float* latest_losses,
-        float* ema_ui_losses,
         CameraLossTelemetry* telemetry,
         const std::size_t slot_count,
         cudaStream_t stream) {
@@ -159,11 +144,8 @@ namespace lfs::training::kernels {
             loss_scalar,
             camera_slot,
             iteration,
-            ema_ui_alpha,
             ema_fast_alpha,
             ema_slow_alpha,
-            latest_losses,
-            ema_ui_losses,
             telemetry,
             slot_count);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.heatmap.update_camera_loss_telemetry");

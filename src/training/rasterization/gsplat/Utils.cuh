@@ -71,11 +71,6 @@ namespace gsplat_lfs {
         warpSum(val[1], warp);
     }
 
-    template <class WarpT>
-    inline __device__ void warpMax(float& val, WarpT& warp) {
-        val = cg::reduce(warp, val, cg::greater<float>());
-    }
-
     inline __device__ float activated_opacity(const float raw) {
         return 1.0f / (1.0f + expf(-raw));
     }
@@ -311,37 +306,6 @@ namespace gsplat_lfs {
         quat_to_rotmat_vjp_scaled(quat, uR, vr_exp, v_quat);
     }
 
-    inline __device__ void quat_scale_to_preci_half_vjp(
-        // fwd inputs
-        const vec4 quat,
-        const vec3 scale,
-        // precompute
-        const mat3 R,
-        // grad outputs
-        const mat3 v_M, // M is perci_half
-        // grad inputs
-        vec4& v_quat,
-        vec3& v_scale) {
-        float sx = 1.0f / scale[0], sy = 1.0f / scale[1], sz = 1.0f / scale[2];
-
-        // M = R * S
-        mat3 S = mat3(sx, 0.f, 0.f, 0.f, sy, 0.f, 0.f, 0.f, sz);
-        mat3 v_R = v_M * S;
-
-        // grad for (quat, scale) from preci
-        quat_to_rotmat_vjp(quat, v_R, v_quat);
-
-        v_scale[0] +=
-            -sx * sx *
-            (R[0][0] * v_M[0][0] + R[0][1] * v_M[0][1] + R[0][2] * v_M[0][2]);
-        v_scale[1] +=
-            -sy * sy *
-            (R[1][0] * v_M[1][0] + R[1][1] * v_M[1][1] + R[1][2] * v_M[1][2]);
-        v_scale[2] +=
-            -sz * sz *
-            (R[2][0] * v_M[2][0] + R[2][1] * v_M[2][1] + R[2][2] * v_M[2][2]);
-    }
-
     // Cold out-of-line rescaled / FP64 quaternion VJP fallback for extreme scales,
     // near-overflow gradients, or subnormal quaternions. Kept __noinline__ and returning
     // by value so its FP64 footprint never penalizes registers or creates a caller stack frame.
@@ -488,46 +452,9 @@ namespace gsplat_lfs {
         v_quat += quat_log_scale_to_preci_half_vjp_quat_only_slow(quat, scale, v_M, vm_max);
     }
 
-    // Direct log-scale VJP: avoids squaring 1/scale. Non-finite components are dropped.
-    inline __device__ void accumulate_log_scale_vjp(
-        const vec3 v_gro,
-        const vec3 gro,
-        const vec3 v_grd,
-        const vec3 grd,
-        vec3& v_log_scale) {
-        const vec3 d_log = -(v_gro * gro + v_grd * grd);
-        if (isfinite(d_log.x))
-            v_log_scale.x += d_log.x;
-        if (isfinite(d_log.y))
-            v_log_scale.y += d_log.y;
-        if (isfinite(d_log.z))
-            v_log_scale.z += d_log.z;
-    }
-
-    inline __device__ void quat_log_scale_to_preci_half_vjp(
-        const vec4 quat,
-        const vec3 scale,
-        const mat3 v_M,
-        const vec3 v_gro,
-        const vec3 gro,
-        const vec3 v_grd,
-        const vec3 grd,
-        vec4& v_quat,
-        vec3& v_log_scale) {
-        quat_log_scale_to_preci_half_vjp_quat_only(quat, scale, v_M, v_quat);
-        accumulate_log_scale_vjp(v_gro, gro, v_grd, grd, v_log_scale);
-    }
-
     ///////////////////////////////
     // Misc
     ///////////////////////////////
-
-    inline __device__ void
-    inverse_vjp(const mat2 Minv, const mat2 v_Minv, mat2& v_M) {
-        // P = M^-1
-        // df/dM = -P * df/dP * P
-        v_M += -Minv * v_Minv * Minv;
-    }
 
     inline __device__ float
     add_blur(const float eps2d, mat2& covar, float& compensation) {

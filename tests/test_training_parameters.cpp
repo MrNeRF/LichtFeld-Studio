@@ -1381,7 +1381,6 @@ TEST(TrainingScheduleTest, ScheduleNamesAreCanonical) {
         const auto error = params.validate();
         EXPECT_NE(error.find("training_schedule must be 'fast' or 'linear'"), std::string::npos) << error;
     }
-    EXPECT_EQ(lfs::core::param::kTrainingScheduleDefault, "fast");
 
     // Only MRNF has a fast schedule.
     EXPECT_EQ(OptimizationParameters::mrnf_defaults().training_schedule, "fast");

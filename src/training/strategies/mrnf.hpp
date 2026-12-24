@@ -190,7 +190,6 @@ namespace lfs::training {
         [[nodiscard]] bool blob_views_complete() const noexcept;
         [[nodiscard]] double refine_rate_scale() const noexcept;
         [[nodiscard]] OpacityDecayScales opacity_decay_scales() const noexcept;
-        [[nodiscard]] double current_peak_half_life_steps() const { return peak_half_life_steps(); }
         [[nodiscard]] int current_growth_capacity(int iter) const { return growth_capacity(iter); }
         [[nodiscard]] bool is_persistent_growth_active() const { return persistent_growth(); }
         [[nodiscard]] size_t current_exchange_quota(int iter, size_t active, size_t freed) const {
@@ -399,7 +398,6 @@ namespace lfs::training {
         size_t active_count() const;
         size_t free_count() const;
         size_t trainable_free_count() const;
-        [[nodiscard]] lfs::core::Tensor get_active_indices() const;
         void mark_as_free(const lfs::core::Tensor& indices);
         // Writes child shN linear rows directly into resident swizzled splat_data.shN().
         std::pair<lfs::core::Tensor, int64_t> fill_free_slots_with_data(

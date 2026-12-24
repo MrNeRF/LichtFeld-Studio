@@ -76,153 +76,10 @@ namespace fast_lfs::rasterization::kernels {
         return v * rsqrtf(norm_sq);
     }
 
-    // Load all 15 shN coefficients (c0..c14) from the swizzled float4 buffer. Performs the
-    // vksplat float4-pack shuffle (see sh_layout.cuh for the slot layout).
-    // Up to ACTIVE_BASES selects which slots to read; remaining coeffs are left as float3(0).
-    // Cost (SH3): 12 coalesced float4 loads per warp vs the old 15 misaligned float3 loads
-    // (= 45 4-byte sectors per warp).
-    //
-    // q16: when sh_value_bounds != nullptr, `sh_f4` is actually a bitcast of
-    // uint16 cell-linear storage (pad-dropped: n_cells = coeffs_rest*3). Decode in registers
-    // at the use site — do NOT materialise a float workspace (live-range lesson).
-    //
-    // IEEE f16 float4-swizzle (GUI exportable): sh_value_bits==16 with null bounds.
-    // Same slot topology as fp32; each float4 slot is stored as 4×__half (8 bytes).
-    __device__ inline void load_shN_coeffs(
-        const float4* __restrict__ sh_f4,
-        const uint primitive_idx,
-        const uint active_sh_bases,
-        const uint sh_layout_slots,
-        float3 (&c)[15],
-        const float2* __restrict__ sh_value_bounds = nullptr,
-        const uint sh_value_n_cells = 0u,
-        const uint sh_value_bits = 0u) {
-#pragma unroll
-        for (int i = 0; i < 15; ++i)
-            c[i] = make_float3(0.0f, 0.0f, 0.0f);
-
-        if (active_sh_bases <= 1)
-            return;
-
-        // ---- q16 decode-in-registers path (pad-dropped cell-linear) ----
-        if (sh_value_bounds != nullptr && sh_value_n_cells > 0u) {
-            using DC = lfs::core::sh_value::DeviceCodec16;
-            const uint16_t* sh_u16 = reinterpret_cast<const uint16_t*>(sh_f4);
-            const float2 mm = sh_value_bounds[primitive_idx / 256u];
-            const uint n_cells = sh_value_n_cells;
-#pragma unroll
-            for (int i = 0; i < 15; ++i) {
-                const uint base = static_cast<uint>(i) * 3u;
-                if (base + 2u >= n_cells)
-                    break;
-                if (i >= 3 && active_sh_bases <= 4)
-                    break;
-                if (i >= 8 && active_sh_bases <= 9)
-                    break;
-                c[i] = make_float3(
-                    DC::decode(sh_u16[lfs::core::sh_value::shAtU16(primitive_idx, base + 0, n_cells)],
-                               mm.x, mm.y),
-                    DC::decode(sh_u16[lfs::core::sh_value::shAtU16(primitive_idx, base + 1, n_cells)],
-                               mm.x, mm.y),
-                    DC::decode(sh_u16[lfs::core::sh_value::shAtU16(primitive_idx, base + 2, n_cells)],
-                               mm.x, mm.y));
-            }
-            return;
-        }
-
-        const uint slots_per_primitive = sh_layout_slots;
-        if (slots_per_primitive == 0u)
-            return;
-
-        // ---- IEEE f16 float4-swizzle (exportable GUI path) ----
-        if (sh_value_bits == 16u) {
-            const __half* sh_h = reinterpret_cast<const __half*>(sh_f4);
-            auto load_half4 = [&](const uint slot) -> float4 {
-                const uint base = shAt(primitive_idx, slot, slots_per_primitive) * 4u;
-                return make_float4(__half2float(sh_h[base + 0]),
-                                   __half2float(sh_h[base + 1]),
-                                   __half2float(sh_h[base + 2]),
-                                   __half2float(sh_h[base + 3]));
-            };
-            const float4 a0 = load_half4(0);
-            const float4 a1 = load_half4(1);
-            const float4 a2 = load_half4(2);
-            c[0] = make_float3(a0.x, a0.y, a0.z);
-            c[1] = make_float3(a0.w, a1.x, a1.y);
-            c[2] = make_float3(a1.z, a1.w, a2.x);
-            c[3] = make_float3(a2.y, a2.z, a2.w);
-            if (active_sh_bases <= 4)
-                return;
-            const float4 a3 = load_half4(3);
-            const float4 a4 = load_half4(4);
-            const float4 a5 = load_half4(5);
-            c[4] = make_float3(a3.x, a3.y, a3.z);
-            c[5] = make_float3(a3.w, a4.x, a4.y);
-            c[6] = make_float3(a4.z, a4.w, a5.x);
-            c[7] = make_float3(a5.y, a5.z, a5.w);
-            if (active_sh_bases <= 9)
-                return;
-            const float4 a6 = load_half4(6);
-            const float4 a7 = load_half4(7);
-            const float4 a8 = load_half4(8);
-            const float4 a9 = load_half4(9);
-            const float4 a10 = load_half4(10);
-            const float4 a11 = load_half4(11);
-            c[8] = make_float3(a6.x, a6.y, a6.z);
-            c[9] = make_float3(a6.w, a7.x, a7.y);
-            c[10] = make_float3(a7.z, a7.w, a8.x);
-            c[11] = make_float3(a8.y, a8.z, a8.w);
-            c[12] = make_float3(a9.x, a9.y, a9.z);
-            c[13] = make_float3(a9.w, a10.x, a10.y);
-            c[14] = make_float3(a10.z, a10.w, a11.x);
-            return;
-        }
-
-        // ---- fp32 float4 path ----
-        const float4 a0 = sh_f4[shAt(primitive_idx, 0, slots_per_primitive)];
-        const float4 a1 = sh_f4[shAt(primitive_idx, 1, slots_per_primitive)];
-        const float4 a2 = sh_f4[shAt(primitive_idx, 2, slots_per_primitive)];
-        c[0] = make_float3(a0.x, a0.y, a0.z);
-        c[1] = make_float3(a0.w, a1.x, a1.y);
-        c[2] = make_float3(a1.z, a1.w, a2.x);
-        // c[3] also lives in a2 (a2.y, a2.z, a2.w). Read it now even if active_sh_bases==4 so the
-        // unconditional load saves a branch; the value is unused upstream.
-        c[3] = make_float3(a2.y, a2.z, a2.w);
-
-        if (active_sh_bases <= 4)
-            return;
-
-        const float4 a3 = sh_f4[shAt(primitive_idx, 3, slots_per_primitive)];
-        const float4 a4 = sh_f4[shAt(primitive_idx, 4, slots_per_primitive)];
-        const float4 a5 = sh_f4[shAt(primitive_idx, 5, slots_per_primitive)];
-        c[4] = make_float3(a3.x, a3.y, a3.z);
-        c[5] = make_float3(a3.w, a4.x, a4.y);
-        c[6] = make_float3(a4.z, a4.w, a5.x);
-        c[7] = make_float3(a5.y, a5.z, a5.w);
-
-        if (active_sh_bases <= 9)
-            return;
-
-        const float4 a6 = sh_f4[shAt(primitive_idx, 6, slots_per_primitive)];
-        const float4 a7 = sh_f4[shAt(primitive_idx, 7, slots_per_primitive)];
-        const float4 a8 = sh_f4[shAt(primitive_idx, 8, slots_per_primitive)];
-        const float4 a9 = sh_f4[shAt(primitive_idx, 9, slots_per_primitive)];
-        const float4 a10 = sh_f4[shAt(primitive_idx, 10, slots_per_primitive)];
-        const float4 a11 = sh_f4[shAt(primitive_idx, 11, slots_per_primitive)];
-        c[8] = make_float3(a6.x, a6.y, a6.z);
-        c[9] = make_float3(a6.w, a7.x, a7.y);
-        c[10] = make_float3(a7.z, a7.w, a8.x);
-        c[11] = make_float3(a8.y, a8.z, a8.w);
-        c[12] = make_float3(a9.x, a9.y, a9.z);
-        c[13] = make_float3(a9.w, a10.x, a10.y);
-        c[14] = make_float3(a10.z, a10.w, a11.x);
-        // a11.y / a11.z / a11.w are tail padding (always zero).
-    }
-
     // Streaming SH-rest loaders. One coefficient (or the 1–2 float4 slots it
     // occupies) so the 15-coeff working set never lands in local memory.
-    // Decode matches load_shN_coeffs: q16 cell-linear, IEEE f16 float4-swizzle,
-    // fp32 float4-swizzle. COEFF is a compile-time index (0..14).
+    // Decodes q16 cell-linear, IEEE f16 float4-swizzle and fp32 float4-swizzle storage
+    // (see sh_layout.cuh for the slot layout). COEFF is a compile-time index (0..14).
     template <int LANE>
     __device__ __forceinline__ float shN_float4_lane(const float4 a) {
         static_assert(LANE >= 0 && LANE < 4, "float4 lane");
@@ -831,34 +688,6 @@ namespace fast_lfs::rasterization::kernels {
         if (apply_step) {
             m = beta1 * g1 + (1.0f - beta1) * grad;
             v = beta2 * g2 + (1.0f - beta2) * grad * grad;
-            if (update_param) {
-                const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
-                pc -= row_step_size * m / denom;
-            }
-        }
-        return C::g1g2_to_us(m, v);
-    }
-
-    template <typename C>
-    __device__ __forceinline__ float2 shN_adam_moment_us(
-        const float grad,
-        const int64_t cell,
-        const uint8_t* __restrict__ joint_packed,
-        const float4 old_mm,
-        const bool apply_step,
-        const bool update_param,
-        const float beta1,
-        const float beta2,
-        const float row_step_size,
-        const float eps,
-        const float bias_correction2_sqrt_rcp,
-        float& pc) {
-        const float2 mv = C::decode_g1g2(joint_packed, cell, old_mm);
-        float m = mv.x;
-        float v = mv.y;
-        if (apply_step) {
-            m = beta1 * mv.x + (1.0f - beta1) * grad;
-            v = beta2 * mv.y + (1.0f - beta2) * grad * grad;
             if (update_param) {
                 const float denom = sqrtf(v) * bias_correction2_sqrt_rcp + eps;
                 pc -= row_step_size * m / denom;
@@ -2643,25 +2472,6 @@ namespace fast_lfs::rasterization::kernels {
                                inv_norm_cubed;
         }
         return dcolor_dposition;
-    }
-
-    template <int ACTIVE_SH_BASES>
-    __device__ inline float3 convert_sh_to_color_backward_grads(
-        const float4* sh_coefficients_rest,
-        float3* grad_color_helper,
-        const float3& position,
-        const float3& cam_position,
-        const uint primitive_idx,
-        const uint grad_color_idx,
-        const uint sh_layout_slots,
-        float* __restrict__ sh0_grads_out,
-        const float2* __restrict__ sh_value_bounds = nullptr,
-        const uint sh_value_n_cells = 0u,
-        const uint sh_value_bits = 0u) {
-        return convert_sh_to_color_backward_grads_from_color<ACTIVE_SH_BASES>(
-            sh_coefficients_rest, grad_color_helper[grad_color_idx], position, cam_position,
-            primitive_idx, sh_layout_slots, sh0_grads_out,
-            sh_value_bounds, sh_value_n_cells, sh_value_bits);
     }
 
     // Ellipse–AABB overlap (exact). Port of alphablend_shader.slang / utils.slang

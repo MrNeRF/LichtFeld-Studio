@@ -177,15 +177,6 @@ namespace lfs::training::kernels {
 
     // Utility kernels
 
-    void launch_bilateral_grid_init_identity(
-        float* grids, int N, int L, int H, int W,
-        cudaStream_t stream = nullptr);
-
-    void launch_bilateral_grid_project_mean(
-        float* grids, const float* mean, const float* identity,
-        int N, int C, int L, int H, int W, int per_image,
-        cudaStream_t stream = nullptr);
-
     // Fused single-launch mean computation + in-place projection for a single image slice [C, L, H, W].
     // Optionally writes the pre-projection per-channel means into mean_out [C] when non-null.
     void launch_bilateral_grid_project_slice_in_place(
@@ -199,10 +190,6 @@ namespace lfs::training::kernels {
         int C, float spatial, float inv_n_spatial,
         cudaStream_t stream = nullptr);
 
-    void launch_bilateral_grid_accumulate_grad(
-        float* dst, const float* src, int num_elements,
-        cudaStream_t stream = nullptr);
-
     void launch_bilateral_grid_adam_update(
         float* grid, float* exp_avg, float* exp_avg_sq, const float* grad_grid,
         int num_elements, float lr, float beta1, float beta2,
@@ -210,10 +197,5 @@ namespace lfs::training::kernels {
         cudaStream_t stream = nullptr,
         float moment_scale_avg = 1.0f, float moment_scale_avg_sq = 1.0f,
         float* grad_to_zero = nullptr);
-
-    void launch_bilateral_grid_scale_moments(
-        float* exp_avg, float* exp_avg_sq, int num_elements,
-        float scale_avg, float scale_avg_sq,
-        cudaStream_t stream = nullptr);
 
 } // namespace lfs::training::kernels

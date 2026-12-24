@@ -134,11 +134,6 @@ namespace lfs::training {
         _temporal_motion = std::make_unique<TemporalMotionState>(motion);
     }
 
-    lfs::core::Tensor MCMC::multinomial_sample(const lfs::core::Tensor& weights, int n, bool replacement) {
-        // Use the tensor library's built-in multinomial sampling
-        return lfs::core::Tensor::multinomial(weights, n, replacement);
-    }
-
     void MCMC::ensure_densification_info_shape() {
         const size_t n = static_cast<size_t>(_splat_data->size());
         // reuse densification_info / score buffers in place when possible.

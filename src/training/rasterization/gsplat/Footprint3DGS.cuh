@@ -1705,27 +1705,6 @@ namespace gsplat_lfs {
         return true;
     }
 
-    // Exact conservative pixel AABB + narrow-axis slab for OpenCVFisheye and ThinPrismFisheye.
-    template <class FisheyeModel>
-    inline __device__ bool footprint_bounds_fisheye(
-        const FootprintDisc& d,
-        const FisheyeModel& cam,
-        const uint32_t width,
-        const uint32_t height,
-        glm::fvec4& aabb,
-        glm::fvec3& slab) {
-        const glm::fvec2 focal(cam.parameters.focal_length[0], cam.parameters.focal_length[1]);
-        const glm::fvec2 pp(cam.parameters.principal_point[0], cam.parameters.principal_point[1]);
-        const glm::fvec2 corner(
-            fmaxf(pp.x, static_cast<float>(width) - pp.x) / fabsf(focal.x),
-            fmaxf(pp.y, static_cast<float>(height) - pp.y) / fabsf(focal.y));
-        const float r_corner = numerically_stable_norm2(corner.x, corner.y);
-        const float reach2 = 1.1f * glm::dot(corner, corner);
-        const float theta_vis_max = detail::fisheye_visible_max_angle(cam, r_corner);
-        return footprint_bounds_fisheye_precomp(
-            d, cam, width, height, reach2, theta_vis_max, aabb, slab);
-    }
-
     // Exact conservative pixel AABB + narrow-axis slab for Equirectangular (with tile-offset support).
     inline __device__ bool footprint_bounds_equirect(
         const FootprintDisc& d,

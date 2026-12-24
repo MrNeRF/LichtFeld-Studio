@@ -199,7 +199,7 @@ namespace {
     //
     // The swizzled layout is intrinsically CUDA-only: every reader / writer
     // (reorder_sh_to_swizzled, undo_reorder_sh_from_swizzled, shN_swizzled_gather_self,
-    // the rasterizer's load_shN_coeffs, the fused Adam path) is a CUDA kernel. There is no
+    // the rasterizer's streaming SH-rest loaders, the fused Adam path) is a CUDA kernel. There is no
     // CPU swizzle path, so this buffer always lives on Device::CUDA regardless of where
     // the other SplatData tensors live.
     lfs::core::Tensor allocate_param_tensor(const lfs::core::TensorShape& shape,

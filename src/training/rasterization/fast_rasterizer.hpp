@@ -374,9 +374,6 @@ namespace lfs::training {
     // Release only the per-thread cached normal output buffer once normal supervision ends.
     void release_fast_rasterizer_normal_cache() noexcept;
 
-    // Compatibility no-op for callers of the removed FastGS sort TLS cache.
-    void release_fastgs_sort_workspace_buffers() noexcept;
-
     // Convenience wrapper for inference (no backward needed)
     inline RenderOutput fast_rasterize(
         lfs::core::Camera& viewpoint_camera,

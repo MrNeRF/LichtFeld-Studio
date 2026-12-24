@@ -11,7 +11,6 @@
 #include "rasterization_config.h"
 #include "utils.h"
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -21,7 +20,6 @@
 #include <functional>
 #include <iterator>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -125,75 +123,6 @@ namespace {
             throw std::overflow_error("FastGS CUB workspace alignment overflow");
         }
         return (data_bytes + padding) & ~padding;
-    }
-
-    // Small bucketed cache for CUB temporary-storage queries (keyed by device, op tag,
-    // end_bit, and quantized count). Eliminates repeated cudaGetDevice/attribute queries
-    // on the hot forward path while keeping deterministic, exact-upper-bound sizing.
-    enum class CubQueryTag : std::uint8_t {
-        SortU16 = 0,
-        SortU32 = 1,
-        SortU64 = 2,
-        ScanU32 = 3,
-        ScanGatherU32 = 4,
-    };
-
-    struct CubQueryCacheKey {
-        int device = -1;
-        CubQueryTag tag = CubQueryTag::SortU16;
-        int end_bit = 0;
-        int bucket = 0;
-        bool operator==(const CubQueryCacheKey&) const = default;
-    };
-
-    struct CubQueryCacheEntry {
-        CubQueryCacheKey key{};
-        size_t bytes = 0;
-        bool valid = false;
-    };
-
-    [[nodiscard]] int cub_query_bucket(const int n) noexcept {
-        if (n <= 4096)
-            return n;
-        constexpr int kStep = 65536;
-        if (n > std::numeric_limits<int>::max() - kStep + 1)
-            return n;
-        return ((n + kStep - 1) / kStep) * kStep;
-    }
-
-    template <typename QueryFn>
-    [[nodiscard]] size_t cached_cub_temp_bytes(const CubQueryTag tag, const int end_bit, const int n, QueryFn&& query_fn) {
-        int device = 0;
-        if (cudaGetDevice(&device) != cudaSuccess) {
-            (void)cudaGetLastError();
-            device = 0;
-        }
-        const int bucket = cub_query_bucket(n);
-        const CubQueryCacheKey key{device, tag, end_bit, bucket};
-
-        static std::mutex cache_mutex;
-        static std::array<CubQueryCacheEntry, 64> cache_entries{};
-        static size_t next_slot = 0;
-
-        {
-            std::lock_guard<std::mutex> lock(cache_mutex);
-            for (const auto& entry : cache_entries) {
-                if (entry.valid && entry.key == key)
-                    return entry.bytes;
-            }
-        }
-
-        const size_t bytes = query_fn(bucket);
-        {
-            std::lock_guard<std::mutex> lock(cache_mutex);
-            for (const auto& entry : cache_entries) {
-                if (entry.valid && entry.key == key)
-                    return entry.bytes;
-            }
-            cache_entries[next_slot] = CubQueryCacheEntry{key, bytes, true};
-            next_slot = (next_slot + 1u) % cache_entries.size();
-        }
-        return bytes;
     }
 
     // FastGS sort storage places keys before values on 256-byte boundaries so
@@ -377,26 +306,6 @@ int fast_lfs::rasterization::sort_mode_for_testing() noexcept {
     return g_sort_mode.load(std::memory_order_relaxed);
 }
 
-void fast_lfs::rasterization::release_sorted_primitive_indices(
-    void* ptr,
-    cudaStream_t /*stream*/) noexcept {
-    // Sorted indices are part of the owning arena frame. The frame release
-    // returns the whole bump allocation after backward has finished.
-    (void)ptr;
-}
-
-void fast_lfs::rasterization::release_sort_workspace_buffers() noexcept {
-    // Kept as a source-compatible no-op for callers that used to release the
-    // removed thread-local sort cache. Arena frames own this storage now.
-}
-
-std::uint64_t fast_lfs::rasterization::n_instances_fallback_sync_count() noexcept {
-    return 0;
-}
-
-void fast_lfs::rasterization::reset_n_instances_fallback_sync_count() noexcept {
-}
-
 void fast_lfs::rasterization::launch_tile_lpt_sort(
     const uint2* instance_ranges,
     uint* tile_order,
@@ -425,29 +334,6 @@ int fast_lfs::rasterization::warp_cull_mode_for_testing() noexcept {
 
 void fast_lfs::rasterization::set_blend_batch_size_for_testing(int batch_size) noexcept {
     g_blend_batch_size_override.store(batch_size, std::memory_order_relaxed);
-}
-
-int fast_lfs::rasterization::blend_batch_size_for_testing() noexcept {
-    return g_blend_batch_size_override.load(std::memory_order_relaxed);
-}
-
-void fast_lfs::rasterization::set_force_n_instances_sync_for_testing(bool force) noexcept {
-    (void)force;
-}
-
-void fast_lfs::rasterization::reset_sort_capacity_for_testing() noexcept {
-}
-
-std::size_t fast_lfs::rasterization::sort_workspace_required_bytes() noexcept {
-    return 0;
-}
-
-std::size_t fast_lfs::rasterization::sort_workspace_allocated_bytes() noexcept {
-    return 0;
-}
-
-int fast_lfs::rasterization::sort_workspace_capacity_n_instances() noexcept {
-    return 0;
 }
 
 fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
@@ -839,36 +725,17 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
         if (n_instances > 0) {
             auto sort_instances = [&]<typename Key, bool DepthOrdered>(const uint* depth_work_order, const int sort_end_bit) {
                 FastGSSortWorkspace<Key> sort_workspace;
-                constexpr CubQueryTag sort_tag = sizeof(Key) == 2   ? CubQueryTag::SortU16
-                                                 : sizeof(Key) == 4 ? CubQueryTag::SortU32
-                                                                    : CubQueryTag::SortU64;
-                const size_t cub_bytes = cached_cub_temp_bytes(
-                    sort_tag, sort_end_bit, n_instances,
-                    [&](const int count) {
-                        cub::DoubleBuffer<Key> query_keys(
-                            static_cast<Key*>(nullptr),
-                            static_cast<Key*>(nullptr));
-                        cub::DoubleBuffer<uint> query_indices(
-                            static_cast<uint*>(nullptr),
-                            static_cast<uint*>(nullptr));
-                        size_t bytes = 0;
-                        check_cuda_with_fastgs_status(
-                            lfs::core::cuda::DeviceRadixSort::SortPairs(
-                                nullptr,
-                                bytes,
-                                query_keys,
-                                query_indices,
-                                count,
-                                0,
-                                sort_end_bit,
-                                stream),
-                            "cub::DeviceRadixSort::SortPairs workspace query",
-                            forward_status,
-                            "radix sort workspace query",
-                            static_cast<uint64_t>(n_primitives),
-                            n_tiles_u64);
-                        return bytes;
-                    });
+                cub::DoubleBuffer<Key> query_keys(static_cast<Key*>(nullptr), static_cast<Key*>(nullptr));
+                cub::DoubleBuffer<uint> query_indices(static_cast<uint*>(nullptr), static_cast<uint*>(nullptr));
+                size_t cub_bytes = 0;
+                check_cuda_with_fastgs_status(
+                    lfs::core::cuda::DeviceRadixSort::SortPairs(
+                        nullptr, cub_bytes, query_keys, query_indices, n_instances, 0, sort_end_bit, stream),
+                    "cub::DeviceRadixSort::SortPairs workspace query",
+                    forward_status,
+                    "radix sort workspace query",
+                    static_cast<uint64_t>(n_primitives),
+                    n_tiles_u64);
                 LFS_ASSERT_MSG(
                     cub_bytes > 0,
                     "FastGS CUB radix sort returned an empty workspace for nonempty instance input");
@@ -1022,34 +889,17 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                  (n_tiles_u32 <= 65536u ||
                   static_cast<uint64_t>(n_instances) >= 2ull * static_cast<uint64_t>(n_visible)));
             if (depth_ordered) {
-                size_t depth_cub_bytes = cached_cub_temp_bytes(
-                    CubQueryTag::SortU32, 32, n_visible,
-                    [&](const int count) {
-                        cub::DoubleBuffer<uint> query_keys(
-                            static_cast<uint*>(nullptr),
-                            static_cast<uint*>(nullptr));
-                        cub::DoubleBuffer<uint> query_values(
-                            static_cast<uint*>(nullptr),
-                            static_cast<uint*>(nullptr));
-                        size_t bytes = 0;
-                        LFS_CUDA_CHECK_MSG(lfs::core::cuda::DeviceRadixSort::SortPairs(
-                                               nullptr, bytes, query_keys, query_values,
-                                               count, 0, 32, stream),
-                                           "FastGS visible-depth sort query");
-                        return bytes;
-                    });
-                size_t scan_cub_bytes = cached_cub_temp_bytes(
-                    CubQueryTag::ScanGatherU32, 0, n_visible,
-                    [&](const int count) {
-                        size_t bytes = 0;
-                        LFS_CUDA_CHECK_MSG(cub::DeviceScan::InclusiveSum(
-                                               nullptr, bytes,
-                                               GatherU32Iterator{nullptr, nullptr},
-                                               static_cast<uint*>(nullptr),
-                                               count, stream),
-                                           "FastGS depth-ordered offset scan query");
-                        return bytes;
-                    });
+                cub::DoubleBuffer<uint> query_keys(static_cast<uint*>(nullptr), static_cast<uint*>(nullptr));
+                cub::DoubleBuffer<uint> query_values(static_cast<uint*>(nullptr), static_cast<uint*>(nullptr));
+                size_t depth_cub_bytes = 0;
+                LFS_CUDA_CHECK_MSG(lfs::core::cuda::DeviceRadixSort::SortPairs(
+                                       nullptr, depth_cub_bytes, query_keys, query_values, n_visible, 0, 32, stream),
+                                   "FastGS visible-depth sort query");
+                size_t scan_cub_bytes = 0;
+                LFS_CUDA_CHECK_MSG(cub::DeviceScan::InclusiveSum(
+                                       nullptr, scan_cub_bytes, GatherU32Iterator{nullptr, nullptr},
+                                       static_cast<uint*>(nullptr), n_visible, stream),
+                                   "FastGS depth-ordered offset scan query");
                 const size_t key_bytes = static_cast<size_t>(n_visible) * sizeof(uint);
                 auto allocate = [&](size_t bytes) {
                     const size_t aligned_bytes = aligned_cub_workspace_offset(bytes);
@@ -1094,18 +944,11 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                 else
                     sort_instances.template operator()<uint, true>(depth_work_order, tile_bits);
             } else {
-                size_t scan_cub_bytes = cached_cub_temp_bytes(
-                    CubQueryTag::ScanU32, 0, n_visible,
-                    [&](const int count) {
-                        size_t bytes = 0;
-                        LFS_CUDA_CHECK_MSG(cub::DeviceScan::InclusiveSum(
-                                               nullptr, bytes,
-                                               static_cast<const uint*>(nullptr),
-                                               static_cast<uint*>(nullptr),
-                                               count, stream),
-                                           "FastGS packed-key offset scan query");
-                        return bytes;
-                    });
+                size_t scan_cub_bytes = 0;
+                LFS_CUDA_CHECK_MSG(cub::DeviceScan::InclusiveSum(
+                                       nullptr, scan_cub_bytes, static_cast<const uint*>(nullptr),
+                                       static_cast<uint*>(nullptr), n_visible, stream),
+                                   "FastGS packed-key offset scan query");
                 char* scan_scratch = phase_buffers_func(scan_cub_bytes);
                 if (!scan_scratch)
                     throw std::runtime_error("OUT_OF_MEMORY: FastGS packed-key offset scan storage");

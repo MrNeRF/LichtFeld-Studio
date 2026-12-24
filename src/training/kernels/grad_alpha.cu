@@ -224,21 +224,6 @@ namespace lfs::training::kernels {
             }
         }
 
-        __global__ __launch_bounds__(kThreadsPerBlock, 4) void solid_color_background_vec4_kernel(
-            float* __restrict__ output,
-            const size_t HW4,
-            const float r,
-            const float g,
-            const float b) {
-            const size_t idx =
-                static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + threadIdx.x;
-            if (idx >= HW4)
-                return;
-            auto* const out4 = reinterpret_cast<float4*>(output);
-            out4[0 * HW4 + idx] = make_float4(r, r, r, r);
-            out4[1 * HW4 + idx] = make_float4(g, g, g, g);
-            out4[2 * HW4 + idx] = make_float4(b, b, b, b);
-        }
     } // namespace
 
     __global__ __launch_bounds__(kThreadsPerBlock, 4) void fused_grad_alpha_chw_kernel(
@@ -605,42 +590,6 @@ namespace lfs::training::kernels {
         random_background_kernel<<<num_blocks_1d(HW), kThreadsPerBlock, 0, stream>>>(
             output, HW, static_cast<uint32_t>(seed));
         LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.random_background");
-    }
-
-    __global__ __launch_bounds__(kThreadsPerBlock, 4) void solid_color_background_kernel(
-        float* __restrict__ output,
-        const size_t HW,
-        const float r,
-        const float g,
-        const float b) {
-        const size_t idx =
-            static_cast<size_t>(blockIdx.x) * static_cast<size_t>(blockDim.x) + threadIdx.x;
-        if (idx >= HW)
-            return;
-        output[idx] = r;
-        output[HW + idx] = g;
-        output[2u * HW + idx] = b;
-    }
-
-    void launch_solid_color_background(
-        float* output,
-        const int H, const int W,
-        const float r, const float g, const float b,
-        cudaStream_t stream) {
-        if (H <= 0 || W <= 0)
-            return;
-        stream = resolve_stream(stream);
-        const size_t HW = static_cast<size_t>(H) * static_cast<size_t>(W);
-        if ((HW % 4u == 0u) && is_aligned_16(output)) {
-            const size_t HW4 = HW / 4u;
-            solid_color_background_vec4_kernel<<<num_blocks_1d(HW4), kThreadsPerBlock, 0, stream>>>(
-                output, HW4, r, g, b);
-            LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.solid_color_background");
-        } else {
-            solid_color_background_kernel<<<num_blocks_1d(HW), kThreadsPerBlock, 0, stream>>>(
-                output, HW, r, g, b);
-            LFS_CUDA_LAUNCH_CHECK(stream, "training.grad_alpha.solid_color_background");
-        }
     }
 
     template <bool GtU8, bool Accumulate>

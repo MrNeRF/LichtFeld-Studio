@@ -188,57 +188,6 @@ namespace lfs::training {
             return bg_image.is_valid() && !bg_image.is_empty();
         }
 
-        void compose_background_in_place(
-            core::Tensor& image,
-            const core::Tensor& alpha,
-            const core::Tensor& bg_color,
-            const core::Tensor& bg_image,
-            int height,
-            int width,
-            cudaStream_t stream,
-            bool subtract_background) {
-            if (has_background_image(bg_image)) {
-                if (subtract_background) {
-                    kernels::launch_fused_background_unblend_with_image(
-                        image.ptr<float>(),
-                        alpha.ptr<float>(),
-                        bg_image.ptr<float>(),
-                        height,
-                        width,
-                        stream);
-                } else {
-                    kernels::launch_fused_background_blend_with_image(
-                        image.ptr<float>(),
-                        alpha.ptr<float>(),
-                        bg_image.ptr<float>(),
-                        image.ptr<float>(),
-                        height,
-                        width,
-                        stream);
-                }
-                return;
-            }
-
-            if (subtract_background) {
-                kernels::launch_fused_background_unblend(
-                    image.ptr<float>(),
-                    alpha.ptr<float>(),
-                    bg_color.ptr<float>(),
-                    height,
-                    width,
-                    stream);
-            } else {
-                kernels::launch_fused_background_blend(
-                    image.ptr<float>(),
-                    alpha.ptr<float>(),
-                    bg_color.ptr<float>(),
-                    image.ptr<float>(),
-                    height,
-                    width,
-                    stream);
-            }
-        }
-
         // The blend backward derives the background alpha gradient per pixel
         // from grad_image and the background; no [H, W] map is materialized.
         [[nodiscard]] fast_lfs::rasterization::BackgroundAlphaGradient background_alpha_gradient(
@@ -1754,11 +1703,6 @@ namespace lfs::training {
 
     void release_fast_rasterizer_normal_cache() noexcept {
         fast_rasterizer_thread_caches.normal = {};
-    }
-
-    void release_fastgs_sort_workspace_buffers() noexcept {
-        // Kept for source compatibility; FastGS sort storage is arena-owned.
-        fast_lfs::rasterization::release_sort_workspace_buffers();
     }
 
     namespace {

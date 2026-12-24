@@ -172,17 +172,6 @@ namespace gsplat_lfs {
         int64_t* isect_ids64,
         cudaStream_t stream = nullptr);
 
-    void launch_intersect_offset_kernel(
-        // inputs
-        const int64_t* isect_ids, // [n_keys] sorted, unused slots hold sentinel keys
-        uint32_t n_keys,
-        uint32_t C,
-        uint32_t tile_width,
-        uint32_t tile_height,
-        // outputs
-        int32_t* offsets, // [C * tile_height * tile_width + 1]
-        cudaStream_t stream = nullptr);
-
     void compute_cumsum_gpu(
         const int32_t* input,
         int64_t* output,

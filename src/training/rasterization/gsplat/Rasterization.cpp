@@ -263,91 +263,6 @@ namespace gsplat_lfs {
     }
 
     //=========================================================================
-    // Backward rasterization dispatcher
-    //=========================================================================
-
-    void rasterize_to_pixels_from_world_3dgs_bwd(
-        const float* means,
-        const float* quats,
-        const float* scales,
-        const float* colors,
-        const float* opacities,
-        const float* backgrounds,
-        const float* bg_images,
-        const bool* masks,
-        const float* compensations,
-        const float* dilations,
-        uint32_t C,
-        uint32_t N,
-        uint32_t n_isects,
-        uint32_t channels,
-        uint32_t image_width,
-        uint32_t image_height,
-        uint32_t tile_size,
-        const float* viewmats0,
-        const float* viewmats1,
-        const float* Ks,
-        CameraModelType camera_model,
-        const UnscentedTransformParameters& ut_params,
-        ShutterType rs_type,
-        const float* radial_coeffs,
-        const float* tangential_coeffs,
-        const float* thin_prism_coeffs,
-        const int32_t* tile_offsets,
-        const int32_t* flatten_ids,
-        const float* render_alphas,
-        const int32_t* last_ids,
-        const float* v_render_colors,
-        const float* v_render_alphas,
-        float* v_means,
-        float* v_quats,
-        float* v_scales,
-        float* v_colors,
-        float* v_opacities,
-        float* densification_weight,
-        float* densification_error,
-        const float* densification_error_map,
-        const float* edge_weight_map,
-        float* edge_score_out,
-        cudaStream_t stream, TileRange tiles, bool surface_depth, bool value_only_geometry_grad,
-        const float2* camera_rays_oct) {
-        gsplat_lfs::debug_validate_cuda_pointer(means, "means");
-        gsplat_lfs::debug_validate_cuda_pointer(quats, "quats");
-        gsplat_lfs::debug_validate_cuda_pointer(scales, "scales");
-        gsplat_lfs::debug_validate_cuda_pointer(colors, "colors");
-        gsplat_lfs::debug_validate_cuda_pointer(opacities, "opacities");
-        gsplat_lfs::debug_validate_cuda_pointer(v_means, "v_means");
-        gsplat_lfs::debug_validate_cuda_pointer(v_quats, "v_quats");
-        gsplat_lfs::debug_validate_cuda_pointer(v_scales, "v_scales");
-        gsplat_lfs::debug_validate_cuda_pointer(v_colors, "v_colors");
-        gsplat_lfs::debug_validate_cuda_pointer(v_opacities, "v_opacities");
-        validate_raster_bounds(C, image_width, image_height, tile_size,
-                               "rasterize_to_pixels_from_world_3dgs_bwd");
-
-        if (n_isects == 0) {
-            // Skip kernel launch if no intersections
-            return;
-        }
-
-        dispatch_rasterize_bwd(
-            means, quats, scales, colors, opacities,
-            backgrounds, bg_images, masks, compensations, dilations,
-            C, N, n_isects, channels,
-            image_width, image_height, tile_size,
-            viewmats0, viewmats1, Ks, camera_model,
-            ut_params, rs_type,
-            radial_coeffs, tangential_coeffs, thin_prism_coeffs,
-            tile_offsets, flatten_ids,
-            render_alphas, last_ids,
-            v_render_colors, v_render_alphas,
-            v_means, v_quats, v_scales, v_colors, v_opacities,
-            densification_weight, densification_error,
-            densification_error_map,
-            edge_weight_map, edge_score_out, stream, tiles, surface_depth,
-            value_only_geometry_grad, camera_rays_oct, nullptr, nullptr);
-    }
-
-    //=========================================================================
     // High-level fused forward with SH evaluation
     //=========================================================================
 
@@ -628,6 +543,16 @@ namespace gsplat_lfs {
         const float2* camera_rays_oct) {
         validate_raster_bounds(C, image_width, image_height, tile_size,
                                "rasterize_from_world_with_sh_bwd");
+        // The rasterizer renders the scales as given; any other modifier would yield wrong scale gradients.
+        if (scaling_modifier != 1.0f) {
+            throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
+                .code = lfs::ErrorCode::InvalidArgument,
+                .domain = lfs::ErrorDomain::Rendering,
+                .user_message = "gsplat rasterization supports only scaling_modifier == 1.",
+                .detail = std::format("rasterize_from_world_with_sh_bwd: scaling_modifier={}", scaling_modifier),
+                .detection = LFS_SOURCE_SITE_CURRENT(),
+            }));
+        }
         // Determine output channels
         uint32_t channels = 3;
         if (render_mode == 1 || render_mode == 2) {
@@ -729,11 +654,6 @@ namespace gsplat_lfs {
                 nullptr, // v_dirs
                 stream, sh_value_bounds,
                 sh_grads.sh0, sh_grads.shN, sh_grads.shN_slots);
-        }
-
-        // Apply scaling modifier to scale gradients
-        if (scaling_modifier != 1.0f) {
-            // TODO: Scale v_scales by scaling_modifier
         }
     }
 

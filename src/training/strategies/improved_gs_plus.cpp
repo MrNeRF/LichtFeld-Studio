@@ -1020,22 +1020,6 @@ namespace lfs::training {
         return active_region.count_nonzero();
     }
 
-    lfs::core::Tensor ImprovedGSPlus::get_active_indices() const {
-        const size_t current_size = static_cast<size_t>(_splat_data->size());
-        if (current_size == 0) {
-            return lfs::core::Tensor();
-        }
-
-        if (!_free_mask.is_valid() || free_count() == 0) {
-            auto all_active = lfs::core::Tensor::ones_bool({current_size}, _splat_data->means().device());
-            return all_active.nonzero().squeeze(-1);
-        }
-
-        auto active_region = _free_mask.slice(0, 0, current_size);
-        auto is_active = active_region.logical_not();
-        return is_active.nonzero().squeeze(-1);
-    }
-
     void ImprovedGSPlus::opacity_prune(const int iter) {
         if (iter >= _params->stop_refine) {
             return;

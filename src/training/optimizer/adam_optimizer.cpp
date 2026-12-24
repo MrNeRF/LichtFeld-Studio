@@ -50,17 +50,6 @@ namespace lfs::training {
             return row_size;
         }
 
-        [[nodiscard]] size_t tensor_allocated_elements(const lfs::core::Tensor& tensor) {
-            if (!tensor.is_valid() || tensor.ndim() == 0) {
-                return 0;
-            }
-            const size_t row_size = tensor_row_size(tensor);
-            if (row_size == 0) {
-                return 0;
-            }
-            return (tensor.capacity() > 0 ? tensor.capacity() : tensor.shape()[0]) * row_size;
-        }
-
         // SH-rest moment capacity is counted in float-layout cells; the joint
         // codec stores each cell in bytes_per_cell(bits) bytes.
         size_t sh_moment_cells(const size_t packed_bytes, const int bits) {

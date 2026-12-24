@@ -335,7 +335,6 @@ namespace lfs::training {
 
         bool is_paused() const { return is_paused_.load(); }
         bool is_running() const { return is_running_.load(); }
-        bool is_training_complete() const { return training_complete_.load(); }
         bool has_stopped() const { return stop_requested_.load(); }
         bool is_saving_model() const { return saving_model_.load(std::memory_order_acquire); }
 
@@ -571,10 +570,6 @@ namespace lfs::training {
         }
         void restore_current_loss(const float loss) {
             current_loss_.store(loss);
-        }
-        void set_pending_snapshot_finish_reason(
-            lfs::io::project::TrainingFinishReason reason) {
-            pending_snapshot_finish_reason_ = reason;
         }
         std::expected<std::filesystem::path, std::string>
         save_project_to(
@@ -944,7 +939,6 @@ namespace lfs::training {
         std::expected<void, std::string> initialize_ppisp();
         std::expected<void, std::string> initialize_ppisp_controller();
         std::expected<void, std::string> apply_ppisp_sidecar_if_configured();
-        std::expected<PPISPFileMetadata, std::string> build_ppisp_sidecar_metadata() const;
         struct PPISPSidecarMappings {
             std::vector<int> frame_mapping;
             std::vector<int> camera_mapping;
@@ -1493,7 +1487,6 @@ namespace lfs::training {
         std::atomic<bool> is_running_{false};
         std::atomic<bool> evaluation_active_{false};
         std::atomic<std::size_t> noise_infill_row_count_{0};
-        std::atomic<bool> training_complete_{false};
         std::atomic<bool> saving_model_{false};
         std::atomic<bool> ready_to_start_{false};
         void activateInitializationGlobals();

@@ -150,42 +150,6 @@ namespace lfs::training::kernels {
             }
         }
 
-        // Block (split, tile row, image) sums its share of one tile row into its own partial. Without a mask only
-        // the valid region counts.
-        template <int Channels, bool Masked, typename TargetT, typename MaskT>
-        __global__ void l1_ssim_band_sum_kernel(
-            const FloatImageView img1,
-            const TargetT* __restrict__ img2,
-            const float* __restrict__ ssim_map,
-            const MaskT* __restrict__ mask,
-            float* __restrict__ sums,
-            const float ssim_weight,
-            const L1SSIMBand band) {
-            const int H = band.H, W = band.W, splits = gridDim.x, tile_row = band.first_tile_row + blockIdx.y;
-            const int first_row = tile_row * L1_SSIM_TILE_ROWS;
-            const int count = min(L1_SSIM_TILE_ROWS, H - first_row) * W;
-            const size_t num_pix = static_cast<size_t>(H) * W, image = blockIdx.z;
-            const size_t first = static_cast<size_t>(first_row) * W;
-            const float* const map = ssim_map + image * band.map_rows * W + static_cast<size_t>(first_row - band.map_first_row) * W;
-
-            double local_sum = 0.0;
-            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += splits * blockDim.x) {
-                const size_t pixel = first + i;
-                if constexpr (!Masked)
-                    if (!in_valid_region(first_row + i / W, i % W, H, W))
-                        continue;
-                const double loss = pixel_loss<Channels>(img1, img2, map[i], ssim_weight, image, pixel, num_pix, band.C);
-                if constexpr (Masked)
-                    local_sum += loss * static_cast<double>(mask_value(mask, pixel));
-                else
-                    local_sum += loss;
-            }
-
-            local_sum = lfs::core::warp_ops::block_reduce_sum(local_sum);
-            if (threadIdx.x == 0)
-                sums[(image * l1_ssim_tile_rows(H) + tile_row) * splits + blockIdx.x] = static_cast<float>(local_sum);
-        }
-
         // Kernels unroll the usual three channels.
         template <typename Fn>
         void dispatch_channels(const int C, Fn&& fn) {
@@ -312,38 +276,6 @@ namespace lfs::training::kernels {
 
     template void launch_ssim_mask_sum(const float*, float*, float*, int, int, int, int, cudaStream_t);
     template void launch_ssim_mask_sum(const uint8_t*, float*, float*, int, int, int, int, cudaStream_t);
-
-    template <typename TargetT, typename MaskT>
-    void launch_l1_ssim_band_sums(FloatImageView img1, const TargetT* img2, const float* ssim_map, const MaskT* mask,
-                                  float ssim_weight, float* sums, const L1SSIMBand& band, cudaStream_t stream) {
-        stream = resolve_stream(stream);
-        const dim3 grid(l1_ssim_tile_row_splits(band.W), band.tile_rows, band.N);
-        dispatch_channels(band.C, [&](auto channels) {
-            constexpr int Channels = decltype(channels)::value;
-            if (mask) {
-                l1_ssim_band_sum_kernel<Channels, true, TargetT, MaskT><<<grid, REDUCTION_BLOCK_SIZE, 0, stream>>>(
-                    img1, img2, ssim_map, mask, sums, ssim_weight, band);
-                LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.band_sum");
-            } else {
-                l1_ssim_band_sum_kernel<Channels, false, TargetT, MaskT><<<grid, REDUCTION_BLOCK_SIZE, 0, stream>>>(
-                    img1, img2, ssim_map, mask, sums, ssim_weight, band);
-                LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.band_sum");
-            }
-        });
-    }
-
-    template void launch_l1_ssim_band_sums(FloatImageView, const float*, const float*, const float*, float, float*, const L1SSIMBand&, cudaStream_t);
-    template void launch_l1_ssim_band_sums(FloatImageView, const float*, const float*, const uint8_t*, float, float*, const L1SSIMBand&, cudaStream_t);
-    template void launch_l1_ssim_band_sums(FloatImageView, const uint8_t*, const float*, const float*, float, float*, const L1SSIMBand&, cudaStream_t);
-    template void launch_l1_ssim_band_sums(FloatImageView, const uint8_t*, const float*, const uint8_t*, float, float*, const L1SSIMBand&, cudaStream_t);
-
-    void launch_l1_ssim_band_mean(const float* sums, float* result, int N, int H, int W, float denominator,
-                                  cudaStream_t stream, const float* denominator_dev) {
-        stream = resolve_stream(stream);
-        fixed_denominator_mean_kernel<<<1, REDUCTION_BLOCK_SIZE, 0, stream>>>(
-            sums, result, static_cast<int>(l1_ssim_band_sum_count(N, H, W)), denominator, denominator_dev);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.band_mean");
-    }
 
     void launch_l1_ssim_band_mean_f64(const double* sums, float* result, int count, float denominator,
                                       const float* denominator_dev, cudaStream_t stream) {

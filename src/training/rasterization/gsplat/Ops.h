@@ -204,61 +204,6 @@ namespace gsplat_lfs {
 
     bool release_intersect_thread_local_cache() noexcept;
 
-    void intersect_offset(
-        const int64_t* isect_ids, // [n_isects]
-        int32_t n_isects,
-        uint32_t C,
-        uint32_t tile_width,
-        uint32_t tile_height,
-        int32_t* isect_offsets, // [C, tile_height, tile_width] output
-        cudaStream_t stream = nullptr);
-
-    //=========================================================================
-    // Quaternion to Rotation Matrix
-    //=========================================================================
-
-    void quats_to_rotmats(
-        const float* quats, // [N, 4]
-        int64_t N,
-        float* rotmats, // [N, 3, 3] output
-        cudaStream_t stream = nullptr);
-
-    //=========================================================================
-    // Relocation (MCMC densification)
-    //=========================================================================
-
-    void relocation(
-        float* opacities,    // [N] - modified in-place
-        float* scales,       // [N, 3] - modified in-place
-        const float* ratios, // [N]
-        const float* binoms, // [n_max, n_max]
-        int64_t N,
-        int32_t n_max,
-        float min_opacity,
-        cudaStream_t stream = nullptr);
-
-    void add_noise(
-        float* raw_opacities, // [N] - modified in-place
-        float* raw_scales,    // [N, 3] - modified in-place
-        float* raw_quats,     // [N, 4] - modified in-place
-        const float* noise,   // [N, 3]
-        float* means,         // [N, 3] - modified in-place
-        int64_t N,
-        float current_lr,
-        cudaStream_t stream = nullptr);
-
-    //=========================================================================
-    // View Direction Computation for SH
-    //=========================================================================
-
-    void compute_view_dirs(
-        const float* means,    // [N, 3]
-        const float* viewmats, // [C, 4, 4]
-        uint32_t C,
-        uint32_t N,
-        float* dirs, // [C, N, 3] output
-        cudaStream_t stream = nullptr);
-
     //=========================================================================
     // Projection - Unscented Transform for 3DGS
     //=========================================================================
@@ -339,66 +284,6 @@ namespace gsplat_lfs {
         float* alphas,     // [C, image_height, image_width, 1]
         int32_t* last_ids, // [C, image_height, image_width]
         cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false,
-        // Global-shutter camera rays of launch_precompute_camera_rays_oct, or null to compute them
-        const float2* camera_rays_oct = nullptr);
-
-    //=========================================================================
-    // Rasterization - Backward
-    //=========================================================================
-
-    void rasterize_to_pixels_from_world_3dgs_bwd(
-        // Gaussian parameters
-        const float* means,       // [N, 3]
-        const float* quats,       // [N, 4]
-        const float* scales,      // [N, 3]
-        const float* colors,      // [C, N, channels]
-        const float* opacities,   // [C, N]
-        const float* backgrounds, // [C, channels] optional - solid color
-        const float* bg_images,   // [C, channels, H, W] optional - per-pixel background
-        const bool* masks,        // optional
-        // [C, N] mip filter: opacity factor and world variance added to every squared scale (nullptr: off)
-        const float* compensations,
-        const float* dilations,
-        // dimensions
-        uint32_t C,
-        uint32_t N,
-        uint32_t n_isects,
-        uint32_t channels,
-        uint32_t image_width,
-        uint32_t image_height,
-        uint32_t tile_size,
-        // camera
-        const float* viewmats0, // [C, 4, 4]
-        const float* viewmats1, // [C, 4, 4] optional
-        const float* Ks,        // [C, 3, 3]
-        ::CameraModelType camera_model,
-        const ::UnscentedTransformParameters& ut_params,
-        ::ShutterType rs_type,
-        const float* radial_coeffs,
-        const float* tangential_coeffs,
-        const float* thin_prism_coeffs,
-        // intersections
-        const int32_t* tile_offsets, // [C, tile_height, tile_width]
-        const int32_t* flatten_ids,  // [n_isects]
-        // forward outputs
-        const float* render_alphas, // [C, image_height, image_width, 1]
-        const int32_t* last_ids,    // [C, image_height, image_width]
-        // gradients of outputs
-        const float* v_render_colors, // [C, image_height, image_width, channels]
-        const float* v_render_alphas, // [C, image_height, image_width, 1]
-        // gradient outputs (pre-allocated, accumulated with atomics)
-        float* v_means,                       // [N, 3]
-        float* v_quats,                       // [N, 4]
-        float* v_scales,                      // [N, 3]
-        float* v_colors,                      // [C, N, channels]
-        float* v_opacities,                   // [C, N]
-        float* densification_weight,          // [N] or nullptr
-        float* densification_error,           // [N] or nullptr
-        const float* densification_error_map, // [H, W] or nullptr
-        const float* edge_weight_map,         // [H, W] or nullptr
-        float* edge_score_out,                // [N] or nullptr
-        cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false,
-        bool value_only_geometry_grad = false,
         // Global-shutter camera rays of launch_precompute_camera_rays_oct, or null to compute them
         const float2* camera_rays_oct = nullptr);
 

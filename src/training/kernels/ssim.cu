@@ -3001,9 +3001,6 @@ namespace lfs::training::kernels {
         FusedL1SSIMContext ctx{
             .img1 = img1,
             .img2 = img2,
-            .dm_dmu1 = {},
-            .dm_dsigma1_sq = {},
-            .dm_dsigma12 = {},
             .ssim_weight = ssim_weight,
             .H = H,
             .W = W,
@@ -4725,7 +4722,7 @@ namespace lfs::training::kernels {
             const bool banded = stride < blocks;
             // An output needs vu within R, hence partials within R + HALO. Round
             // out to whole blocks to preserve mask anchors and all-kept tests.
-            static_assert(2 * HALO <= BLOCK_Y && L1_SSIM_TILE_ROWS == BLOCK_Y);
+            static_assert(2 * HALO <= BLOCK_Y);
             const int rows = std::min(H, (stride + 2) * BLOCK_Y);
             const size_t pixels = static_cast<size_t>(N) * H * W;
             const size_t samples = static_cast<size_t>(N) * C * rows * W;
@@ -4971,10 +4968,6 @@ namespace lfs::training::kernels {
             std::vector<size_t> map_shape = shape;
             map_shape[1] = 1;
             ssim_map = lfs::core::Tensor::empty(lfs::core::TensorShape(map_shape), lfs::core::Device::CUDA);
-            // Single-pass fused fwd+bwd needs no materialized fp16 dm_* partial buffers.
-            dm_dmu1 = {};
-            dm_dsigma1_sq = {};
-            dm_dsigma12 = {};
             grad_img = lfs::core::Tensor::empty(tshape, lfs::core::Device::CUDA);
             reduction_temp = lfs::core::Tensor::empty({1024}, lfs::core::Device::CUDA);
             reduction_result = lfs::core::Tensor::empty({1}, lfs::core::Device::CUDA);
@@ -5308,9 +5301,6 @@ namespace lfs::training::kernels {
     void LossWorkspaceArena::clear_all_views() {
         auto clear_fused = [](FusedL1SSIMWorkspace& w) {
             w.ssim_map = {};
-            w.dm_dmu1 = {};
-            w.dm_dsigma1_sq = {};
-            w.dm_dsigma12 = {};
             w.grad_img = {};
             w.reduction_temp = {};
             w.reduction_result = {};
@@ -5459,9 +5449,6 @@ namespace lfs::training::kernels {
         map_shape[1] = 1;
         size_t off = 0;
         fused_.ssim_map = make_view(off, map_shape, lfs::core::DataType::Float32);
-        fused_.dm_dmu1 = {};
-        fused_.dm_dsigma1_sq = {};
-        fused_.dm_dsigma12 = {};
         fused_.grad_img = make_view(off, shape, lfs::core::DataType::Float32);
         fused_.reduction_temp = make_view(off, {1024}, lfs::core::DataType::Float32);
         fused_.reduction_result = make_view(off, {1}, lfs::core::DataType::Float32);

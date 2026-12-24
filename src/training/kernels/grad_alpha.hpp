@@ -124,13 +124,6 @@ namespace lfs::training::kernels {
         uint64_t seed,
         cudaStream_t stream = nullptr);
 
-    // Fill constant RGB background [3, H, W] with a coherent per-iteration color (r, g, b)
-    void launch_solid_color_background(
-        float* output,
-        int H, int W,
-        float r, float g, float b,
-        cudaStream_t stream = nullptr);
-
     // Write or accumulate a transmittance-gated alpha-closing gradient on pixels whose GT color
     // matches the SolidColor background (max-channel diff < 0.14) and whose rendered transmittance
     // T = 1 - alpha exceeds 0.05 (ramping smoothly across [0.05, 0.20]). When `accumulate` is false,

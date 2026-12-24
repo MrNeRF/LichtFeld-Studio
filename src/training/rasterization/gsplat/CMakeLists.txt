@@ -19,9 +19,7 @@ set(GSPLAT_SOURCES
         Common.cpp
         Intersect.cpp
         Projection.cpp
-        QuatToRotmat.cpp
         Rasterization.cpp
-        Relocation.cpp
         SphericalHarmonics.cpp
 
         # CUDA files
@@ -30,11 +28,9 @@ set(GSPLAT_SOURCES
         ProjectionUT3DGSFused.cu
         ProjectionUT3DGSFusedEquirect.cu
         ProjectionUT3DGSFusedFisheye.cu
-        QuatToRotmatCUDA.cu
         RasterizeToPixelsFromWorld3DGSBwd.cu
         RasterizeToPixelsFromWorld3DGSFwd.cu
         PopScores.cu
-        RelocationCUDA.cu
         SphericalHarmonicsCUDA.cu
 )
 

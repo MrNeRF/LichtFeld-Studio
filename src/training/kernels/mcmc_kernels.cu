@@ -249,34 +249,6 @@ namespace lfs::training::mcmc {
         means[idx_3d + 2] += noise_factor * transformed_noise.z;
     }
 
-    __global__ void __launch_bounds__(256, 6) add_noise_kernel(
-        const float* __restrict__ raw_opacities,
-        const float* __restrict__ raw_scales,
-        const float* __restrict__ raw_quats,
-        const float* __restrict__ noise,
-        float* __restrict__ means,
-        const bool* __restrict__ frozen_mask,
-        size_t frozen_mask_size,
-        float current_lr,
-        size_t N) {
-
-        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
-        if (idx >= N)
-            return;
-        if (frozen_mask != nullptr && idx < frozen_mask_size && frozen_mask[idx])
-            return;
-
-        // Opacity gate first: exits after 1 coalesced float load when noise_factor == 0.
-        const float noise_factor = compute_noise_factor(raw_opacities, idx, current_lr);
-        if (noise_factor == 0.0f)
-            return;
-
-        const size_t idx_3d = 3 * idx;
-        apply_noise_to_mean_with_factor(
-            raw_scales, raw_quats, means, idx, noise_factor,
-            noise[idx_3d], noise[idx_3d + 1], noise[idx_3d + 2]);
-    }
-
     __global__ void __launch_bounds__(256, 6) inject_noise_kernel(
         const float* __restrict__ raw_opacities,
         const float* __restrict__ raw_scales,
@@ -308,40 +280,6 @@ namespace lfs::training::mcmc {
         apply_noise_to_mean_with_factor(
             raw_scales, raw_quats, means, idx, noise_factor,
             n.x, n.y, n.z);
-    }
-
-    void launch_add_noise_kernel(
-        const float* raw_opacities,
-        const float* raw_scales,
-        const float* raw_quats,
-        const float* noise,
-        float* means,
-        const bool* frozen_mask,
-        size_t frozen_mask_size,
-        float current_lr,
-        size_t N,
-        void* stream) {
-
-        if (N == 0 || current_lr == 0.0f) {
-            return;
-        }
-
-        dim3 threads(256);
-        dim3 grid((N + threads.x - 1) / threads.x);
-
-        cudaStream_t cuda_stream = resolve_stream(stream);
-
-        add_noise_kernel<<<grid, threads, 0, cuda_stream>>>(
-            raw_opacities,
-            raw_scales,
-            raw_quats,
-            noise,
-            means,
-            frozen_mask,
-            frozen_mask_size,
-            current_lr,
-            N);
-        LFS_CUDA_LAUNCH_CHECK(cuda_stream, "training.mcmc.add_noise");
     }
 
     void launch_inject_noise_kernel(

@@ -586,35 +586,6 @@ namespace lfs::training::kernels {
     // grad_rgb kernels: 16x16 threads, one pixel each.
     constexpr int kBwdThreads = 16;
 
-    __device__ __forceinline__ void fill_trilinear_corners(
-        int cx[8], int cy[8], int cz[8],
-        const int x0, const int x1, const int y0, const int y1, const int z0, const int z1) {
-        cx[0] = x0;
-        cx[1] = x1;
-        cx[2] = x0;
-        cx[3] = x1;
-        cx[4] = x0;
-        cx[5] = x1;
-        cx[6] = x0;
-        cx[7] = x1;
-        cy[0] = y0;
-        cy[1] = y0;
-        cy[2] = y1;
-        cy[3] = y1;
-        cy[4] = y0;
-        cy[5] = y0;
-        cy[6] = y1;
-        cy[7] = y1;
-        cz[0] = z0;
-        cz[1] = z0;
-        cz[2] = z0;
-        cz[3] = z0;
-        cz[4] = z1;
-        cz[5] = z1;
-        cz[6] = z1;
-        cz[7] = z1;
-    }
-
     // Grid gradient, shared by the affine (12 coefficients) and the exposure-chroma (9) kernels.
     //
     // A block covers kGradTileX x kGradTileY pixels, one warp per pixel row, 32 pixels at a time. Each lane computes
@@ -1713,106 +1684,6 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.adam_update");
     }
 
-    __global__ void bilateral_grid_scale_moments_kernel(
-        float* __restrict__ exp_avg,
-        float* __restrict__ exp_avg_sq,
-        const int num_elements,
-        const float scale_avg,
-        const float scale_avg_sq) {
-
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= num_elements)
-            return;
-        exp_avg[idx] *= scale_avg;
-        exp_avg_sq[idx] *= scale_avg_sq;
-    }
-
-    void launch_bilateral_grid_scale_moments(
-        float* exp_avg, float* exp_avg_sq, int num_elements,
-        float scale_avg, float scale_avg_sq,
-        cudaStream_t stream) {
-        if (num_elements <= 0)
-            return;
-        stream = resolve_stream(stream);
-
-        const int blocks = (num_elements + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_scale_moments_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            exp_avg, exp_avg_sq, num_elements, scale_avg, scale_avg_sq);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.scale_moments");
-    }
-
-    // Gradient accumulation kernel
-    __global__ void bilateral_grid_accumulate_grad_kernel(
-        float* __restrict__ dst,
-        const float* __restrict__ src,
-        const int num_elements) {
-
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= num_elements)
-            return;
-        dst[idx] += src[idx];
-    }
-
-    void launch_bilateral_grid_accumulate_grad(
-        float* dst, const float* src, int num_elements,
-        cudaStream_t stream) {
-        stream = resolve_stream(stream);
-
-        const int blocks = (num_elements + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_accumulate_grad_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            dst, src, num_elements);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.accumulate_grad");
-    }
-
-    // Initialize 3x4 affine identity: channels 0,5,10 = 1.0 (diagonal)
-    __global__ void bilateral_grid_init_identity_kernel(
-        float* __restrict__ grids,
-        const int num_cells,
-        const int num_elements) {
-
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        if (idx >= num_elements)
-            return;
-
-        const int ci = (idx / num_cells) % 12;
-        const float val = (ci == 0 || ci == 5 || ci == 10) ? 1.0f : 0.0f;
-        grids[idx] = val;
-    }
-
-    __global__ void bilateral_grid_project_mean_kernel(
-        float* __restrict__ grids,
-        const float* __restrict__ mean,
-        const float* __restrict__ identity,
-        const int N, const int C, const int spatial, const int per_image) {
-
-        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        const int total = N * C * spatial;
-        if (idx >= total)
-            return;
-
-        int tmp = idx;
-        tmp /= spatial;
-        const int ci = tmp % C;
-        tmp /= C;
-        const int ni = tmp;
-        const float m = per_image ? mean[ni * C + ci] : mean[ci];
-        grids[idx] += identity[ci] - m;
-    }
-
-    void launch_bilateral_grid_project_mean(
-        float* grids, const float* mean, const float* identity,
-        int N, int C, int L, int H, int W, int per_image,
-        cudaStream_t stream) {
-        assert(N > 0 && C > 0 && L > 0 && H > 0 && W > 0);
-        stream = resolve_stream(stream);
-        const int spatial = L * H * W;
-        const int total = N * C * spatial;
-        const int blocks = (total + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        bilateral_grid_project_mean_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
-            grids, mean, identity, N, C, spatial, per_image);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.project_mean");
-    }
-
     // One block per channel: reduces spatial mean in smem and shifts the slice in-place.
     __global__ void bilateral_grid_project_slice_in_place_kernel(
         float* __restrict__ grid_slice,
@@ -1889,21 +1760,6 @@ namespace lfs::training::kernels {
         bilateral_grid_update_shared_offset_kernel<<<blocks, BLOCK_SIZE, 0, stream>>>(
             channel_sum, shared_offset, identity, mean_old, mean_new, C, spatial, inv_n_spatial);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.update_shared_offset");
-    }
-
-    void launch_bilateral_grid_init_identity(
-        float* grids, int N, int L, int H, int W,
-        cudaStream_t stream) {
-        stream = resolve_stream(stream);
-
-        const int num_cells = L * H * W;
-        const int num_elements = N * 12 * num_cells;
-        const int threads = BLOCK_SIZE;
-        const int blocks = (num_elements + threads - 1) / threads;
-
-        bilateral_grid_init_identity_kernel<<<blocks, threads, 0, stream>>>(
-            grids, num_cells, num_elements);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.bilateral.init_identity");
     }
 
 } // namespace lfs::training::kernels

@@ -934,16 +934,6 @@ namespace lfs::training {
         bool shutdown_ = false;
     };
 
-    template <typename SamplerType = RandomSampler>
-    inline auto create_pipelined_dataloader(std::shared_ptr<CameraDataset> dataset,
-                                            lfs::io::PipelinedLoaderConfig config = {},
-                                            PipelinedAuxiliaryImageConfig aux_config = {},
-                                            std::optional<std::uint64_t> sampler_seed = std::nullopt) {
-        const size_t dataset_size = dataset->size();
-        return std::make_unique<PipelinedDataLoader<SamplerType>>(
-            dataset, SamplerType(dataset_size, sampler_seed), config, aux_config);
-    }
-
     // For each drawn dataset index (every index when `drawn` is empty), how many of the drawn views
     // show the same photograph: 1 unless the photograph is split into several views.
     inline std::vector<size_t> photograph_view_counts(const CameraDataset& dataset, std::span<const size_t> drawn = {}) {

@@ -253,15 +253,6 @@ namespace lfs::training {
             make_fresh();
         }
 
-        [[nodiscard]] bool has_zero_dimension(const lfs::core::TensorShape& shape) {
-            for (size_t i = 0; i < shape.rank(); ++i) {
-                if (shape[i] == 0) {
-                    return true;
-                }
-            }
-            return false;
-        }
-
         [[nodiscard]] size_t deleted_mask_capacity(
             const lfs::core::SplatData& splat_data,
             const lfs::core::Tensor& free_mask) {
@@ -2840,22 +2831,6 @@ namespace lfs::training {
             return free_region.logical_and(frozen_mask.logical_not()).count_nonzero();
         }
         return free_region.count_nonzero();
-    }
-
-    lfs::core::Tensor MRNF::get_active_indices() const {
-        const size_t current_size = static_cast<size_t>(_splat_data->size());
-        if (current_size == 0) {
-            return {};
-        }
-
-        if (!_free_mask.is_valid() || free_count() == 0) {
-            auto all_active = lfs::core::Tensor::ones_bool({current_size}, _splat_data->means().device());
-            return all_active.nonzero().squeeze(-1);
-        }
-
-        auto active_region = _free_mask.slice(0, 0, current_size);
-        auto is_active = active_region.logical_not();
-        return is_active.nonzero().squeeze(-1);
     }
 
     void MRNF::mark_as_free(const lfs::core::Tensor& indices) {
