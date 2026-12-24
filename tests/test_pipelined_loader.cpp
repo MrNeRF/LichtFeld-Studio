@@ -1450,3 +1450,308 @@ TEST(PipelinedLoaderSampler, DifferentFramesWithDifferentInputOrdersYieldSameCam
         }
     }
 }
+
+TEST_F(PipelinedImageLoaderTest, DecodedU8HostCacheEpoch2HitIsBitExactAndSkipsRedecode) {
+    for (const bool use_gpu_decode : {true, false}) {
+        SCOPED_TRACE(::testing::Message() << "use_gpu_jpeg_decode=" << use_gpu_decode);
+        auto settings = config();
+        settings.use_gpu_jpeg_decode = use_gpu_decode;
+        settings.max_decoded_cache_bytes = 32ULL << 20;
+        settings.enable_decoded_u8_cache = true;
+        PipelinedImageLoader loader(settings);
+
+        auto input = request(0, 0, false);
+        input.params.resize_factor = 1;
+        input.params.max_width = 0;
+        input.params.output_uint8 = true;
+
+        loader.prefetch({input});
+        const auto epoch1 = loader.get();
+        ASSERT_TRUE(epoch1.error.empty()) << epoch1.error;
+        ASSERT_TRUE(epoch1.tensor.is_valid());
+        ASSERT_EQ(epoch1.tensor.dtype(), DataType::UInt8);
+        ASSERT_EQ(epoch1.tensor.shape().rank(), 3u);
+        ASSERT_EQ(epoch1.tensor.shape()[0], 3u);
+
+        const auto epoch1_bytes = epoch1.tensor.cpu().contiguous().to_vector_uint8();
+        const auto after_epoch1 = loader.get_stats();
+        ASSERT_GT(after_epoch1.decoded_u8_cache_cap_bytes, 0u);
+        EXPECT_EQ(after_epoch1.decoded_u8_cache_entries, 1u);
+        EXPECT_EQ(after_epoch1.decoded_u8_cache_bytes, epoch1_bytes.size());
+        EXPECT_EQ(after_epoch1.decoded_u8_cache_hits, 0u);
+
+        for (size_t repeat = 1; repeat <= 2; ++repeat) {
+            input.sequence_id = repeat;
+            loader.prefetch({input});
+            const auto hit = loader.get();
+            ASSERT_TRUE(hit.error.empty()) << hit.error;
+            ASSERT_EQ(hit.tensor.shape(), epoch1.tensor.shape());
+            ASSERT_EQ(hit.tensor.dtype(), DataType::UInt8);
+            const auto hit_bytes = hit.tensor.cpu().contiguous().to_vector_uint8();
+            EXPECT_EQ(hit_bytes, epoch1_bytes) << "repeat=" << repeat;
+        }
+
+        const auto after_repeats = loader.get_stats();
+        EXPECT_EQ(after_repeats.decoded_u8_cache_hits, 2u);
+        EXPECT_EQ(after_repeats.decoded_u8_cache_entries, 1u);
+        EXPECT_EQ(after_repeats.decoded_u8_cache_bytes, epoch1_bytes.size());
+        EXPECT_EQ(after_repeats.gpu_jpeg_batch_decodes, after_epoch1.gpu_jpeg_batch_decodes);
+        EXPECT_EQ(after_repeats.cpu_decode_calls, after_epoch1.cpu_decode_calls);
+
+        const auto immediate = loader.load_image_immediate(input.path, input.params);
+        ASSERT_TRUE(immediate.is_valid());
+        ASSERT_EQ(immediate.dtype(), DataType::UInt8);
+        ASSERT_EQ(immediate.shape(), epoch1.tensor.shape());
+        EXPECT_EQ(immediate.cpu().contiguous().to_vector_uint8(), epoch1_bytes);
+        EXPECT_EQ(loader.get_stats().decoded_u8_cache_hits, 3u);
+
+        loader.clear();
+        const auto cleared = loader.get_stats();
+        EXPECT_EQ(cleared.decoded_u8_cache_entries, 0u);
+        EXPECT_EQ(cleared.decoded_u8_cache_bytes, 0u);
+    }
+}
+
+TEST_F(PipelinedImageLoaderTest, DecodedU8HostCacheStrictlyObeysByteBudgetCapAndFallsBackGracefully) {
+    constexpr int WIDTH = 64;
+    constexpr int HEIGHT = 48;
+    constexpr size_t FRAME_BYTES = static_cast<size_t>(WIDTH) * HEIGHT * 3;
+    const lfs::test::licht::TemporaryDirectory temp("lfs-decoded-u8-cap");
+
+    std::array<std::filesystem::path, 3> paths;
+    for (size_t idx = 0; idx < paths.size(); ++idx) {
+        paths[idx] = temp.path / std::format("view_{}.jpg", idx);
+        auto img = Tensor::empty({3, static_cast<size_t>(HEIGHT), static_cast<size_t>(WIDTH)},
+                                 Device::CPU, DataType::Float32);
+        auto* ptr = img.ptr<float>();
+        for (int c = 0; c < 3; ++c) {
+            for (int y = 0; y < HEIGHT; ++y) {
+                for (int x = 0; x < WIDTH; ++x) {
+                    const size_t pos = static_cast<size_t>(c * HEIGHT + y) * WIDTH + x;
+                    ptr[pos] = static_cast<float>(((x * (idx + 3) + y * (c + 2) + idx * 53) % 256)) / 255.0f;
+                }
+            }
+        }
+        save_image(paths[idx], img);
+    }
+
+    auto load_u8 = [](PipelinedImageLoader& loader, const size_t seq, const std::filesystem::path& path) {
+        ImageRequest req{};
+        req.sequence_id = seq;
+        req.path = path;
+        req.params.resize_factor = 1;
+        req.params.max_width = 0;
+        req.params.output_uint8 = true;
+        loader.prefetch({req});
+        auto ready = loader.get();
+        EXPECT_TRUE(ready.error.empty()) << ready.error;
+        EXPECT_EQ(ready.tensor.dtype(), DataType::UInt8);
+        return ready.tensor.cpu().contiguous().to_vector_uint8();
+    };
+
+    // Subtest A: tight cap holding strictly 1 frame forces LRU eviction while keeping bytes exact.
+    for (const bool use_gpu_decode : {true, false}) {
+        SCOPED_TRACE(::testing::Message() << "lru use_gpu_jpeg_decode=" << use_gpu_decode);
+        auto settings = config();
+        settings.use_gpu_jpeg_decode = use_gpu_decode;
+        settings.max_decoded_cache_bytes = FRAME_BYTES + FRAME_BYTES / 2;
+        PipelinedImageLoader loader(settings);
+        const size_t cap = loader.get_stats().decoded_u8_cache_cap_bytes;
+        ASSERT_LE(cap, settings.max_decoded_cache_bytes);
+        ASSERT_GE(cap, FRAME_BYTES);
+
+        const auto a1 = load_u8(loader, 0, paths[0]);
+        ASSERT_EQ(a1.size(), FRAME_BYTES);
+        auto st = loader.get_stats();
+        EXPECT_EQ(st.decoded_u8_cache_entries, 1u);
+        EXPECT_LE(st.decoded_u8_cache_bytes, cap);
+
+        const auto b1 = load_u8(loader, 1, paths[1]);
+        ASSERT_EQ(b1.size(), FRAME_BYTES);
+        st = loader.get_stats();
+        EXPECT_EQ(st.decoded_u8_cache_entries, 1u);
+        EXPECT_LE(st.decoded_u8_cache_bytes, cap);
+        EXPECT_GE(st.decoded_u8_cache_evictions, 1u);
+
+        // B is resident -> cache hit with bit-exact bytes.
+        const auto b2 = load_u8(loader, 2, paths[1]);
+        EXPECT_EQ(b2, b1);
+        st = loader.get_stats();
+        EXPECT_EQ(st.decoded_u8_cache_hits, 1u);
+        EXPECT_LE(st.decoded_u8_cache_bytes, cap);
+
+        // C evicts B; then A was evicted earlier and must cleanly fall back to decode with bit-exact bytes.
+        const auto c1 = load_u8(loader, 3, paths[2]);
+        ASSERT_EQ(c1.size(), FRAME_BYTES);
+        EXPECT_LE(loader.get_stats().decoded_u8_cache_bytes, cap);
+
+        const auto a2 = load_u8(loader, 4, paths[0]);
+        EXPECT_EQ(a2, a1);
+        st = loader.get_stats();
+        EXPECT_LE(st.decoded_u8_cache_bytes, cap);
+        EXPECT_EQ(st.decoded_u8_cache_entries, 1u);
+        EXPECT_GE(st.decoded_u8_cache_evictions, 3u);
+    }
+
+    // Subtest B: cap smaller than one frame gracefully bypasses caching and falls back to decode.
+    {
+        auto settings = config();
+        settings.max_decoded_cache_bytes = FRAME_BYTES - 1;
+        PipelinedImageLoader loader(settings);
+        const auto first = load_u8(loader, 0, paths[0]);
+        const auto second = load_u8(loader, 1, paths[0]);
+        EXPECT_EQ(first, second);
+        const auto st = loader.get_stats();
+        EXPECT_EQ(st.decoded_u8_cache_entries, 0u);
+        EXPECT_EQ(st.decoded_u8_cache_bytes, 0u);
+        EXPECT_EQ(st.decoded_u8_cache_hits, 0u);
+        EXPECT_GE(st.decoded_u8_cache_bypasses, 1u);
+    }
+
+    // Subtest C: explicit disable leaves decoded cache empty while preserving exact decodes.
+    {
+        auto settings = config();
+        settings.enable_decoded_u8_cache = false;
+        PipelinedImageLoader loader(settings);
+        const auto first = load_u8(loader, 0, paths[0]);
+        const auto second = load_u8(loader, 1, paths[0]);
+        EXPECT_EQ(first, second);
+        const auto st = loader.get_stats();
+        EXPECT_EQ(st.decoded_u8_cache_cap_bytes, 0u);
+        EXPECT_EQ(st.decoded_u8_cache_entries, 0u);
+        EXPECT_EQ(st.decoded_u8_cache_bytes, 0u);
+        EXPECT_EQ(st.decoded_u8_cache_hits, 0u);
+    }
+}
+
+TEST_F(PipelinedImageLoaderTest, DecodedU8HostCacheIsolatesResizeMaxWidthUndistortAndSkipFlags) {
+    constexpr int WIDTH = 64;
+    constexpr int HEIGHT = 48;
+    const lfs::test::licht::TemporaryDirectory temp("lfs-decoded-u8-keys");
+    const auto jpg_path = temp.path / "pattern.jpg";
+    {
+        auto img = Tensor::empty({3, static_cast<size_t>(HEIGHT), static_cast<size_t>(WIDTH)},
+                                 Device::CPU, DataType::Float32);
+        auto* ptr = img.ptr<float>();
+        for (int c = 0; c < 3; ++c) {
+            for (int y = 0; y < HEIGHT; ++y) {
+                for (int x = 0; x < WIDTH; ++x) {
+                    const size_t pos = static_cast<size_t>(c * HEIGHT + y) * WIDTH + x;
+                    const float checker = ((x / 4 + y / 4) % 2 == 0) ? 0.85f : 0.15f;
+                    ptr[pos] = std::clamp(0.5f * checker + 0.5f * static_cast<float>(x + c * 17) / WIDTH, 0.0f, 1.0f);
+                }
+            }
+        }
+        save_image(jpg_path, img);
+    }
+
+    UndistortParams undistort{};
+    undistort.src_width = undistort.dst_width = WIDTH;
+    undistort.src_height = undistort.dst_height = HEIGHT;
+    undistort.src_fx = undistort.dst_fx = 55.0f;
+    undistort.src_fy = undistort.dst_fy = 55.0f;
+    undistort.src_cx = undistort.dst_cx = WIDTH / 2.0f;
+    undistort.src_cy = undistort.dst_cy = HEIGHT / 2.0f;
+    undistort.model_type = CameraModelType::PINHOLE;
+    undistort.distortion[0] = 0.18f;
+    undistort.num_distortion = 1;
+
+    for (const bool use_gpu_decode : {true, false}) {
+        SCOPED_TRACE(::testing::Message() << "keys use_gpu_jpeg_decode=" << use_gpu_decode);
+        auto settings = config();
+        settings.use_gpu_jpeg_decode = use_gpu_decode;
+        settings.max_decoded_cache_bytes = 32ULL << 20;
+        PipelinedImageLoader loader(settings);
+
+        size_t seq = 0;
+        auto load_req = [&](const LoadParams& params) {
+            ImageRequest req{};
+            req.sequence_id = seq++;
+            req.path = jpg_path;
+            req.params = params;
+            req.undistort = params.undistort;
+            loader.prefetch({req});
+            auto ready = loader.get();
+            EXPECT_TRUE(ready.error.empty()) << ready.error;
+            return ready.tensor;
+        };
+
+        LoadParams p_orig{};
+        p_orig.resize_factor = 1;
+        p_orig.max_width = 0;
+        p_orig.output_uint8 = true;
+
+        LoadParams p_rf2 = p_orig;
+        p_rf2.resize_factor = 2;
+
+        LoadParams p_mw40 = p_orig;
+        p_mw40.max_width = 40;
+
+        LoadParams p_undist = p_orig;
+        p_undist.undistort = &undistort;
+
+        LoadParams p_float = p_orig;
+        p_float.output_uint8 = false;
+
+        // Prime and hit each distinct uint8 key across multiple passes (GPU derived paths populate on pass 2, hit on pass 3).
+        const auto orig_1 = load_req(p_orig);
+        const auto orig_2 = load_req(p_orig);
+        ASSERT_EQ(orig_1.shape(), TensorShape({3, HEIGHT, WIDTH}));
+        EXPECT_EQ(orig_2.cpu().contiguous().to_vector_uint8(),
+                  orig_1.cpu().contiguous().to_vector_uint8());
+
+        const auto rf2_1 = load_req(p_rf2);
+        const auto rf2_2 = load_req(p_rf2);
+        const auto rf2_3 = load_req(p_rf2);
+        ASSERT_EQ(rf2_1.shape(), TensorShape({3, HEIGHT / 2, WIDTH / 2}));
+        EXPECT_EQ(rf2_3.shape(), rf2_2.shape());
+        EXPECT_EQ(rf2_3.cpu().contiguous().to_vector_uint8(),
+                  rf2_2.cpu().contiguous().to_vector_uint8());
+
+        const auto mw40_1 = load_req(p_mw40);
+        const auto mw40_2 = load_req(p_mw40);
+        const auto mw40_3 = load_req(p_mw40);
+        EXPECT_LE(std::max(mw40_1.shape()[1], mw40_1.shape()[2]), 40u);
+        EXPECT_NE(mw40_1.shape(), rf2_1.shape());
+        EXPECT_EQ(mw40_3.cpu().contiguous().to_vector_uint8(),
+                  mw40_2.cpu().contiguous().to_vector_uint8());
+
+        const auto undist_1 = load_req(p_undist);
+        const auto undist_2 = load_req(p_undist);
+        const auto undist_3 = load_req(p_undist);
+        ASSERT_EQ(undist_1.shape(), orig_1.shape());
+        EXPECT_NE(undist_2.cpu().contiguous().to_vector_uint8(),
+                  orig_1.cpu().contiguous().to_vector_uint8());
+        EXPECT_EQ(undist_3.cpu().contiguous().to_vector_uint8(),
+                  undist_2.cpu().contiguous().to_vector_uint8());
+
+        // Float32 request sharing the original path/resize must stay Float32 and never collide with cached uint8.
+        const auto f32_tensor = load_req(p_float);
+        ASSERT_EQ(f32_tensor.dtype(), DataType::Float32);
+        ASSERT_EQ(f32_tensor.shape(), orig_1.shape());
+
+        // Distinct uint8 keys must coexist independently without cross-key contamination.
+        const auto st = loader.get_stats();
+        EXPECT_EQ(st.decoded_u8_cache_entries, 4u);
+        EXPECT_GE(st.decoded_u8_cache_hits, 4u);
+
+        // Re-fetching original after other keys still yields exact original bytes.
+        const auto orig_again = load_req(p_orig);
+        EXPECT_EQ(orig_again.cpu().contiguous().to_vector_uint8(),
+                  orig_1.cpu().contiguous().to_vector_uint8());
+
+        // skip_blob_cache bypasses the decoded uint8 cache without recording a hit.
+        const size_t hits_before_skip = loader.get_stats().decoded_u8_cache_hits;
+        LoadParams p_skip = p_orig;
+        p_skip.skip_blob_cache = true;
+        const auto skipped = load_req(p_skip);
+        EXPECT_EQ(skipped.cpu().contiguous().to_vector_uint8(),
+                  orig_1.cpu().contiguous().to_vector_uint8());
+        EXPECT_EQ(loader.get_stats().decoded_u8_cache_hits, hits_before_skip);
+
+        // clear() invalidates all decoded entries cleanly.
+        loader.clear();
+        EXPECT_EQ(loader.get_stats().decoded_u8_cache_entries, 0u);
+        EXPECT_EQ(loader.get_stats().decoded_u8_cache_bytes, 0u);
+    }
+}
