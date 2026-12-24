@@ -513,16 +513,7 @@ namespace fast_lfs::rasterization {
     };
     static_assert(sizeof(PackedMeanBBox) == 16, "PackedMeanBBox must be 128-bit");
 
-    // Legacy combined record retained for direct-kernel unit tests.
-    struct alignas(16) ProjectedRecord {
-        PackedMeanBBox geometry;
-        float4 conic_opacity;
-        float4 color;
-    };
-    static_assert(sizeof(ProjectedRecord) == 48);
-    static_assert(alignof(ProjectedRecord) == 16);
-
-    // Split cold attributes paired with PackedMeanBBox[V]:
+    // Cold attributes paired with PackedMeanBBox[V]:
     // conic_opacity (16B) + color_depth (16B: RGB in .xyz, view depth in .w).
     // Blend tests PackedMeanBBox (16B) for sub-tile overlap before fetching this 32B sector.
     struct alignas(16) ProjectedAttrs {
@@ -572,14 +563,12 @@ namespace fast_lfs::rasterization {
         ScanHeader* scan_header;
         std::uint64_t* scan_tiles;
         uint* depth_keys;
-        float* depths;
         float3* depth_planes;
         // Per-visible tile counts and their inclusive scan. The instance total is
         // checked against INT_MAX before the scan, so 32 bits cannot overflow.
         uint* n_touched_tiles;
         uint* offset;
         ushort4* screen_bounds;
-        ProjectedRecord* projected;
         PackedMeanBBox* projected_geometry;
         ProjectedAttrs* projected_attrs;
         FastGSForwardStatus* forward_status;

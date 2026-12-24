@@ -46,7 +46,6 @@ namespace lfs::training {
         float* means2d_ptr = nullptr;        // [C, N, 2]
         float* depths_ptr = nullptr;         // [C, N]
         float* colors_ptr = nullptr;         // [C, N, channels]
-        float* dirs_ptr = nullptr;           // [C, N, 3]
         int32_t* tile_offsets_ptr = nullptr; // [C, tile_height, tile_width]
         int32_t* last_ids_ptr = nullptr;     // [C, H, W]
         float* compensations_ptr = nullptr;  // [C, N] or nullptr
@@ -56,7 +55,6 @@ namespace lfs::training {
         // Borrowed from the gsplat TLS VMM intersection cache (do NOT free).
         // Valid from forward through backward on this thread; released by the
         // cache release hook or at thread shutdown.
-        int64_t* isect_ids_ptr = nullptr;
         int32_t* flatten_ids_ptr = nullptr;
         int64_t n_isects = 0;
         std::vector<gsplat_lfs::TileBatch> batches;
@@ -122,7 +120,6 @@ namespace lfs::training {
         // Adaptive macro-bin tuner correlation token (0 = not tracked).
         uint64_t tuner_token = 0;
         uint32_t tuner_requested_tile_size = 0;
-        bool tuner_exact_sort_capacity = false;
 
         // Tile-based training (0 = full image)
         int render_tile_x_offset = 0;

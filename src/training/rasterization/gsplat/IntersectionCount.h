@@ -5,7 +5,6 @@
 
 #include "core/error.hpp"
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -48,13 +47,6 @@ namespace gsplat_lfs {
                 visible, n_elements, n_isects),
             .detection = LFS_SOURCE_SITE_CURRENT(),
         }));
-    }
-
-    // VMM rounds physical capacity up; keep sentinel padding representable in
-    // signed offsets AND within this batch budget. The caller subdivides ranges
-    // above budget and replays undersized speculative fills before accepting them.
-    inline constexpr size_t intersection_sort_capacity(const size_t capacity, const size_t batch_budget) {
-        return std::min({capacity, batch_budget, static_cast<size_t>(kMaxIntersectionCount)});
     }
 
 } // namespace gsplat_lfs

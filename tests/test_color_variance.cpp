@@ -49,8 +49,9 @@ namespace {
     // expected color C = sum P(i) c_i / sum P(i) of the same fragments, P(i) = T_i alpha_i, and
     // evaluates sum P(i) |c_i - C|^2 directly; no backward recurrence is used. C is recomputed from
     // the parameters, so finite differences of this function include its dependence on them.
+    // The photometric loss composites bg_image ([3, height, width]), or without one a fixed color.
     double reference(const Scene& scene, double weight, bool photometric = false,
-                     const std::vector<float>& pixel_weight = {}) {
+                     const std::vector<float>& pixel_weight = {}, const std::vector<float>& bg_image = {}) {
         struct Primitive {
             double x, y, a, b, c, opacity;
             std::array<double, 3> color;
@@ -122,8 +123,10 @@ namespace {
                     }
                 }
                 if (photometric) {
-                    for (int ch = 0; ch < 3; ++ch)
-                        loss += 0.002 * (ch + 1) * (image[ch] + T * (0.1 + ch * 0.2));
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const double background = bg_image.empty() ? 0.1 + ch * 0.2 : bg_image[ch * pixels + pix];
+                        loss += 0.002 * (ch + 1) * (image[ch] + T * background);
+                    }
                 }
             }
         }
@@ -215,7 +218,8 @@ namespace {
     // kernel holds the expected color fixed while the reference recomputes it for every step,
     // so agreement shows that holding it fixed gives the exact gradient.
     void expect_reference_gradients(Scene scene, const Capture& actual, const bool photo,
-                                    const std::vector<float>& pixel_weight = {}) {
+                                    const std::vector<float>& pixel_weight = {},
+                                    const std::vector<float>& bg_image = {}) {
         std::array<std::vector<float>*, 6> parameters{&scene.means, &scene.scales, &scene.rotations,
                                                       &scene.opacity, &scene.sh0, &scene.shN};
         for (size_t k = 0; k < parameters.size(); ++k) {
@@ -224,10 +228,10 @@ namespace {
                 auto& value = (*parameters[k])[i];
                 const float old = value;
                 value = old + 1e-4f;
-                const double plus = reference(scene, 0.7, photo, pixel_weight);
+                const double plus = reference(scene, 0.7, photo, pixel_weight, bg_image);
                 const float step_plus = value;
                 value = old - 1e-4f;
-                const double minus = reference(scene, 0.7, photo, pixel_weight);
+                const double minus = reference(scene, 0.7, photo, pixel_weight, bg_image);
                 const float step_minus = value;
                 value = old;
                 const double expected = (plus - minus) / (step_plus - step_minus);
@@ -280,13 +284,26 @@ namespace {
                 EXPECT_NEAR(unweighted.gradients[k][j], photometric.gradients[k][j], 1e-7);
     }
 
+    Background image_background() {
+        Background background{.color = {0.9f, 0.0f, 0.7f}};
+        background.image.resize(3 * pixels);
+        for (size_t i = 0; i < background.image.size(); ++i)
+            background.image[i] = static_cast<float>((i * 37 + 19) % 256) / 255.0f;
+        return background;
+    }
+
+    // The blend backward takes dL/dalpha of the composited background from the same pixel and channel.
+    TEST_F(ColorVarianceCuda, BackgroundImageEntersThePhotometricGradientPerPixel) {
+        const Scene scene;
+        const auto background = image_background();
+        const auto actual = capture(scene, 0.7f, true, {}, background);
+        expect_reference_gradients(scene, actual, true, {}, background.image);
+    }
+
     // The expected color leaves the background out, whether it is a color or an image.
     TEST_F(ColorVarianceCuda, BackgroundDoesNotChangeTheLoss) {
         const auto plain = capture(Scene{});
-        Background image{.color = {0.9f, 0.0f, 0.7f}};
-        image.image.resize(3 * pixels);
-        for (size_t i = 0; i < image.image.size(); ++i)
-            image.image[i] = static_cast<float>((i * 37 + 19) % 256) / 255.0f;
+        const auto image = image_background();
         for (const auto& background : {Background{.color = {0.9f, 0.0f, 0.7f}}, image}) {
             SCOPED_TRACE(::testing::Message() << "image=" << !background.image.empty());
             const auto other = capture(Scene{}, 0.7f, false, {}, background);

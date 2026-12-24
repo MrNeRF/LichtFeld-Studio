@@ -10,13 +10,6 @@
 #include <cuda_runtime.h>
 
 // Matrix Types (row-major storage)
-struct float2x2 {
-    float m[4];
-
-    __device__ __forceinline__ float& operator()(int row, int col) { return m[row * 2 + col]; }
-    __device__ __forceinline__ const float& operator()(int row, int col) const { return m[row * 2 + col]; }
-};
-
 struct float3x3 {
     float m[9];
 
@@ -82,10 +75,6 @@ __device__ __forceinline__ float3 ppisp_cross(const float3& a, const float3& b) 
 }
 
 // Matrix-vector multiplication
-__device__ __forceinline__ float2 operator*(const float2x2& mat, const float2& v) {
-    return make_float2(__fmaf_rn(mat.m[0], v.x, mat.m[1] * v.y), __fmaf_rn(mat.m[2], v.x, mat.m[3] * v.y));
-}
-
 __device__ __forceinline__ float3 operator*(const float3x3& mat, const float3& v) {
     return make_float3(__fmaf_rn(mat.m[0], v.x, __fmaf_rn(mat.m[1], v.y, mat.m[2] * v.z)),
                        __fmaf_rn(mat.m[3], v.x, __fmaf_rn(mat.m[4], v.y, mat.m[5] * v.z)),

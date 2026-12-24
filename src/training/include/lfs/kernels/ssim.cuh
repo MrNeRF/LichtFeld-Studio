@@ -488,8 +488,6 @@ namespace lfs::training::kernels {
 
         [[nodiscard]] FusedL1SSIMWorkspace& fused() { return fused_; }
         [[nodiscard]] const FusedL1SSIMWorkspace& fused() const { return fused_; }
-        [[nodiscard]] SSIMWorkspace& pure_ssim() { return pure_ssim_; }
-        [[nodiscard]] const SSIMWorkspace& pure_ssim() const { return pure_ssim_; }
         [[nodiscard]] DecoupledFusedL1SSIMWorkspace& decoupled() { return decoupled_; }
         [[nodiscard]] const DecoupledFusedL1SSIMWorkspace& decoupled() const { return decoupled_; }
         [[nodiscard]] MaskedFusedL1SSIMWorkspace& masked_fused() { return masked_fused_; }

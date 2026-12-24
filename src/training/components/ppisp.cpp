@@ -1168,68 +1168,6 @@ namespace lfs::training {
         return ctrl_bwd_output_.reshape({1, 9});
     }
 
-    lfs::core::Tensor PPISP::reg_loss_gpu() {
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        if (vig_reg_loss_.stream() != stream)
-            vig_reg_loss_.set_stream(stream);
-        float* const loss = vig_reg_loss_.ptr<float>();
-        LFS_CUDA_CHECK(cudaMemsetAsync(loss, 0, sizeof(float), stream));
-
-        if (config_.exposure_mean > 0.0f || config_.color_mean > 0.0f) {
-            exposure_params_.sync_to_stream(stream);
-            color_params_.sync_to_stream(stream);
-            kernels::launch_ppisp_frame_mean_reg(exposure_params_.ptr<float>(), color_params_.ptr<float>(), nullptr,
-                                                 nullptr, loss, num_frames_, config_.exposure_mean,
-                                                 config_.color_mean, stream);
-        }
-        if (vignetting_steps()) {
-            vignetting_params_.sync_to_stream(stream);
-            kernels::launch_ppisp_vignetting_reg(
-                vignetting_params_.ptr<float>(), nullptr, loss, num_cameras_, config_.vig_center, config_.vig_channel,
-                config_.vig_non_pos, kVignettingMagnitudeRatio * config_.vig_non_pos, stream,
-                vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f);
-        }
-        if (config_.train_crf && config_.crf_channel > 0.0f) {
-            crf_params_.sync_to_stream(stream);
-            kernels::launch_ppisp_crf_reg(crf_params_.ptr<float>(), nullptr, loss, num_cameras_, config_.crf_channel,
-                                          stream);
-        }
-        return vig_reg_loss_;
-    }
-
-    void PPISP::reg_backward() {
-        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
-        const auto rehome = [stream](lfs::core::Tensor& grad) {
-            if (grad.stream() != stream)
-                grad.set_stream(stream);
-        };
-
-        if (config_.exposure_mean > 0.0f || config_.color_mean > 0.0f) {
-            exposure_params_.sync_to_stream(stream);
-            color_params_.sync_to_stream(stream);
-            rehome(exposure_grad_);
-            rehome(color_grad_);
-            kernels::launch_ppisp_frame_mean_reg(exposure_params_.ptr<float>(), color_params_.ptr<float>(),
-                                                 exposure_grad_.ptr<float>(), color_grad_.ptr<float>(), nullptr,
-                                                 num_frames_, config_.exposure_mean, config_.color_mean, stream);
-        }
-        if (vignetting_steps()) {
-            vignetting_params_.sync_to_stream(stream);
-            rehome(vignetting_grad_);
-            kernels::launch_ppisp_vignetting_reg(
-                vignetting_params_.ptr<float>(), vignetting_grad_.ptr<float>(), nullptr, num_cameras_,
-                config_.vig_center, config_.vig_channel, config_.vig_non_pos,
-                kVignettingMagnitudeRatio * config_.vig_non_pos, stream,
-                vig_radius_weighted_reg_ ? vig_bound_r2_ : 0.0f);
-        }
-        if (config_.train_crf && config_.crf_channel > 0.0f) {
-            crf_params_.sync_to_stream(stream);
-            rehome(crf_grad_);
-            kernels::launch_ppisp_crf_reg(crf_params_.ptr<float>(), crf_grad_.ptr<float>(), nullptr, num_cameras_,
-                                          config_.crf_channel, stream);
-        }
-    }
-
     lfs::core::Tensor PPISP::reg_forward_and_backward(const bool need_loss) {
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         const auto rehome = [stream](lfs::core::Tensor& t) {

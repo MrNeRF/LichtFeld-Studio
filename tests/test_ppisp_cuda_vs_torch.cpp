@@ -201,10 +201,7 @@ const torch::Tensor COLOR_PINV_BLOCK_DIAG = torch::tensor({
     torch::Tensor runCudaForward(const TestParams& p, const torch::Tensor& rgb_in, const int height, const int width,
                                  const int camera_idx, const int frame_idx) {
         auto rgb_out = torch::empty_like(rgb_in);
-        lfs::training::kernels::launch_ppisp_forward_chw(
-            p.exposure.data_ptr<float>(), p.vignetting.data_ptr<float>(), p.color.data_ptr<float>(),
-            p.crf.data_ptr<float>(), rgb_in.data_ptr<float>(), rgb_out.data_ptr<float>(), height, width,
-            static_cast<int>(p.vignetting.size(0)), static_cast<int>(p.exposure.size(0)), camera_idx, frame_idx, nullptr);
+        lfs::training::kernels::launch_ppisp_forward_chw_region(p.exposure.data_ptr<float>(), p.vignetting.data_ptr<float>(), p.color.data_ptr<float>(), p.crf.data_ptr<float>(), rgb_in.data_ptr<float>(), rgb_out.data_ptr<float>(), height, width, 0, height, static_cast<int>(p.vignetting.size(0)), static_cast<int>(p.exposure.size(0)), camera_idx, frame_idx, nullptr);
         cudaDeviceSynchronize();
         return rgb_out;
     }
@@ -503,9 +500,14 @@ const torch::Tensor COLOR_PINV_BLOCK_DIAG = torch::tensor({
         auto grad = torch::tensor(
             {std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}, GPU_F32);
 
-        lfs::training::kernels::launch_ppisp_adam_update(
-            params.data_ptr<float>(), exp_avg.data_ptr<float>(), exp_avg_sq.data_ptr<float>(),
-            grad.data_ptr<float>(), 2, 1.0e-3f, 0.9f, 0.999f, 10.0f, 10.0f, 1.0e-8f, nullptr);
+        const lfs::training::kernels::PPISPAdamGroup group{
+            .params = params.data_ptr<float>(),
+            .exp_avg = exp_avg.data_ptr<float>(),
+            .exp_avg_sq = exp_avg_sq.data_ptr<float>(),
+            .grad = grad.data_ptr<float>(),
+            .n = 2};
+        lfs::training::kernels::launch_ppisp_adam_update_batched(
+            group, {}, {}, {}, 1.0e-3f, 0.9f, 0.999f, 10.0f, 10.0f, 1.0e-8f, nullptr);
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
         EXPECT_TRUE(torch::isfinite(params).all().item<bool>());

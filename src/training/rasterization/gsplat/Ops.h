@@ -18,19 +18,6 @@ namespace gsplat_lfs {
     // Spherical Harmonics
     //=========================================================================
 
-    void spherical_harmonics_swizzled_fwd(
-        uint32_t degrees_to_use,
-        uint32_t layout_degree,
-        const float* dirs,             // [..., 3] flattened
-        const float* sh0,              // [N, 1, 3] / [N, 3]
-        const float* sh_rest_swizzled, // FP32 swizzle, or q16 codes when bounds are supplied
-        const bool* masks,             // [...] optional (can be nullptr)
-        int64_t total_elements,        // total batch size
-        float* colors,                 // [..., 3] output (pre-allocated)
-        uint32_t color_stride = 3,
-        cudaStream_t stream = nullptr,
-        const float* sh_value_bounds = nullptr);
-
     // Optimizer gradients the SH backward adds into, instead of writing a
     // canonical [N, K, 3] buffer for a separate accumulate pass.
     struct ShGradientTarget {
@@ -39,78 +26,48 @@ namespace gsplat_lfs {
         uint32_t shN_slots = 0; // float4 slots per primitive of shN
     };
 
-    void spherical_harmonics_swizzled_bwd(
-        uint32_t K,
-        uint32_t degrees_to_use,
-        uint32_t layout_degree,
-        const float* dirs,             // [..., 3]
-        const float* sh0,              // [N, 1, 3] / [N, 3]
-        const float* sh_rest_swizzled, // FP32 swizzle, or q16 codes when bounds are supplied
-        const bool* masks,             // [...] optional
-        const float* v_colors,         // [..., 3] gradient
-        int64_t total_elements,
-        bool compute_v_dirs,
-        float* v_coeffs, // [..., K, 3] canonical output; unused with sh_grads
-        float* v_dirs,   // [..., 3] optional output
-        uint32_t color_stride = 3,
-        cudaStream_t stream = nullptr,
-        const float* sh_value_bounds = nullptr,
-        const ShGradientTarget& sh_grads = {});
-
     //=========================================================================
     // Tile Intersection
     //=========================================================================
 
     struct IntersectTileResult {
-        int32_t* tiles_per_gauss; // [C, N] - output buffer provided by caller
-        int64_t* isect_ids;       // [n_sort] sorted keys (sentinel-padded)
-        int32_t* flatten_ids;     // [n_sort] sorted ids (sentinel-padded)
-        int64_t n_isects;         // Exact count, including an over-budget count-only result
-        int32_t n_sort;           // Sorted key count (high-water capacity)
+        int32_t* flatten_ids = nullptr; // [n_sort] primitive ids by (tile, depth, id)
+        int64_t n_isects = 0;           // Exact count, including an over-budget count-only result
+        int32_t n_sort = 0;             // Emitted pairs: n_isects, or 0 when over budget
     };
 
     // An over-budget result has n_isects > 0 and n_sort == 0: subdivide whole
     // tiles before rendering. No partial list may be accepted.
-    // isect_ids / flatten_ids point into a thread-local grow-only cache.
-    // Do NOT cudaFree them; release via release_intersect_thread_local_cache()
+    // flatten_ids points into a thread-local grow-only cache.
+    // Do NOT cudaFree it; release via release_intersect_thread_local_cache()
     // only at thread/training shutdown.
     IntersectTileResult intersect_tile(
-        const float* means2d,        // [C, N, 2]
-        const int32_t* radii,        // [C, N, 2]
-        const float* depths,         // [C, N]
-        const int32_t* camera_ids,   // [nnz] optional (nullptr for dense)
-        const int32_t* gaussian_ids, // [nnz] optional (nullptr for dense)
-        uint32_t C,
+        const float* means2d, // [N, 2]
+        const int32_t* radii, // [N, 2]
+        const float* depths,  // [N]
         uint32_t N,
         uint32_t tile_size,
         uint32_t tile_width,
         uint32_t tile_height,
-        bool sort,
-        int32_t* tiles_per_gauss_out, // [C, N] pre-allocated output
+        int32_t* tiles_per_gauss_out, // [N]
+        int32_t* tile_offsets_out,    // [tile_h * tile_w + 1]
         cudaStream_t stream = nullptr,
-        int32_t* isect_offsets = nullptr, TileRange tiles = {}, const float* slabs = nullptr,
-        bool exact_sort_capacity = false,
-        size_t min_pair_budget = 0); // [C * tile_h * tile_w + 1]
+        TileRange tiles = {},
+        const float* slabs = nullptr,
+        size_t min_pair_budget = 0);
 
     struct IntersectCountState {
-        uint32_t C = 0;
         uint32_t N = 0;
-        uint32_t nnz = 0;
-        uint32_t n_elements = 0;
         uint32_t tile_size = 0;
         uint32_t tile_width = 0;
         uint32_t tile_height = 0;
         uint32_t n_tiles = 0;
-        uint32_t tile_n_bits = 0;
-        uint32_t cam_n_bits = 0;
         uint32_t n_blocks = 0;
         size_t budget = 0;
         size_t min_pair_budget = 0;
         TileRange tiles = {};
         const float* slabs = nullptr;
-        bool packed = false;
         bool single_tile = false;
-        bool empty = true;
     };
 
     // Pass 1 of intersect_tile: queues per-Gaussian tile counting, block-count scan,
@@ -120,9 +77,6 @@ namespace gsplat_lfs {
     [[nodiscard]] IntersectCountState intersect_tile_count_async(
         const float* means2d,
         const int32_t* radii,
-        const int32_t* camera_ids,
-        const int32_t* gaussian_ids,
-        uint32_t C,
         uint32_t N,
         uint32_t tile_size,
         uint32_t tile_width,
@@ -135,32 +89,14 @@ namespace gsplat_lfs {
 
     // Stage 1 + Stage 2 of intersect_tile: waits on the count event from
     // intersect_tile_count_async and runs the 2-stage 32-bit stable radix sort.
-    // Set materialize_64bit_keys=false when the caller only consumes tile_offsets
-    // and flatten_ids (skips allocating/writing the legacy 64-bit isect_ids buffer).
     [[nodiscard]] IntersectTileResult intersect_tile_finish_sort(
         const IntersectCountState& state,
         const float* means2d,
         const int32_t* radii,
         const float* depths,
-        bool sort,
-        int32_t* tiles_per_gauss_out,
-        cudaStream_t stream = nullptr,
-        int32_t* isect_offsets = nullptr,
-        bool exact_sort_capacity = false,
-        bool materialize_64bit_keys = true);
-
-    // RAII thread-local guard that tells intersect_tile() calls within its scope
-    // that the caller does not read result.isect_ids, avoiding 64-bit key allocation.
-    class ScopedIntersectOmitPackedKeys {
-    public:
-        explicit ScopedIntersectOmitPackedKeys(bool omit = true) noexcept;
-        ~ScopedIntersectOmitPackedKeys() noexcept;
-        ScopedIntersectOmitPackedKeys(const ScopedIntersectOmitPackedKeys&) = delete;
-        ScopedIntersectOmitPackedKeys& operator=(const ScopedIntersectOmitPackedKeys&) = delete;
-
-    private:
-        bool previous_ = false;
-    };
+        const int32_t* tiles_per_gauss,
+        int32_t* tile_offsets_out,
+        cudaStream_t stream = nullptr);
 
     struct DeadSortScratchRegion {
         char* data = nullptr;
@@ -242,131 +178,8 @@ namespace gsplat_lfs {
         cudaStream_t stream = nullptr);
 
     //=========================================================================
-    // Rasterization - Forward
+    // Fused backward with SH evaluation
     //=========================================================================
-
-    void rasterize_to_pixels_from_world_3dgs_fwd(
-        // Gaussian parameters
-        const float* means,       // [N, 3]
-        const float* quats,       // [N, 4]
-        const float* scales,      // [N, 3]
-        const float* colors,      // [C, N, channels]
-        const float* opacities,   // [C, N]
-        const float* backgrounds, // [C, channels] (can be nullptr) - solid color
-        const float* bg_images,   // [C, channels, H, W] (can be nullptr) - per-pixel background
-        const bool* masks,        // [C, tile_height, tile_width] (can be nullptr)
-        // [C, N] mip filter: opacity factor and world variance added to every squared scale (nullptr: off)
-        const float* compensations,
-        const float* dilations,
-        // dimensions
-        uint32_t C,
-        uint32_t N,
-        uint32_t n_isects,
-        uint32_t channels,
-        uint32_t image_width,
-        uint32_t image_height,
-        uint32_t tile_size,
-        // camera
-        const float* viewmats0, // [C, 4, 4]
-        const float* viewmats1, // [C, 4, 4] optional
-        const float* Ks,        // [C, 3, 3]
-        ::CameraModelType camera_model,
-        const ::UnscentedTransformParameters& ut_params,
-        ::ShutterType rs_type,
-        const float* radial_coeffs,     // optional
-        const float* tangential_coeffs, // optional
-        const float* thin_prism_coeffs, // optional
-        // intersections
-        const int32_t* tile_offsets, // [C, tile_height, tile_width]
-        const int32_t* flatten_ids,  // [n_isects]
-        // outputs (pre-allocated)
-        float* renders,    // [C, image_height, image_width, channels]
-        float* alphas,     // [C, image_height, image_width, 1]
-        int32_t* last_ids, // [C, image_height, image_width]
-        cudaStream_t stream = nullptr, TileRange tiles = {}, bool surface_depth = false,
-        // Global-shutter camera rays of launch_precompute_camera_rays_oct, or null to compute them
-        const float2* camera_rays_oct = nullptr);
-
-    //=========================================================================
-    // High-level API: Fully fused rasterization with SH evaluation
-    //=========================================================================
-
-    struct RasterizeWithSHResult {
-        // Caller must pre-allocate these buffers:
-        float* render_colors;     // [C, H, W, channels]
-        float* render_alphas;     // [C, H, W, 1]
-        int32_t* radii;           // [C, N, 2]
-        float* means2d;           // [C, N, 2]
-        float* depths;            // [C, N]
-        float* colors;            // [C, N, channels]
-        float* dirs;              // [C, N, 3] viewing directions for SH
-        float* conics;            // [C, N, 3] covariance matrices
-        int32_t* tiles_per_gauss; // [C, N]
-        int32_t* tile_offsets;    // [C, tile_height, tile_width]
-        int32_t* last_ids;        // [C, H, W]
-        float* compensations;     // [C, N] optional (can be nullptr)
-        float* dilations;         // [C, N] optional (can be nullptr)
-        // Borrowed from TLS high-water isect cache — do NOT cudaFree.
-        int64_t* isect_ids;   // [n_isects]
-        int32_t* flatten_ids; // [n_sort]
-        int64_t n_isects;
-        int32_t n_sort = 0;
-        // Active macro-bin size used for intersections and rasterization.
-        uint32_t tile_size = 0;
-        // Optional upper bound (> tile_size) allowing overflow auto-coarsening
-        // (16 -> 32 -> 64) before falling back to batched TileRange subdivision.
-        uint32_t max_auto_tile_size = 0;
-        // When true, sort only the frame's exact intersection count rather than
-        // sentinel-padding to the cache's high-water mark (used during probing).
-        bool exact_sort_capacity = false;
-        std::vector<TileBatch> batches; // Empty on the ordinary single-batch path
-    };
-
-    void rasterize_from_world_with_sh_fwd(
-        // Gaussian parameters
-        const float* means,     // [N, 3]
-        const float* quats,     // [N, 4]
-        const float* scales,    // [N, 3]
-        const float* opacities, // [N]
-        const float* sh0,       // [N, 1, 3]
-        const float* shN,       // FP32 swizzle, or q16 codes when bounds are supplied
-        uint32_t sh_degree,
-        uint32_t sh_layout_degree,
-        const float* backgrounds, // [C, channels] optional - solid color
-        const float* bg_images,   // [C, channels, H, W] optional - per-pixel background
-        const bool* masks,        // optional
-        // dimensions
-        uint32_t N,
-        uint32_t C,
-        uint32_t K, // number of SH coefficients
-        uint32_t image_width,
-        uint32_t image_height,
-        uint32_t tile_size,
-        // camera
-        const float* viewmats0, // [C, 4, 4]
-        const float* viewmats1, // [C, 4, 4] optional
-        const float* Ks,        // [C, 3, 3]
-        ::CameraModelType camera_model,
-        // settings
-        float eps2d,
-        float near_plane,
-        float far_plane,
-        float radius_clip,
-        float scaling_modifier,
-        bool calc_compensations,
-        int render_mode, // 0=RGB, 1=D, 2=ED, 3=RGB_D, 4=RGB_ED
-        const ::UnscentedTransformParameters& ut_params,
-        ::ShutterType rs_type,
-        const float* radial_coeffs,     // optional
-        const float* tangential_coeffs, // optional
-        const float* thin_prism_coeffs, // optional
-        // outputs (result struct with pre-allocated buffers)
-        RasterizeWithSHResult& result,
-        cudaStream_t stream = nullptr,
-        const float* sh_value_bounds = nullptr,
-        bool surface_depth = false,
-        // Global-shutter camera rays of launch_precompute_camera_rays_oct, or null to compute them
-        const float2* camera_rays_oct = nullptr);
 
     void rasterize_from_world_with_sh_bwd(
         // Gaussian parameters
@@ -413,7 +226,6 @@ namespace gsplat_lfs {
         const int32_t* flatten_ids,  // [n_isects]
         uint32_t n_isects,
         const float* colors,        // [C, N, channels]
-        const float* dirs,          // [C, N, 3]
         const int32_t* radii,       // [C, N, 2]
         const float* means2d,       // [C, N, 2]
         const float* depths,        // [C, N]
@@ -440,7 +252,6 @@ namespace gsplat_lfs {
         bool surface_depth = false,
         bool value_only_geometry_grad = false,
         const float* slabs = nullptr,
-        bool exact_sort_capacity = false,
         // Global-shutter camera rays of launch_precompute_camera_rays_oct, or null to compute them
         const float2* camera_rays_oct = nullptr);
 

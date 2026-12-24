@@ -481,7 +481,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
     auto launch_preprocess = [&]<int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>(const NativeLensArg&... native_lens) {
         if constexpr (sizeof...(NativeLensArg) == 0) {
             if (!need_aux_outputs) {
-                kernels::forward::preprocess_single_pass_split_fast_cu<ACTIVE_SH_BASES, SH_Q16><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
+                kernels::forward::preprocess_single_pass_fast_cu<ACTIVE_SH_BASES, SH_Q16><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
                     means,
                     scales_raw,
                     rotations_raw,
@@ -529,7 +529,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                 return;
             }
         }
-        kernels::forward::preprocess_single_pass_split_cu<ACTIVE_SH_BASES, SH_Q16, NativeLensArg...><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
+        kernels::forward::preprocess_single_pass_cu<ACTIVE_SH_BASES, SH_Q16, NativeLensArg...><<<n_blocks, config::block_size_preprocess, 0, stream>>>(
             means,
             scales_raw,
             rotations_raw,
@@ -805,7 +805,7 @@ fast_lfs::rasterization::ForwardResult fast_lfs::rasterization::forward(
                     LFS_CUDA_CHECK(cudaMemsetAsync(primitive_indices.Current(), 0xff, n * sizeof(uint), stream));
                 }
                 auto emit = [&]<bool EMIT_WORK>(auto... support) {
-                    kernels::forward::create_instances_split_cu<Key, DepthOrdered, EMIT_WORK>
+                    kernels::forward::create_instances_cu<Key, DepthOrdered, EMIT_WORK>
                         <<<div_round_up(n_visible, config::block_size_create_instances), config::block_size_create_instances, 0, stream>>>(
                             per_primitive_buffers.n_touched_tiles,
                             per_primitive_buffers.offset,

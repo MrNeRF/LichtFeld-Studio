@@ -3,8 +3,6 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include <cmath>
-#include <cooperative_groups.h>
-#include <cstdio>
 #include <cub/cub.cuh>
 #include <cuda_runtime.h>
 #include <thrust/iterator/transform_iterator.h>
@@ -16,8 +14,6 @@
 
 namespace gsplat_lfs {
 
-    namespace cg = cooperative_groups;
-
     namespace {
         constexpr uint32_t kIntersectThreads = 256u;
 
@@ -25,12 +21,6 @@ namespace gsplat_lfs {
             __host__ __device__ __forceinline__ IntersectBlockCounts operator()(
                 const IntersectBlockCounts& a, const IntersectBlockCounts& b) const {
                 return IntersectBlockCounts{a.isects + b.isects, a.vis + b.vis, 0u};
-            }
-        };
-
-        struct CastInt32ToInt64Op {
-            __host__ __device__ __forceinline__ int64_t operator()(const int32_t x) const {
-                return static_cast<int64_t>(x);
             }
         };
 
@@ -278,12 +268,9 @@ namespace gsplat_lfs {
             }
         }
 
-        template <typename KeyT, bool kBatched, bool kSingleCam>
+        template <typename KeyT, bool kBatched>
         __global__ __launch_bounds__(kIntersectThreads, 4) void intersect_tile_emit_kernel(
-            const bool packed,
-            const uint32_t N,
             const uint32_t n_vis,
-            const int64_t* __restrict__ camera_ids,
             const float* __restrict__ means2d,
             const int32_t* __restrict__ radii,
             const float* __restrict__ slabs,
@@ -292,7 +279,6 @@ namespace gsplat_lfs {
             const uint32_t tile_size,
             const uint32_t tile_width,
             const uint32_t tile_height,
-            const uint32_t tile_n_bits,
             KeyT* __restrict__ tile_keys,
             int32_t* __restrict__ flatten_ids,
             const int64_t max_isects,
@@ -311,12 +297,6 @@ namespace gsplat_lfs {
                 return;
             }
 
-            uint32_t cid_enc = 0u;
-            if constexpr (!kSingleCam) {
-                const uint32_t cid = packed ? static_cast<uint32_t>(camera_ids[idx]) : (idx / N);
-                cid_enc = cid << tile_n_bits;
-            }
-
             int64_t cur_idx = (k == 0u) ? 0 : cum_tiles_sorted[k - 1u];
             for (uint32_t i = tile_min.y; i < tile_max.y; ++i) {
                 uint32_t x_begin = tile_min.x;
@@ -330,7 +310,7 @@ namespace gsplat_lfs {
                 if (use_slab) {
                     slab_row_x_range(slab, i, tile_size, x_begin, x_end);
                 }
-                const uint32_t row_base = cid_enc | (i * tile_width);
+                const uint32_t row_base = i * tile_width;
                 for (uint32_t j = x_begin; j < x_end; ++j) {
                     if (max_isects >= 0 && cur_idx >= max_isects) {
                         return;
@@ -342,95 +322,21 @@ namespace gsplat_lfs {
             }
         }
 
-        template <bool kBatched>
-        __global__ __launch_bounds__(kIntersectThreads, 4) void intersect_tile_emit_unsorted_u32_kernel(
-            const bool packed,
-            const uint32_t C,
-            const uint32_t N,
-            const uint32_t n_elements,
-            const int64_t* __restrict__ camera_ids,
-            const float* __restrict__ means2d,
-            const int32_t* __restrict__ radii,
-            const float* __restrict__ slabs,
-            const int64_t* __restrict__ cum_tiles_per_gauss,
-            const uint32_t tile_size,
-            const uint32_t tile_width,
-            const uint32_t tile_height,
-            const uint32_t tile_n_bits,
-            uint32_t* __restrict__ tile_keys,
-            int32_t* __restrict__ flatten_ids,
-            const int64_t max_isects,
-            const TileRange tiles) {
-            const uint32_t idx = blockIdx.x * kIntersectThreads + threadIdx.x;
-            if (idx >= n_elements) {
-                return;
-            }
-            uint2 tile_min, tile_max;
-            vec3 slab;
-            bool use_slab = false;
-            if (!compute_gauss_tile_box<kBatched>(
-                    idx, means2d, radii, slabs, tile_size, tile_width, tile_height,
-                    tiles, tile_min, tile_max, slab, use_slab)) {
-                return;
-            }
-
-            const uint32_t cid =
-                (C == 1u) ? 0u : (packed ? static_cast<uint32_t>(camera_ids[idx]) : (idx / N));
-            const uint32_t cid_enc = cid << tile_n_bits;
-
-            int64_t cur_idx = (idx == 0u) ? 0 : cum_tiles_per_gauss[idx - 1u];
-            for (uint32_t i = tile_min.y; i < tile_max.y; ++i) {
-                uint32_t x_begin = tile_min.x;
-                uint32_t x_end = tile_max.x;
-                if constexpr (kBatched) {
-                    if (i == tiles.begin / tile_width)
-                        x_begin = max(x_begin, tiles.begin % tile_width);
-                    if (i == (tiles.end - 1u) / tile_width)
-                        x_end = min(x_end, (tiles.end - 1u) % tile_width + 1u);
-                }
-                if (use_slab) {
-                    slab_row_x_range(slab, i, tile_size, x_begin, x_end);
-                }
-                const uint32_t row_base = cid_enc | (i * tile_width);
-                for (uint32_t j = x_begin; j < x_end; ++j) {
-                    if (max_isects >= 0 && cur_idx >= max_isects) {
-                        return;
-                    }
-                    tile_keys[cur_idx] = row_base + j;
-                    flatten_ids[cur_idx] = static_cast<int32_t>(idx);
-                    ++cur_idx;
-                }
-            }
-        }
-
-        template <typename KeyT, bool kSingleCam>
-        __global__ __launch_bounds__(kIntersectThreads, 4) void intersect_offset_small_kernel(
+        template <typename KeyT>
+        __global__ __launch_bounds__(kIntersectThreads, 4) void intersect_offset_kernel(
             const uint32_t n_keys,
             const KeyT* __restrict__ tile_keys,
-            const uint32_t C,
             const uint32_t n_tiles,
-            const uint32_t tile_n_bits,
             int32_t* __restrict__ offsets) {
             const uint32_t idx = blockIdx.x * kIntersectThreads + threadIdx.x;
             if (idx >= n_keys) {
                 return;
             }
 
-            const int64_t n_slots = static_cast<int64_t>(C) * static_cast<int64_t>(n_tiles);
+            const int64_t n_slots = static_cast<int64_t>(n_tiles);
             const uint32_t key_curr = static_cast<uint32_t>(tile_keys[idx]);
             auto decode_slot = [&](const uint32_t key) -> int64_t {
-                if constexpr (kSingleCam) {
-                    return min(static_cast<int64_t>(key), n_slots);
-                } else {
-                    const uint32_t tile_mask = (tile_n_bits >= 32u) ? 0xFFFFFFFFu : ((1u << tile_n_bits) - 1u);
-                    const uint32_t cid = key >> tile_n_bits;
-                    const uint32_t tid = key & tile_mask;
-                    if (cid >= C || tid >= n_tiles) {
-                        return n_slots;
-                    }
-                    return static_cast<int64_t>(cid) * static_cast<int64_t>(n_tiles) +
-                           static_cast<int64_t>(tid);
-                }
+                return min(static_cast<int64_t>(key), n_slots);
             };
 
             auto fill_range = [&](int64_t begin, int64_t end, const int32_t value) {
@@ -465,23 +371,6 @@ namespace gsplat_lfs {
             if (n_keys == 1u) {
                 fill_range(id_curr + 1, n_slots, 1);
             }
-        }
-
-        template <typename KeyT>
-        __global__ __launch_bounds__(kIntersectThreads, 4) void pack_isect_ids64_kernel(
-            const KeyT* __restrict__ tile_keys,
-            const int32_t* __restrict__ flatten_ids,
-            const float* __restrict__ depths,
-            const uint32_t n_keys,
-            int64_t* __restrict__ isect_ids64) {
-            const uint32_t idx = blockIdx.x * kIntersectThreads + threadIdx.x;
-            if (idx >= n_keys) {
-                return;
-            }
-            const int32_t gid = flatten_ids[idx];
-            const uint32_t depth_bits = __float_as_uint(depths[gid]);
-            isect_ids64[idx] = (static_cast<int64_t>(static_cast<uint32_t>(tile_keys[idx])) << 32) |
-                               static_cast<int64_t>(depth_bits);
         }
 
         template <typename KeyT>
@@ -543,10 +432,7 @@ namespace gsplat_lfs {
     void launch_intersect_tile_count_blocks_kernel(
         const float* means2d,
         const int32_t* radii,
-        const uint32_t C,
-        const uint32_t N,
-        const uint32_t nnz,
-        const bool packed,
+        const uint32_t n_elements,
         const uint32_t tile_size,
         const uint32_t tile_width,
         const uint32_t tile_height,
@@ -555,7 +441,6 @@ namespace gsplat_lfs {
         cudaStream_t stream,
         const TileRange tiles,
         const float* slabs) {
-        const uint32_t n_elements = packed ? nnz : (C * N);
         if (n_elements == 0u) {
             return;
         }
@@ -648,10 +533,10 @@ namespace gsplat_lfs {
         const dim3 threads(kIntersectThreads);
         const dim3 grid((n_vis + kIntersectThreads - 1u) / kIntersectThreads);
         auto launch = [&]<bool kBatched>() {
-            intersect_tile_emit_kernel<uint16_t, kBatched, true><<<grid, threads, 0, stream>>>(
-                false, 0u, n_vis, nullptr, means2d, radii, slabs,
+            intersect_tile_emit_kernel<uint16_t, kBatched><<<grid, threads, 0, stream>>>(
+                n_vis, means2d, radii, slabs,
                 sorted_vis_ids, cum_tiles_sorted,
-                tile_size, tile_width, tile_height, 0u,
+                tile_size, tile_width, tile_height,
                 tile_keys, flatten_ids, max_isects, tiles);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.intersect_tile_emit_u16");
         };
@@ -664,17 +549,12 @@ namespace gsplat_lfs {
     void launch_intersect_tile_emit_u32_kernel(
         const float* means2d,
         const int32_t* radii,
-        const int64_t* camera_ids,
         const int32_t* sorted_vis_ids,
         const int64_t* cum_tiles_sorted,
-        const uint32_t C,
-        const uint32_t N,
         const uint32_t n_vis,
-        const bool packed,
         const uint32_t tile_size,
         const uint32_t tile_width,
         const uint32_t tile_height,
-        const uint32_t tile_n_bits,
         uint32_t* tile_keys,
         int32_t* flatten_ids,
         const int64_t max_isects,
@@ -686,58 +566,13 @@ namespace gsplat_lfs {
         }
         const dim3 threads(kIntersectThreads);
         const dim3 grid((n_vis + kIntersectThreads - 1u) / kIntersectThreads);
-        auto launch = [&]<bool kBatched, bool kSingleCam>() {
-            intersect_tile_emit_kernel<uint32_t, kBatched, kSingleCam><<<grid, threads, 0, stream>>>(
-                packed, N, n_vis, camera_ids, means2d, radii, slabs,
+        auto launch = [&]<bool kBatched>() {
+            intersect_tile_emit_kernel<uint32_t, kBatched><<<grid, threads, 0, stream>>>(
+                n_vis, means2d, radii, slabs,
                 sorted_vis_ids, cum_tiles_sorted,
-                tile_size, tile_width, tile_height, tile_n_bits,
+                tile_size, tile_width, tile_height,
                 tile_keys, flatten_ids, max_isects, tiles);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.intersect_tile_emit_u32");
-        };
-        if (tiles.end == UINT32_MAX) {
-            if (C == 1u)
-                launch.template operator()<false, true>();
-            else
-                launch.template operator()<false, false>();
-        } else {
-            if (C == 1u)
-                launch.template operator()<true, true>();
-            else
-                launch.template operator()<true, false>();
-        }
-    }
-
-    void launch_intersect_tile_emit_unsorted_u32_kernel(
-        const float* means2d,
-        const int32_t* radii,
-        const int64_t* camera_ids,
-        const int64_t* cum_tiles_per_gauss,
-        const uint32_t C,
-        const uint32_t N,
-        const uint32_t nnz,
-        const bool packed,
-        const uint32_t tile_size,
-        const uint32_t tile_width,
-        const uint32_t tile_height,
-        const uint32_t tile_n_bits,
-        uint32_t* tile_keys,
-        int32_t* flatten_ids,
-        const int64_t max_isects,
-        cudaStream_t stream,
-        const TileRange tiles,
-        const float* slabs) {
-        const uint32_t n_elements = packed ? nnz : (C * N);
-        if (n_elements == 0u) {
-            return;
-        }
-        const dim3 threads(kIntersectThreads);
-        const dim3 grid((n_elements + kIntersectThreads - 1u) / kIntersectThreads);
-        auto launch = [&]<bool kBatched>() {
-            intersect_tile_emit_unsorted_u32_kernel<kBatched><<<grid, threads, 0, stream>>>(
-                packed, C, N, n_elements, camera_ids, means2d, radii, slabs,
-                cum_tiles_per_gauss, tile_size, tile_width, tile_height, tile_n_bits,
-                tile_keys, flatten_ids, max_isects, tiles);
-            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.intersect_tile_emit_unsorted_u32");
         };
         if (tiles.end == UINT32_MAX)
             launch.template operator()<false>();
@@ -781,110 +616,22 @@ namespace gsplat_lfs {
             keys_out, vals_out, cub_ws_bytes, cub_n, cub_end_bit, stream);
     }
 
-    void launch_intersect_offset_u16_kernel(
-        const uint16_t* tile_keys,
+    template <typename KeyT>
+    void launch_intersect_offset_kernel(
+        const KeyT* tile_keys,
         const uint32_t n_keys,
-        const uint32_t tile_width,
-        const uint32_t tile_height,
+        const uint32_t n_tiles,
         int32_t* offsets,
         cudaStream_t stream) {
-        const uint32_t n_tiles = tile_width * tile_height;
-        const size_t offset_count = static_cast<size_t>(n_tiles) + 1u;
-        if (n_keys == 0u) {
-            LFS_CUDA_CHECK_MSG(
-                cudaMemsetAsync(offsets, 0, offset_count * sizeof(int32_t), stream),
-                "gsplat empty intersection-offset kernel output");
-            return;
-        }
         const dim3 threads(kIntersectThreads);
         const dim3 grid((n_keys + kIntersectThreads - 1u) / kIntersectThreads);
-        intersect_offset_small_kernel<uint16_t, true><<<grid, threads, 0, stream>>>(
-            n_keys, tile_keys, 1u, n_tiles, 0u, offsets);
-        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.intersect_offset_u16");
+        intersect_offset_kernel<KeyT><<<grid, threads, 0, stream>>>(n_keys, tile_keys, n_tiles, offsets);
+        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.intersect_offset");
     }
 
-    void launch_intersect_offset_u32_kernel(
-        const uint32_t* tile_keys,
-        const uint32_t n_keys,
-        const uint32_t C,
-        const uint32_t tile_width,
-        const uint32_t tile_height,
-        int32_t* offsets,
-        cudaStream_t stream) {
-        const uint32_t n_tiles = tile_width * tile_height;
-        const size_t offset_count =
-            static_cast<size_t>(C) * static_cast<size_t>(n_tiles) + 1u;
-        if (n_keys == 0u) {
-            LFS_CUDA_CHECK_MSG(
-                cudaMemsetAsync(offsets, 0, offset_count * sizeof(int32_t), stream),
-                "gsplat empty intersection-offset kernel output");
-            return;
-        }
-        const dim3 threads(kIntersectThreads);
-        const dim3 grid((n_keys + kIntersectThreads - 1u) / kIntersectThreads);
-        const uint32_t tile_n_bits = static_cast<uint32_t>(floor(log2(n_tiles))) + 1u;
-        if (C == 1u) {
-            intersect_offset_small_kernel<uint32_t, true><<<grid, threads, 0, stream>>>(
-                n_keys, tile_keys, 1u, n_tiles, tile_n_bits, offsets);
-            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.intersect_offset_u32");
-        } else {
-            intersect_offset_small_kernel<uint32_t, false><<<grid, threads, 0, stream>>>(
-                n_keys, tile_keys, C, n_tiles, tile_n_bits, offsets);
-            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.intersect_offset_u32");
-        }
-    }
-
-    void launch_pack_isect_ids64_u16_kernel(
-        const uint16_t* tile_keys,
-        const int32_t* flatten_ids,
-        const float* depths,
-        const uint32_t n_keys,
-        int64_t* isect_ids64,
-        cudaStream_t stream) {
-        if (n_keys == 0u) {
-            return;
-        }
-        const dim3 threads(kIntersectThreads);
-        const dim3 grid((n_keys + kIntersectThreads - 1u) / kIntersectThreads);
-        pack_isect_ids64_kernel<uint16_t><<<grid, threads, 0, stream>>>(
-            tile_keys, flatten_ids, depths, n_keys, isect_ids64);
-        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.pack_isect_ids64_u16");
-    }
-
-    void launch_pack_isect_ids64_u32_kernel(
-        const uint32_t* tile_keys,
-        const int32_t* flatten_ids,
-        const float* depths,
-        const uint32_t n_keys,
-        int64_t* isect_ids64,
-        cudaStream_t stream) {
-        if (n_keys == 0u) {
-            return;
-        }
-        const dim3 threads(kIntersectThreads);
-        const dim3 grid((n_keys + kIntersectThreads - 1u) / kIntersectThreads);
-        pack_isect_ids64_kernel<uint32_t><<<grid, threads, 0, stream>>>(
-            tile_keys, flatten_ids, depths, n_keys, isect_ids64);
-        LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.pack_isect_ids64_u32");
-    }
-
-    void compute_cumsum_gpu(
-        const int32_t* input,
-        int64_t* output,
-        const uint32_t n_elements,
-        cudaStream_t stream) {
-        if (n_elements == 0) {
-            return;
-        }
-
-        auto cast_iter = thrust::make_transform_iterator(input, CastInt32ToInt64Op{});
-
-        run_cub_operation(
-            "cub::DeviceScan::InclusiveSum", stream,
-            [&](void* workspace, size_t& workspace_bytes) {
-                return cub::DeviceScan::InclusiveSum(
-                    workspace, workspace_bytes, cast_iter, output, n_elements, stream);
-            });
-    }
+    template void launch_intersect_offset_kernel<uint16_t>(
+        const uint16_t*, uint32_t, uint32_t, int32_t*, cudaStream_t);
+    template void launch_intersect_offset_kernel<uint32_t>(
+        const uint32_t*, uint32_t, uint32_t, int32_t*, cudaStream_t);
 
 } // namespace gsplat_lfs

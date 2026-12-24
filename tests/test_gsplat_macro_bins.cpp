@@ -10,6 +10,7 @@
 #include "core/tensor.hpp"
 #include "core/tensor/internal/cuda_stream_context.hpp"
 #include "core/tensor/internal/memory_pool.hpp"
+#include "gsplat_view_render.hpp"
 #include "optimizer/adam_optimizer.hpp"
 #include "training/rasterization/gsplat/Ops.h"
 #include "training/rasterization/gsplat_rasterizer.hpp"
@@ -481,7 +482,6 @@ TEST(GsplatMacroBinsTest, MaskedPartialEdgeTilesDoNotDeadlock) {
          0.f, 0.f, 1.f},
         {1, 3, 3}, Device::CUDA);
     auto bg = Tensor::from_vector({0.2f, 0.4f, 0.6f}, {1, 3}, Device::CUDA);
-    UnscentedTransformParameters ut_params;
 
     for (const uint32_t ts : {16u, 32u, 64u}) {
         const uint32_t tw = (W + ts - 1u) / ts;
@@ -497,46 +497,27 @@ TEST(GsplatMacroBinsTest, MaskedPartialEdgeTilesDoNotDeadlock) {
         }
         auto mask_t = Tensor::from_blob(mask_host.data(), {1, th, tw}, Device::CPU, DataType::Bool).to(Device::CUDA);
 
-        auto radii = Tensor::empty({1, N, 2}, Device::CUDA, DataType::Int32);
-        auto means2d = Tensor::empty({1, N, 2}, Device::CUDA, DataType::Float32);
-        auto depths = Tensor::empty({1, N}, Device::CUDA, DataType::Float32);
-        auto conics = Tensor::empty({1, N, 3}, Device::CUDA, DataType::Float32);
-        auto colors = Tensor::empty({1, N, 3}, Device::CUDA, DataType::Float32);
-        auto tiles_per_gauss = Tensor::empty({1, N}, Device::CUDA, DataType::Int32);
-        auto tile_offsets = Tensor::empty({tw * th + 1u}, Device::CUDA, DataType::Int32);
-        auto render_colors = Tensor::full({1, 3, H, W}, -99.f, Device::CUDA, DataType::Float32);
-        auto render_alphas = Tensor::full({1, H, W, 1}, -99.f, Device::CUDA, DataType::Float32);
-        auto last_ids = Tensor::full({1, H, W}, -1, Device::CUDA, DataType::Int32);
-
-        gsplat_lfs::RasterizeWithSHResult res{};
-        res.render_colors = render_colors.ptr<float>();
-        res.render_alphas = render_alphas.ptr<float>();
-        res.radii = radii.ptr<int32_t>();
-        res.means2d = means2d.ptr<float>();
-        res.depths = depths.ptr<float>();
-        res.conics = conics.ptr<float>();
-        res.colors = colors.ptr<float>();
-        res.tiles_per_gauss = tiles_per_gauss.ptr<int32_t>();
-        res.tile_offsets = tile_offsets.ptr<int32_t>();
-        res.last_ids = last_ids.ptr<int32_t>();
-
-        gsplat_lfs::rasterize_from_world_with_sh_fwd(
-            splat->get_means().ptr<float>(),
-            splat->rotation_raw().ptr<float>(),
-            splat->scaling_raw().ptr<float>(),
-            splat->opacity_raw().squeeze(-1).contiguous().ptr<float>(),
-            splat->sh0().ptr<float>(),
-            nullptr, 0, 0,
-            bg.ptr<float>(), nullptr, reinterpret_cast<const bool*>(mask_t.data_ptr()),
-            N, 1, 1, W, H, ts,
-            vm.ptr<float>(), nullptr, K.ptr<float>(), ::PINHOLE,
-            0.3f, 0.01f, 10000.f, 0.f, 1.f, false, 0, ut_params, ShutterType::GLOBAL,
-            nullptr, nullptr, nullptr, res, nullptr);
+        const auto opacities = splat->opacity_raw().squeeze(-1).contiguous();
+        const auto view = lfs::test::render_gsplat_view({
+            .means = splat->get_means().ptr<float>(),
+            .quats = splat->rotation_raw().ptr<float>(),
+            .scales = splat->scaling_raw().ptr<float>(),
+            .opacities = opacities.ptr<float>(),
+            .sh0 = splat->sh0().ptr<float>(),
+            .background = bg.ptr<float>(),
+            .tile_mask = reinterpret_cast<const bool*>(mask_t.data_ptr()),
+            .viewmat = vm.ptr<float>(),
+            .K = K.ptr<float>(),
+            .N = N,
+            .width = W,
+            .height = H,
+            .tile_size = ts,
+        });
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 
-        auto col_cpu = render_colors.to(Device::CPU).contiguous();
-        auto alp_cpu = render_alphas.to(Device::CPU).contiguous();
-        auto lid_cpu = last_ids.to(Device::CPU).contiguous();
+        auto col_cpu = view.image.to(Device::CPU).contiguous();
+        auto alp_cpu = view.alpha.to(Device::CPU).contiguous();
+        auto lid_cpu = view.last_ids.to(Device::CPU).contiguous();
         const float* cp = col_cpu.ptr<float>();
         const float* ap = alp_cpu.ptr<float>();
         const int32_t* lp = lid_cpu.ptr<int32_t>();
@@ -863,30 +844,24 @@ TEST(GsplatMacroBinsTest, AdaptiveTunerProbesWithExactSortAndReleasesCleanly) {
     EXPECT_TRUE(gsplat_lfs::release_intersect_thread_local_cache());
 }
 
-TEST(GsplatMacroBinsTest, RejectsUnsupportedCameraCountAndInvalidTileSize) {
-    REQUIRE_CUDA_DEVICE();
-    UnscentedTransformParameters ut_params;
-    gsplat_lfs::RasterizeWithSHResult res{};
-
-    auto dummy = Tensor::zeros({4}, Device::CUDA, DataType::Float32);
-    auto dummy_i = Tensor::zeros({4}, Device::CUDA, DataType::Int32);
-    const float* fp = dummy.ptr<float>();
-    const int32_t* ip = dummy_i.ptr<int32_t>();
-
-    EXPECT_THROW(
-        gsplat_lfs::rasterize_from_world_with_sh_fwd(
-            fp, fp, fp, fp, fp, nullptr, 0, 0, nullptr, nullptr, nullptr,
-            1, /*C=*/2u, 1, 64, 64, 16, fp, nullptr, fp, ::PINHOLE,
-            0.3f, 0.01f, 100.f, 0.f, 1.f, false, 0, ut_params, ShutterType::GLOBAL,
-            nullptr, nullptr, nullptr, res, nullptr),
-        lfs::Exception);
-
-    EXPECT_THROW(
-        gsplat_lfs::rasterize_to_pixels_from_world_3dgs_fwd(
-            fp, fp, fp, fp, fp, nullptr, nullptr, nullptr, nullptr, nullptr,
-            /*C=*/1u, 1, 0, 3, 64, 64, /*tile_size=*/24u,
-            fp, nullptr, fp, ::PINHOLE, ut_params, ShutterType::GLOBAL,
-            nullptr, nullptr, nullptr, ip, ip,
-            dummy.ptr<float>(), dummy.ptr<float>(), dummy_i.ptr<int32_t>(), nullptr),
-        lfs::Exception);
+// The arguments are checked before any pointer is read or the device is touched.
+TEST(GsplatMacroBinsTest, BackwardRejectsUnsupportedArguments) {
+    const auto error_code = [](const uint32_t cameras, const uint32_t tile_size,
+                               const float scaling_modifier) -> std::optional<lfs::ErrorCode> {
+        try {
+            gsplat_lfs::rasterize_from_world_with_sh_bwd(
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, 0, nullptr, nullptr, nullptr,
+                1, cameras, 1, 64, 64, tile_size, nullptr, nullptr, nullptr, ::PINHOLE,
+                0.3f, 0.01f, 100.f, 0.f, scaling_modifier, false, 0, {}, ShutterType::GLOBAL,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        } catch (const lfs::Exception& e) {
+            return e.error().code();
+        }
+        return std::nullopt;
+    };
+    EXPECT_EQ(error_code(/*cameras=*/2, 16, 1.f), lfs::ErrorCode::InvalidArgument);
+    EXPECT_EQ(error_code(1, /*tile_size=*/24, 1.f), lfs::ErrorCode::InvalidArgument);
+    EXPECT_EQ(error_code(1, 16, /*scaling_modifier=*/0.5f), lfs::ErrorCode::InvalidArgument);
 }

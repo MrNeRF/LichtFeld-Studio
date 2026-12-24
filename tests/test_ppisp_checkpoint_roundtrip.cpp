@@ -64,7 +64,7 @@ namespace {
     }
 
     float expect_loss_contract(PPISP& ppisp) {
-        const auto loss = ppisp.reg_loss_gpu();
+        const auto loss = ppisp.reg_forward_and_backward();
         EXPECT_TRUE(loss.is_valid());
         EXPECT_EQ(loss.device(), Device::CUDA);
         EXPECT_EQ(loss.ndim(), 1u);
@@ -184,10 +184,10 @@ namespace {
         EXPECT_EQ(live.get_step(), source.get_step());
 
         float restored = 0.0f;
+        live.zero_grad();
         EXPECT_NO_THROW(restored = expect_loss_contract(live));
         EXPECT_NEAR(restored, expected, 1e-5f);
 
-        EXPECT_NO_THROW(live.reg_backward());
         live.optimizer_step();
         const float after_step = expect_loss_contract(live);
         EXPECT_TRUE(std::isfinite(after_step));

@@ -61,9 +61,6 @@ namespace lfs::training {
         lfs::core::Tensor apply(const lfs::core::Tensor& rgb, int image_idx, kernels::GridCoordinates coords = {},
                                 lfs::core::DataType output_dtype = lfs::core::DataType::Float32,
                                 bool clamp_01 = false);
-        /// Forward pass that overwrites the contiguous rgb with its corrected colors (Float32 or Float16).
-        void apply_in_place(lfs::core::Tensor& rgb, int image_idx, kernels::GridCoordinates coords = {},
-                            bool clamp_01 = false);
         /// Fused CHW PPISP -> BilateralGrid forward pass (eliminates intermediate FP16 image write/read).
         void apply_after_ppisp(const lfs::core::Tensor& raw_rgb, lfs::core::Tensor& output,
                                const kernels::PPISPParamsView& ppisp, int image_idx,
@@ -140,8 +137,6 @@ namespace lfs::training {
         void adopt_checkpoint_state(BilateralGrid& loaded);
 
     private:
-        void apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx,
-                        kernels::GridCoordinates coords = {}, bool clamp_01 = false);
         void backward_into(const lfs::core::Tensor& rgb,
                            const lfs::core::Tensor& grad_output,
                            lfs::core::Tensor& grad_rgb,

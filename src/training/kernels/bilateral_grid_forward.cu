@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
 #include "bilateral_coordinates.cuh"
+#include "bilateral_grid_sampling.cuh"
 #include "core/assert.hpp"
 #include "core/cuda_error.hpp"
 #include "lfs/core/memory_ops.cuh"
@@ -16,11 +17,6 @@ namespace lfs::training::kernels {
     using namespace lfs::core;
 
     constexpr int BLOCK_SIZE = 256;
-
-    // HWC layout forward kernel
-    __device__ __forceinline__ float load_grid_offset(const float* __restrict__ shared_offset, int ci) {
-        return shared_offset ? shared_offset[ci] : 0.0f;
-    }
 
     __device__ __forceinline__ float finalize_bilateral_channel(const float v, const bool clamp_01) {
         const float safe = isfinite(v) ? v : 0.5f;

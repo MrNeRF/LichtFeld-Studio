@@ -172,12 +172,7 @@ namespace {
         // and fused clamp_01 must preserve NaN like Tensor::clamp_.
         const auto huge = Tensor::full({3, 8, 8}, 80000.0f, Device::CUDA, DataType::Float32);
         auto huge_f16 = Tensor::empty({3, 8, 8}, Device::CUDA, DataType::Float16);
-        launch_ppisp_forward_chw(
-            ppisp->exposure_params().ptr<float>(), ppisp->vignetting_params().ptr<float>(),
-            ppisp->color_params().ptr<float>(), ppisp->crf_params().ptr<float>(),
-            FloatImageView(huge), MutableFloatImageView(huge_f16),
-            8, 8, ppisp->num_cameras(), ppisp->num_frames(), /*camera_idx=*/-1, /*frame_idx=*/0, nullptr,
-            /*clamp_01=*/false);
+        launch_ppisp_forward_chw_region(ppisp->exposure_params().ptr<float>(), ppisp->vignetting_params().ptr<float>(), ppisp->color_params().ptr<float>(), ppisp->crf_params().ptr<float>(), FloatImageView(huge), MutableFloatImageView(huge_f16), 8, 8, 0, 8, ppisp->num_cameras(), ppisp->num_frames(), /*camera_idx=*/-1, /*frame_idx=*/0, nullptr, /*clamp_01=*/false);
         const auto huge_host = to_host_f32(huge_f16);
         for (const float v : huge_host) {
             EXPECT_TRUE(std::isfinite(v));
@@ -187,24 +182,14 @@ namespace {
 
         const auto nan_img = Tensor::full({3, 4, 4}, std::numeric_limits<float>::quiet_NaN(), Device::CUDA);
         auto nan_out = Tensor::empty({3, 4, 4}, Device::CUDA, DataType::Float16);
-        launch_ppisp_forward_chw(
-            ppisp->exposure_params().ptr<float>(), ppisp->vignetting_params().ptr<float>(),
-            ppisp->color_params().ptr<float>(), ppisp->crf_params().ptr<float>(),
-            FloatImageView(nan_img), MutableFloatImageView(nan_out),
-            4, 4, ppisp->num_cameras(), ppisp->num_frames(), /*camera_idx=*/-1, /*frame_idx=*/-1, nullptr,
-            /*clamp_01=*/true);
+        launch_ppisp_forward_chw_region(ppisp->exposure_params().ptr<float>(), ppisp->vignetting_params().ptr<float>(), ppisp->color_params().ptr<float>(), ppisp->crf_params().ptr<float>(), FloatImageView(nan_img), MutableFloatImageView(nan_out), 4, 4, 0, 4, ppisp->num_cameras(), ppisp->num_frames(), /*camera_idx=*/-1, /*frame_idx=*/-1, nullptr, /*clamp_01=*/true);
         for (const float v : to_host_f32(nan_out)) {
             EXPECT_TRUE(std::isnan(v));
         }
 
         // Mixed-width exact aliasing must be rejected at launch.
         auto alias_buf = Tensor::zeros({3, 4, 4}, Device::CUDA, DataType::Float32);
-        EXPECT_ANY_THROW(launch_ppisp_forward_chw(
-            ppisp->exposure_params().ptr<float>(), ppisp->vignetting_params().ptr<float>(),
-            ppisp->color_params().ptr<float>(), ppisp->crf_params().ptr<float>(),
-            FloatImageView(alias_buf.data_ptr(), /*is_fp16=*/false),
-            MutableFloatImageView(alias_buf.data_ptr(), /*is_fp16=*/true),
-            4, 4, ppisp->num_cameras(), ppisp->num_frames(), 0, 0, nullptr, false));
+        EXPECT_ANY_THROW(launch_ppisp_forward_chw_region(ppisp->exposure_params().ptr<float>(), ppisp->vignetting_params().ptr<float>(), ppisp->color_params().ptr<float>(), ppisp->crf_params().ptr<float>(), FloatImageView(alias_buf.data_ptr(), /*is_fp16=*/false), MutableFloatImageView(alias_buf.data_ptr(), /*is_fp16=*/true), 4, 4, 0, 4, ppisp->num_cameras(), ppisp->num_frames(), 0, 0, nullptr, false));
 
         // Backward: FP16 input matches FP32 input promoted from the same FP16 bits.
         const auto in_f16 = raw.to(DataType::Float16);
@@ -262,10 +247,9 @@ namespace {
 
                     const auto img_f16 = img.to(DataType::Float16);
                     const auto out_from_f16 = grid.apply(img_f16, 0, {}, DataType::Float16, clamp_01);
-                    auto inplace_f16 = img_f16.clone();
-                    grid.apply_in_place(inplace_f16, 0, {}, clamp_01);
-                    EXPECT_EQ(inplace_f16.dtype(), DataType::Float16);
-                    EXPECT_EQ(max_abs_diff(inplace_f16, out_from_f16), 0.0f);
+                    const auto out_from_f32 =
+                        grid.apply(img_f16.to(DataType::Float32), 0, {}, DataType::Float16, clamp_01);
+                    EXPECT_EQ(max_abs_diff(out_from_f16, out_from_f32), 0.0f);
                 }
 
                 // Backward with FP16 input matches FP32 input promoted from the same FP16 bits.
@@ -710,7 +694,7 @@ namespace {
         const auto raw = make_rich_image_chw(H, W, 0.2f);
         const auto loss_grad = make_rich_image_chw(H, W, 1.4f) - 0.5f;
 
-        // Mode A (exposure_correction == true): PPISP(FP16, clamp=false) -> BilateralGrid::apply_in_place(clamp=true),
+        // Mode A (exposure_correction == true): PPISP(FP16, clamp=false) -> BilateralGrid::apply(clamp=true),
         // backward replays PPISP(FP16, clamp=false).
         {
             auto ppisp = make_test_ppisp();
@@ -726,9 +710,8 @@ namespace {
             ppisp->zero_grad();
             ppisp->backward_in_place(raw, fp32_grad, 1, 10);
 
-            auto fp16_corr = ppisp->apply(raw, 1, 10, {}, DataType::Float16, false);
-            const auto saved_mid = fp16_corr.clone();
-            grid.apply_in_place(fp16_corr, 0, {}, true);
+            const auto saved_mid = ppisp->apply(raw, 1, 10, {}, DataType::Float16, false);
+            const auto fp16_corr = grid.apply(saved_mid, 0, {}, DataType::Float16, true);
             EXPECT_LE(max_abs_diff(fp16_corr, fp32_out), 2.5e-3f);
 
             const auto replayed_mid = ppisp->apply(raw, 1, 10, {}, DataType::Float16, false);

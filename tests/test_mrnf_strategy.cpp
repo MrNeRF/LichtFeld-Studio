@@ -3432,11 +3432,7 @@ TEST(MRNFStrategyTest, SparseStepStatsFoldMatchesDenseAcrossSteps) {
         sparse_strat._step_blend_peak.copy_(peak_gpu);
 
         // Dense sequence (as executed in post_backward(fold_iter))
-        dense_strat.fold_step_error(fold_iter);
-        zero_frozen_scores_inplace(dense_data, dense_strat._refine_weight_max);
-        auto dense_vis = dense_strat.visibility_accumulator();
-        zero_frozen_scores_inplace(dense_data, dense_vis);
-        dense_strat.fold_blend_peak();
+        dense_strat.fold_step_stats_dense(fold_iter);
 
         // Sparse sequence
         const auto vis_gpu = visible.empty()

@@ -5,7 +5,6 @@
 #include "core/cuda/memory_arena.hpp"
 #include "core/splat_data.hpp"
 #include "core/tensor.hpp"
-#include "training/kernels/grad_alpha.hpp"
 #include "training/optimizer/adam_optimizer.hpp"
 #include "training/rasterization/fast_rasterizer.hpp"
 
@@ -104,17 +103,12 @@ TEST_F(FusedBgBlendTest, ForwardBlendedMatchesExternalCompose) {
     ASSERT_TRUE(raw_fwd.has_value()) << std::string(raw_fwd.error().user_message());
     auto raw_image = raw_fwd->first.image.clone();
     auto alpha = raw_fwd->first.alpha.clone();
-    const int H = static_cast<int>(raw_image.shape()[1]);
-    const int W = static_cast<int>(raw_image.shape()[2]);
-    auto expected = Tensor::empty_like(raw_image);
-    kernels::launch_fused_background_blend(
-        raw_image.ptr<float>(),
-        alpha.ptr<float>(),
-        color_bg_.ptr<float>(),
-        expected.ptr<float>(),
-        H, W,
-        nullptr);
-    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    auto composed = raw_image.cpu().to_vector();
+    const auto alpha_host = alpha.cpu().to_vector();
+    const auto background = color_bg_.cpu().to_vector();
+    for (size_t i = 0; i < composed.size(); ++i)
+        composed[i] += (1.0f - alpha_host[i % alpha_host.size()]) * background[i / alpha_host.size()];
+    const auto expected = Tensor::from_vector(composed, raw_image.shape(), Device::CPU);
     raw_fwd->second.release_forward_context();
 
     auto fused_fwd = fast_rasterize_forward(*camera_, *splat_, color_bg_, 0, 0, 0, 0, false);

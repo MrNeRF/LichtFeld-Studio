@@ -679,12 +679,9 @@ namespace {
         auto ppisp_ptr = create_test_ppisp(num_cameras, num_frames, 1000, config);
         auto& ppisp = *ppisp_ptr;
 
-        // Get initial loss
-        auto loss0 = ppisp.reg_loss_gpu().cpu().item<float>();
-
-        // Compute analytical gradients
+        // Get initial loss and the analytical gradients
         ppisp.zero_grad();
-        ppisp.reg_backward();
+        auto loss0 = ppisp.reg_forward_and_backward().cpu().item<float>();
 
         // The PPISP class doesn't expose direct access to gradients and params,
         // so we verify the overall gradient flow by checking that optimizer step
@@ -697,7 +694,7 @@ namespace {
         ppisp.scheduler_step();
 
         // Check new loss
-        auto loss1 = ppisp.reg_loss_gpu().cpu().item<float>();
+        auto loss1 = ppisp.reg_forward_and_backward().cpu().item<float>();
 
         // After one gradient step, loss should typically decrease (or stay similar)
         // This is a sanity check that gradients are flowing correctly
@@ -735,12 +732,9 @@ namespace {
         auto grad_rgb = ppisp.backward(rgb, grad_out, 0, 0);
         EXPECT_EQ(grad_rgb.shape()[0], 3);
 
-        // Compute reg loss
-        auto reg_loss = ppisp.reg_loss_gpu();
+        // Compute reg loss and accumulate its gradients
+        auto reg_loss = ppisp.reg_forward_and_backward();
         EXPECT_GE(reg_loss.cpu().item<float>(), 0.0f);
-
-        // Accumulate reg gradients
-        ppisp.reg_backward();
 
         // Optimizer step
         ppisp.optimizer_step();

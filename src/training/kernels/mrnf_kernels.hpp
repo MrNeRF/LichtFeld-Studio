@@ -222,20 +222,13 @@ namespace lfs::training::mrnf_strategy {
         void* stream = nullptr);
 
     // Growth at the cap (mrnf_growth_kernels.cu).
-    // Folds one view of a [4, N] densification_info into the window. Rows 0 and 1 hold this view's
-    // coverage and error, row 2 the window coverage and row 3 the count of views with error. Adds
-    // s^0.2 of this view's error s to refine_weight, moves the coverage to row 2 and clears rows 0
-    // and 1. With coverage_views ([N]), also counts the views with coverage > 0.
-    void launch_fold_densification_error_view_sum_and_zero(
-        float* refine_weight,
-        float* densification_info,
-        size_t N,
-        float* coverage_views = nullptr,
-        void* stream = nullptr);
-
-    // Sparse fused equivalent of fold_step_error + zero_frozen + blend_peak_update over
-    // visible_indices[0..n_visible), with peak stored pre-divided by host blend_peak_scale
-    // (inv_peak_scale = 1 / blend_peak_scale). Clears touched per-step rows back to zero.
+    // Folds one view of a [4, N] densification_info into the window for the rows in
+    // visible_indices[0..n_visible). Rows 0 and 1 hold this view's coverage and error, row 2 the window
+    // coverage and row 3 the count of views with error. Adds s^0.2 of this view's error s to
+    // refine_weight, moves the coverage to row 2 and clears rows 0 and 1. With coverage_views ([N]),
+    // also counts the views with coverage > 0. Frozen rows collect nothing. The same pass raises peak
+    // to this step's blend peak, stored pre-divided by the host blend_peak_scale
+    // (inv_peak_scale = 1 / blend_peak_scale), and clears step_peak.
     void launch_fold_step_stats_sparse(
         const uint32_t* visible_indices,
         size_t n_visible,
@@ -251,8 +244,7 @@ namespace lfs::training::mrnf_strategy {
         size_t N,
         void* stream = nullptr);
 
-    // Dense single-pass fused equivalent of fold_step_error + zero_frozen + lazy blend_peak_update,
-    // gating all global writes on non-zero per-step inputs.
+    // The same fold over all N rows; rows without per-step input are not written.
     void launch_fold_step_stats_dense(
         float* refine_weight,
         float* densification_info,

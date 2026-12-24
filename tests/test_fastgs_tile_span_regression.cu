@@ -30,10 +30,10 @@ namespace {
         uint work[2];
         uint visible[2];
         uint depth_keys[2];
-        float depths[2];
         uint counts[2];
         ushort4 bounds[2];
-        raster::ProjectedRecord projected[2];
+        raster::PackedMeanBBox geometry[2];
+        raster::ProjectedAttrs attrs[2];
         uint offsets[2];
         uint keys[2 * kTileCount];
         uint primitives[2 * kTileCount];
@@ -45,7 +45,7 @@ namespace {
         forward::preprocess_single_pass_cu<1, false, Lens...><<<1, raster::config::block_size_preprocess>>>(
             b.means, b.scales, b.rotations, b.opacities, b.sh, nullptr, nullptr, 0, 0,
             b.w2c, &b.camera, &b.scan, &b.scan_tile, nullptr, nullptr, b.work, b.visible,
-            b.depth_keys, b.depths, nullptr, b.counts, b.bounds, b.projected, nullptr,
+            b.depth_keys, nullptr, b.counts, b.bounds, b.geometry, b.attrs, nullptr,
             count, count, 1, kGrid, kGrid, 0, 1.0f, 1.0f, 0.0f, 0.0f,
             -1024.0f, 1024.0f, -1024.0f, 1024.0f, 0.1f, 10.0f, false, 1.0f, false, false,
             nullptr, lens...);
@@ -55,8 +55,8 @@ namespace {
 
     template <class... LensTiles>
     cudaError_t emit(Buffers& b, uint count, LensTiles... tiles) {
-        forward::create_instances_cu<uint, true><<<1, raster::config::block_size_create_instances>>>(
-            b.counts, b.offsets, b.depth_keys, b.bounds, b.projected, b.visible, b.work,
+        forward::create_instances_cu<uint, true, false><<<1, raster::config::block_size_create_instances>>>(
+            b.counts, b.offsets, b.depth_keys, b.bounds, b.geometry, b.attrs, b.visible, b.work,
             b.keys, b.primitives, &b.status, kGrid, count, 2 * kTileCount, tiles...);
         const auto launch = cudaGetLastError();
         return launch == cudaSuccess ? cudaDeviceSynchronize() : launch;

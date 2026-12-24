@@ -17,7 +17,7 @@ namespace lfs::training::kernels {
     // Slice forwards support exact same-dtype in-place aliasing (rgb.data == output.data && rgb.fp16 == output.fp16);
     // mixed-width aliasing and partial buffer overlap are unsupported.
     // Slice backwards may write grad_rgb over grad_output (exact same-address aliasing): the grid gradient is
-    // taken before grad_rgb is overwritten.
+    // taken before grad_rgb is overwritten. A non-null add_grad_in is added to grad_rgb.
 
     // HWC layout kernels
 
@@ -32,15 +32,8 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
-
-    void launch_bilateral_grid_slice_backward_add(
-        const float* grid, FloatImageView rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate,
-        const float* add_grad_in);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {},
+        const float* add_grad_in = nullptr);
 
     // CHW layout kernels (zero-copy for rasterizer output)
 
@@ -55,15 +48,8 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
-
-    void launch_bilateral_grid_slice_backward_chw_add(
-        const float* grid, FloatImageView rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate,
-        const float* add_grad_in);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {},
+        const float* add_grad_in = nullptr);
 
     void launch_bilateral_grid_slice_forward_exposure_chroma(
         const float* grid, FloatImageView rgb, MutableFloatImageView output,
@@ -76,15 +62,8 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
-
-    void launch_bilateral_grid_slice_backward_exposure_chroma_add(
-        const float* grid, FloatImageView rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate,
-        const float* add_grad_in);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {},
+        const float* add_grad_in = nullptr);
 
     void launch_bilateral_grid_slice_forward_exposure_chroma_chw(
         const float* grid, FloatImageView rgb, MutableFloatImageView output,
@@ -97,15 +76,8 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
-
-    void launch_bilateral_grid_slice_backward_exposure_chroma_chw_add(
-        const float* grid, FloatImageView rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate,
-        const float* add_grad_in);
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {},
+        const float* add_grad_in = nullptr);
 
     // Fused PPISP -> BilateralGrid CHW forward & backward (eliminates intermediate FP16 image
     // roundtrip in forward and eliminates the 2nd ppisp_fwd replay + FP16 buffer in backward).
@@ -132,35 +104,6 @@ namespace lfs::training::kernels {
         int L, int H, int W, int h, int w,
         const float* shared_offset, bool exposure_chroma,
         cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
-
-    // Scatter gradients for arbitrary source coordinates and reference comparisons.
-    void launch_bilateral_grid_slice_backward_reference(
-        const float* grid, const float* rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
-
-    void launch_bilateral_grid_slice_backward_chw_reference(
-        const float* grid, const float* rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
-
-    void launch_bilateral_grid_slice_backward_exposure_chroma_reference(
-        const float* grid, const float* rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
-
-    void launch_bilateral_grid_slice_backward_exposure_chroma_chw_reference(
-        const float* grid, const float* rgb, const float* grad_output,
-        float* grad_grid, float* grad_rgb,
-        int L, int H, int W, int h, int w,
-        const float* shared_offset,
-        cudaStream_t stream = nullptr, GridCoordinates coords = {});
 
     // TV loss kernels. norm_n is the divisor for the (C * N) normalisation;
     // pass 0 to use N (the number of images in this launch).

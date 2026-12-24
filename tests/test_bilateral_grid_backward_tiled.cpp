@@ -1,6 +1,7 @@
 /* SPDX-FileCopyrightText: 2026 LichtFeld Studio Authors
  * SPDX-License-Identifier: GPL-3.0-or-later */
 
+#include "bilateral_grid_reference.hpp"
 #include "components/bilateral_grid.hpp"
 #include "core/image_io.hpp"
 #include "core/tensor.hpp"
@@ -25,6 +26,10 @@ namespace {
     using lfs::core::DataType;
     using lfs::core::Device;
     using lfs::core::Tensor;
+    using lfs::test::launch_bilateral_grid_slice_backward_chw_reference;
+    using lfs::test::launch_bilateral_grid_slice_backward_exposure_chroma_chw_reference;
+    using lfs::test::launch_bilateral_grid_slice_backward_exposure_chroma_reference;
+    using lfs::test::launch_bilateral_grid_slice_backward_reference;
     using lfs::training::BilateralGrid;
     using lfs::training::BilateralGridParameterization;
     using lfs::training::kernels::AppearanceGradientGate;
@@ -32,12 +37,8 @@ namespace {
     using lfs::training::kernels::kSealSolidAlpha;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward_chw;
-    using lfs::training::kernels::launch_bilateral_grid_slice_backward_chw_reference;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward_exposure_chroma;
     using lfs::training::kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw;
-    using lfs::training::kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_reference;
-    using lfs::training::kernels::launch_bilateral_grid_slice_backward_exposure_chroma_reference;
-    using lfs::training::kernels::launch_bilateral_grid_slice_backward_reference;
 
     class BilateralGridBackwardTiledTest : public tensor_hardening::CudaTest {};
 
@@ -650,7 +651,7 @@ namespace {
                      AppearanceGradientGate{.seal = seal.ptr<uint8_t>(), .alpha = alpha.ptr<float>(), .full_width = full_w, .full_height = full_h, .tile_y_offset = 6}})
                 EXPECT_THROW(launch(grid_cuda.ptr<float>(), image.ptr<float>(), image.ptr<float>(), grad_grid.ptr<float>(),
                                     grad_rgb.ptr<float>(), grid.grid_guidance(), grid.grid_height(), grid.grid_width(),
-                                    tile_h, tile_w, grid.shared_offset().ptr<float>(), nullptr, {}, bad),
+                                    tile_h, tile_w, grid.shared_offset().ptr<float>(), nullptr, {}, bad, nullptr),
                              std::runtime_error);
         }
         ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);

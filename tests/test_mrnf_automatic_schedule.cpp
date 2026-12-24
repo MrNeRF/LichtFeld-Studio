@@ -650,7 +650,7 @@ TEST(MrnfAutomaticScheduleTest, LargeCapturesKeepPersistentGrowth) {
         std::vector<std::shared_ptr<Camera>> views(num_views, cam);
         strategy.set_training_dataset(
             std::make_shared<CameraDataset>(std::move(views), lfs::training::DatasetConfig{}));
-        EXPECT_TRUE(strategy.is_persistent_growth_active()) << num_views;
+        EXPECT_TRUE(strategy.debug_state().persistent_growth) << num_views;
     }
 }
 
@@ -681,11 +681,11 @@ TEST(MrnfAutomaticScheduleTest, RefinementRatesKeepTheTotalDecay) {
     EXPECT_DOUBLE_EQ(strategy.refine_rate_scale(), 1.50);
     const int stop = static_cast<int>(params.grow_until_iter);
     const size_t fast_retire = strategy.current_retire_quota(5'000, 4'000, stop, 100'000);
-    const size_t fast_exchange = strategy.current_exchange_quota(5'000, 100'000, 0);
+    const size_t fast_exchange = strategy.debug_state(5'000, 100'000).exchange_quota;
     params.fast_schedule = false;
     strategy.set_optimization_params(params);
     EXPECT_GT(fast_retire, strategy.current_retire_quota(5'000, 4'000, stop, 100'000));
-    EXPECT_GT(fast_exchange, strategy.current_exchange_quota(5'000, 100'000, 0));
+    EXPECT_GT(fast_exchange, strategy.debug_state(5'000, 100'000).exchange_quota);
 }
 
 TEST(MrnfAutomaticScheduleTest, CoarseStageLimitsGrowthAndBlobSeeding) {
@@ -695,26 +695,26 @@ TEST(MrnfAutomaticScheduleTest, CoarseStageLimitsGrowthAndBlobSeeding) {
     params.max_cap = 1'000'000;
     params.apply_automatic_schedule(kViewsFor16k);
     strategy.initialize(params);
-    EXPECT_FLOAT_EQ(strategy.coarse_resolution_cap(), 1.0f);
-    const int full_capacity = strategy.current_growth_capacity(500);
+    EXPECT_FLOAT_EQ(strategy.debug_state().coarse_resolution_cap, 1.0f);
+    const int full_capacity = strategy.debug_state(500).growth_capacity;
 
     strategy.set_coarse_resolution_cap(0.35f);
-    EXPECT_LE(strategy.current_growth_capacity(500), 350'000);
+    EXPECT_LE(strategy.debug_state(500).growth_capacity, 350'000);
     strategy.set_coarse_resolution_cap(0.15f);
-    EXPECT_LE(strategy.current_growth_capacity(500), 150'000);
+    EXPECT_LE(strategy.debug_state(500).growth_capacity, 150'000);
 
     const auto cam = make_dummy_camera(0);
     RenderOutput output{};
     output.camera = cam.get();
     output.target_image = Tensor::zeros(TensorShape({3, 8, 8}), Device::CUDA);
     strategy.post_render(100, output);
-    EXPECT_EQ(strategy.full_res_blob_views_seen(), 0) << "a small image has no detail to seed from";
+    EXPECT_EQ(strategy.debug_state().blob_views_seen, 0) << "a small image has no detail to seed from";
 
     strategy.set_coarse_resolution_cap(1.0f);
-    EXPECT_EQ(strategy.current_growth_capacity(500), full_capacity);
+    EXPECT_EQ(strategy.debug_state(500).growth_capacity, full_capacity);
     EXPECT_GT(full_capacity, 350'000);
     strategy.post_render(2'400, output);
-    EXPECT_EQ(strategy.full_res_blob_views_seen(), 1);
+    EXPECT_EQ(strategy.debug_state().blob_views_seen, 1);
 }
 
 TEST(MrnfAutomaticScheduleTest, BlobSeedingWaitsForEveryViewAfterTheCoarseStage) {
@@ -748,14 +748,14 @@ TEST(MrnfAutomaticScheduleTest, BlobSeedingWaitsForEveryViewAfterTheCoarseStage)
         initialize(strategy, true);
         strategy.set_coarse_resolution_cap(0.35f);
         draw(strategy, {0, 1, 2, 3});
-        EXPECT_EQ(strategy.full_res_blob_unique_views_seen(), 0) << "coarse draws do not count";
+        EXPECT_EQ(strategy.debug_state().blob_unique_views_seen, 0) << "coarse draws do not count";
         strategy.set_coarse_resolution_cap(1.0f);
         draw(strategy, {4, 5, 5, 4, 3, 2, 1});
-        EXPECT_EQ(strategy.full_res_blob_views_seen(), kViews + 1);
-        EXPECT_EQ(strategy.full_res_blob_unique_views_seen(), kViews - 1);
+        EXPECT_EQ(strategy.debug_state().blob_views_seen, kViews + 1);
+        EXPECT_EQ(strategy.debug_state().blob_unique_views_seen, kViews - 1);
         EXPECT_FALSE(strategy.blob_views_complete()) << "N + 1 draws are not N views";
         draw(strategy, {0});
-        EXPECT_EQ(strategy.full_res_blob_unique_views_seen(), kViews);
+        EXPECT_EQ(strategy.debug_state().blob_unique_views_seen, kViews);
         EXPECT_TRUE(strategy.blob_views_complete());
     }
 

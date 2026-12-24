@@ -181,19 +181,26 @@ namespace lfs::training {
             _blob_seed_reject_fn = std::move(fn);
         }
         void set_coarse_resolution_cap(float cap_fraction) override;
-        [[nodiscard]] float coarse_resolution_cap() const noexcept { return _coarse_resolution_cap; }
-        [[nodiscard]] int full_res_blob_views_seen() const noexcept { return _full_res_blob_views_seen; }
-        [[nodiscard]] int full_res_blob_unique_views_seen() const noexcept {
-            return static_cast<int>(_full_res_blob_view_uids.size());
-        }
         // True once the blob seeder has seen what the sampler will show it.
         [[nodiscard]] bool blob_views_complete() const noexcept;
         [[nodiscard]] double refine_rate_scale() const noexcept;
         [[nodiscard]] OpacityDecayScales opacity_decay_scales() const noexcept;
-        [[nodiscard]] int current_growth_capacity(int iter) const { return growth_capacity(iter); }
-        [[nodiscard]] bool is_persistent_growth_active() const { return persistent_growth(); }
-        [[nodiscard]] size_t current_exchange_quota(int iter, size_t active, size_t freed) const {
-            return exchange_quota(iter, active, freed);
+        // What the schedule makes of the private state at `iter`, read by tests only.
+        struct DebugState {
+            float coarse_resolution_cap;
+            int blob_views_seen;        // full-resolution draws
+            int blob_unique_views_seen; // different views among them
+            bool persistent_growth;
+            int growth_capacity;
+            size_t exchange_quota; // with `live` rows and none freed yet
+        };
+        [[nodiscard]] DebugState debug_state(int iter = 0, size_t live = 0) const {
+            return {.coarse_resolution_cap = _coarse_resolution_cap,
+                    .blob_views_seen = _full_res_blob_views_seen,
+                    .blob_unique_views_seen = static_cast<int>(_full_res_blob_view_uids.size()),
+                    .persistent_growth = persistent_growth(),
+                    .growth_capacity = growth_capacity(iter),
+                    .exchange_quota = exchange_quota(iter, live, 0)};
         }
         [[nodiscard]] size_t current_retire_quota(int iter, int first_iter, int stop, size_t live) const;
         // The shape regularisers act on rendered splats only.
@@ -267,7 +274,6 @@ namespace lfs::training {
         void soft_delete_rows(const lfs::core::Tensor& indices);
 
         // Growth at the cap (mrnf_growth.cpp).
-        void fold_step_error(int iter);
         void fold_step_stats_dense(int iter);
         void average_refine_error_over_views();
         [[nodiscard]] bool growth_exchange_active(int iter) const;

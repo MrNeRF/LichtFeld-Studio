@@ -151,11 +151,10 @@ namespace lfs::training {
                 if (saved.count == 0)
                     continue;
                 const auto batch = gsplat_lfs::intersect_tile(
-                    ctx.means2d_ptr, ctx.radii_ptr, ctx.depths_ptr, nullptr, nullptr,
-                    1u, ctx.N, ctx.tile_size, ctx.tile_width, ctx.tile_height, true,
-                    ctx.tiles_per_gauss_ptr, stream, ctx.tile_offsets_ptr, saved.tiles,
-                    ctx.conics_ptr, ctx.tuner_exact_sort_capacity,
-                    static_cast<size_t>(saved.count));
+                    ctx.means2d_ptr, ctx.radii_ptr, ctx.depths_ptr, ctx.N,
+                    ctx.tile_size, ctx.tile_width, ctx.tile_height,
+                    ctx.tiles_per_gauss_ptr, ctx.tile_offsets_ptr, stream, saved.tiles,
+                    ctx.conics_ptr, static_cast<size_t>(saved.count));
                 if (batch.n_isects != saved.count || batch.n_sort <= 0) {
                     return invalid_pop(std::format(
                         "gsplat batched PopScores replay mismatch (expected={}, actual={}, n_sort={})",

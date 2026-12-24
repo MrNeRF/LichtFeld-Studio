@@ -191,7 +191,7 @@ namespace fast_lfs::rasterization::kernels::forward {
     // with 8-byte lookback tiles (no per-instance prefix scan or dead offset store).
     // HAS_AUX=false specializes the hot RGB/center-depth path (no surface_depth plane or
     // camera normals) so rotation/variance/cov3d die before tile counting -> 0 local spills.
-    template <int ACTIVE_SH_BASES, bool SH_Q16, bool SPLIT_PROJECTED, bool HAS_AUX = true, typename... NativeLensArg>
+    template <int ACTIVE_SH_BASES, bool SH_Q16, bool HAS_AUX, typename... NativeLensArg>
     __device__ __forceinline__ void preprocess_single_pass_impl(
         const float3* __restrict__ means,
         const float3* __restrict__ raw_scales,
@@ -211,11 +211,9 @@ namespace fast_lfs::rasterization::kernels::forward {
         uint* __restrict__ primitive_work_indices,
         uint* __restrict__ visible_indices,
         uint* __restrict__ primitive_depth_keys,
-        float* __restrict__ primitive_depths,
         float3* __restrict__ primitive_depth_planes,
         uint* __restrict__ primitive_n_touched_tiles,
         ushort4* __restrict__ primitive_screen_bounds,
-        ProjectedRecord* __restrict__ projected,
         PackedMeanBBox* __restrict__ projected_geometry,
         ProjectedAttrs* __restrict__ projected_attrs,
         float3* __restrict__ primitive_normals,
@@ -692,17 +690,10 @@ namespace fast_lfs::rasterization::kernels::forward {
                 mean3d, cam_position[0],
                 primitive_idx, sh_layout_slots,
                 sh_value_bounds, sh_value_n_cells, sh_value_bits);
-            if constexpr (SPLIT_PROJECTED) {
-                projected_geometry[work_idx] = packed;
-                projected_attrs[work_idx] = ProjectedAttrs{
-                    make_float4(conic, output_opacity),
-                    make_float4(sh_color, depth)};
-            } else {
-                projected[work_idx].geometry = packed;
-                projected[work_idx].conic_opacity = make_float4(conic, output_opacity);
-                projected[work_idx].color = make_float4(sh_color, 0.0f);
-                primitive_depths[work_idx] = depth;
-            }
+            projected_geometry[work_idx] = packed;
+            projected_attrs[work_idx] = ProjectedAttrs{
+                make_float4(conic, output_opacity),
+                make_float4(sh_color, depth)};
             // Split views of one photograph share its centre, so squared distance to it orders their common
             // Gaussians identically under every face rotation, as it orders rays through a fisheye that reach
             // behind the image plane. depth stays camera Z for perspective projection, the ray distance for a fisheye.
@@ -722,93 +713,20 @@ namespace fast_lfs::rasterization::kernels::forward {
             }
             const float3 sort_delta = mean3d - cam_position[0];
             primitive_depth_keys[work_idx] = depth_sort_key(radial_sort ? dot(sort_delta, sort_delta) : depth);
-            if constexpr (SPLIT_PROJECTED) {
-                projected_geometry[work_idx] = packed;
-                const float3 sh_color = convert_sh_to_color_fast<ACTIVE_SH_BASES, SH_Q16>(
-                    sh_coefficients_0, sh_coefficients_rest,
-                    mean3d, cam_position[0],
-                    primitive_idx, sh_layout_slots,
-                    sh_value_bounds, sh_value_n_cells, sh_value_bits);
-                projected_attrs[work_idx] = ProjectedAttrs{
-                    make_float4(conic, output_opacity),
-                    make_float4(sh_color, depth)};
-            } else {
-                projected[work_idx].geometry = packed;
-                primitive_depths[work_idx] = depth;
-                const float3 sh_color = convert_sh_to_color_fast<ACTIVE_SH_BASES, SH_Q16>(
-                    sh_coefficients_0, sh_coefficients_rest,
-                    mean3d, cam_position[0],
-                    primitive_idx, sh_layout_slots,
-                    sh_value_bounds, sh_value_n_cells, sh_value_bits);
-                projected[work_idx].conic_opacity = make_float4(conic, output_opacity);
-                projected[work_idx].color = make_float4(sh_color, 0.0f);
-            }
+            projected_geometry[work_idx] = packed;
+            const float3 sh_color = convert_sh_to_color_fast<ACTIVE_SH_BASES, SH_Q16>(
+                sh_coefficients_0, sh_coefficients_rest,
+                mean3d, cam_position[0],
+                primitive_idx, sh_layout_slots,
+                sh_value_bounds, sh_value_n_cells, sh_value_bits);
+            projected_attrs[work_idx] = ProjectedAttrs{
+                make_float4(conic, output_opacity),
+                make_float4(sh_color, depth)};
         }
     }
 
     template <int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>
     __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_cu(
-        const float3* __restrict__ means,
-        const float3* __restrict__ raw_scales,
-        const float4* __restrict__ raw_rotations,
-        const float* __restrict__ raw_opacities,
-        const float3* __restrict__ sh_coefficients_0,
-        const float4* __restrict__ sh_coefficients_rest,
-        const float2* __restrict__ sh_value_bounds,
-        const uint sh_value_n_cells,
-        const uint sh_value_bits,
-        const float4* __restrict__ w2c,
-        const float3* __restrict__ cam_position,
-        ScanHeader* __restrict__ scan_header,
-        std::uint64_t* __restrict__ scan_tiles,
-        std::uint8_t* __restrict__ active_block_flag,
-        uint* __restrict__ active_block_ids,
-        uint* __restrict__ primitive_work_indices,
-        uint* __restrict__ visible_indices,
-        uint* __restrict__ primitive_depth_keys,
-        float* __restrict__ primitive_depths,
-        float3* __restrict__ primitive_depth_planes,
-        uint* __restrict__ primitive_n_touched_tiles,
-        ushort4* __restrict__ primitive_screen_bounds,
-        ProjectedRecord* __restrict__ projected,
-        float3* __restrict__ primitive_normals,
-        const uint n_primitives,
-        const uint visible_cap,
-        const uint n_blocks,
-        const uint grid_width,
-        const uint grid_height,
-        const uint sh_layout_slots,
-        const float fx,
-        const float fy,
-        const float cx,
-        const float cy,
-        const float clip_left,
-        const float clip_right,
-        const float clip_top,
-        const float clip_bottom,
-        const float near_,
-        const float far_,
-        const bool mip_filter,
-        const float dilation_scale,
-        const bool surface_depth,
-        const bool radial_sort,
-        float* __restrict__ max_screen_share,
-        const NativeLensArg... lens) {
-        preprocess_single_pass_impl<ACTIVE_SH_BASES, SH_Q16, false, true, NativeLensArg...>(
-            means, raw_scales, raw_rotations, raw_opacities, sh_coefficients_0, sh_coefficients_rest,
-            sh_value_bounds, sh_value_n_cells, sh_value_bits, w2c, cam_position,
-            scan_header, scan_tiles, active_block_flag, active_block_ids,
-            primitive_work_indices, visible_indices, primitive_depth_keys, primitive_depths,
-            primitive_depth_planes, primitive_n_touched_tiles, primitive_screen_bounds,
-            projected, nullptr, nullptr, primitive_normals,
-            n_primitives, visible_cap, n_blocks, grid_width, grid_height, sh_layout_slots,
-            fx, fy, cx, cy, clip_left, clip_right, clip_top, clip_bottom,
-            near_, far_, mip_filter, dilation_scale, surface_depth, radial_sort, max_screen_share,
-            lens...);
-    }
-
-    template <int ACTIVE_SH_BASES, bool SH_Q16, typename... NativeLensArg>
-    __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_split_cu(
         const float3* __restrict__ means,
         const float3* __restrict__ raw_scales,
         const float4* __restrict__ raw_rotations,
@@ -855,13 +773,13 @@ namespace fast_lfs::rasterization::kernels::forward {
         const bool radial_sort,
         float* __restrict__ max_screen_share,
         const NativeLensArg... lens) {
-        preprocess_single_pass_impl<ACTIVE_SH_BASES, SH_Q16, true, true, NativeLensArg...>(
+        preprocess_single_pass_impl<ACTIVE_SH_BASES, SH_Q16, true, NativeLensArg...>(
             means, raw_scales, raw_rotations, raw_opacities, sh_coefficients_0, sh_coefficients_rest,
             sh_value_bounds, sh_value_n_cells, sh_value_bits, w2c, cam_position,
             scan_header, scan_tiles, active_block_flag, active_block_ids,
-            primitive_work_indices, visible_indices, primitive_depth_keys, nullptr,
+            primitive_work_indices, visible_indices, primitive_depth_keys,
             primitive_depth_planes, primitive_n_touched_tiles, primitive_screen_bounds,
-            nullptr, projected_geometry, projected_attrs, primitive_normals,
+            projected_geometry, projected_attrs, primitive_normals,
             n_primitives, visible_cap, n_blocks, grid_width, grid_height, sh_layout_slots,
             fx, fy, cx, cy, clip_left, clip_right, clip_top, clip_bottom,
             near_, far_, mip_filter, dilation_scale, surface_depth, radial_sort, max_screen_share,
@@ -871,7 +789,7 @@ namespace fast_lfs::rasterization::kernels::forward {
     // Specialized hot Pinhole RGB/center-depth entry point (no surface-depth plane or camera normals):
     // compiles to 64 regs with 0 B stack and 0/0 local-memory spills at 4 blocks/SM.
     template <int ACTIVE_SH_BASES, bool SH_Q16>
-    __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_split_fast_cu(
+    __global__ void __launch_bounds__(config::block_size_preprocess, 4) preprocess_single_pass_fast_cu(
         const float3* __restrict__ means,
         const float3* __restrict__ raw_scales,
         const float4* __restrict__ raw_rotations,
@@ -915,13 +833,13 @@ namespace fast_lfs::rasterization::kernels::forward {
         const float dilation_scale,
         const bool radial_sort,
         float* __restrict__ max_screen_share) {
-        preprocess_single_pass_impl<ACTIVE_SH_BASES, SH_Q16, true, false>(
+        preprocess_single_pass_impl<ACTIVE_SH_BASES, SH_Q16, false>(
             means, raw_scales, raw_rotations, raw_opacities, sh_coefficients_0, sh_coefficients_rest,
             sh_value_bounds, sh_value_n_cells, sh_value_bits, w2c, cam_position,
             scan_header, scan_tiles, active_block_flag, active_block_ids,
-            primitive_work_indices, visible_indices, primitive_depth_keys, nullptr,
+            primitive_work_indices, visible_indices, primitive_depth_keys,
             primitive_depth_planes, primitive_n_touched_tiles, primitive_screen_bounds,
-            nullptr, projected_geometry, projected_attrs, nullptr,
+            projected_geometry, projected_attrs, nullptr,
             n_primitives, visible_cap, n_blocks, grid_width, grid_height, sh_layout_slots,
             fx, fy, cx, cy, clip_left, clip_right, clip_top, clip_bottom,
             near_, far_, mip_filter, dilation_scale, false, radial_sort, max_screen_share);
@@ -1048,13 +966,12 @@ namespace fast_lfs::rasterization::kernels::forward {
     }
 
     // based on https://github.com/r4dl/StopThePop-Rasterization/blob/d8cad09919ff49b11be3d693d1e71fa792f559bb/cuda_rasterizer/stopthepop/stopthepop_common.cuh#L325
-    template <typename Key, bool DepthOrdered, bool NATIVE, bool SPLIT_PROJECTED = false, bool EMIT_WORK_IDX = false>
+    template <typename Key, bool DepthOrdered, bool NATIVE, bool EMIT_WORK_IDX>
     __device__ __forceinline__ void create_instances(
         const uint* __restrict__ primitive_n_touched_tiles,
         const uint* __restrict__ primitive_offsets,
         const uint* __restrict__ primitive_depth_keys,
         const ushort4* __restrict__ primitive_screen_bounds,
-        const ProjectedRecord* __restrict__ projected,
         const PackedMeanBBox* __restrict__ projected_geometry,
         const ProjectedAttrs* __restrict__ projected_attrs,
         const uint* __restrict__ visible_primitive_indices,
@@ -1154,13 +1071,8 @@ namespace fast_lfs::rasterization::kernels::forward {
         float2 mean2d_shifted = make_float2(0.0f, 0.0f);
         float4 conic_opacity_loaded = make_float4(0.0f, 0.0f, 0.0f, config::min_alpha_threshold);
         if (load_ellipse) {
-            if constexpr (SPLIT_PROJECTED) {
-                mean2d_shifted = projected_geometry[work_idx].mean2d - 0.5f;
-                conic_opacity_loaded = projected_attrs[work_idx].conic_opacity;
-            } else {
-                mean2d_shifted = projected[work_idx].geometry.mean2d - 0.5f;
-                conic_opacity_loaded = projected[work_idx].conic_opacity;
-            }
+            mean2d_shifted = projected_geometry[work_idx].mean2d - 0.5f;
+            conic_opacity_loaded = projected_attrs[work_idx].conic_opacity;
         }
         const float3 conic = make_float3(conic_opacity_loaded);
         const float power_threshold_precomputed = load_ellipse ? logf(conic_opacity_loaded.w * config::min_alpha_threshold_rcp) : 0.0f;
@@ -1211,52 +1123,8 @@ namespace fast_lfs::rasterization::kernels::forward {
         }
     }
 
-    template <typename Key, bool DepthOrdered>
-    __global__ void create_instances_cu(
-        const uint* __restrict__ primitive_n_touched_tiles,
-        const uint* __restrict__ primitive_offsets,
-        const uint* __restrict__ primitive_depth_keys,
-        const ushort4* __restrict__ primitive_screen_bounds,
-        const ProjectedRecord* __restrict__ projected,
-        const uint* __restrict__ visible_primitive_indices,
-        const uint* __restrict__ depth_work_order,
-        Key* __restrict__ instance_keys,
-        uint* __restrict__ instance_primitive_indices,
-        FastGSForwardStatus* __restrict__ status,
-        const uint grid_width,
-        const uint n_visible,
-        const uint max_instances) {
-        create_instances<Key, DepthOrdered, false, false, false>(
-            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds,
-            projected, nullptr, nullptr,
-            visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
-            n_visible, max_instances, {});
-    }
-
-    template <typename Key, bool DepthOrdered>
-    __global__ void create_instances_cu(
-        const uint* __restrict__ primitive_n_touched_tiles,
-        const uint* __restrict__ primitive_offsets,
-        const uint* __restrict__ primitive_depth_keys,
-        const ushort4* __restrict__ primitive_screen_bounds,
-        const ProjectedRecord* __restrict__ projected,
-        const uint* __restrict__ visible_primitive_indices,
-        const uint* __restrict__ depth_work_order,
-        Key* __restrict__ instance_keys,
-        uint* __restrict__ instance_primitive_indices,
-        FastGSForwardStatus* __restrict__ status,
-        const uint grid_width,
-        const uint n_visible,
-        const uint max_instances, NativeLensTiles tiles) {
-        create_instances<Key, DepthOrdered, true, false, false>(
-            primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds,
-            projected, nullptr, nullptr,
-            visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
-            n_visible, max_instances, tiles);
-    }
-
     template <typename Key, bool DepthOrdered, bool EmitWorkIdx>
-    __global__ void create_instances_split_cu(
+    __global__ void create_instances_cu(
         const uint* __restrict__ primitive_n_touched_tiles,
         const uint* __restrict__ primitive_offsets,
         const uint* __restrict__ primitive_depth_keys,
@@ -1271,15 +1139,15 @@ namespace fast_lfs::rasterization::kernels::forward {
         const uint grid_width,
         const uint n_visible,
         const uint max_instances) {
-        create_instances<Key, DepthOrdered, false, true, EmitWorkIdx>(
+        create_instances<Key, DepthOrdered, false, EmitWorkIdx>(
             primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds,
-            nullptr, projected_geometry, projected_attrs,
+            projected_geometry, projected_attrs,
             visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
             n_visible, max_instances, {});
     }
 
     template <typename Key, bool DepthOrdered, bool EmitWorkIdx>
-    __global__ void create_instances_split_cu(
+    __global__ void create_instances_cu(
         const uint* __restrict__ primitive_n_touched_tiles,
         const uint* __restrict__ primitive_offsets,
         const uint* __restrict__ primitive_depth_keys,
@@ -1294,9 +1162,9 @@ namespace fast_lfs::rasterization::kernels::forward {
         const uint grid_width,
         const uint n_visible,
         const uint max_instances, NativeLensTiles tiles) {
-        create_instances<Key, DepthOrdered, true, true, EmitWorkIdx>(
+        create_instances<Key, DepthOrdered, true, EmitWorkIdx>(
             primitive_n_touched_tiles, primitive_offsets, primitive_depth_keys, primitive_screen_bounds,
-            nullptr, projected_geometry, projected_attrs,
+            projected_geometry, projected_attrs,
             visible_primitive_indices, depth_work_order, instance_keys, instance_primitive_indices, status, grid_width,
             n_visible, max_instances, tiles);
     }

@@ -109,11 +109,6 @@ TEST(AppearanceInPlace, BilateralGridMatchesAllocatingPathsOnRealImage) {
             BilateralGrid grid(1, 16, 16, 8, 20, {}, parameterization);
             perturb(grid);
 
-            const auto output = host(grid.apply(image, 0));
-            auto in_place = image.clone();
-            grid.apply_in_place(in_place, 0);
-            EXPECT_EQ(host(in_place), output);
-
             const auto grad_output = wave(image.shape(), 13.0f);
             const auto grad = host(grid.backward(image, grad_output, 0));
             const auto grid_grad = host(grid.grad_slice());
@@ -201,14 +196,10 @@ TEST(AppearanceInPlace, ExposureCorrectionChainMatchesAllocatingChainOnRealImage
     const auto grid_grad = host(grid.grad_slice());
     const auto expected = host(ppisp.backward(raw, grid_grad_rgb, 0, 0).add_(raw_grad));
 
-    auto in_place = ppisp.apply(raw, 0, 0);
-    grid.apply_in_place(in_place, 0);
-    in_place.clamp_(0.0f, 1.0f);
-    EXPECT_EQ(host(in_place), host(corrected));
     LossWorkspaceArena arena;
     auto& arena_workspace = arena.decoupled();
     const auto [arena_loss, arena_ctx] =
-        decoupled_fused_l1_ssim_forward(in_place, raw, gt, ssim_weight, arena_workspace, true);
+        decoupled_fused_l1_ssim_forward(corrected, raw, gt, ssim_weight, arena_workspace, true);
     auto render_grad = decoupled_fused_l1_ssim_backward(arena_ctx, arena_workspace).grad_corrected.squeeze(0);
     grid.backward_in_place(ppisp.apply(raw, 0, 0), render_grad, 0);
     EXPECT_LT(max_abs_diff(host(grid.grad_slice()), grid_grad), 5e-5f);

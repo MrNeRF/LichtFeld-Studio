@@ -259,15 +259,8 @@ namespace lfs::training {
                                                           const lfs::core::Tensor& controller_params,
                                                           int camera_idx);
 
-        /// Compute regularization loss without a host sync. Returns the shared GPU scalar, which the next
-        /// call overwrites.
-        lfs::core::Tensor reg_loss_gpu();
-
-        /// Accumulate regularization gradients
-        void reg_backward();
-
-        /// Single-pass regularization forward + backward (halves reg kernel launches).
-        /// When need_loss is false, skips zeroing/writing the loss scalar and returns an invalid tensor.
+        /// Accumulates the regularization gradients. With need_loss, also returns the loss as a shared GPU
+        /// scalar (no host sync) that the next call overwrites; otherwise the returned tensor is invalid.
         lfs::core::Tensor reg_forward_and_backward(bool need_loss = true);
 
         /// Apply Adam with all accumulated gradients.
@@ -400,7 +393,7 @@ namespace lfs::training {
         lfs::core::Tensor ctrl_bwd_color_;
         lfs::core::Tensor ctrl_bwd_output_;
 
-        // Persistent GPU scalar accumulating every active regulariser; reg_loss_gpu() returns it.
+        // Persistent GPU scalar accumulating every active regulariser.
         lfs::core::Tensor vig_reg_loss_;
 
         // Per-block partials of the exposure warm-start reduction.

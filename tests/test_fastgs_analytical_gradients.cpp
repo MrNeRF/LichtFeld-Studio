@@ -1176,7 +1176,11 @@ protected:
             GTEST_SKIP() << "CUDA not available";
         }
         torch::manual_seed(42);
+        camera_at_origin_ = torch::eye(4, torch::dtype(torch::kFloat32).device(torch::kCUDA));
     }
+
+    // The kernels take means and cameras. Seen from the origin, a mean is its own view direction.
+    torch::Tensor camera_at_origin_;
 };
 
 // SH constants matching the CUDA kernel
@@ -1211,12 +1215,14 @@ TEST_F(CUDAKernelGradientTest, SHDegree0_CUDA_vs_Autograd) {
         0,       // degrees_to_use
         0,       // layout_degree
         3,       // color_stride
-        nullptr, // dirs (not needed for degree 0)
+        nullptr, // directions (not needed for degree 0)
+        nullptr,
+        1,
+        N,
         split_sh.sh0.data_ptr<float>(),
         nullptr,
         nullptr, // masks
         v_colors.data_ptr<float>(),
-        N,
         K,
         false, // compute_v_dirs
         v_coeffs_cuda.data_ptr<float>(),
@@ -1304,11 +1310,13 @@ TEST_F(CUDAKernelGradientTest, SHDegree1_CUDA_vs_Autograd) {
         degree,
         3,
         dirs.data_ptr<float>(),
+        camera_at_origin_.data_ptr<float>(),
+        1,
+        N,
         split_sh.sh0.data_ptr<float>(),
         split_sh.shN.data_ptr<float>(),
         nullptr, // masks
         v_colors.data_ptr<float>(),
-        N,
         K,
         true, // compute_v_dirs
         v_coeffs_cuda.data_ptr<float>(),
@@ -1414,11 +1422,13 @@ TEST_F(CUDAKernelGradientTest, SHDegree2_CUDA_vs_Autograd) {
         degree,
         3,
         dirs.data_ptr<float>(),
+        camera_at_origin_.data_ptr<float>(),
+        1,
+        N,
         split_sh.sh0.data_ptr<float>(),
         split_sh.shN.data_ptr<float>(),
         nullptr,
         v_colors.data_ptr<float>(),
-        N,
         K,
         true,
         v_coeffs_cuda.data_ptr<float>(),
@@ -1529,11 +1539,13 @@ TEST_F(CUDAKernelGradientTest, SHDegree3_CUDA_vs_Autograd) {
         degree,
         3,
         dirs.data_ptr<float>(),
+        camera_at_origin_.data_ptr<float>(),
+        1,
+        N,
         split_sh.sh0.data_ptr<float>(),
         split_sh.shN.data_ptr<float>(),
         nullptr,
         v_colors.data_ptr<float>(),
-        N,
         K,
         true,
         v_coeffs_cuda.data_ptr<float>(),
@@ -1577,10 +1589,13 @@ TEST_F(CUDAKernelGradientTest, SH_ForwardBackward_RoundTrip) {
         degree,
         3,
         dirs.data_ptr<float>(),
+        camera_at_origin_.data_ptr<float>(),
+        1,
+        N,
         split_sh.sh0.data_ptr<float>(),
         split_sh.shN.data_ptr<float>(),
         nullptr,
-        N,
+        nullptr,
         colors_cuda.data_ptr<float>(),
         nullptr);
 
@@ -1642,11 +1657,13 @@ TEST_F(CUDAKernelGradientTest, SH_ForwardBackward_RoundTrip) {
         degree,
         3,
         dirs.data_ptr<float>(),
+        camera_at_origin_.data_ptr<float>(),
+        1,
+        N,
         split_sh.sh0.data_ptr<float>(),
         split_sh.shN.data_ptr<float>(),
         nullptr,
         v_colors.data_ptr<float>(),
-        N,
         K,
         true,
         v_coeffs_cuda.data_ptr<float>(),

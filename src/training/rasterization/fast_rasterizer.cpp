@@ -17,7 +17,6 @@
 #include "lfs/training/sh_value_storage.hpp"
 #include "training/kernels/background_sh.hpp"
 #include "training/kernels/coarse_downsample.cuh"
-#include "training/kernels/grad_alpha.hpp"
 #include "training/kernels/multiview.hpp"
 #include "training/rasterization/fastgs/rasterization/include/forward.h"
 #include <algorithm>

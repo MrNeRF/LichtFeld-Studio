@@ -41,26 +41,10 @@ namespace lfs::training {
 
     } // namespace
 
-    // Adds this step's per-view error to the window. Each view's error sum is compressed before it is
-    // added, so a large footprint cannot outweigh a high error per pixel; the views that saw each
-    // splat are counted for the exchange ranking.
-    void MRNF::fold_step_error(const int iter) {
-        using namespace lfs::core;
-        const size_t n = static_cast<size_t>(_splat_data->size());
-        float* coverage_views = nullptr;
-        if (growth_exchange_active(iter)) {
-            if (!_exchange_window_views.is_valid() || _exchange_window_views.numel() != n)
-                _exchange_window_views = Tensor::zeros({n}, _splat_data->means().device());
-            coverage_views = _exchange_window_views.ptr<float>();
-        }
-        mrnf_strategy::launch_fold_densification_error_view_sum_and_zero(
-            _refine_weight_max.ptr<float>(),
-            _splat_data->_densification_info.ptr<float>(),
-            n, coverage_views);
-    }
-
-    // Single-pass fused dense equivalent of fold_step_error + zero_frozen + lazy blend_peak_update
-    // for non-sparse backward paths (--gut / tests). Gates global writes on non-zero per-step inputs.
+    // Adds this step's per-view error to the window and folds the blend peak, for backward paths without
+    // a visible list (--gut / tests). Each view's error sum is compressed before it is added, so a large
+    // footprint cannot outweigh a high error per pixel; the views that saw each splat are counted for
+    // the exchange ranking. Frozen rows collect nothing.
     void MRNF::fold_step_stats_dense(const int iter) {
         using namespace lfs::core;
         const size_t n = static_cast<size_t>(_splat_data->size());

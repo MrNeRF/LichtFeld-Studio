@@ -119,7 +119,6 @@ namespace lfs::training {
                 uint64_t token = 0;
                 uint64_t scratch_gen_before = 0;
                 bool track_events = false;
-                bool exact_sort_capacity = false;
             };
 
             struct EnvMode {
@@ -264,7 +263,6 @@ namespace lfs::training {
                         .token = 0,
                         .scratch_gen_before = 0,
                         .track_events = false,
-                        .exact_sort_capacity = false,
                     };
                 }
 
@@ -278,7 +276,6 @@ namespace lfs::training {
                         .token = 0,
                         .scratch_gen_before = 0,
                         .track_events = false,
-                        .exact_sort_capacity = false,
                     };
                 }
 
@@ -318,7 +315,6 @@ namespace lfs::training {
                                         .token = token,
                                         .scratch_gen_before = scratch_gen,
                                         .track_events = true,
-                                        .exact_sort_capacity = true,
                                     };
                                 } else if (++probe_record_failures_ >= kMaxRecordFailures) {
                                     abort_probe(stream, /*rollback_trial=*/true);
@@ -336,7 +332,6 @@ namespace lfs::training {
                     .token = token,
                     .scratch_gen_before = 0,
                     .track_events = false,
-                    .exact_sort_capacity = false,
                 };
             }
 
@@ -1560,8 +1555,8 @@ namespace lfs::training {
             const float* const slab_ptr = conics_ptr_out;
 
             const auto count_state = gsplat_lfs::intersect_tile_count_async(
-                means2d_ptr_out, radii_ptr_out, nullptr, nullptr,
-                C, N, active_tile_size, active_tile_width, active_tile_height,
+                means2d_ptr_out, radii_ptr_out,
+                N, active_tile_size, active_tile_width, active_tile_height,
                 tiles_per_gauss_ptr, fwd_stream, {}, slab_ptr);
 
             // Step 3 (overlapped with count D2H): evaluate SH directly from means + camera pose
@@ -1584,20 +1579,17 @@ namespace lfs::training {
                 }
             }
 
-            // Step 2b: Finish exact 2-stage 32-bit stable sort without 64-bit packed keys.
-            gsplat_lfs::ScopedIntersectOmitPackedKeys omit_packed_keys(true);
+            // Step 2b: Finish the exact 2-stage 32-bit stable sort.
             auto whole = gsplat_lfs::intersect_tile_finish_sort(
                 count_state, means2d_ptr_out, radii_ptr_out, depths_ptr_out,
-                /*sort=*/true, tiles_per_gauss_ptr, fwd_stream, tile_offsets_ptr_out,
-                tuner_plan.exact_sort_capacity, /*materialize_64bit_keys=*/false);
+                tiles_per_gauss_ptr, tile_offsets_ptr_out, fwd_stream);
 
             auto intersect_range = [&](const uint32_t ts, const uint32_t tw, const uint32_t th,
                                        const gsplat_lfs::TileRange tiles) {
                 return gsplat_lfs::intersect_tile(
                     means2d_ptr_out, radii_ptr_out, depths_ptr_out,
-                    nullptr, nullptr, C, N, ts, tw, th,
-                    true, tiles_per_gauss_ptr, fwd_stream, tile_offsets_ptr_out,
-                    tiles, slab_ptr, tuner_plan.exact_sort_capacity);
+                    N, ts, tw, th, tiles_per_gauss_ptr, tile_offsets_ptr_out,
+                    fwd_stream, tiles, slab_ptr);
             };
 
             if (whole.n_isects > 0 && whole.n_sort == 0 &&
@@ -1634,14 +1626,12 @@ namespace lfs::training {
             const float* const render_backgrounds = depth_only ? nullptr : bg_color_ptr;
             const float* const render_bg_images = depth_only ? nullptr : bg_image_ptr;
 
-            int64_t* final_isect_ids = nullptr;
             int32_t* final_flatten_ids = nullptr;
             int32_t final_n_sort = 0;
             std::vector<gsplat_lfs::TileBatch> batches;
 
             auto render_batch = [&](const gsplat_lfs::IntersectTileResult& batch,
                                     const gsplat_lfs::TileRange tiles) {
-                final_isect_ids = batch.isect_ids;
                 final_flatten_ids = batch.flatten_ids;
                 final_n_sort = batch.n_sort;
                 const uint32_t raster_n_isects =
@@ -1685,7 +1675,6 @@ namespace lfs::training {
                 const uint32_t mid = n_tiles_total / 2u;
                 visit(visit, {0u, mid});
                 visit(visit, {mid, n_tiles_total});
-                final_isect_ids = nullptr;
                 final_flatten_ids = nullptr;
                 final_n_sort = 0;
             }
@@ -1766,7 +1755,6 @@ namespace lfs::training {
             ctx.means2d_ptr = means2d_ptr_out;
             ctx.depths_ptr = depths_ptr_out;
             ctx.colors_ptr = colors_ptr_out;
-            ctx.dirs_ptr = nullptr;
             ctx.tile_offsets_ptr = tile_offsets_ptr_out;
             ctx.last_ids_ptr = last_ids_ptr_out;
             ctx.compensations_ptr = compensations_ptr_out;
@@ -1774,7 +1762,6 @@ namespace lfs::training {
             ctx.conics_ptr = conics_ptr_out;
 
             // Borrowed TLS VMM pointers (valid through backward; do not free)
-            ctx.isect_ids_ptr = final_isect_ids;
             ctx.flatten_ids_ptr = final_flatten_ids;
             ctx.n_isects = total_n_isects;
             ctx.batches = std::move(batches);
@@ -1837,7 +1824,6 @@ namespace lfs::training {
             ctx.stream = fwd_stream;
             ctx.tuner_token = tuner_plan.token;
             ctx.tuner_requested_tile_size = tuner_plan.tile_size;
-            ctx.tuner_exact_sort_capacity = tuner_plan.exact_sort_capacity;
             ctx.render_tile_x_offset = tile_x_offset;
             ctx.render_tile_y_offset = tile_y_offset;
             ctx.render_tile_width = tile_width;
@@ -2138,72 +2124,67 @@ namespace lfs::training {
                 camera_rays_oct_ptr = ctx.camera_rays_oct_ref->data();
             }
 
-            // Call backward with raw pointers (suppress 64-bit packed keys on batched replay)
-            {
-                gsplat_lfs::ScopedIntersectOmitPackedKeys omit_packed_keys(true);
-                gsplat_lfs::rasterize_from_world_with_sh_bwd(
-                    ctx.means.ptr<float>(),
-                    ctx.quats.ptr<float>(),
-                    ctx.scales.ptr<float>(),
-                    ctx.opacities.ptr<float>(),
-                    ctx.sh0.ptr<float>(),
-                    ctx.shN_ptr,
-                    ctx.sh_degree,
-                    ctx.sh_layout_degree,
-                    bg_color_ptr,
-                    bg_image_ptr, // per-pixel background image
-                    nullptr,      // masks
-                    N,
-                    1, // C
-                    K,
-                    ctx.image_width,
-                    ctx.image_height,
-                    ctx.tile_size,
-                    ctx.viewmat_ptr,
-                    nullptr, // viewmats1
-                    ctx.K_ptr,
-                    ctx.camera_model,
-                    ctx.eps2d,
-                    ctx.near_plane,
-                    ctx.far_plane,
-                    ctx.radius_clip,
-                    ctx.scaling_modifier,
-                    ctx.calc_compensations,
-                    static_cast<int>(ctx.render_mode),
-                    ut_params,
-                    ShutterType::GLOBAL,
-                    ctx.radial_ptr,
-                    ctx.tangential_ptr,
-                    ctx.thin_prism_ptr,
-                    ctx.render_alphas_ptr,
-                    ctx.last_ids_ptr,
-                    ctx.tile_offsets_ptr,
-                    ctx.flatten_ids_ptr,
-                    // Batched contexts have no retained list; backward replays each leaf.
-                    static_cast<uint32_t>(ctx.n_sort),
-                    ctx.colors_ptr,
-                    ctx.dirs_ptr,
-                    ctx.radii_ptr,
-                    ctx.means2d_ptr,
-                    ctx.depths_ptr,
-                    ctx.compensations_ptr,
-                    ctx.dilations_ptr,
-                    v_render_colors_ptr,
-                    v_render_alphas_ptr,
-                    v_means_ptr,
-                    v_quats_ptr,
-                    v_scales_ptr,
-                    v_opacities_ptr,
-                    nullptr, // SH gradients: sh_grads
-                    densification_rows.weight,
-                    densification_rows.error,
-                    pixel_error_map_ptr,
-                    edge_weight_map_ptr,
-                    edge_score_out_ptr,
-                    stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads,
-                    ctx.surface_depth, value_only_geometry_grad, ctx.conics_ptr,
-                    ctx.tuner_exact_sort_capacity, camera_rays_oct_ptr);
-            }
+            gsplat_lfs::rasterize_from_world_with_sh_bwd(
+                ctx.means.ptr<float>(),
+                ctx.quats.ptr<float>(),
+                ctx.scales.ptr<float>(),
+                ctx.opacities.ptr<float>(),
+                ctx.sh0.ptr<float>(),
+                ctx.shN_ptr,
+                ctx.sh_degree,
+                ctx.sh_layout_degree,
+                bg_color_ptr,
+                bg_image_ptr, // per-pixel background image
+                nullptr,      // masks
+                N,
+                1, // C
+                K,
+                ctx.image_width,
+                ctx.image_height,
+                ctx.tile_size,
+                ctx.viewmat_ptr,
+                nullptr, // viewmats1
+                ctx.K_ptr,
+                ctx.camera_model,
+                ctx.eps2d,
+                ctx.near_plane,
+                ctx.far_plane,
+                ctx.radius_clip,
+                ctx.scaling_modifier,
+                ctx.calc_compensations,
+                static_cast<int>(ctx.render_mode),
+                ut_params,
+                ShutterType::GLOBAL,
+                ctx.radial_ptr,
+                ctx.tangential_ptr,
+                ctx.thin_prism_ptr,
+                ctx.render_alphas_ptr,
+                ctx.last_ids_ptr,
+                ctx.tile_offsets_ptr,
+                ctx.flatten_ids_ptr,
+                // Batched contexts have no retained list; backward replays each leaf.
+                static_cast<uint32_t>(ctx.n_sort),
+                ctx.colors_ptr,
+                ctx.radii_ptr,
+                ctx.means2d_ptr,
+                ctx.depths_ptr,
+                ctx.compensations_ptr,
+                ctx.dilations_ptr,
+                v_render_colors_ptr,
+                v_render_alphas_ptr,
+                v_means_ptr,
+                v_quats_ptr,
+                v_scales_ptr,
+                v_opacities_ptr,
+                nullptr, // SH gradients: sh_grads
+                densification_rows.weight,
+                densification_rows.error,
+                pixel_error_map_ptr,
+                edge_weight_map_ptr,
+                edge_score_out_ptr,
+                stream, ctx.batches, ctx.tiles_per_gauss_ptr, ctx.shN_bounds_ptr, sh_grads,
+                ctx.surface_depth, value_only_geometry_grad, ctx.conics_ptr,
+                camera_rays_oct_ptr);
 
             gsplat_lfs::flatten_scale_grad(ctx.scales.ptr<float>(), v_scales_ptr, N, flatten_weight, stream);
             if (!stage_temporal)

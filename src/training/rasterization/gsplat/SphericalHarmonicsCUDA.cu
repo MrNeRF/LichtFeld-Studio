@@ -349,14 +349,13 @@ namespace gsplat_lfs {
     // One thread per Gaussian: a warp covers one 32-primitive swizzle block so every float4 / q16
     // load is 100% coalesced, basis polynomials are computed once for all 3 RGB channels, and
     // invisible splats (radii <= 0) exit immediately.
-    template <typename scalar_t, bool Quantized, bool FromMeans>
+    template <typename scalar_t, bool Quantized>
     __global__ void spherical_harmonics_swizzled_fwd_kernel(
         const uint32_t C,
         const uint32_t N,
         const uint32_t degrees_to_use,
         const uint32_t layout_degree,
         const uint32_t color_stride,
-        const vec3* __restrict__ dirs,
         const float* __restrict__ means,
         const float* __restrict__ viewmats,
         const scalar_t* __restrict__ sh0,
@@ -366,13 +365,11 @@ namespace gsplat_lfs {
         const int32_t* __restrict__ radii,
         scalar_t* __restrict__ colors) {
         __shared__ vec3 s_campos;
-        if constexpr (FromMeans) {
-            if (C == 1u && viewmats != nullptr) {
-                if (threadIdx.x == 0u) {
-                    s_campos = extract_campos(viewmats);
-                }
-                __syncthreads();
+        if (C == 1u && viewmats != nullptr) {
+            if (threadIdx.x == 0u) {
+                s_campos = extract_campos(viewmats);
             }
+            __syncthreads();
         }
         const uint32_t total = C * N;
         const uint32_t elem_id = cg::this_grid().thread_rank();
@@ -390,26 +387,19 @@ namespace gsplat_lfs {
         }
 
         const uint32_t gid = (C == 1u) ? elem_id : (elem_id % N);
-        const uint32_t sh_id = FromMeans ? gid : elem_id;
-        const size_t sh0_base = static_cast<size_t>(sh_id) * 3u;
+        const size_t sh0_base = static_cast<size_t>(gid) * 3u;
         float r = SH_C0 * sh0[sh0_base + 0u];
         float g = SH_C0 * sh0[sh0_base + 1u];
         float b = SH_C0 * sh0[sh0_base + 2u];
 
         const uint32_t effective_degree =
-            FromMeans ? ((means != nullptr && viewmats != nullptr) ? degrees_to_use : 0u)
-                      : (dirs != nullptr ? degrees_to_use : 0u);
+            (means != nullptr && viewmats != nullptr) ? degrees_to_use : 0u;
 
         if (effective_degree >= 1u && sh_rest != nullptr) {
-            vec3 dir;
-            if constexpr (FromMeans) {
-                const vec3 campos =
-                    (C == 1u) ? s_campos : extract_campos(viewmats + static_cast<size_t>(elem_id / N) * 16u);
-                const float* const mp = means + static_cast<size_t>(gid) * 3u;
-                dir = vec3(mp[0] - campos.x, mp[1] - campos.y, mp[2] - campos.z);
-            } else {
-                dir = dirs[elem_id];
-            }
+            const vec3 campos =
+                (C == 1u) ? s_campos : extract_campos(viewmats + static_cast<size_t>(elem_id / N) * 16u);
+            const float* const mp = means + static_cast<size_t>(gid) * 3u;
+            const vec3 dir(mp[0] - campos.x, mp[1] - campos.y, mp[2] - campos.z);
 
             const float inorm = rsqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
             const float x = dir.x * inorm;
@@ -418,17 +408,17 @@ namespace gsplat_lfs {
 
             const uint32_t slots_per_primitive = shSlotsForDegree(layout_degree);
             const uint32_t n_cells = (shBasisCountForDegree(layout_degree) - 1u) * 3u;
-            const float2 bounds = Quantized ? sh_value_bounds[sh_id / 256u] : make_float2(0.f, 0.f);
+            const float2 bounds = Quantized ? sh_value_bounds[gid / 256u] : make_float2(0.f, 0.f);
             const auto* const codes = reinterpret_cast<const uint16_t*>(sh_rest);
             auto load_q3 = [&](const uint32_t rest_idx) -> vec3 {
                 const uint32_t base = rest_idx * 3u;
                 return vec3(
                     lfs::core::sh_value::DeviceCodec16::decode(
-                        codes[lfs::core::sh_value::shAtU16(sh_id, base + 0u, n_cells)], bounds.x, bounds.y),
+                        codes[lfs::core::sh_value::shAtU16(gid, base + 0u, n_cells)], bounds.x, bounds.y),
                     lfs::core::sh_value::DeviceCodec16::decode(
-                        codes[lfs::core::sh_value::shAtU16(sh_id, base + 1u, n_cells)], bounds.x, bounds.y),
+                        codes[lfs::core::sh_value::shAtU16(gid, base + 1u, n_cells)], bounds.x, bounds.y),
                     lfs::core::sh_value::DeviceCodec16::decode(
-                        codes[lfs::core::sh_value::shAtU16(sh_id, base + 2u, n_cells)], bounds.x, bounds.y));
+                        codes[lfs::core::sh_value::shAtU16(gid, base + 2u, n_cells)], bounds.x, bounds.y));
             };
 
             float4 s2_cached{};
@@ -438,9 +428,9 @@ namespace gsplat_lfs {
                 c1 = load_q3(1u);
                 c2 = load_q3(2u);
             } else {
-                const float4 s0 = sh_rest[shAt(sh_id, 0u, slots_per_primitive)];
-                const float4 s1 = sh_rest[shAt(sh_id, 1u, slots_per_primitive)];
-                s2_cached = sh_rest[shAt(sh_id, 2u, slots_per_primitive)];
+                const float4 s0 = sh_rest[shAt(gid, 0u, slots_per_primitive)];
+                const float4 s1 = sh_rest[shAt(gid, 1u, slots_per_primitive)];
+                s2_cached = sh_rest[shAt(gid, 2u, slots_per_primitive)];
                 c0 = vec3(s0.x, s0.y, s0.z);
                 c1 = vec3(s0.w, s1.x, s1.y);
                 c2 = vec3(s1.z, s1.w, s2_cached.x);
@@ -469,9 +459,9 @@ namespace gsplat_lfs {
                     c6 = load_q3(6u);
                     c7 = load_q3(7u);
                 } else {
-                    const float4 s3 = sh_rest[shAt(sh_id, 3u, slots_per_primitive)];
-                    const float4 s4 = sh_rest[shAt(sh_id, 4u, slots_per_primitive)];
-                    const float4 s5 = sh_rest[shAt(sh_id, 5u, slots_per_primitive)];
+                    const float4 s3 = sh_rest[shAt(gid, 3u, slots_per_primitive)];
+                    const float4 s4 = sh_rest[shAt(gid, 4u, slots_per_primitive)];
+                    const float4 s5 = sh_rest[shAt(gid, 5u, slots_per_primitive)];
                     c3 = vec3(s2_cached.y, s2_cached.z, s2_cached.w);
                     c4 = vec3(s3.x, s3.y, s3.z);
                     c5 = vec3(s3.w, s4.x, s4.y);
@@ -507,12 +497,12 @@ namespace gsplat_lfs {
                         c13 = load_q3(13u);
                         c14 = load_q3(14u);
                     } else {
-                        const float4 s6 = sh_rest[shAt(sh_id, 6u, slots_per_primitive)];
-                        const float4 s7 = sh_rest[shAt(sh_id, 7u, slots_per_primitive)];
-                        const float4 s8 = sh_rest[shAt(sh_id, 8u, slots_per_primitive)];
-                        const float4 s9 = sh_rest[shAt(sh_id, 9u, slots_per_primitive)];
-                        const float4 s10 = sh_rest[shAt(sh_id, 10u, slots_per_primitive)];
-                        const float4 s11 = sh_rest[shAt(sh_id, 11u, slots_per_primitive)];
+                        const float4 s6 = sh_rest[shAt(gid, 6u, slots_per_primitive)];
+                        const float4 s7 = sh_rest[shAt(gid, 7u, slots_per_primitive)];
+                        const float4 s8 = sh_rest[shAt(gid, 8u, slots_per_primitive)];
+                        const float4 s9 = sh_rest[shAt(gid, 9u, slots_per_primitive)];
+                        const float4 s10 = sh_rest[shAt(gid, 10u, slots_per_primitive)];
+                        const float4 s11 = sh_rest[shAt(gid, 11u, slots_per_primitive)];
                         c8 = vec3(s6.x, s6.y, s6.z);
                         c9 = vec3(s6.w, s7.x, s7.y);
                         c10 = vec3(s7.z, s7.w, s8.x);
@@ -542,51 +532,6 @@ namespace gsplat_lfs {
         uint32_t degrees_to_use,
         uint32_t layout_degree,
         uint32_t color_stride,
-        const float* dirs,
-        const float* sh0,
-        const float* sh_rest_swizzled,
-        const bool* masks,
-        int64_t total_elements,
-        float* colors,
-        cudaStream_t stream,
-        const float* sh_value_bounds,
-        const int32_t* radii) {
-        const uint32_t N = static_cast<uint32_t>(total_elements);
-        if (N == 0u) {
-            return;
-        }
-
-        dim3 threads(256);
-        dim3 grid((N + threads.x - 1u) / threads.x);
-        const auto launch = [&](auto quantized) {
-            spherical_harmonics_swizzled_fwd_kernel<float, decltype(quantized)::value, false>
-                <<<grid, threads, 0, stream>>>(
-                    1u,
-                    N,
-                    degrees_to_use,
-                    layout_degree,
-                    color_stride,
-                    reinterpret_cast<const vec3*>(dirs),
-                    nullptr,
-                    nullptr,
-                    sh0,
-                    reinterpret_cast<const float4*>(sh_rest_swizzled),
-                    reinterpret_cast<const float2*>(sh_value_bounds),
-                    masks,
-                    radii,
-                    colors);
-            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sh_swizzled_fwd");
-        };
-        if (sh_value_bounds != nullptr)
-            launch(std::true_type{});
-        else
-            launch(std::false_type{});
-    }
-
-    void launch_spherical_harmonics_swizzled_fwd_kernel(
-        uint32_t degrees_to_use,
-        uint32_t layout_degree,
-        uint32_t color_stride,
         const float* means,
         const float* viewmats,
         uint32_t C,
@@ -606,14 +551,13 @@ namespace gsplat_lfs {
         dim3 threads(256);
         dim3 grid(static_cast<uint32_t>((total + threads.x - 1u) / threads.x));
         const auto launch = [&](auto quantized) {
-            spherical_harmonics_swizzled_fwd_kernel<float, decltype(quantized)::value, true>
+            spherical_harmonics_swizzled_fwd_kernel<float, decltype(quantized)::value>
                 <<<grid, threads, 0, stream>>>(
                     C,
                     N,
                     degrees_to_use,
                     layout_degree,
                     color_stride,
-                    nullptr,
                     means,
                     viewmats,
                     sh0,
@@ -622,7 +566,7 @@ namespace gsplat_lfs {
                     masks,
                     radii,
                     colors);
-            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sh_swizzled_fwd_from_means");
+            LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sh_swizzled_fwd");
         };
         if (sh_value_bounds != nullptr)
             launch(std::true_type{});
@@ -630,7 +574,7 @@ namespace gsplat_lfs {
             launch(std::false_type{});
     }
 
-    template <typename scalar_t, bool ComputeVDirs, bool FromMeans>
+    template <typename scalar_t, bool ComputeVDirs>
     __global__ void spherical_harmonics_swizzled_bwd_kernel(
         const uint32_t C,
         const uint32_t N,
@@ -638,7 +582,6 @@ namespace gsplat_lfs {
         const uint32_t degrees_to_use,
         const uint32_t layout_degree,
         const uint32_t color_stride,
-        const vec3* __restrict__ dirs,
         const float* __restrict__ means,
         const float* __restrict__ viewmats,
         const scalar_t* __restrict__ sh0,
@@ -652,13 +595,11 @@ namespace gsplat_lfs {
         float* __restrict__ grad_shN,
         const uint32_t grad_shN_slots) {
         __shared__ vec3 s_campos;
-        if constexpr (FromMeans) {
-            if (C == 1u && viewmats != nullptr) {
-                if (threadIdx.x == 0u) {
-                    s_campos = extract_campos(viewmats);
-                }
-                __syncthreads();
+        if (C == 1u && viewmats != nullptr) {
+            if (threadIdx.x == 0u) {
+                s_campos = extract_campos(viewmats);
             }
+            __syncthreads();
         }
         const uint32_t total = C * N;
         const uint32_t idx = cg::this_grid().thread_rank();
@@ -672,23 +613,15 @@ namespace gsplat_lfs {
         }
 
         const uint32_t gid = (C == 1u) ? elem_id : (elem_id % N);
-        const uint32_t sh_id = FromMeans ? gid : elem_id;
         vec3 dir = vec3{0.f, 0.f, 1.f};
         uint32_t effective_degree = 0u;
-        if constexpr (FromMeans) {
-            if (means != nullptr && viewmats != nullptr) {
-                effective_degree = degrees_to_use;
-                if (degrees_to_use > 0u) {
-                    const vec3 campos =
-                        (C == 1u) ? s_campos : extract_campos(viewmats + static_cast<size_t>(elem_id / N) * 16u);
-                    const float* const mp = means + static_cast<size_t>(gid) * 3u;
-                    dir = vec3(mp[0] - campos.x, mp[1] - campos.y, mp[2] - campos.z);
-                }
-            }
-        } else {
-            effective_degree = dirs != nullptr ? degrees_to_use : 0u;
-            if (degrees_to_use > 0u && dirs != nullptr) {
-                dir = dirs[elem_id];
+        if (means != nullptr && viewmats != nullptr) {
+            effective_degree = degrees_to_use;
+            if (degrees_to_use > 0u) {
+                const vec3 campos =
+                    (C == 1u) ? s_campos : extract_campos(viewmats + static_cast<size_t>(elem_id / N) * 16u);
+                const float* const mp = means + static_cast<size_t>(gid) * 3u;
+                dir = vec3(mp[0] - campos.x, mp[1] - campos.y, mp[2] - campos.z);
             }
         }
 
@@ -705,18 +638,18 @@ namespace gsplat_lfs {
             v_coeffs_local[i] = 0.0f;
         }
 
-        const bool compute_dir_grad = ComputeVDirs && (FromMeans ? (means != nullptr && viewmats != nullptr) : (dirs != nullptr));
+        const bool compute_dir_grad = ComputeVDirs && means != nullptr && viewmats != nullptr;
         if constexpr (ComputeVDirs) {
             if (compute_dir_grad) {
                 const uint32_t n_cells = (shBasisCountForDegree(layout_degree) - 1u) * 3u;
                 const float2 bounds = sh_value_bounds != nullptr
-                                          ? sh_value_bounds[sh_id / 256u]
+                                          ? sh_value_bounds[gid / 256u]
                                           : make_float2(0.f, 0.f);
                 for (uint32_t k = 1; k < coeff_count; ++k) {
                     coeffs[k * 3u + c] = sh_value_bounds != nullptr
-                                             ? swizzled_rest_coeff_channel<true>(sh_rest, sh_id, k - 1u, c,
+                                             ? swizzled_rest_coeff_channel<true>(sh_rest, gid, k - 1u, c,
                                                                                  slots_per_primitive, n_cells, bounds)
-                                             : swizzled_rest_coeff_channel<false>(sh_rest, sh_id, k - 1u, c,
+                                             : swizzled_rest_coeff_channel<false>(sh_rest, gid, k - 1u, c,
                                                                                   slots_per_primitive, n_cells, bounds);
                 }
             }
@@ -737,21 +670,21 @@ namespace gsplat_lfs {
         if (grad_sh0 != nullptr) {
             // One thread owns each (Gaussian, channel) when C == 1; atomic when C > 1.
             if (C == 1u) {
-                grad_sh0[static_cast<size_t>(sh_id) * 3u + c] += v_coeffs_local[c];
+                grad_sh0[static_cast<size_t>(gid) * 3u + c] += v_coeffs_local[c];
                 if (grad_shN != nullptr) {
                     for (uint32_t k = 1; k < coeff_count; ++k) {
                         const uint32_t offset = (k - 1u) * 3u + c;
-                        grad_shN[static_cast<size_t>(shAt(sh_id, offset / 4u, grad_shN_slots)) * 4u + offset % 4u] +=
+                        grad_shN[static_cast<size_t>(shAt(gid, offset / 4u, grad_shN_slots)) * 4u + offset % 4u] +=
                             v_coeffs_local[k * 3u + c];
                     }
                 }
             } else {
-                atomicAdd(&grad_sh0[static_cast<size_t>(sh_id) * 3u + c], v_coeffs_local[c]);
+                atomicAdd(&grad_sh0[static_cast<size_t>(gid) * 3u + c], v_coeffs_local[c]);
                 if (grad_shN != nullptr) {
                     for (uint32_t k = 1; k < coeff_count; ++k) {
                         const uint32_t offset = (k - 1u) * 3u + c;
                         atomicAdd(
-                            &grad_shN[static_cast<size_t>(shAt(sh_id, offset / 4u, grad_shN_slots)) * 4u + offset % 4u],
+                            &grad_shN[static_cast<size_t>(shAt(gid, offset / 4u, grad_shN_slots)) * 4u + offset % 4u],
                             v_coeffs_local[k * 3u + c]);
                     }
                 }
@@ -814,12 +747,10 @@ namespace gsplat_lfs {
     // thread per Gaussian. A warp covers one swizzle block, so each slot is one coalesced float4 access.
     // Rest coefficient r, channel c lives at float r * 3 + c. The last slot of degrees 1 and 3 is only
     // partly used: its other floats belong to higher degrees or padding and are never written.
-    template <bool FromMeans>
     __global__ void spherical_harmonics_swizzled_bwd_direct_kernel(
         const uint32_t N,
         const uint32_t degrees_to_use,
         const uint32_t color_stride,
-        const vec3* __restrict__ dirs,
         const float* __restrict__ means,
         const float* __restrict__ viewmats,
         const bool* __restrict__ masks,
@@ -828,13 +759,11 @@ namespace gsplat_lfs {
         float* __restrict__ grad_shN,
         const uint32_t grad_shN_slots) {
         __shared__ vec3 s_campos;
-        if constexpr (FromMeans) {
-            if (viewmats != nullptr) {
-                if (threadIdx.x == 0u) {
-                    s_campos = extract_campos(viewmats);
-                }
-                __syncthreads();
+        if (viewmats != nullptr) {
+            if (threadIdx.x == 0u) {
+                s_campos = extract_campos(viewmats);
             }
+            __syncthreads();
         }
         const uint32_t elem_id = cg::this_grid().thread_rank();
         if (elem_id >= N) {
@@ -857,26 +786,12 @@ namespace gsplat_lfs {
         sh0[0] += __fmul_rn(SH_C0, vr);
         sh0[1] += __fmul_rn(SH_C0, vg);
         sh0[2] += __fmul_rn(SH_C0, vb);
-        if (grad_shN == nullptr) {
+        if (grad_shN == nullptr || means == nullptr || viewmats == nullptr) {
             return;
         }
-        if constexpr (FromMeans) {
-            if (means == nullptr || viewmats == nullptr) {
-                return;
-            }
-        } else {
-            if (dirs == nullptr) {
-                return;
-            }
-        }
 
-        vec3 dir;
-        if constexpr (FromMeans) {
-            const float* const mp = means + static_cast<size_t>(elem_id) * 3u;
-            dir = vec3(mp[0] - s_campos.x, mp[1] - s_campos.y, mp[2] - s_campos.z);
-        } else {
-            dir = dirs[elem_id];
-        }
+        const float* const mp = means + static_cast<size_t>(elem_id) * 3u;
+        const vec3 dir(mp[0] - s_campos.x, mp[1] - s_campos.y, mp[2] - s_campos.z);
         const float inorm = rsqrtf(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
         const float x = dir.x * inorm;
         const float y = dir.y * inorm;
@@ -931,12 +846,10 @@ namespace gsplat_lfs {
         slot(11)->x += __fmul_rn(p15, vb);
     }
 
-    template <bool FromMeans>
-    void dispatch_spherical_harmonics_swizzled_bwd(
+    void launch_spherical_harmonics_swizzled_bwd_kernel(
         uint32_t degrees_to_use,
         uint32_t layout_degree,
         uint32_t color_stride,
-        const float* dirs,
         const float* means,
         const float* viewmats,
         uint32_t C,
@@ -962,7 +875,7 @@ namespace gsplat_lfs {
 
         dim3 threads(256);
         dim3 grid(static_cast<uint32_t>((n_elements + threads.x - 1) / threads.x));
-        if (degrees_to_use == 0u && (!FromMeans || C == 1u)) {
+        if (degrees_to_use == 0u && C == 1u) {
             spherical_harmonics_sh0_bwd_kernel<<<grid, threads, 0, stream>>>(
                 static_cast<uint32_t>(total), static_cast<uint32_t>(K), color_stride, masks, v_colors, v_coeffs, grad_sh0);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sh0_bwd");
@@ -978,14 +891,14 @@ namespace gsplat_lfs {
              reinterpret_cast<uintptr_t>(grad_shN) % alignof(float4) == 0);
         if (!compute_v_dirs && grad_sh0 != nullptr && C == 1u && degrees_to_use <= 3u && full_bands && shN_target_fits) {
             const dim3 direct_grid((static_cast<int64_t>(N) + threads.x - 1) / threads.x);
-            spherical_harmonics_swizzled_bwd_direct_kernel<FromMeans><<<direct_grid, threads, 0, stream>>>(
-                N, degrees_to_use, color_stride, reinterpret_cast<const vec3*>(dirs), means, viewmats,
+            spherical_harmonics_swizzled_bwd_direct_kernel<<<direct_grid, threads, 0, stream>>>(
+                N, degrees_to_use, color_stride, means, viewmats,
                 masks, v_colors, grad_sh0, grad_shN, grad_shN_slots);
             LFS_CUDA_LAUNCH_CHECK(stream, "gsplat.sh_swizzled_bwd_direct");
             return;
         }
         const auto launch = [&](auto direction_grad) {
-            spherical_harmonics_swizzled_bwd_kernel<float, decltype(direction_grad)::value, FromMeans>
+            spherical_harmonics_swizzled_bwd_kernel<float, decltype(direction_grad)::value>
                 <<<grid, threads, 0, stream>>>(
                     C,
                     N,
@@ -993,7 +906,6 @@ namespace gsplat_lfs {
                     degrees_to_use,
                     layout_degree,
                     color_stride,
-                    reinterpret_cast<const vec3*>(dirs),
                     means,
                     viewmats,
                     sh0,
@@ -1014,57 +926,4 @@ namespace gsplat_lfs {
             launch(std::false_type{});
     }
 
-    void launch_spherical_harmonics_swizzled_bwd_kernel(
-        uint32_t degrees_to_use,
-        uint32_t layout_degree,
-        uint32_t color_stride,
-        const float* dirs,
-        const float* sh0,
-        const float* sh_rest_swizzled,
-        const bool* masks,
-        const float* v_colors,
-        int64_t total_elements,
-        int32_t K,
-        bool compute_v_dirs,
-        float* v_coeffs,
-        float* v_dirs,
-        cudaStream_t stream,
-        const float* sh_value_bounds,
-        float* grad_sh0,
-        float* grad_shN,
-        const uint32_t grad_shN_slots) {
-        dispatch_spherical_harmonics_swizzled_bwd<false>(
-            degrees_to_use, layout_degree, color_stride, dirs, nullptr, nullptr,
-            1u, static_cast<uint32_t>(total_elements), sh0, sh_rest_swizzled, masks,
-            v_colors, K, compute_v_dirs, v_coeffs, v_dirs, stream, sh_value_bounds,
-            grad_sh0, grad_shN, grad_shN_slots);
-    }
-
-    void launch_spherical_harmonics_swizzled_bwd_from_means_kernel(
-        uint32_t degrees_to_use,
-        uint32_t layout_degree,
-        uint32_t color_stride,
-        const float* means,
-        const float* viewmats,
-        uint32_t C,
-        uint32_t N,
-        const float* sh0,
-        const float* sh_rest_swizzled,
-        const bool* masks,
-        const float* v_colors,
-        int32_t K,
-        bool compute_v_dirs,
-        float* v_coeffs,
-        float* v_dirs,
-        cudaStream_t stream,
-        const float* sh_value_bounds,
-        float* grad_sh0,
-        float* grad_shN,
-        const uint32_t grad_shN_slots) {
-        dispatch_spherical_harmonics_swizzled_bwd<true>(
-            degrees_to_use, layout_degree, color_stride, nullptr, means, viewmats,
-            C, N, sh0, sh_rest_swizzled, masks,
-            v_colors, K, compute_v_dirs, v_coeffs, v_dirs, stream, sh_value_bounds,
-            grad_sh0, grad_shN, grad_shN_slots);
-    }
 } // namespace gsplat_lfs

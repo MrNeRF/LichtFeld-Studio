@@ -28,8 +28,6 @@
 namespace gsplat_lfs {
 
     namespace {
-        thread_local bool g_omit_packed_keys64 = false;
-
         struct IntersectBufferCache {
             struct RollingPeak {
                 static constexpr size_t kBucketCalls = 256;
@@ -71,13 +69,9 @@ namespace gsplat_lfs {
             std::optional<lfs::core::VmmDeviceBuffer> isect_values_storage;
             std::optional<lfs::core::VmmDeviceBuffer> sort_ids_storage;
             std::optional<lfs::core::VmmDeviceBuffer> sort_values_storage;
-            // Lazily allocated ONLY when a direct intersect_tile caller asks to
-            // materialize legacy 64-bit packed keys (never allocated by gsplat_rasterizer).
-            std::optional<lfs::core::VmmDeviceBuffer> packed_keys64_storage;
             size_t cum_tiles_capacity_bytes = 0;
             size_t isect_capacity = 0;
             size_t sort_capacity = 0;
-            size_t packed_keys64_capacity = 0;
             size_t pair_budget = 0;
             size_t cached_free_budget = 0;
             size_t calls_since_mem_info = kMemInfoRefreshPeriod;
@@ -166,8 +160,7 @@ namespace gsplat_lfs {
             [[nodiscard]] size_t pair_committed_bytes() const noexcept {
                 size_t bytes = 0;
                 for (const auto* storage : {&isect_ids_storage, &isect_values_storage,
-                                            &sort_ids_storage, &sort_values_storage,
-                                            &packed_keys64_storage}) {
+                                            &sort_ids_storage, &sort_values_storage}) {
                     if (*storage) {
                         bytes += (*storage)->committed_bytes();
                     }
@@ -417,9 +410,6 @@ namespace gsplat_lfs {
                                           sort_ids_storage->committed_bytes() / sizeof(uint32_t),
                                           sort_values_storage->committed_bytes() / sizeof(int32_t))
                                     : 0u;
-                packed_keys64_capacity = packed_keys64_storage && *packed_keys64_storage
-                                             ? packed_keys64_storage->committed_bytes() / sizeof(int64_t)
-                                             : 0u;
             }
 
             void trim_to_recent_peak() {
@@ -439,10 +429,6 @@ namespace gsplat_lfs {
                                               ? checked_bytes(isect_peak.peak(), sizeof(int32_t),
                                                               "gsplat flatten-id trim")
                                               : 0;
-                const size_t packed64_need = isect_peak.has_samples()
-                                                 ? checked_bytes(isect_peak.peak(), sizeof(int64_t),
-                                                                 "gsplat packed-id trim")
-                                                 : 0;
                 const bool should_trim =
                     exceeds_hysteresis(cum_tiles, cum_need) ||
                     (isect_ids_storage && exceeds_hysteresis(*isect_ids_storage, isect_need)) ||
@@ -450,9 +436,7 @@ namespace gsplat_lfs {
                      exceeds_hysteresis(*isect_values_storage, value_need)) ||
                     (sort_ids_storage && exceeds_hysteresis(*sort_ids_storage, isect_need)) ||
                     (sort_values_storage &&
-                     exceeds_hysteresis(*sort_values_storage, value_need)) ||
-                    (packed_keys64_storage &&
-                     exceeds_hysteresis(*packed_keys64_storage, packed64_need));
+                     exceeds_hysteresis(*sort_values_storage, value_need));
                 if (!should_trim) {
                     return;
                 }
@@ -465,7 +449,6 @@ namespace gsplat_lfs {
                 safe_decommit_optional(isect_values_storage, value_need);
                 safe_decommit_optional(sort_ids_storage, isect_need);
                 safe_decommit_optional(sort_values_storage, value_need);
-                safe_decommit_optional(packed_keys64_storage, packed64_need);
                 calls_since_mem_info = kMemInfoRefreshPeriod;
                 trim_used_in_window = true;
             }
@@ -502,15 +485,12 @@ namespace gsplat_lfs {
 
             bool rollback(const IntersectScratchSnapshot& target, const cudaStream_t stream) {
                 const auto before = snapshot();
-                const bool packed64_grew =
-                    packed_keys64_storage && packed_keys64_storage->committed_bytes() > 0u;
                 const bool vmm_grew =
                     (cum_tiles && cum_tiles.committed_bytes() > target.cum_tiles_bytes) ||
                     (isect_ids_storage && isect_ids_storage->committed_bytes() > target.isect_ids_bytes) ||
                     (isect_values_storage && isect_values_storage->committed_bytes() > target.isect_values_bytes) ||
                     (sort_ids_storage && sort_ids_storage->committed_bytes() > target.sort_ids_bytes) ||
-                    (sort_values_storage && sort_values_storage->committed_bytes() > target.sort_values_bytes) ||
-                    packed64_grew;
+                    (sort_values_storage && sort_values_storage->committed_bytes() > target.sort_values_bytes);
                 const bool cub_grew = gsplat_cub_workspace_capacity_bytes() > target.cub_workspace_bytes;
                 if (!vmm_grew && !cub_grew && !cub_trim_pending) {
                     return false;
@@ -528,7 +508,6 @@ namespace gsplat_lfs {
                     safe_decommit_optional(isect_values_storage, target.isect_values_bytes, /*enforce_ceiling=*/true);
                     safe_decommit_optional(sort_ids_storage, target.sort_ids_bytes, /*enforce_ceiling=*/true);
                     safe_decommit_optional(sort_values_storage, target.sort_values_bytes, /*enforce_ceiling=*/true);
-                    safe_decommit_optional(packed_keys64_storage, 0u, /*enforce_ceiling=*/true);
                 }
                 if (cub_grew || cub_trim_pending) {
                     if (release_gsplat_cub_workspace()) {
@@ -560,15 +539,12 @@ namespace gsplat_lfs {
                     checked_bytes(target_pairs, sizeof(uint32_t), "gsplat trim pair ids"));
                 const size_t val_target = align_up_gran(
                     checked_bytes(target_pairs, sizeof(int32_t), "gsplat trim pair values"));
-                const size_t packed64_target = align_up_gran(
-                    checked_bytes(target_pairs, sizeof(int64_t), "gsplat trim packed pair ids"));
 
                 const bool should_trim =
                     (isect_ids_storage && isect_ids_storage->committed_bytes() > id_target) ||
                     (isect_values_storage && isect_values_storage->committed_bytes() > val_target) ||
                     (sort_ids_storage && sort_ids_storage->committed_bytes() > id_target) ||
-                    (sort_values_storage && sort_values_storage->committed_bytes() > val_target) ||
-                    (packed_keys64_storage && packed_keys64_storage->committed_bytes() > packed64_target);
+                    (sort_values_storage && sort_values_storage->committed_bytes() > val_target);
                 if (!should_trim && !cub_trim_pending) {
                     return false;
                 }
@@ -582,7 +558,6 @@ namespace gsplat_lfs {
                     safe_decommit_optional(isect_values_storage, val_target, /*enforce_ceiling=*/true);
                     safe_decommit_optional(sort_ids_storage, id_target, /*enforce_ceiling=*/true);
                     safe_decommit_optional(sort_values_storage, val_target, /*enforce_ceiling=*/true);
-                    safe_decommit_optional(packed_keys64_storage, packed64_target, /*enforce_ceiling=*/true);
                 }
                 if (release_gsplat_cub_workspace()) {
                     cub_trim_pending = false;
@@ -661,10 +636,6 @@ namespace gsplat_lfs {
 
             int32_t* sorted_flatten_ids() const {
                 return sort_values_storage ? sort_values_storage->as<int32_t>() : nullptr;
-            }
-
-            int64_t* packed_keys64() const {
-                return packed_keys64_storage ? packed_keys64_storage->as<int64_t>() : nullptr;
             }
 
             void commit_vmm_buffer_tracked(lfs::core::VmmDeviceBuffer& buffer,
@@ -757,21 +728,6 @@ namespace gsplat_lfs {
                 }
             }
 
-            void ensure_packed_keys64(const size_t n_isects) {
-                if (n_isects == 0 || n_isects <= packed_keys64_capacity) {
-                    return;
-                }
-                CapacitySyncGuard guard{this, /*reset_cub=*/false};
-                if (!packed_keys64_storage) {
-                    packed_keys64_storage = create_vmm_buffer(
-                        pair_reservation_bytes(sizeof(int64_t)),
-                        "rasterizer.gsplat.packed_intersection_ids64");
-                }
-                commit_vmm_buffer_tracked(
-                    *packed_keys64_storage,
-                    checked_bytes(n_isects, sizeof(int64_t), "gsplat packed intersection ids64"));
-            }
-
             void record_sort_use(cudaStream_t stream) {
                 LFS_ASSERT(sort_reuse_event != nullptr);
                 const cudaError_t status = cudaEventRecord(sort_reuse_event, stream);
@@ -797,11 +753,9 @@ namespace gsplat_lfs {
                 isect_values_storage.reset();
                 sort_ids_storage.reset();
                 sort_values_storage.reset();
-                packed_keys64_storage.reset();
                 cum_tiles_capacity_bytes = 0;
                 isect_capacity = 0;
                 sort_capacity = 0;
-                packed_keys64_capacity = 0;
                 pair_budget = 0;
                 cached_free_budget = 0;
                 calls_since_mem_info = kMemInfoRefreshPeriod;
@@ -826,7 +780,7 @@ namespace gsplat_lfs {
                 const bool color_grad_released = release_gsplat_color_grad_workspace();
                 const bool ray_released = release_gsplat_ray_workspace();
                 return !cum_tiles && !isect_ids_storage && !isect_values_storage &&
-                       !sort_ids_storage && !sort_values_storage && !packed_keys64_storage &&
+                       !sort_ids_storage && !sort_values_storage &&
                        sort_reuse_event == nullptr && consumer_done_event == nullptr &&
                        n_isects_ready_event == nullptr && h_counts_pinned == nullptr &&
                        cub_released && color_grad_released && ray_released;
@@ -855,15 +809,6 @@ namespace gsplat_lfs {
             return cache;
         }
     } // namespace
-
-    ScopedIntersectOmitPackedKeys::ScopedIntersectOmitPackedKeys(const bool omit) noexcept
-        : previous_(g_omit_packed_keys64) {
-        g_omit_packed_keys64 = omit;
-    }
-
-    ScopedIntersectOmitPackedKeys::~ScopedIntersectOmitPackedKeys() noexcept {
-        g_omit_packed_keys64 = previous_;
-    }
 
     DeadSortScratch gsplat_dead_sort_scratch(const int32_t* const live_flatten_ids) noexcept {
         return get_cache().dead_sort_scratch(live_flatten_ids);
@@ -894,9 +839,6 @@ namespace gsplat_lfs {
     IntersectCountState intersect_tile_count_async(
         const float* means2d,
         const int32_t* radii,
-        const int32_t* camera_ids,
-        const int32_t* gaussian_ids,
-        const uint32_t C,
         const uint32_t N,
         const uint32_t tile_size,
         const uint32_t tile_width,
@@ -906,21 +848,17 @@ namespace gsplat_lfs {
         const TileRange tiles,
         const float* slabs,
         const size_t min_pair_budget) {
-        auto bounds_failure = [](const std::string& message,
-                                 const lfs::ErrorCode code = lfs::ErrorCode::BoundsViolation) {
+        auto bounds_failure = [](const std::string& message) {
             throw lfs::Exception(lfs::make_error(lfs::ErrorInit{
-                .code = code,
+                .code = lfs::ErrorCode::BoundsViolation,
                 .domain = lfs::ErrorDomain::Rendering,
                 .user_message = message,
                 .detection = LFS_SOURCE_SITE_CURRENT(),
             }));
         };
 
-        const bool packed = (camera_ids != nullptr && gaussian_ids != nullptr);
-        const uint64_t dense_elements = static_cast<uint64_t>(C) * N;
         const uint64_t tile_count = static_cast<uint64_t>(tile_width) * tile_height;
-        if (C == 0 || tile_count == 0 || tile_count > INT32_MAX ||
-            (!packed && dense_elements > INT32_MAX)) {
+        if (tile_count == 0 || tile_count > INT32_MAX || N > INT32_MAX) {
             bounds_failure("gsplat primitive or tile grid exceeds the supported index range");
         }
         if ((tiles.end == UINT32_MAX && tiles.begin != 0) ||
@@ -928,59 +866,38 @@ namespace gsplat_lfs {
             bounds_failure("gsplat tile batch is outside the image grid");
         }
 
-        const uint32_t n_elements = packed ? 0u : static_cast<uint32_t>(dense_elements);
-        const uint32_t nnz = 0u;
-        const uint32_t n_tiles = static_cast<uint32_t>(tile_count);
-        const uint32_t tile_n_bits = static_cast<uint32_t>(floor(log2(n_tiles))) + 1u;
-        const uint32_t cam_n_bits =
-            C > 1u ? static_cast<uint32_t>(floor(log2(C))) + 1u : 0u;
-        if (tile_n_bits + cam_n_bits > 32u) {
-            bounds_failure("gsplat camera/tile key exceeds 64 bits");
-        }
-
         IntersectCountState state{};
-        state.C = C;
         state.N = N;
-        state.nnz = nnz;
-        state.n_elements = n_elements;
         state.tile_size = tile_size;
         state.tile_width = tile_width;
         state.tile_height = tile_height;
-        state.n_tiles = n_tiles;
-        state.tile_n_bits = tile_n_bits;
-        state.cam_n_bits = cam_n_bits;
+        state.n_tiles = static_cast<uint32_t>(tile_count);
         state.tiles = tiles;
         state.slabs = slabs;
-        state.packed = packed;
         state.single_tile =
-            n_tiles == 1u || (tiles.end != UINT32_MAX && tiles.end - tiles.begin == 1u);
-
-        if (n_elements == 0u && nnz == 0u) {
-            state.empty = true;
+            state.n_tiles == 1u || (tiles.end != UINT32_MAX && tiles.end - tiles.begin == 1u);
+        if (N == 0u) {
             return state;
         }
-        state.empty = false;
 
         auto& cache = get_cache();
-        cache.begin_call(n_elements, stream);
+        cache.begin_call(N, stream);
         cache.refresh_pair_budget(/*force_mem_info=*/false);
 
         const size_t base_budget = state.single_tile
-                                       ? std::max<size_t>(n_elements, cache.pair_budget)
+                                       ? std::max<size_t>(N, cache.pair_budget)
                                        : cache.pair_budget;
         state.budget = std::min<size_t>(INT32_MAX, std::max(base_budget, min_pair_budget));
         state.min_pair_budget = min_pair_budget;
 
         constexpr uint32_t kBlockThreads = 256u;
-        state.n_blocks = (n_elements + kBlockThreads - 1u) / kBlockThreads;
-        cache.ensure_cum_tiles(n_elements, state.n_blocks);
+        state.n_blocks = (N + kBlockThreads - 1u) / kBlockThreads;
+        cache.ensure_cum_tiles(N, state.n_blocks);
         auto* const d_block_counts = cache.cum_tiles.as<IntersectBlockCounts>();
 
         launch_intersect_tile_count_blocks_kernel(
-            means2d, radii, C, N, nnz, packed,
-            tile_size, tile_width, tile_height,
-            tiles_per_gauss_out, d_block_counts,
-            stream, tiles, slabs);
+            means2d, radii, N, tile_size, tile_width, tile_height,
+            tiles_per_gauss_out, d_block_counts, stream, tiles, slabs);
 
         scan_intersect_block_counts_gpu(d_block_counts, state.n_blocks, stream);
 
@@ -1004,29 +921,18 @@ namespace gsplat_lfs {
         const float* means2d,
         const int32_t* radii,
         const float* depths,
-        const bool sort,
-        int32_t* tiles_per_gauss_out,
-        cudaStream_t stream,
-        int32_t* isect_offsets,
-        const bool exact_sort_capacity,
-        const bool materialize_64bit_keys) {
-        (void)exact_sort_capacity; // 2-stage sort always sorts exact n_isects with 0 sentinel waste.
-
-        IntersectTileResult result = {};
-        result.tiles_per_gauss = tiles_per_gauss_out;
-        result.isect_ids = nullptr;
-        result.flatten_ids = nullptr;
-        result.n_isects = 0;
-        result.n_sort = 0;
-
-        if (state.empty) {
-            if (isect_offsets) {
-                const size_t offset_count =
-                    static_cast<size_t>(state.C) * static_cast<size_t>(state.n_tiles) + 1u;
-                LFS_CUDA_CHECK_MSG(
-                    cudaMemsetAsync(isect_offsets, 0, offset_count * sizeof(int32_t), stream),
-                    "gsplat empty intersection-offset output");
-            }
+        const int32_t* tiles_per_gauss,
+        int32_t* tile_offsets_out,
+        cudaStream_t stream) {
+        IntersectTileResult result{};
+        auto clear_offsets = [&] {
+            LFS_CUDA_CHECK_MSG(
+                cudaMemsetAsync(tile_offsets_out, 0,
+                                (static_cast<size_t>(state.n_tiles) + 1u) * sizeof(int32_t), stream),
+                "gsplat empty intersection-offset output");
+        };
+        if (state.N == 0u) {
+            clear_offsets();
             return result;
         }
 
@@ -1044,7 +950,7 @@ namespace gsplat_lfs {
         if (auto status = validate_intersection_count(counts.isects); !status) {
             throw lfs::Exception(std::move(status).error());
         }
-        if (auto status = validate_visible_count(counts.vis, counts.isects, state.n_elements);
+        if (auto status = validate_visible_count(counts.vis, counts.isects, state.N);
             !status) {
             throw lfs::Exception(std::move(status).error());
         }
@@ -1058,28 +964,18 @@ namespace gsplat_lfs {
             // Re-check live free VRAM before rejecting a frame on a throttled budget.
             cache.refresh_pair_budget(/*force_mem_info=*/true);
             const size_t refreshed_base = state.single_tile
-                                              ? std::max<size_t>(state.n_elements, cache.pair_budget)
+                                              ? std::max<size_t>(state.N, cache.pair_budget)
                                               : cache.pair_budget;
             effective_budget =
                 std::min<size_t>(INT32_MAX, std::max(refreshed_base, state.min_pair_budget));
         }
-
         if (n_isects > static_cast<int64_t>(effective_budget)) {
-            result.isect_ids = nullptr;
-            result.flatten_ids = nullptr;
-            result.n_sort = 0;
             return result;
         }
 
         if (n_isects == 0 || n_vis == 0u) {
             cache.finish_call(0);
-            if (isect_offsets) {
-                const size_t offset_count =
-                    static_cast<size_t>(state.C) * static_cast<size_t>(state.n_tiles) + 1u;
-                LFS_CUDA_CHECK_MSG(
-                    cudaMemsetAsync(isect_offsets, 0, offset_count * sizeof(int32_t), stream),
-                    "gsplat empty intersection-offset output");
-            }
+            clear_offsets();
             return result;
         }
 
@@ -1094,37 +990,11 @@ namespace gsplat_lfs {
         auto* const d_cum_tiles = cache.cum_tiles.as<int64_t>();
         const auto* const d_block_counts = cache.cum_tiles.as<const IntersectBlockCounts>();
 
-        if (!sort) {
-            compute_cumsum_gpu(tiles_per_gauss_out, d_cum_tiles, state.n_elements, stream);
-            launch_intersect_tile_emit_unsorted_u32_kernel(
-                means2d, radii, nullptr, d_cum_tiles,
-                state.C, state.N, state.nnz, state.packed,
-                state.tile_size, state.tile_width, state.tile_height, state.tile_n_bits,
-                k0, v0, n_isects, stream, state.tiles, state.slabs);
-            if (isect_offsets) {
-                launch_intersect_offset_u32_kernel(
-                    k0, static_cast<uint32_t>(n_isects),
-                    state.C, state.tile_width, state.tile_height,
-                    isect_offsets, stream);
-            }
-            if (materialize_64bit_keys) {
-                cache.ensure_packed_keys64(sort_n);
-                launch_pack_isect_ids64_u32_kernel(
-                    k0, v0, depths, static_cast<uint32_t>(n_isects),
-                    cache.packed_keys64(), stream);
-                result.isect_ids = cache.packed_keys64();
-            }
-            result.flatten_ids = v0;
-            result.n_sort = static_cast<int32_t>(n_isects);
-            cache.finish_call(n_isects);
-            return result;
-        }
-
         // Stage 1a: deterministically compact visible primitives (ascending idx order)
         // directly into the leading n_vis <= n_isects slots of (k0, v0) with 0 extra VRAM.
         launch_collect_visible_depth_keys_kernel(
-            tiles_per_gauss_out, depths, d_block_counts,
-            state.n_elements, k0, v0, stream);
+            tiles_per_gauss, depths, d_block_counts,
+            state.N, k0, v0, stream);
 
         // Stage 1b: 32-bit stable radix sort of n_vis visible primitives by uint32 depth bits.
         int32_t* sorted_vis_ids = v0;
@@ -1150,92 +1020,51 @@ namespace gsplat_lfs {
         // Stage 1c: prefix sum of tiles_per_gauss[sorted_vis_ids[k]] into cum_tiles[0..n_vis-1].
         if (n_vis > 1u) {
             compute_gathered_cumsum_gpu(
-                tiles_per_gauss_out, sorted_vis_ids, d_cum_tiles, n_vis, stream);
+                tiles_per_gauss, sorted_vis_ids, d_cum_tiles, n_vis, stream);
         }
 
-        // Stage 2: emit depth-ordered (tile_key, flatten_id) pairs and run stable radix sort
-        // on tile_key only. Use 16-bit keys (in the leading half of k0/k1) whenever C == 1 and
-        // n_tiles <= 65536 (<= 2 Onesweep passes @ 6 B/pair vs 6 passes @ 12 B/pair for 64-bit).
-        const bool use_u16_tile_keys = (state.C == 1u && state.n_tiles <= 65536u);
+        // Stage 2: emit depth-ordered (tile_key, flatten_id) pairs and run a stable radix sort
+        // on tile_key only. 16-bit keys (in the leading half of k0/k1) serve every grid of up to
+        // 65536 tiles in at most 2 Onesweep passes.
+        const uint32_t tile_key_bits = static_cast<uint32_t>(std::bit_width(state.n_tiles - 1u));
         int32_t* vals_out = emit_vals;
+        auto sort_and_offset = [&]<typename KeyT>(KeyT* const keys, KeyT* const keys_alt,
+                                                  auto&& radix_sort, size_t& cub_ws_bytes,
+                                                  int64_t& cub_n, uint32_t& cub_end_bit) {
+            KeyT* keys_out = keys;
+            if (state.n_tiles > 1u && n_isects > 1) {
+                try {
+                    radix_sort(n_isects, tile_key_bits,
+                               keys, emit_vals, keys_alt, sort_vals_alt,
+                               &keys_out, &vals_out,
+                               cub_ws_bytes, cub_n, cub_end_bit, stream);
+                } catch (...) {
+                    cache.record_sort_use(stream);
+                    throw;
+                }
+            }
+            cache.record_sort_use(stream);
+            launch_intersect_offset_kernel<KeyT>(
+                keys_out, static_cast<uint32_t>(n_isects), state.n_tiles, tile_offsets_out, stream);
+        };
 
-        if (use_u16_tile_keys) {
+        if (state.n_tiles <= 65536u) {
             auto* const k0_u16 = reinterpret_cast<uint16_t*>(k0);
-            auto* const k1_u16 = reinterpret_cast<uint16_t*>(k1);
             launch_intersect_tile_emit_u16_kernel(
                 means2d, radii, sorted_vis_ids, d_cum_tiles, n_vis,
                 state.tile_size, state.tile_width, state.tile_height,
                 k0_u16, emit_vals, n_isects, stream, state.tiles, state.slabs);
-
-            uint16_t* keys_out_u16 = k0_u16;
-            if (state.n_tiles > 1u && n_isects > 1) {
-                const uint32_t sort_end_bit =
-                    static_cast<uint32_t>(std::bit_width(state.n_tiles - 1u));
-                try {
-                    radix_sort_pairs_u16_double_buffer(
-                        n_isects, sort_end_bit,
-                        k0_u16, emit_vals, k1_u16, sort_vals_alt,
-                        &keys_out_u16, &vals_out,
-                        cache.cub_tile_u16_ws_bytes, cache.cub_tile_u16_n,
-                        cache.cub_tile_u16_end_bit, stream);
-                } catch (...) {
-                    cache.record_sort_use(stream);
-                    throw;
-                }
-            }
-            cache.record_sort_use(stream);
-
-            if (isect_offsets) {
-                launch_intersect_offset_u16_kernel(
-                    keys_out_u16, static_cast<uint32_t>(n_isects),
-                    state.tile_width, state.tile_height, isect_offsets, stream);
-            }
-            if (materialize_64bit_keys) {
-                cache.ensure_packed_keys64(sort_n);
-                launch_pack_isect_ids64_u16_kernel(
-                    keys_out_u16, vals_out, depths, static_cast<uint32_t>(n_isects),
-                    cache.packed_keys64(), stream);
-                result.isect_ids = cache.packed_keys64();
-            }
+            sort_and_offset(k0_u16, reinterpret_cast<uint16_t*>(k1),
+                            radix_sort_pairs_u16_double_buffer, cache.cub_tile_u16_ws_bytes,
+                            cache.cub_tile_u16_n, cache.cub_tile_u16_end_bit);
         } else {
             launch_intersect_tile_emit_u32_kernel(
-                means2d, radii, nullptr, sorted_vis_ids, d_cum_tiles,
-                state.C, state.N, n_vis, state.packed,
-                state.tile_size, state.tile_width, state.tile_height, state.tile_n_bits,
+                means2d, radii, sorted_vis_ids, d_cum_tiles, n_vis,
+                state.tile_size, state.tile_width, state.tile_height,
                 k0, emit_vals, n_isects, stream, state.tiles, state.slabs);
-
-            uint32_t* keys_out_u32 = k0;
-            if ((state.C > 1u || state.n_tiles > 1u) && n_isects > 1) {
-                const uint32_t sort_end_bit =
-                    (state.C == 1u)
-                        ? static_cast<uint32_t>(std::bit_width(state.n_tiles - 1u))
-                        : (state.tile_n_bits + state.cam_n_bits);
-                try {
-                    radix_sort_pairs_u32_double_buffer(
-                        n_isects, sort_end_bit,
-                        k0, emit_vals, k1, sort_vals_alt,
-                        &keys_out_u32, &vals_out,
-                        cache.cub_tile_u32_ws_bytes, cache.cub_tile_u32_n,
-                        cache.cub_tile_u32_end_bit, stream);
-                } catch (...) {
-                    cache.record_sort_use(stream);
-                    throw;
-                }
-            }
-            cache.record_sort_use(stream);
-
-            if (isect_offsets) {
-                launch_intersect_offset_u32_kernel(
-                    keys_out_u32, static_cast<uint32_t>(n_isects),
-                    state.C, state.tile_width, state.tile_height, isect_offsets, stream);
-            }
-            if (materialize_64bit_keys) {
-                cache.ensure_packed_keys64(sort_n);
-                launch_pack_isect_ids64_u32_kernel(
-                    keys_out_u32, vals_out, depths, static_cast<uint32_t>(n_isects),
-                    cache.packed_keys64(), stream);
-                result.isect_ids = cache.packed_keys64();
-            }
+            sort_and_offset(k0, k1,
+                            radix_sort_pairs_u32_double_buffer, cache.cub_tile_u32_ws_bytes,
+                            cache.cub_tile_u32_n, cache.cub_tile_u32_end_bit);
         }
 
         result.flatten_ids = vals_out;
@@ -1248,29 +1077,22 @@ namespace gsplat_lfs {
         const float* means2d,
         const int32_t* radii,
         const float* depths,
-        const int32_t* camera_ids,
-        const int32_t* gaussian_ids,
-        const uint32_t C,
         const uint32_t N,
         const uint32_t tile_size,
         const uint32_t tile_width,
         const uint32_t tile_height,
-        const bool sort,
         int32_t* tiles_per_gauss_out,
+        int32_t* tile_offsets_out,
         cudaStream_t stream,
-        int32_t* isect_offsets,
         const TileRange tiles,
         const float* slabs,
-        const bool exact_sort_capacity,
         const size_t min_pair_budget) {
         const auto count_state = intersect_tile_count_async(
-            means2d, radii, camera_ids, gaussian_ids,
-            C, N, tile_size, tile_width, tile_height,
+            means2d, radii, N, tile_size, tile_width, tile_height,
             tiles_per_gauss_out, stream, tiles, slabs, min_pair_budget);
         return intersect_tile_finish_sort(
-            count_state, means2d, radii, depths, sort,
-            tiles_per_gauss_out, stream, isect_offsets,
-            exact_sort_capacity, /*materialize_64bit_keys=*/!g_omit_packed_keys64);
+            count_state, means2d, radii, depths,
+            tiles_per_gauss_out, tile_offsets_out, stream);
     }
 
 } // namespace gsplat_lfs

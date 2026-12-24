@@ -10,30 +10,6 @@
 #include "ppisp_math.cuh"
 
 // Matrix backward helpers
-__device__ __forceinline__ float2x2 ppisp_transpose_2x2(const float2x2& A) {
-    float2x2 AT;
-    AT(0, 0) = A(0, 0);
-    AT(0, 1) = A(1, 0);
-    AT(1, 0) = A(0, 1);
-    AT(1, 1) = A(1, 1);
-    return AT;
-}
-
-__device__ __forceinline__ void ppisp_mul_bwd(const float2x2& A, const float2& x, const float2& grad_y,
-                                              float2x2& grad_A, float2& grad_x) {
-    grad_x = ppisp_transpose_2x2(A) * grad_y;
-
-#pragma unroll
-    for (int i = 0; i < 2; i++) {
-        float grad_y_i = (i == 0) ? grad_y.x : grad_y.y;
-#pragma unroll
-        for (int j = 0; j < 2; j++) {
-            float x_j = (j == 0) ? x.x : x.y;
-            grad_A(i, j) = grad_y_i * x_j;
-        }
-    }
-}
-
 __device__ __forceinline__ void ppisp_mul_bwd(const float3x3& A, const float3& x, const float3& grad_y,
                                               float3x3& grad_A, float3& grad_x) {
     grad_x = ppisp_transpose(A) * grad_y;

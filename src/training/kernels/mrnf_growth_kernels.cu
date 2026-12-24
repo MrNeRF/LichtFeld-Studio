@@ -229,53 +229,6 @@ namespace lfs::training::mrnf_strategy {
         LFS_CUDA_CHECK(cudaFreeAsync(d_stats, s));
     }
 
-    __global__ void fold_densification_error_view_sum_and_zero_kernel(
-        float* __restrict__ refine_weight,
-        float* __restrict__ densification_info,
-        size_t N,
-        float* __restrict__ coverage_views) {
-
-        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
-        if (idx >= N)
-            return;
-
-        const float coverage = densification_info[idx];
-        const float error = densification_info[N + idx];
-        if (coverage == 0.0f && error == 0.0f)
-            return;
-        if (coverage != 0.0f) {
-            if (coverage_views != nullptr && coverage > 0.0f)
-                coverage_views[idx] += 1.0f;
-            densification_info[2 * N + idx] += coverage;
-            densification_info[idx] = 0.0f;
-        }
-        if (error != 0.0f) {
-            if (error > 0.0f) {
-                const float s = powf(error, REFINE_ERROR_COMPRESS_VIEW_POWER);
-                refine_weight[idx] += s;
-                if (s > 0.0f)
-                    densification_info[3 * N + idx] += 1.0f;
-            }
-            densification_info[N + idx] = 0.0f;
-        }
-    }
-
-    void launch_fold_densification_error_view_sum_and_zero(
-        float* refine_weight,
-        float* densification_info,
-        size_t N,
-        float* coverage_views,
-        void* stream) {
-        if (N == 0)
-            return;
-        constexpr int threads = 256;
-        const int blocks = static_cast<int>((N + threads - 1) / threads);
-        cudaStream_t s = resolve_stream(stream);
-        fold_densification_error_view_sum_and_zero_kernel<<<blocks, threads, 0, s>>>(
-            refine_weight, densification_info, N, coverage_views);
-        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.fold_densification_error_view_sum_and_zero");
-    }
-
     __global__ void __launch_bounds__(256, 6) fold_step_stats_sparse_kernel(
         const uint32_t* __restrict__ visible_indices,
         const size_t n_visible,

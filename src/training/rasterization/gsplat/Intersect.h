@@ -20,10 +20,7 @@ namespace gsplat_lfs {
     void launch_intersect_tile_count_blocks_kernel(
         const float* means2d,
         const int32_t* radii,
-        uint32_t C,
-        uint32_t N,
-        uint32_t nnz,
-        bool packed,
+        uint32_t n_elements,
         uint32_t tile_size,
         uint32_t tile_width,
         uint32_t tile_height,
@@ -73,37 +70,12 @@ namespace gsplat_lfs {
     void launch_intersect_tile_emit_u32_kernel(
         const float* means2d,
         const int32_t* radii,
-        const int64_t* camera_ids,
         const int32_t* sorted_vis_ids,
         const int64_t* cum_tiles_sorted,
-        uint32_t C,
-        uint32_t N,
         uint32_t n_vis,
-        bool packed,
         uint32_t tile_size,
         uint32_t tile_width,
         uint32_t tile_height,
-        uint32_t tile_n_bits,
-        uint32_t* tile_keys,
-        int32_t* flatten_ids,
-        int64_t max_isects,
-        cudaStream_t stream = nullptr,
-        TileRange tiles = {},
-        const float* slabs = nullptr);
-
-    void launch_intersect_tile_emit_unsorted_u32_kernel(
-        const float* means2d,
-        const int32_t* radii,
-        const int64_t* camera_ids,
-        const int64_t* cum_tiles_per_gauss,
-        uint32_t C,
-        uint32_t N,
-        uint32_t nnz,
-        bool packed,
-        uint32_t tile_size,
-        uint32_t tile_width,
-        uint32_t tile_height,
-        uint32_t tile_n_bits,
         uint32_t* tile_keys,
         int32_t* flatten_ids,
         int64_t max_isects,
@@ -139,43 +111,13 @@ namespace gsplat_lfs {
         uint32_t& cub_end_bit,
         cudaStream_t stream = nullptr);
 
-    void launch_intersect_offset_u16_kernel(
-        const uint16_t* tile_keys,
+    // Tile starts of n_keys >= 1 sorted tile keys: offsets[0 .. n_tiles].
+    template <typename KeyT>
+    void launch_intersect_offset_kernel(
+        const KeyT* tile_keys,
         uint32_t n_keys,
-        uint32_t tile_width,
-        uint32_t tile_height,
+        uint32_t n_tiles,
         int32_t* offsets,
-        cudaStream_t stream = nullptr);
-
-    void launch_intersect_offset_u32_kernel(
-        const uint32_t* tile_keys,
-        uint32_t n_keys,
-        uint32_t C,
-        uint32_t tile_width,
-        uint32_t tile_height,
-        int32_t* offsets,
-        cudaStream_t stream = nullptr);
-
-    void launch_pack_isect_ids64_u16_kernel(
-        const uint16_t* tile_keys,
-        const int32_t* flatten_ids,
-        const float* depths,
-        uint32_t n_keys,
-        int64_t* isect_ids64,
-        cudaStream_t stream = nullptr);
-
-    void launch_pack_isect_ids64_u32_kernel(
-        const uint32_t* tile_keys,
-        const int32_t* flatten_ids,
-        const float* depths,
-        uint32_t n_keys,
-        int64_t* isect_ids64,
-        cudaStream_t stream = nullptr);
-
-    void compute_cumsum_gpu(
-        const int32_t* input,
-        int64_t* output,
-        uint32_t n_elements,
         cudaStream_t stream = nullptr);
 
 } // namespace gsplat_lfs

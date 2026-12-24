@@ -287,8 +287,7 @@ namespace {
             ppisp.zero_grad();
             (void)ppisp.apply(rgb, 1, 0);
             (void)ppisp.backward(rgb, darken, 1, 0);
-            (void)ppisp.reg_loss_gpu();
-            ppisp.reg_backward();
+            (void)ppisp.reg_forward_and_backward();
             ppisp.optimizer_step();
             ppisp.scheduler_step();
         };
@@ -354,10 +353,10 @@ namespace {
             ppisp.finalize();
             Tensor params = ppisp.vignetting_params();
             params.copy_from(Tensor::from_vector(vig, lfs::core::TensorShape({vig.size()}), Device::CUDA));
-            losses[fused][0] = cpu_copy(ppisp.reg_loss_gpu())[0];
+            losses[fused][0] = cpu_copy(ppisp.reg_forward_and_backward())[0];
             for (int64_t i = 0; i < ppisp.vignetting_start_step(); ++i)
                 ppisp.scheduler_step();
-            losses[fused][1] = cpu_copy(ppisp.reg_loss_gpu())[0];
+            losses[fused][1] = cpu_copy(ppisp.reg_forward_and_backward())[0];
         }
         const float expected = PPISP::kVignettingMagnitudeRatio * 0.01f * 3.0f * (0.36f + 0.3249f + 0.0289f) / 9.0f;
         for (const bool fused : {false, true}) {
@@ -394,8 +393,7 @@ namespace {
             for (int64_t i = 0; i < ppisp.vignetting_start_step(); ++i)
                 ppisp.scheduler_step();
             ppisp.zero_grad();
-            losses[fused] = cpu_copy(ppisp.reg_loss_gpu())[0];
-            ppisp.reg_backward();
+            losses[fused] = cpu_copy(ppisp.reg_forward_and_backward())[0];
             ppisp.optimizer_step();
             stepped[fused] = cpu_copy(ppisp.vignetting_params());
         }
@@ -622,7 +620,7 @@ namespace {
             const Tensor pred = ppisp.apply(rgb, 1, 0);
             const Tensor grad = (pred - target) * inv_n;
             (void)ppisp.backward(rgb, grad, 1, 0);
-            ppisp.reg_backward();
+            (void)ppisp.reg_forward_and_backward(/*need_loss=*/false);
             ppisp.optimizer_step();
             ppisp.scheduler_step();
         }
