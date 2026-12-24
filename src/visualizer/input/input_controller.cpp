@@ -3733,8 +3733,7 @@ namespace lfs::vis {
                 cmd::ChooseVideoDropAction{.path = dropped_path}.emit();
                 return;
             }
-            if (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail") ||
-                gui::PanelRegistry::instance().is_panel_enabled("lfs.slam")) {
+            if (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail")) {
                 auto aux_bundle = lfs::core::classify_slam_capture_drop({dropped_path});
                 if (aux_bundle.unhandled.empty() && !aux_bundle.has_capture_sources() &&
                     aux_bundle.has_auxiliary_slam_inputs()) {
@@ -3754,8 +3753,7 @@ namespace lfs::vis {
             auto bundle = lfs::core::classify_slam_capture_drop(dropped_paths);
             if (bundle.unhandled.empty() && !bundle.has_capture_sources() &&
                 bundle.has_auxiliary_slam_inputs() &&
-                (gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail") ||
-                 gui::PanelRegistry::instance().is_panel_enabled("lfs.slam"))) {
+                gui::PanelRegistry::instance().is_panel_enabled("lfs.capture_rail")) {
                 cmd::OpenSlamCapture{
                     .calibration_path = std::move(bundle.calibration_json),
                     .mask_paths = std::move(bundle.mask_paths)}
