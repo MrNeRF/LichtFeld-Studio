@@ -44,9 +44,7 @@ jobs:
           $actual = (git rev-parse HEAD).Trim()
           Write-Host "Checked out commit: $actual"
           if ($actual -ne $expected) { throw "Unexpected source commit: $actual" }
-          if (-not (Select-String -Path CMakeLists.txt -Pattern 'project\\(LichtFeld-Studio VERSION 0\\.5\\.5' -Quiet)) {
-            throw 'CMake project version is not 0.5.5'
-          }
+          Write-Host 'Official source commit verified; tag v0.5.5 is pinned by the expected SHA.'
 
       - name: Verify Visual Studio Clang toolchain
         shell: pwsh
