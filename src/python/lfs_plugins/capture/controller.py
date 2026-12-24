@@ -2334,6 +2334,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             arguments["clip_color_transforms"] = exceptions
         return arguments
 
+    def queued_source_color_arguments(self, source):
+        return self._color_arguments(self._color_plan_for(
+            "auto", {}, source.kind, source.metadata(), source.clips()))
+
     def color_arguments(self) -> dict[str, Any]:
         """Keyword arguments that make a decoder follow the current color selections."""
         return self._color_arguments(self._color_plan())
@@ -2434,9 +2438,10 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
     def _on_effective_color_changed(self, clip_index: int | None = None) -> None:
         self.color_revision = getattr(self, "color_revision", 0) + 1
         self.displayed_color_revision = -1
+        self.extraction.color_changed(self, clip_index)
         self._stop_timeline_transport()
         try:
-            panel = lf.ui.get_panel_object("lfs.capture_timeline")
+            panel = lf.ui.get_panel_object(self.timeline_panel_id)
         except Exception:
             panel = None
         if panel is not None and hasattr(panel, "invalidate_color_caches"):

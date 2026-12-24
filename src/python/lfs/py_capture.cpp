@@ -207,8 +207,12 @@ namespace lfs::python {
             p.rotation = number("rotation");
             p.convert_hdr_to_sdr = flag("tonemap");
             if (settings.contains("color_transform")) {
+                const auto overrides = settings.contains("clip_color_transforms")
+                                           ? nb::cast<ClipColorTransforms>(settings["clip_color_transforms"])
+                                           : ClipColorTransforms{};
                 p.color = resolvePythonVideoColorOptions(
-                    std::nullopt, str("color_transform"), io::video::VideoColorMode::HdrToSdr, {});
+                              std::nullopt, str("color_transform"), io::video::VideoColorMode::HdrToSdr, overrides)
+                              .forPath(p.video_path);
             }
             for (const auto& [start, end, sample_time] : segments)
                 p.segments.push_back({start, end, sample_time});

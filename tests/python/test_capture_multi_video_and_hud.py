@@ -623,9 +623,10 @@ def test_extraction_per_clip_settings_follow_paths_and_reject_shared_output(capt
     assert ctrl.extraction.poll(ctrl)
     assert "destination_overlap" in ctrl.error
     writer.assert_not_called()
-    assert {call.args[0]["video"]: call.args[0]["color_transform"] for call in prepare.call_args_list} == {
-        a["video"]: "builtin:sony-slog3", b["video"]: "original",
-    }
+    assert {call.args[0]["video"] for call in prepare.call_args_list} == {a["video"], b["video"]}
+    for call in prepare.call_args_list:
+        assert call.args[0]["color_transform"] == "original"
+        assert call.args[0]["clip_color_transforms"] == {a["video"]: "builtin:sony-slog3"}
     assert not list(tmp_path.iterdir())
 
     ctrl.extraction.select_clip(ctrl, 0)
@@ -4144,6 +4145,18 @@ def test_input_color_resolves_to_what_the_clips_need(capture_modules, monkeypatc
     assert ctrl.effective_color_transform() == effective
     assert ctrl.input_color_status() == status
     assert probe.call_count == probes
+
+
+@pytest.mark.parametrize(("clip", "runtime", "expected"), [
+    ({"log_profile": "sony-slog3"}, False, "auto"),
+    ({"hdr_to_sdr_supported": True}, False, "original"),
+    ({"hdr_to_sdr_supported": True}, True, "auto"),
+])
+def test_queued_export_uses_capture_color_plan(capture_modules, monkeypatch, tmp_path, clip, runtime, expected):
+    ctrl, _ = _input_color_controller(capture_modules, monkeypatch, tmp_path, clip, vulkan=runtime)
+    ctrl.input_color = "original"
+    queued = SimpleNamespace(kind="video", metadata=lambda: {}, clips=lambda: ctrl.clips)
+    assert ctrl.queued_source_color_arguments(queued) == {"color_transform": expected}
 
 
 def test_clip_input_colors_override_the_capture_and_follow_their_files(capture_modules, monkeypatch, tmp_path):

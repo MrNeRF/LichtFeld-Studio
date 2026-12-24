@@ -4,7 +4,7 @@
 
 from array import array
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 from _lfs_path_io import Path
 import lichtfeld as lf
@@ -44,6 +44,7 @@ class ExtractionBatch:
     overlap: str
     export_failure: str
     pending_queue_settings: dict
+    queued_source_color_arguments: Callable[[object], dict]
 
     def run(self, progress):
         results = {}
@@ -103,6 +104,9 @@ class ExtractionBatch:
                     if owner is not None:
                         results[key] = ExtractionResult(0, "", None, "", None, included_in=owner)
                         continue
+                    set_color = getattr(job_source, "set_color_options", None)
+                    if callable(set_color):
+                        set_color(**self.queued_source_color_arguments(job_source))
                     job_selection = lf.capture.CaptureRange()
                     job_selection.normalize(job_source.duration)
                     info = queued_source_info(job_source)
@@ -128,9 +132,8 @@ class ExtractionBatch:
                     color_options = getattr(job_source, "color_options", None)
                     if callable(color_options):
                         color = color_options()
-                        transform = color.get("clip_color_transforms", {}).get(input_path, color["color_transform"])
-                        if transform not in ("auto", "hdr_to_sdr") or opts["tonemap"]:
-                            opts["color_transform"] = transform
+                        opts["color_transform"] = color["color_transform"]
+                        opts["clip_color_transforms"] = color["clip_color_transforms"]
                     extract = lf.capture._prepare_clip(
                         {**opts, "video": input_path, "sparse_reviewed_masks": reviewed}, export_segments, *mask_args)
                 else:
