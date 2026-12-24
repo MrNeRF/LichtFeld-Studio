@@ -614,6 +614,79 @@ def test_capture_multiple_intervals_cut_restore_resize_and_cancel(capture_timeli
     key.get_parameter.assert_not_called()
 
 
+def test_capture_interval_grip_click_without_move_and_lane_scrub_keep_draft(capture_timeline, monkeypatch):
+    lf = pytest.importorskip("lichtfeld")
+    module = capture_timeline.controller_mod
+    module.lf.capture = lf.capture
+    monkeypatch.setattr(module.lf.ui, "tr", lambda key: key, raising=False)
+    studio = module.CaptureController.__new__(module.CaptureController)
+    studio.loading, studio.stage, studio.timeline_mode = False, 2, "range"
+    studio.source_kind, studio.input_color, studio.metadata = "video", "auto", {}
+    studio.clip_input_colors = {}
+    studio.frame_count, studio.duration = 100, 100.0
+    studio.frame_times = [float(i) for i in range(100)]
+    studio.clips = []
+    studio.active_clip_index = lambda: 0
+    studio.source = SimpleNamespace(nearest_frame=lambda _lens, t: max(0, min(99, round(t))))
+    studio.playhead, studio.frame = 0.0, 0
+    studio.range_in, studio.range_out, studio.range_rev = 0.0, 100.0, 0
+    studio.lanes_rev = 0
+    studio.capture_range = lf.capture.CaptureRange()
+    studio.capture_range.reset(100.0)
+    studio._clip_trims = {}
+    studio._excluded_clips = set()
+    studio._manual_exclusions = None
+    studio._range_selection = None
+    studio._range_draft = {}
+    studio._range_draft_context = None
+    studio._range_editor_error = ""
+    studio.excluded = []
+    studio.touch = Mock()
+    studio.seek = Mock(side_effect=lambda t, **_kw: (
+        setattr(studio, "playhead", t),
+        setattr(studio, "frame", studio.source.nearest_frame(0, t)),
+    ))
+    module.get = lambda: studio
+
+    assert studio.set_range_interval(0, (40, 60), None)
+    assert studio.range_intervals() == ((0, 40), (60, 100))
+
+    panel = capture_timeline.CaptureTimelinePanel()
+    timeline = SimpleNamespace(absolute_left=100, absolute_width=400)
+    range_row = SimpleNamespace(absolute_top=25, absolute_height=10)
+    panel._doc = SimpleNamespace(get_element_by_id={"cs-hit": timeline, "cs-tex-range": range_row}.get)
+
+    def mouse_event(x):
+        return SimpleNamespace(
+            get_parameter=lambda name, default: str({"mouse_x": x, "mouse_y": 30, "button": 0}.get(name, default))
+        )
+
+    # Clicking inside the 10px grab zone of the first interval's end edge without dragging must not shift it.
+    edge_x = 100 + 39 * (400 / 100)
+    rev_before = studio.range_rev
+    panel._on_lane_down(mouse_event(edge_x + 8))
+    assert panel._drag[:3] == ("interval", (0, 40), "out")
+    panel._on_up(mouse_event(edge_x + 8))
+    assert studio.range_intervals() == ((0, 40), (60, 100))
+    assert studio.range_rev == rev_before
+
+    # Actually dragging the same grip still resizes the interval.
+    panel._on_lane_down(mouse_event(edge_x + 8))
+    panel._on_up(mouse_event(100 + 45 * (400 / 100)))
+    assert studio.range_intervals() == ((0, 46), (60, 100))
+
+    # Clicking the Range lane to scrub between In and Out marks preserves the numeric draft.
+    panel._on_lane_down(mouse_event(100 + 10 * (400 / 100)))
+    panel._on_up(mouse_event(100 + 10 * (400 / 100)))
+    studio.set_range_draft_edge(False)
+    panel._on_lane_down(mouse_event(100 + 25 * (400 / 100)))
+    panel._on_up(mouse_event(100 + 25 * (400 / 100)))
+    studio.set_range_draft_edge(True)
+    assert studio.range_draft() == {False: "11", True: "26"}
+    studio.apply_range_draft("cut")
+    assert studio.range_intervals() == ((0, 10), (26, 46), (60, 100))
+
+
 def test_capture_single_vfr_interval_restoration_after_legacy_trim(capture_timeline):
     lf = pytest.importorskip("lichtfeld")
     module = capture_timeline.controller_mod

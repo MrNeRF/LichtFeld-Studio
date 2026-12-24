@@ -3750,6 +3750,10 @@ def test_capture_interval_rows_rebuild_on_remount_and_reject_stale_clicks(captur
     panel.on_mount(replacement_doc)
     panel._update_range_intervals(replacement_doc, ctrl)
     assert "3 – 4" in replacement.rml
+    # Closing or leaving interval editing clears hidden row markup so old listeners drop the source.
+    ctrl.can_edit_range_intervals = lambda: False
+    panel._update_range_intervals(replacement_doc, ctrl)
+    assert replacement.rml == ""
 
 
 def test_clip_rows_show_and_change_their_input_color(capture_modules, monkeypatch, tmp_path):

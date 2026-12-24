@@ -1628,6 +1628,8 @@ class CaptureTimelinePanel(Panel):
 
     def _interval_candidate(self, frame):
         _, old, edge, anchor, _, _ = self._drag
+        if edge in ("in", "out") and frame == anchor:
+            return old
         if edge == "in":
             return min(frame, old[1] - 1), old[1]
         if edge == "out":
@@ -1989,7 +1991,7 @@ class CaptureTimelinePanel(Panel):
             frame = self._interval_frame(s, t)
             selected = next((span for span in s.range_intervals() if span[0] <= frame < span[1]), None)
             if selected is not None:
-                s.select_range_interval(selected, seek=False)
+                s.select_range_interval(selected, seek=False, keep_draft=True)
         if handle in ("in", "out"):
             self._drag = (handle,)
             self._drag_clip = s.active_clip_index()

@@ -829,12 +829,13 @@ class CaptureController(PeopleMaskingMixin, SlamHandoffMixin):
             return selected[2]
         return intervals[0] if len(intervals) == 1 else None
 
-    def select_range_interval(self, interval, *, seek=True):
+    def select_range_interval(self, interval, *, seek=True, keep_draft=False):
         if not self.can_edit_range_intervals() or interval not in self.range_intervals():
             return
         self._range_selection = (self.source, self.active_clip_index(), interval)
-        self._range_draft.clear()
-        self._clear_range_editor_error()
+        if not keep_draft:
+            self._range_draft.clear()
+            self._clear_range_editor_error()
         if seek:
             self.seek(self.frame_times[interval[0]])
         self.touch()

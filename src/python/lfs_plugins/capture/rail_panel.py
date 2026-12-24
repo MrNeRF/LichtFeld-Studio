@@ -545,6 +545,8 @@ class CaptureRailPanel(Panel):
     def _update_range_intervals(self, doc, s):
         element = doc.get_element_by_id("cs-range-intervals")
         if element is None or not s.can_edit_range_intervals():
+            if element is not None and self._interval_sig is not None:
+                element.set_inner_rml("")
             self._interval_sig = None
             self._interval_focus = None
             return
