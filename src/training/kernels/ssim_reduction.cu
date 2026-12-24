@@ -73,19 +73,20 @@ namespace lfs::training::kernels {
         }
 
         // Loss of one pixel summed over its channels; Channels 0 takes the count from C.
+        // Per-pixel arithmetic stays in FP32 while callers accumulate across pixels in FP64.
         template <int Channels, typename TargetT>
         __device__ __forceinline__ double pixel_loss(
             const FloatImageView img1, const TargetT* __restrict__ img2, const float ssim, const float ssim_weight,
             const size_t image, const size_t pixel, const size_t num_pix, const int C) {
             const int channels = Channels > 0 ? Channels : C;
             const size_t first = image * channels * num_pix + pixel;
-            double l1 = 0.0;
+            float l1 = 0.0f;
             for (int c = 0; c < channels; ++c) {
                 const size_t idx = first + c * num_pix;
-                l1 += static_cast<double>(fabsf(img1.load(idx) - target_value(img2, idx)));
+                l1 += fabsf(img1.load(idx) - target_value(img2, idx));
             }
-            const double w = static_cast<double>(ssim_weight);
-            return (1.0 - w) * l1 + w * static_cast<double>(channels) * (1.0 - static_cast<double>(ssim));
+            const float w = ssim_weight;
+            return static_cast<double>((1.0f - w) * l1 + w * static_cast<float>(channels) * (1.0f - ssim));
         }
 
         // Pixels within 5 of the border have no loss term under valid padding.
@@ -263,13 +264,37 @@ namespace lfs::training::kernels {
                 mask_sum_result[0] = static_cast<float>(normalized_mask_sum);
             }
         }
-        __global__ void fixed_denominator_mean_kernel(const float* partial_sums, float* result, int blocks, float denominator) {
+        __global__ void fixed_denominator_mean_kernel(
+            const float* __restrict__ partial_sums,
+            float* __restrict__ result,
+            int blocks,
+            float denominator,
+            const float* __restrict__ denominator_dev) {
             double sum = 0.0;
             for (int i = threadIdx.x; i < blocks; i += blockDim.x)
                 sum += static_cast<double>(partial_sums[i]);
             sum = lfs::core::warp_ops::block_reduce_sum(sum);
-            if (threadIdx.x == 0)
-                result[0] = static_cast<float>(sum / static_cast<double>(denominator));
+            if (threadIdx.x == 0) {
+                const double denom = denominator_dev ? static_cast<double>(denominator_dev[0])
+                                                     : static_cast<double>(denominator);
+                result[0] = static_cast<float>(sum / denom);
+            }
+        }
+
+        __global__ void fixed_denominator_mean_f64_kernel(
+            const double* __restrict__ partial_sums,
+            float* __restrict__ result,
+            int count,
+            double denominator,
+            const float* __restrict__ denominator_dev) {
+            double sum = 0.0;
+            for (int i = threadIdx.x; i < count; i += blockDim.x)
+                sum += partial_sums[i];
+            sum = lfs::core::warp_ops::block_reduce_sum(sum);
+            if (threadIdx.x == 0) {
+                const double denom = denominator_dev ? static_cast<double>(denominator_dev[0]) : denominator;
+                result[0] = static_cast<float>(sum / denom);
+            }
         }
     } // namespace
 
@@ -312,11 +337,28 @@ namespace lfs::training::kernels {
     template void launch_l1_ssim_band_sums(FloatImageView, const uint8_t*, const float*, const float*, float, float*, const L1SSIMBand&, cudaStream_t);
     template void launch_l1_ssim_band_sums(FloatImageView, const uint8_t*, const float*, const uint8_t*, float, float*, const L1SSIMBand&, cudaStream_t);
 
-    void launch_l1_ssim_band_mean(const float* sums, float* result, int N, int H, int W, float denominator, cudaStream_t stream) {
+    void launch_l1_ssim_band_mean(const float* sums, float* result, int N, int H, int W, float denominator,
+                                  cudaStream_t stream, const float* denominator_dev) {
         stream = resolve_stream(stream);
         fixed_denominator_mean_kernel<<<1, REDUCTION_BLOCK_SIZE, 0, stream>>>(
-            sums, result, static_cast<int>(l1_ssim_band_sum_count(N, H, W)), denominator);
+            sums, result, static_cast<int>(l1_ssim_band_sum_count(N, H, W)), denominator, denominator_dev);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.band_mean");
+    }
+
+    void launch_l1_ssim_band_mean_f64(const double* sums, float* result, int count, float denominator,
+                                      const float* denominator_dev, cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        fixed_denominator_mean_f64_kernel<<<1, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            sums, result, count, static_cast<double>(denominator), denominator_dev);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.band_mean_f64");
+    }
+
+    void launch_fused_l1_ssim_mean_f64(const double* sums, float* result, int count, size_t total_valid_pixels,
+                                       cudaStream_t stream) {
+        stream = resolve_stream(stream);
+        fixed_denominator_mean_f64_kernel<<<1, REDUCTION_BLOCK_SIZE, 0, stream>>>(
+            sums, result, count, static_cast<double>(total_valid_pixels), nullptr);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.fused_mean_f64");
     }
 
     void launch_fused_ssim_mean_device(
@@ -418,7 +460,7 @@ namespace lfs::training::kernels {
         float* loss_buffer,
         float* mask_sum_buffer,
         int N, int C, int H, int W,
-        cudaStream_t stream, float denominator) {
+        cudaStream_t stream, float denominator, const float* denominator_dev) {
         stream = resolve_stream(stream);
 
         constexpr int MAX_REDUCTION_BLOCKS = 1024;
@@ -433,9 +475,9 @@ namespace lfs::training::kernels {
         });
         LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.masked_l1_sum");
 
-        if (denominator > 0.0f) {
+        if (denominator > 0.0f || denominator_dev != nullptr) {
             fixed_denominator_mean_kernel<<<1, REDUCTION_BLOCK_SIZE, 0, stream>>>(
-                loss_temp_buffer, loss_buffer, loss_num_blocks, denominator);
+                loss_temp_buffer, loss_buffer, loss_num_blocks, denominator, denominator_dev);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.ssim_reduction.fixed_denominator_mean");
             return;
         }
@@ -467,11 +509,11 @@ namespace lfs::training::kernels {
         float* loss_buffer,
         float* mask_sum_buffer,
         int N, int C, int H, int W,
-        cudaStream_t stream, float denominator) {
+        cudaStream_t stream, float denominator, const float* denominator_dev) {
         stream = resolve_stream(stream);
         launch_masked_fused_l1_ssim_mean_device_impl(
             img1, img2, ssim_map, mask, ssim_weight, temp_buffer, loss_buffer,
-            mask_sum_buffer, N, C, H, W, stream, denominator);
+            mask_sum_buffer, N, C, H, W, stream, denominator, denominator_dev);
     }
 
     void launch_masked_fused_l1_ssim_mean_device(
@@ -484,11 +526,11 @@ namespace lfs::training::kernels {
         float* loss_buffer,
         float* mask_sum_buffer,
         int N, int C, int H, int W,
-        cudaStream_t stream, float denominator) {
+        cudaStream_t stream, float denominator, const float* denominator_dev) {
         stream = resolve_stream(stream);
         launch_masked_fused_l1_ssim_mean_device_impl(
             img1, img2, ssim_map, mask, ssim_weight, temp_buffer, loss_buffer,
-            mask_sum_buffer, N, C, H, W, stream, denominator);
+            mask_sum_buffer, N, C, H, W, stream, denominator, denominator_dev);
     }
 
     void launch_masked_fused_l1_ssim_mean_device(
@@ -501,11 +543,11 @@ namespace lfs::training::kernels {
         float* loss_buffer,
         float* mask_sum_buffer,
         int N, int C, int H, int W,
-        cudaStream_t stream, float denominator) {
+        cudaStream_t stream, float denominator, const float* denominator_dev) {
         stream = resolve_stream(stream);
         launch_masked_fused_l1_ssim_mean_device_impl(
             img1, img2, ssim_map, mask, ssim_weight, temp_buffer, loss_buffer,
-            mask_sum_buffer, N, C, H, W, stream, denominator);
+            mask_sum_buffer, N, C, H, W, stream, denominator, denominator_dev);
     }
 
     void launch_masked_fused_l1_ssim_mean_device(
@@ -518,11 +560,11 @@ namespace lfs::training::kernels {
         float* loss_buffer,
         float* mask_sum_buffer,
         int N, int C, int H, int W,
-        cudaStream_t stream, float denominator) {
+        cudaStream_t stream, float denominator, const float* denominator_dev) {
         stream = resolve_stream(stream);
         launch_masked_fused_l1_ssim_mean_device_impl(
             img1, img2, ssim_map, mask, ssim_weight, temp_buffer, loss_buffer,
-            mask_sum_buffer, N, C, H, W, stream, denominator);
+            mask_sum_buffer, N, C, H, W, stream, denominator, denominator_dev);
     }
 
 } // namespace lfs::training::kernels

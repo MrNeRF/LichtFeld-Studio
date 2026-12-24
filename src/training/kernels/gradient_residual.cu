@@ -21,14 +21,6 @@ namespace lfs::training::kernels {
         constexpr int TILE_X = 32;
         constexpr int TILE_Y = 8;
 
-        __device__ float sobel_x(const int dx, const int dy) {
-            return dx * (dy == 0 ? 2.0f : 1.0f) * 0.125f;
-        }
-
-        __device__ float sobel_y(const int dx, const int dy) {
-            return dy * (dx == 0 ? 2.0f : 1.0f) * 0.125f;
-        }
-
         template <typename T>
         __device__ float mask_weight(const T* mask, const int i) {
             if (!mask)
@@ -76,30 +68,77 @@ namespace lfs::training::kernels {
         constexpr float SIGMA_EPS = 0.005f;
         constexpr float HAAR_ENERGY_EPS = 0.002f;
 
+        __device__ __forceinline__ float charbonnier_norm(const float x, const float eps_sq) {
+            return sqrtf(__fmaf_rn(x, x, eps_sq));
+        }
+
         template <typename T, typename M>
-        __global__ void contrast_deficit_error_map_kernel(
+        __global__ __launch_bounds__(256, 4) void contrast_deficit_error_map_kernel(
             const FloatImageView image, const T* __restrict__ target, const M* __restrict__ mask,
             float* __restrict__ error_map, const int height, const int width, const float boost_weight) {
-            const int x = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
-            const int y = static_cast<int>(blockIdx.y * blockDim.y + threadIdx.y);
+            constexpr int BX = 16;
+            constexpr int BY = 16;
+            constexpr int SW = BX + 4;
+            constexpr int SH = BY + 4;
+            __shared__ float s_lp[SH][SW];
+            __shared__ float s_lt[SH][SW];
+            __shared__ uint8_t s_ok[SH][SW];
+
+            const int x0 = static_cast<int>(blockIdx.x) * BX;
+            const int y0 = static_cast<int>(blockIdx.y) * BY;
+            const int n = height * width;
+            const int tid = static_cast<int>(threadIdx.y) * BX + static_cast<int>(threadIdx.x);
+            for (int k = tid; k < SH * SW; k += BX * BY) {
+                const int ly = k / SW;
+                const int lx = k - ly * SW;
+                const int gx = x0 + lx - 2;
+                const int gy = y0 + ly - 2;
+                if (gx >= 0 && gx < width && gy >= 0 && gy < height) {
+                    const int j = gy * width + gx;
+                    const bool ok = (mask == nullptr) || (mask_weight(mask, j) > 0.0f);
+                    s_ok[ly][lx] = ok ? uint8_t{1} : uint8_t{0};
+                    if (ok) {
+                        s_lp[ly][lx] = load_luma(image, n, j);
+                        s_lt[ly][lx] = load_luma(target, n, j);
+                    } else {
+                        s_lp[ly][lx] = 0.0f;
+                        s_lt[ly][lx] = 0.0f;
+                    }
+                } else {
+                    s_ok[ly][lx] = 0u;
+                    s_lp[ly][lx] = 0.0f;
+                    s_lt[ly][lx] = 0.0f;
+                }
+            }
+            __syncthreads();
+
+            const int x = x0 + static_cast<int>(threadIdx.x);
+            const int y = y0 + static_cast<int>(threadIdx.y);
             if (!interior5(x, y, height, width))
                 return;
-            const int n = height * width;
-            const int i = y * width + x;
+            const int cy = static_cast<int>(threadIdx.y) + 2;
+            const int cx = static_cast<int>(threadIdx.x) + 2;
             float sp = 0.0f, sp2 = 0.0f, st = 0.0f, st2 = 0.0f;
+            if (mask != nullptr) {
+#pragma unroll
+                for (int dy = -2; dy <= 2; ++dy) {
+#pragma unroll
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        if (!s_ok[cy + dy][cx + dx])
+                            return;
+                    }
+                }
+            }
 #pragma unroll
             for (int dy = -2; dy <= 2; ++dy) {
 #pragma unroll
                 for (int dx = -2; dx <= 2; ++dx) {
-                    const int j = i + dy * width + dx;
-                    if (mask != nullptr && mask_weight(mask, j) <= 0.0f)
-                        return;
-                    const float lp = load_luma(image, n, j);
-                    const float lt = load_luma(target, n, j);
+                    const float lp = s_lp[cy + dy][cx + dx];
+                    const float lt = s_lt[cy + dy][cx + dx];
                     sp += lp;
-                    sp2 += lp * lp;
+                    sp2 = __fmaf_rn(lp, lp, sp2);
                     st += lt;
-                    st2 += lt * lt;
+                    st2 = __fmaf_rn(lt, lt, st2);
                 }
             }
             constexpr float kInv25 = 1.0f / 25.0f;
@@ -108,6 +147,7 @@ namespace lfs::training::kernels {
             const float sig_p = sqrtf(fmaxf(0.0f, sp2 * kInv25 - mp * mp) + SIGMA_EPS * SIGMA_EPS);
             const float sig_t = sqrtf(fmaxf(0.0f, st2 * kInv25 - mt * mt) + SIGMA_EPS * SIGMA_EPS);
             const float deficit = fmaxf(0.0f, sig_t - sig_p);
+            const int i = y * width + x;
             const float m = mask != nullptr ? mask_weight(mask, i) : 1.0f;
             error_map[i] += boost_weight * m * deficit;
         }
@@ -210,71 +250,121 @@ namespace lfs::training::kernels {
             }
         }
 
-        __global__ void haar_energy3_forward(
+        __global__ __launch_bounds__(256, 4) void haar_energy3_forward(
             const float* __restrict__ hp, const float* __restrict__ ht, const float* __restrict__ hm,
             float* __restrict__ partial, const int height, const int width,
             const float epsilon, const float excess_ratio) {
+            constexpr int SW = TILE_X + 2;
+            constexpr int SH = TILE_Y + 2;
+            __shared__ float s_p2[SH][SW];
+            __shared__ float s_t2[SH][SW];
+            __shared__ float s_m[SH][SW];
+
             const int n = height * width;
+            const int tiles_x = (width + TILE_X - 1) / TILE_X;
+            const int tiles_y = (height + TILE_Y - 1) / TILE_Y;
+            const int total_tiles = tiles_x * tiles_y;
+            const int tid = static_cast<int>(threadIdx.x);
+            const int ltx = tid & 31;
+            const int lty = tid >> 5;
+            const float eps_sq = epsilon * epsilon;
+
             float loss_sum = 0.0f, weight_sum = 0.0f;
-            for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < n;
-                 i += static_cast<int>(blockDim.x * gridDim.x)) {
-                const int x = i % width, y = i / width;
-                if (!interior(x, y, height, width))
-                    continue;
-                bool valid = true;
+            for (int tile_id = static_cast<int>(blockIdx.x); tile_id < total_tiles;
+                 tile_id += static_cast<int>(gridDim.x)) {
+                const int ty = tile_id / tiles_x;
+                const int tx = tile_id - ty * tiles_x;
+                const int x0 = tx * TILE_X;
+                const int y0 = ty * TILE_Y;
+
                 if (hm != nullptr) {
+                    for (int k = tid; k < SH * SW; k += TILE_X * TILE_Y) {
+                        const int ly = k / SW;
+                        const int lx = k - ly * SW;
+                        const int gx = x0 + lx - 1;
+                        const int gy = y0 + ly - 1;
+                        s_m[ly][lx] = (gx >= 0 && gx < width && gy >= 0 && gy < height)
+                                          ? hm[gy * width + gx]
+                                          : 0.0f;
+                    }
+                    __syncthreads();
+                }
+
+                const int x = x0 + ltx;
+                const int y = y0 + lty;
+                const int cy = lty + 1;
+                const int cx = ltx + 1;
+                bool valid = interior(x, y, height, width);
+                float m = 1.0f;
+                if (valid && hm != nullptr) {
+                    m = s_m[cy][cx];
+                    valid = m > 0.0f;
 #pragma unroll
                     for (int dy = -1; dy <= 1 && valid; ++dy) {
 #pragma unroll
                         for (int dx = -1; dx <= 1; ++dx) {
-                            if (hm[i + dy * width + dx] <= 0.0f) {
+                            if (s_m[cy + dy][cx + dx] <= 0.0f) {
                                 valid = false;
                                 break;
                             }
                         }
                     }
                 }
-                if (!valid)
-                    continue;
-                const float m = hm != nullptr ? hm[i] : 1.0f;
-                if (m <= 0.0f)
-                    continue;
+
                 float ploss = 0.0f;
-#pragma unroll
                 for (int b = 1; b <= 3; ++b) {
                     const int boff = b * n;
-                    float sp2 = 0.0f, st2 = 0.0f;
-#pragma unroll
-                    for (int dy = -1; dy <= 1; ++dy) {
-#pragma unroll
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            const int j = i + dy * width + dx;
+                    for (int k = tid; k < SH * SW; k += TILE_X * TILE_Y) {
+                        const int ly = k / SW;
+                        const int lx = k - ly * SW;
+                        const int gx = x0 + lx - 1;
+                        const int gy = y0 + ly - 1;
+                        if (gx >= 0 && gx < width && gy >= 0 && gy < height) {
+                            const int j = gy * width + gx;
                             const float pv = hp[boff + j];
                             const float tv = ht[boff + j];
-                            sp2 += pv * pv;
-                            st2 += tv * tv;
+                            s_p2[ly][lx] = pv * pv;
+                            s_t2[ly][lx] = tv * tv;
+                        } else {
+                            s_p2[ly][lx] = 0.0f;
+                            s_t2[ly][lx] = 0.0f;
                         }
                     }
-                    constexpr float kInv9 = 1.0f / 9.0f;
-                    const float ep = sqrtf(sp2 * kInv9 + HAAR_ENERGY_EPS * HAAR_ENERGY_EPS);
-                    const float et = sqrtf(st2 * kInv9 + HAAR_ENERGY_EPS * HAAR_ENERGY_EPS);
-                    const float diff = ep - et;
-                    const float dir_w = diff < 0.0f ? 1.0f : excess_ratio;
-                    ploss += dir_w * (hypotf(diff, epsilon) - epsilon);
+                    __syncthreads();
+                    if (valid) {
+                        float sp2 = 0.0f, st2 = 0.0f;
+#pragma unroll
+                        for (int dy = -1; dy <= 1; ++dy) {
+#pragma unroll
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                sp2 += s_p2[cy + dy][cx + dx];
+                                st2 += s_t2[cy + dy][cx + dx];
+                            }
+                        }
+                        constexpr float kInv9 = 1.0f / 9.0f;
+                        const float ep = sqrtf(sp2 * kInv9 + HAAR_ENERGY_EPS * HAAR_ENERGY_EPS);
+                        const float et = sqrtf(st2 * kInv9 + HAAR_ENERGY_EPS * HAAR_ENERGY_EPS);
+                        const float diff = ep - et;
+                        const float dir_w = diff < 0.0f ? 1.0f : excess_ratio;
+                        ploss += dir_w * (charbonnier_norm(diff, eps_sq) - epsilon);
+                    }
+                    __syncthreads();
                 }
-                loss_sum += m * ploss;
-                weight_sum += m;
+                if (valid) {
+                    loss_sum += m * ploss;
+                    weight_sum += m;
+                }
             }
             loss_sum = lfs::core::warp_ops::block_reduce_sum(loss_sum);
             __syncthreads();
             weight_sum = lfs::core::warp_ops::block_reduce_sum(weight_sum);
-            if (threadIdx.x == 0) {
+            if (tid == 0) {
                 partial[blockIdx.x] = loss_sum;
                 partial[MAX_BLOCKS + blockIdx.x] = weight_sum;
             }
         }
 
-        __global__ void haar_energy3_backward(
+        __global__ __launch_bounds__(256, 4) void haar_energy3_backward(
             const float* __restrict__ hp, const float* __restrict__ ht, const float* __restrict__ hm,
             const float* __restrict__ totals, const float* __restrict__ src_gll,
             float* __restrict__ dst_gll, float* __restrict__ dst_rgb_grad,
@@ -369,7 +459,7 @@ namespace lfs::training::kernels {
                         const float et = sqrtf(st2 * kInv9 + HAAR_ENERGY_EPS * HAAR_ENERGY_EPS);
                         const float diff = ep - et;
                         const float dir_w = diff < 0.0f ? 1.0f : excess_ratio;
-                        const float d_ep = dir_w * (diff / hypotf(diff, epsilon));
+                        const float d_ep = dir_w * (diff / charbonnier_norm(diff, epsilon * epsilon));
                         coeff_s[ly][lx] = (m * d_ep * kInv9) / ep;
                     } else {
                         coeff_s[ly][lx] = 0.0f;
@@ -429,36 +519,84 @@ namespace lfs::training::kernels {
         }
 
         template <typename T, typename M>
-        __global__ void gradient_residual_forward(
-            const FloatImageView image, const T* target, const M* mask, float* partial,
-            const int height, const int width, const float epsilon, const float* measure) {
+        __global__ __launch_bounds__(256, 4) void gradient_residual_forward(
+            const FloatImageView image, const T* __restrict__ target, const M* __restrict__ mask,
+            float* __restrict__ partial, const int height, const int width,
+            const float epsilon, const float* __restrict__ measure) {
+            constexpr int SW = TILE_X + 2;
+            constexpr int SH = TILE_Y + 2;
+            __shared__ float s_res[SH][SW];
+            __shared__ float s_w[SH][SW];
+
             const int n = height * width;
+            const int tiles_x = (width + TILE_X - 1) / TILE_X;
+            const int tiles_y = (height + TILE_Y - 1) / TILE_Y;
+            const int total_tiles = tiles_x * tiles_y;
+            const int tid = static_cast<int>(threadIdx.x);
+            const int ltx = tid & 31;
+            const int lty = tid >> 5;
+            const float eps_sq = epsilon * epsilon;
+
             float loss_sum = 0.0f, weight_sum = 0.0f;
-            for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += blockDim.x * gridDim.x) {
-                const int x = i % width, y = i / width;
-                bool valid = interior(x, y, height, width);
-                float gx = 0.0f, gy = 0.0f;
-                if (valid) {
-                    for (int dy = -1; dy <= 1; ++dy) {
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            const int j = i + dy * width + dx;
-                            valid = valid && mask_weight(mask, j) > 0.0f;
-                            const float r = residual_luminance(image, target, n, j);
-                            gx += sobel_x(dx, dy) * r;
-                            gy += sobel_y(dx, dy) * r;
-                        }
+            for (int tile_id = static_cast<int>(blockIdx.x); tile_id < total_tiles;
+                 tile_id += static_cast<int>(gridDim.x)) {
+                const int ty = tile_id / tiles_x;
+                const int tx = tile_id - ty * tiles_x;
+                const int x0 = tx * TILE_X;
+                const int y0 = ty * TILE_Y;
+
+                for (int k = tid; k < SH * SW; k += TILE_X * TILE_Y) {
+                    const int ly = k / SW;
+                    const int lx = k - ly * SW;
+                    const int gx = x0 + lx - 1;
+                    const int gy = y0 + ly - 1;
+                    if (gx >= 0 && gx < width && gy >= 0 && gy < height) {
+                        const int j = gy * width + gx;
+                        s_res[ly][lx] = residual_luminance(image, target, n, j);
+                        if (mask != nullptr)
+                            s_w[ly][lx] = mask_weight(mask, j);
+                    } else {
+                        s_res[ly][lx] = 0.0f;
+                        if (mask != nullptr)
+                            s_w[ly][lx] = 0.0f;
                     }
                 }
-                const float m = valid ? mask_weight(mask, i) * (measure ? measure[i] : 1.f) : 0.0f;
-                const float hx = hypotf(gx, epsilon);
-                const float hy = hypotf(gy, epsilon);
-                loss_sum += m * (hx + hy - 2.0f * epsilon);
-                weight_sum += measure ? 1.f : m;
+                __syncthreads();
+
+                const int x = x0 + ltx;
+                const int y = y0 + lty;
+                if (x < width && y < height) {
+                    bool valid = interior(x, y, height, width);
+                    float gx = 0.0f, gy = 0.0f;
+                    const int ly = lty;
+                    const int lx = ltx;
+                    if (valid) {
+                        if (mask != nullptr) {
+                            valid = (s_w[ly][lx] > 0.0f) && (s_w[ly][lx + 1] > 0.0f) && (s_w[ly][lx + 2] > 0.0f) &&
+                                    (s_w[ly + 1][lx] > 0.0f) && (s_w[ly + 1][lx + 1] > 0.0f) && (s_w[ly + 1][lx + 2] > 0.0f) &&
+                                    (s_w[ly + 2][lx] > 0.0f) && (s_w[ly + 2][lx + 1] > 0.0f) && (s_w[ly + 2][lx + 2] > 0.0f);
+                        }
+                        if (valid) {
+                            const float r00 = s_res[ly][lx], r01 = s_res[ly][lx + 1], r02 = s_res[ly][lx + 2];
+                            const float r10 = s_res[ly + 1][lx], r12 = s_res[ly + 1][lx + 2];
+                            const float r20 = s_res[ly + 2][lx], r21 = s_res[ly + 2][lx + 1], r22 = s_res[ly + 2][lx + 2];
+                            gx = 0.125f * ((r02 - r00) + 2.0f * (r12 - r10) + (r22 - r20));
+                            gy = 0.125f * ((r20 - r00) + 2.0f * (r21 - r01) + (r22 - r02));
+                        }
+                    }
+                    const float cw = mask != nullptr ? s_w[ly + 1][lx + 1] : 1.0f;
+                    const float m = valid ? cw * (measure ? measure[y * width + x] : 1.0f) : 0.0f;
+                    const float hx = charbonnier_norm(gx, eps_sq);
+                    const float hy = charbonnier_norm(gy, eps_sq);
+                    loss_sum += m * (hx + hy - 2.0f * epsilon);
+                    weight_sum += measure ? 1.0f : m;
+                }
+                __syncthreads();
             }
             loss_sum = lfs::core::warp_ops::block_reduce_sum(loss_sum);
             __syncthreads();
             weight_sum = lfs::core::warp_ops::block_reduce_sum(weight_sum);
-            if (threadIdx.x == 0) {
+            if (tid == 0) {
                 partial[blockIdx.x] = loss_sum;
                 partial[MAX_BLOCKS + blockIdx.x] = weight_sum;
             }
@@ -484,61 +622,80 @@ namespace lfs::training::kernels {
         // Recomputes the forward coefficients of the tile and its one-pixel ring from a two-pixel residual halo,
         // so no full-resolution coefficient map is stored between the passes.
         template <typename T, typename M>
-        __global__ void gradient_residual_backward(const FloatImageView image, const T* target, const M* mask,
-                                                   const float* totals, float* gradient,
-                                                   const int height, const int width, const float epsilon, const float* measure) {
+        __global__ __launch_bounds__(256, 4) void gradient_residual_backward(
+            const FloatImageView image, const T* __restrict__ target, const M* __restrict__ mask,
+            const float* __restrict__ totals, float* __restrict__ gradient,
+            const int height, const int width, const float epsilon,
+            const float* __restrict__ measure, const float* __restrict__ extra_grad) {
             __shared__ float residual[TILE_Y + 4][TILE_X + 4];
             __shared__ float weight[TILE_Y + 4][TILE_X + 4];
             __shared__ float coefficient_x[TILE_Y + 2][TILE_X + 2];
             __shared__ float coefficient_y[TILE_Y + 2][TILE_X + 2];
             const int n = height * width;
-            const int x0 = blockIdx.x * TILE_X, y0 = blockIdx.y * TILE_Y;
-            const int thread = threadIdx.y * TILE_X + threadIdx.x;
+            const int x0 = static_cast<int>(blockIdx.x) * TILE_X;
+            const int y0 = static_cast<int>(blockIdx.y) * TILE_Y;
+            const int thread = static_cast<int>(threadIdx.y) * TILE_X + static_cast<int>(threadIdx.x);
+            const float eps_sq = epsilon * epsilon;
+
             for (int k = thread; k < (TILE_Y + 4) * (TILE_X + 4); k += TILE_X * TILE_Y) {
-                const int ly = k / (TILE_X + 4), lx = k % (TILE_X + 4);
+                const int ly = k / (TILE_X + 4);
+                const int lx = k - ly * (TILE_X + 4);
                 const int x = x0 + lx - 2, y = y0 + ly - 2;
                 const bool inside = x >= 0 && x < width && y >= 0 && y < height;
                 residual[ly][lx] = inside ? residual_luminance(image, target, n, y * width + x) : 0.0f;
-                weight[ly][lx] = inside ? mask_weight(mask, y * width + x) : 0.0f;
+                if (mask != nullptr)
+                    weight[ly][lx] = inside ? mask_weight(mask, y * width + x) : 0.0f;
             }
             __syncthreads();
             for (int k = thread; k < (TILE_Y + 2) * (TILE_X + 2); k += TILE_X * TILE_Y) {
-                const int ly = k / (TILE_X + 2), lx = k % (TILE_X + 2);
+                const int ly = k / (TILE_X + 2);
+                const int lx = k - ly * (TILE_X + 2);
                 bool valid = interior(x0 + lx - 1, y0 + ly - 1, height, width);
-                float gx = 0.0f, gy = 0.0f;
-                if (valid) {
-                    for (int dy = -1; dy <= 1; ++dy) {
-                        for (int dx = -1; dx <= 1; ++dx) {
-                            valid = valid && weight[ly + 1 + dy][lx + 1 + dx] > 0.0f;
-                            const float r = residual[ly + 1 + dy][lx + 1 + dx];
-                            gx += sobel_x(dx, dy) * r;
-                            gy += sobel_y(dx, dy) * r;
-                        }
-                    }
+                if (valid && mask != nullptr) {
+                    valid = (weight[ly][lx] > 0.0f) && (weight[ly][lx + 1] > 0.0f) && (weight[ly][lx + 2] > 0.0f) &&
+                            (weight[ly + 1][lx] > 0.0f) && (weight[ly + 1][lx + 1] > 0.0f) && (weight[ly + 1][lx + 2] > 0.0f) &&
+                            (weight[ly + 2][lx] > 0.0f) && (weight[ly + 2][lx + 1] > 0.0f) && (weight[ly + 2][lx + 2] > 0.0f);
                 }
-                const float m = valid ? weight[ly + 1][lx + 1] * (measure ? measure[(y0 + ly - 1) * width + x0 + lx - 1] : 1.f) : 0.0f;
-                coefficient_x[ly][lx] = m * gx / hypotf(gx, epsilon);
-                coefficient_y[ly][lx] = m * gy / hypotf(gy, epsilon);
+                if (valid) {
+                    const float r00 = residual[ly][lx], r01 = residual[ly][lx + 1], r02 = residual[ly][lx + 2];
+                    const float r10 = residual[ly + 1][lx], r12 = residual[ly + 1][lx + 2];
+                    const float r20 = residual[ly + 2][lx], r21 = residual[ly + 2][lx + 1], r22 = residual[ly + 2][lx + 2];
+                    const float gx = 0.125f * ((r02 - r00) + 2.0f * (r12 - r10) + (r22 - r20));
+                    const float gy = 0.125f * ((r20 - r00) + 2.0f * (r21 - r01) + (r22 - r02));
+                    const float cw = mask != nullptr ? weight[ly + 1][lx + 1] : 1.0f;
+                    const float m = cw * (measure ? measure[(y0 + ly - 1) * width + x0 + lx - 1] : 1.0f);
+                    coefficient_x[ly][lx] = m * gx / charbonnier_norm(gx, eps_sq);
+                    coefficient_y[ly][lx] = m * gy / charbonnier_norm(gy, eps_sq);
+                } else {
+                    coefficient_x[ly][lx] = 0.0f;
+                    coefficient_y[ly][lx] = 0.0f;
+                }
             }
             __syncthreads();
-            const int x = x0 + threadIdx.x, y = y0 + threadIdx.y;
+            const int x = x0 + static_cast<int>(threadIdx.x);
+            const int y = y0 + static_cast<int>(threadIdx.y);
             if (x >= width || y >= height)
                 return;
+            const int tx = static_cast<int>(threadIdx.x);
+            const int ty = static_cast<int>(threadIdx.y);
+            // coefficient_x/y are already zero outside interior(x - dx, y - dy), so all 6 Sobel adjoint taps are branchless.
+            const float vx = (coefficient_x[ty + 2][tx] - coefficient_x[ty + 2][tx + 2]) +
+                             2.0f * (coefficient_x[ty + 1][tx] - coefficient_x[ty + 1][tx + 2]) +
+                             (coefficient_x[ty][tx] - coefficient_x[ty][tx + 2]);
+            const float vy = (coefficient_y[ty][tx] - coefficient_y[ty + 2][tx]) +
+                             2.0f * (coefficient_y[ty][tx + 1] - coefficient_y[ty + 2][tx + 1]) +
+                             (coefficient_y[ty][tx + 2] - coefficient_y[ty + 2][tx + 2]);
+            const float value = 0.125f * (vx + vy) * totals[0];
             const int i = y * width + x;
-            float value = 0.0f;
-            for (int dy = -1; dy <= 1; ++dy) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    if (interior(x - dx, y - dy, height, width)) {
-                        const int ly = threadIdx.y - dy + 1, lx = threadIdx.x - dx + 1;
-                        value += sobel_x(dx, dy) * coefficient_x[ly][lx] +
-                                 sobel_y(dx, dy) * coefficient_y[ly][lx];
-                    }
-                }
+            if (extra_grad != nullptr) {
+                gradient[i] += extra_grad[i] + 0.2126f * value;
+                gradient[n + i] += extra_grad[n + i] + 0.7152f * value;
+                gradient[2 * n + i] += extra_grad[2 * n + i] + 0.0722f * value;
+            } else {
+                gradient[i] += 0.2126f * value;
+                gradient[n + i] += 0.7152f * value;
+                gradient[2 * n + i] += 0.0722f * value;
             }
-            value *= totals[0];
-            gradient[i] += 0.2126f * value;
-            gradient[n + i] += 0.7152f * value;
-            gradient[2 * n + i] += 0.0722f * value;
         }
     } // namespace
 
@@ -556,10 +713,15 @@ namespace lfs::training::kernels {
     static lfs::core::Tensor run_gradient_residual(
         const lfs::core::Tensor& image, const lfs::core::Tensor& target,
         const lfs::core::Tensor& pixel_weight, lfs::core::Tensor* gradient,
-        const float weight, GradientResidualWorkspace& workspace, const core::Tensor& measure) {
+        const float weight, GradientResidualWorkspace& workspace, const core::Tensor& measure,
+        const core::Tensor& extra_grad_to_add = {}) {
         using namespace lfs::core;
-        if (weight == 0.0f)
+        if (weight == 0.0f) {
+            if (gradient && extra_grad_to_add.is_valid()) {
+                gradient->add_(extra_grad_to_add);
+            }
             return {};
+        }
         LFS_ASSERT(image.is_valid() && target.is_valid());
         (void)image.data_ptr();
         (void)target.data_ptr();
@@ -577,7 +739,6 @@ namespace lfs::training::kernels {
         LFS_ASSERT(std::isfinite(weight) && weight > 0.0f && weight <= 8.0f);
         const int height = static_cast<int>(image.shape()[1]), width = static_cast<int>(image.shape()[2]);
         LFS_ASSERT(height > 0 && width > 0);
-        const int n = height * width;
         if (pixel_weight.is_valid()) {
             (void)pixel_weight.data_ptr();
             LFS_ASSERT((pixel_weight.shape() == TensorShape{static_cast<size_t>(height), static_cast<size_t>(width)}));
@@ -600,6 +761,18 @@ namespace lfs::training::kernels {
             LFS_ASSERT(measure.device() == Device::CUDA && measure.is_contiguous() && measure.dtype() == DataType::Float32);
             measure.sync_to_stream(stream);
         }
+        std::optional<cudaStream_t> extra_grad_producer_stream;
+        const float* extra_grad_ptr = nullptr;
+        if (gradient && extra_grad_to_add.is_valid()) {
+            (void)extra_grad_to_add.data_ptr();
+            LFS_ASSERT(extra_grad_to_add.shape() == image.shape() &&
+                       extra_grad_to_add.device() == Device::CUDA &&
+                       extra_grad_to_add.dtype() == DataType::Float32 &&
+                       extra_grad_to_add.is_contiguous());
+            extra_grad_producer_stream = extra_grad_to_add.stream();
+            extra_grad_to_add.sync_to_stream(stream);
+            extra_grad_ptr = extra_grad_to_add.ptr<float>();
+        }
         for (auto* ws_buf : {&workspace.partial, &workspace.totals, &workspace.loss}) {
             ws_buf->sync_to_stream(stream);
             if (ws_buf->stream() != stream)
@@ -612,13 +785,14 @@ namespace lfs::training::kernels {
             if (gradient->stream() != stream)
                 gradient->set_stream(stream);
         }
-        const int blocks = std::min((n + BLOCK_SIZE - 1) / BLOCK_SIZE, MAX_BLOCKS);
         const dim3 tiles((width + TILE_X - 1) / TILE_X, (height + TILE_Y - 1) / TILE_Y);
         const dim3 tile_threads(TILE_X, TILE_Y);
+        const int blocks = std::min(static_cast<int>(tiles.x * tiles.y), MAX_BLOCKS);
         auto launch = [&]<typename T, typename M>(const T* target_ptr, const M* mask) {
             const FloatImageView image_view(image);
             gradient_residual_forward<<<blocks, BLOCK_SIZE, 0, stream>>>(
-                image_view, target_ptr, mask, workspace.partial.ptr<float>(), height, width, GRADIENT_LOSS_EPSILON, measure.is_valid() ? measure.ptr<float>() : nullptr);
+                image_view, target_ptr, mask, workspace.partial.ptr<float>(), height, width, GRADIENT_LOSS_EPSILON,
+                measure.is_valid() ? measure.ptr<float>() : nullptr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.gradient_residual.forward");
             gradient_residual_reduce<<<1, BLOCK_SIZE, 0, stream>>>(
                 workspace.partial.ptr<float>(), workspace.totals.ptr<float>(), workspace.loss.ptr<float>(), blocks, weight);
@@ -627,9 +801,12 @@ namespace lfs::training::kernels {
                 return;
             gradient_residual_backward<<<tiles, tile_threads, 0, stream>>>(
                 image_view, target_ptr, mask, workspace.totals.ptr<float>(), gradient->ptr<float>(),
-                height, width, GRADIENT_LOSS_EPSILON, measure.is_valid() ? measure.ptr<float>() : nullptr);
+                height, width, GRADIENT_LOSS_EPSILON, measure.is_valid() ? measure.ptr<float>() : nullptr,
+                extra_grad_ptr);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.gradient_residual.backward");
             record_borrowed_loss_view_use(*gradient, stream, gradient_producer_stream);
+            if (extra_grad_ptr != nullptr)
+                record_borrowed_loss_view_use(extra_grad_to_add, stream, extra_grad_producer_stream);
         };
         auto launch_masked = [&]<typename T>(const T* target_ptr) {
             if (pixel_weight.is_valid() && pixel_weight.dtype() != DataType::Float32)
@@ -647,8 +824,9 @@ namespace lfs::training::kernels {
     lfs::core::Tensor gradient_residual_loss_gradient(
         const lfs::core::Tensor& image, const lfs::core::Tensor& target,
         const lfs::core::Tensor& pixel_weight, lfs::core::Tensor& gradient,
-        const float weight, GradientResidualWorkspace& workspace, const core::Tensor& measure) {
-        return run_gradient_residual(image, target, pixel_weight, &gradient, weight, workspace, measure);
+        const float weight, GradientResidualWorkspace& workspace, const core::Tensor& measure,
+        const core::Tensor& extra_grad_to_add) {
+        return run_gradient_residual(image, target, pixel_weight, &gradient, weight, workspace, measure, extra_grad_to_add);
     }
 
     lfs::core::Tensor gradient_residual_loss(
@@ -789,8 +967,9 @@ namespace lfs::training::kernels {
                 h0, w0, h1, w1);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.fwd1");
 
-            const int n1 = h1 * w1;
-            const int blocks1 = std::min((n1 + BLOCK_SIZE - 1) / BLOCK_SIZE, MAX_BLOCKS);
+            const dim3 tiles1((w1 + TILE_X - 1) / TILE_X, (h1 + TILE_Y - 1) / TILE_Y);
+            const dim3 tile_threads(TILE_X, TILE_Y);
+            const int blocks1 = std::min(static_cast<int>(tiles1.x * tiles1.y), MAX_BLOCKS);
             haar_energy3_forward<<<blocks1, BLOCK_SIZE, 0, stream>>>(
                 workspace.haar_p[1].ptr<float>(), workspace.haar_t[1].ptr<float>(),
                 has_mask ? workspace.haar_m[1].ptr<float>() : nullptr,
@@ -801,8 +980,6 @@ namespace lfs::training::kernels {
                 workspace.haar_loss.ptr<float>(), blocks1, weight * kOctW1, acc);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.reduce1");
             acc = true;
-            const dim3 tiles1((w1 + TILE_X - 1) / TILE_X, (h1 + TILE_Y - 1) / TILE_Y);
-            const dim3 tile_threads(TILE_X, TILE_Y);
             haar_energy3_backward<<<tiles1, tile_threads, 0, stream>>>(
                 workspace.haar_p[1].ptr<float>(), workspace.haar_t[1].ptr<float>(),
                 has_mask ? workspace.haar_m[1].ptr<float>() : nullptr,
@@ -812,8 +989,9 @@ namespace lfs::training::kernels {
         }
 
         {
-            const int n0 = h0 * w0;
-            const int blocks0 = std::min((n0 + BLOCK_SIZE - 1) / BLOCK_SIZE, MAX_BLOCKS);
+            const dim3 tiles0((w0 + TILE_X - 1) / TILE_X, (h0 + TILE_Y - 1) / TILE_Y);
+            const dim3 tile_threads(TILE_X, TILE_Y);
+            const int blocks0 = std::min(static_cast<int>(tiles0.x * tiles0.y), MAX_BLOCKS);
             haar_energy3_forward<<<blocks0, BLOCK_SIZE, 0, stream>>>(
                 workspace.haar_p[0].ptr<float>(), workspace.haar_t[0].ptr<float>(),
                 has_mask ? workspace.haar_m[0].ptr<float>() : nullptr,
@@ -823,8 +1001,6 @@ namespace lfs::training::kernels {
                 workspace.partial.ptr<float>(), workspace.totals.ptr<float>(),
                 workspace.haar_loss.ptr<float>(), blocks0, weight * kOctW0, acc);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.haar.reduce0");
-            const dim3 tiles0((w0 + TILE_X - 1) / TILE_X, (h0 + TILE_Y - 1) / TILE_Y);
-            const dim3 tile_threads(TILE_X, TILE_Y);
             haar_energy3_backward<<<tiles0, tile_threads, 0, stream>>>(
                 workspace.haar_p[0].ptr<float>(), workspace.haar_t[0].ptr<float>(),
                 has_mask ? workspace.haar_m[0].ptr<float>() : nullptr,

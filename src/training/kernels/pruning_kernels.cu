@@ -11,20 +11,20 @@
 namespace lfs::training::pruning {
 
     __global__ void compute_dead_mask_kernel(
-        const float* opacities, // [N]
-        const float* rotations, // [N, 4]
-        uint8_t* dead_mask,     // [N]
+        const float* __restrict__ opacities, // [N]
+        const float* __restrict__ rotations, // [N, 4]
+        uint8_t* __restrict__ dead_mask,     // [N]
         size_t N,
         float min_opacity) {
 
-        const size_t idx = threadIdx.x + blockIdx.x * blockDim.x;
+        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
 
         bool is_dead = opacities[idx] <= min_opacity;
         if (!is_dead) {
-            const float* q = &rotations[idx * 4];
-            const float mag_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            const float4 q = reinterpret_cast<const float4*>(rotations)[idx];
+            const float mag_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
             is_dead = mag_sq < 1e-8f;
         }
 
@@ -57,16 +57,16 @@ namespace lfs::training::pruning {
     }
 
     __global__ void compute_near_zero_rotation_mask_kernel(
-        const float* rotations, // [N, 4]
-        uint8_t* mask,          // [N]
+        const float* __restrict__ rotations, // [N, 4]
+        uint8_t* __restrict__ mask,          // [N]
         size_t N) {
 
-        const size_t idx = threadIdx.x + blockIdx.x * blockDim.x;
+        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
 
-        const float* q = &rotations[idx * 4];
-        const float mag_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+        const float4 q = reinterpret_cast<const float4*>(rotations)[idx];
+        const float mag_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
         mask[idx] = (!(mag_sq >= 1e-8f) || !isfinite(mag_sq)) ? 1 : 0;
     }
 
@@ -116,8 +116,8 @@ namespace lfs::training::pruning {
                       fmaxf(fmaxf(s[0], s[1]), s[2]) < min_log_scale;
         }
         if (!invalid) {
-            const float* q = &rotations[idx * 4];
-            const float mag_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            const float4 q = reinterpret_cast<const float4*>(rotations)[idx];
+            const float mag_sq = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
             invalid = !(mag_sq >= 1e-8f) || !isfinite(mag_sq);
         }
         mask[idx] = invalid ? 1 : 0;

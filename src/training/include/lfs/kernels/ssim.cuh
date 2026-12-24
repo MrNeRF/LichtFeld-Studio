@@ -172,15 +172,22 @@ namespace lfs::training::kernels {
         float ssim_weight;
         int H, W;
         bool apply_valid_padding;
+        // Single-pass fused forward+backward writes grad_img directly into workspace.
+        lfs::core::Tensor precomputed_grad = {};
     };
 
-    // Fused L1+SSIM forward: loss = (1-w)*L1 + w*(1-SSIM)
+    // Fused L1+SSIM forward: loss = (1-w)*L1 + w*(1-SSIM).
+    // Computes both the scalar loss and grad_img in a single shared-memory tiled pass without
+    // materializing fp16 dm_* partial buffers. Optional error_map_out folds launch_ssim_to_error_map.
     std::pair<lfs::core::Tensor, FusedL1SSIMContext> fused_l1_ssim_forward(
         const lfs::core::Tensor& img1,
         const lfs::core::Tensor& img2,
         float ssim_weight,
         FusedL1SSIMWorkspace& workspace,
-        bool apply_valid_padding = true);
+        bool apply_valid_padding = true,
+        lfs::core::Tensor* error_map_out = nullptr,
+        bool error_map_square = false,
+        bool error_map_cs = false);
 
     // Fused L1+SSIM backward
     lfs::core::Tensor fused_l1_ssim_backward(
@@ -211,6 +218,8 @@ namespace lfs::training::kernels {
         bool apply_valid_padding = true;
         // When valid, the gradient itself, added as is (the blur-tolerant SSIM forms it in its own pass).
         lfs::core::Tensor precomputed;
+        // Optional device-side denominator pointer (avoids host D2H sync in masked backward).
+        const float* mask_sum_dev = nullptr;
     };
 
     struct DecoupledFusedL1SSIMWorkspace {
@@ -250,7 +259,10 @@ namespace lfs::training::kernels {
         const lfs::core::Tensor& gt_img,
         float ssim_weight,
         DecoupledFusedL1SSIMWorkspace& workspace,
-        bool apply_valid_padding = true);
+        bool apply_valid_padding = true,
+        lfs::core::Tensor* error_map_out = nullptr,
+        bool error_map_square = false,
+        bool error_map_cs = false);
 
     DecoupledGradients decoupled_fused_l1_ssim_backward(
         const DecoupledFusedL1SSIMContext& ctx,
@@ -288,6 +300,7 @@ namespace lfs::training::kernels {
         float ssim_weight;
         float mask_sum_value;
         int H, W;
+        const float* mask_sum_dev = nullptr;
     };
 
     // Fused masked L1+SSIM forward
@@ -296,7 +309,27 @@ namespace lfs::training::kernels {
         const lfs::core::Tensor& img2,
         const lfs::core::Tensor& mask,
         float ssim_weight,
-        MaskedFusedL1SSIMWorkspace& workspace, float denominator = 0.0f);
+        MaskedFusedL1SSIMWorkspace& workspace, float denominator = 0.0f,
+        const float* mask_sum_dev = nullptr,
+        lfs::core::Tensor* error_map_out = nullptr,
+        bool error_map_square = false,
+        bool error_map_cs = false);
+
+    // Device-pointer denominator overload avoiding host D2H sync.
+    inline std::pair<lfs::core::Tensor, MaskedFusedL1SSIMContext> masked_fused_l1_ssim_forward(
+        const lfs::core::Tensor& img1,
+        const lfs::core::Tensor& img2,
+        const lfs::core::Tensor& mask,
+        float ssim_weight,
+        MaskedFusedL1SSIMWorkspace& workspace,
+        const float* mask_sum_dev,
+        lfs::core::Tensor* error_map_out = nullptr,
+        bool error_map_square = false,
+        bool error_map_cs = false) {
+        return masked_fused_l1_ssim_forward(
+            img1, img2, mask, ssim_weight, workspace, 0.0f, mask_sum_dev,
+            error_map_out, error_map_square, error_map_cs);
+    }
 
     // Fused masked L1+SSIM backward
     lfs::core::Tensor masked_fused_l1_ssim_backward(
@@ -322,7 +355,8 @@ namespace lfs::training::kernels {
         const lfs::core::Tensor& mask,
         float ssim_weight,
         MaskedL1SSIMValueWorkspace& workspace,
-        float denominator = 0.0f);
+        float denominator = 0.0f,
+        const float* mask_sum_dev = nullptr);
 
     struct MaskedDecoupledFusedL1SSIMWorkspace {
         lfs::core::Tensor ssim_map; // [N, 1, H, W]
@@ -533,6 +567,7 @@ namespace lfs::training::kernels {
         float ssim_weight;
         float mask_sum_value;
         int H, W;
+        const float* mask_sum_dev = nullptr;
     };
 
     std::pair<lfs::core::Tensor, MaskedDecoupledFusedL1SSIMContext> masked_decoupled_fused_l1_ssim_forward(
@@ -541,7 +576,28 @@ namespace lfs::training::kernels {
         const lfs::core::Tensor& gt_img,
         const lfs::core::Tensor& mask,
         float ssim_weight,
-        MaskedDecoupledFusedL1SSIMWorkspace& workspace, float denominator = 0.0f);
+        MaskedDecoupledFusedL1SSIMWorkspace& workspace, float denominator = 0.0f,
+        const float* mask_sum_dev = nullptr,
+        lfs::core::Tensor* error_map_out = nullptr,
+        bool error_map_square = false,
+        bool error_map_cs = false);
+
+    // Device-pointer denominator overload avoiding host D2H sync.
+    inline std::pair<lfs::core::Tensor, MaskedDecoupledFusedL1SSIMContext> masked_decoupled_fused_l1_ssim_forward(
+        const lfs::core::Tensor& corrected_img,
+        const lfs::core::Tensor& raw_img,
+        const lfs::core::Tensor& gt_img,
+        const lfs::core::Tensor& mask,
+        float ssim_weight,
+        MaskedDecoupledFusedL1SSIMWorkspace& workspace,
+        const float* mask_sum_dev,
+        lfs::core::Tensor* error_map_out = nullptr,
+        bool error_map_square = false,
+        bool error_map_cs = false) {
+        return masked_decoupled_fused_l1_ssim_forward(
+            corrected_img, raw_img, gt_img, mask, ssim_weight, workspace, 0.0f, mask_sum_dev,
+            error_map_out, error_map_square, error_map_cs);
+    }
 
     DecoupledGradients masked_decoupled_fused_l1_ssim_backward(
         const MaskedDecoupledFusedL1SSIMContext& ctx,
@@ -625,11 +681,31 @@ namespace lfs::training::kernels {
     }
 
     // Zero selects eight bands at 8 MP and above, four bands at 4 MP and above. One forces full-frame scratch.
+    // Optional mask_sum_dev avoids D2H sync when a device-resident mask normalization is already computed.
+    // Optional error_map_out folds launch_ssim_to_error_map directly into the forward pass.
     BlurTolerantResult blur_tolerant_loss(const lfs::core::Tensor& corrected, const lfs::core::Tensor& raw,
                                           const lfs::core::Tensor& target, const lfs::core::Tensor& weight,
                                           float ssim_weight, float blur_sigma, LossWorkspaceArena& arena,
                                           float denominator = 0.0f, const lfs::core::Tensor& validity = {},
-                                          int bands = 0, DensifyMap densify_map = DensifyMap::Both);
+                                          int bands = 0, DensifyMap densify_map = DensifyMap::Both,
+                                          const float* mask_sum_dev = nullptr,
+                                          lfs::core::Tensor* error_map_out = nullptr,
+                                          bool error_map_square = false,
+                                          bool error_map_cs = false);
+
+    // Device-pointer denominator overload avoiding host D2H sync.
+    inline BlurTolerantResult blur_tolerant_loss(const lfs::core::Tensor& corrected, const lfs::core::Tensor& raw,
+                                                 const lfs::core::Tensor& target, const lfs::core::Tensor& weight,
+                                                 float ssim_weight, float blur_sigma, LossWorkspaceArena& arena,
+                                                 const float* mask_sum_dev, const lfs::core::Tensor& validity = {},
+                                                 int bands = 0, DensifyMap densify_map = DensifyMap::Both,
+                                                 lfs::core::Tensor* error_map_out = nullptr,
+                                                 bool error_map_square = false,
+                                                 bool error_map_cs = false) {
+        return blur_tolerant_loss(corrected, raw, target, weight, ssim_weight, blur_sigma, arena,
+                                  0.0f, validity, bands, densify_map, mask_sum_dev,
+                                  error_map_out, error_map_square, error_map_cs);
+    }
 
     // Fused SSIM map → error map: error_map[i] = max(0, 1 - mean_c(ssim_map[c, i])), squared on request.
     // Replaces .neg().add(1).mean({1}).squeeze(0).clamp_min(0).contiguous() chain

@@ -102,10 +102,11 @@ namespace lfs::training::losses {
 
             } else {
                 LFS_TRACE("loss.fused_l1_ssim");
-                // Combined L1+SSIM loss (fused kernel, arena-backed)
+                // Combined L1+SSIM loss (single-pass fused fwd+bwd+FP64 reduce, arena-backed)
                 auto& fused_ws = arena_.ensure_fused(rendered_4d.shape().dims());
                 auto [loss_tensor, fused_ctx] = lfs::training::kernels::fused_l1_ssim_forward(
-                    rendered_4d, gt_4d, params.lambda_dssim, fused_ws, /*apply_valid_padding=*/true);
+                    rendered_4d, gt_4d, params.lambda_dssim, fused_ws, /*apply_valid_padding=*/true,
+                    params.error_map_out, params.error_map_square, params.error_map_cs);
 
                 grad_combined = lfs::training::kernels::fused_l1_ssim_backward(
                     fused_ctx, fused_ws);

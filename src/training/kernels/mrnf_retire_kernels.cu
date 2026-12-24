@@ -359,6 +359,53 @@ namespace lfs::training::mrnf_strategy {
             return static_cast<unsigned long long>(mm2);
         }
 
+        // Pass 0: insert ONLY candidate cells into the hash table (table sized from n_cand,
+        // saving 150-300 MB transient VRAM and removing all CAS contention from the N-row pass).
+        __global__ void insert_candidate_cells_kernel(
+            const float* __restrict__ means,
+            const float* __restrict__ raw_opacities,
+            const bool* __restrict__ raw_support,
+            const size_t N,
+            const int64_t* __restrict__ cand_rows,
+            const size_t n_cand,
+            const float inv_h,
+            unsigned long long* __restrict__ keys,
+            const uint32_t table_mask) {
+            const size_t k = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+            if (k >= n_cand)
+                return;
+            const int64_t row_i64 = cand_rows[k];
+            if (row_i64 < 0 || static_cast<size_t>(row_i64) >= N)
+                return;
+            const size_t row = static_cast<size_t>(row_i64);
+            if (!raw_support[row])
+                return;
+            const float op = 1.0f / (1.0f + expf(-raw_opacities[row]));
+            if (!(op >= kCellGuardMinOpacity))
+                return;
+            const float x = means[row * 3u + 0u];
+            const float y = means[row * 3u + 1u];
+            const float z = means[row * 3u + 2u];
+            if (!isfinite(x) || !isfinite(y) || !isfinite(z))
+                return;
+
+            const unsigned long long key = static_cast<unsigned long long>(pack_cell_key(x, y, z, inv_h));
+            uint32_t slot = static_cast<uint32_t>(hash_cell_key(key)) & table_mask;
+            for (uint32_t p = 0; p < kCellGuardMaxProbes; ++p) {
+                const unsigned long long cur = keys[slot];
+                if (cur == key)
+                    return;
+                if (cur == 0ULL) {
+                    const unsigned long long prev = atomicCAS(&keys[slot], 0ULL, key);
+                    if (prev == 0ULL || prev == key)
+                        return;
+                }
+                slot = (slot + 1u) & table_mask;
+            }
+        }
+
+        // Pass 1: read-only probe against candidate-only keys; non-candidate cells exit
+        // immediately on keys[slot] == 0 with zero atomics and zero writes.
         __global__ void accumulate_cell_coverage_kernel(
             const float* __restrict__ means,
             const float* __restrict__ log_scales,
@@ -368,7 +415,7 @@ namespace lfs::training::mrnf_strategy {
             const bool* __restrict__ already_pruned,
             const size_t N,
             const float inv_h,
-            unsigned long long* __restrict__ keys,
+            const unsigned long long* __restrict__ keys,
             int* __restrict__ counts,
             unsigned long long* __restrict__ areas_mm2,
             const uint32_t table_mask) {
@@ -391,22 +438,16 @@ namespace lfs::training::mrnf_strategy {
                 return;
 
             const unsigned long long key = static_cast<unsigned long long>(pack_cell_key(x, y, z, inv_h));
-            const unsigned long long area_mm2 = surfel_effective_area_mm2(log_scales, idx, op);
             uint32_t slot = static_cast<uint32_t>(hash_cell_key(key)) & table_mask;
             for (uint32_t p = 0; p < kCellGuardMaxProbes; ++p) {
                 const unsigned long long cur = keys[slot];
+                if (cur == 0ULL)
+                    return;
                 if (cur == key) {
+                    const unsigned long long area_mm2 = surfel_effective_area_mm2(log_scales, idx, op);
                     atomicAdd(&counts[slot], 1);
                     atomicAdd(&areas_mm2[slot], area_mm2);
                     return;
-                }
-                if (cur == 0ULL) {
-                    const unsigned long long prev = atomicCAS(&keys[slot], 0ULL, key);
-                    if (prev == 0ULL || prev == key) {
-                        atomicAdd(&counts[slot], 1);
-                        atomicAdd(&areas_mm2[slot], area_mm2);
-                        return;
-                    }
                 }
                 slot = (slot + 1u) & table_mask;
             }
@@ -528,9 +569,9 @@ namespace lfs::training::mrnf_strategy {
             return;
         }
         cudaStream_t s = resolve_stream(stream);
-        // Power-of-two table with ample slack (load factor <= 0.25 even on 730m giant walks).
+        // Candidate-only power-of-two table (load factor <= 0.25 over n_cand distinct cells).
         size_t table_size = 1024;
-        const size_t target = std::clamp<size_t>(N * 2u, 1024u, size_t{16} << 20);
+        const size_t target = std::clamp<size_t>(n_cand * 4u, 1024u, size_t{16} << 20);
         while (table_size < target)
             table_size <<= 1;
         const uint32_t table_mask = static_cast<uint32_t>(table_size - 1u);
@@ -562,13 +603,17 @@ namespace lfs::training::mrnf_strategy {
 
         constexpr int threads = 256;
         const float inv_h = 1.0f / cell_size;
+        const int c_blocks = static_cast<int>((n_cand + threads - 1) / threads);
+        insert_candidate_cells_kernel<<<c_blocks, threads, 0, s>>>(
+            means, raw_opacities, raw_support, N, cand_rows, n_cand, inv_h, d_keys, table_mask);
+        LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.insert_candidate_cells");
+
         const int n_blocks = static_cast<int>((N + threads - 1) / threads);
         accumulate_cell_coverage_kernel<<<n_blocks, threads, 0, s>>>(
             means, log_scales, raw_opacities, raw_support, free_mask, already_pruned,
             N, inv_h, d_keys, d_counts, d_areas, table_mask);
         LFS_CUDA_LAUNCH_CHECK(s, "training.mrnf.accumulate_cell_coverage");
 
-        const int c_blocks = static_cast<int>((n_cand + threads - 1) / threads);
         const auto min_area_mm2 = static_cast<unsigned long long>(std::max(0.0f, min_cell_area_m2 * 1.0e6f));
         filter_victims_coverage_kernel<<<c_blocks, threads, 0, s>>>(
             means, log_scales, raw_opacities, raw_support, N, cand_rows, n_cand,

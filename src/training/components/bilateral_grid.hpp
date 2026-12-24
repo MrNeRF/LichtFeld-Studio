@@ -39,6 +39,7 @@ namespace lfs::training {
         int warmup_steps = 1000;
         double warmup_start_factor = 0.01;
         double final_lr_factor = 0.01;
+        double lr_scale = 1.0;
     };
 
     /// Bilateral grid for per-image appearance modeling with fused Adam optimizer
@@ -63,14 +64,26 @@ namespace lfs::training {
         /// Forward pass that overwrites the contiguous rgb with its corrected colors (Float32 or Float16).
         void apply_in_place(lfs::core::Tensor& rgb, int image_idx, kernels::GridCoordinates coords = {},
                             bool clamp_01 = false);
+        /// Fused CHW PPISP -> BilateralGrid forward pass (eliminates intermediate FP16 image write/read).
+        void apply_after_ppisp(const lfs::core::Tensor& raw_rgb, lfs::core::Tensor& output,
+                               const kernels::PPISPParamsView& ppisp, int image_idx,
+                               kernels::GridCoordinates coords = {}, bool clamp_01 = false);
 
         /// Backward pass: accumulate gradients (call optimizer_step after all backward calls)
         lfs::core::Tensor backward(const lfs::core::Tensor& rgb,
                                    const lfs::core::Tensor& grad_output,
                                    int image_idx, kernels::GridCoordinates coords = {});
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
+        /// Optional add_grad is added into grad in the rgbgrad epilogue (saving an extra add kernel).
         void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
-                               kernels::GridCoordinates coords = {}, kernels::AppearanceGradientGate gate = {});
+                               kernels::GridCoordinates coords = {}, kernels::AppearanceGradientGate gate = {},
+                               const lfs::core::Tensor& add_grad = {});
+        /// Fused CHW PPISP_fwd -> BilateralGrid backward pass (eliminates 2nd ppisp_fwd replay and buffer).
+        /// Overwrites grad with dL/d(ppisp_output) for feeding into PPISP::backward_in_place.
+        void backward_after_ppisp_in_place(const lfs::core::Tensor& raw_rgb, lfs::core::Tensor& grad,
+                                           const kernels::PPISPParamsView& ppisp, int image_idx,
+                                           kernels::GridCoordinates coords = {},
+                                           kernels::AppearanceGradientGate gate = {});
 
         /// Compute TV loss for regularization (returns GPU tensor for async accumulation)
         lfs::core::Tensor tv_loss_gpu();
@@ -85,7 +98,7 @@ namespace lfs::training {
 
         /// Apply Adam with all accumulated gradients
         void optimizer_step();
-        void optimizer_step(int image_idx);
+        void optimizer_step(int image_idx, bool zero_grad_after = false);
 
         /// Clear gradients for next iteration
         void zero_grad();
@@ -133,7 +146,8 @@ namespace lfs::training {
                            const lfs::core::Tensor& grad_output,
                            lfs::core::Tensor& grad_rgb,
                            int image_idx, kernels::GridCoordinates coords = {},
-                           kernels::AppearanceGradientGate gate = {});
+                           kernels::AppearanceGradientGate gate = {},
+                           const lfs::core::Tensor& add_grad = {});
         void compute_bias_corrections(float& bc1_rcp, float& bc2_sqrt_rcp) const {
             const double bc1 = 1.0 - std::pow(config_.beta1, step_ + 1);
             const double bc2 = 1.0 - std::pow(config_.beta2, step_ + 1);
@@ -147,13 +161,15 @@ namespace lfs::training {
         [[nodiscard]] size_t slice_elements() const;
         void allocate_resident_slots();
         void destroy_dma_events() noexcept;
-        void commit_pending_writeback(int slot) const;
+        void finalize_writeback_memcpy(int d2h_row) const;
+        void reap_completed_dma() const;
+        void commit_pending_writeback(int d2h_row) const;
         void materialize_all_host_grids() const;
         [[nodiscard]] float* staging_h2d_slice(int row, int component) const;
-        [[nodiscard]] float* staging_d2h_slice(int slot, int component) const;
+        [[nodiscard]] float* staging_d2h_slice(int row, int component) const;
         // Device slot holding image_idx, uploading its grid and Adam moments on a miss.
         [[nodiscard]] int resident_slot(int image_idx);
-        [[nodiscard]] float* device_slice(lfs::core::Tensor& resident, int slot) const;
+        [[nodiscard]] float* device_slice(int slot, int component) const;
         void write_back(int slot) const;
         // Makes the host tensors current (waits for pending write-backs).
         void flush_resident() const;
@@ -162,37 +178,41 @@ namespace lfs::training {
         lfs::core::Tensor channel_mean_of_image(int image_idx);
         // Shifts the image's channel means to the identity; returns the means it had.
         lfs::core::Tensor project_slice(int image_idx);
+        void project_slice_discard_mean(int image_idx);
 
         // Per-image grids and Adam moments [N, C, L, H, W] live in demand-paged
-        // pageable host memory; only kResidentSlots slices are staged on the device
-        // and transferred via small pinned staging buffers so multi-thousand-view
-        // runs never pin gigabytes of non-swappable Shmem.
-        static constexpr int kResidentSlots = 4;
-        static constexpr int kUploadRows = 4;
+        // pageable host memory. Small datasets (<= 4 MiB total across [grid, m, v])
+        // stay fully GPU-resident; larger datasets page through up to 8 packed GPU
+        // slots with pinned staging strictly bounded below 3.5 MiB (< 4 MiB).
         struct ResidentSlot {
             int image = -1;
             bool dirty = false;
             uint64_t last_use = 0;
         };
-        struct SlotDmaState {
-            cudaEvent_t h2d_done = nullptr; // indexed by upload row
-            cudaEvent_t d2h_done = nullptr; // indexed by slot
-            bool h2d_pending = false;
-            int d2h_pending_image = -1;
+        struct H2dDmaState {
+            cudaEvent_t done = nullptr;
+            bool pending = false;
+        };
+        struct D2hDmaState {
+            cudaEvent_t done = nullptr;
+            int pending_image = -1;
         };
         lfs::core::Tensor grids_;
         lfs::core::Tensor exp_avg_;
         lfs::core::Tensor exp_avg_sq_;
         mutable std::vector<uint8_t> grid_materialized_;
         mutable std::vector<uint8_t> moments_materialized_;
-        lfs::core::Tensor staging_h2d_;            // pinned [kUploadRows * 3, slice_elements]
-        lfs::core::Tensor staging_d2h_;            // pinned [kResidentSlots * 3, slice_elements]
+        lfs::core::Tensor staging_h2d_;            // pinned [upload_rows_ * 3, slice_elements]
+        lfs::core::Tensor staging_d2h_;            // pinned [d2h_rows_ * 3, slice_elements]
         lfs::core::Tensor identity_grid_template_; // CUDA [C, L, H, W] for Affine untouched slots
-        lfs::core::Tensor resident_grids_;         // [kResidentSlots, C, L, H, W]
-        lfs::core::Tensor resident_exp_avg_;
-        lfs::core::Tensor resident_exp_avg_sq_;
-        mutable std::array<ResidentSlot, kResidentSlots> slots_{};
-        mutable std::array<SlotDmaState, kResidentSlots> dma_{};
+        lfs::core::Tensor resident_all_;           // CUDA [resident_slots_, 3, C, L, H, W]
+        int resident_slots_ = 0;
+        int d2h_rows_ = 0;
+        int upload_rows_ = 0;
+        int upload_cursor_ = 0;
+        mutable std::vector<ResidentSlot> slots_;
+        mutable std::vector<D2hDmaState> d2h_dma_;
+        mutable std::vector<H2dDmaState> h2d_dma_;
         uint64_t slot_clock_ = 0;
         // Stream of the latest slice copy; the legacy default stream is a null handle.
         mutable std::optional<cudaStream_t> copy_stream_;

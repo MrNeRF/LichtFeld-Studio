@@ -252,7 +252,8 @@ namespace lfs::training {
         buf_output_ = lfs::core::Tensor::empty({1, FC_OUTPUT_DIM}, lfs::core::Device::CUDA);
         fc_input_buffer_ = lfs::core::Tensor::zeros({1, FC1_INPUT_DIM}, lfs::core::Device::CUDA);
         constexpr float DEFAULT_PRIOR = 1.0f;
-        cudaMemcpy(fc_input_buffer_.ptr<float>() + CNN_FLAT_DIM, &DEFAULT_PRIOR, sizeof(float), cudaMemcpyHostToDevice);
+        LFS_CUDA_CHECK(cudaMemcpy(
+            fc_input_buffer_.ptr<float>() + CNN_FLAT_DIM, &DEFAULT_PRIOR, sizeof(float), cudaMemcpyHostToDevice));
 
         grad_fc3_out_ = lfs::core::Tensor::empty({1, FC_HIDDEN_DIM}, lfs::core::Device::CUDA);
         grad_fc2_out_ = lfs::core::Tensor::empty({1, FC_HIDDEN_DIM}, lfs::core::Device::CUDA);
@@ -330,11 +331,11 @@ namespace lfs::training {
         conv3_out.adaptive_avg_pool2d_out(POOL2_SIZE, POOL2_SIZE, buf_pool2_);
 
         auto flat = buf_pool2_.flatten(1);
-        cudaMemcpyAsync(fc_input_buffer_.ptr<float>(), flat.ptr<float>(), CNN_FLAT_DIM * sizeof(float),
-                        cudaMemcpyDeviceToDevice, predict_stream);
+        LFS_CUDA_CHECK(cudaMemcpyAsync(fc_input_buffer_.ptr<float>(), flat.ptr<float>(), CNN_FLAT_DIM * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, predict_stream));
         if (exposure_prior != 1.0f) {
-            cudaMemcpyAsync(fc_input_buffer_.ptr<float>() + CNN_FLAT_DIM, &exposure_prior, sizeof(float),
-                            cudaMemcpyHostToDevice, predict_stream);
+            LFS_CUDA_CHECK(cudaMemcpyAsync(fc_input_buffer_.ptr<float>() + CNN_FLAT_DIM, &exposure_prior, sizeof(float),
+                                           cudaMemcpyHostToDevice, predict_stream));
         }
         cached_flat_ = fc_input_buffer_;
 
@@ -416,14 +417,34 @@ namespace lfs::training {
     void PPISPControllerPool::optimizer_step(const int camera_idx) {
         assert(camera_idx >= 0 && camera_idx < num_cameras_);
 
-        adam_update(fc1_w_[camera_idx], fc1_w_m_, fc1_w_v_, fc1_w_grad_);
-        adam_update(fc1_b_[camera_idx], fc1_b_m_, fc1_b_v_, fc1_b_grad_);
-        adam_update(fc2_w_[camera_idx], fc2_w_m_, fc2_w_v_, fc2_w_grad_);
-        adam_update(fc2_b_[camera_idx], fc2_b_m_, fc2_b_v_, fc2_b_grad_);
-        adam_update(fc3_w_[camera_idx], fc3_w_m_, fc3_w_v_, fc3_w_grad_);
-        adam_update(fc3_b_[camera_idx], fc3_b_m_, fc3_b_v_, fc3_b_grad_);
-        adam_update(fc4_w_[camera_idx], fc4_w_m_, fc4_w_v_, fc4_w_grad_);
-        adam_update(fc4_b_[camera_idx], fc4_b_m_, fc4_b_v_, fc4_b_grad_);
+        float bc1_rcp, bc2_sqrt_rcp;
+        compute_bias_corrections(bc1_rcp, bc2_sqrt_rcp);
+
+        const float lr = static_cast<float>(current_lr_);
+        const float beta1 = static_cast<float>(config_.beta1);
+        const float beta2 = static_cast<float>(config_.beta2);
+        const float eps = static_cast<float>(config_.eps);
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+
+        const auto make_group = [](lfs::core::Tensor& param, lfs::core::Tensor& exp_avg,
+                                   lfs::core::Tensor& exp_avg_sq,
+                                   const lfs::core::Tensor& grad) -> kernels::PPISPAdamGroup {
+            return {param.ptr<float>(), exp_avg.ptr<float>(), exp_avg_sq.ptr<float>(),
+                    grad.ptr<float>(), static_cast<int>(param.numel()), nullptr, 1.0f};
+        };
+
+        kernels::launch_ppisp_adam_update_batched(
+            make_group(fc1_w_[camera_idx], fc1_w_m_, fc1_w_v_, fc1_w_grad_),
+            make_group(fc1_b_[camera_idx], fc1_b_m_, fc1_b_v_, fc1_b_grad_),
+            make_group(fc2_w_[camera_idx], fc2_w_m_, fc2_w_v_, fc2_w_grad_),
+            make_group(fc2_b_[camera_idx], fc2_b_m_, fc2_b_v_, fc2_b_grad_),
+            lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream);
+        kernels::launch_ppisp_adam_update_batched(
+            make_group(fc3_w_[camera_idx], fc3_w_m_, fc3_w_v_, fc3_w_grad_),
+            make_group(fc3_b_[camera_idx], fc3_b_m_, fc3_b_v_, fc3_b_grad_),
+            make_group(fc4_w_[camera_idx], fc4_w_m_, fc4_w_v_, fc4_w_grad_),
+            make_group(fc4_b_[camera_idx], fc4_b_m_, fc4_b_v_, fc4_b_grad_),
+            lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream);
     }
 
     void PPISPControllerPool::zero_grad() {

@@ -177,4 +177,19 @@ namespace lfs::training::mcmc {
         size_t N,
         void* stream = nullptr);
 
+    /**
+     * Sparse equivalent of launch_max_error_and_zero_densification over
+     * visible_indices[0..n_visible). Optionally zeroes frozen_mask rows in error_max.
+     */
+    void launch_max_error_and_zero_densification_sparse(
+        const uint32_t* visible_indices,
+        size_t n_visible,
+        float* error_max,
+        float* error_row,
+        float* weight_row,
+        const bool* frozen_mask,
+        size_t frozen_n,
+        size_t N,
+        void* stream = nullptr);
+
 } // namespace lfs::training::mcmc

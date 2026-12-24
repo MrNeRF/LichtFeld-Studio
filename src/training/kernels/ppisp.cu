@@ -31,46 +31,40 @@ namespace lfs::training::kernels {
     // y_offset within an image of full_height rows; vignetting is evaluated in
     // full-image coordinates so banded application matches the full-image pass.
     // rgb_in and rgb_out may alias (all 3 channels are read before any write).
-    __global__ void ppisp_forward_chw_kernel(int height, int width, int y_offset, int full_height, int num_cameras,
-                                             int num_frames, const float* __restrict__ exposure_params,
-                                             const VignettingChannelParams* __restrict__ vignetting_params,
-                                             const ColorPPISPParams* __restrict__ color_params,
-                                             const CRFPPISPChannelParams* __restrict__ crf_params,
-                                             FloatImageView rgb_in, MutableFloatImageView rgb_out,
-                                             int camera_idx, int frame_idx, bool clamp_01) {
-        int idx = blockIdx.x * blockDim.x + threadIdx.x;
-        int num_pixels = height * width;
+    __global__ __launch_bounds__(PPISP_BLOCK_SIZE, 4) void ppisp_forward_chw_kernel(
+        int height, int width, int y_offset, int full_height, int num_cameras,
+        int num_frames, const float* __restrict__ exposure_params,
+        const VignettingChannelParams* __restrict__ vignetting_params,
+        const ColorPPISPParams* __restrict__ color_params,
+        const CRFPPISPChannelParams* __restrict__ crf_params,
+        FloatImageView rgb_in, MutableFloatImageView rgb_out,
+        int camera_idx, int frame_idx, bool clamp_01) {
+        __shared__ PPISPBlockConstants s_c;
+        if (threadIdx.x == 0) {
+            ppisp_load_block_constants(exposure_params, vignetting_params, color_params, crf_params,
+                                       camera_idx, frame_idx, s_c);
+        }
+        __syncthreads();
+
+        const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+        const int num_pixels = height * width;
         if (idx >= num_pixels)
             return;
 
-        int y = idx / width;
-        int x = idx % width;
+        const int y = idx / width;
+        const int x = idx - y * width;
 
         // Load RGB from CHW layout
         const size_t n = static_cast<size_t>(num_pixels);
         const size_t p = static_cast<size_t>(idx);
         float3 rgb = make_float3(rgb_in.load(p), rgb_in.load(n + p), rgb_in.load(2u * n + p));
 
-        // Pixel coordinates (center of pixel, full-image space)
-        float2 pixel_coord = make_float2(x + 0.5f, y_offset + y + 0.5f);
+        const float max_res = fmaxf(static_cast<float>(width), static_cast<float>(full_height));
+        const float2 uv = make_float2(
+            __fdividef(static_cast<float>(x) + 0.5f - static_cast<float>(width) * 0.5f, max_res),
+            __fdividef(static_cast<float>(y_offset + y) + 0.5f - static_cast<float>(full_height) * 0.5f, max_res));
 
-        // ISP Pipeline
-        if (frame_idx != -1) {
-            ppisp_apply_exposure(rgb, exposure_params[frame_idx], rgb);
-        }
-
-        if (camera_idx != -1) {
-            ppisp_apply_vignetting(rgb, &vignetting_params[camera_idx * 3], pixel_coord, (float)width,
-                                   (float)full_height, rgb);
-        }
-
-        if (frame_idx != -1) {
-            ppisp_apply_color_correction(rgb, &color_params[frame_idx], rgb);
-        }
-
-        if (camera_idx != -1) {
-            ppisp_apply_crf(rgb, &crf_params[camera_idx * 3], rgb);
-        }
+        rgb = ppisp_apply_forward_precomputed(rgb, s_c, uv, camera_idx, frame_idx);
 
         if (clamp_01) {
             rgb.x = isnan(rgb.x) ? rgb.x : fminf(1.0f, fmaxf(0.0f, rgb.x));
@@ -84,12 +78,13 @@ namespace lfs::training::kernels {
         rgb_out.store(2u * n + p, rgb.z);
     }
 
-    // Backward kernel (CHW layout): grid-stride pixel loop with warp-shuffle + single-barrier
-    // shared reduction across all 36 parameter gradients (one __syncthreads).
-    // A null grad_rgb_in skips the input gradient.
-    // The launch bounds keep it at 128 registers, so two 256-thread blocks fit on an SM.
+    // Backward kernel (CHW layout): hoists all frame/camera constants (homography H, exposure
+    // scale, vignetting params, CRF shape/raw derivatives) once per block into shared memory,
+    // accumulates grad_H[9] per pixel, and evaluates homography VJP once per block.
+    // Vignetting/CRF grads warp-reduce into per-warp shared accumulators so live register count
+    // stays <=64 (4 blocks/SM on SM89) with zero local-memory spills.
     template <int BLOCK_SIZE, bool kGated>
-    __global__ __launch_bounds__(BLOCK_SIZE, 2) void ppisp_backward_chw_kernel(
+    __global__ __launch_bounds__(BLOCK_SIZE, 4) void ppisp_backward_chw_kernel(
         int height, int width, int num_cameras, int num_frames,
         const float* __restrict__ exposure_params,
         const VignettingChannelParams* __restrict__ vignetting_params,
@@ -100,202 +95,401 @@ namespace lfs::training::kernels {
         VignettingChannelParams* __restrict__ grad_vignetting_params,
         ColorPPISPParams* __restrict__ grad_color_params,
         CRFPPISPChannelParams* __restrict__ grad_crf_params,
-        float* grad_rgb_in, int camera_idx, int frame_idx,
+        float* grad_rgb_in, const float* __restrict__ add_grad_in,
+        int camera_idx, int frame_idx,
         bool restoring_highlight_clamp, AppearanceGradientGate gate) {
         static_assert(BLOCK_SIZE >= 64 && (BLOCK_SIZE % 32) == 0, "PPISP backward expects full warps");
         constexpr int kWarps = BLOCK_SIZE / 32;
+        constexpr int kSlots = 37;
+        __shared__ PPISPBlockConstants s_c;
+        __shared__ float s_warp[kWarps][kSlots];
+
+        const int tid = static_cast<int>(threadIdx.x);
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+
+        if (tid == 0) {
+            ppisp_load_block_constants(exposure_params, vignetting_params, color_params, crf_params,
+                                       camera_idx, frame_idx, s_c);
+        }
+        for (int i = tid; i < kWarps * kSlots; i += BLOCK_SIZE) {
+            s_warp[i / kSlots][i % kSlots] = 0.0f;
+        }
+        __syncthreads();
+
         const int num_pixels = height * width;
+        const int num_pixels_aligned = (num_pixels + 31) & ~31;
         const int stride = gridDim.x * blockDim.x;
+        const float max_res = fmaxf(static_cast<float>(width), static_cast<float>(height));
+        const float half_w = static_cast<float>(width) * 0.5f;
+        const float half_h = static_cast<float>(height) * 0.5f;
+        const bool has_frame = (frame_idx != -1);
+        const bool has_cam = (camera_idx != -1);
+        const bool write_vig = has_cam && (grad_vignetting_params != nullptr);
+        const bool write_crf = has_cam && (grad_crf_params != nullptr);
 
-        // Per-thread gradient accumulators across grid-stride pixels.
-        float grad_exposure_local = 0.0f;
-        VignettingChannelParams grad_vignetting_local[3] = {{0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}};
-        ColorPPISPParams grad_color_local = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
-        CRFPPISPChannelParams grad_crf_local[3] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
-
-        // Frame and camera parameters are constant over the image: load them once.
-        float exposure = 0.0f;
-        ColorPPISPParams color = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
-        VignettingChannelParams vignetting[3] = {{0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}};
-        CRFPPISPChannelParams crf[3] = {{0, 0, 0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0}};
-        if (frame_idx != -1) {
-            exposure = exposure_params[frame_idx];
-            color = color_params[frame_idx];
-        }
-        if (camera_idx != -1) {
-#pragma unroll
-            for (int ch = 0; ch < 3; ++ch) {
-                vignetting[ch] = vignetting_params[camera_idx * 3 + ch];
-                crf[ch] = crf_params[camera_idx * 3 + ch];
-            }
-        }
-
-        const size_t n = static_cast<size_t>(num_pixels);
-        for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < num_pixels; idx += stride) {
-            const int y = idx / width;
-            const int x = idx % width;
-            bool train_params = true;
-            if constexpr (kGated)
-                train_params = appearance_parameters_trainable(gate, x, y, width);
-
-            // Load input from CHW
-            const size_t p = static_cast<size_t>(idx);
-            const float3 rgb_input = make_float3(rgb_in.load(p), rgb_in.load(n + p), rgb_in.load(2u * n + p));
-            const float2 pixel_coord = make_float2(x + 0.5f, y + 0.5f);
-
-            // Recompute forward pass
-            float3 rgb = rgb_input;
-            float3 rgb_after_exp = rgb;
-            float3 rgb_after_vig = rgb;
-            float3 rgb_after_color = rgb;
-
-            if (frame_idx != -1) {
-                ppisp_apply_exposure(rgb, exposure, rgb_after_exp);
-                rgb = rgb_after_exp;
-            }
-
-            if (camera_idx != -1) {
-                ppisp_apply_vignetting(rgb, vignetting, pixel_coord, (float)width,
-                                       (float)height, rgb_after_vig);
-                rgb = rgb_after_vig;
-            } else {
-                rgb_after_vig = rgb;
-            }
-
-            if (frame_idx != -1) {
-                ppisp_apply_color_correction(rgb, &color, rgb_after_color);
-                rgb = rgb_after_color;
-            } else {
-                rgb_after_color = rgb;
-            }
-
-            // Backward pass (reverse order)
-            float3 grad_rgb = make_float3(grad_rgb_out[p], grad_rgb_out[n + p], grad_rgb_out[2u * n + p]);
-
-            if (camera_idx != -1) {
-                ppisp_apply_crf_bwd(rgb_after_color, crf, grad_rgb, grad_rgb, grad_crf_local,
-                                    restoring_highlight_clamp, train_params);
-            }
-
-            if (frame_idx != -1) {
-                ppisp_apply_color_correction_bwd(rgb_after_vig, &color, grad_rgb, grad_rgb,
-                                                 &grad_color_local, train_params);
-            }
-
-            if (camera_idx != -1) {
-                ppisp_apply_vignetting_bwd(rgb_after_exp, vignetting, pixel_coord, (float)width,
-                                           (float)height, grad_rgb, grad_rgb, grad_vignetting_local, train_params);
-            }
-
-            if (frame_idx != -1) {
-                // ppisp_apply_exposure_bwd assigns (does not +=) its output scalar.
-                float grad_exp_px = 0.0f;
-                ppisp_apply_exposure_bwd(rgb_input, exposure, grad_rgb, grad_rgb, grad_exp_px);
-                if (train_params)
-                    grad_exposure_local += grad_exp_px;
-            }
-
-            // Store RGB input gradient (CHW)
-            if (grad_rgb_in != nullptr) {
-                grad_rgb_in[p] = grad_rgb.x;
-                grad_rgb_in[n + p] = grad_rgb.y;
-                grad_rgb_in[2u * n + p] = grad_rgb.z;
-            }
-        }
-
-        // Single-barrier block reduction across all 36 parameter gradients.
-        __shared__ float s_warp[kWarps][36];
-        const int lane = threadIdx.x & 31;
-        const int warp = threadIdx.x >> 5;
-        auto warp_sum_to_smem = [&](const int slot, float v) {
+        auto warp_add_smem = [&](const int slot, float v) {
 #pragma unroll
             for (int offset = 16; offset > 0; offset >>= 1)
                 v += __shfl_down_sync(0xffffffffu, v, offset);
             if (lane == 0)
-                s_warp[warp][slot] = v;
+                s_warp[warp][slot] += v;
         };
 
-        if (frame_idx != -1) {
-            warp_sum_to_smem(0, grad_exposure_local);
-            warp_sum_to_smem(1, grad_color_local.b.x);
-            warp_sum_to_smem(2, grad_color_local.b.y);
-            warp_sum_to_smem(3, grad_color_local.r.x);
-            warp_sum_to_smem(4, grad_color_local.r.y);
-            warp_sum_to_smem(5, grad_color_local.g.x);
-            warp_sum_to_smem(6, grad_color_local.g.y);
-            warp_sum_to_smem(7, grad_color_local.n.x);
-            warp_sum_to_smem(8, grad_color_local.n.y);
+        // Keep only the 10 frame accumulators in registers; vig/crf warp-reduce into s_warp.
+        float grad_exp_loc = 0.0f;
+        float grad_H_loc[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        const size_t n = static_cast<size_t>(num_pixels);
+#pragma unroll 1
+        for (int idx = blockIdx.x * blockDim.x + tid; idx < num_pixels_aligned; idx += stride) {
+            const bool active = (idx < num_pixels);
+            const int safe_idx = active ? idx : 0;
+            const int y = safe_idx / width;
+            const int x = safe_idx - y * width;
+            bool train_params = active;
+            if constexpr (kGated) {
+                if (active)
+                    train_params = appearance_parameters_trainable(gate, x, y, width);
+            }
+
+            const size_t p = static_cast<size_t>(safe_idx);
+            const float3 rgb_input =
+                active ? make_float3(rgb_in.load(p), rgb_in.load(n + p), rgb_in.load(2u * n + p))
+                       : make_float3(0.0f, 0.0f, 0.0f);
+            const float2 uv = make_float2(
+                __fdividef(static_cast<float>(x) + 0.5f - half_w, max_res),
+                __fdividef(static_cast<float>(y) + 0.5f - half_h, max_res));
+
+            // Forward replay using block-constant parameters in shared memory
+            const float3 rgb_after_exp = has_frame ? (rgb_input * s_c.exp_factor) : rgb_input;
+            float3 rgb_after_vig = rgb_after_exp;
+            if (has_cam) {
+                float v_arr[3] = {rgb_after_exp.x, rgb_after_exp.y, rgb_after_exp.z};
+#pragma unroll
+                for (int ch = 0; ch < 3; ++ch) {
+                    const VignettingChannelParams& v = s_c.vig[ch];
+                    const float dx = uv.x - v.cx;
+                    const float dy = uv.y - v.cy;
+                    const float r2 = __fmaf_rn(dx, dx, dy * dy);
+                    const float r4 = r2 * r2;
+                    const float r6 = r4 * r2;
+                    const float falloff = fmaxf(
+                        0.0f, fminf(1.0f, __fmaf_rn(v.alpha2, r6, __fmaf_rn(v.alpha1, r4, __fmaf_rn(v.alpha0, r2, 1.0f)))));
+                    v_arr[ch] *= falloff;
+                }
+                rgb_after_vig = make_float3(v_arr[0], v_arr[1], v_arr[2]);
+            }
+
+            float3 rgb_after_color = rgb_after_vig;
+            if (has_frame) {
+                const float3 cl = make_float3(fmaxf(rgb_after_vig.x, 0.0f), fmaxf(rgb_after_vig.y, 0.0f),
+                                              fmaxf(rgb_after_vig.z, 0.0f));
+                const float intensity = cl.x + cl.y + cl.z;
+                const float3 rgi_in = make_float3(cl.x, cl.y, intensity);
+                float3 rgi_out = s_c.H * rgi_in;
+                const float nf = __fdividef(intensity, fmaxf(rgi_out.z, 0.0f) + 1.0e-5f);
+                rgi_out = rgi_out * nf;
+                rgb_after_color = make_float3(rgi_out.x, rgi_out.y, rgi_out.z - rgi_out.x - rgi_out.y);
+            }
+
+            // Backward pass (reverse order)
+            float3 grad_rgb =
+                active ? make_float3(grad_rgb_out[p], grad_rgb_out[n + p], grad_rgb_out[2u * n + p])
+                       : make_float3(0.0f, 0.0f, 0.0f);
+
+            // 1. CRF backward (reusing log2f / exp2f across fwd & bwd, linear grad_a folded via s_c.crf)
+            if (has_cam) {
+                const float raw_arr[3] = {rgb_after_color.x, rgb_after_color.y, rgb_after_color.z};
+                const float gout_arr[3] = {grad_rgb.x, grad_rgb.y, grad_rgb.z};
+                float gin_arr[3] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int ch = 0; ch < 3; ++ch) {
+                    const PPISPPrecomputedCRF& crf = s_c.crf[ch];
+                    const float raw_x = raw_arr[ch];
+                    const float x = fminf(1.0f, fmaxf(0.0f, raw_x));
+                    const float gout = gout_arr[ch];
+
+                    const bool low = (x <= crf.center);
+                    const float base = low ? (x * crf.inv_center) : ((1.0f - x) * crf.inv_1m_center);
+                    const float shape_p = low ? crf.toe : crf.shoulder;
+                    float powered = 0.0f;
+                    float pow_m1 = 0.0f;
+                    if (base > 0.0f) {
+                        const float log2_b = __log2f(base);
+                        powered = exp2f(shape_p * log2_b);
+                        pow_m1 = exp2f((shape_p - 1.0f) * log2_b);
+                    }
+                    const float y_val = low ? (crf.a * powered) : (1.0f - crf.b * powered);
+                    const float yc = fmaxf(0.0f, y_val);
+
+                    float output = 0.0f;
+                    float grad_y = 0.0f;
+                    if (yc > 0.0f) {
+                        const float log2_y = __log2f(yc);
+                        output = exp2f(crf.gamma * log2_y);
+                        grad_y = gout * crf.gamma * exp2f((crf.gamma - 1.0f) * log2_y);
+                    }
+
+                    float grad_x = 0.0f;
+                    if (base > 0.0f) {
+                        if (low) {
+                            grad_x = grad_y * crf.a * crf.toe * pow_m1 * crf.inv_center;
+                        } else {
+                            grad_x = grad_y * crf.b * crf.shoulder * pow_m1 * crf.inv_1m_center;
+                        }
+                    }
+                    if (restoring_highlight_clamp) {
+                        if ((raw_x > 1.0f && gout > 0.0f) || (raw_x < 0.0f && gout < 0.0f)) {
+                            grad_x = gout;
+                        }
+                    }
+                    gin_arr[ch] = grad_x;
+
+                    if (write_crf) {
+                        float gt = 0.0f, gs = 0.0f, gg = 0.0f, gc = 0.0f;
+                        if (train_params) {
+                            if (yc > 0.0f) {
+                                gg = gout * output * __logf(yc + 1.0e-8f);
+                            }
+                            if (base > 0.0f) {
+                                const float ga = grad_y * powered;
+                                gt = ga * crf.da_dtoe;
+                                gs = ga * crf.da_dshoulder;
+                                gc = ga * crf.da_dcenter;
+                                if (low) {
+                                    gt += grad_y * crf.a * powered * __logf(base + 1.0e-8f);
+                                    gc -= (grad_y * crf.a * crf.toe * pow_m1) * (base * crf.inv_center);
+                                } else {
+                                    gs -= grad_y * crf.b * powered * __logf(base + 1.0e-8f);
+                                    gc -= (grad_y * crf.b * crf.shoulder * pow_m1) * (base * crf.inv_1m_center);
+                                }
+                            }
+                            if (!isfinite(gt))
+                                gt = 0.0f;
+                            if (!isfinite(gs))
+                                gs = 0.0f;
+                            if (!isfinite(gg))
+                                gg = 0.0f;
+                            if (!isfinite(gc))
+                                gc = 0.0f;
+                        }
+                        if (__any_sync(0xffffffffu, train_params)) {
+                            warp_add_smem(25 + ch * 4 + 0, gt);
+                            warp_add_smem(25 + ch * 4 + 1, gs);
+                            warp_add_smem(25 + ch * 4 + 2, gg);
+                            warp_add_smem(25 + ch * 4 + 3, gc);
+                        }
+                    }
+                }
+                grad_rgb = make_float3(gin_arr[0], gin_arr[1], gin_arr[2]);
+            }
+
+            // 2. Color correction backward (accumulates grad_H[9] linearly; homography VJP runs once/block)
+            if (has_frame) {
+                const float3 cl = make_float3(fmaxf(rgb_after_vig.x, 0.0f), fmaxf(rgb_after_vig.y, 0.0f),
+                                              fmaxf(rgb_after_vig.z, 0.0f));
+                const float intensity = cl.x + cl.y + cl.z;
+                const float3 rgi_in = make_float3(cl.x, cl.y, intensity);
+                const float3 rgi_out = s_c.H * rgi_in;
+
+                const float z_safe = fmaxf(rgi_out.z, 0.0f);
+                const float inv_denom = __fdividef(1.0f, z_safe + 1.0e-5f);
+                const float norm_factor = intensity * inv_denom;
+
+                const float3 grad_rgi_out_norm = make_float3(grad_rgb.x - grad_rgb.z, grad_rgb.y - grad_rgb.z, grad_rgb.z);
+                float3 grad_rgi_out = grad_rgi_out_norm * norm_factor;
+                const float grad_norm_factor = ppisp_dot(grad_rgi_out_norm, rgi_out);
+                if (rgi_out.z > 0.0f) {
+                    grad_rgi_out.z -= grad_norm_factor * norm_factor * inv_denom;
+                }
+
+                if (train_params) {
+                    grad_H_loc[0] += grad_rgi_out.x * rgi_in.x;
+                    grad_H_loc[1] += grad_rgi_out.x * rgi_in.y;
+                    grad_H_loc[2] += grad_rgi_out.x * rgi_in.z;
+                    grad_H_loc[3] += grad_rgi_out.y * rgi_in.x;
+                    grad_H_loc[4] += grad_rgi_out.y * rgi_in.y;
+                    grad_H_loc[5] += grad_rgi_out.y * rgi_in.z;
+                    grad_H_loc[6] += grad_rgi_out.z * rgi_in.x;
+                    grad_H_loc[7] += grad_rgi_out.z * rgi_in.y;
+                    grad_H_loc[8] += grad_rgi_out.z * rgi_in.z;
+                }
+
+                const float3 grad_rgi_in = make_float3(
+                    __fmaf_rn(s_c.H.m[0], grad_rgi_out.x, __fmaf_rn(s_c.H.m[3], grad_rgi_out.y, s_c.H.m[6] * grad_rgi_out.z)),
+                    __fmaf_rn(s_c.H.m[1], grad_rgi_out.x, __fmaf_rn(s_c.H.m[4], grad_rgi_out.y, s_c.H.m[7] * grad_rgi_out.z)),
+                    __fmaf_rn(s_c.H.m[2], grad_rgi_out.x, __fmaf_rn(s_c.H.m[5], grad_rgi_out.y, s_c.H.m[8] * grad_rgi_out.z)));
+                const float grad_intensity = grad_norm_factor * inv_denom;
+                const float gz_base = grad_rgi_in.z + grad_intensity;
+                grad_rgb = make_float3(
+                    rgb_after_vig.x < 0.0f ? 0.0f : (grad_rgi_in.x + gz_base),
+                    rgb_after_vig.y < 0.0f ? 0.0f : (grad_rgi_in.y + gz_base),
+                    rgb_after_vig.z < 0.0f ? 0.0f : gz_base);
+            }
+
+            // 3. Vignetting backward
+            if (has_cam) {
+                const float exp_arr[3] = {rgb_after_exp.x, rgb_after_exp.y, rgb_after_exp.z};
+                const float gout_arr[3] = {grad_rgb.x, grad_rgb.y, grad_rgb.z};
+                float gin_arr[3];
+#pragma unroll
+                for (int ch = 0; ch < 3; ++ch) {
+                    const VignettingChannelParams& v = s_c.vig[ch];
+                    const float dx = uv.x - v.cx;
+                    const float dy = uv.y - v.cy;
+                    const float r2 = __fmaf_rn(dx, dx, dy * dy);
+                    const float r4 = r2 * r2;
+                    const float r6 = r4 * r2;
+                    const float falloff = __fmaf_rn(v.alpha2, r6, __fmaf_rn(v.alpha1, r4, __fmaf_rn(v.alpha0, r2, 1.0f)));
+                    const float falloff_clamped = fmaxf(0.0f, fminf(1.0f, falloff));
+                    gin_arr[ch] = gout_arr[ch] * falloff_clamped;
+                    if (write_vig) {
+                        const bool contrib = train_params && falloff >= 0.0f && falloff <= 1.0f;
+                        float dcx = 0.0f, dcy = 0.0f, da0 = 0.0f, da1 = 0.0f, da2 = 0.0f;
+                        if (contrib) {
+                            const float grad_falloff = gout_arr[ch] * exp_arr[ch];
+                            const float grad_r2 =
+                                grad_falloff *
+                                __fmaf_rn(3.0f * v.alpha2, r4, __fmaf_rn(2.0f * v.alpha1, r2, v.alpha0));
+                            dcx = -grad_r2 * 2.0f * dx;
+                            dcy = -grad_r2 * 2.0f * dy;
+                            da0 = grad_falloff * r2;
+                            da1 = grad_falloff * r4;
+                            da2 = grad_falloff * r6;
+                        }
+                        if (__any_sync(0xffffffffu, contrib)) {
+                            warp_add_smem(10 + ch * 5 + 0, dcx);
+                            warp_add_smem(10 + ch * 5 + 1, dcy);
+                            warp_add_smem(10 + ch * 5 + 2, da0);
+                            warp_add_smem(10 + ch * 5 + 3, da1);
+                            warp_add_smem(10 + ch * 5 + 4, da2);
+                        }
+                    }
+                }
+                grad_rgb = make_float3(gin_arr[0], gin_arr[1], gin_arr[2]);
+            }
+
+            // 4. Exposure backward
+            if (has_frame) {
+                if (train_params && s_c.exp_has_grad) {
+                    const float grad_exp_px = ppisp_dot(grad_rgb, rgb_after_exp) * 0.69314718f;
+                    if (isfinite(grad_exp_px))
+                        grad_exp_loc += grad_exp_px;
+                }
+                grad_rgb = grad_rgb * s_c.exp_factor;
+            }
+
+            // Store RGB input gradient (CHW), optionally fusing add_grad_in
+            if (active && grad_rgb_in != nullptr) {
+                if (add_grad_in != nullptr) {
+                    grad_rgb_in[p] = grad_rgb.x + add_grad_in[p];
+                    grad_rgb_in[n + p] = grad_rgb.y + add_grad_in[n + p];
+                    grad_rgb_in[2u * n + p] = grad_rgb.z + add_grad_in[2u * n + p];
+                } else {
+                    grad_rgb_in[p] = grad_rgb.x;
+                    grad_rgb_in[n + p] = grad_rgb.y;
+                    grad_rgb_in[2u * n + p] = grad_rgb.z;
+                }
+            }
         }
-        if (camera_idx != -1) {
+
+        // Reduce the 10 register-resident frame accumulators into s_warp[warp][0..9].
+        if (has_frame) {
+            auto warp_store_smem = [&](const int slot, float v) {
 #pragma unroll
-            for (int ch = 0; ch < 3; ++ch) {
-                const int base = 9 + ch * 5;
-                warp_sum_to_smem(base + 0, grad_vignetting_local[ch].cx);
-                warp_sum_to_smem(base + 1, grad_vignetting_local[ch].cy);
-                warp_sum_to_smem(base + 2, grad_vignetting_local[ch].alpha0);
-                warp_sum_to_smem(base + 3, grad_vignetting_local[ch].alpha1);
-                warp_sum_to_smem(base + 4, grad_vignetting_local[ch].alpha2);
-            }
+                for (int offset = 16; offset > 0; offset >>= 1)
+                    v += __shfl_down_sync(0xffffffffu, v, offset);
+                if (lane == 0)
+                    s_warp[warp][slot] = v;
+            };
+            warp_store_smem(0, grad_exp_loc);
 #pragma unroll
-            for (int ch = 0; ch < 3; ++ch) {
-                const int base = 24 + ch * 4;
-                warp_sum_to_smem(base + 0, grad_crf_local[ch].toe);
-                warp_sum_to_smem(base + 1, grad_crf_local[ch].shoulder);
-                warp_sum_to_smem(base + 2, grad_crf_local[ch].gamma);
-                warp_sum_to_smem(base + 3, grad_crf_local[ch].center);
-            }
+            for (int k = 0; k < 9; ++k)
+                warp_store_smem(1 + k, grad_H_loc[k]);
         }
         __syncthreads();
 
-        const int tid = threadIdx.x;
-        if (tid < 9 && frame_idx != -1) {
+        // Thread 0 computes the algebraic homography VJP once per block and adds frame grads.
+        if (tid == 0 && has_frame) {
+            float exp_sum = 0.0f;
+#pragma unroll
+            for (int w = 0; w < kWarps; ++w)
+                exp_sum += s_warp[w][0];
+            if (exp_sum != 0.0f)
+                atomicAdd(&grad_exposure_params[frame_idx], exp_sum);
+
+            float3x3 grad_H_block;
+            bool any_H = false;
+#pragma unroll
+            for (int k = 0; k < 9; ++k) {
+                float s = 0.0f;
+#pragma unroll
+                for (int w = 0; w < kWarps; ++w)
+                    s += s_warp[w][1 + k];
+                grad_H_block.m[k] = s;
+                any_H |= (s != 0.0f);
+            }
+            if (any_H) {
+                ColorPPISPParams grad_color_block = {{0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}, {0.0f, 0.0f}};
+                ppisp_compute_homography_bwd(&s_c.color_raw, grad_H_block, &grad_color_block);
+                ColorPPISPParams* grad_color_out = &grad_color_params[frame_idx];
+                if (grad_color_block.b.x != 0.0f)
+                    atomicAdd(&grad_color_out->b.x, grad_color_block.b.x);
+                if (grad_color_block.b.y != 0.0f)
+                    atomicAdd(&grad_color_out->b.y, grad_color_block.b.y);
+                if (grad_color_block.r.x != 0.0f)
+                    atomicAdd(&grad_color_out->r.x, grad_color_block.r.x);
+                if (grad_color_block.r.y != 0.0f)
+                    atomicAdd(&grad_color_out->r.y, grad_color_block.r.y);
+                if (grad_color_block.g.x != 0.0f)
+                    atomicAdd(&grad_color_out->g.x, grad_color_block.g.x);
+                if (grad_color_block.g.y != 0.0f)
+                    atomicAdd(&grad_color_out->g.y, grad_color_block.g.y);
+                if (grad_color_block.n.x != 0.0f)
+                    atomicAdd(&grad_color_out->n.x, grad_color_block.n.x);
+                if (grad_color_block.n.y != 0.0f)
+                    atomicAdd(&grad_color_out->n.y, grad_color_block.n.y);
+            }
+        }
+        if (tid >= 10 && tid < 25 && write_vig) {
             float sum = 0.0f;
 #pragma unroll
             for (int w = 0; w < kWarps; ++w)
                 sum += s_warp[w][tid];
             if (sum != 0.0f) {
-                ColorPPISPParams* grad_color_out = &grad_color_params[frame_idx];
-                switch (tid) {
-                case 0: atomicAdd(&grad_exposure_params[frame_idx], sum); break;
-                case 1: atomicAdd(&grad_color_out->b.x, sum); break;
-                case 2: atomicAdd(&grad_color_out->b.y, sum); break;
-                case 3: atomicAdd(&grad_color_out->r.x, sum); break;
-                case 4: atomicAdd(&grad_color_out->r.y, sum); break;
-                case 5: atomicAdd(&grad_color_out->g.x, sum); break;
-                case 6: atomicAdd(&grad_color_out->g.y, sum); break;
-                case 7: atomicAdd(&grad_color_out->n.x, sum); break;
-                case 8: atomicAdd(&grad_color_out->n.y, sum); break;
+                const int rel = tid - 10;
+                const int ch = rel / 5;
+                const int field = rel % 5;
+                VignettingChannelParams* vig = &grad_vignetting_params[camera_idx * 3 + ch];
+                switch (field) {
+                case 0: atomicAdd(&vig->cx, sum); break;
+                case 1: atomicAdd(&vig->cy, sum); break;
+                case 2: atomicAdd(&vig->alpha0, sum); break;
+                case 3: atomicAdd(&vig->alpha1, sum); break;
+                case 4: atomicAdd(&vig->alpha2, sum); break;
                 }
             }
-        } else if (tid >= 9 && tid < 36 && camera_idx != -1) {
+        } else if (tid >= 25 && tid < 37 && write_crf) {
             float sum = 0.0f;
 #pragma unroll
             for (int w = 0; w < kWarps; ++w)
                 sum += s_warp[w][tid];
-            if (sum != 0.0f) {
-                if (tid < 24) {
-                    const int rel = tid - 9;
-                    const int ch = rel / 5;
-                    const int field = rel % 5;
-                    VignettingChannelParams* vig = &grad_vignetting_params[camera_idx * 3 + ch];
-                    switch (field) {
-                    case 0: atomicAdd(&vig->cx, sum); break;
-                    case 1: atomicAdd(&vig->cy, sum); break;
-                    case 2: atomicAdd(&vig->alpha0, sum); break;
-                    case 3: atomicAdd(&vig->alpha1, sum); break;
-                    case 4: atomicAdd(&vig->alpha2, sum); break;
-                    }
-                } else {
-                    const int rel = tid - 24;
-                    const int ch = rel / 4;
-                    const int field = rel % 4;
-                    CRFPPISPChannelParams* crf_out = &grad_crf_params[camera_idx * 3 + ch];
-                    switch (field) {
-                    case 0: atomicAdd(&crf_out->toe, sum); break;
-                    case 1: atomicAdd(&crf_out->shoulder, sum); break;
-                    case 2: atomicAdd(&crf_out->gamma, sum); break;
-                    case 3: atomicAdd(&crf_out->center, sum); break;
-                    }
+            const int rel = tid - 25;
+            const int ch = rel / 4;
+            const int field = rel % 4;
+            const PPISPPrecomputedCRF& crf_c = s_c.crf[ch];
+            const float d_raw = (field == 0) ? crf_c.d_toe_raw
+                                             : ((field == 1) ? crf_c.d_shoulder_raw
+                                                             : ((field == 2) ? crf_c.d_gamma_raw : crf_c.d_center_raw));
+            sum *= d_raw;
+            if (sum != 0.0f && isfinite(sum)) {
+                CRFPPISPChannelParams* crf_out = &grad_crf_params[camera_idx * 3 + ch];
+                switch (field) {
+                case 0: atomicAdd(&crf_out->toe, sum); break;
+                case 1: atomicAdd(&crf_out->shoulder, sum); break;
+                case 2: atomicAdd(&crf_out->gamma, sum); break;
+                case 3: atomicAdd(&crf_out->center, sum); break;
                 }
             }
         }
@@ -407,6 +601,9 @@ namespace lfs::training::kernels {
             } else {
                 ppisp_adam_one(g.params, g.exp_avg, g.exp_avg_sq, g.grad, local_idx, group_lr, beta1, beta2, bc1_rcp,
                                bc2_sqrt_rcp, eps);
+            }
+            if (g.grad_to_zero != nullptr) {
+                g.grad_to_zero[local_idx] = 0.0f;
             }
         };
 
@@ -768,13 +965,16 @@ namespace lfs::training::kernels {
     __global__ void ppisp_vignetting_step_kernel(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
                                                  int num_channels, float lr, float beta1, float beta2, float bc1_rcp,
                                                  float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff,
-                                                 bool include_center_offset) {
+                                                 bool include_center_offset, float* grad_to_zero) {
         const int channel = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
         if (channel >= num_channels)
             return;
         const int base = channel * 5;
-        for (int k = 0; k < 5; ++k)
+        for (int k = 0; k < 5; ++k) {
             ppisp_adam_one(params, exp_avg, exp_avg_sq, grad, base + k, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps);
+            if (grad_to_zero != nullptr)
+                grad_to_zero[base + k] = 0.0f;
+        }
 
         float eff_r2 = bound_r2;
         if (include_center_offset) {
@@ -936,7 +1136,8 @@ namespace lfs::training::kernels {
                                    float* grad_vignetting_params, float* grad_color_params, float* grad_crf_params,
                                    float* grad_rgb_in, int height, int width, int num_cameras, int num_frames,
                                    int camera_idx, int frame_idx, cudaStream_t stream,
-                                   bool restoring_highlight_clamp, AppearanceGradientGate gate) {
+                                   bool restoring_highlight_clamp, AppearanceGradientGate gate,
+                                   const float* add_grad_in) {
         LFS_ASSERT_MSG(appearance_gradient_gate_valid(gate, width, height), "PPISP appearance gate is incomplete");
         const int num_pixels = height * width;
         if (num_pixels <= 0)
@@ -944,7 +1145,6 @@ namespace lfs::training::kernels {
         stream = resolve_stream(stream);
         const int threads = PPISP_BLOCK_SIZE;
         const int blocks = std::min(divUp(num_pixels, threads), PPISP_BACKWARD_MAX_BLOCKS);
-
         const auto launch = [&]<bool Gated>() {
             ppisp_backward_chw_kernel<PPISP_BLOCK_SIZE, Gated><<<blocks, threads, 0, stream>>>(
                 height, width, num_cameras, num_frames, exposure_params,
@@ -953,9 +1153,9 @@ namespace lfs::training::kernels {
                 reinterpret_cast<const CRFPPISPChannelParams*>(crf_params), rgb_in, grad_rgb_out, grad_exposure_params,
                 reinterpret_cast<VignettingChannelParams*>(grad_vignetting_params),
                 reinterpret_cast<ColorPPISPParams*>(grad_color_params),
-                reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, camera_idx, frame_idx,
-                restoring_highlight_clamp, gate);
-            LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP backward kernel launch failed");
+                reinterpret_cast<CRFPPISPChannelParams*>(grad_crf_params), grad_rgb_in, add_grad_in, camera_idx,
+                frame_idx, restoring_highlight_clamp, gate);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.ppisp.backward_chw");
         };
         if (gate.seal)
             launch.template operator()<true>();
@@ -1086,7 +1286,7 @@ namespace lfs::training::kernels {
     void launch_ppisp_vignetting_step(float* params, float* exp_avg, float* exp_avg_sq, const float* grad,
                                       int num_cameras, float lr, float beta1, float beta2, float bc1_rcp,
                                       float bc2_sqrt_rcp, float eps, float bound_r2, float min_falloff,
-                                      cudaStream_t stream, bool include_center_offset) {
+                                      cudaStream_t stream, bool include_center_offset, float* grad_to_zero) {
         if (num_cameras <= 0)
             return;
         assert(bound_r2 > 0.0f && min_falloff > 0.0f && min_falloff <= 1.0f);
@@ -1094,8 +1294,8 @@ namespace lfs::training::kernels {
         const int channels = num_cameras * 3;
         ppisp_vignetting_step_kernel<<<divUp(channels, PPISP_BLOCK_SIZE), PPISP_BLOCK_SIZE, 0, stream>>>(
             params, exp_avg, exp_avg_sq, grad, channels, lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, bound_r2,
-            min_falloff, include_center_offset);
-        LFS_CUDA_CHECK_MSG(cudaGetLastError(), "PPISP vignetting step kernel launch failed");
+            min_falloff, include_center_offset, grad_to_zero);
+        LFS_CUDA_LAUNCH_CHECK(stream, "training.ppisp.vignetting_step");
     }
 
     void launch_ppisp_project_mean(float* exposure_params, float* color_params, int num_frames, cudaStream_t stream) {

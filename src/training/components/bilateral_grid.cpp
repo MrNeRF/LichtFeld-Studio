@@ -176,7 +176,8 @@ namespace lfs::training {
                 !std::isfinite(config.beta2) || config.beta2 < 0.0 || config.beta2 >= 1.0 ||
                 !std::isfinite(config.eps) || config.eps <= 0.0 || config.warmup_steps < 0 ||
                 !std::isfinite(config.warmup_start_factor) || config.warmup_start_factor < 0.0 ||
-                !std::isfinite(config.final_lr_factor) || config.final_lr_factor <= 0.0) {
+                !std::isfinite(config.final_lr_factor) || config.final_lr_factor <= 0.0 ||
+                !std::isfinite(config.lr_scale) || config.lr_scale < 0.0) {
                 throw std::invalid_argument("Invalid BilateralGrid optimizer configuration");
             }
 
@@ -295,11 +296,14 @@ namespace lfs::training {
           staging_h2d_(std::move(other.staging_h2d_)),
           staging_d2h_(std::move(other.staging_d2h_)),
           identity_grid_template_(std::move(other.identity_grid_template_)),
-          resident_grids_(std::move(other.resident_grids_)),
-          resident_exp_avg_(std::move(other.resident_exp_avg_)),
-          resident_exp_avg_sq_(std::move(other.resident_exp_avg_sq_)),
-          slots_(other.slots_),
-          dma_(other.dma_),
+          resident_all_(std::move(other.resident_all_)),
+          resident_slots_(other.resident_slots_),
+          d2h_rows_(other.d2h_rows_),
+          upload_rows_(other.upload_rows_),
+          upload_cursor_(other.upload_cursor_),
+          slots_(std::move(other.slots_)),
+          d2h_dma_(std::move(other.d2h_dma_)),
+          h2d_dma_(std::move(other.h2d_dma_)),
           slot_clock_(other.slot_clock_),
           copy_stream_(other.copy_stream_),
           slice_grad_(std::move(other.slice_grad_)),
@@ -320,8 +324,13 @@ namespace lfs::training {
           grid_guidance_(other.grid_guidance_),
           channels_(other.channels_),
           parameterization_(other.parameterization_) {
-        other.slots_ = {};
-        other.dma_ = {};
+        other.resident_slots_ = 0;
+        other.d2h_rows_ = 0;
+        other.upload_rows_ = 0;
+        other.upload_cursor_ = 0;
+        other.slots_.clear();
+        other.d2h_dma_.clear();
+        other.h2d_dma_.clear();
         other.copy_stream_.reset();
     }
 
@@ -338,11 +347,14 @@ namespace lfs::training {
         staging_h2d_ = std::move(other.staging_h2d_);
         staging_d2h_ = std::move(other.staging_d2h_);
         identity_grid_template_ = std::move(other.identity_grid_template_);
-        resident_grids_ = std::move(other.resident_grids_);
-        resident_exp_avg_ = std::move(other.resident_exp_avg_);
-        resident_exp_avg_sq_ = std::move(other.resident_exp_avg_sq_);
-        slots_ = other.slots_;
-        dma_ = other.dma_;
+        resident_all_ = std::move(other.resident_all_);
+        resident_slots_ = other.resident_slots_;
+        d2h_rows_ = other.d2h_rows_;
+        upload_rows_ = other.upload_rows_;
+        upload_cursor_ = other.upload_cursor_;
+        slots_ = std::move(other.slots_);
+        d2h_dma_ = std::move(other.d2h_dma_);
+        h2d_dma_ = std::move(other.h2d_dma_);
         slot_clock_ = other.slot_clock_;
         copy_stream_ = other.copy_stream_;
         slice_grad_ = std::move(other.slice_grad_);
@@ -363,8 +375,13 @@ namespace lfs::training {
         grid_guidance_ = other.grid_guidance_;
         channels_ = other.channels_;
         parameterization_ = other.parameterization_;
-        other.slots_ = {};
-        other.dma_ = {};
+        other.resident_slots_ = 0;
+        other.d2h_rows_ = 0;
+        other.upload_rows_ = 0;
+        other.upload_cursor_ = 0;
+        other.slots_.clear();
+        other.d2h_dma_.clear();
+        other.h2d_dma_.clear();
         other.copy_stream_.reset();
         return *this;
     }
@@ -392,6 +409,43 @@ namespace lfs::training {
         apply_into(rgb, rgb, image_idx, coords, clamp_01);
     }
 
+    void BilateralGrid::apply_after_ppisp(const lfs::core::Tensor& raw_rgb, lfs::core::Tensor& output,
+                                          const kernels::PPISPParamsView& ppisp, int image_idx,
+                                          kernels::GridCoordinates coords, const bool clamp_01) {
+        if (image_idx < 0 || image_idx >= num_images_) {
+            throw std::out_of_range("BilateralGrid::apply_after_ppisp: image_idx out of range");
+        }
+        const ImageLayout layout = validate_image_tensor(raw_rgb, "BilateralGrid::apply_after_ppisp", /*allow_fp16=*/true);
+        const ImageLayout out_layout = validate_image_tensor(output, "BilateralGrid::apply_after_ppisp", /*allow_fp16=*/true);
+        if (!layout.chw || !out_layout.chw || raw_rgb.shape() != output.shape()) {
+            throw std::invalid_argument("BilateralGrid::apply_after_ppisp: expects matching CHW raw_rgb and output shapes");
+        }
+
+        const auto rgb_cont = raw_rgb.contiguous();
+        (void)output.data_ptr();
+        LFS_ASSERT_MSG(output.is_contiguous(), "BilateralGrid::apply_after_ppisp: output tensor must be contiguous");
+        LFS_ASSERT_MSG(!(rgb_cont.data_ptr() == output.data_ptr() && rgb_cont.dtype() != output.dtype()),
+                       "BilateralGrid::apply_after_ppisp: mixed-width in-place aliasing is unsupported");
+
+        const cudaStream_t stream = core::getCurrentCUDAStream();
+        const int slot = resident_slot(image_idx);
+        rgb_cont.sync_to_stream(stream);
+        resident_all_.sync_to_stream(stream);
+        shared_offset_.sync_to_stream(stream);
+        if (output.data_ptr() != rgb_cont.data_ptr())
+            output.sync_to_stream(stream);
+        if (output.stream() != stream)
+            output.set_stream(stream);
+
+        const float* grid_ptr = device_slice(slot, 0);
+        const float* offset_ptr = shared_offset_.ptr<float>();
+        const bool chroma = parameterization_ == BilateralGridParameterization::ExposureChroma;
+        kernels::launch_ppisp_bilateral_slice_forward_chw(
+            ppisp, grid_ptr, kernels::FloatImageView(rgb_cont), kernels::MutableFloatImageView(output),
+            grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
+            offset_ptr, chroma, stream, coords, clamp_01);
+    }
+
     void BilateralGrid::apply_into(const lfs::core::Tensor& rgb, lfs::core::Tensor& output, int image_idx,
                                    kernels::GridCoordinates coords, const bool clamp_01) {
         if (image_idx < 0 || image_idx >= num_images_) {
@@ -412,14 +466,14 @@ namespace lfs::training {
         const cudaStream_t stream = core::getCurrentCUDAStream();
         const int slot = resident_slot(image_idx);
         rgb_cont.sync_to_stream(stream);
-        resident_grids_.sync_to_stream(stream);
+        resident_all_.sync_to_stream(stream);
         shared_offset_.sync_to_stream(stream);
         if (output.data_ptr() != rgb_cont.data_ptr())
             output.sync_to_stream(stream);
         if (output.stream() != stream)
             output.set_stream(stream);
 
-        const float* grid_ptr = device_slice(resident_grids_, slot);
+        const float* grid_ptr = device_slice(slot, 0);
         const float* offset_ptr = shared_offset_.ptr<float>();
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
         const kernels::FloatImageView in_view(rgb_cont);
@@ -466,19 +520,66 @@ namespace lfs::training {
     }
 
     void BilateralGrid::backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int image_idx,
-                                          kernels::GridCoordinates coords, kernels::AppearanceGradientGate gate) {
+                                          kernels::GridCoordinates coords, kernels::AppearanceGradientGate gate,
+                                          const lfs::core::Tensor& add_grad) {
         if (!grad.is_valid())
             throw std::invalid_argument("BilateralGrid::backward_in_place: grad tensor is invalid");
         (void)grad.data_ptr();
         LFS_ASSERT_MSG(grad.is_contiguous(), "BilateralGrid::backward_in_place requires contiguous storage");
-        backward_into(rgb, grad, grad, image_idx, coords, gate);
+        backward_into(rgb, grad, grad, image_idx, coords, gate, add_grad);
+    }
+
+    void BilateralGrid::backward_after_ppisp_in_place(const lfs::core::Tensor& raw_rgb, lfs::core::Tensor& grad,
+                                                      const kernels::PPISPParamsView& ppisp, int image_idx,
+                                                      kernels::GridCoordinates coords,
+                                                      kernels::AppearanceGradientGate gate) {
+        if (image_idx < 0 || image_idx >= num_images_) {
+            throw std::out_of_range("BilateralGrid::backward_after_ppisp_in_place: image_idx out of range");
+        }
+        const ImageLayout layout = validate_image_tensor(raw_rgb, "BilateralGrid::backward_after_ppisp_in_place", /*allow_fp16=*/true);
+        const ImageLayout grad_layout = validate_image_tensor(grad, "BilateralGrid::backward_after_ppisp_in_place");
+        if (!layout.chw || !grad_layout.chw || raw_rgb.shape() != grad.shape()) {
+            throw std::invalid_argument("BilateralGrid::backward_after_ppisp_in_place: expects matching CHW raw_rgb and grad shapes");
+        }
+        LFS_ASSERT_MSG(kernels::appearance_gradient_gate_valid(gate, layout.width, layout.height),
+                       "BilateralGrid appearance gate is incomplete");
+
+        const auto rgb_cont = raw_rgb.contiguous();
+        (void)grad.data_ptr();
+        LFS_ASSERT_MSG(grad.is_contiguous(), "BilateralGrid::backward_after_ppisp_in_place requires contiguous grad");
+
+        const cudaStream_t stream = core::getCurrentCUDAStream();
+        const int slot = resident_slot(image_idx);
+        const auto grad_producer_stream = grad.stream();
+        rgb_cont.sync_to_stream(stream);
+        grad.sync_to_stream(stream);
+        if (grad.stream() != stream)
+            grad.set_stream(stream);
+        resident_all_.sync_to_stream(stream);
+        shared_offset_.sync_to_stream(stream);
+        slice_grad_.sync_to_stream(stream);
+        if (slice_grad_.stream() != stream)
+            slice_grad_.set_stream(stream);
+
+        const float* grid_ptr = device_slice(slot, 0);
+        const float* offset_ptr = shared_offset_.ptr<float>();
+        float* grad_grid_ptr = slice_grad_.ptr<float>();
+        LFS_CUDA_CHECK(cudaMemsetAsync(grad_grid_ptr, 0, slice_elements() * sizeof(float), stream));
+
+        const bool chroma = parameterization_ == BilateralGridParameterization::ExposureChroma;
+        kernels::launch_ppisp_bilateral_slice_backward_chw(
+            ppisp, grid_ptr, kernels::FloatImageView(rgb_cont), grad.ptr<float>(), grad_grid_ptr, grad.ptr<float>(),
+            grid_guidance_, grid_height_, grid_width_, layout.height, layout.width,
+            offset_ptr, chroma, stream, coords, gate);
+        kernels::record_borrowed_loss_view_use(grad, stream, grad_producer_stream);
     }
 
     void BilateralGrid::backward_into(const lfs::core::Tensor& rgb,
                                       const lfs::core::Tensor& grad_output,
                                       lfs::core::Tensor& grad_rgb,
                                       int image_idx, kernels::GridCoordinates coords,
-                                      kernels::AppearanceGradientGate gate) {
+                                      kernels::AppearanceGradientGate gate,
+                                      const lfs::core::Tensor& add_grad) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::backward: image_idx out of range");
         }
@@ -500,13 +601,31 @@ namespace lfs::training {
         (void)grad_rgb.data_ptr();
         LFS_ASSERT_MSG(grad_rgb.is_contiguous(), "BilateralGrid::backward: grad_rgb must be contiguous");
 
+        lfs::core::Tensor add_grad_cont;
+        std::optional<cudaStream_t> add_grad_producer_stream;
+        const float* add_grad_ptr = nullptr;
+        if (add_grad.is_valid()) {
+            const ImageLayout add_layout = validate_image_tensor(add_grad, "BilateralGrid::backward(add_grad)");
+            if (add_grad.shape() != rgb.shape() || add_layout.chw != layout.chw)
+                throw std::invalid_argument("BilateralGrid::backward: add_grad shape must match rgb");
+            add_grad_cont = add_grad.contiguous();
+            if (add_grad_cont.data_ptr() != add_grad.data_ptr()) {
+                kernels::record_borrowed_loss_view_use(add_grad, add_grad_cont.stream(), add_grad.stream());
+            }
+            add_grad_producer_stream = add_grad_cont.stream();
+        }
+
         const cudaStream_t stream = core::getCurrentCUDAStream();
         const int slot = resident_slot(image_idx);
         const auto grad_out_producer_stream = grad_out_cont.stream();
         const auto grad_rgb_producer_stream = grad_rgb.stream();
         rgb_cont.sync_to_stream(stream);
         grad_out_cont.sync_to_stream(stream);
-        resident_grids_.sync_to_stream(stream);
+        if (add_grad_cont.is_valid()) {
+            add_grad_cont.sync_to_stream(stream);
+            add_grad_ptr = add_grad_cont.ptr<float>();
+        }
+        resident_all_.sync_to_stream(stream);
         shared_offset_.sync_to_stream(stream);
         if (grad_rgb.data_ptr() != grad_out_cont.data_ptr())
             grad_rgb.sync_to_stream(stream);
@@ -516,7 +635,7 @@ namespace lfs::training {
         if (slice_grad_.stream() != stream)
             slice_grad_.set_stream(stream);
 
-        const float* grid_ptr = device_slice(resident_grids_, slot);
+        const float* grid_ptr = device_slice(slot, 0);
         const float* offset_ptr = shared_offset_.ptr<float>();
         float* grad_grid_ptr = slice_grad_.ptr<float>();
         assert(static_cast<int>(grids_.shape()[1]) == channels_);
@@ -529,19 +648,21 @@ namespace lfs::training {
         const auto dispatch = [&](auto kernel) {
             kernel(grid_ptr, rgb_view, grad_out_cont.ptr<float>(), grad_grid_ptr, grad_rgb.ptr<float>(),
                    grid_guidance_, grid_height_, grid_width_, layout.height, layout.width, offset_ptr, stream, coords,
-                   gate);
+                   gate, add_grad_ptr);
         };
         if (layout.chw && chroma)
-            dispatch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw);
+            dispatch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma_chw_add);
         else if (layout.chw)
-            dispatch(kernels::launch_bilateral_grid_slice_backward_chw);
+            dispatch(kernels::launch_bilateral_grid_slice_backward_chw_add);
         else if (chroma)
-            dispatch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma);
+            dispatch(kernels::launch_bilateral_grid_slice_backward_exposure_chroma_add);
         else
-            dispatch(kernels::launch_bilateral_grid_slice_backward);
+            dispatch(kernels::launch_bilateral_grid_slice_backward_add);
         kernels::record_borrowed_loss_view_use(grad_out_cont, stream, grad_out_producer_stream);
         if (grad_rgb.data_ptr() != grad_out_cont.data_ptr())
             kernels::record_borrowed_loss_view_use(grad_rgb, stream, grad_rgb_producer_stream);
+        if (add_grad_cont.is_valid())
+            kernels::record_borrowed_loss_view_use(add_grad_cont, stream, *add_grad_producer_stream);
     }
 
     lfs::core::Tensor BilateralGrid::tv_loss_gpu() {
@@ -557,10 +678,9 @@ namespace lfs::training {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::tv_loss_gpu: image_idx out of range");
         }
-        LFS_CUDA_CHECK(cudaMemsetAsync(
-            tv_loss_scalar_.ptr<float>(), 0, sizeof(float), core::getCurrentCUDAStream()));
+        // Both single-block and stage2 TV kernels directly assign *tv_loss = result (no atomicAdd).
         kernels::launch_bilateral_grid_tv_forward(
-            device_slice(resident_grids_, resident_slot(image_idx)), tv_loss_scalar_.ptr<float>(),
+            device_slice(resident_slot(image_idx), 0), tv_loss_scalar_.ptr<float>(),
             tv_temp_buffer_.ptr<float>(),
             1, channels_, grid_guidance_, grid_height_, grid_width_,
             normalization > 0 ? normalization : num_images_, core::getCurrentCUDAStream(), periodic);
@@ -580,45 +700,49 @@ namespace lfs::training {
             throw std::out_of_range("BilateralGrid::tv_backward: image_idx out of range");
         }
         kernels::launch_bilateral_grid_tv_backward(
-            device_slice(resident_grids_, resident_slot(image_idx)), tv_weight, slice_grad_.ptr<float>(),
+            device_slice(resident_slot(image_idx), 0), tv_weight, slice_grad_.ptr<float>(),
             1, channels_, grid_guidance_, grid_height_, grid_width_,
             normalization > 0 ? normalization : num_images_, core::getCurrentCUDAStream(), periodic);
     }
 
     void BilateralGrid::optimizer_step() {
         for (int i = 0; i < num_images_; ++i) {
-            optimizer_step(i);
+            optimizer_step(i, /*zero_grad_after=*/false);
         }
         flush_resident();
     }
 
-    void BilateralGrid::optimizer_step(int image_idx) {
+    void BilateralGrid::optimizer_step(int image_idx, const bool zero_grad_after) {
         if (image_idx < 0 || image_idx >= num_images_) {
             throw std::out_of_range("BilateralGrid::optimizer_step: image_idx out of range");
         }
         const int slot = resident_slot(image_idx);
         const cudaStream_t stream = core::getCurrentCUDAStream();
         slots_[static_cast<size_t>(slot)].dirty = true;
-        float* const exp_avg = device_slice(resident_exp_avg_, slot);
-        float* const exp_avg_sq = device_slice(resident_exp_avg_sq_, slot);
+        float* const grid_ptr = device_slice(slot, 0);
+        float* const exp_avg = device_slice(slot, 1);
+        float* const exp_avg_sq = device_slice(slot, 2);
+
+        float scale_avg = 1.0f;
+        float scale_avg_sq = 1.0f;
         const int64_t K = step_ - last_step_[static_cast<size_t>(image_idx)];
         if (K > 1) {
             const double skipped = static_cast<double>(K - 1);
-            const float scale_avg = static_cast<float>(std::pow(config_.beta1, skipped));
-            const float scale_avg_sq = static_cast<float>(std::pow(config_.beta2, skipped));
-            kernels::launch_bilateral_grid_scale_moments(
-                exp_avg, exp_avg_sq,
-                static_cast<int>(slice_elements()), scale_avg, scale_avg_sq, stream);
+            scale_avg = static_cast<float>(std::pow(config_.beta1, skipped));
+            scale_avg_sq = static_cast<float>(std::pow(config_.beta2, skipped));
         }
         float bc1_rcp, bc2_sqrt_rcp;
         compute_bias_corrections(bc1_rcp, bc2_sqrt_rcp);
+
+        const float eff_lr = static_cast<float>(current_lr_ * config_.lr_scale);
+        float* const grad_ptr = slice_grad_.ptr<float>();
         kernels::launch_bilateral_grid_adam_update(
-            device_slice(resident_grids_, slot), exp_avg,
-            exp_avg_sq, slice_grad_.ptr<float>(),
+            grid_ptr, exp_avg, exp_avg_sq, grad_ptr,
             static_cast<int>(slice_elements()),
-            static_cast<float>(current_lr_),
+            eff_lr,
             static_cast<float>(config_.beta1), static_cast<float>(config_.beta2),
-            bc1_rcp, bc2_sqrt_rcp, static_cast<float>(config_.eps), stream);
+            bc1_rcp, bc2_sqrt_rcp, static_cast<float>(config_.eps), stream,
+            scale_avg, scale_avg_sq, zero_grad_after ? grad_ptr : nullptr);
         last_step_[static_cast<size_t>(image_idx)] = step_;
     }
 
@@ -633,14 +757,14 @@ namespace lfs::training {
             mean_old = channel_mean_of_image(image_idx);
 
         nvtxRangePush("bilateral_grid_adam");
-        optimizer_step(image_idx);
+        optimizer_step(image_idx, /*zero_grad_after=*/true);
         nvtxRangePop();
 
         nvtxRangePush("bilateral_grid_project_mean");
         if (per_image_mean) {
             // The slice mean was the identity before Adam and is again now, so the
             // dataset sum and the shared offset stay as they are.
-            (void)project_slice(image_idx);
+            project_slice_discard_mean(image_idx);
         } else {
             const auto mean_new = channel_mean_of_image(image_idx);
             const float spatial = static_cast<float>(
@@ -653,7 +777,6 @@ namespace lfs::training {
         }
         nvtxRangePop();
 
-        zero_grad();
         scheduler_step();
     }
 
@@ -745,53 +868,79 @@ namespace lfs::training {
     }
 
     void BilateralGrid::destroy_dma_events() noexcept {
-        for (auto& state : dma_) {
-            if (state.h2d_done) {
-                if (state.h2d_pending) {
-                    const cudaError_t err = cudaEventSynchronize(state.h2d_done);
+        for (auto& state : h2d_dma_) {
+            if (state.done) {
+                if (state.pending) {
+                    const cudaError_t err = cudaEventSynchronize(state.done);
                     if (err != cudaSuccess) {
                         (void)cudaGetLastError();
                     }
-                    state.h2d_pending = false;
+                    state.pending = false;
                 }
-                const cudaError_t err = cudaEventDestroy(state.h2d_done);
+                const cudaError_t err = cudaEventDestroy(state.done);
                 if (err != cudaSuccess) {
                     (void)cudaGetLastError();
                 }
-                state.h2d_done = nullptr;
+                state.done = nullptr;
             }
-            if (state.d2h_done) {
-                if (state.d2h_pending_image >= 0) {
-                    const cudaError_t err = cudaEventSynchronize(state.d2h_done);
+        }
+        for (auto& state : d2h_dma_) {
+            if (state.done) {
+                if (state.pending_image >= 0) {
+                    const cudaError_t err = cudaEventSynchronize(state.done);
                     if (err != cudaSuccess) {
                         (void)cudaGetLastError();
                     }
-                    state.d2h_pending_image = -1;
+                    state.pending_image = -1;
                 }
-                const cudaError_t err = cudaEventDestroy(state.d2h_done);
+                const cudaError_t err = cudaEventDestroy(state.done);
                 if (err != cudaSuccess) {
                     (void)cudaGetLastError();
                 }
-                state.d2h_done = nullptr;
+                state.done = nullptr;
             }
         }
     }
 
     void BilateralGrid::allocate_resident_slots() {
         destroy_dma_events();
-        const lfs::core::TensorShape shape{
-            static_cast<size_t>(kResidentSlots), static_cast<size_t>(channels_),
-            static_cast<size_t>(grid_guidance_), static_cast<size_t>(grid_height_),
-            static_cast<size_t>(grid_width_)};
-        resident_grids_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
-        resident_exp_avg_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
-        resident_exp_avg_sq_ = lfs::core::Tensor::empty(shape, lfs::core::Device::CUDA);
 
         const size_t elems = slice_elements();
+        const size_t three_bytes = 3u * elems * sizeof(float);
+        constexpr size_t kMaxFullResidentGpuBytes = 4u * 1024u * 1024u;
+        // Keep each pinned staging buffer <= 1 MiB so PinnedMemoryAllocator stays in
+        // sub-MiB / 1 MiB buckets and total pinned staging stays <= 2 MiB (< 4 MiB limit).
+        constexpr size_t kMaxPinnedPerBufferBytes = 1024u * 1024u;
+        constexpr int kMaxPagedSlots = 8;
+
+        const size_t total_dataset_bytes = static_cast<size_t>(num_images_) * three_bytes;
+        const int max_half_rows = static_cast<int>(
+            std::max<size_t>(1u, kMaxPinnedPerBufferBytes / std::max<size_t>(1u, three_bytes)));
+        if (total_dataset_bytes <= kMaxFullResidentGpuBytes) {
+            resident_slots_ = num_images_;
+            d2h_rows_ = std::min(resident_slots_, std::min(kMaxPagedSlots, max_half_rows));
+            upload_rows_ = std::min(resident_slots_, std::min(kMaxPagedSlots, max_half_rows));
+        } else {
+            const int paged = std::min(kMaxPagedSlots, std::max(2, max_half_rows * 2));
+            resident_slots_ = std::min(num_images_, paged);
+            d2h_rows_ = std::min(resident_slots_, max_half_rows);
+            upload_rows_ = std::min(resident_slots_, max_half_rows);
+        }
+        upload_cursor_ = 0;
+
+        // Pack [grid, exp_avg, exp_avg_sq] contiguously per slot so each D2H/H2D/memset is 1 call instead of 3.
+        const lfs::core::TensorShape packed_shape{
+            static_cast<size_t>(resident_slots_), size_t{3}, static_cast<size_t>(channels_),
+            static_cast<size_t>(grid_guidance_), static_cast<size_t>(grid_height_),
+            static_cast<size_t>(grid_width_)};
+        resident_all_ = lfs::core::Tensor::empty(packed_shape, lfs::core::Device::CUDA);
+
         staging_h2d_ = lfs::core::Tensor::empty(
-            {static_cast<size_t>(kUploadRows * 3), elems}, lfs::core::Device::CPU, lfs::core::DataType::Float32, /*use_pinned=*/true);
+            {static_cast<size_t>(upload_rows_ * 3), elems}, lfs::core::Device::CPU,
+            lfs::core::DataType::Float32, /*use_pinned=*/true);
         staging_d2h_ = lfs::core::Tensor::empty(
-            {static_cast<size_t>(kResidentSlots * 3), elems}, lfs::core::Device::CPU, lfs::core::DataType::Float32, /*use_pinned=*/true);
+            {static_cast<size_t>(d2h_rows_ * 3), elems}, lfs::core::Device::CPU,
+            lfs::core::DataType::Float32, /*use_pinned=*/true);
 
         if (parameterization_ == BilateralGridParameterization::Affine) {
             std::vector<float> identity_slice(elems, 0.0f);
@@ -810,13 +959,16 @@ namespace lfs::training {
             identity_grid_template_ = {};
         }
 
-        for (auto& state : dma_) {
-            state = {};
-            LFS_CUDA_CHECK(cudaEventCreateWithFlags(&state.h2d_done, cudaEventDisableTiming));
-            LFS_CUDA_CHECK(cudaEventCreateWithFlags(&state.d2h_done, cudaEventDisableTiming));
+        h2d_dma_.assign(static_cast<size_t>(upload_rows_), H2dDmaState{});
+        for (auto& state : h2d_dma_) {
+            LFS_CUDA_CHECK(cudaEventCreateWithFlags(&state.done, cudaEventDisableTiming));
+        }
+        d2h_dma_.assign(static_cast<size_t>(d2h_rows_), D2hDmaState{});
+        for (auto& state : d2h_dma_) {
+            LFS_CUDA_CHECK(cudaEventCreateWithFlags(&state.done, cudaEventDisableTiming));
         }
 
-        slots_ = {};
+        slots_.assign(static_cast<size_t>(resident_slots_), ResidentSlot{});
         slot_clock_ = 0;
         copy_stream_.reset();
     }
@@ -826,28 +978,61 @@ namespace lfs::training {
                static_cast<size_t>(row * 3 + component) * slice_elements();
     }
 
-    float* BilateralGrid::staging_d2h_slice(const int slot, const int component) const {
+    float* BilateralGrid::staging_d2h_slice(const int row, const int component) const {
         return const_cast<lfs::core::Tensor&>(staging_d2h_).ptr<float>() +
-               static_cast<size_t>(slot * 3 + component) * slice_elements();
+               static_cast<size_t>(row * 3 + component) * slice_elements();
     }
 
-    void BilateralGrid::commit_pending_writeback(const int slot) const {
-        auto& dma = dma_[static_cast<size_t>(slot)];
-        if (dma.d2h_pending_image < 0) {
+    void BilateralGrid::finalize_writeback_memcpy(const int d2h_row) const {
+        auto& dma = d2h_dma_[static_cast<size_t>(d2h_row)];
+        const int img = dma.pending_image;
+        if (img < 0) {
             return;
         }
-        LFS_CUDA_CHECK(cudaEventSynchronize(dma.d2h_done));
         auto& self = const_cast<BilateralGrid&>(*this);
-        const int img = dma.d2h_pending_image;
         const size_t elems = slice_elements();
         const size_t bytes = elems * sizeof(float);
         const size_t host_offset = static_cast<size_t>(img) * elems;
-        std::memcpy(self.grids_.ptr<float>() + host_offset, staging_d2h_slice(slot, 0), bytes);
-        std::memcpy(self.exp_avg_.ptr<float>() + host_offset, staging_d2h_slice(slot, 1), bytes);
-        std::memcpy(self.exp_avg_sq_.ptr<float>() + host_offset, staging_d2h_slice(slot, 2), bytes);
+        std::memcpy(self.grids_.ptr<float>() + host_offset, staging_d2h_slice(d2h_row, 0), bytes);
+        std::memcpy(self.exp_avg_.ptr<float>() + host_offset, staging_d2h_slice(d2h_row, 1), bytes);
+        std::memcpy(self.exp_avg_sq_.ptr<float>() + host_offset, staging_d2h_slice(d2h_row, 2), bytes);
         grid_materialized_[static_cast<size_t>(img)] = 1;
         moments_materialized_[static_cast<size_t>(img)] = 1;
-        dma.d2h_pending_image = -1;
+        dma.pending_image = -1;
+    }
+
+    void BilateralGrid::reap_completed_dma() const {
+        for (int r = 0; r < d2h_rows_; ++r) {
+            auto& dma = d2h_dma_[static_cast<size_t>(r)];
+            if (dma.pending_image >= 0) {
+                const cudaError_t q = cudaEventQuery(dma.done);
+                if (q == cudaSuccess) {
+                    finalize_writeback_memcpy(r);
+                } else if (q != cudaErrorNotReady) {
+                    LFS_CUDA_CHECK(q);
+                }
+            }
+        }
+        for (int r = 0; r < upload_rows_; ++r) {
+            auto& dma = h2d_dma_[static_cast<size_t>(r)];
+            if (dma.pending) {
+                const cudaError_t q = cudaEventQuery(dma.done);
+                if (q == cudaSuccess) {
+                    dma.pending = false;
+                } else if (q != cudaErrorNotReady) {
+                    LFS_CUDA_CHECK(q);
+                }
+            }
+        }
+    }
+
+    void BilateralGrid::commit_pending_writeback(const int d2h_row) const {
+        auto& dma = d2h_dma_[static_cast<size_t>(d2h_row)];
+        if (dma.pending_image < 0) {
+            return;
+        }
+        LFS_CUDA_CHECK(cudaEventSynchronize(dma.done));
+        finalize_writeback_memcpy(d2h_row);
     }
 
     void BilateralGrid::materialize_all_host_grids() const {
@@ -872,8 +1057,9 @@ namespace lfs::training {
         }
     }
 
-    float* BilateralGrid::device_slice(lfs::core::Tensor& resident, const int slot) const {
-        return resident.ptr<float>() + static_cast<size_t>(slot) * slice_elements();
+    float* BilateralGrid::device_slice(const int slot, const int component) const {
+        return const_cast<lfs::core::Tensor&>(resident_all_).ptr<float>() +
+               static_cast<size_t>(slot * 3 + component) * slice_elements();
     }
 
     int BilateralGrid::resident_slot(const int image_idx) {
@@ -888,31 +1074,55 @@ namespace lfs::training {
                 }
             }
             copy_stream_ = stream;
-            for (auto* resident : {&resident_grids_, &resident_exp_avg_, &resident_exp_avg_sq_}) {
-                resident->sync_to_stream(stream);
-                if (resident->stream() != stream)
-                    resident->set_stream(stream);
-            }
+            resident_all_.sync_to_stream(stream);
+            if (resident_all_.stream() != stream)
+                resident_all_.set_stream(stream);
         };
 
-        size_t victim = 0;
         for (size_t s = 0; s < slots_.size(); ++s) {
             if (slots_[s].image == image_idx) {
                 slots_[s].last_use = ++slot_clock_;
                 sync_stream_and_resident();
                 return static_cast<int>(s);
             }
+        }
+
+        // Reap any already-completed async DMAs without stalling before picking a victim/upload row.
+        reap_completed_dma();
+
+        // If this image was recently evicted from another slot and its D2H staging copy
+        // has not been committed to pageable host memory yet, commit it before reading.
+        for (int r = 0; r < d2h_rows_; ++r) {
+            if (d2h_dma_[static_cast<size_t>(r)].pending_image == image_idx) {
+                commit_pending_writeback(r);
+            }
+        }
+
+        // Prefer an empty slot, then oldest LRU slot whose D2H buffer is idle (0 sync),
+        // falling back to oldest LRU slot overall only if all D2H buffers are in-flight.
+        size_t victim = 0;
+        bool found_empty = false;
+        size_t idle_victim = slots_.size();
+        for (size_t s = 0; s < slots_.size(); ++s) {
+            if (slots_[s].image < 0) {
+                victim = s;
+                found_empty = true;
+                break;
+            }
             if (slots_[s].last_use < slots_[victim].last_use) {
                 victim = s;
             }
-        }
-        // If this image was recently evicted from another slot and its D2H staging copy
-        // has not been committed to pageable host memory yet, commit it before reading.
-        for (int s = 0; s < kResidentSlots; ++s) {
-            if (dma_[static_cast<size_t>(s)].d2h_pending_image == image_idx) {
-                commit_pending_writeback(s);
+            const int d2h_row = static_cast<int>(s) % d2h_rows_;
+            if (!slots_[s].dirty || d2h_dma_[static_cast<size_t>(d2h_row)].pending_image < 0) {
+                if (idle_victim == slots_.size() || slots_[s].last_use < slots_[idle_victim].last_use) {
+                    idle_victim = s;
+                }
             }
         }
+        if (!found_empty && idle_victim < slots_.size()) {
+            victim = idle_victim;
+        }
+
         write_back(static_cast<int>(victim));
 
         sync_stream_and_resident();
@@ -923,44 +1133,65 @@ namespace lfs::training {
         const bool grid_mat = grid_materialized_[static_cast<size_t>(image_idx)] != 0;
         const bool moments_mat = moments_materialized_[static_cast<size_t>(image_idx)] != 0;
 
-        const int upload_row = v % kUploadRows;
-        auto& dma = dma_[static_cast<size_t>(upload_row)];
-        if ((grid_mat || moments_mat) && dma.h2d_pending) {
-            LFS_CUDA_CHECK(cudaEventSynchronize(dma.h2d_done));
-            dma.h2d_pending = false;
-        }
-
-        if (grid_mat) {
-            float* const staged = staging_h2d_slice(upload_row, 0);
-            std::memcpy(staged, grids_.ptr<float>() + host_offset, bytes);
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                device_slice(resident_grids_, v), staged, bytes, cudaMemcpyHostToDevice, stream));
-        } else if (parameterization_ == BilateralGridParameterization::Affine) {
-            identity_grid_template_.sync_to_stream(stream);
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                device_slice(resident_grids_, v), identity_grid_template_.ptr<float>(),
-                bytes, cudaMemcpyDeviceToDevice, stream));
+        if (!grid_mat && !moments_mat) {
+            // Fast cold-start path (100% of Epoch 1): 1 packed memset (or 1 D2D + 1 memset), 0 pinned staging.
+            if (parameterization_ == BilateralGridParameterization::Affine) {
+                identity_grid_template_.sync_to_stream(stream);
+                LFS_CUDA_CHECK(cudaMemcpyAsync(
+                    device_slice(v, 0), identity_grid_template_.ptr<float>(),
+                    bytes, cudaMemcpyDeviceToDevice, stream));
+                LFS_CUDA_CHECK(cudaMemsetAsync(device_slice(v, 1), 0, 2u * bytes, stream));
+            } else {
+                LFS_CUDA_CHECK(cudaMemsetAsync(device_slice(v, 0), 0, 3u * bytes, stream));
+            }
         } else {
-            LFS_CUDA_CHECK(cudaMemsetAsync(device_slice(resident_grids_, v), 0, bytes, stream));
-        }
+            // Pick an idle H2D upload row first to avoid cudaEventSynchronize stalls.
+            int upload_row = upload_cursor_;
+            for (int k = 0; k < upload_rows_; ++k) {
+                const int cand = (upload_cursor_ + k) % upload_rows_;
+                if (!h2d_dma_[static_cast<size_t>(cand)].pending) {
+                    upload_row = cand;
+                    break;
+                }
+            }
+            upload_cursor_ = (upload_row + 1) % upload_rows_;
+            auto& h2d = h2d_dma_[static_cast<size_t>(upload_row)];
+            if (h2d.pending) {
+                LFS_CUDA_CHECK(cudaEventSynchronize(h2d.done));
+                h2d.pending = false;
+            }
 
-        if (moments_mat) {
-            float* const staged_avg = staging_h2d_slice(upload_row, 1);
-            float* const staged_avg_sq = staging_h2d_slice(upload_row, 2);
-            std::memcpy(staged_avg, exp_avg_.ptr<float>() + host_offset, bytes);
-            std::memcpy(staged_avg_sq, exp_avg_sq_.ptr<float>() + host_offset, bytes);
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                device_slice(resident_exp_avg_, v), staged_avg, bytes, cudaMemcpyHostToDevice, stream));
-            LFS_CUDA_CHECK(cudaMemcpyAsync(
-                device_slice(resident_exp_avg_sq_, v), staged_avg_sq, bytes, cudaMemcpyHostToDevice, stream));
-        } else {
-            LFS_CUDA_CHECK(cudaMemsetAsync(device_slice(resident_exp_avg_, v), 0, bytes, stream));
-            LFS_CUDA_CHECK(cudaMemsetAsync(device_slice(resident_exp_avg_sq_, v), 0, bytes, stream));
-        }
-
-        if (grid_mat || moments_mat) {
-            LFS_CUDA_CHECK(cudaEventRecord(dma.h2d_done, stream));
-            dma.h2d_pending = true;
+            if (grid_mat && moments_mat) {
+                // Fast warm path (100% of Epoch 2+): 1 packed 3*bytes H2D DMA instead of 3 separate DMAs.
+                std::memcpy(staging_h2d_slice(upload_row, 0), grids_.ptr<float>() + host_offset, bytes);
+                std::memcpy(staging_h2d_slice(upload_row, 1), exp_avg_.ptr<float>() + host_offset, bytes);
+                std::memcpy(staging_h2d_slice(upload_row, 2), exp_avg_sq_.ptr<float>() + host_offset, bytes);
+                LFS_CUDA_CHECK(cudaMemcpyAsync(
+                    device_slice(v, 0), staging_h2d_slice(upload_row, 0),
+                    3u * bytes, cudaMemcpyHostToDevice, stream));
+            } else if (grid_mat) {
+                std::memcpy(staging_h2d_slice(upload_row, 0), grids_.ptr<float>() + host_offset, bytes);
+                LFS_CUDA_CHECK(cudaMemcpyAsync(
+                    device_slice(v, 0), staging_h2d_slice(upload_row, 0),
+                    bytes, cudaMemcpyHostToDevice, stream));
+                LFS_CUDA_CHECK(cudaMemsetAsync(device_slice(v, 1), 0, 2u * bytes, stream));
+            } else {
+                if (parameterization_ == BilateralGridParameterization::Affine) {
+                    identity_grid_template_.sync_to_stream(stream);
+                    LFS_CUDA_CHECK(cudaMemcpyAsync(
+                        device_slice(v, 0), identity_grid_template_.ptr<float>(),
+                        bytes, cudaMemcpyDeviceToDevice, stream));
+                } else {
+                    LFS_CUDA_CHECK(cudaMemsetAsync(device_slice(v, 0), 0, bytes, stream));
+                }
+                std::memcpy(staging_h2d_slice(upload_row, 1), exp_avg_.ptr<float>() + host_offset, bytes);
+                std::memcpy(staging_h2d_slice(upload_row, 2), exp_avg_sq_.ptr<float>() + host_offset, bytes);
+                LFS_CUDA_CHECK(cudaMemcpyAsync(
+                    device_slice(v, 1), staging_h2d_slice(upload_row, 1),
+                    2u * bytes, cudaMemcpyHostToDevice, stream));
+            }
+            LFS_CUDA_CHECK(cudaEventRecord(h2d.done, stream));
+            h2d.pending = true;
         }
 
         slots_[victim] = {.image = image_idx, .dirty = false, .last_use = ++slot_clock_};
@@ -972,7 +1203,8 @@ namespace lfs::training {
         if (state.image < 0 || !state.dirty) {
             return;
         }
-        commit_pending_writeback(slot);
+        const int d2h_row = slot % d2h_rows_;
+        commit_pending_writeback(d2h_row);
         const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
         if (copy_stream_) {
             if (lfs::core::is_stream_retired(*copy_stream_)) {
@@ -983,31 +1215,24 @@ namespace lfs::training {
         }
         copy_stream_ = stream;
         auto& self = const_cast<BilateralGrid&>(*this);
-        for (auto* resident : {&self.resident_grids_, &self.resident_exp_avg_, &self.resident_exp_avg_sq_}) {
-            resident->sync_to_stream(stream);
-        }
-        const size_t bytes = slice_elements() * sizeof(float);
+        self.resident_all_.sync_to_stream(stream);
+        const size_t three_bytes = 3u * slice_elements() * sizeof(float);
+        // Single packed 3*bytes D2H transfer for [grid, exp_avg, exp_avg_sq].
         LFS_CUDA_CHECK(cudaMemcpyAsync(
-            staging_d2h_slice(slot, 0), device_slice(self.resident_grids_, slot),
-            bytes, cudaMemcpyDeviceToHost, stream));
-        LFS_CUDA_CHECK(cudaMemcpyAsync(
-            staging_d2h_slice(slot, 1), device_slice(self.resident_exp_avg_, slot),
-            bytes, cudaMemcpyDeviceToHost, stream));
-        LFS_CUDA_CHECK(cudaMemcpyAsync(
-            staging_d2h_slice(slot, 2), device_slice(self.resident_exp_avg_sq_, slot),
-            bytes, cudaMemcpyDeviceToHost, stream));
-        auto& dma = dma_[static_cast<size_t>(slot)];
-        LFS_CUDA_CHECK(cudaEventRecord(dma.d2h_done, stream));
-        dma.d2h_pending_image = state.image;
+            staging_d2h_slice(d2h_row, 0), device_slice(slot, 0),
+            three_bytes, cudaMemcpyDeviceToHost, stream));
+        auto& dma = d2h_dma_[static_cast<size_t>(d2h_row)];
+        LFS_CUDA_CHECK(cudaEventRecord(dma.done, stream));
+        dma.pending_image = state.image;
         state.dirty = false;
     }
 
     void BilateralGrid::flush_resident() const {
-        for (int s = 0; s < kResidentSlots; ++s) {
+        for (int s = 0; s < resident_slots_; ++s) {
             write_back(s);
         }
-        for (int s = 0; s < kResidentSlots; ++s) {
-            commit_pending_writeback(s);
+        for (int r = 0; r < d2h_rows_; ++r) {
+            commit_pending_writeback(r);
         }
         if (copy_stream_) {
             if (lfs::core::is_stream_retired(*copy_stream_)) {
@@ -1020,7 +1245,7 @@ namespace lfs::training {
 
     void BilateralGrid::drop_resident() {
         flush_resident();
-        slots_ = {};
+        std::fill(slots_.begin(), slots_.end(), ResidentSlot{});
     }
 
     lfs::core::Tensor& BilateralGrid::grids() {
@@ -1038,17 +1263,25 @@ namespace lfs::training {
 
     lfs::core::Tensor BilateralGrid::channel_mean_of_image(int image_idx) {
         const auto slot = static_cast<size_t>(resident_slot(image_idx));
-        return resident_grids_.slice(0, slot, slot + 1).squeeze(0).flatten(1).mean(1);
+        return resident_all_.slice(0, slot, slot + 1).squeeze(0).slice(0, 0, 1).squeeze(0).flatten(1).mean(1);
     }
 
     lfs::core::Tensor BilateralGrid::project_slice(int image_idx) {
-        auto mean = channel_mean_of_image(image_idx);
         const int slot = resident_slot(image_idx);
         slots_[static_cast<size_t>(slot)].dirty = true;
-        kernels::launch_bilateral_grid_project_mean(
-            device_slice(resident_grids_, slot), mean.ptr<float>(), identity_mean_.ptr<float>(),
-            1, channels_, grid_guidance_, grid_height_, grid_width_, 1, core::getCurrentCUDAStream());
+        auto mean = lfs::core::Tensor::empty({static_cast<size_t>(channels_)}, lfs::core::Device::CUDA);
+        kernels::launch_bilateral_grid_project_slice_in_place(
+            device_slice(slot, 0), identity_mean_.ptr<float>(), mean.ptr<float>(),
+            channels_, grid_guidance_, grid_height_, grid_width_, core::getCurrentCUDAStream());
         return mean;
+    }
+
+    void BilateralGrid::project_slice_discard_mean(int image_idx) {
+        const int slot = resident_slot(image_idx);
+        slots_[static_cast<size_t>(slot)].dirty = true;
+        kernels::launch_bilateral_grid_project_slice_in_place(
+            device_slice(slot, 0), identity_mean_.ptr<float>(), nullptr,
+            channels_, grid_guidance_, grid_height_, grid_width_, core::getCurrentCUDAStream());
     }
 
     void BilateralGrid::project_image(int image_idx) {
@@ -1279,11 +1512,14 @@ namespace lfs::training {
         std::swap(staging_h2d_, loaded.staging_h2d_);
         std::swap(staging_d2h_, loaded.staging_d2h_);
         std::swap(identity_grid_template_, loaded.identity_grid_template_);
-        std::swap(resident_grids_, loaded.resident_grids_);
-        std::swap(resident_exp_avg_, loaded.resident_exp_avg_);
-        std::swap(resident_exp_avg_sq_, loaded.resident_exp_avg_sq_);
+        std::swap(resident_all_, loaded.resident_all_);
+        std::swap(resident_slots_, loaded.resident_slots_);
+        std::swap(d2h_rows_, loaded.d2h_rows_);
+        std::swap(upload_rows_, loaded.upload_rows_);
+        std::swap(upload_cursor_, loaded.upload_cursor_);
         std::swap(slots_, loaded.slots_);
-        std::swap(dma_, loaded.dma_);
+        std::swap(d2h_dma_, loaded.d2h_dma_);
+        std::swap(h2d_dma_, loaded.h2d_dma_);
         std::swap(slot_clock_, loaded.slot_clock_);
         std::swap(copy_stream_, loaded.copy_stream_);
         std::swap(slice_grad_, loaded.slice_grad_);

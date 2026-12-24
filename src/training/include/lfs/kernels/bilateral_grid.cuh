@@ -34,6 +34,14 @@ namespace lfs::training::kernels {
         const float* shared_offset,
         cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
 
+    void launch_bilateral_grid_slice_backward_add(
+        const float* grid, FloatImageView rgb, const float* grad_output,
+        float* grad_grid, float* grad_rgb,
+        int L, int H, int W, int h, int w,
+        const float* shared_offset,
+        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate,
+        const float* add_grad_in);
+
     // CHW layout kernels (zero-copy for rasterizer output)
 
     void launch_bilateral_grid_slice_forward_chw(
@@ -49,6 +57,14 @@ namespace lfs::training::kernels {
         const float* shared_offset,
         cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
 
+    void launch_bilateral_grid_slice_backward_chw_add(
+        const float* grid, FloatImageView rgb, const float* grad_output,
+        float* grad_grid, float* grad_rgb,
+        int L, int H, int W, int h, int w,
+        const float* shared_offset,
+        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate,
+        const float* add_grad_in);
+
     void launch_bilateral_grid_slice_forward_exposure_chroma(
         const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
@@ -62,6 +78,14 @@ namespace lfs::training::kernels {
         const float* shared_offset,
         cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
 
+    void launch_bilateral_grid_slice_backward_exposure_chroma_add(
+        const float* grid, FloatImageView rgb, const float* grad_output,
+        float* grad_grid, float* grad_rgb,
+        int L, int H, int W, int h, int w,
+        const float* shared_offset,
+        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate,
+        const float* add_grad_in);
+
     void launch_bilateral_grid_slice_forward_exposure_chroma_chw(
         const float* grid, FloatImageView rgb, MutableFloatImageView output,
         int L, int H, int W, int h, int w,
@@ -73,6 +97,40 @@ namespace lfs::training::kernels {
         float* grad_grid, float* grad_rgb,
         int L, int H, int W, int h, int w,
         const float* shared_offset,
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
+
+    void launch_bilateral_grid_slice_backward_exposure_chroma_chw_add(
+        const float* grid, FloatImageView rgb, const float* grad_output,
+        float* grad_grid, float* grad_rgb,
+        int L, int H, int W, int h, int w,
+        const float* shared_offset,
+        cudaStream_t stream, GridCoordinates coords, AppearanceGradientGate gate,
+        const float* add_grad_in);
+
+    // Fused PPISP -> BilateralGrid CHW forward & backward (eliminates intermediate FP16 image
+    // roundtrip in forward and eliminates the 2nd ppisp_fwd replay + FP16 buffer in backward).
+    struct PPISPParamsView {
+        const float* exposure = nullptr;
+        const float* vignetting = nullptr;
+        const float* color = nullptr;
+        const float* crf = nullptr;
+        int camera_idx = -1;
+        int frame_idx = -1;
+    };
+
+    void launch_ppisp_bilateral_slice_forward_chw(
+        PPISPParamsView ppisp,
+        const float* grid, FloatImageView raw_rgb, MutableFloatImageView output,
+        int L, int H, int W, int h, int w,
+        const float* shared_offset, bool exposure_chroma,
+        cudaStream_t stream = nullptr, GridCoordinates coords = {}, bool clamp_01 = false);
+
+    void launch_ppisp_bilateral_slice_backward_chw(
+        PPISPParamsView ppisp,
+        const float* grid, FloatImageView raw_rgb, const float* grad_output,
+        float* grad_grid, float* grad_mid_rgb,
+        int L, int H, int W, int h, int w,
+        const float* shared_offset, bool exposure_chroma,
         cudaStream_t stream = nullptr, GridCoordinates coords = {}, AppearanceGradientGate gate = {});
 
     // Scatter gradients for arbitrary source coordinates and reference comparisons.
@@ -128,6 +186,13 @@ namespace lfs::training::kernels {
         int N, int C, int L, int H, int W, int per_image,
         cudaStream_t stream = nullptr);
 
+    // Fused single-launch mean computation + in-place projection for a single image slice [C, L, H, W].
+    // Optionally writes the pre-projection per-channel means into mean_out [C] when non-null.
+    void launch_bilateral_grid_project_slice_in_place(
+        float* grid_slice, const float* identity, float* mean_out,
+        int C, int L, int H, int W,
+        cudaStream_t stream = nullptr);
+
     void launch_bilateral_grid_update_shared_offset(
         float* channel_sum, float* shared_offset,
         const float* identity, const float* mean_old, const float* mean_new,
@@ -142,7 +207,9 @@ namespace lfs::training::kernels {
         float* grid, float* exp_avg, float* exp_avg_sq, const float* grad_grid,
         int num_elements, float lr, float beta1, float beta2,
         float bias_corr1_rcp, float bias_corr2_sqrt_rcp, float eps,
-        cudaStream_t stream = nullptr);
+        cudaStream_t stream = nullptr,
+        float moment_scale_avg = 1.0f, float moment_scale_avg_sq = 1.0f,
+        float* grad_to_zero = nullptr);
 
     void launch_bilateral_grid_scale_moments(
         float* exp_avg, float* exp_avg_sq, int num_elements,

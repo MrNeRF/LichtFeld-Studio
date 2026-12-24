@@ -18,7 +18,6 @@ namespace lfs::training::kernels {
     namespace {
         constexpr int BLOCK_SIZE = 256;
         constexpr int MAX_FILTER_RADIUS = 10;
-        constexpr int HORIZONTAL_TILE_WIDTH = 128;
         constexpr int VERTICAL_TILE_WIDTH = 32;
         constexpr int VERTICAL_TILE_HEIGHT = 8;
         constexpr std::array<double, 4> RIDGE_SIGMAS{0.8, 1.2, 1.8, 2.5};
@@ -54,6 +53,10 @@ namespace lfs::training::kernels {
             float sigma_sq;
         };
 
+        struct RidgeFilters4 {
+            DerivativeFilter f[4];
+        };
+
         __device__ int reflect_index(int index, const int length) {
             const int period = 2 * length;
             index %= period;
@@ -83,156 +86,148 @@ namespace lfs::training::kernels {
             return __float_as_uint(value) == INVALID_RESPONSE_BITS;
         }
 
-        // Row r of the band is image row first_row + r, reflected at the image border.
-        // Excluded pixels carry the invalid marker, so the filter passes need neither image nor mask.
+        // Single-pass 2D smem-tiled fused Hessian across all 4 scales (R = 3, 5, 7, 10).
+        // Eliminates the 16 MiB `workspace.horizontal` intermediate and collapses ~36 banded launches
+        // (480 MB DRAM @ 4K) into 1 launch (~33 MB DRAM) with exact bit-deterministic outputs.
         template <typename T, typename MaskT>
-        __global__ void band_luminance(const T* __restrict__ image, const MaskT* __restrict__ mask,
-                                       float* __restrict__ luminance, const int height, const int width,
-                                       const int first_row, const int band_pixels, const MaskPhotoMode mode) {
-            const int i = blockIdx.x * blockDim.x + threadIdx.x;
-            if (i >= band_pixels)
-                return;
-            const int n = height * width;
-            int source = first_row * width + i;
-            if (source < 0 || source >= n)
-                source = reflect_index(first_row + i / width, height) * width + i % width;
-            if constexpr (!std::is_void_v<MaskT>) {
-                if (!photo_keeps(mask[source], mode)) {
-                    luminance[i] = invalid_response();
-                    return;
-                }
-            }
-            luminance[i] = luminance_at(image, n, source);
-        }
+        __global__ __launch_bounds__(VERTICAL_TILE_WIDTH* VERTICAL_TILE_HEIGHT, 4) void fused_ridge_all_scales_kernel(
+            const T* __restrict__ image, const MaskT* __restrict__ mask,
+            float* __restrict__ output, const int height, const int width,
+            const MaskPhotoMode mode, const RidgeFilters4 filters) {
+            constexpr bool Masked = !std::is_void_v<MaskT>;
+            constexpr int TW = VERTICAL_TILE_WIDTH;  // 32
+            constexpr int TH = VERTICAL_TILE_HEIGHT; // 8
+            constexpr int R_MAX = MAX_FILTER_RADIUS; // 10
+            constexpr int LUMA_W = TW + 2 * R_MAX;   // 52
+            constexpr int LUMA_H = TH + 2 * R_MAX;   // 28
 
-        // `luminance` starts at the first band row this radius needs.
-        template <int Radius, bool Masked>
-        __global__ void hessian_horizontal(const float* __restrict__ luminance, float* __restrict__ horizontal,
-                                           const int width, const size_t band_stride, const DerivativeFilter filter) {
-            static_assert(2 * Radius <= HORIZONTAL_TILE_WIDTH);
-            __shared__ float tile[HORIZONTAL_TILE_WIDTH + 2 * Radius];
-            const int tiles_per_row = (width + HORIZONTAL_TILE_WIDTH - 1) / HORIZONTAL_TILE_WIDTH;
-            const size_t row = static_cast<size_t>(blockIdx.x / tiles_per_row) * width;
-            const int tile_x = (blockIdx.x % tiles_per_row) * HORIZONTAL_TILE_WIDTH;
+            __shared__ float s_luma[LUMA_H][LUMA_W];
+            __shared__ float s_horiz[3][LUMA_H][TW];
+
+            const int tx = static_cast<int>(threadIdx.x);
+            const int ty = static_cast<int>(threadIdx.y);
+            const int tid = ty * TW + tx;
+            const int tile_x = static_cast<int>(blockIdx.x) * TW;
+            const int tile_y = static_cast<int>(blockIdx.y) * TH;
+            const int x = tile_x + tx;
+            const int y = tile_y + ty;
+            const bool inside = x < width && y < height;
+            const int n = height * width;
+
             bool any_valid = false;
-#pragma unroll
-            for (int pass = 0; pass < 2; ++pass) {
-                const int j = pass * HORIZONTAL_TILE_WIDTH + threadIdx.x;
-                if (j < HORIZONTAL_TILE_WIDTH + 2 * Radius) {
-                    const int source_x = tile_x + j - Radius;
-                    const int reflected_x = source_x >= 0 && source_x < width ? source_x : reflect_index(source_x, width);
-                    const float value = luminance[row + reflected_x];
-                    tile[j] = value;
-                    any_valid |= !is_invalid_response(value);
+            for (int k = tid; k < LUMA_H * LUMA_W; k += TW * TH) {
+                const int ly = k / LUMA_W;
+                const int lx = k - ly * LUMA_W;
+                const int sy = tile_y + ly - R_MAX;
+                const int sx = tile_x + lx - R_MAX;
+                const int ry = (sy >= 0 && sy < height) ? sy : reflect_index(sy, height);
+                const int rx = (sx >= 0 && sx < width) ? sx : reflect_index(sx, width);
+                const int src = ry * width + rx;
+                float val;
+                if constexpr (Masked) {
+                    if (photo_keeps(mask[src], mode)) {
+                        val = luminance_at(image, n, src);
+                        any_valid = true;
+                    } else {
+                        val = invalid_response();
+                    }
+                } else {
+                    val = luminance_at(image, n, src);
                 }
+                s_luma[ly][lx] = val;
             }
-            const int x = tile_x + threadIdx.x;
             if constexpr (Masked) {
                 if (!__syncthreads_or(any_valid)) {
-                    if (x < width)
-                        horizontal[row + x] = invalid_response();
+                    if (inside)
+                        output[y * width + x] = 0.0f;
                     return;
                 }
             } else {
                 __syncthreads();
             }
-            if (x >= width)
-                return;
-            bool valid = true;
-            float g = 0.0f, d1 = 0.0f, d2 = 0.0f;
-#pragma unroll
-            for (int j = 0; j <= 2 * Radius; ++j) {
-                const float value = tile[threadIdx.x + j];
-                if constexpr (Masked)
-                    valid &= !is_invalid_response(value);
-                g += value * filter.g[j];
-                d1 += value * filter.d1[j];
-                d2 += value * filter.d2[j];
-            }
-            const size_t i = row + x;
-            // The vertical pass tests only the first plane and discards the others where it is invalid.
-            if (!valid) {
-                horizontal[i] = invalid_response();
-                return;
-            }
-            horizontal[i] = g;
-            horizontal[band_stride + i] = d1;
-            horizontal[2 * band_stride + i] = d2;
-        }
 
-        // The band holds the horizontal responses of image rows first_row - Radius onwards.
-        template <int Radius, bool Masked>
-        __global__ void hessian_vertical(const float* __restrict__ horizontal, float* __restrict__ output,
-                                         const int height, const int width, const int first_row,
-                                         const size_t band_stride, const DerivativeFilter filter,
-                                         const bool first_scale) {
-            constexpr int TILE_ROWS = VERTICAL_TILE_HEIGHT + 2 * Radius;
-            constexpr int LOAD_PASSES = (TILE_ROWS + VERTICAL_TILE_HEIGHT - 1) / VERTICAL_TILE_HEIGHT;
-            __shared__ float tile[3][TILE_ROWS * VERTICAL_TILE_WIDTH];
-            const int tiles_per_row = (width + VERTICAL_TILE_WIDTH - 1) / VERTICAL_TILE_WIDTH;
-            const int band_tile_y = (blockIdx.x / tiles_per_row) * VERTICAL_TILE_HEIGHT;
-            const int x = (blockIdx.x % tiles_per_row) * VERTICAL_TILE_WIDTH + threadIdx.x;
-            const int y = first_row + band_tile_y + threadIdx.y;
-            const bool inside = x < width && y < height;
-            const int i = y * width + x;
+            float best_response = 0.0f;
+            auto run_scale = [&]<int Scale>() {
+                constexpr int R = filter_radius(RIDGE_SIGMAS[Scale]);
+                constexpr int row_begin = R_MAX - R;
+                constexpr int row_count = TH + 2 * R;
+                const DerivativeFilter& f = filters.f[Scale];
 
-            bool any_valid = false;
+                // Horizontal pass over the (8 + 2*R) x 32 active rows into s_horiz.
+                for (int r = ty; r < row_count; r += TH) {
+                    const int ly = row_begin + r;
+                    const int x_base = tx + (R_MAX - R);
+                    float g = 0.0f, d1 = 0.0f, d2 = 0.0f;
+                    if constexpr (Masked) {
+                        bool valid = true;
 #pragma unroll
-            for (int pass = 0; pass < LOAD_PASSES; ++pass) {
-                const int row = pass * VERTICAL_TILE_HEIGHT + threadIdx.y;
-                if (row < TILE_ROWS && x < width) {
-                    const float value = horizontal[static_cast<size_t>(band_tile_y + row) * width + x];
-                    tile[0][row * VERTICAL_TILE_WIDTH + threadIdx.x] = value;
-                    any_valid |= !is_invalid_response(value);
-                }
-            }
-            if constexpr (Masked) {
-                if (!__syncthreads_or(any_valid)) {
-                    if (first_scale && inside)
-                        output[i] = 0.0f;
-                    return;
-                }
-            }
+                        for (int j = 0; j <= 2 * R; ++j) {
+                            const float v = s_luma[ly][x_base + j];
+                            valid &= !is_invalid_response(v);
+                            g += v * f.g[j];
+                            d1 += v * f.d1[j];
+                            d2 += v * f.d2[j];
+                        }
+                        if (!valid) {
+                            s_horiz[0][ly][tx] = invalid_response();
+                        } else {
+                            s_horiz[0][ly][tx] = g;
+                            s_horiz[1][ly][tx] = d1;
+                            s_horiz[2][ly][tx] = d2;
+                        }
+                    } else {
 #pragma unroll
-            for (int pass = 0; pass < LOAD_PASSES; ++pass) {
-                const int row = pass * VERTICAL_TILE_HEIGHT + threadIdx.y;
-                if (row < TILE_ROWS && x < width) {
-                    const size_t source = static_cast<size_t>(band_tile_y + row) * width + x;
-                    const int j = row * VERTICAL_TILE_WIDTH + threadIdx.x;
-                    tile[1][j] = horizontal[band_stride + source];
-                    tile[2][j] = horizontal[2 * band_stride + source];
+                        for (int j = 0; j <= 2 * R; ++j) {
+                            const float v = s_luma[ly][x_base + j];
+                            g += v * f.g[j];
+                            d1 += v * f.d1[j];
+                            d2 += v * f.d2[j];
+                        }
+                        s_horiz[0][ly][tx] = g;
+                        s_horiz[1][ly][tx] = d1;
+                        s_horiz[2][ly][tx] = d2;
+                    }
                 }
-            }
-            __syncthreads();
-            if (!inside)
-                return;
+                __syncthreads();
 
-            bool valid = true;
-            float hxx = 0.0f, hxy = 0.0f, hyy = 0.0f;
+                // Vertical pass for this thread's output pixel (x, y).
+                if (inside) {
+                    const int y_base = ty + (R_MAX - R);
+                    bool valid = true;
+                    float hxx = 0.0f, hxy = 0.0f, hyy = 0.0f;
 #pragma unroll
-            for (int j = 0; j <= 2 * Radius; ++j) {
-                const int source = (threadIdx.y + j) * VERTICAL_TILE_WIDTH + threadIdx.x;
-                const float smoothed = tile[0][source];
-                if constexpr (Masked)
-                    valid &= !is_invalid_response(smoothed);
-                hxx += tile[2][source] * filter.g[j];
-                hxy += tile[1][source] * filter.d1[j];
-                hyy += smoothed * filter.d2[j];
-            }
-            if (!valid) {
-                if (first_scale)
-                    output[i] = 0.0f;
-                return;
-            }
-            hxx *= filter.sigma_sq;
-            hxy *= filter.sigma_sq;
-            hyy *= filter.sigma_sq;
-            const float disc = sqrtf(fmaxf((hxx - hyy) * (hxx - hyy) + 4.0f * hxy * hxy, 0.0f));
-            const float a = fabsf(0.5f * (hxx + hyy + disc));
-            const float b = fabsf(0.5f * (hxx + hyy - disc));
-            const float hi = fmaxf(a, b), lo = fminf(a, b);
-            const float response = hi * (hi - lo) / (hi + lo + 1e-6f);
-            output[i] = first_scale ? response : fmaxf(output[i], response);
+                    for (int j = 0; j <= 2 * R; ++j) {
+                        const float sm = s_horiz[0][y_base + j][tx];
+                        if constexpr (Masked)
+                            valid &= !is_invalid_response(sm);
+                        hxx += s_horiz[2][y_base + j][tx] * f.g[j];
+                        hxy += s_horiz[1][y_base + j][tx] * f.d1[j];
+                        hyy += sm * f.d2[j];
+                    }
+                    if (valid) {
+                        hxx *= f.sigma_sq;
+                        hxy *= f.sigma_sq;
+                        hyy *= f.sigma_sq;
+                        const float diff = hxx - hyy;
+                        const float disc = sqrtf(fmaxf(diff * diff + 4.0f * hxy * hxy, 0.0f));
+                        const float a = fabsf(0.5f * (hxx + hyy + disc));
+                        const float b = fabsf(0.5f * (hxx + hyy - disc));
+                        const float hi = fmaxf(a, b), lo = fminf(a, b);
+                        const float response = hi * (hi - lo) / (hi + lo + 1e-6f);
+                        best_response = fmaxf(best_response, response);
+                    }
+                }
+                if constexpr (Scale + 1 < 4)
+                    __syncthreads();
+            };
+
+            run_scale.template operator()<0>();
+            run_scale.template operator()<1>();
+            run_scale.template operator()<2>();
+            run_scale.template operator()<3>();
+
+            if (inside)
+                output[y * width + x] = best_response;
         }
 
         template <typename T, typename MaskT>
@@ -402,12 +397,12 @@ namespace lfs::training::kernels {
             }
         }
 
-        std::array<DerivativeFilter, RIDGE_SIGMAS.size()> make_ridge_filters() {
-            std::array<DerivativeFilter, RIDGE_SIGMAS.size()> filters{};
+        RidgeFilters4 make_ridge_filters() {
+            RidgeFilters4 filters{};
             for (size_t scale = 0; scale < RIDGE_SIGMAS.size(); ++scale) {
                 const double sigma = RIDGE_SIGMAS[scale];
                 const int radius = filter_radius(sigma);
-                DerivativeFilter& filter = filters[scale];
+                DerivativeFilter& filter = filters.f[scale];
                 filter.sigma_sq = static_cast<float>(sigma * sigma);
                 double sum = 0.0;
                 for (int k = -radius; k <= radius; ++k)
@@ -424,55 +419,26 @@ namespace lfs::training::kernels {
         }
 
         struct RidgePlan {
-            float* luminance;
-            float* horizontal;
             float* output;
             float* reduction;
-            size_t band_stride;
-            int band_rows;
             int height;
             int width;
             cudaStream_t stream;
         };
 
-        template <size_t Scale, bool Masked>
-        void launch_ridge_scale(const RidgePlan& plan, const DerivativeFilter& filter, const int first_row, const int rows) {
-            constexpr int radius = filter_radius(RIDGE_SIGMAS[Scale]);
-            static_assert(radius <= MAX_FILTER_RADIUS);
-            const int horizontal_tiles = (plan.width + HORIZONTAL_TILE_WIDTH - 1) / HORIZONTAL_TILE_WIDTH;
-            const int vertical_tiles = (plan.width + VERTICAL_TILE_WIDTH - 1) / VERTICAL_TILE_WIDTH;
-            const int horizontal_blocks = horizontal_tiles * (rows + 2 * radius);
-            const int vertical_blocks = vertical_tiles * (rows / VERTICAL_TILE_HEIGHT);
-            const dim3 vertical_threads(VERTICAL_TILE_WIDTH, VERTICAL_TILE_HEIGHT);
-            const float* const luminance = plan.luminance + static_cast<size_t>(MAX_FILTER_RADIUS - radius) * plan.width;
-            hessian_horizontal<radius, Masked><<<horizontal_blocks, HORIZONTAL_TILE_WIDTH, 0, plan.stream>>>(
-                luminance, plan.horizontal, plan.width, plan.band_stride, filter);
-            LFS_CUDA_LAUNCH_CHECK(plan.stream, "training.structure.hessian_horizontal");
-            hessian_vertical<radius, Masked><<<vertical_blocks, vertical_threads, 0, plan.stream>>>(
-                plan.horizontal, plan.output, plan.height, plan.width, first_row, plan.band_stride, filter, Scale == 0);
-            LFS_CUDA_LAUNCH_CHECK(plan.stream, "training.structure.hessian_vertical");
-        }
-
-        template <bool Masked, size_t... Scales>
-        void launch_ridge_scales(const RidgePlan& plan, const int first_row, const int rows, std::index_sequence<Scales...>) {
-            static const auto filters = make_ridge_filters();
-            (launch_ridge_scale<Scales, Masked>(plan, filters[Scales], first_row, rows), ...);
-        }
-
         template <typename T, typename MaskT>
         void launch_ridge_map(const T* const image, const MaskT* const mask, const MaskPhotoMode mode, const RidgePlan& plan) {
+            static const RidgeFilters4 filters = make_ridge_filters();
             constexpr bool masked = !std::is_void_v<MaskT>;
             const auto stream = plan.stream;
             const int n = plan.height * plan.width;
-            for (int first_row = 0; first_row < plan.height; first_row += plan.band_rows) {
-                const int rows = std::min(plan.band_rows, (plan.height - first_row + VERTICAL_TILE_HEIGHT - 1) /
-                                                              VERTICAL_TILE_HEIGHT * VERTICAL_TILE_HEIGHT);
-                const int band_pixels = (rows + 2 * MAX_FILTER_RADIUS) * plan.width;
-                band_luminance<T, MaskT><<<(band_pixels + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
-                    image, mask, plan.luminance, plan.height, plan.width, first_row - MAX_FILTER_RADIUS, band_pixels, mode);
-                LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.luminance");
-                launch_ridge_scales<masked>(plan, first_row, rows, std::make_index_sequence<RIDGE_SIGMAS.size()>{});
-            }
+
+            const dim3 block(VERTICAL_TILE_WIDTH, VERTICAL_TILE_HEIGHT);
+            const dim3 grid((plan.width + VERTICAL_TILE_WIDTH - 1) / VERTICAL_TILE_WIDTH,
+                            (plan.height + VERTICAL_TILE_HEIGHT - 1) / VERTICAL_TILE_HEIGHT);
+            fused_ridge_all_scales_kernel<T, MaskT><<<grid, block, 0, stream>>>(
+                image, mask, plan.output, plan.height, plan.width, mode, filters);
+            LFS_CUDA_LAUNCH_CHECK(stream, "training.structure.fused_ridge");
 
             const int reduction_blocks = std::min((n + BLOCK_SIZE - 1) / BLOCK_SIZE, MAX_REDUCTION_BLOCKS);
             structure_sum<T, MaskT><<<reduction_blocks, BLOCK_SIZE, 0, stream>>>(
@@ -526,52 +492,20 @@ namespace lfs::training::kernels {
                        mask.shape()[1] == static_cast<size_t>(width));
             LFS_ASSERT(mask.dtype() == DataType::Float32 || mask.dtype() == DataType::UInt8 || mask.dtype() == DataType::Bool);
         }
-        const size_t min_band_bytes =
-            BAND_PLANES * (static_cast<size_t>(VERTICAL_TILE_HEIGHT) + 2 * MAX_FILTER_RADIUS) *
-            static_cast<size_t>(width) * sizeof(float);
-        int band_rows = 0;
-        size_t band_stride = 0;
-        float* band_ptr = nullptr;
-        if (workspace.step_scratch && workspace.step_scratch_bytes >= min_band_bytes) {
-            const size_t effective_budget = std::min(workspace.borrowed_band_bytes, workspace.step_scratch_bytes);
-            const size_t rows = band_rows_for_budget(
-                static_cast<size_t>(height), static_cast<size_t>(width), effective_budget);
-            const size_t stride = (rows + 2 * MAX_FILTER_RADIUS) * static_cast<size_t>(width);
-            const size_t needed_bytes = BAND_PLANES * stride * sizeof(float);
-            if (needed_bytes <= workspace.step_scratch_bytes) {
-                if (char* const borrowed = workspace.step_scratch(needed_bytes)) {
-                    band_ptr = reinterpret_cast<float*>(borrowed);
-                    band_rows = static_cast<int>(rows);
-                    band_stride = stride;
-                    // Drop any owned pool backing now that the arena covers this step.
-                    workspace.horizontal = {};
-                    ensure_reduction_buffer(workspace.reduction, masked);
-                }
-            }
-        }
-        if (band_ptr == nullptr) {
-            band_rows = static_cast<int>(workspace.band_rows(static_cast<size_t>(height), static_cast<size_t>(width)));
-            workspace.ensure_size(static_cast<size_t>(band_rows), static_cast<size_t>(width), masked);
-            band_stride = workspace.horizontal.numel() / BAND_PLANES;
-            band_ptr = workspace.horizontal.ptr<float>();
-        }
+        // Fused 2D smem-tiled kernel requires no global `workspace.horizontal` band buffer (-16 MiB VRAM).
+        workspace.horizontal = {};
+        ensure_reduction_buffer(workspace.reduction, masked);
         LFS_ASSERT((output.shape() == TensorShape{static_cast<size_t>(height), static_cast<size_t>(width)}));
         LFS_ASSERT(output.dtype() == DataType::Float32 && output.device() == Device::CUDA);
         const auto stream = image.stream();
         if (masked)
             mask.sync_to_stream(stream);
-        if (workspace.horizontal.is_valid())
-            workspace.horizontal.set_stream(stream);
         workspace.reduction.set_stream(stream);
         output.set_stream(stream);
         nvtxRangePushA("structure_map");
         const RidgePlan plan{
-            .luminance = band_ptr,
-            .horizontal = band_ptr + band_stride,
             .output = output.ptr<float>(),
             .reduction = workspace.reduction.ptr<float>(),
-            .band_stride = band_stride,
-            .band_rows = band_rows,
             .height = height,
             .width = width,
             .stream = stream};

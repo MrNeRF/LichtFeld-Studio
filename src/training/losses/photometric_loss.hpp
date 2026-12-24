@@ -21,7 +21,10 @@ namespace lfs::training::losses {
      */
     struct PhotometricLoss {
         struct Params {
-            float lambda_dssim; ///< Weight for D-SSIM term (0.0 = pure L1, 1.0 = pure SSIM)
+            float lambda_dssim;                         ///< Weight for D-SSIM term (0.0 = pure L1, 1.0 = pure SSIM)
+            lfs::core::Tensor* error_map_out = nullptr; ///< Optional fused [H, W] error map output
+            bool error_map_square = false;
+            bool error_map_cs = false;
         };
 
         struct Context {

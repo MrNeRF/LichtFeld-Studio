@@ -176,6 +176,9 @@ namespace lfs::training {
         /// Get contiguous camera index (for controller pool integration)
         int camera_index(int camera_id) const;
 
+        /// Get contiguous frame index (for fused appearance kernels)
+        int frame_index(int uid) const { return translate_frame(uid); }
+
         /// Forward pass: apply ISP pipeline (exposure, vignetting, color correction, CRF)
         /// @param camera_id Original COLMAP camera_id (translated internally)
         /// @param uid Original frame UID (translated internally)
@@ -239,8 +242,10 @@ namespace lfs::training {
         lfs::core::Tensor backward(const lfs::core::Tensor& rgb, const lfs::core::Tensor& grad_output, int camera_id,
                                    int uid);
         /// Backward pass that overwrites the contiguous grad with the gradient with respect to rgb.
+        /// When add_grad is valid, fuses grad_out += add_grad into the writeback epilogue (zero extra pass).
         void backward_in_place(const lfs::core::Tensor& rgb, lfs::core::Tensor& grad, int camera_id, int uid,
-                               kernels::AppearanceGradientGate gate = {});
+                               kernels::AppearanceGradientGate gate = {},
+                               const lfs::core::Tensor& add_grad = {});
 
         /// Backward pass through ISP using controller-predicted params.
         /// Returns gradient w.r.t. controller_params [1,9] for controller backward.
@@ -261,8 +266,13 @@ namespace lfs::training {
         /// Accumulate regularization gradients
         void reg_backward();
 
-        /// Apply Adam with all accumulated gradients
-        void optimizer_step();
+        /// Single-pass regularization forward + backward (halves reg kernel launches).
+        /// When need_loss is false, skips zeroing/writing the loss scalar and returns an invalid tensor.
+        lfs::core::Tensor reg_forward_and_backward(bool need_loss = true);
+
+        /// Apply Adam with all accumulated gradients.
+        /// When zero_grad_after is true, clears stepped parameter gradients in-register (skipping separate memsets).
+        void optimizer_step(bool zero_grad_after = false);
 
         /// Clear gradients for next iteration
         void zero_grad();
@@ -388,8 +398,6 @@ namespace lfs::training {
         // Scratch buffers for backward_with_controller_params (preallocated)
         lfs::core::Tensor ctrl_bwd_exposure_;
         lfs::core::Tensor ctrl_bwd_color_;
-        lfs::core::Tensor ctrl_bwd_vignetting_;
-        lfs::core::Tensor ctrl_bwd_crf_;
         lfs::core::Tensor ctrl_bwd_output_;
 
         // Persistent GPU scalar accumulating every active regulariser; reg_loss_gpu() returns it.

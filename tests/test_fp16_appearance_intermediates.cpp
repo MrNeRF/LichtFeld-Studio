@@ -432,25 +432,27 @@ namespace {
             }
             EXPECT_LE(max_abs_diff(ssim_grad_s4, ssim_grad_ref), 1e-6f);
 
-            // Reused error_map written on s3, then cs_map moved independently to s4 and reused on s3.
+            // Reused error_map written on s3, reused on s4, then reused on s3 (fused zero-workspace path).
             SSIMMapWorkspace err_ws;
             Tensor err_map;
             {
                 CUDAStreamGuard g3(s3.handle);
                 ssim_error_map_forward(ref_f16, gt_ref, err_ws, err_map);
+                EXPECT_EQ(err_map.stream(), s3.handle);
+                EXPECT_FALSE(err_ws.cs_map.is_valid());
+                EXPECT_FALSE(err_ws.ssim_map.is_valid());
             }
             const auto err_ref = err_map.clone();
             {
                 CUDAStreamGuard g4(s4.handle);
-                err_ws.cs_map.set_stream(s4.handle);
                 ssim_error_map_forward(ref_f16, gt_ref, err_ws, err_map);
+                EXPECT_EQ(err_map.stream(), s4.handle);
             }
             EXPECT_LE(max_abs_diff(err_map, err_ref), 1e-6f);
             {
                 CUDAStreamGuard g3(s3.handle);
                 ssim_error_map_forward(ref_f16, gt_ref, err_ws, err_map);
-                EXPECT_EQ(err_ws.cs_map.stream(), s3.handle);
-                EXPECT_EQ(err_ws.ssim_map.stream(), s3.handle);
+                EXPECT_EQ(err_map.stream(), s3.handle);
             }
             EXPECT_LE(max_abs_diff(err_map, err_ref), 1e-6f);
 

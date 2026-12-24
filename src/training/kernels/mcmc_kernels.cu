@@ -207,17 +207,25 @@ namespace lfs::training::mcmc {
         );
     }
 
-    __device__ __forceinline__ void apply_noise_to_mean(
-        const float* raw_opacities,
-        const float* raw_scales,
-        const float* raw_quats,
-        float* means,
-        size_t idx,
-        float current_lr,
-        float noise_x,
-        float noise_y,
-        float noise_z) {
-        size_t idx_3d = 3 * idx;
+    __device__ __forceinline__ float compute_noise_factor(
+        const float* __restrict__ raw_opacities,
+        const size_t idx,
+        const float current_lr) {
+        const float opacity = __frcp_rn(1.f + __expf(-raw_opacities[idx]));
+        const float op_sigmoid = __frcp_rn(1.f + __expf(100.f * opacity - 0.5f));
+        return current_lr * op_sigmoid;
+    }
+
+    __device__ __forceinline__ void apply_noise_to_mean_with_factor(
+        const float* __restrict__ raw_scales,
+        const float* __restrict__ raw_quats,
+        float* __restrict__ means,
+        const size_t idx,
+        const float noise_factor,
+        const float noise_x,
+        const float noise_y,
+        const float noise_z) {
+        const size_t idx_3d = 3 * idx;
 
         // Compute S^2 (diagonal matrix from exp(2 * raw_scale))
         const vec3 raw_scale = glm::make_vec3(raw_scales + idx_3d);
@@ -235,55 +243,61 @@ namespace lfs::training::mcmc {
         // Transform noise: transformed_noise = covariance * noise
         vec3 transformed_noise = covariance * vec3(noise_x, noise_y, noise_z);
 
-        // Compute opacity-based scaling factor
-        float opacity = __frcp_rn(1.f + __expf(-raw_opacities[idx]));
-        float op_sigmoid = __frcp_rn(1.f + __expf(100.f * opacity - 0.5f));
-        float noise_factor = current_lr * op_sigmoid;
-
         // Add scaled noise to means
         means[idx_3d] += noise_factor * transformed_noise.x;
         means[idx_3d + 1] += noise_factor * transformed_noise.y;
         means[idx_3d + 2] += noise_factor * transformed_noise.z;
     }
 
-    __global__ void add_noise_kernel(
-        const float* raw_opacities,
-        const float* raw_scales,
-        const float* raw_quats,
-        const float* noise,
-        float* means,
-        const bool* frozen_mask,
+    __global__ void __launch_bounds__(256, 6) add_noise_kernel(
+        const float* __restrict__ raw_opacities,
+        const float* __restrict__ raw_scales,
+        const float* __restrict__ raw_quats,
+        const float* __restrict__ noise,
+        float* __restrict__ means,
+        const bool* __restrict__ frozen_mask,
         size_t frozen_mask_size,
         float current_lr,
         size_t N) {
 
-        size_t idx = threadIdx.x + blockIdx.x * blockDim.x;
+        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
         if (frozen_mask != nullptr && idx < frozen_mask_size && frozen_mask[idx])
             return;
 
-        size_t idx_3d = 3 * idx;
-        apply_noise_to_mean(
-            raw_opacities, raw_scales, raw_quats, means, idx, current_lr,
+        // Opacity gate first: exits after 1 coalesced float load when noise_factor == 0.
+        const float noise_factor = compute_noise_factor(raw_opacities, idx, current_lr);
+        if (noise_factor == 0.0f)
+            return;
+
+        const size_t idx_3d = 3 * idx;
+        apply_noise_to_mean_with_factor(
+            raw_scales, raw_quats, means, idx, noise_factor,
             noise[idx_3d], noise[idx_3d + 1], noise[idx_3d + 2]);
     }
 
-    __global__ void inject_noise_kernel(
-        const float* raw_opacities,
-        const float* raw_scales,
-        const float* raw_quats,
-        float* means,
-        const bool* frozen_mask,
+    __global__ void __launch_bounds__(256, 6) inject_noise_kernel(
+        const float* __restrict__ raw_opacities,
+        const float* __restrict__ raw_scales,
+        const float* __restrict__ raw_quats,
+        float* __restrict__ means,
+        const bool* __restrict__ frozen_mask,
         size_t frozen_mask_size,
         float current_lr,
         size_t N,
         uint64_t seed) {
 
-        size_t idx = threadIdx.x + blockIdx.x * blockDim.x;
+        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
         if (frozen_mask != nullptr && idx < frozen_mask_size && frozen_mask[idx])
+            return;
+
+        // Opacity gate before curand_init and scale/quat/means loads: skips Philox +
+        // covariance math + means RMW for high-opacity splats where noise_factor == 0.
+        const float noise_factor = compute_noise_factor(raw_opacities, idx, current_lr);
+        if (noise_factor == 0.0f)
             return;
 
         // Philox: free counter init vs XORWOW skip-ahead (1149→6.5µs).
@@ -291,8 +305,8 @@ namespace lfs::training::mcmc {
         curand_init(seed, idx, 0, &rng);
         const float4 n = curand_normal4(&rng);
 
-        apply_noise_to_mean(
-            raw_opacities, raw_scales, raw_quats, means, idx, current_lr,
+        apply_noise_to_mean_with_factor(
+            raw_scales, raw_quats, means, idx, noise_factor,
             n.x, n.y, n.z);
     }
 
@@ -308,7 +322,7 @@ namespace lfs::training::mcmc {
         size_t N,
         void* stream) {
 
-        if (N == 0) {
+        if (N == 0 || current_lr == 0.0f) {
             return;
         }
 
@@ -342,7 +356,7 @@ namespace lfs::training::mcmc {
         uint64_t seed,
         void* stream) {
 
-        if (N == 0) {
+        if (N == 0 || current_lr == 0.0f) {
             return;
         }
 
@@ -644,20 +658,23 @@ namespace lfs::training::mcmc {
         LFS_CUDA_LAUNCH_CHECK(cuda_stream, "training.mcmc.elementwise_max");
     }
 
-    __global__ void max_error_and_zero_densification_kernel(
+    __global__ void __launch_bounds__(256, 6) max_error_and_zero_densification_kernel(
         float* __restrict__ error_max,
         float* __restrict__ error_row,
         float* __restrict__ weight_row,
         size_t N) {
 
-        size_t idx = threadIdx.x + blockIdx.x * blockDim.x;
+        const size_t idx = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
         if (idx >= N)
             return;
 
         const float err = error_row[idx];
-        error_max[idx] = fmaxf(error_max[idx], err);
-        error_row[idx] = 0.f;
-        if (weight_row != nullptr)
+        if (err != 0.f) {
+            error_row[idx] = 0.f;
+            if (err > error_max[idx])
+                error_max[idx] = err;
+        }
+        if (weight_row != nullptr && weight_row[idx] != 0.f)
             weight_row[idx] = 0.f;
     }
 
@@ -678,6 +695,58 @@ namespace lfs::training::mcmc {
         max_error_and_zero_densification_kernel<<<grid, threads, 0, cuda_stream>>>(
             error_max, error_row, weight_row, N);
         LFS_CUDA_LAUNCH_CHECK(cuda_stream, "training.mcmc.max_error_and_zero_densif");
+    }
+
+    __global__ void __launch_bounds__(256, 6) max_error_and_zero_densification_sparse_kernel(
+        const uint32_t* __restrict__ visible_indices,
+        const size_t n_visible,
+        float* __restrict__ error_max,
+        float* __restrict__ error_row,
+        float* __restrict__ weight_row,
+        const bool* __restrict__ frozen_mask,
+        const size_t frozen_n,
+        const size_t N) {
+        const size_t k = threadIdx.x + blockIdx.x * static_cast<size_t>(blockDim.x);
+        if (k >= n_visible)
+            return;
+        const uint32_t prim = visible_indices[k];
+        if (prim >= N)
+            return;
+
+        const float err = error_row[prim];
+        if (err != 0.f)
+            error_row[prim] = 0.f;
+        if (weight_row != nullptr && weight_row[prim] != 0.f)
+            weight_row[prim] = 0.f;
+
+        if (frozen_mask != nullptr && prim < frozen_n && frozen_mask[prim]) {
+            if (error_max[prim] != 0.f)
+                error_max[prim] = 0.f;
+        } else if (err > error_max[prim]) {
+            error_max[prim] = err;
+        }
+    }
+
+    void launch_max_error_and_zero_densification_sparse(
+        const uint32_t* visible_indices,
+        const size_t n_visible,
+        float* error_max,
+        float* error_row,
+        float* weight_row,
+        const bool* frozen_mask,
+        const size_t frozen_n,
+        const size_t N,
+        void* stream) {
+        if (N == 0 || n_visible == 0 || visible_indices == nullptr || error_max == nullptr || error_row == nullptr)
+            return;
+
+        dim3 threads(256);
+        dim3 grid((n_visible + threads.x - 1) / threads.x);
+        cudaStream_t cuda_stream = resolve_stream(stream);
+
+        max_error_and_zero_densification_sparse_kernel<<<grid, threads, 0, cuda_stream>>>(
+            visible_indices, n_visible, error_max, error_row, weight_row, frozen_mask, frozen_n, N);
+        LFS_CUDA_LAUNCH_CHECK(cuda_stream, "training.mcmc.max_error_and_zero_densif_sparse");
     }
 
 } // namespace lfs::training::mcmc

@@ -203,75 +203,204 @@ __device__ __forceinline__ float3x3 ppisp_compute_homography(const ColorPPISPPar
     const float2 g_lat = ppisp_finite_or_zero(params->g);
     const float2 n_lat = ppisp_finite_or_zero(params->n);
 
-    float2x2 zca_b, zca_r, zca_g, zca_n;
-    zca_b.m[0] = PPISP_COLOR_PINV_BLOCKS[0][0];
-    zca_b.m[1] = PPISP_COLOR_PINV_BLOCKS[0][1];
-    zca_b.m[2] = PPISP_COLOR_PINV_BLOCKS[0][2];
-    zca_b.m[3] = PPISP_COLOR_PINV_BLOCKS[0][3];
+    const float bx = __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[0][0], b_lat.x, PPISP_COLOR_PINV_BLOCKS[0][1] * b_lat.y);
+    const float by = __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[0][2], b_lat.x, PPISP_COLOR_PINV_BLOCKS[0][3] * b_lat.y);
+    const float rx = 1.0f + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[1][0], r_lat.x, PPISP_COLOR_PINV_BLOCKS[1][1] * r_lat.y);
+    const float ry = __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[1][2], r_lat.x, PPISP_COLOR_PINV_BLOCKS[1][3] * r_lat.y);
+    const float gx = __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[2][0], g_lat.x, PPISP_COLOR_PINV_BLOCKS[2][1] * g_lat.y);
+    const float gy = 1.0f + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[2][2], g_lat.x, PPISP_COLOR_PINV_BLOCKS[2][3] * g_lat.y);
+    const float wx = (1.0f / 3.0f) + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[3][0], n_lat.x, PPISP_COLOR_PINV_BLOCKS[3][1] * n_lat.y);
+    const float wy = (1.0f / 3.0f) + __fmaf_rn(PPISP_COLOR_PINV_BLOCKS[3][2], n_lat.x, PPISP_COLOR_PINV_BLOCKS[3][3] * n_lat.y);
 
-    zca_r.m[0] = PPISP_COLOR_PINV_BLOCKS[1][0];
-    zca_r.m[1] = PPISP_COLOR_PINV_BLOCKS[1][1];
-    zca_r.m[2] = PPISP_COLOR_PINV_BLOCKS[1][2];
-    zca_r.m[3] = PPISP_COLOR_PINV_BLOCKS[1][3];
+    // M = skew(t_gray) * T with t_*.z == 1
+    const float3 r0 = make_float3(wy - by, wy - ry, wy - gy);
+    const float3 r1 = make_float3(bx - wx, rx - wx, gx - wx);
 
-    zca_g.m[0] = PPISP_COLOR_PINV_BLOCKS[2][0];
-    zca_g.m[1] = PPISP_COLOR_PINV_BLOCKS[2][1];
-    zca_g.m[2] = PPISP_COLOR_PINV_BLOCKS[2][2];
-    zca_g.m[3] = PPISP_COLOR_PINV_BLOCKS[2][3];
-
-    zca_n.m[0] = PPISP_COLOR_PINV_BLOCKS[3][0];
-    zca_n.m[1] = PPISP_COLOR_PINV_BLOCKS[3][1];
-    zca_n.m[2] = PPISP_COLOR_PINV_BLOCKS[3][2];
-    zca_n.m[3] = PPISP_COLOR_PINV_BLOCKS[3][3];
-
-    float2 bd = zca_b * b_lat;
-    float2 rd = zca_r * r_lat;
-    float2 gd = zca_g * g_lat;
-    float2 nd = zca_n * n_lat;
-
-    float3 t_b = make_float3(0.0f + bd.x, 0.0f + bd.y, 1.0f);
-    float3 t_r = make_float3(1.0f + rd.x, 0.0f + rd.y, 1.0f);
-    float3 t_g = make_float3(0.0f + gd.x, 1.0f + gd.y, 1.0f);
-    float3 t_gray = make_float3(1.0f / 3.0f + nd.x, 1.0f / 3.0f + nd.y, 1.0f);
-
-    float3x3 T = make_float3x3(t_b.x, t_r.x, t_g.x, t_b.y, t_r.y, t_g.y, t_b.z, t_r.z, t_g.z);
-
-    float3x3 skew =
-        make_float3x3(0.0f, -t_gray.z, t_gray.y, t_gray.z, 0.0f, -t_gray.x, -t_gray.y, t_gray.x, 0.0f);
-
-    float3x3 M = skew * T;
-
-    float3 r0 = make_float3(M(0, 0), M(0, 1), M(0, 2));
-    float3 r1 = make_float3(M(1, 0), M(1, 1), M(1, 2));
-    float3 r2 = make_float3(M(2, 0), M(2, 1), M(2, 2));
-
-    float3 lambda_v = ppisp_cross(r0, r1);
-    float n2 = ppisp_dot(lambda_v, lambda_v);
-
+    float3 lam = ppisp_cross(r0, r1);
+    float n2 = ppisp_dot(lam, lam);
     if (n2 < 1.0e-20f) {
-        lambda_v = ppisp_cross(r0, r2);
-        n2 = ppisp_dot(lambda_v, lambda_v);
+        const float3 r2 = make_float3(wx * by - wy * bx, wx * ry - wy * rx, wx * gy - wy * gx);
+        lam = ppisp_cross(r0, r2);
+        n2 = ppisp_dot(lam, lam);
         if (n2 < 1.0e-20f) {
-            lambda_v = ppisp_cross(r1, r2);
+            lam = ppisp_cross(r1, r2);
         }
     }
 
-    float3x3 S_inv = make_float3x3(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+    // H_unnorm = T * diag(lam) * S_inv, where S_inv = [[-1,-1,1],[1,0,0],[0,1,0]] and H_unnorm(2,2) == lam.x.
+    float l0 = lam.x;
+    float l1 = lam.y;
+    float l2 = lam.z;
+    if (fabsf(l0) > 1.0e-20f) {
+        const float inv_s = 1.0f / l0;
+        l0 = 1.0f;
+        l1 *= inv_s;
+        l2 *= inv_s;
+    }
 
-    float3x3 D = make_float3x3(lambda_v.x, 0.0f, 0.0f, 0.0f, lambda_v.y, 0.0f, 0.0f, 0.0f, lambda_v.z);
+    const float c2x = l0 * bx;
+    const float c2y = l0 * by;
+    return make_float3x3(
+        l1 * rx - c2x, l2 * gx - c2x, c2x,
+        l1 * ry - c2y, l2 * gy - c2y, c2y,
+        l1 - l0, l2 - l0, l0);
+}
 
-    float3x3 H = T * D * S_inv;
+// Precomputed frame/camera-constant ISP parameters (loaded once per block into shared memory).
+struct PPISPPrecomputedCRF {
+    float toe;
+    float shoulder;
+    float gamma;
+    float center;
+    float a;
+    float b;
+    float inv_center;
+    float inv_1m_center;
+    float da_dtoe;
+    float da_dshoulder;
+    float da_dcenter;
+    float d_toe_raw;
+    float d_shoulder_raw;
+    float d_gamma_raw;
+    float d_center_raw;
+};
 
-    float s = H(2, 2);
-    if (fabsf(s) > 1.0e-20f) {
-        float inv_s = 1.0f / s;
+struct PPISPBlockConstants {
+    float exp_factor;
+    int exp_has_grad;
+    VignettingChannelParams vig[3];
+    float3x3 H;
+    PPISPPrecomputedCRF crf[3];
+    ColorPPISPParams color_raw;
+};
+
+__device__ __forceinline__ void ppisp_load_block_constants(
+    const float* __restrict__ exposure_params,
+    const VignettingChannelParams* __restrict__ vignetting_params,
+    const ColorPPISPParams* __restrict__ color_params,
+    const CRFPPISPChannelParams* __restrict__ crf_params,
+    const int camera_idx,
+    const int frame_idx,
+    PPISPBlockConstants& out) {
+    if (frame_idx != -1) {
+        const float raw_exp = exposure_params[frame_idx];
+        out.exp_factor = exp2f(ppisp_exposure_value(raw_exp));
+        out.exp_has_grad = (isfinite(raw_exp) && raw_exp > PPISP_MIN_EXPOSURE_EV &&
+                            raw_exp < PPISP_MAX_EXPOSURE_EV)
+                               ? 1
+                               : 0;
+        out.color_raw = color_params[frame_idx];
+        out.H = ppisp_compute_homography(&out.color_raw);
+    } else {
+        out.exp_factor = 1.0f;
+        out.exp_has_grad = 0;
+    }
+    if (camera_idx != -1) {
 #pragma unroll
-        for (int i = 0; i < 9; i++) {
-            H.m[i] *= inv_s;
+        for (int ch = 0; ch < 3; ++ch) {
+            const VignettingChannelParams v = vignetting_params[camera_idx * 3 + ch];
+            out.vig[ch].cx = ppisp_finite_or_zero(v.cx);
+            out.vig[ch].cy = ppisp_finite_or_zero(v.cy);
+            out.vig[ch].alpha0 = ppisp_finite_or_zero(v.alpha0);
+            out.vig[ch].alpha1 = ppisp_finite_or_zero(v.alpha1);
+            out.vig[ch].alpha2 = ppisp_finite_or_zero(v.alpha2);
+
+            const CRFPPISPChannelParams p = crf_params[camera_idx * 3 + ch];
+            PPISPPrecomputedCRF& c = out.crf[ch];
+            c.toe = ppisp_bounded_positive_forward(p.toe, 0.3f);
+            c.shoulder = ppisp_bounded_positive_forward(p.shoulder, 0.3f);
+            c.gamma = ppisp_bounded_positive_forward(p.gamma, 0.1f);
+            c.center = ppisp_clamped_forward(p.center);
+            const float lerp_val = __fmaf_rn(c.shoulder - c.toe, c.center, c.toe);
+            c.a = __fdividef(c.shoulder * c.center, lerp_val);
+            c.b = 1.0f - c.a;
+            c.inv_center = __fdividef(1.0f, c.center);
+            c.inv_1m_center = __fdividef(1.0f, 1.0f - c.center);
+            if (fabsf(lerp_val) > 1.0e-8f) {
+                const float inv_l = __fdividef(1.0f, lerp_val);
+                const float k_lerp = -c.a * inv_l;
+                c.da_dtoe = k_lerp * (1.0f - c.center);
+                c.da_dshoulder = c.center * inv_l + k_lerp * c.center;
+                c.da_dcenter = c.shoulder * inv_l + k_lerp * (c.shoulder - c.toe);
+            } else {
+                c.da_dtoe = 0.0f;
+                c.da_dshoulder = 0.0f;
+                c.da_dcenter = 0.0f;
+            }
+            c.d_toe_raw = (!isfinite(p.toe) || p.toe >= PPISP_MAX_SHAPE_RAW) ? 0.0f : ppisp_sigmoid(p.toe);
+            c.d_shoulder_raw =
+                (!isfinite(p.shoulder) || p.shoulder >= PPISP_MAX_SHAPE_RAW) ? 0.0f : ppisp_sigmoid(p.shoulder);
+            c.d_gamma_raw = (!isfinite(p.gamma) || p.gamma >= PPISP_MAX_SHAPE_RAW) ? 0.0f : ppisp_sigmoid(p.gamma);
+            if (!isfinite(p.center)) {
+                c.d_center_raw = 0.0f;
+            } else {
+                const float sig = ppisp_sigmoid(p.center);
+                c.d_center_raw = (sig <= PPISP_CENTER_EPSILON || sig >= 1.0f - PPISP_CENTER_EPSILON)
+                                     ? 0.0f
+                                     : sig * (1.0f - sig);
+            }
         }
     }
+}
 
-    return H;
+__device__ __forceinline__ float3 ppisp_apply_forward_precomputed(
+    float3 rgb,
+    const PPISPBlockConstants& c,
+    const float2 uv,
+    const int camera_idx,
+    const int frame_idx) {
+    if (frame_idx != -1) {
+        rgb = rgb * c.exp_factor;
+    }
+    if (camera_idx != -1) {
+        float rgb_arr[3] = {rgb.x, rgb.y, rgb.z};
+#pragma unroll
+        for (int ch = 0; ch < 3; ++ch) {
+            const VignettingChannelParams& v = c.vig[ch];
+            const float dx = uv.x - v.cx;
+            const float dy = uv.y - v.cy;
+            const float r2 = __fmaf_rn(dx, dx, dy * dy);
+            const float r4 = r2 * r2;
+            const float r6 = r4 * r2;
+            float falloff = __fmaf_rn(v.alpha2, r6, __fmaf_rn(v.alpha1, r4, __fmaf_rn(v.alpha0, r2, 1.0f)));
+            falloff = fmaxf(0.0f, fminf(1.0f, falloff));
+            rgb_arr[ch] *= falloff;
+        }
+        rgb = make_float3(rgb_arr[0], rgb_arr[1], rgb_arr[2]);
+    }
+    if (frame_idx != -1) {
+        const float3 clamped = make_float3(fmaxf(rgb.x, 0.0f), fmaxf(rgb.y, 0.0f), fmaxf(rgb.z, 0.0f));
+        const float intensity = clamped.x + clamped.y + clamped.z;
+        const float3 rgi_in = make_float3(clamped.x, clamped.y, intensity);
+        float3 rgi_out = c.H * rgi_in;
+        const float norm_factor = __fdividef(intensity, fmaxf(rgi_out.z, 0.0f) + 1.0e-5f);
+        rgi_out = rgi_out * norm_factor;
+        rgb = make_float3(rgi_out.x, rgi_out.y, rgi_out.z - rgi_out.x - rgi_out.y);
+    }
+    if (camera_idx != -1) {
+        const float rgb_arr[3] = {
+            fminf(fmaxf(rgb.x, 0.0f), 1.0f),
+            fminf(fmaxf(rgb.y, 0.0f), 1.0f),
+            fminf(fmaxf(rgb.z, 0.0f), 1.0f)};
+        float out_arr[3];
+#pragma unroll
+        for (int ch = 0; ch < 3; ++ch) {
+            const PPISPPrecomputedCRF& crf = c.crf[ch];
+            const float x = rgb_arr[ch];
+            float y;
+            if (x <= crf.center) {
+                const float base = x * crf.inv_center;
+                y = base > 0.0f ? crf.a * exp2f(crf.toe * __log2f(base)) : 0.0f;
+            } else {
+                const float base = (1.0f - x) * crf.inv_1m_center;
+                y = base > 0.0f ? 1.0f - crf.b * exp2f(crf.shoulder * __log2f(base)) : 1.0f;
+            }
+            const float yc = fmaxf(0.0f, y);
+            out_arr[ch] = yc > 0.0f ? exp2f(crf.gamma * __log2f(yc)) : 0.0f;
+        }
+        rgb = make_float3(out_arr[0], out_arr[1], out_arr[2]);
+    }
+    return rgb;
 }
 
 // ISP component functions

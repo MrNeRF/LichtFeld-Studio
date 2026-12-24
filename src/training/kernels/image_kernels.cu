@@ -56,143 +56,138 @@ namespace lfs::training::kernels {
     }
 
     template <typename InputT, typename MaskT>
-    __global__ void fused_canny_edge_filter_chw_kernel(
+    __global__ __launch_bounds__(512, 3) void fused_canny_edge_filter_chw_kernel(
         const InputT* __restrict__ input,
         const MaskT* __restrict__ mask,
         float* __restrict__ output,
         const int height,
         const int width,
         const MaskPhotoMode mode) {
-        constexpr int BLOCK = 32;
+        constexpr bool kMasked = !std::is_void_v<MaskT>;
+        constexpr int BLOCK_X = 32;
+        constexpr int BLOCK_Y = 16;
         constexpr int HALO = 4;
         constexpr int HALO1 = 2;
         constexpr int HALO2 = 1;
-        constexpr int PIXELS_SHARED = BLOCK + 2 * HALO;
-        constexpr int BLURRED_SHARED = BLOCK + 2 * HALO1;
-        constexpr int FILTERED_SHARED = BLOCK + 2 * HALO2;
-        // A warp filling the next stage spans two of its rows. Pitches congruent to that stage's
-        // width modulo the 32 shared-memory banks keep each of its filter taps conflict-free.
-        constexpr int PIXELS_PITCH = BLURRED_SHARED + 32;
-        constexpr int BLURRED_PITCH = FILTERED_SHARED + 32;
-        static_assert(PIXELS_PITCH >= PIXELS_SHARED && BLURRED_PITCH >= BLURRED_SHARED);
+        constexpr int PIXELS_W = BLOCK_X + 2 * HALO;    // 40
+        constexpr int PIXELS_H = BLOCK_Y + 2 * HALO;    // 24
+        constexpr int BLURRED_W = BLOCK_X + 2 * HALO1;  // 36
+        constexpr int BLURRED_H = BLOCK_Y + 2 * HALO1;  // 20
+        constexpr int FILTERED_W = BLOCK_X + 2 * HALO2; // 34
+        constexpr int FILTERED_H = BLOCK_Y + 2 * HALO2; // 18
 
-        const int xid = blockIdx.x * BLOCK + threadIdx.x;
-        const int yid = blockIdx.y * BLOCK + threadIdx.y;
+        // Union stage-0 pixels (3840 B) and stage-2 Sobel gradients (4896 B) -> ~7.8 KB total smem
+        // (8.7 KB masked), enabling 3 blocks/SM = 100% occupancy on SM89 with zero integer divs.
+        __shared__ union {
+            float pixels[PIXELS_H][PIXELS_W];
+            float2 filtered[FILTERED_H][FILTERED_W];
+        } s_stage;
+        __shared__ float shared_blurred[BLURRED_H][BLURRED_W];
+        __shared__ std::conditional_t<kMasked, uint8_t[PIXELS_H][PIXELS_W], uint8_t> shared_valid;
+
+        const int tx = static_cast<int>(threadIdx.x);
+        const int ty = static_cast<int>(threadIdx.y);
+        const int tile_x0 = static_cast<int>(blockIdx.x) * BLOCK_X;
+        const int tile_y0 = static_cast<int>(blockIdx.y) * BLOCK_Y;
+        const int xid = tile_x0 + tx;
+        const int yid = tile_y0 + ty;
         const int plane_size = height * width;
 
-        __shared__ float shared_pixels[PIXELS_SHARED][PIXELS_PITCH];
-        __shared__ uint8_t shared_valid[PIXELS_SHARED][PIXELS_SHARED];
         bool center_kept = false;
         bool all_kept = true;
 #pragma unroll
-        for (int batch = 0; batch < PIXELS_SHARED * PIXELS_SHARED; batch += BLOCK * BLOCK) {
-            const int tid = batch + threadIdx.y * BLOCK + threadIdx.x;
-            const int y = tid / PIXELS_SHARED;
-            const int x = tid % PIXELS_SHARED;
-            if (tid < PIXELS_SHARED * PIXELS_SHARED) {
-                const int yi = min(max(static_cast<int>(blockIdx.y * BLOCK) + y - HALO, 0), height - 1);
-                const int xi = min(max(static_cast<int>(blockIdx.x * BLOCK) + x - HALO, 0), width - 1);
-                const int idx = yi * width + xi;
+        for (int y = ty; y < PIXELS_H; y += BLOCK_Y) {
+            const int yi = min(max(tile_y0 + y - HALO, 0), height - 1);
+            const int row_base = yi * width;
+#pragma unroll
+            for (int x = tx; x < PIXELS_W; x += BLOCK_X) {
+                const int xi = min(max(tile_x0 + x - HALO, 0), width - 1);
+                const int idx = row_base + xi;
                 bool keep = true;
-                if constexpr (!std::is_void_v<MaskT>) {
+                if constexpr (kMasked) {
                     keep = canny_keeps(mask[idx], mode);
-                    shared_valid[y][x] = keep;
+                    shared_valid[y][x] = keep ? uint8_t{1} : uint8_t{0};
                     all_kept &= keep;
-                    center_kept |= keep && y >= HALO && y < HALO + BLOCK && x >= HALO && x < HALO + BLOCK;
+                    center_kept |= keep && y >= HALO && y < HALO + BLOCK_Y && x >= HALO && x < HALO + BLOCK_X;
                 }
-                shared_pixels[y][x] = keep
-                                          ? 0.299f * canny_input_value(input, idx) +
-                                                0.587f * canny_input_value(input, idx + plane_size) +
-                                                0.114f * canny_input_value(input, idx + 2 * plane_size)
-                                          : 0.0f;
+                s_stage.pixels[y][x] = keep
+                                           ? 0.299f * canny_input_value(input, idx) +
+                                                 0.587f * canny_input_value(input, idx + plane_size) +
+                                                 0.114f * canny_input_value(input, idx + 2 * plane_size)
+                                           : 0.0f;
             }
         }
-        if constexpr (std::is_void_v<MaskT>) {
+        if constexpr (!kMasked) {
             __syncthreads();
         } else if (!__syncthreads_or(center_kept)) {
-            // An excluded pixel never carries an edge, so the filters have nothing to produce here.
             if (yid < height && xid < width)
                 output[yid * width + xid] = 0.0f;
             return;
         }
 
-        __shared__ float shared_blurred[BLURRED_SHARED][BLURRED_PITCH];
+        // Stage 1: Exact 5x5 Gaussian blur into shared_blurred (reads s_stage.pixels).
 #pragma unroll
-        for (int batch = 0; batch < BLURRED_SHARED * BLURRED_SHARED; batch += BLOCK * BLOCK) {
-            const int tid = batch + threadIdx.y * BLOCK + threadIdx.x;
-            const int y = tid / BLURRED_SHARED;
-            const int x = tid % BLURRED_SHARED;
-            if (tid >= BLURRED_SHARED * BLURRED_SHARED) {
-                continue;
-            }
-
-            float total = 0.0f;
+        for (int y = ty; y < BLURRED_H; y += BLOCK_Y) {
 #pragma unroll
-            for (int cy = -2; cy <= 2; ++cy) {
+            for (int x = tx; x < BLURRED_W; x += BLOCK_X) {
+                float total = 0.0f;
 #pragma unroll
-                for (int cx = -2; cx <= 2; ++cx) {
-                    const float conv_weight = lfs::filters::CANNY_GAUSSIAN_BLUR_5x5[(cy + 2) * 5 + (cx + 2)];
-                    const int yi = y - HALO1 + cy;
-                    const int xi = x - HALO1 + cx;
-                    total += conv_weight * shared_pixels[yi + HALO][xi + HALO];
+                for (int cy = 0; cy < 5; ++cy) {
+                    const float* const row_p = &s_stage.pixels[y + cy][x];
+                    const int wbase = cy * 5;
+                    total += lfs::filters::CANNY_GAUSSIAN_BLUR_5x5[wbase + 0] * row_p[0] +
+                             lfs::filters::CANNY_GAUSSIAN_BLUR_5x5[wbase + 1] * row_p[1] +
+                             lfs::filters::CANNY_GAUSSIAN_BLUR_5x5[wbase + 2] * row_p[2] +
+                             lfs::filters::CANNY_GAUSSIAN_BLUR_5x5[wbase + 3] * row_p[3] +
+                             lfs::filters::CANNY_GAUSSIAN_BLUR_5x5[wbase + 4] * row_p[4];
                 }
+                shared_blurred[y][x] = total;
             }
-            shared_blurred[y][x] = total;
         }
-        if constexpr (std::is_void_v<MaskT>)
+        if constexpr (!kMasked)
             __syncthreads();
         else
             all_kept = __syncthreads_and(all_kept) != 0;
 
-        __shared__ float2 shared_filtered[FILTERED_SHARED][FILTERED_SHARED];
+            // Stage 2: 6-tap Sobel gradient into s_stage.filtered (reusing s_stage.pixels memory).
 #pragma unroll
-        for (int batch = 0; batch < FILTERED_SHARED * FILTERED_SHARED; batch += BLOCK * BLOCK) {
-            const int tid = batch + threadIdx.y * BLOCK + threadIdx.x;
-            const int y = tid / FILTERED_SHARED;
-            const int x = tid % FILTERED_SHARED;
-            if (tid >= FILTERED_SHARED * FILTERED_SHARED) {
-                continue;
+        for (int y = ty; y < FILTERED_H; y += BLOCK_Y) {
+#pragma unroll
+            for (int x = tx; x < FILTERED_W; x += BLOCK_X) {
+                const float b00 = shared_blurred[y][x], b01 = shared_blurred[y][x + 1], b02 = shared_blurred[y][x + 2];
+                const float b10 = shared_blurred[y + 1][x], b12 = shared_blurred[y + 1][x + 2];
+                const float b20 = shared_blurred[y + 2][x], b21 = shared_blurred[y + 2][x + 1], b22 = shared_blurred[y + 2][x + 2];
+                const float total1 = (b02 - b00) + 2.0f * (b12 - b10) + (b22 - b20);
+                const float total2 = (b20 - b00) + 2.0f * (b21 - b01) + (b22 - b02);
+                s_stage.filtered[y][x] = make_float2(total1, total2);
             }
-
-            float total1 = 0.0f;
-            float total2 = 0.0f;
-#pragma unroll
-            for (int cy = -1; cy <= 1; ++cy) {
-#pragma unroll
-                for (int cx = -1; cx <= 1; ++cx) {
-                    const float conv_weight_1 = lfs::filters::CANNY_SOBEL_3x3[(cy + 1) * 3 + (cx + 1)];
-                    const float conv_weight_2 = lfs::filters::CANNY_SOBEL_3x3[(cx + 1) * 3 + (cy + 1)];
-                    const int yi = y - HALO2 + cy;
-                    const int xi = x - HALO2 + cx;
-                    const float value = shared_blurred[yi + HALO1][xi + HALO1];
-                    total1 += conv_weight_1 * value;
-                    total2 += conv_weight_2 * value;
-                }
-            }
-            shared_filtered[y][x] = make_float2(total1, total2);
         }
         __syncthreads();
 
         if (yid >= height || xid >= width)
             return;
-        if constexpr (!std::is_void_v<MaskT>) {
+        if constexpr (kMasked) {
             if (!all_kept) {
                 for (int dy = -HALO; dy <= HALO; ++dy)
                     for (int dx = -HALO; dx <= HALO; ++dx)
-                        if (!shared_valid[threadIdx.y + HALO + dy][threadIdx.x + HALO + dx]) {
+                        if (!shared_valid[ty + HALO + dy][tx + HALO + dx]) {
                             output[yid * width + xid] = 0.0f;
                             return;
                         }
             }
         }
-        float2 gradient = shared_filtered[threadIdx.y + HALO2][threadIdx.x + HALO2];
-        float mag = hypotf(gradient.x, gradient.y);
-        if (mag > 0.0f) {
+        const float2 gradient = s_stage.filtered[ty + HALO2][tx + HALO2];
+        const float mag_sq = __fmaf_rn(gradient.x, gradient.x, gradient.y * gradient.y);
+        float mag = 0.0f;
+        if (mag_sq > 0.0f) {
+            mag = sqrtf(mag_sq);
             const int dx = min(max(static_cast<int>(roundf(gradient.x / mag)), -HALO2), HALO2);
             const int dy = min(max(static_cast<int>(roundf(gradient.y / mag)), -HALO2), HALO2);
-            const float2 forward = shared_filtered[static_cast<int>(threadIdx.y) + dy + HALO2][static_cast<int>(threadIdx.x) + dx + HALO2];
-            const float2 backward = shared_filtered[static_cast<int>(threadIdx.y) - dy + HALO2][static_cast<int>(threadIdx.x) - dx + HALO2];
-            if (mag < hypotf(forward.x, forward.y) || mag < hypotf(backward.x, backward.y)) {
+            const float2 forward = s_stage.filtered[ty + dy + HALO2][tx + dx + HALO2];
+            const float2 backward = s_stage.filtered[ty - dy + HALO2][tx - dx + HALO2];
+            const float fwd_sq = __fmaf_rn(forward.x, forward.x, forward.y * forward.y);
+            const float bwd_sq = __fmaf_rn(backward.x, backward.x, backward.y * backward.y);
+            if (mag_sq < fwd_sq || mag_sq < bwd_sq) {
                 mag = 0.0f;
             }
         }
@@ -204,7 +199,8 @@ namespace lfs::training::kernels {
         float* __restrict__ data,
         const std::size_t n,
         const float* __restrict__ scalar,
-        const float skip_below) {
+        const float skip_below,
+        const float target_mean) {
         const float value = *scalar;
         if (value <= skip_below) {
             return;
@@ -212,8 +208,15 @@ namespace lfs::training::kernels {
         const float divisor = fmaxf(value, 1e-9f);
         const std::size_t idx = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         const std::size_t stride = static_cast<std::size_t>(blockDim.x) * gridDim.x;
-        for (std::size_t i = idx; i < n; i += stride) {
-            data[i] /= divisor;
+        if (target_mean == 1.0f) {
+            for (std::size_t i = idx; i < n; i += stride) {
+                data[i] /= divisor;
+            }
+        } else {
+            const float scale = target_mean / divisor;
+            for (std::size_t i = idx; i < n; i += stride) {
+                data[i] *= scale;
+            }
         }
     }
 
@@ -291,7 +294,7 @@ namespace lfs::training::kernels {
         const MaskPhotoMode mode,
         cudaStream_t stream) {
         stream = resolve_stream(stream);
-        dim3 blockDim(32, 32, 1);
+        dim3 blockDim(32, 16, 1);
         dim3 gridDim((width + blockDim.x - 1) / blockDim.x,
                      (height + blockDim.y - 1) / blockDim.y);
 
@@ -333,7 +336,8 @@ namespace lfs::training::kernels {
         const lfs::core::Tensor& photometric_mask,
         const MaskPhotoMode mask_mode,
         lfs::core::Tensor& edges,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const bool normalize_median) {
         LFS_ASSERT_MSG(image.is_valid() && image.device() == lfs::core::Device::CUDA && image.ndim() == 3 &&
                            image.shape()[0] >= 3,
                        "edge-weight input must be CUDA CHW image data");
@@ -377,7 +381,9 @@ namespace lfs::training::kernels {
 
         // The masked filter already wrote zero wherever its window, center included, touches an
         // excluded pixel, so the map needs no separate zeroing pass.
-        launch_normalize_by_positive_median(edges.ptr<float>(), height * width, stream);
+        if (normalize_median) {
+            launch_normalize_by_positive_median(edges.ptr<float>(), height * width, stream);
+        }
     }
 
     void launch_normalize_by_device_scalar(
@@ -385,7 +391,8 @@ namespace lfs::training::kernels {
         const std::size_t n,
         const float* d_scalar,
         const float skip_below,
-        cudaStream_t stream) {
+        cudaStream_t stream,
+        const float target_mean) {
         stream = resolve_stream(stream);
         if (n == 0) {
             return;
@@ -393,7 +400,8 @@ namespace lfs::training::kernels {
 
         constexpr int block_size = 256;
         const int grid_size = static_cast<int>(std::min<std::size_t>((n + block_size - 1) / block_size, 4096));
-        normalize_by_device_scalar_kernel<<<grid_size, block_size, 0, stream>>>(d_data, n, d_scalar, skip_below);
+        normalize_by_device_scalar_kernel<<<grid_size, block_size, 0, stream>>>(
+            d_data, n, d_scalar, skip_below, target_mean);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.image.normalize_by_scalar");
     }
 

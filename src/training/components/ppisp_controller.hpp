@@ -93,12 +93,9 @@ namespace lfs::training {
         lfs::core::Tensor fc_input_buffer_;
         lfs::core::Tensor cached_flat_;
 
-        // Shared forward buffers (static, only one controller active at a time)
+        // Shared forward buffer (fixed 1x64x5x5 pooled output; convolution intermediates
+        // are allocated per prediction at the exact image size to avoid pinning ~944 MB @ 4K)
         static size_t shared_buf_h_, shared_buf_w_;
-        static lfs::core::Tensor shared_buf_conv1_;
-        static lfs::core::Tensor shared_buf_pool_;
-        static lfs::core::Tensor shared_buf_conv2_;
-        static lfs::core::Tensor shared_buf_conv3_;
         static lfs::core::Tensor shared_buf_pool2_;
 
         // Pre-allocated backward buffers

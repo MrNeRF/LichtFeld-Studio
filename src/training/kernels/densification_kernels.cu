@@ -544,81 +544,190 @@ namespace lfs::training::kernels {
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.packed_refine_counts");
     }
 
-    __global__ void zero_nan_kernel(float* data, size_t n) {
-        const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-        if (i < n && isnan(data[i]))
-            data[i] = 0.0f;
-    }
-
-    // Exact order statistic without sorting: three radix passes (11/11/10 bits)
-    // over the float keys, each building a histogram of one digit among the
-    // values that share the digits already fixed. Keys use the same bit
-    // transform as cub::DeviceRadixSort on floats, so the selected element is
-    // the one sorted[k] would return, including NaN and signed-zero ordering.
+    // Exact order statistic without sorting: three radix passes over float keys.
+    // - kPositiveOnly == true: 31-bit unsigned IEEE-754 positive keys (11/10/10 bits,
+    //   all 2048 Pass-0 bins active -> 2x finer exponent+mantissa binning).
+    // - kPositiveOnly == false: 32-bit cub::DeviceRadixSort ordered keys (11/11/10 bits,
+    //   preserving exact NaN and signed-zero ordering).
+    // Matching keys compact into a fixed 512 KiB L2-resident buffer (131,072 uint32) so
+    // later passes run linearly from L2 instead of re-streaming 33 MB @ 4K, with an exact
+    // overflow fallback when a single bin exceeds capacity.
     namespace radix_select {
         constexpr int kBins = 2048;
         constexpr int kThreads = 256;
-        __host__ __device__ constexpr int digit_shift(const int pass) { return pass == 0 ? 21 : (pass == 1 ? 10 : 0); }
-        __host__ __device__ constexpr int digit_bits(const int pass) { return pass == 2 ? 10 : 11; }
+        constexpr unsigned int kCompactCap = 131072u; // 512 KiB L2-resident compaction buffer
+
+        template <bool kPositiveOnly>
+        __host__ __device__ constexpr int digit_shift(const int pass) {
+            if constexpr (kPositiveOnly)
+                return pass == 0 ? 20 : (pass == 1 ? 10 : 0);
+            else
+                return pass == 0 ? 21 : (pass == 1 ? 10 : 0);
+        }
+
+        template <bool kPositiveOnly>
+        __host__ __device__ constexpr int digit_bits(const int pass) {
+            if constexpr (kPositiveOnly)
+                return pass == 0 ? 11 : 10;
+            else
+                return pass == 2 ? 10 : 11;
+        }
 
         struct State {
             unsigned int total;
             unsigned int rank;
             unsigned int prefix;
             float value;
+            unsigned int compact_count;
+            unsigned int compact_valid; // 0 = overflow/full scan, 1 = pass-1 compacted, 2 = pass-0 compacted
         };
 
-        __device__ __forceinline__ unsigned int ordered_key(const float v) {
+        template <bool kPositiveOnly>
+        __device__ __forceinline__ unsigned int encode_key(const float v) {
             const unsigned int bits = __float_as_uint(v);
-            return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+            if constexpr (kPositiveOnly)
+                return bits;
+            else
+                return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
         }
 
-        __device__ __forceinline__ float key_value(const unsigned int key) {
-            return __uint_as_float((key & 0x80000000u) ? (key & 0x7fffffffu) : ~key);
+        template <bool kPositiveOnly>
+        __device__ __forceinline__ float decode_key(const unsigned int key) {
+            if constexpr (kPositiveOnly)
+                return __uint_as_float(key);
+            else
+                return __uint_as_float((key & 0x80000000u) ? (key & 0x7fffffffu) : ~key);
+        }
+
+        __device__ __forceinline__ void warp_compact_key(
+            const bool matched, const unsigned int key,
+            State* __restrict__ state, unsigned int* __restrict__ compact_buf) {
+            const unsigned int match_mask = __ballot_sync(0xffffffffu, matched);
+            if (match_mask == 0u)
+                return;
+            const int lane = static_cast<int>(threadIdx.x) & 31;
+            const int leader = __ffs(match_mask) - 1;
+            unsigned int base = 0u;
+            if (lane == leader) {
+                base = atomicAdd(&state->compact_count, static_cast<unsigned int>(__popc(match_mask)));
+            }
+            base = __shfl_sync(0xffffffffu, base, leader);
+            if (matched) {
+                const unsigned int lane_mask = (1u << lane) - 1u;
+                const unsigned int dst = base + static_cast<unsigned int>(__popc(match_mask & lane_mask));
+                if (dst < kCompactCap) {
+                    compact_buf[dst] = key;
+                }
+            }
         }
 
         template <bool kPositiveOnly, int kPass, bool kIndexed = false>
-        __global__ void histogram_kernel(const float* __restrict__ values,
-                                         const uint32_t* __restrict__ indices,
-                                         const size_t n,
-                                         State* __restrict__ state,
-                                         unsigned int* __restrict__ hist) {
-            __shared__ unsigned int shared_hist[kBins];
-            for (int b = threadIdx.x; b < kBins; b += blockDim.x) {
+        __global__ __launch_bounds__(kThreads, 4) void histogram_kernel(
+            const float* __restrict__ values,
+            const uint32_t* __restrict__ indices,
+            const size_t n,
+            State* __restrict__ state,
+            unsigned int* __restrict__ hist,
+            unsigned int* __restrict__ compact_buf) {
+            constexpr int bins = 1 << digit_bits<kPositiveOnly>(kPass);
+            __shared__ unsigned int shared_hist[bins];
+            for (int b = static_cast<int>(threadIdx.x); b < bins; b += kThreads) {
                 shared_hist[b] = 0u;
             }
             __syncthreads();
 
-            constexpr int shift = digit_shift(kPass);
-            constexpr unsigned int digit_mask = (1u << digit_bits(kPass)) - 1u;
-            constexpr int fixed_shift = shift + digit_bits(kPass);
-            const unsigned int fixed = kPass == 0 ? 0u : state->prefix >> fixed_shift;
-            unsigned int counted = 0u;
-            const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-            for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
-                const float v = kIndexed ? values[indices[i]] : values[i];
-                if (kPositiveOnly && !(v > 0.0f)) {
-                    continue;
-                }
-                const unsigned int key = ordered_key(v);
-                if constexpr (kPass > 0) {
-                    if ((key >> fixed_shift) != fixed) {
-                        continue;
+            constexpr int shift = digit_shift<kPositiveOnly>(kPass);
+            constexpr unsigned int digit_mask = (1u << digit_bits<kPositiveOnly>(kPass)) - 1u;
+            constexpr int fixed_shift = shift + digit_bits<kPositiveOnly>(kPass);
+            const unsigned int fixed = kPass == 0 ? 0u : (state->prefix >> fixed_shift);
+            const unsigned int compact_mode = kPass == 0 ? (n <= kCompactCap ? 2u : 0u) : state->compact_valid;
+            const size_t stride = static_cast<size_t>(gridDim.x) * kThreads;
+
+            if constexpr (kPass == 0) {
+                unsigned int counted = 0u;
+                const bool do_compact = (compact_mode == 2u);
+                for (size_t base_i = static_cast<size_t>(blockIdx.x) * kThreads; base_i < n; base_i += stride) {
+                    const size_t i = base_i + threadIdx.x;
+                    bool matched = false;
+                    unsigned int key = 0u;
+                    if (i < n) {
+                        const float v = kIndexed ? values[indices[i]] : values[i];
+                        if (!kPositiveOnly || v > 0.0f) {
+                            matched = true;
+                            key = encode_key<kPositiveOnly>(v);
+                            ++counted;
+                            atomicAdd(&shared_hist[(key >> shift) & digit_mask], 1u);
+                        }
+                    }
+                    if (do_compact) {
+                        warp_compact_key(matched, key, state, compact_buf);
                     }
                 }
-                ++counted;
-                atomicAdd(&shared_hist[(key >> shift) & digit_mask], 1u);
-            }
-            if constexpr (kPass == 0 && kPositiveOnly) {
-                for (int offset = 16; offset > 0; offset >>= 1) {
-                    counted += __shfl_down_sync(0xffffffffu, counted, offset);
+                if constexpr (kPositiveOnly) {
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        counted += __shfl_down_sync(0xffffffffu, counted, offset);
+                    }
+                    if ((threadIdx.x & 31) == 0 && counted != 0u) {
+                        atomicAdd(&state->total, counted);
+                    }
                 }
-                if ((threadIdx.x & 31) == 0 && counted != 0u) {
-                    atomicAdd(&state->total, counted);
+            } else if constexpr (kPass == 1) {
+                if (compact_mode == 2u) {
+                    const unsigned int count = min(state->compact_count, kCompactCap);
+                    for (unsigned int i = static_cast<unsigned int>(blockIdx.x) * kThreads + threadIdx.x;
+                         i < count; i += static_cast<unsigned int>(gridDim.x) * kThreads) {
+                        const unsigned int key = compact_buf[i];
+                        if ((key >> fixed_shift) == fixed) {
+                            atomicAdd(&shared_hist[(key >> shift) & digit_mask], 1u);
+                        }
+                    }
+                } else {
+                    const bool do_compact = (compact_mode == 1u);
+                    for (size_t base_i = static_cast<size_t>(blockIdx.x) * kThreads; base_i < n; base_i += stride) {
+                        const size_t i = base_i + threadIdx.x;
+                        bool matched = false;
+                        unsigned int key = 0u;
+                        if (i < n) {
+                            const float v = kIndexed ? values[indices[i]] : values[i];
+                            if (!kPositiveOnly || v > 0.0f) {
+                                key = encode_key<kPositiveOnly>(v);
+                                if ((key >> fixed_shift) == fixed) {
+                                    matched = true;
+                                    atomicAdd(&shared_hist[(key >> shift) & digit_mask], 1u);
+                                }
+                            }
+                        }
+                        if (do_compact) {
+                            warp_compact_key(matched, key, state, compact_buf);
+                        }
+                    }
+                }
+            } else {
+                // kPass == 2: read linearly from L2-resident compact_buf whenever available.
+                if (compact_mode != 0u) {
+                    const unsigned int count = min(state->compact_count, kCompactCap);
+                    for (unsigned int i = static_cast<unsigned int>(blockIdx.x) * kThreads + threadIdx.x;
+                         i < count; i += static_cast<unsigned int>(gridDim.x) * kThreads) {
+                        const unsigned int key = compact_buf[i];
+                        if ((key >> fixed_shift) == fixed) {
+                            atomicAdd(&shared_hist[(key >> shift) & digit_mask], 1u);
+                        }
+                    }
+                } else {
+                    for (size_t i = static_cast<size_t>(blockIdx.x) * kThreads + threadIdx.x; i < n; i += stride) {
+                        const float v = kIndexed ? values[indices[i]] : values[i];
+                        if (kPositiveOnly && !(v > 0.0f))
+                            continue;
+                        const unsigned int key = encode_key<kPositiveOnly>(v);
+                        if ((key >> fixed_shift) == fixed) {
+                            atomicAdd(&shared_hist[(key >> shift) & digit_mask], 1u);
+                        }
+                    }
                 }
             }
+
             __syncthreads();
-            for (int b = threadIdx.x; b < kBins; b += blockDim.x) {
+            for (int b = static_cast<int>(threadIdx.x); b < bins; b += kThreads) {
                 if (shared_hist[b] != 0u) {
                     atomicAdd(&hist[b], shared_hist[b]);
                 }
@@ -627,12 +736,11 @@ namespace lfs::training::kernels {
 
         // Scan contiguous groups of bins in parallel. Integer prefix sums keep
         // the exact rank/tie ordering without any input-sized scratch storage.
-        template <int kPass>
-        __global__ void pick_kernel(const bool positive_only,
-                                    const size_t n,
+        template <bool kPositiveOnly, int kPass>
+        __global__ void pick_kernel(const size_t n,
                                     State* __restrict__ state,
                                     unsigned int* __restrict__ hist) {
-            constexpr int bins = 1 << digit_bits(kPass);
+            constexpr int bins = 1 << digit_bits<kPositiveOnly>(kPass);
             constexpr int items = bins / kThreads;
             using Scan = cub::BlockScan<unsigned int, kThreads>;
             __shared__ typename Scan::TempStorage scan_storage;
@@ -641,11 +749,17 @@ namespace lfs::training::kernels {
             __shared__ unsigned int rank, prefix;
             if (threadIdx.x == 0) {
                 if constexpr (kPass == 0) {
-                    if (!positive_only) {
+                    if constexpr (!kPositiveOnly) {
                         state->total = static_cast<unsigned int>(n);
                     }
                     rank = state->total / 2u;
                     prefix = 0u;
+                    if (n <= kCompactCap) {
+                        state->compact_valid = 2u;
+                    } else {
+                        state->compact_count = 0u;
+                        state->compact_valid = 0u;
+                    }
                 } else {
                     rank = state->rank;
                     prefix = state->prefix;
@@ -661,18 +775,23 @@ namespace lfs::training::kernels {
             // All histogram loads and state reads must finish before either
             // buffer is overwritten by the selected lane.
             __syncthreads();
-            for (int b = threadIdx.x; b < kBins; b += kThreads) {
+            for (int b = static_cast<int>(threadIdx.x); b < bins; b += kThreads) {
                 hist[b] = 0u;
             }
 #pragma unroll
             for (int i = 0; i < items; ++i) {
                 if (rank >= below[i] && rank - below[i] < counts[i]) {
-                    const unsigned int digit = threadIdx.x * items + i;
-                    const unsigned int selected = prefix | (digit << digit_shift(kPass));
+                    const unsigned int digit = static_cast<unsigned int>(threadIdx.x) * items + i;
+                    const unsigned int selected = prefix | (digit << digit_shift<kPositiveOnly>(kPass));
                     state->prefix = selected;
                     state->rank = rank - below[i];
+                    if constexpr (kPass == 0) {
+                        if (n > kCompactCap) {
+                            state->compact_valid = (counts[i] <= kCompactCap) ? 1u : 0u;
+                        }
+                    }
                     if constexpr (kPass == 2) {
-                        state->value = key_value(selected);
+                        state->value = decode_key<kPositiveOnly>(selected);
                     }
                 }
             }
@@ -684,32 +803,42 @@ namespace lfs::training::kernels {
         }
 
         template <bool kPositiveOnly, bool kIndexed = false>
-        void run(const float* values, const size_t n, State* state, unsigned int* hist, cudaStream_t stream,
+        void run(const float* values, const size_t n, State* state, unsigned int* hist,
+                 unsigned int* compact_buf, cudaStream_t stream,
                  const uint32_t* indices = nullptr) {
             const int blocks = static_cast<int>(std::clamp<size_t>(
-                (n + static_cast<size_t>(kThreads) * 16 - 1) / (static_cast<size_t>(kThreads) * 16), 1, 512));
-            histogram_kernel<kPositiveOnly, 0, kIndexed><<<blocks, kThreads, 0, stream>>>(values, indices, n, state, hist);
+                (n + static_cast<size_t>(kThreads) * 16 - 1) / (static_cast<size_t>(kThreads) * 16), 1, 256));
+            const int compact_blocks = static_cast<int>(std::clamp<size_t>(
+                (std::min<size_t>(n, kCompactCap) + static_cast<size_t>(kThreads) * 8 - 1) /
+                    (static_cast<size_t>(kThreads) * 8),
+                1, 128));
+            histogram_kernel<kPositiveOnly, 0, kIndexed><<<blocks, kThreads, 0, stream>>>(
+                values, indices, n, state, hist, compact_buf);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.radix_select.histogram0");
-            pick_kernel<0><<<1, kThreads, 0, stream>>>(kPositiveOnly, n, state, hist);
+            pick_kernel<kPositiveOnly, 0><<<1, kThreads, 0, stream>>>(n, state, hist);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.radix_select.pick0");
-            histogram_kernel<kPositiveOnly, 1, kIndexed><<<blocks, kThreads, 0, stream>>>(values, indices, n, state, hist);
+            const int pass1_blocks = (n <= kCompactCap) ? compact_blocks : blocks;
+            histogram_kernel<kPositiveOnly, 1, kIndexed><<<pass1_blocks, kThreads, 0, stream>>>(
+                values, indices, n, state, hist, compact_buf);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.radix_select.histogram1");
-            pick_kernel<1><<<1, kThreads, 0, stream>>>(kPositiveOnly, n, state, hist);
+            pick_kernel<kPositiveOnly, 1><<<1, kThreads, 0, stream>>>(n, state, hist);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.radix_select.pick1");
-            histogram_kernel<kPositiveOnly, 2, kIndexed><<<blocks, kThreads, 0, stream>>>(values, indices, n, state, hist);
+            histogram_kernel<kPositiveOnly, 2, kIndexed><<<blocks, kThreads, 0, stream>>>(
+                values, indices, n, state, hist, compact_buf);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.radix_select.histogram2");
-            pick_kernel<2><<<1, kThreads, 0, stream>>>(kPositiveOnly, n, state, hist);
+            pick_kernel<kPositiveOnly, 2><<<1, kThreads, 0, stream>>>(n, state, hist);
             LFS_CUDA_LAUNCH_CHECK(stream, "training.radix_select.pick2");
         }
 
-        constexpr std::size_t kWorkspaceBytes = sizeof(State) + sizeof(unsigned int) * kBins;
+        constexpr std::size_t kHeaderBytes = sizeof(State) + sizeof(unsigned int) * kBins;
+        constexpr std::size_t kWorkspaceBytes = kHeaderBytes + sizeof(unsigned int) * kCompactCap;
 
-        // The state and histogram of one thread on one device, kept for the thread's
-        // lifetime. Every pick pass clears the bins it read, so after a whole run the
-        // histogram is zero again and the next run only clears the state.
+        // The state, histogram, and 512 KiB L2 compaction buffer of one thread on one device.
+        // Every pick pass clears the bins it read, so the next run only clears State (24 bytes).
         struct ThreadWorkspace {
             State* state = nullptr;
             unsigned int* hist = nullptr;
+            unsigned int* compact_buf = nullptr;
             cudaEvent_t done = nullptr;    // recorded after the last run's last reader
             cudaStream_t stream = nullptr; // stream of the last run
             bool used = false;
@@ -746,7 +875,8 @@ namespace lfs::training::kernels {
                 LFS_CUDA_CHECK_MSG(cudaMalloc(&memory, kWorkspaceBytes), "radix select workspace");
                 created->state = static_cast<State*>(memory);
                 created->hist = reinterpret_cast<unsigned int*>(static_cast<char*>(memory) + sizeof(State));
-                LFS_CUDA_CHECK_MSG(cudaMemsetAsync(memory, 0, kWorkspaceBytes, stream),
+                created->compact_buf = reinterpret_cast<unsigned int*>(static_cast<char*>(memory) + kHeaderBytes);
+                LFS_CUDA_CHECK_MSG(cudaMemsetAsync(memory, 0, kHeaderBytes, stream),
                                    "radix select workspace clear");
                 slot = std::move(created);
             }
@@ -762,16 +892,18 @@ namespace lfs::training::kernels {
         public:
             State* state = nullptr;
             unsigned int* hist = nullptr;
+            unsigned int* compact_buf = nullptr;
 
             explicit Workspace(cudaStream_t stream)
                 : stream_(stream),
                   exceptions_(std::uncaught_exceptions()) {
                 if (capturing(stream)) {
                     captured_ = cuda_scratch::DeviceBuffer(kWorkspaceBytes, stream, "training.radix_select.workspace");
-                    LFS_CUDA_CHECK_MSG(cudaMemsetAsync(captured_.get(), 0, kWorkspaceBytes, stream),
+                    LFS_CUDA_CHECK_MSG(cudaMemsetAsync(captured_.get(), 0, kHeaderBytes, stream),
                                        "radix select workspace clear");
                     state = captured_.as<State>();
                     hist = reinterpret_cast<unsigned int*>(captured_.as<char>() + sizeof(State));
+                    compact_buf = reinterpret_cast<unsigned int*>(captured_.as<char>() + kHeaderBytes);
                     return;
                 }
                 slot_ = &thread_workspace(stream);
@@ -782,6 +914,7 @@ namespace lfs::training::kernels {
                                    "radix select state clear");
                 state = slot_->state;
                 hist = slot_->hist;
+                compact_buf = slot_->compact_buf;
             }
             Workspace(const Workspace&) = delete;
             Workspace& operator=(const Workspace&) = delete;
@@ -824,15 +957,16 @@ namespace lfs::training::kernels {
     } // namespace radix_select
 
     __global__ void div_by_positive_median_or_zero_kernel(
-        float* data, size_t n, const radix_select::State* median) {
+        float* __restrict__ data, size_t n, const radix_select::State* __restrict__ median) {
         const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
         if (i >= n)
             return;
-        if (median->total == 0u) {
+        const float v = data[i];
+        if (median->total == 0u || isnan(v)) {
             data[i] = 0.0f;
             return;
         }
-        data[i] /= fmaxf(median->value, 1e-9f);
+        data[i] = v / fmaxf(median->value, 1e-9f);
     }
 
     float launch_select_median(const float* values, const size_t n, cudaStream_t stream) {
@@ -843,7 +977,7 @@ namespace lfs::training::kernels {
         LFS_ASSERT_MSG(n <= static_cast<size_t>(std::numeric_limits<unsigned int>::max()),
                        "median selection input exceeds the 32-bit count limit");
         radix_select::Workspace workspace(stream);
-        radix_select::run<false>(values, n, workspace.state, workspace.hist, stream);
+        radix_select::run<false>(values, n, workspace.state, workspace.hist, workspace.compact_buf, stream);
         radix_select::State result{};
         LFS_CUDA_CHECK_MSG(
             cudaMemcpyAsync(&result, workspace.state, sizeof(result), cudaMemcpyDeviceToHost, stream),
@@ -860,7 +994,7 @@ namespace lfs::training::kernels {
         LFS_ASSERT_MSG(n <= static_cast<size_t>(std::numeric_limits<unsigned int>::max()),
                        "positive-median input exceeds the 32-bit count limit");
         radix_select::Workspace workspace(stream);
-        radix_select::run<true>(values, n, workspace.state, workspace.hist, stream);
+        radix_select::run<true>(values, n, workspace.state, workspace.hist, workspace.compact_buf, stream);
         radix_select::State result{};
         LFS_CUDA_CHECK_MSG(
             cudaMemcpyAsync(&result, workspace.state, sizeof(result), cudaMemcpyDeviceToHost, stream),
@@ -876,13 +1010,12 @@ namespace lfs::training::kernels {
         LFS_ASSERT_MSG(n <= static_cast<size_t>(std::numeric_limits<unsigned int>::max()),
                        "positive-median input exceeds the 32-bit count limit");
 
-        const int block = 256;
-        const int grid = static_cast<int>((n + block - 1) / block);
-        zero_nan_kernel<<<grid, block, 0, stream>>>(data, n);
-        LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.zero_nan");
-
+        // radix_select<true> already skips NaN via `!(v > 0.0f)`, and div_by_positive_median_or_zero_kernel
+        // zeroes NaNs in the same pass, eliminating the standalone zero_nan_kernel launch (-33 MB @ 4K).
         radix_select::Workspace workspace(stream);
-        radix_select::run<true>(data, n, workspace.state, workspace.hist, stream);
+        radix_select::run<true>(data, n, workspace.state, workspace.hist, workspace.compact_buf, stream);
+        constexpr int block = 256;
+        const int grid = static_cast<int>((n + block - 1) / block);
         div_by_positive_median_or_zero_kernel<<<grid, block, 0, stream>>>(data, n, workspace.state);
         LFS_CUDA_LAUNCH_CHECK(stream, "training.densify.div_by_median");
     }
@@ -925,8 +1058,8 @@ namespace lfs::training::kernels {
                        "positive-median input exceeds the 32-bit count limit");
 
         radix_select::Workspace workspace(stream);
-        radix_select::run<true, true>(view_scores, n_visible, workspace.state, workspace.hist, stream,
-                                      visible_indices);
+        radix_select::run<true, true>(view_scores, n_visible, workspace.state, workspace.hist, workspace.compact_buf,
+                                      stream, visible_indices);
         constexpr int kBlock = 256;
         const int grid = static_cast<int>((n_visible + kBlock - 1) / kBlock);
         accumulate_edge_scores_sparse_kernel<<<grid, kBlock, 0, stream>>>(

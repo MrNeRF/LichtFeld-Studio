@@ -93,13 +93,9 @@ namespace lfs::training {
 
     } // namespace
 
-    // Static member definitions for shared forward buffers
+    // Static member definitions for shared forward buffer (only fixed pooled output is kept)
     size_t PPISPController::shared_buf_h_ = 0;
     size_t PPISPController::shared_buf_w_ = 0;
-    lfs::core::Tensor PPISPController::shared_buf_conv1_;
-    lfs::core::Tensor PPISPController::shared_buf_pool_;
-    lfs::core::Tensor PPISPController::shared_buf_conv2_;
-    lfs::core::Tensor PPISPController::shared_buf_conv3_;
     lfs::core::Tensor PPISPController::shared_buf_pool2_;
 
     PPISPController::PPISPController(const int total_iterations)
@@ -159,7 +155,8 @@ namespace lfs::training {
         buf_output_ = lfs::core::Tensor::empty({1, FC_OUTPUT_DIM}, lfs::core::Device::CUDA);
         fc_input_buffer_ = lfs::core::Tensor::zeros({1, FC1_INPUT_DIM}, lfs::core::Device::CUDA);
         constexpr float DEFAULT_PRIOR = 1.0f;
-        cudaMemcpy(fc_input_buffer_.ptr<float>() + CNN_FLAT_DIM, &DEFAULT_PRIOR, sizeof(float), cudaMemcpyHostToDevice);
+        LFS_CUDA_CHECK(cudaMemcpy(
+            fc_input_buffer_.ptr<float>() + CNN_FLAT_DIM, &DEFAULT_PRIOR, sizeof(float), cudaMemcpyHostToDevice));
 
         bwd_grad_fc3_out_ = lfs::core::Tensor::empty({1, FC_HIDDEN_DIM}, lfs::core::Device::CUDA);
         bwd_grad_fc2_out_ = lfs::core::Tensor::empty({1, FC_HIDDEN_DIM}, lfs::core::Device::CUDA);
@@ -172,30 +169,22 @@ namespace lfs::training {
         if (shared_buf_h_ >= max_H && shared_buf_w_ >= max_W)
             return;
 
-        const size_t pool_h = max_H / POOL_STRIDE;
-        const size_t pool_w = max_W / POOL_STRIDE;
-
-        shared_buf_conv1_ = lfs::core::Tensor::empty({1, CNN_CH1, max_H, max_W}, lfs::core::Device::CUDA);
-        shared_buf_pool_ = lfs::core::Tensor::empty({1, CNN_CH1, pool_h, pool_w}, lfs::core::Device::CUDA);
-        shared_buf_conv2_ = lfs::core::Tensor::empty({1, CNN_CH2, pool_h, pool_w}, lfs::core::Device::CUDA);
-        shared_buf_conv3_ = lfs::core::Tensor::empty({1, CNN_CH3, pool_h, pool_w}, lfs::core::Device::CUDA);
+        // predict() allocates exact-size convolution outputs per image; only the fixed-size
+        // 1x64x5x5 pooled output is reused across predictions (avoiding a permanent full-res leak).
         shared_buf_pool2_ = lfs::core::Tensor::empty({1, CNN_CH3, POOL2_SIZE, POOL2_SIZE}, lfs::core::Device::CUDA);
 
         shared_buf_h_ = max_H;
         shared_buf_w_ = max_W;
 
-        LOG_INFO("[PPISPController] Shared buffers: %zux%zu", max_H, max_W);
+        LOG_INFO("[PPISPController] Fixed pooled CNN buffer 1x%dx%dx%d; max image bounds %zux%zu",
+                 CNN_CH3, POOL2_SIZE, POOL2_SIZE, max_H, max_W);
     }
 
     void PPISPController::release_shared_buffers() noexcept {
         // Class-static Tensor members are default-constructed before main (and
         // thus before the CudaMemoryPool Meyers singleton). Reverse destruction
-        // would free them *after* the pool → SIGSEGV. Release here
+        // would free them *after* the pool -> SIGSEGV. Release here
         // via the process pre-shutdown hook while the pool is still alive.
-        shared_buf_conv1_ = {};
-        shared_buf_pool_ = {};
-        shared_buf_conv2_ = {};
-        shared_buf_conv3_ = {};
         shared_buf_pool2_ = {};
         shared_buf_h_ = 0;
         shared_buf_w_ = 0;
@@ -257,11 +246,11 @@ namespace lfs::training {
         conv3_out.adaptive_avg_pool2d_out(POOL2_SIZE, POOL2_SIZE, shared_buf_pool2_);
 
         auto flat = shared_buf_pool2_.flatten(1);
-        cudaMemcpyAsync(fc_input_buffer_.ptr<float>(), flat.ptr<float>(), CNN_FLAT_DIM * sizeof(float),
-                        cudaMemcpyDeviceToDevice, stream);
+        LFS_CUDA_CHECK(cudaMemcpyAsync(fc_input_buffer_.ptr<float>(), flat.ptr<float>(), CNN_FLAT_DIM * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, stream));
         if (exposure_prior != 1.0f) {
-            cudaMemcpyAsync(fc_input_buffer_.ptr<float>() + CNN_FLAT_DIM, &exposure_prior, sizeof(float),
-                            cudaMemcpyHostToDevice, stream);
+            LFS_CUDA_CHECK(cudaMemcpyAsync(fc_input_buffer_.ptr<float>() + CNN_FLAT_DIM, &exposure_prior, sizeof(float),
+                                           cudaMemcpyHostToDevice, stream));
         }
         cached_flat_ = fc_input_buffer_;
 
@@ -346,14 +335,38 @@ namespace lfs::training {
     }
 
     void PPISPController::optimizer_step() {
-        adam_update(fc1_w_, fc1_w_m_, fc1_w_v_, fc1_w_grad_);
-        adam_update(fc1_b_, fc1_b_m_, fc1_b_v_, fc1_b_grad_);
-        adam_update(fc2_w_, fc2_w_m_, fc2_w_v_, fc2_w_grad_);
-        adam_update(fc2_b_, fc2_b_m_, fc2_b_v_, fc2_b_grad_);
-        adam_update(fc3_w_, fc3_w_m_, fc3_w_v_, fc3_w_grad_);
-        adam_update(fc3_b_, fc3_b_m_, fc3_b_v_, fc3_b_grad_);
-        adam_update(fc4_w_, fc4_w_m_, fc4_w_v_, fc4_w_grad_);
-        adam_update(fc4_b_, fc4_b_m_, fc4_b_v_, fc4_b_grad_);
+        float bc1_rcp, bc2_sqrt_rcp;
+        compute_bias_corrections(bc1_rcp, bc2_sqrt_rcp);
+
+        const float lr = static_cast<float>(current_lr_);
+        const float beta1 = static_cast<float>(config_.beta1);
+        const float beta2 = static_cast<float>(config_.beta2);
+        const float eps = static_cast<float>(config_.eps);
+        const cudaStream_t stream = lfs::core::getCurrentCUDAStream();
+
+        const auto make_group = [stream](lfs::core::Tensor& param, lfs::core::Tensor& exp_avg,
+                                         lfs::core::Tensor& exp_avg_sq,
+                                         lfs::core::Tensor& grad) -> kernels::PPISPAdamGroup {
+            for (auto* state : {&param, &exp_avg, &exp_avg_sq, &grad}) {
+                if (state->stream() != stream)
+                    state->set_stream(stream);
+            }
+            return {param.ptr<float>(), exp_avg.ptr<float>(), exp_avg_sq.ptr<float>(),
+                    grad.ptr<float>(), static_cast<int>(param.numel()), nullptr, 1.0f};
+        };
+
+        kernels::launch_ppisp_adam_update_batched(
+            make_group(fc1_w_, fc1_w_m_, fc1_w_v_, fc1_w_grad_),
+            make_group(fc1_b_, fc1_b_m_, fc1_b_v_, fc1_b_grad_),
+            make_group(fc2_w_, fc2_w_m_, fc2_w_v_, fc2_w_grad_),
+            make_group(fc2_b_, fc2_b_m_, fc2_b_v_, fc2_b_grad_),
+            lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream);
+        kernels::launch_ppisp_adam_update_batched(
+            make_group(fc3_w_, fc3_w_m_, fc3_w_v_, fc3_w_grad_),
+            make_group(fc3_b_, fc3_b_m_, fc3_b_v_, fc3_b_grad_),
+            make_group(fc4_w_, fc4_w_m_, fc4_w_v_, fc4_w_grad_),
+            make_group(fc4_b_, fc4_b_m_, fc4_b_v_, fc4_b_grad_),
+            lr, beta1, beta2, bc1_rcp, bc2_sqrt_rcp, eps, stream);
     }
 
     void PPISPController::zero_grad() {
