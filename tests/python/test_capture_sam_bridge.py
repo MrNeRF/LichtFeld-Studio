@@ -357,25 +357,24 @@ def test_extraction_intervals_update_the_native_range_per_clip(lf):
     studio.capture_range.reset(studio.duration)
     studio._sync_range_fields()
     studio.touch = lambda **_: None
-    ex = studio.extraction
-    assert ex.intervals(studio) == ((0, 6),)
+    assert studio.range_intervals() == ((0, 6),)
 
-    ex.change_interval(studio, (0, 6), (0, 2))
-    ex.change_interval(studio, None, (4, 6))
-    assert ex.intervals(studio) == ((0, 2), (4, 6))
-    ex.select_interval(studio, (0, 2), seek=False)
-    assert ex.edge(studio, True) == "2"
-    ex.set_edge(studio, True, "3")
-    ex.edit_range(studio, "apply")
-    assert ex.intervals(studio) == ((0, 3), (4, 6))
+    studio.set_range_interval(0, (0, 6), (0, 2))
+    studio.set_range_interval(0, None, (4, 6))
+    assert studio.range_intervals() == ((0, 2), (4, 6))
+    studio.select_range_interval((0, 2), seek=False)
+    assert studio.range_draft_edge(True) == "2"
+    studio.set_range_draft_edge(True, "3")
+    studio.apply_range_draft("apply")
+    assert studio.range_intervals() == ((0, 3), (4, 6))
 
     studio.frame = 6
-    assert ex.intervals(studio) == ((6, 10),)
-    ex.edit_range(studio, "cut")
-    assert ex.intervals(studio) == ((6, 10),)
+    assert studio.range_intervals() == ((6, 10),)
+    studio.apply_range_draft("cut")
+    assert studio.range_intervals() == ((6, 10),)
     studio.frame = 0
-    ex.change_interval(studio, (4, 6), None)
-    assert ex.intervals(studio) == ((0, 3),)
+    studio.set_range_interval(0, (4, 6), None)
+    assert studio.range_intervals() == ((0, 3),)
     assert [i for i in studio.frame_times if studio.capture_range.is_time_kept(i)] == [0, 1, 2, 6, 7, 8, 9]
 
 
