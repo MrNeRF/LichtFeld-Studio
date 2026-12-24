@@ -1,0 +1,168 @@
+name: LichtFeld Studio 0.5.5 - Official Windows Portable Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - build/v0.5.5-clean
+    paths:
+      - '.github/workflows/windows-055-clean.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lfs-055-clean-windows
+  cancel-in-progress: false
+
+jobs:
+  build-windows-portable:
+    name: Build official v0.5.5 Windows x64 Release
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      CUDA_PATH: C:\\Program Files\\NVIDIA GPU Computing Toolkit\\CUDA\\v12.8
+      VCPKG_ROOT: ${{ github.workspace }}\\..\\vcpkg
+      VCPKG_DOWNLOADS: ${{ github.workspace }}\\..\\vcpkg-downloads
+      VCPKG_BUILD_TYPE: release
+      BUILD_DIR: b-lfs-055
+      LFS_DOWNLOAD_CACHE_DIR: ${{ github.workspace }}\\..\\lfs-downloads
+
+    steps:
+      - name: Checkout exact official v0.5.5 source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: v0.5.5
+          submodules: recursive
+
+      - name: Verify source identity
+        shell: pwsh
+        run: |
+          $expected = 'b496983141dc5beb77ebf3143259c94273f949df'
+          $actual = (git rev-parse HEAD).Trim()
+          Write-Host "Checked out commit: $actual"
+          if ($actual -ne $expected) { throw "Unexpected source commit: $actual" }
+          if (-not (Select-String -Path CMakeLists.txt -Pattern 'project\\(LichtFeld-Studio VERSION 0\\.5\\.5' -Quiet)) {
+            throw 'CMake project version is not 0.5.5'
+          }
+
+      - name: Verify Visual Studio Clang toolchain
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\\Microsoft Visual Studio\\Installer\\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vs) { throw 'Visual Studio 2022 installation not found' }
+          $clang = Join-Path $vs 'VC\\Tools\\Llvm\\bin'
+          if (-not (Test-Path (Join-Path $clang 'clang-cl.exe'))) {
+            throw 'clang-cl.exe is missing from the runner Visual Studio installation'
+          }
+          "$clang" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Cache CUDA installer
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}\\cuda_12.8.0_571.96_windows.exe
+          key: cuda-12.8.0-571.96-windows
+
+      - name: Install CUDA Toolkit 12.8
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda_12.8.0_571.96_windows.exe'
+          if (-not (Test-Path $installer)) {
+            Invoke-WebRequest 'https://developer.download.nvidia.com/compute/cuda/12.8.0/local_installers/cuda_12.8.0_571.96_windows.exe' -OutFile $installer
+          }
+          Start-Process -FilePath $installer -ArgumentList '-y -s -accepteula -toolkit -override -noDisplayDriver' -Wait
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA Toolkit installation failed' }
+          if (-not (Test-Path (Join-Path $env:CUDA_PATH 'bin\\nvcc.exe'))) { throw 'CUDA 12.8 nvcc.exe not found after installation' }
+
+      - name: Set CUDA environment
+        shell: pwsh
+        run: |
+          "CUDA_PATH=$env:CUDA_PATH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V12_8=$env:CUDA_PATH" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$env:CUDA_PATH\\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Cache vcpkg tool
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.VCPKG_ROOT }}
+          key: vcpkg-tool-windows-2026-10-22
+
+      - name: Setup vcpkg
+        shell: pwsh
+        run: |
+          if (-not (Test-Path (Join-Path $env:VCPKG_ROOT 'scripts\\buildsystems\\vcpkg.cmake'))) {
+            git clone https://github.com/microsoft/vcpkg.git $env:VCPKG_ROOT
+            if ($LASTEXITCODE -ne 0) { throw 'vcpkg clone failed' }
+            & (Join-Path $env:VCPKG_ROOT 'bootstrap-vcpkg.bat') -disableMetrics
+            if ($LASTEXITCODE -ne 0) { throw 'vcpkg bootstrap failed' }
+          }
+
+      - name: Cache vcpkg installed packages
+        uses: actions/cache@v6
+        with:
+          path: vcpkg_installed
+          key: vcpkg-installed-windows-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/overlays/**') }}
+          restore-keys: |
+            vcpkg-installed-windows-x64-
+
+      - name: Cache vcpkg downloads
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.VCPKG_DOWNLOADS }}
+          key: vcpkg-downloads-windows-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/overlays/**') }}
+          restore-keys: |
+            vcpkg-downloads-windows-
+
+      - name: Cache project dependency downloads
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.LFS_DOWNLOAD_CACHE_DIR }}
+          key: lfs-downloads-v055-windows
+          restore-keys: |
+            lfs-downloads-
+
+      - name: Configure official Release build
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\\Microsoft Visual Studio\\Installer\\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          if (-not $vs) { throw 'Visual Studio installation path not found' }
+          $vcvars = Join-Path $vs 'VC\\Auxiliary\\Build\\vcvars64.bat'
+          if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found: $vcvars" }
+          $args = '-B b-lfs-055 -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DLFS_FAST_COMPILE=ON -DBUILD_FORMAT_TESTS=ON -DBUILD_VISUALIZER_TESTS=ON -DBUILD_UNICODE_TEST_ONLY=ON -DBUILD_PYTHON_STUBS=OFF -DLFS_DEV_IMPORT_SOURCE_PYTHON=OFF -DLFS_DEV_IMPORT_SOURCE_RESOURCES=OFF -DLFS_ENABLE_CUDA_DEVICE_DEBUG=OFF'
+          cmd.exe /d /s /c "`"$vcvars`" && cmake $args"
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed: $LASTEXITCODE" }
+
+      - name: Build application
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\\Microsoft Visual Studio\\Installer\\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          $vcvars = Join-Path $vs 'VC\\Auxiliary\\Build\\vcvars64.bat'
+          cmd.exe /d /s /c "`"$vcvars`" && cmake --build b-lfs-055 --config Release --parallel 4"
+          if ($LASTEXITCODE -ne 0) { throw "Build failed: $LASTEXITCODE" }
+
+      - name: Install portable distribution
+        shell: pwsh
+        run: |
+          cmake --install b-lfs-055 --config Release --prefix dist-lfs-055
+          if ($LASTEXITCODE -ne 0) { throw 'CMake install failed' }
+          $exe = Get-ChildItem -Path dist-lfs-055 -Filter 'LichtFeld-Studio.exe' -Recurse | Select-Object -First 1
+          if (-not $exe) { throw 'LichtFeld-Studio.exe not found in install tree' }
+          Write-Host "Executable: $($exe.FullName)"
+
+      - name: Create portable ZIP
+        shell: pwsh
+        run: |
+          Compress-Archive -Path 'dist-lfs-055\\*' -DestinationPath 'LichtFeld-Studio-0.5.5-Windows-x64.zip' -CompressionLevel Optimal
+          if (-not (Test-Path 'LichtFeld-Studio-0.5.5-Windows-x64.zip')) { throw 'ZIP was not created' }
+
+      - name: Upload portable ZIP
+        uses: actions/upload-artifact@v6
+        with:
+          name: LichtFeld-Studio-0.5.5-Windows-x64
+          path: LichtFeld-Studio-0.5.5-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
